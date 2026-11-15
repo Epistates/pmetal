@@ -6,6 +6,7 @@
 #![warn(missing_docs)]
 
 pub mod error;
+mod qwen3;
 pub mod tts;
 
 pub use error::{Result, SpeechError};
