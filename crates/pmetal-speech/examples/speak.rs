@@ -8,6 +8,11 @@
 //! ```
 //!
 //! The first synthesis warms the GPU kernels up; the timed runs follow it.
+//!
+//! With `--json`, for a harness comparing implementations: `FIRST_RESULT` is
+//! printed the moment the first (cold) synthesis has its first audio, then
+//! one JSON line per timed run (`first_ms`, `total_ms`, `audio_s`), then
+//! `SUMMARY` with the GPU memory peak.
 
 use pmetal_runtime::compat::Dtype;
 use pmetal_speech::{Qwen3Tts, SpeechRequest, SynthesisOptions};
@@ -17,7 +22,7 @@ use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: speak MODEL_DIR TEXT SPEAKER LANGUAGE OUT.wav [--delivery D] [--runs N] [--seed S] [--f32]";
+    let usage = "usage: speak MODEL_DIR TEXT SPEAKER LANGUAGE OUT.wav [--delivery D] [--runs N] [--seed S] [--f32] [--json]";
     let (Some(dir), Some(text), Some(speaker), Some(language), Some(out)) = (
         args.next(),
         args.next(),
@@ -27,13 +32,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ) else {
         return Err(usage.into());
     };
-    let (mut delivery, mut runs, mut seed, mut f32) = (None, 3usize, 1u64, false);
+    let (mut delivery, mut runs, mut seed, mut f32, mut json) = (None, 3usize, 1u64, false, false);
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--delivery" => delivery = args.next(),
             "--runs" => runs = args.next().ok_or(usage)?.parse()?,
             "--seed" => seed = args.next().ok_or(usage)?.parse()?,
             "--f32" => f32 = true,
+            "--json" => json = true,
             _ => return Err(usage.into()),
         }
     }
@@ -62,14 +68,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         seed,
         ..SynthesisOptions::default()
     };
-    // Warm up.
-    tts.speak(
-        &SpeechRequest {
-            text: "Warming up.",
-            ..request
-        },
-        &options,
-    )?;
+    // The first synthesis, cold: it warms the GPU kernels up.
+    let mut announced = false;
+    tts.synthesize(&request, &options, |_| {
+        if json && !announced {
+            println!("FIRST_RESULT");
+            announced = true;
+        }
+        ControlFlow::Continue(())
+    })?;
 
     let rate = tts.sample_rate();
     let mut samples = Vec::new();
@@ -89,6 +96,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             report.samples as f64 / f64::from(rate),
             report.elapsed.as_secs_f64(),
         );
+        if json {
+            let line = serde_json::json!({
+                "first_ms": first,
+                "total_ms": report.elapsed.as_secs_f64() * 1e3,
+                "audio_s": report.samples as f64 / f64::from(rate),
+            });
+            println!("{line}");
+        }
         first_audio.push(first);
         speeds.push(speed);
     }
@@ -97,13 +112,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         v[v.len() / 2]
     };
     let peak = pmetal_runtime::memory::get_memory_stats();
-    println!(
-        "median of {runs}: first audio {:.0} ms, {:.2}x real time; GPU memory {:.2} GB active, {:.2} GB peak",
-        median(&mut first_audio),
-        median(&mut speeds),
-        peak.used_gb(),
-        peak.peak_gb()
-    );
+    if json {
+        println!("SUMMARY {}", serde_json::json!({"peak_gb": peak.peak_gb()}));
+    } else if runs > 0 {
+        println!(
+            "median of {runs}: first audio {:.0} ms, {:.2}x real time; GPU memory {:.2} GB active, {:.2} GB peak",
+            median(&mut first_audio),
+            median(&mut speeds),
+            peak.used_gb(),
+            peak.peak_gb()
+        );
+    }
 
     let pcm = pmetal_vocoder::audio::to_pcm16(&pmetal_runtime::compat::Array::from_f32_slice(
         &samples,
