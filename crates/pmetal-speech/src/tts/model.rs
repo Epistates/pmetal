@@ -1,0 +1,265 @@
+//! The Qwen3-TTS talker and code predictor, as modules over pmetal's Qwen3
+//! decoder layers.
+//!
+//! Parameter paths follow the checkpoint (`talker.model.layers.0.self_attn.
+//! q_proj.weight`, ...), so a release loads with the strict loader as is.
+
+use super::config::Qwen3TtsConfig;
+use crate::error::{Result, SpeechError};
+use pmetal_cache::kv_cache::{KVCache, KVCacheConfig};
+use pmetal_models::architectures::qwen3::Qwen3Layer;
+use pmetal_models::traits::ModelConfig;
+use pmetal_runtime::compat::{Array, Dtype, nn};
+use pmetal_runtime::impl_module_params;
+
+fn linear(input: i32, output: i32, bias: bool) -> Result<nn::Linear> {
+    Ok(nn::LinearBuilder::new(input, output).bias(bias).build()?)
+}
+
+fn rms_norm(dims: i32, eps: f32) -> Result<nn::RmsNorm> {
+    Ok(nn::RmsNormBuilder::new(dims).eps(eps).build()?)
+}
+
+/// The talker's decoder: codec and text embeddings, Qwen3 layers, final norm.
+#[derive(Debug)]
+pub(crate) struct TalkerModel {
+    pub(crate) layers: Vec<Qwen3Layer>,
+    pub(crate) norm: nn::RmsNorm,
+    pub(crate) codec_embedding: nn::Embedding,
+    pub(crate) text_embedding: nn::Embedding,
+}
+impl_module_params!(TalkerModel; layers, norm, codec_embedding, text_embedding);
+
+/// Text embeddings to the talker's width: `fc2(silu(fc1(x)))`.
+#[derive(Debug)]
+pub(crate) struct TextProjection {
+    pub(crate) linear_fc1: nn::Linear,
+    pub(crate) linear_fc2: nn::Linear,
+}
+impl_module_params!(TextProjection; linear_fc1, linear_fc2);
+
+impl TextProjection {
+    fn forward(&self, x: &Array) -> Array {
+        self.linear_fc2.forward(&self.linear_fc1.forward(x).silu())
+    }
+}
+
+/// The code predictor's decoder.
+#[derive(Debug)]
+pub(crate) struct PredictorModel {
+    pub(crate) layers: Vec<Qwen3Layer>,
+    pub(crate) norm: nn::RmsNorm,
+    /// Embeds codebooks `1..num_code_groups` at the talker's width.
+    pub(crate) codec_embedding: Vec<nn::Embedding>,
+}
+impl_module_params!(PredictorModel; layers, norm, codec_embedding);
+
+/// Predicts a frame's codebooks after the first.
+#[derive(Debug)]
+pub(crate) struct CodePredictor {
+    pub(crate) model: PredictorModel,
+    /// One head per predicted codebook.
+    pub(crate) lm_head: Vec<nn::Linear>,
+    /// The talker's width to the predictor's, absent when they're equal.
+    pub(crate) small_to_mtp_projection: Option<nn::Linear>,
+}
+impl_module_params!(CodePredictor; model, lm_head, small_to_mtp_projection);
+
+/// The talker: text and codec embeddings in, the first codebook's logits out.
+#[derive(Debug)]
+pub(crate) struct Talker {
+    pub(crate) model: TalkerModel,
+    pub(crate) text_projection: TextProjection,
+    pub(crate) codec_head: nn::Linear,
+    pub(crate) code_predictor: CodePredictor,
+}
+impl_module_params!(Talker; model, text_projection, codec_head, code_predictor);
+
+/// The whole checkpoint (the CustomVoice model has no speaker encoder).
+#[derive(Debug)]
+pub(crate) struct Qwen3TtsWeights {
+    pub(crate) talker: Talker,
+}
+impl_module_params!(Qwen3TtsWeights; talker);
+
+impl Qwen3TtsWeights {
+    pub(crate) fn new(config: &Qwen3TtsConfig) -> Result<Self> {
+        let t = &config.talker_config;
+        let p = &t.code_predictor_config;
+        let talker_decoder = config.talker_decoder();
+        let predictor_decoder = config.predictor_decoder();
+        let groups = t.num_code_groups - 1;
+        Ok(Self {
+            talker: Talker {
+                model: TalkerModel {
+                    layers: (0..t.num_hidden_layers)
+                        .map(|_| Qwen3Layer::new(&talker_decoder, false))
+                        .collect::<std::result::Result<_, _>>()?,
+                    norm: rms_norm(t.hidden_size, t.rms_norm_eps)?,
+                    codec_embedding: nn::Embedding::new(t.vocab_size, t.hidden_size)?,
+                    text_embedding: nn::Embedding::new(t.text_vocab_size, t.text_hidden_size)?,
+                },
+                text_projection: TextProjection {
+                    linear_fc1: linear(t.text_hidden_size, t.text_hidden_size, true)?,
+                    linear_fc2: linear(t.text_hidden_size, t.hidden_size, true)?,
+                },
+                codec_head: linear(t.hidden_size, t.vocab_size, false)?,
+                code_predictor: CodePredictor {
+                    model: PredictorModel {
+                        layers: (0..p.num_hidden_layers)
+                            .map(|_| Qwen3Layer::new(&predictor_decoder, false))
+                            .collect::<std::result::Result<_, _>>()?,
+                        norm: rms_norm(p.hidden_size, p.rms_norm_eps)?,
+                        codec_embedding: (0..groups)
+                            .map(|_| nn::Embedding::new(p.vocab_size, t.hidden_size))
+                            .collect::<std::result::Result<_, _>>()?,
+                    },
+                    lm_head: (0..groups)
+                        .map(|_| linear(p.hidden_size, p.vocab_size, false))
+                        .collect::<Result<_>>()?,
+                    small_to_mtp_projection: (p.hidden_size != t.hidden_size)
+                        .then(|| linear(t.hidden_size, p.hidden_size, true))
+                        .transpose()?,
+                },
+            },
+        })
+    }
+}
+
+/// `[1, n]` token ids.
+fn ids_array(ids: &[u32]) -> Array {
+    let ids: Vec<i32> = ids.iter().map(|&id| id as i32).collect();
+    Array::from_i32_slice(&ids).reshape(&[1, -1])
+}
+
+/// One KV cache for a decoder of `config`'s shape.
+fn cache_for(layers: i32, kv_heads: i32, head_dim: i32, capacity: usize, dtype: Dtype) -> KVCache {
+    KVCache::new(
+        KVCacheConfig::new(
+            layers as usize,
+            capacity,
+            kv_heads as usize,
+            head_dim as usize,
+        )
+        .with_dtype(dtype),
+    )
+}
+
+/// The forward passes generation needs, over the loaded weights.
+impl Talker {
+    /// Text token ids to the talker's width: `[1, n, hidden]`.
+    pub(crate) fn embed_text(&self, ids: &[u32]) -> Array {
+        self.text_projection
+            .forward(&self.model.text_embedding.forward(&ids_array(ids)))
+    }
+
+    /// Codec token ids (first codebook or control tokens): `[1, n, hidden]`.
+    pub(crate) fn embed_codec(&self, ids: &[u32]) -> Array {
+        self.model.codec_embedding.forward(&ids_array(ids))
+    }
+
+    /// The first codebook's embedding of a token held on the GPU (`[1]` or
+    /// `[1, 1]`): `[1, 1, hidden]`.
+    pub(crate) fn embed_codec_token(&self, token: &Array) -> Array {
+        self.model.codec_embedding.forward(&token.reshape(&[1, 1]))
+    }
+
+    /// A fresh cache for the talker.
+    pub(crate) fn new_cache(
+        &self,
+        config: &Qwen3TtsConfig,
+        capacity: usize,
+        dtype: Dtype,
+    ) -> KVCache {
+        let decoder = config.talker_decoder();
+        cache_for(
+            decoder.num_hidden_layers,
+            decoder.num_kv_heads(),
+            decoder.get_head_dim(),
+            capacity,
+            dtype,
+        )
+    }
+
+    /// Run `embeds` (`[1, n, hidden]`) through the decoder after what `cache`
+    /// holds. Returns the last position's normed hidden state `[1, 1,
+    /// hidden]` and its first-codebook logits `[1, vocab]`.
+    pub(crate) fn step(&mut self, embeds: &Array, cache: &mut KVCache) -> Result<(Array, Array)> {
+        let mut h = embeds.clone();
+        for (i, layer) in self.model.layers.iter_mut().enumerate() {
+            h = layer.forward(&h, None, Some((cache, i)), None)?;
+        }
+        let n = h.dim(1);
+        let last = h.slice(&[0, n - 1, 0], &[1, n, h.dim(2)]);
+        let hidden = self.model.norm.forward(&last);
+        let logits = self.codec_head.forward(&hidden).reshape(&[1, -1]);
+        Ok((hidden, logits))
+    }
+
+    /// The logits of every position of `embeds` from an empty cache, for the
+    /// parity check of the prompt: `[n, vocab]`.
+    #[cfg(test)]
+    pub(crate) fn prefill_logits(&mut self, embeds: &Array, cache: &mut KVCache) -> Result<Array> {
+        let mut h = embeds.clone();
+        for (i, layer) in self.model.layers.iter_mut().enumerate() {
+            h = layer.forward(&h, None, Some((cache, i)), None)?;
+        }
+        let h = self.model.norm.forward(&h);
+        Ok(self.codec_head.forward(&h).reshape(&[h.dim(1), -1]))
+    }
+}
+
+impl CodePredictor {
+    /// A fresh cache for one frame.
+    pub(crate) fn new_cache(&self, config: &Qwen3TtsConfig, dtype: Dtype) -> KVCache {
+        let decoder = config.predictor_decoder();
+        let groups = config.talker_config.num_code_groups as usize;
+        cache_for(
+            decoder.num_hidden_layers,
+            decoder.num_kv_heads(),
+            decoder.get_head_dim(),
+            groups + 1,
+            dtype,
+        )
+    }
+
+    /// Run `embeds` (`[1, n, talker hidden]`) after what `cache` holds and
+    /// return codebook `group`'s logits at the last position: `[1, codebook]`.
+    /// `group` counts from 1 (the first predicted codebook).
+    pub(crate) fn step(
+        &mut self,
+        embeds: &Array,
+        group: usize,
+        cache: &mut KVCache,
+    ) -> Result<Array> {
+        let mut h = match &self.small_to_mtp_projection {
+            Some(projection) => projection.forward(embeds),
+            None => embeds.clone(),
+        };
+        for (i, layer) in self.model.layers.iter_mut().enumerate() {
+            h = layer.forward(&h, None, Some((cache, i)), None)?;
+        }
+        let n = h.dim(1);
+        let last = self
+            .model
+            .norm
+            .forward(&h.slice(&[0, n - 1, 0], &[1, n, h.dim(2)]));
+        let head = self.lm_head.get(group - 1).ok_or_else(|| {
+            SpeechError::Config(format!(
+                "the code predictor has no head for codebook {group}"
+            ))
+        })?;
+        Ok(head.forward(&last).reshape(&[1, -1]))
+    }
+
+    /// Codebook `group`'s embedding (at the talker's width) of a token held
+    /// on the GPU: `[1, 1, talker hidden]`. `group` counts from 1.
+    pub(crate) fn embed(&self, group: usize, token: &Array) -> Result<Array> {
+        let table = self.model.codec_embedding.get(group - 1).ok_or_else(|| {
+            SpeechError::Config(format!(
+                "the code predictor has no embedding for codebook {group}"
+            ))
+        })?;
+        Ok(table.forward(&token.reshape(&[1, 1])))
+    }
+}

@@ -311,9 +311,13 @@ the MIT License is reproduced above.
 pmetal-vocoder's `codec` module reimplements the decoder of the Qwen3-TTS
 12 Hz speech tokenizer (`Qwen3TTSTokenizerV2Decoder`: its residual vector
 quantizer, sliding-window transformer, ConvNeXt upsampler and SnakeBeta
-waveform decoder) and checks its output against the reference code's. The test
-fixture tests/fixtures/qwen3_tts_codec.safetensors holds values computed by
-the reference code from seeded random weights.
+waveform decoder), and pmetal-speech's `tts` module the talker, the code
+predictor and the generation recipe of `Qwen3TTSForConditionalGeneration` (the
+prompt's text and codec tracks, the speaker, language and dialect tags, the
+instruction, and the code sampling constraints). Both check their output
+against the reference code's. The test fixtures qwen3_tts_codec.safetensors
+and qwen3_tts_talker.safetensors hold values computed by the reference code
+from seeded random weights.
 
     Copyright 2026 The Qwen team, Alibaba Group and the HuggingFace Inc. team.
     All rights reserved.
@@ -331,7 +335,9 @@ the reference code from seeded random weights.
 Source: https://github.com/QwenLM/Qwen3-TTS
 License: Apache 2.0
 Files: crates/pmetal-vocoder/src/codec/,
-       crates/pmetal-vocoder/tests/fixtures/qwen3_tts_codec.safetensors
+       crates/pmetal-vocoder/tests/fixtures/qwen3_tts_codec.safetensors,
+       crates/pmetal-speech/src/tts/,
+       crates/pmetal-speech/tests/fixtures/qwen3_tts_talker.safetensors
 
 The released Qwen3-TTS weights PMetal loads (for example
 Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) are licensed under the Apache License 2.0

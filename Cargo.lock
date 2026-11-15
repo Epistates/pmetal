@@ -5774,6 +5774,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "pmetal-speech"
+version = "0.7.1"
+dependencies = [
+ "pmetal-cache",
+ "pmetal-core",
+ "pmetal-data",
+ "pmetal-models",
+ "pmetal-runtime",
+ "pmetal-vocoder",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "pmetal-supervisor"
 version = "0.7.1"
 dependencies = [

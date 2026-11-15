@@ -1,0 +1,38 @@
+[package]
+name = "pmetal-speech"
+description = "Text to speech and speech to text on Apple Silicon: Qwen3-TTS, streamed"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://epistates.github.io/pmetal/pmetal_speech/"
+homepage.workspace = true
+readme = "README.md"
+keywords = ["text-to-speech", "speech", "tts", "apple-silicon", "mlx"]
+categories = ["multimedia::audio", "science"]
+# The parity tests read fixtures that stay out of the package.
+exclude = ["tests/"]
+
+[dependencies]
+pmetal-runtime = { workspace = true }
+pmetal-core = { workspace = true }
+pmetal-models = { workspace = true }
+pmetal-cache = { workspace = true }
+pmetal-data = { workspace = true }
+pmetal-vocoder = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# Fail every test at the runtime op that throws (pmetal-runtime `strict-errors`).
+pmetal-runtime = { workspace = true, features = ["strict-errors"] }
+safetensors = { workspace = true }
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+# Apple Silicon only: document the platform the crate runs on.
+targets = ["aarch64-apple-darwin"]
