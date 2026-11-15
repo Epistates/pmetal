@@ -12,7 +12,7 @@
 use crate::error::{Result, VocoderError};
 use crate::nn::StateDict;
 use pmetal_hub::torch::{TorchArchive, TorchDtype};
-use pmetal_runtime::compat::Array;
+use pmetal_runtime::compat::{Array, Dtype};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -34,7 +34,35 @@ pub fn load_state_dict(path: &Path, key: Option<&str>) -> Result<StateDict> {
 }
 
 /// Load every tensor of a safetensors file as float32.
+///
+/// MLX reads the file straight into its own buffers; a file it can't read
+/// (float64 tensors) is decoded on the host instead. Reading it whole on the
+/// host would leave the allocator holding the file's size in freed pages.
 pub fn load_safetensors(path: &Path) -> Result<StateDict> {
+    let native = path
+        .to_str()
+        .and_then(|p| pmetal_runtime::inline_array::try_load_safetensors_shard(p).ok());
+    if let Some(pairs) = native {
+        let tensors: HashMap<String, Array> = pairs
+            .into_iter()
+            .map(|(name, array)| {
+                let array = if array.dtype() == Dtype::Float32 {
+                    array
+                } else {
+                    array.as_dtype(Dtype::Float32)
+                };
+                (name, array)
+            })
+            .collect();
+        // Read now, so a model is ready when it loads, not on first use.
+        pmetal_runtime::compat::eval(tensors.values())?;
+        return Ok(StateDict::new(tensors));
+    }
+    load_safetensors_on_host(path)
+}
+
+/// [`load_safetensors`] decoded on the host, for the dtypes MLX can't hold.
+fn load_safetensors_on_host(path: &Path) -> Result<StateDict> {
     let bytes = std::fs::read(path)?;
     let st = safetensors::SafeTensors::deserialize(&bytes)
         .map_err(|e| VocoderError::WeightLoad(format!("{}: {e}", path.display())))?;

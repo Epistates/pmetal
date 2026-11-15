@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A Qwen3-TTS process's peak memory falls by 0.4 to 1.1 GB: the codec's checkpoint loads straight into MLX's buffers** (`pmetal_vocoder::checkpoint::load_safetensors`). It was read whole into host memory and converted there, and macOS's allocator kept the freed pages: the 1.7B model's peak footprint falls from 6.0 GB to 4.9 GB with MLX's buffer cache off, and to 5.7 GB with it at its default. Float64 tensors, which MLX can't hold, are still decoded on the host.
 - **`pmetal serve` listens at once and loads its models behind it.** `/health` answers from the start; `/v1/models` lists a model only once it has loaded and warmed up (two tokens for a language model, a short line for a voice, so the first request is as quick as the rest), and a request for a model still loading gets `503` with `Retry-After`. A model that fails to load stops the server with its error. Before, the server bound its port only after the model had loaded. `--model` is no longer required when `--tts-model` is given; `pmetal_serve::server::run_server_loading` does the same for a library caller.
 - **`pmetal --version` names the commit it was built from**, `pmetal 0.7.1 (8117445f)`, so a program that starts pmetal can tell the build it was tested against from another; a build outside a git checkout (from crates.io) prints the version alone.
 - **`rustix` 1.1.6** (RUSTSEC-2026-0486: its xattr functions marked unwritten bytes as initialized when given a zero-length buffer).
