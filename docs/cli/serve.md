@@ -9,14 +9,17 @@ The server always decodes on the shared model, not on an architecture's own engi
 ## Usage
 
 ```bash
-pmetal serve --model <MODEL> [OPTIONS]
+pmetal serve --model <MODEL> [--tts-model <SPEECH_MODEL>] [OPTIONS]
 ```
+
+The server listens as soon as it starts and loads its models behind it. `/health` answers from the start; `/v1/models` lists a model once it has loaded and warmed up (so the first request is as quick as the rest), and a request for a model still loading gets `503` with a `Retry-After` header. A model that fails to load stops the server with its error.
 
 ## Options
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `-m`, `--model` | required | Model ID or local path; a `.gguf` file serves with its tokenizer read from the file (see [GGUF Checkpoints](/models/supported/#gguf-checkpoints)) |
+| `-m`, `--model` | none | The language model: a model ID or local path; a `.gguf` file serves with its tokenizer read from the file (see [GGUF Checkpoints](/models/supported/#gguf-checkpoints)). May be left out when `--tts-model` is given |
+| `--tts-model` | none | A Qwen3-TTS CustomVoice model to serve on `/v1/audio/speech` (see [Text to speech](#text-to-speech)), beside the language model or alone |
 | `-p`, `--port` | `8080` | Port to listen on |
 | `--host` | `127.0.0.1` | Address to bind. The default is this machine only; binding another address without `--api-key` logs a warning |
 | `--api-key` | none | API key clients must send (`Authorization: Bearer <key>` or `x-api-key: <key>`); repeatable. The `PMETAL_API_KEY` environment variable (comma-separated) sets the same without the key appearing in the process list. With none, the server is open: keep it on loopback |
@@ -58,6 +61,9 @@ pmetal fuse \
   --lora ./output \
   --output ./output/fused
 pmetal serve --model ./output/fused --port 8080
+
+# A language model and a voice in one process
+pmetal serve --model Qwen/Qwen3-0.6B --tts-model Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice
 ```
 
 ## API Compatibility
@@ -70,7 +76,8 @@ The server speaks both the OpenAI and the Anthropic wire formats:
 - `POST /v1/embeddings`: embeddings, 17 architectures via `forward_hidden`
 - `POST /v1/messages`: Anthropic-compatible messages, with SSE streaming and image blocks
 - `POST /v1/messages/count_tokens`: the input tokens a messages request would use
-- `GET /v1/models` and `GET /v1/models/{id}`: list loaded models, or describe one
+- `POST /v1/audio/speech`: text to speech in OpenAI's shape, the audio streamed as it is synthesized (see [Text to speech](#text-to-speech))
+- `GET /v1/models` and `GET /v1/models/{id}`: list the models that have loaded, or describe one
 - `GET /v1/metrics`: serving metrics as JSON
 - `GET /metrics`: Prometheus / OpenMetrics metrics
 - `GET /health`: liveness check
@@ -366,6 +373,35 @@ has one (Prometheus sends it as `Authorization: Bearer <key>`).
 
 `/v1/metrics` keeps its JSON: totals, mean latencies, `rolling_tokens_per_second`
 and the speculative counts.
+
+### Text to speech
+
+With `--tts-model`, `POST /v1/audio/speech` speaks a line in OpenAI's request shape, with the
+speakers of a Qwen3-TTS CustomVoice model:
+
+| Field | Meaning |
+|-------|---------|
+| `model` | the speech model's id, as `/v1/models` lists it |
+| `input` | the text, up to 4096 characters |
+| `voice` | one of the model's speakers: `aiden`, `dylan`, `eric`, `ono_anna`, `ryan`, `serena`, `sohee`, `uncle_fu`, `vivian` (Aiden and Ryan are English speakers) |
+| `instructions` | how to say it, in plain words: `"quietly, almost a whisper"` |
+| `response_format` | `wav` (the default): the whole clip as one file; `pcm`: raw 16-bit little-endian mono at 24 kHz (the `x-sample-rate` header says so), streamed as it is synthesized |
+| `seed` | the take: the same seed reads the line the same way, another seed reads it anew (pmetal's extension; default 1) |
+| `language` | a language name, or `auto` (the default) to let the model tell (pmetal's extension) |
+
+`speed` other than 1, `stream_format: "sse"` and the compressed formats (`mp3`, `opus`, `aac`,
+`flac`) are refused by name. With `pcm` the first audio arrives as soon as two 80 ms frames are
+decoded, before the line is finished; a client that disconnects stops the synthesis.
+
+```bash
+curl -s http://127.0.0.1:8080/v1/audio/speech -H 'content-type: application/json' \
+  -d '{"model": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "input": "Your build finished.",
+       "voice": "aiden", "instructions": "warm and unhurried", "response_format": "pcm"}' \
+  | play -t raw -r 24000 -e signed -b 16 -c 1 -
+```
+
+On an M4 Max the first audio of a sentence reaches the client in about 55–60 ms, and a clip is
+synthesized at about 4x real time; the model holds about 4 GB of GPU memory.
 
 :::note
 The prebuilt release binary and the Homebrew formula both ship this command (they are built with

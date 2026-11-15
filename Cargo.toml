@@ -50,6 +50,7 @@ pmetal-trainer = { path = "crates/pmetal-trainer", version = "0.7.1" }
 pmetal-hub = { path = "crates/pmetal-hub", version = "0.7.1" }
 pmetal-gguf = { path = "crates/pmetal-gguf", version = "0.7.1" }
 pmetal-vocoder = { path = "crates/pmetal-vocoder", version = "0.7.1" }
+pmetal-speech = { path = "crates/pmetal-speech", version = "0.7.1" }
 pmetal-merge = { path = "crates/pmetal-merge", version = "0.7.1" }
 pmetal-distill = { path = "crates/pmetal-distill", version = "0.7.1" }
 pmetal-mhc = { path = "crates/pmetal-mhc", version = "0.7.1" }

@@ -37,6 +37,7 @@ pub mod request;
 pub mod responses;
 pub mod routes;
 pub mod server;
+pub mod speech;
 pub(crate) mod sse;
 pub mod stop;
 pub mod structured;
@@ -59,8 +60,10 @@ pub use engine::{
     InferenceEngine, PreparedPrompt, RequestMetrics, SpeculationInfo, SpeculativeUsage,
     SpeculatorSpec,
 };
+pub use models::{ModelSlot, ServedModels};
 pub use routes::ServingMetrics;
 pub use server::ServeConfig;
+pub use speech::{SpeechEngine, Synthesizer};
 
 /// Compiles the code blocks in `README.md` as doctests, so the crate's front
 /// page cannot drift away from its API. `cfg(doctest)` keeps the item out of

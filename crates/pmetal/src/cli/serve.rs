@@ -6,9 +6,15 @@ use pmetal_core::jobs::ServeSpec;
 /// Start an OpenAI- and Anthropic-compatible inference server.
 #[derive(Args, Debug)]
 pub struct ServeArgs {
-    /// Model ID or path
+    /// The language model: a Hugging Face id or a local path. May be left
+    /// out when --tts-model is given.
     #[arg(short, long = "model")]
-    pub model: String,
+    pub model: Option<String>,
+
+    /// A Qwen3-TTS CustomVoice model (Hugging Face id or local path) to serve
+    /// on /v1/audio/speech, beside the language model or alone.
+    #[arg(long = "tts-model")]
+    pub tts_model: Option<String>,
 
     /// Port to listen on
     #[arg(short, long = "port", default_value_t = 8080)]
@@ -141,7 +147,8 @@ impl ServeArgs {
     /// on a command line shows in every process list.
     pub fn into_spec(self) -> (ServeSpec, Vec<String>) {
         let spec = ServeSpec {
-            model: self.model,
+            model: self.model.unwrap_or_default(),
+            tts_model: self.tts_model,
             host: self.host,
             port: self.port,
             cors_origin: self.cors_origin,

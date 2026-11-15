@@ -69,6 +69,10 @@ fn every_spec_tool_builds_a_command_the_cli_parses() {
         if tool.name() == "generate" {
             args.insert("prompt".to_string(), json!("hello"));
         }
+        // `serve` takes a language model or a speech model, so neither is.
+        if tool.name() == "start_serve" {
+            args.insert("model".to_string(), json!("owner/name"));
+        }
         let prepared = tool
             .prepare(Value::Object(args), &policy)
             .unwrap_or_else(|e| panic!("{}: {e}", tool.name()));

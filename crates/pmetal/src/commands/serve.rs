@@ -25,9 +25,43 @@ fn access_config(spec: &ServeSpec, mut api_keys: Vec<String>) -> pmetal_serve::S
     }
 }
 
+/// The speech model of `--tts-model`, resolved (and downloaded) now and loaded
+/// once the server is up.
+#[cfg(feature = "serve")]
+async fn speech_load(
+    id: &str,
+) -> anyhow::Result<pmetal_serve::server::ModelLoad<pmetal_serve::SpeechEngine>> {
+    let path = pmetal_hub::resolve_model_path(id, None, None).await?;
+    if !path.join("speech_tokenizer").join("config.json").is_file() {
+        anyhow::bail!(
+            "--tts-model {id} is not a Qwen3-TTS model: {} has no speech_tokenizer/config.json",
+            path.display()
+        );
+    }
+    let model_id = id.to_owned();
+    Ok(pmetal_serve::server::ModelLoad {
+        id: model_id.clone(),
+        load: Box::new(move || pmetal_serve::SpeechEngine::load_qwen3_tts(model_id, path)),
+    })
+}
+
 /// Start the OpenAI-compatible inference server.
+///
+/// The server listens at once and loads its models behind it: `/health`
+/// answers from the start, and `/v1/models` lists each model once it has
+/// loaded and warmed up.
 #[cfg(feature = "serve")]
 pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow::Result<()> {
+    use pmetal_serve::server::{ModelLoad, ModelLoads, run_server_loading};
+
+    let speech = match spec.tts_model.as_deref() {
+        Some(id) => Some(speech_load(id).await?),
+        None => None,
+    };
+    if spec.model.trim().is_empty() {
+        let loads = ModelLoads { llm: None, speech };
+        return run_server_loading(loads, access_config(&spec, api_keys)).await;
+    }
     let ServeSpec {
         model: ref model_id,
         max_seq_len,
@@ -63,12 +97,17 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
     }
     use pmetal::inference_runner::{CacheModeRequest, TurboQuantPreset};
     use pmetal_models::dispatcher::DynamicModel;
-    use pmetal_serve::{BatcherConfig, InferenceEngine, ServeConfig, SpeculatorSpec};
+    use pmetal_serve::{BatcherConfig, InferenceEngine, SpeculatorSpec};
 
     // Resolve model path
     tracing::info!("Resolving model: {}", model_id);
     let model_path = pmetal_hub::resolve_model_path(&model_id, None, None).await?;
     if pmetal_models::decision::is_decision_model(&model_path) {
+        if speech.is_some() {
+            anyhow::bail!(
+                "a decision model serves alone on /v1/systemone; serve the speech model from its own `pmetal serve --tts-model`"
+            );
+        }
         return run_decision_serve(model_id, &model_path, access_config(&spec, api_keys)).await;
     }
     let max_seq_len = match max_seq_len {
@@ -125,13 +164,6 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
             })
     };
 
-    // Load tokenizer — use pmetal_data::Tokenizer for config-aware special token
-    // resolution (needed by collect_all_stop_tokens inside InferenceEngine::new).
-    // A GGUF file carries its tokenizer in its metadata.
-    tracing::info!("Loading tokenizer...");
-    let tokenizer = pmetal_data::Tokenizer::from_model_path(&model_path)
-        .map_err(|e| anyhow::anyhow!("failed to load tokenizer: {e}"))?;
-
     let kv_turboquant_preset = kv_turboquant_preset
         .as_deref()
         .map(|name| name.parse::<TurboQuantPreset>())
@@ -180,56 +212,70 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         Ok(model)
     };
 
-    let engine = InferenceEngine::new_with_backend(
-        load,
-        tokenizer,
-        model_id.clone(),
-        &model_path,
-        max_seq_len,
-        ane_enabled,
-        ane_max_seq_len,
-    )?;
-    tracing::info!("Model loaded successfully");
-    // Each request's cache is chosen on the model thread by the policy
-    // `pmetal infer` uses, from the model's own cache layout.
-    let engine = engine.with_cache_request(cache_mode_request);
-    let engine = match draft_path.filter(|_| ane_enabled) {
-        Some(path) => engine.with_ane_drafter(path),
-        None => engine,
+    let continuous_batching = continuous_batch.then(|| BatcherConfig {
+        max_slots: cb_max_slots.max(1),
+        max_queue_depth: cb_max_queue_depth.max(1),
+        block_size: cb_block_size.max(1),
+        max_blocks: cb_max_blocks,
+        per_slot_decode: cb_exact,
+        ..BatcherConfig::default()
+    });
+
+    // Everything below runs on a blocking thread once the server listens.
+    let engine_id = model_id.clone();
+    let load_engine = move || -> anyhow::Result<InferenceEngine> {
+        // pmetal_data::Tokenizer resolves the special tokens from the model's
+        // configs (collect_all_stop_tokens needs them); a GGUF file carries
+        // its tokenizer in its metadata.
+        let tokenizer = pmetal_data::Tokenizer::from_model_path(&model_path)
+            .map_err(|e| anyhow::anyhow!("failed to load tokenizer: {e}"))?;
+        let engine = InferenceEngine::new_with_backend(
+            load,
+            tokenizer,
+            engine_id,
+            &model_path,
+            max_seq_len,
+            ane_enabled,
+            ane_max_seq_len,
+        )?;
+        // Each request's cache is chosen on the model thread by the policy
+        // `pmetal infer` uses, from the model's own cache layout.
+        let engine = engine.with_cache_request(cache_mode_request);
+        let engine = match draft_path.filter(|_| ane_enabled) {
+            Some(path) => engine.with_ane_drafter(path),
+            None => engine,
+        };
+        if let Some(spec) = speculation {
+            // Loaded and checked against the model on its own thread: a
+            // drafter that does not fit it is an error here, not on the first
+            // request.
+            let info = engine.enable_speculation(spec)?;
+            tracing::info!(
+                drafter = info.kind,
+                draft_tokens = info.draft_tokens,
+                "Speculative decoding on; a request's tokens are the model's own, sooner"
+            );
+        }
+        if let Some(batcher) = continuous_batching {
+            tracing::info!(
+                max_slots = batcher.max_slots,
+                max_queue_depth = batcher.max_queue_depth,
+                "Enabling continuous batching"
+            );
+            engine.enable_continuous_batching_auto(batcher)?;
+        }
+        engine.warm_up()?;
+        Ok(engine)
     };
-    if let Some(spec) = speculation {
-        // Loaded and checked against the model on its own thread: a drafter
-        // that does not fit it is an error here, not on the first request.
-        let info = engine.enable_speculation(spec)?;
-        tracing::info!(
-            drafter = info.kind,
-            draft_tokens = info.draft_tokens,
-            "Speculative decoding on; a request's tokens are the model's own, sooner"
-        );
-    }
 
-    // Start server
-    let continuous_batching = if continuous_batch {
-        Some(BatcherConfig {
-            max_slots: cb_max_slots.max(1),
-            max_queue_depth: cb_max_queue_depth.max(1),
-            block_size: cb_block_size.max(1),
-            max_blocks: cb_max_blocks,
-            per_slot_decode: cb_exact,
-            ..BatcherConfig::default()
-        })
-    } else {
-        None
+    let loads = ModelLoads {
+        llm: Some(ModelLoad {
+            id: model_id,
+            load: Box::new(load_engine),
+        }),
+        speech,
     };
-
-    let config = ServeConfig {
-        continuous_batching,
-        ..access_config(&spec, api_keys)
-    };
-
-    pmetal_serve::server::run_server(engine, config).await?;
-
-    Ok(())
+    run_server_loading(loads, access_config(&spec, api_keys)).await
 }
 
 /// Serve a decision model (a Clef release) on `/v1/systemone`.

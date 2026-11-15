@@ -36,13 +36,14 @@ struct Row {
 }
 
 /// Whether a sample gives `d` a value: every field that must have one, and the
-/// one that `infer` and `eval` need though no descriptor marks it required (a
-/// prompt or a messages file; a dataset or a task).
+/// one that `infer`, `eval` and `serve` need though no descriptor marks it
+/// required (a prompt or a messages file; a dataset or a task; a language
+/// model or a speech model).
 fn needs_value<S: Spec>(d: &pmetal_core::FieldDescriptor) -> bool {
     d.required
         || matches!(
             (S::subcommand(), d.name),
-            ("infer", "prompt") | ("eval", "dataset")
+            ("infer", "prompt") | ("eval", "dataset") | ("serve", "model")
         )
 }
 
@@ -121,6 +122,10 @@ fn mcp_tools() -> Vec<(&'static str, Option<bool>)> {
         // `eval` takes a dataset (perplexity) or a task, so neither is required.
         if tool.name() == "eval_perplexity" {
             args.insert("dataset".to_string(), json!("owner/name"));
+        }
+        // `serve` takes a language model or a speech model, so neither is.
+        if tool.name() == "start_serve" {
+            args.insert("model".to_string(), json!("owner/name"));
         }
         let prepared = tool
             .prepare(Value::Object(args), &policy)

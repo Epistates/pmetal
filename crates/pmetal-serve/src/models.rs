@@ -5,25 +5,38 @@
 //! named by the id requests use for it. A slot starts loading (the server
 //! answers `503` with `Retry-After` for its model) and is filled once, when the
 //! model has loaded and warmed up; from then on requests reach it without a
-//! lock.
+//! lock. A slot is a shared handle: the server reads it while the loader that
+//! holds a clone fills it.
 
 use crate::error::{ServeError, ServeResult};
 use std::sync::{Arc, OnceLock};
 
-/// One served model: its id, and the engine once it is ready.
-pub struct ModelSlot<T> {
+struct Slot<T> {
     id: String,
     engine: OnceLock<Arc<T>>,
-    created: OnceLock<i64>,
+}
+
+/// One served model: its id, and the engine once it is ready.
+pub struct ModelSlot<T> {
+    slot: Arc<Slot<T>>,
+}
+
+impl<T> Clone for ModelSlot<T> {
+    fn clone(&self) -> Self {
+        Self {
+            slot: Arc::clone(&self.slot),
+        }
+    }
 }
 
 impl<T> ModelSlot<T> {
     /// A slot for model `id`, still loading.
     pub fn loading(id: impl Into<String>) -> Self {
         Self {
-            id: id.into(),
-            engine: OnceLock::new(),
-            created: OnceLock::new(),
+            slot: Arc::new(Slot {
+                id: id.into(),
+                engine: OnceLock::new(),
+            }),
         }
     }
 
@@ -37,30 +50,32 @@ impl<T> ModelSlot<T> {
     /// Hand the slot its loaded engine. A slot is filled once; a second
     /// engine is dropped.
     pub fn fill(&self, engine: T) {
-        if self.engine.set(Arc::new(engine)).is_ok() {
-            let _ = self.created.set(chrono::Utc::now().timestamp());
-        }
+        let _ = self.slot.engine.set(Arc::new(engine));
     }
 
     /// The id requests name this model by.
     pub fn id(&self) -> &str {
-        &self.id
+        &self.slot.id
     }
 
     /// Whether the model has loaded.
     pub fn is_ready(&self) -> bool {
-        self.engine.get().is_some()
-    }
-
-    /// When the model became ready (Unix seconds), once it has.
-    pub fn created(&self) -> Option<i64> {
-        self.created.get().copied()
+        self.slot.engine.get().is_some()
     }
 
     /// The engine, or [`ServeError::ModelLoading`] while it loads.
     pub fn get(&self) -> ServeResult<&Arc<T>> {
-        self.engine
+        self.slot
+            .engine
             .get()
-            .ok_or_else(|| ServeError::ModelLoading(self.id.clone()))
+            .ok_or_else(|| ServeError::ModelLoading(self.slot.id.clone()))
     }
+}
+
+/// The models a server holds, by kind.
+pub struct ServedModels {
+    /// The language model (chat, completions, messages, embeddings).
+    pub llm: Option<ModelSlot<crate::engine::InferenceEngine>>,
+    /// The text-to-speech model (`/v1/audio/speech`).
+    pub speech: Option<ModelSlot<crate::speech::SpeechEngine>>,
 }

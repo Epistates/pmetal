@@ -145,11 +145,12 @@ fn leaving_a_parameter_out_gives_the_specs_default() {
             args.insert(name.clone(), sample(name, &properties[name], None));
         }
         // A spec's own rules can need a parameter no descriptor marks required:
-        // `eval` takes a dataset (perplexity) or a task, so neither is.
-        let needed_by_rules: &[&str] = if tool.name() == "eval_perplexity" {
-            &["dataset"]
-        } else {
-            &[]
+        // `eval` takes a dataset (perplexity) or a task, and `serve` a language
+        // model or a speech model, so neither is.
+        let needed_by_rules: &[&str] = match tool.name() {
+            "eval_perplexity" => &["dataset"],
+            "start_serve" => &["model"],
+            _ => &[],
         };
         for name in needed_by_rules {
             args.insert((*name).to_string(), sample(name, &properties[*name], None));

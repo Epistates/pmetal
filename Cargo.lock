@@ -5759,6 +5759,8 @@ dependencies = [
  "pmetal-data",
  "pmetal-models",
  "pmetal-runtime",
+ "pmetal-speech",
+ "pmetal-vocoder",
  "prometheus-client",
  "serde",
  "serde_json",

@@ -4,7 +4,7 @@ use crate::anthropic;
 use crate::continuous_batch::BatcherConfig;
 use crate::engine::InferenceEngine;
 use crate::error::{ErrorInfo, ServeError};
-use crate::models::ModelSlot;
+use crate::models::{ModelSlot, ServedModels};
 use crate::routes::{self, AppState, ServingMetrics};
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -85,10 +85,31 @@ pub fn build_router(engine: InferenceEngine, max_concurrent: usize) -> Router {
 
 /// Build the axum router with all routes, under `config`.
 pub fn build_router_with(engine: InferenceEngine, config: &ServeConfig) -> Router {
+    let llm = ModelSlot::ready(engine.model_id().to_owned(), engine);
+    build_router_for(
+        ServedModels {
+            llm: Some(llm),
+            speech: None,
+        },
+        config,
+    )
+}
+
+/// Build the axum router for the models in `models`, under `config`. A slot
+/// still loading answers `503` until its loader fills it.
+pub fn build_router_for(models: ServedModels, config: &ServeConfig) -> Router {
     let permits = config.max_concurrent.max(1);
+    let label = models
+        .llm
+        .as_ref()
+        .map(ModelSlot::id)
+        .or_else(|| models.speech.as_ref().map(ModelSlot::id))
+        .unwrap_or("none")
+        .to_owned();
     let state = Arc::new(AppState {
-        telemetry: crate::telemetry::Telemetry::new(engine.model_id()),
-        llm: Some(ModelSlot::ready(engine.model_id().to_owned(), engine)),
+        telemetry: crate::telemetry::Telemetry::new(&label),
+        llm: models.llm,
+        speech: models.speech,
         metrics: ServingMetrics::default(),
         request_permits: Arc::new(tokio::sync::Semaphore::new(permits)),
         configured_permits: permits,
@@ -116,6 +137,10 @@ pub fn build_router_with(engine: InferenceEngine, config: &ServeConfig) -> Route
         .route(
             "/v1/responses",
             axum::routing::post(crate::responses::responses),
+        )
+        .route(
+            "/v1/audio/speech",
+            axum::routing::post(crate::speech::speech),
         )
         .route(
             "/v1/systemone",
@@ -311,6 +336,102 @@ pub async fn run_server(engine: InferenceEngine, config: ServeConfig) -> anyhow:
     axum::serve(listener, router).await?;
 
     Ok(())
+}
+
+/// A model to load while the server already answers.
+pub struct ModelLoad<T> {
+    /// The id requests name it by.
+    pub id: String,
+    /// Builds the engine, warmed up, on a blocking thread.
+    pub load: Box<dyn FnOnce() -> anyhow::Result<T> + Send>,
+}
+
+/// The models [`run_server_loading`] loads, by kind.
+#[derive(Default)]
+pub struct ModelLoads {
+    /// The language model.
+    pub llm: Option<ModelLoad<InferenceEngine>>,
+    /// The text-to-speech model.
+    pub speech: Option<ModelLoad<crate::speech::SpeechEngine>>,
+}
+
+/// Start the server at once and load `loads` behind it. `/health` answers from
+/// the start; `/v1/models` lists each model once it has loaded and warmed up,
+/// and a request for a model still loading gets `503` with `Retry-After`. A
+/// model that fails to load stops the server, which returns that error.
+pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyhow::Result<()> {
+    let llm = loads.llm.as_ref().map(|l| ModelSlot::loading(l.id.clone()));
+    let speech = loads
+        .speech
+        .as_ref()
+        .map(|l| ModelSlot::loading(l.id.clone()));
+    let router = build_router_for(
+        ServedModels {
+            llm: llm.clone(),
+            speech: speech.clone(),
+        },
+        &config,
+    );
+    let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
+    warn_if_exposed(&addr, &config);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("PMetal server listening on http://{addr}; loading models");
+
+    let (failed, mut failures) = tokio::sync::mpsc::channel::<anyhow::Error>(2);
+    load_into(loads.llm, llm, "language model", failed.clone());
+    load_into(loads.speech, speech, "speech model", failed);
+
+    let failure = Arc::new(std::sync::Mutex::new(None));
+    let stop = {
+        let failure = Arc::clone(&failure);
+        async move {
+            match failures.recv().await {
+                Some(e) => {
+                    tracing::error!("{e:#}");
+                    *failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                }
+                // Every model loaded: serve until stopped.
+                None => std::future::pending::<()>().await,
+            }
+        }
+    };
+    axum::serve(listener, router)
+        .with_graceful_shutdown(stop)
+        .await?;
+    match failure.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Load `load` on a blocking thread and fill `slot` with it, or report the
+/// failure on `failed`.
+fn load_into<T: Send + Sync + 'static>(
+    load: Option<ModelLoad<T>>,
+    slot: Option<ModelSlot<T>>,
+    what: &'static str,
+    failed: tokio::sync::mpsc::Sender<anyhow::Error>,
+) {
+    let (Some(load), Some(slot)) = (load, slot) else {
+        return;
+    };
+    tokio::task::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        match (load.load)() {
+            Ok(engine) => {
+                slot.fill(engine);
+                tracing::info!(
+                    model = %load.id,
+                    seconds = started.elapsed().as_secs_f64(),
+                    "{what} ready"
+                );
+            }
+            Err(e) => {
+                let _ =
+                    failed.blocking_send(e.context(format!("loading the {what} `{}`", load.id)));
+            }
+        }
+    });
 }
 
 /// A server reachable beyond this machine with no API key lets anyone on the

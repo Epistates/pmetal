@@ -9,15 +9,29 @@ use serde::{Deserialize, Serialize};
 #[spec(kind = "Serve", subcommand = "serve")]
 #[serde(rename_all = "snake_case")]
 pub struct ServeSpec {
+    /// The language model (chat, completions, messages, embeddings). Empty
+    /// for a server that only speaks ([`tts_model`](Self::tts_model)).
     #[job(
         label = "Model",
         group = "Model",
         argv = "--model",
         kind = "model_picker",
-        required
+        help = "The language model; may be left out when --tts-model is given"
     )]
     #[serde(default)]
     pub model: String,
+
+    /// A text-to-speech model served on `/v1/audio/speech`, beside the
+    /// language model or alone.
+    #[job(
+        label = "Speech Model",
+        group = "Model",
+        argv = "--tts-model",
+        kind = "model_picker",
+        help = "A Qwen3-TTS CustomVoice model to serve on /v1/audio/speech"
+    )]
+    #[serde(default)]
+    pub tts_model: Option<String>,
 
     #[job(
         label = "Host",
@@ -270,6 +284,7 @@ impl Default for ServeSpec {
     fn default() -> Self {
         Self {
             model: String::new(),
+            tts_model: None,
             host: default_host(),
             port: default_port(),
             cors_origin: Vec::new(),
@@ -302,6 +317,37 @@ impl ServeSpec {
     /// Run descriptor + cross-field validation.
     pub fn normalize(&mut self) -> Result<(), Vec<FieldError>> {
         let mut errs = self.validate_descriptors();
+        if self
+            .tts_model
+            .as_deref()
+            .is_some_and(|m| m.trim().is_empty())
+        {
+            self.tts_model = None;
+        }
+        if self.model.trim().is_empty() {
+            if self.tts_model.is_none() {
+                errs.push(FieldError::new(
+                    "model",
+                    "name a model to serve: a language model (--model), a speech model (--tts-model), or both",
+                ));
+            }
+            // The language model's own settings need one.
+            for (field, set) in [
+                ("draft_model", self.draft_model.is_some()),
+                ("mtp", self.mtp),
+                ("continuous_batch", self.continuous_batch),
+                ("ane", self.ane),
+                ("experts_dir", self.experts_dir.is_some()),
+                ("fp8", self.fp8),
+            ] {
+                if set {
+                    errs.push(FieldError::new(
+                        field,
+                        "applies to the language model; add --model",
+                    ));
+                }
+            }
+        }
         let drafting = self.mtp || self.draft_model.is_some();
         if self.mtp && self.draft_model.is_some() {
             errs.push(FieldError::new(

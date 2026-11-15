@@ -10,6 +10,7 @@ use crate::request::{
     MAX_STOP_SEQUENCES, SamplingRequest, check_choices, reject_unsupported, resolve_stop_sequences,
     sampling_params,
 };
+use crate::speech::SpeechEngine;
 use crate::structured::{Constraint, ConstraintSpec, ToolSchema, tool_call_grammar};
 use crate::tools::{ParsedCall, ToolChoice as ToolSelection, ToolFormat, ToolPlan};
 use crate::types::*;
@@ -163,6 +164,9 @@ impl ServingMetrics {
 pub struct AppState {
     /// The language model, if the server serves one; see [`AppState::llm`].
     pub llm: Option<ModelSlot<InferenceEngine>>,
+    /// The text-to-speech model, if the server serves one; see
+    /// [`AppState::speech_model`].
+    pub speech: Option<ModelSlot<SpeechEngine>>,
     pub metrics: ServingMetrics,
     /// The Prometheus registry behind `GET /metrics`.
     pub telemetry: crate::telemetry::Telemetry,
@@ -183,6 +187,18 @@ impl AppState {
             .as_ref()
             .ok_or_else(|| ServeError::NotServed("This server serves no language model.".into()))?
             .get()
+    }
+
+    /// The text-to-speech model a request names: `404` when the server serves
+    /// none or another, `503` while it loads.
+    pub fn speech_model(&self, requested: &str) -> Result<&Arc<SpeechEngine>, ServeError> {
+        let slot = self.speech.as_ref().ok_or_else(|| {
+            ServeError::NotServed("This server serves no text-to-speech model.".into())
+        })?;
+        if requested != slot.id() {
+            return Err(ServeError::ModelNotFound(requested.to_owned()));
+        }
+        slot.get()
     }
 
     pub(crate) fn try_acquire_request_permit(
@@ -228,6 +244,9 @@ fn model_info(id: &str, created: i64) -> ModelInfo {
 fn ready_models(state: &AppState) -> Vec<ModelInfo> {
     let mut models = Vec::new();
     if let Ok(engine) = state.llm() {
+        models.push(model_info(engine.model_id(), engine.created_at()));
+    }
+    if let Some(Ok(engine)) = state.speech.as_ref().map(ModelSlot::get) {
         models.push(model_info(engine.model_id(), engine.created_at()));
     }
     models

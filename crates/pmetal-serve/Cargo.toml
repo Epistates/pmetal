@@ -20,6 +20,8 @@ pmetal-models = { workspace = true }
 pmetal-data = { workspace = true }
 pmetal-cache = { workspace = true }
 pmetal-runtime = { workspace = true }
+pmetal-speech = { workspace = true }
+pmetal-vocoder = { workspace = true }
 tokenizers = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }

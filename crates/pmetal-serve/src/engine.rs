@@ -1249,6 +1249,31 @@ impl InferenceEngine {
         &self.model_id
     }
 
+    /// Generate two tokens of a short prompt and wait for them, so the GPU
+    /// kernels the first request would compile are compiled now. Blocks: call
+    /// it from a thread that is not running async tasks.
+    pub fn warm_up(&self) -> anyhow::Result<()> {
+        let prompt = self
+            .tokenizer
+            .encode("Hello")
+            .map_err(|e| anyhow::anyhow!("warming up: {e}"))?;
+        let mut tokens = self.generate_streaming(
+            &prompt,
+            SamplingParams {
+                max_tokens: 2,
+                ..SamplingParams::default()
+            },
+        );
+        while let Some(event) = tokens.blocking_recv() {
+            match event {
+                TokenEvent::Done { .. } => break,
+                TokenEvent::Error(e) => anyhow::bail!("warming up: {e}"),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// `Ok` when `requested` names the model this server serves; the 404 of
     /// the OpenAI and Anthropic APIs otherwise. A request for another model
     /// answered by this one would hand back text the client believes came
