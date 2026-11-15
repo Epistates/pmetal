@@ -68,6 +68,11 @@ dashboard = ["cli", "dep:ratatui", "dep:crossterm", "dep:futures", "dep:tokio-ut
 
 # Serve: HTTP inference server
 serve = ["cli", "dep:pmetal-serve"]
+# Word timings for Japanese and Korean on `serve`'s transcription route: each
+# embeds a dictionary, downloaded when pmetal-speech builds (about 190 MB and
+# 80 MB).
+japanese-word-timings = ["serve", "pmetal-serve/japanese-word-timings"]
+korean-word-timings = ["serve", "pmetal-serve/korean-word-timings"]
 
 # MCP: Model Context Protocol server for Claude Desktop
 mcp = ["cli", "dep:pmetal-mcp"]

@@ -443,6 +443,18 @@ cut at its quietest moment near each limit, and the transcripts joined with a sp
 Chinese or Japanese text). A recording with no speech comes back as empty text, and a transcript
 that falls into a loop has the loop collapsed, as the reference does.
 
+Words are timed in every language the aligner reads. Japanese and Korean need a dictionary to
+split them into words, so their word timings need pmetal built with the `japanese-word-timings`
+or `korean-word-timings` feature (`cargo install pmetal --features
+serve,japanese-word-timings,korean-word-timings`), and are refused by name without it. Japanese
+splits as the UniDic dictionary splits it, as close to the reference's splitter as makes no
+difference to the timings: on 20 FLEURS recordings, 99% of the reference's word edges fall in the
+same places, and 99% of those are timed to the same 80 ms step. A number is one word, where the
+reference times each digit. Korean words are its spaced words (`졸업했다`), each timed by its
+morphemes (`졸업` `했` `다`); the reference returns a word's stem and ending apart (`졸업`
+`했다`), and so more words. On 20 FLEURS recordings 98% of the word edges both give are within
+80 ms of each other.
+
 Segment timestamps, `srt` and `vtt`, `stream` and a `temperature` other than 0 are refused by
 name: the transcript is decoded greedily and sent whole. Other audio formats (`mp3`, `m4a`,
 `webm`) are refused too; send WAV.

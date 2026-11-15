@@ -15,6 +15,8 @@
 mod aligner;
 mod chunks;
 mod config;
+#[cfg(any(feature = "japanese-word-timings", feature = "korean-word-timings"))]
+mod dictionary;
 mod encoder;
 mod model;
 mod repetition;

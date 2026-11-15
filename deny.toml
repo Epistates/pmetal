@@ -47,6 +47,10 @@ exceptions = [
     { allow = ["MPL-2.0"], crate = "cssparser-macros" },  # GUI only, via cssparser
     { allow = ["MPL-2.0"], crate = "dtoa-short" },        # GUI only, via cssparser
     { allow = ["MPL-2.0"], crate = "selectors" },         # GUI only, via tauri-utils (kuchikiki)
+    # A permissive data license: Mozilla's root certificates, which the build
+    # script of a word-splitting dictionary (pmetal-speech's `japanese-word-timings`,
+    # `korean-word-timings`) trusts to download it. Nothing ships it.
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
 ]
 # Both workspaces share this file, so an entry only one of them needs is
 # expected to go unused in the other.

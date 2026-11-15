@@ -14,6 +14,16 @@ categories = ["multimedia::audio", "science"]
 # The parity tests read fixtures that stay out of the package.
 exclude = ["tests/"]
 
+[features]
+default = []
+# Word timings for Japanese: its words split by Lindera with UniDic (BSD),
+# which is downloaded when the crate builds and embedded (about 190 MB).
+japanese-word-timings = ["dep:lindera", "lindera/embed-unidic"]
+# Word timings for Korean: its words split into morphemes by Lindera with
+# mecab-ko-dic (Apache-2.0), downloaded when the crate builds and embedded
+# (about 80 MB).
+korean-word-timings = ["dep:lindera", "lindera/embed-ko-dic"]
+
 [dependencies]
 pmetal-runtime = { workspace = true }
 pmetal-core = { workspace = true }
@@ -25,6 +35,7 @@ regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+lindera = { workspace = true, optional = true }
 
 [dev-dependencies]
 # Fail every test at the runtime op that throws (pmetal-runtime `strict-errors`).

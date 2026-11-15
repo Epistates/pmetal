@@ -59,7 +59,8 @@ Each feature of the reference below is marked **Matched**, **Missing** (not yet 
 | The transcript's length capped | Different | At 20 tokens for each second of audio, so a loop ends early; the reference caps every recording at 512 tokens (4096 with vLLM), which cuts a long chunk short |
 | Word timings (ForcedAligner) for languages written with spaces, and Chinese | Matched | |
 | Two words joined by an en or em dash | Different | Timed as two words; the reference times `right—quite` as one, `rightquite` |
-| Word timings for Japanese and Korean | Missing | The reference splits them with `nagisa` and `soynlp`; `soynlp` is GPL-3.0, so PMetal cannot port it |
+| Word timings for Japanese | Matched | With the `japanese-word-timings` feature, words split by the UniDic dictionary where the reference uses `nagisa`; on 20 FLEURS recordings 99% of the reference's word edges fall in the same places and 99% of those are timed identically. A number is one word, where the reference times each digit |
+| Word timings for Korean | Different | With the `korean-word-timings` feature, the words are Korean's spaced words (`졸업했다`), each timed by its morphemes (mecab-ko-dic); the reference returns a word's stem and ending apart (`졸업` `했다`), split by `soynlp`, which is GPL-3.0. On 20 FLEURS recordings 98% of the edges both give are within 80 ms |
 | A given transcript aligned on its own | Matched | `Qwen3ForcedAligner::align` |
 | The encoder attending within 8 s windows | Different | As the reference's vLLM backend does; its transformers encoder builds that window but never applies it |
 | The tokenizer's word splitting | Different | The release's own; the reference passes `fix_mistral_regex=True`, which with recent `transformers` swaps in a pattern that splits CamelCase words such as product names |

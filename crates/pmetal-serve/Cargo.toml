@@ -14,6 +14,10 @@ categories = ["web-programming::http-server", "science"]
 
 [features]
 default = []
+# Word timings for Japanese and Korean (pmetal-speech's features of the same
+# names, which embed a dictionary each).
+japanese-word-timings = ["pmetal-speech/japanese-word-timings"]
+korean-word-timings = ["pmetal-speech/korean-word-timings"]
 
 [dependencies]
 pmetal-models = { workspace = true }

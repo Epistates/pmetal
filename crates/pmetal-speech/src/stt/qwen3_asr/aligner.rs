@@ -7,7 +7,7 @@
 //! word's pair its start, the second its end. Times that run backwards are
 //! then repaired as the reference repairs them.
 
-use super::words::{fix_timestamps, words};
+use super::words::{fix_timestamps, words_in};
 use super::{AsrModel, load};
 use crate::error::{Result, SpeechError};
 use crate::stt::features::{LogMel, SAMPLE_RATE};
@@ -82,25 +82,17 @@ impl Qwen3ForcedAligner {
 
     /// Time each word of `transcript`, spoken in mono 16 kHz `audio`
     /// (samples in `[-1, 1]`). `language` is the transcript's, as Qwen3-ASR
-    /// names it: the words of a language written with spaces, or of Chinese,
-    /// are timed; Japanese and Korean, which need a dictionary to split into
-    /// words, are refused.
+    /// names it (`English`): it says how the words split. Japanese words need
+    /// the `japanese-word-timings` feature and Korean words the
+    /// `korean-word-timings` feature, whose dictionaries split them; without
+    /// it, they are refused.
     pub fn align(
         &mut self,
         audio: &[f32],
         transcript: &str,
         language: Option<&str>,
     ) -> Result<Vec<WordTiming>> {
-        if let Some(language) = language
-            && ["japanese", "korean"]
-                .iter()
-                .any(|l| language.eq_ignore_ascii_case(l))
-        {
-            return Err(SpeechError::Request(format!(
-                "word timings for {language} are not supported: its words need a dictionary to split"
-            )));
-        }
-        let words = words(transcript);
+        let words = words_in(transcript, language)?;
         if words.is_empty() || audio.len() < SAMPLE_RATE as usize / 100 {
             return Ok(Vec::new());
         }
@@ -119,7 +111,7 @@ impl Qwen3ForcedAligner {
             "<|audio_pad|>".repeat(encoded.dim(0) as usize),
             words
                 .iter()
-                .map(|w| w.read.as_str())
+                .flat_map(|w| w.pieces.iter().map(String::as_str))
                 .collect::<Vec<_>>()
                 .join("<timestamp><timestamp>"),
         );
@@ -131,21 +123,27 @@ impl Qwen3ForcedAligner {
             self.timestamp_token,
             self.segment_ms,
         )?;
-        if times.len() != 2 * words.len() {
+        let pieces: usize = words.iter().map(|w| w.pieces.len()).sum();
+        if times.len() != 2 * pieces {
             return Err(SpeechError::Tokenizer(format!(
-                "{} words made {} `<timestamp>` tokens, not two each",
-                words.len(),
+                "{pieces} words made {} `<timestamp>` tokens, not two each",
                 times.len()
             )));
         }
+        // Each piece's start and end; a word runs from its first piece's
+        // start to its last piece's end.
         let fixed = fix_timestamps(&times);
+        let mut at = 0;
         Ok(words
             .into_iter()
-            .zip(fixed.as_chunks::<2>().0)
-            .map(|(word, &[start, end])| WordTiming {
-                word: word.written,
-                start: start as f64 / 1000.0,
-                end: end as f64 / 1000.0,
+            .map(|word| {
+                let (start, end) = (fixed[2 * at], fixed[2 * (at + word.pieces.len()) - 1]);
+                at += word.pieces.len();
+                WordTiming {
+                    word: word.written,
+                    start: start as f64 / 1000.0,
+                    end: end as f64 / 1000.0,
+                }
             })
             .collect())
     }

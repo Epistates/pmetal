@@ -1,5 +1,6 @@
 //! The words a forced aligner times, and the repair of the times it gives.
 
+use crate::error::Result;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -31,9 +32,23 @@ fn is_cjk(c: char) -> bool {
 pub(crate) struct Word {
     /// As written, without the punctuation around it: `state-of-the-art`.
     pub(crate) written: String,
-    /// As the aligner reads it, kept to letters, digits and apostrophes:
-    /// `stateoftheart`.
-    pub(crate) read: String,
+    /// As the aligner reads it, kept to letters, digits and apostrophes
+    /// (`stateoftheart`), in the pieces it times: the word whole, or a
+    /// Japanese number's digits, or a Korean word's morphemes. The word runs
+    /// from its first piece's start to its last piece's end.
+    pub(crate) pieces: Vec<String>,
+}
+
+/// The words of `text`, spoken in `language` (Qwen3-ASR's name for it), as
+/// the aligner times them: Japanese as UniDic splits it, Korean at its
+/// spaces, each word timed by its morphemes, and every other language as
+/// [`words`] splits it.
+pub(crate) fn words_in(text: &str, language: Option<&str>) -> Result<Vec<Word>> {
+    match language.map(str::to_ascii_lowercase).as_deref() {
+        Some("japanese") => japanese(text),
+        Some("korean") => korean(text),
+        _ => Ok(words(text)),
+    }
 }
 
 /// The words of `text`, for a language written with spaces (and Chinese),
@@ -51,7 +66,7 @@ pub(crate) fn words(text: &str) -> Vec<Word> {
         if !read.chars().any(is_cjk) {
             words.push(Word {
                 written: segment[first.start()..last.end()].to_owned(),
-                read,
+                pieces: vec![read],
             });
             continue;
         }
@@ -60,7 +75,7 @@ pub(crate) fn words(text: &str) -> Vec<Word> {
         let mut push = |word: String| {
             words.push(Word {
                 written: word.clone(),
-                read: word,
+                pieces: vec![word],
             })
         };
         for c in read.chars() {
@@ -78,6 +93,170 @@ pub(crate) fn words(text: &str) -> Vec<Word> {
         }
     }
     words
+}
+
+/// What a dictionary's token holds, for joining tokens back into words.
+#[cfg_attr(not(feature = "japanese-word-timings"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    /// Letters of a script written with spaces (`D`, `iPhone`): a run of
+    /// them is one word, read whole.
+    Letters,
+    /// Digits: a run of them is one number, read a digit at a time.
+    Digits,
+    /// Anything else, a word of its own.
+    Other,
+}
+
+#[cfg_attr(not(feature = "japanese-word-timings"), allow(dead_code))]
+fn kind(read: &str) -> Kind {
+    let letter = |c: char| c.is_alphabetic() && !is_cjk(c) && !is_kana(c) && !is_hangul(c);
+    if read.chars().all(|c| c.is_numeric()) {
+        Kind::Digits
+    } else if read.chars().all(|c| letter(c) || c == '\'') {
+        Kind::Letters
+    } else {
+        Kind::Other
+    }
+}
+
+/// A kana, or the prolonged sound mark.
+#[cfg_attr(not(feature = "japanese-word-timings"), allow(dead_code))]
+fn is_kana(c: char) -> bool {
+    matches!(u32::from(c), 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F)
+}
+
+/// A Hangul syllable or jamo.
+#[cfg_attr(not(feature = "japanese-word-timings"), allow(dead_code))]
+fn is_hangul(c: char) -> bool {
+    matches!(u32::from(c), 0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F)
+}
+
+/// The words of Japanese `text` from the byte ranges a dictionary split it
+/// into, every byte in one. A token with no letter or digit (punctuation,
+/// space) separates words; an apostrophe joins the token after it; a run of
+/// tokens of Latin letters with nothing between them (`D`, `V`, `D`) is one
+/// word, read whole, and a run of digits one number, its digits read one at
+/// a time, as the reference reads them.
+#[cfg_attr(not(feature = "japanese-word-timings"), allow(dead_code))]
+fn join_tokens(text: &str, tokens: &[std::ops::Range<usize>]) -> Vec<Word> {
+    let mut words: Vec<Word> = Vec::new();
+    // The last word's kind and where it ends, while the next token may join it.
+    let mut open: Option<(Kind, usize)> = None;
+    let mut apostrophes = String::new();
+    for range in tokens {
+        let token = &text[range.clone()];
+        let kept: Vec<_> = KEPT.find_iter(token).collect();
+        let (Some(first), Some(last)) = (kept.first(), kept.last()) else {
+            open = None;
+            continue;
+        };
+        let read: String = kept.iter().map(|m| m.as_str()).collect();
+        if read.chars().all(|c| c == '\'') {
+            apostrophes.push_str(&read);
+            continue;
+        }
+        let written = &token[first.start()..last.end()];
+        let kind = kind(&read);
+        match (open, words.last_mut()) {
+            (Some((open_kind, end)), Some(word))
+                if open_kind == kind
+                    && end == range.start
+                    && kind != Kind::Other
+                    && apostrophes.is_empty() =>
+            {
+                word.written.push_str(written);
+                match (kind, word.pieces.last_mut()) {
+                    (Kind::Letters, Some(piece)) => piece.push_str(&read),
+                    _ => word.pieces.push(read),
+                }
+            }
+            _ => {
+                let apostrophes = std::mem::take(&mut apostrophes);
+                words.push(Word {
+                    written: format!("{apostrophes}{written}"),
+                    pieces: vec![format!("{apostrophes}{read}")],
+                });
+            }
+        }
+        open = Some((kind, range.end));
+    }
+    if !apostrophes.is_empty()
+        && let Some(word) = words.last_mut()
+    {
+        word.written.push_str(&apostrophes);
+        if let Some(piece) = word.pieces.last_mut() {
+            piece.push_str(&apostrophes);
+        }
+    }
+    words
+}
+
+/// `read`, a word as the aligner reads it, in the pieces a dictionary split
+/// it into; an apostrophe joins the piece after it.
+#[cfg_attr(not(feature = "korean-word-timings"), allow(dead_code))]
+fn pieces_of(read: &str, tokens: &[std::ops::Range<usize>]) -> Vec<String> {
+    let mut pieces: Vec<String> = Vec::new();
+    let mut apostrophes = String::new();
+    for range in tokens {
+        let token = &read[range.clone()];
+        if token.chars().all(|c| c == '\'') {
+            apostrophes.push_str(token);
+        } else if !token.is_empty() {
+            pieces.push(format!("{}{token}", std::mem::take(&mut apostrophes)));
+        }
+    }
+    match pieces.last_mut() {
+        Some(piece) => piece.push_str(&apostrophes),
+        None if !apostrophes.is_empty() => pieces.push(apostrophes),
+        None => {}
+    }
+    pieces
+}
+
+#[cfg(feature = "japanese-word-timings")]
+fn japanese(text: &str) -> Result<Vec<Word>> {
+    Ok(join_tokens(text, &super::dictionary::japanese(text)?))
+}
+
+#[cfg(not(feature = "japanese-word-timings"))]
+fn japanese(_: &str) -> Result<Vec<Word>> {
+    Err(crate::error::SpeechError::Request(
+        "word timings for Japanese need pmetal built with the `japanese-word-timings` feature, \
+         whose dictionary splits Japanese into words"
+            .into(),
+    ))
+}
+
+/// Korean words at its spaces, as it is written, each in the morphemes the
+/// aligner times it by: its timings follow the reference's more closely
+/// than whole words' do.
+#[cfg(feature = "korean-word-timings")]
+fn korean(text: &str) -> Result<Vec<Word>> {
+    words(text)
+        .into_iter()
+        .map(|word| {
+            let read = word.pieces.concat();
+            let pieces = pieces_of(&read, &super::dictionary::korean(&read)?);
+            Ok(Word {
+                written: word.written,
+                pieces: if pieces.is_empty() {
+                    vec![read]
+                } else {
+                    pieces
+                },
+            })
+        })
+        .collect()
+}
+
+#[cfg(not(feature = "korean-word-timings"))]
+fn korean(_: &str) -> Result<Vec<Word>> {
+    Err(crate::error::SpeechError::Request(
+        "word timings for Korean need pmetal built with the `korean-word-timings` feature, \
+         whose dictionary splits Korean words into the morphemes they are timed by"
+            .into(),
+    ))
 }
 
 /// Repair times (ms) that run backwards, as the reference does: the longest
@@ -145,10 +324,14 @@ pub(crate) fn fix_timestamps(times: &[f64]) -> Vec<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{fix_timestamps, words};
+    use super::{fix_timestamps, join_tokens, pieces_of, words, words_in};
+    use std::ops::Range;
 
     fn split(text: &str) -> (Vec<String>, Vec<String>) {
-        words(text).into_iter().map(|w| (w.written, w.read)).unzip()
+        words(text)
+            .into_iter()
+            .map(|w| (w.written, w.pieces.concat()))
+            .unzip()
     }
 
     /// The words the aligner reads are the reference's `encode_timestamp`
@@ -192,6 +375,147 @@ mod tests {
             ]
         );
         assert_eq!(written, read);
+    }
+
+    /// `parts` laid end to end, and each one's byte range: a dictionary's
+    /// tokens.
+    fn laid(parts: &[&str]) -> (String, Vec<Range<usize>>) {
+        let mut text = String::new();
+        let ranges = parts
+            .iter()
+            .map(|part| {
+                let start = text.len();
+                text.push_str(part);
+                start..text.len()
+            })
+            .collect();
+        (text, ranges)
+    }
+
+    /// Japanese tokens as UniDic gives them, joined into words: Latin
+    /// letters run into one word read whole, digits into one number read a
+    /// digit at a time (as the reference reads them), punctuation between.
+    #[test]
+    fn japanese_tokens_join_into_words() {
+        let (text, tokens) = laid(&[
+            "D", "V", "D", "と", "、", "1", "9", "2", "3", "年", "に", "iPhone", "を", "'", "買う",
+            "'", "C", "D", " ", "R", "O", "M",
+        ]);
+        let words = join_tokens(&text, &tokens);
+        let written: Vec<_> = words.iter().map(|w| w.written.as_str()).collect();
+        assert_eq!(
+            written,
+            [
+                "DVD", "と", "1923", "年", "に", "iPhone", "を", "'買う", "'CD", "ROM"
+            ]
+        );
+        let pieces: Vec<_> = words.iter().map(|w| w.pieces.join("|")).collect();
+        assert_eq!(
+            pieces,
+            [
+                "DVD", "と", "1|9|2|3", "年", "に", "iPhone", "を", "'買う", "'CD", "ROM"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_apostrophe_joins_the_piece_after_it() {
+        let (read, tokens) = laid(&["'", "적대", "적"]);
+        assert_eq!(pieces_of(&read, &tokens), ["'적대", "적"]);
+        let (read, tokens) = laid(&["환경", "'", "에서", "'"]);
+        assert_eq!(pieces_of(&read, &tokens), ["환경", "'에서'"]);
+    }
+
+    #[test]
+    fn other_languages_split_at_spaces() {
+        let words = words_in("Hello there", Some("English")).expect("split");
+        assert_eq!(words, super::words("Hello there"));
+        let words = words_in("你好", None).expect("split");
+        assert_eq!(words.len(), 2);
+    }
+
+    #[cfg(not(feature = "japanese-word-timings"))]
+    #[test]
+    fn japanese_without_its_dictionary_is_refused_by_name() {
+        let err = words_in("今日は", Some("Japanese")).expect_err("refused");
+        assert!(err.to_string().contains("japanese-word-timings"), "{err}");
+    }
+
+    #[cfg(not(feature = "korean-word-timings"))]
+    #[test]
+    fn korean_without_its_dictionary_is_refused_by_name() {
+        let err = words_in("오늘은", Some("korean")).expect_err("refused");
+        assert!(err.to_string().contains("korean-word-timings"), "{err}");
+    }
+
+    /// With the reference's own splitter (nagisa), the sentence splits the
+    /// same, except that a number is one word.
+    #[cfg(feature = "japanese-word-timings")]
+    #[test]
+    fn japanese_splits_as_unidic_splits_it() {
+        let words = words_in(
+            "今日はとても良い天気ですね。DVDを1923年に買いました。",
+            Some("Japanese"),
+        )
+        .expect("split");
+        let written: Vec<_> = words.iter().map(|w| w.written.as_str()).collect();
+        assert_eq!(
+            written,
+            [
+                "今日",
+                "は",
+                "とても",
+                "良い",
+                "天気",
+                "です",
+                "ね",
+                "DVD",
+                "を",
+                "1923",
+                "年",
+                "に",
+                "買い",
+                "まし",
+                "た"
+            ]
+        );
+    }
+
+    /// Korean words are its spaced words, timed by their morphemes.
+    #[cfg(feature = "korean-word-timings")]
+    #[test]
+    fn korean_words_are_timed_by_their_morphemes() {
+        let words = words_in(
+            "오늘은 날씨가 정말 좋네요. 학교에서 친구를 만났습니다.",
+            Some("Korean"),
+        )
+        .expect("split");
+        let written: Vec<_> = words.iter().map(|w| w.written.as_str()).collect();
+        assert_eq!(
+            written,
+            [
+                "오늘은",
+                "날씨가",
+                "정말",
+                "좋네요",
+                "학교에서",
+                "친구를",
+                "만났습니다"
+            ]
+        );
+        let pieces: Vec<_> = words.iter().map(|w| w.pieces.join("|")).collect();
+        assert_eq!(
+            pieces,
+            [
+                "오늘|은",
+                "날씨|가",
+                "정말",
+                "좋|네요",
+                "학교|에서",
+                "친구|를",
+                "만났|습니다"
+            ]
+        );
     }
 
     /// Times and their repair by the reference's `fix_timestamp`.

@@ -33,10 +33,16 @@ Entries marked `Yes*` are not listed in `default` but arrive through one of thos
 | `serve` | **No** | `pmetal-serve` | OpenAI-compatible inference server (`pmetal serve`) |
 | `mcp` | **No** | `pmetal-mcp` | MCP server for Claude Desktop (`pmetal mcp`) |
 | `full` | **No** | — | Every sub-crate feature (not `cli`, `serve` or `mcp`) |
+| `japanese-word-timings` | **No** | `pmetal-speech` | Word timings for Japanese on `serve`'s transcription route; embeds the UniDic dictionary (about 190 MB), downloaded when the crate builds. Turns on `serve` |
+| `korean-word-timings` | **No** | `pmetal-speech` | Word timings for Korean on `serve`'s transcription route; embeds the mecab-ko-dic dictionary (about 80 MB), downloaded when the crate builds. Turns on `serve` |
 
 `serve` and `mcp` are opt-in so library consumers don't inherit axum and rmcp. The prebuilt release
 binary and the Homebrew formula both enable them, so only a build-it-yourself install needs the
 flags.
+
+The word-timing features are opt-in for their size: each embeds a dictionary in the binary. Their
+build script downloads it from the Lindera project's site and checks its hash, so the first build
+with either needs the network.
 
 ## Usage
 

@@ -198,6 +198,9 @@ uuid = "1.29"
 shlex = "2.0"
 # JSON Schema validation (pmetal-trainer's schema reward); no HTTP: a schema never fetches
 jsonschema = { version = "0.60", default-features = false }
+# Japanese and Korean word splitting for the forced aligner (pmetal-speech's
+# `japanese-word-timings` and `korean-word-timings`, which embed a dictionary)
+lindera = { version = "6.2.0", default-features = false }
 
 # Proc-macro authoring (pmetal-core-derive)
 proc-macro2 = "1.0"
