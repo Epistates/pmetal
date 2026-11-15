@@ -678,7 +678,8 @@ pub async fn responses(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<ResponsesRequest>,
 ) -> Result<Response, ServeError> {
-    state.engine.check_model(&req.model)?;
+    let engine = Arc::clone(state.llm()?);
+    engine.check_model(&req.model)?;
     reject_unsupported(&req.other, UNSUPPORTED)?;
     if req.include.as_ref().is_some_and(|i| !i.is_empty()) {
         return Err(ServeError::unsupported(
@@ -688,7 +689,7 @@ pub async fn responses(
     }
     let messages = input_messages(req.instructions.as_deref(), &req.input)?;
     let tools = function_tools(req.tools.as_deref().unwrap_or_default())?;
-    let plan = tool_plan(&req, tools, state.engine.tool_format())?;
+    let plan = tool_plan(&req, tools, engine.tool_format())?;
     let format = response_format(req.text.as_ref())?;
     let stream = req.stream.unwrap_or(false);
     let permit = state.try_acquire_request_permit()?;
@@ -701,7 +702,7 @@ pub async fn responses(
         );
     }
     let prepared = generate::prepare(
-        &state,
+        &engine,
         &messages,
         &plan,
         &kwargs,
@@ -720,7 +721,7 @@ pub async fn responses(
     let prompt_tokens = prepared.prompt.input_ids.len();
 
     let echo = Echo {
-        model: state.engine.model_id().to_string(),
+        model: engine.model_id().to_string(),
         instructions: req.instructions.clone(),
         max_output_tokens: req.max_output_tokens,
         temperature: req.temperature,
@@ -734,7 +735,7 @@ pub async fn responses(
     let mut builder = ResponseBuilder::new(echo);
     let make_assembler = |_: usize| {
         Assembler::new(AssemblerConfig {
-            tokenizer: state.engine.tokenizer_arc(),
+            tokenizer: engine.tokenizer_arc(),
             prompt: prepared.prompt.input_ids.clone(),
             stops: Vec::new(),
             tools: plan.parse.clone(),
@@ -743,6 +744,7 @@ pub async fn responses(
     };
     let mut choices = generate::start_choices(
         &state,
+        &engine,
         &prepared.prompt,
         &prepared.params,
         1,

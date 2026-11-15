@@ -4,6 +4,7 @@ use crate::anthropic;
 use crate::continuous_batch::BatcherConfig;
 use crate::engine::InferenceEngine;
 use crate::error::{ErrorInfo, ServeError};
+use crate::models::ModelSlot;
 use crate::routes::{self, AppState, ServingMetrics};
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -87,7 +88,7 @@ pub fn build_router_with(engine: InferenceEngine, config: &ServeConfig) -> Route
     let permits = config.max_concurrent.max(1);
     let state = Arc::new(AppState {
         telemetry: crate::telemetry::Telemetry::new(engine.model_id()),
-        engine,
+        llm: Some(ModelSlot::ready(engine.model_id().to_owned(), engine)),
         metrics: ServingMetrics::default(),
         request_permits: Arc::new(tokio::sync::Semaphore::new(permits)),
         configured_permits: permits,

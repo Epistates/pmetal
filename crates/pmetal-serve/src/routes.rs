@@ -5,6 +5,7 @@ use crate::engine::{InferenceEngine, PreparedPrompt, RequestMetrics, SamplingPar
 use crate::error::ServeError;
 use crate::extract::ApiJson;
 use crate::generate::{self, Collected};
+use crate::models::ModelSlot;
 use crate::request::{
     MAX_STOP_SEQUENCES, SamplingRequest, check_choices, reject_unsupported, resolve_stop_sequences,
     sampling_params,
@@ -160,7 +161,8 @@ impl ServingMetrics {
 
 /// Shared application state.
 pub struct AppState {
-    pub engine: InferenceEngine,
+    /// The language model, if the server serves one; see [`AppState::llm`].
+    pub llm: Option<ModelSlot<InferenceEngine>>,
     pub metrics: ServingMetrics,
     /// The Prometheus registry behind `GET /metrics`.
     pub telemetry: crate::telemetry::Telemetry,
@@ -174,6 +176,15 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// The language model: `404` when the server serves none, `503` while it
+    /// loads.
+    pub fn llm(&self) -> Result<&Arc<InferenceEngine>, ServeError> {
+        self.llm
+            .as_ref()
+            .ok_or_else(|| ServeError::NotServed("This server serves no language model.".into()))?
+            .get()
+    }
+
     pub(crate) fn try_acquire_request_permit(
         self: &Arc<Self>,
     ) -> Result<OwnedSemaphorePermit, ServeError> {
@@ -203,20 +214,30 @@ pub async fn health() -> impl IntoResponse {
     Json(json!({ "status": "ok" }))
 }
 
-fn served_model(state: &AppState) -> ModelInfo {
+fn model_info(id: &str, created: i64) -> ModelInfo {
     ModelInfo {
-        id: state.engine.model_id().to_string(),
+        id: id.to_string(),
         object: "model".to_string(),
-        created: state.engine.created_at(),
+        created,
         owned_by: "pmetal".to_string(),
     }
+}
+
+/// The models ready to serve. A model still loading is left out, so a client
+/// waits for its id to appear.
+fn ready_models(state: &AppState) -> Vec<ModelInfo> {
+    let mut models = Vec::new();
+    if let Ok(engine) = state.llm() {
+        models.push(model_info(engine.model_id(), engine.created_at()));
+    }
+    models
 }
 
 /// GET /v1/models
 pub async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelListResponse> {
     Json(ModelListResponse {
         object: "list".to_string(),
-        data: vec![served_model(&state)],
+        data: ready_models(&state),
     })
 }
 
@@ -225,8 +246,11 @@ pub async fn get_model(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Json<ModelInfo>, ServeError> {
-    state.engine.check_model(&id)?;
-    Ok(Json(served_model(&state)))
+    ready_models(&state)
+        .into_iter()
+        .find(|model| model.id == id)
+        .map(Json)
+        .ok_or(ServeError::ModelNotFound(id))
 }
 
 /// GET /v1/metrics
@@ -627,7 +651,8 @@ pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<ChatCompletionRequest>,
 ) -> Result<Response, ServeError> {
-    state.engine.check_model(&req.model)?;
+    let engine = Arc::clone(state.llm()?);
+    engine.check_model(&req.model)?;
     reject_unsupported(&req.other, CHAT_UNSUPPORTED)?;
     if let Some(modalities) = req.other.get("modalities") {
         if modalities != &json!(["text"]) {
@@ -671,17 +696,16 @@ pub async fn chat_completions(
         (false, None) => None,
     };
     let messages = normalize_messages(&req.messages)?;
-    let tool_plan = plan_tools(&req, &state.engine)?;
+    let tool_plan = plan_tools(&req, &engine)?;
     let permit = state.try_acquire_request_permit()?;
 
     // The chat template renders the messages (and the tools the request
     // offers), media are preprocessed, a grammar is compiled, and the
     // sampling is settled against the context that is left.
     let template_kwargs = req.template_kwargs();
-    let stops =
-        resolve_stop_sequences(req.stop.as_deref(), Some(MAX_STOP_SEQUENCES), &state.engine)?;
+    let stops = resolve_stop_sequences(req.stop.as_deref(), Some(MAX_STOP_SEQUENCES), &engine)?;
     let generate::Prepared { prompt, params } = generate::prepare(
-        &state,
+        &engine,
         &messages,
         &tool_plan,
         &template_kwargs,
@@ -706,24 +730,24 @@ pub async fn chat_completions(
     let prompt_tokens = prompt.input_ids.len();
 
     let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
-    let model_id = state.engine.model_id().to_string();
+    let model_id = engine.model_id().to_string();
     // Use request-time timestamp per OpenAI spec — not model creation time.
     let created = Utc::now().timestamp();
 
     let make_assembler = |_: usize| {
         Assembler::new(AssemblerConfig {
-            tokenizer: state.engine.tokenizer_arc(),
+            tokenizer: engine.tokenizer_arc(),
             prompt: prompt.input_ids.clone(),
             stops: stops.sequences.clone(),
             tools: tool_plan.parse.clone(),
             single_tool_call: tool_plan.single_call,
         })
     };
-    let choices = generate::start_choices(&state, &prompt, &params, n, make_assembler);
+    let choices = generate::start_choices(&state, &engine, &prompt, &params, n, make_assembler);
     let wants_logprobs = logprobs_top_n.is_some();
 
     if stream {
-        let engine_state = Arc::clone(&state);
+        let stream_engine = Arc::clone(&engine);
         let chunk = {
             let (id, model) = (request_id.clone(), model_id.clone());
             move |index: usize,
@@ -798,7 +822,7 @@ pub async fn chat_completions(
                     )],
                     ChoiceEvent::Piece(Piece::Content { text, logprobs }) => {
                         let logprobs =
-                            wants_logprobs.then(|| wire_logprobs(&engine_state.engine, logprobs));
+                            wants_logprobs.then(|| wire_logprobs(&stream_engine, logprobs));
                         vec![frame(
                             ChatDelta {
                                 content: Some(text),
@@ -870,7 +894,7 @@ pub async fn chat_completions(
     let choices = replies
         .into_iter()
         .enumerate()
-        .map(|(index, reply)| chat_choice(&state.engine, index, reply, wants_logprobs))
+        .map(|(index, reply)| chat_choice(&engine, index, reply, wants_logprobs))
         .collect();
     Ok(Json(ChatCompletionResponse {
         id: request_id,
@@ -979,7 +1003,8 @@ pub async fn completions(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<CompletionRequest>,
 ) -> Result<Response, ServeError> {
-    state.engine.check_model(&req.model)?;
+    let engine = Arc::clone(state.llm()?);
+    engine.check_model(&req.model)?;
     reject_unsupported(&req.other, COMPLETION_UNSUPPORTED)?;
     if req.suffix.is_some() {
         return Err(ServeError::unsupported(
@@ -1019,14 +1044,13 @@ pub async fn completions(
     }
     let permit = state.try_acquire_request_permit()?;
 
-    let prompts = completion_prompts(&state.engine, &req.prompt)?;
-    let stops =
-        resolve_stop_sequences(req.stop.as_deref(), Some(MAX_STOP_SEQUENCES), &state.engine)?;
+    let prompts = completion_prompts(&engine, &req.prompt)?;
+    let stops = resolve_stop_sequences(req.stop.as_deref(), Some(MAX_STOP_SEQUENCES), &engine)?;
     let logprobs_top_n = req.logprobs.map(|n| n as usize);
     // An echoed prompt comes with its own log-probabilities.
     let prompt_logprobs_top_n = logprobs_top_n.filter(|_| echo);
     let request_id = format!("cmpl-{}", uuid::Uuid::new_v4());
-    let model_id = state.engine.model_id().to_string();
+    let model_id = engine.model_id().to_string();
     // Use request-time timestamp per OpenAI spec — not model creation time.
     let created = Utc::now().timestamp();
 
@@ -1038,7 +1062,7 @@ pub async fn completions(
     let mut prompt_tokens = 0usize;
     for (ids, text) in &prompts {
         let params = sampling_params(
-            &state.engine,
+            &engine,
             &SamplingRequest {
                 temperature: req.temperature,
                 top_p: req.top_p,
@@ -1057,12 +1081,12 @@ pub async fn completions(
             false,
             ids.len(),
         )?;
-        state.engine.validate_sampling_params(&params)?;
+        engine.validate_sampling_params(&params)?;
         prompt_tokens += ids.len();
         let prepared = PreparedPrompt::from_tokens(ids.clone());
         let make_assembler = |_: usize| {
             Assembler::new(AssemblerConfig {
-                tokenizer: state.engine.tokenizer_arc(),
+                tokenizer: engine.tokenizer_arc(),
                 prompt: ids.clone(),
                 stops: stops.sequences.clone(),
                 tools: None,
@@ -1071,6 +1095,7 @@ pub async fn completions(
         };
         streams.extend(generate::start_choices(
             &state,
+            &engine,
             &prepared,
             &params,
             n,
@@ -1082,7 +1107,7 @@ pub async fn completions(
     let total_choices = streams.len();
 
     if stream {
-        let engine_state = Arc::clone(&state);
+        let stream_engine = Arc::clone(&engine);
         let frame = {
             let (id, model) = (request_id.clone(), model_id.clone());
             move |index: usize,
@@ -1141,7 +1166,7 @@ pub async fn completions(
                 match event {
                     ChoiceEvent::PromptLogprobs(scored) => {
                         let payload = completion_logprobs(
-                            &engine_state.engine,
+                            &stream_engine,
                             Some((&prompt_ids[index][..], scored)),
                             Vec::new(),
                             &mut offsets[index],
@@ -1156,12 +1181,7 @@ pub async fn completions(
                     }
                     ChoiceEvent::Piece(Piece::Content { text, logprobs }) => {
                         let payload = logprobs_top_n.is_some().then(|| {
-                            completion_logprobs(
-                                &engine_state.engine,
-                                None,
-                                logprobs,
-                                &mut offsets[index],
-                            )
+                            completion_logprobs(&stream_engine, None, logprobs, &mut offsets[index])
                         });
                         vec![frame(index, text, payload, None, usage())]
                     }
@@ -1225,7 +1245,7 @@ pub async fn completions(
             let scored = reply.prompt_logprobs.map(|scored| (&ids[..], scored));
             let logprobs = logprobs_top_n
                 .is_some()
-                .then(|| completion_logprobs(&state.engine, scored, reply.logprobs, &mut 0));
+                .then(|| completion_logprobs(&engine, scored, reply.logprobs, &mut 0));
             CompletionChoice {
                 index,
                 text: if echo {
@@ -1370,7 +1390,8 @@ pub async fn embeddings(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<EmbeddingsRequest>,
 ) -> Result<Json<EmbeddingsResponse>, ServeError> {
-    state.engine.check_model(&req.model)?;
+    let engine = Arc::clone(state.llm()?);
+    engine.check_model(&req.model)?;
     let base64 = match req.encoding_format.as_deref() {
         None | Some("float") => false,
         Some("base64") => true,
@@ -1389,7 +1410,7 @@ pub async fn embeddings(
             "`dimensions` must be at least 1",
         ));
     }
-    let defaults = state.engine.embedding_defaults();
+    let defaults = engine.embedding_defaults();
     let mode = crate::types::parse_pooling_mode(req.pooling.as_deref())
         .ok_or_else(|| ServeError::invalid("pooling", "unknown pooling mode"))?
         .unwrap_or(defaults.pooling);
@@ -1405,7 +1426,7 @@ pub async fn embeddings(
     let max_input = defaults
         .max_input_tokens
         .unwrap_or(usize::MAX)
-        .min(state.engine.room_after(0).unwrap_or(usize::MAX));
+        .min(engine.room_after(0).unwrap_or(usize::MAX));
     let mut tokenized = Vec::with_capacity(inputs.len());
     for (i, item) in inputs.into_iter().enumerate() {
         let ids = match item {
@@ -1416,7 +1437,7 @@ pub async fn embeddings(
                         "an input must not be empty",
                     ));
                 }
-                state.engine.tokenize_for_embedding(&text)?
+                engine.tokenize_for_embedding(&text)?
             }
             EmbeddingItem::Tokens(ids) => ids,
         };
@@ -1446,7 +1467,7 @@ pub async fn embeddings(
         ));
     }
 
-    let mut vectors = state.engine.embed(&tokenized, mode).await?;
+    let mut vectors = engine.embed(&tokenized, mode).await?;
     drop(permit);
     if let Some(dimensions) = req.dimensions {
         let width = vectors.first().map_or(0, Vec::len);
@@ -1479,7 +1500,7 @@ pub async fn embeddings(
     Ok(Json(EmbeddingsResponse {
         object: "list",
         data,
-        model: state.engine.model_id().to_string(),
+        model: engine.model_id().to_string(),
         usage: EmbeddingsUsage {
             prompt_tokens,
             total_tokens: prompt_tokens,

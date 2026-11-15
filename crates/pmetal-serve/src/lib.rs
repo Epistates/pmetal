@@ -32,6 +32,7 @@ pub mod error;
 pub mod extract;
 pub(crate) mod generate;
 pub mod media;
+pub mod models;
 pub mod request;
 pub mod responses;
 pub mod routes;

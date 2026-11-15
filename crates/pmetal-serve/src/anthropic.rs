@@ -570,16 +570,12 @@ pub async fn count_tokens(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<CountTokensRequest>,
 ) -> Result<Json<CountTokensResponse>, ServeError> {
-    state.engine.check_model(&req.model)?;
-    let plan = plan_tools(
-        req.tools.as_deref(),
-        req.tool_choice.as_ref(),
-        &state.engine,
-    )?;
+    let engine = Arc::clone(state.llm()?);
+    engine.check_model(&req.model)?;
+    let plan = plan_tools(req.tools.as_deref(), req.tool_choice.as_ref(), &engine)?;
     let messages = conversation(req.system.as_ref(), &req.messages)?;
     let kwargs = thinking_kwargs(req.thinking.as_ref())?;
-    let prompt = state
-        .engine
+    let prompt = engine
         .prepare_chat(&messages, plan.prompt.as_deref(), &kwargs)
         .await?;
     Ok(Json(CountTokensResponse {
@@ -592,7 +588,8 @@ pub async fn messages(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<MessagesRequest>,
 ) -> Result<Response, ServeError> {
-    state.engine.check_model(&req.model)?;
+    let engine = Arc::clone(state.llm()?);
+    engine.check_model(&req.model)?;
     // An empty list of connectors connects nothing.
     let mut requested = req.other.clone();
     requested.retain(|_, value| value.as_array().is_none_or(|list| !list.is_empty()));
@@ -603,19 +600,15 @@ pub async fn messages(
             "`temperature` must be between 0 and 1",
         ));
     }
-    let tool_plan = plan_tools(
-        req.tools.as_deref(),
-        req.tool_choice.as_ref(),
-        &state.engine,
-    )?;
+    let tool_plan = plan_tools(req.tools.as_deref(), req.tool_choice.as_ref(), &engine)?;
     let permit = state.try_acquire_request_permit()?;
 
     let messages = conversation(req.system.as_ref(), &req.messages)?;
 
     let template_kwargs = thinking_kwargs(req.thinking.as_ref())?;
-    let stops = resolve_stop_sequences(req.stop_sequences.as_deref(), None, &state.engine)?;
+    let stops = resolve_stop_sequences(req.stop_sequences.as_deref(), None, &engine)?;
     let generate::Prepared { prompt, params } = generate::prepare(
-        &state,
+        &engine,
         &messages,
         &tool_plan,
         &template_kwargs,
@@ -633,17 +626,17 @@ pub async fn messages(
     let prompt_tokens = prompt.input_ids.len();
 
     let request_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
-    let model_id = state.engine.model_id().to_string();
+    let model_id = engine.model_id().to_string();
     let make_assembler = |_: usize| {
         Assembler::new(AssemblerConfig {
-            tokenizer: state.engine.tokenizer_arc(),
+            tokenizer: engine.tokenizer_arc(),
             prompt: prompt.input_ids.clone(),
             stops: stops.sequences.clone(),
             tools: tool_plan.parse.clone(),
             single_tool_call: tool_plan.single_call,
         })
     };
-    let mut choices = generate::start_choices(&state, &prompt, &params, 1, make_assembler);
+    let mut choices = generate::start_choices(&state, &engine, &prompt, &params, 1, make_assembler);
     let choice = choices.pop().expect("one choice");
 
     if req.stream.unwrap_or(false) {

@@ -62,6 +62,15 @@ pub enum ServeError {
     #[error("model not loaded")]
     ModelNotLoaded,
 
+    /// The server serves this model, and it is still loading.
+    #[error("the model `{0}` is still loading")]
+    ModelLoading(String),
+
+    /// The server serves no model for this route (a speech request to a
+    /// server with no text-to-speech model, say).
+    #[error("{0}")]
+    NotServed(String),
+
     #[error("engine busy")]
     Busy,
 
@@ -166,6 +175,20 @@ impl ServeError {
                 "server_error",
                 "model not loaded".into(),
             ),
+            Self::ModelLoading(model) => ErrorInfo {
+                code: Some("model_loading".into()),
+                param: Some("model".into()),
+                ..plain(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_error",
+                    format!("The model `{model}` is still loading; retry shortly."),
+                )
+            },
+            Self::NotServed(what) => ErrorInfo {
+                code: Some("model_not_found".into()),
+                param: Some("model".into()),
+                ..plain(StatusCode::NOT_FOUND, "invalid_request_error", what.clone())
+            },
             Self::Busy => ErrorInfo {
                 code: Some("rate_limit_exceeded".into()),
                 ..plain(
@@ -282,11 +305,17 @@ impl IntoResponse for ServeError {
     fn into_response(self) -> Response {
         let info = self.describe();
         let mut response = (info.status, axum::Json(info.openai_body())).into_response();
-        if matches!(self, Self::Busy) {
+        let retry_after = match self {
             // Every request slot is taken; one frees as soon as a reply ends.
+            Self::Busy => Some("1"),
+            // A model loads in seconds to a minute.
+            Self::ModelLoading(_) => Some("2"),
+            _ => None,
+        };
+        if let Some(seconds) = retry_after {
             response.headers_mut().insert(
                 axum::http::header::RETRY_AFTER,
-                axum::http::HeaderValue::from_static("1"),
+                axum::http::HeaderValue::from_static(seconds),
             );
         }
         // Kept for [`crate::server`], which re-renders it for the Anthropic API.

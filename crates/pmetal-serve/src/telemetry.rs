@@ -148,13 +148,16 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn read(engine: &InferenceEngine, permits_in_use: usize, capacity: usize) -> Self {
-        let (batching_slots, batching_queued) = engine.continuous_batching_depth();
+    /// The gauges now; the language model's are zero while it loads, or when
+    /// the server serves none.
+    fn read(engine: Option<&InferenceEngine>, permits_in_use: usize, capacity: usize) -> Self {
+        let (batching_slots, batching_queued) =
+            engine.map_or((0, 0), InferenceEngine::continuous_batching_depth);
         let (prefix_entries, prefix_bytes, prefix_hits, prefix_misses, _) =
-            engine.prefix_cache_stats();
+            engine.map_or((0, 0, 0, 0, 0.0), InferenceEngine::prefix_cache_stats);
         Self {
             running: permits_in_use,
-            queued: engine.queue_depth(),
+            queued: engine.map_or(0, InferenceEngine::queue_depth),
             capacity,
             batching_slots,
             batching_queued,
@@ -426,7 +429,7 @@ impl Telemetry {
     /// format asked for. Returns its `Content-Type` and body.
     pub fn render(
         &self,
-        engine: &InferenceEngine,
+        engine: Option<&InferenceEngine>,
         permits_in_use: usize,
         capacity: usize,
         format: Format,
@@ -561,10 +564,12 @@ pub async fn metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
     let in_use = state
         .configured_permits
         .saturating_sub(state.request_permits.available_permits());
-    let (content_type, body) =
-        state
-            .telemetry
-            .render(&state.engine, in_use, state.configured_permits, format);
+    let (content_type, body) = state.telemetry.render(
+        state.llm().ok().map(|engine| &**engine),
+        in_use,
+        state.configured_permits,
+        format,
+    );
     (
         [(header::CONTENT_TYPE, HeaderValue::from_static(content_type))],
         body,

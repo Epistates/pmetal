@@ -14,7 +14,7 @@ use futures::future::join_all;
 use futures::stream::StreamExt;
 
 use crate::assemble::{Assembler, ChoiceDone, ChoiceEvent, Failure, Piece, run_choice};
-use crate::engine::{PreparedPrompt, SamplingParams, TokenLogprobEntry};
+use crate::engine::{InferenceEngine, PreparedPrompt, SamplingParams, TokenLogprobEntry};
 use crate::error::{ServeError, ServeResult};
 use crate::request::{ResolvedStops, SamplingRequest, sampling_params};
 use crate::routes::{AppState, chat_constraint, stream_tokens};
@@ -35,7 +35,7 @@ pub(crate) struct Prepared {
 /// three chat-shaped endpoints (chat completions, messages, responses) share
 /// this.
 pub(crate) async fn prepare(
-    state: &Arc<AppState>,
+    engine: &InferenceEngine,
     messages: &[ChatMessage],
     plan: &ToolPlan,
     kwargs: &ChatTemplateKwargs,
@@ -43,36 +43,24 @@ pub(crate) async fn prepare(
     stops: &ResolvedStops,
     response_format: Option<&ResponseFormat>,
 ) -> ServeResult<Prepared> {
-    let prompt = state
-        .engine
+    let prompt = engine
         .prepare_chat(messages, plan.prompt.as_deref(), kwargs)
         .await?;
-    let thinking = state.engine.thinks_with(kwargs);
-    let constraint = chat_constraint(
-        &state.engine,
-        response_format,
-        plan,
-        &prompt.input_ids,
-        thinking,
-    )
-    .await?;
-    let mut params = sampling_params(
-        &state.engine,
-        sampling,
-        stops,
-        thinking,
-        prompt.input_ids.len(),
-    )?;
+    let thinking = engine.thinks_with(kwargs);
+    let constraint =
+        chat_constraint(engine, response_format, plan, &prompt.input_ids, thinking).await?;
+    let mut params = sampling_params(engine, sampling, stops, thinking, prompt.input_ids.len())?;
     params.constraint = constraint;
-    state.engine.validate_sampling_params(&params)?;
+    engine.validate_sampling_params(&params)?;
     Ok(Prepared { prompt, params })
 }
 
-/// Start `n` generations of `prompt`; stream `i` is read through
+/// Start `n` generations of `prompt` on `engine`; stream `i` is read through
 /// `assemblers(i)`. Seeds step by one per choice, so a seeded request is
 /// repeatable and its choices differ.
 pub(crate) fn start_choices(
     state: &Arc<AppState>,
+    engine: &InferenceEngine,
     prompt: &PreparedPrompt,
     params: &SamplingParams,
     n: usize,
@@ -83,7 +71,7 @@ pub(crate) fn start_choices(
         .map(|i| {
             let mut params = params.clone();
             params.seed = params.seed.map(|seed| seed.wrapping_add(i as u64));
-            let rx = stream_tokens(&state.engine, prompt, params);
+            let rx = stream_tokens(engine, prompt, params);
             let metrics = Arc::clone(state);
             run_choice(rx, assembler(i), deadline).inspect(move |event| {
                 if let ChoiceEvent::Done(ChoiceDone {
