@@ -18,6 +18,10 @@
 //! live or very long input piece by piece with output identical to a single
 //! pass.
 //!
+//! The crate also decodes neural codec tokens to audio ([`codec`]): the
+//! Qwen3-TTS 12 Hz codec, streamed frame by frame as a text-to-speech model
+//! generates them.
+//!
 //! # Example
 //!
 //! ```no_run
@@ -35,6 +39,7 @@
 
 pub mod audio;
 pub mod checkpoint;
+pub mod codec;
 pub mod config;
 pub mod discriminator;
 pub mod error;
