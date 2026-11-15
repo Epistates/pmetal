@@ -45,6 +45,26 @@ async fn speech_load(
     })
 }
 
+/// The speech-to-text model `id` names (a Qwen3-ASR release), with the forced
+/// aligner `aligner` names if any, loaded behind the server.
+async fn transcription_load(
+    id: &str,
+    aligner: Option<&str>,
+) -> anyhow::Result<pmetal_serve::server::ModelLoad<pmetal_serve::TranscriptionEngine>> {
+    let path = pmetal_hub::resolve_model_path(id, None, None).await?;
+    let aligner = match aligner {
+        Some(aligner) => Some(pmetal_hub::resolve_model_path(aligner, None, None).await?),
+        None => None,
+    };
+    let model_id = id.to_owned();
+    Ok(pmetal_serve::server::ModelLoad {
+        id: model_id.clone(),
+        load: Box::new(move || {
+            pmetal_serve::TranscriptionEngine::load_qwen3_asr(model_id, path, aligner)
+        }),
+    })
+}
+
 /// Start the OpenAI-compatible inference server.
 ///
 /// The server listens at once and loads its models behind it: `/health`
@@ -58,8 +78,16 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         Some(id) => Some(speech_load(id).await?),
         None => None,
     };
+    let transcription = match spec.stt_model.as_deref() {
+        Some(id) => Some(transcription_load(id, spec.stt_aligner.as_deref()).await?),
+        None => None,
+    };
     if spec.model.trim().is_empty() {
-        let loads = ModelLoads { llm: None, speech };
+        let loads = ModelLoads {
+            llm: None,
+            speech,
+            transcription,
+        };
         return run_server_loading(loads, access_config(&spec, api_keys)).await;
     }
     let ServeSpec {
@@ -103,9 +131,9 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
     tracing::info!("Resolving model: {}", model_id);
     let model_path = pmetal_hub::resolve_model_path(&model_id, None, None).await?;
     if pmetal_models::decision::is_decision_model(&model_path) {
-        if speech.is_some() {
+        if speech.is_some() || transcription.is_some() {
             anyhow::bail!(
-                "a decision model serves alone on /v1/systemone; serve the speech model from its own `pmetal serve --tts-model`"
+                "a decision model serves alone on /v1/systemone; serve the speech models from their own `pmetal serve --tts-model` / `--stt-model`"
             );
         }
         return run_decision_serve(model_id, &model_path, access_config(&spec, api_keys)).await;
@@ -274,6 +302,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
             load: Box::new(load_engine),
         }),
         speech,
+        transcription,
     };
     run_server_loading(loads, access_config(&spec, api_keys)).await
 }

@@ -84,8 +84,8 @@ fn router(seen: &Arc<Seen>) -> axum::Router {
     .expect("spawn");
     build_router_for(
         ServedModels {
-            llm: None,
             speech: Some(ModelSlot::ready(MODEL, engine)),
+            ..ServedModels::default()
         },
         &ServeConfig::default(),
     )
@@ -226,8 +226,8 @@ async fn a_speech_only_server_lists_its_model_and_refuses_chat() {
 async fn a_loading_model_is_unlisted_and_asks_the_client_to_retry() {
     let router = build_router_for(
         ServedModels {
-            llm: None,
             speech: Some(ModelSlot::loading(MODEL)),
+            ..ServedModels::default()
         },
         &ServeConfig::default(),
     );

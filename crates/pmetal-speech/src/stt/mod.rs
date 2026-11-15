@@ -1,12 +1,15 @@
 //! Speech to text.
 //!
+//! - [`audio`]: a recording as the recognizer reads it, mono at 16 kHz.
 //! - [`features`]: the Whisper log-mel front end.
 //! - [`qwen3_asr`]: Qwen3-ASR, which takes a vocabulary hint as its context,
 //!   and Qwen3-ForcedAligner, which times the words of a transcript.
 
+pub mod audio;
 pub mod features;
 pub mod qwen3_asr;
 
+pub use audio::{clip_from_wav, to_model_rate};
 pub use features::LogMel;
 pub use qwen3_asr::{Qwen3Asr, Qwen3ForcedAligner, TranscribeOptions, Transcription, WordTiming};
 

@@ -10,13 +10,14 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub struct ServeSpec {
     /// The language model (chat, completions, messages, embeddings). Empty
-    /// for a server that only speaks ([`tts_model`](Self::tts_model)).
+    /// for a server of speech models only ([`tts_model`](Self::tts_model),
+    /// [`stt_model`](Self::stt_model)).
     #[job(
         label = "Model",
         group = "Model",
         argv = "--model",
         kind = "model_picker",
-        help = "The language model; may be left out when --tts-model is given"
+        help = "The language model; may be left out when --tts-model or --stt-model is given"
     )]
     #[serde(default)]
     pub model: String,
@@ -32,6 +33,30 @@ pub struct ServeSpec {
     )]
     #[serde(default)]
     pub tts_model: Option<String>,
+
+    /// A speech-to-text model served on `/v1/audio/transcriptions`, beside
+    /// the other models or alone.
+    #[job(
+        label = "Transcription Model",
+        group = "Model",
+        argv = "--stt-model",
+        kind = "model_picker",
+        help = "A Qwen3-ASR model to serve on /v1/audio/transcriptions"
+    )]
+    #[serde(default)]
+    pub stt_model: Option<String>,
+
+    /// A forced aligner that times each word of a transcript, for
+    /// `timestamp_granularities[]=word`.
+    #[job(
+        label = "Word Aligner",
+        group = "Model",
+        argv = "--stt-aligner",
+        kind = "model_picker",
+        help = "A Qwen3-ForcedAligner model, which times each word of a transcript; needs --stt-model"
+    )]
+    #[serde(default)]
+    pub stt_aligner: Option<String>,
 
     #[job(
         label = "Host",
@@ -285,6 +310,8 @@ impl Default for ServeSpec {
         Self {
             model: String::new(),
             tts_model: None,
+            stt_model: None,
+            stt_aligner: None,
             host: default_host(),
             port: default_port(),
             cors_origin: Vec::new(),
@@ -317,18 +344,26 @@ impl ServeSpec {
     /// Run descriptor + cross-field validation.
     pub fn normalize(&mut self) -> Result<(), Vec<FieldError>> {
         let mut errs = self.validate_descriptors();
-        if self
-            .tts_model
-            .as_deref()
-            .is_some_and(|m| m.trim().is_empty())
-        {
-            self.tts_model = None;
+        for model in [
+            &mut self.tts_model,
+            &mut self.stt_model,
+            &mut self.stt_aligner,
+        ] {
+            if model.as_deref().is_some_and(|m| m.trim().is_empty()) {
+                *model = None;
+            }
+        }
+        if self.stt_aligner.is_some() && self.stt_model.is_none() {
+            errs.push(FieldError::new(
+                "stt_aligner",
+                "times the words of a transcription model's transcripts; add --stt-model",
+            ));
         }
         if self.model.trim().is_empty() {
-            if self.tts_model.is_none() {
+            if self.tts_model.is_none() && self.stt_model.is_none() {
                 errs.push(FieldError::new(
                     "model",
-                    "name a model to serve: a language model (--model), a speech model (--tts-model), or both",
+                    "name a model to serve: a language model (--model), a speech model (--tts-model), a transcription model (--stt-model), or several",
                 ));
             }
             // The language model's own settings need one.
@@ -458,6 +493,44 @@ mod tests {
             Ok(()) => Vec::new(),
             Err(errs) => errs.into_iter().map(|e| e.field.to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn speech_models_serve_alone_and_an_aligner_needs_a_recognizer() {
+        let errors = |mut spec: ServeSpec| match spec.normalize() {
+            Ok(()) => Vec::new(),
+            Err(errs) => errs.into_iter().map(|e| e.field.to_string()).collect(),
+        };
+        for spec in [
+            ServeSpec {
+                tts_model: Some("tts".into()),
+                ..Default::default()
+            },
+            ServeSpec {
+                stt_model: Some("asr".into()),
+                stt_aligner: Some("aligner".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(errors(spec.clone()).is_empty(), "{spec:?}");
+        }
+        assert_eq!(errors(ServeSpec::default()), ["model"]);
+        assert_eq!(
+            errors(ServeSpec {
+                model: "m".into(),
+                stt_aligner: Some("aligner".into()),
+                ..Default::default()
+            }),
+            ["stt_aligner"]
+        );
+        // A blank flag is no model.
+        assert_eq!(
+            errors(ServeSpec {
+                stt_model: Some(" ".into()),
+                ..Default::default()
+            }),
+            ["model"]
+        );
     }
 
     #[test]

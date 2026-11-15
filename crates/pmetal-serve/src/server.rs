@@ -89,7 +89,7 @@ pub fn build_router_with(engine: InferenceEngine, config: &ServeConfig) -> Route
     build_router_for(
         ServedModels {
             llm: Some(llm),
-            speech: None,
+            ..ServedModels::default()
         },
         config,
     )
@@ -104,12 +104,14 @@ pub fn build_router_for(models: ServedModels, config: &ServeConfig) -> Router {
         .as_ref()
         .map(ModelSlot::id)
         .or_else(|| models.speech.as_ref().map(ModelSlot::id))
+        .or_else(|| models.transcription.as_ref().map(ModelSlot::id))
         .unwrap_or("none")
         .to_owned();
     let state = Arc::new(AppState {
         telemetry: crate::telemetry::Telemetry::new(&label),
         llm: models.llm,
         speech: models.speech,
+        transcription: models.transcription,
         metrics: ServingMetrics::default(),
         request_permits: Arc::new(tokio::sync::Semaphore::new(permits)),
         configured_permits: permits,
@@ -141,6 +143,10 @@ pub fn build_router_for(models: ServedModels, config: &ServeConfig) -> Router {
         .route(
             "/v1/audio/speech",
             axum::routing::post(crate::speech::speech),
+        )
+        .route(
+            "/v1/audio/transcriptions",
+            axum::routing::post(crate::transcription::transcriptions),
         )
         .route(
             "/v1/systemone",
@@ -353,6 +359,8 @@ pub struct ModelLoads {
     pub llm: Option<ModelLoad<InferenceEngine>>,
     /// The text-to-speech model.
     pub speech: Option<ModelLoad<crate::speech::SpeechEngine>>,
+    /// The speech-to-text model.
+    pub transcription: Option<ModelLoad<crate::transcription::TranscriptionEngine>>,
 }
 
 /// Start the server at once and load `loads` behind it. `/health` answers from
@@ -365,10 +373,15 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
         .speech
         .as_ref()
         .map(|l| ModelSlot::loading(l.id.clone()));
+    let transcription = loads
+        .transcription
+        .as_ref()
+        .map(|l| ModelSlot::loading(l.id.clone()));
     let router = build_router_for(
         ServedModels {
             llm: llm.clone(),
             speech: speech.clone(),
+            transcription: transcription.clone(),
         },
         &config,
     );
@@ -377,9 +390,15 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("PMetal server listening on http://{addr}; loading models");
 
-    let (failed, mut failures) = tokio::sync::mpsc::channel::<anyhow::Error>(2);
+    let (failed, mut failures) = tokio::sync::mpsc::channel::<anyhow::Error>(3);
     load_into(loads.llm, llm, "language model", failed.clone());
-    load_into(loads.speech, speech, "speech model", failed);
+    load_into(loads.speech, speech, "speech model", failed.clone());
+    load_into(
+        loads.transcription,
+        transcription,
+        "speech-to-text model",
+        failed,
+    );
 
     let failure = Arc::new(std::sync::Mutex::new(None));
     let stop = {

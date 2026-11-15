@@ -7,7 +7,7 @@ use pmetal_core::jobs::ServeSpec;
 #[derive(Args, Debug)]
 pub struct ServeArgs {
     /// The language model: a Hugging Face id or a local path. May be left
-    /// out when --tts-model is given.
+    /// out when --tts-model or --stt-model is given.
     #[arg(short, long = "model")]
     pub model: Option<String>,
 
@@ -15,6 +15,17 @@ pub struct ServeArgs {
     /// on /v1/audio/speech, beside the language model or alone.
     #[arg(long = "tts-model")]
     pub tts_model: Option<String>,
+
+    /// A Qwen3-ASR model (Hugging Face id or local path) to serve on
+    /// /v1/audio/transcriptions, beside the other models or alone.
+    #[arg(long = "stt-model")]
+    pub stt_model: Option<String>,
+
+    /// A Qwen3-ForcedAligner model (Hugging Face id or local path) that times
+    /// each word of a transcript (`timestamp_granularities[]=word`). Needs
+    /// --stt-model.
+    #[arg(long = "stt-aligner")]
+    pub stt_aligner: Option<String>,
 
     /// Port to listen on
     #[arg(short, long = "port", default_value_t = 8080)]
@@ -149,6 +160,8 @@ impl ServeArgs {
         let spec = ServeSpec {
             model: self.model.unwrap_or_default(),
             tts_model: self.tts_model,
+            stt_model: self.stt_model,
+            stt_aligner: self.stt_aligner,
             host: self.host,
             port: self.port,
             cors_origin: self.cors_origin,

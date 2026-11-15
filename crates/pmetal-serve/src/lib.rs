@@ -43,6 +43,7 @@ pub mod stop;
 pub mod structured;
 pub mod telemetry;
 pub mod tools;
+pub mod transcription;
 pub mod types;
 pub mod vocab;
 
@@ -64,6 +65,7 @@ pub use models::{ModelSlot, ServedModels};
 pub use routes::ServingMetrics;
 pub use server::ServeConfig;
 pub use speech::{SpeechEngine, Synthesizer};
+pub use transcription::{Qwen3Transcriber, Transcriber, TranscriptionEngine};
 
 /// Compiles the code blocks in `README.md` as doctests, so the crate's front
 /// page cannot drift away from its API. `cfg(doctest)` keeps the item out of

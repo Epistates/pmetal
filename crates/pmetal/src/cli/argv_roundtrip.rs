@@ -1288,6 +1288,8 @@ fn serve_spec_round_trips_every_field_but_the_keys() {
     let busy = ServeSpec {
         model: "m".into(),
         tts_model: Some("speech".into()),
+        stt_model: Some("asr".into()),
+        stt_aligner: Some("aligner".into()),
         host: "0.0.0.0".into(),
         port: 9000,
         cors_origin: vec!["https://a.example".into(), "*".into()],
@@ -1322,7 +1324,11 @@ fn serve_spec_round_trips_every_field_but_the_keys() {
         tts_model: Some("speech".into()),
         ..Default::default()
     };
-    for spec in [plain, busy, speech_only] {
+    let transcription_only = ServeSpec {
+        stt_model: Some("asr".into()),
+        ..Default::default()
+    };
+    for spec in [plain, busy, speech_only, transcription_only] {
         let Ok(Commands::Serve(args)) = try_parse("serve", spec.to_argv()) else {
             panic!("serve argv failed to parse")
         };

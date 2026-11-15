@@ -9,7 +9,7 @@ The server always decodes on the shared model, not on an architecture's own engi
 ## Usage
 
 ```bash
-pmetal serve --model <MODEL> [--tts-model <SPEECH_MODEL>] [OPTIONS]
+pmetal serve --model <MODEL> [--tts-model <SPEECH_MODEL>] [--stt-model <TRANSCRIPTION_MODEL> [--stt-aligner <ALIGNER>]] [OPTIONS]
 ```
 
 The server listens as soon as it starts and loads its models behind it. `/health` answers from the start; `/v1/models` lists a model once it has loaded and warmed up (so the first request is as quick as the rest), and a request for a model still loading gets `503` with a `Retry-After` header. A model that fails to load stops the server with its error.
@@ -18,8 +18,10 @@ The server listens as soon as it starts and loads its models behind it. `/health
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `-m`, `--model` | none | The language model: a model ID or local path; a `.gguf` file serves with its tokenizer read from the file (see [GGUF Checkpoints](/models/supported/#gguf-checkpoints)). May be left out when `--tts-model` is given |
+| `-m`, `--model` | none | The language model: a model ID or local path; a `.gguf` file serves with its tokenizer read from the file (see [GGUF Checkpoints](/models/supported/#gguf-checkpoints)). May be left out when `--tts-model` or `--stt-model` is given |
 | `--tts-model` | none | A Qwen3-TTS CustomVoice model to serve on `/v1/audio/speech` (see [Text to speech](#text-to-speech)), beside the language model or alone |
+| `--stt-model` | none | A Qwen3-ASR model to serve on `/v1/audio/transcriptions` (see [Speech to text](#speech-to-text)), beside the other models or alone |
+| `--stt-aligner` | none | A Qwen3-ForcedAligner model, which times each word of a transcript (`timestamp_granularities[]=word`); needs `--stt-model` |
 | `-p`, `--port` | `8080` | Port to listen on |
 | `--host` | `127.0.0.1` | Address to bind. The default is this machine only; binding another address without `--api-key` logs a warning |
 | `--api-key` | none | API key clients must send (`Authorization: Bearer <key>` or `x-api-key: <key>`); repeatable. The `PMETAL_API_KEY` environment variable (comma-separated) sets the same without the key appearing in the process list. With none, the server is open: keep it on loopback |
@@ -64,6 +66,12 @@ pmetal serve --model ./output/fused --port 8080
 
 # A language model and a voice in one process
 pmetal serve --model Qwen/Qwen3-0.6B --tts-model Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice
+
+# Speech in and out beside a language model, with word timings
+pmetal serve --model Qwen/Qwen3-0.6B \
+  --tts-model mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16 \
+  --stt-model mlx-community/Qwen3-ASR-1.7B-8bit \
+  --stt-aligner Qwen/Qwen3-ForcedAligner-0.6B
 ```
 
 ## API Compatibility
@@ -77,6 +85,7 @@ The server speaks both the OpenAI and the Anthropic wire formats:
 - `POST /v1/messages`: Anthropic-compatible messages, with SSE streaming and image blocks
 - `POST /v1/messages/count_tokens`: the input tokens a messages request would use
 - `POST /v1/audio/speech`: text to speech in OpenAI's shape, the audio streamed as it is synthesized (see [Text to speech](#text-to-speech))
+- `POST /v1/audio/transcriptions`: speech to text in OpenAI's shape, with word timestamps (see [Speech to text](#speech-to-text))
 - `GET /v1/models` and `GET /v1/models/{id}`: list the models that have loaded, or describe one
 - `GET /v1/metrics`: serving metrics as JSON
 - `GET /metrics`: Prometheus / OpenMetrics metrics
@@ -402,6 +411,43 @@ curl -s http://127.0.0.1:8080/v1/audio/speech -H 'content-type: application/json
 
 On an M4 Max the first audio of a sentence reaches the client in about 55–60 ms, and a clip is
 synthesized at about 4x real time; the model holds about 4 GB of GPU memory.
+
+### Speech to text
+
+With `--stt-model`, `POST /v1/audio/transcriptions` transcribes a recording sent as
+`multipart/form-data`, in OpenAI's request shape, with a Qwen3-ASR model:
+
+| Field | Meaning |
+|-------|---------|
+| `file` | the recording: a WAV file (8-, 16-, 24- or 32-bit integer or 32-bit float samples) at any rate and with any number of channels, up to 25 MB; the channels are averaged and the audio resampled to the model's 16 kHz |
+| `model` | the transcription model's id, as `/v1/models` lists it |
+| `prompt` | words the recording is likely to hold, as plain words: `"TurboClipboard mcpotion pmetal"`; product names, people and jargon come out spelled as given more often |
+| `language` | the language spoken, as an ISO 639 code (`en`) or by name (`English`); left out, the model tells it |
+| `response_format` | `json` (the default): `{"text"}`; `text`: the transcript alone; `verbose_json`: the `task`, `language`, `duration` (seconds) and `text` |
+| `timestamp_granularities[]` | `word`, with `verbose_json`: each word as `{"word", "start", "end"}` (seconds), timed by the model `--stt-aligner` names |
+
+Segment timestamps, `srt` and `vtt`, `stream` and a `temperature` other than 0 are refused by
+name: the transcript is decoded greedily and sent whole. Other audio formats (`mp3`, `m4a`,
+`webm`) are refused too; send WAV.
+
+```bash
+curl -s http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F file=@note.wav -F model=mlx-community/Qwen3-ASR-1.7B-8bit -F language=en \
+  -F prompt="TurboClipboard mcpotion pmetal" \
+  -F response_format=verbose_json -F 'timestamp_granularities[]=word'
+```
+
+The 8-bit 1.7B model is the one to start with: across 203 LibriSpeech utterances its word error
+rate is 2.05% on test-clean and 5.17% on test-other (2.10% and 5.05% in bf16), and on an M4 Max
+it transcribes a 10 s recording in about 250 ms with 2.3 GB of GPU memory. Where latency or
+memory is tighter, `mlx-community/Qwen3-ASR-0.6B-8bit` transcribes it in about 120 ms with
+0.9 GB (2.29% and 6.26%). The aligner adds about 50 ms and 1.7 GB.
+
+Two choices follow the reference's vLLM backend rather than its transformers wrapper, on
+purpose. The encoder attends within windows of 8 s, as the model was built to; the transformers
+encoder builds that window mask but never applies it, so every frame there sees the whole
+recording. And a prompt is tokenized with the model's own pre-tokenizer; the transformers
+wrapper swaps in another one, which splits a `prompt`'s CamelCase words apart.
 
 :::note
 The prebuilt release binary and the Homebrew formula both ship this command (they are built with

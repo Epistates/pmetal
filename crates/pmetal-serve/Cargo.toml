@@ -31,7 +31,7 @@ llguidance = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
-axum = { workspace = true, features = ["json"] }
+axum = { workspace = true, features = ["json", "multipart"] }
 tower-http = { workspace = true, features = ["cors", "trace", "limit"] }
 uuid = { workspace = true, features = ["v4"] }
 chrono = { workspace = true }

@@ -73,9 +73,12 @@ impl<T> ModelSlot<T> {
 }
 
 /// The models a server holds, by kind.
+#[derive(Default)]
 pub struct ServedModels {
     /// The language model (chat, completions, messages, embeddings).
     pub llm: Option<ModelSlot<crate::engine::InferenceEngine>>,
     /// The text-to-speech model (`/v1/audio/speech`).
     pub speech: Option<ModelSlot<crate::speech::SpeechEngine>>,
+    /// The speech-to-text model (`/v1/audio/transcriptions`).
+    pub transcription: Option<ModelSlot<crate::transcription::TranscriptionEngine>>,
 }
