@@ -5785,6 +5785,7 @@ dependencies = [
  "pmetal-models",
  "pmetal-runtime",
  "pmetal-vocoder",
+ "regex",
  "safetensors",
  "serde",
  "serde_json",

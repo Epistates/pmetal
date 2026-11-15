@@ -1,6 +1,6 @@
 [package]
 name = "pmetal-speech"
-description = "Text to speech and speech to text on Apple Silicon: Qwen3-TTS, streamed"
+description = "Text to speech and speech to text on Apple Silicon: Qwen3-TTS streamed, Qwen3-ASR with word timings"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,7 +9,7 @@ repository.workspace = true
 documentation = "https://epistates.github.io/pmetal/pmetal_speech/"
 homepage.workspace = true
 readme = "README.md"
-keywords = ["text-to-speech", "speech", "tts", "apple-silicon", "mlx"]
+keywords = ["text-to-speech", "speech-to-text", "speech", "apple-silicon", "mlx"]
 categories = ["multimedia::audio", "science"]
 # The parity tests read fixtures that stay out of the package.
 exclude = ["tests/"]
@@ -21,6 +21,7 @@ pmetal-models = { workspace = true }
 pmetal-cache = { workspace = true }
 pmetal-data = { workspace = true }
 pmetal-vocoder = { workspace = true }
+regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

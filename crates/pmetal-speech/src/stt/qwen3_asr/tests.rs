@@ -1,0 +1,209 @@
+//! Qwen3-ASR against the reference implementation.
+//!
+//! `tests/fixtures/qwen3_asr.safetensors` holds a tiny seeded Qwen3-ASR
+//! thinker dumped from the reference `qwen_asr` package: the real chunking
+//! (100 mel frames a chunk, 13 audio embeddings each, a tail chunk of 73
+//! frames) with an attention window of two chunks, shorter than the clip;
+//! grouped-query attention and a tied head. For a prompt without and with a
+//! context and forced language: the encoder's output, the logits of every
+//! position, and a greedy continuation. The reference encoder attends within
+//! windows, as its vLLM backend does: the transformers encoder builds the
+//! window mask but never applies it, which the dump corrects.
+//!
+//! `tests/fixtures/qwen3_forced_aligner.safetensors` holds a tiny forced
+//! aligner (a head of 40 time classes, untied) on the same features, with a
+//! transcript of five words: the logits of every position, the raw times of
+//! its `<timestamp>` tokens and their repair.
+
+use super::aligner::raw_times;
+use super::words::fix_timestamps;
+use super::{AsrModel, Qwen3AsrConfig, audio_tokens};
+use pmetal_runtime::compat::{Array, Dtype};
+use serde::Deserialize;
+use std::collections::HashMap;
+
+struct Fixture {
+    tensors: HashMap<String, (Vec<i32>, Vec<f32>)>,
+    metadata: HashMap<String, String>,
+}
+
+impl Fixture {
+    fn load() -> Self {
+        Self::named("qwen3_asr")
+    }
+
+    fn named(name: &str) -> Self {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("tests/fixtures/{name}.safetensors"));
+        let bytes = std::fs::read(&path).expect("fixture");
+        let st = safetensors::SafeTensors::deserialize(&bytes).expect("safetensors");
+        let (_, meta) = safetensors::SafeTensors::read_metadata(&bytes).expect("metadata");
+        let tensors = st
+            .tensors()
+            .into_iter()
+            .map(|(key, view)| {
+                let shape = view.shape().iter().map(|&d| d as i32).collect();
+                let data = view
+                    .data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect();
+                (key, (shape, data))
+            })
+            .collect();
+        Self {
+            tensors,
+            metadata: meta.metadata().clone().unwrap_or_default(),
+        }
+    }
+
+    fn array(&self, key: &str) -> Array {
+        let (shape, data) = &self.tensors[key];
+        Array::from_f32_slice(data, shape)
+    }
+
+    fn values(&self, key: &str) -> &[f32] {
+        &self.tensors[key].1
+    }
+}
+
+#[derive(Deserialize)]
+struct Case {
+    input_ids: Vec<u32>,
+}
+
+fn model(fx: &Fixture) -> AsrModel {
+    let config = Qwen3AsrConfig::from_json(&fx.metadata["config"]).expect("config");
+    let tensors = fx
+        .tensors
+        .keys()
+        .filter(|k| k.starts_with("thinker."))
+        .map(|k| (k.clone(), fx.array(k)))
+        .collect();
+    AsrModel::from_tensors(config, tensors).expect("load every tensor")
+}
+
+fn load() -> (AsrModel, Fixture, Vec<Case>) {
+    let fx = Fixture::load();
+    let model = model(&fx);
+    let cases = serde_json::from_str(&fx.metadata["cases"]).expect("cases");
+    (model, fx, cases)
+}
+
+fn host(a: &Array) -> Vec<f32> {
+    a.as_dtype(Dtype::Float32).as_slice::<f32>().to_vec()
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f32::max)
+}
+
+#[test]
+fn audio_tokens_count_as_the_reference_does() {
+    // 13 per full chunk of 100 frames, then the tail's.
+    assert_eq!(audio_tokens(100), 13);
+    assert_eq!(audio_tokens(373), 49);
+    assert_eq!(audio_tokens(1000), 130);
+    assert_eq!(audio_tokens(1), 1);
+}
+
+#[test]
+fn encoder_matches_reference() {
+    let (model, fx, _) = load();
+    let encoded = model.encode(&fx.array("features")).expect("encode");
+    let expected = fx.values("case0.encoded");
+    assert_eq!(encoded.dim(0), 49);
+    let diff = max_abs_diff(&host(&encoded), expected);
+    assert!(
+        diff < 2e-4,
+        "encoder output differs from the reference by {diff}"
+    );
+}
+
+#[test]
+fn prompt_logits_match_reference() {
+    let (mut model, fx, cases) = load();
+    let encoded = model.encode(&fx.array("features")).expect("encode");
+    for (i, case) in cases.iter().enumerate() {
+        let logits = model
+            .prompt_logits(&case.input_ids, &encoded)
+            .expect("logits");
+        let expected = fx.values(&format!("case{i}.logits"));
+        let diff = max_abs_diff(&host(&logits), expected);
+        assert!(
+            diff < 5e-4,
+            "case {i}: logits differ from the reference by {diff}"
+        );
+    }
+}
+
+#[test]
+fn greedy_continuation_matches_reference() {
+    let (mut model, fx, cases) = load();
+    let encoded = model.encode(&fx.array("features")).expect("encode");
+    for (i, case) in cases.iter().enumerate() {
+        let expected: Vec<u32> = fx
+            .values(&format!("case{i}.generated"))
+            .iter()
+            .map(|&t| t as u32)
+            .collect();
+        // The reference stops at <|im_end|> (241) or after 10 tokens.
+        let got = model
+            .generate(&case.input_ids, &encoded, 10, &[241])
+            .expect("generate");
+        assert_eq!(got, expected, "case {i}");
+    }
+}
+
+#[test]
+fn an_mlx_conversion_loads_as_the_release_does() {
+    // No `thinker.` prefix, and convolutions already `[out, kh, kw, in]`.
+    let fx = Fixture::load();
+    let config = Qwen3AsrConfig::from_json(&fx.metadata["config"]).expect("config");
+    let tensors = fx
+        .tensors
+        .keys()
+        .filter_map(|k| Some((k.strip_prefix("thinker.")?.to_owned(), fx.array(k))))
+        .map(
+            |(key, value)| match key.contains("conv2d") && key.ends_with(".weight") {
+                true => (key, value.transpose_axes(&[0, 2, 3, 1])),
+                false => (key, value),
+            },
+        )
+        .collect();
+    let model = AsrModel::from_tensors(config, tensors).expect("load every tensor");
+    let encoded = model.encode(&fx.array("features")).expect("encode");
+    let diff = max_abs_diff(&host(&encoded), fx.values("case0.encoded"));
+    assert!(
+        diff < 2e-4,
+        "encoder output differs from the reference by {diff}"
+    );
+}
+
+#[test]
+fn aligner_times_words_as_the_reference_does() {
+    let fx = Fixture::named("qwen3_forced_aligner");
+    let mut model = model(&fx);
+    let config = &model.config;
+    let token = config.timestamp_token_id.expect("timestamp token");
+    let segment_ms = config.timestamp_segment_time.expect("segment time");
+    let ids: Vec<u32> = serde_json::from_str(&fx.metadata["input_ids"]).expect("ids");
+    let encoded = model.encode(&fx.array("features")).expect("encode");
+
+    let logits = model.prompt_logits(&ids, &encoded).expect("logits");
+    assert_eq!(logits.dim(1), 40, "a head of time classes");
+    let diff = max_abs_diff(&host(&logits), fx.values("logits"));
+    assert!(diff < 5e-4, "logits differ from the reference by {diff}");
+
+    let raw = raw_times(&mut model, &ids, &encoded, token, segment_ms).expect("times");
+    let expected: Vec<f64> = fx.values("raw_ms").iter().map(|&t| f64::from(t)).collect();
+    assert_eq!(raw, expected);
+    let fixed: Vec<i64> = fx.values("fixed_ms").iter().map(|&t| t as i64).collect();
+    assert_eq!(fix_timestamps(&raw), fixed);
+}

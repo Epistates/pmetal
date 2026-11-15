@@ -2,14 +2,18 @@
 //!
 //! - [`tts`]: Qwen3-TTS, named speakers directed in plain words, streamed as
 //!   it is generated.
+//! - [`stt`]: Qwen3-ASR, steered toward the words a clip is likely to hold,
+//!   and its words timed by Qwen3-ForcedAligner.
 
 #![warn(missing_docs)]
 
 pub mod error;
 mod qwen3;
+pub mod stt;
 pub mod tts;
 
 pub use error::{Result, SpeechError};
+pub use stt::{Qwen3Asr, Qwen3ForcedAligner, TranscribeOptions, Transcription, WordTiming};
 pub use tts::{
     AudioChunking, Qwen3Tts, SpeechRequest, SpeechSampling, SynthesisOptions, SynthesisReport,
 };

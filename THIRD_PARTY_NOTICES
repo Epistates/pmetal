@@ -343,3 +343,68 @@ The released Qwen3-TTS weights PMetal loads (for example
 Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) are licensed under the Apache License 2.0
 by Alibaba Cloud. They are downloaded by the user and not distributed with
 PMetal.
+
+
+11. Qwen3-ASR and Qwen3-ForcedAligner (Alibaba Cloud)
+-----------------------------------------------------
+
+pmetal-speech's `stt::qwen3_asr` module reimplements Qwen3-ASR's audio
+encoder (`Qwen3ASRAudioEncoder`: its chunked convolutional front end,
+sinusoidal positions and windowed attention) and the thinker that reads it,
+the transcription prompt, and the forced aligner's recipe (the transcript's
+word splitting, its `<timestamp>` prompt, and `fix_timestamp`'s repair of
+times that run backwards). Each checks its output against the reference
+code's. The test fixtures qwen3_asr.safetensors and
+qwen3_forced_aligner.safetensors hold values computed by the reference code
+from seeded random weights.
+
+    Copyright 2026 The Qwen team, Alibaba Group and the HuggingFace Inc. team.
+    All rights reserved.
+
+    Licensed under the Apache License, Version 2.0 (the "License"); you may not
+    use this file except in compliance with the License. You may obtain a copy
+    of the License at http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+    License for the specific language governing permissions and limitations
+    under the License.
+
+Source: https://github.com/QwenLM/Qwen3-ASR
+License: Apache 2.0
+Files: crates/pmetal-speech/src/stt/qwen3_asr/,
+       crates/pmetal-speech/tests/fixtures/qwen3_asr.safetensors,
+       crates/pmetal-speech/tests/fixtures/qwen3_forced_aligner.safetensors
+
+The released Qwen3-ASR and Qwen3-ForcedAligner weights PMetal loads (for
+example Qwen/Qwen3-ASR-1.7B and Qwen/Qwen3-ForcedAligner-0.6B) are licensed
+under the Apache License 2.0 by Alibaba Cloud. They are downloaded by the user
+and not distributed with PMetal.
+
+
+12. Whisper feature extractor (Hugging Face transformers)
+---------------------------------------------------------
+
+pmetal-speech's `stt::features` module computes the log-mel features of
+transformers' `WhisperFeatureExtractor` (the Hann-windowed power spectrum,
+Slaney mel filters, the log floor and its scaling), and checks them against
+its output. The test fixture whisper_features.safetensors holds values it
+computed.
+
+    Copyright 2022 The HuggingFace Inc. team. All rights reserved.
+
+    Licensed under the Apache License, Version 2.0 (the "License"); you may not
+    use this file except in compliance with the License. You may obtain a copy
+    of the License at http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+    License for the specific language governing permissions and limitations
+    under the License.
+
+Source: https://github.com/huggingface/transformers
+License: Apache 2.0
+Files: crates/pmetal-speech/src/stt/features.rs,
+       crates/pmetal-speech/tests/fixtures/whisper_features.safetensors

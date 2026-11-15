@@ -6,10 +6,14 @@ Speech for [PMetal](https://github.com/epistates/pmetal) on Apple Silicon.
   plain words ("quietly, almost a whisper"), reproducible by seed, its audio
   streamed as it is generated through the 12 Hz codec decoder of
   `pmetal-vocoder`.
+- **Speech to text** with Qwen3-ASR, steered toward the names a clip is likely
+  to hold ("TurboClipboard mcpotion pmetal"), and each word timed by
+  Qwen3-ForcedAligner. The official releases load, and so do MLX conversions,
+  whose quantized weights stay packed.
 
-The talker and code predictor are pmetal's own Qwen3 decoder layers, checked
-against the reference `qwen_tts` implementation: the same prompt embeddings
-and logits, and the same codes when decoding greedily.
+The decoders are pmetal's own Qwen3 layers, checked against the reference
+implementations: the same prompt embeddings and logits, the same codes and
+transcripts when decoding greedily, and the same word timings.
 
 ```rust,no_run
 use pmetal_speech::{Qwen3Tts, SpeechRequest, SpeechSampling};
@@ -31,5 +35,25 @@ let frames = tts.generate_codes(&request, &SpeechSampling::default(), 1, |_frame
 # }
 ```
 
-Licensed under MIT or Apache-2.0, at your option. The Qwen3-TTS weights are
-Apache-2.0 (Alibaba Cloud); see THIRD_PARTY_NOTICES in the repository.
+```rust,no_run
+use pmetal_speech::{Qwen3Asr, Qwen3ForcedAligner, TranscribeOptions};
+
+# fn main() -> pmetal_speech::Result<()> {
+let mut asr = Qwen3Asr::from_dir("Qwen3-ASR-1.7B".as_ref())?;
+let mut aligner = Qwen3ForcedAligner::from_dir("Qwen3-ForcedAligner-0.6B".as_ref())?;
+let audio = vec![0.0f32; 16_000]; // mono, 16 kHz
+let options = TranscribeOptions {
+    language: Some("English".into()),
+    context: Some("TurboClipboard mcpotion pmetal".into()),
+};
+let transcript = asr.transcribe(&audio, &options)?;
+for word in aligner.align(&audio, &transcript.text, transcript.language.as_deref())? {
+    println!("{:.2} {:.2} {}", word.start, word.end, word.word);
+}
+# Ok(())
+# }
+```
+
+Licensed under MIT or Apache-2.0, at your option. The Qwen3-TTS, Qwen3-ASR
+and Qwen3-ForcedAligner weights are Apache-2.0 (Alibaba Cloud); see
+THIRD_PARTY_NOTICES in the repository.
