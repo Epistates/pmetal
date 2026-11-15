@@ -1,7 +1,6 @@
 //! Text to speech: `POST /v1/audio/speech`, in OpenAI's shape.
 //!
-//! The model lives on its own thread (see
-//! [`ModelThread`](pmetal_models::model_thread::ModelThread)); a request is a
+//! The model lives on its own thread (see [`ModelThread`]); a request is a
 //! job there, and its audio comes back through a channel piece by piece. With
 //! `response_format: "pcm"` the pieces are sent as they are synthesized
 //! (16-bit little-endian mono at the model's rate, 24 kHz for Qwen3-TTS), so
