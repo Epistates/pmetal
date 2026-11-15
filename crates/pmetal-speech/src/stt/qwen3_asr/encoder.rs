@@ -152,6 +152,10 @@ impl AudioEncoder {
         debug_assert_eq!(n, audio_tokens(frames));
 
         // Windows as a batch: [windows, window, d_model], the last padded.
+        // The windows are the model's: the reference's vLLM backend attends
+        // within them. Its transformers encoder builds the same mask but
+        // never passes it to its layers, so there every frame sees the whole
+        // clip; follow the vLLM backend, not that.
         let window = c.window_tokens();
         let windows = (n + window - 1) / window;
         let tokens = ops::pad(&tokens, &[(0, windows * window - n), (0, 0)], None, None);

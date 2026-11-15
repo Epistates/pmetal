@@ -1,8 +1,8 @@
 //! Speech to text with Qwen3-ASR.
 //!
-//! Qwen3-ASR encodes the audio ([`encoder`]) and a Qwen3 language model
-//! writes the transcript after a prompt that holds the audio: the system turn
-//! carries a context (a vocabulary hint, "TurboClipboard mcpotion pmetal"),
+//! Qwen3-ASR encodes the audio, and a Qwen3 language model writes the
+//! transcript after a prompt that holds the encoding: the system turn carries
+//! a context (a vocabulary hint, "TurboClipboard mcpotion pmetal"),
 //! the user turn the audio, and the reply starts `language English<asr_text>`
 //! when the language is given (the model names it itself otherwise).
 //!
