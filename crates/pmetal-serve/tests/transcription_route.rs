@@ -216,6 +216,23 @@ async fn the_rate_travels_with_the_audio() {
     );
 }
 
+/// A compressed recording is decoded: half a second of a tone at 16 kHz,
+/// AAC in M4A, as the vocoder's tests hold it.
+#[tokio::test]
+async fn a_compressed_recording_is_decoded() {
+    let seen = Arc::new(Seen::default());
+    let router = router(&seen, false);
+    let m4a = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../pmetal-vocoder/tests/fixtures/audio/tone.m4a"
+    ))
+    .expect("fixture");
+    let response = post(&router, form(&[("model", MODEL)], Some(&m4a))).await;
+    assert_eq!(response.status(), 200);
+    let (samples, rate, _, _) = seen.last.lock().unwrap().clone().unwrap();
+    assert_eq!((samples, rate), (8_000, 16_000));
+}
+
 #[tokio::test]
 async fn text_is_the_transcript_alone() {
     let seen = Arc::new(Seen::default());

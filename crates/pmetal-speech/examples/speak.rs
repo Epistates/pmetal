@@ -8,8 +8,8 @@
 //! ```
 //!
 //! The voice is a speaker's name for a CustomVoice model, `designed` for a
-//! VoiceDesign model (with `--delivery` describing the voice), or a WAV file
-//! to clone the voice of for a Base model (with `--transcript`, what the
+//! VoiceDesign model (with `--delivery` describing the voice), or a recording
+//! (WAV, FLAC, MP3, M4A, ...) to clone the voice of for a Base model (with `--transcript`, what the
 //! recording says, the model reads the recording too).
 //!
 //! The first synthesis warms the GPU kernels up; the timed runs follow it.
@@ -27,7 +27,7 @@ use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: speak MODEL_DIR TEXT (SPEAKER | designed | REFERENCE.wav) LANGUAGE OUT.wav [--delivery D] [--transcript T] [--runs N] [--seed S] [--f32] [--json]";
+    let usage = "usage: speak MODEL_DIR TEXT (SPEAKER | designed | REFERENCE) LANGUAGE OUT.wav [--delivery D] [--transcript T] [--runs N] [--seed S] [--f32] [--json]";
     let (Some(dir), Some(text), Some(speaker), Some(language), Some(out)) = (
         args.next(),
         args.next(),
@@ -67,7 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cloned = match tts.kind() {
         TtsModelKind::Base => {
-            let wav = pmetal_vocoder::audio::read_wav(&std::fs::read(&speaker)?)?;
+            let wav = pmetal_vocoder::audio::read_audio(&std::fs::read(&speaker)?, 600.0)?;
             Some(match &transcript {
                 Some(text) => {
                     tts.clone_voice_with_transcript(&wav.mono(), wav.sample_rate, text)?

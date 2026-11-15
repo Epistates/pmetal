@@ -13,6 +13,9 @@
 //! path a line) is transcribed once, and each prints as a line of JSON:
 //! `{"file", "text", "ms", "seconds"}`, to score against references.
 //!
+//! With `--batch` and several clips, they are transcribed one at a time and
+//! then together ([`Qwen3Asr::transcribe_batch`]), and both timed.
+//!
 //! With `--json` and one or more clips, for a harness comparing
 //! implementations: `FIRST_RESULT` is printed once the first clip's cold
 //! transcription is done, then for each clip one warm-up and `--runs` timed
@@ -26,7 +29,7 @@ use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: transcribe MODEL_DIR (AUDIO.wav... | --list FILE) [--context C] [--language L] [--aligner DIR] [--runs N] [--f32] [--json]";
+    let usage = "usage: transcribe MODEL_DIR (AUDIO.wav... | --list FILE) [--context C] [--language L] [--aligner DIR] [--runs N] [--f32] [--json] [--batch]";
     let Some(dir) = args.next() else {
         return Err(usage.into());
     };
@@ -42,8 +45,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if clips.is_empty() == list.is_none() {
         return Err(usage.into());
     }
-    let (mut options, mut aligner_dir, mut runs, mut f32, mut json) =
-        (TranscribeOptions::default(), None, 5usize, false, false);
+    let (mut options, mut aligner_dir, mut runs, mut f32, mut json, mut batch) = (
+        TranscribeOptions::default(),
+        None,
+        5usize,
+        false,
+        false,
+        false,
+    );
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--json" => json = true,
@@ -52,6 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--aligner" => aligner_dir = args.next().map(PathBuf::from),
             "--runs" => runs = args.next().ok_or(usage)?.parse()?,
             "--f32" => f32 = true,
+            "--batch" => batch = true,
             _ => return Err(usage.into()),
         }
     }
@@ -123,6 +133,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    if batch {
+        let audio: Vec<Vec<f32>> = clips
+            .iter()
+            .map(|c| read_clip(c))
+            .collect::<Result<_, _>>()?;
+        let recordings: Vec<(&[f32], &TranscribeOptions)> =
+            audio.iter().map(|a| (a.as_slice(), &options)).collect();
+        // Warm up both ways.
+        let alone = audio
+            .iter()
+            .map(|a| asr.transcribe(a, &options))
+            .collect::<Result<Vec<_>, _>>()?;
+        let together = asr.transcribe_batch(&recordings)?;
+        let (mut one_ms, mut batch_ms) = (Vec::new(), Vec::new());
+        for _ in 0..runs {
+            let start = Instant::now();
+            for a in &audio {
+                asr.transcribe(a, &options)?;
+            }
+            one_ms.push(start.elapsed().as_secs_f64() * 1e3);
+            let start = Instant::now();
+            asr.transcribe_batch(&recordings)?;
+            batch_ms.push(start.elapsed().as_secs_f64() * 1e3);
+        }
+        for (clip, (one, both)) in clips.iter().zip(alone.iter().zip(&together)) {
+            let differs = if one.text == both.text {
+                String::new()
+            } else {
+                format!(" (alone: {:?})", one.text)
+            };
+            println!("{clip}: {:?}{differs}", both.text);
+        }
+        let seconds: f64 = audio.iter().map(|a| a.len() as f64 / 16_000.0).sum();
+        println!(
+            "{} clips, {seconds:.1}s of audio, median of {runs}: one at a time {:.0} ms, batched {:.0} ms",
+            clips.len(),
+            median(&mut one_ms),
+            median(&mut batch_ms)
+        );
+        return Ok(());
+    }
+
     let audio = read_clip(&clips[0])?;
     let seconds = audio.len() as f64 / 16_000.0;
     // Warm up.
@@ -143,11 +195,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             timed_ms.push(start.elapsed().as_secs_f64() * 1e3);
         }
     }
-    let median = |v: &mut Vec<f64>| {
-        v.sort_by(f64::total_cmp);
-        v.get(v.len() / 2).copied().unwrap_or_default()
-    };
-
     println!(
         "{:?} ({})",
         transcript.text,
@@ -170,7 +217,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// A WAV file as the recognizer reads it: mono, resampled to 16 kHz.
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v.get(v.len() / 2).copied().unwrap_or_default()
+}
+
+/// A recording as the recognizer reads it: mono, resampled to 16 kHz.
 fn read_clip(path: &str) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
-    Ok(pmetal_speech::stt::clip_from_wav(&std::fs::read(path)?)?)
+    Ok(pmetal_speech::stt::clip_from_bytes(
+        &std::fs::read(path)?,
+        f64::INFINITY,
+    )?)
 }

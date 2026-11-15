@@ -6,9 +6,11 @@
 //! - the BigVGAN mel front end ([`MelFrontEnd`])
 //! - windowed-sinc sample-rate conversion ([`Resampler`])
 //! - the constant-Q transform ([`Cqt`])
-//! - RIFF/WAVE reading and writing ([`read_wav`], [`write_wav_pcm16`])
+//! - RIFF/WAVE reading and writing ([`read_wav`], [`write_wav_pcm16`]), and
+//!   reading the other formats macOS decodes ([`read_audio`])
 
 mod cqt;
+mod decode;
 mod mel;
 mod pcm;
 mod resample;
@@ -16,6 +18,7 @@ mod stft;
 mod wav;
 
 pub use cqt::*;
+pub use decode::*;
 pub use mel::*;
 pub use pcm::*;
 pub use resample::*;

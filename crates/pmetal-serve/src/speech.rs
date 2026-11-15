@@ -30,6 +30,10 @@ use tokio::sync::mpsc;
 /// The longest `input`, in characters (OpenAI's limit).
 pub const MAX_INPUT_CHARS: usize = 4096;
 
+/// The longest recording a voice is cloned from, in seconds; a few seconds
+/// are enough.
+const MAX_RECORDING_SECONDS: f64 = 600.0;
+
 /// Audio pieces in flight between the model thread and the client.
 const PIECES_IN_FLIGHT: usize = 16;
 
@@ -93,7 +97,7 @@ impl Qwen3Voices {
         for (name, path) in recordings {
             let bytes = std::fs::read(path)
                 .map_err(|e| anyhow::anyhow!("voice `{name}`: {}: {e}", path.display()))?;
-            let wav = pmetal_vocoder::audio::read_wav(&bytes)
+            let wav = pmetal_vocoder::audio::read_audio(&bytes, MAX_RECORDING_SECONDS)
                 .map_err(|e| anyhow::anyhow!("voice `{name}`: {}: {e}", path.display()))?;
             let transcript = std::fs::read_to_string(path.with_extension("txt")).ok();
             let voice = match transcript.as_deref().map(str::trim) {

@@ -161,6 +161,50 @@ fn greedy_continuation_matches_reference() {
     }
 }
 
+/// Prompts of different lengths decode together as each decodes alone:
+/// the reference's continuations, a shorter prompt padded on the left.
+#[test]
+fn a_batch_decodes_as_its_rows_do_alone() {
+    let (mut model, fx, cases) = load();
+    let encoded = model.encode(&fx.array("features")).expect("encode");
+    assert!(
+        cases
+            .windows(2)
+            .any(|w| w[0].input_ids.len() != w[1].input_ids.len()),
+        "the cases' prompts differ in length, so a row is padded"
+    );
+    let expected: Vec<Vec<u32>> = (0..cases.len())
+        .map(|i| {
+            fx.values(&format!("case{i}.generated"))
+                .iter()
+                .map(|&t| t as u32)
+                .collect()
+        })
+        .collect();
+    // The rows in both orders, and one row cut short.
+    let mut prompts: Vec<super::BatchPrompt> = cases
+        .iter()
+        .chain(cases.iter().rev())
+        .map(|case| super::BatchPrompt {
+            ids: case.input_ids.clone(),
+            audio: encoded.clone(),
+            max_new: 10,
+        })
+        .collect();
+    prompts[0].max_new = 3;
+    let got = model.generate_batch(&prompts, &[241]).expect("generate");
+    let n = cases.len();
+    for (row, tokens) in got.iter().enumerate() {
+        let case = if row < n { row } else { 2 * n - 1 - row };
+        let want = if row == 0 {
+            &expected[case][..expected[case].len().min(3)]
+        } else {
+            &expected[case][..]
+        };
+        assert_eq!(tokens, want, "row {row} (case {case})");
+    }
+}
+
 #[test]
 fn an_mlx_conversion_loads_as_the_release_does() {
     // No `thinker.` prefix, and convolutions already `[out, kh, kw, in]`.

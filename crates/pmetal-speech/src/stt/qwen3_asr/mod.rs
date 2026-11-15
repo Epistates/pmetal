@@ -30,7 +30,7 @@ use crate::error::{Result, SpeechError};
 use model::Qwen3AsrWeights;
 use pmetal_data::Tokenizer;
 use pmetal_models::loader::load_weights;
-use pmetal_runtime::compat::{Array, Dtype};
+use pmetal_runtime::compat::{Array, Dtype, ops};
 use std::path::Path;
 
 /// The marker between the language the model names and the transcript.
@@ -93,6 +93,15 @@ pub struct Transcription {
     pub language: Option<String>,
 }
 
+/// One row of [`AsrModel::generate_batch`]: a prompt, the audio its
+/// placeholders take, and how many tokens it may run to.
+#[derive(Clone)]
+pub(crate) struct BatchPrompt {
+    pub(crate) ids: Vec<u32>,
+    pub(crate) audio: Array,
+    pub(crate) max_new: usize,
+}
+
 /// The encoder and language model with their weights: token ids out of
 /// features and a prompt.
 pub(crate) struct AsrModel {
@@ -131,7 +140,7 @@ impl AsrModel {
         let thinker = &mut self.weights.thinker;
         let embeds = thinker.prompt_embeds(ids, audio_token, audio)?;
         let mut cache = thinker.new_cache(&self.config, ids.len(), self.dtype);
-        let hidden = thinker.hidden(&embeds, &mut cache)?;
+        let hidden = thinker.hidden(&embeds, &mut cache, None, None)?;
         Ok(thinker.logits(&hidden))
     }
 
@@ -148,14 +157,14 @@ impl AsrModel {
         let thinker = &mut self.weights.thinker;
         let embeds = thinker.prompt_embeds(ids, audio_token, audio)?;
         let mut cache = thinker.new_cache(&self.config, ids.len() + max_new + 1, self.dtype);
-        let mut token = thinker.step(&embeds, &mut cache)?.argmax(-1);
+        let mut token = thinker.step(&embeds, &mut cache, None)?.argmax(-1);
         token.async_eval_ref();
         let mut tokens = Vec::new();
         for _ in 0..max_new {
             // The next step, queued on this token before it is read back, so
             // the GPU never waits on the host between steps.
             let next = thinker
-                .step(&thinker.embed_token(&token), &mut cache)?
+                .step(&thinker.embed_token(&token), &mut cache, None)?
                 .argmax(-1);
             next.async_eval_ref();
             let id = token.item_u32();
@@ -166,6 +175,103 @@ impl AsrModel {
             token = next;
         }
         Ok(tokens)
+    }
+
+    /// Greedy tokens for several prompts at once, each up to its `max_new`
+    /// or a token of `stop`. Each prompt is filled alone, its positions
+    /// shifted so that every prompt ends where the longest does; then the
+    /// rows decode together, each row's padding masked. RoPE is relative, so
+    /// the shift changes nothing: a row decodes as it would alone.
+    pub(crate) fn generate_batch(
+        &mut self,
+        prompts: &[BatchPrompt],
+        stop: &[u32],
+    ) -> Result<Vec<Vec<u32>>> {
+        let rows = prompts.len();
+        let len = prompts.iter().map(|p| p.ids.len()).max().unwrap_or(0);
+        let steps = prompts.iter().map(|p| p.max_new).max().unwrap_or(0);
+        if rows == 0 || steps == 0 {
+            return Ok(vec![Vec::new(); rows]);
+        }
+        let audio_token = self.config.thinker_config.audio_token_id;
+        let layers = self.config.decoder().num_hidden_layers as usize;
+        let (dtype, config) = (self.dtype, &self.config);
+        let thinker = &mut self.weights.thinker;
+
+        // Each row alone, shifted to end at `len`; its keys and values padded
+        // on the left to `len`.
+        let mut keys: Vec<Vec<Array>> = (0..layers).map(|_| Vec::with_capacity(rows)).collect();
+        let mut values: Vec<Vec<Array>> = (0..layers).map(|_| Vec::with_capacity(rows)).collect();
+        let mut first = Vec::with_capacity(rows);
+        for prompt in prompts {
+            let pad = (len - prompt.ids.len()) as i32;
+            let embeds = thinker.prompt_embeds(&prompt.ids, audio_token, &prompt.audio)?;
+            let positions = ops::arange_from(pad, len as i32);
+            let mut cache = thinker.new_cache(config, prompt.ids.len(), dtype);
+            let hidden = thinker.hidden(&embeds, &mut cache, Some(&positions), None)?;
+            first.push(thinker.last_logits(&hidden));
+            for layer in 0..layers {
+                let (k, v) = cache.get(layer).ok_or_else(|| {
+                    SpeechError::Request(format!("layer {layer} kept nothing of the prompt"))
+                })?;
+                let padded = |x: &Array| {
+                    let zeros = ops::zeros(&[1, x.dim(1), pad, x.dim(3)], x.dtype());
+                    ops::concatenate_axis(&[&zeros, x], 2)
+                };
+                keys[layer].push(padded(&k));
+                values[layer].push(padded(&v));
+            }
+        }
+        let mut cache = thinker.new_cache(config, len + steps + 1, dtype);
+        for layer in 0..layers {
+            let k: Vec<&Array> = keys[layer].iter().collect();
+            let v: Vec<&Array> = values[layer].iter().collect();
+            cache.update_and_fetch(
+                layer,
+                &ops::concatenate_axis(&k, 0),
+                &ops::concatenate_axis(&v, 0),
+            )?;
+        }
+        drop((keys, values));
+
+        // A row's padding, masked for every step: `[rows, 1, 1, capacity]`.
+        let capacity = len + steps + 1;
+        let mut mask = vec![0f32; rows * capacity];
+        for (row, prompt) in prompts.iter().enumerate() {
+            mask[row * capacity..row * capacity + len - prompt.ids.len()].fill(f32::MIN);
+        }
+        let mask =
+            Array::from_f32_slice(&mask, &[rows as i32, 1, 1, capacity as i32]).as_dtype(dtype);
+
+        let first: Vec<&Array> = first.iter().collect();
+        let mut token = ops::concatenate_axis(&first, 0).argmax(-1);
+        token.async_eval_ref();
+        let mut out = vec![Vec::new(); rows];
+        let mut done = vec![false; rows];
+        for step in 0..steps {
+            let width = (len + step + 1) as i32;
+            let mask = mask.slice(&[0, 0, 0, 0], &[rows as i32, 1, 1, width]);
+            let next = thinker
+                .step(&thinker.embed_token(&token), &mut cache, Some(&mask))?
+                .argmax(-1);
+            next.async_eval_ref();
+            let ids = token.as_dtype(Dtype::Uint32);
+            for (row, &id) in ids.as_slice::<u32>().iter().enumerate() {
+                if done[row] {
+                    continue;
+                }
+                if stop.contains(&id) || out[row].len() >= prompts[row].max_new {
+                    done[row] = true;
+                } else {
+                    out[row].push(id);
+                }
+            }
+            if done.iter().all(|&d| d) {
+                break;
+            }
+            token = next;
+        }
+        Ok(out)
     }
 }
 
@@ -231,6 +337,10 @@ fn stop_tokens(dir: &Path, tokenizer: &Tokenizer) -> Vec<u32> {
 }
 
 impl Qwen3Asr {
+    /// The most chunks [`transcribe_batch`](Self::transcribe_batch) decodes at
+    /// once, as the reference batches them.
+    pub const MAX_BATCH: usize = 32;
+
     /// Load a release from its directory: `config.json`, the weights (the
     /// official release's or an MLX conversion's) and the tokenizer.
     pub fn from_dir(dir: &Path) -> Result<Self> {
@@ -368,11 +478,24 @@ impl Qwen3Asr {
         context: Option<&str>,
         language: Option<&str>,
     ) -> Result<Transcription> {
+        let Some(prompt) = self.chunk_prompt(audio, context, language)? else {
+            return Ok(silent(language));
+        };
+        let tokens = self
+            .model
+            .generate(&prompt.ids, &prompt.audio, prompt.max_new, &self.stop)?;
+        self.chunk_transcript(&tokens, language)
+    }
+
+    /// A chunk's prompt, or `None` for a chunk too short to hold speech.
+    fn chunk_prompt(
+        &mut self,
+        audio: &[f32],
+        context: Option<&str>,
+        language: Option<&str>,
+    ) -> Result<Option<BatchPrompt>> {
         if audio.len() < SAMPLE_RATE as usize / 100 {
-            return Ok(Transcription {
-                text: String::new(),
-                language: language.map(str::to_owned),
-            });
+            return Ok(None);
         }
         let waveform = Array::from_f32_slice(audio, &[audio.len() as i32]);
         let features = self.front_end.features(&waveform)?;
@@ -386,10 +509,16 @@ impl Qwen3Asr {
         if let Some(language) = language {
             prompt.push_str(&format!("language {language}{TEXT_MARKER}"));
         }
-        let ids = self.tokenizer.encode(&prompt)?;
-        // A transcript runs well under 20 tokens a second.
-        let max_new = 32 + audio.len() / (SAMPLE_RATE as usize / 20);
-        let tokens = self.model.generate(&ids, &encoded, max_new, &self.stop)?;
+        Ok(Some(BatchPrompt {
+            ids: self.tokenizer.encode(&prompt)?,
+            audio: encoded,
+            // A transcript runs well under 20 tokens a second.
+            max_new: 32 + audio.len() / (SAMPLE_RATE as usize / 20),
+        }))
+    }
+
+    /// The transcript of a chunk's generated `tokens`.
+    fn chunk_transcript(&self, tokens: &[u32], language: Option<&str>) -> Result<Transcription> {
         let text = |tokens: &[u32]| -> Result<String> {
             Ok(repetition::fix_repetitions(
                 self.tokenizer.decode(tokens)?.trim(),
@@ -397,7 +526,7 @@ impl Qwen3Asr {
         };
         if let Some(language) = language {
             return Ok(Transcription {
-                text: text(&tokens)?,
+                text: text(tokens)?,
                 language: Some(language.to_owned()),
             });
         }
@@ -406,7 +535,7 @@ impl Qwen3Asr {
         let marker = self.tokenizer.inner().token_to_id(TEXT_MARKER);
         let Some(at) = marker.and_then(|m| tokens.iter().position(|&t| t == m)) else {
             return Ok(Transcription {
-                text: text(&tokens)?,
+                text: text(tokens)?,
                 language: None,
             });
         };
@@ -419,6 +548,80 @@ impl Qwen3Asr {
                 .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("none"))
                 .map(str::to_owned),
         })
+    }
+
+    /// Transcribe several recordings at once, as [`transcribe`](Self::transcribe)
+    /// transcribes each: their chunks decode together, up to
+    /// [`MAX_BATCH`](Self::MAX_BATCH) at a time. Decoding reads the model's weights once a
+    /// step for every row, so a batch takes little longer than its longest
+    /// recording alone.
+    pub fn transcribe_batch(
+        &mut self,
+        recordings: &[(&[f32], &TranscribeOptions)],
+    ) -> Result<Vec<Transcription>> {
+        // Every chunk of every recording, in order.
+        let mut chunks_of = Vec::with_capacity(recordings.len());
+        let mut pending = Vec::new(); // (recording, chunk, prompt)
+        for (index, (audio, options)) in recordings.iter().enumerate() {
+            let language = options
+                .language
+                .as_deref()
+                .map(|asked| self.language(asked))
+                .transpose()?;
+            let audio = chunks::normalized(audio);
+            let rate = SAMPLE_RATE as usize;
+            let ranges = chunks::split(&audio, rate, chunks::MAX_CHUNK_SECONDS);
+            let split = ranges.len() > 1;
+            let mut results = Vec::with_capacity(ranges.len());
+            for range in ranges {
+                let samples = chunks::chunk_samples(&audio, range, rate, split);
+                match self.chunk_prompt(
+                    &samples,
+                    options.context.as_deref(),
+                    language.as_deref(),
+                )? {
+                    Some(prompt) => {
+                        pending.push((index, results.len(), prompt));
+                        results.push(None);
+                    }
+                    None => results.push(Some(silent(language.as_deref()))),
+                }
+            }
+            chunks_of.push((results, language));
+        }
+        while !pending.is_empty() {
+            let batch: Vec<_> = pending
+                .drain(..pending.len().min(Self::MAX_BATCH))
+                .collect();
+            let prompts: Vec<BatchPrompt> = batch.iter().map(|(_, _, p)| p.clone()).collect();
+            let tokens = self.model.generate_batch(&prompts, &self.stop)?;
+            for ((index, chunk, _), tokens) in batch.iter().zip(tokens) {
+                let language = chunks_of[*index].1.clone();
+                let transcript = self.chunk_transcript(&tokens, language.as_deref())?;
+                chunks_of[*index].0[*chunk] = Some(transcript);
+            }
+        }
+        Ok(chunks_of
+            .into_iter()
+            .map(|(results, _)| {
+                let results: Vec<Transcription> = results.into_iter().flatten().collect();
+                let texts: Vec<String> = results.iter().map(|t| t.text.clone()).collect();
+                let languages: Vec<Option<String>> =
+                    results.into_iter().map(|t| t.language).collect();
+                Transcription {
+                    text: chunks::join(&texts),
+                    language: chunks::merge_languages(&languages),
+                }
+            })
+            .collect())
+    }
+}
+
+/// The transcript of a chunk too short to hold speech.
+fn silent(language: Option<&str>) -> Transcription {
+    Transcription {
+        text: String::new(),
+        language: language.map(str::to_owned),
     }
 }
 

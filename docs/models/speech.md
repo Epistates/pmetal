@@ -39,7 +39,7 @@ Each feature of the reference below is marked **Matched**, **Missing** (not yet 
 | Audio returned when the whole clip is done | Different | PMetal streams the audio as it is synthesized; the first piece comes after two 80 ms frames |
 | Randomness from the process's global generator | Different | Each request carries its own seed: the same seed reads the line the same way, whatever ran before |
 | A reference recording as samples or a WAV file | Matched | |
-| A reference recording in a compressed format (FLAC, MP3, M4A) | Missing | |
+| A reference recording in a compressed format (FLAC, MP3, M4A, Opus in Ogg, AIFF, CAF) | Matched | Decoded by macOS; WebM and Vorbis, which it does not decode, are refused |
 | A reference recording fetched from a URL, or sent as base64 | Different | The caller fetches it; a server that fetched URLs it was handed could be pointed at the network behind it |
 | Fine-tuning a Base model on one speaker | Missing | |
 
@@ -64,10 +64,10 @@ Each feature of the reference below is marked **Matched**, **Missing** (not yet 
 | A given transcript aligned on its own | Matched | `Qwen3ForcedAligner::align` |
 | The encoder attending within 8 s windows | Different | As the reference's vLLM backend does; its transformers encoder builds that window but never applies it |
 | The tokenizer's word splitting | Different | The release's own; the reference passes `fix_mistral_regex=True`, which with recent `transformers` swaps in a pattern that splits CamelCase words such as product names |
-| Many recordings in one batch | Missing | |
+| Many recordings in one batch | Matched | `Qwen3Asr::transcribe_batch`, up to 32 chunks at once as the reference batches them; each transcript is the one it gets alone |
 | Streaming transcription (vLLM backend) | Missing | |
 | Audio as samples or a WAV file | Matched | |
-| Audio in a compressed format (FLAC, MP3, M4A) | Missing | |
+| Audio in a compressed format (FLAC, MP3, M4A, Opus in Ogg, AIFF, CAF) | Matched | Decoded by macOS; WebM and Vorbis, which it does not decode, are refused |
 | Audio fetched from a URL, or sent as base64 | Different | The caller fetches it; a server that fetched URLs it was handed could be pointed at the network behind it |
 | Fine-tuning | Missing | |
 

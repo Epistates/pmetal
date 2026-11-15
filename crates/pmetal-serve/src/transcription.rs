@@ -27,6 +27,9 @@ use tokio::sync::oneshot;
 
 /// The largest upload, in bytes (OpenAI's limit).
 pub const MAX_FILE_BYTES: usize = 25 * 1024 * 1024;
+/// The longest recording the route decodes, in seconds: a small compressed
+/// file may hold hours, and decoded audio takes far more memory than the file.
+pub const MAX_AUDIO_SECONDS: f64 = 2.0 * 3600.0;
 
 /// A speech-to-text model as the route drives it: Qwen3-ASR with an optional
 /// Qwen3-ForcedAligner, or a stand-in in tests.
@@ -325,10 +328,12 @@ fn validate(engine: &TranscriptionEngine, form: Form) -> ServeResult<(Format, Tr
     let file = form
         .file
         .ok_or_else(|| ServeError::invalid("file", "the form has no `file`"))?;
-    let wav = pmetal_vocoder::audio::read_wav(&file).map_err(|e| {
+    let wav = pmetal_vocoder::audio::read_audio(&file, MAX_AUDIO_SECONDS).map_err(|e| {
         ServeError::invalid(
             "file",
-            format!("`file` is not a WAV file this server reads ({e}); send PCM or float WAV"),
+            format!(
+                "`file` is not audio this server reads ({e}); send WAV, FLAC, MP3, M4A, Opus in Ogg, AIFF or CAF"
+            ),
         )
     })?;
     if wav.frames() == 0 {

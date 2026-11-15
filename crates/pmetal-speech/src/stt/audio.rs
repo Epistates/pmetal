@@ -3,7 +3,7 @@
 use super::features::SAMPLE_RATE;
 use crate::error::{Result, SpeechError};
 use pmetal_runtime::compat::{Array, Dtype};
-use pmetal_vocoder::audio::{Resampler, read_wav};
+use pmetal_vocoder::audio::{Resampler, read_audio};
 
 /// Mono `samples` at `rate` Hz, resampled to the recognizer's 16 kHz by
 /// band-limited windowed-sinc interpolation (as torchaudio resamples).
@@ -21,16 +21,18 @@ pub fn to_model_rate(samples: &[f32], rate: u32) -> Result<Vec<f32>> {
         .to_vec())
 }
 
-/// A WAV file (PCM or float, any rate, any number of channels) as the
-/// recognizer reads it: its channels averaged, at 16 kHz.
-pub fn clip_from_wav(bytes: &[u8]) -> Result<Vec<f32>> {
-    let wav = read_wav(bytes)?;
+/// A recording in any format macOS reads (WAV, AIFF, CAF, FLAC, MP3, AAC
+/// or ALAC in M4A; any rate, any number of channels) as the recognizer
+/// reads it: its channels averaged, at 16 kHz. A recording longer than
+/// `max_seconds` is refused before it is all decoded.
+pub fn clip_from_bytes(bytes: &[u8], max_seconds: f64) -> Result<Vec<f32>> {
+    let wav = read_audio(bytes, max_seconds)?;
     to_model_rate(&wav.mono(), wav.sample_rate)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{clip_from_wav, to_model_rate};
+    use super::{clip_from_bytes, to_model_rate};
 
     /// A 440 Hz tone at `rate` Hz, a second long.
     fn tone(rate: u32) -> Vec<f32> {
@@ -87,7 +89,7 @@ mod tests {
         for sample in interleaved {
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
-        let clip = clip_from_wav(&bytes).expect("decode");
+        let clip = clip_from_bytes(&bytes, 60.0).expect("decode");
         assert_eq!(clip.len(), 16_000);
         let peak = clip[400..15_600].iter().fold(0.0f32, |m, s| m.max(s.abs()));
         // Half the left channel's 0.5 amplitude.

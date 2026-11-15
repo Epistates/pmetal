@@ -164,6 +164,11 @@ objc2-metal = { version = "0.3", features = [
     "MTLComputeCommandEncoder", "MTLComputePipeline", "MTLLibrary",
     "MTLBuffer", "MTLResource", "MTLBlitCommandEncoder",
 ] }
+# Decoding compressed audio (FLAC, MP3, AAC/ALAC) with macOS's AudioToolbox (pmetal-vocoder)
+objc2-audio-toolbox = { version = "0.3", default-features = false, features = [
+    "std", "AudioFile", "ExtendedAudioFile", "objc2-core-audio-types",
+] }
+objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
 dispatch2 = "0.3"
 
 # Utilities

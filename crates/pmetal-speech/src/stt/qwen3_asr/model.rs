@@ -194,36 +194,59 @@ impl Thinker {
         )
     }
 
-    /// Run `embeds` (`[1, n, hidden]`) after what `cache` holds; the normed
-    /// hidden states `[1, n, hidden]`.
-    pub(crate) fn hidden(&mut self, embeds: &Array, cache: &mut KVCache) -> Result<Array> {
+    /// Run `embeds` (`[b, n, hidden]`) after what `cache` holds, at RoPE
+    /// `positions` (`[n]`; by default those after the cache's) under an
+    /// additive `mask` (by default causal); the normed hidden states
+    /// `[b, n, hidden]`.
+    pub(crate) fn hidden(
+        &mut self,
+        embeds: &Array,
+        cache: &mut KVCache,
+        positions: Option<&Array>,
+        mask: Option<&Array>,
+    ) -> Result<Array> {
         let mut h = embeds.clone();
         for (i, layer) in self.model.layers.iter_mut().enumerate() {
-            h = layer.forward(&h, None, Some((cache, i)), None)?;
+            h = layer.forward(&h, mask, Some((cache, i)), positions)?;
         }
         Ok(self.model.norm.forward(&h))
     }
 
-    /// The head's output for hidden states `[1, n, hidden]`: `[n, head]`.
-    pub(crate) fn logits(&self, hidden: &Array) -> Array {
-        let n = hidden.dim(1);
-        let logits = match &self.lm_head {
+    fn head(&self, hidden: &Array) -> Array {
+        match &self.lm_head {
             Some(head) => head.forward(hidden),
             None => self.model.embed_tokens.as_linear(hidden),
-        };
-        logits.reshape(&[n, -1])
+        }
     }
 
-    /// The logits of the last position of `embeds`, run after what `cache`
-    /// holds: `[1, head]`.
-    pub(crate) fn step(&mut self, embeds: &Array, cache: &mut KVCache) -> Result<Array> {
-        let h = self.hidden(embeds, cache)?;
-        let n = h.dim(1);
-        Ok(self.logits(&h.slice(&[0, n - 1, 0], &[1, n, h.dim(2)])))
+    /// The head's output for hidden states `[1, n, hidden]`: `[n, head]`.
+    pub(crate) fn logits(&self, hidden: &Array) -> Array {
+        self.head(hidden).reshape(&[hidden.dim(1), -1])
     }
 
-    /// The embedding of one generated token held on the GPU: `[1, 1, hidden]`.
-    pub(crate) fn embed_token(&self, token: &Array) -> Array {
-        self.model.embed_tokens.forward(&token.reshape(&[1, 1]))
+    /// The head's output for each row's last position of `hidden`
+    /// (`[b, n, hidden]`): `[b, head]`.
+    pub(crate) fn last_logits(&self, hidden: &Array) -> Array {
+        let (b, n, d) = (hidden.dim(0), hidden.dim(1), hidden.dim(2));
+        self.head(&hidden.slice(&[0, n - 1, 0], &[b, n, d]))
+            .reshape(&[b, -1])
+    }
+
+    /// The logits of each row's last position of `embeds`, run after what
+    /// `cache` holds under `mask` (by default causal): `[b, head]`.
+    pub(crate) fn step(
+        &mut self,
+        embeds: &Array,
+        cache: &mut KVCache,
+        mask: Option<&Array>,
+    ) -> Result<Array> {
+        let h = self.hidden(embeds, cache, None, mask)?;
+        Ok(self.last_logits(&h))
+    }
+
+    /// The embeddings of generated tokens held on the GPU, one a row
+    /// (`[b]`): `[b, 1, hidden]`.
+    pub(crate) fn embed_token(&self, tokens: &Array) -> Array {
+        self.model.embed_tokens.forward(&tokens.reshape(&[-1, 1]))
     }
 }

@@ -20,7 +20,7 @@ The server listens as soon as it starts and loads its models behind it. `/health
 |--------|---------|-------------|
 | `-m`, `--model` | none | The language model: a model ID or local path; a `.gguf` file serves with its tokenizer read from the file (see [GGUF Checkpoints](/models/supported/#gguf-checkpoints)). May be left out when `--tts-model` or `--stt-model` is given |
 | `--tts-model` | none | A Qwen3-TTS model to serve on `/v1/audio/speech` (see [Text to speech](#text-to-speech)), beside the language model or alone |
-| `--tts-voice` | none | A voice for a Qwen3-TTS Base model to clone at load, as `NAME=RECORDING.wav`; repeat for several. A transcript beside the recording (`RECORDING.txt`) is read with it |
+| `--tts-voice` | none | A voice for a Qwen3-TTS Base model to clone at load, as `NAME=RECORDING.wav` (or FLAC, MP3, M4A and the other formats the transcription route reads); repeat for several. A transcript beside the recording (`RECORDING.txt`) is read with it |
 | `--stt-model` | none | A Qwen3-ASR model to serve on `/v1/audio/transcriptions` (see [Speech to text](#speech-to-text)), beside the other models or alone |
 | `--stt-aligner` | none | A Qwen3-ForcedAligner model, which times each word of a transcript (`timestamp_granularities[]=word`); needs `--stt-model` |
 | `-p`, `--port` | `8080` | Port to listen on |
@@ -431,7 +431,7 @@ With `--stt-model`, `POST /v1/audio/transcriptions` transcribes a recording sent
 
 | Field | Meaning |
 |-------|---------|
-| `file` | the recording: a WAV file (8-, 16-, 24- or 32-bit integer or 32-bit float samples) at any rate and with any number of channels, up to 25 MB; the channels are averaged and the audio resampled to the model's 16 kHz |
+| `file` | the recording, up to 25 MB and 2 hours: WAV (8-, 16-, 24- or 32-bit integer or 32-bit float samples), FLAC, MP3, AAC or ALAC in M4A or MP4, Opus in Ogg, AIFF or CAF, as macOS decodes them, at any rate and with any number of channels; the channels are averaged and the audio resampled to the model's 16 kHz |
 | `model` | the transcription model's id, as `/v1/models` lists it |
 | `prompt` | words the recording is likely to hold, as plain words: `"TurboClipboard mcpotion pmetal"`; product names, people and jargon come out spelled as given more often |
 | `language` | the language spoken, as an ISO 639 code (`en`) or by name (`English`); left out, the model tells it |
@@ -456,8 +456,8 @@ morphemes (`졸업` `했` `다`); the reference returns a word's stem and ending
 80 ms of each other.
 
 Segment timestamps, `srt` and `vtt`, `stream` and a `temperature` other than 0 are refused by
-name: the transcript is decoded greedily and sent whole. Other audio formats (`mp3`, `m4a`,
-`webm`) are refused too; send WAV.
+name: the transcript is decoded greedily and sent whole. WebM and Vorbis, which macOS does not
+decode, are refused too.
 
 ```bash
 curl -s http://127.0.0.1:8080/v1/audio/transcriptions \
