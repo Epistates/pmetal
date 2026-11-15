@@ -43,7 +43,8 @@ impl Transcriber for StandIn {
         audio: &[f32],
         sample_rate: u32,
         options: &TranscribeOptions,
-    ) -> pmetal_speech::Result<Transcription> {
+        words: bool,
+    ) -> pmetal_speech::Result<(Transcription, Option<Vec<WordTiming>>)> {
         *self.seen.last.lock().unwrap() = Some((
             audio.len(),
             sample_rate,
@@ -55,32 +56,30 @@ impl Transcriber for StandIn {
                 "language `klingon` is not one of this model's".into(),
             ));
         }
-        Ok(Transcription {
+        let transcription = Transcription {
             text: "Hello, world.".into(),
             language: Some(options.language.clone().unwrap_or_else(|| "English".into())),
-        })
-    }
-
-    fn align(
-        &mut self,
-        _audio: &[f32],
-        _sample_rate: u32,
-        text: &str,
-        language: Option<&str>,
-    ) -> pmetal_speech::Result<Vec<WordTiming>> {
-        *self.seen.aligned.lock().unwrap() = Some((text.to_owned(), language.map(str::to_owned)));
-        Ok(vec![
-            WordTiming {
-                word: "Hello".into(),
-                start: 0.0,
-                end: 0.5,
-            },
-            WordTiming {
-                word: "world".into(),
-                start: 0.5,
-                end: 1.0,
-            },
-        ])
+        };
+        if !words {
+            return Ok((transcription, None));
+        }
+        *self.seen.aligned.lock().unwrap() =
+            Some((transcription.text.clone(), transcription.language.clone()));
+        Ok((
+            transcription,
+            Some(vec![
+                WordTiming {
+                    word: "Hello".into(),
+                    start: 0.0,
+                    end: 0.5,
+                },
+                WordTiming {
+                    word: "world".into(),
+                    start: 0.5,
+                    end: 1.0,
+                },
+            ]),
+        ))
     }
 }
 
@@ -268,7 +267,7 @@ async fn verbose_json_times_words_with_an_aligner() {
             {"word": "world", "start": 0.5, "end": 1.0},
         ])
     );
-    // The aligner times the transcript in the language the model named.
+    // The words are timed in the transcript's language.
     assert_eq!(
         seen.aligned.lock().unwrap().clone().unwrap(),
         ("Hello, world.".into(), Some("English".into()))

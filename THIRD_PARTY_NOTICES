@@ -351,9 +351,11 @@ PMetal.
 pmetal-speech's `stt::qwen3_asr` module reimplements Qwen3-ASR's audio
 encoder (`Qwen3ASRAudioEncoder`: its chunked convolutional front end,
 sinusoidal positions and windowed attention) and the thinker that reads it,
-the transcription prompt, and the forced aligner's recipe (the transcript's
-word splitting, its `<timestamp>` prompt, and `fix_timestamp`'s repair of
-times that run backwards). Each checks its output against the reference
+the transcription prompt, the splitting of a long recording at its quietest
+moments, the clean-up of a transcript that falls into a loop
+(`detect_and_fix_repetitions`), and the forced aligner's recipe (the
+transcript's word splitting, its `<timestamp>` prompt, and `fix_timestamp`'s
+repair of times that run backwards). Each checks its output against the reference
 code's. The test fixtures qwen3_asr.safetensors and
 qwen3_forced_aligner.safetensors hold values computed by the reference code
 from seeded random weights.

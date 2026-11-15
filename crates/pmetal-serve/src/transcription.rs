@@ -31,23 +31,17 @@ pub const MAX_FILE_BYTES: usize = 25 * 1024 * 1024;
 /// A speech-to-text model as the route drives it: Qwen3-ASR with an optional
 /// Qwen3-ForcedAligner, or a stand-in in tests.
 pub trait Transcriber: 'static {
-    /// Whether [`align`](Self::align) can time words.
+    /// Whether words can be timed.
     fn aligns(&self) -> bool;
-    /// Transcribe mono `audio` at `sample_rate` Hz.
+    /// Transcribe mono `audio` at `sample_rate` Hz, and time its words when
+    /// `words` is set (and [`aligns`](Self::aligns)).
     fn transcribe(
         &mut self,
         audio: &[f32],
         sample_rate: u32,
         options: &TranscribeOptions,
-    ) -> pmetal_speech::Result<Transcription>;
-    /// Time each word of `text`, spoken in mono `audio` at `sample_rate` Hz.
-    fn align(
-        &mut self,
-        audio: &[f32],
-        sample_rate: u32,
-        text: &str,
-        language: Option<&str>,
-    ) -> pmetal_speech::Result<Vec<WordTiming>>;
+        words: bool,
+    ) -> pmetal_speech::Result<(Transcription, Option<Vec<WordTiming>>)>;
 }
 
 /// Qwen3-ASR, and the Qwen3-ForcedAligner that times its words when one is
@@ -69,25 +63,19 @@ impl Transcriber for Qwen3Transcriber {
         audio: &[f32],
         sample_rate: u32,
         options: &TranscribeOptions,
-    ) -> pmetal_speech::Result<Transcription> {
+        words: bool,
+    ) -> pmetal_speech::Result<(Transcription, Option<Vec<WordTiming>>)> {
         let audio = pmetal_speech::stt::to_model_rate(audio, sample_rate)?;
-        self.asr.transcribe(&audio, options)
-    }
-
-    fn align(
-        &mut self,
-        audio: &[f32],
-        sample_rate: u32,
-        text: &str,
-        language: Option<&str>,
-    ) -> pmetal_speech::Result<Vec<WordTiming>> {
-        let Some(aligner) = self.aligner.as_mut() else {
-            return Err(pmetal_speech::SpeechError::Request(
+        match (words, self.aligner.as_mut()) {
+            (true, Some(aligner)) => {
+                let (transcription, words) = self.asr.transcribe_timed(aligner, &audio, options)?;
+                Ok((transcription, Some(words)))
+            }
+            (true, None) => Err(pmetal_speech::SpeechError::Request(
                 "this server serves no forced aligner".into(),
-            ));
-        };
-        let audio = pmetal_speech::stt::to_model_rate(audio, sample_rate)?;
-        aligner.align(&audio, text, language)
+            )),
+            (false, _) => Ok((self.asr.transcribe(&audio, options)?, None)),
+        }
     }
 }
 
@@ -156,9 +144,9 @@ impl TranscriptionEngine {
                 language: Some("en".into()),
                 context: None,
             };
-            transcriber.transcribe(&second, 16_000, &options)?;
-            if transcriber.aligns() {
-                transcriber.align(&second, 16_000, "ready", Some("English"))?;
+            transcriber.transcribe(&second, 16_000, &options, false)?;
+            if let Some(aligner) = transcriber.aligner.as_mut() {
+                aligner.align(&second, "ready", Some("English"))?;
             }
             Ok(Box::new(transcriber) as Box<dyn Transcriber>)
         })
@@ -185,21 +173,10 @@ impl TranscriptionEngine {
         self.model
             .submit(move |model| {
                 let result = model
-                    .transcribe(&job.audio, job.sample_rate, &job.options)
-                    .and_then(|transcription| {
-                        let words = match job.words {
-                            true => Some(model.align(
-                                &job.audio,
-                                job.sample_rate,
-                                &transcription.text,
-                                transcription.language.as_deref(),
-                            )?),
-                            false => None,
-                        };
-                        Ok(TranscriptionResult {
-                            transcription,
-                            words,
-                        })
+                    .transcribe(&job.audio, job.sample_rate, &job.options, job.words)
+                    .map(|(transcription, words)| TranscriptionResult {
+                        transcription,
+                        words,
                     });
                 let _ = tx.send(result);
             })

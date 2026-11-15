@@ -1,4 +1,4 @@
-//! Transcribe a 16 kHz WAV with a Qwen3-ASR release, optionally time its
+//! Transcribe a WAV file with a Qwen3-ASR release, optionally time its
 //! words with a Qwen3-ForcedAligner release, and report how fast.
 //!
 //! ```text
@@ -12,6 +12,12 @@
 //! With `--list FILE` in place of the clip, every WAV that `FILE` names (one
 //! path a line) is transcribed once, and each prints as a line of JSON:
 //! `{"file", "text", "ms", "seconds"}`, to score against references.
+//!
+//! With `--json` and one or more clips, for a harness comparing
+//! implementations: `FIRST_RESULT` is printed once the first clip's cold
+//! transcription is done, then for each clip one warm-up and `--runs` timed
+//! transcriptions as JSON lines (`clip`, `seconds`, `ms`, `text`), then
+//! `SUMMARY` with the GPU memory peak.
 
 use pmetal_runtime::compat::Dtype;
 use pmetal_speech::{Qwen3Asr, Qwen3ForcedAligner, TranscribeOptions};
@@ -20,21 +26,27 @@ use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: transcribe MODEL_DIR (AUDIO.wav | --list FILE) [--context C] [--language L] [--aligner DIR] [--runs N] [--f32]";
-    let (Some(dir), Some(mut wav)) = (args.next(), args.next()) else {
+    let usage = "usage: transcribe MODEL_DIR (AUDIO.wav... | --list FILE) [--context C] [--language L] [--aligner DIR] [--runs N] [--f32] [--json]";
+    let Some(dir) = args.next() else {
         return Err(usage.into());
     };
-    let list = match wav.as_str() {
-        "--list" => {
-            wav = args.next().ok_or(usage)?;
-            true
-        }
-        _ => false,
+    let mut args = args.peekable();
+    let mut clips = Vec::new();
+    while let Some(clip) = args.next_if(|a| !a.starts_with("--")) {
+        clips.push(clip);
+    }
+    let list = match args.next_if(|a| a == "--list") {
+        Some(_) => Some(args.next().ok_or(usage)?),
+        None => None,
     };
-    let (mut options, mut aligner_dir, mut runs, mut f32) =
-        (TranscribeOptions::default(), None, 5usize, false);
+    if clips.is_empty() == list.is_none() {
+        return Err(usage.into());
+    }
+    let (mut options, mut aligner_dir, mut runs, mut f32, mut json) =
+        (TranscribeOptions::default(), None, 5usize, false, false);
     while let Some(flag) = args.next() {
         match flag.as_str() {
+            "--json" => json = true,
             "--context" => options.context = args.next(),
             "--language" => options.language = args.next(),
             "--aligner" => aligner_dir = args.next().map(PathBuf::from),
@@ -63,8 +75,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pmetal_runtime::memory::get_memory_stats().used_gb()
     );
 
-    if list {
-        let paths = std::fs::read_to_string(&wav)?;
+    if let Some(list) = list {
+        let paths = std::fs::read_to_string(&list)?;
         let paths: Vec<&str> = paths.lines().filter(|l| !l.trim().is_empty()).collect();
         // Warm up.
         asr.transcribe(&read_clip(paths.first().ok_or("an empty list")?)?, &options)?;
@@ -84,16 +96,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let audio = read_clip(&wav)?;
+    if json {
+        let audio: Vec<Vec<f32>> = clips
+            .iter()
+            .map(|c| read_clip(c))
+            .collect::<Result<_, _>>()?;
+        // The first clip's cold transcription.
+        asr.transcribe(&audio[0], &options)?;
+        println!("FIRST_RESULT");
+        for (clip, audio) in clips.iter().zip(&audio) {
+            asr.transcribe(audio, &options)?;
+            for _ in 0..runs {
+                let start = Instant::now();
+                let transcript = asr.transcribe(audio, &options)?;
+                let line = serde_json::json!({
+                    "clip": clip,
+                    "seconds": audio.len() as f64 / 16_000.0,
+                    "ms": start.elapsed().as_secs_f64() * 1e3,
+                    "text": transcript.text,
+                });
+                println!("{line}");
+            }
+        }
+        let peak = pmetal_runtime::memory::get_memory_stats().peak_gb();
+        println!("SUMMARY {}", serde_json::json!({"peak_gb": peak}));
+        return Ok(());
+    }
+
+    let audio = read_clip(&clips[0])?;
     let seconds = audio.len() as f64 / 16_000.0;
     // Warm up.
     let mut transcript = asr.transcribe(&audio, &options)?;
-    let language = transcript.language.clone();
     if let Some(aligner) = aligner.as_mut() {
-        aligner.align(&audio, &transcript.text, language.as_deref())?;
+        asr.transcribe_timed(aligner, &audio, &options)?;
     }
 
-    let (mut transcribe_ms, mut align_ms) = (Vec::new(), Vec::new());
+    let (mut transcribe_ms, mut timed_ms) = (Vec::new(), Vec::new());
     let mut words = Vec::new();
     for _ in 0..runs {
         let start = Instant::now();
@@ -101,8 +139,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         transcribe_ms.push(start.elapsed().as_secs_f64() * 1e3);
         if let Some(aligner) = aligner.as_mut() {
             let start = Instant::now();
-            words = aligner.align(&audio, &transcript.text, language.as_deref())?;
-            align_ms.push(start.elapsed().as_secs_f64() * 1e3);
+            (transcript, words) = asr.transcribe_timed(aligner, &audio, &options)?;
+            timed_ms.push(start.elapsed().as_secs_f64() * 1e3);
         }
     }
     let median = |v: &mut Vec<f64>| {
@@ -123,7 +161,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{seconds:.2}s of audio, median of {runs}: transcribed in {:.0} ms{}; GPU memory {:.2} GB active, {:.2} GB peak",
         median(&mut transcribe_ms),
         match aligner {
-            Some(_) => format!(", words timed in {:.0} ms", median(&mut align_ms)),
+            Some(_) => format!(", with its words timed in {:.0} ms", median(&mut timed_ms)),
             None => String::new(),
         },
         memory.used_gb(),
@@ -132,15 +170,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// A mono 16 kHz clip from a WAV file.
+/// A WAV file as the recognizer reads it: mono, resampled to 16 kHz.
 fn read_clip(path: &str) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
-    let wav = pmetal_vocoder::audio::read_wav(&std::fs::read(path)?)?;
-    if wav.sample_rate != 16_000 {
-        return Err(format!(
-            "{path}: {} Hz audio; resample it to 16 kHz first",
-            wav.sample_rate
-        )
-        .into());
-    }
-    Ok(wav.mono())
+    Ok(pmetal_speech::stt::clip_from_wav(&std::fs::read(path)?)?)
 }

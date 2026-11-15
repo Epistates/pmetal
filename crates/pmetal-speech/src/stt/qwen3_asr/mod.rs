@@ -13,9 +13,11 @@
 //! wrote; that splits a hint's CamelCase words apart (`Turbo` `Clipboard`).
 
 mod aligner;
+mod chunks;
 mod config;
 mod encoder;
 mod model;
+mod repetition;
 mod words;
 
 pub use aligner::{Qwen3ForcedAligner, WordTiming};
@@ -280,63 +282,140 @@ impl Qwen3Asr {
             })
     }
 
-    /// Transcribe mono 16 kHz `audio` (samples in `[-1, 1]`).
+    /// Transcribe mono 16 kHz `audio`, in `[-1, 1]` (a recording whose peak
+    /// lies beyond it is scaled down). A recording longer than 20 minutes is
+    /// transcribed in chunks cut at quiet moments, and their transcripts
+    /// joined; its language is then each chunk's, in order
+    /// (`Chinese,English`).
     pub fn transcribe(
         &mut self,
         audio: &[f32],
         options: &TranscribeOptions,
     ) -> Result<Transcription> {
+        let (transcription, _) = self.transcribe_chunks(audio, options, None)?;
+        Ok(transcription)
+    }
+
+    /// [`transcribe`](Self::transcribe), and each word timed by `aligner`:
+    /// the recording is cut into chunks of at most 3 minutes (the aligner's
+    /// reach), each chunk's words aligned with its own transcript, and their
+    /// times given from the start of the recording.
+    pub fn transcribe_timed(
+        &mut self,
+        aligner: &mut Qwen3ForcedAligner,
+        audio: &[f32],
+        options: &TranscribeOptions,
+    ) -> Result<(Transcription, Vec<WordTiming>)> {
+        let (transcription, words) = self.transcribe_chunks(audio, options, Some(aligner))?;
+        Ok((transcription, words.unwrap_or_default()))
+    }
+
+    fn transcribe_chunks(
+        &mut self,
+        audio: &[f32],
+        options: &TranscribeOptions,
+        mut aligner: Option<&mut Qwen3ForcedAligner>,
+    ) -> Result<(Transcription, Option<Vec<WordTiming>>)> {
+        let language = options
+            .language
+            .as_deref()
+            .map(|asked| self.language(asked))
+            .transpose()?;
+        let audio = chunks::normalized(audio);
+        let rate = SAMPLE_RATE as usize;
+        let max_seconds = match aligner {
+            Some(_) => chunks::MAX_TIMED_CHUNK_SECONDS,
+            None => chunks::MAX_CHUNK_SECONDS,
+        };
+        let ranges = chunks::split(&audio, rate, max_seconds);
+        let split = ranges.len() > 1;
+        let (mut texts, mut languages) = (Vec::new(), Vec::new());
+        let mut words = aligner.as_ref().map(|_| Vec::new());
+        for range in ranges {
+            let offset = range.start as f64 / rate as f64;
+            let samples = chunks::chunk_samples(&audio, range, rate, split);
+            let chunk =
+                self.transcribe_chunk(&samples, options.context.as_deref(), language.as_deref())?;
+            if let (Some(aligner), Some(words)) = (aligner.as_deref_mut(), words.as_mut()) {
+                let timed = aligner.align(&samples, &chunk.text, chunk.language.as_deref())?;
+                // To the millisecond, as the reference shifts them.
+                let shift = |t: f64| ((t + offset) * 1000.0).round() / 1000.0;
+                words.extend(timed.into_iter().map(|w| WordTiming {
+                    start: shift(w.start),
+                    end: shift(w.end),
+                    ..w
+                }));
+            }
+            texts.push(chunk.text);
+            languages.push(chunk.language);
+        }
+        Ok((
+            Transcription {
+                text: chunks::join(&texts),
+                language: chunks::merge_languages(&languages),
+            },
+            words,
+        ))
+    }
+
+    /// One chunk's transcript. `language` is the model's name for the
+    /// language spoken, if given.
+    fn transcribe_chunk(
+        &mut self,
+        audio: &[f32],
+        context: Option<&str>,
+        language: Option<&str>,
+    ) -> Result<Transcription> {
         if audio.len() < SAMPLE_RATE as usize / 100 {
             return Ok(Transcription {
                 text: String::new(),
-                language: options.language.clone(),
+                language: language.map(str::to_owned),
             });
         }
         let waveform = Array::from_f32_slice(audio, &[audio.len() as i32]);
         let features = self.front_end.features(&waveform)?;
         let encoded = self.model.encode(&features)?;
         let audio_tokens = encoded.dim(0) as usize;
-        let language = options
-            .language
-            .as_deref()
-            .map(|asked| self.language(asked))
-            .transpose()?;
         let mut prompt = format!(
             "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n<|audio_start|>{}<|audio_end|><|im_end|>\n<|im_start|>assistant\n",
-            options.context.as_deref().unwrap_or_default(),
+            context.unwrap_or_default(),
             "<|audio_pad|>".repeat(audio_tokens),
         );
-        if let Some(language) = &language {
+        if let Some(language) = language {
             prompt.push_str(&format!("language {language}{TEXT_MARKER}"));
         }
         let ids = self.tokenizer.encode(&prompt)?;
         // A transcript runs well under 20 tokens a second.
         let max_new = 32 + audio.len() / (SAMPLE_RATE as usize / 20);
         let tokens = self.model.generate(&ids, &encoded, max_new, &self.stop)?;
-        if language.is_some() {
+        let text = |tokens: &[u32]| -> Result<String> {
+            Ok(repetition::fix_repetitions(
+                self.tokenizer.decode(tokens)?.trim(),
+            ))
+        };
+        if let Some(language) = language {
             return Ok(Transcription {
-                text: self.tokenizer.decode(&tokens)?.trim().to_owned(),
-                language,
+                text: text(&tokens)?,
+                language: Some(language.to_owned()),
             });
         }
         // `language {name}<asr_text>{text}`: split at the marker's token,
         // which decoding would drop.
         let marker = self.tokenizer.inner().token_to_id(TEXT_MARKER);
-        let split = marker.and_then(|m| tokens.iter().position(|&t| t == m));
-        Ok(match split {
-            Some(at) => Transcription {
-                text: self.tokenizer.decode(&tokens[at + 1..])?.trim().to_owned(),
-                language: self
-                    .tokenizer
-                    .decode(&tokens[..at])?
-                    .trim()
-                    .strip_prefix("language ")
-                    .map(|l| l.trim().to_owned()),
-            },
-            None => Transcription {
-                text: self.tokenizer.decode(&tokens)?.trim().to_owned(),
+        let Some(at) = marker.and_then(|m| tokens.iter().position(|&t| t == m)) else {
+            return Ok(Transcription {
+                text: text(&tokens)?,
                 language: None,
-            },
+            });
+        };
+        let named = self.tokenizer.decode(&tokens[..at])?;
+        let named = named.trim().strip_prefix("language ").map(str::trim);
+        Ok(Transcription {
+            text: text(&tokens[at + 1..])?,
+            // `language None`: the model heard no speech.
+            language: named
+                .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("none"))
+                .map(str::to_owned),
         })
     }
 }

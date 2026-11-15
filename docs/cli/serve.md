@@ -426,6 +426,11 @@ With `--stt-model`, `POST /v1/audio/transcriptions` transcribes a recording sent
 | `response_format` | `json` (the default): `{"text"}`; `text`: the transcript alone; `verbose_json`: the `task`, `language`, `duration` (seconds) and `text` |
 | `timestamp_granularities[]` | `word`, with `verbose_json`: each word as `{"word", "start", "end"}` (seconds), timed by the model `--stt-aligner` names |
 
+A recording longer than 20 minutes (3 minutes when its words are timed) is transcribed in chunks
+cut at its quietest moment near each limit, and the transcripts joined with a space (none between
+Chinese or Japanese text). A recording with no speech comes back as empty text, and a transcript
+that falls into a loop has the loop collapsed, as the reference does.
+
 Segment timestamps, `srt` and `vtt`, `stream` and a `temperature` other than 0 are refused by
 name: the transcript is decoded greedily and sent whole. Other audio formats (`mp3`, `m4a`,
 `webm`) are refused too; send WAV.
