@@ -19,11 +19,12 @@ use model::Qwen3TtsWeights;
 use pmetal_data::Tokenizer;
 use pmetal_models::loader::{LoadPolicy, assign_weights, load_weights};
 use pmetal_runtime::compat::{Array, Dtype};
-use pmetal_vocoder::codec::Qwen3TtsCodec;
+use pmetal_vocoder::codec::{Qwen3TtsCodec, Qwen3TtsCodecStream};
 use prompt::PromptParts;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// What to say, by whom, and how.
 #[derive(Debug, Clone, Copy)]
@@ -179,6 +180,23 @@ impl Qwen3Tts {
         Ok(self.tokenizer.encode(text)?)
     }
 
+    /// The token ids of the turn and of the instruction.
+    fn tokenize_request(
+        &self,
+        request: &SpeechRequest<'_>,
+    ) -> Result<(Vec<u32>, Option<Vec<u32>>)> {
+        let turn = self.tokenize(&format!(
+            "<|im_start|>assistant\n{}<|im_end|>\n<|im_start|>assistant\n",
+            request.text
+        ))?;
+        let instruct = request
+            .delivery
+            .filter(|d| !d.trim().is_empty())
+            .map(|d| self.tokenize(&format!("<|im_start|>user\n{d}<|im_end|>\n")))
+            .transpose()?;
+        Ok((turn, instruct))
+    }
+
     /// Generate the codes of `request`, calling `on_frame` with each frame's
     /// codebooks as soon as it is complete (return [`ControlFlow::Break`] to
     /// stop early). The same request, `sampling` and `seed` give the same
@@ -190,15 +208,7 @@ impl Qwen3Tts {
         seed: u64,
         on_frame: impl FnMut(&[u32]) -> ControlFlow<()>,
     ) -> Result<Vec<Vec<u32>>> {
-        let turn = self.tokenize(&format!(
-            "<|im_start|>assistant\n{}<|im_end|>\n<|im_start|>assistant\n",
-            request.text
-        ))?;
-        let instruct = request
-            .delivery
-            .filter(|d| !d.trim().is_empty())
-            .map(|d| self.tokenize(&format!("<|im_start|>user\n{d}<|im_end|>\n")))
-            .transpose()?;
+        let (turn, instruct) = self.tokenize_request(request)?;
         let parts = PromptParts {
             turn_ids: &turn,
             instruct_ids: instruct.as_deref(),
@@ -206,6 +216,201 @@ impl Qwen3Tts {
             language: request.language,
         };
         self.model.generate(&parts, sampling, seed, on_frame)
+    }
+
+    /// Speak `request`, handing each piece of audio to `on_audio` as soon as
+    /// it is decoded: mono samples in `[-1, 1]` at
+    /// [`sample_rate`](Self::sample_rate). Return [`ControlFlow::Break`] to
+    /// stop (generation stops with it). The pieces join into exactly the
+    /// audio of decoding the whole clip at once.
+    pub fn synthesize(
+        &mut self,
+        request: &SpeechRequest<'_>,
+        options: &SynthesisOptions,
+        mut on_audio: impl FnMut(&[f32]) -> ControlFlow<()>,
+    ) -> Result<SynthesisReport> {
+        let start = Instant::now();
+        let (turn, instruct) = self.tokenize_request(request)?;
+        let parts = PromptParts {
+            turn_ids: &turn,
+            instruct_ids: instruct.as_deref(),
+            speaker: Some(request.speaker),
+            language: request.language,
+        };
+        let groups = self.model.config.talker_config.num_code_groups as usize;
+        let Self { model, codec, .. } = self;
+        let mut audio = AudioStream {
+            stream: codec.stream(1),
+            groups,
+            pending: Vec::new(),
+            chunking: options.chunking,
+            report: SynthesisReport::default(),
+            start,
+            stopped: false,
+            error: None,
+        };
+        model.generate(&parts, &options.sampling, options.seed, |frame| {
+            audio.frame(frame, &mut on_audio)
+        })?;
+        audio.finish(&mut on_audio)
+    }
+
+    /// Speak `request` and return the whole clip, mono samples in `[-1, 1]`
+    /// at [`sample_rate`](Self::sample_rate).
+    pub fn speak(
+        &mut self,
+        request: &SpeechRequest<'_>,
+        options: &SynthesisOptions,
+    ) -> Result<Vec<f32>> {
+        let mut samples = Vec::new();
+        self.synthesize(request, options, |piece| {
+            samples.extend_from_slice(piece);
+            ControlFlow::Continue(())
+        })?;
+        Ok(samples)
+    }
+}
+
+/// How a clip is generated and handed over.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SynthesisOptions {
+    /// How the codes are drawn.
+    pub sampling: SpeechSampling,
+    /// The reading: the same seed gives the same audio, another seed another
+    /// take.
+    pub seed: u64,
+    /// How many frames each piece of audio holds.
+    pub chunking: AudioChunking,
+}
+
+impl Default for SynthesisOptions {
+    fn default() -> Self {
+        Self {
+            sampling: SpeechSampling::default(),
+            seed: 1,
+            chunking: AudioChunking::default(),
+        }
+    }
+}
+
+/// Frames (80 ms each) per piece of streamed audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioChunking {
+    /// Frames in the first piece: few, so playback starts early.
+    pub first: usize,
+    /// Frames in each piece after it.
+    pub rest: usize,
+}
+
+impl Default for AudioChunking {
+    fn default() -> Self {
+        Self { first: 2, rest: 6 }
+    }
+}
+
+/// What a synthesis did and how fast.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SynthesisReport {
+    /// Frames generated.
+    pub frames: usize,
+    /// Samples handed over.
+    pub samples: usize,
+    /// From the call to the first piece of audio.
+    pub first_audio: Option<Duration>,
+    /// From the call to the last piece of audio.
+    pub elapsed: Duration,
+    /// Whether the caller stopped the clip before its end.
+    pub stopped: bool,
+}
+
+impl SynthesisReport {
+    /// Seconds of audio per second of synthesis (above 1 is faster than real
+    /// time), at `sample_rate`.
+    pub fn speed(&self, sample_rate: i32) -> f64 {
+        let audio = self.samples as f64 / f64::from(sample_rate.max(1));
+        audio / self.elapsed.as_secs_f64().max(f64::MIN_POSITIVE)
+    }
+}
+
+/// Frames on their way to audio, during [`Qwen3Tts::synthesize`].
+struct AudioStream<'a> {
+    stream: Qwen3TtsCodecStream<'a>,
+    groups: usize,
+    /// Codes of the frames not decoded yet, frame after frame.
+    pending: Vec<u32>,
+    chunking: AudioChunking,
+    report: SynthesisReport,
+    start: Instant,
+    stopped: bool,
+    error: Option<SpeechError>,
+}
+
+impl AudioStream<'_> {
+    fn frame(
+        &mut self,
+        frame: &[u32],
+        on_audio: &mut impl FnMut(&[f32]) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        self.pending.extend_from_slice(frame);
+        self.report.frames += 1;
+        let due = if self.report.samples == 0 {
+            self.chunking.first
+        } else {
+            self.chunking.rest
+        };
+        if self.pending.len() / self.groups < due.max(1) {
+            return ControlFlow::Continue(());
+        }
+        self.flush(on_audio)
+    }
+
+    fn flush(&mut self, on_audio: &mut impl FnMut(&[f32]) -> ControlFlow<()>) -> ControlFlow<()> {
+        let frames = self.pending.len() / self.groups;
+        if frames == 0 {
+            return ControlFlow::Continue(());
+        }
+        let codes: Vec<i32> = self.pending.drain(..).map(|c| c as i32).collect();
+        let codes = Array::from_i32_slice(&codes)
+            .reshape(&[frames as i32, self.groups as i32])
+            .transpose_axes(&[1, 0])
+            .reshape(&[1, self.groups as i32, frames as i32]);
+        let audio = match self.stream.push(&codes) {
+            Ok(audio) => audio,
+            Err(e) => {
+                self.error = Some(e.into());
+                return ControlFlow::Break(());
+            }
+        };
+        let samples = audio.as_slice::<f32>();
+        self.report.samples += samples.len();
+        self.report
+            .first_audio
+            .get_or_insert_with(|| self.start.elapsed());
+        self.report.elapsed = self.start.elapsed();
+        let flow = on_audio(samples);
+        if flow.is_break() {
+            self.stopped = true;
+        }
+        flow
+    }
+
+    fn finish(
+        mut self,
+        on_audio: &mut impl FnMut(&[f32]) -> ControlFlow<()>,
+    ) -> Result<SynthesisReport> {
+        if let Some(e) = self.error.take() {
+            return Err(e);
+        }
+        if !self.stopped {
+            // The last piece: the caller stopping on it changes nothing.
+            let _ = self.flush(on_audio);
+            if let Some(e) = self.error.take() {
+                return Err(e);
+            }
+        }
+        self.report.stopped = self.stopped;
+        self.report.elapsed = self.start.elapsed();
+        Ok(self.report)
     }
 }
 

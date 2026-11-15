@@ -5,8 +5,8 @@
 //! greedy codes for the prompts below (float32, eager attention). Run with
 //! `--ignored`.
 
-use pmetal_runtime::compat::Dtype;
-use pmetal_speech::{Qwen3Tts, SpeechRequest, SpeechSampling};
+use pmetal_runtime::compat::{Array, Dtype};
+use pmetal_speech::{AudioChunking, Qwen3Tts, SpeechRequest, SpeechSampling, SynthesisOptions};
 use std::ops::ControlFlow;
 use std::path::Path;
 
@@ -73,4 +73,76 @@ fn release_generates_the_reference_codes() {
         assert_eq!(got.len(), expected.len(), "case {case}: frame count");
         eprintln!("case {case}: {frames} frames identical to the reference");
     }
+}
+
+#[test]
+#[ignore = "needs a released model"]
+fn streamed_audio_is_the_clip_decoded_whole_and_a_seed_repeats_it() {
+    let Some(dir) = std::env::var_os("QWEN3_TTS_DIR") else {
+        eprintln!("QWEN3_TTS_DIR not set; skipping");
+        return;
+    };
+    let mut tts = Qwen3Tts::from_dir(Path::new(&dir)).expect("load");
+    let request = SpeechRequest {
+        text: "Streaming should not change a single sample.",
+        speaker: "ryan",
+        language: "english",
+        delivery: Some("bright and quick"),
+    };
+    let options = SynthesisOptions {
+        seed: 42,
+        chunking: AudioChunking { first: 1, rest: 3 },
+        ..SynthesisOptions::default()
+    };
+    let mut pieces = Vec::new();
+    let report = tts
+        .synthesize(&request, &options, |piece| {
+            pieces.push(piece.to_vec());
+            ControlFlow::Continue(())
+        })
+        .expect("synthesize");
+    assert!(pieces.len() > 2, "the clip came in {} pieces", pieces.len());
+    assert_eq!(pieces[0].len(), 1920, "the first piece is one frame");
+    let streamed: Vec<f32> = pieces.concat();
+    assert_eq!(report.samples, streamed.len());
+
+    // The same seed: the same codes, decoded whole, are the same audio.
+    let codes = tts
+        .generate_codes(&request, &options.sampling, options.seed, |_| {
+            ControlFlow::Continue(())
+        })
+        .expect("codes");
+    let (frames, groups) = (codes.len() as i32, codes[0].len() as i32);
+    let flat: Vec<i32> = codes.concat().iter().map(|&c| c as i32).collect();
+    let codes = Array::from_i32_slice(&flat)
+        .reshape(&[frames, groups])
+        .transpose_axes(&[1, 0])
+        .reshape(&[1, groups, frames]);
+    let whole = tts.codec().decode(&codes).expect("decode");
+    let whole = whole.as_slice::<f32>();
+    assert_eq!(whole.len(), streamed.len());
+    let diff = whole
+        .iter()
+        .zip(&streamed)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        diff < 1e-3,
+        "streamed audio differs from the whole decode by {diff}"
+    );
+
+    // Another seed is another take.
+    let other = tts
+        .speak(
+            &request,
+            &SynthesisOptions {
+                seed: 43,
+                ..options.clone()
+            },
+        )
+        .expect("another take");
+    assert_ne!(
+        other, streamed,
+        "seed 43 read the line exactly as seed 42 did"
+    );
 }

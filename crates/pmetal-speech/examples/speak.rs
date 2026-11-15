@@ -1,0 +1,118 @@
+//! Speak a line with a Qwen3-TTS release, write it as a WAV, and report how
+//! fast the audio came.
+//!
+//! ```text
+//! cargo run --release -p pmetal-speech --example speak -- \
+//!     MODEL_DIR "Hello from PMetal." ryan english out.wav \
+//!     [--delivery "quietly, almost a whisper"] [--runs 5] [--seed 1] [--f32]
+//! ```
+//!
+//! The first synthesis warms the GPU kernels up; the timed runs follow it.
+
+use pmetal_runtime::compat::Dtype;
+use pmetal_speech::{Qwen3Tts, SpeechRequest, SynthesisOptions};
+use std::ops::ControlFlow;
+use std::path::PathBuf;
+use std::time::Instant;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    let usage = "usage: speak MODEL_DIR TEXT SPEAKER LANGUAGE OUT.wav [--delivery D] [--runs N] [--seed S] [--f32]";
+    let (Some(dir), Some(text), Some(speaker), Some(language), Some(out)) = (
+        args.next(),
+        args.next(),
+        args.next(),
+        args.next(),
+        args.next(),
+    ) else {
+        return Err(usage.into());
+    };
+    let (mut delivery, mut runs, mut seed, mut f32) = (None, 3usize, 1u64, false);
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--delivery" => delivery = args.next(),
+            "--runs" => runs = args.next().ok_or(usage)?.parse()?,
+            "--seed" => seed = args.next().ok_or(usage)?.parse()?,
+            "--f32" => f32 = true,
+            _ => return Err(usage.into()),
+        }
+    }
+
+    let load = Instant::now();
+    let dir = PathBuf::from(dir);
+    let mut tts = if f32 {
+        Qwen3Tts::from_dir_as(&dir, Dtype::Float32)?
+    } else {
+        Qwen3Tts::from_dir(&dir)?
+    };
+    let loaded = pmetal_runtime::memory::get_memory_stats();
+    eprintln!(
+        "loaded in {:.2}s, {:.2} GB active",
+        load.elapsed().as_secs_f64(),
+        loaded.used_gb()
+    );
+
+    let request = SpeechRequest {
+        text: &text,
+        speaker: &speaker,
+        language: &language,
+        delivery: delivery.as_deref(),
+    };
+    let options = SynthesisOptions {
+        seed,
+        ..SynthesisOptions::default()
+    };
+    // Warm up.
+    tts.speak(
+        &SpeechRequest {
+            text: "Warming up.",
+            ..request
+        },
+        &options,
+    )?;
+
+    let rate = tts.sample_rate();
+    let mut samples = Vec::new();
+    let mut first_audio = Vec::new();
+    let mut speeds = Vec::new();
+    for run in 0..runs {
+        samples.clear();
+        let report = tts.synthesize(&request, &options, |piece| {
+            samples.extend_from_slice(piece);
+            ControlFlow::Continue(())
+        })?;
+        let first = report.first_audio.unwrap_or_default().as_secs_f64() * 1e3;
+        let speed = report.speed(rate);
+        eprintln!(
+            "run {run}: {} frames, {:.2}s of audio, first audio {first:.0} ms, {:.2}s total, {speed:.2}x real time",
+            report.frames,
+            report.samples as f64 / f64::from(rate),
+            report.elapsed.as_secs_f64(),
+        );
+        first_audio.push(first);
+        speeds.push(speed);
+    }
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let peak = pmetal_runtime::memory::get_memory_stats();
+    println!(
+        "median of {runs}: first audio {:.0} ms, {:.2}x real time; GPU memory {:.2} GB active, {:.2} GB peak",
+        median(&mut first_audio),
+        median(&mut speeds),
+        peak.used_gb(),
+        peak.peak_gb()
+    );
+
+    let pcm = pmetal_vocoder::audio::to_pcm16(&pmetal_runtime::compat::Array::from_f32_slice(
+        &samples,
+        &[samples.len() as i32],
+    ))?;
+    std::fs::write(
+        &out,
+        pmetal_vocoder::audio::write_wav_pcm16(&pcm, rate as u32),
+    )?;
+    eprintln!("wrote {out}");
+    Ok(())
+}

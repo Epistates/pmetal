@@ -9,7 +9,9 @@ pub mod error;
 pub mod tts;
 
 pub use error::{Result, SpeechError};
-pub use tts::{Qwen3Tts, SpeechRequest, SpeechSampling};
+pub use tts::{
+    AudioChunking, Qwen3Tts, SpeechRequest, SpeechSampling, SynthesisOptions, SynthesisReport,
+};
 
 /// Compiles the code blocks in `README.md` as doctests, so the crate's front
 /// page cannot drift away from its API.
