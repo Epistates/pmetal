@@ -111,5 +111,6 @@ For Gemma the file's conventions are undone on load: the norm weights of Gemma 1
 
 ## See Also
 
+- [Speech Models](/models/speech/): Qwen3-TTS and Qwen3-ASR, and their parity with the reference
 - [Model Merging](/models/merging/): Merge strategies
 - [Quantization](/models/quantization/): GGUF quantization

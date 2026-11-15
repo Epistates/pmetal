@@ -1,0 +1,76 @@
+# Speech Models
+
+PMetal speaks text with Qwen3-TTS and transcribes speech with Qwen3-ASR, natively on the GPU. Both run from the Rust SDK (`pmetal-speech`) and from `pmetal serve`, on OpenAI's `/v1/audio/speech` and `/v1/audio/transcriptions` routes (see [Text to speech](/cli/serve/#text-to-speech) and [Speech to text](/cli/serve/#speech-to-text)).
+
+| Model | Releases | What it does |
+|-------|----------|--------------|
+| Qwen3-TTS CustomVoice | `Qwen3-TTS-12Hz-1.7B-CustomVoice`, `-0.6B-CustomVoice` | speaks in its named speakers; the 1.7B model also takes a delivery instruction |
+| Qwen3-TTS VoiceDesign | `Qwen3-TTS-12Hz-1.7B-VoiceDesign` | speaks in a voice described in plain words |
+| Qwen3-TTS Base | `Qwen3-TTS-12Hz-1.7B-Base`, `-0.6B-Base` | clones a voice from a few seconds of a recording |
+| Qwen3-ASR | `Qwen3-ASR-1.7B`, `Qwen3-ASR-0.6B` | transcribes 30 languages and tells which is spoken |
+| Qwen3-ForcedAligner | `Qwen3-ForcedAligner-0.6B` | times each word of a transcript |
+
+The releases load from the Hub or a local directory, in their own precision or as MLX-quantized checkpoints, which run packed (`mlx-community/Qwen3-ASR-1.7B-8bit`).
+
+## Parity with the reference
+
+The reference is Qwen's own `qwen-tts` and `qwen-asr` packages. On real weights in float32, PMetal draws the same speech codes frame for frame for every kind of voice (named speaker, designed voice, cloned voice with and without its transcript), encodes a recording into the same codec codes, gives the same speaker vector to within 1.1e-5, and gives the same transcript and the same word timings.
+
+Each feature of the reference below is marked **Matched**, **Missing** (not yet in PMetal) or **Different**: PMetal does it otherwise on purpose, for the reason given.
+
+### Text to speech
+
+| Feature | Status | Notes |
+|---------|--------|-------|
+| The five releases above, and the 12 Hz speech tokenizer | Matched | |
+| Named speakers, and the dialect a speaker speaks | Matched | |
+| A delivery instruction on the 1.7B CustomVoice model | Matched | |
+| A delivery instruction on the 0.6B and Base models | Different | The reference drops it without a word; PMetal refuses it by name, since those models were not trained to follow one |
+| A voice described in plain words (VoiceDesign) | Matched | |
+| A voice cloned from a recording alone | Matched | The recording's speaker vector stands in for a named speaker |
+| A voice cloned from a recording and its transcript | Matched | The model reads the recording's codes too, and continues the voice more closely |
+| A cloned voice kept and reused across requests | Matched | `Qwen3Tts::clone_voice` returns it; `pmetal serve --tts-voice` clones at load |
+| The text read whole or one token per frame, with each model kind's default | Matched | `SynthesisOptions::text_input` |
+| Languages, or `auto`; an unknown language refused | Matched | |
+| Sampling: the talker's temperature, top-k, top-p and repetition penalty, the code predictor's own, defaults from `generation_config.json` | Matched | |
+| At most 8192 frames, at least 2 | Matched | |
+| The speech tokenizer on its own: audio to codes and back | Matched | `pmetal_vocoder::codec` |
+| Many texts in one batch | Missing | |
+| Audio returned when the whole clip is done | Different | PMetal streams the audio as it is synthesized; the first piece comes after two 80 ms frames |
+| Randomness from the process's global generator | Different | Each request carries its own seed: the same seed reads the line the same way, whatever ran before |
+| A reference recording as samples or a WAV file | Matched | |
+| A reference recording in a compressed format (FLAC, MP3, M4A) | Missing | |
+| A reference recording fetched from a URL, or sent as base64 | Different | The caller fetches it; a server that fetched URLs it was handed could be pointed at the network behind it |
+| Fine-tuning a Base model on one speaker | Missing | |
+
+### Speech to text
+
+| Feature | Status | Notes |
+|---------|--------|-------|
+| Qwen3-ASR 1.7B and 0.6B | Matched | |
+| The language detected, or forced | Matched | |
+| A context of likely words (product names, people, jargon) | Matched | `prompt` on the server |
+| Silence transcribed as empty text | Matched | |
+| A transcript that falls into a loop has the loop collapsed | Matched | |
+| Channels averaged, a peak above full scale scaled down | Matched | |
+| Resampling to 16 kHz | Different | Band-limited windowed-sinc interpolation, as `torchaudio` resamples, where the reference uses `soxr`, which is LGPL; a 16 kHz recording reads the same |
+| A long recording cut at its quietest moment near every 20 minutes (3 with word timings) | Matched | |
+| The chunks' transcripts joined | Different | With a space, except between Chinese or Japanese text; the reference joins with nothing, which runs English sentences together |
+| The transcript's length capped | Different | At 20 tokens for each second of audio, so a loop ends early; the reference caps every recording at 512 tokens (4096 with vLLM), which cuts a long chunk short |
+| Word timings (ForcedAligner) for languages written with spaces, and Chinese | Matched | |
+| Two words joined by an en or em dash | Different | Timed as two words; the reference times `right—quite` as one, `rightquite` |
+| Word timings for Japanese and Korean | Missing | The reference splits them with `nagisa` and `soynlp`; `soynlp` is GPL-3.0, so PMetal cannot port it |
+| A given transcript aligned on its own | Matched | `Qwen3ForcedAligner::align` |
+| The encoder attending within 8 s windows | Different | As the reference's vLLM backend does; its transformers encoder builds that window but never applies it |
+| The tokenizer's word splitting | Different | The release's own; the reference passes `fix_mistral_regex=True`, which with recent `transformers` swaps in a pattern that splits CamelCase words such as product names |
+| Many recordings in one batch | Missing | |
+| Streaming transcription (vLLM backend) | Missing | |
+| Audio as samples or a WAV file | Matched | |
+| Audio in a compressed format (FLAC, MP3, M4A) | Missing | |
+| Audio fetched from a URL, or sent as base64 | Different | The caller fetches it; a server that fetched URLs it was handed could be pointed at the network behind it |
+| Fine-tuning | Missing | |
+
+## See Also
+
+- [`pmetal serve`](/cli/serve/): the speech routes and their fields
+- [Supported Models](/models/supported/): the language models
