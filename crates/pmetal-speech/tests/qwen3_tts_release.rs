@@ -6,7 +6,9 @@
 //! `--ignored`.
 
 use pmetal_runtime::compat::{Array, Dtype};
-use pmetal_speech::{AudioChunking, Qwen3Tts, SpeechRequest, SpeechSampling, SynthesisOptions};
+use pmetal_speech::{
+    AudioChunking, Qwen3Tts, SpeechRequest, SpeechSampling, SynthesisOptions, TextInput, Voice,
+};
 use std::ops::ControlFlow;
 use std::path::Path;
 
@@ -39,13 +41,13 @@ fn release_generates_the_reference_codes() {
     let requests = [
         SpeechRequest {
             text: "Hello from pmetal, speaking natively on Apple silicon.",
-            speaker: "ryan",
+            voice: Voice::Speaker("ryan"),
             language: "english",
             delivery: None,
         },
         SpeechRequest {
             text: "Quietly now.",
-            speaker: "aiden",
+            voice: Voice::Speaker("aiden"),
             language: "auto",
             delivery: Some("quietly, almost a whisper"),
         },
@@ -58,8 +60,13 @@ fn release_generates_the_reference_codes() {
             max_frames: 59,
             ..SpeechSampling::greedy()
         };
+        let options = SynthesisOptions {
+            sampling,
+            seed: 0,
+            ..SynthesisOptions::default()
+        };
         let got = tts
-            .generate_codes(request, &sampling, 0, |_| ControlFlow::Continue(()))
+            .generate_codes(request, &options, |_| ControlFlow::Continue(()))
             .expect("generate");
         let got: Vec<u32> = got.concat();
         let first_difference = got
@@ -85,7 +92,7 @@ fn streamed_audio_is_the_clip_decoded_whole_and_a_seed_repeats_it() {
     let mut tts = Qwen3Tts::from_dir(Path::new(&dir)).expect("load");
     let request = SpeechRequest {
         text: "Streaming should not change a single sample.",
-        speaker: "ryan",
+        voice: Voice::Speaker("ryan"),
         language: "english",
         delivery: Some("bright and quick"),
     };
@@ -108,9 +115,7 @@ fn streamed_audio_is_the_clip_decoded_whole_and_a_seed_repeats_it() {
 
     // The same seed: the same codes, decoded whole, are the same audio.
     let codes = tts
-        .generate_codes(&request, &options.sampling, options.seed, |_| {
-            ControlFlow::Continue(())
-        })
+        .generate_codes(&request, &options, |_| ControlFlow::Continue(()))
         .expect("codes");
     let (frames, groups) = (codes.len() as i32, codes[0].len() as i32);
     let flat: Vec<i32> = codes.concat().iter().map(|&c| c as i32).collect();
@@ -145,4 +150,155 @@ fn streamed_audio_is_the_clip_decoded_whole_and_a_seed_repeats_it() {
         other, streamed,
         "seed 43 read the line exactly as seed 42 did"
     );
+}
+
+/// Skipped unless `QWEN3_TTS_BASE_DIR` names a Base release and
+/// `QWEN3_TTS_SPEAKER_REF` the reference speaker encoder's embedding of a
+/// 24 kHz clip (float32), the clip's samples beside it.
+#[test]
+#[ignore = "needs a released Base model and the reference's speaker vector"]
+fn release_clones_the_reference_speaker_vector() {
+    let (Some(dir), Some(reference)) = (
+        std::env::var_os("QWEN3_TTS_BASE_DIR"),
+        std::env::var_os("QWEN3_TTS_SPEAKER_REF"),
+    ) else {
+        eprintln!("QWEN3_TTS_BASE_DIR / QWEN3_TTS_SPEAKER_REF not set; skipping");
+        return;
+    };
+    let bytes = std::fs::read(&reference).expect("reference");
+    let st = safetensors::SafeTensors::deserialize(&bytes).expect("safetensors");
+    let read = |key: &str| -> Vec<f32> {
+        st.tensor(key)
+            .expect(key)
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect()
+    };
+    let tts = Qwen3Tts::from_dir_as(Path::new(&dir), Dtype::Float32).expect("load");
+    let voice = tts.clone_voice(&read("audio"), 24_000).expect("clone");
+    let got = voice.embedding().as_dtype(Dtype::Float32);
+    let got = got.as_slice::<f32>();
+    let expected = read("embedding");
+    assert_eq!(got.len(), expected.len());
+    let diff = got
+        .iter()
+        .zip(&expected)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let scale = expected.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    eprintln!("speaker vector: max difference {diff} against a largest value of {scale}");
+    assert!(
+        diff < 1e-3 * scale,
+        "the speaker vector differs from the reference by {diff}"
+    );
+}
+
+/// The other prompt layouts against the reference's greedy codes, on float32
+/// weights: a CustomVoice model with the text a token a frame, a VoiceDesign
+/// model's described voice, and a Base model's clone of the voice in
+/// `QWEN3_TTS_SPEAKER_REF`. Skipped unless `QWEN3_TTS_DIR`,
+/// `QWEN3_TTS_DESIGN_DIR`, `QWEN3_TTS_BASE_DIR`, `QWEN3_TTS_SPEAKER_REF` and
+/// `QWEN3_TTS_VARIANTS_REF` are set.
+#[test]
+#[ignore = "needs three released models and the reference's codes"]
+fn release_variants_generate_the_reference_codes() {
+    let vars = [
+        "QWEN3_TTS_DIR",
+        "QWEN3_TTS_DESIGN_DIR",
+        "QWEN3_TTS_BASE_DIR",
+        "QWEN3_TTS_SPEAKER_REF",
+        "QWEN3_TTS_VARIANTS_REF",
+    ];
+    let Ok(values) = vars
+        .iter()
+        .map(std::env::var)
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!("{} not all set; skipping", vars.join(" / "));
+        return;
+    };
+    let [custom, design, base, speaker_ref, variants_ref] = &values[..] else {
+        unreachable!()
+    };
+    let read = |path: &str, key: &str| -> Vec<f32> {
+        let bytes = std::fs::read(path).expect("reference");
+        let st = safetensors::SafeTensors::deserialize(&bytes).expect("safetensors");
+        st.tensor(key)
+            .expect(key)
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect()
+    };
+    let text = "Hello from pmetal, speaking natively on Apple silicon.";
+    // The reference drew 60 talker tokens: up to 59 complete frames.
+    let greedy = |text_input| SynthesisOptions {
+        sampling: SpeechSampling {
+            max_frames: 59,
+            ..SpeechSampling::greedy()
+        },
+        seed: 0,
+        text_input,
+        ..SynthesisOptions::default()
+    };
+    let check = |name: &str, tts: &mut Qwen3Tts, request: SpeechRequest<'_>, options| {
+        let expected: Vec<u32> = read(variants_ref, &format!("{name}.codes"))
+            .iter()
+            .map(|&c| c as u32)
+            .collect();
+        let got = tts
+            .generate_codes(&request, &options, |_| ControlFlow::Continue(()))
+            .expect("generate")
+            .concat();
+        let groups = 16;
+        let first_difference = got
+            .chunks(groups)
+            .zip(expected.chunks(groups))
+            .position(|(a, b)| a != b);
+        assert_eq!(first_difference, None, "{name}: the first differing frame");
+        assert_eq!(got.len(), expected.len(), "{name}: frames");
+        eprintln!("{name}: {} frames, all the reference's", got.len() / groups);
+    };
+
+    let mut tts = Qwen3Tts::from_dir_as(Path::new(custom), Dtype::Float32).expect("load");
+    let request = SpeechRequest {
+        text,
+        voice: Voice::Speaker("ryan"),
+        language: "english",
+        delivery: None,
+    };
+    check(
+        "custom_interleaved",
+        &mut tts,
+        request,
+        greedy(Some(TextInput::Interleaved)),
+    );
+    drop(tts);
+
+    let mut tts = Qwen3Tts::from_dir_as(Path::new(design), Dtype::Float32).expect("load");
+    let request = SpeechRequest {
+        text,
+        voice: Voice::Designed,
+        language: "english",
+        delivery: Some("A warm, low male voice, speaking slowly and calmly."),
+    };
+    check("design", &mut tts, request, greedy(None));
+    drop(tts);
+
+    let mut tts = Qwen3Tts::from_dir_as(Path::new(base), Dtype::Float32).expect("load");
+    let voice = tts
+        .clone_voice(&read(speaker_ref, "audio"), 24_000)
+        .expect("clone");
+    let request = SpeechRequest {
+        text,
+        voice: Voice::Cloned(&voice),
+        language: "english",
+        delivery: None,
+    };
+    check("clone", &mut tts, request, greedy(None));
 }

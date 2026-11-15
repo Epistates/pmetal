@@ -27,6 +27,20 @@ pub struct Qwen3TtsConfig {
     /// `1b7`, `0b6`, ...
     #[serde(default)]
     pub tts_model_size: Option<String>,
+    /// A Base model's speaker encoder, which clones voices.
+    #[serde(default)]
+    pub speaker_encoder_config: Option<super::speaker::SpeakerEncoderConfig>,
+}
+
+/// What a Qwen3-TTS release is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TtsModelKind {
+    /// Named speakers, directed in plain words.
+    CustomVoice,
+    /// A voice described in plain words.
+    VoiceDesign,
+    /// A voice cloned from a recording of it.
+    Base,
 }
 
 /// Whether a speaker speaks a dialect, and which (`false` or its name).
@@ -153,6 +167,7 @@ impl Qwen3TtsConfig {
     }
 
     fn validate(&self) -> Result<()> {
+        self.kind()?;
         let t = &self.talker_config;
         let p = &t.code_predictor_config;
         if t.num_code_groups < 2 {
@@ -232,6 +247,27 @@ impl Qwen3TtsConfig {
             rope_theta: p.rope_theta,
             max_position_embeddings: p.max_position_embeddings,
         })
+    }
+
+    /// What the release is for, by its `tts_model_type` (CustomVoice when
+    /// the config does not say).
+    pub fn kind(&self) -> Result<TtsModelKind> {
+        match self.tts_model_type.as_deref().unwrap_or("custom_voice") {
+            "custom_voice" => Ok(TtsModelKind::CustomVoice),
+            "voice_design" => Ok(TtsModelKind::VoiceDesign),
+            "base" => Ok(TtsModelKind::Base),
+            other => Err(SpeechError::Config(format!(
+                "tts_model_type `{other}` is not one pmetal knows (custom_voice, voice_design, base)"
+            ))),
+        }
+    }
+
+    /// Whether a request may direct the delivery in plain words: the 1.7B
+    /// CustomVoice and VoiceDesign models read an instruction; the 0.6B
+    /// models and the Base models do not.
+    pub fn takes_instructions(&self) -> bool {
+        let small = self.tts_model_size.as_deref() == Some("0b6");
+        !small && self.kind().is_ok_and(|kind| kind != TtsModelKind::Base)
     }
 
     /// Named speakers, sorted.

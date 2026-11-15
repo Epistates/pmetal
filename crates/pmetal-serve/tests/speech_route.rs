@@ -11,7 +11,7 @@ use axum::http::Request;
 use futures::StreamExt as _;
 use pmetal_serve::server::build_router_for;
 use pmetal_serve::{ModelSlot, ServeConfig, ServedModels, SpeechEngine, Synthesizer};
-use pmetal_speech::{SpeechRequest, SynthesisOptions, SynthesisReport};
+use pmetal_speech::{SpeechRequest, SynthesisOptions, SynthesisReport, Voice};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
@@ -55,7 +55,10 @@ impl Synthesizer for StandIn {
     ) -> pmetal_speech::Result<SynthesisReport> {
         *self.0.last.lock().unwrap() = Some((
             request.text.to_owned(),
-            request.speaker.to_owned(),
+            match request.voice {
+                Voice::Speaker(name) => name.to_owned(),
+                _ => String::new(),
+            },
             request.language.to_owned(),
             request.delivery.map(str::to_owned),
             options.seed,

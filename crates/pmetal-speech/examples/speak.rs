@@ -7,6 +7,10 @@
 //!     [--delivery "quietly, almost a whisper"] [--runs 5] [--seed 1] [--f32]
 //! ```
 //!
+//! The voice is a speaker's name for a CustomVoice model, `designed` for a
+//! VoiceDesign model (with `--delivery` describing the voice), or a WAV file
+//! to clone the voice of for a Base model.
+//!
 //! The first synthesis warms the GPU kernels up; the timed runs follow it.
 //!
 //! With `--json`, for a harness comparing implementations: `FIRST_RESULT` is
@@ -15,14 +19,14 @@
 //! `SUMMARY` with the GPU memory peak.
 
 use pmetal_runtime::compat::Dtype;
-use pmetal_speech::{Qwen3Tts, SpeechRequest, SynthesisOptions};
+use pmetal_speech::{Qwen3Tts, SpeechRequest, SynthesisOptions, TtsModelKind, Voice};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: speak MODEL_DIR TEXT SPEAKER LANGUAGE OUT.wav [--delivery D] [--runs N] [--seed S] [--f32] [--json]";
+    let usage = "usage: speak MODEL_DIR TEXT (SPEAKER | designed | REFERENCE.wav) LANGUAGE OUT.wav [--delivery D] [--runs N] [--seed S] [--f32] [--json]";
     let (Some(dir), Some(text), Some(speaker), Some(language), Some(out)) = (
         args.next(),
         args.next(),
@@ -58,9 +62,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         loaded.used_gb()
     );
 
+    let cloned = match tts.kind() {
+        TtsModelKind::Base => {
+            let wav = pmetal_vocoder::audio::read_wav(&std::fs::read(&speaker)?)?;
+            Some(tts.clone_voice(&wav.mono(), wav.sample_rate)?)
+        }
+        _ => None,
+    };
+    let voice = match (tts.kind(), &cloned) {
+        (TtsModelKind::CustomVoice, _) => Voice::Speaker(&speaker),
+        (TtsModelKind::VoiceDesign, _) => Voice::Designed,
+        (TtsModelKind::Base, voice) => Voice::Cloned(voice.as_ref().expect("cloned above")),
+    };
     let request = SpeechRequest {
         text: &text,
-        speaker: &speaker,
+        voice,
         language: &language,
         delivery: delivery.as_deref(),
     };

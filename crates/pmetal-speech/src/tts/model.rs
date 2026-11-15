@@ -4,7 +4,8 @@
 //! Parameter paths follow the checkpoint (`talker.model.layers.0.self_attn.
 //! q_proj.weight`, ...), so a release loads with the strict loader as is.
 
-use super::config::Qwen3TtsConfig;
+use super::config::{Qwen3TtsConfig, TtsModelKind};
+use super::speaker::SpeakerEncoder;
 use crate::error::{Result, SpeechError};
 use pmetal_cache::kv_cache::{KVCache, KVCacheConfig};
 use pmetal_models::architectures::qwen3::Qwen3Layer;
@@ -75,12 +76,13 @@ pub(crate) struct Talker {
 }
 impl_module_params!(Talker; model, text_projection, codec_head, code_predictor);
 
-/// The whole checkpoint (the CustomVoice model has no speaker encoder).
+/// The whole checkpoint: the talker, and a Base model's speaker encoder.
 #[derive(Debug)]
 pub(crate) struct Qwen3TtsWeights {
     pub(crate) talker: Talker,
+    pub(crate) speaker_encoder: Option<SpeakerEncoder>,
 }
-impl_module_params!(Qwen3TtsWeights; talker);
+impl_module_params!(Qwen3TtsWeights; talker, speaker_encoder);
 
 impl Qwen3TtsWeights {
     pub(crate) fn new(config: &Qwen3TtsConfig) -> Result<Self> {
@@ -121,6 +123,15 @@ impl Qwen3TtsWeights {
                         .then(|| linear(t.hidden_size, p.hidden_size, true))
                         .transpose()?,
                 },
+            },
+            speaker_encoder: match (config.kind()?, &config.speaker_encoder_config) {
+                (TtsModelKind::Base, Some(encoder)) => Some(SpeakerEncoder::new(encoder)?),
+                (TtsModelKind::Base, None) => {
+                    return Err(SpeechError::Config(
+                        "a Base model's config has no speaker_encoder_config".into(),
+                    ));
+                }
+                _ => None,
             },
         })
     }

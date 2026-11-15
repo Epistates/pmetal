@@ -314,10 +314,13 @@ quantizer, sliding-window transformer, ConvNeXt upsampler and SnakeBeta
 waveform decoder), and pmetal-speech's `tts` module the talker, the code
 predictor and the generation recipe of `Qwen3TTSForConditionalGeneration` (the
 prompt's text and codec tracks, the speaker, language and dialect tags, the
-instruction, and the code sampling constraints). Both check their output
-against the reference code's. The test fixtures qwen3_tts_codec.safetensors
-and qwen3_tts_talker.safetensors hold values computed by the reference code
-from seeded random weights.
+instruction, and the code sampling constraints), its prompt layouts (a voice
+described in plain words, a cloned voice's speaker vector, and the text given a
+token a frame), and the Base models' speaker encoder (ECAPA-TDNN,
+`Qwen3TTSSpeakerEncoder`, with its mel front end). Each checks its output
+against the reference code's. The test fixtures qwen3_tts_codec.safetensors,
+qwen3_tts_talker.safetensors and qwen3_tts_speaker.safetensors hold values
+computed by the reference code from seeded random weights.
 
     Copyright 2026 The Qwen team, Alibaba Group and the HuggingFace Inc. team.
     All rights reserved.
@@ -337,10 +340,12 @@ License: Apache 2.0
 Files: crates/pmetal-vocoder/src/codec/,
        crates/pmetal-vocoder/tests/fixtures/qwen3_tts_codec.safetensors,
        crates/pmetal-speech/src/tts/,
-       crates/pmetal-speech/tests/fixtures/qwen3_tts_talker.safetensors
+       crates/pmetal-speech/tests/fixtures/qwen3_tts_talker.safetensors,
+       crates/pmetal-speech/tests/fixtures/qwen3_tts_speaker.safetensors
 
 The released Qwen3-TTS weights PMetal loads (for example
-Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) are licensed under the Apache License 2.0
+Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice, -1.7B-VoiceDesign and -1.7B-Base) are
+licensed under the Apache License 2.0
 by Alibaba Cloud. They are downloaded by the user and not distributed with
 PMetal.
 

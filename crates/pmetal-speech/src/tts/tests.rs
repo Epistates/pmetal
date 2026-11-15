@@ -8,7 +8,7 @@
 //! instruction, a dialect speaker under `auto`, plain `auto`) the reference's
 //! prompt embeddings, prompt logits and greedily generated codes.
 
-use super::prompt::PromptParts;
+use super::prompt::{PromptParts, SpeakerSlot, TextInput};
 use super::{Qwen3TtsConfig, SpeechSampling, TtsModel};
 use pmetal_runtime::compat::{Array, Dtype};
 use serde::Deserialize;
@@ -95,8 +95,9 @@ fn parts(case: &Case) -> PromptParts<'_> {
     PromptParts {
         turn_ids: &case.input_ids,
         instruct_ids: case.instruct.as_deref(),
-        speaker: Some(&case.speaker),
+        speaker: SpeakerSlot::Named(&case.speaker),
         language: &case.language,
+        text_input: TextInput::Prompt,
     }
 }
 

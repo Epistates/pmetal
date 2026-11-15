@@ -3,7 +3,8 @@
 //!
 //! The talker reads two tracks summed position by position: text (projected
 //! text embeddings) and codec (control-token embeddings). With the whole text
-//! known in advance, as the CustomVoice model is used, the prompt is
+//! in the prompt, as CustomVoice and VoiceDesign models are used by default,
+//! the prompt is
 //!
 //! ```text
 //! [instruction]  <|im_start|>user\n{delivery}<|im_end|>\n   text only, if given
@@ -14,7 +15,13 @@
 //! ```
 //!
 //! and every generated frame after it is the sum of its codebooks' embeddings
-//! plus the text track's padding.
+//! plus the text track's padding. With the text given a token a frame
+//! ([`TextInput::Interleaved`], a Base model's default), the prompt ends at
+//! the text's first token instead (`t1 + codec bos`), and each generated
+//! frame adds the next text token (`t2 .. tn eos`, then padding).
+//!
+//! The speaker slot holds a named speaker's codec embedding (CustomVoice), a
+//! cloned voice's speaker vector as it is (Base), or nothing (VoiceDesign).
 
 use super::config::{Dialect, Qwen3TtsConfig};
 use super::model::Talker;
@@ -26,6 +33,26 @@ const ROLE_TOKENS: usize = 3;
 /// Tokens of `<|im_end|>\n<|im_start|>assistant\n` that close it.
 const TAIL_TOKENS: usize = 5;
 
+/// How the text reaches the talker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextInput {
+    /// The whole text in the prompt: CustomVoice's and VoiceDesign's default.
+    Prompt,
+    /// One text token with each generated frame: a Base model's default.
+    Interleaved,
+}
+
+/// Who speaks: what the prompt's speaker slot holds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SpeakerSlot<'a> {
+    /// No speaker: the instruction describes the voice (VoiceDesign).
+    Empty,
+    /// A named speaker (case-insensitive).
+    Named(&'a str),
+    /// A speaker vector `[hidden]`, as the speaker encoder made it.
+    Vector(&'a Array),
+}
+
 /// What to say, by whom, how.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PromptParts<'a> {
@@ -34,17 +61,35 @@ pub(crate) struct PromptParts<'a> {
     pub(crate) turn_ids: &'a [u32],
     /// `<|im_start|>user\n{delivery}<|im_end|>\n`, tokenized, if any.
     pub(crate) instruct_ids: Option<&'a [u32]>,
-    /// A named speaker (case-insensitive).
-    pub(crate) speaker: Option<&'a str>,
+    /// Who speaks.
+    pub(crate) speaker: SpeakerSlot<'a>,
     /// A language name, or `auto`.
     pub(crate) language: &'a str,
+    /// How the text reaches the talker.
+    pub(crate) text_input: TextInput,
 }
 
-/// The prompt's embeddings `[1, n, hidden]` and the text track's padding
-/// `[1, 1, hidden]`, added to every generated frame.
+/// The prompt's embeddings `[1, n, hidden]`, the text the talker reads a
+/// token a frame after it (`[1, m, hidden]`, if any), and the text track's
+/// padding `[1, 1, hidden]`, added to every generated frame after that.
 pub(crate) struct Prompt {
     pub(crate) embeds: Array,
+    pub(crate) trailing: Option<Array>,
     pub(crate) text_pad: Array,
+}
+
+impl Prompt {
+    /// The text track of generated frame `step` (0 for the first frame
+    /// after the prompt): the next trailing text token, then padding.
+    pub(crate) fn text_track(&self, step: usize) -> Array {
+        match &self.trailing {
+            Some(trailing) if (step as i32) < trailing.dim(1) => {
+                let i = step as i32;
+                trailing.slice(&[0, i, 0], &[1, i + 1, trailing.dim(2)])
+            }
+            _ => self.text_pad.clone(),
+        }
+    }
 }
 
 /// The codec token of the language tag, or `None` for no tag (`auto`).
@@ -64,7 +109,7 @@ fn language_tag(config: &Qwen3TtsConfig, parts: &PromptParts<'_>) -> Result<Opti
     };
     // A dialect speaker speaks its dialect unless another language is asked for.
     if matches!(language.as_str(), "chinese" | "auto")
-        && let Some(speaker) = parts.speaker
+        && let SpeakerSlot::Named(speaker) = parts.speaker
         && let Some(Dialect::Named(dialect)) = t.spk_is_dialect.get(&speaker.to_lowercase())
     {
         tag = t.codec_language_id.get(dialect).copied();
@@ -101,6 +146,9 @@ pub(crate) fn build(
         ));
     }
     let text = &ids[ROLE_TOKENS..ids.len() - TAIL_TOKENS];
+    if text.is_empty() {
+        return Err(SpeechError::Request("there is no text to speak".into()));
+    }
 
     let specials = talker.embed_text(&[
         config.tts_bos_token_id,
@@ -123,16 +171,32 @@ pub(crate) fn build(
             t.codec_think_eos_id,
         ],
     };
-    if let Some(speaker) = parts.speaker {
-        tags.push(speaker_token(config, speaker)?);
-    }
-    tags.push(t.codec_pad_id);
-    // The codec track under the tags: text padding, then the text start.
-    let mut text_track: Vec<&Array> = vec![&text_pad; tags.len() - 1];
+    // The speaker slot sits between the language tags and the closing pad.
+    let opening = tags.len();
+    let codec = match parts.speaker {
+        SpeakerSlot::Empty => {
+            tags.push(t.codec_pad_id);
+            talker.embed_codec(&tags)
+        }
+        SpeakerSlot::Named(speaker) => {
+            tags.push(speaker_token(config, speaker)?);
+            tags.push(t.codec_pad_id);
+            talker.embed_codec(&tags)
+        }
+        SpeakerSlot::Vector(vector) => {
+            tags.push(t.codec_pad_id);
+            let embedded = talker.embed_codec(&tags);
+            let width = embedded.dim(2);
+            let vector = vector.as_dtype(embedded.dtype()).reshape(&[1, 1, width]);
+            let head = embedded.slice(&[0, 0, 0], &[1, opening as i32, width]);
+            let tail = embedded.slice(&[0, opening as i32, 0], &[1, opening as i32 + 1, width]);
+            ops::concatenate_axis(&[&head, &vector, &tail], 1)
+        }
+    };
+    // The text track under the tags: padding, then the text start.
+    let mut text_track: Vec<&Array> = vec![&text_pad; codec.dim(1) as usize - 1];
     text_track.push(&text_bos);
-    let tags = talker
-        .embed_codec(&tags)
-        .add(&ops::concatenate_axis(&text_track, 1));
+    let tags = codec.add(&ops::concatenate_axis(&text_track, 1));
 
     let mut pieces = Vec::with_capacity(5);
     if let Some(instruct) = parts.instruct_ids {
@@ -140,12 +204,26 @@ pub(crate) fn build(
     }
     pieces.push(talker.embed_text(&ids[..ROLE_TOKENS]));
     pieces.push(tags);
-    let text_track = ops::concatenate_axis(&[&talker.embed_text(text), &text_eos], 1);
-    let pads = vec![t.codec_pad_id; text.len() + 1];
-    pieces.push(text_track.add(&talker.embed_codec(&pads)));
-    pieces.push(text_pad.add(&talker.embed_codec(&[t.codec_bos_id])));
+    let codec_bos = talker.embed_codec(&[t.codec_bos_id]);
+    let trailing = match parts.text_input {
+        TextInput::Prompt => {
+            let text_track = ops::concatenate_axis(&[&talker.embed_text(text), &text_eos], 1);
+            let pads = vec![t.codec_pad_id; text.len() + 1];
+            pieces.push(text_track.add(&talker.embed_codec(&pads)));
+            pieces.push(text_pad.add(&codec_bos));
+            None
+        }
+        TextInput::Interleaved => {
+            pieces.push(talker.embed_text(&text[..1]).add(&codec_bos));
+            Some(ops::concatenate_axis(
+                &[&talker.embed_text(&text[1..]), &text_eos],
+                1,
+            ))
+        }
+    };
     Ok(Prompt {
         embeds: ops::concatenate_owned_axis(&pieces, 1),
+        trailing,
         text_pad,
     })
 }

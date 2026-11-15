@@ -5,14 +5,23 @@
 //! predictor (a small Qwen3 decoder that draws the frame's other codebooks)
 //! and the 12 Hz codec decoder ([`pmetal_vocoder::codec::Qwen3TtsCodec`]) that
 //! turns the codes into 24 kHz audio.
+//!
+//! Three kinds of release share them ([`TtsModelKind`]): CustomVoice models
+//! speak with named speakers, VoiceDesign models with a voice described in
+//! plain words, and Base models with a voice cloned from a recording of it
+//! (a Base model's speaker encoder turns the recording into a speaker
+//! vector).
 
 mod config;
 mod generate;
 mod model;
 mod prompt;
+mod speaker;
 
-pub use config::{CodePredictorConfig, Dialect, Qwen3TtsConfig, TalkerConfig};
+pub use config::{CodePredictorConfig, Dialect, Qwen3TtsConfig, TalkerConfig, TtsModelKind};
 pub use generate::SpeechSampling;
+pub use prompt::TextInput;
+pub use speaker::{SPEAKER_SAMPLE_RATE, SpeakerEncoderConfig};
 
 use crate::error::{Result, SpeechError};
 use model::Qwen3TtsWeights;
@@ -20,7 +29,7 @@ use pmetal_data::Tokenizer;
 use pmetal_models::loader::{LoadPolicy, assign_weights, load_weights};
 use pmetal_runtime::compat::{Array, Dtype};
 use pmetal_vocoder::codec::{Qwen3TtsCodec, Qwen3TtsCodecStream};
-use prompt::PromptParts;
+use prompt::{PromptParts, SpeakerSlot};
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -31,12 +40,63 @@ use std::time::{Duration, Instant};
 pub struct SpeechRequest<'a> {
     /// The words to speak.
     pub text: &'a str,
-    /// A named speaker of the model ([`Qwen3Tts::speakers`]).
-    pub speaker: &'a str,
+    /// Who speaks: the model's kind decides which voices it takes.
+    pub voice: Voice<'a>,
     /// A language ([`Qwen3Tts::languages`]), or `auto` to let the model tell.
     pub language: &'a str,
-    /// How to say it, in plain words ("quietly, almost a whisper").
+    /// How to say it, in plain words ("quietly, almost a whisper"); for a
+    /// VoiceDesign model, the voice itself ("a warm, low voice, unhurried").
     pub delivery: Option<&'a str>,
+}
+
+/// Who speaks.
+#[derive(Debug, Clone, Copy)]
+pub enum Voice<'a> {
+    /// A CustomVoice model's named speaker ([`Qwen3Tts::speakers`]).
+    Speaker(&'a str),
+    /// A VoiceDesign model's voice, as the request's `delivery` describes it.
+    Designed,
+    /// A Base model's copy of a voice ([`Qwen3Tts::clone_voice`]).
+    Cloned(&'a ClonedVoice),
+}
+
+/// A voice cloned from a recording of it, for [`Voice::Cloned`].
+#[derive(Debug, Clone)]
+pub struct ClonedVoice {
+    /// The speaker vector `[hidden]` the talker reads.
+    embedding: Array,
+}
+
+impl ClonedVoice {
+    /// The speaker vector, `[hidden]`.
+    pub fn embedding(&self) -> &Array {
+        &self.embedding
+    }
+}
+
+/// A checkpoint's speaker-encoder convolutions in MLX's `[out, kernel, in]`:
+/// the official release stores PyTorch's `[out, in, kernel]`, an MLX
+/// conversion MLX's own; each is taken as the parameter it fills is shaped.
+fn speaker_encoder_layout(
+    weights: &Qwen3TtsWeights,
+    mut tensors: HashMap<String, Array>,
+) -> HashMap<String, Array> {
+    use pmetal_runtime::compat::ModuleParametersExt;
+    if weights.speaker_encoder.is_none() {
+        return tensors;
+    }
+    for (name, param) in weights.flatten_params() {
+        let Some(tensor) = tensors.get_mut(&*name) else {
+            continue;
+        };
+        if tensor.ndim() == 3 && tensor.shape() != param.shape() {
+            let moved = tensor.transpose_axes(&[0, 2, 1]);
+            if moved.shape() == param.shape() {
+                *tensor = moved;
+            }
+        }
+    }
+    tensors
 }
 
 /// The talker and code predictor with their weights: codes from token ids.
@@ -54,6 +114,7 @@ impl TtsModel {
         tensors: HashMap<String, Array>,
     ) -> Result<Self> {
         let mut weights = Qwen3TtsWeights::new(&config)?;
+        let tensors = speaker_encoder_layout(&weights, speaker::SpeakerEncoder::rename(tensors));
         assign_weights(&mut weights, tensors, &LoadPolicy::strict())?;
         let dtype = weights.talker.codec_head.weight.value.dtype();
         Ok(Self {
@@ -103,6 +164,7 @@ pub struct Qwen3Tts {
     model: TtsModel,
     tokenizer: Tokenizer,
     codec: Qwen3TtsCodec,
+    kind: TtsModelKind,
 }
 
 impl Qwen3Tts {
@@ -124,23 +186,13 @@ impl Qwen3Tts {
         let json = std::fs::read_to_string(&config_path)
             .map_err(|e| SpeechError::Config(format!("{}: {e}", config_path.display())))?;
         let config = Qwen3TtsConfig::from_json(&json)?;
-        if config
-            .tts_model_type
-            .as_deref()
-            .is_some_and(|t| t != "custom_voice")
-        {
-            return Err(SpeechError::Config(format!(
-                "{} is a `{}` model; only CustomVoice models (named speakers) are supported",
-                dir.display(),
-                config.tts_model_type.as_deref().unwrap_or_default()
-            )));
-        }
         let mut tensors = load_weights(dir)?;
         if let Some(dtype) = dtype {
             for tensor in tensors.values_mut() {
                 *tensor = tensor.as_dtype(dtype);
             }
         }
+        let kind = config.kind()?;
         let model = TtsModel::from_tensors(config, tensors)?;
         let tokenizer = Tokenizer::from_model_dir(dir)?;
         let codec = Qwen3TtsCodec::from_dir(&dir.join("speech_tokenizer"))?;
@@ -148,12 +200,93 @@ impl Qwen3Tts {
             model,
             tokenizer,
             codec,
+            kind,
         })
     }
 
     /// The model's settings.
     pub fn config(&self) -> &Qwen3TtsConfig {
         &self.model.config
+    }
+
+    /// What the model is for, and so which [`Voice`] it takes.
+    pub fn kind(&self) -> TtsModelKind {
+        self.kind
+    }
+
+    /// Clone the voice of a recording for [`Voice::Cloned`]: mono `audio` in
+    /// `[-1, 1]` at `sample_rate` Hz, a few seconds of one speaker, clean.
+    /// Base models only.
+    pub fn clone_voice(&self, audio: &[f32], sample_rate: u32) -> Result<ClonedVoice> {
+        let Some(encoder) = self.model.weights.speaker_encoder.as_ref() else {
+            return Err(SpeechError::Request(format!(
+                "only a Base model clones voices; this is a {:?} model",
+                self.kind
+            )));
+        };
+        let audio = match sample_rate {
+            SPEAKER_SAMPLE_RATE => audio.to_vec(),
+            rate => {
+                let rate = i32::try_from(rate)
+                    .map_err(|_| SpeechError::Request(format!("a sample rate of {rate} Hz")))?;
+                let resampler =
+                    pmetal_vocoder::audio::Resampler::new(rate, SPEAKER_SAMPLE_RATE as i32)?;
+                resampler
+                    .forward(&Array::from_f32_slice(audio, &[audio.len() as i32]))?
+                    .as_dtype(Dtype::Float32)
+                    .as_slice::<f32>()
+                    .to_vec()
+            }
+        };
+        if audio.len() < SPEAKER_SAMPLE_RATE as usize / 2 {
+            return Err(SpeechError::Request(
+                "a voice is cloned from at least half a second of it".into(),
+            ));
+        }
+        Ok(ClonedVoice {
+            embedding: encoder.embed(&audio, self.model.dtype)?,
+        })
+    }
+
+    /// Check `request` against what the model takes: its kind of voice, and
+    /// a delivery only where the model reads one.
+    fn check(&self, request: &SpeechRequest<'_>) -> Result<()> {
+        let refused = match (self.kind, request.voice) {
+            (TtsModelKind::CustomVoice, Voice::Speaker(_))
+            | (TtsModelKind::VoiceDesign, Voice::Designed)
+            | (TtsModelKind::Base, Voice::Cloned(_)) => None,
+            (TtsModelKind::CustomVoice, _) => {
+                Some("a CustomVoice model speaks with its named speakers (Voice::Speaker)")
+            }
+            (TtsModelKind::VoiceDesign, _) => Some(
+                "a VoiceDesign model speaks with the voice its delivery describes (Voice::Designed)",
+            ),
+            (TtsModelKind::Base, _) => {
+                Some("a Base model speaks with a cloned voice (Voice::Cloned, from clone_voice)")
+            }
+        };
+        if let Some(refused) = refused {
+            return Err(SpeechError::Request(refused.into()));
+        }
+        if request.delivery.is_some_and(|d| !d.trim().is_empty())
+            && !self.model.config.takes_instructions()
+        {
+            return Err(SpeechError::Request(
+                "this model takes no delivery instructions (the 0.6B and Base models do not read them)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// How the text reaches the talker unless a request says: a Base model's
+    /// text a token a frame, the others' whole in the prompt, as the
+    /// reference's defaults.
+    pub fn default_text_input(&self) -> TextInput {
+        match self.kind {
+            TtsModelKind::Base => TextInput::Interleaved,
+            _ => TextInput::Prompt,
+        }
     }
 
     /// The named speakers, sorted.
@@ -199,23 +332,25 @@ impl Qwen3Tts {
 
     /// Generate the codes of `request`, calling `on_frame` with each frame's
     /// codebooks as soon as it is complete (return [`ControlFlow::Break`] to
-    /// stop early). The same request, `sampling` and `seed` give the same
-    /// codes.
+    /// stop early). The same request and options give the same codes;
+    /// `options.chunking` plays no part.
     pub fn generate_codes(
         &mut self,
         request: &SpeechRequest<'_>,
-        sampling: &SpeechSampling,
-        seed: u64,
+        options: &SynthesisOptions,
         on_frame: impl FnMut(&[u32]) -> ControlFlow<()>,
     ) -> Result<Vec<Vec<u32>>> {
+        self.check(request)?;
         let (turn, instruct) = self.tokenize_request(request)?;
         let parts = PromptParts {
             turn_ids: &turn,
             instruct_ids: instruct.as_deref(),
-            speaker: Some(request.speaker),
+            speaker: speaker_slot(request),
             language: request.language,
+            text_input: options.text_input.unwrap_or(self.default_text_input()),
         };
-        self.model.generate(&parts, sampling, seed, on_frame)
+        self.model
+            .generate(&parts, &options.sampling, options.seed, on_frame)
     }
 
     /// Speak `request`, handing each piece of audio to `on_audio` as soon as
@@ -230,12 +365,14 @@ impl Qwen3Tts {
         mut on_audio: impl FnMut(&[f32]) -> ControlFlow<()>,
     ) -> Result<SynthesisReport> {
         let start = Instant::now();
+        self.check(request)?;
         let (turn, instruct) = self.tokenize_request(request)?;
         let parts = PromptParts {
             turn_ids: &turn,
             instruct_ids: instruct.as_deref(),
-            speaker: Some(request.speaker),
+            speaker: speaker_slot(request),
             language: request.language,
+            text_input: options.text_input.unwrap_or(self.default_text_input()),
         };
         let groups = self.model.config.talker_config.num_code_groups as usize;
         let Self { model, codec, .. } = self;
@@ -281,6 +418,9 @@ pub struct SynthesisOptions {
     pub seed: u64,
     /// How many frames each piece of audio holds.
     pub chunking: AudioChunking,
+    /// How the text reaches the talker; `None` takes the model's default
+    /// ([`Qwen3Tts::default_text_input`]).
+    pub text_input: Option<TextInput>,
 }
 
 impl Default for SynthesisOptions {
@@ -289,7 +429,17 @@ impl Default for SynthesisOptions {
             sampling: SpeechSampling::default(),
             seed: 1,
             chunking: AudioChunking::default(),
+            text_input: None,
         }
+    }
+}
+
+/// The prompt's speaker slot for `request`'s voice.
+fn speaker_slot<'a>(request: &SpeechRequest<'a>) -> SpeakerSlot<'a> {
+    match request.voice {
+        Voice::Speaker(name) => SpeakerSlot::Named(name),
+        Voice::Designed => SpeakerSlot::Empty,
+        Voice::Cloned(voice) => SpeakerSlot::Vector(&voice.embedding),
     }
 }
 

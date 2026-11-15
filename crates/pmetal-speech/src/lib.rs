@@ -15,7 +15,8 @@ pub mod tts;
 pub use error::{Result, SpeechError};
 pub use stt::{Qwen3Asr, Qwen3ForcedAligner, TranscribeOptions, Transcription, WordTiming};
 pub use tts::{
-    AudioChunking, Qwen3Tts, SpeechRequest, SpeechSampling, SynthesisOptions, SynthesisReport,
+    AudioChunking, ClonedVoice, Qwen3Tts, SpeechRequest, SpeechSampling, SynthesisOptions,
+    SynthesisReport, TextInput, TtsModelKind, Voice,
 };
 
 /// Compiles the code blocks in `README.md` as doctests, so the crate's front

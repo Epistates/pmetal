@@ -16,7 +16,9 @@ use axum::extract::State;
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use pmetal_models::model_thread::{ModelThread, ModelThreadStartError};
-use pmetal_speech::{Qwen3Tts, SpeechRequest, SpeechSampling, SynthesisOptions, SynthesisReport};
+use pmetal_speech::{
+    Qwen3Tts, SpeechRequest, SpeechSampling, SynthesisOptions, SynthesisReport, TtsModelKind, Voice,
+};
 use serde::Deserialize;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
@@ -129,12 +131,19 @@ impl SpeechEngine {
     pub fn load_qwen3_tts(model_id: impl Into<String>, path: PathBuf) -> anyhow::Result<Self> {
         Self::spawn(model_id, move || {
             let mut tts = Qwen3Tts::from_dir(&path)?;
+            if tts.kind() != TtsModelKind::CustomVoice {
+                anyhow::bail!(
+                    "{} is a {:?} model; the speech route serves CustomVoice models (named speakers)",
+                    path.display(),
+                    tts.kind()
+                );
+            }
             let voice = tts.speakers().first().map(|v| (*v).to_owned());
             if let Some(voice) = voice {
                 tts.speak(
                     &SpeechRequest {
                         text: "Ready to speak.",
-                        speaker: &voice,
+                        voice: Voice::Speaker(&voice),
                         language: "auto",
                         delivery: None,
                     },
@@ -173,7 +182,7 @@ impl SpeechEngine {
             .submit(move |tts| {
                 let request = SpeechRequest {
                     text: &job.text,
-                    speaker: &job.voice,
+                    voice: Voice::Speaker(&job.voice),
                     language: &job.language,
                     delivery: job.instructions.as_deref(),
                 };

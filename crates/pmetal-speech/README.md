@@ -2,10 +2,11 @@
 
 Speech for [PMetal](https://github.com/epistates/pmetal) on Apple Silicon.
 
-- **Text to speech** with Qwen3-TTS CustomVoice: named speakers, directed in
-  plain words ("quietly, almost a whisper"), reproducible by seed, its audio
-  streamed as it is generated through the 12 Hz codec decoder of
-  `pmetal-vocoder`.
+- **Text to speech** with Qwen3-TTS: a CustomVoice model's named speakers,
+  directed in plain words ("quietly, almost a whisper"); a VoiceDesign
+  model's voice described in plain words; or a Base model's voice cloned from
+  a few seconds of a recording. Reproducible by seed, its audio streamed as
+  it is generated through the 12 Hz codec decoder of `pmetal-vocoder`.
 - **Speech to text** with Qwen3-ASR, steered toward the names a clip is likely
   to hold ("TurboClipboard mcpotion pmetal"), and each word timed by
   Qwen3-ForcedAligner. The official releases load, and so do MLX conversions,
@@ -16,18 +17,18 @@ implementations: the same prompt embeddings and logits, the same codes and
 transcripts when decoding greedily, and the same word timings.
 
 ```rust,no_run
-use pmetal_speech::{Qwen3Tts, SpeechRequest, SpeechSampling};
+use pmetal_speech::{Qwen3Tts, SpeechRequest, SynthesisOptions, Voice};
 use std::ops::ControlFlow;
 
 # fn main() -> pmetal_speech::Result<()> {
 let mut tts = Qwen3Tts::from_dir("Qwen3-TTS-12Hz-1.7B-CustomVoice".as_ref())?;
 let request = SpeechRequest {
     text: "Hello from PMetal.",
-    speaker: "ryan",
+    voice: Voice::Speaker("ryan"),
     language: "english",
     delivery: Some("warm and unhurried"),
 };
-let frames = tts.generate_codes(&request, &SpeechSampling::default(), 1, |_frame| {
+let frames = tts.generate_codes(&request, &SynthesisOptions::default(), |_frame| {
     ControlFlow::Continue(())
 })?;
 # let _ = frames;

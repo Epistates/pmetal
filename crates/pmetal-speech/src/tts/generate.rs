@@ -210,7 +210,7 @@ pub(crate) fn generate(
         }
         let codes = ops::concatenate_owned_axis(&tokens, 0);
         // The next talker step, queued before the frame is read back.
-        let next = frame_embed.add(&prompt.text_pad.as_dtype(dtype));
+        let next = frame_embed.add(&prompt.text_track(drawn - 1).as_dtype(dtype));
         let (next_hidden, logits) = talker.step(&next, &mut talker_cache)?;
         hidden = next_hidden;
         first = talker_sampler.sample(&logits);
