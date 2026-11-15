@@ -10,8 +10,8 @@ use axum::body::Body;
 use axum::http::Request;
 use futures::StreamExt as _;
 use pmetal_serve::server::build_router_for;
-use pmetal_serve::{ModelSlot, ServeConfig, ServedModels, SpeechEngine, Synthesizer};
-use pmetal_speech::{SpeechRequest, SynthesisOptions, SynthesisReport, Voice};
+use pmetal_serve::{ModelSlot, ServeConfig, ServedModels, SpeechEngine, SpokenLine, Synthesizer};
+use pmetal_speech::{SpeechSampling, SynthesisOptions, SynthesisReport};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
@@ -27,12 +27,16 @@ type Received = (String, String, String, Option<String>, u64);
 #[derive(Default)]
 struct Seen {
     last: Mutex<Option<Received>>,
+    sampling: Mutex<Option<SpeechSampling>>,
     stopped: AtomicBool,
     pieces: AtomicUsize,
 }
 
 /// One piece of `PIECE` samples per character of the text.
-struct StandIn(Arc<Seen>);
+struct StandIn {
+    seen: Arc<Seen>,
+    takes_instructions: bool,
+}
 
 impl Synthesizer for StandIn {
     fn voices(&self) -> Vec<String> {
@@ -47,30 +51,32 @@ impl Synthesizer for StandIn {
         RATE
     }
 
+    fn takes_instructions(&self) -> bool {
+        self.takes_instructions
+    }
+
     fn synthesize(
         &mut self,
-        request: &SpeechRequest<'_>,
+        line: &SpokenLine<'_>,
         options: &SynthesisOptions,
         on_audio: &mut dyn FnMut(&[f32]) -> ControlFlow<()>,
     ) -> pmetal_speech::Result<SynthesisReport> {
-        *self.0.last.lock().unwrap() = Some((
-            request.text.to_owned(),
-            match request.voice {
-                Voice::Speaker(name) => name.to_owned(),
-                _ => String::new(),
-            },
-            request.language.to_owned(),
-            request.delivery.map(str::to_owned),
+        *self.seen.last.lock().unwrap() = Some((
+            line.text.to_owned(),
+            line.voice.to_owned(),
+            line.language.to_owned(),
+            line.delivery.map(str::to_owned),
             options.seed,
         ));
+        *self.seen.sampling.lock().unwrap() = Some(options.sampling.clone());
         let mut report = SynthesisReport::default();
-        for i in 0..request.text.chars().count() {
+        for i in 0..line.text.chars().count() {
             std::thread::sleep(Duration::from_millis(5));
             let piece = vec![(i % 7) as f32 / 10.0; PIECE];
-            self.0.pieces.fetch_add(1, Ordering::SeqCst);
+            self.seen.pieces.fetch_add(1, Ordering::SeqCst);
             report.samples += PIECE;
             if on_audio(&piece).is_break() {
-                self.0.stopped.store(true, Ordering::SeqCst);
+                self.seen.stopped.store(true, Ordering::SeqCst);
                 report.stopped = true;
                 break;
             }
@@ -80,9 +86,16 @@ impl Synthesizer for StandIn {
 }
 
 fn router(seen: &Arc<Seen>) -> axum::Router {
+    router_for(seen, true)
+}
+
+fn router_for(seen: &Arc<Seen>, takes_instructions: bool) -> axum::Router {
     let seen = Arc::clone(seen);
     let engine = SpeechEngine::spawn(MODEL, move || {
-        Ok(Box::new(StandIn(seen)) as Box<dyn Synthesizer>)
+        Ok(Box::new(StandIn {
+            seen,
+            takes_instructions,
+        }) as Box<dyn Synthesizer>)
     })
     .expect("spawn");
     build_router_for(
@@ -279,4 +292,89 @@ async fn a_client_that_leaves_stops_the_synthesis() {
         seen.pieces.load(Ordering::SeqCst) < 400,
         "the whole clip was synthesized for nobody"
     );
+}
+
+#[tokio::test]
+async fn sampling_reaches_the_model_and_bad_values_are_refused() {
+    let seen = Arc::new(Seen::default());
+    let router = router(&seen);
+    let ok = post(
+        &router,
+        "/v1/audio/speech",
+        json!({"model": MODEL, "input": "hi", "voice": "ryan", "temperature": 0.7,
+               "top_k": 20, "top_p": 0.8, "repetition_penalty": 1.2}),
+    )
+    .await;
+    assert_eq!(ok.status(), 200);
+    let sampling = seen.sampling.lock().unwrap().clone().unwrap();
+    assert!(sampling.do_sample);
+    assert_eq!(
+        (
+            sampling.temperature,
+            sampling.top_k,
+            sampling.top_p,
+            sampling.repetition_penalty
+        ),
+        (0.7, 20, 0.8, 1.2)
+    );
+    assert_eq!(
+        (
+            sampling.predictor_temperature,
+            sampling.predictor_top_k,
+            sampling.predictor_top_p
+        ),
+        (0.7, 20, 0.8)
+    );
+    // Temperature 0 draws greedily.
+    let greedy = post(
+        &router,
+        "/v1/audio/speech",
+        json!({"model": MODEL, "input": "hi", "voice": "ryan", "temperature": 0}),
+    )
+    .await;
+    assert_eq!(greedy.status(), 200);
+    assert!(!seen.sampling.lock().unwrap().clone().unwrap().do_sample);
+    for (extra, param) in [
+        (json!({"temperature": 3.0}), "temperature"),
+        (json!({"top_p": 0.0}), "top_p"),
+        (json!({"repetition_penalty": -1.0}), "repetition_penalty"),
+    ] {
+        let mut body = json!({"model": MODEL, "input": "hi", "voice": "ryan"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (status, error) = error_of(post(&router, "/v1/audio/speech", body).await).await;
+        assert_eq!(
+            (status, error["param"].as_str()),
+            (400, Some(param)),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn instructions_to_a_model_that_reads_none_are_refused() {
+    let seen = Arc::new(Seen::default());
+    let router = router_for(&seen, false);
+    let (status, error) = error_of(
+        post(
+            &router,
+            "/v1/audio/speech",
+            json!({"model": MODEL, "input": "hi", "voice": "ryan", "instructions": "quietly"}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        (status, error["param"].as_str()),
+        (400, Some("instructions"))
+    );
+    // Without them, it speaks.
+    let ok = post(
+        &router,
+        "/v1/audio/speech",
+        json!({"model": MODEL, "input": "hi", "voice": "ryan"}),
+    )
+    .await;
+    assert_eq!(ok.status(), 200);
 }

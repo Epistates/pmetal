@@ -16,6 +16,12 @@ pub struct ServeArgs {
     #[arg(long = "tts-model")]
     pub tts_model: Option<String>,
 
+    /// A voice for a Base speech model to clone at load, as
+    /// NAME=RECORDING.wav; repeat for several. A transcript beside the
+    /// recording (RECORDING.txt) is read with it.
+    #[arg(long = "tts-voice")]
+    pub tts_voice: Vec<String>,
+
     /// A Qwen3-ASR model (Hugging Face id or local path) to serve on
     /// /v1/audio/transcriptions, beside the other models or alone.
     #[arg(long = "stt-model")]
@@ -160,6 +166,7 @@ impl ServeArgs {
         let spec = ServeSpec {
             model: self.model.unwrap_or_default(),
             tts_model: self.tts_model,
+            tts_voice: self.tts_voice,
             stt_model: self.stt_model,
             stt_aligner: self.stt_aligner,
             host: self.host,

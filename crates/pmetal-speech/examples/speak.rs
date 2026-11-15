@@ -92,18 +92,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         seed,
         ..SynthesisOptions::default()
     };
-    // The first synthesis, cold: it warms the GPU kernels up.
-    let mut announced = false;
-    tts.synthesize(&request, &options, |_| {
-        if json && !announced {
+    // The first synthesis, cold: it warms the GPU kernels up. Its audio is
+    // what is written when no timed runs follow.
+    let mut samples = Vec::new();
+    tts.synthesize(&request, &options, |piece| {
+        if json && samples.is_empty() {
             println!("FIRST_RESULT");
-            announced = true;
         }
+        samples.extend_from_slice(piece);
         ControlFlow::Continue(())
     })?;
 
     let rate = tts.sample_rate();
-    let mut samples = Vec::new();
     let mut first_audio = Vec::new();
     let mut speeds = Vec::new();
     for run in 0..runs {

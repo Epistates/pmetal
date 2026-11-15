@@ -34,6 +34,18 @@ pub struct ServeSpec {
     #[serde(default)]
     pub tts_model: Option<String>,
 
+    /// Voices a Base speech model clones at load, as `NAME=RECORDING.wav`;
+    /// a transcript beside the recording (`RECORDING.txt`) is read with it.
+    #[job(
+        label = "Cloned Voices",
+        group = "Model",
+        argv = "--tts-voice",
+        repeat,
+        help = "A voice for a Base speech model to clone at load: NAME=RECORDING.wav (RECORDING.txt beside it, if any, is what it says)"
+    )]
+    #[serde(default)]
+    pub tts_voice: Vec<String>,
+
     /// A speech-to-text model served on `/v1/audio/transcriptions`, beside
     /// the other models or alone.
     #[job(
@@ -310,6 +322,7 @@ impl Default for ServeSpec {
         Self {
             model: String::new(),
             tts_model: None,
+            tts_voice: Vec::new(),
             stt_model: None,
             stt_aligner: None,
             host: default_host(),
@@ -352,6 +365,21 @@ impl ServeSpec {
             if model.as_deref().is_some_and(|m| m.trim().is_empty()) {
                 *model = None;
             }
+        }
+        if !self.tts_voice.is_empty() && self.tts_model.is_none() {
+            errs.push(FieldError::new(
+                "tts_voice",
+                "clones a voice for a speech model; add --tts-model",
+            ));
+        }
+        if let Some(bad) = self.tts_voice.iter().find(|v| {
+            v.split_once('=')
+                .is_none_or(|(n, p)| n.trim().is_empty() || p.trim().is_empty())
+        }) {
+            errs.push(FieldError::new(
+                "tts_voice",
+                format!("`{bad}` is not NAME=RECORDING.wav"),
+            ));
         }
         if self.stt_aligner.is_some() && self.stt_model.is_none() {
             errs.push(FieldError::new(

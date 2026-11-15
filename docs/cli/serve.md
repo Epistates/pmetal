@@ -19,7 +19,8 @@ The server listens as soon as it starts and loads its models behind it. `/health
 | Option | Default | Description |
 |--------|---------|-------------|
 | `-m`, `--model` | none | The language model: a model ID or local path; a `.gguf` file serves with its tokenizer read from the file (see [GGUF Checkpoints](/models/supported/#gguf-checkpoints)). May be left out when `--tts-model` or `--stt-model` is given |
-| `--tts-model` | none | A Qwen3-TTS CustomVoice model to serve on `/v1/audio/speech` (see [Text to speech](#text-to-speech)), beside the language model or alone |
+| `--tts-model` | none | A Qwen3-TTS model to serve on `/v1/audio/speech` (see [Text to speech](#text-to-speech)), beside the language model or alone |
+| `--tts-voice` | none | A voice for a Qwen3-TTS Base model to clone at load, as `NAME=RECORDING.wav`; repeat for several. A transcript beside the recording (`RECORDING.txt`) is read with it |
 | `--stt-model` | none | A Qwen3-ASR model to serve on `/v1/audio/transcriptions` (see [Speech to text](#speech-to-text)), beside the other models or alone |
 | `--stt-aligner` | none | A Qwen3-ForcedAligner model, which times each word of a transcript (`timestamp_granularities[]=word`); needs `--stt-model` |
 | `-p`, `--port` | `8080` | Port to listen on |
@@ -385,18 +386,29 @@ and the speculative counts.
 
 ### Text to speech
 
-With `--tts-model`, `POST /v1/audio/speech` speaks a line in OpenAI's request shape, with the
-speakers of a Qwen3-TTS CustomVoice model:
+With `--tts-model`, `POST /v1/audio/speech` speaks a line in OpenAI's request shape, in the
+voices of a Qwen3-TTS model. What the voices are depends on the kind of model:
+
+- **CustomVoice** (`Qwen3-TTS-12Hz-1.7B-CustomVoice`, `-0.6B-CustomVoice`): its named speakers.
+- **VoiceDesign** (`Qwen3-TTS-12Hz-1.7B-VoiceDesign`): one voice, `designed`, which
+  `instructions` describes in plain words ("a warm, low voice, unhurried").
+- **Base** (`Qwen3-TTS-12Hz-1.7B-Base`, `-0.6B-Base`): the voices cloned at load from the
+  recordings `--tts-voice NAME=RECORDING.wav` names, each a few seconds of one speaker. With a
+  transcript of the recording beside it (`RECORDING.txt`), the model reads the recording itself
+  too, and continues the voice more closely.
+
+The fields:
 
 | Field | Meaning |
 |-------|---------|
 | `model` | the speech model's id, as `/v1/models` lists it |
 | `input` | the text, up to 4096 characters |
-| `voice` | one of the model's speakers: `aiden`, `dylan`, `eric`, `ono_anna`, `ryan`, `serena`, `sohee`, `uncle_fu`, `vivian` (Aiden and Ryan are English speakers) |
-| `instructions` | how to say it, in plain words: `"quietly, almost a whisper"` |
+| `voice` | one of the model's voices: a CustomVoice model's speakers are `aiden`, `dylan`, `eric`, `ono_anna`, `ryan`, `serena`, `sohee`, `uncle_fu`, `vivian` (Aiden and Ryan are English speakers) |
+| `instructions` | how to say it, in plain words: `"quietly, almost a whisper"`; for a VoiceDesign model, the voice itself. The 0.6B and Base models read none, and refuse them by name |
 | `response_format` | `wav` (the default): the whole clip as one file; `pcm`: raw 16-bit little-endian mono at 24 kHz (the `x-sample-rate` header says so), streamed as it is synthesized |
 | `seed` | the take: the same seed reads the line the same way, another seed reads it anew (pmetal's extension; default 1) |
 | `language` | a language name, or `auto` (the default) to let the model tell (pmetal's extension) |
+| `temperature`, `top_k`, `top_p`, `repetition_penalty` | how freely the codes are drawn (pmetal's extensions): the model's defaults are 0.9, 50, 1 and 1.05; a `temperature` of 0 draws greedily |
 
 `speed` other than 1, `stream_format: "sse"` and the compressed formats (`mp3`, `opus`, `aac`,
 `flac`) are refused by name. With `pcm` the first audio arrives as soon as two 80 ms frames are

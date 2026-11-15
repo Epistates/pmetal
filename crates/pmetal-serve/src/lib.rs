@@ -64,7 +64,7 @@ pub use engine::{
 pub use models::{ModelSlot, ServedModels};
 pub use routes::ServingMetrics;
 pub use server::ServeConfig;
-pub use speech::{SpeechEngine, Synthesizer};
+pub use speech::{DESIGNED_VOICE, Qwen3Voices, SpeechEngine, SpokenLine, Synthesizer};
 pub use transcription::{Qwen3Transcriber, Transcriber, TranscriptionEngine};
 
 /// Compiles the code blocks in `README.md` as doctests, so the crate's front

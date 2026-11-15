@@ -17,9 +17,11 @@ use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use pmetal_models::model_thread::{ModelThread, ModelThreadStartError};
 use pmetal_speech::{
-    Qwen3Tts, SpeechRequest, SpeechSampling, SynthesisOptions, SynthesisReport, TtsModelKind, Voice,
+    ClonedVoice, Qwen3Tts, SpeechRequest, SpeechSampling, SynthesisOptions, SynthesisReport,
+    TtsModelKind, Voice,
 };
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,48 +33,138 @@ pub const MAX_INPUT_CHARS: usize = 4096;
 /// Audio pieces in flight between the model thread and the client.
 const PIECES_IN_FLIGHT: usize = 16;
 
-/// A text-to-speech model as the route drives it: pmetal-speech's
-/// [`Qwen3Tts`], or a stand-in in tests.
+/// A line to speak, its voice named as [`Synthesizer::voices`] names it.
+#[derive(Debug, Clone, Copy)]
+pub struct SpokenLine<'a> {
+    /// The words.
+    pub text: &'a str,
+    /// One of the model's voices.
+    pub voice: &'a str,
+    /// A language, or `auto`.
+    pub language: &'a str,
+    /// How to say it (for a VoiceDesign model, the voice itself).
+    pub delivery: Option<&'a str>,
+}
+
+/// A text-to-speech model as the route drives it: [`Qwen3Voices`], or a
+/// stand-in in tests.
 pub trait Synthesizer: 'static {
-    /// Speaker names a request may use.
+    /// Voice names a request may use.
     fn voices(&self) -> Vec<String>;
     /// Language names a request may use (`auto` among them).
     fn languages(&self) -> Vec<String>;
     /// Output sample rate in Hz.
     fn sample_rate(&self) -> u32;
-    /// Speak `request`, handing each piece of audio (mono, `[-1, 1]`) to
+    /// Whether a request may direct the delivery (`instructions`).
+    fn takes_instructions(&self) -> bool;
+    /// Speak `line`, handing each piece of audio (mono, `[-1, 1]`) to
     /// `on_audio`, which stops the clip by returning `Break`.
     fn synthesize(
         &mut self,
-        request: &SpeechRequest<'_>,
+        line: &SpokenLine<'_>,
         options: &SynthesisOptions,
         on_audio: &mut dyn FnMut(&[f32]) -> ControlFlow<()>,
     ) -> pmetal_speech::Result<SynthesisReport>;
 }
 
-impl Synthesizer for Qwen3Tts {
+/// The one voice of a VoiceDesign model, which `instructions` describes.
+pub const DESIGNED_VOICE: &str = "designed";
+
+/// A Qwen3-TTS model and the voices it speaks in: a CustomVoice model's
+/// named speakers, a VoiceDesign model's described voice
+/// ([`DESIGNED_VOICE`]), or the voices a Base model cloned at load.
+pub struct Qwen3Voices {
+    tts: Qwen3Tts,
+    cloned: BTreeMap<String, ClonedVoice>,
+}
+
+impl Qwen3Voices {
+    /// `tts` with the voices of `recordings` (name, WAV file) cloned, for a
+    /// Base model. A recording with a transcript beside it (`voice.txt` for
+    /// `voice.wav`) is cloned with it, so the model reads the recording too.
+    pub fn new(tts: Qwen3Tts, recordings: &[(String, PathBuf)]) -> anyhow::Result<Self> {
+        let mut cloned = BTreeMap::new();
+        if !recordings.is_empty() && tts.kind() != TtsModelKind::Base {
+            anyhow::bail!(
+                "only a Base model clones voices; this is a {:?} model",
+                tts.kind()
+            );
+        }
+        for (name, path) in recordings {
+            let bytes = std::fs::read(path)
+                .map_err(|e| anyhow::anyhow!("voice `{name}`: {}: {e}", path.display()))?;
+            let wav = pmetal_vocoder::audio::read_wav(&bytes)
+                .map_err(|e| anyhow::anyhow!("voice `{name}`: {}: {e}", path.display()))?;
+            let transcript = std::fs::read_to_string(path.with_extension("txt")).ok();
+            let voice = match transcript.as_deref().map(str::trim) {
+                Some(text) if !text.is_empty() => {
+                    tts.clone_voice_with_transcript(&wav.mono(), wav.sample_rate, text)?
+                }
+                _ => tts.clone_voice(&wav.mono(), wav.sample_rate)?,
+            };
+            cloned.insert(name.to_lowercase(), voice);
+        }
+        if tts.kind() == TtsModelKind::Base && cloned.is_empty() {
+            anyhow::bail!(
+                "a Base model speaks only voices cloned at load; name them with --tts-voice NAME=RECORDING.wav"
+            );
+        }
+        Ok(Self { tts, cloned })
+    }
+}
+
+impl Synthesizer for Qwen3Voices {
     fn voices(&self) -> Vec<String> {
-        self.speakers().into_iter().map(str::to_owned).collect()
+        match self.tts.kind() {
+            TtsModelKind::CustomVoice => {
+                self.tts.speakers().into_iter().map(str::to_owned).collect()
+            }
+            TtsModelKind::VoiceDesign => vec![DESIGNED_VOICE.to_owned()],
+            TtsModelKind::Base => self.cloned.keys().cloned().collect(),
+        }
     }
 
     fn languages(&self) -> Vec<String> {
-        Qwen3Tts::languages(self)
+        self.tts
+            .languages()
             .into_iter()
             .map(str::to_owned)
             .collect()
     }
 
     fn sample_rate(&self) -> u32 {
-        Qwen3Tts::sample_rate(self).max(1) as u32
+        self.tts.sample_rate().max(1) as u32
+    }
+
+    fn takes_instructions(&self) -> bool {
+        self.tts.config().takes_instructions()
     }
 
     fn synthesize(
         &mut self,
-        request: &SpeechRequest<'_>,
+        line: &SpokenLine<'_>,
         options: &SynthesisOptions,
         on_audio: &mut dyn FnMut(&[f32]) -> ControlFlow<()>,
     ) -> pmetal_speech::Result<SynthesisReport> {
-        Qwen3Tts::synthesize(self, request, options, on_audio)
+        let voice = match self.tts.kind() {
+            TtsModelKind::CustomVoice => Voice::Speaker(line.voice),
+            TtsModelKind::VoiceDesign => Voice::Designed,
+            TtsModelKind::Base => {
+                Voice::Cloned(self.cloned.get(&line.voice.to_lowercase()).ok_or_else(|| {
+                    pmetal_speech::SpeechError::Request(format!(
+                        "voice `{}` was not cloned at load",
+                        line.voice
+                    ))
+                })?)
+            }
+        };
+        let request = SpeechRequest {
+            text: line.text,
+            voice,
+            language: line.language,
+            delivery: line.delivery,
+        };
+        self.tts.synthesize(&request, options, on_audio)
     }
 }
 
@@ -83,6 +175,7 @@ struct SpeechJob {
     language: String,
     instructions: Option<String>,
     seed: u64,
+    sampling: SpeechSampling,
 }
 
 /// What the model thread sends back.
@@ -98,6 +191,7 @@ pub struct SpeechEngine {
     voices: Vec<String>,
     languages: Vec<String>,
     sample_rate: u32,
+    takes_instructions: bool,
     created_at: i64,
     model: ModelThread<Box<dyn Synthesizer>>,
 }
@@ -113,44 +207,50 @@ impl SpeechEngine {
             ModelThreadStartError::Init(e) => e,
             other => anyhow::anyhow!("{other}"),
         })?;
-        let (voices, languages, sample_rate) = model
-            .call(|tts| (tts.voices(), tts.languages(), tts.sample_rate()))
+        let (voices, languages, sample_rate, takes_instructions) = model
+            .call(|tts| {
+                (
+                    tts.voices(),
+                    tts.languages(),
+                    tts.sample_rate(),
+                    tts.takes_instructions(),
+                )
+            })
             .map_err(|_| anyhow::anyhow!("the speech model's thread exited"))?;
         Ok(Self {
             model_id: model_id.into(),
             voices,
             languages,
             sample_rate,
+            takes_instructions,
             created_at: chrono::Utc::now().timestamp(),
             model,
         })
     }
 
-    /// Load a Qwen3-TTS release from `path` and warm it up, so the first
-    /// request is as quick as the rest.
-    pub fn load_qwen3_tts(model_id: impl Into<String>, path: PathBuf) -> anyhow::Result<Self> {
+    /// Load a Qwen3-TTS release from `path`, clone the voices of
+    /// `recordings` (name, WAV file) if it is a Base model, and warm it up,
+    /// so the first request is as quick as the rest.
+    pub fn load_qwen3_tts(
+        model_id: impl Into<String>,
+        path: PathBuf,
+        recordings: Vec<(String, PathBuf)>,
+    ) -> anyhow::Result<Self> {
         Self::spawn(model_id, move || {
-            let mut tts = Qwen3Tts::from_dir(&path)?;
-            if tts.kind() != TtsModelKind::CustomVoice {
-                anyhow::bail!(
-                    "{} is a {:?} model; the speech route serves CustomVoice models (named speakers)",
-                    path.display(),
-                    tts.kind()
-                );
-            }
-            let voice = tts.speakers().first().map(|v| (*v).to_owned());
-            if let Some(voice) = voice {
-                tts.speak(
-                    &SpeechRequest {
+            let mut voices = Qwen3Voices::new(Qwen3Tts::from_dir(&path)?, &recordings)?;
+            if let Some(voice) = voices.voices().first().cloned() {
+                voices.synthesize(
+                    &SpokenLine {
                         text: "Ready to speak.",
-                        voice: Voice::Speaker(&voice),
+                        voice: &voice,
                         language: "auto",
                         delivery: None,
                     },
                     &SynthesisOptions::default(),
+                    &mut |_| ControlFlow::Continue(()),
                 )?;
             }
-            Ok(Box::new(tts) as Box<dyn Synthesizer>)
+            Ok(Box::new(voices) as Box<dyn Synthesizer>)
         })
     }
 
@@ -180,19 +280,19 @@ impl SpeechEngine {
         let (tx, rx) = mpsc::channel(PIECES_IN_FLIGHT);
         self.model
             .submit(move |tts| {
-                let request = SpeechRequest {
+                let line = SpokenLine {
                     text: &job.text,
-                    voice: Voice::Speaker(&job.voice),
+                    voice: &job.voice,
                     language: &job.language,
                     delivery: job.instructions.as_deref(),
                 };
                 let options = SynthesisOptions {
                     seed: job.seed,
-                    sampling: SpeechSampling::default(),
+                    sampling: job.sampling.clone(),
                     ..SynthesisOptions::default()
                 };
                 let sent = tx.clone();
-                let result = tts.synthesize(&request, &options, &mut |piece| {
+                let result = tts.synthesize(&line, &options, &mut |piece| {
                     match sent.blocking_send(SpeechEvent::Audio(piece.to_vec())) {
                         Ok(()) => ControlFlow::Continue(()),
                         // The client went away.
@@ -236,6 +336,22 @@ pub struct SpeechBody {
     /// A language, or `auto` (the default; an extension).
     #[serde(default)]
     pub language: Option<String>,
+    /// How freely the codes are drawn: 0 draws greedily (an extension;
+    /// default the model's, 0.9).
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    /// Draw only among the `top_k` likeliest codes; 0 for all (an extension;
+    /// default the model's, 50).
+    #[serde(default)]
+    pub top_k: Option<usize>,
+    /// Draw only among the likeliest codes covering this share of the
+    /// probability (an extension; default 1, all).
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    /// Penalty on repeating a code already drawn, above 1 to discourage
+    /// (an extension; default the model's, 1.05).
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
 }
 
 /// The output encodings.
@@ -295,6 +411,55 @@ fn validate(engine: &SpeechEngine, body: &SpeechBody) -> ServeResult<(Format, Sp
                 ),
             )
         })?;
+    let instructions = body
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|i| !i.is_empty());
+    if instructions.is_some() && !engine.takes_instructions {
+        return Err(ServeError::invalid(
+            "instructions",
+            "this model takes no `instructions` (the 0.6B and Base models do not read them)",
+        ));
+    }
+    let mut sampling = SpeechSampling::default();
+    if let Some(temperature) = body.temperature {
+        if !(0.0..=2.0).contains(&temperature) {
+            return Err(ServeError::invalid(
+                "temperature",
+                "`temperature` is from 0 to 2",
+            ));
+        }
+        if temperature == 0.0 {
+            sampling.do_sample = false;
+        } else {
+            sampling.temperature = temperature;
+            sampling.predictor_temperature = temperature;
+        }
+    }
+    if let Some(top_k) = body.top_k {
+        sampling.top_k = top_k;
+        sampling.predictor_top_k = top_k;
+    }
+    if let Some(top_p) = body.top_p {
+        if !(top_p > 0.0 && top_p <= 1.0) {
+            return Err(ServeError::invalid(
+                "top_p",
+                "`top_p` is above 0 and at most 1",
+            ));
+        }
+        sampling.top_p = top_p;
+        sampling.predictor_top_p = top_p;
+    }
+    if let Some(penalty) = body.repetition_penalty {
+        if !(penalty > 0.0 && penalty <= 4.0) {
+            return Err(ServeError::invalid(
+                "repetition_penalty",
+                "`repetition_penalty` is above 0 and at most 4",
+            ));
+        }
+        sampling.repetition_penalty = penalty;
+    }
     let language = body.language.as_deref().unwrap_or("auto");
     if !engine
         .languages
@@ -315,13 +480,9 @@ fn validate(engine: &SpeechEngine, body: &SpeechBody) -> ServeResult<(Format, Sp
             text: text.to_owned(),
             voice: voice.clone(),
             language: language.to_lowercase(),
-            instructions: body
-                .instructions
-                .as_deref()
-                .map(str::trim)
-                .filter(|i| !i.is_empty())
-                .map(str::to_owned),
+            instructions: instructions.map(str::to_owned),
             seed: body.seed.unwrap_or(1),
+            sampling,
         },
     ))
 }

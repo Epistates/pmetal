@@ -1288,6 +1288,7 @@ fn serve_spec_round_trips_every_field_but_the_keys() {
     let busy = ServeSpec {
         model: "m".into(),
         tts_model: Some("speech".into()),
+        tts_voice: vec!["nick=nick.wav".into(), "ana=ana.wav".into()],
         stt_model: Some("asr".into()),
         stt_aligner: Some("aligner".into()),
         host: "0.0.0.0".into(),

@@ -30,6 +30,7 @@ fn access_config(spec: &ServeSpec, mut api_keys: Vec<String>) -> pmetal_serve::S
 #[cfg(feature = "serve")]
 async fn speech_load(
     id: &str,
+    voices: &[String],
 ) -> anyhow::Result<pmetal_serve::server::ModelLoad<pmetal_serve::SpeechEngine>> {
     let path = pmetal_hub::resolve_model_path(id, None, None).await?;
     if !path.join("speech_tokenizer").join("config.json").is_file() {
@@ -38,10 +39,24 @@ async fn speech_load(
             path.display()
         );
     }
+    let recordings = voices
+        .iter()
+        .map(|voice| {
+            let (name, file) = voice
+                .split_once('=')
+                .ok_or_else(|| anyhow::anyhow!("--tts-voice {voice} is not NAME=RECORDING.wav"))?;
+            Ok((
+                name.trim().to_owned(),
+                std::path::PathBuf::from(file.trim()),
+            ))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let model_id = id.to_owned();
     Ok(pmetal_serve::server::ModelLoad {
         id: model_id.clone(),
-        load: Box::new(move || pmetal_serve::SpeechEngine::load_qwen3_tts(model_id, path)),
+        load: Box::new(move || {
+            pmetal_serve::SpeechEngine::load_qwen3_tts(model_id, path, recordings)
+        }),
     })
 }
 
@@ -75,7 +90,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
     use pmetal_serve::server::{ModelLoad, ModelLoads, run_server_loading};
 
     let speech = match spec.tts_model.as_deref() {
-        Some(id) => Some(speech_load(id).await?),
+        Some(id) => Some(speech_load(id, &spec.tts_voice).await?),
         None => None,
     };
     let transcription = match spec.stt_model.as_deref() {
