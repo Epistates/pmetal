@@ -9,7 +9,8 @@
 //!
 //! The voice is a speaker's name for a CustomVoice model, `designed` for a
 //! VoiceDesign model (with `--delivery` describing the voice), or a WAV file
-//! to clone the voice of for a Base model.
+//! to clone the voice of for a Base model (with `--transcript`, what the
+//! recording says, the model reads the recording too).
 //!
 //! The first synthesis warms the GPU kernels up; the timed runs follow it.
 //!
@@ -26,7 +27,7 @@ use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: speak MODEL_DIR TEXT (SPEAKER | designed | REFERENCE.wav) LANGUAGE OUT.wav [--delivery D] [--runs N] [--seed S] [--f32] [--json]";
+    let usage = "usage: speak MODEL_DIR TEXT (SPEAKER | designed | REFERENCE.wav) LANGUAGE OUT.wav [--delivery D] [--transcript T] [--runs N] [--seed S] [--f32] [--json]";
     let (Some(dir), Some(text), Some(speaker), Some(language), Some(out)) = (
         args.next(),
         args.next(),
@@ -36,10 +37,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ) else {
         return Err(usage.into());
     };
-    let (mut delivery, mut runs, mut seed, mut f32, mut json) = (None, 3usize, 1u64, false, false);
+    let (mut delivery, mut transcript, mut runs, mut seed, mut f32, mut json) =
+        (None, None, 3usize, 1u64, false, false);
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--delivery" => delivery = args.next(),
+            "--transcript" => transcript = args.next(),
             "--runs" => runs = args.next().ok_or(usage)?.parse()?,
             "--seed" => seed = args.next().ok_or(usage)?.parse()?,
             "--f32" => f32 = true,
@@ -65,7 +68,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cloned = match tts.kind() {
         TtsModelKind::Base => {
             let wav = pmetal_vocoder::audio::read_wav(&std::fs::read(&speaker)?)?;
-            Some(tts.clone_voice(&wav.mono(), wav.sample_rate)?)
+            Some(match &transcript {
+                Some(text) => {
+                    tts.clone_voice_with_transcript(&wav.mono(), wav.sample_rate, text)?
+                }
+                None => tts.clone_voice(&wav.mono(), wav.sample_rate)?,
+            })
         }
         _ => None,
     };

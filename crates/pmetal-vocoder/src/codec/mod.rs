@@ -4,6 +4,8 @@
 //! the stage that turns a Qwen3-TTS talker's codes into 24 kHz audio. It is
 //! causal throughout, so [`Qwen3TtsCodecStream`] decodes speech while it is
 //! still being generated, with the same samples as decoding it whole.
+//! [`Qwen3TtsCodecEncoder`] is its encoder (Mimi's): audio to codes, which a
+//! Base model reads to clone a voice from a recording and its transcript.
 //!
 //! ```no_run
 //! use pmetal_runtime::compat::Array;
@@ -20,8 +22,10 @@
 //! ```
 
 mod config;
+mod encoder;
 mod layers;
 mod model;
 
 pub use config::Qwen3TtsCodecConfig;
+pub use encoder::{CodecEncoderConfig, Qwen3TtsCodecEncoder, SAMPLES_PER_FRAME};
 pub use model::{Qwen3TtsCodec, Qwen3TtsCodecStream};

@@ -28,8 +28,8 @@ use model::Qwen3TtsWeights;
 use pmetal_data::Tokenizer;
 use pmetal_models::loader::{LoadPolicy, assign_weights, load_weights};
 use pmetal_runtime::compat::{Array, Dtype};
-use pmetal_vocoder::codec::{Qwen3TtsCodec, Qwen3TtsCodecStream};
-use prompt::{PromptParts, SpeakerSlot};
+use pmetal_vocoder::codec::{Qwen3TtsCodec, Qwen3TtsCodecEncoder, Qwen3TtsCodecStream};
+use prompt::{PromptParts, Reference, SpeakerSlot};
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -65,12 +65,38 @@ pub enum Voice<'a> {
 pub struct ClonedVoice {
     /// The speaker vector `[hidden]` the talker reads.
     embedding: Array,
+    /// The recording and its transcript, when the voice was cloned with one
+    /// ([`Qwen3Tts::clone_voice_with_transcript`]).
+    reference: Option<ClonedReference>,
+}
+
+/// A cloned voice's recording, as the talker reads it.
+#[derive(Debug, Clone)]
+struct ClonedReference {
+    /// The recording's codes, `[frames][groups]`.
+    codes: Vec<Vec<u32>>,
+    /// The transcript's tokens.
+    text_ids: Vec<u32>,
+}
+
+/// The recording a request's cloned voice reads, if any.
+fn reference_of<'a>(request: &SpeechRequest<'a>) -> Option<&'a ClonedReference> {
+    match request.voice {
+        Voice::Cloned(voice) => voice.reference.as_ref(),
+        _ => None,
+    }
 }
 
 impl ClonedVoice {
     /// The speaker vector, `[hidden]`.
     pub fn embedding(&self) -> &Array {
         &self.embedding
+    }
+
+    /// Whether the voice was cloned with its recording's transcript, so the
+    /// talker reads the recording too.
+    pub fn has_transcript(&self) -> bool {
+        self.reference.is_some()
     }
 }
 
@@ -164,6 +190,8 @@ pub struct Qwen3Tts {
     model: TtsModel,
     tokenizer: Tokenizer,
     codec: Qwen3TtsCodec,
+    /// A Base model's codec encoder, for cloning with a transcript.
+    codec_encoder: Option<Qwen3TtsCodecEncoder>,
     kind: TtsModelKind,
 }
 
@@ -196,10 +224,15 @@ impl Qwen3Tts {
         let model = TtsModel::from_tensors(config, tensors)?;
         let tokenizer = Tokenizer::from_model_dir(dir)?;
         let codec = Qwen3TtsCodec::from_dir(&dir.join("speech_tokenizer"))?;
+        let codec_encoder = match kind {
+            TtsModelKind::Base => Qwen3TtsCodecEncoder::from_dir(&dir.join("speech_tokenizer"))?,
+            _ => None,
+        };
         Ok(Self {
             model,
             tokenizer,
             codec,
+            codec_encoder,
             kind,
         })
     }
@@ -224,20 +257,7 @@ impl Qwen3Tts {
                 self.kind
             )));
         };
-        let audio = match sample_rate {
-            SPEAKER_SAMPLE_RATE => audio.to_vec(),
-            rate => {
-                let rate = i32::try_from(rate)
-                    .map_err(|_| SpeechError::Request(format!("a sample rate of {rate} Hz")))?;
-                let resampler =
-                    pmetal_vocoder::audio::Resampler::new(rate, SPEAKER_SAMPLE_RATE as i32)?;
-                resampler
-                    .forward(&Array::from_f32_slice(audio, &[audio.len() as i32]))?
-                    .as_dtype(Dtype::Float32)
-                    .as_slice::<f32>()
-                    .to_vec()
-            }
-        };
+        let audio = to_speaker_rate(audio, sample_rate)?;
         if audio.len() < SPEAKER_SAMPLE_RATE as usize / 2 {
             return Err(SpeechError::Request(
                 "a voice is cloned from at least half a second of it".into(),
@@ -245,7 +265,41 @@ impl Qwen3Tts {
         }
         Ok(ClonedVoice {
             embedding: encoder.embed(&audio, self.model.dtype)?,
+            reference: None,
         })
+    }
+
+    /// [`clone_voice`](Self::clone_voice) with the recording's `transcript`:
+    /// the talker reads the recording itself too, its codes and its words,
+    /// and continues the voice from it (the reference's in-context mode).
+    /// Base models only.
+    pub fn clone_voice_with_transcript(
+        &self,
+        audio: &[f32],
+        sample_rate: u32,
+        transcript: &str,
+    ) -> Result<ClonedVoice> {
+        let Some(encoder) = self.codec_encoder.as_ref() else {
+            return Err(SpeechError::Request(format!(
+                "cloning with a transcript needs a Base model's codec encoder; this is a {:?} model",
+                self.kind
+            )));
+        };
+        if transcript.trim().is_empty() {
+            return Err(SpeechError::Request("the transcript is empty".into()));
+        }
+        let mut voice = self.clone_voice(audio, sample_rate)?;
+        let audio = to_speaker_rate(audio, sample_rate)?;
+        let groups = self.model.config.talker_config.num_code_groups as usize;
+        let codes = encoder.encode(&audio, groups)?;
+        // `<|im_start|>assistant\n{transcript}<|im_end|>\n`, its role and end left out.
+        let ids = self.tokenize(&format!("<|im_start|>assistant\n{transcript}<|im_end|>\n"))?;
+        let text_ids = ids
+            .get(3..ids.len().saturating_sub(2))
+            .unwrap_or_default()
+            .to_vec();
+        voice.reference = Some(ClonedReference { codes, text_ids });
+        Ok(voice)
     }
 
     /// Check `request` against what the model takes: its kind of voice, and
@@ -348,6 +402,10 @@ impl Qwen3Tts {
             speaker: speaker_slot(request),
             language: request.language,
             text_input: options.text_input.unwrap_or(self.default_text_input()),
+            reference: reference_of(request).map(|r| Reference {
+                text_ids: &r.text_ids,
+                codes: &r.codes,
+            }),
         };
         self.model
             .generate(&parts, &options.sampling, options.seed, on_frame)
@@ -373,6 +431,10 @@ impl Qwen3Tts {
             speaker: speaker_slot(request),
             language: request.language,
             text_input: options.text_input.unwrap_or(self.default_text_input()),
+            reference: reference_of(request).map(|r| Reference {
+                text_ids: &r.text_ids,
+                codes: &r.codes,
+            }),
         };
         let groups = self.model.config.talker_config.num_code_groups as usize;
         let Self { model, codec, .. } = self;
@@ -385,7 +447,11 @@ impl Qwen3Tts {
             start,
             stopped: false,
             error: None,
+            skip: 0,
         };
+        if let Some(reference) = reference_of(request) {
+            audio.prime(&reference.codes)?;
+        }
         model.generate(&parts, &options.sampling, options.seed, |frame| {
             audio.frame(frame, &mut on_audio)
         })?;
@@ -432,6 +498,22 @@ impl Default for SynthesisOptions {
             text_input: None,
         }
     }
+}
+
+/// Mono `audio` at `sample_rate` Hz, resampled to the 24 kHz the speaker
+/// and codec encoders read.
+fn to_speaker_rate(audio: &[f32], sample_rate: u32) -> Result<Vec<f32>> {
+    if sample_rate == SPEAKER_SAMPLE_RATE {
+        return Ok(audio.to_vec());
+    }
+    let rate = i32::try_from(sample_rate)
+        .map_err(|_| SpeechError::Request(format!("a sample rate of {sample_rate} Hz")))?;
+    let resampler = pmetal_vocoder::audio::Resampler::new(rate, SPEAKER_SAMPLE_RATE as i32)?;
+    Ok(resampler
+        .forward(&Array::from_f32_slice(audio, &[audio.len() as i32]))?
+        .as_dtype(Dtype::Float32)
+        .as_slice::<f32>()
+        .to_vec())
 }
 
 /// The prompt's speaker slot for `request`'s voice.
@@ -493,9 +575,30 @@ struct AudioStream<'a> {
     start: Instant,
     stopped: bool,
     error: Option<SpeechError>,
+    /// Samples still to drop from the front: the cloned voice's recording,
+    /// decoded first so the clip continues from it.
+    skip: usize,
 }
 
 impl AudioStream<'_> {
+    /// Decode a cloned voice's recording ahead of the clip, so the codec
+    /// continues from it, and drop its audio: exactly its frames' samples.
+    fn prime(&mut self, frames: &[Vec<u32>]) -> Result<()> {
+        if frames.is_empty() {
+            return Ok(());
+        }
+        let codes: Vec<i32> = frames.concat().iter().map(|&c| c as i32).collect();
+        let n = frames.len() as i32;
+        let codes = Array::from_i32_slice(&codes)
+            .reshape(&[n, self.groups as i32])
+            .transpose_axes(&[1, 0])
+            .reshape(&[1, self.groups as i32, n]);
+        let decoded = self.stream.push(&codes)?;
+        self.skip = (frames.len() * pmetal_vocoder::codec::SAMPLES_PER_FRAME)
+            .saturating_sub(decoded.size());
+        Ok(())
+    }
+
     fn frame(
         &mut self,
         frame: &[u32],
@@ -532,6 +635,12 @@ impl AudioStream<'_> {
             }
         };
         let samples = audio.as_slice::<f32>();
+        let dropped = self.skip.min(samples.len());
+        self.skip -= dropped;
+        let samples = &samples[dropped..];
+        if samples.is_empty() {
+            return ControlFlow::Continue(());
+        }
         self.report.samples += samples.len();
         self.report
             .first_audio

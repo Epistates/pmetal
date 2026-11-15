@@ -169,6 +169,29 @@ impl Talker {
         self.model.codec_embedding.forward(&ids_array(ids))
     }
 
+    /// Whole frames of codes (`[frames][groups]`) as the talker reads them:
+    /// each frame the sum of its codebooks' embeddings, `[1, frames, hidden]`.
+    pub(crate) fn embed_frames(&self, frames: &[Vec<u32>]) -> Result<Array> {
+        let groups = frames.first().map_or(0, Vec::len);
+        let column = |g: usize| -> Vec<i32> { frames.iter().map(|f| f[g] as i32).collect() };
+        let ids = |g: usize| Array::from_i32_slice(&column(g)).reshape(&[1, -1]);
+        let mut sum = self.model.codec_embedding.forward(&ids(0));
+        for g in 1..groups {
+            let table = self
+                .code_predictor
+                .model
+                .codec_embedding
+                .get(g - 1)
+                .ok_or_else(|| {
+                    SpeechError::Config(format!(
+                        "the code predictor has no embedding for codebook {g}"
+                    ))
+                })?;
+            sum = sum.add(&table.forward(&ids(g)));
+        }
+        Ok(sum)
+    }
+
     /// The first codebook's embedding of a token held on the GPU (`[1]` or
     /// `[1, 1]`): `[1, 1, hidden]`.
     pub(crate) fn embed_codec_token(&self, token: &Array) -> Array {

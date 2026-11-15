@@ -98,6 +98,7 @@ fn parts(case: &Case) -> PromptParts<'_> {
         speaker: SpeakerSlot::Named(&case.speaker),
         language: &case.language,
         text_input: TextInput::Prompt,
+        reference: None,
     }
 }
 

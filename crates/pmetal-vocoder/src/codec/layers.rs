@@ -408,7 +408,7 @@ impl TransformerLayer {
 
 /// Additive mask `[n, cached + n]` for `n` queries following `cached` keys:
 /// query `i` sees key `j` when `0 <= (cached + i) - j < window`.
-fn window_mask(n: i32, cached: i32, window: i32) -> Array {
+pub(super) fn window_mask(n: i32, cached: i32, window: i32) -> Array {
     let keys = cached + n;
     let mut mask = Vec::with_capacity((n * keys) as usize);
     for i in 0..n {

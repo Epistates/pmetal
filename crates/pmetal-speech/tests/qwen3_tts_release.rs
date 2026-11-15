@@ -9,6 +9,7 @@ use pmetal_runtime::compat::{Array, Dtype};
 use pmetal_speech::{
     AudioChunking, Qwen3Tts, SpeechRequest, SpeechSampling, SynthesisOptions, TextInput, Voice,
 };
+use pmetal_vocoder::codec::Qwen3TtsCodecEncoder;
 use std::ops::ControlFlow;
 use std::path::Path;
 
@@ -291,9 +292,8 @@ fn release_variants_generate_the_reference_codes() {
     drop(tts);
 
     let mut tts = Qwen3Tts::from_dir_as(Path::new(base), Dtype::Float32).expect("load");
-    let voice = tts
-        .clone_voice(&read(speaker_ref, "audio"), 24_000)
-        .expect("clone");
+    let audio = read(speaker_ref, "audio");
+    let voice = tts.clone_voice(&audio, 24_000).expect("clone");
     let request = SpeechRequest {
         text,
         voice: Voice::Cloned(&voice),
@@ -301,4 +301,39 @@ fn release_variants_generate_the_reference_codes() {
         delivery: None,
     };
     check("clone", &mut tts, request, greedy(None));
+
+    // The codec encoder's codes of the recording are the reference's.
+    let encoder = Qwen3TtsCodecEncoder::from_dir(&Path::new(base).join("speech_tokenizer"))
+        .expect("load the encoder")
+        .expect("a Base model ships an encoder");
+    let codes = encoder.encode(&audio, 16).expect("encode").concat();
+    let expected: Vec<u32> = read(variants_ref, "reference.codes")
+        .iter()
+        .map(|&c| c as u32)
+        .collect();
+    let first_difference = codes
+        .chunks(16)
+        .zip(expected.chunks(16))
+        .position(|(a, b)| a != b);
+    assert_eq!(
+        first_difference, None,
+        "the recording's codes: the first differing frame"
+    );
+    assert_eq!(codes.len(), expected.len(), "the recording's frames");
+
+    // Cloned with the recording's transcript: the talker reads the recording.
+    let voice = tts
+        .clone_voice_with_transcript(
+            &audio,
+            24_000,
+            "Open TurboClipboard and paste the last thing I copied.",
+        )
+        .expect("clone");
+    let request = SpeechRequest {
+        text,
+        voice: Voice::Cloned(&voice),
+        language: "english",
+        delivery: None,
+    };
+    check("clone_icl", &mut tts, request, greedy(None));
 }

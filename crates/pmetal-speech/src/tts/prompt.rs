@@ -22,6 +22,14 @@
 //!
 //! The speaker slot holds a named speaker's codec embedding (CustomVoice), a
 //! cloned voice's speaker vector as it is (Base), or nothing (VoiceDesign).
+//!
+//! A voice cloned with its recording's transcript reads the recording too, in
+//! place of the text part: the transcript's tokens then the text's then the
+//! text end, over the codec start then the recording's frames, aligned as the
+//! text input says. Whole in the prompt, the text block (over codec padding)
+//! comes before the frames (over text padding); a token a frame, the two
+//! tracks are summed position by position from the start, and whichever text
+//! outlasts the frames is read a token a frame after them.
 
 use super::config::{Dialect, Qwen3TtsConfig};
 use super::model::Talker;
@@ -67,6 +75,17 @@ pub(crate) struct PromptParts<'a> {
     pub(crate) language: &'a str,
     /// How the text reaches the talker.
     pub(crate) text_input: TextInput,
+    /// A cloned voice's recording, read in the prompt.
+    pub(crate) reference: Option<Reference<'a>>,
+}
+
+/// A recording of the voice to clone, as the talker reads it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Reference<'a> {
+    /// The transcript's tokens.
+    pub(crate) text_ids: &'a [u32],
+    /// The recording's codes, `[frames][groups]`.
+    pub(crate) codes: &'a [Vec<u32>],
 }
 
 /// The prompt's embeddings `[1, n, hidden]`, the text the talker reads a
@@ -205,6 +224,43 @@ pub(crate) fn build(
     pieces.push(talker.embed_text(&ids[..ROLE_TOKENS]));
     pieces.push(tags);
     let codec_bos = talker.embed_codec(&[t.codec_bos_id]);
+    if let Some(reference) = parts.reference {
+        // The transcript's then the text's tokens, and the text end; the
+        // codec start then the recording's frames.
+        let ids: Vec<u32> = reference.text_ids.iter().chain(text).copied().collect();
+        let text_track = ops::concatenate_axis(&[&talker.embed_text(&ids), &text_eos], 1);
+        let codec_track =
+            ops::concatenate_axis(&[&codec_bos, &talker.embed_frames(reference.codes)?], 1);
+        let (text_len, codec_len) = (text_track.dim(1), codec_track.dim(1));
+        let width = text_track.dim(2);
+        let trailing = match parts.text_input {
+            TextInput::Prompt => {
+                let pads = vec![t.codec_pad_id; text_len as usize];
+                pieces.push(text_track.add(&talker.embed_codec(&pads)));
+                pieces.push(codec_track.add(&text_pad));
+                None
+            }
+            TextInput::Interleaved if text_len > codec_len => {
+                let head = text_track.slice(&[0, 0, 0], &[1, codec_len, width]);
+                pieces.push(head.add(&codec_track));
+                Some(text_track.slice(&[0, codec_len, 0], &[1, text_len, width]))
+            }
+            TextInput::Interleaved => {
+                let mut padded = vec![&text_track];
+                padded.extend(std::iter::repeat_n(
+                    &text_pad,
+                    (codec_len - text_len) as usize,
+                ));
+                pieces.push(ops::concatenate_axis(&padded, 1).add(&codec_track));
+                None
+            }
+        };
+        return Ok(Prompt {
+            embeds: ops::concatenate_owned_axis(&pieces, 1),
+            trailing,
+            text_pad,
+        });
+    }
     let trailing = match parts.text_input {
         TextInput::Prompt => {
             let text_track = ops::concatenate_axis(&[&talker.embed_text(text), &text_eos], 1);
