@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **`pmetal serve` listens at once and loads its models behind it.** `/health` answers from the start; `/v1/models` lists a model only once it has loaded and warmed up (two tokens for a language model, a short line for a voice, so the first request is as quick as the rest), and a request for a model still loading gets `503` with `Retry-After`. A model that fails to load stops the server with its error. Before, the server bound its port only after the model had loaded. `--model` is no longer required when `--tts-model` is given; `pmetal_serve::server::run_server_loading` does the same for a library caller.
+- **`rustix` 1.1.6** (RUSTSEC-2026-0486: its xattr functions marked unwritten bytes as initialized when given a zero-length buffer).
 - **`pmetal_serve::routes::AppState::engine` is now `AppState::llm`, an optional `ModelSlot` read through `AppState::llm()`,** so a server can hold models other than a language model, and a model that is still loading. Migration: `state.engine.x()` becomes `state.llm()?.x()`; `llm()` is `ServeError::NotServed` (404) when the server serves no language model and `ServeError::ModelLoading` (503, with `Retry-After`) while it loads. `build_router`, `build_router_with` and `run_server` are unchanged. `Telemetry::render` takes the engine as an `Option`.
 
 ## [0.7.1] - 2026-10-29
