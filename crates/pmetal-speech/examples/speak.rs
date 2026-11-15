@@ -14,6 +14,9 @@
 //!
 //! The first synthesis warms the GPU kernels up; the timed runs follow it.
 //!
+//! With `--batch N`, the line is read N ways (N seeds), one at a time and
+//! then together ([`Qwen3Tts::synthesize_batch`]), and both timed.
+//!
 //! With `--json`, for a harness comparing implementations: `FIRST_RESULT` is
 //! printed the moment the first (cold) synthesis has its first audio, then
 //! one JSON line per timed run (`first_ms`, `total_ms`, `audio_s`), then
@@ -27,7 +30,7 @@ use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: speak MODEL_DIR TEXT (SPEAKER | designed | REFERENCE) LANGUAGE OUT.wav [--delivery D] [--transcript T] [--runs N] [--seed S] [--f32] [--json]";
+    let usage = "usage: speak MODEL_DIR TEXT (SPEAKER | designed | REFERENCE) LANGUAGE OUT.wav [--delivery D] [--transcript T] [--runs N] [--seed S] [--f32] [--json] [--batch N]";
     let (Some(dir), Some(text), Some(speaker), Some(language), Some(out)) = (
         args.next(),
         args.next(),
@@ -37,8 +40,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ) else {
         return Err(usage.into());
     };
-    let (mut delivery, mut transcript, mut runs, mut seed, mut f32, mut json) =
-        (None, None, 3usize, 1u64, false, false);
+    let (mut delivery, mut transcript, mut runs, mut seed, mut f32, mut json, mut batch) =
+        (None, None, 3usize, 1u64, false, false, 0usize);
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--delivery" => delivery = args.next(),
@@ -47,6 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--seed" => seed = args.next().ok_or(usage)?.parse()?,
             "--f32" => f32 = true,
             "--json" => json = true,
+            "--batch" => batch = args.next().ok_or(usage)?.parse()?,
             _ => return Err(usage.into()),
         }
     }
@@ -92,6 +96,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         seed,
         ..SynthesisOptions::default()
     };
+    if batch > 0 {
+        // The line read `batch` ways (seeds `seed`, `seed + 1`, ...), one at
+        // a time and then together.
+        let options: Vec<SynthesisOptions> = (0..batch as u64)
+            .map(|i| SynthesisOptions {
+                seed: seed + i,
+                ..SynthesisOptions::default()
+            })
+            .collect();
+        let lines: Vec<_> = options.iter().map(|o| (request, o)).collect();
+        let speak_alone =
+            |tts: &mut Qwen3Tts| -> Result<Vec<Vec<f32>>, Box<dyn std::error::Error>> {
+                lines.iter().map(|(r, o)| Ok(tts.speak(r, o)?)).collect()
+            };
+        let speak_together =
+            |tts: &mut Qwen3Tts| -> Result<Vec<Vec<f32>>, Box<dyn std::error::Error>> {
+                let mut clips = vec![Vec::new(); lines.len()];
+                tts.synthesize_batch(&lines, |line, piece| {
+                    clips[line].extend_from_slice(piece);
+                    ControlFlow::Continue(())
+                })?;
+                Ok(clips)
+            };
+        // Warm up both ways.
+        speak_alone(&mut tts)?;
+        speak_together(&mut tts)?;
+        let start = Instant::now();
+        let alone = speak_alone(&mut tts)?;
+        let alone_s = start.elapsed().as_secs_f64();
+        let start = Instant::now();
+        let together = speak_together(&mut tts)?;
+        let together_s = start.elapsed().as_secs_f64();
+        let rate = f64::from(tts.sample_rate());
+        let audio: f64 = together.iter().map(|c| c.len() as f64 / rate).sum();
+        let same = alone.iter().zip(&together).filter(|(a, b)| a == b).count();
+        println!(
+            "{batch} lines, {audio:.1}s of audio: one at a time {alone_s:.2}s, batched {together_s:.2}s ({:.1}x real time); {same} of {batch} identical to their line alone",
+            audio / together_s
+        );
+        return Ok(());
+    }
+
     // The first synthesis, cold: it warms the GPU kernels up. Its audio is
     // what is written when no timed runs follow.
     let mut samples = Vec::new();

@@ -195,6 +195,85 @@ fn a_seed_gives_the_same_reading_and_another_seed_another() {
     );
 }
 
+/// The cases' prompts differ in length, so a batch pads them: greedily,
+/// each clip's codes are the reference's, as alone; sampled, each clip draws
+/// what it draws alone from its seed, and one clip stopping early leaves the
+/// others be.
+#[test]
+fn a_batch_generates_each_clip_as_it_is_generated_alone() {
+    let (mut model, fx, cases) = load();
+    let lens: Vec<_> = cases
+        .iter()
+        .map(|c| model.prompt_embeds(&parts(c)).expect("prompt").dim(1))
+        .collect();
+    assert!(lens.windows(2).any(|w| w[0] != w[1]), "{lens:?}");
+
+    let greedy = SpeechSampling {
+        max_frames: 11,
+        ..SpeechSampling::greedy()
+    };
+    let lines: Vec<_> = cases
+        .iter()
+        .rev()
+        .map(|c| (parts(c), &greedy, 0u64))
+        .collect();
+    let mut streamed = vec![0; lines.len()];
+    let frames = model
+        .generate_batch(&lines, |line, _| {
+            streamed[line] += 1;
+            ControlFlow::Continue(())
+        })
+        .expect("generate");
+    let n = cases.len();
+    for (line, clip) in frames.iter().enumerate() {
+        let case = n - 1 - line;
+        let expected: Vec<u32> = fx
+            .values(&format!("case{case}.codes"))
+            .iter()
+            .map(|&c| c as u32)
+            .collect();
+        assert_eq!(clip.concat(), expected, "line {line} (case {case})");
+        assert_eq!(streamed[line], clip.len());
+    }
+
+    let sampled = SpeechSampling {
+        max_frames: 8,
+        ..SpeechSampling::default()
+    };
+    let lines: Vec<_> = cases
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (parts(c), &sampled, 7 + i as u64))
+        .collect();
+    let alone: Vec<_> = lines
+        .iter()
+        .map(|(p, s, seed)| {
+            model
+                .generate(p, s, *seed, |_| ControlFlow::Continue(()))
+                .expect("generate")
+        })
+        .collect();
+    let together = model
+        .generate_batch(&lines, |_, _| ControlFlow::Continue(()))
+        .expect("generate");
+    assert_eq!(together, alone, "sampled clips, batched and alone");
+    // The first line stops after three frames.
+    let mut kept = 0;
+    let stopped = model
+        .generate_batch(&lines, |line, _| {
+            if line == 0 {
+                kept += 1;
+                if kept == 3 {
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        })
+        .expect("generate");
+    assert_eq!(stopped[0], alone[0][..3].to_vec());
+    assert_eq!(stopped[1..], alone[1..]);
+}
+
 #[test]
 fn unknown_speaker_and_language_are_refused_by_name() {
     let (mut model, _, cases) = load();

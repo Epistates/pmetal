@@ -183,6 +183,35 @@ impl TtsModel {
             on_frame,
         )
     }
+
+    /// Several clips' codes at once: each line's prompt parts, sampling and
+    /// seed.
+    pub(crate) fn generate_batch(
+        &mut self,
+        lines: &[(PromptParts<'_>, &SpeechSampling, u64)],
+        on_frame: impl FnMut(usize, &[u32]) -> ControlFlow<()>,
+    ) -> Result<Vec<Vec<Vec<u32>>>> {
+        let prompts = lines
+            .iter()
+            .map(|(parts, _, _)| prompt::build(&self.weights.talker, &self.config, parts))
+            .collect::<Result<Vec<_>>>()?;
+        let clips: Vec<_> = prompts
+            .iter()
+            .zip(lines)
+            .map(|(prompt, (_, sampling, seed))| generate::BatchClip {
+                prompt,
+                sampling,
+                seed: *seed,
+            })
+            .collect();
+        generate::generate_batch(
+            &mut self.weights.talker,
+            &self.config,
+            &clips,
+            self.dtype,
+            on_frame,
+        )
+    }
 }
 
 /// A Qwen3-TTS CustomVoice model: named speakers, directed in plain words.
@@ -384,6 +413,27 @@ impl Qwen3Tts {
         Ok((turn, instruct))
     }
 
+    /// What the talker's prompt for `request` is built from.
+    fn prompt_parts<'a>(
+        &self,
+        request: &SpeechRequest<'a>,
+        options: &SynthesisOptions,
+        turn: &'a [u32],
+        instruct: Option<&'a [u32]>,
+    ) -> PromptParts<'a> {
+        PromptParts {
+            turn_ids: turn,
+            instruct_ids: instruct,
+            speaker: speaker_slot(request),
+            language: request.language,
+            text_input: options.text_input.unwrap_or(self.default_text_input()),
+            reference: reference_of(request).map(|r| Reference {
+                text_ids: &r.text_ids,
+                codes: &r.codes,
+            }),
+        }
+    }
+
     /// Generate the codes of `request`, calling `on_frame` with each frame's
     /// codebooks as soon as it is complete (return [`ControlFlow::Break`] to
     /// stop early). The same request and options give the same codes;
@@ -396,17 +446,7 @@ impl Qwen3Tts {
     ) -> Result<Vec<Vec<u32>>> {
         self.check(request)?;
         let (turn, instruct) = self.tokenize_request(request)?;
-        let parts = PromptParts {
-            turn_ids: &turn,
-            instruct_ids: instruct.as_deref(),
-            speaker: speaker_slot(request),
-            language: request.language,
-            text_input: options.text_input.unwrap_or(self.default_text_input()),
-            reference: reference_of(request).map(|r| Reference {
-                text_ids: &r.text_ids,
-                codes: &r.codes,
-            }),
-        };
+        let parts = self.prompt_parts(request, options, &turn, instruct.as_deref());
         self.model
             .generate(&parts, &options.sampling, options.seed, on_frame)
     }
@@ -425,17 +465,7 @@ impl Qwen3Tts {
         let start = Instant::now();
         self.check(request)?;
         let (turn, instruct) = self.tokenize_request(request)?;
-        let parts = PromptParts {
-            turn_ids: &turn,
-            instruct_ids: instruct.as_deref(),
-            speaker: speaker_slot(request),
-            language: request.language,
-            text_input: options.text_input.unwrap_or(self.default_text_input()),
-            reference: reference_of(request).map(|r| Reference {
-                text_ids: &r.text_ids,
-                codes: &r.codes,
-            }),
-        };
+        let parts = self.prompt_parts(request, options, &turn, instruct.as_deref());
         let groups = self.model.config.talker_config.num_code_groups as usize;
         let Self { model, codec, .. } = self;
         let mut audio = AudioStream {
@@ -471,6 +501,97 @@ impl Qwen3Tts {
             ControlFlow::Continue(())
         })?;
         Ok(samples)
+    }
+
+    /// Generate the codes of several lines at once, each as
+    /// [`generate_codes`](Self::generate_codes) generates it alone (the
+    /// same request and options give the same codes, in a batch or not):
+    /// `on_frame(line, codes)` gets each frame as soon as it is complete,
+    /// and [`ControlFlow::Break`] stops that line.
+    pub fn generate_codes_batch(
+        &mut self,
+        lines: &[(SpeechRequest<'_>, &SynthesisOptions)],
+        on_frame: impl FnMut(usize, &[u32]) -> ControlFlow<()>,
+    ) -> Result<Vec<Vec<Vec<u32>>>> {
+        let tokenized = lines
+            .iter()
+            .map(|(request, _)| {
+                self.check(request)?;
+                self.tokenize_request(request)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let parts: Vec<_> = lines
+            .iter()
+            .zip(&tokenized)
+            .map(|((request, options), (turn, instruct))| {
+                (
+                    self.prompt_parts(request, options, turn, instruct.as_deref()),
+                    &options.sampling,
+                    options.seed,
+                )
+            })
+            .collect();
+        self.model.generate_batch(&parts, on_frame)
+    }
+
+    /// Speak several lines at once, each as [`synthesize`](Self::synthesize)
+    /// speaks it alone: `on_audio(line, piece)` gets each line's audio as it
+    /// is decoded, and [`ControlFlow::Break`] stops that line. The talker
+    /// and code predictor read their weights once a step for every line, so
+    /// a batch takes little longer than its longest line alone. Returns each
+    /// line's report.
+    pub fn synthesize_batch(
+        &mut self,
+        lines: &[(SpeechRequest<'_>, &SynthesisOptions)],
+        mut on_audio: impl FnMut(usize, &[f32]) -> ControlFlow<()>,
+    ) -> Result<Vec<SynthesisReport>> {
+        let start = Instant::now();
+        let tokenized = lines
+            .iter()
+            .map(|(request, _)| {
+                self.check(request)?;
+                self.tokenize_request(request)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let parts: Vec<_> = lines
+            .iter()
+            .zip(&tokenized)
+            .map(|((request, options), (turn, instruct))| {
+                (
+                    self.prompt_parts(request, options, turn, instruct.as_deref()),
+                    &options.sampling,
+                    options.seed,
+                )
+            })
+            .collect();
+        let groups = self.model.config.talker_config.num_code_groups as usize;
+        let Self { model, codec, .. } = self;
+        let mut streams = Vec::with_capacity(lines.len());
+        for (request, options) in lines {
+            let mut audio = AudioStream {
+                stream: codec.stream(1),
+                groups,
+                pending: Vec::new(),
+                chunking: options.chunking,
+                report: SynthesisReport::default(),
+                start,
+                stopped: false,
+                error: None,
+                skip: 0,
+            };
+            if let Some(reference) = reference_of(request) {
+                audio.prime(&reference.codes)?;
+            }
+            streams.push(audio);
+        }
+        model.generate_batch(&parts, |line, frame| {
+            streams[line].frame(frame, &mut |piece| on_audio(line, piece))
+        })?;
+        streams
+            .into_iter()
+            .enumerate()
+            .map(|(line, audio)| audio.finish(&mut |piece| on_audio(line, piece)))
+            .collect()
     }
 }
 

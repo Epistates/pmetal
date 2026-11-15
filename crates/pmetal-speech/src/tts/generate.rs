@@ -132,24 +132,15 @@ fn sampler(
 /// Separates the code predictor's draws from the talker's under one seed.
 const PREDICTOR_SEED_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// Generate a clip's codes after `prompt`, calling `on_frame` with each
-/// frame's codes (`num_code_groups` of them) as soon as it is complete; it
-/// stops the clip early by returning [`ControlFlow::Break`]. Returns every
-/// frame. The same `seed`, prompt and model give the same codes.
-pub(crate) fn generate(
-    talker: &mut Talker,
+/// The talker's and the code predictor's samplers for a clip drawn under
+/// `sampling` from `seed`.
+fn samplers(
     config: &Qwen3TtsConfig,
-    prompt: &Prompt,
     sampling: &SpeechSampling,
     seed: u64,
-    dtype: Dtype,
-    mut on_frame: impl FnMut(&[u32]) -> ControlFlow<()>,
-) -> Result<Vec<Vec<u32>>> {
+) -> (DecodeSampler, DecodeSampler) {
     let t = &config.talker_config;
-    let groups = t.num_code_groups as usize;
-    let capacity = prompt.embeds.dim(1) as usize + sampling.max_frames + 1;
-
-    let mut talker_sampler = DecodeSampler::new(
+    let talker = DecodeSampler::new(
         {
             let mut p = sampler(
                 sampling.do_sample,
@@ -169,7 +160,7 @@ pub(crate) fn generate(
         draws: 0,
         rows: None,
     }));
-    let mut predictor_sampler = DecodeSampler::new(
+    let predictor = DecodeSampler::new(
         sampler(
             sampling.do_sample,
             sampling.predictor_temperature,
@@ -179,6 +170,27 @@ pub(crate) fn generate(
         ),
         &[],
     );
+    (talker, predictor)
+}
+
+/// Generate a clip's codes after `prompt`, calling `on_frame` with each
+/// frame's codes (`num_code_groups` of them) as soon as it is complete; it
+/// stops the clip early by returning [`ControlFlow::Break`]. Returns every
+/// frame. The same `seed`, prompt and model give the same codes.
+pub(crate) fn generate(
+    talker: &mut Talker,
+    config: &Qwen3TtsConfig,
+    prompt: &Prompt,
+    sampling: &SpeechSampling,
+    seed: u64,
+    dtype: Dtype,
+    mut on_frame: impl FnMut(&[u32]) -> ControlFlow<()>,
+) -> Result<Vec<Vec<u32>>> {
+    let t = &config.talker_config;
+    let groups = t.num_code_groups as usize;
+    let capacity = prompt.embeds.dim(1) as usize + sampling.max_frames + 1;
+
+    let (mut talker_sampler, mut predictor_sampler) = samplers(config, sampling, seed);
 
     let mut talker_cache = talker.new_cache(config, capacity, dtype);
     let mut predictor_cache = talker.code_predictor.new_cache(config, dtype);
@@ -221,6 +233,191 @@ pub(crate) fn generate(
         frames.push(frame);
         if stop {
             break;
+        }
+    }
+    Ok(frames)
+}
+
+/// One clip of [`generate_batch`]: its prompt, how its codes are drawn, and
+/// its seed.
+pub(crate) struct BatchClip<'a> {
+    pub(crate) prompt: &'a Prompt,
+    pub(crate) sampling: &'a SpeechSampling,
+    pub(crate) seed: u64,
+}
+
+/// Generate several clips' codes at once, each as [`generate`] generates it
+/// alone: each prompt is filled on its own, its RoPE positions shifted to
+/// end where the longest prompt does (RoPE is relative, so the shift
+/// changes nothing), and its keys and values padded on the left into one
+/// cache; then the talker and the code predictor run every clip together,
+/// each clip's padding masked, each clip drawing from its own samplers.
+/// `on_frame(clip, codes)` gets each frame as soon as it is complete; a clip
+/// stops at its end of speech, its frame limit, or a [`ControlFlow::Break`]
+/// from `on_frame`, while the others go on. Returns every clip's frames.
+pub(crate) fn generate_batch(
+    talker: &mut Talker,
+    config: &Qwen3TtsConfig,
+    clips: &[BatchClip<'_>],
+    dtype: Dtype,
+    mut on_frame: impl FnMut(usize, &[u32]) -> ControlFlow<()>,
+) -> Result<Vec<Vec<Vec<u32>>>> {
+    let t = &config.talker_config;
+    let groups = t.num_code_groups as usize;
+    let rows = clips.len();
+    let len = clips
+        .iter()
+        .map(|c| c.prompt.embeds.dim(1) as usize)
+        .max()
+        .unwrap_or(0);
+    let max_frames = clips
+        .iter()
+        .map(|c| c.sampling.max_frames)
+        .max()
+        .unwrap_or(0);
+    if rows == 0 {
+        return Ok(Vec::new());
+    }
+    let layers = config.talker_decoder().num_hidden_layers as usize;
+    let mut samplers: Vec<_> = clips
+        .iter()
+        .map(|c| samplers(config, c.sampling, c.seed))
+        .collect();
+
+    // Each prompt alone, shifted to end at `len`.
+    let mut keys: Vec<Vec<Array>> = (0..layers).map(|_| Vec::with_capacity(rows)).collect();
+    let mut values: Vec<Vec<Array>> = (0..layers).map(|_| Vec::with_capacity(rows)).collect();
+    let mut hidden_rows = Vec::with_capacity(rows);
+    let mut first_rows = Vec::with_capacity(rows);
+    for (clip, (talker_sampler, _)) in clips.iter().zip(&mut samplers) {
+        let n = clip.prompt.embeds.dim(1) as usize;
+        let pad = (len - n) as i32;
+        let positions = ops::arange_from(pad, len as i32);
+        let mut cache = talker.new_cache(config, n, dtype);
+        let (hidden, logits) = talker.step_with(
+            &clip.prompt.embeds.as_dtype(dtype),
+            &mut cache,
+            Some(&positions),
+            None,
+        )?;
+        hidden_rows.push(hidden);
+        first_rows.push(talker_sampler.sample(&logits).reshape(&[1]));
+        for layer in 0..layers {
+            let (k, v) = cache.get(layer).ok_or_else(|| {
+                crate::error::SpeechError::Request(format!(
+                    "talker layer {layer} kept nothing of the prompt"
+                ))
+            })?;
+            let padded = |x: &Array| {
+                let zeros = ops::zeros(&[1, x.dim(1), pad, x.dim(3)], x.dtype());
+                ops::concatenate_axis(&[&zeros, x], 2)
+            };
+            keys[layer].push(padded(&k));
+            values[layer].push(padded(&v));
+        }
+    }
+    let capacity = len + max_frames + 1;
+    let mut talker_cache = talker.new_cache(config, capacity, dtype);
+    for layer in 0..layers {
+        let k: Vec<&Array> = keys[layer].iter().collect();
+        let v: Vec<&Array> = values[layer].iter().collect();
+        talker_cache.update_and_fetch(
+            layer,
+            &ops::concatenate_axis(&k, 0),
+            &ops::concatenate_axis(&v, 0),
+        )?;
+    }
+    drop((keys, values));
+
+    // Each clip's padding, masked for every step: `[rows, 1, 1, capacity]`.
+    let mut mask = vec![0f32; rows * capacity];
+    for (row, clip) in clips.iter().enumerate() {
+        let pad = len - clip.prompt.embeds.dim(1) as usize;
+        mask[row * capacity..row * capacity + pad].fill(f32::MIN);
+    }
+    let mask = Array::from_f32_slice(&mask, &[rows as i32, 1, 1, capacity as i32]).as_dtype(dtype);
+
+    let mut hidden = ops::concatenate_owned_axis(&hidden_rows, 0);
+    let mut first = ops::concatenate_owned_axis(&first_rows, 0);
+    let mut predictor_cache = talker.code_predictor.new_cache(config, dtype);
+    let mut frames = vec![Vec::new(); rows];
+    let mut done = vec![false; rows];
+    let mut drawn = 1;
+    loop {
+        let firsts = first.as_dtype(Dtype::Uint32).as_slice::<u32>().to_vec();
+        for (row, &code) in firsts.iter().enumerate() {
+            // `drawn` counts this frame's first code, so at the limit it is one past.
+            if code == t.codec_eos_token_id || drawn > clips[row].sampling.max_frames {
+                done[row] = true;
+            }
+        }
+        if done.iter().all(|&d| d) {
+            break;
+        }
+        predictor_cache.reset();
+        let first_embed = talker.embed_codec_token(&first);
+        let mut input = ops::concatenate_axis(&[&hidden, &first_embed], 1);
+        let mut frame_embed = first_embed;
+        let mut tokens = Vec::with_capacity(groups);
+        tokens.push(first.reshape(&[rows as i32, 1]));
+        for group in 1..groups {
+            let logits = talker
+                .code_predictor
+                .step(&input, group, &mut predictor_cache)?;
+            let vocab = logits.dim(1);
+            let drawn_rows: Vec<Array> = samplers
+                .iter_mut()
+                .enumerate()
+                .map(|(row, (_, predictor))| {
+                    let r = row as i32;
+                    predictor
+                        .sample(&logits.slice(&[r, 0], &[r + 1, vocab]))
+                        .reshape(&[1])
+                })
+                .collect();
+            let token = ops::concatenate_owned_axis(&drawn_rows, 0);
+            let embed = talker.code_predictor.embed(group, &token)?;
+            frame_embed = frame_embed.add(&embed);
+            tokens.push(token.reshape(&[rows as i32, 1]));
+            input = embed;
+        }
+        let codes = ops::concatenate_owned_axis(&tokens, 1);
+        // The next talker step, queued before the frame is read back.
+        let tracks: Vec<Array> = clips
+            .iter()
+            .map(|c| c.prompt.text_track(drawn - 1).as_dtype(dtype))
+            .collect();
+        let next = frame_embed.add(&ops::concatenate_owned_axis(&tracks, 0));
+        let width = (len + drawn) as i32;
+        let step_mask = mask.slice(&[0, 0, 0, 0], &[rows as i32, 1, 1, width]);
+        let (next_hidden, logits) =
+            talker.step_with(&next, &mut talker_cache, None, Some(&step_mask))?;
+        hidden = next_hidden;
+        let vocab = logits.dim(1);
+        let next_rows: Vec<Array> = samplers
+            .iter_mut()
+            .enumerate()
+            .map(|(row, (talker_sampler, _))| {
+                let r = row as i32;
+                talker_sampler
+                    .sample(&logits.slice(&[r, 0], &[r + 1, vocab]))
+                    .reshape(&[1])
+            })
+            .collect();
+        first = ops::concatenate_owned_axis(&next_rows, 0);
+        drawn += 1;
+        first.async_eval_ref();
+        let codes = codes.as_dtype(Dtype::Uint32);
+        let codes = codes.as_slice::<u32>();
+        for row in 0..rows {
+            if done[row] {
+                continue;
+            }
+            let frame = codes[row * groups..(row + 1) * groups].to_vec();
+            if on_frame(row, &frame).is_break() {
+                done[row] = true;
+            }
+            frames[row].push(frame);
         }
     }
     Ok(frames)

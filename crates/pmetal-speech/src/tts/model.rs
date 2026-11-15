@@ -192,10 +192,10 @@ impl Talker {
         Ok(sum)
     }
 
-    /// The first codebook's embedding of a token held on the GPU (`[1]` or
-    /// `[1, 1]`): `[1, 1, hidden]`.
+    /// The first codebook's embedding of tokens held on the GPU, one a row
+    /// (`[b]` or `[b, 1]`): `[b, 1, hidden]`.
     pub(crate) fn embed_codec_token(&self, token: &Array) -> Array {
-        self.model.codec_embedding.forward(&token.reshape(&[1, 1]))
+        self.model.codec_embedding.forward(&token.reshape(&[-1, 1]))
     }
 
     /// A fresh cache for the talker.
@@ -215,18 +215,30 @@ impl Talker {
         )
     }
 
-    /// Run `embeds` (`[1, n, hidden]`) through the decoder after what `cache`
-    /// holds. Returns the last position's normed hidden state `[1, 1,
-    /// hidden]` and its first-codebook logits `[1, vocab]`.
+    /// Run `embeds` (`[b, n, hidden]`) through the decoder after what
+    /// `cache` holds. Returns each row's last normed hidden state `[b, 1,
+    /// hidden]` and its first-codebook logits `[b, vocab]`.
     pub(crate) fn step(&mut self, embeds: &Array, cache: &mut KVCache) -> Result<(Array, Array)> {
+        self.step_with(embeds, cache, None, None)
+    }
+
+    /// [`step`](Self::step) at RoPE `positions` (`[n]`; by default those
+    /// after the cache's) under an additive `mask` (by default causal).
+    pub(crate) fn step_with(
+        &mut self,
+        embeds: &Array,
+        cache: &mut KVCache,
+        positions: Option<&Array>,
+        mask: Option<&Array>,
+    ) -> Result<(Array, Array)> {
         let mut h = embeds.clone();
         for (i, layer) in self.model.layers.iter_mut().enumerate() {
-            h = layer.forward(&h, None, Some((cache, i)), None)?;
+            h = layer.forward(&h, mask, Some((cache, i)), positions)?;
         }
-        let n = h.dim(1);
-        let last = h.slice(&[0, n - 1, 0], &[1, n, h.dim(2)]);
+        let (b, n) = (h.dim(0), h.dim(1));
+        let last = h.slice(&[0, n - 1, 0], &[b, n, h.dim(2)]);
         let hidden = self.model.norm.forward(&last);
-        let logits = self.codec_head.forward(&hidden).reshape(&[1, -1]);
+        let logits = self.codec_head.forward(&hidden).reshape(&[b, -1]);
         Ok((hidden, logits))
     }
 
@@ -257,9 +269,9 @@ impl CodePredictor {
         )
     }
 
-    /// Run `embeds` (`[1, n, talker hidden]`) after what `cache` holds and
-    /// return codebook `group`'s logits at the last position: `[1, codebook]`.
-    /// `group` counts from 1 (the first predicted codebook).
+    /// Run `embeds` (`[b, n, talker hidden]`) after what `cache` holds and
+    /// return codebook `group`'s logits at each row's last position:
+    /// `[b, codebook]`. `group` counts from 1 (the first predicted codebook).
     pub(crate) fn step(
         &mut self,
         embeds: &Array,
@@ -273,27 +285,27 @@ impl CodePredictor {
         for (i, layer) in self.model.layers.iter_mut().enumerate() {
             h = layer.forward(&h, None, Some((cache, i)), None)?;
         }
-        let n = h.dim(1);
+        let (b, n) = (h.dim(0), h.dim(1));
         let last = self
             .model
             .norm
-            .forward(&h.slice(&[0, n - 1, 0], &[1, n, h.dim(2)]));
+            .forward(&h.slice(&[0, n - 1, 0], &[b, n, h.dim(2)]));
         let head = self.lm_head.get(group - 1).ok_or_else(|| {
             SpeechError::Config(format!(
                 "the code predictor has no head for codebook {group}"
             ))
         })?;
-        Ok(head.forward(&last).reshape(&[1, -1]))
+        Ok(head.forward(&last).reshape(&[b, -1]))
     }
 
-    /// Codebook `group`'s embedding (at the talker's width) of a token held
-    /// on the GPU: `[1, 1, talker hidden]`. `group` counts from 1.
+    /// Codebook `group`'s embedding (at the talker's width) of tokens held
+    /// on the GPU, one a row: `[b, 1, talker hidden]`. `group` counts from 1.
     pub(crate) fn embed(&self, group: usize, token: &Array) -> Result<Array> {
         let table = self.model.codec_embedding.get(group - 1).ok_or_else(|| {
             SpeechError::Config(format!(
                 "the code predictor has no embedding for codebook {group}"
             ))
         })?;
-        Ok(table.forward(&token.reshape(&[1, 1])))
+        Ok(table.forward(&token.reshape(&[-1, 1])))
     }
 }

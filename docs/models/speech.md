@@ -35,7 +35,7 @@ Each feature of the reference below is marked **Matched**, **Missing** (not yet 
 | Sampling: the talker's temperature, top-k, top-p and repetition penalty, the code predictor's own, defaults from `generation_config.json` | Matched | |
 | At most 8192 frames, at least 2 | Matched | |
 | The speech tokenizer on its own: audio to codes and back | Matched | `pmetal_vocoder::codec` |
-| Many texts in one batch | Missing | |
+| Many texts in one batch | Matched | `Qwen3Tts::synthesize_batch`, each line streamed as it is synthesized and drawn from its own seed; a batched matrix product rounds a little differently from a single line's, so a sampled reading can come out differently from its unbatched take |
 | Audio returned when the whole clip is done | Different | PMetal streams the audio as it is synthesized; the first piece comes after two 80 ms frames |
 | Randomness from the process's global generator | Different | Each request carries its own seed: the same seed reads the line the same way, whatever ran before |
 | A reference recording as samples or a WAV file | Matched | |
@@ -64,7 +64,7 @@ Each feature of the reference below is marked **Matched**, **Missing** (not yet 
 | A given transcript aligned on its own | Matched | `Qwen3ForcedAligner::align` |
 | The encoder attending within 8 s windows | Different | As the reference's vLLM backend does; its transformers encoder builds that window but never applies it |
 | The tokenizer's word splitting | Different | The release's own; the reference passes `fix_mistral_regex=True`, which with recent `transformers` swaps in a pattern that splits CamelCase words such as product names |
-| Many recordings in one batch | Matched | `Qwen3Asr::transcribe_batch`, up to 32 chunks at once as the reference batches them; each transcript is the one it gets alone |
+| Many recordings in one batch | Matched | `Qwen3Asr::transcribe_batch`, up to 32 chunks at once as the reference batches them; on eight LibriSpeech clips each transcript was the one it gets alone |
 | Streaming transcription (vLLM backend) | Missing | |
 | Audio as samples or a WAV file | Matched | |
 | Audio in a compressed format (FLAC, MP3, M4A, Opus in Ogg, AIFF, CAF) | Matched | Decoded by macOS; WebM and Vorbis, which it does not decode, are refused |

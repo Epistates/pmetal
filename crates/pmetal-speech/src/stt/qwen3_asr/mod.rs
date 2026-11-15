@@ -181,7 +181,8 @@ impl AsrModel {
     /// or a token of `stop`. Each prompt is filled alone, its positions
     /// shifted so that every prompt ends where the longest does; then the
     /// rows decode together, each row's padding masked. RoPE is relative, so
-    /// the shift changes nothing: a row decodes as it would alone.
+    /// the shift changes nothing: a row decodes as it would alone, up to the
+    /// rounding of a batched matrix product.
     pub(crate) fn generate_batch(
         &mut self,
         prompts: &[BatchPrompt],
