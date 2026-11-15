@@ -6,11 +6,16 @@
 //! cache (`pmetal_runtime::metallib::Cache`). Its SHA-256 is compiled in as
 //! `PMETAL_EMBEDDED_METALLIB_SHA256`, which names the cache entry and checks
 //! the bytes written there.
+//!
+//! It also names the build: `PMETAL_VERSION` is the crate version with the
+//! commit it was built from, `0.7.1 (9b062c7e)`, or the version alone outside
+//! a git checkout (a crates.io build).
 
 use std::env;
 use std::path::{Path, PathBuf};
 
 fn main() {
+    emit_version();
     println!("cargo:rerun-if-env-changed=DEP_PMETAL_RUNTIME_MLX_LIB_DIR");
     println!("cargo:rerun-if-env-changed=DEP_PMETAL_RUNTIME_MLX_METALLIB");
     println!("cargo:rerun-if-env-changed=DEP_PMETAL_RUNTIME_MIN_MACOS");
@@ -172,4 +177,34 @@ fn find_mlx_linkage() -> MlxLinkage {
     }
 
     MlxLinkage::Missing
+}
+
+/// `PMETAL_VERSION`: the crate version and the commit checked out, if any.
+/// Rebuilt when the checkout moves to another commit.
+fn emit_version() {
+    let version = env::var("CARGO_PKG_VERSION").unwrap();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(env::var("CARGO_MANIFEST_DIR").unwrap())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .filter(|out| !out.is_empty())
+    };
+    let commit = git(&["rev-parse", "--short=8", "HEAD"]);
+    if let Some(git_dir) = git(&["rev-parse", "--absolute-git-dir"]) {
+        let git_dir = Path::new(&git_dir);
+        println!("cargo:rerun-if-changed={}", git_dir.join("HEAD").display());
+        if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
+            println!("cargo:rerun-if-changed={}", git_dir.join(branch).display());
+        }
+        println!("cargo:rerun-if-changed={}", git_dir.join("packed-refs").display());
+    }
+    let named = match commit {
+        Some(commit) => format!("{version} ({commit})"),
+        None => version,
+    };
+    println!("cargo:rustc-env=PMETAL_VERSION={named}");
 }

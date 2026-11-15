@@ -47,7 +47,7 @@ pub mod vocode;
 
 #[derive(Parser)]
 #[command(name = "pmetal")]
-#[command(author, version, about = "LLM fine-tuning optimized for Apple Silicon", long_about = None)]
+#[command(author, version = env!("PMETAL_VERSION"), about = "LLM fine-tuning optimized for Apple Silicon", long_about = None)]
 pub struct Cli {
     /// Write every JobEvent of a training run as a JSONL line to this file.
     ///
