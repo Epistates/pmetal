@@ -143,7 +143,7 @@ fn config_error(what: &str, e: impl std::fmt::Display) -> PMetalError {
 
 /// Drop the merges whose parts or result are not tokens: the vocabulary
 /// cannot express them, and the builder would refuse the whole list.
-fn usable_merges(merges: Vec<(String, String)>, vocab: &Vocab) -> Merges {
+pub(crate) fn usable_merges(merges: Vec<(String, String)>, vocab: &Vocab) -> Merges {
     let before = merges.len();
     let kept: Merges = merges
         .into_iter()
@@ -156,7 +156,7 @@ fn usable_merges(merges: Vec<(String, String)>, vocab: &Vocab) -> Merges {
     if kept.len() != before {
         tracing::warn!(
             dropped = before - kept.len(),
-            "GGUF tokenizer: merges naming tokens outside the vocabulary were ignored"
+            "tokenizer merges naming tokens outside the vocabulary were ignored"
         );
     }
     kept
@@ -169,7 +169,7 @@ fn usable_merges(merges: Vec<(String, String)>, vocab: &Vocab) -> Merges {
 /// The merge list as pairs. A merge is stored as one `"left right"` string;
 /// the left part may itself begin with a space, so the split is at the first
 /// space after the first character.
-fn parse_merges(merges: &[String]) -> Merges {
+pub(crate) fn parse_merges(merges: &[String]) -> Merges {
     merges
         .iter()
         .filter_map(|merge| {
@@ -192,23 +192,48 @@ fn build_bpe(data: &GgufTokenizerData) -> Result<(HfTokenizer, bool)> {
              tokenizes some text differently from the model's own"
         );
     }
-    let spec = pre_table::lookup(pre).ok_or_else(|| {
-        PMetalError::Tokenizer(format!(
+    if pre_table::lookup(pre).is_none() {
+        return Err(PMetalError::Tokenizer(format!(
             "unsupported GGUF pre-tokenizer {pre:?} (`tokenizer.ggml.pre`): its patterns are \
              not known here, so text would be split differently from the model's own; use \
              the model's tokenizer.json"
-        ))
-    })?;
-
+        )));
+    }
     let vocab = vocabulary(data);
     let merges = usable_merges(parse_merges(&data.merges), &vocab);
+    let tokenizer = assemble_bpe(vocab, merges, pre, token_string(data, data.unk_id))?;
+    Ok((tokenizer, add_bos_for(pre)))
+}
+
+/// Whether a byte-pair tokenizer of pre-tokenizer `pre` starts an encoding
+/// with a BOS when the metadata doesn't say.
+fn add_bos_for(pre: &str) -> bool {
+    pre_table::lookup(pre).is_some_and(|spec| spec.add_bos) || pre == "gemma4"
+}
+
+/// A byte-pair tokenizer over `vocab` and `merges` that cuts text into pieces
+/// the way pre-tokenizer `pre` (a `tokenizer.ggml.pre` name) does: its
+/// patterns, then the byte-level alphabet (or, for Gemma 4, raw characters
+/// with `▁` for the space and byte fallback), with Qwen's NFC normalisation.
+pub(crate) fn assemble_bpe(
+    vocab: Vocab,
+    merges: Merges,
+    pre: &str,
+    unk: Option<String>,
+) -> Result<HfTokenizer> {
+    let spec = pre_table::lookup(pre).ok_or_else(|| {
+        PMetalError::Tokenizer(format!(
+            "pre-tokenizer {pre:?}: its patterns are not known here, so text would be split \
+             differently from the model's own"
+        ))
+    })?;
     let mut builder = BpeBuilder::new()
         .vocab_and_merges(vocab, merges)
         .ignore_merges(spec.ignore_merges);
     if !spec.byte_level {
         builder = builder.byte_fallback(true).fuse_unk(true);
     }
-    if let Some(unk) = token_string(data, data.unk_id) {
+    if let Some(unk) = unk {
         builder = builder.unk_token(unk);
     }
     let bpe = builder.build().map_err(|e| config_error("BPE", e))?;
@@ -254,7 +279,7 @@ fn build_bpe(data: &GgufTokenizerData) -> Result<(HfTokenizer, bool)> {
         ])));
     }
     tokenizer.with_pre_tokenizer(Some(PreTokenizerSequence::new(splits)));
-    Ok((tokenizer, spec.add_bos || pre == "gemma4"))
+    Ok(tokenizer)
 }
 
 // ---------------------------------------------------------------------------
