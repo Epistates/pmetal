@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **`pmetal_vocoder::codec::Qwen3TtsCodec` decodes Qwen3-TTS 12 Hz speech tokens to 24 kHz audio, and `Qwen3TtsCodecStream` decodes them as they are generated.** Every layer of the decoder is causal, so the stream carries each convolution's left context and each attention layer's sliding window from one piece to the next, and its audio equals decoding the clip whole. (The reference's chunked decode re-decodes 25 frames of left context instead; on 12 s of speech tokens it differs from its own whole decode by up to 0.89, because the transformer's receptive field spans hundreds of frames.) On the released decoder the audio is within 6.0e-5 of the reference implementation's (98.7 dB SNR).
+- **A tokenizer released as `vocab.json` and `merges.txt`, with no `tokenizer.json`, loads** (`Tokenizer::from_model_dir`), built the way transformers converts it: a `Qwen2Tokenizer`, as Qwen3-TTS ships, gives the same ids as transformers on English, numbers, contractions, CJK, emoji, decomposed accents and special tokens. Another tokenizer class in this form is refused by name rather than guessed.
 
 ## [0.7.1] - 2026-10-29
 

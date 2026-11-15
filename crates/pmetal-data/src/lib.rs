@@ -16,6 +16,7 @@
 
 #![warn(missing_docs)]
 
+mod bpe_files;
 pub mod calibration;
 pub mod chat_templates;
 pub mod dataloader;

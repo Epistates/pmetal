@@ -181,15 +181,22 @@ pub struct Tokenizer {
 impl Tokenizer {
     /// Load a tokenizer from a model directory.
     ///
-    /// Reads `tokenizer.json` for the core tokenizer, then parses
+    /// Reads `tokenizer.json` for the core tokenizer, or, when a release has
+    /// none, builds it from `vocab.json`, `merges.txt` and
+    /// `tokenizer_config.json` as transformers converts them (a
+    /// `Qwen2Tokenizer`, as Qwen3-TTS ships). Then parses
     /// `special_tokens_map.json` and `tokenizer_config.json` (if present)
     /// to resolve bos/eos/pad/unk token IDs from authoritative config rather
     /// than relying solely on heuristic name matching.
     pub fn from_model_dir<P: AsRef<Path>>(model_dir: P) -> Result<Self> {
         let dir = model_dir.as_ref();
         let tokenizer_path = dir.join("tokenizer.json");
-        let inner = tokenizers::Tokenizer::from_file(&tokenizer_path)
-            .map_err(|e| pmetal_core::PMetalError::Tokenizer(e.to_string()))?;
+        let inner = if !tokenizer_path.exists() && crate::bpe_files::present(dir) {
+            crate::bpe_files::build(dir)?
+        } else {
+            tokenizers::Tokenizer::from_file(&tokenizer_path)
+                .map_err(|e| pmetal_core::PMetalError::Tokenizer(e.to_string()))?
+        };
 
         let special = Self::load_special_tokens(&inner, dir);
         Ok(Self { inner, special }.with_the_models_bos(dir))
