@@ -16,18 +16,19 @@ use pmetal_runtime::nn::with_training_mode;
 use std::path::Path;
 use std::time::Instant;
 
-/// The most freed GPU memory a fine-tune keeps for reuse. Recordings differ
-/// in length, so few freed buffers fit the next one's shapes, and MLX's
-/// unbounded cache grew toward everything the GPU may hold: 110 GB over 150
-/// steps of the 0.6B speech model.
+/// The most freed GPU memory a fine-tune, and the preparation of its
+/// recordings, keeps for reuse. Recordings differ in length, so few freed
+/// buffers fit the next one's shapes, and MLX's unbounded cache grew toward
+/// everything the GPU may hold: 110 GB over 150 steps of the 0.6B speech
+/// model.
 const CACHE_LIMIT: usize = 1 << 30;
 
 /// [`CACHE_LIMIT`] (or the caller's, if smaller) while it lives; the
 /// caller's after.
-struct CacheLimit(usize);
+pub(crate) struct CacheLimit(usize);
 
 impl CacheLimit {
-    fn set() -> Self {
+    pub(crate) fn set() -> Self {
         let previous = pmetal_runtime::memory::set_buffer_cache_limit(CACHE_LIMIT);
         if previous < CACHE_LIMIT {
             pmetal_runtime::memory::set_buffer_cache_limit(previous);

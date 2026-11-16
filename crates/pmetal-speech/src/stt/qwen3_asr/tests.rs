@@ -16,7 +16,7 @@
 //! its `<timestamp>` tokens and their repair.
 
 use super::aligner::raw_times;
-use super::finetune::{Example, example_loss, train};
+use super::finetune::{Example, example_loss, release_tensors, train};
 use super::words::fix_timestamps;
 use super::{AsrModel, Qwen3AsrConfig, audio_tokens};
 use crate::finetune::FinetuneOptions;
@@ -352,5 +352,28 @@ fn fine_tuning_memorizes_four_transcripts() {
     assert!(
         last < 0.05,
         "four transcripts are memorized: {first} -> {last}"
+    );
+}
+
+#[test]
+fn a_saved_model_loads_back_as_the_same_model() {
+    let (mut model, fx, cases) = load();
+    let features = fx.array("features");
+    let tensors = release_tensors(&model.weights.thinker, Dtype::Float32);
+    assert!(tensors.keys().all(|k| k.starts_with("thinker.")));
+    assert_eq!(
+        tensors["thinker.audio_tower.conv2d1.weight"].dim(1),
+        1,
+        "the first convolution is saved [out, in, kh, kw], as the release stores it"
+    );
+    let mut reloaded = AsrModel::from_tensors(model.config.clone(), tensors.into_iter().collect())
+        .expect("the saved layout loads");
+    let encoded = model.encode(&features).expect("encode");
+    let again = reloaded.encode(&features).expect("encode");
+    assert_eq!(host(&encoded), host(&again));
+    let ids = &cases[0].input_ids;
+    assert_eq!(
+        host(&model.prompt_logits(ids, &encoded).expect("logits")),
+        host(&reloaded.prompt_logits(ids, &again).expect("logits"))
     );
 }

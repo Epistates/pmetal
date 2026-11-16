@@ -30,7 +30,9 @@ use super::model::Talker;
 use super::prompt::{self, PromptParts, SpeakerSlot, TextInput};
 use super::{Qwen3Tts, TtsModelKind, to_speaker_rate};
 use crate::error::{Result, SpeechError};
-use crate::finetune::{FinetuneOptions, FinetuneReport, copy_model_files, cross_entropy_sum};
+use crate::finetune::{
+    CacheLimit, FinetuneOptions, FinetuneReport, copy_model_files, cross_entropy_sum,
+};
 use pmetal_core::{LrSchedulerType, TrainingCallback};
 use pmetal_runtime::compat::{Array, Dtype, Exception, ModuleParametersExt, ops};
 use std::collections::BTreeMap;
@@ -131,6 +133,7 @@ impl Qwen3Tts {
                 "this Base model has no codec encoder".into(),
             ));
         };
+        let _cache = CacheLimit::set();
         let embedding = self.clone_voice(reference, reference_rate)?.embedding;
         let groups = self.model.config.talker_config.num_code_groups as usize;
         let languages = self.languages();

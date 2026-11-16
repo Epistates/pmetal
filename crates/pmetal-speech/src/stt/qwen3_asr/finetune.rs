@@ -18,7 +18,9 @@ use super::encoder::conv_weight_to_torch;
 use super::model::Thinker;
 use super::{Qwen3Asr, SAMPLE_RATE, TEXT_MARKER};
 use crate::error::{Result, SpeechError};
-use crate::finetune::{FinetuneOptions, FinetuneReport, copy_model_files, cross_entropy_sum};
+use crate::finetune::{
+    CacheLimit, FinetuneOptions, FinetuneReport, copy_model_files, cross_entropy_sum,
+};
 use crate::stt::audio::to_model_rate;
 use pmetal_core::{LrSchedulerType, TrainingCallback};
 use pmetal_runtime::compat::{Array, Dtype, Exception, ModuleParametersExt, ops};
@@ -114,6 +116,7 @@ impl Qwen3Asr {
             .inner()
             .token_to_id("<|im_end|>")
             .ok_or_else(|| SpeechError::Config("the tokenizer has no <|im_end|>".into()))?;
+        let _cache = CacheLimit::set();
         let mut examples = Vec::with_capacity(samples.len());
         for (i, sample) in samples.iter().enumerate() {
             let audio = to_model_rate(&sample.audio, sample.sample_rate)?;
@@ -211,22 +214,7 @@ impl Qwen3Asr {
         }
         copy_model_files(base_dir, out_dir)?;
         std::fs::copy(base_dir.join("config.json"), out_dir.join("config.json"))?;
-        let convolutions =
-            ["conv2d1", "conv2d2", "conv2d3"].map(|name| format!("audio_tower.{name}.weight"));
-        let tensors: BTreeMap<String, Array> = self
-            .model
-            .weights
-            .thinker
-            .flatten_params()
-            .into_iter()
-            .map(|(key, value)| {
-                let value = match convolutions.iter().any(|c| **c == *key) {
-                    true => conv_weight_to_torch(&value),
-                    false => value,
-                };
-                (format!("thinker.{key}"), value.as_dtype(Dtype::Bfloat16))
-            })
-            .collect();
+        let tensors = release_tensors(&self.model.weights.thinker, Dtype::Bfloat16);
         let entries: Vec<(&str, &Array)> = tensors.iter().map(|(k, v)| (k.as_str(), v)).collect();
         Array::save_safetensors(
             out_dir.join("model.safetensors").to_string_lossy().as_ref(),
@@ -235,6 +223,24 @@ impl Qwen3Asr {
         .map_err(Exception::from)?;
         Ok(())
     }
+}
+
+/// The thinker's weights as the official release names and lays them out
+/// (`thinker.`-prefixed, convolutions in PyTorch's layout), in `dtype`.
+pub(crate) fn release_tensors(thinker: &Thinker, dtype: Dtype) -> BTreeMap<String, Array> {
+    let convolutions =
+        ["conv2d1", "conv2d2", "conv2d3"].map(|name| format!("audio_tower.{name}.weight"));
+    thinker
+        .flatten_params()
+        .into_iter()
+        .map(|(key, value)| {
+            let value = match convolutions.iter().any(|c| **c == *key) {
+                true => conv_weight_to_torch(&value),
+                false => value,
+            };
+            (format!("thinker.{key}"), value.as_dtype(dtype))
+        })
+        .collect()
 }
 
 /// Train the thinker on `examples`: a batch's loss is the mean cross-entropy
