@@ -55,6 +55,17 @@ impl LogMel {
         samples / HOP_LENGTH as usize
     }
 
+    /// Of the frames of `samples` samples, how many more audio cannot
+    /// change: a frame is centred on its hop, so it is final once the audio
+    /// reaches half a window past it.
+    pub fn final_frames(samples: usize) -> usize {
+        let half = (N_FFT / 2) as usize;
+        let reach = samples
+            .checked_sub(half)
+            .map_or(0, |s| s / HOP_LENGTH as usize + 1);
+        reach.min(Self::frames(samples))
+    }
+
     /// The features of a mono 16 kHz waveform `[samples]`: `[n_mels, frames]`,
     /// float32.
     pub fn features(&self, waveform: &Array) -> Result<Array> {
@@ -82,5 +93,23 @@ impl LogMel {
         ops::maximum(log, &floor)
             .add(&Array::from_f32(4.0))
             .divide(&Array::from_f32(4.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LogMel;
+
+    /// A frame is centred on its hop and reaches 200 samples either side, so
+    /// it is final once the audio does.
+    #[test]
+    fn a_frame_is_final_once_the_audio_reaches_past_it() {
+        assert_eq!(LogMel::final_frames(0), 0);
+        assert_eq!(LogMel::final_frames(199), 0);
+        assert_eq!(LogMel::final_frames(360), 2);
+        // A second: 100 frames, the last reaching to 16 040.
+        assert_eq!(LogMel::frames(16_000), 100);
+        assert_eq!(LogMel::final_frames(16_000), 99);
+        assert_eq!(LogMel::final_frames(16_040), 100);
     }
 }

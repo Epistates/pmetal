@@ -102,7 +102,7 @@ fn a_stream_ends_on_the_recording_s_transcript() {
 
     let mut chunked = asr
         .stream(StreamOptions {
-            transcribe,
+            transcribe: transcribe.clone(),
             ..StreamOptions::default()
         })
         .expect("stream");
@@ -122,6 +122,27 @@ fn a_stream_ends_on_the_recording_s_transcript() {
             .map(str::to_lowercase)
             .collect::<Vec<_>>()
     };
+    assert_eq!(
+        words(&last.text),
+        words(&whole.text),
+        "{:?} / {:?}",
+        last.text,
+        whole.text
+    );
+
+    // Cut into segments of about 5 s at its quiet moments, it still ends on
+    // the same words.
+    let mut segmented = asr
+        .stream(StreamOptions {
+            transcribe: transcribe.clone(),
+            segment_seconds: Some(5.0),
+            ..StreamOptions::default()
+        })
+        .expect("stream");
+    for piece in audio.chunks(1_600) {
+        segmented.push(&mut asr, piece).expect("push");
+    }
+    let last = segmented.finish(&mut asr).expect("finish").clone();
     assert_eq!(
         words(&last.text),
         words(&whole.text),

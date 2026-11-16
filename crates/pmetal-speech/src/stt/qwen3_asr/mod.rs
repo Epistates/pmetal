@@ -110,7 +110,7 @@ pub(crate) struct BatchPrompt {
 pub(crate) struct AsrModel {
     pub(crate) config: Qwen3AsrConfig,
     pub(crate) weights: Qwen3AsrWeights,
-    dtype: Dtype,
+    pub(crate) dtype: Dtype,
 }
 
 impl AsrModel {

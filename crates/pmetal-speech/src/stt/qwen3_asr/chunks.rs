@@ -27,46 +27,58 @@ pub(crate) fn split(audio: &[f32], rate: usize, max_seconds: f64) -> Vec<Range<u
     }
     let max_len = (max_seconds * rate as f64) as usize;
     let expand = (SEARCH_SECONDS * rate as f64) as usize;
-    let window = ((WINDOW_SECONDS * rate as f64) as usize).max(4);
     let mut chunks = Vec::new();
     let mut start = 0;
     while total - start > max_len {
         let cut = start + max_len;
         let left = start.max(cut.saturating_sub(expand));
         let right = total.min(cut + expand);
-        let boundary = if right - left <= window {
-            cut
-        } else {
-            let loudness: Vec<f64> = audio[left..right]
-                .iter()
-                .map(|s| f64::from(s.abs()))
-                .collect();
-            // The first quietest window, by a running sum.
-            let mut sum: f64 = loudness[..window].iter().sum();
-            let (mut quietest, mut at) = (sum, 0);
-            for i in 1..=loudness.len() - window {
-                sum += loudness[i + window - 1] - loudness[i - 1];
-                if sum < quietest {
-                    (quietest, at) = (sum, i);
-                }
-            }
-            // Its first quietest sample.
-            let inner = loudness[at..at + window]
-                .iter()
-                .enumerate()
-                .fold(
-                    (0, f64::INFINITY),
-                    |best, (i, &v)| if v < best.1 { (i, v) } else { best },
-                )
-                .0;
-            left + at + inner
-        };
+        let boundary = quietest(audio, left..right, rate).unwrap_or(cut);
         let boundary = boundary.max(start + 1).min(total);
         chunks.push(start..boundary);
         start = boundary;
     }
     chunks.push(start..total);
     chunks
+}
+
+/// The quietest moment of `audio[range]` (`rate` Hz): the first quietest
+/// sample of its first quietest 100 ms, as the reference cuts. `None` when
+/// the range is no longer than that window.
+pub(crate) fn quietest(audio: &[f32], range: Range<usize>, rate: usize) -> Option<usize> {
+    let window = ((WINDOW_SECONDS * rate as f64) as usize).max(4);
+    if range.len() <= window {
+        return None;
+    }
+    let left = range.start;
+    let loudness: Vec<f64> = audio[range].iter().map(|s| f64::from(s.abs())).collect();
+    // The first quietest window, by a running sum.
+    let mut sum: f64 = loudness[..window].iter().sum();
+    let (mut quiet, mut at) = (sum, 0);
+    for i in 1..=loudness.len() - window {
+        sum += loudness[i + window - 1] - loudness[i - 1];
+        if sum < quiet {
+            (quiet, at) = (sum, i);
+        }
+    }
+    // Its first quietest sample.
+    let inner = loudness[at..at + window]
+        .iter()
+        .enumerate()
+        .fold(
+            (0, f64::INFINITY),
+            |best, (i, &v)| if v < best.1 { (i, v) } else { best },
+        )
+        .0;
+    Some(left + at + inner)
+}
+
+/// The mean magnitude of `audio`, 0 for none.
+pub(crate) fn mean_level(audio: &[f32]) -> f64 {
+    if audio.is_empty() {
+        return 0.0;
+    }
+    audio.iter().map(|s| f64::from(s.abs())).sum::<f64>() / audio.len() as f64
 }
 
 /// A chunk's samples, padded with silence to [`MIN_CHUNK_SECONDS`] when the

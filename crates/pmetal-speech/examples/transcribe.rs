@@ -15,8 +15,8 @@
 //!
 //! With `--stream SECONDS`, each clip (or each of `--list`) is streamed a
 //! tenth of a second at a time, transcribed every SECONDS of audio
-//! ([`Qwen3Asr::stream`]), and printed as JSON: each update's time and
-//! transcript, then the last.
+//! ([`Qwen3Asr::stream`]), its segments closed at a pause after `--segment` seconds (default 60), and
+//! printed as JSON: each update's time and transcript, then the last.
 //!
 //! `--cache-limit MB` keeps at most that much of the freed GPU buffers for
 //! reuse.
@@ -37,7 +37,7 @@ use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: transcribe MODEL_DIR (AUDIO.wav... | --list FILE) [--context C] [--language L] [--aligner DIR] [--runs N] [--f32] [--json] [--batch] [--stream SECONDS] [--cache-limit MB]";
+    let usage = "usage: transcribe MODEL_DIR (AUDIO.wav... | --list FILE) [--context C] [--language L] [--aligner DIR] [--runs N] [--f32] [--json] [--batch] [--stream SECONDS [--segment SECONDS]] [--cache-limit MB]";
     let Some(dir) = args.next() else {
         return Err(usage.into());
     };
@@ -62,6 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         false,
     );
     let mut stream: Option<f64> = None;
+    let mut segment_seconds: Option<f64> = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--json" => json = true,
@@ -72,6 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--f32" => f32 = true,
             "--batch" => batch = true,
             "--stream" => stream = Some(args.next().ok_or(usage)?.parse()?),
+            "--segment" => segment_seconds = Some(args.next().ok_or(usage)?.parse()?),
             "--cache-limit" => {
                 let mb: usize = args.next().ok_or(usage)?.parse()?;
                 pmetal_runtime::memory::set_buffer_cache_limit(mb << 20);
@@ -111,6 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let stream_options = StreamOptions {
             transcribe: options.clone(),
             chunk_seconds,
+            segment_seconds: segment_seconds.or(StreamOptions::default().segment_seconds),
             ..StreamOptions::default()
         };
         // Warm up.

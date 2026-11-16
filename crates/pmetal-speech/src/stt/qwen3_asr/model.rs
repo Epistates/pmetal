@@ -141,6 +141,14 @@ impl Qwen3AsrWeights {
 }
 
 impl Thinker {
+    /// The embeddings of token ids: `[1, n, hidden]`.
+    pub(crate) fn embed_ids(&self, ids: &[u32]) -> Array {
+        let ids: Vec<i32> = ids.iter().map(|&t| t as i32).collect();
+        self.model
+            .embed_tokens
+            .forward(&Array::from_i32_slice(&ids).reshape(&[1, -1]))
+    }
+
     /// The prompt's embeddings `[1, n, hidden]`, with `audio` (`[k, hidden]`)
     /// in place of the `k` audio placeholders, which must be contiguous.
     pub(crate) fn prompt_embeds(
