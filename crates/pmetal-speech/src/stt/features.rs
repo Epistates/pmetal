@@ -58,6 +58,13 @@ impl LogMel {
     /// The features of a mono 16 kHz waveform `[samples]`: `[n_mels, frames]`,
     /// float32.
     pub fn features(&self, waveform: &Array) -> Result<Array> {
+        let log = self.log_mel(waveform)?;
+        Ok(Self::normalize(&log, &log.max(None)))
+    }
+
+    /// The log10 mel power of a mono 16 kHz waveform `[samples]`, before
+    /// [`normalize`](Self::normalize): `[n_mels, frames]`, float32.
+    pub fn log_mel(&self, waveform: &Array) -> Result<Array> {
         let power = stft_power(&stft(&waveform.as_dtype(Dtype::Float32), &self.stft)?)?;
         let mel = self.filters.matmul(&power);
         let floor = Array::from_f32(1e-10);
@@ -65,9 +72,15 @@ impl LogMel {
             .log()
             .multiply(&Array::from_f32(std::f32::consts::LOG10_E));
         let frames = log.dim(1);
-        let log = ops::slice_axis(&log, 1, 0, frames - 1);
-        let top = log.max(None).subtract(&Array::from_f32(8.0));
-        let log = ops::maximum(&log, &top);
-        Ok(log.add(&Array::from_f32(4.0)).divide(&Array::from_f32(4.0)))
+        Ok(ops::slice_axis(&log, 1, 0, frames - 1))
+    }
+
+    /// Log-mel values as the model reads them, given the clip's maximum
+    /// `top`: floored at 8 below it, then scaled.
+    pub fn normalize(log: &Array, top: &Array) -> Array {
+        let floor = top.subtract(&Array::from_f32(8.0));
+        ops::maximum(log, &floor)
+            .add(&Array::from_f32(4.0))
+            .divide(&Array::from_f32(4.0))
     }
 }

@@ -30,6 +30,7 @@ pub use stream::{StreamOptions, TranscriptStream};
 use super::features::{LogMel, SAMPLE_RATE};
 use crate::error::{Result, SpeechError};
 use model::Qwen3AsrWeights;
+use pmetal_cache::kv_cache::KVCache;
 use pmetal_data::Tokenizer;
 use pmetal_models::loader::load_weights;
 use pmetal_runtime::compat::{Array, Dtype, ops};
@@ -156,17 +157,35 @@ impl AsrModel {
         stop: &[u32],
     ) -> Result<Vec<u32>> {
         let audio_token = self.config.thinker_config.audio_token_id;
+        let embeds = self
+            .weights
+            .thinker
+            .prompt_embeds(ids, audio_token, audio)?;
+        let mut cache =
+            self.weights
+                .thinker
+                .new_cache(&self.config, ids.len() + max_new + 1, self.dtype);
+        self.generate_from(&mut cache, &embeds, max_new, stop)
+    }
+
+    /// Greedy tokens after `embeds` (`[1, n, hidden]`), run after what
+    /// `cache` holds, up to `max_new` or a token of `stop`.
+    pub(crate) fn generate_from(
+        &mut self,
+        cache: &mut KVCache,
+        embeds: &Array,
+        max_new: usize,
+        stop: &[u32],
+    ) -> Result<Vec<u32>> {
         let thinker = &mut self.weights.thinker;
-        let embeds = thinker.prompt_embeds(ids, audio_token, audio)?;
-        let mut cache = thinker.new_cache(&self.config, ids.len() + max_new + 1, self.dtype);
-        let mut token = thinker.step(&embeds, &mut cache, None)?.argmax(-1);
+        let mut token = thinker.step(embeds, cache, None)?.argmax(-1);
         token.async_eval_ref();
         let mut tokens = Vec::new();
         for _ in 0..max_new {
             // The next step, queued on this token before it is read back, so
             // the GPU never waits on the host between steps.
             let next = thinker
-                .step(&thinker.embed_token(&token), &mut cache, None)?
+                .step(&thinker.embed_token(&token), cache, None)?
                 .argmax(-1);
             next.async_eval_ref();
             let id = token.item_u32();
@@ -503,7 +522,22 @@ impl Qwen3Asr {
         let waveform = Array::from_f32_slice(audio, &[audio.len() as i32]);
         let features = self.front_end.features(&waveform)?;
         let encoded = self.model.encode(&features)?;
-        let audio_tokens = encoded.dim(0) as usize;
+        Ok(Some(BatchPrompt {
+            ids: self.prompt_ids(encoded.dim(0) as usize, context, language)?,
+            audio: encoded,
+            // A transcript runs well under 20 tokens a second.
+            max_new: 32 + audio.len() / (SAMPLE_RATE as usize / 20),
+        }))
+    }
+
+    /// The prompt's token ids for `audio_tokens` of audio, its placeholders
+    /// one run of `<|audio_pad|>`.
+    fn prompt_ids(
+        &self,
+        audio_tokens: usize,
+        context: Option<&str>,
+        language: Option<&str>,
+    ) -> Result<Vec<u32>> {
         let mut prompt = format!(
             "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n<|audio_start|>{}<|audio_end|><|im_end|>\n<|im_start|>assistant\n",
             context.unwrap_or_default(),
@@ -512,12 +546,7 @@ impl Qwen3Asr {
         if let Some(language) = language {
             prompt.push_str(&format!("language {language}{TEXT_MARKER}"));
         }
-        Ok(Some(BatchPrompt {
-            ids: self.tokenizer.encode(&prompt)?,
-            audio: encoded,
-            // A transcript runs well under 20 tokens a second.
-            max_new: 32 + audio.len() / (SAMPLE_RATE as usize / 20),
-        }))
+        Ok(self.tokenizer.encode(&prompt)?)
     }
 
     /// The transcript of a chunk's generated `tokens`.
