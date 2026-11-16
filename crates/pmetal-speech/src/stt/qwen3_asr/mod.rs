@@ -18,6 +18,7 @@ mod config;
 #[cfg(any(feature = "japanese-word-timings", feature = "korean-word-timings"))]
 mod dictionary;
 mod encoder;
+mod finetune;
 mod model;
 mod repetition;
 mod stream;
@@ -25,6 +26,7 @@ mod words;
 
 pub use aligner::{Qwen3ForcedAligner, WordTiming};
 pub use config::{AudioEncoderConfig, Qwen3AsrConfig, TextConfig, ThinkerConfig, audio_tokens};
+pub use finetune::{TranscriptData, TranscriptSample};
 pub use stream::{StreamOptions, TranscriptStream};
 
 use super::features::{LogMel, SAMPLE_RATE};

@@ -209,3 +209,9 @@ impl EncoderLayer {
 pub(crate) fn conv_weight_from_torch(weight: &Array) -> Array {
     weight.transpose_axes(&[0, 2, 3, 1])
 }
+
+/// The conv weights in MLX's layout (`[out, kh, kw, in]`) in a PyTorch
+/// checkpoint's (`[out, in, kh, kw]`), as the official release stores them.
+pub(crate) fn conv_weight_to_torch(weight: &Array) -> Array {
+    weight.transpose_axes(&[0, 3, 1, 2])
+}

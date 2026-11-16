@@ -16,8 +16,10 @@
 //! its `<timestamp>` tokens and their repair.
 
 use super::aligner::raw_times;
+use super::finetune::{Example, example_loss, train};
 use super::words::fix_timestamps;
 use super::{AsrModel, Qwen3AsrConfig, audio_tokens};
+use crate::finetune::FinetuneOptions;
 use pmetal_runtime::compat::{Array, Dtype};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -250,4 +252,105 @@ fn aligner_times_words_as_the_reference_does() {
     assert_eq!(raw, expected);
     let fixed: Vec<i64> = fx.values("fixed_ms").iter().map(|&t| t as i64).collect();
     assert_eq!(fix_timestamps(&raw), fixed);
+}
+
+/// `-log softmax(logits)[label]` of a one-row logits, on the host.
+fn nll(logits: &Array, label: u32) -> f64 {
+    let row: Vec<f64> = host(logits).into_iter().map(f64::from).collect();
+    let max = row.iter().copied().fold(f64::MIN, f64::max);
+    let lse = max + row.iter().map(|x| (x - max).exp()).sum::<f64>().ln();
+    lse - row[label as usize]
+}
+
+struct Quiet;
+impl pmetal_core::TrainingCallback for Quiet {}
+
+#[test]
+fn training_scores_a_transcript_as_decoding_reads_it() {
+    let (mut model, fx, cases) = load();
+    let features = fx.array("features");
+    let audio_token = model.config.thinker_config.audio_token_id;
+    for (i, case) in cases.iter().enumerate() {
+        let target: Vec<u32> = (0..6).map(|k| (17 + 31 * k + 7 * i as u32) % 200).collect();
+        let example = Example {
+            features: features.clone(),
+            ids: case.input_ids.iter().chain(&target).copied().collect(),
+            prompt_len: case.input_ids.len(),
+        };
+
+        // Decoding: the prompt filled, then each target token fed back.
+        let encoded = model.encode(&features).expect("encode");
+        let thinker = &mut model.weights.thinker;
+        let embeds = thinker
+            .prompt_embeds(&case.input_ids, audio_token, &encoded)
+            .expect("prompt");
+        let mut cache = thinker.new_cache(&model.config, example.ids.len(), Dtype::Float32);
+        let hidden = thinker
+            .hidden(&embeds, &mut cache, None, None)
+            .expect("fill");
+        let mut logits = thinker.last_logits(&hidden);
+        let mut expected = 0.0;
+        for (k, &token) in target.iter().enumerate() {
+            expected += nll(&logits, token);
+            if k + 1 < target.len() {
+                let next = thinker.embed_token(&Array::from_i32_slice(&[token as i32]));
+                logits = thinker.step(&next, &mut cache, None).expect("step");
+            }
+        }
+
+        let got = f64::from(
+            example_loss(thinker, audio_token, &example)
+                .expect("loss")
+                .item_f32(),
+        );
+        assert!(
+            (got - expected).abs() < 1e-4 * expected,
+            "case {i}: the training loss {got} is not decoding's {expected}"
+        );
+    }
+}
+
+#[test]
+fn fine_tuning_memorizes_four_transcripts() {
+    let (mut model, fx, cases) = load();
+    let features = fx.array("features");
+    let audio_token = model.config.thinker_config.audio_token_id;
+    // Four recordings (the features, each shifted) with transcripts of their own.
+    let examples: Vec<Example> = (0..4u32)
+        .map(|n| Example {
+            features: features.add(&Array::from_f32(0.25 * n as f32)),
+            ids: cases[0]
+                .input_ids
+                .iter()
+                .copied()
+                .chain((0..5).map(|k| (n * 41 + k * 13 + 3) % 200))
+                .collect(),
+            prompt_len: cases[0].input_ids.len(),
+        })
+        .collect();
+    let options = FinetuneOptions {
+        epochs: 100,
+        batch_size: 2,
+        learning_rate: 3e-3,
+        warmup_steps: 0,
+        schedule: pmetal_core::LrSchedulerType::Constant,
+        weight_decay: 0.0,
+        max_grad_norm: 1.0,
+        seed: 0,
+    };
+    let report = train(
+        &mut model.weights.thinker,
+        audio_token,
+        &examples,
+        &options,
+        &mut Quiet,
+    )
+    .expect("train");
+    assert_eq!(report.losses.len(), 200);
+    let (first, last) = (report.losses[0], *report.losses.last().unwrap());
+    assert!(first > 3.0, "random tokens start near ln 256: {first}");
+    assert!(
+        last < 0.05,
+        "four transcripts are memorized: {first} -> {last}"
+    );
 }

@@ -220,6 +220,16 @@ impl Thinker {
         Ok(self.model.norm.forward(&h))
     }
 
+    /// Every position's normed hidden state of `embeds` (`[b, n, hidden]`),
+    /// causally and with no cache: a whole sequence, as training reads it.
+    pub(crate) fn hidden_states(&mut self, embeds: &Array) -> Result<Array> {
+        let mut h = embeds.clone();
+        for layer in &mut self.model.layers {
+            h = layer.forward(&h, None, None, None)?;
+        }
+        Ok(self.model.norm.forward(&h))
+    }
+
     fn head(&self, hidden: &Array) -> Array {
         match &self.lm_head {
             Some(head) => head.forward(hidden),
