@@ -1,9 +1,25 @@
 name: Python Bindings
 
 # Builds the wheel the way a release ships it and runs the test suite against
-# the installed wheel (not an editable install). Manual until the bindings are
-# published.
+# the installed wheel (not an editable install), which includes checking that
+# the committed type stub is the one the compiled module writes. It runs when
+# the bindings change, or the job specs and the derive macro the Python
+# classes and the stub are generated from.
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/pmetal-py/**'
+      - 'crates/pmetal-core/src/jobs/**'
+      - 'crates/pmetal-core-derive/**'
+      - '.github/workflows/python.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/pmetal-py/**'
+      - 'crates/pmetal-core/src/jobs/**'
+      - 'crates/pmetal-core-derive/**'
+      - '.github/workflows/python.yml'
   workflow_dispatch:
 
 permissions:
@@ -130,7 +146,7 @@ jobs:
         run: just build-wheel
 
       - name: Check it is the free-threaded wheel
-        run: ls target/wheels | grep -q 'cp314-cp314t-macosx_14_0_arm64.whl$'
+        run: ls target/wheels/*-cp314-cp314t-macosx_14_0_arm64.whl
 
       - name: Install the wheel and the test tools
         run: |
