@@ -242,6 +242,16 @@ impl Talker {
         Ok((hidden, logits))
     }
 
+    /// Every position's normed hidden state of `embeds` (`[b, n, hidden]`),
+    /// causally and with no cache: a whole sequence, as training reads it.
+    pub(crate) fn hidden_states(&mut self, embeds: &Array) -> Result<Array> {
+        let mut h = embeds.clone();
+        for layer in &mut self.model.layers {
+            h = layer.forward(&h, None, None, None)?;
+        }
+        Ok(self.model.norm.forward(&h))
+    }
+
     /// The logits of every position of `embeds` from an empty cache, for the
     /// parity check of the prompt: `[n, vocab]`.
     #[cfg(test)]
@@ -288,6 +298,16 @@ impl CodePredictor {
             .norm
             .forward(&h.slice(&[0, n - 1, 0], &[b, n, h.dim(2)]));
         Ok(self.head(group, &last)?.reshape(&[b, -1]))
+    }
+
+    /// Every position's normed hidden state of `embeds` (`[b, n, talker
+    /// hidden]`), causally and with no cache: `[b, n, hidden]`.
+    pub(crate) fn hidden_states(&mut self, embeds: &Array) -> Result<Array> {
+        let mut h = self.project(embeds);
+        for layer in &mut self.model.layers {
+            h = layer.forward(&h, None, None, None)?;
+        }
+        Ok(self.model.norm.forward(&h))
     }
 
     /// Codebook `group`'s logits from normed hidden states. `group` counts

@@ -382,3 +382,103 @@ fn release_variants_generate_the_reference_codes() {
     };
     check("clone_icl", &mut tts, request, greedy(None));
 }
+
+/// A Base model fine-tuned on a speaker's lines becomes a CustomVoice model
+/// that speaks as them by name. The lines are read by `QWEN3_TTS_DIR`'s
+/// speaker `ryan`; `QWEN3_TTS_BASE_DIR` is fine-tuned on them, its loss
+/// falling, then saved, loaded back as a CustomVoice model with one speaker,
+/// and made to read a new line. Skipped unless both are set.
+#[test]
+#[ignore = "needs a released CustomVoice model and a Base model"]
+fn a_base_model_fine_tuned_on_a_speaker_speaks_as_them_by_name() {
+    use pmetal_speech::tts::{FinetuneOptions, SpeakerSample};
+    let (Some(voice_dir), Some(base_dir)) = (
+        std::env::var_os("QWEN3_TTS_DIR"),
+        std::env::var_os("QWEN3_TTS_BASE_DIR"),
+    ) else {
+        eprintln!("QWEN3_TTS_DIR / QWEN3_TTS_BASE_DIR not set; skipping");
+        return;
+    };
+    let lines = [
+        "The library opens at nine on weekdays.",
+        "Please leave your umbrella by the door.",
+        "We will meet again after the long winter.",
+        "A quiet street can still hold a lot of noise.",
+    ];
+    let samples: Vec<SpeakerSample> = {
+        let mut speaker = Qwen3Tts::from_dir(Path::new(&voice_dir)).expect("load the speaker");
+        lines
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let request = SpeechRequest {
+                    text,
+                    voice: Voice::Speaker("ryan"),
+                    language: "english",
+                    delivery: None,
+                };
+                let options = SynthesisOptions {
+                    seed: i as u64,
+                    ..SynthesisOptions::default()
+                };
+                SpeakerSample {
+                    audio: speaker.speak(&request, &options).expect("speak"),
+                    sample_rate: 24_000,
+                    text: (*text).to_owned(),
+                    language: "english".into(),
+                }
+            })
+            .collect()
+    };
+
+    let mut base = Qwen3Tts::from_dir_as(Path::new(&base_dir), Dtype::Float32).expect("load");
+    let data = base
+        .prepare_speaker(&samples, &samples[0].audio, 24_000)
+        .expect("prepare");
+    assert_eq!(data.len(), lines.len());
+    struct Quiet;
+    impl pmetal_core::TrainingCallback for Quiet {}
+    // One batch of all four lines, five times: each step sees the same lines.
+    let options = FinetuneOptions {
+        epochs: 5,
+        batch_size: lines.len(),
+        learning_rate: 1e-5,
+        ..FinetuneOptions::default()
+    };
+    let report = base
+        .finetune_speaker(&data, &options, &mut Quiet)
+        .expect("fine-tune");
+    eprintln!("losses: {:?}", report.losses);
+    assert_eq!(report.losses.len(), 5);
+    assert!(
+        report.losses[4] < report.losses[0],
+        "the loss did not fall: {:?}",
+        report.losses
+    );
+
+    let out = std::env::temp_dir().join(format!("pmetal-tts-finetune-{}", std::process::id()));
+    base.save_custom_voice(Path::new(&base_dir), &out, "Trained", &data)
+        .expect("save");
+    drop(base);
+    let mut tuned = Qwen3Tts::from_dir(&out).expect("load the fine-tuned model");
+    assert_eq!(tuned.kind(), pmetal_speech::TtsModelKind::CustomVoice);
+    assert_eq!(tuned.speakers(), ["trained"]);
+    let audio = tuned
+        .speak(
+            &SpeechRequest {
+                text: "This is a new line, in a voice learned from four.",
+                voice: Voice::Speaker("trained"),
+                language: "english",
+                delivery: None,
+            },
+            &SynthesisOptions::default(),
+        )
+        .expect("speak as the trained speaker");
+    let seconds = audio.len() as f32 / 24_000.0;
+    eprintln!("the fine-tuned speaker read the line in {seconds:.2} s");
+    assert!(
+        (1.0..15.0).contains(&seconds),
+        "a short line took {seconds} s"
+    );
+    std::fs::remove_dir_all(&out).expect("clean up");
+}

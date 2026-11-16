@@ -41,7 +41,7 @@ Each feature of the reference below is marked **Matched**, **Missing** (not yet 
 | A reference recording as samples or a WAV file | Matched | |
 | A reference recording in a compressed format (FLAC, MP3, M4A, Opus in Ogg, AIFF, CAF) | Matched | Decoded by macOS; WebM and Vorbis, which it does not decode, are refused |
 | A reference recording fetched from a URL, or sent as base64 | Different | The caller fetches it; a server that fetched URLs it was handed could be pointed at the network behind it |
-| Fine-tuning a Base model on one speaker | Missing | |
+| Fine-tuning a Base model on one speaker | Different | `Qwen3Tts::finetune_speaker`, saved as a CustomVoice model whose speaker is called by name, as the reference saves it. The reference's script trains an objective its own inference does not run: it leaves out the text projection, so the 0.6B models fail ([#39](https://github.com/QwenLM/Qwen3-TTS/issues/39)); it shifts the talker's labels twice, so each frame learns the code after next and speech speeds up with each epoch ([#179](https://github.com/QwenLM/Qwen3-TTS/issues/179), [#178](https://github.com/QwenLM/Qwen3-TTS/pull/178)); it gives the code predictor the state of the frame itself, which has already read the frame's codes, rather than the state before it; and it shifts the code predictor's labels twice too ([#278](https://github.com/QwenLM/Qwen3-TTS/pull/278)). PMetal trains what inference runs: the loss on a recording is the negative log-likelihood generation gives it. The weights train in float32; a bfloat16 model is refused, since at these learning rates most steps would round away |
 
 ### Speech to text
 

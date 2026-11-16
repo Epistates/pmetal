@@ -8,9 +8,11 @@
 //! instruction, a dialect speaker under `auto`, plain `auto`) the reference's
 //! prompt embeddings, prompt logits and greedily generated codes.
 
-use super::prompt::{PromptParts, SpeakerSlot, TextInput};
+use super::finetune::{Example, FinetuneOptions, example_loss, train};
+use super::model::Talker;
+use super::prompt::{self, PromptParts, SpeakerSlot, TextInput};
 use super::{Qwen3TtsConfig, SpeechSampling, TtsModel};
-use pmetal_runtime::compat::{Array, Dtype};
+use pmetal_runtime::compat::{Array, Dtype, ops};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
@@ -297,4 +299,202 @@ fn unknown_speaker_and_language_are_refused_by_name() {
         })
         .expect_err("an unknown language is refused");
     assert!(err.to_string().contains("klingon"), "{err}");
+}
+
+/// What generation's own steps make of `codes` after `parts`: the summed
+/// negative log-likelihood of each frame's first code and of the end of
+/// speech under the talker's logits, and of the frame's other codes under
+/// the code predictor's, each step fed as generation feeds it.
+fn generation_nll(
+    talker: &mut Talker,
+    config: &Qwen3TtsConfig,
+    parts: &PromptParts<'_>,
+    codes: &[Vec<u32>],
+) -> (f64, f64) {
+    let groups = config.talker_config.num_code_groups as usize;
+    let prompt = prompt::build(talker, config, parts).expect("prompt");
+    let capacity = prompt.embeds.dim(1) as usize + codes.len() + 1;
+    let mut cache = talker.new_cache(config, capacity, Dtype::Float32);
+    let mut predictor_cache = talker.code_predictor.new_cache(config, Dtype::Float32);
+    let (mut hidden, mut logits) = talker.step(&prompt.embeds, &mut cache).expect("prompt");
+    let (mut talker_nll, mut predictor_nll) = (0.0, 0.0);
+    for (i, frame) in codes.iter().enumerate() {
+        talker_nll += nll(&logits, frame[0]);
+        predictor_cache.reset();
+        let first = talker.embed_codec_token(&Array::from_i32_slice(&[frame[0] as i32]));
+        let mut input = ops::concatenate_axis(&[&hidden, &first], 1);
+        let mut frame_embed = first;
+        for (g, &code) in frame.iter().enumerate().skip(1) {
+            let logits = talker
+                .code_predictor
+                .step(&input, g, &mut predictor_cache)
+                .expect("predictor step");
+            predictor_nll += nll(&logits, code);
+            let embed = talker
+                .code_predictor
+                .embed(g, &Array::from_i32_slice(&[code as i32]))
+                .expect("embed");
+            frame_embed = frame_embed.add(&embed);
+            input = embed;
+        }
+        assert_eq!(frame.len(), groups);
+        (hidden, logits) = talker
+            .step(&frame_embed.add(&prompt.text_track(i)), &mut cache)
+            .expect("talker step");
+    }
+    talker_nll += nll(&logits, config.talker_config.codec_eos_token_id);
+    (talker_nll, predictor_nll)
+}
+
+/// `-log softmax(logits)[label]` of a one-row `[1, vocab]` logits, on the host.
+fn nll(logits: &Array, label: u32) -> f64 {
+    let row: Vec<f64> = host(logits).into_iter().map(f64::from).collect();
+    let max = row.iter().copied().fold(f64::MIN, f64::max);
+    let lse = max + row.iter().map(|x| (x - max).exp()).sum::<f64>().ln();
+    lse - row[label as usize]
+}
+
+/// Codes `[frames][groups]` from a fixed linear congruential sequence.
+fn codes(frames: usize, groups: usize, codebook: u32, seed: u64) -> Vec<Vec<u32>> {
+    let mut state = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+    (0..frames)
+        .map(|_| {
+            (0..groups)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    ((state >> 33) % u64::from(codebook)) as u32
+                })
+                .collect()
+        })
+        .collect()
+}
+
+struct Quiet;
+impl pmetal_core::TrainingCallback for Quiet {}
+
+#[test]
+fn training_scores_a_recording_as_generation_draws_it() {
+    let (mut model, _, cases) = load();
+    let config = model.config.clone();
+    let groups = config.talker_config.num_code_groups as usize;
+    let codebook = config.talker_config.code_predictor_config.vocab_size as u32;
+    for (i, case) in cases.iter().enumerate() {
+        let example = Example {
+            turn_ids: case.input_ids.clone(),
+            language: case.language.clone(),
+            codes: codes(7, groups, codebook, i as u64),
+        };
+        let parts = PromptParts {
+            instruct_ids: None,
+            ..parts(case)
+        };
+        let talker = &mut model.weights.talker;
+        let (talker_nll, predictor_nll) = generation_nll(talker, &config, &parts, &example.codes);
+        let sums = example_loss(talker, &config, &example, SpeakerSlot::Named(&case.speaker))
+            .expect("loss");
+        assert_eq!(sums.talker_count, 8, "seven first codes and the end");
+        assert_eq!(sums.predictor_count, 7 * (groups - 1));
+        let (t, p) = (
+            f64::from(sums.talker.item_f32()),
+            f64::from(sums.predictor.item_f32()),
+        );
+        assert!(
+            (t - talker_nll).abs() < 1e-4 * talker_nll,
+            "case {i}: the talker's loss {t} is not generation's {talker_nll}"
+        );
+        assert!(
+            (p - predictor_nll).abs() < 1e-4 * predictor_nll,
+            "case {i}: the code predictor's loss {p} is not generation's {predictor_nll}"
+        );
+    }
+}
+
+#[test]
+fn fine_tuning_memorizes_ten_recordings() {
+    let (mut model, _, cases) = load();
+    let config = model.config.clone();
+    let groups = config.talker_config.num_code_groups as usize;
+    let codebook = config.talker_config.code_predictor_config.vocab_size as u32;
+    // Ten recordings of one speaker, each its own text (tokens below the
+    // specials) and its own random codes.
+    let ids = &cases[2].input_ids;
+    let (role, tail) = (&ids[..3], &ids[ids.len() - 5..]);
+    let examples: Vec<Example> = (0..10u32)
+        .map(|n| {
+            let text = (0..4).map(|k| (n * 17 + k * 29) % 190);
+            Example {
+                turn_ids: role
+                    .iter()
+                    .copied()
+                    .chain(text)
+                    .chain(tail.iter().copied())
+                    .collect(),
+                language: "auto".into(),
+                codes: codes(6, groups, codebook, 100 + u64::from(n)),
+            }
+        })
+        .collect();
+    let options = FinetuneOptions {
+        epochs: 150,
+        batch_size: 5,
+        learning_rate: 3e-3,
+        weight_decay: 0.0,
+        ..FinetuneOptions::default()
+    };
+    let report = train(
+        &mut model.weights.talker,
+        &config,
+        &examples,
+        SpeakerSlot::Named("ryan"),
+        &options,
+        &mut Quiet,
+    )
+    .expect("train");
+    assert_eq!(report.losses.len(), 300);
+    assert!(!report.stopped);
+    let (first, last) = (report.losses[0], *report.losses.last().unwrap());
+    assert!(first > 3.0, "random codes start near ln 48: {first}");
+    assert!(
+        last < 0.05,
+        "ten recordings are memorized: {first} -> {last}"
+    );
+}
+
+#[test]
+fn a_callback_stops_a_fine_tune_after_its_step() {
+    struct StopAt(usize, usize);
+    impl pmetal_core::TrainingCallback for StopAt {
+        fn on_step_end(&mut self, step: usize, _loss: f64) {
+            self.1 = step;
+        }
+        fn should_stop(&self) -> bool {
+            self.1 >= self.0
+        }
+    }
+    let (mut model, _, cases) = load();
+    let config = model.config.clone();
+    let groups = config.talker_config.num_code_groups as usize;
+    let example = Example {
+        turn_ids: cases[2].input_ids.clone(),
+        language: "auto".into(),
+        codes: codes(3, groups, 48, 7),
+    };
+    let mut stop = StopAt(3, 0);
+    let report = train(
+        &mut model.weights.talker,
+        &config,
+        &[example],
+        SpeakerSlot::Named("ryan"),
+        &FinetuneOptions {
+            epochs: 10,
+            batch_size: 1,
+            ..FinetuneOptions::default()
+        },
+        &mut stop,
+    )
+    .expect("train");
+    assert_eq!(report.losses.len(), 3);
+    assert!(report.stopped);
 }

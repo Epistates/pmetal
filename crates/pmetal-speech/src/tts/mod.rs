@@ -13,12 +13,14 @@
 //! vector).
 
 mod config;
+mod finetune;
 mod generate;
 mod model;
 mod prompt;
 mod speaker;
 
 pub use config::{CodePredictorConfig, Dialect, Qwen3TtsConfig, TalkerConfig, TtsModelKind};
+pub use finetune::{FinetuneOptions, FinetuneReport, SPEAKER_CODEC_ID, SpeakerData, SpeakerSample};
 pub use generate::SpeechSampling;
 pub use prompt::TextInput;
 pub use speaker::{SPEAKER_SAMPLE_RATE, SpeakerEncoderConfig};
