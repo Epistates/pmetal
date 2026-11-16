@@ -14,7 +14,8 @@
 //!
 //! The first synthesis warms the GPU kernels up; the timed runs follow it.
 //!
-//! `--greedy` takes the most likely codes at every step.
+//! `--greedy` takes the most likely codes at every step. `--cache-limit MB`
+//! keeps at most that much of the freed GPU buffers for reuse.
 //!
 //! With `--batch N`, the line is read N ways (N seeds), one at a time and
 //! then together ([`Qwen3Tts::synthesize_batch`]), and both timed.
@@ -34,7 +35,7 @@ use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: speak MODEL_DIR TEXT (SPEAKER | designed | REFERENCE) LANGUAGE OUT.wav [--delivery D] [--transcript T] [--runs N] [--seed S] [--f32] [--greedy] [--json] [--batch N]";
+    let usage = "usage: speak MODEL_DIR TEXT (SPEAKER | designed | REFERENCE) LANGUAGE OUT.wav [--delivery D] [--transcript T] [--runs N] [--seed S] [--f32] [--greedy] [--json] [--batch N] [--cache-limit MB]";
     let (Some(dir), Some(text), Some(speaker), Some(language), Some(out)) = (
         args.next(),
         args.next(),
@@ -55,6 +56,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--seed" => seed = args.next().ok_or(usage)?.parse()?,
             "--f32" => f32 = true,
             "--greedy" => sampling = SpeechSampling::greedy(),
+            "--cache-limit" => {
+                let mb: usize = args.next().ok_or(usage)?.parse()?;
+                pmetal_runtime::memory::set_buffer_cache_limit(mb << 20);
+            }
             "--json" => json = true,
             "--batch" => batch = args.next().ok_or(usage)?.parse()?,
             _ => return Err(usage.into()),

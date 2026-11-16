@@ -1295,6 +1295,7 @@ fn serve_spec_round_trips_every_field_but_the_keys() {
         port: 9000,
         cors_origin: vec!["https://a.example".into(), "*".into()],
         request_timeout: 60,
+        cache_limit: 64,
         max_seq_len: Some(8192),
         experts_dir: Some("experts".into()),
         fp8: true,

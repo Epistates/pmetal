@@ -29,7 +29,7 @@ pub struct ServeSpec {
         group = "Model",
         argv = "--tts-model",
         kind = "model_picker",
-        help = "A Qwen3-TTS CustomVoice model to serve on /v1/audio/speech"
+        help = "A Qwen3-TTS model to serve on /v1/audio/speech"
     )]
     #[serde(default)]
     pub tts_model: Option<String>,
@@ -112,6 +112,20 @@ pub struct ServeSpec {
     )]
     #[serde(default = "default_request_timeout")]
     pub request_timeout: u64,
+
+    /// Megabytes of freed GPU buffers kept for reuse. A server holds several
+    /// models, so it keeps a little; 0 keeps none.
+    #[job(
+        label = "Buffer Cache (MB)",
+        group = "Server",
+        argv = "--cache-limit",
+        min = 0,
+        max = 1_048_576,
+        default_int = 256,
+        help = "MB of freed GPU buffers kept for reuse; more is a touch faster, less holds less memory"
+    )]
+    #[serde(default = "default_cache_limit")]
+    pub cache_limit: u64,
 
     #[job(
         label = "Max Seq Len",
@@ -329,6 +343,7 @@ impl Default for ServeSpec {
             port: default_port(),
             cors_origin: Vec::new(),
             request_timeout: default_request_timeout(),
+            cache_limit: default_cache_limit(),
             max_seq_len: None,
             experts_dir: None,
             fp8: false,
@@ -460,6 +475,10 @@ fn default_port() -> u16 {
 }
 fn default_request_timeout() -> u64 {
     1800
+}
+/// Serve keeps 256 MB of freed GPU buffers (MLX keeps as many as fit).
+fn default_cache_limit() -> u64 {
+    256
 }
 fn default_kv_group_size() -> usize {
     64

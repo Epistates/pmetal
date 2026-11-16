@@ -89,6 +89,9 @@ async fn transcription_load(
 pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow::Result<()> {
     use pmetal_serve::server::{ModelLoad, ModelLoads, run_server_loading};
 
+    pmetal_runtime::memory::set_buffer_cache_limit(
+        usize::try_from(spec.cache_limit.saturating_mul(1 << 20)).unwrap_or(usize::MAX),
+    );
     let speech = match spec.tts_model.as_deref() {
         Some(id) => Some(speech_load(id, &spec.tts_voice).await?),
         None => None,

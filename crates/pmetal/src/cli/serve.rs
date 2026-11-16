@@ -11,8 +11,8 @@ pub struct ServeArgs {
     #[arg(short, long = "model")]
     pub model: Option<String>,
 
-    /// A Qwen3-TTS CustomVoice model (Hugging Face id or local path) to serve
-    /// on /v1/audio/speech, beside the language model or alone.
+    /// A Qwen3-TTS model (Hugging Face id or local path) to serve on
+    /// /v1/audio/speech, beside the language model or alone.
     #[arg(long = "tts-model")]
     pub tts_model: Option<String>,
 
@@ -57,6 +57,12 @@ pub struct ServeArgs {
     /// error frame in a stream); 0 for no limit.
     #[arg(long = "request-timeout", default_value_t = 1800)]
     pub request_timeout: u64,
+
+    /// Megabytes of freed GPU buffers kept for reuse (MLX's buffer cache). A
+    /// server holds several models, so it keeps a little; more is a touch
+    /// faster, less holds less memory, 0 keeps none.
+    #[arg(long = "cache-limit", default_value_t = 256)]
+    pub cache_limit: u64,
 
     /// Context length the server holds per sequence (prompt plus output).
     /// Default: the model's context window (max_position_embeddings, or the
@@ -173,6 +179,7 @@ impl ServeArgs {
             port: self.port,
             cors_origin: self.cors_origin,
             request_timeout: self.request_timeout,
+            cache_limit: self.cache_limit,
             max_seq_len: self.max_seq_len,
             experts_dir: self.experts_dir,
             fp8: self.fp8,

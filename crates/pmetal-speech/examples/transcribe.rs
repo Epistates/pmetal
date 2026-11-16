@@ -13,6 +13,9 @@
 //! path a line) is transcribed once, and each prints as a line of JSON:
 //! `{"file", "text", "ms", "seconds"}`, to score against references.
 //!
+//! `--cache-limit MB` keeps at most that much of the freed GPU buffers for
+//! reuse.
+//!
 //! With `--batch` and several clips, they are transcribed one at a time and
 //! then together ([`Qwen3Asr::transcribe_batch`]), and both timed.
 //!
@@ -29,7 +32,7 @@ use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: transcribe MODEL_DIR (AUDIO.wav... | --list FILE) [--context C] [--language L] [--aligner DIR] [--runs N] [--f32] [--json] [--batch]";
+    let usage = "usage: transcribe MODEL_DIR (AUDIO.wav... | --list FILE) [--context C] [--language L] [--aligner DIR] [--runs N] [--f32] [--json] [--batch] [--cache-limit MB]";
     let Some(dir) = args.next() else {
         return Err(usage.into());
     };
@@ -62,6 +65,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--runs" => runs = args.next().ok_or(usage)?.parse()?,
             "--f32" => f32 = true,
             "--batch" => batch = true,
+            "--cache-limit" => {
+                let mb: usize = args.next().ok_or(usage)?.parse()?;
+                pmetal_runtime::memory::set_buffer_cache_limit(mb << 20);
+            }
             _ => return Err(usage.into()),
         }
     }

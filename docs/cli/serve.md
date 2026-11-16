@@ -28,6 +28,7 @@ The server listens as soon as it starts and loads its models behind it. `/health
 | `--api-key` | none | API key clients must send (`Authorization: Bearer <key>` or `x-api-key: <key>`); repeatable. The `PMETAL_API_KEY` environment variable (comma-separated) sets the same without the key appearing in the process list. With none, the server is open: keep it on loopback |
 | `--cors-origin` | none | Browser origin whose pages may call the server (CORS), or `*` for any; repeatable. Without one, no CORS headers are sent |
 | `--request-timeout` | `1800` | Seconds one request may run before the server ends it (a 504, or an error frame in a stream); `0` for no limit |
+| `--cache-limit` | `256` | Megabytes of freed GPU buffers kept for reuse (MLX's buffer cache). A server holds several models, so it keeps a little: more is a touch faster, less holds less memory, `0` keeps none |
 | `--max-seq-len` | the model's window, within memory | Context length held per sequence (prompt plus output); see [Context length](#context-length) |
 | `--experts-dir` | none | Packed expert directory for SSD-offloaded MoE inference (see [`pmetal pack-experts`](/cli/pack-experts/)) |
 | `--fp8` | `false` | Quantize weights to FP8 (E4M3) at load time, about 2x memory savings |

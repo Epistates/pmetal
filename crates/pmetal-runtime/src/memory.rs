@@ -94,6 +94,16 @@ pub fn bound_command_buffer_memory() -> bool {
     true
 }
 
+/// Keep at most `bytes` of freed GPU buffers for reuse (MLX's buffer cache;
+/// by default it keeps as many as fit in its memory limit). A process that
+/// holds several models wants a small cache: beside a Qwen3-TTS model, an
+/// unbounded cache held about half a gigabyte more than one of 256 MB. `0`
+/// keeps none.
+/// Returns the previous limit.
+pub fn set_buffer_cache_limit(bytes: usize) -> usize {
+    crate::inline_array::set_cache_limit(bytes)
+}
+
 // ---------------------------------------------------------------------------
 // Diagnostics
 // ---------------------------------------------------------------------------
