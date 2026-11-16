@@ -164,6 +164,14 @@ build-gui-bundle: stage-gui-sidecar
 
 # ─── Testing ────────────────────────────────────────────────────────
 
+# Keep target/ bounded: drop the incremental caches and every build artifact
+# not rebuilt in the last `days` days. The MLX prefix stays, so MLX is not
+# compiled again; what was dropped is rebuilt when next needed.
+prune days="3":
+    find target -mindepth 2 -maxdepth 2 -name incremental -type d -exec rm -rf {} + 2>/dev/null || true
+    find target -mindepth 3 -maxdepth 3 \( -path '*/deps/*' -o -path '*/build/*' -o -path '*/.fingerprint/*' \) -not -path 'target/mlx-prefix/*' -mtime +{{days}} -exec rm -rf {} + 2>/dev/null || true
+    du -sh target
+
 # Run all workspace tests, single-threaded for Metal GPU safety (CI: test job)
 test:
     cargo test --workspace --exclude pmetal-py -- --test-threads=1

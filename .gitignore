@@ -89,3 +89,5 @@ crates/pmetal-gui/src-tauri/binaries/
 .mcp.json
 
 *.gputrace
+# Binaries kept outside target/ (a served build, its MLX), safe from cleaning
+/bin/
