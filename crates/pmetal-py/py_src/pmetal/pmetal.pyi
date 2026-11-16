@@ -538,10 +538,15 @@ class ServeOptions(TypedDict, total=False):
     """The fields of ``ServeSpec``, as keyword arguments."""
 
     model: str
+    tts_model: str | None
+    tts_voice: list[str]
+    stt_model: str | None
+    stt_aligner: str | None
     host: str
     port: int
     cors_origin: list[str]
     request_timeout: int
+    cache_limit: int
     max_seq_len: int | None
     experts_dir: str | None
     fp8: bool
@@ -577,7 +582,15 @@ class ServeSpec(_Spec):
         """A copy with the given fields replaced."""
 
     model: str
-    """Model. Flag: ``--model``. Default: ``''``."""
+    """Model. The language model; may be left out when --tts-model or --stt-model is given. Flag: ``--model``. Default: ``''``."""
+    tts_model: str | None
+    """Speech Model. A Qwen3-TTS model to serve on /v1/audio/speech. Flag: ``--tts-model``. Default: ``None``."""
+    tts_voice: list[str]
+    """Cloned Voices. A voice for a Base speech model to clone at load: NAME=RECORDING.wav (RECORDING.txt beside it, if any, is what it says). Flag: ``--tts-voice``. Default: ``[]``."""
+    stt_model: str | None
+    """Transcription Model. A Qwen3-ASR model to serve on /v1/audio/transcriptions. Flag: ``--stt-model``. Default: ``None``."""
+    stt_aligner: str | None
+    """Word Aligner. A Qwen3-ForcedAligner model, which times each word of a transcript; needs --stt-model. Flag: ``--stt-aligner``. Default: ``None``."""
     host: str
     """Host. Flag: ``--host``. Default: ``'127.0.0.1'``."""
     port: int
@@ -586,6 +599,8 @@ class ServeSpec(_Spec):
     """CORS Origins. Browser origins whose pages may call the server, or * for any; none sends no CORS headers. Flag: ``--cors-origin``. Default: ``[]``."""
     request_timeout: int
     """Request Timeout (s). Seconds one request may run before the server ends it; 0 for no limit. Flag: ``--request-timeout``. From 0 to 604800. Default: ``1800``."""
+    cache_limit: int
+    """Buffer Cache (MB). MB of freed GPU buffers kept for reuse; more is a touch faster, less holds less memory. Flag: ``--cache-limit``. From 0 to 1.04858e+06. Default: ``256``."""
     max_seq_len: int | None
     """Max Seq Len. Default: the model's context window, capped by device memory. Flag: ``--max-seq-len``. From 256 to 4.1943e+06. Default: ``None``."""
     experts_dir: str | None
@@ -1886,6 +1901,104 @@ class VocodeSpec(_Spec):
     """Chunk Frames. Synthesize this many mel frames at a time (same output, memory follows the chunk); 0 does it in one pass. Flag: ``--chunk-frames``. From 0 to 1e+06. Default: ``0``."""
 
 @type_check_only
+class SpeakOptions(TypedDict, total=False):
+    """The fields of ``SpeakSpec``, as keyword arguments."""
+
+    model: str
+    text: str
+    voice: str | None
+    instructions: str | None
+    reference: str | None
+    reference_text: str | None
+    language: str
+    output: str
+    seed: int
+    temperature: float | None
+    top_k: int | None
+    top_p: float | None
+    repetition_penalty: float | None
+
+@final
+class SpeakSpec(_Spec):
+    """Text to speech with a Qwen3-TTS model (`pmetal speak`)."""
+    def __new__(cls, **options: Unpack[SpeakOptions]) -> Self:
+        """Args:
+            **options: Any field of the spec; the rest keep their defaults.
+
+        Raises:
+            TypeError: An unknown field, or a value of the wrong type.
+        """
+    def copy(self, **changes: Unpack[SpeakOptions]) -> Self:
+        """A copy with the given fields replaced."""
+
+    model: str
+    """Speech Model. A Qwen3-TTS model: CustomVoice (named speakers), VoiceDesign (a voice described in words) or Base (a voice cloned from a recording). Flag: ``--model``. Default: ``''``."""
+    text: str
+    """Text. The words to speak. Flag: ``--text``. Default: ``''``."""
+    voice: str | None
+    """Voice. A CustomVoice model's speaker (aiden, dylan, eric, ono_anna, ryan, serena, sohee, uncle_fu, vivian); a VoiceDesign or Base model takes none. Flag: ``--voice``. Default: ``None``."""
+    instructions: str | None
+    """Instructions. How to say it, in plain words ("quietly, almost a whisper"); for a VoiceDesign model, the voice itself. The 0.6B and Base models read none. Flag: ``--instructions``. Default: ``None``."""
+    reference: str | None
+    """Recording to Clone. For a Base model: a few seconds of the voice to clone (WAV, FLAC, MP3, M4A, ...). Flag: ``--reference``. Default: ``None``."""
+    reference_text: str | None
+    """Recording's Transcript. What the recording says; with it the model reads the recording too, and continues the voice more closely. Flag: ``--reference-text``. Default: ``None``."""
+    language: str
+    """Language. A language name (english, chinese, japanese, ...), or auto to let the model tell. Flag: ``--language``. Default: ``'auto'``."""
+    output: str
+    """Output WAV. The 16-bit mono WAV file to write, at 24 kHz. Flag: ``--output``. Default: ``''``."""
+    seed: int
+    """Seed. The take: the same seed reads the line the same way, another reads it anew. Flag: ``--seed``. From 0 to 9.22337e+18. Default: ``1``."""
+    temperature: float | None
+    """Temperature. Default: the model's (0.9); 0 draws greedily. Flag: ``--temperature``. From 0 to 2. Default: ``None``."""
+    top_k: int | None
+    """Top-k. Default: the model's (50). Flag: ``--top-k``. From 0 to 1e+06. Default: ``None``."""
+    top_p: float | None
+    """Top-p. Default: the model's (1). Flag: ``--top-p``. From 0 to 1. Default: ``None``."""
+    repetition_penalty: float | None
+    """Repetition Penalty. Default: the model's (1.05). Flag: ``--repetition-penalty``. From 0 to 10. Default: ``None``."""
+
+@type_check_only
+class TranscribeOptions(TypedDict, total=False):
+    """The fields of ``TranscribeSpec``, as keyword arguments."""
+
+    model: str
+    input: str
+    language: str | None
+    prompt: str | None
+    aligner: str | None
+    format: Literal['text', 'json']
+    output: str | None
+
+@final
+class TranscribeSpec(_Spec):
+    """Speech to text with a Qwen3-ASR model (`pmetal transcribe`)."""
+    def __new__(cls, **options: Unpack[TranscribeOptions]) -> Self:
+        """Args:
+            **options: Any field of the spec; the rest keep their defaults.
+
+        Raises:
+            TypeError: An unknown field, or a value of the wrong type.
+        """
+    def copy(self, **changes: Unpack[TranscribeOptions]) -> Self:
+        """A copy with the given fields replaced."""
+
+    model: str
+    """Transcription Model. A Qwen3-ASR model (mlx-community/Qwen3-ASR-1.7B-8bit, Qwen/Qwen3-ASR-1.7B, ...). Flag: ``--model``. Default: ``''``."""
+    input: str
+    """Recording. The recording: WAV, FLAC, MP3, AAC or ALAC in M4A or MP4, Opus in Ogg, AIFF or CAF, at any rate. Flag: ``--input``. Default: ``''``."""
+    language: str | None
+    """Language. The language spoken, as an ISO 639 code (en) or by name (English); left out, the model tells. Flag: ``--language``. Default: ``None``."""
+    prompt: str | None
+    """Likely Words. Words the recording is likely to hold (product names, people, jargon), which come out spelled as given more often. Flag: ``--prompt``. Default: ``None``."""
+    aligner: str | None
+    """Word Aligner. A Qwen3-ForcedAligner model, to time each word (Qwen/Qwen3-ForcedAligner-0.6B). Flag: ``--aligner``. Default: ``None``."""
+    format: Literal['text', 'json']
+    """Format. text: the transcript alone; json: the text, the language and, with an aligner, each word's start and end in seconds. Flag: ``--format``. One of: ``text``, ``json``. Default: ``'text'``."""
+    output: str | None
+    """Output File. Where to write the transcript; left out, it is printed. Flag: ``--output``. Default: ``None``."""
+
+@type_check_only
 class PackExpertsOptions(TypedDict, total=False):
     """The fields of ``PackExpertsSpec``, as keyword arguments."""
 
@@ -2527,7 +2640,6 @@ class InferCallOptions(TypedDict, total=False):
     """The fields of ``InferSpec`` that ``infer`` takes as keyword arguments."""
 
     lora: str | None
-    messages_file: str | None
     max_tokens: int | None
     temperature: float | None
     top_k: int | None

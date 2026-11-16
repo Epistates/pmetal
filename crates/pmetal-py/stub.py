@@ -47,6 +47,8 @@ SPEC_ORDER = [
     "DecideSpec",
     "TokenizeSpec",
     "VocodeSpec",
+    "SpeakSpec",
+    "TranscribeSpec",
     "PackExpertsSpec",
 ]
 
