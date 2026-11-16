@@ -14,7 +14,7 @@ default:
 # Runs every check that CI performs. If this passes, publish is safe.
 
 # Full pre-publish validation (mirrors CI + release pipelines)
-preflight: fmt-check check-workspace-deps check-publish-order check-crates-io lint lint-all-features lint-min-features doc-check test test-release check-gui lint-gui test-gui check-version check-lockfile deny
+preflight: fmt-check check-workspace-deps check-publish-order check-crates-io lint lint-all-features lint-min-features doc-check test test-release check-gui lint-gui test-gui check-python-stub check-version check-lockfile deny
     @echo ""
     @echo "All preflight checks passed -- safe to publish {{ version }}"
 
@@ -152,6 +152,24 @@ build-wheel:
     cp "$path" "$PKG/mlx.metallib"
     echo "$sha  $PKG/mlx.metallib" | shasum -a 256 -c -
     cd crates/pmetal-py && maturin build --strip --out ../../target/wheels
+
+# The Python type stub is what the compiled module says it is: build the
+# extension (dev profile) into a venv under target/ and compare the stub
+# `stub.py` would write with the one checked in. `just update-python-stub`
+# rewrites it. (CI: the python job checks it against the wheel.)
+check-python-stub: (_python-stub "--check")
+
+update-python-stub: (_python-stub "")
+
+_python-stub mode:
+    #!/usr/bin/env zsh
+    set -euo pipefail
+    venv=$PWD/target/py-stub-venv
+    [ -x $venv/bin/python ] || uv venv -q -p 3.12 $venv
+    [ -x $venv/bin/maturin ] || uv pip install -q -p $venv/bin/python "maturin>=1.15,<2.0"
+    cd crates/pmetal-py
+    VIRTUAL_ENV=$venv $venv/bin/maturin develop -q --profile dev
+    $venv/bin/python stub.py {{mode}}
 
 # Python bindings: lint, then the pytest suite (stubs included) against the
 # extension installed by `maturin develop`.

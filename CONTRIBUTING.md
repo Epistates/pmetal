@@ -85,7 +85,7 @@ Feature requests are welcome! Please:
 
 ### Job specs are the single source of options
 
-A command's fields, defaults, ranges and checks live in its job spec under `crates/pmetal-core/src/jobs/`. The CLI, TUI, GUI, MCP server and Python bindings are generated from those specs, so add or change an option there, not in each surface. Then regenerate what is derived from the specs: the GUI's `src/lib/specs.generated.ts` (`UPDATE_SPEC_TYPES=1 cargo test --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml spec_types`) and the Python stub (`python stub.py` in `crates/pmetal-py`). Removing a flag means removing it from the spec as well, or it stays a live control in the GUI and the MCP server.
+A command's fields, defaults, ranges and checks live in its job spec under `crates/pmetal-core/src/jobs/`. The CLI, TUI, GUI, MCP server and Python bindings are generated from those specs, so add or change an option there, not in each surface. Then regenerate what is derived from the specs: the GUI's `src/lib/specs.generated.ts` (`UPDATE_SPEC_TYPES=1 cargo test --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml spec_types`) and the Python stub (`just update-python-stub`, which `just preflight` checks). Removing a flag means removing it from the spec as well, or it stays a live control in the GUI and the MCP server.
 
 ### Documentation
 

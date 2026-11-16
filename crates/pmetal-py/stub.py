@@ -204,7 +204,7 @@ def main() -> int:
     text = generate()
     if args.check:
         if not OUTPUT.exists() or OUTPUT.read_text() != text:
-            print(f"{OUTPUT} is out of date: run `python stub.py`", file=sys.stderr)
+            print(f"{OUTPUT} is out of date: run `just update-python-stub`", file=sys.stderr)
             return 1
         return 0
     OUTPUT.write_text(text)
