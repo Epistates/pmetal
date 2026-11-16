@@ -55,6 +55,19 @@ The weights train in float32 and are saved in bfloat16: at these learning rates 
 
 Ctrl-C ends the run after the step in flight and saves the model as it stands. With `--log-events`, every step's loss, learning rate and gradient norm is written as a JSON line, as the other training commands write them.
 
+## What to expect
+
+On an M4 Max, the 0.6B Base model fine-tuned on 100 lines of one speaker (10 minutes of speech, read by a CustomVoice speaker so that there is a voice to compare against) took under 2 minutes at the defaults, with about 20 GB of memory at its peak. On 20 lines it had not seen, against the same model cloning the speaker from one of the recordings:
+
+| | Pace (characters a second) | Word error rate | Speaker similarity |
+|---|---|---|---|
+| The speaker | 14.5 | 5.4% | 0.990 |
+| Fine-tuned | 13.8 | 3.5% | 0.992 |
+| Cloned from a recording | 16.8 | 4.1% | 0.990 |
+| Cloned, with its transcript | 17.6 | 3.5% | 0.991 |
+
+Cloning catches the voice but not how the speaker speaks: both clones read about a fifth faster. The fine-tuned model reads close to the speaker's pace. Speaker similarity (the cosine of the speaker encoder's vectors, [`examples/voice_similarity.rs`](https://github.com/Epistates/pmetal/blob/main/crates/pmetal-speech/examples/voice_similarity.rs)) is near its ceiling for every one of them here; word error rates on 20 lines differ by a few words. At a learning rate of `1e-5` the model overshot: 12.5 characters a second, with pauses twice as long.
+
 ## Example
 
 ```bash
