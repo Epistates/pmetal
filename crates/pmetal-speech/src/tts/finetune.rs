@@ -30,15 +30,11 @@ use super::model::Talker;
 use super::prompt::{self, PromptParts, SpeakerSlot, TextInput};
 use super::{Qwen3Tts, TtsModelKind, to_speaker_rate};
 use crate::error::{Result, SpeechError};
-use pmetal_core::{LearningRateScheduler, LrSchedulerType, StepMetrics, TrainingCallback};
-use pmetal_runtime::compat::{
-    Array, Dtype, Exception, ModuleParameters, ModuleParametersExt, nn, ops,
-    optimizers::{AdamWBuilder, Optimizer},
-};
-use pmetal_runtime::nn::with_training_mode;
+use crate::finetune::{FinetuneOptions, FinetuneReport, copy_model_files, cross_entropy_sum};
+use pmetal_core::{LrSchedulerType, TrainingCallback};
+use pmetal_runtime::compat::{Array, Dtype, Exception, ModuleParametersExt, ops};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::Instant;
 
 /// The codec id a fine-tuned speaker takes, as the reference saves it.
 pub const SPEAKER_CODEC_ID: u32 = 3000;
@@ -92,49 +88,25 @@ impl SpeakerData {
     }
 }
 
-/// How the fine-tune runs.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FinetuneOptions {
-    /// Passes over the recordings.
-    pub epochs: usize,
-    /// Recordings a step.
-    pub batch_size: usize,
-    /// The peak learning rate.
-    pub learning_rate: f32,
-    /// Steps the learning rate rises over at the start.
-    pub warmup_steps: usize,
-    /// AdamW's weight decay.
-    pub weight_decay: f32,
-    /// The longest gradient norm a step takes; 0 for no clipping.
-    pub max_grad_norm: f32,
-    /// The code predictor's share of the loss.
-    pub predictor_weight: f32,
-    /// The order the recordings come in, each epoch.
-    pub seed: u64,
-}
+/// The code predictor's share of the loss, the reference's weighting.
+const PREDICTOR_WEIGHT: f32 = 0.3;
 
-impl Default for FinetuneOptions {
-    fn default() -> Self {
+impl FinetuneOptions {
+    /// A speaker fine-tune's settings: three passes over the recordings,
+    /// two a step, at a constant 2e-6 with AdamW's weight decay at 0.01 and
+    /// gradients clipped to a norm of 1.
+    pub fn speaker() -> Self {
         Self {
             epochs: 3,
             batch_size: 2,
             learning_rate: 2e-6,
             warmup_steps: 0,
+            schedule: LrSchedulerType::Constant,
             weight_decay: 0.01,
             max_grad_norm: 1.0,
-            predictor_weight: 0.3,
             seed: 0,
         }
     }
-}
-
-/// What a fine-tune did.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FinetuneReport {
-    /// Each step's loss.
-    pub losses: Vec<f32>,
-    /// Whether a callback stopped it before the last step.
-    pub stopped: bool,
 }
 
 impl Qwen3Tts {
@@ -327,7 +299,9 @@ impl Qwen3Tts {
 }
 
 /// Train the talker and its code predictor on `examples`, each read with
-/// `speaker` in the prompt's speaker slot.
+/// `speaker` in the prompt's speaker slot. A batch's loss is the talker's
+/// mean cross-entropy over its first codes and ends of speech, plus
+/// [`PREDICTOR_WEIGHT`] times the code predictor's over the other codes.
 pub(crate) fn train(
     talker: &mut Talker,
     config: &Qwen3TtsConfig,
@@ -336,114 +310,36 @@ pub(crate) fn train(
     options: &FinetuneOptions,
     callbacks: &mut dyn TrainingCallback,
 ) -> Result<FinetuneReport> {
-    if examples.is_empty() {
-        return Err(SpeechError::Request("no recordings to train on".into()));
-    }
-    let epochs = options.epochs.max(1);
-    let batch_size = options.batch_size.max(1);
-    let steps = examples.len().div_ceil(batch_size) * epochs;
-    let mut optimizer = AdamWBuilder::new(options.learning_rate)
-        .weight_decay(options.weight_decay)
-        .build()?;
-    let scheduler = LearningRateScheduler::new(
-        f64::from(options.learning_rate),
-        steps,
-        options.warmup_steps,
-        LrSchedulerType::Constant,
-    );
-    let predictor_weight = options.predictor_weight;
-
-    let mut losses = Vec::with_capacity(steps);
-    let mut stopped = false;
-    let mut order: Vec<usize> = (0..examples.len()).collect();
-    let mut step = 0;
-    callbacks.on_train_start();
-    'epochs: for epoch in 0..epochs {
-        callbacks.on_epoch_start(epoch);
-        shuffle(&mut order, options.seed.wrapping_add(epoch as u64));
-        for chunk in order.chunks(batch_size) {
-            let started = Instant::now();
-            callbacks.on_step_start(step + 1);
-            let lr = scheduler.get_lr(step);
-            optimizer.set_lr(lr as f32);
-            let batch: Vec<&Example> = chunk.iter().map(|&i| &examples[i]).collect();
-            let mut vag = nn::value_and_grad(|talker: &mut Talker, examples: &[&Example]| {
-                batch_loss(talker, config, examples, speaker, predictor_weight)
-            });
-            let (loss, mut grads) = with_training_mode(|| vag(talker, &batch))?;
-            let grad_norm = (options.max_grad_norm > 0.0).then(|| {
-                pmetal_runtime::training::clip_grad_norm_map(&mut grads, options.max_grad_norm)
-            });
-            optimizer.update(talker, grads)?;
-            pmetal_runtime::compat::eval_params(talker.trainable_parameters())?;
-            loss.eval();
-            pmetal_runtime::check_unobserved_error().map_err(Exception::from)?;
-            let value = loss.item_f32();
-            if !value.is_finite() {
-                return Err(SpeechError::Request(format!(
-                    "the loss became {value} at step {}; try a lower learning rate",
-                    step + 1
-                )));
-            }
-            losses.push(value);
-            step += 1;
-            let tokens: usize = batch.iter().map(|e| e.codes.len()).sum();
-            let seconds = started.elapsed().as_secs_f64();
-            callbacks.on_step_end_with_metrics(&StepMetrics {
-                step,
-                epoch,
-                total_epochs: epochs,
-                total_steps: steps,
-                loss: f64::from(value),
-                lr,
-                tok_sec: tokens as f64 / seconds.max(1e-9),
-                total_ms: seconds * 1e3,
-                tokens,
-                grad_norm: grad_norm.map(|n| f64::from(n.item_f32())),
-                ..StepMetrics::default()
-            });
-            if callbacks.should_stop() {
-                stopped = step < steps;
-                break 'epochs;
-            }
-        }
-    }
-    callbacks.on_train_end();
-    Ok(FinetuneReport { losses, stopped })
+    let groups = config.talker_config.num_code_groups as usize;
+    crate::finetune::train(
+        talker,
+        examples,
+        options,
+        callbacks,
+        |batch| {
+            // Each mean's count, known before the batch runs.
+            let frames: usize = batch.iter().map(|e| e.codes.len()).sum();
+            let first = (frames + batch.len()) as f32;
+            let others = (frames * (groups - 1)).max(1) as f32;
+            (1.0 / first, PREDICTOR_WEIGHT / others)
+        },
+        |talker, example, &(talker_scale, predictor_scale)| {
+            let sums = example_loss(talker, config, example, speaker)?;
+            Ok(sums
+                .talker
+                .multiply(&Array::from_f32(talker_scale))
+                .add(&sums.predictor.multiply(&Array::from_f32(predictor_scale))))
+        },
+        |example| example.codes.len(),
+    )
 }
 
-/// The batch's loss: the talker's mean cross-entropy over its predicted
-/// first codes (and the ends of speech), plus `predictor_weight` times the
-/// code predictor's over the other codes.
-fn batch_loss(
-    talker: &mut Talker,
-    config: &Qwen3TtsConfig,
-    examples: &[&Example],
-    speaker: SpeakerSlot<'_>,
-    predictor_weight: f32,
-) -> std::result::Result<Array, Exception> {
-    let mut talker_sum = Array::from_f32(0.0);
-    let mut predictor_sum = Array::from_f32(0.0);
-    let (mut talker_count, mut predictor_count) = (0usize, 0usize);
-    for example in examples {
-        let sums = example_loss(talker, config, example, speaker)
-            .map_err(|e| Exception::custom(e.to_string()))?;
-        talker_sum = talker_sum.add(&sums.talker);
-        predictor_sum = predictor_sum.add(&sums.predictor);
-        talker_count += sums.talker_count;
-        predictor_count += sums.predictor_count;
-    }
-    let talker_mean = talker_sum.divide(&Array::from_f32(talker_count.max(1) as f32));
-    let predictor_mean = predictor_sum.divide(&Array::from_f32(predictor_count.max(1) as f32));
-    Ok(talker_mean.add(&predictor_mean.multiply(&Array::from_f32(predictor_weight))))
-}
-
-/// One recording's summed cross-entropies, and how many codes each sums.
+/// One recording's summed cross-entropies: the talker's over its frames'
+/// first codes and the end of speech, the code predictor's over the frames'
+/// other codes.
 pub(crate) struct LossSums {
     pub(crate) talker: Array,
     pub(crate) predictor: Array,
-    pub(crate) talker_count: usize,
-    pub(crate) predictor_count: usize,
 }
 
 /// One recording's losses, from one pass of the talker over its prompt and
@@ -516,80 +412,5 @@ pub(crate) fn example_loss(
     Ok(LossSums {
         talker: talker_ce,
         predictor: predictor_ce,
-        talker_count: frames as usize + 1,
-        predictor_count: frames as usize * (groups - 1),
     })
-}
-
-/// The summed cross-entropy of `logits` (`[n, vocab]`) against `labels`.
-fn cross_entropy_sum(logits: &Array, labels: &[i32]) -> Array {
-    logits
-        .as_dtype(Dtype::Float32)
-        .cross_entropy_sparse(&Array::from_i32_slice(labels), -1)
-        .sum(None)
-}
-
-/// A fixed shuffle of `order` (xorshift from `seed`).
-fn shuffle(order: &mut [usize], seed: u64) {
-    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
-    for i in (1..order.len()).rev() {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        let j = (state % (i as u64 + 1)) as usize;
-        order.swap(i, j);
-    }
-}
-
-/// Copy a Base model's files that a CustomVoice model shares into `to`:
-/// the tokenizer, the codec (`speech_tokenizer/`, weights and all) and the
-/// generation settings. Its own weights, config and README are not the
-/// fine-tuned model's.
-fn copy_model_files(from: &Path, to: &Path) -> Result<()> {
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let own = name.starts_with("model") && name.contains(".safetensors")
-            || name == "config.json"
-            || name == "README.md";
-        if own || name.starts_with("._") || name.starts_with('.') {
-            continue;
-        }
-        let target = to.join(entry.file_name());
-        if entry.path().is_dir() {
-            copy_dir(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), target)?;
-        }
-    }
-    // Weights a previous save left that would load beside the new ones.
-    for entry in std::fs::read_dir(to)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with("model") && name.contains(".safetensors") {
-            std::fs::remove_file(entry.path())?;
-        }
-    }
-    Ok(())
-}
-
-/// Copy a directory, recursively (following links, as a Hub cache's
-/// snapshot holds them), leaving out dot files.
-fn copy_dir(from: &Path, to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with('.') {
-            continue;
-        }
-        let target = to.join(entry.file_name());
-        if entry.path().is_dir() {
-            copy_dir(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
 }

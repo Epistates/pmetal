@@ -8,10 +8,11 @@
 //! instruction, a dialect speaker under `auto`, plain `auto`) the reference's
 //! prompt embeddings, prompt logits and greedily generated codes.
 
-use super::finetune::{Example, FinetuneOptions, example_loss, train};
+use super::finetune::{Example, example_loss, train};
 use super::model::Talker;
 use super::prompt::{self, PromptParts, SpeakerSlot, TextInput};
 use super::{Qwen3TtsConfig, SpeechSampling, TtsModel};
+use crate::finetune::FinetuneOptions;
 use pmetal_runtime::compat::{Array, Dtype, ops};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -394,8 +395,6 @@ fn training_scores_a_recording_as_generation_draws_it() {
         let (talker_nll, predictor_nll) = generation_nll(talker, &config, &parts, &example.codes);
         let sums = example_loss(talker, &config, &example, SpeakerSlot::Named(&case.speaker))
             .expect("loss");
-        assert_eq!(sums.talker_count, 8, "seven first codes and the end");
-        assert_eq!(sums.predictor_count, 7 * (groups - 1));
         let (t, p) = (
             f64::from(sums.talker.item_f32()),
             f64::from(sums.predictor.item_f32()),
@@ -441,7 +440,7 @@ fn fine_tuning_memorizes_ten_recordings() {
         batch_size: 5,
         learning_rate: 3e-3,
         weight_decay: 0.0,
-        ..FinetuneOptions::default()
+        ..FinetuneOptions::speaker()
     };
     let report = train(
         &mut model.weights.talker,
@@ -490,7 +489,7 @@ fn a_callback_stops_a_fine_tune_after_its_step() {
         &FinetuneOptions {
             epochs: 10,
             batch_size: 1,
-            ..FinetuneOptions::default()
+            ..FinetuneOptions::speaker()
         },
         &mut stop,
     )

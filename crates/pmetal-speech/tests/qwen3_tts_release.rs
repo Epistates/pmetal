@@ -443,7 +443,7 @@ fn a_base_model_fine_tuned_on_a_speaker_speaks_as_them_by_name() {
         epochs: 5,
         batch_size: lines.len(),
         learning_rate: 1e-5,
-        ..FinetuneOptions::default()
+        ..FinetuneOptions::speaker()
     };
     let report = base
         .finetune_speaker(&data, &options, &mut Quiet)

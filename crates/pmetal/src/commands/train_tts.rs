@@ -103,7 +103,7 @@ pub(crate) async fn run_train_tts(spec: TrainTtsSpec, ctx: RunContext) -> anyhow
         weight_decay: spec.weight_decay,
         max_grad_norm: spec.max_grad_norm,
         seed: spec.seed,
-        ..FinetuneOptions::default()
+        ..FinetuneOptions::speaker()
     };
     let start = Instant::now();
     let report = tts.finetune_speaker(&data, &options, &mut callbacks)?;
@@ -112,12 +112,13 @@ pub(crate) async fn run_train_tts(spec: TrainTtsSpec, ctx: RunContext) -> anyhow
         .with_context(|| format!("--output: could not write '{}'", output.display()))?;
     callbacks.on_save(&output);
     println!(
-        "Saved a CustomVoice model speaking as '{}' to {} after {} steps in {:.0} s (last loss {:.4}){}",
+        "Saved a CustomVoice model speaking as '{}' to {} after {} steps in {:.0} s (last loss {:.4}, GPU memory peak {:.1} GB){}",
         spec.speaker,
         output.display(),
         report.losses.len(),
         start.elapsed().as_secs_f64(),
         report.losses.last().copied().unwrap_or(f32::NAN),
+        pmetal_runtime::memory::get_memory_stats().peak_gb(),
         if report.stopped {
             ", stopped early"
         } else {

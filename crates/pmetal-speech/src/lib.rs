@@ -8,11 +8,13 @@
 #![warn(missing_docs)]
 
 pub mod error;
+pub mod finetune;
 mod qwen3;
 pub mod stt;
 pub mod tts;
 
 pub use error::{Result, SpeechError};
+pub use finetune::{FinetuneOptions, FinetuneReport};
 pub use stt::{
     Qwen3Asr, Qwen3ForcedAligner, StreamOptions, TranscribeOptions, TranscriptStream,
     Transcription, WordTiming,
