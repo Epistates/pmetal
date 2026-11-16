@@ -46,11 +46,11 @@ claude mcp add pmetal -- pmetal mcp
 
 ## Tools
 
-60 tools, grouped by what they do.
+61 tools, grouped by what they do.
 
 | Group | Tools |
 |-------|-------|
-| **Training** | `train`, `pretrain`, `grpo`, `rlkd`, `preference`, `distill`, `embed_train`, `train_diffusion`, `train_draft`, `train_mtp`, `train_tts`, `dflash` |
+| **Training** | `train`, `pretrain`, `grpo`, `rlkd`, `preference`, `distill`, `embed_train`, `train_diffusion`, `train_draft`, `train_mtp`, `train_tts`, `train_asr`, `dflash` |
 | **Inference** | `generate`, `chat`, `decide`, `start_serve` |
 | **Jobs** | `list_jobs`, `job_status`, `job_logs`, `stop_job`, `job_graceful_stop`, `job_save_checkpoint` |
 | **Adaptive LR** | `job_set_lr`, `job_reduce_lr`, `job_reset_lr` |

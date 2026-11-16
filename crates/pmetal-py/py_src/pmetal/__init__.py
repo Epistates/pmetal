@@ -83,6 +83,7 @@ from .pmetal import (
     TokenizerError as TokenizerError,
     TokenizeSpec as TokenizeSpec,
     TrainDiffusionSpec as TrainDiffusionSpec,
+    TrainAsrSpec as TrainAsrSpec,
     TrainDraftSpec as TrainDraftSpec,
     Trainer as Trainer,
     TrainingError as TrainingError,

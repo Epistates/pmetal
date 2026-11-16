@@ -2057,6 +2057,58 @@ class TrainTtsSpec(_Spec):
     """Seed. The order the recordings come in. Flag: ``--seed``. From 0 to 9.22337e+18. Default: ``42``."""
 
 @type_check_only
+class TrainAsrOptions(TypedDict, total=False):
+    """The fields of ``TrainAsrSpec``, as keyword arguments."""
+
+    model: str
+    dataset: str
+    language: str | None
+    output: str
+    epochs: int
+    batch_size: int
+    learning_rate: float
+    warmup_steps: int
+    weight_decay: float
+    max_grad_norm: float
+    seed: int
+
+@final
+class TrainAsrSpec(_Spec):
+    """Fine-tuning a Qwen3-ASR model on transcribed recordings (`pmetal train-asr`)."""
+    def __new__(cls, **options: Unpack[TrainAsrOptions]) -> Self:
+        """Args:
+            **options: Any field of the spec; the rest keep their defaults.
+
+        Raises:
+            TypeError: An unknown field, or a value of the wrong type.
+        """
+    def copy(self, **changes: Unpack[TrainAsrOptions]) -> Self:
+        """A copy with the given fields replaced."""
+
+    model: str
+    """Transcription Model. A Qwen3-ASR release, not quantized (Qwen/Qwen3-ASR-1.7B, Qwen/Qwen3-ASR-0.6B). Flag: ``--model``. Default: ``''``."""
+    dataset: str
+    """Recordings. JSONL, a recording a line: audio (a path, relative to the file), text (what it says, or the model's own output: language English<asr_text>...), and optionally language and prompt. Flag: ``--dataset``. Default: ``''``."""
+    language: str | None
+    """Language. The language of the recordings that name none (English, en); left out, they teach no language, as the reference's language None. Flag: ``--language``. Default: ``None``."""
+    output: str
+    """Output Dir. Where to write the fine-tuned model. Flag: ``--output``. Default: ``'./asr-finetuned'``."""
+    epochs: int
+    """Epochs. Flag: ``--epochs``. From 1 to 1000. Default: ``1``."""
+    batch_size: int
+    """Batch Size. Recordings a step. Flag: ``--batch-size``. From 1 to 1024. Default: ``32``."""
+    learning_rate: float
+    """Learning Rate. The peak learning rate, falling linearly to 0. Flag: ``--learning-rate``. From 1e-09 to 0.01. Default: ``2e-05``."""
+    warmup_steps: int
+    """Warmup Steps. Steps the learning rate rises over at the start. Flag: ``--warmup-steps``. From 0 to 9.22337e+18. Default: ``0``."""
+    weight_decay: float
+    """Weight Decay. Flag: ``--weight-decay``. From 0 to 1. Default: ``0.0``."""
+    max_grad_norm: float
+    """Max Grad Norm. 0 disables clipping. Flag: ``--max-grad-norm``. From 0 to 1000. Default: ``1.0``."""
+    seed: int
+    """Seed. The order the recordings come in. Flag: ``--seed``. From 0 to 9.22337e+18. Default: ``42``."""
+
+@type_check_only
 class PackExpertsOptions(TypedDict, total=False):
     """The fields of ``PackExpertsSpec``, as keyword arguments."""
 

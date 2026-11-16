@@ -103,6 +103,7 @@ macro_rules! for_every_spec {
         $callback!(SpeakSpec);
         $callback!(TranscribeSpec);
         $callback!(TrainTtsSpec);
+        $callback!(TrainAsrSpec);
     }};
 }
 

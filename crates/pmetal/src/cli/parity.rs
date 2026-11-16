@@ -199,3 +199,8 @@ parity!(
     TrainTtsSpec,
     all(feature = "speech", feature = "trainer")
 );
+parity!(
+    train_asr,
+    TrainAsrSpec,
+    all(feature = "speech", feature = "trainer")
+);

@@ -191,8 +191,9 @@ mod tests {
     use pmetal_core::jobs::{
         BenchSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec,
         GrpoSpec, ImatrixSpec, InferSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec,
-        QuantizeSpec, RlkdSpec, ServeSpec, SpeakSpec, TokenizeSpec, TrainDiffusionSpec,
-        TrainDraftSpec, TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec, VocodeSpec,
+        QuantizeSpec, RlkdSpec, ServeSpec, SpeakSpec, TokenizeSpec, TrainAsrSpec,
+        TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec,
+        VocodeSpec,
     };
 
     fn arg_after<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
@@ -422,5 +423,6 @@ mod tests {
         check(SpeakSpec::default(), false);
         check(TranscribeSpec::default(), false);
         check(TrainTtsSpec::default(), true);
+        check(TrainAsrSpec::default(), true);
     }
 }

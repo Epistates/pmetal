@@ -6,8 +6,8 @@
 use pmetal_core::jobs::{
     BenchSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec,
     ImatrixSpec, InferSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec,
-    RlkdSpec, ServeSpec, SpeakSpec, TokenizeSpec, TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec,
-    TrainSpec, TrainTtsSpec, TranscribeSpec, VocodeSpec,
+    RlkdSpec, ServeSpec, SpeakSpec, TokenizeSpec, TrainAsrSpec, TrainDiffusionSpec, TrainDraftSpec,
+    TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec, VocodeSpec,
 };
 use pyo3::prelude::*;
 
@@ -180,6 +180,12 @@ py_spec!(
     "Fine-tuning a Qwen3-TTS model on one speaker (`pmetal train-tts`)."
 );
 py_spec!(
+    PyTrainAsrSpec,
+    "TrainAsrSpec",
+    TrainAsrSpec,
+    "Fine-tuning a Qwen3-ASR model on transcribed recordings (`pmetal train-asr`)."
+);
+py_spec!(
     PyPackExpertsSpec,
     "PackExpertsSpec",
     PackExpertsSpec,
@@ -214,6 +220,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySpeakSpec>()?;
     m.add_class::<PyTranscribeSpec>()?;
     m.add_class::<PyTrainTtsSpec>()?;
+    m.add_class::<PyTrainAsrSpec>()?;
     m.add_class::<PyPackExpertsSpec>()?;
     Ok(())
 }

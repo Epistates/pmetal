@@ -38,6 +38,8 @@ pub mod serve;
 pub mod speak;
 pub mod tokenize;
 pub mod train;
+#[cfg(all(feature = "speech", feature = "trainer"))]
+pub mod train_asr;
 #[cfg(feature = "trainer")]
 pub mod train_diffusion;
 #[cfg(feature = "trainer")]
@@ -58,7 +60,7 @@ pub struct Cli {
     /// Write every JobEvent of a training run as a JSONL line to this file.
     ///
     /// Works with train, distill, grpo, rlkd, preference, pretrain, embed-train,
-    /// train-mtp, train-draft, train-diffusion and train-tts; any other command refuses
+    /// train-mtp, train-draft, train-diffusion, train-tts and train-asr; any other command refuses
     /// it, rather than leave an empty file. The TUI, the desktop app and the
     /// Python bindings follow a run through it. A write that fails is reported
     /// when the run ends.
@@ -428,6 +430,11 @@ pub enum Commands {
     #[cfg(all(feature = "speech", feature = "trainer"))]
     TrainTts(crate::cli::train_tts::TrainTtsArgs),
 
+    /// Fine-tune a Qwen3-ASR model on recordings and their transcripts
+    #[command(name = "train-asr")]
+    #[cfg(all(feature = "speech", feature = "trainer"))]
+    TrainAsr(crate::cli::train_asr::TrainAsrArgs),
+
     /// Evaluate a model's perplexity on a dataset
     #[cfg(all(feature = "lora", feature = "trainer"))]
     Eval(crate::cli::eval::EvalArgs),
@@ -479,6 +486,8 @@ impl Commands {
             Commands::Pretrain(_) => PretrainSpec::REPORTS_EVENTS,
             #[cfg(feature = "speech")]
             Commands::TrainTts(_) => pmetal_core::jobs::TrainTtsSpec::REPORTS_EVENTS,
+            #[cfg(feature = "speech")]
+            Commands::TrainAsr(_) => pmetal_core::jobs::TrainAsrSpec::REPORTS_EVENTS,
             _ => false,
         }
     }
@@ -510,6 +519,11 @@ impl Commands {
             (
                 pmetal_core::jobs::TrainTtsSpec::subcommand(),
                 pmetal_core::jobs::TrainTtsSpec::REPORTS_EVENTS,
+            ),
+            #[cfg(feature = "speech")]
+            (
+                pmetal_core::jobs::TrainAsrSpec::subcommand(),
+                pmetal_core::jobs::TrainAsrSpec::REPORTS_EVENTS,
             ),
         ]
         .into_iter()

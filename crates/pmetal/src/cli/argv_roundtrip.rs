@@ -1234,6 +1234,39 @@ fn train_tts_round_trips_every_field() {
     );
 }
 
+#[cfg(all(feature = "speech", feature = "trainer"))]
+#[test]
+fn train_asr_round_trips_every_field() {
+    use pmetal_core::jobs::TrainAsrSpec;
+    round_trips(
+        "train-asr",
+        [
+            TrainAsrSpec {
+                model: "m".into(),
+                dataset: "lines.jsonl".into(),
+                ..Default::default()
+            },
+            TrainAsrSpec {
+                model: "m".into(),
+                dataset: "lines.jsonl".into(),
+                language: Some("en".into()),
+                output: "out".into(),
+                epochs: 3,
+                batch_size: 8,
+                learning_rate: 1e-5,
+                warmup_steps: 10,
+                weight_decay: 0.01,
+                max_grad_norm: 0.5,
+                seed: 7,
+            },
+        ],
+        |c| match c {
+            Commands::TrainAsr(a) => Some(a),
+            _ => None,
+        },
+    );
+}
+
 #[test]
 fn data_and_tool_commands_round_trip_every_field() {
     round_trips(

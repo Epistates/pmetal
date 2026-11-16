@@ -51,6 +51,8 @@ pub(crate) mod stop;
 pub(crate) mod tokenize;
 #[cfg(feature = "trainer")]
 pub(crate) mod train;
+#[cfg(all(feature = "speech", feature = "trainer"))]
+pub(crate) mod train_asr;
 #[cfg(feature = "trainer")]
 pub(crate) mod train_diffusion;
 #[cfg(feature = "trainer")]

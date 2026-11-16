@@ -103,9 +103,10 @@ pmetal infer --model Qwen/Qwen3.6-35B-A3B --mtp --mtp-model ./qwen-mtp --prompt 
 | `speak` | Text to speech with a Qwen3-TTS model: named speakers, a voice described in words, or a cloned voice |
 | `transcribe` | Speech to text with a Qwen3-ASR model, with each word timed by a Qwen3-ForcedAligner |
 | `train-tts` | Fine-tune a Qwen3-TTS Base model on one speaker into a CustomVoice model that speaks as them by name |
+| `train-asr` | Fine-tune a Qwen3-ASR model on recordings and their transcripts |
 | `ollama` | Modelfile generation for Ollama |
 | `tui`, `dashboard` | The terminal UI; `dashboard` opens it on the Monitor tab |
-| `mcp` | MCP server over stdio (60 tools) |
+| `mcp` | MCP server over stdio (61 tools) |
 | `cluster` | Multi-Mac cluster: keys, discovery, status, benchmarks |
 | `info`, `memory`, `init`, `completions` | Device report, memory report, sample training config, shell completions |
 | `bench`, `bench-gen`, `bench-workload`, `bench-corpus`, `bench-gdn` | Training, generation, workload and kernel benchmarks |
@@ -152,7 +153,7 @@ cd crates/pmetal-gui && bun install && bun tauri dev
 
 ### MCP server
 
-`pmetal mcp` exposes 60 tools over stdio for Claude Desktop, Claude Code and other MCP clients: training, inference, model and dataset operations, device information and job control, with read-only resources and prompts. The tools are generated from the same job specs. See [`docs/cli/mcp.md`](docs/cli/mcp.md).
+`pmetal mcp` exposes 61 tools over stdio for Claude Desktop, Claude Code and other MCP clients: training, inference, model and dataset operations, device information and job control, with read-only resources and prompts. The tools are generated from the same job specs. See [`docs/cli/mcp.md`](docs/cli/mcp.md).
 
 ### Python
 
@@ -395,7 +396,7 @@ crates/
 ├── pmetal-vocoder      # BigVGAN neural vocoder
 ├── pmetal-serve        # OpenAI- and Anthropic-compatible server
 ├── pmetal-supervisor   # Runs pmetal commands as supervised child processes
-├── pmetal-mcp          # MCP server (60 tools)
+├── pmetal-mcp          # MCP server (61 tools)
 ├── pmetal-py           # Python bindings (maturin / PyO3)
 ├── pmetal              # Umbrella crate: the CLI, the TUI and re-exports of the rest
 └── pmetal-gui          # Desktop app (Tauri + Svelte), its own workspace

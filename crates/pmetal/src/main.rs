@@ -526,6 +526,19 @@ async fn tokio_main(
         }
 
         #[cfg(all(feature = "speech", feature = "trainer"))]
+        Commands::TrainAsr(args) => {
+            use pmetal_core::jobs::TrainAsrSpec;
+            let mut spec = TrainAsrSpec::from(args);
+            spec.normalize()
+                .map_err(|errors| commands::invalid_spec::<TrainAsrSpec>(&errors))?;
+            let job_id = format!("train-asr:{}", spec.model);
+            commands::with_run_context(log_events_path.as_deref(), &job_id, |ctx| {
+                commands::train_asr::run_train_asr(spec, ctx)
+            })
+            .await?;
+        }
+
+        #[cfg(all(feature = "speech", feature = "trainer"))]
         Commands::TrainTts(args) => {
             use pmetal_core::jobs::TrainTtsSpec;
             let mut spec = TrainTtsSpec::from(args);

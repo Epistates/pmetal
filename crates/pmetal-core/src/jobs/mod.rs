@@ -36,6 +36,7 @@ pub mod serve;
 pub mod speak;
 pub mod tokenize;
 pub mod train;
+pub mod train_asr;
 pub mod train_diffusion;
 pub mod train_draft;
 pub mod train_mtp;
@@ -63,6 +64,7 @@ pub use serve::ServeSpec;
 pub use speak::SpeakSpec;
 pub use tokenize::TokenizeSpec;
 pub use train::{FILE_KEYS, FileSection, TrainSpec, file_key_flag};
+pub use train_asr::TrainAsrSpec;
 pub use train_diffusion::TrainDiffusionSpec;
 pub use train_draft::TrainDraftSpec;
 pub use train_mtp::TrainMtpSpec;
@@ -183,6 +185,7 @@ impl_spec!(
     TrainDraftSpec,
     TrainMtpSpec,
     TrainTtsSpec,
+    TrainAsrSpec,
     TranscribeSpec,
     VocodeSpec,
 );

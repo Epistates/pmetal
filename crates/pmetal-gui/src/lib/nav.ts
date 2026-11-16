@@ -69,6 +69,7 @@ export const SECTIONS: NavSection[] = [
       job('embed_train', 'Embeddings', 'Contrastive training', icons.box),
       job('pretrain', 'Pretrain', 'From scratch', icons.bulb),
       job('train_tts', 'Voice', 'Text to speech, one speaker', icons.speaker),
+      job('train_asr', 'Transcription', 'Speech to text', icons.mic),
     ],
   },
   {

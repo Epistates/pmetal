@@ -17,8 +17,8 @@ use std::sync::OnceLock;
 use pmetal::core::jobs::{
     BenchSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec,
     ImatrixSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec, RlkdSpec,
-    ServeSpec, SpeakSpec, Spec, TokenizeSpec, TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec,
-    TrainSpec, TrainTtsSpec, TranscribeSpec, VocodeSpec,
+    ServeSpec, SpeakSpec, Spec, TokenizeSpec, TrainAsrSpec, TrainDiffusionSpec, TrainDraftSpec,
+    TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec, VocodeSpec,
 };
 use pmetal::core::{FieldKind, JobFields, default_text, spec_from_text};
 use pmetal_supervisor::{LaunchOptions, LaunchPlan};
@@ -463,6 +463,11 @@ pub fn all() -> &'static [Box<dyn Kind>] {
                 "Voice",
                 "Fine-tune a text-to-speech model on one speaker's recordings",
             ),
+            spec_kind::<TrainAsrSpec>(
+                "train_asr",
+                "Transcription",
+                "Fine-tune a speech-to-text model on recordings and their transcripts",
+            ),
             spec_kind::<DecideSpec>("decide", "Decide", "Typed decisions from a decision model"),
             Box::new(local::ollama_modelfile()),
         ]
@@ -533,6 +538,7 @@ mod tests {
             JobKind::Speak,
             JobKind::Transcribe,
             JobKind::TrainTts,
+            JobKind::TrainAsr,
         ] {
             let key = serde_json::to_value(kind).unwrap();
             assert!(
@@ -574,6 +580,7 @@ mod tests {
             writes::<SpeakSpec>(),
             writes::<TranscribeSpec>(),
             writes::<TrainTtsSpec>(),
+            writes::<TrainAsrSpec>(),
             writes::<DecideSpec>(),
         ];
         let root = tempfile::tempdir().unwrap();

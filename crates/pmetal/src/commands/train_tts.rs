@@ -9,13 +9,14 @@ use pmetal_speech::Qwen3Tts;
 use pmetal_speech::tts::{FinetuneOptions, SpeakerSample};
 use pmetal_trainer::CompositeCallback;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::RunContext;
 
 /// The longest recording read, in seconds.
-const MAX_RECORDING_SECONDS: f64 = 600.0;
+const MAX_RECORDING_SECONDS: f64 = 1200.0;
 
 /// A line of the dataset, in the reference fine-tuning script's format.
 #[derive(Deserialize)]
@@ -45,7 +46,10 @@ pub(crate) async fn run_train_tts(spec: TrainTtsSpec, ctx: RunContext) -> anyhow
             dir.display()
         );
     }
-    let (lines, base) = read_dataset(Path::new(&spec.dataset))?;
+    let (lines, base) = dataset_lines::<Line>(
+        Path::new(&spec.dataset),
+        "{\"audio\": PATH, \"text\": WORDS}",
+    )?;
     let samples = lines
         .iter()
         .enumerate()
@@ -133,8 +137,12 @@ pub(crate) async fn run_train_tts(spec: TrainTtsSpec, ctx: RunContext) -> anyhow
     Ok(())
 }
 
-/// The dataset's lines, and the directory their paths are relative to.
-fn read_dataset(path: &Path) -> anyhow::Result<(Vec<Line>, PathBuf)> {
+/// A JSONL dataset's lines (each like `expected`), and the directory their
+/// paths are relative to.
+pub(super) fn dataset_lines<L: DeserializeOwned>(
+    path: &Path,
+    expected: &str,
+) -> anyhow::Result<(Vec<L>, PathBuf)> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("--dataset: could not read '{}'", path.display()))?;
     let lines = text
@@ -142,12 +150,8 @@ fn read_dataset(path: &Path) -> anyhow::Result<(Vec<Line>, PathBuf)> {
         .enumerate()
         .filter(|(_, line)| !line.trim().is_empty())
         .map(|(i, line)| {
-            serde_json::from_str::<Line>(line).with_context(|| {
-                format!(
-                    "--dataset line {}: expected {{\"audio\": PATH, \"text\": WORDS}}",
-                    i + 1
-                )
-            })
+            serde_json::from_str::<L>(line)
+                .with_context(|| format!("--dataset line {}: expected {expected}", i + 1))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     if lines.is_empty() {
@@ -160,7 +164,7 @@ fn read_dataset(path: &Path) -> anyhow::Result<(Vec<Line>, PathBuf)> {
     Ok((lines, base))
 }
 
-fn read_recording(path: &Path) -> anyhow::Result<pmetal_vocoder::audio::Wav> {
+pub(super) fn read_recording(path: &Path) -> anyhow::Result<pmetal_vocoder::audio::Wav> {
     let bytes =
         std::fs::read(path).with_context(|| format!("could not read '{}'", path.display()))?;
     pmetal_vocoder::audio::read_audio(&bytes, MAX_RECORDING_SECONDS)
@@ -168,7 +172,7 @@ fn read_recording(path: &Path) -> anyhow::Result<pmetal_vocoder::audio::Wav> {
 }
 
 /// Each step's loss on the console.
-struct Progress;
+pub(super) struct Progress;
 
 impl TrainingCallback for Progress {
     fn on_step_end_with_metrics(&mut self, m: &StepMetrics) {
