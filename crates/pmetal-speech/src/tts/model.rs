@@ -278,10 +278,7 @@ impl CodePredictor {
         group: usize,
         cache: &mut KVCache,
     ) -> Result<Array> {
-        let mut h = match &self.small_to_mtp_projection {
-            Some(projection) => projection.forward(embeds),
-            None => embeds.clone(),
-        };
+        let mut h = self.project(embeds);
         for (i, layer) in self.model.layers.iter_mut().enumerate() {
             h = layer.forward(&h, None, Some((cache, i)), None)?;
         }
@@ -290,12 +287,26 @@ impl CodePredictor {
             .model
             .norm
             .forward(&h.slice(&[0, n - 1, 0], &[b, n, h.dim(2)]));
+        Ok(self.head(group, &last)?.reshape(&[b, -1]))
+    }
+
+    /// Codebook `group`'s logits from normed hidden states. `group` counts
+    /// from 1.
+    pub(crate) fn head(&self, group: usize, hidden: &Array) -> Result<Array> {
         let head = self.lm_head.get(group - 1).ok_or_else(|| {
             SpeechError::Config(format!(
                 "the code predictor has no head for codebook {group}"
             ))
         })?;
-        Ok(head.forward(&last).reshape(&[b, -1]))
+        Ok(head.forward(hidden))
+    }
+
+    /// The talker's width to the code predictor's.
+    fn project(&self, embeds: &Array) -> Array {
+        match &self.small_to_mtp_projection {
+            Some(projection) => projection.forward(embeds),
+            None => embeds.clone(),
+        }
     }
 
     /// Codebook `group`'s embedding (at the talker's width) of tokens held
