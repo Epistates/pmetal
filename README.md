@@ -100,9 +100,11 @@ pmetal infer --model Qwen/Qwen3.6-35B-A3B --mtp --mtp-model ./qwen-mtp --prompt 
 | `eval` | Perplexity on a dataset, or a benchmark: GSM8K, MMLU, ARC, HellaSwag, IFEval subset, your own |
 | `dataset`, `tokenize` | Dataset analysis, conversion and preparation; pretraining shards |
 | `vocode` | Mel spectrogram to waveform with a BigVGAN vocoder |
+| `speak` | Text to speech with a Qwen3-TTS model: named speakers, a voice described in words, or a cloned voice |
+| `transcribe` | Speech to text with a Qwen3-ASR model, with each word timed by a Qwen3-ForcedAligner |
 | `ollama` | Modelfile generation for Ollama |
 | `tui`, `dashboard` | The terminal UI; `dashboard` opens it on the Monitor tab |
-| `mcp` | MCP server over stdio (57 tools) |
+| `mcp` | MCP server over stdio (59 tools) |
 | `cluster` | Multi-Mac cluster: keys, discovery, status, benchmarks |
 | `info`, `memory`, `init`, `completions` | Device report, memory report, sample training config, shell completions |
 | `bench`, `bench-gen`, `bench-workload`, `bench-corpus`, `bench-gdn` | Training, generation, workload and kernel benchmarks |
@@ -149,7 +151,7 @@ cd crates/pmetal-gui && bun install && bun tauri dev
 
 ### MCP server
 
-`pmetal mcp` exposes 57 tools over stdio for Claude Desktop, Claude Code and other MCP clients: training, inference, model and dataset operations, device information and job control, with read-only resources and prompts. The tools are generated from the same job specs. See [`docs/cli/mcp.md`](docs/cli/mcp.md).
+`pmetal mcp` exposes 59 tools over stdio for Claude Desktop, Claude Code and other MCP clients: training, inference, model and dataset operations, device information and job control, with read-only resources and prompts. The tools are generated from the same job specs. See [`docs/cli/mcp.md`](docs/cli/mcp.md).
 
 ### Python
 
@@ -392,13 +394,13 @@ crates/
 ├── pmetal-vocoder      # BigVGAN neural vocoder
 ├── pmetal-serve        # OpenAI- and Anthropic-compatible server
 ├── pmetal-supervisor   # Runs pmetal commands as supervised child processes
-├── pmetal-mcp          # MCP server (57 tools)
+├── pmetal-mcp          # MCP server (59 tools)
 ├── pmetal-py           # Python bindings (maturin / PyO3)
 ├── pmetal              # Umbrella crate: the CLI, the TUI and re-exports of the rest
 └── pmetal-gui          # Desktop app (Tauri + Svelte), its own workspace
 ```
 
-Cargo features of the umbrella crate (defaults: `cli`, `dashboard`, `trainer`, `lora`, `merge`, `vocoder`, `ane`, `distributed`) are listed in [`docs/configuration/feature-flags.md`](docs/configuration/feature-flags.md).
+Cargo features of the umbrella crate (defaults: `cli`, `dashboard`, `trainer`, `lora`, `merge`, `vocoder`, `speech`, `ane`, `distributed`) are listed in [`docs/configuration/feature-flags.md`](docs/configuration/feature-flags.md).
 
 ## Documentation
 

@@ -5552,6 +5552,7 @@ dependencies = [
  "pmetal-models",
  "pmetal-runtime",
  "pmetal-serve",
+ "pmetal-speech",
  "pmetal-supervisor",
  "pmetal-trainer",
  "pmetal-vocoder",

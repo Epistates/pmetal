@@ -1138,6 +1138,66 @@ fn model_commands_round_trip_every_field() {
     );
 }
 
+#[cfg(feature = "speech")]
+#[test]
+fn speech_commands_round_trip_every_field() {
+    use pmetal_core::jobs::{SpeakSpec, TranscribeSpec};
+    round_trips(
+        "speak",
+        [
+            SpeakSpec {
+                model: "m".into(),
+                text: "Hello.".into(),
+                output: "o.wav".into(),
+                ..Default::default()
+            },
+            SpeakSpec {
+                model: "m".into(),
+                text: "Hello there.".into(),
+                voice: Some("ryan".into()),
+                instructions: Some("quietly".into()),
+                reference: Some("r.m4a".into()),
+                reference_text: Some("What it says.".into()),
+                language: "english".into(),
+                output: "o.wav".into(),
+                seed: 7,
+                temperature: Some(0.5),
+                top_k: Some(20),
+                top_p: Some(0.9),
+                repetition_penalty: Some(1.1),
+            },
+        ],
+        |c| match c {
+            Commands::Speak(a) => Some(a),
+            _ => None,
+        },
+    );
+    round_trips(
+        "transcribe",
+        [
+            TranscribeSpec {
+                model: "m".into(),
+                input: "note.m4a".into(),
+                format: "text".into(),
+                ..Default::default()
+            },
+            TranscribeSpec {
+                model: "m".into(),
+                input: "note.m4a".into(),
+                language: Some("en".into()),
+                prompt: Some("TurboClipboard pmetal".into()),
+                aligner: Some("aligner".into()),
+                format: "json".into(),
+                output: Some("note.json".into()),
+            },
+        ],
+        |c| match c {
+            Commands::Transcribe(a) => Some(a),
+            _ => None,
+        },
+    );
+}
+
 #[test]
 fn data_and_tool_commands_round_trip_every_field() {
     round_trips(

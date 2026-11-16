@@ -426,44 +426,33 @@ fn validate(engine: &SpeechEngine, body: &SpeechBody) -> ServeResult<(Format, Sp
             "this model takes no `instructions` (the 0.6B and Base models do not read them)",
         ));
     }
-    let mut sampling = SpeechSampling::default();
-    if let Some(temperature) = body.temperature {
-        if !(0.0..=2.0).contains(&temperature) {
-            return Err(ServeError::invalid(
-                "temperature",
-                "`temperature` is from 0 to 2",
-            ));
-        }
-        if temperature == 0.0 {
-            sampling.do_sample = false;
-        } else {
-            sampling.temperature = temperature;
-            sampling.predictor_temperature = temperature;
-        }
+    if body.temperature.is_some_and(|t| !(0.0..=2.0).contains(&t)) {
+        return Err(ServeError::invalid(
+            "temperature",
+            "`temperature` is from 0 to 2",
+        ));
     }
-    if let Some(top_k) = body.top_k {
-        sampling.top_k = top_k;
-        sampling.predictor_top_k = top_k;
+    if body.top_p.is_some_and(|p| !(p > 0.0 && p <= 1.0)) {
+        return Err(ServeError::invalid(
+            "top_p",
+            "`top_p` is above 0 and at most 1",
+        ));
     }
-    if let Some(top_p) = body.top_p {
-        if !(top_p > 0.0 && top_p <= 1.0) {
-            return Err(ServeError::invalid(
-                "top_p",
-                "`top_p` is above 0 and at most 1",
-            ));
-        }
-        sampling.top_p = top_p;
-        sampling.predictor_top_p = top_p;
+    if body
+        .repetition_penalty
+        .is_some_and(|r| !(r > 0.0 && r <= 4.0))
+    {
+        return Err(ServeError::invalid(
+            "repetition_penalty",
+            "`repetition_penalty` is above 0 and at most 4",
+        ));
     }
-    if let Some(penalty) = body.repetition_penalty {
-        if !(penalty > 0.0 && penalty <= 4.0) {
-            return Err(ServeError::invalid(
-                "repetition_penalty",
-                "`repetition_penalty` is above 0 and at most 4",
-            ));
-        }
-        sampling.repetition_penalty = penalty;
-    }
+    let sampling = SpeechSampling::default().with(
+        body.temperature,
+        body.top_k,
+        body.top_p,
+        body.repetition_penalty,
+    );
     let language = body.language.as_deref().unwrap_or("auto");
     if !engine
         .languages

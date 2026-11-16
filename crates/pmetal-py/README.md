@@ -32,7 +32,7 @@ Every `pmetal` subcommand has a spec class: `TrainSpec`, `GrpoSpec`,
 `PreferenceSpec`, `DistillSpec`, `RlkdSpec`, `EmbedTrainSpec`, `PretrainSpec`,
 `QuantizeSpec`, `ImatrixSpec`, `MergeSpec`, `FuseSpec`, `ServeSpec`, `InferSpec`, `EvalSpec`,
 `DflashSpec`, `TrainMtpSpec`, `TrainDraftSpec`, `TrainDiffusionSpec`, `DecideSpec`,
-`TokenizeSpec`, `VocodeSpec`, `PackExpertsSpec` and `BenchSpec`. They wrap the
+`TokenizeSpec`, `VocodeSpec`, `SpeakSpec`, `TranscribeSpec`, `PackExpertsSpec` and `BenchSpec`. They wrap the
 job specs of `pmetal-core`, which define every field, default, bound and check
 for the command line, the TUI, the GUI, the MCP server and Python alike: there
 is no second list of options here to drift.

@@ -10,8 +10,8 @@ use clap::Parser;
 use pmetal_core::jobs::{
     BenchSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec,
     InferSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec, RlkdSpec,
-    ServeSpec, Spec, TokenizeSpec, TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec, TrainSpec,
-    VocodeSpec,
+    ServeSpec, SpeakSpec, Spec, TokenizeSpec, TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec,
+    TrainSpec, TranscribeSpec, VocodeSpec,
 };
 use pmetal_core::spec_from_text;
 use pmetal_mcp::policy::PathPolicy;
@@ -163,6 +163,10 @@ fn every_surface_agrees_which_commands_write_an_event_log() {
         row::<PackExpertsSpec>(&tools),
         row::<TokenizeSpec>(&tools),
         row::<VocodeSpec>(&tools),
+        #[cfg(feature = "speech")]
+        row::<SpeakSpec>(&tools),
+        #[cfg(feature = "speech")]
+        row::<TranscribeSpec>(&tools),
         row::<DecideSpec>(&tools),
         row::<InferSpec>(&tools),
     ];

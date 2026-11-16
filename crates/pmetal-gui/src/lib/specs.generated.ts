@@ -27,6 +27,8 @@ export interface JobFields {
   pack_experts: 'model' | 'output' | 'bits';
   tokenize: 'input' | 'output' | 'tokenizer' | 'text_column' | 'docs_per_shard';
   vocode: 'model' | 'input' | 'output' | 'chunk_frames';
+  speak: 'model' | 'text' | 'voice' | 'instructions' | 'reference' | 'reference_text' | 'language' | 'output' | 'seed' | 'temperature' | 'top_k' | 'top_p' | 'repetition_penalty';
+  transcribe: 'model' | 'input' | 'language' | 'prompt' | 'aligner' | 'format' | 'output';
   decide: 'model' | 'request' | 'max_length' | 'compact';
   ollama_modelfile: 'base' | 'lora' | 'output' | 'template' | 'system' | 'temperature' | 'num_ctx' | 'top_k' | 'top_p' | 'license';
 }

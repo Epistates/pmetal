@@ -1,6 +1,6 @@
 # Speech Models
 
-PMetal speaks text with Qwen3-TTS and transcribes speech with Qwen3-ASR, natively on the GPU. Both run from the Rust SDK (`pmetal-speech`) and from `pmetal serve`, on OpenAI's `/v1/audio/speech` and `/v1/audio/transcriptions` routes (see [Text to speech](/cli/serve/#text-to-speech) and [Speech to text](/cli/serve/#speech-to-text)).
+PMetal speaks text with Qwen3-TTS and transcribes speech with Qwen3-ASR, natively on the GPU. Both run from the command line ([`pmetal speak`](/cli/speak/), [`pmetal transcribe`](/cli/transcribe/)), from `pmetal serve` on OpenAI's `/v1/audio/speech` and `/v1/audio/transcriptions` routes (see [Text to speech](/cli/serve/#text-to-speech) and [Speech to text](/cli/serve/#speech-to-text)), from the terminal UI, the desktop app, the MCP server and Python, and from the Rust SDK (`pmetal-speech`).
 
 | Model | Releases | What it does |
 |-------|----------|--------------|

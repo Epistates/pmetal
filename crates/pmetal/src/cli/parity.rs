@@ -192,3 +192,5 @@ parity!(fuse, FuseSpec, feature = "lora");
 parity!(eval, EvalSpec, all(feature = "lora", feature = "trainer"));
 parity!(merge, MergeSpec, feature = "merge");
 parity!(vocode, VocodeSpec, feature = "vocoder");
+parity!(speak, SpeakSpec, feature = "speech");
+parity!(transcribe, TranscribeSpec, feature = "speech");

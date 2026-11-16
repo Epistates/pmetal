@@ -77,6 +77,10 @@ pub enum JobKind {
     Tokenize,
     /// Synthesize a waveform from a mel spectrogram.
     Vocode,
+    /// Speak a line (text to speech).
+    Speak,
+    /// Transcribe a recording (speech to text).
+    Transcribe,
 }
 
 // ---------------------------------------------------------------------------

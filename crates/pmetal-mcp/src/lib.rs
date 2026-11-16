@@ -33,7 +33,8 @@ use std::sync::Arc;
 use pmetal_core::jobs::{
     DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec, ImatrixSpec, InferSpec,
     MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec, RlkdSpec, ServeSpec,
-    TokenizeSpec, TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec, TrainSpec, VocodeSpec,
+    SpeakSpec, TokenizeSpec, TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec, TrainSpec,
+    TranscribeSpec, VocodeSpec,
 };
 use serde_json::Value;
 use turbomcp::prelude::*;
@@ -245,6 +246,16 @@ pub fn spec_tool_list() -> Vec<Box<dyn SpecTool>> {
             InferSpec, "generate",
             "Generate text with a model and return it (pmetal infer). Blocks until generation completes; best for short outputs. For longer sessions use start_serve and chat.",
             NOW, Hints::CREATE.idempotent(false)
+        ),
+        spec_tool!(
+            SpeakSpec, "speak",
+            "Speak a line with a Qwen3-TTS model and write it as a 16-bit 24 kHz WAV: a CustomVoice model's named speaker (voice), a VoiceDesign model's described voice (instructions), or a Base model's voice cloned from a recording (reference) (pmetal speak). Blocks until done.",
+            NOW, Hints::OVERWRITE
+        ),
+        spec_tool!(
+            TranscribeSpec, "transcribe",
+            "Transcribe a recording (WAV, FLAC, MP3, M4A, Ogg Opus, AIFF, CAF) with a Qwen3-ASR model, with likely words as a prompt, and with an aligner each word's start and end (pmetal transcribe). Returns the transcript, or writes it to output. Blocks until done.",
+            NOW, Hints::READ
         ),
         spec_tool!(
             VocodeSpec, "vocode",

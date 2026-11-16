@@ -44,6 +44,8 @@ pub(crate) mod search;
 #[cfg(feature = "serve")]
 pub(crate) mod serve;
 // `pmetal infer` stops on a request too; the trainers use the rest of it.
+#[cfg(feature = "speech")]
+pub(crate) mod speak;
 #[cfg_attr(not(feature = "trainer"), allow(dead_code))]
 pub(crate) mod stop;
 pub(crate) mod tokenize;
@@ -55,6 +57,8 @@ pub(crate) mod train_diffusion;
 pub(crate) mod train_draft;
 #[cfg(feature = "trainer")]
 pub(crate) mod train_mtp;
+#[cfg(feature = "speech")]
+pub(crate) mod transcribe;
 pub(crate) mod verify;
 #[cfg(feature = "vocoder")]
 pub(crate) mod vocode;

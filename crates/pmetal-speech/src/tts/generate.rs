@@ -65,6 +65,40 @@ impl SpeechSampling {
             ..Self::default()
         }
     }
+
+    /// These settings with a caller's choices, as a request names them: a
+    /// `temperature` (0 draws greedily), `top_k` and `top_p` for both the
+    /// talker and the code predictor, and the talker's `repetition_penalty`.
+    /// The values are taken as given; a surface checks their ranges.
+    #[must_use]
+    pub fn with(
+        mut self,
+        temperature: Option<f32>,
+        top_k: Option<usize>,
+        top_p: Option<f32>,
+        repetition_penalty: Option<f32>,
+    ) -> Self {
+        match temperature {
+            Some(0.0) => self.do_sample = false,
+            Some(t) => {
+                self.temperature = t;
+                self.predictor_temperature = t;
+            }
+            None => {}
+        }
+        if let Some(k) = top_k {
+            self.top_k = k;
+            self.predictor_top_k = k;
+        }
+        if let Some(p) = top_p {
+            self.top_p = p;
+            self.predictor_top_p = p;
+        }
+        if let Some(penalty) = repetition_penalty {
+            self.repetition_penalty = penalty;
+        }
+        self
+    }
 }
 
 /// The talker draws from the codebook and the end-of-speech token only, and

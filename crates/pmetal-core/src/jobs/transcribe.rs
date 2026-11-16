@@ -1,0 +1,145 @@
+//! `pmetal transcribe` — speech to text with a Qwen3-ASR model.
+
+use crate::{FieldError, JobFields};
+use pmetal_core_derive::JobSpec;
+use serde::{Deserialize, Serialize};
+
+/// Spec for `pmetal transcribe`.
+#[derive(Debug, Clone, Serialize, Deserialize, JobSpec)]
+#[spec(kind = "Transcribe", subcommand = "transcribe")]
+#[serde(rename_all = "snake_case")]
+pub struct TranscribeSpec {
+    #[job(
+        label = "Transcription Model",
+        group = "Model",
+        argv = "--model",
+        kind = "model_picker",
+        help = "A Qwen3-ASR model (mlx-community/Qwen3-ASR-1.7B-8bit, Qwen/Qwen3-ASR-1.7B, ...)",
+        required
+    )]
+    #[serde(default)]
+    pub model: String,
+
+    #[job(
+        label = "Recording",
+        group = "Input",
+        argv = "--input",
+        kind = "path",
+        help = "The recording: WAV, FLAC, MP3, AAC or ALAC in M4A or MP4, Opus in Ogg, AIFF or CAF, at any rate",
+        required
+    )]
+    #[serde(default)]
+    pub input: String,
+
+    #[job(
+        label = "Language",
+        group = "Input",
+        argv = "--language",
+        help = "The language spoken, as an ISO 639 code (en) or by name (English); left out, the model tells"
+    )]
+    #[serde(default)]
+    pub language: Option<String>,
+
+    #[job(
+        label = "Likely Words",
+        group = "Input",
+        argv = "--prompt",
+        help = "Words the recording is likely to hold (product names, people, jargon), which come out spelled as given more often"
+    )]
+    #[serde(default)]
+    pub prompt: Option<String>,
+
+    #[job(
+        label = "Word Aligner",
+        group = "Model",
+        argv = "--aligner",
+        kind = "model_picker",
+        help = "A Qwen3-ForcedAligner model, to time each word (Qwen/Qwen3-ForcedAligner-0.6B)"
+    )]
+    #[serde(default)]
+    pub aligner: Option<String>,
+
+    #[job(
+        label = "Format",
+        group = "Output",
+        argv = "--format",
+        kind = "enum",
+        enum_options = ["text", "json"],
+        default = "text",
+        help = "text: the transcript alone; json: the text, the language and, with an aligner, each word's start and end in seconds"
+    )]
+    #[serde(default = "default_format")]
+    pub format: String,
+
+    #[job(
+        label = "Output File",
+        group = "Output",
+        argv = "--output",
+        kind = "path",
+        help = "Where to write the transcript; left out, it is printed"
+    )]
+    #[serde(default)]
+    pub output: Option<String>,
+}
+
+fn default_format() -> String {
+    "text".to_owned()
+}
+
+impl Default for TranscribeSpec {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            input: String::new(),
+            language: None,
+            prompt: None,
+            aligner: None,
+            format: default_format(),
+            output: None,
+        }
+    }
+}
+
+impl TranscribeSpec {
+    pub fn normalize(&mut self) -> Result<(), Vec<FieldError>> {
+        for field in [
+            &mut self.language,
+            &mut self.prompt,
+            &mut self.aligner,
+            &mut self.output,
+        ] {
+            if field.as_deref().is_some_and(|v| v.trim().is_empty()) {
+                *field = None;
+            }
+        }
+        if self.format.is_empty() {
+            self.format = default_format();
+        }
+        let errs = self.validate_descriptors();
+        if errs.is_empty() { Ok(()) } else { Err(errs) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_required_fields_are_named_and_the_format_checked() {
+        let mut spec = TranscribeSpec::default();
+        let errors = spec.normalize().expect_err("empty");
+        let fields: Vec<_> = errors.iter().map(|e| e.field.as_str()).collect();
+        assert_eq!(fields, ["model", "input"]);
+
+        let mut spec = TranscribeSpec {
+            model: "m".into(),
+            input: "note.m4a".into(),
+            format: "srt".into(),
+            ..TranscribeSpec::default()
+        };
+        let errors = spec.normalize().expect_err("srt is not a format");
+        assert_eq!(errors[0].field, "format");
+        spec.format = "json".into();
+        spec.normalize().expect("valid");
+    }
+}

@@ -516,6 +516,24 @@ async fn tokio_main(
             commands::vocode::run_vocode(spec).await?;
         }
 
+        #[cfg(feature = "speech")]
+        Commands::Speak(args) => {
+            use pmetal_core::jobs::SpeakSpec;
+            let mut spec = SpeakSpec::from(args);
+            spec.normalize()
+                .map_err(|errors| commands::invalid_spec::<SpeakSpec>(&errors))?;
+            commands::speak::run_speak(spec).await?;
+        }
+
+        #[cfg(feature = "speech")]
+        Commands::Transcribe(args) => {
+            use pmetal_core::jobs::TranscribeSpec;
+            let mut spec = TranscribeSpec::from(args);
+            spec.normalize()
+                .map_err(|errors| commands::invalid_spec::<TranscribeSpec>(&errors))?;
+            commands::transcribe::run_transcribe(spec).await?;
+        }
+
         #[cfg(feature = "lora")]
         Commands::Fuse(args) => {
             use pmetal_core::jobs::FuseSpec;

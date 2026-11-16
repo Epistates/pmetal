@@ -34,6 +34,8 @@ pub mod pretrain;
 pub mod quantize;
 pub mod rlkd;
 pub mod serve;
+#[cfg(feature = "speech")]
+pub mod speak;
 pub mod tokenize;
 pub mod train;
 #[cfg(feature = "trainer")]
@@ -42,6 +44,8 @@ pub mod train_diffusion;
 pub mod train_draft;
 #[cfg(feature = "trainer")]
 pub mod train_mtp;
+#[cfg(feature = "speech")]
+pub mod transcribe;
 #[cfg(feature = "vocoder")]
 pub mod vocode;
 
@@ -408,6 +412,14 @@ pub enum Commands {
     /// Synthesize a waveform from a mel spectrogram with a neural vocoder (BigVGAN)
     #[cfg(feature = "vocoder")]
     Vocode(crate::cli::vocode::VocodeArgs),
+
+    /// Speak a line with a Qwen3-TTS model and write it as a WAV file
+    #[cfg(feature = "speech")]
+    Speak(crate::cli::speak::SpeakArgs),
+
+    /// Transcribe a recording with a Qwen3-ASR model, optionally timing each word
+    #[cfg(feature = "speech")]
+    Transcribe(crate::cli::transcribe::TranscribeArgs),
 
     /// Evaluate a model's perplexity on a dataset
     #[cfg(all(feature = "lora", feature = "trainer"))]

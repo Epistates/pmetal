@@ -29,12 +29,13 @@ Entries marked `Yes*` are not listed in `default` but arrive through one of thos
 | `dashboard` | Yes | — | TUI control center |
 | `native-only` | **No** | `pmetal-runtime` | Bridge-only build, without `pmetal-cache` or `pmetal-models` |
 | `vocoder` | Yes | `pmetal-vocoder` | BigVGAN neural vocoder |
+| `speech` | Yes | `pmetal-speech` | Text to speech and speech to text (`pmetal speak`, `pmetal transcribe`) |
 | `mhc` | **No** | `pmetal-mhc` | Manifold-Constrained Hyper-Connections |
 | `serve` | **No** | `pmetal-serve` | OpenAI-compatible inference server (`pmetal serve`) |
 | `mcp` | **No** | `pmetal-mcp` | MCP server for Claude Desktop (`pmetal mcp`) |
 | `full` | **No** | — | Every sub-crate feature (not `cli`, `serve` or `mcp`) |
-| `japanese-word-timings` | **No** | `pmetal-speech` | Word timings for Japanese on `serve`'s transcription route; embeds the UniDic dictionary (about 190 MB), downloaded when the crate builds. Turns on `serve` |
-| `korean-word-timings` | **No** | `pmetal-speech` | Word timings for Korean on `serve`'s transcription route; embeds the mecab-ko-dic dictionary (about 80 MB), downloaded when the crate builds. Turns on `serve` |
+| `japanese-word-timings` | **No** | `pmetal-speech` | Word timings for Japanese (`pmetal transcribe --aligner`, and the server's transcription route); embeds the UniDic dictionary (about 190 MB), downloaded when the crate builds. Turns on `speech` |
+| `korean-word-timings` | **No** | `pmetal-speech` | Word timings for Korean (`pmetal transcribe --aligner`, and the server's transcription route); embeds the mecab-ko-dic dictionary (about 80 MB), downloaded when the crate builds. Turns on `speech` |
 
 `serve` and `mcp` are opt-in so library consumers don't inherit axum and rmcp. The prebuilt release
 binary and the Homebrew formula both enable them, so only a build-it-yourself install needs the

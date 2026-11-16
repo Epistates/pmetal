@@ -20,7 +20,7 @@ required-features = ["cli"]
 # `pmetal cluster` subcommand and the trainer's `--distributed-auto` flag.
 # Library consumers who don't want libp2p in their dependency tree can
 # opt out via `pmetal = { version = "x", default-features = false, features = [...] }`.
-default = ["cli", "dashboard", "trainer", "lora", "merge", "vocoder", "ane", "distributed"]
+default = ["cli", "dashboard", "trainer", "lora", "merge", "vocoder", "speech", "ane", "distributed"]
 
 # Foundation crates (no MLX dependency)
 core = ["dep:pmetal-core"]
@@ -42,6 +42,8 @@ trainer = ["dep:pmetal-trainer", "core", "runtime", "cache", "metal", "lora", "m
 distill = ["dep:pmetal-distill", "core", "runtime", "metal"]
 merge = ["dep:pmetal-merge", "core", "runtime"]
 vocoder = ["dep:pmetal-vocoder", "core", "runtime"]
+# Text to speech and speech to text (`pmetal speak`, `pmetal transcribe`)
+speech = ["dep:pmetal-speech", "vocoder", "models", "hub"]
 
 # ANE: Apple Neural Engine direct programming
 ane = ["metal", "pmetal-metal/ane", "pmetal-core/ane", "pmetal-trainer?/ane", "pmetal-models?/ane"]
@@ -50,7 +52,7 @@ ane = ["metal", "pmetal-metal/ane", "pmetal-core/ane", "pmetal-trainer?/ane", "p
 full = [
     "core", "gguf", "metal", "hub", "distributed", "mhc",
     "runtime", "cache", "models", "lora", "data", "trainer",
-    "distill", "merge", "vocoder", "ane",
+    "distill", "merge", "vocoder", "speech", "ane",
 ]
 
 # CLI: adds the pmetal binary + all CLI-specific dependencies
@@ -68,11 +70,11 @@ dashboard = ["cli", "dep:ratatui", "dep:crossterm", "dep:futures", "dep:tokio-ut
 
 # Serve: HTTP inference server
 serve = ["cli", "dep:pmetal-serve"]
-# Word timings for Japanese and Korean on `serve`'s transcription route: each
-# embeds a dictionary, downloaded when pmetal-speech builds (about 190 MB and
-# 80 MB).
-japanese-word-timings = ["serve", "pmetal-serve/japanese-word-timings"]
-korean-word-timings = ["serve", "pmetal-serve/korean-word-timings"]
+# Word timings for Japanese and Korean (`pmetal transcribe --aligner`, and the
+# server's transcription route): each embeds a dictionary, downloaded when
+# pmetal-speech builds (about 190 MB and 80 MB).
+japanese-word-timings = ["speech", "pmetal-speech/japanese-word-timings", "pmetal-serve?/japanese-word-timings"]
+korean-word-timings = ["speech", "pmetal-speech/korean-word-timings", "pmetal-serve?/korean-word-timings"]
 
 # MCP: Model Context Protocol server for Claude Desktop
 mcp = ["cli", "dep:pmetal-mcp"]
@@ -95,6 +97,7 @@ pmetal-distill = { workspace = true, optional = true }
 pmetal-merge = { workspace = true, optional = true }
 pmetal-vocoder = { workspace = true, optional = true }
 pmetal-serve = { workspace = true, optional = true }
+pmetal-speech = { workspace = true, optional = true }
 pmetal-mcp = { workspace = true, optional = true }
 pmetal-supervisor = { workspace = true, optional = true }
 

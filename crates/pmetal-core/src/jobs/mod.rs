@@ -33,11 +33,13 @@ pub mod pretrain;
 pub mod quantize;
 pub mod rlkd;
 pub mod serve;
+pub mod speak;
 pub mod tokenize;
 pub mod train;
 pub mod train_diffusion;
 pub mod train_draft;
 pub mod train_mtp;
+pub mod transcribe;
 pub mod vocode;
 
 pub use bench::BenchSpec;
@@ -57,11 +59,13 @@ pub use pretrain::PretrainSpec;
 pub use quantize::QuantizeSpec;
 pub use rlkd::RlkdSpec;
 pub use serve::ServeSpec;
+pub use speak::SpeakSpec;
 pub use tokenize::TokenizeSpec;
 pub use train::{FILE_KEYS, FileSection, TrainSpec, file_key_flag};
 pub use train_diffusion::TrainDiffusionSpec;
 pub use train_draft::TrainDraftSpec;
 pub use train_mtp::TrainMtpSpec;
+pub use transcribe::TranscribeSpec;
 pub use vocode::VocodeSpec;
 
 /// Which of a command's flags were given, as opposed to left at their defaults.
@@ -170,10 +174,12 @@ impl_spec!(
     QuantizeSpec,
     RlkdSpec,
     ServeSpec,
+    SpeakSpec,
     TokenizeSpec,
     TrainSpec,
     TrainDiffusionSpec,
     TrainDraftSpec,
     TrainMtpSpec,
+    TranscribeSpec,
     VocodeSpec,
 );

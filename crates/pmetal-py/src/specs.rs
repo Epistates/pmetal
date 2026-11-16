@@ -6,8 +6,8 @@
 use pmetal_core::jobs::{
     BenchSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec,
     ImatrixSpec, InferSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec,
-    RlkdSpec, ServeSpec, TokenizeSpec, TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec, TrainSpec,
-    VocodeSpec,
+    RlkdSpec, ServeSpec, SpeakSpec, TokenizeSpec, TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec,
+    TrainSpec, TranscribeSpec, VocodeSpec,
 };
 use pyo3::prelude::*;
 
@@ -162,6 +162,18 @@ py_spec!(
     "Neural vocoding (`pmetal vocode`)."
 );
 py_spec!(
+    PySpeakSpec,
+    "SpeakSpec",
+    SpeakSpec,
+    "Text to speech with a Qwen3-TTS model (`pmetal speak`)."
+);
+py_spec!(
+    PyTranscribeSpec,
+    "TranscribeSpec",
+    TranscribeSpec,
+    "Speech to text with a Qwen3-ASR model (`pmetal transcribe`)."
+);
+py_spec!(
     PyPackExpertsSpec,
     "PackExpertsSpec",
     PackExpertsSpec,
@@ -193,6 +205,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDecideSpec>()?;
     m.add_class::<PyTokenizeSpec>()?;
     m.add_class::<PyVocodeSpec>()?;
+    m.add_class::<PySpeakSpec>()?;
+    m.add_class::<PyTranscribeSpec>()?;
     m.add_class::<PyPackExpertsSpec>()?;
     Ok(())
 }
