@@ -35,6 +35,16 @@ Use `pmetal bench-corpus` to collect a comparable kernel report for the current 
 
 Across Apple7 to Apple10 GPUs, PMetal runs dense GEMM, attention, RoPE, SwiGLU and LoRA as tensor-runtime ops. M1 to M4 are first-class paths, not fallbacks.
 
+## GPU Memory
+
+MLX keeps the GPU buffers it frees for reuse, a cache it fills up to its whole memory limit by default (about 121 GB on a 128 GB Mac). Work whose shapes vary, such as requests of every length, recordings or batches, leaves buffers that nothing later fits, so that cache only grows: one speech fine-tune reached 110 GB on a 0.6B model. PMetal bounds it:
+
+- by default, to a tenth of the device's recommended working set (about 10 GB on a 128 GB Mac, 1.2 GB on a 16 GB one);
+- [`pmetal serve`](/cli/serve/) keeps 256 MB (`--cache-limit`), since a server holds its models and runs all day;
+- speech fine-tuning keeps 1 GB while it prepares its recordings and trains.
+
+In the SDK, `pmetal_runtime::memory::set_buffer_cache_limit` sets the limit, and a limit set there always stands; `usize::MAX` leaves the cache unbounded, as MLX has it. A larger limit can be a little faster for work that reuses the same large buffers step after step, such as training on batches of one fixed length.
+
 ## M5: NAX
 
 M5-generation GPUs have neural accelerator units in each GPU core, reached through Metal 4 tensor operations, which the runtime uses (through MLX's NAX kernels) for matrix multiplication, quantized matmul and attention. Detection and the runtime apply the same gate, so both agree on which device takes the NAX path.

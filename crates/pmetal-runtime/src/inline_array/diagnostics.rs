@@ -193,10 +193,26 @@ pub fn set_memory_limit(limit: usize) -> usize {
 }
 
 /// Set the buffer-cache limit: past it, free buffers are returned to the
-/// system on the next allocation. `0` turns the cache off. Defaults to the
-/// memory limit. Returns the previous limit.
+/// system on the next allocation. `0` turns the cache off and `usize::MAX`
+/// leaves it unbounded, as MLX has it; a limit set here always stands. With
+/// none set, the first op sets [`default_cache_limit`]. Returns the previous
+/// limit.
 pub fn set_cache_limit(limit: usize) -> usize {
     unsafe { mlx_inline_set_cache_limit(limit) }
+}
+
+/// The buffer-cache limit in force: the one set, or once an op has run the
+/// default.
+pub fn cache_limit() -> usize {
+    unsafe { mlx_inline_get_cache_limit() }
+}
+
+/// The buffer-cache limit the first op sets when none was: a tenth of the
+/// device's recommended working set (about 10 GB on a 128 GB Mac, 1.2 GB on a
+/// 16 GB one). MLX's own default is its whole memory limit, which work of
+/// varying shapes fills.
+pub fn default_cache_limit() -> usize {
+    unsafe { mlx_inline_default_cache_limit() }
 }
 
 /// What MLX knows about the GPU.

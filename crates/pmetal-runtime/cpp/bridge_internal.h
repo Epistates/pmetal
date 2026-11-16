@@ -5,6 +5,7 @@
 #include "bridge.h"
 #include "mlx/mlx.h"
 
+#include <atomic>
 #include <cstring>
 #include <cstdlib>
 #include <exception>
@@ -208,6 +209,22 @@ private:
     int written_ = 0;
 };
 
+// MLX keeps freed GPU buffers for reuse up to a cache limit that starts at
+// its whole memory limit, about 121 GB on a 128 GB Mac. Work whose shapes
+// vary (requests of every length, recordings, batches) leaves buffers that
+// fit nothing that comes later, and the cache grows toward that limit: a
+// speech fine-tune reached 110 GB. So the first op bounds it to the bridge's
+// default (mlx_inline_default_cache_limit), unless a limit was set before
+// (mlx_inline_set_cache_limit), which always stands. `g_cache_limit_settled`
+// is true once either has happened; the check costs one atomic load an op.
+extern std::atomic<bool> g_cache_limit_settled;
+void bridge_settle_cache_limit_slow();
+inline void bridge_settle_cache_limit() {
+    if (!g_cache_limit_settled.load(std::memory_order_acquire)) {
+        bridge_settle_cache_limit_slow();
+    }
+}
+
 // Standard try/catch wrapper for ops that construct a single output via
 // placement-new into `dst->buf`. On success, clears any prior error and
 // runs `body` (which is expected to placement-new into dst->buf). On
@@ -221,6 +238,7 @@ private:
     do { \
         try { \
             __VA_ARGS__; \
+            bridge_settle_cache_limit(); \
             pmetal_runtime_clear_error_internal(); \
         } catch (const std::exception& e) { \
             pmetal_runtime_set_last_error((op_name), e.what()); \
@@ -239,6 +257,7 @@ private:
     do { \
         try { \
             __VA_ARGS__; \
+            bridge_settle_cache_limit(); \
             pmetal_runtime_clear_error_internal(); \
         } catch (const std::exception& e) { \
             pmetal_runtime_set_last_error((op_name), e.what()); \

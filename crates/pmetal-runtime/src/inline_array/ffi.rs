@@ -443,6 +443,8 @@ bridge_extern! {
     pub(super) fn mlx_inline_get_memory_limit() -> usize;
     pub(super) fn mlx_inline_set_memory_limit(limit: usize) -> usize;
     pub(super) fn mlx_inline_set_cache_limit(limit: usize) -> usize;
+    pub(super) fn mlx_inline_get_cache_limit() -> usize;
+    pub(super) fn mlx_inline_default_cache_limit() -> usize;
     pub(super) fn mlx_inline_device_info_json(buf: *mut std::ffi::c_char, cap: usize) -> usize;
 
     // ── FFT ops ──

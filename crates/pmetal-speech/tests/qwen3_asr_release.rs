@@ -178,3 +178,34 @@ fn release_times_words_as_the_reference_does() {
         .collect();
     assert_eq!(times, expected);
 }
+
+/// Recordings of every length, as a server transcribes them all day, leave
+/// MLX's buffer cache within `pmetal serve`'s default limit of 256 MB:
+/// unbounded, it keeps whatever each recording freed. Uses the clip of
+/// `QWEN3_ASR_REF`, cut to twenty lengths.
+#[test]
+#[ignore = "needs a released recognizer and the reference's transcript"]
+fn recordings_of_every_length_leave_the_buffer_cache_bounded() {
+    let Some((dir, reference)) = paths("QWEN3_ASR_DIR", "QWEN3_ASR_REF") else {
+        return;
+    };
+    let audio = &Reference::load(Path::new(&reference)).tensors["audio"];
+    let limit = 256 << 20;
+    pmetal_runtime::memory::set_buffer_cache_limit(limit);
+    let mut asr = Qwen3Asr::from_dir(Path::new(&dir)).expect("load");
+    let options = TranscribeOptions {
+        language: Some("en".into()),
+        context: None,
+    };
+    for i in 1..=20 {
+        let end = audio.len() * i / 20;
+        asr.transcribe(&audio[..end], &options).expect("transcribe");
+    }
+    let held = pmetal_runtime::inline_array::get_cache_memory();
+    eprintln!("cache after twenty lengths: {} MB", held >> 20);
+    assert!(
+        held <= limit + (64 << 20),
+        "the cache holds {} MB against a limit of 256 MB",
+        held >> 20
+    );
+}

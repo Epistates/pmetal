@@ -482,3 +482,41 @@ fn a_base_model_fine_tuned_on_a_speaker_speaks_as_them_by_name() {
     );
     std::fs::remove_dir_all(&out).expect("clean up");
 }
+
+/// Lines of every length, as a server speaks them all day, leave MLX's
+/// buffer cache within `pmetal serve`'s default limit of 256 MB.
+#[test]
+#[ignore = "needs a released model"]
+fn lines_of_every_length_leave_the_buffer_cache_bounded() {
+    let Some(dir) = std::env::var_os("QWEN3_TTS_DIR") else {
+        eprintln!("QWEN3_TTS_DIR not set; skipping");
+        return;
+    };
+    let limit = 256 << 20;
+    pmetal_runtime::memory::set_buffer_cache_limit(limit);
+    let mut tts = Qwen3Tts::from_dir(Path::new(&dir)).expect("load");
+    let words = "Every line here runs a little longer than the one before it, so the buffers each frees fit nothing that follows";
+    let words: Vec<&str> = words.split(' ').collect();
+    for n in (2..=words.len()).step_by(3) {
+        let text = words[..n].join(" ");
+        let request = SpeechRequest {
+            text: &text,
+            voice: Voice::Speaker("ryan"),
+            language: "english",
+            delivery: None,
+        };
+        tts.speak(&request, &SynthesisOptions::default())
+            .expect("speak");
+    }
+    let held = pmetal_runtime::inline_array::get_cache_memory();
+    eprintln!(
+        "cache after {} lines: {} MB",
+        words.len().div_ceil(3),
+        held >> 20
+    );
+    assert!(
+        held <= limit + (64 << 20),
+        "the cache holds {} MB against a limit of 256 MB",
+        held >> 20
+    );
+}

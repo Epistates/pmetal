@@ -94,14 +94,32 @@ pub fn bound_command_buffer_memory() -> bool {
     true
 }
 
-/// Keep at most `bytes` of freed GPU buffers for reuse (MLX's buffer cache;
-/// by default it keeps as many as fit in its memory limit). A process that
-/// holds several models wants a small cache: beside a Qwen3-TTS model, an
-/// unbounded cache held about half a gigabyte more than one of 256 MB. `0`
-/// keeps none.
-/// Returns the previous limit.
+/// Keep at most `bytes` of freed GPU buffers for reuse (MLX's buffer cache).
+///
+/// With no limit set, the first op sets [`default_buffer_cache_limit`], a
+/// tenth of the device's recommended working set: MLX's own default is its
+/// whole memory limit, and work whose shapes vary (requests of every length,
+/// recordings, batches) fills it with buffers nothing reuses, as a speech
+/// fine-tune did to 110 GB. A limit set here always stands; `0` keeps
+/// nothing, and `usize::MAX` leaves the cache unbounded, the explicit
+/// opt-in. A process that holds several models wants a small cache: beside a
+/// Qwen3-TTS model, an unbounded cache held about half a gigabyte more than
+/// one of 256 MB. Returns the previous limit.
 pub fn set_buffer_cache_limit(bytes: usize) -> usize {
     crate::inline_array::set_cache_limit(bytes)
+}
+
+/// The buffer-cache limit in force: the one set with
+/// [`set_buffer_cache_limit`], or once an op has run the default.
+pub fn buffer_cache_limit() -> usize {
+    crate::inline_array::cache_limit()
+}
+
+/// The limit the first op sets when none was: a tenth of the device's
+/// recommended working set (about 10 GB on a 128 GB Mac, 1.2 GB on a 16 GB
+/// one).
+pub fn default_buffer_cache_limit() -> usize {
+    crate::inline_array::default_cache_limit()
 }
 
 // ---------------------------------------------------------------------------

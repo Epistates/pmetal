@@ -10,6 +10,25 @@
 #include <unordered_set>
 #include <typeinfo>
 
+// The buffer-cache default (see bridge_internal.h), outside the C ABI.
+std::atomic<bool> g_cache_limit_settled{false};
+// The limit the bridge last gave MLX, which keeps no getter of its own.
+static std::atomic<size_t> g_cache_limit{0};
+
+void bridge_settle_cache_limit_slow() {
+    // The first caller sets the default; a limit set before it stands.
+    if (g_cache_limit_settled.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    try {
+        size_t limit = mlx_inline_default_cache_limit();
+        mlx::core::set_cache_limit(limit);
+        g_cache_limit.store(limit, std::memory_order_release);
+    } catch (...) {
+        // No allocator to bound (no device): nothing grows either.
+    }
+}
+
 extern "C" {
 
 void mlx_inline_concatenate_2(mlx_inline_array* dst, const mlx_inline_array* a, const mlx_inline_array* b, int axis) {
@@ -377,10 +396,23 @@ size_t mlx_inline_set_memory_limit(size_t limit) {
 }
 
 // Returns the previous limit.
+size_t mlx_inline_default_cache_limit(void) {
+    return mlx_inline_get_max_recommended_size() / 10;
+}
+
 size_t mlx_inline_set_cache_limit(size_t limit) {
+    g_cache_limit_settled.store(true, std::memory_order_release);
     size_t previous = 0;
-    BRIDGE_GUARD("set_cache_limit", previous = mlx::core::set_cache_limit(limit));
+    BRIDGE_GUARD("set_cache_limit", {
+        previous = mlx::core::set_cache_limit(limit);
+        g_cache_limit.store(limit, std::memory_order_release);
+    });
     return previous;
+}
+
+size_t mlx_inline_get_cache_limit(void) {
+    bridge_settle_cache_limit();
+    return g_cache_limit.load(std::memory_order_acquire);
 }
 
 // The GPU's description as a flat JSON object (string and unsigned-integer

@@ -69,6 +69,8 @@ void   mlx_inline_reset_peak_memory(void);   // Reset peak tracking
 size_t mlx_inline_get_memory_limit(void);
 size_t mlx_inline_set_memory_limit(size_t limit);  // Returns the previous limit
 size_t mlx_inline_set_cache_limit(size_t limit);   // Returns the previous limit
+size_t mlx_inline_get_cache_limit(void);           // The limit in force (the default once an op ran)
+size_t mlx_inline_default_cache_limit(void);       // The bridge's default: a tenth of the working set
 // The GPU's description as a flat JSON object of string and unsigned-integer
 // values. Written to `buf` when it fits; returns its length (without the
 // NUL), 0 on failure. A length >= `cap` means the buffer was too small.
