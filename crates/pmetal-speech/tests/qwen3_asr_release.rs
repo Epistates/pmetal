@@ -8,7 +8,7 @@
 //! clip and its transcript. Run with `--ignored`.
 
 use pmetal_runtime::compat::Dtype;
-use pmetal_speech::{Qwen3Asr, Qwen3ForcedAligner, TranscribeOptions};
+use pmetal_speech::{Qwen3Asr, Qwen3ForcedAligner, StreamOptions, TranscribeOptions};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -70,6 +70,65 @@ fn release_writes_the_reference_transcript() {
         .expect("transcribe");
     assert_eq!(transcript.text, reference.metadata["text"]);
     assert_eq!(transcript.language.as_deref(), Some("English"));
+}
+
+/// A stream whose one chunk is the whole clip transcribes it as a recording
+/// is transcribed; in 2 s chunks, it transcribes as it goes and ends on the
+/// same words.
+#[test]
+#[ignore = "needs a released recognizer and the reference's transcript"]
+fn a_stream_ends_on_the_recording_s_transcript() {
+    let Some((dir, reference)) = paths("QWEN3_ASR_DIR", "QWEN3_ASR_REF") else {
+        return;
+    };
+    let reference = Reference::load(Path::new(&reference));
+    let audio = &reference.tensors["audio"];
+    let mut asr = Qwen3Asr::from_dir(Path::new(&dir)).expect("load");
+    let transcribe = TranscribeOptions {
+        language: Some("en".into()),
+        context: None,
+    };
+    let whole = asr.transcribe(audio, &transcribe).expect("transcribe");
+
+    let mut one = asr
+        .stream(StreamOptions {
+            transcribe: transcribe.clone(),
+            chunk_seconds: audio.len() as f64 / 16_000.0 + 1.0,
+            ..StreamOptions::default()
+        })
+        .expect("stream");
+    assert!(one.push(&mut asr, audio).expect("push").is_none());
+    assert_eq!(one.finish(&mut asr).expect("finish"), &whole);
+
+    let mut chunked = asr
+        .stream(StreamOptions {
+            transcribe,
+            ..StreamOptions::default()
+        })
+        .expect("stream");
+    let mut updates = 0;
+    // A tenth of a second at a time, as a microphone delivers it.
+    for piece in audio.chunks(1_600) {
+        if chunked.push(&mut asr, piece).expect("push").is_some() {
+            updates += 1;
+        }
+    }
+    let last = chunked.finish(&mut asr).expect("finish").clone();
+    assert_eq!(updates, audio.len() / 32_000);
+    // The words alone: punctuation may differ (`right, quite` / `right—quite`).
+    let words = |t: &str| {
+        t.split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        words(&last.text),
+        words(&whole.text),
+        "{:?} / {:?}",
+        last.text,
+        whole.text
+    );
 }
 
 #[test]

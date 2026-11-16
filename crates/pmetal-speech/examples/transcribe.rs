@@ -13,6 +13,11 @@
 //! path a line) is transcribed once, and each prints as a line of JSON:
 //! `{"file", "text", "ms", "seconds"}`, to score against references.
 //!
+//! With `--stream SECONDS`, each clip (or each of `--list`) is streamed a
+//! tenth of a second at a time, transcribed every SECONDS of audio
+//! ([`Qwen3Asr::stream`]), and printed as JSON: each update's time and
+//! transcript, then the last.
+//!
 //! `--cache-limit MB` keeps at most that much of the freed GPU buffers for
 //! reuse.
 //!
@@ -26,13 +31,13 @@
 //! `SUMMARY` with the GPU memory peak.
 
 use pmetal_runtime::compat::Dtype;
-use pmetal_speech::{Qwen3Asr, Qwen3ForcedAligner, TranscribeOptions};
+use pmetal_speech::{Qwen3Asr, Qwen3ForcedAligner, StreamOptions, TranscribeOptions};
 use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: transcribe MODEL_DIR (AUDIO.wav... | --list FILE) [--context C] [--language L] [--aligner DIR] [--runs N] [--f32] [--json] [--batch] [--cache-limit MB]";
+    let usage = "usage: transcribe MODEL_DIR (AUDIO.wav... | --list FILE) [--context C] [--language L] [--aligner DIR] [--runs N] [--f32] [--json] [--batch] [--stream SECONDS] [--cache-limit MB]";
     let Some(dir) = args.next() else {
         return Err(usage.into());
     };
@@ -56,6 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         false,
         false,
     );
+    let mut stream: Option<f64> = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--json" => json = true,
@@ -65,6 +71,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--runs" => runs = args.next().ok_or(usage)?.parse()?,
             "--f32" => f32 = true,
             "--batch" => batch = true,
+            "--stream" => stream = Some(args.next().ok_or(usage)?.parse()?),
             "--cache-limit" => {
                 let mb: usize = args.next().ok_or(usage)?.parse()?;
                 pmetal_runtime::memory::set_buffer_cache_limit(mb << 20);
@@ -91,6 +98,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         load.elapsed().as_secs_f64(),
         pmetal_runtime::memory::get_memory_stats().used_gb()
     );
+
+    if let Some(chunk_seconds) = stream {
+        let paths: Vec<String> = match &list {
+            Some(list) => std::fs::read_to_string(list)?
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(str::to_owned)
+                .collect(),
+            None => clips.clone(),
+        };
+        let stream_options = StreamOptions {
+            transcribe: options.clone(),
+            chunk_seconds,
+            ..StreamOptions::default()
+        };
+        // Warm up.
+        let first = read_clip(paths.first().ok_or("no clips")?)?;
+        let mut warm = asr.stream(stream_options.clone())?;
+        warm.push(&mut asr, &first)?;
+        warm.finish(&mut asr)?;
+        for path in &paths {
+            let audio = read_clip(path)?;
+            let mut s = asr.stream(stream_options.clone())?;
+            let mut updates = Vec::new();
+            // A tenth of a second at a time, as a microphone delivers it.
+            for piece in audio.chunks(1_600) {
+                let start = Instant::now();
+                if s.push(&mut asr, piece)?.is_some() {
+                    updates.push((
+                        s.seconds(),
+                        start.elapsed().as_secs_f64() * 1e3,
+                        s.transcript().text.clone(),
+                    ));
+                }
+            }
+            let start = Instant::now();
+            let text = s.finish(&mut asr)?.text.clone();
+            let finish_ms = start.elapsed().as_secs_f64() * 1e3;
+            let line = serde_json::json!({
+                "file": path,
+                "seconds": audio.len() as f64 / 16_000.0,
+                "text": text,
+                "finish_ms": finish_ms,
+                "updates": updates
+                    .iter()
+                    .map(|(at, ms, text)| serde_json::json!({"at": at, "ms": ms, "text": text}))
+                    .collect::<Vec<_>>(),
+            });
+            println!("{line}");
+        }
+        return Ok(());
+    }
 
     if let Some(list) = list {
         let paths = std::fs::read_to_string(&list)?;

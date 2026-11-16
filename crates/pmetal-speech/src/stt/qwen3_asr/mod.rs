@@ -20,10 +20,12 @@ mod dictionary;
 mod encoder;
 mod model;
 mod repetition;
+mod stream;
 mod words;
 
 pub use aligner::{Qwen3ForcedAligner, WordTiming};
 pub use config::{AudioEncoderConfig, Qwen3AsrConfig, TextConfig, ThinkerConfig, audio_tokens};
+pub use stream::{StreamOptions, TranscriptStream};
 
 use super::features::{LogMel, SAMPLE_RATE};
 use crate::error::{Result, SpeechError};

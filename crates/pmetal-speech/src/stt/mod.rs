@@ -11,7 +11,10 @@ pub mod qwen3_asr;
 
 pub use audio::{clip_from_bytes, to_model_rate};
 pub use features::LogMel;
-pub use qwen3_asr::{Qwen3Asr, Qwen3ForcedAligner, TranscribeOptions, Transcription, WordTiming};
+pub use qwen3_asr::{
+    Qwen3Asr, Qwen3ForcedAligner, StreamOptions, TranscribeOptions, TranscriptStream,
+    Transcription, WordTiming,
+};
 
 #[cfg(test)]
 mod tests {

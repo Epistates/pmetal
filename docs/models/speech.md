@@ -65,7 +65,7 @@ Each feature of the reference below is marked **Matched**, **Missing** (not yet 
 | The encoder attending within 8 s windows | Different | As the reference's vLLM backend does; its transformers encoder builds that window but never applies it |
 | The tokenizer's word splitting | Different | The release's own; the reference passes `fix_mistral_regex=True`, which with recent `transformers` swaps in a pattern that splits CamelCase words such as product names |
 | Many recordings in one batch | Matched | `Qwen3Asr::transcribe_batch`, up to 32 chunks at once as the reference batches them; on eight LibriSpeech clips each transcript was the one it gets alone |
-| Streaming transcription (vLLM backend) | Missing | |
+| Streaming transcription (vLLM backend) | Matched | `Qwen3Asr::stream`, as the reference streams: every 2 s of new audio, everything heard so far is transcribed again, continuing from the last transcript minus its last 5 tokens (from scratch for the first two). The last transcript's tokens are kept as the model drew them, where the reference decodes them to text and tokenizes that again |
 | Audio as samples or a WAV file | Matched | |
 | Audio in a compressed format (FLAC, MP3, M4A, Opus in Ogg, AIFF, CAF) | Matched | Decoded by macOS; WebM and Vorbis, which it does not decode, are refused |
 | Audio fetched from a URL, or sent as base64 | Different | The caller fetches it; a server that fetched URLs it was handed could be pointed at the network behind it |

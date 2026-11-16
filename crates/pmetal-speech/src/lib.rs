@@ -13,7 +13,10 @@ pub mod stt;
 pub mod tts;
 
 pub use error::{Result, SpeechError};
-pub use stt::{Qwen3Asr, Qwen3ForcedAligner, TranscribeOptions, Transcription, WordTiming};
+pub use stt::{
+    Qwen3Asr, Qwen3ForcedAligner, StreamOptions, TranscribeOptions, TranscriptStream,
+    Transcription, WordTiming,
+};
 pub use tts::{
     AudioChunking, ClonedVoice, Qwen3Tts, SpeechRequest, SpeechSampling, SynthesisOptions,
     SynthesisReport, TextInput, TtsModelKind, Voice,
