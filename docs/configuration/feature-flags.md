@@ -29,7 +29,7 @@ Entries marked `Yes*` are not listed in `default` but arrive through one of thos
 | `dashboard` | Yes | — | TUI control center |
 | `native-only` | **No** | `pmetal-runtime` | Bridge-only build, without `pmetal-cache` or `pmetal-models` |
 | `vocoder` | Yes | `pmetal-vocoder` | BigVGAN neural vocoder |
-| `speech` | Yes | `pmetal-speech` | Text to speech and speech to text (`pmetal speak`, `pmetal transcribe`) |
+| `speech` | Yes | `pmetal-speech` | Text to speech and speech to text (`pmetal speak`, `pmetal transcribe`); with `trainer`, fine-tuning them (`pmetal train-tts`, `pmetal train-asr`) |
 | `mhc` | **No** | `pmetal-mhc` | Manifold-Constrained Hyper-Connections |
 | `serve` | **No** | `pmetal-serve` | OpenAI-compatible inference server (`pmetal serve`) |
 | `mcp` | **No** | `pmetal-mcp` | MCP server for Claude Desktop (`pmetal mcp`) |
