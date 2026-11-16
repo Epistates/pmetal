@@ -57,6 +57,8 @@ pub(crate) mod train_diffusion;
 pub(crate) mod train_draft;
 #[cfg(feature = "trainer")]
 pub(crate) mod train_mtp;
+#[cfg(all(feature = "speech", feature = "trainer"))]
+pub(crate) mod train_tts;
 #[cfg(feature = "speech")]
 pub(crate) mod transcribe;
 pub(crate) mod verify;

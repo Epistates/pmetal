@@ -11,7 +11,7 @@ use pmetal_core::jobs::{
     BenchSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec,
     InferSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec, RlkdSpec,
     ServeSpec, SpeakSpec, Spec, TokenizeSpec, TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec,
-    TrainSpec, TranscribeSpec, VocodeSpec,
+    TrainSpec, TrainTtsSpec, TranscribeSpec, VocodeSpec,
 };
 use pmetal_core::spec_from_text;
 use pmetal_mcp::policy::PathPolicy;
@@ -152,6 +152,8 @@ fn every_surface_agrees_which_commands_write_an_event_log() {
         row::<TrainMtpSpec>(&tools),
         row::<TrainDraftSpec>(&tools),
         row::<TrainDiffusionSpec>(&tools),
+        #[cfg(feature = "speech")]
+        row::<TrainTtsSpec>(&tools),
         row::<DflashSpec>(&tools),
         #[cfg(feature = "serve")]
         row::<ServeSpec>(&tools),
@@ -183,20 +185,20 @@ fn every_surface_agrees_which_commands_write_an_event_log() {
         .filter(|r| r.spec)
         .map(|r| r.subcommand)
         .collect();
-    assert_eq!(
-        writers,
-        [
-            "train",
-            "distill",
-            "grpo",
-            "rlkd",
-            "preference",
-            "embed-train",
-            "pretrain",
-            "train-mtp",
-            "train-draft",
-            "train-diffusion"
-        ],
-        "{rows:?}"
-    );
+    let mut expected = vec![
+        "train",
+        "distill",
+        "grpo",
+        "rlkd",
+        "preference",
+        "embed-train",
+        "pretrain",
+        "train-mtp",
+        "train-draft",
+        "train-diffusion",
+    ];
+    if cfg!(feature = "speech") {
+        expected.push("train-tts");
+    }
+    assert_eq!(writers, expected, "{rows:?}");
 }

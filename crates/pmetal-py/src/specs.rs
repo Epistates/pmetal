@@ -7,7 +7,7 @@ use pmetal_core::jobs::{
     BenchSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec,
     ImatrixSpec, InferSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec,
     RlkdSpec, ServeSpec, SpeakSpec, TokenizeSpec, TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec,
-    TrainSpec, TranscribeSpec, VocodeSpec,
+    TrainSpec, TrainTtsSpec, TranscribeSpec, VocodeSpec,
 };
 use pyo3::prelude::*;
 
@@ -174,6 +174,12 @@ py_spec!(
     "Speech to text with a Qwen3-ASR model (`pmetal transcribe`)."
 );
 py_spec!(
+    PyTrainTtsSpec,
+    "TrainTtsSpec",
+    TrainTtsSpec,
+    "Fine-tuning a Qwen3-TTS model on one speaker (`pmetal train-tts`)."
+);
+py_spec!(
     PyPackExpertsSpec,
     "PackExpertsSpec",
     PackExpertsSpec,
@@ -207,6 +213,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyVocodeSpec>()?;
     m.add_class::<PySpeakSpec>()?;
     m.add_class::<PyTranscribeSpec>()?;
+    m.add_class::<PyTrainTtsSpec>()?;
     m.add_class::<PyPackExpertsSpec>()?;
     Ok(())
 }

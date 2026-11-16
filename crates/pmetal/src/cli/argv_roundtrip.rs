@@ -1198,6 +1198,42 @@ fn speech_commands_round_trip_every_field() {
     );
 }
 
+#[cfg(all(feature = "speech", feature = "trainer"))]
+#[test]
+fn train_tts_round_trips_every_field() {
+    use pmetal_core::jobs::TrainTtsSpec;
+    round_trips(
+        "train-tts",
+        [
+            TrainTtsSpec {
+                model: "m".into(),
+                dataset: "lines.jsonl".into(),
+                speaker: "ada".into(),
+                ..Default::default()
+            },
+            TrainTtsSpec {
+                model: "m".into(),
+                dataset: "lines.jsonl".into(),
+                speaker: "ada".into(),
+                reference: Some("ref.m4a".into()),
+                language: "english".into(),
+                output: "out".into(),
+                epochs: 5,
+                batch_size: 4,
+                learning_rate: 1e-5,
+                warmup_steps: 10,
+                weight_decay: 0.0,
+                max_grad_norm: 0.5,
+                seed: 7,
+            },
+        ],
+        |c| match c {
+            Commands::TrainTts(a) => Some(a),
+            _ => None,
+        },
+    );
+}
+
 #[test]
 fn data_and_tool_commands_round_trip_every_field() {
     round_trips(

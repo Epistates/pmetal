@@ -39,6 +39,7 @@ pub mod train;
 pub mod train_diffusion;
 pub mod train_draft;
 pub mod train_mtp;
+pub mod train_tts;
 pub mod transcribe;
 pub mod vocode;
 
@@ -65,6 +66,7 @@ pub use train::{FILE_KEYS, FileSection, TrainSpec, file_key_flag};
 pub use train_diffusion::TrainDiffusionSpec;
 pub use train_draft::TrainDraftSpec;
 pub use train_mtp::TrainMtpSpec;
+pub use train_tts::TrainTtsSpec;
 pub use transcribe::TranscribeSpec;
 pub use vocode::VocodeSpec;
 
@@ -180,6 +182,7 @@ impl_spec!(
     TrainDiffusionSpec,
     TrainDraftSpec,
     TrainMtpSpec,
+    TrainTtsSpec,
     TranscribeSpec,
     VocodeSpec,
 );

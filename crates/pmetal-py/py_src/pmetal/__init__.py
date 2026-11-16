@@ -89,6 +89,7 @@ from .pmetal import (
     TrainMtpSpec as TrainMtpSpec,
     TrainResult as TrainResult,
     TrainSpec as TrainSpec,
+    TrainTtsSpec as TrainTtsSpec,
     TranscribeSpec as TranscribeSpec,
     UnsupportedArchitectureError as UnsupportedArchitectureError,
     UploadReport as UploadReport,

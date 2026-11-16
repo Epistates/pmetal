@@ -525,6 +525,19 @@ async fn tokio_main(
             commands::speak::run_speak(spec).await?;
         }
 
+        #[cfg(all(feature = "speech", feature = "trainer"))]
+        Commands::TrainTts(args) => {
+            use pmetal_core::jobs::TrainTtsSpec;
+            let mut spec = TrainTtsSpec::from(args);
+            spec.normalize()
+                .map_err(|errors| commands::invalid_spec::<TrainTtsSpec>(&errors))?;
+            let job_id = format!("train-tts:{}", spec.model);
+            commands::with_run_context(log_events_path.as_deref(), &job_id, |ctx| {
+                commands::train_tts::run_train_tts(spec, ctx)
+            })
+            .await?;
+        }
+
         #[cfg(feature = "speech")]
         Commands::Transcribe(args) => {
             use pmetal_core::jobs::TranscribeSpec;

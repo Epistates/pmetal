@@ -1999,6 +1999,64 @@ class TranscribeSpec(_Spec):
     """Output File. Where to write the transcript; left out, it is printed. Flag: ``--output``. Default: ``None``."""
 
 @type_check_only
+class TrainTtsOptions(TypedDict, total=False):
+    """The fields of ``TrainTtsSpec``, as keyword arguments."""
+
+    model: str
+    dataset: str
+    speaker: str
+    reference: str | None
+    language: str
+    output: str
+    epochs: int
+    batch_size: int
+    learning_rate: float
+    warmup_steps: int
+    weight_decay: float
+    max_grad_norm: float
+    seed: int
+
+@final
+class TrainTtsSpec(_Spec):
+    """Fine-tuning a Qwen3-TTS model on one speaker (`pmetal train-tts`)."""
+    def __new__(cls, **options: Unpack[TrainTtsOptions]) -> Self:
+        """Args:
+            **options: Any field of the spec; the rest keep their defaults.
+
+        Raises:
+            TypeError: An unknown field, or a value of the wrong type.
+        """
+    def copy(self, **changes: Unpack[TrainTtsOptions]) -> Self:
+        """A copy with the given fields replaced."""
+
+    model: str
+    """Base Model. A Qwen3-TTS Base model (Qwen/Qwen3-TTS-12Hz-0.6B-Base, Qwen/Qwen3-TTS-12Hz-1.7B-Base). Flag: ``--model``. Default: ``''``."""
+    dataset: str
+    """Recordings. JSONL, a recording a line: audio (a path, relative to the file), text (what it says), and optionally language and ref_audio. Flag: ``--dataset``. Default: ``''``."""
+    speaker: str
+    """Speaker Name. One word: the name the fine-tuned model speaks as (pmetal speak --voice NAME). Flag: ``--speaker``. Default: ``''``."""
+    reference: str | None
+    """Voice Reference. A few seconds of the speaker, for their voice; default: the dataset's ref_audio, else its first recording. Flag: ``--reference``. Default: ``None``."""
+    language: str
+    """Language. The language of the recordings that name none, or auto (no language tag, as pmetal speak reads by default). Flag: ``--language``. Default: ``'auto'``."""
+    output: str
+    """Output Dir. Where to write the CustomVoice model. Flag: ``--output``. Default: ``'./tts-speaker'``."""
+    epochs: int
+    """Epochs. Flag: ``--epochs``. From 1 to 1000. Default: ``3``."""
+    batch_size: int
+    """Batch Size. Recordings a step. Flag: ``--batch-size``. From 1 to 256. Default: ``2``."""
+    learning_rate: float
+    """Learning Rate. Flag: ``--learning-rate``. From 1e-09 to 0.01. Default: ``2e-06``."""
+    warmup_steps: int
+    """Warmup Steps. Steps the learning rate rises over at the start. Flag: ``--warmup-steps``. From 0 to 9.22337e+18. Default: ``0``."""
+    weight_decay: float
+    """Weight Decay. Flag: ``--weight-decay``. From 0 to 1. Default: ``0.01``."""
+    max_grad_norm: float
+    """Max Grad Norm. 0 disables clipping. Flag: ``--max-grad-norm``. From 0 to 1000. Default: ``1.0``."""
+    seed: int
+    """Seed. The order the recordings come in. Flag: ``--seed``. From 0 to 9.22337e+18. Default: ``42``."""
+
+@type_check_only
 class PackExpertsOptions(TypedDict, total=False):
     """The fields of ``PackExpertsSpec``, as keyword arguments."""
 

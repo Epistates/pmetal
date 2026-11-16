@@ -44,6 +44,8 @@ pub mod train_diffusion;
 pub mod train_draft;
 #[cfg(feature = "trainer")]
 pub mod train_mtp;
+#[cfg(all(feature = "speech", feature = "trainer"))]
+pub mod train_tts;
 #[cfg(feature = "speech")]
 pub mod transcribe;
 #[cfg(feature = "vocoder")]
@@ -56,7 +58,7 @@ pub struct Cli {
     /// Write every JobEvent of a training run as a JSONL line to this file.
     ///
     /// Works with train, distill, grpo, rlkd, preference, pretrain, embed-train,
-    /// train-mtp, train-draft and train-diffusion; any other command refuses
+    /// train-mtp, train-draft, train-diffusion and train-tts; any other command refuses
     /// it, rather than leave an empty file. The TUI, the desktop app and the
     /// Python bindings follow a run through it. A write that fails is reported
     /// when the run ends.
@@ -421,6 +423,11 @@ pub enum Commands {
     #[cfg(feature = "speech")]
     Transcribe(crate::cli::transcribe::TranscribeArgs),
 
+    /// Fine-tune a Qwen3-TTS Base model on one speaker into a CustomVoice model
+    #[command(name = "train-tts")]
+    #[cfg(all(feature = "speech", feature = "trainer"))]
+    TrainTts(crate::cli::train_tts::TrainTtsArgs),
+
     /// Evaluate a model's perplexity on a dataset
     #[cfg(all(feature = "lora", feature = "trainer"))]
     Eval(crate::cli::eval::EvalArgs),
@@ -470,6 +477,8 @@ impl Commands {
             Commands::TrainDiffusion(_) => TrainDiffusionSpec::REPORTS_EVENTS,
             Commands::EmbedTrain(_) => EmbedTrainSpec::REPORTS_EVENTS,
             Commands::Pretrain(_) => PretrainSpec::REPORTS_EVENTS,
+            #[cfg(feature = "speech")]
+            Commands::TrainTts(_) => pmetal_core::jobs::TrainTtsSpec::REPORTS_EVENTS,
             _ => false,
         }
     }
@@ -497,6 +506,11 @@ impl Commands {
             ),
             (EmbedTrainSpec::subcommand(), EmbedTrainSpec::REPORTS_EVENTS),
             (PretrainSpec::subcommand(), PretrainSpec::REPORTS_EVENTS),
+            #[cfg(feature = "speech")]
+            (
+                pmetal_core::jobs::TrainTtsSpec::subcommand(),
+                pmetal_core::jobs::TrainTtsSpec::REPORTS_EVENTS,
+            ),
         ]
         .into_iter()
         .filter_map(|(name, writes)| writes.then_some(name))

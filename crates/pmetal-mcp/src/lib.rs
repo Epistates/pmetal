@@ -34,7 +34,7 @@ use pmetal_core::jobs::{
     DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec, ImatrixSpec, InferSpec,
     MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec, RlkdSpec, ServeSpec,
     SpeakSpec, TokenizeSpec, TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec, TrainSpec,
-    TranscribeSpec, VocodeSpec,
+    TrainTtsSpec, TranscribeSpec, VocodeSpec,
 };
 use serde_json::Value;
 use turbomcp::prelude::*;
@@ -54,7 +54,7 @@ const INSTRUCTIONS: &str = "\
 PMetal trains, runs and manages language models on this Mac (Apple Silicon).
 
 Start with device_info and model_fit to see what fits. Long work (train, pretrain, distill, grpo, \
-rlkd, preference, embed_train, train_diffusion, train_draft, train_mtp, quantize, imatrix, fuse_lora, \
+rlkd, preference, embed_train, train_diffusion, train_draft, train_mtp, train_tts, quantize, imatrix, fuse_lora, \
 merge_models, pack_experts, tokenize, dflash, start_serve) runs as a background job: the tool \
 returns a job_id at once. Follow it with job_status (state, step, loss), job_logs (output; pass \
 `since` for only what is new) and stop_job. Steer a running training job with job_set_lr, \
@@ -185,6 +185,11 @@ pub fn spec_tool_list() -> Vec<Box<dyn SpecTool>> {
         spec_tool!(
             TrainDiffusionSpec, "train_diffusion",
             "Start block-diffusion LoRA fine-tuning of DiffusionGemma (pmetal train-diffusion). Returns a job ID.",
+            JOB, Hints::CREATE
+        ),
+        spec_tool!(
+            TrainTtsSpec, "train_tts",
+            "Start fine-tuning a Qwen3-TTS Base model on one speaker's recordings (a JSONL of audio and text), saved as a CustomVoice model that speaks as them by name (pmetal train-tts). Returns a job ID.",
             JOB, Hints::CREATE
         ),
         spec_tool!(

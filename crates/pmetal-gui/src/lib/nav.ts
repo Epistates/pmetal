@@ -68,6 +68,7 @@ export const SECTIONS: NavSection[] = [
       job('distill', 'Distillation', 'Teacher to student', icons.flask),
       job('embed_train', 'Embeddings', 'Contrastive training', icons.box),
       job('pretrain', 'Pretrain', 'From scratch', icons.bulb),
+      job('train_tts', 'Voice', 'Text to speech, one speaker', icons.speaker),
     ],
   },
   {

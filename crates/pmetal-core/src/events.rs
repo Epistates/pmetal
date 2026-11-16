@@ -81,6 +81,8 @@ pub enum JobKind {
     Speak,
     /// Transcribe a recording (speech to text).
     Transcribe,
+    /// Fine-tune a text-to-speech model on one speaker.
+    TrainTts,
 }
 
 // ---------------------------------------------------------------------------

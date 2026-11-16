@@ -18,7 +18,7 @@ use pmetal::core::jobs::{
     BenchSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec,
     ImatrixSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec, RlkdSpec,
     ServeSpec, SpeakSpec, Spec, TokenizeSpec, TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec,
-    TrainSpec, TranscribeSpec, VocodeSpec,
+    TrainSpec, TrainTtsSpec, TranscribeSpec, VocodeSpec,
 };
 use pmetal::core::{FieldKind, JobFields, default_text, spec_from_text};
 use pmetal_supervisor::{LaunchOptions, LaunchPlan};
@@ -458,6 +458,11 @@ pub fn all() -> &'static [Box<dyn Kind>] {
                 "Transcribe",
                 "Transcribe a recording, optionally timing each word",
             ),
+            spec_kind::<TrainTtsSpec>(
+                "train_tts",
+                "Voice",
+                "Fine-tune a text-to-speech model on one speaker's recordings",
+            ),
             spec_kind::<DecideSpec>("decide", "Decide", "Typed decisions from a decision model"),
             Box::new(local::ollama_modelfile()),
         ]
@@ -527,6 +532,7 @@ mod tests {
             JobKind::Vocode,
             JobKind::Speak,
             JobKind::Transcribe,
+            JobKind::TrainTts,
         ] {
             let key = serde_json::to_value(kind).unwrap();
             assert!(
@@ -567,6 +573,7 @@ mod tests {
             writes::<VocodeSpec>(),
             writes::<SpeakSpec>(),
             writes::<TranscribeSpec>(),
+            writes::<TrainTtsSpec>(),
             writes::<DecideSpec>(),
         ];
         let root = tempfile::tempdir().unwrap();
