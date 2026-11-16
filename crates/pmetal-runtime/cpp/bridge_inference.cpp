@@ -7,6 +7,8 @@
 // aborting the process or silently returning zeros.
 
 #include "bridge_internal.h"
+#include <cstdint>
+#include <cstdio>
 #include <unordered_set>
 #include <typeinfo>
 
@@ -22,6 +24,24 @@ void bridge_settle_cache_limit_slow() {
     }
     try {
         size_t limit = mlx_inline_default_cache_limit();
+        // The operator's choice, for commands with no flag of their own:
+        // megabytes, or `unbounded` for MLX's own limit.
+        if (const char* chosen = std::getenv("PMETAL_CACHE_LIMIT_MB"); chosen && *chosen) {
+            if (std::strcmp(chosen, "unbounded") == 0) {
+                limit = SIZE_MAX;
+            } else {
+                char* end = nullptr;
+                unsigned long long mb = std::strtoull(chosen, &end, 10);
+                if (end && *end == '\0') {
+                    limit = mb > SIZE_MAX / (1ull << 20) ? SIZE_MAX : (size_t)(mb << 20);
+                } else {
+                    std::fprintf(stderr,
+                                 "pmetal-runtime: PMETAL_CACHE_LIMIT_MB=%s is neither a number of "
+                                 "megabytes nor `unbounded`; keeping the default\n",
+                                 chosen);
+                }
+            }
+        }
         mlx::core::set_cache_limit(limit);
         g_cache_limit.store(limit, std::memory_order_release);
     } catch (...) {

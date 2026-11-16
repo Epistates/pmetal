@@ -43,7 +43,7 @@ MLX keeps the GPU buffers it frees for reuse, a cache it fills up to its whole m
 - [`pmetal serve`](/cli/serve/) keeps 256 MB (`--cache-limit`), since a server holds its models and runs all day;
 - speech fine-tuning keeps 1 GB while it prepares its recordings and trains.
 
-In the SDK, `pmetal_runtime::memory::set_buffer_cache_limit` sets the limit, and a limit set there always stands; `usize::MAX` leaves the cache unbounded, as MLX has it. A larger limit can be a little faster for work that reuses the same large buffers step after step, such as training on batches of one fixed length.
+`PMETAL_CACHE_LIMIT_MB` sets the default for every command (megabytes, or `unbounded` for MLX's own limit), and `pmetal serve --cache-limit` overrides it. In the SDK, `pmetal_runtime::memory::set_buffer_cache_limit` sets the limit, and a limit set there always stands; `usize::MAX` leaves the cache unbounded. A larger limit can be a little faster for work that reuses the same large buffers step after step, such as training on batches of one fixed length.
 
 ## M5: NAX
 

@@ -97,7 +97,8 @@ pub fn bound_command_buffer_memory() -> bool {
 /// Keep at most `bytes` of freed GPU buffers for reuse (MLX's buffer cache).
 ///
 /// With no limit set, the first op sets [`default_buffer_cache_limit`], a
-/// tenth of the device's recommended working set: MLX's own default is its
+/// tenth of the device's recommended working set, or what the environment's
+/// `PMETAL_CACHE_LIMIT_MB` names (megabytes, or `unbounded`): MLX's own default is its
 /// whole memory limit, and work whose shapes vary (requests of every length,
 /// recordings, batches) fills it with buffers nothing reuses, as a speech
 /// fine-tune did to 110 GB. A limit set here always stands; `0` keeps
