@@ -452,11 +452,7 @@ pub fn all() -> &'static [Box<dyn Kind>] {
                 "Vocode",
                 "Synthesize audio from a mel spectrogram",
             ),
-            spec_kind::<SpeakSpec>(
-                "speak",
-                "Speak",
-                "Speak a line with a text-to-speech model",
-            ),
+            spec_kind::<SpeakSpec>("speak", "Speak", "Speak a line with a text-to-speech model"),
             spec_kind::<TranscribeSpec>(
                 "transcribe",
                 "Transcribe",
