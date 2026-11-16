@@ -83,6 +83,51 @@ fn release_generates_the_reference_codes() {
     }
 }
 
+/// In float32, lines of different lengths batched give each line exactly
+/// its codes alone. (In bfloat16 a matrix product over several rows rounds
+/// differently from one over a single row, so a batch can differ.)
+#[test]
+#[ignore = "needs a released model"]
+fn a_batch_in_float32_gives_each_line_its_codes_alone() {
+    let Some(dir) = std::env::var_os("QWEN3_TTS_DIR") else {
+        eprintln!("QWEN3_TTS_DIR not set; skipping");
+        return;
+    };
+    let mut tts = Qwen3Tts::from_dir_as(Path::new(&dir), Dtype::Float32).expect("load");
+    let options = SynthesisOptions {
+        sampling: SpeechSampling {
+            max_frames: 60,
+            ..SpeechSampling::greedy()
+        },
+        ..SynthesisOptions::default()
+    };
+    let requests: Vec<SpeechRequest<'_>> = [
+        "Hello from PMetal.",
+        "This sentence is long enough to measure how quickly speech starts on Apple silicon.",
+        "Short one.",
+    ]
+    .iter()
+    .map(|text| SpeechRequest {
+        text,
+        voice: Voice::Speaker("ryan"),
+        language: "english",
+        delivery: None,
+    })
+    .collect();
+    let alone: Vec<_> = requests
+        .iter()
+        .map(|r| {
+            tts.generate_codes(r, &options, |_| ControlFlow::Continue(()))
+                .expect("alone")
+        })
+        .collect();
+    let lines: Vec<_> = requests.iter().map(|r| (*r, &options)).collect();
+    let together = tts
+        .generate_codes_batch(&lines, |_, _| ControlFlow::Continue(()))
+        .expect("batched");
+    assert_eq!(together, alone);
+}
+
 #[test]
 #[ignore = "needs a released model"]
 fn streamed_audio_is_the_clip_decoded_whole_and_a_seed_repeats_it() {

@@ -292,12 +292,13 @@ pub(crate) fn generate_batch(
     for (clip, (talker_sampler, _)) in clips.iter().zip(&mut samplers) {
         let n = clip.prompt.embeds.dim(1) as usize;
         let pad = (len - n) as i32;
-        let positions = ops::arange_from(pad, len as i32);
+        // A prompt as long as the longest runs at its own positions, as alone.
+        let positions = (pad > 0).then(|| ops::arange_from(pad, len as i32));
         let mut cache = talker.new_cache(config, n, dtype);
         let (hidden, logits) = talker.step_with(
             &clip.prompt.embeds.as_dtype(dtype),
             &mut cache,
-            Some(&positions),
+            positions.as_ref(),
             None,
         )?;
         hidden_rows.push(hidden);
@@ -329,13 +330,17 @@ pub(crate) fn generate_batch(
     }
     drop((keys, values));
 
-    // Each clip's padding, masked for every step: `[rows, 1, 1, capacity]`.
-    let mut mask = vec![0f32; rows * capacity];
-    for (row, clip) in clips.iter().enumerate() {
-        let pad = len - clip.prompt.embeds.dim(1) as usize;
-        mask[row * capacity..row * capacity + pad].fill(f32::MIN);
-    }
-    let mask = Array::from_f32_slice(&mask, &[rows as i32, 1, 1, capacity as i32]).as_dtype(dtype);
+    // Each clip's padding, masked for every step: `[rows, 1, 1, capacity]`;
+    // none when no clip is padded.
+    let padded = clips.iter().any(|c| c.prompt.embeds.dim(1) as usize != len);
+    let mask = padded.then(|| {
+        let mut mask = vec![0f32; rows * capacity];
+        for (row, clip) in clips.iter().enumerate() {
+            let pad = len - clip.prompt.embeds.dim(1) as usize;
+            mask[row * capacity..row * capacity + pad].fill(f32::MIN);
+        }
+        Array::from_f32_slice(&mask, &[rows as i32, 1, 1, capacity as i32]).as_dtype(dtype)
+    });
 
     let mut hidden = ops::concatenate_owned_axis(&hidden_rows, 0);
     let mut first = ops::concatenate_owned_axis(&first_rows, 0);
@@ -389,9 +394,11 @@ pub(crate) fn generate_batch(
             .collect();
         let next = frame_embed.add(&ops::concatenate_owned_axis(&tracks, 0));
         let width = (len + drawn) as i32;
-        let step_mask = mask.slice(&[0, 0, 0, 0], &[rows as i32, 1, 1, width]);
+        let step_mask = mask
+            .as_ref()
+            .map(|m| m.slice(&[0, 0, 0, 0], &[rows as i32, 1, 1, width]));
         let (next_hidden, logits) =
-            talker.step_with(&next, &mut talker_cache, None, Some(&step_mask))?;
+            talker.step_with(&next, &mut talker_cache, None, step_mask.as_ref())?;
         hidden = next_hidden;
         let vocab = logits.dim(1);
         let next_rows: Vec<Array> = samplers

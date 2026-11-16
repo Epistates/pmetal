@@ -14,6 +14,8 @@
 //!
 //! The first synthesis warms the GPU kernels up; the timed runs follow it.
 //!
+//! `--greedy` takes the most likely codes at every step.
+//!
 //! With `--batch N`, the line is read N ways (N seeds), one at a time and
 //! then together ([`Qwen3Tts::synthesize_batch`]), and both timed.
 //!
@@ -23,14 +25,16 @@
 //! `SUMMARY` with the GPU memory peak.
 
 use pmetal_runtime::compat::Dtype;
-use pmetal_speech::{Qwen3Tts, SpeechRequest, SynthesisOptions, TtsModelKind, Voice};
+use pmetal_speech::{
+    Qwen3Tts, SpeechRequest, SpeechSampling, SynthesisOptions, TtsModelKind, Voice,
+};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: speak MODEL_DIR TEXT (SPEAKER | designed | REFERENCE) LANGUAGE OUT.wav [--delivery D] [--transcript T] [--runs N] [--seed S] [--f32] [--json] [--batch N]";
+    let usage = "usage: speak MODEL_DIR TEXT (SPEAKER | designed | REFERENCE) LANGUAGE OUT.wav [--delivery D] [--transcript T] [--runs N] [--seed S] [--f32] [--greedy] [--json] [--batch N]";
     let (Some(dir), Some(text), Some(speaker), Some(language), Some(out)) = (
         args.next(),
         args.next(),
@@ -42,6 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let (mut delivery, mut transcript, mut runs, mut seed, mut f32, mut json, mut batch) =
         (None, None, 3usize, 1u64, false, false, 0usize);
+    let mut sampling = SpeechSampling::default();
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--delivery" => delivery = args.next(),
@@ -49,6 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--runs" => runs = args.next().ok_or(usage)?.parse()?,
             "--seed" => seed = args.next().ok_or(usage)?.parse()?,
             "--f32" => f32 = true,
+            "--greedy" => sampling = SpeechSampling::greedy(),
             "--json" => json = true,
             "--batch" => batch = args.next().ok_or(usage)?.parse()?,
             _ => return Err(usage.into()),
@@ -94,6 +100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let options = SynthesisOptions {
         seed,
+        sampling: sampling.clone(),
         ..SynthesisOptions::default()
     };
     if batch > 0 {
@@ -102,6 +109,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let options: Vec<SynthesisOptions> = (0..batch as u64)
             .map(|i| SynthesisOptions {
                 seed: seed + i,
+                sampling: sampling.clone(),
                 ..SynthesisOptions::default()
             })
             .collect();

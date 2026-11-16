@@ -35,7 +35,7 @@ Each feature of the reference below is marked **Matched**, **Missing** (not yet 
 | Sampling: the talker's temperature, top-k, top-p and repetition penalty, the code predictor's own, defaults from `generation_config.json` | Matched | |
 | At most 8192 frames, at least 2 | Matched | |
 | The speech tokenizer on its own: audio to codes and back | Matched | `pmetal_vocoder::codec` |
-| Many texts in one batch | Matched | `Qwen3Tts::synthesize_batch`, each line streamed as it is synthesized and drawn from its own seed; a batched matrix product rounds a little differently from a single line's, so a sampled reading can come out differently from its unbatched take |
+| Many texts in one batch | Matched | `Qwen3Tts::synthesize_batch`, each line streamed as it is synthesized and drawn from its own seed. In float32 each line's codes are exactly its codes alone (checked on the released 1.7B model, lines of different lengths); in bfloat16 a matrix product over several rows sums in a different order from one over a single row, so a reading can come out as a different, equally valid take, while a batch of one is exactly alone |
 | Audio returned when the whole clip is done | Different | PMetal streams the audio as it is synthesized; the first piece comes after two 80 ms frames |
 | Randomness from the process's global generator | Different | Each request carries its own seed: the same seed reads the line the same way, whatever ran before |
 | A reference recording as samples or a WAV file | Matched | |
