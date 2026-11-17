@@ -42,16 +42,17 @@ pub struct TrainAsrArgs {
     pub output: String,
 
     /// Passes over the recordings
-    #[arg(long = "epochs", default_value_t = 1)]
+    #[arg(long = "epochs", default_value_t = 2)]
     pub epochs: usize,
 
     /// Recordings a step
-    #[arg(long = "batch-size", default_value_t = 32)]
+    #[arg(long = "batch-size", default_value_t = 8)]
     pub batch_size: usize,
 
-    /// The peak learning rate, falling linearly to 0
-    #[arg(long = "learning-rate", default_value_t = 2e-5)]
-    pub learning_rate: f32,
+    /// The peak learning rate, falling linearly to 0. Default: 1e-4 with
+    /// LoRA, 5e-6 for every weight
+    #[arg(long = "learning-rate")]
+    pub learning_rate: Option<f32>,
 
     /// Steps the learning rate rises over at the start
     #[arg(long = "warmup-steps", default_value_t = 0)]
@@ -76,7 +77,7 @@ pub struct TrainAsrArgs {
 
     /// Train low-rank adapters of this rank in the language model, folded in
     /// at the end; 0 trains every weight
-    #[arg(long = "lora-r", default_value_t = 0)]
+    #[arg(long = "lora-r", default_value_t = 16)]
     pub lora_r: usize,
 
     /// The order the recordings come in

@@ -2069,7 +2069,7 @@ class TrainAsrOptions(TypedDict, total=False):
     output: str
     epochs: int
     batch_size: int
-    learning_rate: float
+    learning_rate: float | None
     warmup_steps: int
     weight_decay: float
     max_grad_norm: float
@@ -2106,11 +2106,11 @@ class TrainAsrSpec(_Spec):
     output: str
     """Output Dir. Where to write the fine-tuned model. Flag: ``--output``. Default: ``'./asr-finetuned'``."""
     epochs: int
-    """Epochs. Flag: ``--epochs``. From 1 to 1000. Default: ``1``."""
+    """Epochs. Flag: ``--epochs``. From 1 to 1000. Default: ``2``."""
     batch_size: int
-    """Batch Size. Recordings a step. Flag: ``--batch-size``. From 1 to 1024. Default: ``32``."""
-    learning_rate: float
-    """Learning Rate. The peak learning rate, falling linearly to 0. Flag: ``--learning-rate``. From 1e-09 to 0.01. Default: ``2e-05``."""
+    """Batch Size. Recordings a step. Flag: ``--batch-size``. From 1 to 1024. Default: ``8``."""
+    learning_rate: float | None
+    """Learning Rate. The peak learning rate, falling linearly to 0. Default: 1e-4 with LoRA, 5e-6 for every weight. Flag: ``--learning-rate``. From 1e-09 to 0.01. Default: ``None``."""
     warmup_steps: int
     """Warmup Steps. Steps the learning rate rises over at the start. Flag: ``--warmup-steps``. From 0 to 9.22337e+18. Default: ``0``."""
     weight_decay: float
@@ -2122,7 +2122,7 @@ class TrainAsrSpec(_Spec):
     patience: int
     """Patience. Stop once this many evaluations in a row find no lower held-out loss, keeping the best weights; 0 runs every step. Flag: ``--patience``. From 0 to 9.22337e+18. Default: ``0``."""
     lora_r: int
-    """LoRA Rank. Train low-rank adapters of this rank in the language model, folded into the weights at the end; 0 trains every weight. Flag: ``--lora-r``. From 0 to 1024. Default: ``0``."""
+    """LoRA Rank. Train low-rank adapters of this rank in the language model, folded into the weights at the end; 0 trains every weight. Flag: ``--lora-r``. From 0 to 1024. Default: ``16``."""
     seed: int
     """Seed. The order the recordings come in. Flag: ``--seed``. From 0 to 9.22337e+18. Default: ``42``."""
 

@@ -72,7 +72,7 @@ Each feature of the reference below is marked **Matched**, **Missing** (not yet 
 | Audio in a compressed format (FLAC, MP3, M4A, Opus in Ogg, AIFF, CAF) | Matched | Decoded by macOS; WebM and Vorbis, which it does not decode, are refused |
 | Audio fetched from a URL, or sent as base64 | Different | The caller fetches it; a server that fetched URLs it was handed could be pointed at the network behind it |
 | Memory held between requests | Different | The GPU buffers freed by one recording and kept for the next are bounded, as for speech: 256 MB in `pmetal serve`; twenty recordings of different lengths left 197 MB |
-| Fine-tuning | Missing | |
+| Fine-tuning | Different | `Qwen3Asr::finetune`, [`pmetal train-asr`](/cli/train-asr/): the reference script's data format and objective (the transcript's tokens after the prompt). Different on purpose: the defaults resist forgetting. At the reference's settings (every weight at 2e-5), a model taught a few hundred sentences of new names tripled its word error rate on general speech; `train-asr` trains low-rank adapters at 1e-4 by default, draws half of each batch from general recordings given `--replay-dataset`, and can stop on a held-out set (`--eval-dataset`, `--patience`), which the reference's `eval_file` only reports. With replay the word error rate stayed at the release's, the new names learned as well. The weights train in float32 |
 
 ## See Also
 

@@ -105,23 +105,28 @@ impl TranscriptData {
 }
 
 impl FinetuneOptions {
-    /// A recognizer fine-tune's settings, the reference script's: one pass,
-    /// 32 recordings a step, the learning rate falling linearly from 2e-5,
-    /// no weight decay, gradients clipped to a norm of 1.
+    /// A recognizer fine-tune's settings, chosen to learn new words without
+    /// forgetting: low-rank adapters of rank 16 at 1e-4 (falling linearly),
+    /// two passes, 8 recordings a step, half of each drawn from the replay
+    /// recordings when there are any; no weight decay, gradients clipped to a
+    /// norm of 1. A full fine-tune (`lora_rank: 0`) wants about 5e-6. The
+    /// reference script's settings (every weight at 2e-5) tripled the word
+    /// error rate on general speech of a model taught 496 sentences of new
+    /// names; these left it as it was, given general recordings to replay.
     pub fn transcription() -> Self {
         Self {
-            epochs: 1,
-            batch_size: 32,
-            learning_rate: 2e-5,
+            epochs: 2,
+            batch_size: 8,
+            learning_rate: 1e-4,
             warmup_steps: 0,
             schedule: LrSchedulerType::Linear,
             weight_decay: 0.0,
             max_grad_norm: 1.0,
             seed: 0,
-            replay_share: 0.0,
+            replay_share: 0.5,
             eval_every: 0,
             patience: 0,
-            lora_rank: 0,
+            lora_rank: 16,
         }
     }
 }

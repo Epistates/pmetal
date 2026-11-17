@@ -99,10 +99,20 @@ pub(crate) async fn run_train_asr(spec: TrainAsrSpec, ctx: RunContext) -> anyhow
         data.target_tokens()
     );
 
+    if replay.is_none() {
+        tracing::warn!(
+            "no --replay-dataset: the model will forget some of what it transcribed before \
+             (on LibriSpeech, word errors rose from 2.2% to 3.7% for LoRA at the defaults); \
+             general recordings with the model's own transcripts hold that back"
+        );
+    }
+    let learning_rate = spec
+        .learning_rate
+        .unwrap_or(if spec.lora_r > 0 { 1e-4 } else { 5e-6 });
     let options = FinetuneOptions {
         epochs: spec.epochs,
         batch_size: spec.batch_size,
-        learning_rate: spec.learning_rate,
+        learning_rate,
         warmup_steps: spec.warmup_steps,
         weight_decay: spec.weight_decay,
         max_grad_norm: spec.max_grad_norm,

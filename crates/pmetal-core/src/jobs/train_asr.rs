@@ -91,7 +91,7 @@ pub struct TrainAsrSpec {
         argv = "--epochs",
         min = 1,
         max = 1000,
-        default_int = 1
+        default_int = 2
     )]
     #[serde(default = "default_epochs")]
     pub epochs: usize,
@@ -103,7 +103,7 @@ pub struct TrainAsrSpec {
         help = "Recordings a step",
         min = 1,
         max = 1024,
-        default_int = 32
+        default_int = 8
     )]
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
@@ -112,13 +112,12 @@ pub struct TrainAsrSpec {
         label = "Learning Rate",
         group = "Optimization",
         argv = "--learning-rate",
-        help = "The peak learning rate, falling linearly to 0",
+        help = "The peak learning rate, falling linearly to 0. Default: 1e-4 with LoRA, 5e-6 for every weight",
         min = 1e-9,
-        max = 0.01,
-        default_float = 0.00002
+        max = 0.01
     )]
-    #[serde(default = "default_lr")]
-    pub learning_rate: f32,
+    #[serde(default)]
+    pub learning_rate: Option<f32>,
 
     #[job(
         label = "Warmup Steps",
@@ -180,9 +179,9 @@ pub struct TrainAsrSpec {
         help = "Train low-rank adapters of this rank in the language model, folded into the weights at the end; 0 trains every weight",
         min = 0,
         max = 1024,
-        default_int = 0
+        default_int = 16
     )]
-    #[serde(default)]
+    #[serde(default = "default_lora_r")]
     pub lora_r: usize,
 
     #[job(
@@ -208,13 +207,13 @@ impl Default for TrainAsrSpec {
             output: default_output(),
             epochs: default_epochs(),
             batch_size: default_batch_size(),
-            learning_rate: default_lr(),
+            learning_rate: None,
             warmup_steps: 0,
             weight_decay: 0.0,
             max_grad_norm: default_grad_norm(),
             eval_every: 0,
             patience: 0,
-            lora_r: 0,
+            lora_r: default_lora_r(),
             seed: default_seed(),
         }
     }
@@ -246,13 +245,13 @@ fn default_output() -> String {
     "./asr-finetuned".to_owned()
 }
 fn default_epochs() -> usize {
-    1
+    2
 }
 fn default_batch_size() -> usize {
-    32
+    8
 }
-fn default_lr() -> f32 {
-    2e-5
+fn default_lora_r() -> usize {
+    16
 }
 fn default_grad_norm() -> f32 {
     1.0
