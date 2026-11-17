@@ -337,11 +337,19 @@ fn fine_tuning_memorizes_four_transcripts() {
         weight_decay: 0.0,
         max_grad_norm: 1.0,
         seed: 0,
+        replay_share: 0.0,
+        eval_every: 0,
+        patience: 0,
+        lora_rank: 0,
     };
     let report = train(
         &mut model.weights.thinker,
         audio_token,
-        &examples,
+        crate::finetune::Examples {
+            train: &examples,
+            replay: &[],
+            held_out: &[],
+        },
         &options,
         &mut Quiet,
     )
@@ -376,4 +384,72 @@ fn a_saved_model_loads_back_as_the_same_model() {
         host(&model.prompt_logits(ids, &encoded).expect("logits")),
         host(&reloaded.prompt_logits(ids, &again).expect("logits"))
     );
+}
+
+#[test]
+fn low_rank_adapters_tune_the_language_model_and_leave_the_encoder() {
+    use pmetal_runtime::compat::ModuleParametersExt;
+    let (mut model, fx, cases) = load();
+    let features = fx.array("features");
+    let audio_token = model.config.thinker_config.audio_token_id;
+    let examples: Vec<Example> = (0..4u32)
+        .map(|n| Example {
+            features: features.add(&Array::from_f32(0.25 * n as f32)),
+            ids: cases[0]
+                .input_ids
+                .iter()
+                .copied()
+                .chain((0..5).map(|k| (n * 41 + k * 13 + 3) % 200))
+                .collect(),
+            prompt_len: cases[0].input_ids.len(),
+        })
+        .collect();
+    let before = model.weights.thinker.flatten_params();
+    let report = train(
+        &mut model.weights.thinker,
+        audio_token,
+        crate::finetune::Examples {
+            train: &examples,
+            replay: &[],
+            held_out: &[],
+        },
+        &FinetuneOptions {
+            epochs: 30,
+            batch_size: 2,
+            learning_rate: 1e-2,
+            warmup_steps: 0,
+            schedule: pmetal_core::LrSchedulerType::Constant,
+            weight_decay: 0.0,
+            max_grad_norm: 1.0,
+            seed: 0,
+            replay_share: 0.0,
+            eval_every: 0,
+            patience: 0,
+            lora_rank: 4,
+        },
+        &mut Quiet,
+    )
+    .expect("train");
+    let (first, last) = (report.losses[0], *report.losses.last().unwrap());
+    assert!(
+        last < 0.5 * first,
+        "the adapters learned nothing: {first} -> {last}"
+    );
+    let after = model.weights.thinker.flatten_params();
+    assert_eq!(after.len(), before.len(), "an adapter was left attached");
+    let changed = |key: &str| {
+        after[key]
+            .subtract(&before[key])
+            .abs()
+            .max(None)
+            .as_dtype(Dtype::Float32)
+            .item_f32()
+    };
+    for key in before.keys() {
+        if key.starts_with("audio_tower.") || key.starts_with("model.embed_tokens") {
+            assert_eq!(changed(key), 0.0, "{key} trained");
+        }
+    }
+    assert!(changed("model.layers.0.self_attn.q_proj.weight") > 0.0);
+    assert!(changed("model.layers.1.mlp.down_proj.weight") > 0.0);
 }

@@ -20,6 +20,19 @@ pub struct TrainAsrArgs {
     #[arg(short, long = "dataset")]
     pub dataset: String,
 
+    /// General recordings, as --dataset: a share of every batch is drawn from
+    /// them so the model keeps transcribing what it did
+    #[arg(long = "replay-dataset")]
+    pub replay_dataset: Option<String>,
+
+    /// The share of each batch drawn from --replay-dataset
+    #[arg(long = "replay-share", default_value_t = 0.5)]
+    pub replay_share: f32,
+
+    /// Recordings held out, as --dataset, evaluated as training goes
+    #[arg(long = "eval-dataset")]
+    pub eval_dataset: Option<String>,
+
     /// The language of the recordings that name none (English, en)
     #[arg(long = "language")]
     pub language: Option<String>,
@@ -52,6 +65,20 @@ pub struct TrainAsrArgs {
     #[arg(long = "max-grad-norm", default_value_t = 1.0)]
     pub max_grad_norm: f32,
 
+    /// Steps between evaluations on --eval-dataset; 0 for once an epoch
+    #[arg(long = "eval-every", default_value_t = 0)]
+    pub eval_every: usize,
+
+    /// Stop once this many evaluations in a row find no lower held-out loss,
+    /// keeping the best weights; 0 runs every step
+    #[arg(long = "patience", default_value_t = 0)]
+    pub patience: usize,
+
+    /// Train low-rank adapters of this rank in the language model, folded in
+    /// at the end; 0 trains every weight
+    #[arg(long = "lora-r", default_value_t = 0)]
+    pub lora_r: usize,
+
     /// The order the recordings come in
     #[arg(long = "seed", default_value_t = 42)]
     pub seed: u64,
@@ -62,6 +89,9 @@ impl From<TrainAsrArgs> for TrainAsrSpec {
         TrainAsrSpec {
             model: a.model,
             dataset: a.dataset,
+            replay_dataset: a.replay_dataset,
+            replay_share: a.replay_share,
+            eval_dataset: a.eval_dataset,
             language: a.language,
             output: a.output,
             epochs: a.epochs,
@@ -70,6 +100,9 @@ impl From<TrainAsrArgs> for TrainAsrSpec {
             warmup_steps: a.warmup_steps,
             weight_decay: a.weight_decay,
             max_grad_norm: a.max_grad_norm,
+            eval_every: a.eval_every,
+            patience: a.patience,
+            lora_r: a.lora_r,
             seed: a.seed,
         }
     }

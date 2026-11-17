@@ -107,6 +107,10 @@ impl FinetuneOptions {
             weight_decay: 0.01,
             max_grad_norm: 1.0,
             seed: 0,
+            replay_share: 0.0,
+            eval_every: 0,
+            patience: 0,
+            lora_rank: 0,
         }
     }
 }
@@ -316,9 +320,17 @@ pub(crate) fn train(
     let groups = config.talker_config.num_code_groups as usize;
     crate::finetune::train(
         talker,
-        examples,
+        crate::finetune::Examples {
+            train: examples,
+            replay: &[],
+            held_out: &[],
+        },
         options,
         callbacks,
+        // The talker's decoder and the code predictor's.
+        |name| {
+            name.starts_with("model.layers.") || name.starts_with("code_predictor.model.layers.")
+        },
         |batch| {
             // Each mean's count, known before the batch runs.
             let frames: usize = batch.iter().map(|e| e.codes.len()).sum();

@@ -26,7 +26,7 @@ mod words;
 
 pub use aligner::{Qwen3ForcedAligner, WordTiming};
 pub use config::{AudioEncoderConfig, Qwen3AsrConfig, TextConfig, ThinkerConfig, audio_tokens};
-pub use finetune::{TranscriptData, TranscriptSample};
+pub use finetune::{TranscriptData, TranscriptSample, TranscriptSets};
 pub use stream::{StreamOptions, TranscriptStream};
 
 use super::features::{LogMel, SAMPLE_RATE};

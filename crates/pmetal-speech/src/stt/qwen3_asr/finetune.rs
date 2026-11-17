@@ -66,9 +66,25 @@ impl Example {
 }
 
 /// Recordings ready to fine-tune a recognizer on.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TranscriptData {
     examples: Vec<Example>,
+}
+
+/// What a recognizer fine-tune reads: what it is to learn, what it is to keep
+/// knowing, and what it is measured on.
+#[derive(Debug, Clone, Copy)]
+pub struct TranscriptSets<'a> {
+    /// The recordings to learn from.
+    pub train: &'a TranscriptData,
+    /// General speech, drawn into every batch at
+    /// [`FinetuneOptions::replay_share`], so the model keeps transcribing what
+    /// it did: fine-tuned on 120 sentences of new names alone, a recognizer
+    /// learned the names and tripled its word error rate on general speech.
+    pub replay: Option<&'a TranscriptData>,
+    /// Held out and evaluated as training goes (with a `patience`, choosing
+    /// the weights kept); general speech here measures what is forgotten.
+    pub held_out: Option<&'a TranscriptData>,
 }
 
 impl TranscriptData {
@@ -102,6 +118,10 @@ impl FinetuneOptions {
             weight_decay: 0.0,
             max_grad_norm: 1.0,
             seed: 0,
+            replay_share: 0.0,
+            eval_every: 0,
+            patience: 0,
+            lora_rank: 0,
         }
     }
 }
@@ -177,7 +197,7 @@ impl Qwen3Asr {
     /// unquantized release loaded in float32 ([`from_dir_as`](Self::from_dir_as)).
     pub fn finetune(
         &mut self,
-        data: &TranscriptData,
+        data: TranscriptSets<'_>,
         options: &FinetuneOptions,
         callbacks: &mut dyn TrainingCallback,
     ) -> Result<FinetuneReport> {
@@ -192,10 +212,15 @@ impl Qwen3Asr {
                 self.model.dtype, options.learning_rate
             )));
         }
+        let none = TranscriptData::default();
         train(
             &mut self.model.weights.thinker,
             self.model.config.thinker_config.audio_token_id,
-            &data.examples,
+            crate::finetune::Examples {
+                train: &data.train.examples,
+                replay: &data.replay.unwrap_or(&none).examples,
+                held_out: &data.held_out.unwrap_or(&none).examples,
+            },
             options,
             callbacks,
         )
@@ -248,7 +273,7 @@ pub(crate) fn release_tensors(thinker: &Thinker, dtype: Dtype) -> BTreeMap<Strin
 pub(crate) fn train(
     thinker: &mut Thinker,
     audio_token: u32,
-    examples: &[Example],
+    examples: crate::finetune::Examples<'_, Example>,
     options: &FinetuneOptions,
     callbacks: &mut dyn TrainingCallback,
 ) -> Result<FinetuneReport> {
@@ -257,6 +282,8 @@ pub(crate) fn train(
         examples,
         options,
         callbacks,
+        // The language model's layers; the audio encoder stays as it is.
+        |name| name.starts_with("model.layers."),
         |batch| 1.0 / batch.iter().map(|e| e.target_len()).sum::<usize>().max(1) as f32,
         |thinker, example, &scale| {
             Ok(example_loss(thinker, audio_token, example)?.multiply(&Array::from_f32(scale)))

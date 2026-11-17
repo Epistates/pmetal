@@ -2062,6 +2062,9 @@ class TrainAsrOptions(TypedDict, total=False):
 
     model: str
     dataset: str
+    replay_dataset: str | None
+    replay_share: float
+    eval_dataset: str | None
     language: str | None
     output: str
     epochs: int
@@ -2070,6 +2073,9 @@ class TrainAsrOptions(TypedDict, total=False):
     warmup_steps: int
     weight_decay: float
     max_grad_norm: float
+    eval_every: int
+    patience: int
+    lora_r: int
     seed: int
 
 @final
@@ -2089,6 +2095,12 @@ class TrainAsrSpec(_Spec):
     """Transcription Model. A Qwen3-ASR release, not quantized (Qwen/Qwen3-ASR-1.7B, Qwen/Qwen3-ASR-0.6B). Flag: ``--model``. Default: ``''``."""
     dataset: str
     """Recordings. JSONL, a recording a line: audio (a path, relative to the file), text (what it says, or the model's own output: language English<asr_text>...), and optionally language and prompt. Flag: ``--dataset``. Default: ``''``."""
+    replay_dataset: str | None
+    """General Speech. JSONL of general recordings, as --dataset: a share of every batch is drawn from them so the model keeps transcribing what it did. Flag: ``--replay-dataset``. Default: ``None``."""
+    replay_share: float
+    """General Share. The share of each batch drawn from --replay-dataset. Flag: ``--replay-share``. From 0 to 0.95. Default: ``0.5``."""
+    eval_dataset: str | None
+    """Held-out Recordings. JSONL of recordings held out, as --dataset: evaluated as training goes; general speech here measures what is forgotten. Flag: ``--eval-dataset``. Default: ``None``."""
     language: str | None
     """Language. The language of the recordings that name none (English, en); left out, they teach no language, as the reference's language None. Flag: ``--language``. Default: ``None``."""
     output: str
@@ -2105,6 +2117,12 @@ class TrainAsrSpec(_Spec):
     """Weight Decay. Flag: ``--weight-decay``. From 0 to 1. Default: ``0.0``."""
     max_grad_norm: float
     """Max Grad Norm. 0 disables clipping. Flag: ``--max-grad-norm``. From 0 to 1000. Default: ``1.0``."""
+    eval_every: int
+    """Evaluate Every. Steps between evaluations on --eval-dataset; 0 for once an epoch. Flag: ``--eval-every``. From 0 to 9.22337e+18. Default: ``0``."""
+    patience: int
+    """Patience. Stop once this many evaluations in a row find no lower held-out loss, keeping the best weights; 0 runs every step. Flag: ``--patience``. From 0 to 9.22337e+18. Default: ``0``."""
+    lora_r: int
+    """LoRA Rank. Train low-rank adapters of this rank in the language model, folded into the weights at the end; 0 trains every weight. Flag: ``--lora-r``. From 0 to 1024. Default: ``0``."""
     seed: int
     """Seed. The order the recordings come in. Flag: ``--seed``. From 0 to 9.22337e+18. Default: ``42``."""
 

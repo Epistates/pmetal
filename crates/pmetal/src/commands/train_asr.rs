@@ -5,7 +5,7 @@ use anyhow::Context;
 use pmetal_core::TrainingCallback;
 use pmetal_core::jobs::TrainAsrSpec;
 use pmetal_runtime::compat::Dtype;
-use pmetal_speech::stt::TranscriptSample;
+use pmetal_speech::stt::{TranscriptSample, TranscriptSets};
 use pmetal_speech::{FinetuneOptions, Qwen3Asr};
 use pmetal_trainer::CompositeCallback;
 use serde::Deserialize;
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::RunContext;
-use super::train_tts::{Progress, dataset_lines, read_recording};
+use super::speech_training::{Progress, dataset_lines, read_recording};
 
 /// A line of the dataset, in the reference fine-tuning script's format.
 #[derive(Deserialize)]
@@ -33,28 +33,42 @@ struct Line {
 pub(crate) async fn run_train_asr(spec: TrainAsrSpec, ctx: RunContext) -> anyhow::Result<()> {
     let mut callbacks = CompositeCallback::from(ctx.callbacks);
     if ctx.emit_console_output {
-        callbacks.add(Box::new(Progress));
+        callbacks.add(Box::new(Progress {
+            unit: "transcript tokens",
+        }));
     }
     let dir = pmetal_hub::resolve_model_path(&spec.model, None, None).await?;
-    let (lines, base) = dataset_lines::<Line>(
-        Path::new(&spec.dataset),
-        "{\"audio\": PATH, \"text\": WORDS}",
-    )?;
-    let samples = lines
-        .iter()
-        .enumerate()
-        .map(|(i, line)| {
-            let wav = read_recording(&base.join(&line.audio))
-                .with_context(|| format!("--dataset line {}", i + 1))?;
-            Ok(TranscriptSample {
-                audio: wav.mono(),
-                sample_rate: wav.sample_rate,
-                text: line.text.clone(),
-                language: line.language.clone().or_else(|| spec.language.clone()),
-                context: line.prompt.clone(),
+    let read = |path: &str, flag: &str| -> anyhow::Result<Vec<TranscriptSample>> {
+        let (lines, base) =
+            dataset_lines::<Line>(Path::new(path), "{\"audio\": PATH, \"text\": WORDS}")
+                .with_context(|| format!("{flag} '{path}'"))?;
+        lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let wav = read_recording(&base.join(&line.audio))
+                    .with_context(|| format!("{flag} line {}", i + 1))?;
+                Ok(TranscriptSample {
+                    audio: wav.mono(),
+                    sample_rate: wav.sample_rate,
+                    text: line.text.clone(),
+                    language: line.language.clone().or_else(|| spec.language.clone()),
+                    context: line.prompt.clone(),
+                })
             })
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+            .collect()
+    };
+    let samples = read(&spec.dataset, "--dataset")?;
+    let replay = spec
+        .replay_dataset
+        .as_deref()
+        .map(|path| read(path, "--replay-dataset"))
+        .transpose()?;
+    let held_out = spec
+        .eval_dataset
+        .as_deref()
+        .map(|path| read(path, "--eval-dataset"))
+        .transpose()?;
 
     // Float32: at a fine-tune's learning rates a bfloat16 step rounds away.
     let mut asr = Qwen3Asr::from_dir_as(&dir, Dtype::Float32).with_context(|| {
@@ -66,6 +80,14 @@ pub(crate) async fn run_train_asr(spec: TrainAsrSpec, ctx: RunContext) -> anyhow
     let data = asr
         .prepare_transcripts(&samples)
         .context("could not prepare the recordings")?;
+    let replay = replay
+        .map(|samples| asr.prepare_transcripts(&samples))
+        .transpose()
+        .context("could not prepare the general recordings (--replay-dataset)")?;
+    let held_out = held_out
+        .map(|samples| asr.prepare_transcripts(&samples))
+        .transpose()
+        .context("could not prepare the held-out recordings (--eval-dataset)")?;
     let seconds: f64 = samples
         .iter()
         .map(|s| s.audio.len() as f64 / f64::from(s.sample_rate))
@@ -85,10 +107,22 @@ pub(crate) async fn run_train_asr(spec: TrainAsrSpec, ctx: RunContext) -> anyhow
         weight_decay: spec.weight_decay,
         max_grad_norm: spec.max_grad_norm,
         seed: spec.seed,
+        replay_share: spec.replay_share,
+        eval_every: spec.eval_every,
+        patience: spec.patience,
+        lora_rank: spec.lora_r,
         ..FinetuneOptions::transcription()
     };
     let start = Instant::now();
-    let report = asr.finetune(&data, &options, &mut callbacks)?;
+    let sets = TranscriptSets {
+        train: &data,
+        replay: replay.as_ref(),
+        held_out: held_out.as_ref(),
+    };
+    let report = asr.finetune(sets, &options, &mut callbacks)?;
+    if let Some(kept) = report.kept_step {
+        tracing::info!("kept the weights of step {kept}, where the held-out loss was lowest");
+    }
     let output = PathBuf::from(&spec.output);
     asr.save(&dir, &output)
         .with_context(|| format!("--output: could not write '{}'", output.display()))?;
