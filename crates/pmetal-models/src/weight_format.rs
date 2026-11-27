@@ -36,9 +36,10 @@ pub enum WeightFormatError {
     /// MLX IO error.
     #[error("MLX IO error: {0}")]
     MlxIo(#[from] pmetal_runtime::compat::IoError),
-    /// JSON error.
+    /// A config that did not parse as JSON. The parser's error is the
+    /// error's `source()`; its type is not part of this API.
     #[error("JSON error: {0}")]
-    Json(#[from] serde_json::Error),
+    Json(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl From<pmetal_gguf::config::GgufConfigError> for WeightFormatError {
@@ -1033,7 +1034,7 @@ pub fn gemma4_config_from_path(
         "hidden_activation": "gelu_pytorch_tanh",
         "num_kv_shared_layers": arch.shared_kv_layers.unwrap_or(0),
     });
-    Ok(serde_json::from_value(config)?)
+    serde_json::from_value(config).map_err(|e| WeightFormatError::Json(Box::new(e)))
 }
 
 /// Get the detected model architecture from a GGUF file.
@@ -1051,6 +1052,18 @@ pub fn get_gguf_architecture(path: impl AsRef<Path>) -> Result<Option<String>, W
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_json_failure_is_the_source() {
+        use std::error::Error as _;
+
+        let cause = serde_json::from_str::<u32>("{").unwrap_err();
+        let message = cause.to_string();
+        let error = WeightFormatError::Json(Box::new(cause));
+        let source = error.source().expect("the parser's error is the source");
+        assert!(source.downcast_ref::<serde_json::Error>().is_some());
+        assert_eq!(error.to_string(), format!("JSON error: {message}"));
+    }
 
     #[test]
     fn test_gguf_to_hf_name_embeddings() {

@@ -61,9 +61,10 @@ pub enum DistillError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
-    /// Serialization error.
+    /// JSON that could not be read or written. The serializer's error is the
+    /// error's `source()`; its type is not part of this API.
     #[error("Serialization error: {0}")]
-    Serde(#[from] serde_json::Error),
+    Serde(#[source] Box<dyn std::error::Error + Send + Sync>),
 
     /// A distillation config that is not valid YAML. The parser's error is
     /// the error's `source()`; its type is not part of this API.
@@ -87,6 +88,13 @@ pub enum DistillError {
     /// Generic error for miscellaneous failures.
     #[error("{0}")]
     Other(String),
+}
+
+impl DistillError {
+    /// JSON that could not be read or written.
+    pub(crate) fn json(e: serde_json::Error) -> Self {
+        Self::Serde(Box::new(e))
+    }
 }
 
 /// Result type for distillation operations.
@@ -136,5 +144,18 @@ mod tests {
         let source = error.source().expect("the decoder's error is the source");
         assert!(source.downcast_ref::<bitcode::Error>().is_some());
         assert_eq!(error.to_string(), format!("Bitcode error: {message}"));
+    }
+
+    #[test]
+    fn a_json_failure_is_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("metadata.json"), "not json").unwrap();
+        let Err(error) = crate::LogitCache::load(dir.path()) else {
+            panic!("a cache with unreadable metadata loaded");
+        };
+        assert!(matches!(error, DistillError::Serde(_)), "{error:?}");
+        let source = error.source().expect("the parser's error is the source");
+        assert!(source.downcast_ref::<serde_json::Error>().is_some());
+        assert_eq!(error.to_string(), format!("Serialization error: {source}"));
     }
 }

@@ -108,7 +108,7 @@ impl LogitCache {
         let metadata_path = cache_dir.join("metadata.json");
         let metadata = if metadata_path.exists() {
             let file = File::open(&metadata_path)?;
-            serde_json::from_reader(file)?
+            serde_json::from_reader(file).map_err(DistillError::json)?
         } else {
             CacheMetadata::default()
         };
@@ -134,7 +134,7 @@ impl LogitCache {
         }
 
         let file = File::open(&metadata_path)?;
-        let metadata: CacheMetadata = serde_json::from_reader(file)?;
+        let metadata: CacheMetadata = serde_json::from_reader(file).map_err(DistillError::json)?;
 
         let compression = match metadata.compression.as_str() {
             "none" => CompressionMethod::None,
@@ -304,7 +304,7 @@ impl LogitCache {
     pub fn save_metadata(&self) -> Result<()> {
         let metadata_path = self.cache_dir.join("metadata.json");
         let file = File::create(&metadata_path)?;
-        serde_json::to_writer_pretty(file, &self.metadata)?;
+        serde_json::to_writer_pretty(file, &self.metadata).map_err(DistillError::json)?;
         Ok(())
     }
 

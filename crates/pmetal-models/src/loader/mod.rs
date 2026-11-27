@@ -61,8 +61,10 @@ pub enum LoadError {
         expected: Vec<i32>,
         actual: Vec<i32>,
     },
+    /// A JSON file of the checkpoint did not parse. The parser's error is the
+    /// error's `source()`; its type is not part of this API.
     #[error("JSON error: {0}")]
-    Json(#[from] serde_json::Error),
+    Json(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("MLX error: {0}")]
     Mlx(String),
     #[error("MLX IO error: {0}")]
@@ -99,6 +101,13 @@ impl From<pmetal_core::safetensors_index::IndexError> for LoadError {
 impl From<pmetal_runtime::compat::Exception> for LoadError {
     fn from(e: pmetal_runtime::compat::Exception) -> Self {
         Self::Mlx(e.to_string())
+    }
+}
+
+impl LoadError {
+    /// A JSON file of the checkpoint that did not parse.
+    pub(crate) fn json(e: serde_json::Error) -> Self {
+        Self::Json(Box::new(e))
     }
 }
 
@@ -813,5 +822,21 @@ mod tests {
         .to_string();
         assert!(err.contains("`gptq`"), "{err}");
         assert!(err.contains("qweight"), "{err}");
+    }
+
+    #[test]
+    fn a_json_failure_is_the_source() {
+        use std::error::Error as _;
+
+        let direct = LoadError::json(serde_json::from_str::<u32>("{").unwrap_err());
+        let from_index: LoadError = pmetal_core::safetensors_index::ShardIndex::parse(b"not json")
+            .unwrap_err()
+            .into();
+        for error in [direct, from_index] {
+            assert!(matches!(error, LoadError::Json(_)), "{error}");
+            let source = error.source().expect("the parser's error is the source");
+            assert!(source.downcast_ref::<serde_json::Error>().is_some());
+            assert_eq!(error.to_string(), format!("JSON error: {source}"));
+        }
     }
 }

@@ -380,7 +380,8 @@ fn patch_output_config(
         apply(nested);
     }
     apply(root);
-    crate::loader::write_atomic(&path, serde_json::to_string_pretty(&config)?.as_bytes())
+    let text = serde_json::to_string_pretty(&config).map_err(MergeError::json)?;
+    crate::loader::write_atomic(&path, text.as_bytes())
 }
 
 /// Resize `num_hidden_layers` and remap the per-layer lists

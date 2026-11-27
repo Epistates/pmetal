@@ -50,9 +50,10 @@ pub enum MergeError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
-    /// Serialization error.
+    /// JSON that could not be read or written. The serializer's error is the
+    /// error's `source()`; its type is not part of this API.
     #[error("Serialization error: {0}")]
-    Serde(#[from] serde_json::Error),
+    Serde(#[source] Box<dyn std::error::Error + Send + Sync>),
 
     /// A merge config that is not valid YAML. The parser's error is the
     /// error's `source()`; its type is not part of this API.
@@ -112,6 +113,13 @@ impl From<pmetal_hub::safetensors_index::IndexError> for MergeError {
     }
 }
 
+impl MergeError {
+    /// JSON that could not be read or written.
+    pub(crate) fn json(e: serde_json::Error) -> Self {
+        Self::Serde(Box::new(e))
+    }
+}
+
 /// Result type for merge operations.
 pub type Result<T> = std::result::Result<T, MergeError>;
 
@@ -147,5 +155,19 @@ mod tests {
         let source = error.source().expect("the parser's error is the source");
         assert!(source.downcast_ref::<serde_saphyr::Error>().is_some());
         assert_eq!(error.to_string(), format!("YAML error: {source}"));
+    }
+
+    #[test]
+    fn a_json_failure_is_the_source() {
+        let direct = MergeError::json(serde_json::from_str::<u32>("{").unwrap_err());
+        let from_index = MergeError::from(
+            pmetal_hub::safetensors_index::ShardIndex::parse(b"not json").unwrap_err(),
+        );
+        for error in [direct, from_index] {
+            assert!(matches!(error, MergeError::Serde(_)), "{error:?}");
+            let source = error.source().expect("the parser's error is the source");
+            assert!(source.downcast_ref::<serde_json::Error>().is_some());
+            assert_eq!(error.to_string(), format!("Serialization error: {source}"));
+        }
     }
 }
