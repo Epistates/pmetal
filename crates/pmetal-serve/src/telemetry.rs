@@ -257,7 +257,7 @@ impl Telemetry {
         );
         registry.register(
             "pmetal_generation_tokens_per_second",
-            "Completion tokens per second of each generation",
+            "Completion tokens over each generation's whole time, the prompt included",
             tokens_per_second.clone(),
         );
         registry.register(
