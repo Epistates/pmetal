@@ -3,7 +3,7 @@ use std::path::Path;
 use anyhow::Context;
 use pmetal_core::jobs::InferSpec;
 use pmetal_models::{
-    DynamicModel,
+    DynamicModel, StopReason,
     architectures::{Qwen3NextForwardProfile, Qwen3NextLayerProfile},
 };
 use pmetal_runtime::compat::{Array, Exception};
@@ -794,7 +794,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             times.generating.as_secs_f64(),
         ),
     }
-    if output.stopped_by_token {
+    if output.stop_reason == StopReason::StopToken {
         say!("Stopped by: EOS token");
     } else {
         say!("Stopped by: max length");
@@ -830,7 +830,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             text: &collected.borrow(),
             prompt_tokens: input_ids.len(),
             generated_tokens: output.num_generated,
-            stopped_by_token: output.stopped_by_token,
+            stopped_by_token: output.stop_reason == StopReason::StopToken,
             times: &times,
             decode_tokens_per_second: decode_rate,
             speculative_acceptance: output

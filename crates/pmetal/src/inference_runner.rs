@@ -28,9 +28,10 @@ pub use pmetal_models::cache_policy::{
 use pmetal_models::dispatcher::DynamicModel;
 use pmetal_models::generation::GenerationConfig;
 use pmetal_models::{
-    Gemma4MtpConfig, GenerationOutput, Qwen3NextMtpConfig, generate_cached_async_streaming,
-    generate_gemma4_mtp_streaming, generate_qwen3_native_mtp_streaming,
-    generate_qwen3_next_mtp_streaming, validate_gemma4_mtp_pair, validate_qwen3_next_mtp_pair,
+    Gemma4MtpConfig, GenerationOutput, Qwen3NextMtpConfig, StopReason,
+    generate_cached_async_streaming, generate_gemma4_mtp_streaming,
+    generate_qwen3_native_mtp_streaming, generate_qwen3_next_mtp_streaming,
+    validate_gemma4_mtp_pair, validate_qwen3_next_mtp_pair,
 };
 use pmetal_runtime::compat::{Array, Dtype, Exception, ModuleParameters as _};
 
@@ -1212,11 +1213,17 @@ impl InferenceGenState {
             if ended_on_stop {
                 token_ids.pop();
             }
+            let stop_reason = if output.stopped_by_token || ended_on_stop {
+                StopReason::StopToken
+            } else if output.stopped_by_length {
+                StopReason::Length
+            } else {
+                StopReason::Interrupted
+            };
             let mut generated = GenerationOutput::new(
                 token_ids,
                 output.num_generated - usize::from(ended_on_stop),
-                output.stopped_by_token || ended_on_stop,
-                output.stopped_by_length && !ended_on_stop,
+                stop_reason,
             );
             generated.decode_metrics = output.decode_metrics;
             generated.load_time = output.load_time;

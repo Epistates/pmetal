@@ -20,7 +20,9 @@ use pmetal_models::generation::GenerationConfig;
 use pmetal_models::model_thread::{Background, ModelThread, ModelThreadStartError};
 use pmetal_models::speculator::Speculator;
 pub use pmetal_models::speculator::SpeculatorSpec;
-use pmetal_models::{GenerationOutput, generate_cached_ane_streaming, is_ane_inference_compatible};
+use pmetal_models::{
+    GenerationOutput, StopReason, generate_cached_ane_streaming, is_ane_inference_compatible,
+};
 use pmetal_runtime::compat::{Array, Dtype, ModuleParameters as _};
 use pmetal_runtime::decode::DecodeSampler;
 use std::path::{Path, PathBuf};
@@ -1722,7 +1724,7 @@ impl InferenceEngine {
     }
 
     fn finish_reason(output: &GenerationOutput) -> String {
-        if output.stopped_by_token {
+        if output.stop_reason == StopReason::StopToken {
             "stop".to_string()
         } else {
             "length".to_string()
@@ -2936,7 +2938,7 @@ mod tests {
 
     /// `len` tokens that the length limit ended.
     fn token_output(len: usize) -> GenerationOutput {
-        GenerationOutput::new(vec![0; len], len, false, true)
+        GenerationOutput::new(vec![0; len], len, StopReason::Length)
     }
 
     /// An ANE generation that fails after some tokens ends in an error: the

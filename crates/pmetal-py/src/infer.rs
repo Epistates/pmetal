@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use pmetal_core::jobs::InferSpec;
 use pmetal_lib::inference_runner::{InferenceRunner, InferenceRunnerConfig};
+use pmetal_models::StopReason;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -263,8 +264,8 @@ fn run(py: Python<'_>, spec: &InferSpec) -> PyResult<PyInferResult> {
     Ok(PyInferResult {
         text,
         num_generated: output.num_generated,
-        stopped_by_token: output.stopped_by_token,
-        stopped_by_length: output.stopped_by_length,
+        stopped_by_token: output.stop_reason == StopReason::StopToken,
+        stopped_by_length: output.stop_reason == StopReason::Length,
         generation_seconds: elapsed.as_secs_f64(),
         speculative,
     })

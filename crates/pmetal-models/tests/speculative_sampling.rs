@@ -15,7 +15,7 @@
 //!   runs matches the exact one, and does not match the draft's.
 //! * A seeded run is reproducible.
 
-use pmetal_models::generation::{GenerationConfig, GenerationOutput};
+use pmetal_models::generation::{GenerationConfig, GenerationOutput, StopReason};
 use pmetal_models::mtp::{MtpDrafter, MtpTarget, generate_mtp_streaming};
 use pmetal_runtime::compat::{Array, Exception};
 use serial_test::serial;
@@ -206,10 +206,7 @@ fn a_stop_token_ends_a_speculative_run_and_is_not_emitted() {
         );
         assert_eq!(out.num_generated, first, "budget {budget}");
         assert_eq!(seen, made[..first], "budget {budget}: streamed tokens");
-        assert!(
-            out.stopped_by_token && !out.stopped_by_length,
-            "budget {budget}"
-        );
+        assert_eq!(out.stop_reason, StopReason::StopToken, "budget {budget}");
     }
 }
 
