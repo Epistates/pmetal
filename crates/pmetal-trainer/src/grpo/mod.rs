@@ -1401,18 +1401,16 @@ impl GrpoTrainer {
         }
 
         if !self.callbacks.is_empty() {
-            let metrics = pmetal_core::StepMetrics {
-                step: self.step,
-                epoch: self.epoch,
-                total_epochs: self.training_config.num_epochs,
-                total_steps,
-                loss: stats.loss as f64,
-                lr: lr as f64,
-                tok_sec: 0.0, // GRPO doesn't track tokens the same way
-                total_ms: step_ms,
-                tokens: 0,
-                ..Default::default()
-            };
+            // GRPO doesn't track tokens the same way, so `tok_sec` and
+            // `tokens` stay 0.
+            let mut metrics = pmetal_core::StepMetrics::default();
+            metrics.step = self.step;
+            metrics.epoch = self.epoch;
+            metrics.total_epochs = self.training_config.num_epochs;
+            metrics.total_steps = total_steps;
+            metrics.loss = stats.loss as f64;
+            metrics.lr = lr as f64;
+            metrics.total_ms = step_ms;
             for cb in &mut self.callbacks {
                 cb.on_step_end_with_metrics(&metrics);
             }

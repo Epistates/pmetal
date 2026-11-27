@@ -7,6 +7,7 @@ pub type Result<T> = std::result::Result<T, PMetalError>;
 
 /// Main error type for PMetal operations.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum PMetalError {
     /// Model loading errors.
     #[error("Failed to load model: {0}")]

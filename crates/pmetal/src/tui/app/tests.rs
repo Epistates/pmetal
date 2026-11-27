@@ -981,11 +981,10 @@ fn armed(dir: &Path) -> (App, mpsc::Receiver<AppMsg>) {
         );
     }
     app.jobs.next_row();
-    app.dashboard.push_step(pmetal_core::StepMetrics {
-        step: 1,
-        loss: 1.0,
-        ..Default::default()
-    });
+    let mut step = pmetal_core::StepMetrics::default();
+    step.step = 1;
+    step.loss = 1.0;
+    app.dashboard.push_step(step);
     app.inference.model_id = Some("org/a".into());
     app.inference.add_user_message("hi");
     (app, rx)

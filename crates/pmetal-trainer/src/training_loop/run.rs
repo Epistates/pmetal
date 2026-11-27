@@ -521,19 +521,17 @@ impl TrainingLoop {
             );
 
             if !self.callbacks.is_empty() {
-                let step_metrics = pmetal_core::StepMetrics {
-                    step: self.step,
-                    epoch: self.epoch,
-                    total_epochs: self.config.training.num_epochs,
-                    total_steps: total_micro_batches,
-                    loss: self.running_loss,
-                    lr: stats.learning_rate as f64,
-                    tok_sec: interval.tok_sec,
-                    total_ms: interval.total_ms / interval.steps as f64,
-                    tokens: interval.tokens,
-                    grad_norm: stats.grad_norm.map(|n| n as f64),
-                    ..Default::default()
-                };
+                let mut step_metrics = pmetal_core::StepMetrics::default();
+                step_metrics.step = self.step;
+                step_metrics.epoch = self.epoch;
+                step_metrics.total_epochs = self.config.training.num_epochs;
+                step_metrics.total_steps = total_micro_batches;
+                step_metrics.loss = self.running_loss;
+                step_metrics.lr = stats.learning_rate as f64;
+                step_metrics.tok_sec = interval.tok_sec;
+                step_metrics.total_ms = interval.total_ms / interval.steps as f64;
+                step_metrics.tokens = interval.tokens;
+                step_metrics.grad_norm = stats.grad_norm.map(|n| n as f64);
                 for cb in &mut self.callbacks {
                     cb.on_step_end_with_metrics(&step_metrics);
                 }

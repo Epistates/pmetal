@@ -30,6 +30,7 @@ pub(crate) mod lenient_f64 {
 /// Data type for tensors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Dtype {
     /// 32-bit floating point.
     Float32,
@@ -68,6 +69,7 @@ impl Dtype {
 /// Quantization scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Quantization {
     /// No quantization (full precision).
     #[default]
@@ -113,6 +115,7 @@ pub enum Quantization {
 /// Evaluation metrics.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
+#[non_exhaustive]
 pub struct EvalMetrics {
     /// Loss value.
     #[serde(deserialize_with = "lenient_f64::deserialize")]
@@ -133,6 +136,7 @@ pub struct EvalMetrics {
 /// Algorithm-specific trainers can extend this with additional fields.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
+#[non_exhaustive]
 pub struct TrainingState {
     /// Current global step.
     pub step: usize,
@@ -196,6 +200,7 @@ impl TrainingState {
 /// dashboards and JSONL loggers with complete training telemetry.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
+#[non_exhaustive]
 pub struct StepMetrics {
     /// Step number.
     pub step: usize,
@@ -252,6 +257,7 @@ pub struct StepMetrics {
 
 /// Checkpoint metadata for saving/loading training state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CheckpointMetadata {
     /// Training state at checkpoint.
     pub state: TrainingState,

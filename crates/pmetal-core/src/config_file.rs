@@ -38,6 +38,7 @@ pub struct FullTrainingConfig {
 
 /// A config file read and checked, with what the loader changed on the way.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct LoadedConfig {
     /// The sections, validated.
     pub config: FullTrainingConfig,

@@ -82,6 +82,7 @@ pub fn index_topk(config: &Value) -> Option<u64> {
 
 /// A family pmetal declines, and why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UnsupportedFamily {
     /// The family as people name it.
     pub family: &'static str,

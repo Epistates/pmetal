@@ -22,6 +22,7 @@ pub const TRAINING_INFO_FILE: &str = "training_info.json";
 /// What a run started from, and when.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[non_exhaustive]
 pub struct TrainingInfo {
     /// The model the run started from, as it was named (a Hub id or a path).
     #[serde(skip_serializing_if = "Option::is_none")]

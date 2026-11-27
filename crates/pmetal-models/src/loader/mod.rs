@@ -89,6 +89,8 @@ impl From<pmetal_core::safetensors_index::IndexError> for LoadError {
                 format!("Shard filename contains path traversal: {shard}"),
             )),
             IndexError::Malformed(what) => Self::SafeTensors(what),
+            // An index problem this loader has no variant for keeps its message.
+            other => Self::SafeTensors(other.to_string()),
         }
     }
 }

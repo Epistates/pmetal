@@ -522,20 +522,18 @@ pub fn plain_step_metrics(
     elapsed: std::time::Duration,
 ) -> StepMetrics {
     let secs = elapsed.as_secs_f64();
-    StepMetrics {
-        step,
-        epoch: 0,
-        total_epochs: 1,
-        total_steps,
-        loss,
-        lr,
-        tok_sec: if secs > 0.0 {
-            tokens as f64 / secs
-        } else {
-            0.0
-        },
-        total_ms: secs * 1000.0,
-        tokens,
-        ..Default::default()
-    }
+    let mut metrics = StepMetrics::default();
+    metrics.step = step;
+    metrics.total_epochs = 1;
+    metrics.total_steps = total_steps;
+    metrics.loss = loss;
+    metrics.lr = lr;
+    metrics.tok_sec = if secs > 0.0 {
+        tokens as f64 / secs
+    } else {
+        0.0
+    };
+    metrics.total_ms = secs * 1000.0;
+    metrics.tokens = tokens;
+    metrics
 }

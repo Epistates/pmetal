@@ -30,6 +30,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Identifies the high-level pmetal job type producing an event stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum JobKind {
     /// Supervised fine-tuning / LoRA / QLoRA.
     Train,
@@ -89,6 +90,7 @@ pub enum JobKind {
 /// jobs (quantization calibration, merge shard writes, etc.).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Phase {
     /// Resolving the model identifier (lookup or download).
     ResolvingModel,
@@ -209,6 +211,7 @@ pub enum MetricPayload {
 
 /// One bench-trial measurement.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct BenchTrialMetrics {
     /// Trial identifier (e.g. `"prefill_1024"`).
     pub label: String,
@@ -227,6 +230,7 @@ pub struct BenchTrialMetrics {
 
 /// One serve-request observation.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ServeRequestMetrics {
     /// HTTP route (e.g. `/v1/chat/completions`).
     pub route: String,
@@ -245,6 +249,7 @@ pub struct ServeRequestMetrics {
 
 /// Discrete progress update (e.g. one of N tensors quantized).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Progress {
     /// Current count.
     pub current: u64,
@@ -272,6 +277,7 @@ pub enum LogLevel {
 
 /// Summary attached to [`JobEvent::Completed`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CompletionSummary {
     /// Final loss for training-like jobs.
     pub final_loss: Option<f64>,
@@ -309,6 +315,7 @@ fn now_unix() -> u64 {
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum JobEvent {
     /// Job started.
     Started {
@@ -422,6 +429,22 @@ impl JobEvent {
             | Self::Cancelled { job_id, .. } => job_id,
         }
     }
+
+    /// Give the event to another job identifier, as a runner does with the
+    /// events a child process wrote under its own.
+    pub fn set_job_id(&mut self, id: impl Into<String>) {
+        match self {
+            Self::Started { job_id, .. }
+            | Self::Phase { job_id, .. }
+            | Self::Metric { job_id, .. }
+            | Self::Token { job_id, .. }
+            | Self::Log { job_id, .. }
+            | Self::Progress { job_id, .. }
+            | Self::Completed { job_id, .. }
+            | Self::Failed { job_id, .. }
+            | Self::Cancelled { job_id, .. } => *job_id = id.into(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -434,6 +457,7 @@ impl JobEvent {
 /// state the same way. Replaces all per-tab `*Status` enums.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum JobStatus<R = ()> {
     /// Job has not started.
     #[default]

@@ -75,7 +75,7 @@ pub fn parse_record(line: &str, job_id: &str) -> Option<JobEvent> {
         return None;
     }
     if let Ok(mut event) = pmetal_core::events::parse_event(line) {
-        set_job_id(&mut event, job_id);
+        event.set_job_id(job_id);
         return Some(event);
     }
     let value: serde_json::Value = serde_json::from_str(line).ok()?;
@@ -98,20 +98,6 @@ pub fn parse_record(line: &str, job_id: &str) -> Option<JobEvent> {
         job_id: job_id.to_string(),
         payload: MetricPayload::Step(step),
     })
-}
-
-fn set_job_id(event: &mut JobEvent, id: &str) {
-    match event {
-        JobEvent::Started { job_id, .. }
-        | JobEvent::Phase { job_id, .. }
-        | JobEvent::Metric { job_id, .. }
-        | JobEvent::Token { job_id, .. }
-        | JobEvent::Log { job_id, .. }
-        | JobEvent::Progress { job_id, .. }
-        | JobEvent::Completed { job_id, .. }
-        | JobEvent::Failed { job_id, .. }
-        | JobEvent::Cancelled { job_id, .. } => *job_id = id.to_string(),
-    }
 }
 
 #[cfg(test)]

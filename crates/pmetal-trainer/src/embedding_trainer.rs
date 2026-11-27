@@ -513,17 +513,15 @@ impl EmbeddingTrainer {
                     );
                 }
                 let elapsed = started.elapsed().as_secs_f64();
-                let metrics = pmetal_core::StepMetrics {
-                    step: self.step,
-                    epoch,
-                    total_epochs: epochs,
-                    total_steps,
-                    loss: loss_val as f64,
-                    lr: lr as f64,
-                    total_ms: elapsed * 1000.0,
-                    grad_norm: grad_norm.map(f64::from),
-                    ..Default::default()
-                };
+                let mut metrics = pmetal_core::StepMetrics::default();
+                metrics.step = self.step;
+                metrics.epoch = epoch;
+                metrics.total_epochs = epochs;
+                metrics.total_steps = total_steps;
+                metrics.loss = loss_val as f64;
+                metrics.lr = lr as f64;
+                metrics.total_ms = elapsed * 1000.0;
+                metrics.grad_norm = grad_norm.map(f64::from);
                 for cb in &mut self.callbacks {
                     cb.on_step_end_with_metrics(&metrics);
                 }
@@ -591,10 +589,8 @@ impl EmbeddingTrainer {
     }
 
     fn fire_epoch_end(&mut self, epoch: usize, avg_loss: f32) {
-        let metrics = EvalMetrics {
-            loss: avg_loss as f64,
-            ..Default::default()
-        };
+        let mut metrics = EvalMetrics::default();
+        metrics.loss = avg_loss as f64;
         for cb in &mut self.callbacks {
             cb.on_epoch_end(epoch, &metrics);
         }

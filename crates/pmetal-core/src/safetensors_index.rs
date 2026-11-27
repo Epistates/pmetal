@@ -49,6 +49,7 @@ pub fn dtype_bits(dtype: &str) -> Option<u64> {
 
 /// Why an index could not be read or written.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum IndexError {
     /// The file could not be read, or written.
     #[error("{}: {source}", path.display())]

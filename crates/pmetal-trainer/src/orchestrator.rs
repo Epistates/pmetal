@@ -562,13 +562,11 @@ pub async fn run_training(
             (false, true) => "dora",
             (true, true) => "qdora",
         };
-        TrainingInfo {
-            base_model_path: Some(model_path.display().to_string()),
-            dataset: Some(full_config.dataset.dataset_id.clone()),
-            method: Some(method.to_string()),
-            ..TrainingInfo::starting(full_config.model.model_id.clone())
-        }
-        .write_or_warn(record_dir);
+        let mut info = TrainingInfo::starting(full_config.model.model_id.clone());
+        info.base_model_path = Some(model_path.display().to_string());
+        info.dataset = Some(full_config.dataset.dataset_id.clone());
+        info.method = Some(method.to_string());
+        info.write_or_warn(record_dir);
     }
 
     // -----------------------------------------------------------------------
@@ -971,18 +969,14 @@ pub async fn run_training(
 
     // Finalize metrics callback
     if let Some(ref mut callback) = metrics_callback {
-        let mut custom = std::collections::HashMap::new();
-        custom.insert("total_tokens".to_string(), total_tokens as f64);
-        custom.insert("total_steps".to_string(), final_step as f64);
-        callback.on_epoch_end(
-            full_config.training.num_epochs.saturating_sub(1),
-            &pmetal_core::EvalMetrics {
-                loss: final_loss,
-                perplexity: final_loss.exp(),
-                accuracy: None,
-                custom,
-            },
-        );
+        let mut eval = pmetal_core::EvalMetrics::default();
+        eval.loss = final_loss;
+        eval.perplexity = final_loss.exp();
+        eval.custom
+            .insert("total_tokens".to_string(), total_tokens as f64);
+        eval.custom
+            .insert("total_steps".to_string(), final_step as f64);
+        callback.on_epoch_end(full_config.training.num_epochs.saturating_sub(1), &eval);
         callback.on_train_end();
         if let Some(ref path) = metrics_path_resolved {
             tracing::info!("Metrics saved to {:?}", path);

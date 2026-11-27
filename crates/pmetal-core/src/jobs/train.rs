@@ -807,6 +807,7 @@ impl TrainSpec {
 
 /// A section of the training config file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FileSection {
     /// `training:`.
     Training,

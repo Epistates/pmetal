@@ -835,12 +835,11 @@ impl TrainingLoop {
             None
         };
 
-        Ok(EvalMetrics {
-            loss: avg_loss,
-            perplexity,
-            accuracy,
-            custom: std::collections::HashMap::new(),
-        })
+        let mut metrics = EvalMetrics::default();
+        metrics.loss = avg_loss;
+        metrics.perplexity = perplexity;
+        metrics.accuracy = accuracy;
+        Ok(metrics)
     }
 
     /// Compute token-level accuracy.

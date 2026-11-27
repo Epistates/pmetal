@@ -103,6 +103,8 @@ impl From<pmetal_hub::safetensors_index::IndexError> for MergeError {
                 Self::InvalidConfig(format!("shard filename '{shard}' contains path traversal"))
             }
             IndexError::Malformed(what) => Self::ModelLoad(what),
+            // An index problem this crate has no variant for keeps its message.
+            other => Self::ModelLoad(other.to_string()),
         }
     }
 }

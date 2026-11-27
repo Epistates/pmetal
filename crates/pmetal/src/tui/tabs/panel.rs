@@ -354,14 +354,13 @@ mod tests {
         assert!(
             matches!(&p.run, RunState::Running { phase: Some(p), .. } if p == "Loading model…")
         );
+        let mut step = StepMetrics::default();
+        step.step = 5;
+        step.total_steps = 50;
+        step.loss = 1.5;
         p.apply(&EventKind::Job(JobEvent::Metric {
             job_id: "j".into(),
-            payload: MetricPayload::Step(StepMetrics {
-                step: 5,
-                total_steps: 50,
-                loss: 1.5,
-                ..StepMetrics::default()
-            }),
+            payload: MetricPayload::Step(step),
         }));
         assert_eq!(p.metrics.last_step, Some(5));
         assert_eq!(p.metrics.total_steps, Some(50));

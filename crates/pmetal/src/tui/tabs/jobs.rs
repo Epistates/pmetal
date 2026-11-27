@@ -653,16 +653,15 @@ mod tests {
                 text: "loading weights".into(),
             }),
         );
+        let mut step = pmetal_core::StepMetrics::default();
+        step.step = 7;
+        step.total_steps = 70;
+        step.loss = 1.5;
         tab.apply(
             "j1",
             &EventKind::Job(pmetal_core::events::JobEvent::Metric {
                 job_id: "j1".into(),
-                payload: pmetal_core::events::MetricPayload::Step(pmetal_core::StepMetrics {
-                    step: 7,
-                    total_steps: 70,
-                    loss: 1.5,
-                    ..Default::default()
-                }),
+                payload: pmetal_core::events::MetricPayload::Step(step),
             }),
         );
         let text = screen(&mut tab, 140, 36);

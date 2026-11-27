@@ -194,27 +194,23 @@ impl AneTrainingLoop {
 
             let timings = &self.trainer.last_timings;
             let tok_sec = self.state.tokens_processed as f64 / self.state.elapsed_secs.max(0.001);
-            let metrics = StepMetrics {
-                step: batch_idx,
-                epoch: 0,
-                total_epochs: 1,
-                total_steps: max_steps,
-                loss: loss as f64,
-                lr: f64::from(lr),
-                tok_sec,
-                ane_fwd_ms: timings.ane_fwd_us as f64 / 1000.0,
-                ane_bwd_ms: timings.ane_bwd_us as f64 / 1000.0,
-                rmsnorm_ms: timings.rmsnorm_us as f64 / 1000.0,
-                cblas_ms: timings.cblas_dw_us as f64 / 1000.0,
-                adam_ms: timings.adam_us as f64 / 1000.0,
-                total_ms: timings.total_us as f64 / 1000.0,
-                tokens: batch.len() * seq_len,
-                grad_norm: None,
-                io_staging_ms: timings.io_write_us as f64 / 1000.0
-                    + timings.io_read_us as f64 / 1000.0,
-                optimizer_ms: timings.adam_us as f64 / 1000.0,
-                ..Default::default()
-            };
+            let mut metrics = StepMetrics::default();
+            metrics.step = batch_idx;
+            metrics.total_epochs = 1;
+            metrics.total_steps = max_steps;
+            metrics.loss = loss as f64;
+            metrics.lr = f64::from(lr);
+            metrics.tok_sec = tok_sec;
+            metrics.ane_fwd_ms = timings.ane_fwd_us as f64 / 1000.0;
+            metrics.ane_bwd_ms = timings.ane_bwd_us as f64 / 1000.0;
+            metrics.rmsnorm_ms = timings.rmsnorm_us as f64 / 1000.0;
+            metrics.cblas_ms = timings.cblas_dw_us as f64 / 1000.0;
+            metrics.adam_ms = timings.adam_us as f64 / 1000.0;
+            metrics.total_ms = timings.total_us as f64 / 1000.0;
+            metrics.tokens = batch.len() * seq_len;
+            metrics.io_staging_ms =
+                timings.io_write_us as f64 / 1000.0 + timings.io_read_us as f64 / 1000.0;
+            metrics.optimizer_ms = timings.adam_us as f64 / 1000.0;
             for cb in &mut self.callbacks {
                 cb.on_step_end_with_metrics(&metrics);
             }
@@ -231,12 +227,9 @@ impl AneTrainingLoop {
             }
         }
 
-        let metrics = EvalMetrics {
-            loss: self.state.loss,
-            perplexity: self.state.loss.exp(),
-            accuracy: None,
-            custom: Default::default(),
-        };
+        let mut metrics = EvalMetrics::default();
+        metrics.loss = self.state.loss;
+        metrics.perplexity = self.state.loss.exp();
         for cb in &mut self.callbacks {
             cb.on_epoch_end(0, &metrics);
             cb.on_train_end();

@@ -172,13 +172,11 @@ pub async fn run_grpo_job(
     tracing::info!("Resolving model: {}", model_id);
     let model_path = crate::orchestrator::resolve_model_path(model_id).await?;
     // What the run started from, left beside its results for the adapter list.
-    pmetal_core::TrainingInfo {
-        base_model_path: Some(model_path.display().to_string()),
-        dataset: Some(dataset_path.to_string()),
-        method: Some("grpo".to_string()),
-        ..pmetal_core::TrainingInfo::starting(model_id)
-    }
-    .write_or_warn(std::path::Path::new(output_dir));
+    let mut info = pmetal_core::TrainingInfo::starting(model_id);
+    info.base_model_path = Some(model_path.display().to_string());
+    info.dataset = Some(dataset_path.to_string());
+    info.method = Some("grpo".to_string());
+    info.write_or_warn(std::path::Path::new(output_dir));
 
     // 2. Load Tokenizer (with config-aware special token resolution)
     tracing::info!("Loading tokenizer...");
