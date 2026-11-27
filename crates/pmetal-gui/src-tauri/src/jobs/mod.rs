@@ -399,13 +399,13 @@ impl JobHub {
                 Some(*exit_code),
             ),
             ProcessStatus::Stopped => (State::Stopped, None, None),
-            // A state the supervisor adds: still going, or an end this app
-            // shows as a failure that names it.
+            // A state a newer pmetal adds: still going, or an end this app
+            // shows as a failure that names it, so updating is the fix.
             other if other.is_active() => (State::Running, None, None),
             other => (
                 State::Failed,
                 Some(format!(
-                    "The job ended as `{}`, which this app does not know.",
+                    "The job ended with a status this version of pmetal doesn't recognise ({}).",
                     other.state()
                 )),
                 None,
