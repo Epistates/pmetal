@@ -41,9 +41,10 @@ pub enum MergeError {
     #[error("MLX error: {0}")]
     Mlx(#[from] pmetal_runtime::compat::Exception),
 
-    /// Safetensors error.
+    /// A safetensors file could not be read or written. The cause is the
+    /// error's `source()`; its type is not part of this API.
     #[error("Safetensors error: {0}")]
-    Safetensors(#[from] safetensors::SafeTensorError),
+    Safetensors(#[source] Box<dyn std::error::Error + Send + Sync>),
 
     /// I/O error.
     #[error("I/O error: {0}")]
@@ -112,3 +113,27 @@ impl From<pmetal_hub::safetensors_index::IndexError> for MergeError {
 
 /// Result type for merge operations.
 pub type Result<T> = std::result::Result<T, MergeError>;
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+
+    use super::MergeError;
+
+    #[test]
+    fn a_safetensors_failure_is_the_source() {
+        let Err(cause) = safetensors::SafeTensors::deserialize(b"not a safetensors file") else {
+            panic!("the bytes parsed as a safetensors file");
+        };
+        let message = cause.to_string();
+        let error = MergeError::Safetensors(Box::new(cause));
+        let source = error.source().expect("the safetensors error is the source");
+        assert!(
+            source
+                .downcast_ref::<safetensors::SafeTensorError>()
+                .is_some()
+        );
+        assert_eq!(source.to_string(), message);
+        assert_eq!(error.to_string(), format!("Safetensors error: {message}"));
+    }
+}
