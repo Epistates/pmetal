@@ -1,4 +1,5 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ParsedAssistantResponse {
     pub thinking: Option<String>,
     pub response: String,
