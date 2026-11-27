@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 
 /// Why a configuration could not be read from a GGUF file.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum GgufConfigError {
     /// The file has no `general.architecture`.
     #[error("the file has no general.architecture")]

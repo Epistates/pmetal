@@ -31,6 +31,7 @@ pub mod token_type {
 /// carry `merges` and usually no `scores`; SentencePiece checkpoints (`llama`)
 /// carry `scores` and no `merges`.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct GgufTokenizerData {
     /// GGUF tokenizer model (`tokenizer.ggml.model`): `"llama"` (SPM), `"gpt2"` (BPE), `"bert"`, …
     pub model: String,

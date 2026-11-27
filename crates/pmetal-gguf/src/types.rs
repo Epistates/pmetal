@@ -13,6 +13,7 @@ pub const GGUF_DEFAULT_ALIGNMENT: u32 = 32;
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
+#[non_exhaustive]
 pub enum GgmlType {
     /// 32-bit float
     F32 = 0,
@@ -406,6 +407,7 @@ impl MetadataValue {
 
 /// Information about a tensor in the GGUF file.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TensorInfo {
     /// Name of the tensor (max 64 bytes).
     pub name: String,
@@ -421,6 +423,7 @@ pub struct TensorInfo {
 
 /// Error type for tensor size calculations.
 #[derive(Debug, Clone, thiserror::Error)]
+#[non_exhaustive]
 pub enum TensorSizeError {
     /// Integer overflow in element count calculation.
     #[error("Integer overflow calculating tensor element count")]
@@ -632,6 +635,7 @@ pub mod tensors {
 /// File type enumeration for quantized models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
+#[non_exhaustive]
 pub enum FileType {
     /// All F32
     AllF32 = 0,

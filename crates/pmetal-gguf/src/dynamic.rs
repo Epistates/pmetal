@@ -197,6 +197,7 @@ impl Importance<'_> {
 
 /// Calibrated quantization result for a single tensor.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CalibratedTensor {
     /// Selected quantization type.
     pub quant_type: GgmlType,
@@ -215,6 +216,7 @@ pub type CalibrationMap = HashMap<String, CalibratedTensor>;
 
 /// Summary of KL-calibrated quantization decisions.
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct CalibrationSummary {
     /// Total tensors calibrated.
     pub total_tensors: usize,
@@ -232,6 +234,7 @@ pub struct CalibrationSummary {
 
 /// Computed importance thresholds for dynamic quantization.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ImportanceThresholds {
     /// Global threshold: layers with importance above this get high precision.
     pub high_precision_threshold: f32,
@@ -771,6 +774,7 @@ fn bits_per_element(dtype: GgmlType) -> f64 {
 
 /// Summary of quantization decisions for debugging.
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct QuantizationSummary {
     /// Layers that always get highest precision.
     pub critical_layers: Vec<String>,
