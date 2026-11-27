@@ -9,6 +9,7 @@ use serde::Serialize;
 /// Training metrics extracted from a job's output.
 #[derive(Debug, Clone, Default, Serialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct JobMetrics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_step: Option<u64>,

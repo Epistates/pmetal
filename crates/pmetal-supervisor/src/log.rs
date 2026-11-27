@@ -109,6 +109,7 @@ impl LogBuffer {
 /// A page of a job's output.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct LogPage {
     /// The lines, oldest first; stderr lines are prefixed `[stderr] `.
     pub lines: Vec<String>,

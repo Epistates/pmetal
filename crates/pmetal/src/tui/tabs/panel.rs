@@ -154,7 +154,6 @@ impl JobPanel {
     /// Fold a job event into the panel.
     pub fn apply(&mut self, kind: &EventKind) -> Applied {
         match kind {
-            EventKind::Started | EventKind::Delta(_) => {}
             EventKind::Output(line) => {
                 self.log.push(
                     line.text.clone(),
@@ -191,12 +190,15 @@ impl JobPanel {
                     ProcessStatus::Failed { error, .. } => {
                         self.run = RunState::Failed(error.clone());
                     }
-                    ProcessStatus::Stopped | ProcessStatus::Running | ProcessStatus::Stopping => {
+                    // Stopped, or any other way a job can end: not a success.
+                    _ => {
                         self.run = RunState::Stopped;
                     }
                 }
                 return Applied::Ended { success: false };
             }
+            // Its start, streamed text, and any event the panel does not show.
+            _ => {}
         }
         Applied::Nothing
     }

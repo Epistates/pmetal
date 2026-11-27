@@ -351,9 +351,11 @@ async fn follow(
                 error
             });
         }
-        ProcessStatus::Running | ProcessStatus::Stopping => {
-            return Err("The chat did not end.".to_string());
-        }
+        // Running or stopping, or a state the supervisor adds that has not
+        // ended the job either.
+        other if other.is_active() => return Err("The chat did not end.".to_string()),
+        // An end this app has no case for yet: said, not taken for an answer.
+        other => return Err(format!("The chat ended as `{}`.", other.state())),
     };
     let (thinking, answer) = split_reasoning(&text);
     let (thinking, answer) = (

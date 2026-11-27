@@ -57,6 +57,7 @@ impl Default for Limits {
 
 /// What can go wrong asking the supervisor for something.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// No job has this id (it was never started, or it was forgotten).
     #[error("job not found: {0}")]
@@ -90,6 +91,7 @@ pub enum Error {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(tag = "state", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ProcessStatus {
     /// Alive.
     Running,
@@ -116,11 +118,24 @@ impl ProcessStatus {
     pub fn is_active(&self) -> bool {
         matches!(self, Self::Running | Self::Stopping)
     }
+
+    /// The state's name as it is serialized: `running`, `stopping`,
+    /// `completed`, `failed` or `stopped`.
+    pub fn state(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Stopping => "stopping",
+            Self::Completed { .. } => "completed",
+            Self::Failed { .. } => "failed",
+            Self::Stopped => "stopped",
+        }
+    }
 }
 
 /// Serializable summary of a job (without internal handles).
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct JobSummary {
     /// The job's id.
     pub id: JobId,
@@ -176,6 +191,7 @@ pub struct JobRequest {
 
 /// Something that happened to a job.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Event {
     /// The job it happened to.
     pub job: JobId,
@@ -185,6 +201,7 @@ pub struct Event {
 
 /// What happened to a job.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum EventKind {
     /// The process started.
     Started,
@@ -202,6 +219,7 @@ pub enum EventKind {
 
 /// Steps the job reported, for a reader that joined late or fell behind.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct StepPage {
     /// Steps after the position asked for, oldest first.
     pub steps: Vec<StepMetrics>,
@@ -786,5 +804,27 @@ async fn tail_records(job: Arc<Job>, file: PathBuf, done: Arc<AtomicBool>) {
             return;
         }
         tokio::time::sleep(TAIL_POLL).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProcessStatus;
+
+    #[test]
+    fn a_state_is_named_as_it_is_serialized() {
+        for status in [
+            ProcessStatus::Running,
+            ProcessStatus::Stopping,
+            ProcessStatus::Completed { exit_code: 0 },
+            ProcessStatus::Failed {
+                exit_code: 1,
+                error: "boom".into(),
+            },
+            ProcessStatus::Stopped,
+        ] {
+            let json = serde_json::to_value(&status).unwrap();
+            assert_eq!(json["state"], status.state(), "{status:?}");
+        }
     }
 }

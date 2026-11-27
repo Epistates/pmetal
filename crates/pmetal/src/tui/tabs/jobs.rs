@@ -45,6 +45,9 @@ impl LiveJob {
             ProcessStatus::Completed { .. } => "Done",
             ProcessStatus::Failed { .. } => "Failed",
             ProcessStatus::Stopped => "Stopped",
+            // A state this table has no word for yet: whether it is still going.
+            _ if self.status.is_active() => "Running",
+            _ => "Ended",
         }
     }
 
@@ -54,6 +57,8 @@ impl LiveJob {
             ProcessStatus::Completed { .. } => THEME.status_success,
             ProcessStatus::Failed { .. } => THEME.status_error,
             ProcessStatus::Stopped => THEME.status_idle,
+            _ if self.status.is_active() => THEME.status_running,
+            _ => THEME.status_idle,
         }
     }
 }
@@ -157,7 +162,8 @@ impl JobsTab {
                 job.took = Some(job.started.elapsed());
                 job.phase = None;
             }
-            EventKind::Started | EventKind::Delta(_) => {}
+            // Its start, streamed text, and any event the row does not show.
+            _ => {}
         }
     }
 
