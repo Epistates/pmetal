@@ -224,3 +224,67 @@ fn the_native_engine_reports_the_load_it_does_while_generating() {
     assert!(output.load_time > Duration::ZERO);
     assert!(runner.load_time() > Duration::ZERO);
 }
+
+/// A stop token ends the reply without being part of it, on either engine:
+/// the run counts the tokens it showed and says the stop token ended it,
+/// also when the stop token comes in the last slot the length allows.
+#[test]
+fn a_stop_token_ends_the_reply_without_being_counted() {
+    let report = |model: &Path, engine: Engine, max_tokens: usize| -> Value {
+        let max_tokens = max_tokens.to_string();
+        // Sampled, with a seed whose first eight tokens are eight characters
+        // (",,bymtka"): the tiny model's greedy reply is one character over
+        // and over, and some draws are `<unk>`, which shows as nothing. The
+        // draws come from MLX's random generator: if an MLX upgrade changes
+        // them so that the reply no longer fits, the checks on the reply
+        // below fail and show it.
+        let ask = [
+            "--prompt",
+            "the cat",
+            "--temperature",
+            "1",
+            "--seed",
+            "2",
+            "--json",
+        ];
+        let output = infer(
+            model,
+            engine,
+            &[&ask[..], &["--max-tokens", &max_tokens]].concat(),
+        );
+        let (stdout, stderr) = succeeded(engine, &output);
+        serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("{engine:?} engine: {e}:\n{stdout}\n{stderr}"))
+    };
+    for engine in [Engine::Shared, Engine::Native] {
+        let (_dir, model) = workspace();
+        // The tiny model's reply, one character per token.
+        let reply = report(&model, engine, 8);
+        assert_eq!(reply["stopped_by"], "length", "{engine:?} engine: {reply}");
+        let text: Vec<char> = reply["text"].as_str().unwrap().chars().collect();
+        assert_eq!(
+            reply["generated_tokens"],
+            text.len(),
+            "{engine:?} engine: {reply}"
+        );
+        // The token of its first character that is not also an earlier one
+        // becomes a stop token, so the reply ends before that character.
+        let at = (1..text.len())
+            .find(|&i| !text[..i].contains(&text[i]))
+            .unwrap_or_else(|| panic!("{engine:?} engine: no new character in {text:?}"));
+        let path = model.join("generation_config.json");
+        let mut config: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        config["eos_token_id"] = serde_json::json!([1, tiny_model::vocab()[&text[at].to_string()]]);
+        std::fs::write(&path, config.to_string()).unwrap();
+        let shown: String = text[..at].iter().collect();
+        // With room for more tokens, and with the stop token in the last slot.
+        for max_tokens in [8, at + 1] {
+            let stopped = report(&model, engine, max_tokens);
+            let context = format!("{engine:?} engine, --max-tokens {max_tokens}: {stopped}");
+            assert_eq!(stopped["text"], shown.as_str(), "{context}");
+            assert_eq!(stopped["generated_tokens"], at, "{context}");
+            assert_eq!(stopped["stopped_by"], "eos", "{context}");
+        }
+    }
+}

@@ -1408,6 +1408,11 @@ pub fn prime_generation<Weights, Cache>(
 
 /// Continue generation from an already-primed async sample, drawing every
 /// token with `sampler` (the one that drew `current_y`).
+///
+/// `on_token` sees each token as it is drawn and returns `false` to stop
+/// after it. The tokens returned are all those `on_token` saw, the one it
+/// stopped on included: a caller that refuses a token it does not want in
+/// its output, such as a stop token, takes it off the end.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_from_primed_sample<Weights, Cache>(
     tag: &str,

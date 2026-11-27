@@ -1200,11 +1200,23 @@ impl InferenceGenState {
             .map_err(Exception::custom)?;
 
             self.last_decode_metrics = output.decode_metrics;
+            // A stop token ends the reply without being part of it. The
+            // engine keeps the token its callback stopped on, so the one
+            // `forward_native_token` refused comes off here: the last token
+            // is a stop token only when one ended the run.
+            let mut token_ids = output.token_ids;
+            let ended_on_stop = output.num_generated > 0
+                && token_ids
+                    .last()
+                    .is_some_and(|token| stop_tokens.contains(token));
+            if ended_on_stop {
+                token_ids.pop();
+            }
             let mut generated = GenerationOutput::new(
-                output.token_ids,
-                output.num_generated,
-                output.stopped_by_token,
-                output.stopped_by_length,
+                token_ids,
+                output.num_generated - usize::from(ended_on_stop),
+                output.stopped_by_token || ended_on_stop,
+                output.stopped_by_length && !ended_on_stop,
             );
             generated.decode_metrics = output.decode_metrics;
             generated.load_time = output.load_time;
@@ -1367,6 +1379,11 @@ where
     }
 }
 
+/// The native engines' token callback: `token` goes on to `on_token` unless
+/// it is one of `stop_tokens`, which stops the run before the caller sees
+/// it. The engine's loop keeps the token its callback stopped on, as the
+/// shared model's does (a `false` stops the run after that token), so the
+/// runner takes a stop token off the output afterwards.
 fn forward_native_token<F>(stop_tokens: &[u32], on_token: &mut F, token: u32) -> bool
 where
     F: FnMut(u32) -> bool,

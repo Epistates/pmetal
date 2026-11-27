@@ -584,9 +584,11 @@ mod tests {
 /// Output produced by a native generation run. Fields may be added.
 #[non_exhaustive]
 pub struct NativeGenerationOutput {
-    /// All token IDs: prompt + generated.
+    /// All token IDs: prompt + generated, the token `on_token` stopped the
+    /// run on included (a stop token too: the caller takes it off).
     pub token_ids: Vec<u32>,
-    /// Number of tokens generated (excludes prompt).
+    /// Number of tokens generated (excludes prompt), counted as `token_ids`
+    /// has them.
     pub num_generated: usize,
     /// True when generation stopped because `on_token` returned `false`
     /// (i.e. an EOS or stop token was hit).
