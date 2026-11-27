@@ -1464,8 +1464,10 @@ fn decode_from_primed_sample<Weights, Cache>(
     let mut step_times = Vec::new();
 
     for step in 0..max_tokens {
+        // A step runs from here to its token's readback, which waits for the
+        // GPU, and leaves out `on_token`, so a slow consumer does not count.
+        let t_step = now();
         let next_y = if step + 1 < max_tokens {
-            let t_step = now();
             let next_input = current_y.reshape(&[1, 1]);
             let next_logits = forward_step(weights, &next_input, cache);
             let next_logits_2d = next_logits.squeeze(1);
@@ -1475,7 +1477,6 @@ fn decode_from_primed_sample<Weights, Cache>(
 
             trace_decode_graph(tag, step, &next_logits_2d, &next_y);
             next_y.async_eval_ref();
-            step_times.push(now().duration_since(t_step));
             Some(next_y)
         } else {
             None
@@ -1485,6 +1486,7 @@ fn decode_from_primed_sample<Weights, Cache>(
             current_y.eval();
         }
         let token_val = read(&current_y);
+        step_times.push(now().duration_since(t_step));
 
         tokens.push(token_val);
         if !on_token(token_val) {
@@ -1549,6 +1551,62 @@ mod tests {
         let m = DecodeMetrics::from_step_times(&ms(&[5, 3])).unwrap();
         assert_eq!(m.measured_steps, 1);
         assert!((m.avg_step_ms - 3.0).abs() < 1e-9);
+    }
+
+    /// A decode step runs from the start of its iteration, through queueing
+    /// the next forward, to its token's readback, and leaves the callback out,
+    /// as the shared engine's steps do. The wait for the GPU happens in the
+    /// readback, so a step timed only to the queueing leaves it out.
+    #[test]
+    fn a_decode_step_is_timed_through_its_tokens_readback() {
+        use std::cell::{Cell, RefCell};
+        use std::time::{Duration, Instant};
+
+        // A clock that moves only as the loop's parts say they take time.
+        let start = Instant::now();
+        let elapsed = Cell::new(Duration::ZERO);
+        let events = RefCell::new(Vec::new());
+        let happen = |event: &'static str, takes_ms: u64| {
+            events.borrow_mut().push(event);
+            elapsed.set(elapsed.get() + Duration::from_millis(takes_ms));
+        };
+        let (tokens, metrics) = decode_from_primed_sample(
+            "TEST",
+            &(),
+            &mut (),
+            InlineArray::from_i32(2).reshape(&[1]),
+            4,
+            DecodeSampler::new(SamplingParams::new(0.0), &[]),
+            true,
+            |_| {
+                happen("token", 5);
+                true
+            },
+            |_, _, _| {
+                happen("forward", 0);
+                // Logits whose argmax is token 2.
+                InlineArray::from_f32_slice(&[0.0, 1.0, 3.0, 2.0], &[1, 1, 4])
+            },
+            || {
+                happen("clock", 0);
+                start + elapsed.get()
+            },
+            |y| {
+                happen("read", 10);
+                y.item_u32()
+            },
+        );
+        assert_eq!(tokens, [2, 2, 2, 2]);
+        let queueing = ["clock", "forward", "read", "clock", "token"];
+        let last = ["clock", "read", "clock", "token"];
+        let want: Vec<&str> = queueing.repeat(3).into_iter().chain(last).collect();
+        assert_eq!(*events.borrow(), want);
+        // Four steps of 10 ms each, the readback's, without the callback's
+        // 5 ms; the first is the warm-up.
+        let m = metrics.unwrap();
+        assert_eq!(m.measured_steps, 3);
+        assert!((m.avg_step_ms - 10.0).abs() < 1e-9, "avg {}", m.avg_step_ms);
+        assert!((m.p50_step_ms - 10.0).abs() < 1e-9, "p50 {}", m.p50_step_ms);
     }
 
     /// n tokens span n - 1 intervals from the first to the last.
