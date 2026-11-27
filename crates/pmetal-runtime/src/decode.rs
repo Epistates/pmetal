@@ -67,40 +67,36 @@ pub struct DecodeMetrics {
 
 impl DecodeMetrics {
     /// The metrics of a decode whose steps took `step_times`, in the order
-    /// they ran; `None` without any.
+    /// they ran. The first step is the warm-up (it also takes up the
+    /// prefill's fall-out and the first kernels' compilation) and is left
+    /// out, whatever its time; `None` unless a step follows it.
     pub fn from_step_times(step_times: &[std::time::Duration]) -> Option<Self> {
-        let mut step_times: Vec<f64> = step_times
-            .iter()
-            .map(|t| t.as_secs_f64() * 1000.0)
-            .collect();
-        if step_times.is_empty() {
-            return None;
-        }
-        step_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        // Skip warmup steps: 10 for long runs, proportionally fewer for short ones.
-        let skip = step_times.len().min(10);
-        let measured = &step_times[skip..];
-        if measured.is_empty() {
-            // Fewer steps than the skip window — use all of them.
-            let avg = step_times.iter().sum::<f64>() / step_times.len() as f64;
-            let p50 = step_times[step_times.len() / 2];
-            Some(DecodeMetrics {
-                tok_per_sec: 1000.0 / avg,
-                avg_step_ms: avg,
-                p50_step_ms: p50,
-                measured_steps: step_times.len(),
-            })
-        } else {
-            let avg = measured.iter().sum::<f64>() / measured.len() as f64;
-            let p50 = step_times[step_times.len() / 2];
-            Some(DecodeMetrics {
-                tok_per_sec: 1000.0 / avg,
-                avg_step_ms: avg,
-                p50_step_ms: p50,
-                measured_steps: measured.len(),
-            })
-        }
+        let measured = step_times.get(1..).filter(|steps| !steps.is_empty())?;
+        let total: std::time::Duration = measured.iter().sum();
+        let mut sorted = measured.to_vec();
+        sorted.sort_unstable();
+        let ms = |t: std::time::Duration| t.as_secs_f64() * 1000.0;
+        Some(Self {
+            tok_per_sec: if total.is_zero() {
+                0.0
+            } else {
+                measured.len() as f64 / total.as_secs_f64()
+            },
+            avg_step_ms: ms(total) / measured.len() as f64,
+            p50_step_ms: ms(sorted[sorted.len() / 2]),
+            measured_steps: measured.len(),
+        })
     }
+}
+
+/// The decode rate of a generation of `tokens` tokens whose first and last
+/// came `first_to_last` apart, in tokens per second: n tokens span n - 1
+/// intervals, so `(n - 1) / first_to_last` (the inverse of the time per
+/// output token vLLM and llama.cpp report). `None` below two tokens, or when
+/// no time passed between them.
+pub fn decode_rate(tokens: usize, first_to_last: std::time::Duration) -> Option<f64> {
+    (tokens >= 2 && !first_to_last.is_zero())
+        .then(|| (tokens - 1) as f64 / first_to_last.as_secs_f64())
 }
 
 /// Convert token ids (a prompt, or tokens to feed or verify) to the `[1, T]`
@@ -1482,6 +1478,52 @@ pub fn generate_from_primed_sample<Weights, Cache>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ms(steps: &[u64]) -> Vec<std::time::Duration> {
+        steps
+            .iter()
+            .map(|&m| std::time::Duration::from_millis(m))
+            .collect()
+    }
+
+    /// The first step is the warm-up in the order the steps ran, however fast
+    /// the steps after it are: ten fast steps that come first are measured,
+    /// not dropped as if they were the warm-up.
+    #[test]
+    fn decode_metrics_leave_out_the_first_step_in_time_order() {
+        let mut steps = vec![40];
+        steps.extend([2; 10]);
+        steps.extend([10; 10]);
+        let m = DecodeMetrics::from_step_times(&ms(&steps)).unwrap();
+        assert_eq!(m.measured_steps, 20);
+        assert!((m.avg_step_ms - 6.0).abs() < 1e-9, "avg {}", m.avg_step_ms);
+        assert!(
+            (m.tok_per_sec - 1000.0 / 6.0).abs() < 1e-9,
+            "rate {}",
+            m.tok_per_sec
+        );
+        assert!((m.p50_step_ms - 10.0).abs() < 1e-9, "p50 {}", m.p50_step_ms);
+    }
+
+    #[test]
+    fn decode_metrics_need_a_step_after_the_warm_up() {
+        assert!(DecodeMetrics::from_step_times(&[]).is_none());
+        assert!(DecodeMetrics::from_step_times(&ms(&[5])).is_none());
+        let m = DecodeMetrics::from_step_times(&ms(&[5, 3])).unwrap();
+        assert_eq!(m.measured_steps, 1);
+        assert!((m.avg_step_ms - 3.0).abs() < 1e-9);
+    }
+
+    /// n tokens span n - 1 intervals from the first to the last.
+    #[test]
+    fn the_decode_rate_counts_the_intervals_between_tokens() {
+        let secs = std::time::Duration::from_secs;
+        assert_eq!(decode_rate(0, secs(1)), None);
+        assert_eq!(decode_rate(1, secs(1)), None);
+        assert_eq!(decode_rate(2, std::time::Duration::ZERO), None);
+        assert_eq!(decode_rate(5, secs(2)), Some(2.0));
+        assert_eq!(decode_rate(101, secs(4)), Some(25.0));
+    }
 
     #[test]
     fn scalar_like_matches_reference_dtype() {

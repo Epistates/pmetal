@@ -1024,40 +1024,13 @@ where
         all_tokens,
         prompt_len,
         ended,
-        build_decode_metrics(&step_ns),
+        pmetal_runtime::decode::DecodeMetrics::from_step_times(
+            &step_ns
+                .iter()
+                .map(|&ns| Duration::from_nanos(ns as u64))
+                .collect::<Vec<_>>(),
+        ),
     ))
-}
-
-/// Compute a [`DecodeMetrics`] summary from raw per-step latencies (ns).
-///
-/// Drops the first step as warmup (it covers prefill fall-out / JIT caches)
-/// and returns `None` if fewer than 2 usable samples are available. The
-/// shape is identical to `pmetal_runtime::decode::DecodeMetrics` so the CLI
-/// summary print path works for both the native and dynamic-model routes.
-fn build_decode_metrics(step_ns: &[u128]) -> Option<pmetal_runtime::decode::DecodeMetrics> {
-    // n=0 is warmup (includes prefill fall-out / JIT caches).
-    let body = step_ns.get(1..)?;
-    if body.is_empty() {
-        return None;
-    }
-    let measured_steps = body.len();
-    let total_ns: u128 = body.iter().sum();
-    let avg_step_ms = (total_ns as f64 / measured_steps as f64) / 1_000_000.0;
-    let mut sorted: Vec<u128> = body.to_vec();
-    sorted.sort_unstable();
-    let p50_ns = sorted[measured_steps / 2];
-    let p50_step_ms = (p50_ns as f64) / 1_000_000.0;
-    let tok_per_sec = if total_ns > 0 {
-        measured_steps as f64 / (total_ns as f64 / 1_000_000_000.0)
-    } else {
-        0.0
-    };
-    Some(pmetal_runtime::decode::DecodeMetrics {
-        tok_per_sec,
-        avg_step_ms,
-        p50_step_ms,
-        measured_steps,
-    })
 }
 
 // ============================================================================
