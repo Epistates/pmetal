@@ -304,6 +304,17 @@ mod tests {
         assert_eq!(stats.tokens, 42);
         // The measured decode rate, not tokens over wall time.
         assert_eq!(stats.tokens_per_second, 310.0);
+        // The decode line without step timings, as an engine that measures
+        // none prints it.
+        let stream = read_in_pieces(
+            &output(
+                "Generating...",
+                "x",
+                "Generated 30 tokens in 2.00s\nDecode: 14 tok/s\n",
+            ),
+            9,
+        );
+        assert_eq!(stream.stats().tokens_per_second, 14.0);
         // Without the decode line the rate is worked out from the time shown.
         let stream = read_in_pieces(
             &output("Generating...", "x", "Generated 30 tokens in 2.00s\n"),

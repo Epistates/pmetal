@@ -682,6 +682,9 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     // below and say how long that took (`GenerationOutput::load_time`), which
     // `RunTimes` takes out of the time to the first token.
     let mut first_token_at: Option<std::time::Instant> = None;
+    // The last token the run emitted: with the first, the span the decode
+    // rate is measured over.
+    let mut last_token_at: Option<std::time::Instant> = None;
 
     let output = {
         // ANE branch: separate engine with its own weight loading and KV cache
@@ -723,10 +726,12 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
                 &gen_config,
                 ane_max_seq_len,
                 |token_id| {
-                    first_token_at.get_or_insert_with(std::time::Instant::now);
+                    let now = std::time::Instant::now();
+                    first_token_at.get_or_insert(now);
                     if gen_config.stop_tokens.contains(&token_id) {
                         return true;
                     }
+                    last_token_at = Some(now);
                     let delta = formatter.push_token(tokenizer, token_id);
                     emit(&delta);
                     !interrupted.load(std::sync::atomic::Ordering::Relaxed)
@@ -748,7 +753,9 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             let mut formatter =
                 pmetal_data::stream_format::StreamFormatter::new(tokenizer, show_thinking);
             runner.state.generate_streaming(|token_id| {
-                first_token_at.get_or_insert_with(std::time::Instant::now);
+                let now = std::time::Instant::now();
+                first_token_at.get_or_insert(now);
+                last_token_at = Some(now);
                 let delta = formatter.push_token(tokenizer, token_id);
                 emit(&delta);
                 !interrupted.load(std::sync::atomic::Ordering::Relaxed)
@@ -760,8 +767,12 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
         output.load_time,
         start,
         first_token_at,
+        last_token_at,
         std::time::Instant::now(),
     );
+    let decode_rate = times
+        .first_to_last_token
+        .and_then(|span| pmetal_runtime::decode::decode_rate(output.num_generated, span));
 
     // The streamed text ends without a newline, and the statistics follow.
     if !json {
@@ -788,31 +799,18 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     } else {
         say!("Stopped by: max length");
     }
-    if let Some(m) = runner.state.last_decode_metrics {
-        let chip = if let Ok(ctx) = pmetal_metal::context::MetalContext::global() {
+    let chip = pmetal_metal::context::MetalContext::global()
+        .map(|ctx| {
             let name = &ctx.properties().name;
             name.strip_prefix("Apple ").unwrap_or(name).to_string()
-        } else {
-            String::new()
-        };
-        if chip.is_empty() {
-            say!(
-                "Decode: {:.0} tok/s (avg={:.2}ms p50={:.2}ms over {} steps)",
-                m.tok_per_sec,
-                m.avg_step_ms,
-                m.p50_step_ms,
-                m.measured_steps,
-            );
-        } else {
-            say!(
-                "Decode: {:.0} tok/s (avg={:.2}ms p50={:.2}ms over {} steps) [{}]",
-                m.tok_per_sec,
-                m.avg_step_ms,
-                m.p50_step_ms,
-                m.measured_steps,
-                chip,
-            );
-        }
+        })
+        .unwrap_or_default();
+    if let Some(line) = decode_line(
+        decode_rate,
+        runner.state.last_decode_metrics.as_ref(),
+        &chip,
+    ) {
+        say!("{line}");
     }
     if let Some(m) = output.speculative_metrics.as_ref() {
         say!(
@@ -834,7 +832,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             generated_tokens: output.num_generated,
             stopped_by_token: output.stopped_by_token,
             times: &times,
-            decode_tokens_per_second: runner.state.last_decode_metrics.map(|m| m.tok_per_sec),
+            decode_tokens_per_second: decode_rate,
             speculative_acceptance: output
                 .speculative_metrics
                 .as_ref()
@@ -878,18 +876,23 @@ struct RunTimes {
     /// From the first token to the last (with no token, the generation's
     /// whole time, the load aside).
     generating: std::time::Duration,
+    /// From the first token to the last emitted one, the span the decode
+    /// rate is measured over; `None` when no token came.
+    first_to_last_token: Option<std::time::Duration>,
 }
 
 impl RunTimes {
     /// The times of a generation that started at `start`, produced its first
-    /// token at `first_token_at` and ended at `end`, of a model whose
-    /// preparation spent `prepared_load` loading it and whose engine then
-    /// spent `generation_load` of the generation loading its weights.
+    /// token at `first_token_at` and its last at `last_token_at`, and ended
+    /// at `end`, of a model whose preparation spent `prepared_load` loading
+    /// it and whose engine then spent `generation_load` of the generation
+    /// loading its weights.
     fn measure(
         prepared_load: std::time::Duration,
         generation_load: std::time::Duration,
         start: std::time::Instant,
         first_token_at: Option<std::time::Instant>,
+        last_token_at: Option<std::time::Instant>,
         end: std::time::Instant,
     ) -> Self {
         Self {
@@ -900,8 +903,34 @@ impl RunTimes {
                 Some(first) => end.duration_since(first),
                 None => end.duration_since(start).saturating_sub(generation_load),
             },
+            first_to_last_token: first_token_at
+                .zip(last_token_at)
+                .map(|(first, last)| last.saturating_duration_since(first)),
         }
     }
+}
+
+/// The footer's decode line, `Decode: 58 tok/s (avg=17.12ms p50=17.04ms over
+/// 94 steps) [M4 Max]`: the decode rate, then the engine's step timings
+/// when it measured them, then the chip. The desktop app and the terminal
+/// UI read the rate from it (`pmetal_data::infer_stream`). `None` without a
+/// rate, which takes two tokens.
+fn decode_line(
+    rate: Option<f64>,
+    steps: Option<&pmetal_runtime::decode::DecodeMetrics>,
+    chip: &str,
+) -> Option<String> {
+    let mut line = format!("Decode: {:.0} tok/s", rate?);
+    if let Some(m) = steps {
+        line.push_str(&format!(
+            " (avg={:.2}ms p50={:.2}ms over {} steps)",
+            m.avg_step_ms, m.p50_step_ms, m.measured_steps
+        ));
+    }
+    if !chip.is_empty() {
+        line.push_str(&format!(" [{chip}]"));
+    }
+    Some(line)
 }
 
 /// What a finished generation reports in `--json`.
@@ -958,6 +987,7 @@ mod tests {
             model_load: Duration::from_millis(20_250),
             first_token: Some(Duration::from_secs(1)),
             generating: Duration::from_millis(1_500),
+            first_to_last_token: Some(Duration::from_millis(1_400)),
         };
         let mut facts = InferenceFacts {
             model: "m",
@@ -994,26 +1024,72 @@ mod tests {
 
         // A native engine: 0.3 s of preparation, 20 s of loading its weights
         // inside generation, the first token 0.8 s after that.
-        let native = RunTimes::measure(ms(300), ms(20_000), start, Some(at(20_800)), at(23_000));
+        let native = RunTimes::measure(
+            ms(300),
+            ms(20_000),
+            start,
+            Some(at(20_800)),
+            Some(at(22_900)),
+            at(23_000),
+        );
         assert_eq!(
             native,
             RunTimes {
                 model_load: ms(20_300),
                 first_token: Some(ms(800)),
                 generating: ms(2_200),
+                first_to_last_token: Some(ms(2_100)),
             }
         );
 
         // The shared model: loaded during the 20.3 s preparation, the first
         // token 0.8 s into generation.
-        let shared = RunTimes::measure(ms(20_300), Duration::ZERO, start, Some(at(800)), at(3_000));
+        let shared = RunTimes::measure(
+            ms(20_300),
+            Duration::ZERO,
+            start,
+            Some(at(800)),
+            Some(at(2_900)),
+            at(3_000),
+        );
         assert_eq!(shared, native);
 
         // No token at all: no time to the first, and the load is still apart.
-        let none = RunTimes::measure(ms(300), ms(20_000), start, None, at(20_500));
+        let none = RunTimes::measure(ms(300), ms(20_000), start, None, None, at(20_500));
         assert_eq!(none.first_token, None);
+        assert_eq!(none.first_to_last_token, None);
         assert_eq!(none.generating, ms(500));
         assert_eq!(none.model_load, ms(20_300));
+    }
+
+    /// The decode line is the one the footer's readers parse: the desktop app
+    /// and the terminal UI take the rate from it.
+    #[test]
+    fn the_decode_line_is_the_one_the_footer_readers_parse() {
+        let steps = pmetal_runtime::decode::DecodeMetrics {
+            tok_per_sec: 61.0,
+            avg_step_ms: 16.4,
+            p50_step_ms: 16.2,
+            measured_steps: 94,
+        };
+        let line = decode_line(Some(57.6), Some(&steps), "M4 Max").unwrap();
+        assert_eq!(
+            line,
+            "Decode: 58 tok/s (avg=16.40ms p50=16.20ms over 94 steps) [M4 Max]"
+        );
+        let read = |line: &str| {
+            let mut stream = pmetal_data::infer_stream::InferStream::new();
+            stream.push(&format!(
+                "Generating...\nhi\n\n---\nGenerated 96 tokens in 1.65s\n{line}\n"
+            ));
+            stream.finish().tokens_per_second
+        };
+        assert_eq!(read(&line), 58.0);
+        // Without step timings, the rate alone; without a second token, no line.
+        let bare = decode_line(Some(3.0), None, "").unwrap();
+        assert_eq!(bare, "Decode: 3 tok/s");
+        assert_eq!(read(&bare), 3.0);
+        assert_eq!(decode_line(None, Some(&steps), "M4 Max"), None);
     }
 
     #[test]
