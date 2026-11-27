@@ -73,6 +73,7 @@ fn resolve_gguf_path(path: &Path) -> Option<PathBuf> {
 /// span `(0, 0)`. Byte-level tokenizers can split one multi-byte character
 /// across tokens; each of those tokens then covers the whole character.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TokenizedText {
     /// Token ids.
     pub ids: Vec<u32>,

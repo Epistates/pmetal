@@ -627,6 +627,7 @@ impl<'a> IntoIterator for &'a TrainingDataset {
 ///
 /// Includes sequence-length distribution metrics and truncation diagnostics.
 #[derive(Debug, Clone, serde::Serialize)]
+#[non_exhaustive]
 pub struct DatasetStatistics {
     /// Total number of samples in the dataset.
     pub total_samples: usize,

@@ -54,6 +54,7 @@ use crate::dataloader::{LoaderState, epoch_order};
 
 /// A packed batch containing multiple concatenated sequences.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct PackedBatch {
     /// Concatenated input token IDs, padding included.
     pub input_ids: Vec<u32>,
@@ -284,6 +285,7 @@ impl PackerConfig {
 
 /// Statistics about packing efficiency.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct PackingStats {
     /// Tokens in the packed rows that belong to a document.
     pub total_tokens: usize,

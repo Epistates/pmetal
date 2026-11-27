@@ -36,6 +36,7 @@ pub struct CalibrationOptions<'a> {
 
 /// A calibration set, cut.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CalibrationSet {
     /// The chunks. All are `chunk_size` tokens long except possibly the last.
     pub chunks: Vec<Vec<u32>>,

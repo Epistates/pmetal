@@ -107,6 +107,7 @@ pub(crate) async fn measure_imatrix(
         chunks,
         documents,
         total_tokens,
+        ..
     } = load_calibration_chunks(
         &data_path,
         &tokenizer,

@@ -37,6 +37,7 @@ const BATCH_ROWS: usize = 2048;
 
 /// The container format of a dataset file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum FileKind {
     /// One JSON object per line (`.jsonl`, `.ndjson`).
     Jsonl,
