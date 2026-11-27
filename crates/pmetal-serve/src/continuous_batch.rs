@@ -122,6 +122,7 @@ pub struct SlotParams {
 }
 
 /// One slot in the batch.
+#[non_exhaustive]
 pub struct Slot {
     pub id: SlotId,
     pub state: SlotState,
@@ -147,6 +148,7 @@ pub struct Slot {
 
 /// State machine for a slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SlotState {
     /// Waiting for a slot to open up.
     Pending,
@@ -162,6 +164,7 @@ pub enum SlotState {
 
 /// Terminal outcome of a slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FinishReason {
     /// Hit `max_new_tokens`.
     Length,
@@ -264,6 +267,7 @@ pub fn kv_block_budget(
 
 /// One chunk of a slot's prompt to feed to the model.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct PrefillChunk {
     pub slot: SlotId,
     /// The exact token slice to feed to forward() this iteration.
@@ -275,6 +279,7 @@ pub struct PrefillChunk {
 
 /// One scheduler iteration: what to run before the batch is re-formed.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Step {
     /// Slots to decode one token each, as one batched step. Empty when no
     /// slot is decoding.
@@ -285,6 +290,7 @@ pub struct Step {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum EnqueueError {
     #[error("queue saturated (max_queue_depth reached)")]
     Saturated,

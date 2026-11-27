@@ -73,6 +73,7 @@ pub struct SamplingParams {
 /// vec at the same index. `top_logprobs` is sorted descending by logprob
 /// and excludes the chosen token itself (OpenAI's wire convention).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TokenLogprobEntry {
     pub token: u32,
     pub logprob: f32,
@@ -85,6 +86,7 @@ pub struct TokenLogprobEntry {
 
 /// Timing and throughput metrics for a single generation request.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RequestMetrics {
     /// Time from request start to the first generated token (ms).
     pub first_token_latency_ms: f64,
@@ -106,6 +108,7 @@ pub struct RequestMetrics {
 /// How a speculative decode fared: tokens proposed by the draft model or MTP
 /// head and how many of them the target model kept.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SpeculativeUsage {
     pub drafted_tokens: usize,
     pub accepted_tokens: usize,
@@ -127,6 +130,7 @@ impl SpeculativeUsage {
 // ────────────────────────────────────────────────────────────────────────────
 
 /// A single event emitted during token-by-token streaming generation.
+#[non_exhaustive]
 pub enum TokenEvent {
     /// A generated token. `logprob` is `Some` only when the request set
     /// `SamplingParams::logprobs_top_n`; otherwise it stays `None` so the
@@ -408,6 +412,7 @@ struct EngineState {
 
 /// How the engine drafts, once speculative decoding is enabled.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SpeculationInfo {
     /// What drafts: `qwen-mtp`, `gemma4-assistant` or `dflash`.
     pub kind: &'static str,
@@ -607,6 +612,7 @@ const EMBED_BATCH_TOKENS: usize = 8192;
 /// How a model's embeddings are made, from its sentence-transformers
 /// configuration (`modules.json`, the pooling module, `Normalize`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EmbeddingDefaults {
     /// The pooling the model was trained with (mean when it says nothing).
     pub pooling: pmetal_models::pooling::PoolingMode,

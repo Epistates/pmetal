@@ -477,6 +477,7 @@ pub fn drive_prefill_step<F: SlotForward>(
 
 /// Per-slot decode step output.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SlotStepOutput {
     pub slot: SlotId,
     pub token: u32,
