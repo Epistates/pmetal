@@ -149,6 +149,7 @@ impl MelObjective {
 
 /// What one training step measured.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct StepMetrics {
     /// The 0-based index of the step that just ran.
     pub step: u64,
