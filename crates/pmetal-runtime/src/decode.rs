@@ -65,6 +65,44 @@ pub struct DecodeMetrics {
     pub measured_steps: usize,
 }
 
+impl DecodeMetrics {
+    /// The metrics of a decode whose steps took `step_times`, in the order
+    /// they ran; `None` without any.
+    pub fn from_step_times(step_times: &[std::time::Duration]) -> Option<Self> {
+        let mut step_times: Vec<f64> = step_times
+            .iter()
+            .map(|t| t.as_secs_f64() * 1000.0)
+            .collect();
+        if step_times.is_empty() {
+            return None;
+        }
+        step_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        // Skip warmup steps: 10 for long runs, proportionally fewer for short ones.
+        let skip = step_times.len().min(10);
+        let measured = &step_times[skip..];
+        if measured.is_empty() {
+            // Fewer steps than the skip window — use all of them.
+            let avg = step_times.iter().sum::<f64>() / step_times.len() as f64;
+            let p50 = step_times[step_times.len() / 2];
+            Some(DecodeMetrics {
+                tok_per_sec: 1000.0 / avg,
+                avg_step_ms: avg,
+                p50_step_ms: p50,
+                measured_steps: step_times.len(),
+            })
+        } else {
+            let avg = measured.iter().sum::<f64>() / measured.len() as f64;
+            let p50 = step_times[step_times.len() / 2];
+            Some(DecodeMetrics {
+                tok_per_sec: 1000.0 / avg,
+                avg_step_ms: avg,
+                p50_step_ms: p50,
+                measured_steps: measured.len(),
+            })
+        }
+    }
+}
+
 /// Convert token ids (a prompt, or tokens to feed or verify) to the `[1, T]`
 /// int32 input bridge-backed forward passes take.
 pub fn prompt_tokens_to_input(input_ids: &[u32]) -> InlineArray {
@@ -1390,7 +1428,7 @@ pub fn generate_from_primed_sample<Weights, Cache>(
     // loop is done, whichever way it ends.
     let _session = GenerationSession::enter();
     let mut tokens = Vec::with_capacity(max_tokens);
-    let mut step_times: Vec<f64> = Vec::new();
+    let mut step_times = Vec::new();
 
     for step in 0..max_tokens {
         let next_y = if step + 1 < max_tokens {
@@ -1404,7 +1442,7 @@ pub fn generate_from_primed_sample<Weights, Cache>(
 
             trace_decode_graph(tag, step, &next_logits_2d, &next_y);
             next_y.async_eval_ref();
-            step_times.push(t_step.elapsed().as_secs_f64() * 1000.0);
+            step_times.push(t_step.elapsed());
             Some(next_y)
         } else {
             None
@@ -1429,31 +1467,8 @@ pub fn generate_from_primed_sample<Weights, Cache>(
         }
     }
 
-    let metrics = if log_stats && !step_times.is_empty() {
-        step_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        // Skip warmup steps: 10 for long runs, proportionally fewer for short ones.
-        let skip = step_times.len().min(10);
-        let measured = &step_times[skip..];
-        if measured.is_empty() {
-            // Fewer steps than the skip window — use all of them.
-            let avg = step_times.iter().sum::<f64>() / step_times.len() as f64;
-            let p50 = step_times[step_times.len() / 2];
-            Some(DecodeMetrics {
-                tok_per_sec: 1000.0 / avg,
-                avg_step_ms: avg,
-                p50_step_ms: p50,
-                measured_steps: step_times.len(),
-            })
-        } else {
-            let avg = measured.iter().sum::<f64>() / measured.len() as f64;
-            let p50 = step_times[step_times.len() / 2];
-            Some(DecodeMetrics {
-                tok_per_sec: 1000.0 / avg,
-                avg_step_ms: avg,
-                p50_step_ms: p50,
-                measured_steps: measured.len(),
-            })
-        }
+    let metrics = if log_stats {
+        DecodeMetrics::from_step_times(&step_times)
     } else {
         None
     };
