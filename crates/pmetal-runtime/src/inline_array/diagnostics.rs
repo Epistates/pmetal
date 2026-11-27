@@ -201,6 +201,7 @@ pub fn set_cache_limit(limit: usize) -> usize {
 
 /// What MLX knows about the GPU.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[non_exhaustive]
 pub struct DeviceInfo {
     /// Marketing name, e.g. "Apple M4 Max".
     pub device_name: String,

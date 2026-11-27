@@ -62,6 +62,7 @@ thread_local! {
 
 /// What a collector has seen of one weight matrix.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ChannelStats {
     /// The name the weight was registered under.
     pub name: String,

@@ -54,6 +54,7 @@ pub const BITS_PASSTHROUGH: i32 = 0;
 
 /// Per-tensor quantization assignment produced by [`allocate_bits_for_bpw`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TensorQuant {
     /// Safetensors key (e.g. `"model.layers.0.self_attn.q_proj.weight"`).
     pub name: String,
@@ -609,13 +610,7 @@ fn partition_into_shards<'a>(records: &'a [ShardRecord<'a>], max_bytes: u64) -> 
 
 /// Byte-width of one element for a given MLX dtype code.
 fn dtype_element_bytes(dtype_raw: i32) -> u64 {
-    use crate::compat::Dtype;
-    match Dtype::from_raw(dtype_raw) {
-        Dtype::Bool | Dtype::Uint8 | Dtype::Int8 => 1,
-        Dtype::Uint16 | Dtype::Int16 | Dtype::Float16 | Dtype::Bfloat16 => 2,
-        Dtype::Uint32 | Dtype::Int32 | Dtype::Float32 => 4,
-        Dtype::Uint64 | Dtype::Int64 | Dtype::Complex64 => 8,
-    }
+    crate::compat::Dtype::from_raw(dtype_raw).size_in_bytes() as u64
 }
 
 /// The module a tensor belongs to: its name without the trailing `.weight`.

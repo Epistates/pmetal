@@ -454,7 +454,7 @@ impl KVCacheConfig {
     pub fn memory_footprint(&self) -> usize {
         let key_dim = self.head_dim;
         let value_dim = self.value_head_dim;
-        let scalar = dtype_size(self.dtype);
+        let scalar = self.dtype.size_in_bytes();
         // One affine-quantized row of `dim` channels: the packed words, plus
         // a scale and a bias per group in the model's dtype.
         let affine_row = |dim: usize, bits: u8, group_size: usize| {
@@ -526,22 +526,5 @@ fn turboquant_row_bytes(config: TurboQuantTensorConfig, dim: usize) -> usize {
             let outliers = outlier_count.min(dim);
             row(outliers, outlier_bits) + row(dim - outliers, regular_bits)
         }
-    }
-}
-
-/// Helper to get dtype size in bytes.
-pub(crate) fn dtype_size(dtype: Dtype) -> usize {
-    match dtype {
-        Dtype::Float32 => 4,
-        Dtype::Float16 | Dtype::Bfloat16 => 2,
-        Dtype::Int32 => 4,
-        Dtype::Int64 => 8,
-        Dtype::Int16 => 2,
-        Dtype::Int8 | Dtype::Uint8 => 1,
-        Dtype::Uint16 => 2,
-        Dtype::Uint32 => 4,
-        Dtype::Uint64 => 8,
-        Dtype::Bool => 1,
-        Dtype::Complex64 => 8,
     }
 }

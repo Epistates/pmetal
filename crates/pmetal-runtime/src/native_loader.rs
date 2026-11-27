@@ -233,6 +233,7 @@ pub fn dequantize_fp8_e4m3_scaled_weight(
 /// A checkpoint with `kv_cache_scheme` also ships `k_proj.k_scale` and
 /// `v_proj.v_scale`, which calibrate an fp8 KV cache and touch no weight;
 /// pmetal quantizes its cache itself, so loaders leave them unmatched.
+#[non_exhaustive]
 pub enum ModelOptWeight {
     /// Packed in MLX's nvfp4 layout (`uint32`), its e4m3 scale per 16 values,
     /// and the per-tensor factor as an fp32 scalar.
