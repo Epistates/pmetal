@@ -32,6 +32,7 @@ pub struct GrpoJobOptions {
 
 /// How a GRPO run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct GrpoJobResult {
     /// Optimizer steps taken.
     pub steps: usize,

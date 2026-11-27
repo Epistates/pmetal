@@ -4,6 +4,7 @@ use pmetal_runtime::compat::Exception;
 
 /// Error type for SFT training.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum SftError {
     /// MLX error.
     #[error("MLX error: {0}")]

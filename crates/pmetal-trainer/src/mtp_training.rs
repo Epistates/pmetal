@@ -146,6 +146,7 @@ impl Default for MtpTrainingConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct MtpCheckpointMeta {
     pub step: u64,
     pub loss: f32,
@@ -154,6 +155,7 @@ pub struct MtpCheckpointMeta {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct MtpTrainingResult {
     pub losses: Vec<f32>,
     pub final_loss: Option<f32>,

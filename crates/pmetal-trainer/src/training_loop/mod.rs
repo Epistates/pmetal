@@ -189,6 +189,7 @@ impl TrainingLoopConfig {
 
 /// Statistics for a single training step.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct StepStats {
     /// Step number.
     pub step: usize,

@@ -191,6 +191,7 @@ impl RlkdConfig {
 
 /// Per-step statistics for RLKD training.
 #[derive(Debug, Clone, serde::Serialize)]
+#[non_exhaustive]
 pub struct RlkdStepStats {
     /// Global step number.
     pub step: usize,

@@ -336,6 +336,7 @@ pub fn document_mask(doc_lengths: &[Vec<usize>], seq_len: usize) -> Result<Array
 
 /// Errors returned by the pretraining loop.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum PretrainError {
     #[error("pretrain autograd failed: {0}")]
     Autograd(String),

@@ -57,6 +57,7 @@ use tracing::info;
 
 /// Iteration statistics for GRPO training.
 #[derive(Debug, Clone, serde::Serialize)]
+#[non_exhaustive]
 pub struct GrpoIterationStats {
     /// Training step.
     pub step: usize,
@@ -92,6 +93,7 @@ pub struct GrpoIterationStats {
 
 /// Error type for GRPO training.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum GrpoError {
     /// MLX error.
     #[error("MLX error: {0}")]
@@ -125,6 +127,7 @@ pub type PreparedBatch = (Vec<Vec<u32>>, Vec<Vec<u32>>, Vec<f64>);
 
 /// Completion group for a single prompt.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CompletionGroup {
     /// The prompt's tokens.
     pub prompt_ids: Vec<u32>,

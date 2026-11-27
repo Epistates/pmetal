@@ -16,6 +16,7 @@ use std::path::PathBuf;
 
 /// An LR adjustment event emitted by the controller.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum LrEvent {
     /// Normal scheduled LR (no intervention).
     Scheduled,

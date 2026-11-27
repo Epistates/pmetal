@@ -41,6 +41,7 @@ const REFERENCE_FIELDS: &[&str] = &[
 
 /// One prompt to roll out from.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct GrpoPrompt {
     /// The prompt's tokens, generation prompt included.
     pub input_ids: Vec<u32>,

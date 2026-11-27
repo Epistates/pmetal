@@ -198,6 +198,7 @@ impl EmbeddingTrainerConfig {
 
 /// Errors produced by the embedding trainer.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum EmbeddingTrainerError {
     /// An MLX operation failed.
     #[error("MLX error: {0}")]

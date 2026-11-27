@@ -231,6 +231,7 @@ impl DiffusionGemmaTrainConfig {
 
 /// Statistics for a single DiffusionGemma LoRA training step.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DiffusionGemmaStepStats {
     /// 1-based optimiser step counter.
     pub step: u64,

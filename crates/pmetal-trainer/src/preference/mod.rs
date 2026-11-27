@@ -40,6 +40,7 @@ use crate::logprob_utils::{compute_log_probs, compute_log_probs_with_avg};
 
 /// Error from preference training.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum PreferenceError {
     /// MLX error.
     #[error("MLX error: {0}")]
@@ -107,6 +108,7 @@ impl PreferencePair {
 
 /// Metrics of one optimizer step, averaged over its micro-batches.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct PreferenceStepMetrics {
     /// Optimizer step, from 1.
     pub step: usize,

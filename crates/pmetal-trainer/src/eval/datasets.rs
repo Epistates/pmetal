@@ -60,6 +60,7 @@ pub fn task_source(task: Task) -> Option<TaskSource> {
 /// A task's rows: the ones it is scored on, and the pool its few-shot examples
 /// are drawn from.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct TaskData {
     /// The rows to score.
     pub test: Vec<Value>,

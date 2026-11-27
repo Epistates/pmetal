@@ -364,6 +364,7 @@ fn merge_job_overrides_into_full_config(full: &mut FullTrainingConfig, job: &Tra
 
 /// Training pipeline phase for status reporting.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum TrainingPhase {
     ResolvingModel,
     ResolvingDataset,
@@ -416,6 +417,7 @@ impl<F: Fn(&TrainingPhase) + Send + Sync> PhaseCallback for F {
 
 /// Result of a completed training run.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TrainingResult {
     pub final_loss: f64,
     pub total_steps: usize,
