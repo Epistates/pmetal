@@ -47,6 +47,7 @@ fn bad(path: &Path, what: impl std::fmt::Display) -> PMetalError {
 
 /// One tensor of a checkpoint: a view of the mapped file.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TorchTensor<'a> {
     /// The name in the state dict (`model.layers.0.self_attn.q_proj.weight`).
     pub name: String,

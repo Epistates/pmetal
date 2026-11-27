@@ -59,6 +59,7 @@ pub const DEFAULT_FIT_CONTEXT: u32 = 4096;
 
 /// Memory and performance estimation for a model on a device.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct FitEstimate {
     /// Overall fit level for inference.
     pub fit_level: FitLevel,

@@ -13,6 +13,7 @@ const MAX_HEADER_BYTES: u64 = 100_000_000;
 
 /// Parameters and bytes of one element type.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DtypeTotals {
     /// Elements, summed over the tensors of this type.
     pub elements: u64,
@@ -22,6 +23,7 @@ pub struct DtypeTotals {
 
 /// What a safetensors header says a file holds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SafetensorsSummary {
     /// Number of tensors.
     pub tensors: usize,

@@ -276,9 +276,9 @@ fn torch_tensor_to_array(tensor: &TorchTensor<'_>, path: &Path) -> Result<Array,
                 .collect::<Result<Vec<i32>, _>>()?;
             Array::from_i32_slice_shaped(&values, &shape)
         }
-        TorchDtype::F8E5M2 | TorchDtype::I16 | TorchDtype::I8 | TorchDtype::Bool => {
-            return Err(unsupported());
-        }
+        // F8E5M2, I16, I8 and Bool, and any dtype the reader learns later:
+        // the error names the dtype.
+        _ => return Err(unsupported()),
     })
 }
 
