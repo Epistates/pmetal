@@ -447,6 +447,7 @@ impl Distiller {
 /// already-evaluated f32 scalars suitable for JSONL logging or TUI streaming;
 /// callers that don't want the eval cost simply leave it empty (the default).
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct DistillLossOutput {
     /// Total combined loss.
     pub total: Array,

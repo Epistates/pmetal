@@ -48,6 +48,7 @@ pub struct SampledTokenKl {
 
 /// The terms of [`SampledTokenKl::compute`].
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct SampledTokenKlOutput {
     /// The surrogate to differentiate, averaged over the masked-in tokens.
     pub loss: Array,

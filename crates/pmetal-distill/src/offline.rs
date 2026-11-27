@@ -56,6 +56,7 @@ pub struct LogitCache {
 
 /// Metadata for the logit cache.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CacheMetadata {
     /// Number of cached sequences.
     pub num_sequences: usize,
@@ -564,6 +565,7 @@ impl SparseTargets {
 /// Variants are serialized by position: new ones go at the end, and the old
 /// ones stay readable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum CompressedLogits {
     /// Full logits (no compression).
     Full {

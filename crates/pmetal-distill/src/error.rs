@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Errors that can occur during knowledge distillation.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum DistillError {
     /// Teacher model loading error.
     #[error("Failed to load teacher model: {0}")]
