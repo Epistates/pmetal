@@ -445,6 +445,7 @@ impl TrainableModel for DynamicLoraModel {
 
 /// Errors during dynamic LoRA model loading.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum DynamicLoraError {
     /// MLX exception.
     #[error("MLX error: {0}")]
