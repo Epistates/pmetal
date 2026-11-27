@@ -1418,12 +1418,44 @@ pub fn generate_from_primed_sample<Weights, Cache>(
     tag: &str,
     weights: &Weights,
     cache: &mut Cache,
+    current_y: InlineArray,
+    max_tokens: usize,
+    sampler: DecodeSampler,
+    log_stats: bool,
+    on_token: impl FnMut(u32) -> bool,
+    forward_step: impl FnMut(&Weights, &InlineArray, &mut Cache) -> InlineArray,
+) -> (Vec<u32>, Option<DecodeMetrics>) {
+    decode_from_primed_sample(
+        tag,
+        weights,
+        cache,
+        current_y,
+        max_tokens,
+        sampler,
+        log_stats,
+        on_token,
+        forward_step,
+        std::time::Instant::now,
+        InlineArray::item_u32,
+    )
+}
+
+/// [`generate_from_primed_sample`]'s loop, with the clock its step times
+/// are read from (`now`) and the readback of each token (`read`) passed in,
+/// so a test can see where a step's time starts and ends.
+#[allow(clippy::too_many_arguments)]
+fn decode_from_primed_sample<Weights, Cache>(
+    tag: &str,
+    weights: &Weights,
+    cache: &mut Cache,
     mut current_y: InlineArray,
     max_tokens: usize,
     mut sampler: DecodeSampler,
     log_stats: bool,
     mut on_token: impl FnMut(u32) -> bool,
     mut forward_step: impl FnMut(&Weights, &InlineArray, &mut Cache) -> InlineArray,
+    mut now: impl FnMut() -> std::time::Instant,
+    mut read: impl FnMut(&InlineArray) -> u32,
 ) -> (Vec<u32>, Option<DecodeMetrics>) {
     // On the generation stream and under the raised wired limit until the
     // loop is done, whichever way it ends.
@@ -1433,7 +1465,7 @@ pub fn generate_from_primed_sample<Weights, Cache>(
 
     for step in 0..max_tokens {
         let next_y = if step + 1 < max_tokens {
-            let t_step = std::time::Instant::now();
+            let t_step = now();
             let next_input = current_y.reshape(&[1, 1]);
             let next_logits = forward_step(weights, &next_input, cache);
             let next_logits_2d = next_logits.squeeze(1);
@@ -1443,7 +1475,7 @@ pub fn generate_from_primed_sample<Weights, Cache>(
 
             trace_decode_graph(tag, step, &next_logits_2d, &next_y);
             next_y.async_eval_ref();
-            step_times.push(t_step.elapsed());
+            step_times.push(now().duration_since(t_step));
             Some(next_y)
         } else {
             None
@@ -1452,7 +1484,7 @@ pub fn generate_from_primed_sample<Weights, Cache>(
         if step == 0 {
             current_y.eval();
         }
-        let token_val = current_y.item_u32();
+        let token_val = read(&current_y);
 
         tokens.push(token_val);
         if !on_token(token_val) {
