@@ -153,7 +153,22 @@ A model is decoded by one of two implementations, and `pmetal infer` logs which 
 - **The architecture's own engine.** Qwen3 (dense and MoE), Qwen3.5/3.6/3.8, Gemma 4 (dense, MoE and the QAT releases), Llama 4, DeepSeek V3 and gpt-oss each have one, built for that architecture's layers and cache. It is the default for these.
 - **The shared model**, the one `pmetal serve` runs, for every other architecture, and for a run that asks for something only it does: `--lora`, `--fp8`, `--experts-dir`, a Gemma 4 `--draft-model`, or a KV cache mode the architecture's engine does not have (for example `--kv-quant` on Gemma 4, whose cache is not quantized).
 
-An architecture's engine is used only while it is no slower than the shared model. On an M4 Max, decoding the same prompt on both from the same rest, the engines measure 1.0x to 1.6x the shared model's speed (Qwen3 1.0x, Gemma 4 1.0x to 1.2x, Qwen3.5 1.6x), and their greedy outputs agree except where two tokens are within bf16 rounding of each other. `tests/engine_ab_real_weights.rs` repeats that measurement on a checkpoint you point it at.
+pmetal runs a model on its architecture's own engine whenever it recognises the architecture, and on the shared model when `PMETAL_DISABLE_NATIVE_BRIDGE` is set or the run uses a LoRA adapter (`--lora`), FP8 weights (`--fp8`), expert offload (`--experts-dir`), a Gemma 4 draft model (`--draft-model`) or a KV cache mode the architecture's engine does not have. The speeds measured so far, on 2026-11-27:
+
+| Checkpoint | Quantization | Machine | Architecture's engine | Shared model | Ratio |
+|---|---|---|---|---|---|
+| [`mlx-community/Qwen3.5-0.8B-4bit`](https://huggingface.co/mlx-community/Qwen3.5-0.8B-4bit/tree/da28692b5f139cb0ec58a356b437486b7dac7462) at `da28692b` | MLX 4-bit, groups of 64 | Apple M4 Max, macOS 27.2.1 | 486.3 tok/s | 459.4 tok/s | 1.06x |
+
+The rate is the one `pmetal infer` reports as `decode_tokens_per_second`: the tokens after the first, over the time from the first token to the last. Each figure is the median of three runs of the release build (`just build-cli`), one process per run, each started after 20 s of rest with the machine's 1-minute load average under 8:
+
+```bash
+model=$(hf download mlx-community/Qwen3.5-0.8B-4bit --revision da28692b5f139cb0ec58a356b437486b7dac7462 --quiet)
+pmetal infer --model "$model" --prompt "Write a short story about a lighthouse keeper who finds a message in a bottle." \
+  --chat --no-thinking --temperature 0 --max-tokens 128 --json
+# the shared model: the same with PMETAL_DISABLE_NATIVE_BRIDGE=1 in front
+```
+
+On this checkpoint the two engines choose the same greedy tokens until two candidates fall within bf16 rounding of each other.
 
 Setting `PMETAL_DISABLE_NATIVE_BRIDGE` runs the shared model whatever the checkpoint, to compare the two on the same files.
 
