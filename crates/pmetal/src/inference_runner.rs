@@ -1061,7 +1061,7 @@ impl InferenceGenState {
             .then(|| RepetitionDetector::new(8, 4));
         let mut token_count = 0usize;
         let mut on_token = on_token;
-        let mut on_token_guarded = |token: u32| -> bool {
+        let on_token_guarded = |token: u32| -> bool {
             token_count += 1;
             if let Some(ref mut det) = detector {
                 if det.push_and_check(token) {
@@ -1074,7 +1074,19 @@ impl InferenceGenState {
             }
             on_token(token)
         };
+        self.generate_guarded(on_token_guarded)
+    }
 
+    /// [`Self::generate_streaming`]'s generation, on the engine the model
+    /// runs on, with `on_token_guarded` the caller's callback behind the
+    /// repetition guard.
+    fn generate_guarded<G>(
+        &mut self,
+        mut on_token_guarded: G,
+    ) -> Result<GenerationOutput, Exception>
+    where
+        G: FnMut(u32) -> bool,
+    {
         if let Some(ref mut assistant) = self.mtp_assistant {
             let mtp_config = self.mtp_config.clone().unwrap_or_default();
             let output = match self.model {
