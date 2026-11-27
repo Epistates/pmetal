@@ -99,6 +99,7 @@ const PARALLEL_MIN_FRAMES: usize = 4;
 /// so, for example, an activation link can never be wired to a gradient ring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
+#[non_exhaustive]
 pub enum Channel {
     /// The gradient all-reduce ring.
     Ring = 1,
@@ -144,6 +145,7 @@ impl LinkSecurity {
 /// Who is in the ring, as one rank sees it. Digests must be equal on every
 /// rank or the handshake between neighbours fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RingMembership {
     /// This rank.
     pub rank: usize,

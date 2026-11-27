@@ -6,6 +6,7 @@ use thiserror::Error;
 
 /// Errors that can occur during distributed operations.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum DistributedError {
     // === IO & Network Errors ===
     #[error("IO error: {0}")]

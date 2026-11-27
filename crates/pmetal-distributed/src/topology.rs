@@ -28,6 +28,7 @@ use tracing::debug;
 
 /// Node performance profile.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct NodeProfile {
     /// Total RAM in bytes.
     pub total_ram: u64,
@@ -58,6 +59,7 @@ impl Default for NodeProfile {
 
 /// Information about a node in the topology.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct NodeInfo {
     /// The node's peer ID.
     pub peer_id: PeerId,
@@ -117,6 +119,7 @@ impl NodeInfo {
 
 /// Connection profile between two nodes.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ConnectionProfile {
     /// Classified link type (Thunderbolt > Ethernet > Wi-Fi > …).
     pub kind: InterfaceKind,

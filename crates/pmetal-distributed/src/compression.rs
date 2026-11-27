@@ -69,6 +69,7 @@ pub enum QuantizationType {
 
 /// Compressed gradient representation.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CompressedGradient {
     /// Original size.
     pub original_size: usize,
@@ -80,6 +81,7 @@ pub struct CompressedGradient {
 
 /// Compressed data variants.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum CompressedData {
     /// Full precision (no compression).
     Full(Vec<f32>),

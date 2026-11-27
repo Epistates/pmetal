@@ -45,6 +45,7 @@ const PING_INTERVAL_SECS: u64 = 15;
 
 /// Events emitted by the discovery system.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum DiscoveryEvent {
     /// A new peer was discovered.
     PeerDiscovered {
@@ -79,6 +80,7 @@ pub struct PMetalBehaviour {
 
 /// Discovered peer information.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct PeerInfo {
     /// The peer's ID.
     pub peer_id: PeerId,

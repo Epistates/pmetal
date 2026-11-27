@@ -111,6 +111,7 @@ impl ShardOptimizer for ShardedAdamW {
 
 /// What a sharded step reports.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct ZeroStepStats {
     /// Global L2 norm of the mean gradient, before clipping.
     pub grad_norm: f64,

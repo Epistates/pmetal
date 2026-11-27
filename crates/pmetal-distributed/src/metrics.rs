@@ -192,6 +192,7 @@ impl Default for Histogram {
 
 /// Operation metrics.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct OperationMetrics {
     /// Number of operations completed.
     pub completed: Counter,
@@ -216,6 +217,7 @@ impl Default for OperationMetrics {
 
 /// Network metrics.
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct NetworkMetrics {
     /// Bytes sent.
     pub bytes_sent: Counter,
@@ -237,6 +239,7 @@ pub struct NetworkMetrics {
 
 /// Peer metrics.
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct PeerMetrics {
     /// Number of connected peers.
     pub connected_peers: Gauge,
@@ -248,6 +251,7 @@ pub struct PeerMetrics {
 
 /// Compression metrics.
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct CompressionMetrics {
     /// Bytes before compression.
     pub bytes_before: Counter,
@@ -330,6 +334,7 @@ impl DistributedMetrics {
 
 /// Snapshot of key metrics for reporting.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct MetricsSnapshot {
     /// Uptime in seconds.
     pub uptime_secs: u64,

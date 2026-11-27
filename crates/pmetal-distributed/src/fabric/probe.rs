@@ -22,6 +22,7 @@ use tracing::debug;
 
 /// One classified local interface and its IP addresses.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct InterfaceInfo {
     /// Interface name (e.g. `en0`, `bridge0`, `awdl0`).
     pub name: String,

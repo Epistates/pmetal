@@ -18,6 +18,7 @@ use std::time::Duration;
 /// One row of `pmetal cluster status`: a peer, its primary fabric, and
 /// every additional fabric path we know about.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PeerRow {
     pub peer_id: String,
     pub is_local: bool,
@@ -29,6 +30,7 @@ pub struct PeerRow {
 
 /// Snapshot rendered by `pmetal cluster status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ClusterStatus {
     pub local_peer_id: String,
     pub local_rank: usize,
@@ -147,6 +149,7 @@ pub fn snapshot_status(backend: &AutoDiscoveryBackend) -> ClusterStatus {
 
 /// Result of a single all-reduce micro-benchmark step.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct BenchSample {
     pub bytes: usize,
     pub elapsed: Duration,

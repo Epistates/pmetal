@@ -93,6 +93,7 @@ impl Default for PipelineHarnessConfig {
 /// Layer-range plan returned to the caller after [`PipelineHarness::start`].
 /// Use [`Self::layer_range`] to drive your model's per-layer execution.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct PipelinePlan {
     /// All ranks' assignments, in ring order.
     pub stages: Vec<PipelineStageConfig>,

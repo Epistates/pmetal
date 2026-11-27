@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
+#[non_exhaustive]
 pub enum InterfaceKind {
     /// Could not classify (missing data, unrecognised driver name).
     #[default]
