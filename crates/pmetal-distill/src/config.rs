@@ -436,7 +436,7 @@ impl DistillConfig {
 
     /// Parse configuration from a YAML string.
     pub fn from_yaml(yaml: &str) -> crate::Result<Self> {
-        Ok(serde_saphyr::from_str(yaml)?)
+        serde_saphyr::from_str(yaml).map_err(|e| crate::DistillError::Yaml(Box::new(e)))
     }
 
     /// Validate the configuration.

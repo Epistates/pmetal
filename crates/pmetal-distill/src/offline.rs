@@ -187,7 +187,9 @@ impl LogitCache {
         let staging = path.with_extension("bin.tmp");
         {
             let mut writer = BufWriter::new(File::create(&staging)?);
-            writer.write_all(&bitcode::serialize(&compressed)?)?;
+            let encoded =
+                bitcode::serialize(&compressed).map_err(|e| DistillError::Bitcode(Box::new(e)))?;
+            writer.write_all(&encoded)?;
             writer.flush()?;
         }
         std::fs::rename(&staging, &path)?;
@@ -210,7 +212,8 @@ impl LogitCache {
         let mut reader = BufReader::new(File::open(self.sequence_path(sequence_id))?);
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes)?;
-        let compressed: CompressedLogits = bitcode::deserialize(&bytes)?;
+        let compressed: CompressedLogits =
+            bitcode::deserialize(&bytes).map_err(|e| DistillError::Bitcode(Box::new(e)))?;
         compressed.validate()?;
         Ok(compressed)
     }

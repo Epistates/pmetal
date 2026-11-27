@@ -54,9 +54,10 @@ pub enum MergeError {
     #[error("Serialization error: {0}")]
     Serde(#[from] serde_json::Error),
 
-    /// YAML parsing error.
+    /// A merge config that is not valid YAML. The parser's error is the
+    /// error's `source()`; its type is not part of this API.
     #[error("YAML error: {0}")]
-    Yaml(#[from] serde_saphyr::Error),
+    Yaml(#[source] Box<dyn std::error::Error + Send + Sync>),
 
     /// HuggingFace Hub error.
     #[error("Hub error: {0}")]
@@ -135,5 +136,16 @@ mod tests {
         );
         assert_eq!(source.to_string(), message);
         assert_eq!(error.to_string(), format!("Safetensors error: {message}"));
+    }
+
+    #[test]
+    fn a_yaml_failure_is_the_source() {
+        let Err(error) = crate::MergeConfig::from_yaml("merge_method: [linear") else {
+            panic!("the text parsed as a merge config");
+        };
+        assert!(matches!(error, MergeError::Yaml(_)), "{error:?}");
+        let source = error.source().expect("the parser's error is the source");
+        assert!(source.downcast_ref::<serde_saphyr::Error>().is_some());
+        assert_eq!(error.to_string(), format!("YAML error: {source}"));
     }
 }

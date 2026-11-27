@@ -65,13 +65,16 @@ pub enum DistillError {
     #[error("Serialization error: {0}")]
     Serde(#[from] serde_json::Error),
 
-    /// YAML parsing error.
+    /// A distillation config that is not valid YAML. The parser's error is
+    /// the error's `source()`; its type is not part of this API.
     #[error("YAML error: {0}")]
-    Yaml(#[from] serde_saphyr::Error),
+    Yaml(#[source] Box<dyn std::error::Error + Send + Sync>),
 
-    /// Bitcode serialization error.
+    /// A cached logit file that could not be encoded or decoded. The
+    /// encoder's error is the error's `source()`; its type is not part of
+    /// this API.
     #[error("Bitcode error: {0}")]
-    Bitcode(#[from] bitcode::Error),
+    Bitcode(#[source] Box<dyn std::error::Error + Send + Sync>),
 
     /// Layer mapping error.
     #[error("Layer mapping error: {0}")]
@@ -110,5 +113,28 @@ mod tests {
         );
         assert_eq!(source.to_string(), message);
         assert_eq!(error.to_string(), format!("Safetensors error: {message}"));
+    }
+
+    #[test]
+    fn a_yaml_failure_is_the_source() {
+        let Err(error) = crate::DistillConfig::from_yaml("teacher: [Qwen/Qwen3-8B") else {
+            panic!("the text parsed as a distillation config");
+        };
+        assert!(matches!(error, DistillError::Yaml(_)), "{error:?}");
+        let source = error.source().expect("the parser's error is the source");
+        assert!(source.downcast_ref::<serde_saphyr::Error>().is_some());
+        assert_eq!(error.to_string(), format!("YAML error: {source}"));
+    }
+
+    #[test]
+    fn a_bitcode_failure_is_the_source() {
+        let Err(cause) = bitcode::deserialize::<crate::CompressedLogits>(b"") else {
+            panic!("no bytes decoded as cached logits");
+        };
+        let message = cause.to_string();
+        let error = DistillError::Bitcode(Box::new(cause));
+        let source = error.source().expect("the decoder's error is the source");
+        assert!(source.downcast_ref::<bitcode::Error>().is_some());
+        assert_eq!(error.to_string(), format!("Bitcode error: {message}"));
     }
 }

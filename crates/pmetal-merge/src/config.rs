@@ -737,7 +737,7 @@ impl MergeConfig {
 
     /// Parse configuration from a YAML string.
     pub fn from_yaml(yaml: &str) -> crate::Result<Self> {
-        Ok(serde_saphyr::from_str(yaml)?)
+        serde_saphyr::from_str(yaml).map_err(|e| crate::MergeError::Yaml(Box::new(e)))
     }
 
     /// Returns `true` when the config uses slice-based execution.
