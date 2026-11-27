@@ -525,6 +525,43 @@ pub enum StopReason {
     /// Its token callback stopped it: Ctrl-C, a supervisor's stop, or a
     /// caller that has what it needs.
     Interrupted,
+    /// A repetition guard stopped it going round a loop (`pmetal infer
+    /// --detect-repetition`).
+    Repetition,
+}
+
+impl StopReason {
+    /// Its name in `pmetal infer --json`'s `stopped_by`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StopToken => "eos",
+            Self::Length => "length",
+            Self::Interrupted => "interrupted",
+            Self::Repetition => "repetition",
+        }
+    }
+
+    /// Whether the length limit ended the generation. Every other reason
+    /// ended it before the limit, which an API with only the two, such as
+    /// OpenAI's `finish_reason` (`length` or `stop`), calls a stop.
+    pub const fn ends_at_length_limit(self) -> bool {
+        match self {
+            Self::Length => true,
+            Self::StopToken | Self::Interrupted | Self::Repetition => false,
+        }
+    }
+}
+
+/// The words `pmetal infer`'s footer gives it: `Stopped by: EOS token`.
+impl std::fmt::Display for StopReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::StopToken => "EOS token",
+            Self::Length => "max length",
+            Self::Interrupted => "interruption",
+            Self::Repetition => "repetition loop",
+        })
+    }
 }
 
 impl GenerationOutput {
@@ -1331,6 +1368,49 @@ mod tests {
         assert_eq!(out.num_generated, 3);
         assert_eq!(seen, out.token_ids[PROMPT.len()..]);
         assert_eq!(out.stop_reason, StopReason::Interrupted);
+
+        // Stopped on the last token the length allows, it is still the
+        // caller's stop.
+        let mut seen = 0;
+        let out = generate_cached_async_streaming(
+            table_cached,
+            &PROMPT,
+            GenerationConfig::greedy(3),
+            &mut tiny_cache(),
+            |_| {
+                seen += 1;
+                seen < 3
+            },
+        )
+        .unwrap();
+        assert_eq!(out.num_generated, 3);
+        assert_eq!(out.stop_reason, StopReason::Interrupted);
+    }
+
+    /// `pmetal infer` names a reason in `--json` and in its footer from
+    /// here, so the two agree.
+    #[test]
+    fn a_stop_reason_has_its_json_name_and_its_footer_words() {
+        for (reason, name, words, at_limit) in [
+            (StopReason::StopToken, "eos", "EOS token", false),
+            (StopReason::Length, "length", "max length", true),
+            (
+                StopReason::Interrupted,
+                "interrupted",
+                "interruption",
+                false,
+            ),
+            (
+                StopReason::Repetition,
+                "repetition",
+                "repetition loop",
+                false,
+            ),
+        ] {
+            assert_eq!(reason.as_str(), name);
+            assert_eq!(reason.to_string(), words);
+            assert_eq!(reason.ends_at_length_limit(), at_limit, "{reason:?}");
+        }
     }
 
     /// The wired limit a generation takes is put back when it returns.

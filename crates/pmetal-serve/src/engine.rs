@@ -20,9 +20,7 @@ use pmetal_models::generation::GenerationConfig;
 use pmetal_models::model_thread::{Background, ModelThread, ModelThreadStartError};
 use pmetal_models::speculator::Speculator;
 pub use pmetal_models::speculator::SpeculatorSpec;
-use pmetal_models::{
-    GenerationOutput, StopReason, generate_cached_ane_streaming, is_ane_inference_compatible,
-};
+use pmetal_models::{GenerationOutput, generate_cached_ane_streaming, is_ane_inference_compatible};
 use pmetal_runtime::compat::{Array, Dtype, ModuleParameters as _};
 use pmetal_runtime::decode::DecodeSampler;
 use std::path::{Path, PathBuf};
@@ -1723,11 +1721,15 @@ impl InferenceEngine {
         build_generation_config_from_parts(&self.stop_token_ids, self.max_seq_len, params)
     }
 
+    /// OpenAI's `finish_reason` for a finished generation: `length` when the
+    /// length limit ended it, and `stop` for every other end. OpenAI's set
+    /// (`stop`, `length`, `tool_calls`, `content_filter`, `function_call`)
+    /// has nothing closer for a stop token or a deliberate stop.
     fn finish_reason(output: &GenerationOutput) -> String {
-        if output.stop_reason == StopReason::StopToken {
-            "stop".to_string()
-        } else {
+        if output.stop_reason.ends_at_length_limit() {
             "length".to_string()
+        } else {
+            "stop".to_string()
         }
     }
 
@@ -2938,7 +2940,7 @@ mod tests {
 
     /// `len` tokens that the length limit ended.
     fn token_output(len: usize) -> GenerationOutput {
-        GenerationOutput::new(vec![0; len], len, StopReason::Length)
+        GenerationOutput::new(vec![0; len], len, pmetal_models::StopReason::Length)
     }
 
     /// An ANE generation that fails after some tokens ends in an error: the

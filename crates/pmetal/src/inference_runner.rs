@@ -1060,6 +1060,7 @@ impl InferenceGenState {
             .detect_repetition
             .then(|| RepetitionDetector::new(8, 4));
         let mut token_count = 0usize;
+        let mut looped = false;
         let mut on_token = on_token;
         let on_token_guarded = |token: u32| -> bool {
             token_count += 1;
@@ -1069,12 +1070,22 @@ impl InferenceGenState {
                         "Repetition loop detected after {} tokens, stopping",
                         token_count
                     );
+                    looped = true;
                     return false;
                 }
             }
             on_token(token)
         };
-        self.generate_guarded(on_token_guarded)
+        let mut output = self.generate_guarded(on_token_guarded)?;
+        if looped {
+            // The guard refuses the token that closes the loop before the
+            // caller sees it, and every engine keeps the token its callback
+            // stopped on: it comes off, and the reply ends before it.
+            output.token_ids.pop();
+            output.num_generated -= 1;
+            output.stop_reason = StopReason::Repetition;
+        }
+        Ok(output)
     }
 
     /// [`Self::generate_streaming`]'s generation, on the engine the model
@@ -1185,8 +1196,14 @@ impl InferenceGenState {
             // The native engines sample with the filters and penalties the
             // other paths use.
             let sampling_params = self.gen_config.sampling_params();
-            let on_native_token =
-                |token| forward_native_token(&stop_tokens, &mut on_token_guarded, token);
+            // Whether the callback stopped the run, on a stop token or for
+            // the caller, rather than the length.
+            let mut stopped = false;
+            let on_native_token = |token| {
+                let go_on = forward_native_token(&stop_tokens, &mut on_token_guarded, token);
+                stopped |= !go_on;
+                go_on
+            };
             let output = if self.images.is_empty() && self.videos.is_empty() {
                 crate::native_inference::run_native_inference_ext(
                     &self.model_path,
@@ -1225,12 +1242,12 @@ impl InferenceGenState {
             if ended_on_stop {
                 token_ids.pop();
             }
-            let stop_reason = if output.stopped_by_token || ended_on_stop {
+            let stop_reason = if ended_on_stop {
                 StopReason::StopToken
-            } else if output.stopped_by_length {
-                StopReason::Length
-            } else {
+            } else if stopped {
                 StopReason::Interrupted
+            } else {
+                StopReason::Length
             };
             let mut generated = GenerationOutput::new(
                 token_ids,

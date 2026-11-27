@@ -794,11 +794,14 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             times.generating.as_secs_f64(),
         ),
     }
-    if output.stop_reason == StopReason::StopToken {
-        say!("Stopped by: EOS token");
+    // What ended the run, in the footer and in `--json` alike: an
+    // interruption, whatever the engine saw last, or the engine's reason.
+    let stop_reason = if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
+        StopReason::Interrupted
     } else {
-        say!("Stopped by: max length");
-    }
+        output.stop_reason
+    };
+    say!("Stopped by: {stop_reason}");
     let chip = pmetal_metal::context::MetalContext::global()
         .map(|ctx| {
             let name = &ctx.properties().name;
@@ -830,14 +833,13 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             text: &collected.borrow(),
             prompt_tokens: input_ids.len(),
             generated_tokens: output.num_generated,
-            stopped_by_token: output.stop_reason == StopReason::StopToken,
+            stopped_by: stop_reason,
             times: &times,
             decode_tokens_per_second: decode_rate,
             speculative_acceptance: output
                 .speculative_metrics
                 .as_ref()
                 .map(|m| f64::from(m.acceptance_rate())),
-            interrupted: interrupted.load(std::sync::atomic::Ordering::Relaxed),
         });
         println!("{}", serde_json::to_string_pretty(&report)?);
     }
@@ -939,30 +941,23 @@ struct InferenceFacts<'a> {
     text: &'a str,
     prompt_tokens: usize,
     generated_tokens: usize,
-    stopped_by_token: bool,
+    /// What ended the run.
+    stopped_by: StopReason,
     times: &'a RunTimes,
     decode_tokens_per_second: Option<f64>,
     speculative_acceptance: Option<f64>,
-    interrupted: bool,
 }
 
 /// The `--json` object: `seconds` is the time from the first token to the
 /// last, `time_to_first_token_seconds` the time to the first token and
 /// `model_load_seconds` the model's load, which neither includes.
 fn inference_report(facts: &InferenceFacts<'_>) -> serde_json::Value {
-    let stopped_by = if facts.interrupted {
-        "interrupted"
-    } else if facts.stopped_by_token {
-        "eos"
-    } else {
-        "length"
-    };
     serde_json::json!({
         "model": facts.model,
         "text": facts.text,
         "prompt_tokens": facts.prompt_tokens,
         "generated_tokens": facts.generated_tokens,
-        "stopped_by": stopped_by,
+        "stopped_by": facts.stopped_by.as_str(),
         "seconds": facts.times.generating.as_secs_f64(),
         "time_to_first_token_seconds": facts.times.first_token.map(|t| t.as_secs_f64()),
         "model_load_seconds": facts.times.model_load.as_secs_f64(),
@@ -994,11 +989,10 @@ mod tests {
             text: "hello",
             prompt_tokens: 5,
             generated_tokens: 3,
-            stopped_by_token: true,
+            stopped_by: StopReason::StopToken,
             times: &times,
             decode_tokens_per_second: Some(42.0),
             speculative_acceptance: None,
-            interrupted: false,
         };
         let report = inference_report(&facts);
         assert_eq!(report["text"], "hello");
@@ -1007,10 +1001,14 @@ mod tests {
         assert_eq!(report["time_to_first_token_seconds"], 1.0);
         assert_eq!(report["model_load_seconds"], 20.25);
         assert!(report["speculative_acceptance"].is_null());
-        facts.stopped_by_token = false;
-        assert_eq!(inference_report(&facts)["stopped_by"], "length");
-        facts.interrupted = true;
-        assert_eq!(inference_report(&facts)["stopped_by"], "interrupted");
+        for (reason, name) in [
+            (StopReason::Length, "length"),
+            (StopReason::Interrupted, "interrupted"),
+            (StopReason::Repetition, "repetition"),
+        ] {
+            facts.stopped_by = reason;
+            assert_eq!(inference_report(&facts)["stopped_by"], name);
+        }
     }
 
     /// The native engines and the ANE load their weights after generation

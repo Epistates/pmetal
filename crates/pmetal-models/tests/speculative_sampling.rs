@@ -386,3 +386,30 @@ fn a_seeded_speculative_run_repeats() {
         first.token_ids
     );
 }
+
+/// A run its callback stops is the caller's stop, as for plain generation,
+/// also when the callback stops on the last token the length allows.
+#[test]
+#[serial]
+fn a_speculative_run_its_callback_stops_is_interrupted() {
+    for max_tokens in [16, 3] {
+        for budget in [1, 3] {
+            let mut seen = 0;
+            let out = generate_mtp_streaming(
+                &mut TableTarget::new(),
+                &mut TableDrafter,
+                &PROMPT,
+                &GenerationConfig::greedy(max_tokens),
+                budget,
+                |_| {
+                    seen += 1;
+                    seen < 3
+                },
+            )
+            .expect("decode");
+            let context = format!("--max-tokens {max_tokens}, budget {budget}");
+            assert_eq!(out.num_generated, 3, "{context}");
+            assert_eq!(out.stop_reason, StopReason::Interrupted, "{context}");
+        }
+    }
+}

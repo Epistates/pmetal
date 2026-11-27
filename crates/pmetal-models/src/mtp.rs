@@ -150,6 +150,7 @@ where
         sampler,
         num_generated: 0,
         stopped_by_token: false,
+        interrupted: false,
         stopped: false,
         gen_config,
     };
@@ -258,6 +259,8 @@ struct Emitter<'a> {
     sampler: DecodeSampler,
     num_generated: usize,
     stopped_by_token: bool,
+    /// The caller's callback ended the decode.
+    interrupted: bool,
     /// A stop token, the length limit, or the caller ended the decode.
     stopped: bool,
     gen_config: &'a GenerationConfig,
@@ -276,16 +279,17 @@ impl Emitter<'_> {
         self.sampler.record_id(token);
         self.num_generated += 1;
         let go_on = on_token(token);
+        self.interrupted = !go_on;
         self.stopped = !go_on || self.num_generated >= self.gen_config.max_new_tokens;
     }
 
     fn finish(self, metrics: Option<SpeculativeDecodeMetrics>) -> GenerationOutput {
         let stop_reason = if self.stopped_by_token {
             StopReason::StopToken
-        } else if self.num_generated >= self.gen_config.max_new_tokens {
-            StopReason::Length
-        } else {
+        } else if self.interrupted {
             StopReason::Interrupted
+        } else {
+            StopReason::Length
         };
         GenerationOutput {
             token_ids: self.token_ids,
