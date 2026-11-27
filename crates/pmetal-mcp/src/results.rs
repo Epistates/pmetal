@@ -12,6 +12,7 @@ use turbomcp::prelude::*;
 
 /// The result of starting a background job.
 #[derive(Debug, Serialize, JsonSchema)]
+#[non_exhaustive]
 pub struct JobStarted {
     /// Pass to `job_status`, `job_logs` and `stop_job`.
     pub job_id: String,
