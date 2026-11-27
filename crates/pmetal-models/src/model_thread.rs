@@ -37,6 +37,7 @@ pub struct ModelThreadExited;
 
 /// How a [`ModelThread`] failed to start.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ModelThreadStartError<E> {
     /// The OS refused to create the thread.
     Spawn(std::io::Error),

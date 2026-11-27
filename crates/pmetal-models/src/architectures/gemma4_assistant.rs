@@ -128,6 +128,7 @@ pub struct Gemma4AssistantSharedKvStates {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Gemma4AssistantOutput {
     /// Assistant hidden state in assistant text hidden size.
     pub hidden_state: Array,

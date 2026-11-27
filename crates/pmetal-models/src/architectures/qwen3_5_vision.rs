@@ -992,6 +992,7 @@ impl Qwen3_5Vision {
 
 /// A prompt's 3-D positions (`get_rope_index`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MropePositions {
     /// `[3, T]` row-major: temporal, row, column.
     pub positions: Vec<i32>,

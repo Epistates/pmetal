@@ -221,6 +221,7 @@ fn unwrap_text_config(config_content: &str) -> Result<std::borrow::Cow<'_, str>,
 
 /// Model architecture types supported by PMetal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub enum ModelArchitecture {
     Llama,
     Llama4,
@@ -720,6 +721,7 @@ impl LmHead {
     clippy::large_enum_variant,
     reason = "one per loaded model; the size difference is irrelevant next to its weights"
 )]
+#[non_exhaustive]
 pub enum DynamicModel {
     Llama(LlamaForCausalLM),
     Llama4(Llama4ForCausalLM),

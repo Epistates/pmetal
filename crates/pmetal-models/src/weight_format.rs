@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 /// Error type for weight loading.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum WeightFormatError {
     /// IO error.
     #[error("IO error: {0}")]
@@ -48,6 +49,7 @@ impl From<pmetal_gguf::config::GgufConfigError> for WeightFormatError {
 
 /// Detected weight format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WeightFormat {
     /// Safetensors format (HuggingFace).
     Safetensors,

@@ -70,6 +70,7 @@ pub enum SpeculatorSpec {
 
 /// What a speculative generation did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SpeculativeRun {
     /// Tokens emitted to the caller.
     pub num_generated: usize,

@@ -79,6 +79,8 @@ fn serve_error(error: DecisionError) -> ServeError {
         DecisionError::Tokenizer(message) => ServeError::Tokenizer(message),
         DecisionError::Model(exception) => ServeError::Model(exception),
         DecisionError::Load(message) => ServeError::Internal(message),
+        // A failure the server has no better status for is its own fault.
+        other => ServeError::Internal(other.to_string()),
     }
 }
 

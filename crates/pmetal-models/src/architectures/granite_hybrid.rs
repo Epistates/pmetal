@@ -161,6 +161,7 @@ impl GraniteMoe {
 
 /// What [`load_granite_weights`] did with a checkpoint.
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct GraniteLoadReport {
     /// Parameters assigned from the checkpoint.
     pub loaded: usize,

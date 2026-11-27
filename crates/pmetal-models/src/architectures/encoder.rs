@@ -16,6 +16,7 @@ use super::modernbert::ModernBertModel;
 
 /// A BERT-family or ModernBERT encoder.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum EncoderModel {
     Bert(BertModel),
     ModernBert(ModernBertModel),

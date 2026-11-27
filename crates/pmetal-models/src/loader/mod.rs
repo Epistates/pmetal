@@ -47,6 +47,7 @@ use checkpoint::Checkpoint;
 use quant::QuantConfig;
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum LoadError {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),

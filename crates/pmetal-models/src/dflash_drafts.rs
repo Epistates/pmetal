@@ -27,6 +27,7 @@ use crate::architectures::dflash2_draft::DFlash2DraftModel;
     clippy::large_enum_variant,
     reason = "one per loaded drafter; the size difference is irrelevant next to its weights"
 )]
+#[non_exhaustive]
 pub enum DFlashDraft {
     /// `DFlashDraftModel`: per-position argmax.
     V1(DFlashDraftModel),

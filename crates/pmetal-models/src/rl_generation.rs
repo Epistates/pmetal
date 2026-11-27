@@ -33,6 +33,7 @@ pub type RlGenResult<T> = Result<T, Exception>;
 
 /// Batched generation output.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct BatchedGenerationOutput {
     /// For each completion, the prompt followed by the generated tokens.
     pub token_ids: Vec<Vec<u32>>,

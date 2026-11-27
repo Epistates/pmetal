@@ -24,6 +24,7 @@ use pmetal_runtime::compat::{Array, Exception};
 
 /// Acceptance and accounting counters for speculative decoding.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct SpeculativeDecodeMetrics {
     /// Number of draft/assistant tokens proposed to the target verifier.
     pub drafted_tokens: usize,
