@@ -426,6 +426,7 @@ struct LayerActivations {
 
 /// Step timing metrics for dashboard integration.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct StepTimings {
     /// Time spent in RMSNorm forward/backward (CPU vDSP).
     pub rmsnorm_us: u64,

@@ -167,6 +167,7 @@ impl Drafter for PromptLookup {
 
 /// Statistics for one [`AneLm::generate`] call.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct GenerationStats {
     /// Prompt tokens.
     pub prompt_tokens: usize,

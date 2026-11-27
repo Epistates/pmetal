@@ -66,6 +66,7 @@ pub struct SpatialLayout {
 }
 
 /// Result of dynamic kernel generation.
+#[non_exhaustive]
 pub struct DynamicKernelOutput {
     /// MIL program text (UTF-8).
     pub mil_text: String,

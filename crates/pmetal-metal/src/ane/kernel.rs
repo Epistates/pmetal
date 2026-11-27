@@ -51,6 +51,7 @@ impl TransformerKernelConfig {
 }
 
 /// Result of kernel generation: MIL text + weight blobs.
+#[non_exhaustive]
 pub struct KernelOutput {
     /// MIL program text (UTF-8).
     pub mil_text: String,

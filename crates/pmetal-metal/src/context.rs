@@ -69,6 +69,7 @@ pub struct MetalContext {
 /// Based on Metal GPU family enumeration, used for feature detection
 /// and optimization selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum AppleGPUFamily {
     /// Unknown family (ordered first so Unknown < Apple7 < ... < Apple10).
     Unknown,
