@@ -80,6 +80,7 @@ impl SinkhornConfig {
 
 /// Result of a Sinkhorn-Knopp projection.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SinkhornResult {
     /// The projected, approximately doubly stochastic matrix.
     pub matrix: Array2<f32>,

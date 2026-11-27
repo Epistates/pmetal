@@ -179,6 +179,7 @@ impl MhcParams {
 /// These are the actual H^pre, H^post, H^res matrices computed
 /// from the input and parameters for a specific batch.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct MhcMappings {
     /// Pre-mapping H^pre. Shape: `[batch, n]`
     pub h_pre: Array2<f32>,
@@ -213,6 +214,7 @@ impl MhcMappings {
 
 /// Gradients for mHC parameters.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct MhcGradients {
     /// Gradient for alpha_pre.
     pub d_alpha_pre: f32,

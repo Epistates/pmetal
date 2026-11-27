@@ -157,6 +157,7 @@ impl MhcConfig {
 
 /// Configuration errors for mHC.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum MhcConfigError {
     /// Expansion rate must be greater than 0.
     #[error("Invalid expansion rate: {0} (must be > 0)")]
