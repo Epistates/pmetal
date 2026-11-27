@@ -120,6 +120,7 @@ impl AccurateMergeConfig {
 
 /// Statistics returned after a successful merge.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct LoraMergeStats {
     /// Number of tensors merged (base + LoRA delta).
     pub tensors_merged: usize,

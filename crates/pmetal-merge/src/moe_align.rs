@@ -113,6 +113,7 @@ fn find_fingerprint_name<L: TensorLoader + ?Sized>(
 /// One model's permutation table: `permutations[layer] = π` such that
 /// expert `i` in this model corresponds to expert `π(i)` in the base.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ModelPermutation {
     /// Layer-indexed table. Missing layers are left unmapped (treated as
     /// identity). Stored as a `BTreeMap` so iteration is deterministic.
@@ -130,6 +131,7 @@ impl ModelPermutation {
 /// Per-merge alignment table. Index 0 is the *base* model (identity
 /// permutation by construction).
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct MoeAlignment {
     /// One [`ModelPermutation`] per input model. Index 0 corresponds to
     /// the model treated as the alignment reference (the base of the

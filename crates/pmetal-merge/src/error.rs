@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Errors that can occur during model merging.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum MergeError {
     /// Model loading error.
     #[error("Failed to load model: {0}")]
