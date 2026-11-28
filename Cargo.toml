@@ -193,8 +193,9 @@ image = { version = "0.25.10", default-features = false, features = [
 ] }
 flate2 = "1"
 libc = "0.2.191"
-# Signals a child's process group without `unsafe` (pmetal-supervisor)
-rustix = { version = "1.1", features = ["process"] }
+# Signals a child's process group without `unsafe` (pmetal-supervisor). The
+# floor is past RUSTSEC-2026-0486, like rand's and memmap2's above.
+rustix = { version = "1.1.6", features = ["process"] }
 # Strips terminal escape sequences from a child's output (pmetal-supervisor)
 anstream = "1.0"
 regex = "1.13"

@@ -165,15 +165,9 @@ fn test_select_accelerated_backend_honors_no_ane() {
     );
 }
 
+/// `len` tokens that the length limit ended.
 fn token_output(len: usize) -> GenerationOutput {
-    GenerationOutput {
-        token_ids: vec![0; len],
-        num_generated: len,
-        stopped_by_token: false,
-        stopped_by_length: true,
-        decode_metrics: None,
-        speculative_metrics: None,
-    }
+    GenerationOutput::new(vec![0; len], len, false, true)
 }
 
 /// An ANE generation that fails after some tokens ends in an error: the
