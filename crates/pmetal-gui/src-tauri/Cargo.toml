@@ -19,6 +19,7 @@ name = "pmetal_gui_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
+# Held at 2.7/2.12 until tauri-plugin-dialog's rfd moves off gtk-sys 0.18 (tauri 2.13 requires gtk 0.19).
 tauri-build = { version = "2.7", features = [] }
 
 [dependencies]

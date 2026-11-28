@@ -151,6 +151,7 @@ secrecy = "0.10"
 # the messages, tools and template kwargs into template values.
 minijinja = { version = "3", features = ["builtins", "fuel", "macros", "preserve_order", "loop_controls", "serde"] }
 minijinja-contrib = { version = "3", features = ["datetime", "pycompat"] }
+# Held on 0.2 to share one jiff version with minijinja-contrib 3.1.
 jiff = "0.2.46"
 
 # Serialization (binary)
@@ -206,7 +207,7 @@ shlex = "2.0"
 jsonschema = { version = "0.63", default-features = false }
 # Japanese and Korean word splitting for the forced aligner (pmetal-speech's
 # `japanese-word-timings` and `korean-word-timings`, which embed a dictionary)
-lindera = { version = "6.2.0", default-features = false }
+lindera = { version = "7.1", default-features = false }
 
 # Proc-macro authoring (pmetal-core-derive)
 proc-macro2 = "1.0"
