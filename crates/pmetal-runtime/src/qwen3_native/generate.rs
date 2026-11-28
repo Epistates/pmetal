@@ -75,19 +75,20 @@ fn prepare_generation_cache(
     }
 }
 
-/// Run one benchmark trial on the canonical Qwen native path.
+/// Run one benchmark trial on the canonical Qwen native path, from `cache`,
+/// empty and built as generation builds it (its TurboQuant or affine
+/// quantization included), which holds the run afterwards.
 ///
 /// The timing split: prompt timing includes prefill,
 /// first-token sampling, and priming the next decode step; generation timing
 /// covers only the remaining decode loop.
 pub fn benchmark_trial(
     weights: &NativeWeights,
+    cache: &mut NativeCache,
     prompt_ids: &[u32],
     generation_tokens: usize,
-    turboquant: Option<crate::turboquant::TurboQuantConfig>,
 ) -> crate::decode::BenchmarkTrial {
-    let cache = NativeCache::new_with_turboquant(weights, turboquant);
-    let chunk = prefill_chunk(&cache);
+    let chunk = prefill_chunk(cache);
     run_benchmark_trial(
         "NATIVE",
         weights.model_dtype,

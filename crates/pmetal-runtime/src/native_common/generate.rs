@@ -85,7 +85,7 @@ pub fn run_benchmark_trial<W, C>(
     tag: &str,
     model_dtype: i32,
     weights: &W,
-    mut cache: C,
+    cache: &mut C,
     prompt_ids: &[u32],
     generation_tokens: usize,
     prefill_chunk: usize,
@@ -98,7 +98,7 @@ pub fn run_benchmark_trial<W, C>(
     let prompt_tic = std::time::Instant::now();
     let (first_tok, mut sampler) = crate::decode::prefill_first_token_chunked(
         weights,
-        &mut cache,
+        cache,
         prompt_ids,
         SamplingParams::new(0.0),
         prefill_chunk,
@@ -108,7 +108,7 @@ pub fn run_benchmark_trial<W, C>(
         tag,
         model_dtype,
         weights,
-        &mut cache,
+        cache,
         first_tok,
         &mut sampler,
         false,
@@ -123,7 +123,7 @@ pub fn run_benchmark_trial<W, C>(
         let (generated_tail, _) = crate::decode::generate_from_primed_sample(
             tag,
             weights,
-            &mut cache,
+            cache,
             current_y,
             generation_tokens - 1,
             sampler,

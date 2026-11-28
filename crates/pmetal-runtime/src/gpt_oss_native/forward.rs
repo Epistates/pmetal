@@ -127,9 +127,12 @@ fn prepare_generation_cache(cache: &mut NativeCache) {
     clear_after_eval_and_detach(|| cache.eval_and_detach_states());
 }
 
-/// Run one benchmark trial on the canonical GPT-OSS native path.
+/// Run one benchmark trial on the canonical GPT-OSS native path, from
+/// `cache`, empty and built as generation builds it (its quantization
+/// included), which holds the run afterwards.
 pub fn benchmark_trial(
     weights: &NativeWeights,
+    cache: &mut NativeCache,
     prompt_ids: &[u32],
     generation_tokens: usize,
 ) -> crate::decode::BenchmarkTrial {
@@ -137,7 +140,7 @@ pub fn benchmark_trial(
         "GPT-OSS",
         weights.model_dtype,
         weights,
-        NativeCache::new_empty(weights),
+        cache,
         prompt_ids,
         generation_tokens,
         crate::decode::PREFILL_CHUNK,
