@@ -34,10 +34,156 @@ pub use serve::ServeTab;
 pub use tools::ToolTab;
 pub use trainers::TrainerTab;
 
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Constraint, Rect};
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, Borders, HighlightSpacing, Row, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    StatefulWidget, Table, TableState, Widget,
+};
+
+use crate::tui::theme::THEME;
+
 /// Extract a short model name from a model ID.
 /// e.g. "Qwen/Qwen3-0.6B" → "Qwen3-0.6B", "trained/foo" → "foo"
 pub fn model_short_name(model_id: &str) -> String {
     model_id.rsplit('/').next().unwrap_or(model_id).to_string()
+}
+
+pub(super) fn panel_block<'a>(title: impl Into<Line<'a>>) -> Block<'a> {
+    Block::default()
+        .title(title)
+        .title_style(THEME.block_title)
+        .borders(Borders::ALL)
+        .border_style(THEME.block)
+}
+
+pub(super) fn focusable_block<'a>(title: impl Into<Line<'a>>, focused: bool) -> Block<'a> {
+    Block::default()
+        .title(title)
+        .title_style(if focused {
+            THEME.block_title_focused
+        } else {
+            THEME.block_title
+        })
+        .borders(Borders::ALL)
+        .border_style(if focused {
+            THEME.block_focused
+        } else {
+            THEME.block
+        })
+}
+
+pub(super) fn render_panel<'a>(title: impl Into<Line<'a>>, area: Rect, buf: &mut Buffer) -> Rect {
+    let block = panel_block(title);
+    let inner = block.inner(area);
+    block.render(area, buf);
+    inner
+}
+
+pub(super) fn kv_line(
+    key: &str,
+    width: usize,
+    value: impl Into<String>,
+    value_style: Style,
+) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{key:<width$}"), THEME.kv_key),
+        Span::styled(value.into(), value_style),
+    ])
+}
+
+pub(super) fn table_select(
+    table_state: &mut TableState,
+    scrollbar_state: &mut ScrollbarState,
+    count: usize,
+    index: Option<usize>,
+) {
+    table_state.select(index);
+    *scrollbar_state = ScrollbarState::new(count).position(index.unwrap_or(0));
+}
+
+pub(super) fn table_next(
+    table_state: &mut TableState,
+    scrollbar_state: &mut ScrollbarState,
+    count: usize,
+) {
+    if count == 0 {
+        return;
+    }
+    let next = table_state.selected().map_or(0, |i| (i + 1) % count);
+    table_select(table_state, scrollbar_state, count, Some(next));
+}
+
+pub(super) fn table_prev(
+    table_state: &mut TableState,
+    scrollbar_state: &mut ScrollbarState,
+    count: usize,
+) {
+    if count == 0 {
+        return;
+    }
+    let prev = table_state
+        .selected()
+        .map_or(0, |i| (i + count - 1) % count);
+    table_select(table_state, scrollbar_state, count, Some(prev));
+}
+
+pub(super) fn table_row_style(index: usize) -> Style {
+    if index.is_multiple_of(2) {
+        THEME.table_row
+    } else {
+        THEME.table_row_alt
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_table_with_scrollbar<'a>(
+    rows: Vec<Row<'a>>,
+    header: Row<'a>,
+    widths: impl IntoIterator<Item = Constraint>,
+    block: Block<'a>,
+    area: Rect,
+    buf: &mut Buffer,
+    table_state: &mut TableState,
+    scrollbar_state: &mut ScrollbarState,
+) {
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(block)
+        .row_highlight_style(THEME.table_selected)
+        .highlight_spacing(HighlightSpacing::Always);
+
+    StatefulWidget::render(table, area, buf, table_state);
+
+    Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .render(area, buf, scrollbar_state);
+}
+
+#[cfg(test)]
+pub(super) mod test_util {
+    use std::path::Path;
+
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    pub(crate) fn write_file(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    pub(crate) fn render_screen(w: u16, h: u16, draw: impl FnOnce(Rect, &mut Buffer)) -> String {
+        let area = Rect::new(0, 0, w, h);
+        let mut buf = Buffer::empty(area);
+        draw(area, &mut buf);
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 /// All available tabs in the TUI.

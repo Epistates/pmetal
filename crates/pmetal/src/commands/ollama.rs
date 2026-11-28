@@ -1,112 +1,63 @@
 use pmetal_models::ollama::{ModelfileBuilder, templates as ollama_templates};
 
-use crate::cli::ollama::OllamaAction;
-use crate::cli::ollama::OllamaTemplate;
+use crate::cli::ollama::{OllamaAction, OllamaCommonArgs, OllamaTemplate};
 
 /// Run Modelfile export helpers.
 pub(crate) async fn run_ollama_command(action: OllamaAction) -> anyhow::Result<()> {
     match action {
         OllamaAction::Modelfile {
-            base,
-            lora,
-            output,
-            system,
-            temperature,
-            num_ctx,
+            common,
             top_k,
             top_p,
-            template,
             license,
-        } => {
-            generate_modelfile(
-                &base,
-                lora.as_deref(),
-                &output,
-                system.as_deref(),
-                temperature,
-                num_ctx,
-                top_k,
-                top_p,
-                template,
-                license.as_deref(),
-            )?;
-        }
+        } => generate_modelfile(&common, top_k, top_p, license.as_deref())?,
 
-        OllamaAction::Create {
-            name,
-            base,
-            lora,
-            system,
-            temperature,
-            num_ctx,
-            output,
-            template,
-        } => {
-            prepare_ollama_model(
-                &name,
-                &base,
-                lora.as_deref(),
-                &output,
-                system.as_deref(),
-                temperature,
-                num_ctx,
-                template,
-            )?;
-        }
+        OllamaAction::Create { name, common } => prepare_ollama_model(&name, &common)?,
 
-        OllamaAction::Templates => {
-            print_ollama_templates();
-        }
+        OllamaAction::Templates => print_ollama_templates(),
     }
 
     Ok(())
 }
 
 /// Generate a Modelfile for Ollama.
-#[expect(clippy::too_many_arguments, reason = "one argument per CLI flag")]
 fn generate_modelfile(
-    base: &str,
-    lora: Option<&str>,
-    output: &str,
-    system: Option<&str>,
-    temperature: Option<f32>,
-    num_ctx: Option<i32>,
+    common: &OllamaCommonArgs,
     top_k: Option<i32>,
     top_p: Option<f32>,
-    template: Option<OllamaTemplate>,
     license: Option<&str>,
 ) -> anyhow::Result<()> {
     // Validate output path to prevent path traversal
-    let output_path = validate_file_path(output, true)?;
+    let output_path = validate_file_path(&common.output, true)?;
 
     println!("========================================");
     println!("  PMetal Ollama Export");
     println!("========================================");
-    println!("Base Model:  {}", base);
-    if let Some(lora_path) = lora {
+    println!("Base Model:  {}", common.base);
+    if let Some(lora_path) = common.lora.as_deref() {
         println!("LoRA:        {}", lora_path);
     }
     println!("Output:      {}", output_path.display());
     println!("========================================\n");
 
     // Build Modelfile
-    let mut builder = ModelfileBuilder::new().from(base);
+    let mut builder = ModelfileBuilder::new().from(&common.base);
 
     // Add LoRA adapter if specified
-    if let Some(lora_path) = lora {
+    if let Some(lora_path) = common.lora.as_deref() {
         builder = builder.adapter(lora_path);
     }
 
     // Add system prompt
-    if let Some(sys) = system {
+    if let Some(sys) = common.system.as_deref() {
         builder = builder.system(sys);
     }
 
     // Add parameters
-    if let Some(temp) = temperature {
+    if let Some(temp) = common.temperature {
         builder = builder.temperature(temp);
     }
-    if let Some(ctx) = num_ctx {
+    if let Some(ctx) = common.num_ctx {
         builder = builder.num_ctx(ctx);
     }
     if let Some(k) = top_k {
@@ -117,12 +68,12 @@ fn generate_modelfile(
     }
 
     // Add template
-    if let Some(tmpl) = template {
+    if let Some(tmpl) = common.template {
         let template_str = get_ollama_template(tmpl);
         builder = builder.template(template_str);
     } else {
         // Try to auto-detect template from base model name
-        if let Some(detected_template) = detect_template_from_model(base) {
+        if let Some(detected_template) = detect_template_from_model(&common.base) {
             builder = builder.template(detected_template);
             println!("Auto-detected template from model name");
         }
@@ -215,35 +166,14 @@ pub(crate) fn validate_file_path(
 ///
 /// PMetal intentionally does not invoke the Ollama runtime here. Keeping this
 /// path file-based avoids coupling export to a locally installed service.
-#[expect(clippy::too_many_arguments, reason = "one argument per CLI flag")]
-fn prepare_ollama_model(
-    name: &str,
-    base: &str,
-    lora: Option<&str>,
-    output: &str,
-    system: Option<&str>,
-    temperature: Option<f32>,
-    num_ctx: Option<i32>,
-    template: Option<OllamaTemplate>,
-) -> anyhow::Result<()> {
+fn prepare_ollama_model(name: &str, common: &OllamaCommonArgs) -> anyhow::Result<()> {
     // Validate model name to prevent command injection
     validate_ollama_model_name(name)?;
 
-    generate_modelfile(
-        base,
-        lora,
-        output,
-        system,
-        temperature,
-        num_ctx,
-        None,
-        None,
-        template,
-        None,
-    )?;
+    generate_modelfile(common, None, None, None)?;
 
     println!("\nTo register externally, run:");
-    println!("  ollama create {} -f {}", name, output);
+    println!("  ollama create {} -f {}", name, common.output);
 
     Ok(())
 }

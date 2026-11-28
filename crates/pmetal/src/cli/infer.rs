@@ -308,10 +308,7 @@ impl From<InferArgs> for InferSpec {
             kv_v_bits: a.kv_v_bits,
             kv_group_size: a.kv_group_size,
             kv_turboquant: a.kv_turboquant,
-            kv_turboquant_preset: a
-                .kv_turboquant_preset
-                .and_then(|preset| preset.to_possible_value())
-                .map(|value| value.get_name().to_string()),
+            kv_turboquant_preset: a.kv_turboquant_preset.map(crate::cli::value_enum_string),
             kv_quant_preset: a.kv_quant_preset,
             no_kv_quant: a.no_kv_quant,
             kv_qjl: a.kv_qjl,

@@ -192,7 +192,7 @@ fn logits(model: &mut DynamicModel) -> Vec<f32> {
 }
 
 async fn export(dir: &Path, method: crate::cli::quantize::QuantizeMethod) -> DynamicModel {
-    let out = dir.join(format!("{}.gguf", method.as_str()));
+    let out = dir.join(format!("{}.gguf", method.name()));
     run_quantization(
         dir.to_str().unwrap(),
         out.to_str().unwrap(),

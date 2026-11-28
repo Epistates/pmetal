@@ -307,7 +307,7 @@ fn accelerate_combined_projection_matches_mlx_reference() {
     );
     let weight = Array::from_slice(&weight_data, &[total_output_dim as i32, hidden_size as i32]);
 
-    let reference = mlx_linear_projection(&input, &weight).expect("mlx projection");
+    let reference = mlx_linear_projection(&input, &weight, false).expect("mlx projection");
     reference.eval().expect("eval");
     let reference_data = reference.as_slice::<f32>().to_vec();
     let accelerate = accelerate_combined_projection(
@@ -344,19 +344,18 @@ fn mlx_combined_split_projection_matches_reference_layout() {
     let combined_weight =
         Array::from_slice(&weight_data, &[total_output_dim as i32, hidden_size as i32]);
 
-    let reference = mlx_linear_projection(&input, &combined_weight).expect("mlx projection");
+    let reference = mlx_linear_projection(&input, &combined_weight, false).expect("mlx projection");
     reference.eval().expect("eval");
-    let (qkv, z, b_val, a) = mlx_combined_split_projection(
-        &input,
-        &combined_weight,
+    let dims = GdnSplitDims {
         batch_size,
         seq_len,
         conv_dim,
         value_dim,
         num_v_heads,
         head_v_dim,
-    )
-    .expect("split projection");
+    };
+    let (qkv, z, b_val, a) = mlx_combined_split_projection(&input, &combined_weight, dims, false)
+        .expect("split projection");
     let z_flat = z
         .reshape(&[batch_size as i32, seq_len as i32, value_dim as i32])
         .expect("reshape");
@@ -405,20 +404,25 @@ fn mlx_qkv_z_combined_split_projection_matches_reference_layout() {
         &qkv_z_weight.index((conv_dim as i32.., ..)),
         &b_weight,
         &a_weight,
+        false,
     )
     .expect("mlx split");
     reference.eval().expect("eval");
-    let (qkv, z, b_val, a) = mlx_qkv_z_combined_split_projection(
-        &input,
-        &qkv_z_weight,
-        &b_weight,
-        &a_weight,
+    let dims = GdnSplitDims {
         batch_size,
         seq_len,
         conv_dim,
         value_dim,
         num_v_heads,
         head_v_dim,
+    };
+    let (qkv, z, b_val, a) = mlx_qkv_z_combined_split_projection(
+        &input,
+        &qkv_z_weight,
+        &b_weight,
+        &a_weight,
+        dims,
+        false,
     )
     .expect("split projection");
     let z_flat = z
@@ -467,15 +471,17 @@ fn mlx_split_projection_rhs_transposed_matches_reference_layout() {
     let b_weight = Array::from_slice(&b_weight_data, &[num_v_heads as i32, hidden_size as i32]);
     let a_weight = Array::from_slice(&a_weight_data, &[num_v_heads as i32, hidden_size as i32]);
 
-    let reference = mlx_split_projection(&input, &qkv_weight, &z_weight, &b_weight, &a_weight)
-        .expect("mlx split");
+    let reference =
+        mlx_split_projection(&input, &qkv_weight, &z_weight, &b_weight, &a_weight, false)
+            .expect("mlx split");
     reference.eval().expect("eval");
-    let projected = mlx_split_projection_rhs_transposed(
+    let projected = mlx_split_projection(
         &input,
         &qkv_weight.t(),
         &z_weight.t(),
         &b_weight.t(),
         &a_weight.t(),
+        true,
     )
     .expect("transposed split");
     projected.eval().expect("eval");
@@ -510,19 +516,19 @@ fn mlx_combined_split_projection_rhs_transposed_matches_reference_layout() {
     let combined_weight =
         Array::from_slice(&weight_data, &[total_output_dim as i32, hidden_size as i32]);
 
-    let reference = mlx_linear_projection(&input, &combined_weight).expect("mlx projection");
+    let reference = mlx_linear_projection(&input, &combined_weight, false).expect("mlx projection");
     reference.eval().expect("eval");
-    let (qkv, z, b_val, a) = mlx_combined_split_projection_rhs_transposed(
-        &input,
-        &combined_weight.t(),
+    let dims = GdnSplitDims {
         batch_size,
         seq_len,
         conv_dim,
         value_dim,
         num_v_heads,
         head_v_dim,
-    )
-    .expect("split projection");
+    };
+    let (qkv, z, b_val, a) =
+        mlx_combined_split_projection(&input, &combined_weight.t(), dims, true)
+            .expect("split projection");
     let z_flat = z
         .reshape(&[batch_size as i32, seq_len as i32, value_dim as i32])
         .expect("reshape");
@@ -570,20 +576,25 @@ fn mlx_qkv_z_combined_split_projection_rhs_transposed_matches_reference_layout()
         &qkv_z_weight.index((conv_dim as i32.., ..)),
         &b_weight,
         &a_weight,
+        false,
     )
     .expect("mlx split");
     reference.eval().expect("eval");
-    let (qkv, z, b_val, a) = mlx_qkv_z_combined_split_projection_rhs_transposed(
-        &input,
-        &qkv_z_weight.t(),
-        &b_weight.t(),
-        &a_weight.t(),
+    let dims = GdnSplitDims {
         batch_size,
         seq_len,
         conv_dim,
         value_dim,
         num_v_heads,
         head_v_dim,
+    };
+    let (qkv, z, b_val, a) = mlx_qkv_z_combined_split_projection(
+        &input,
+        &qkv_z_weight.t(),
+        &b_weight.t(),
+        &a_weight.t(),
+        dims,
+        true,
     )
     .expect("split projection");
     let z_flat = z
@@ -613,10 +624,9 @@ fn mlx_linear_projection_rhs_transposed_matches_reference() {
     );
     let weight = Array::from_slice(&weight_data, &[output_dim as i32, input_dim as i32]);
 
-    let reference = mlx_linear_projection(&input, &weight).expect("mlx projection");
+    let reference = mlx_linear_projection(&input, &weight, false).expect("mlx projection");
     reference.eval().expect("eval");
-    let projected =
-        mlx_linear_projection_rhs_transposed(&input, &weight.t()).expect("transposed linear");
+    let projected = mlx_linear_projection(&input, &weight.t(), true).expect("transposed linear");
     projected.eval().expect("eval");
 
     assert!(max_abs_diff(reference.as_slice::<f32>(), projected.as_slice::<f32>()) < 1e-4);
@@ -644,19 +654,22 @@ fn accelerate_roundtrip_split_projection_matches_reference_layout() {
     );
     let weight = Array::from_slice(&weight_data, &[total_output_dim as i32, hidden_size as i32]);
 
-    let reference = mlx_linear_projection(&input, &weight).expect("mlx projection");
+    let reference = mlx_linear_projection(&input, &weight, false).expect("mlx projection");
     reference.eval().expect("eval");
-    let (qkv, z, b_val, a) = accelerate_roundtrip_split_projection(
-        &input,
-        &weight_data,
+    let dims = GdnSplitDims {
         batch_size,
         seq_len,
-        hidden_size,
-        total_output_dim,
         conv_dim,
         value_dim,
         num_v_heads,
         head_v_dim,
+    };
+    let (qkv, z, b_val, a) = accelerate_roundtrip_split_projection(
+        &input,
+        &weight_data,
+        hidden_size,
+        total_output_dim,
+        dims,
     )
     .expect("accelerate roundtrip");
     let z_flat = z
@@ -686,7 +699,7 @@ fn accelerate_roundtrip_linear_projection_matches_reference() {
     );
     let weight = Array::from_slice(&weight_data, &[output_dim as i32, input_dim as i32]);
 
-    let reference = mlx_linear_projection(&input, &weight).expect("mlx projection");
+    let reference = mlx_linear_projection(&input, &weight, false).expect("mlx projection");
     reference.eval().expect("eval");
     let projected = accelerate_roundtrip_linear_projection(
         &input,

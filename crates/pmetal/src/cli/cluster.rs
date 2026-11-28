@@ -98,12 +98,9 @@ pub struct KeygenArgs {
     pub force: bool,
 }
 
+/// Shared mDNS peer-discovery options (`cluster up`, `cluster bench`, `cluster pipeline-bench`).
 #[derive(Args, Debug)]
-pub struct UpArgs {
-    /// Port for gradient/activation exchange.
-    #[arg(long = "gradient-port", default_value = "52416")]
-    pub gradient_port: u16,
-
+pub struct ClusterDiscoveryArgs {
     /// Port for libp2p / mDNS discovery.
     #[arg(long = "discovery-port", default_value = "52415")]
     pub discovery_port: u16,
@@ -115,6 +112,16 @@ pub struct UpArgs {
     /// Discovery timeout in seconds.
     #[arg(long = "timeout", default_value = "60")]
     pub timeout_secs: u64,
+}
+
+#[derive(Args, Debug)]
+pub struct UpArgs {
+    /// Port for gradient/activation exchange.
+    #[arg(long = "gradient-port", default_value = "52416")]
+    pub gradient_port: u16,
+
+    #[command(flatten)]
+    pub discovery: ClusterDiscoveryArgs,
 
     /// Print status snapshot every N seconds while running.
     #[arg(long = "status-interval", default_value = "10")]
@@ -148,9 +155,8 @@ pub struct StatusArgs {
 
 #[derive(Args, Debug)]
 pub struct PipelineBenchArgs {
-    /// Discovery port.
-    #[arg(long = "discovery-port", default_value = "52415")]
-    pub discovery_port: u16,
+    #[command(flatten)]
+    pub discovery: ClusterDiscoveryArgs,
 
     /// Activation TCP port (next/prev ring).
     #[arg(long = "activation-port", default_value = "52417")]
@@ -159,14 +165,6 @@ pub struct PipelineBenchArgs {
     /// Result-loopback port (last-rank → first-rank tokens).
     #[arg(long = "result-port", default_value = "52418")]
     pub result_port: u16,
-
-    /// Discovery timeout in seconds.
-    #[arg(long = "timeout", default_value = "60")]
-    pub timeout_secs: u64,
-
-    /// Minimum peers to wait for (excluding self).
-    #[arg(long = "min-peers", default_value = "1")]
-    pub min_peers: usize,
 
     /// Number of layers to spread across stages (only affects layer-range
     /// printout for the stub forward function).
@@ -192,17 +190,12 @@ pub struct PipelineBenchArgs {
 
 #[derive(Args, Debug)]
 pub struct BenchArgs {
-    /// Discovery port.
-    #[arg(long = "discovery-port", default_value = "52415")]
-    pub discovery_port: u16,
+    #[command(flatten)]
+    pub discovery: ClusterDiscoveryArgs,
 
     /// Gradient port.
     #[arg(long = "gradient-port", default_value = "52416")]
     pub gradient_port: u16,
-
-    /// Discovery timeout.
-    #[arg(long = "timeout", default_value = "60")]
-    pub timeout_secs: u64,
 
     /// Per-iteration payload size in MiB.
     #[arg(long = "mb", default_value = "64")]
@@ -211,10 +204,6 @@ pub struct BenchArgs {
     /// Number of iterations.
     #[arg(long = "iters", default_value = "10")]
     pub iters: usize,
-
-    /// Minimum peers to wait for.
-    #[arg(long = "min-peers", default_value = "1")]
-    pub min_peers: usize,
 
     /// Output as JSON.
     #[arg(long)]

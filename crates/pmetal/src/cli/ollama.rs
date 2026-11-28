@@ -1,35 +1,46 @@
 //! Clap types for `pmetal ollama`.
 
-use clap::{Subcommand, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
+
+/// Shared Modelfile options for `pmetal ollama modelfile` and `pmetal ollama create`.
+#[derive(Args, Debug)]
+pub struct OllamaCommonArgs {
+    /// Base model (GGUF path or Ollama model name)
+    #[arg(short, long)]
+    pub base: String,
+
+    /// LoRA adapter path (optional)
+    #[arg(long)]
+    pub lora: Option<String>,
+
+    /// Output Modelfile path
+    #[arg(short, long, default_value = "Modelfile")]
+    pub output: String,
+
+    /// System prompt
+    #[arg(long)]
+    pub system: Option<String>,
+
+    /// Temperature (0.0-2.0)
+    #[arg(long)]
+    pub temperature: Option<f32>,
+
+    /// Context window size
+    #[arg(long)]
+    pub num_ctx: Option<i32>,
+
+    /// Model template (auto-detected from architecture if not specified)
+    #[arg(long, value_enum)]
+    pub template: Option<OllamaTemplate>,
+}
 
 /// Modelfile export helpers for external Ollama registration.
 #[derive(Subcommand, Debug)]
 pub enum OllamaAction {
     /// Generate a Modelfile for a trained model
     Modelfile {
-        /// Base model (GGUF path or Ollama model name)
-        #[arg(short, long)]
-        base: String,
-
-        /// LoRA adapter path (optional)
-        #[arg(long)]
-        lora: Option<String>,
-
-        /// Output Modelfile path
-        #[arg(short, long, default_value = "Modelfile")]
-        output: String,
-
-        /// System prompt
-        #[arg(long)]
-        system: Option<String>,
-
-        /// Temperature (0.0-2.0)
-        #[arg(long)]
-        temperature: Option<f32>,
-
-        /// Context window size
-        #[arg(long)]
-        num_ctx: Option<i32>,
+        #[command(flatten)]
+        common: OllamaCommonArgs,
 
         /// Top-k sampling
         #[arg(long)]
@@ -38,10 +49,6 @@ pub enum OllamaAction {
         /// Top-p nucleus sampling
         #[arg(long)]
         top_p: Option<f32>,
-
-        /// Model template (auto-detected from architecture if not specified)
-        #[arg(long, value_enum)]
-        template: Option<OllamaTemplate>,
 
         /// License text for the model
         #[arg(long)]
@@ -54,33 +61,8 @@ pub enum OllamaAction {
         #[arg(short, long)]
         name: String,
 
-        /// Base model (GGUF path or Ollama model name)
-        #[arg(short, long)]
-        base: String,
-
-        /// LoRA adapter path (optional)
-        #[arg(long)]
-        lora: Option<String>,
-
-        /// System prompt
-        #[arg(long)]
-        system: Option<String>,
-
-        /// Temperature (0.0-2.0)
-        #[arg(long)]
-        temperature: Option<f32>,
-
-        /// Context window size
-        #[arg(long)]
-        num_ctx: Option<i32>,
-
-        /// Output Modelfile path
-        #[arg(short, long, default_value = "Modelfile")]
-        output: String,
-
-        /// Model template (auto-detected from architecture if not specified)
-        #[arg(long, value_enum)]
-        template: Option<OllamaTemplate>,
+        #[command(flatten)]
+        common: OllamaCommonArgs,
     },
 
     /// List available templates

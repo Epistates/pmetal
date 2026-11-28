@@ -14,12 +14,13 @@ use pmetal_data::rows::RowReader;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, Borders, Cell, HighlightSpacing, Paragraph, Row, Scrollbar, ScrollbarOrientation,
-    ScrollbarState, StatefulWidget, Table, TableState, Widget, Wrap,
-};
+use ratatui::widgets::{Cell, Paragraph, Row, ScrollbarState, TableState, Widget, Wrap};
 
 use crate::tui::tabs::custom_dirs::CustomDirs;
+use crate::tui::tabs::{
+    kv_line, panel_block, render_panel, render_table_with_scrollbar, table_next, table_prev,
+    table_row_style, table_select,
+};
 use crate::tui::theme::THEME;
 
 /// Whether the training loader can read a dataset.
@@ -396,14 +397,13 @@ impl DatasetsTab {
         self.loading = false;
         let index = selected
             .and_then(|p| self.datasets.iter().position(|d| d.path == p))
-            .or(if self.datasets.is_empty() {
-                None
-            } else {
-                Some(0)
-            });
-        self.table_state.select(index);
-        self.scrollbar_state =
-            ScrollbarState::new(self.datasets.len()).position(index.unwrap_or(0));
+            .or((!self.datasets.is_empty()).then_some(0));
+        table_select(
+            &mut self.table_state,
+            &mut self.scrollbar_state,
+            self.datasets.len(),
+            index,
+        );
     }
 
     /// Add a directory to scan. Returns whether it was new.
@@ -412,26 +412,19 @@ impl DatasetsTab {
     }
 
     pub fn next_row(&mut self) {
-        let count = self.datasets.len();
-        if count == 0 {
-            return;
-        }
-        let i = self.table_state.selected().map_or(0, |i| (i + 1) % count);
-        self.table_state.select(Some(i));
-        self.scrollbar_state = self.scrollbar_state.position(i);
+        table_next(
+            &mut self.table_state,
+            &mut self.scrollbar_state,
+            self.datasets.len(),
+        );
     }
 
     pub fn prev_row(&mut self) {
-        let count = self.datasets.len();
-        if count == 0 {
-            return;
-        }
-        let i = self
-            .table_state
-            .selected()
-            .map_or(0, |i| (i + count - 1) % count);
-        self.table_state.select(Some(i));
-        self.scrollbar_state = self.scrollbar_state.position(i);
+        table_prev(
+            &mut self.table_state,
+            &mut self.scrollbar_state,
+            self.datasets.len(),
+        );
     }
 
     pub fn selected_dataset(&self) -> Option<&DatasetEntry> {
@@ -460,11 +453,7 @@ impl Widget for &mut DatasetsTab {
 
 impl DatasetsTab {
     fn render_table(&mut self, area: Rect, buf: &mut Buffer) {
-        let block = Block::default()
-            .title(format!(" Datasets ({}) ", self.datasets.len()))
-            .title_style(THEME.block_title)
-            .borders(Borders::ALL)
-            .border_style(THEME.block);
+        let block = panel_block(format!(" Datasets ({}) ", self.datasets.len()));
 
         if self.loading && self.datasets.is_empty() {
             Paragraph::new("\n  Scanning the dataset directories...")
@@ -490,11 +479,6 @@ impl DatasetsTab {
             .iter()
             .enumerate()
             .map(|(i, ds)| {
-                let style = if i % 2 == 0 {
-                    THEME.table_row
-                } else {
-                    THEME.table_row_alt
-                };
                 let status_cell = match ds.readiness {
                     Readiness::Ready(_) => Cell::new("Ready").style(THEME.text_success),
                     Readiness::NeedsMapping => Cell::new("Map cols").style(THEME.text_warning),
@@ -506,40 +490,29 @@ impl DatasetsTab {
                     Cell::new(ds.size_display()),
                     status_cell,
                 ])
-                .style(style)
+                .style(table_row_style(i))
             })
             .collect();
 
-        let table = Table::new(
+        render_table_with_scrollbar(
             rows,
+            header,
             [
                 Constraint::Fill(1),
                 Constraint::Length(8),
                 Constraint::Length(10),
                 Constraint::Length(10),
             ],
-        )
-        .header(header)
-        .block(block)
-        .row_highlight_style(THEME.table_selected)
-        .highlight_spacing(HighlightSpacing::Always);
-
-        StatefulWidget::render(table, area, buf, &mut self.table_state);
-
-        Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .begin_symbol(None)
-            .end_symbol(None)
-            .render(area, buf, &mut self.scrollbar_state);
+            block,
+            area,
+            buf,
+            &mut self.table_state,
+            &mut self.scrollbar_state,
+        );
     }
 
     fn render_detail(&self, area: Rect, buf: &mut Buffer) {
-        let block = Block::default()
-            .title(" Preview ")
-            .title_style(THEME.block_title)
-            .borders(Borders::ALL)
-            .border_style(THEME.block);
-        let inner = block.inner(area);
-        block.render(area, buf);
+        let inner = render_panel(" Preview ", area, buf);
 
         let Some(ds) = self.selected_dataset() else {
             Paragraph::new("Select a dataset to preview")
@@ -553,18 +526,12 @@ impl DatasetsTab {
             DatasetSource::HfCache => "HF Cache".to_string(),
             DatasetSource::Custom(p) => format!("Custom ({})", p.display()),
         };
-        let kv = |key: &'static str, value: String, style| {
-            Line::from(vec![
-                Span::styled(format!("{key:<9}"), THEME.kv_key),
-                Span::styled(value, style),
-            ])
-        };
         let mut lines = vec![
-            kv("File:", ds.name.clone(), THEME.kv_value),
-            kv("Format:", ds.format.clone(), THEME.kv_value),
-            kv("Size:", ds.size_display(), THEME.kv_value),
-            kv("Source:", source_label, THEME.text_dim),
-            kv("Path:", ds.path.display().to_string(), THEME.text_dim),
+            kv_line("File:", 9, ds.name.clone(), THEME.kv_value),
+            kv_line("Format:", 9, ds.format.clone(), THEME.kv_value),
+            kv_line("Size:", 9, ds.size_display(), THEME.kv_value),
+            kv_line("Source:", 9, source_label, THEME.text_dim),
+            kv_line("Path:", 9, ds.path.display().to_string(), THEME.text_dim),
         ];
         if let Some(count) = ds.sample_count {
             let shown = if ds.sample_count_estimated {
@@ -572,14 +539,14 @@ impl DatasetsTab {
             } else {
                 count.to_string()
             };
-            lines.push(kv("Samples:", shown, THEME.kv_value));
+            lines.push(kv_line("Samples:", 9, shown, THEME.kv_value));
         }
         let status_style = match ds.readiness {
             Readiness::Ready(_) => THEME.text_success,
             Readiness::NeedsMapping => THEME.text_warning,
             Readiness::Unreadable => THEME.text_muted,
         };
-        lines.push(kv("Status:", ds.readiness.label(), status_style));
+        lines.push(kv_line("Status:", 9, ds.readiness.label(), status_style));
 
         if !ds.columns.is_empty() {
             lines.push(Line::from(""));
@@ -608,11 +575,7 @@ impl DatasetsTab {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn write(path: &Path, text: &str) {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
+    use crate::tui::tabs::test_util::write_file as write;
 
     fn plan(root: &Path) -> ScanPlan {
         ScanPlan {

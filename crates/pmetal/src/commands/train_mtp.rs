@@ -13,6 +13,7 @@ use pmetal_trainer::{
     run_qwen3_next_mtp_training,
 };
 
+use crate::cli::ShardTrainingArgs;
 use crate::cli::train_mtp::{TrainMtpArgs, TrainMtpFamily};
 use crate::commands::RunContext;
 use crate::commands::resume::find_resume_point;
@@ -29,16 +30,14 @@ pub(crate) async fn run_train_mtp(args: TrainMtpArgs, ctx: RunContext) -> Result
         .as_deref()
         .map(|dir| find_resume_point(Path::new(dir)))
         .transpose()?;
-    let mut config = build_config(&args);
+    let mut config = build_shard_training_config(
+        &args.shard,
+        &args.output,
+        Some(args.num_assistant_tokens.max(1)),
+    );
     config.resume_from = resume.as_ref().map(|point| point.dir.clone());
     // The batches the interrupted run had already consumed are not repeated.
-    let batches = shard_batches(
-        &args.shards,
-        args.seq_len,
-        args.batch_size,
-        args.eos_token_id,
-    )?
-    .skip(resume.as_ref().map_or(0, |point| point.step));
+    let batches = shard_batches(&args.shard)?.skip(resume.as_ref().map_or(0, |point| point.step));
     // A resumed run continues from its checkpoint's weights, as --init-mtp
     // would load them.
     let init_mtp = resume
@@ -63,7 +62,7 @@ pub(crate) async fn run_train_mtp(args: TrainMtpArgs, ctx: RunContext) -> Result
                     other.architecture()
                 ),
             };
-            pmetal_runtime::compat::random::seed(args.seed);
+            pmetal_runtime::compat::random::seed(args.shard.seed);
             let mut mtp = if let Some(init) = init_mtp.as_deref() {
                 let init_path = pmetal_hub::resolve_model_path(init, None, None)
                     .await
@@ -101,7 +100,7 @@ pub(crate) async fn run_train_mtp(args: TrainMtpArgs, ctx: RunContext) -> Result
                     other.architecture()
                 ),
             };
-            pmetal_runtime::compat::random::seed(args.seed);
+            pmetal_runtime::compat::random::seed(args.shard.seed);
             let mut assistant = if let Some(init) = init_mtp.as_deref() {
                 let init_path = pmetal_hub::resolve_model_path(init, None, None)
                     .await
@@ -149,48 +148,45 @@ fn resolve_family(requested: TrainMtpFamily, arch: ModelArchitecture) -> Result<
     }
 }
 
-fn build_config(args: &TrainMtpArgs) -> MtpTrainingConfig {
-    MtpTrainingConfig {
+pub(crate) fn build_shard_training_config(
+    args: &ShardTrainingArgs,
+    output: &str,
+    num_assistant_tokens: Option<usize>,
+) -> MtpTrainingConfig {
+    let mut cfg = MtpTrainingConfig {
         num_steps: args.steps,
         learning_rate: args.learning_rate as f32,
         min_lr: args.min_lr as f32,
         warmup_steps: args.warmup_steps,
         lr_schedule: args.lr_schedule,
         weight_decay: args.weight_decay as f32,
-        max_grad_norm: if args.max_grad_norm > 0.0 {
-            Some(args.max_grad_norm as f32)
-        } else {
-            None
-        },
-        checkpoint_every: if args.checkpoint_every > 0 {
-            Some(args.checkpoint_every)
-        } else {
-            None
-        },
-        checkpoint_dir: PathBuf::from(&args.output),
+        max_grad_norm: (args.max_grad_norm > 0.0).then_some(args.max_grad_norm as f32),
+        checkpoint_every: (args.checkpoint_every > 0).then_some(args.checkpoint_every),
+        checkpoint_dir: PathBuf::from(output),
         log_every: args.log_every,
-        num_assistant_tokens: args.num_assistant_tokens.max(1),
         ..Default::default()
+    };
+    if let Some(tokens) = num_assistant_tokens {
+        cfg.num_assistant_tokens = tokens;
     }
+    cfg
 }
 
-fn shard_batches(
-    shards: &[String],
-    seq_len: usize,
-    batch_size: usize,
-    eos_token_id: u32,
+pub(crate) fn shard_batches(
+    args: &ShardTrainingArgs,
 ) -> Result<impl Iterator<Item = pmetal_runtime::compat::Array>> {
-    anyhow::ensure!(!shards.is_empty(), "--shards must not be empty");
-    anyhow::ensure!(seq_len >= 2, "--seq-len must be >= 2");
+    anyhow::ensure!(!args.shards.is_empty(), "--shards must not be empty");
+    anyhow::ensure!(args.seq_len >= 2, "--seq-len must be >= 2");
     let reader = StreamingShardReader::new(StreamConfig {
-        shard_paths: shards
+        shard_paths: args
+            .shards
             .iter()
             .map(Path::new)
             .map(Path::to_path_buf)
             .collect(),
-        seq_len,
-        batch_size: batch_size.max(1),
-        eos_token_id,
+        seq_len: args.seq_len,
+        batch_size: args.batch_size.max(1),
+        eos_token_id: args.eos_token_id,
         resume_from: None,
     })
     .context("open tokenized shards")?;

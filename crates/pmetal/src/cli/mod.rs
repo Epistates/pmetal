@@ -3,9 +3,132 @@
 //! Each module contains a thin `<Subcommand>Args` struct that carries only clap
 //! metadata.  See `README.md` in this directory for the full migration pattern.
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 #[cfg(feature = "trainer")]
 use std::path::PathBuf;
+
+/// Return the canonical CLI value name of a `clap::ValueEnum` variant.
+pub(crate) fn value_enum_string<T: clap::ValueEnum>(value: T) -> String {
+    value
+        .to_possible_value()
+        .expect("clap ValueEnum variant has a canonical name")
+        .get_name()
+        .to_string()
+}
+
+/// Shared JSONL dataset column-mapping flags (`train` and `distill`).
+#[derive(Args, Debug)]
+pub struct DatasetColumnArgs {
+    /// Custom text column name in the dataset JSONL.
+    #[arg(long = "text-column")]
+    pub text_column: Option<String>,
+
+    /// Comma-separated list of columns to concatenate as the text field.
+    #[arg(long = "text-columns", value_delimiter = ',')]
+    pub text_columns: Option<Vec<String>>,
+
+    /// Separator used when joining multiple text columns (default: a blank line).
+    #[arg(long = "column-separator")]
+    pub column_separator: Option<String>,
+
+    /// Column name for the prompt portion (enables SFT label masking).
+    #[arg(long = "prompt-column")]
+    pub prompt_column: Option<String>,
+
+    /// Column name for the response portion (enables SFT label masking).
+    #[arg(long = "response-column")]
+    pub response_column: Option<String>,
+}
+
+impl DatasetColumnArgs {
+    /// Join `--text-columns` back into the comma-separated form used by job specs.
+    pub fn text_columns_csv(names: Option<Vec<String>>) -> Option<String> {
+        names.map(|n| n.join(","))
+    }
+}
+
+/// Shared full-parameter fine-tuning flags (`train` and `preference`).
+#[derive(Args, Debug)]
+pub struct FullFinetuneArgs {
+    /// Train every weight instead of LoRA adapters, and save a whole model
+    /// that `infer` and `serve` load. Needs several times the model's size in
+    /// memory (weights, gradients, optimizer state) and is refused up front
+    /// when it will not fit.
+    #[arg(long = "full")]
+    pub full: bool,
+
+    /// With --full, keep the input token embedding as loaded (a model that
+    /// ties its output head to it keeps the head too).
+    #[arg(long = "freeze-embeddings", requires = "full")]
+    pub freeze_embeddings: bool,
+
+    /// With --full, run without checking the memory estimate against the
+    /// device's working set.
+    #[arg(long = "no-memory-check", requires = "full")]
+    pub no_memory_check: bool,
+}
+
+/// Shared tokenized-shard training flags (`train-mtp` and `train-draft`).
+#[cfg(feature = "trainer")]
+#[derive(Args, Debug)]
+pub struct ShardTrainingArgs {
+    /// Tokenized shard files from `pmetal tokenize`.
+    #[arg(short, long = "shards", value_delimiter = ',', num_args = 1.., required = true)]
+    pub shards: Vec<String>,
+
+    /// Sequence length per training sample.
+    #[arg(long = "seq-len", default_value = "512")]
+    pub seq_len: usize,
+
+    /// Batch size.
+    #[arg(long = "batch-size", default_value = "1")]
+    pub batch_size: usize,
+
+    /// Training steps.
+    #[arg(long = "steps", default_value = "1000")]
+    pub steps: usize,
+
+    /// Peak learning rate.
+    #[arg(long = "learning-rate", default_value = "2e-4")]
+    pub learning_rate: f64,
+
+    /// Minimum learning rate for cosine schedule.
+    #[arg(long = "min-lr", default_value = "1e-5")]
+    pub min_lr: f64,
+
+    /// Linear warmup steps.
+    #[arg(long = "warmup-steps", default_value = "100")]
+    pub warmup_steps: usize,
+
+    /// LR schedule: cosine, linear, constant, cosine_with_restarts,
+    /// polynomial or wsd.
+    #[arg(long = "lr-schedule", default_value = "cosine")]
+    pub lr_schedule: pmetal_core::LrSchedulerType,
+
+    /// AdamW weight decay.
+    #[arg(long = "weight-decay", default_value = "0.01")]
+    pub weight_decay: f64,
+
+    /// Max gradient norm. 0 disables clipping.
+    #[arg(long = "max-grad-norm", default_value = "1.0")]
+    pub max_grad_norm: f64,
+
+    /// Save checkpoint every N steps. 0 disables periodic checkpoints.
+    #[arg(long = "checkpoint-every", default_value = "500")]
+    pub checkpoint_every: usize,
+
+    /// Log every N steps. 0 disables step logs.
+    #[arg(long = "log-every", default_value = "10")]
+    pub log_every: usize,
+
+    /// EOS token ID inserted between documents by the streaming shard reader.
+    #[arg(long = "eos-token-id", default_value = "0")]
+    pub eos_token_id: u32,
+
+    /// Random seed.
+    #[arg(long = "seed", default_value = "42")]
+    pub seed: u64,
+}
 
 #[cfg(feature = "trainer")]
 use self::bench::{GdnBenchmarkStage, WorkloadBenchmarkPreset, WorkloadInferenceContext};
@@ -461,6 +584,30 @@ pub enum Commands {
     Cluster(crate::cli::cluster::ClusterArgs),
 }
 
+/// Single source of truth pairing trainer `Commands` variants with their job specs
+/// for `--log-events` support.
+#[cfg(feature = "trainer")]
+macro_rules! for_event_log_specs {
+    ($macro:ident) => {
+        $macro! {
+            Train => pmetal_core::jobs::TrainSpec,
+            Distill => pmetal_core::jobs::DistillSpec,
+            Grpo => pmetal_core::jobs::GrpoSpec,
+            Rlkd => pmetal_core::jobs::RlkdSpec,
+            Preference => pmetal_core::jobs::PreferenceSpec,
+            TrainMtp => pmetal_core::jobs::TrainMtpSpec,
+            TrainDraft => pmetal_core::jobs::TrainDraftSpec,
+            TrainDiffusion => pmetal_core::jobs::TrainDiffusionSpec,
+            EmbedTrain => pmetal_core::jobs::EmbedTrainSpec,
+            Pretrain => pmetal_core::jobs::PretrainSpec,
+            #[cfg(feature = "speech")]
+            TrainTts => pmetal_core::jobs::TrainTtsSpec,
+            #[cfg(feature = "speech")]
+            TrainAsr => pmetal_core::jobs::TrainAsrSpec,
+        }
+    };
+}
+
 impl Commands {
     /// Whether this command writes the `--log-events` file. A spec says so
     /// itself (`#[spec(events)]`, `JobFields::REPORTS_EVENTS`): the same fact
@@ -469,27 +616,15 @@ impl Commands {
     #[cfg(feature = "trainer")]
     pub fn writes_event_log(&self) -> bool {
         use pmetal_core::JobFields;
-        use pmetal_core::jobs::{
-            DistillSpec, EmbedTrainSpec, GrpoSpec, PreferenceSpec, PretrainSpec, RlkdSpec,
-            TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec, TrainSpec,
-        };
-        match self {
-            Commands::Train(_) => TrainSpec::REPORTS_EVENTS,
-            Commands::Distill(_) => DistillSpec::REPORTS_EVENTS,
-            Commands::Grpo(_) => GrpoSpec::REPORTS_EVENTS,
-            Commands::Rlkd(_) => RlkdSpec::REPORTS_EVENTS,
-            Commands::Preference(_) => PreferenceSpec::REPORTS_EVENTS,
-            Commands::TrainMtp(_) => TrainMtpSpec::REPORTS_EVENTS,
-            Commands::TrainDraft(_) => TrainDraftSpec::REPORTS_EVENTS,
-            Commands::TrainDiffusion(_) => TrainDiffusionSpec::REPORTS_EVENTS,
-            Commands::EmbedTrain(_) => EmbedTrainSpec::REPORTS_EVENTS,
-            Commands::Pretrain(_) => PretrainSpec::REPORTS_EVENTS,
-            #[cfg(feature = "speech")]
-            Commands::TrainTts(_) => pmetal_core::jobs::TrainTtsSpec::REPORTS_EVENTS,
-            #[cfg(feature = "speech")]
-            Commands::TrainAsr(_) => pmetal_core::jobs::TrainAsrSpec::REPORTS_EVENTS,
-            _ => false,
+        macro_rules! check_variant {
+            ($($(#[$meta:meta])* $variant:ident => $spec:ty),* $(,)?) => {
+                match self {
+                    $($(#[$meta])* Commands::$variant(_) => <$spec>::REPORTS_EVENTS,)*
+                    _ => false,
+                }
+            };
         }
+        for_event_log_specs!(check_variant)
     }
 
     /// The commands that write the `--log-events` file, by name, for the
@@ -497,38 +632,17 @@ impl Commands {
     #[cfg(feature = "trainer")]
     pub fn event_log_commands() -> Vec<&'static str> {
         use pmetal_core::JobFields;
-        use pmetal_core::jobs::{
-            DistillSpec, EmbedTrainSpec, GrpoSpec, PreferenceSpec, PretrainSpec, RlkdSpec,
-            TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec, TrainSpec,
-        };
-        [
-            (TrainSpec::subcommand(), TrainSpec::REPORTS_EVENTS),
-            (DistillSpec::subcommand(), DistillSpec::REPORTS_EVENTS),
-            (GrpoSpec::subcommand(), GrpoSpec::REPORTS_EVENTS),
-            (RlkdSpec::subcommand(), RlkdSpec::REPORTS_EVENTS),
-            (PreferenceSpec::subcommand(), PreferenceSpec::REPORTS_EVENTS),
-            (TrainMtpSpec::subcommand(), TrainMtpSpec::REPORTS_EVENTS),
-            (TrainDraftSpec::subcommand(), TrainDraftSpec::REPORTS_EVENTS),
-            (
-                TrainDiffusionSpec::subcommand(),
-                TrainDiffusionSpec::REPORTS_EVENTS,
-            ),
-            (EmbedTrainSpec::subcommand(), EmbedTrainSpec::REPORTS_EVENTS),
-            (PretrainSpec::subcommand(), PretrainSpec::REPORTS_EVENTS),
-            #[cfg(feature = "speech")]
-            (
-                pmetal_core::jobs::TrainTtsSpec::subcommand(),
-                pmetal_core::jobs::TrainTtsSpec::REPORTS_EVENTS,
-            ),
-            #[cfg(feature = "speech")]
-            (
-                pmetal_core::jobs::TrainAsrSpec::subcommand(),
-                pmetal_core::jobs::TrainAsrSpec::REPORTS_EVENTS,
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(name, writes)| writes.then_some(name))
-        .collect()
+        macro_rules! collect_names {
+            ($($(#[$meta:meta])* $variant:ident => $spec:ty),* $(,)?) => {
+                [
+                    $($(#[$meta])* (<$spec>::subcommand(), <$spec>::REPORTS_EVENTS),)*
+                ]
+                .into_iter()
+                .filter_map(|(name, writes)| writes.then_some(name))
+                .collect()
+            };
+        }
+        for_event_log_specs!(collect_names)
     }
 
     /// Whether this command runs anything on MLX. The ones that don't skip the

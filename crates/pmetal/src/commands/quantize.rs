@@ -276,7 +276,7 @@ pub(crate) async fn run_quantization(
     println!("========================================");
     println!("Model:    {}", model_path);
     println!("Output:   {}", output_path);
-    println!("Method:   {}", method.as_str());
+    println!("Method:   {}", method.name());
     match importance {
         ImportanceSource::None => {}
         ImportanceSource::File(path) => println!("IMatrix:  {path}"),

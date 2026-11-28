@@ -107,7 +107,7 @@ impl From<TrainDiffusionArgs> for TrainDiffusionSpec {
             lora_alpha: a.lora_alpha,
             lora_targets: a.lora_targets,
             corrupted_only: a.corrupted_only,
-            quantization: a.quantization.as_str().to_string(),
+            quantization: crate::cli::value_enum_string(a.quantization),
             quant_block_size: a.quant_block_size,
             double_quant: a.double_quant,
             steps: a.steps,

@@ -14,12 +14,13 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, Borders, Cell, HighlightSpacing, Paragraph, Row, Scrollbar, ScrollbarOrientation,
-    ScrollbarState, StatefulWidget, Table, TableState, Widget, Wrap,
-};
+use ratatui::widgets::{Cell, Paragraph, Row, ScrollbarState, TableState, Widget, Wrap};
 
 use crate::tui::tabs::custom_dirs::CustomDirs;
+use crate::tui::tabs::{
+    kv_line, panel_block, render_panel, render_table_with_scrollbar, table_next, table_prev,
+    table_row_style, table_select,
+};
 use crate::tui::theme::THEME;
 
 /// A cached model entry.
@@ -248,10 +249,14 @@ impl ModelsTab {
         let shown = self.filtered_models();
         let index = selected
             .and_then(|id| shown.iter().position(|m| m.id == id))
-            .or(if shown.is_empty() { None } else { Some(0) });
+            .or((!shown.is_empty()).then_some(0));
         let count = shown.len();
-        self.table_state.select(index);
-        self.scrollbar_state = ScrollbarState::new(count).position(index.unwrap_or(0));
+        table_select(
+            &mut self.table_state,
+            &mut self.scrollbar_state,
+            count,
+            index,
+        );
     }
 
     /// Add a directory to scan. Returns whether it was new.
@@ -274,32 +279,22 @@ impl ModelsTab {
     /// The search text changed: keep the selection inside the shorter list.
     pub fn search_changed(&mut self) {
         let count = self.filtered_models().len();
-        self.table_state
-            .select(if count == 0 { None } else { Some(0) });
-        self.scrollbar_state = ScrollbarState::new(count);
+        table_select(
+            &mut self.table_state,
+            &mut self.scrollbar_state,
+            count,
+            (count > 0).then_some(0),
+        );
     }
 
     pub fn next_row(&mut self) {
         let count = self.filtered_models().len();
-        if count == 0 {
-            return;
-        }
-        let i = self.table_state.selected().map_or(0, |i| (i + 1) % count);
-        self.table_state.select(Some(i));
-        self.scrollbar_state = ScrollbarState::new(count).position(i);
+        table_next(&mut self.table_state, &mut self.scrollbar_state, count);
     }
 
     pub fn prev_row(&mut self) {
         let count = self.filtered_models().len();
-        if count == 0 {
-            return;
-        }
-        let i = self
-            .table_state
-            .selected()
-            .map_or(0, |i| (i + count - 1) % count);
-        self.table_state.select(Some(i));
-        self.scrollbar_state = ScrollbarState::new(count).position(i);
+        table_prev(&mut self.table_state, &mut self.scrollbar_state, count);
     }
 
     pub fn selected_model(&self) -> Option<&ModelEntry> {
@@ -357,11 +352,7 @@ impl ModelsTab {
         } else {
             format!(" Models ({}) ", self.models.len())
         };
-        let block = Block::default()
-            .title(title)
-            .title_style(THEME.block_title)
-            .borders(Borders::ALL)
-            .border_style(THEME.block);
+        let block = panel_block(title);
 
         if self.loading && self.models.is_empty() {
             Paragraph::new("\n  Scanning the model directories...")
@@ -392,11 +383,6 @@ impl ModelsTab {
             .iter()
             .enumerate()
             .map(|(i, model)| {
-                let style = if i % 2 == 0 {
-                    THEME.table_row
-                } else {
-                    THEME.table_row_alt
-                };
                 let source_cell = match &model.source {
                     ModelSource::Trained => Cell::new("Trained").style(THEME.text_success),
                     ModelSource::HfCache => Cell::new("HF Cache"),
@@ -424,12 +410,13 @@ impl ModelsTab {
                     fit_cell,
                     source_cell,
                 ])
-                .style(style)
+                .style(table_row_style(i))
             })
             .collect();
 
-        let table = Table::new(
+        render_table_with_scrollbar(
             rows,
+            header,
             [
                 Constraint::Fill(1),
                 Constraint::Length(10),
@@ -437,28 +424,16 @@ impl ModelsTab {
                 Constraint::Length(16),
                 Constraint::Length(10),
             ],
-        )
-        .header(header)
-        .block(block)
-        .row_highlight_style(THEME.table_selected)
-        .highlight_spacing(HighlightSpacing::Always);
-
-        StatefulWidget::render(table, area, buf, &mut self.table_state);
-
-        Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .begin_symbol(None)
-            .end_symbol(None)
-            .render(area, buf, &mut self.scrollbar_state);
+            block,
+            area,
+            buf,
+            &mut self.table_state,
+            &mut self.scrollbar_state,
+        );
     }
 
     fn render_detail(&self, area: Rect, buf: &mut Buffer) {
-        let block = Block::default()
-            .title(" Details ")
-            .title_style(THEME.block_title)
-            .borders(Borders::ALL)
-            .border_style(THEME.block);
-        let inner = block.inner(area);
-        block.render(area, buf);
+        let inner = render_panel(" Details ", area, buf);
 
         let Some(model) = self.selected_model() else {
             Paragraph::new("Select a model to view details")
@@ -473,32 +448,31 @@ impl ModelsTab {
             ModelSource::Trained => "Trained (local)".to_string(),
         };
 
-        let kv = |key: &'static str, value: String, style: Style| {
-            Line::from(vec![
-                Span::styled(format!("{key:<9}"), THEME.kv_key),
-                Span::styled(value, style),
-            ])
-        };
         let mut lines = vec![
-            kv("ID:", model.id.clone(), THEME.kv_value),
-            kv("Size:", model.size_display(), THEME.kv_value),
-            kv("Source:", source_label, THEME.text_dim),
-            kv("Path:", model.path.display().to_string(), THEME.text_dim),
+            kv_line("ID:", 9, model.id.clone(), THEME.kv_value),
+            kv_line("Size:", 9, model.size_display(), THEME.kv_value),
+            kv_line("Source:", 9, source_label, THEME.text_dim),
+            kv_line("Path:", 9, model.path.display().to_string(), THEME.text_dim),
         ];
         if let Some(arch) = &model.architecture {
-            lines.push(kv("Arch:", arch.clone(), THEME.kv_value));
+            lines.push(kv_line("Arch:", 9, arch.clone(), THEME.kv_value));
         }
         if let Some(params) = &model.params {
-            lines.push(kv("Params:", params.clone(), THEME.kv_value));
+            lines.push(kv_line("Params:", 9, params.clone(), THEME.kv_value));
         }
         if let Some(quant) = &model.quantization {
-            lines.push(kv("Format:", quant.clone(), THEME.kv_value));
+            lines.push(kv_line("Format:", 9, quant.clone(), THEME.kv_value));
         }
         if let Some(base) = &model.base_model {
-            lines.push(kv("Base:", base.clone(), THEME.kv_value));
+            lines.push(kv_line("Base:", 9, base.clone(), THEME.kv_value));
         }
         lines.push(Line::from(""));
-        lines.push(kv("Modified:", model.modified.clone(), THEME.text_dim));
+        lines.push(kv_line(
+            "Modified:",
+            9,
+            model.modified.clone(),
+            THEME.text_dim,
+        ));
 
         // Fit estimation section
         if let Some(fit) = &model.fit_estimate {
@@ -521,8 +495,9 @@ impl ModelsTab {
                 Span::styled("  KV: ", THEME.kv_key),
                 Span::styled(format!("{:.1} GB", fit.kv_cache_gb), THEME.kv_value),
             ]));
-            lines.push(kv(
+            lines.push(kv_line(
                 "Decode:",
+                9,
                 format!("~{:.0} tok/s", fit.estimated_tps),
                 THEME.kv_value,
             ));
@@ -577,11 +552,7 @@ pub fn record_base_model(output_dir: &Path, base_model: &str, base_model_path: &
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn write(path: &Path, text: &str) {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
+    use crate::tui::tabs::test_util::write_file as write;
 
     const CONFIG: &str = r#"{"model_type":"llama","hidden_size":64,"num_hidden_layers":2,
         "num_attention_heads":4,"num_key_value_heads":4,"intermediate_size":128,"vocab_size":1000}"#;

@@ -10,7 +10,6 @@ use pmetal_metal::context::{DeviceTier, MemoryBandwidthSource};
 use pmetal_models::architectures::deepseek::{DeepSeekConfig, DeepSeekMoE};
 use pmetal_models::architectures::llama4::{Llama4MoE, Llama4TextConfig};
 use pmetal_models::architectures::qwen3_moe::{Qwen3MoEBlock, Qwen3MoEConfig};
-use pmetal_models::architectures::qwen3_next::Qwen3NextGatedDeltaNet;
 use pmetal_models::dispatcher::{DynamicModel, DynamicModelLoadOptions};
 use pmetal_runtime::compat::module::ModuleParameters as _;
 use pmetal_runtime::compat::{Array, ops};
@@ -589,6 +588,128 @@ struct KernelBenchmarkTierProfile {
     deepseek_moe: ModelMoeCase,
 }
 
+impl KernelBenchmarkDevice {
+    fn from_properties(props: &pmetal_metal::context::DeviceProperties) -> Self {
+        Self {
+            name: props.name.clone(),
+            tier: device_tier_label(props.device_tier).to_string(),
+            architecture_gen: props.architecture_gen,
+            gpu_core_count: props.gpu_core_count,
+            ane_core_count: props.ane_core_count,
+            has_nax: props.has_nax(),
+            is_apple10_or_newer: props.is_apple10_or_newer(),
+            is_ultra_fusion: props.is_ultra_fusion,
+            memory_bandwidth_gbps: props.memory_bandwidth_gbps,
+            memory_bandwidth_source: memory_bandwidth_source_label(props.memory_bandwidth_source)
+                .to_string(),
+        }
+    }
+}
+
+fn now_unix_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+fn eval_each(arrays: &[&Array]) -> anyhow::Result<()> {
+    for array in arrays {
+        pmetal_runtime::compat::transforms::eval([*array])?;
+    }
+    Ok(())
+}
+
+fn emit_benchmark_report<T: Serialize>(
+    report: &T,
+    output: Option<&Path>,
+    json: bool,
+    write_label: &str,
+    print_human: impl FnOnce(&T, Option<&Path>),
+) -> anyhow::Result<()> {
+    let report_json = serde_json::to_string_pretty(report)?;
+    if let Some(output_path) = output {
+        std::fs::write(output_path, &report_json).with_context(|| {
+            format!("failed to write {write_label} to {}", output_path.display())
+        })?;
+    }
+    if json {
+        println!("{report_json}");
+    } else {
+        print_human(report, output);
+    }
+    Ok(())
+}
+
+fn print_report_footer(conditions: &MeasurementConditions, output: Option<&Path>) {
+    println!();
+    println!("Conditions: {}", conditions.describe());
+    if let Some(path) = output {
+        println!();
+        println!("Report written to {}", path.display());
+    }
+}
+
+fn gdn_backend(
+    name: &str,
+    max_abs_diff_vs_reference: Option<f32>,
+    outcome: KernelBenchmarkOutcome,
+) -> GdnDecodeBackendResult {
+    GdnDecodeBackendResult {
+        name: name.to_string(),
+        max_abs_diff_vs_reference,
+        outcome,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GdnSplitDims {
+    batch_size: usize,
+    seq_len: usize,
+    conv_dim: usize,
+    value_dim: usize,
+    num_v_heads: usize,
+    head_v_dim: usize,
+}
+
+impl GdnInputProjectionBenchmarkSetup {
+    fn dims(&self) -> GdnSplitDims {
+        GdnSplitDims {
+            batch_size: self.batch_size,
+            seq_len: self.seq_len,
+            conv_dim: self.conv_dim,
+            value_dim: self.value_dim,
+            num_v_heads: self.num_v_heads,
+            head_v_dim: self.head_v_dim,
+        }
+    }
+}
+
+impl ModelMoeCase {
+    #[expect(clippy::too_many_arguments, reason = "benchmark case descriptor")]
+    const fn new(
+        name: &'static str,
+        family: ModelMoeFamily,
+        batch_size: usize,
+        seq_len: usize,
+        hidden_size: usize,
+        intermediate_size: usize,
+        num_experts: usize,
+        top_k: usize,
+    ) -> Self {
+        Self {
+            name,
+            family,
+            batch_size,
+            seq_len,
+            hidden_size,
+            intermediate_size,
+            num_experts,
+            top_k,
+        }
+    }
+}
+
 pub(crate) fn run_kernel_benchmark_corpus(
     quick: bool,
     output: Option<&Path>,
@@ -601,61 +722,31 @@ pub(crate) fn run_kernel_benchmark_corpus(
     let benchmark_iterations = if quick { 5 } else { 10 };
 
     let cases = build_benchmark_corpus_for_profile(props.device_tier, props.has_nax(), quick);
-    let mut results = Vec::with_capacity(cases.len());
-    for case in &cases {
-        results.push(run_kernel_benchmark_case(
-            case,
-            warmup_iterations,
-            benchmark_iterations,
-        ));
-    }
+    let results: Vec<_> = cases
+        .iter()
+        .map(|case| run_kernel_benchmark_case(case, warmup_iterations, benchmark_iterations))
+        .collect();
 
     let summary = summarize_kernel_benchmark_results(&results);
-    let conditions = watch.finish();
     let report = KernelBenchmarkReport {
         version: env!("CARGO_PKG_VERSION").to_string(),
-        generated_at_unix_ms: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
+        generated_at_unix_ms: now_unix_ms(),
         mode: if quick { "quick" } else { "standard" },
         warmup_iterations,
         benchmark_iterations,
-        device: KernelBenchmarkDevice {
-            name: props.name.clone(),
-            tier: device_tier_label(props.device_tier).to_string(),
-            architecture_gen: props.architecture_gen,
-            gpu_core_count: props.gpu_core_count,
-            ane_core_count: props.ane_core_count,
-            has_nax: props.has_nax(),
-            is_apple10_or_newer: props.is_apple10_or_newer(),
-            is_ultra_fusion: props.is_ultra_fusion,
-            memory_bandwidth_gbps: props.memory_bandwidth_gbps,
-            memory_bandwidth_source: memory_bandwidth_source_label(props.memory_bandwidth_source)
-                .to_string(),
-        },
-        conditions,
+        device: KernelBenchmarkDevice::from_properties(props),
+        conditions: watch.finish(),
         summary,
         cases: results,
     };
 
-    let report_json = serde_json::to_string_pretty(&report)?;
-    if let Some(output_path) = output {
-        std::fs::write(output_path, &report_json).with_context(|| {
-            format!(
-                "failed to write benchmark corpus to {}",
-                output_path.display()
-            )
-        })?;
-    }
-
-    if json {
-        println!("{report_json}");
-    } else {
-        print_kernel_benchmark_report(&report, output);
-    }
-
-    Ok(())
+    emit_benchmark_report(
+        &report,
+        output,
+        json,
+        "benchmark corpus",
+        print_kernel_benchmark_report,
+    )
 }
 
 #[expect(clippy::too_many_arguments, reason = "one argument per CLI flag")]
@@ -682,159 +773,103 @@ pub(crate) async fn run_gdn_decode_benchmark(
     let model_path = resolve_workload_model_path(model_id).await?;
     let setup = build_gdn_decode_benchmark_setup(&model_path, stage, layer, batch_size, seq_len)?;
 
-    let mut report = match setup {
+    let (
+        stage_name,
+        resolved_model_path,
+        layer_idx,
+        input_dim,
+        output_dim,
+        reference_backend,
+        backends,
+    ) = match setup {
         GdnBenchmarkSetup::InputProj(setup) => {
-            let split_outcome = benchmark_operation(
-                warmup_iterations,
-                benchmark_iterations,
-                || -> anyhow::Result<()> {
-                    let qkv = mlx_linear_projection(&setup.input, &setup.qkv_weight)?;
-                    let z = mlx_linear_projection(&setup.input, &setup.z_weight)?;
-                    let b_val = mlx_linear_projection(&setup.input, &setup.b_weight)?;
-                    let a = mlx_linear_projection(&setup.input, &setup.a_weight)?;
-                    pmetal_runtime::compat::transforms::eval([&qkv])?;
-                    pmetal_runtime::compat::transforms::eval([&z])?;
-                    pmetal_runtime::compat::transforms::eval([&b_val])?;
-                    pmetal_runtime::compat::transforms::eval([&a])?;
-                    Ok(())
-                },
-            )?;
+            let dims = setup.dims();
+            let split_outcome =
+                benchmark_operation(warmup_iterations, benchmark_iterations, || {
+                    let qkv = mlx_linear_projection(&setup.input, &setup.qkv_weight, false)?;
+                    let z = mlx_linear_projection(&setup.input, &setup.z_weight, false)?;
+                    let b_val = mlx_linear_projection(&setup.input, &setup.b_weight, false)?;
+                    let a = mlx_linear_projection(&setup.input, &setup.a_weight, false)?;
+                    eval_each(&[&qkv, &z, &b_val, &a])
+                })?;
 
-            let split_cached_t_outcome = benchmark_operation(
-                warmup_iterations,
-                benchmark_iterations,
-                || -> anyhow::Result<()> {
-                    let projected = mlx_split_projection_rhs_transposed(
+            let split_cached_t_outcome =
+                benchmark_operation(warmup_iterations, benchmark_iterations, || {
+                    let projected = mlx_split_projection(
                         &setup.input,
                         &setup.qkv_weight_t,
                         &setup.z_weight_t,
                         &setup.b_weight_t,
                         &setup.a_weight_t,
+                        true,
                     )?;
-                    pmetal_runtime::compat::transforms::eval([&projected])?;
-                    Ok(())
-                },
-            )?;
+                    eval_each(&[&projected])
+                })?;
 
-            let combined_outcome = benchmark_operation(
-                warmup_iterations,
-                benchmark_iterations,
-                || -> anyhow::Result<()> {
-                    let projected = mlx_linear_projection(&setup.input, &setup.combined_weight)?;
-                    pmetal_runtime::compat::transforms::eval([&projected])?;
-                    Ok(())
-                },
-            )?;
+            let combined_outcome =
+                benchmark_operation(warmup_iterations, benchmark_iterations, || {
+                    let projected =
+                        mlx_linear_projection(&setup.input, &setup.combined_weight, false)?;
+                    eval_each(&[&projected])
+                })?;
 
-            let combined_cached_t_outcome = benchmark_operation(
-                warmup_iterations,
-                benchmark_iterations,
-                || -> anyhow::Result<()> {
-                    let projected = mlx_linear_projection_rhs_transposed(
-                        &setup.input,
-                        &setup.combined_weight_t,
-                    )?;
-                    pmetal_runtime::compat::transforms::eval([&projected])?;
-                    Ok(())
-                },
-            )?;
+            let combined_cached_t_outcome =
+                benchmark_operation(warmup_iterations, benchmark_iterations, || {
+                    let projected =
+                        mlx_linear_projection(&setup.input, &setup.combined_weight_t, true)?;
+                    eval_each(&[&projected])
+                })?;
 
-            let combined_split_outcome = benchmark_operation(
-                warmup_iterations,
-                benchmark_iterations,
-                || -> anyhow::Result<()> {
+            let combined_split_outcome =
+                benchmark_operation(warmup_iterations, benchmark_iterations, || {
                     let (qkv, z, b_val, a) = mlx_combined_split_projection(
                         &setup.input,
                         &setup.combined_weight,
-                        setup.batch_size,
-                        setup.seq_len,
-                        setup.conv_dim,
-                        setup.value_dim,
-                        setup.num_v_heads,
-                        setup.head_v_dim,
+                        dims,
+                        false,
                     )?;
-                    pmetal_runtime::compat::transforms::eval([&qkv])?;
-                    pmetal_runtime::compat::transforms::eval([&z])?;
-                    pmetal_runtime::compat::transforms::eval([&b_val])?;
-                    pmetal_runtime::compat::transforms::eval([&a])?;
-                    Ok(())
-                },
-            )?;
+                    eval_each(&[&qkv, &z, &b_val, &a])
+                })?;
 
-            let combined_split_cached_t_outcome = benchmark_operation(
-                warmup_iterations,
-                benchmark_iterations,
-                || -> anyhow::Result<()> {
-                    let (qkv, z, b_val, a) = mlx_combined_split_projection_rhs_transposed(
+            let combined_split_cached_t_outcome =
+                benchmark_operation(warmup_iterations, benchmark_iterations, || {
+                    let (qkv, z, b_val, a) = mlx_combined_split_projection(
                         &setup.input,
                         &setup.combined_weight_t,
-                        setup.batch_size,
-                        setup.seq_len,
-                        setup.conv_dim,
-                        setup.value_dim,
-                        setup.num_v_heads,
-                        setup.head_v_dim,
+                        dims,
+                        true,
                     )?;
-                    pmetal_runtime::compat::transforms::eval([&qkv])?;
-                    pmetal_runtime::compat::transforms::eval([&z])?;
-                    pmetal_runtime::compat::transforms::eval([&b_val])?;
-                    pmetal_runtime::compat::transforms::eval([&a])?;
-                    Ok(())
-                },
-            )?;
+                    eval_each(&[&qkv, &z, &b_val, &a])
+                })?;
 
-            let qkv_z_combined_split_outcome = benchmark_operation(
-                warmup_iterations,
-                benchmark_iterations,
-                || -> anyhow::Result<()> {
+            let qkv_z_combined_split_outcome =
+                benchmark_operation(warmup_iterations, benchmark_iterations, || {
                     let (qkv, z, b_val, a) = mlx_qkv_z_combined_split_projection(
                         &setup.input,
                         &setup.qkv_z_combined_weight,
                         &setup.b_weight,
                         &setup.a_weight,
-                        setup.batch_size,
-                        setup.seq_len,
-                        setup.conv_dim,
-                        setup.value_dim,
-                        setup.num_v_heads,
-                        setup.head_v_dim,
+                        dims,
+                        false,
                     )?;
-                    pmetal_runtime::compat::transforms::eval([&qkv])?;
-                    pmetal_runtime::compat::transforms::eval([&z])?;
-                    pmetal_runtime::compat::transforms::eval([&b_val])?;
-                    pmetal_runtime::compat::transforms::eval([&a])?;
-                    Ok(())
-                },
-            )?;
+                    eval_each(&[&qkv, &z, &b_val, &a])
+                })?;
 
-            let qkv_z_combined_split_cached_t_outcome = benchmark_operation(
-                warmup_iterations,
-                benchmark_iterations,
-                || -> anyhow::Result<()> {
-                    let (qkv, z, b_val, a) = mlx_qkv_z_combined_split_projection_rhs_transposed(
+            let qkv_z_combined_split_cached_t_outcome =
+                benchmark_operation(warmup_iterations, benchmark_iterations, || {
+                    let (qkv, z, b_val, a) = mlx_qkv_z_combined_split_projection(
                         &setup.input,
                         &setup.qkv_z_combined_weight_t,
                         &setup.b_weight_t,
                         &setup.a_weight_t,
-                        setup.batch_size,
-                        setup.seq_len,
-                        setup.conv_dim,
-                        setup.value_dim,
-                        setup.num_v_heads,
-                        setup.head_v_dim,
+                        dims,
+                        true,
                     )?;
-                    pmetal_runtime::compat::transforms::eval([&qkv])?;
-                    pmetal_runtime::compat::transforms::eval([&z])?;
-                    pmetal_runtime::compat::transforms::eval([&b_val])?;
-                    pmetal_runtime::compat::transforms::eval([&a])?;
-                    Ok(())
-                },
-            )?;
+                    eval_each(&[&qkv, &z, &b_val, &a])
+                })?;
 
-            let accelerate_outcome = benchmark_operation(
-                warmup_iterations,
-                benchmark_iterations,
-                || -> anyhow::Result<()> {
+            let accelerate_outcome =
+                benchmark_operation(warmup_iterations, benchmark_iterations, || {
                     let _ = accelerate_combined_projection(
                         &setup.input_data,
                         &setup.combined_weight_data,
@@ -843,47 +878,35 @@ pub(crate) async fn run_gdn_decode_benchmark(
                         setup.output_dim,
                     );
                     Ok(())
-                },
-            )?;
+                })?;
 
-            let accelerate_roundtrip_outcome = benchmark_operation(
-                warmup_iterations,
-                benchmark_iterations,
-                || -> anyhow::Result<()> {
+            let accelerate_roundtrip_outcome =
+                benchmark_operation(warmup_iterations, benchmark_iterations, || {
                     let (qkv, z, b_val, a) = accelerate_roundtrip_split_projection(
                         &setup.input,
                         &setup.combined_weight_data,
-                        setup.batch_size,
-                        setup.seq_len,
                         setup.input_dim,
                         setup.output_dim,
-                        setup.conv_dim,
-                        setup.value_dim,
-                        setup.num_v_heads,
-                        setup.head_v_dim,
+                        dims,
                     )?;
-                    pmetal_runtime::compat::transforms::eval([&qkv])?;
-                    pmetal_runtime::compat::transforms::eval([&z])?;
-                    pmetal_runtime::compat::transforms::eval([&b_val])?;
-                    pmetal_runtime::compat::transforms::eval([&a])?;
-                    Ok(())
-                },
-            )?;
+                    eval_each(&[&qkv, &z, &b_val, &a])
+                })?;
 
-            let combined_output = mlx_linear_projection(&setup.input, &setup.combined_weight)?;
-            pmetal_runtime::compat::transforms::eval([&combined_output])?;
-            let combined_output_data = combined_output.as_slice::<f32>().to_vec();
+            let combined_output =
+                mlx_linear_projection(&setup.input, &setup.combined_weight, false)?;
+            eval_each(&[&combined_output])?;
+            let combined_diff = max_abs_diff(
+                &setup.reference_output_data,
+                combined_output.as_slice::<f32>(),
+            );
+
             let (qkv_qz, z_qz, b_qz, a_qz) = mlx_qkv_z_combined_split_projection(
                 &setup.input,
                 &setup.qkv_z_combined_weight,
                 &setup.b_weight,
                 &setup.a_weight,
-                setup.batch_size,
-                setup.seq_len,
-                setup.conv_dim,
-                setup.value_dim,
-                setup.num_v_heads,
-                setup.head_v_dim,
+                dims,
+                false,
             )?;
             let qkv_z_combined_output = ops::concatenate_axis(
                 &[
@@ -898,8 +921,12 @@ pub(crate) async fn run_gdn_decode_benchmark(
                 ],
                 -1,
             );
-            pmetal_runtime::compat::transforms::eval([&qkv_z_combined_output])?;
-            let qkv_z_combined_output_data = qkv_z_combined_output.as_slice::<f32>().to_vec();
+            eval_each(&[&qkv_z_combined_output])?;
+            let qkv_z_diff = max_abs_diff(
+                &setup.reference_output_data,
+                qkv_z_combined_output.as_slice::<f32>(),
+            );
+
             let accelerate_output = accelerate_combined_projection(
                 &setup.input_data,
                 &setup.combined_weight_data,
@@ -907,130 +934,71 @@ pub(crate) async fn run_gdn_decode_benchmark(
                 setup.input_dim,
                 setup.output_dim,
             );
+            let accelerate_diff = max_abs_diff(&setup.reference_output_data, &accelerate_output);
 
-            GdnDecodeBenchmarkReport {
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                generated_at_unix_ms: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis(),
-                device,
-                conditions: MeasurementConditions::default(),
-                stage: "input-proj".to_string(),
-                model_id: model_id.to_string(),
-                resolved_model_path: setup.model_path.display().to_string(),
-                layer_idx: setup.layer_idx,
-                batch_size,
-                seq_len,
-                input_dim: setup.input_dim,
-                output_dim: setup.output_dim,
-                warmup_iterations,
-                benchmark_iterations,
-                reference_backend: "mlx_split".to_string(),
-                backends: vec![
-                    GdnDecodeBackendResult {
-                        name: "mlx_split".to_string(),
-                        max_abs_diff_vs_reference: Some(0.0),
-                        outcome: split_outcome,
-                    },
-                    GdnDecodeBackendResult {
-                        name: "mlx_split_cached_t".to_string(),
-                        max_abs_diff_vs_reference: Some(0.0),
-                        outcome: split_cached_t_outcome,
-                    },
-                    GdnDecodeBackendResult {
-                        name: "mlx_combined".to_string(),
-                        max_abs_diff_vs_reference: Some(max_abs_diff(
-                            &setup.reference_output_data,
-                            &combined_output_data,
-                        )),
-                        outcome: combined_outcome,
-                    },
-                    GdnDecodeBackendResult {
-                        name: "mlx_combined_cached_t".to_string(),
-                        max_abs_diff_vs_reference: Some(max_abs_diff(
-                            &setup.reference_output_data,
-                            &combined_output_data,
-                        )),
-                        outcome: combined_cached_t_outcome,
-                    },
-                    GdnDecodeBackendResult {
-                        name: "mlx_combined_split".to_string(),
-                        max_abs_diff_vs_reference: Some(max_abs_diff(
-                            &setup.reference_output_data,
-                            &combined_output_data,
-                        )),
-                        outcome: combined_split_outcome,
-                    },
-                    GdnDecodeBackendResult {
-                        name: "mlx_combined_split_cached_t".to_string(),
-                        max_abs_diff_vs_reference: Some(max_abs_diff(
-                            &setup.reference_output_data,
-                            &combined_output_data,
-                        )),
-                        outcome: combined_split_cached_t_outcome,
-                    },
-                    GdnDecodeBackendResult {
-                        name: "mlx_qkv_z_combined_split".to_string(),
-                        max_abs_diff_vs_reference: Some(max_abs_diff(
-                            &setup.reference_output_data,
-                            &qkv_z_combined_output_data,
-                        )),
-                        outcome: qkv_z_combined_split_outcome,
-                    },
-                    GdnDecodeBackendResult {
-                        name: "mlx_qkv_z_combined_split_cached_t".to_string(),
-                        max_abs_diff_vs_reference: Some(max_abs_diff(
-                            &setup.reference_output_data,
-                            &qkv_z_combined_output_data,
-                        )),
-                        outcome: qkv_z_combined_split_cached_t_outcome,
-                    },
-                    GdnDecodeBackendResult {
-                        name: "accelerate_combined".to_string(),
-                        max_abs_diff_vs_reference: Some(max_abs_diff(
-                            &setup.reference_output_data,
-                            &accelerate_output,
-                        )),
-                        outcome: accelerate_outcome,
-                    },
-                    GdnDecodeBackendResult {
-                        name: "accelerate_roundtrip_split".to_string(),
-                        max_abs_diff_vs_reference: Some(max_abs_diff(
-                            &setup.reference_output_data,
-                            &accelerate_output,
-                        )),
-                        outcome: accelerate_roundtrip_outcome,
-                    },
+            (
+                "input-proj",
+                setup.model_path,
+                setup.layer_idx,
+                setup.input_dim,
+                setup.output_dim,
+                "mlx_split",
+                vec![
+                    gdn_backend("mlx_split", Some(0.0), split_outcome),
+                    gdn_backend("mlx_split_cached_t", Some(0.0), split_cached_t_outcome),
+                    gdn_backend("mlx_combined", Some(combined_diff), combined_outcome),
+                    gdn_backend(
+                        "mlx_combined_cached_t",
+                        Some(combined_diff),
+                        combined_cached_t_outcome,
+                    ),
+                    gdn_backend(
+                        "mlx_combined_split",
+                        Some(combined_diff),
+                        combined_split_outcome,
+                    ),
+                    gdn_backend(
+                        "mlx_combined_split_cached_t",
+                        Some(combined_diff),
+                        combined_split_cached_t_outcome,
+                    ),
+                    gdn_backend(
+                        "mlx_qkv_z_combined_split",
+                        Some(qkv_z_diff),
+                        qkv_z_combined_split_outcome,
+                    ),
+                    gdn_backend(
+                        "mlx_qkv_z_combined_split_cached_t",
+                        Some(qkv_z_diff),
+                        qkv_z_combined_split_cached_t_outcome,
+                    ),
+                    gdn_backend(
+                        "accelerate_combined",
+                        Some(accelerate_diff),
+                        accelerate_outcome,
+                    ),
+                    gdn_backend(
+                        "accelerate_roundtrip_split",
+                        Some(accelerate_diff),
+                        accelerate_roundtrip_outcome,
+                    ),
                 ],
-            }
+            )
         }
         GdnBenchmarkSetup::OutProj(setup) => {
-            let mlx_outcome = benchmark_operation(
-                warmup_iterations,
-                benchmark_iterations,
-                || -> anyhow::Result<()> {
-                    let projected = mlx_linear_projection(&setup.input, &setup.weight)?;
-                    pmetal_runtime::compat::transforms::eval([&projected])?;
-                    Ok(())
-                },
-            )?;
+            let mlx_outcome = benchmark_operation(warmup_iterations, benchmark_iterations, || {
+                let projected = mlx_linear_projection(&setup.input, &setup.weight, false)?;
+                eval_each(&[&projected])
+            })?;
 
-            let mlx_cached_t_outcome = benchmark_operation(
-                warmup_iterations,
-                benchmark_iterations,
-                || -> anyhow::Result<()> {
-                    let projected =
-                        mlx_linear_projection_rhs_transposed(&setup.input, &setup.weight_t)?;
-                    pmetal_runtime::compat::transforms::eval([&projected])?;
-                    Ok(())
-                },
-            )?;
+            let mlx_cached_t_outcome =
+                benchmark_operation(warmup_iterations, benchmark_iterations, || {
+                    let projected = mlx_linear_projection(&setup.input, &setup.weight_t, true)?;
+                    eval_each(&[&projected])
+                })?;
 
-            let accelerate_outcome = benchmark_operation(
-                warmup_iterations,
-                benchmark_iterations,
-                || -> anyhow::Result<()> {
+            let accelerate_outcome =
+                benchmark_operation(warmup_iterations, benchmark_iterations, || {
                     let _ = accelerate_combined_projection(
                         &setup.input_data,
                         &setup.weight_data,
@@ -1039,13 +1007,10 @@ pub(crate) async fn run_gdn_decode_benchmark(
                         setup.output_dim,
                     );
                     Ok(())
-                },
-            )?;
+                })?;
 
-            let accelerate_roundtrip_outcome = benchmark_operation(
-                warmup_iterations,
-                benchmark_iterations,
-                || -> anyhow::Result<()> {
+            let accelerate_roundtrip_outcome =
+                benchmark_operation(warmup_iterations, benchmark_iterations, || {
                     let projected = accelerate_roundtrip_linear_projection(
                         &setup.input,
                         &setup.weight_data,
@@ -1054,10 +1019,8 @@ pub(crate) async fn run_gdn_decode_benchmark(
                         setup.input_dim,
                         setup.output_dim,
                     )?;
-                    pmetal_runtime::compat::transforms::eval([&projected])?;
-                    Ok(())
-                },
-            )?;
+                    eval_each(&[&projected])
+                })?;
 
             let accelerate_output = accelerate_combined_projection(
                 &setup.input_data,
@@ -1066,131 +1029,86 @@ pub(crate) async fn run_gdn_decode_benchmark(
                 setup.input_dim,
                 setup.output_dim,
             );
+            let accelerate_diff = max_abs_diff(&setup.reference_output_data, &accelerate_output);
 
-            GdnDecodeBenchmarkReport {
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                generated_at_unix_ms: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis(),
-                device,
-                conditions: MeasurementConditions::default(),
-                stage: "out-proj".to_string(),
-                model_id: model_id.to_string(),
-                resolved_model_path: setup.model_path.display().to_string(),
-                layer_idx: setup.layer_idx,
-                batch_size,
-                seq_len,
-                input_dim: setup.input_dim,
-                output_dim: setup.output_dim,
-                warmup_iterations,
-                benchmark_iterations,
-                reference_backend: "mlx_linear".to_string(),
-                backends: vec![
-                    GdnDecodeBackendResult {
-                        name: "mlx_linear".to_string(),
-                        max_abs_diff_vs_reference: Some(0.0),
-                        outcome: mlx_outcome,
-                    },
-                    GdnDecodeBackendResult {
-                        name: "mlx_linear_cached_t".to_string(),
-                        max_abs_diff_vs_reference: Some(0.0),
-                        outcome: mlx_cached_t_outcome,
-                    },
-                    GdnDecodeBackendResult {
-                        name: "accelerate_combined".to_string(),
-                        max_abs_diff_vs_reference: Some(max_abs_diff(
-                            &setup.reference_output_data,
-                            &accelerate_output,
-                        )),
-                        outcome: accelerate_outcome,
-                    },
-                    GdnDecodeBackendResult {
-                        name: "accelerate_roundtrip_linear".to_string(),
-                        max_abs_diff_vs_reference: Some(max_abs_diff(
-                            &setup.reference_output_data,
-                            &accelerate_output,
-                        )),
-                        outcome: accelerate_roundtrip_outcome,
-                    },
+            (
+                "out-proj",
+                setup.model_path,
+                setup.layer_idx,
+                setup.input_dim,
+                setup.output_dim,
+                "mlx_linear",
+                vec![
+                    gdn_backend("mlx_linear", Some(0.0), mlx_outcome),
+                    gdn_backend("mlx_linear_cached_t", Some(0.0), mlx_cached_t_outcome),
+                    gdn_backend(
+                        "accelerate_combined",
+                        Some(accelerate_diff),
+                        accelerate_outcome,
+                    ),
+                    gdn_backend(
+                        "accelerate_roundtrip_linear",
+                        Some(accelerate_diff),
+                        accelerate_roundtrip_outcome,
+                    ),
                 ],
-            }
+            )
         }
-        GdnBenchmarkSetup::Prefill(setup) => GdnDecodeBenchmarkReport {
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            generated_at_unix_ms: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis(),
-            device,
-            conditions: MeasurementConditions::default(),
-            stage: "prefill".to_string(),
-            model_id: model_id.to_string(),
-            resolved_model_path: setup.model_path.display().to_string(),
-            layer_idx: setup.layer_idx,
-            batch_size,
-            seq_len,
-            input_dim: setup.input_dim,
-            output_dim: setup.output_dim,
-            warmup_iterations,
-            benchmark_iterations,
-            reference_backend: "mlx_sequential".to_string(),
-            backends: vec![
-                run_gdn_prefill_backend(
+        GdnBenchmarkSetup::Prefill(setup) => {
+            let mut backends = Vec::with_capacity(5);
+            for (name, chunk_size) in [
+                ("mlx_sequential", 0),
+                ("mlx_chunk_32", 32),
+                ("mlx_chunk_64", 64),
+                ("mlx_chunk_128", 128),
+                ("mlx_chunk_256", 256),
+            ] {
+                backends.push(run_gdn_prefill_backend(
                     &setup,
-                    "mlx_sequential",
-                    Some(0),
+                    name,
+                    Some(chunk_size),
                     warmup_iterations,
                     benchmark_iterations,
-                )?,
-                run_gdn_prefill_backend(
-                    &setup,
-                    "mlx_chunk_32",
-                    Some(32),
-                    warmup_iterations,
-                    benchmark_iterations,
-                )?,
-                run_gdn_prefill_backend(
-                    &setup,
-                    "mlx_chunk_64",
-                    Some(64),
-                    warmup_iterations,
-                    benchmark_iterations,
-                )?,
-                run_gdn_prefill_backend(
-                    &setup,
-                    "mlx_chunk_128",
-                    Some(128),
-                    warmup_iterations,
-                    benchmark_iterations,
-                )?,
-                run_gdn_prefill_backend(
-                    &setup,
-                    "mlx_chunk_256",
-                    Some(256),
-                    warmup_iterations,
-                    benchmark_iterations,
-                )?,
-            ],
-        },
+                )?);
+            }
+            (
+                "prefill",
+                setup.model_path,
+                setup.layer_idx,
+                setup.input_dim,
+                setup.output_dim,
+                "mlx_sequential",
+                backends,
+            )
+        }
     };
 
-    report.conditions = watch.finish();
+    let report = GdnDecodeBenchmarkReport {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        generated_at_unix_ms: now_unix_ms(),
+        device,
+        conditions: watch.finish(),
+        stage: stage_name.to_string(),
+        model_id: model_id.to_string(),
+        resolved_model_path: resolved_model_path.display().to_string(),
+        layer_idx,
+        batch_size,
+        seq_len,
+        input_dim,
+        output_dim,
+        warmup_iterations,
+        benchmark_iterations,
+        reference_backend: reference_backend.to_string(),
+        backends,
+    };
 
-    let report_json = serde_json::to_string_pretty(&report)?;
-    if let Some(output_path) = output {
-        std::fs::write(output_path, &report_json).with_context(|| {
-            format!("failed to write GDN benchmark to {}", output_path.display())
-        })?;
-    }
-
-    if json {
-        println!("{report_json}");
-    } else {
-        print_gdn_decode_benchmark_report(&report, output);
-    }
-
-    Ok(())
+    emit_benchmark_report(
+        &report,
+        output,
+        json,
+        "GDN benchmark",
+        print_gdn_decode_benchmark_report,
+    )
 }
 
 fn run_gdn_prefill_backend(
@@ -1409,19 +1327,7 @@ async fn run_workload_benchmark_internal(
     let (training_seq_len, training) = match training {
         Ok((selection, section)) => (selection, section),
         Err(error) => (
-            WorkloadTrainingSeqLenSelection {
-                requested_max_seq_len: max_seq_len,
-                effective_max_seq_len: max_seq_len,
-                max_seq_len_source: if max_seq_len == 0 {
-                    "auto-unresolved".to_string()
-                } else {
-                    "user".to_string()
-                },
-                sample_median_tokens: 0,
-                sample_p95_tokens: 0,
-                sample_max_tokens: 0,
-                sample_truncated_pct: 0.0,
-            },
+            empty_training_seq_len_selection(max_seq_len),
             WorkloadBenchmarkSection::Failed {
                 error: error.to_string(),
             },
@@ -1441,10 +1347,7 @@ async fn run_workload_benchmark_internal(
 
     let report = WorkloadBenchmarkReport {
         version: env!("CARGO_PKG_VERSION").to_string(),
-        generated_at_unix_ms: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
+        generated_at_unix_ms: now_unix_ms(),
         device,
         conditions: watch.finish(),
         workload: WorkloadBenchmarkConfig {
@@ -1473,41 +1376,18 @@ async fn run_workload_benchmark_internal(
         training,
     };
 
-    let report_json = serde_json::to_string_pretty(&report)?;
-    if let Some(output_path) = output {
-        std::fs::write(output_path, &report_json).with_context(|| {
-            format!(
-                "failed to write workload benchmark to {}",
-                output_path.display()
-            )
-        })?;
-    }
-
-    if json {
-        println!("{report_json}");
-    } else {
-        print_workload_benchmark_report(&report, output);
-    }
-
-    Ok(())
+    emit_benchmark_report(
+        &report,
+        output,
+        json,
+        "workload benchmark",
+        print_workload_benchmark_report,
+    )
 }
 
 fn workload_benchmark_device() -> anyhow::Result<KernelBenchmarkDevice> {
     let ctx = MetalContext::new().context("failed to initialize Metal context")?;
-    let props = ctx.properties();
-    Ok(KernelBenchmarkDevice {
-        name: props.name.clone(),
-        tier: device_tier_label(props.device_tier).to_string(),
-        architecture_gen: props.architecture_gen,
-        gpu_core_count: props.gpu_core_count,
-        ane_core_count: props.ane_core_count,
-        has_nax: props.has_nax(),
-        is_apple10_or_newer: props.is_apple10_or_newer(),
-        is_ultra_fusion: props.is_ultra_fusion,
-        memory_bandwidth_gbps: props.memory_bandwidth_gbps,
-        memory_bandwidth_source: memory_bandwidth_source_label(props.memory_bandwidth_source)
-            .to_string(),
-    })
+    Ok(KernelBenchmarkDevice::from_properties(ctx.properties()))
 }
 
 fn build_gdn_decode_benchmark_setup(
@@ -1557,27 +1437,29 @@ fn build_gdn_decode_benchmark_setup(
             let z_weight_t = z_weight.t();
             let b_weight_t = b_weight.t();
             let a_weight_t = a_weight.t();
-            pmetal_runtime::compat::transforms::eval([&qkv_weight])?;
-            pmetal_runtime::compat::transforms::eval([&z_weight])?;
-            pmetal_runtime::compat::transforms::eval([&b_weight])?;
-            pmetal_runtime::compat::transforms::eval([&a_weight])?;
-            pmetal_runtime::compat::transforms::eval([&qkv_weight_t])?;
-            pmetal_runtime::compat::transforms::eval([&z_weight_t])?;
-            pmetal_runtime::compat::transforms::eval([&b_weight_t])?;
-            pmetal_runtime::compat::transforms::eval([&a_weight_t])?;
-
-            let combined_weight = build_combined_input_projection_weight(gdn)?;
-            let qkv_z_combined_weight = build_qkv_z_combined_projection_weight(gdn)?;
+            let combined_weight =
+                concat_f32_weights(&[&qkv_weight, &z_weight, &b_weight, &a_weight]);
+            let qkv_z_combined_weight = concat_f32_weights(&[&qkv_weight, &z_weight]);
             let combined_weight_t = combined_weight.t();
             let qkv_z_combined_weight_t = qkv_z_combined_weight.t();
-            pmetal_runtime::compat::transforms::eval([&combined_weight])?;
-            pmetal_runtime::compat::transforms::eval([&qkv_z_combined_weight])?;
-            pmetal_runtime::compat::transforms::eval([&combined_weight_t])?;
-            pmetal_runtime::compat::transforms::eval([&qkv_z_combined_weight_t])?;
+            eval_each(&[
+                &qkv_weight,
+                &z_weight,
+                &b_weight,
+                &a_weight,
+                &qkv_weight_t,
+                &z_weight_t,
+                &b_weight_t,
+                &a_weight_t,
+                &combined_weight,
+                &qkv_z_combined_weight,
+                &combined_weight_t,
+                &qkv_z_combined_weight_t,
+            ])?;
             let combined_weight_data = combined_weight.as_slice::<f32>().to_vec();
             let reference_output =
-                mlx_split_projection(&input, &qkv_weight, &z_weight, &b_weight, &a_weight)?;
-            pmetal_runtime::compat::transforms::eval([&reference_output])?;
+                mlx_split_projection(&input, &qkv_weight, &z_weight, &b_weight, &a_weight, false)?;
+            eval_each(&[&reference_output])?;
 
             Ok(GdnBenchmarkSetup::InputProj(
                 GdnInputProjectionBenchmarkSetup {
@@ -1622,11 +1504,10 @@ fn build_gdn_decode_benchmark_setup(
             );
             let weight = gdn.out_proj.weight.as_ref().as_type::<f32>();
             let weight_t = weight.t();
-            pmetal_runtime::compat::transforms::eval([&weight])?;
-            pmetal_runtime::compat::transforms::eval([&weight_t])?;
+            eval_each(&[&weight, &weight_t])?;
             let weight_data = weight.as_slice::<f32>().to_vec();
-            let reference_output = mlx_linear_projection(&input, &weight)?;
-            pmetal_runtime::compat::transforms::eval([&reference_output])?;
+            let reference_output = mlx_linear_projection(&input, &weight, false)?;
+            eval_each(&[&reference_output])?;
 
             Ok(GdnBenchmarkSetup::OutProj(
                 GdnLinearProjectionBenchmarkSetup {
@@ -1707,13 +1588,7 @@ fn build_gdn_decode_benchmark_setup(
             let k = l2norm_last_dim(&k_raw, 1e-6)?;
             let a_log = gdn.a_log.as_ref().as_type::<f32>();
             let dt_bias = gdn.dt_bias.as_ref().as_type::<f32>();
-            pmetal_runtime::compat::transforms::eval([&q])?;
-            pmetal_runtime::compat::transforms::eval([&k])?;
-            pmetal_runtime::compat::transforms::eval([&v])?;
-            pmetal_runtime::compat::transforms::eval([&a])?;
-            pmetal_runtime::compat::transforms::eval([&b])?;
-            pmetal_runtime::compat::transforms::eval([&a_log])?;
-            pmetal_runtime::compat::transforms::eval([&dt_bias])?;
+            eval_each(&[&q, &k, &v, &a, &b, &a_log, &dt_bias])?;
             let (reference_output, _): (Array, Array) =
                 gated_delta_update_with_chunk_size_override(
                     &q,
@@ -1727,7 +1602,7 @@ fn build_gdn_decode_benchmark_setup(
                     None,
                     Some(0),
                 )?;
-            pmetal_runtime::compat::transforms::eval([&reference_output])?;
+            eval_each(&[&reference_output])?;
 
             Ok(GdnBenchmarkSetup::Prefill(GdnPrefillBenchmarkSetup {
                 model_path: model_path.to_path_buf(),
@@ -1791,32 +1666,20 @@ fn slice_last_dim_from(a: &Array, start: i32) -> Array {
     slice_last_dim_range(a, start, end)
 }
 
-fn build_combined_input_projection_weight(gdn: &Qwen3NextGatedDeltaNet) -> anyhow::Result<Array> {
-    let weights = [
-        gdn.in_proj_qkv.weight.as_ref().as_type::<f32>(),
-        gdn.in_proj_z.weight.as_ref().as_type::<f32>(),
-        gdn.in_proj_b.weight.as_ref().as_type::<f32>(),
-        gdn.in_proj_a.weight.as_ref().as_type::<f32>(),
-    ];
-    let refs: Vec<&Array> = weights.iter().collect();
-    Ok(ops::concatenate_axis(&refs, 0))
+fn concat_f32_weights(weights: &[&Array]) -> Array {
+    ops::concatenate_axis(weights, 0)
 }
 
-fn build_qkv_z_combined_projection_weight(gdn: &Qwen3NextGatedDeltaNet) -> anyhow::Result<Array> {
-    let weights = [
-        gdn.in_proj_qkv.weight.as_ref().as_type::<f32>(),
-        gdn.in_proj_z.weight.as_ref().as_type::<f32>(),
-    ];
-    let refs: Vec<&Array> = weights.iter().collect();
-    Ok(ops::concatenate_axis(&refs, 0))
-}
-
-fn mlx_linear_projection(input: &Array, weight: &Array) -> anyhow::Result<Array> {
-    Ok(ops::matmul(input, &weight.t()))
-}
-
-fn mlx_linear_projection_rhs_transposed(input: &Array, weight_t: &Array) -> anyhow::Result<Array> {
-    Ok(ops::matmul(input, weight_t))
+fn mlx_linear_projection(
+    input: &Array,
+    weight: &Array,
+    rhs_transposed: bool,
+) -> anyhow::Result<Array> {
+    Ok(if rhs_transposed {
+        ops::matmul(input, weight)
+    } else {
+        ops::matmul(input, &weight.t())
+    })
 }
 
 fn mlx_split_projection(
@@ -1825,139 +1688,45 @@ fn mlx_split_projection(
     z_weight: &Array,
     b_weight: &Array,
     a_weight: &Array,
+    rhs_transposed: bool,
 ) -> anyhow::Result<Array> {
-    let qkv = mlx_linear_projection(input, qkv_weight)?;
-    let z = mlx_linear_projection(input, z_weight)?;
-    let b_val = mlx_linear_projection(input, b_weight)?;
-    let a = mlx_linear_projection(input, a_weight)?;
+    let qkv = mlx_linear_projection(input, qkv_weight, rhs_transposed)?;
+    let z = mlx_linear_projection(input, z_weight, rhs_transposed)?;
+    let b_val = mlx_linear_projection(input, b_weight, rhs_transposed)?;
+    let a = mlx_linear_projection(input, a_weight, rhs_transposed)?;
     Ok(ops::concatenate_axis(&[&qkv, &z, &b_val, &a], -1))
 }
 
-fn mlx_split_projection_rhs_transposed(
-    input: &Array,
-    qkv_weight_t: &Array,
-    z_weight_t: &Array,
-    b_weight_t: &Array,
-    a_weight_t: &Array,
-) -> anyhow::Result<Array> {
-    let qkv = mlx_linear_projection_rhs_transposed(input, qkv_weight_t)?;
-    let z = mlx_linear_projection_rhs_transposed(input, z_weight_t)?;
-    let b_val = mlx_linear_projection_rhs_transposed(input, b_weight_t)?;
-    let a = mlx_linear_projection_rhs_transposed(input, a_weight_t)?;
-    Ok(ops::concatenate_axis(&[&qkv, &z, &b_val, &a], -1))
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the projection's weights and dimensions"
-)]
 fn mlx_combined_split_projection(
     input: &Array,
     combined_weight: &Array,
-    batch_size: usize,
-    seq_len: usize,
-    conv_dim: usize,
-    value_dim: usize,
-    num_v_heads: usize,
-    head_v_dim: usize,
+    dims: GdnSplitDims,
+    rhs_transposed: bool,
 ) -> anyhow::Result<(Array, Array, Array, Array)> {
-    let projected = mlx_linear_projection(input, combined_weight)?;
-    split_combined_projection(
-        &projected,
-        batch_size,
-        seq_len,
-        conv_dim,
-        value_dim,
-        num_v_heads,
-        head_v_dim,
-    )
+    let projected = mlx_linear_projection(input, combined_weight, rhs_transposed)?;
+    split_combined_projection(&projected, dims)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the projection's weights and dimensions"
-)]
-fn mlx_combined_split_projection_rhs_transposed(
-    input: &Array,
-    combined_weight_t: &Array,
-    batch_size: usize,
-    seq_len: usize,
-    conv_dim: usize,
-    value_dim: usize,
-    num_v_heads: usize,
-    head_v_dim: usize,
-) -> anyhow::Result<(Array, Array, Array, Array)> {
-    let projected = mlx_linear_projection_rhs_transposed(input, combined_weight_t)?;
-    split_combined_projection(
-        &projected,
-        batch_size,
-        seq_len,
-        conv_dim,
-        value_dim,
-        num_v_heads,
-        head_v_dim,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the projection's weights and dimensions"
-)]
 fn mlx_qkv_z_combined_split_projection(
     input: &Array,
     qkv_z_combined_weight: &Array,
     b_weight: &Array,
     a_weight: &Array,
-    batch_size: usize,
-    seq_len: usize,
-    conv_dim: usize,
-    value_dim: usize,
-    num_v_heads: usize,
-    head_v_dim: usize,
+    dims: GdnSplitDims,
+    rhs_transposed: bool,
 ) -> anyhow::Result<(Array, Array, Array, Array)> {
-    let projected = mlx_linear_projection(input, qkv_z_combined_weight)?;
-    let qkv_end = conv_dim as i32;
-    let z_end = qkv_end + value_dim as i32;
+    let projected = mlx_linear_projection(input, qkv_z_combined_weight, rhs_transposed)?;
+    let qkv_end = dims.conv_dim as i32;
+    let z_end = qkv_end + dims.value_dim as i32;
     let qkv = slice_last_dim_to(&projected, qkv_end);
     let z = slice_last_dim_range(&projected, qkv_end, z_end).reshape(&[
-        batch_size as i32,
-        seq_len as i32,
-        num_v_heads as i32,
-        head_v_dim as i32,
+        dims.batch_size as i32,
+        dims.seq_len as i32,
+        dims.num_v_heads as i32,
+        dims.head_v_dim as i32,
     ]);
-    let b_val = mlx_linear_projection(input, b_weight)?;
-    let a = mlx_linear_projection(input, a_weight)?;
-    Ok((qkv, z, b_val, a))
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the projection's weights and dimensions"
-)]
-fn mlx_qkv_z_combined_split_projection_rhs_transposed(
-    input: &Array,
-    qkv_z_combined_weight_t: &Array,
-    b_weight_t: &Array,
-    a_weight_t: &Array,
-    batch_size: usize,
-    seq_len: usize,
-    conv_dim: usize,
-    value_dim: usize,
-    num_v_heads: usize,
-    head_v_dim: usize,
-) -> anyhow::Result<(Array, Array, Array, Array)> {
-    let projected = mlx_linear_projection_rhs_transposed(input, qkv_z_combined_weight_t)?;
-    let qkv_end = conv_dim as i32;
-    let z_end = qkv_end + value_dim as i32;
-    let qkv = slice_last_dim_to(&projected, qkv_end);
-    let z = slice_last_dim_range(&projected, qkv_end, z_end).reshape(&[
-        batch_size as i32,
-        seq_len as i32,
-        num_v_heads as i32,
-        head_v_dim as i32,
-    ]);
-    let b_val = mlx_linear_projection_rhs_transposed(input, b_weight_t)?;
-    let a = mlx_linear_projection_rhs_transposed(input, a_weight_t)?;
+    let b_val = mlx_linear_projection(input, b_weight, rhs_transposed)?;
+    let a = mlx_linear_projection(input, a_weight, rhs_transposed)?;
     Ok((qkv, z, b_val, a))
 }
 
@@ -1993,43 +1762,22 @@ fn accelerate_combined_projection(
     output
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the projection's weights and dimensions"
-)]
 fn accelerate_roundtrip_split_projection(
     input: &Array,
     combined_weight: &[f32],
-    batch_size: usize,
-    seq_len: usize,
     hidden_size: usize,
     total_output_dim: usize,
-    conv_dim: usize,
-    value_dim: usize,
-    num_v_heads: usize,
-    head_v_dim: usize,
+    dims: GdnSplitDims,
 ) -> anyhow::Result<(Array, Array, Array, Array)> {
-    let input_cpu = input.as_slice::<f32>().to_vec();
-    let projected = accelerate_combined_projection(
-        &input_cpu,
+    let projected = accelerate_roundtrip_linear_projection(
+        input,
         combined_weight,
-        batch_size * seq_len,
+        dims.batch_size,
+        dims.seq_len,
         hidden_size,
         total_output_dim,
-    );
-    let projected = Array::from_slice(
-        &projected,
-        &[batch_size as i32, seq_len as i32, total_output_dim as i32],
-    );
-    split_combined_projection(
-        &projected,
-        batch_size,
-        seq_len,
-        conv_dim,
-        value_dim,
-        num_v_heads,
-        head_v_dim,
-    )
+    )?;
+    split_combined_projection(&projected, dims)
 }
 
 fn accelerate_roundtrip_linear_projection(
@@ -2056,22 +1804,17 @@ fn accelerate_roundtrip_linear_projection(
 
 fn split_combined_projection(
     projected: &Array,
-    batch_size: usize,
-    seq_len: usize,
-    conv_dim: usize,
-    value_dim: usize,
-    num_v_heads: usize,
-    head_v_dim: usize,
+    dims: GdnSplitDims,
 ) -> anyhow::Result<(Array, Array, Array, Array)> {
-    let qkv_end = conv_dim as i32;
-    let z_end = qkv_end + value_dim as i32;
-    let b_end = z_end + num_v_heads as i32;
+    let qkv_end = dims.conv_dim as i32;
+    let z_end = qkv_end + dims.value_dim as i32;
+    let b_end = z_end + dims.num_v_heads as i32;
     let qkv = slice_last_dim_to(projected, qkv_end);
     let z = slice_last_dim_range(projected, qkv_end, z_end).reshape(&[
-        batch_size as i32,
-        seq_len as i32,
-        num_v_heads as i32,
-        head_v_dim as i32,
+        dims.batch_size as i32,
+        dims.seq_len as i32,
+        dims.num_v_heads as i32,
+        dims.head_v_dim as i32,
     ]);
     let b_val = slice_last_dim_range(projected, z_end, b_end);
     let a = slice_last_dim_from(projected, b_end);
@@ -2210,24 +1953,12 @@ fn benchmark_real_inference(
         decode_ms_per_token_samples.extend(session.decode_ms_per_token_samples.iter().copied());
 
         let session_decode_tokens = session.measurement_passes * session.decode_steps;
-        let session_prefill_rate = if session.total_prefill_ms > 0.0 {
-            session.prompt_tokens as f64 / (session.total_prefill_ms / 1000.0)
-        } else {
-            0.0
-        };
-        let session_decode_rate = if session_decode_tokens > 0 && session.total_decode_ms > 0.0 {
-            session_decode_tokens as f64 / (session.total_decode_ms / 1000.0)
-        } else {
-            0.0
-        };
-        let session_decode_ms = if session_decode_tokens > 0 {
-            session.total_decode_ms / session_decode_tokens as f64
-        } else {
-            0.0
-        };
-        session_prefill_tok_per_sec.push(session_prefill_rate);
-        session_decode_tok_per_sec.push(session_decode_rate);
-        session_decode_ms_per_token.push(session_decode_ms);
+        session_prefill_tok_per_sec
+            .push(tok_per_sec(session.prompt_tokens, session.total_prefill_ms));
+        session_decode_tok_per_sec
+            .push(tok_per_sec(session_decode_tokens, session.total_decode_ms));
+        session_decode_ms_per_token
+            .push(ms_per_token(session.total_decode_ms, session_decode_tokens));
 
         match (
             session.expert_reads,
@@ -2250,18 +1981,18 @@ fn benchmark_real_inference(
     }
 
     let decode_tokens = measurement_passes * decode_steps;
-    let mean_prefill_tok_per_sec = mean(&prefill_tok_sec_samples);
-    let mean_decode_tok_per_sec = mean(&decode_tok_sec_samples);
-    let mean_decode_ms_per_token = mean(&decode_ms_per_token_samples);
-    let median_prefill_tok_per_sec = median(&mut prefill_tok_sec_samples);
-    let median_decode_tok_per_sec = median(&mut decode_tok_sec_samples);
-    let median_decode_ms_per_token = median(&mut decode_ms_per_token_samples);
-    let mean_session_prefill_tok_per_sec = mean(&session_prefill_tok_per_sec);
-    let mean_session_decode_tok_per_sec = mean(&session_decode_tok_per_sec);
-    let mean_session_decode_ms_per_token = mean(&session_decode_ms_per_token);
-    let median_session_prefill_tok_per_sec = median(&mut session_prefill_tok_per_sec);
-    let median_session_decode_tok_per_sec = median(&mut session_decode_tok_per_sec);
-    let median_session_decode_ms_per_token = median(&mut session_decode_ms_per_token);
+    let (mean_prefill_tok_per_sec, median_prefill_tok_per_sec) =
+        mean_and_median(&mut prefill_tok_sec_samples);
+    let (mean_decode_tok_per_sec, median_decode_tok_per_sec) =
+        mean_and_median(&mut decode_tok_sec_samples);
+    let (mean_decode_ms_per_token, median_decode_ms_per_token) =
+        mean_and_median(&mut decode_ms_per_token_samples);
+    let (mean_session_prefill_tok_per_sec, median_session_prefill_tok_per_sec) =
+        mean_and_median(&mut session_prefill_tok_per_sec);
+    let (mean_session_decode_tok_per_sec, median_session_decode_tok_per_sec) =
+        mean_and_median(&mut session_decode_tok_per_sec);
+    let (mean_session_decode_ms_per_token, median_session_decode_ms_per_token) =
+        mean_and_median(&mut session_decode_ms_per_token);
 
     Ok(WorkloadBenchmarkSection::Completed(
         InferenceWorkloadMetrics {
@@ -2278,24 +2009,12 @@ fn benchmark_real_inference(
             first_generated_token_id,
             first_generated_token_text,
             total_prefill_ms,
-            prefill_tok_per_sec: if total_prefill_ms > 0.0 {
-                total_prompt_tokens as f64 / (total_prefill_ms / 1000.0)
-            } else {
-                0.0
-            },
+            prefill_tok_per_sec: tok_per_sec(total_prompt_tokens, total_prefill_ms),
             mean_prefill_tok_per_sec,
             median_prefill_tok_per_sec,
             total_decode_ms,
-            decode_tok_per_sec: if decode_tokens > 0 && total_decode_ms > 0.0 {
-                decode_tokens as f64 / (total_decode_ms / 1000.0)
-            } else {
-                0.0
-            },
-            decode_ms_per_token: if decode_tokens > 0 {
-                total_decode_ms / decode_tokens as f64
-            } else {
-                0.0
-            },
+            decode_tok_per_sec: tok_per_sec(decode_tokens, total_decode_ms),
+            decode_ms_per_token: ms_per_token(total_decode_ms, decode_tokens),
             mean_decode_tok_per_sec,
             median_decode_tok_per_sec,
             mean_decode_ms_per_token,
@@ -2560,10 +2279,7 @@ async fn benchmark_real_training(
     let bench_dir = std::env::temp_dir().join(format!(
         "pmetal-bench-workload-{}-{}",
         std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
+        now_unix_ms()
     ));
     std::fs::create_dir_all(&bench_dir)?;
     let dataset_path = bench_dir.join("sampled_train.jsonl");
@@ -2989,6 +2705,26 @@ fn write_sampled_workload_dataset(samples: &[TextSample], path: &Path) -> anyhow
     Ok(())
 }
 
+fn tok_per_sec(tokens: usize, elapsed_ms: f64) -> f64 {
+    if tokens > 0 && elapsed_ms > 0.0 {
+        tokens as f64 / (elapsed_ms / 1000.0)
+    } else {
+        0.0
+    }
+}
+
+fn ms_per_token(elapsed_ms: f64, tokens: usize) -> f64 {
+    if tokens > 0 {
+        elapsed_ms / tokens as f64
+    } else {
+        0.0
+    }
+}
+
+fn mean_and_median(values: &mut [f64]) -> (f64, f64) {
+    (mean(values), median(values))
+}
+
 fn mean(values: &[f64]) -> f64 {
     if values.is_empty() {
         0.0
@@ -3013,6 +2749,19 @@ fn max_abs_diff(reference: &[f32], candidate: &[f32]) -> f32 {
         .fold(0.0f32, f32::max)
 }
 
+fn print_workload_section<T>(
+    title: &str,
+    section: &WorkloadBenchmarkSection<T>,
+    print_completed: impl FnOnce(&T),
+) {
+    println!("{title}");
+    match section {
+        WorkloadBenchmarkSection::Completed(metrics) => print_completed(metrics),
+        WorkloadBenchmarkSection::Skipped { reason } => println!("  Skipped: {reason}"),
+        WorkloadBenchmarkSection::Failed { error } => println!("  Failed: {error}"),
+    }
+}
+
 fn print_workload_benchmark_report(report: &WorkloadBenchmarkReport, output: Option<&Path>) {
     println!("Workload Benchmark");
     println!("  Device:  {}", report.device.name);
@@ -3023,121 +2772,94 @@ fn print_workload_benchmark_report(report: &WorkloadBenchmarkReport, output: Opt
     println!("  Dataset: {}", report.workload.dataset_id);
     println!();
 
-    match &report.inference {
-        WorkloadBenchmarkSection::Completed(metrics) => {
-            println!("Inference");
-            println!("  Sessions: {}", metrics.session_runs);
+    print_workload_section("Inference", &report.inference, |metrics| {
+        println!("  Sessions: {}", metrics.session_runs);
+        println!(
+            "  Context: {} ({})",
+            report.workload.inference_prompt_len.context_source,
+            report.workload.inference_prompt_len.context_source_reason
+        );
+        println!(
+            "  Prompt len: {} ({}, sample p95 {}, {:.1}% truncated)",
+            report
+                .workload
+                .inference_prompt_len
+                .effective_max_prompt_tokens,
+            report
+                .workload
+                .inference_prompt_len
+                .max_prompt_tokens_source,
+            report
+                .workload
+                .inference_prompt_len
+                .sample_p95_prompt_tokens,
+            report.workload.inference_prompt_len.sample_truncated_pct
+        );
+        println!(
+            "  KV cache: {} ({})",
+            metrics.cache_mode, metrics.cache_mode_source
+        );
+        if let Some(first_token_id) = metrics.first_generated_token_id {
             println!(
-                "  Context: {} ({})",
-                report.workload.inference_prompt_len.context_source,
-                report.workload.inference_prompt_len.context_source_reason
+                "  First token: {} ({:?})",
+                first_token_id,
+                metrics
+                    .first_generated_token_text
+                    .as_deref()
+                    .unwrap_or("<decode failed>")
             );
-            println!(
-                "  Prompt len: {} ({}, sample p95 {}, {:.1}% truncated)",
-                report
-                    .workload
-                    .inference_prompt_len
-                    .effective_max_prompt_tokens,
-                report
-                    .workload
-                    .inference_prompt_len
-                    .max_prompt_tokens_source,
-                report
-                    .workload
-                    .inference_prompt_len
-                    .sample_p95_prompt_tokens,
-                report.workload.inference_prompt_len.sample_truncated_pct
-            );
-            println!(
-                "  KV cache: {} ({})",
-                metrics.cache_mode, metrics.cache_mode_source
-            );
-            if let Some(first_token_id) = metrics.first_generated_token_id {
-                println!(
-                    "  First token: {} ({:?})",
-                    first_token_id,
-                    metrics
-                        .first_generated_token_text
-                        .as_deref()
-                        .unwrap_or("<decode failed>")
-                );
-            }
-            println!(
-                "  Prefill: {:.0} tok/s aggregate, {:.0} tok/s median over {} prompt tokens ({} samples, {} passes, {:.2} ms total)",
-                metrics.prefill_tok_per_sec,
-                metrics.median_prefill_tok_per_sec,
-                metrics.prompt_tokens,
-                metrics.prompt_samples,
-                metrics.measurement_passes,
-                metrics.total_prefill_ms
-            );
-            println!(
-                "  Warmup: {} untimed pass(es) per sample ({} total)",
-                report.workload.inference_warmup_passes, metrics.warmup_passes
-            );
-            println!(
-                "  Decode:  {:.0} tok/s aggregate, {:.0} tok/s median ({:.2} ms/token aggregate, {:.2} ms/token median over {} steps/sample x {} repeats)",
-                metrics.decode_tok_per_sec,
-                metrics.median_decode_tok_per_sec,
-                metrics.decode_ms_per_token,
-                metrics.median_decode_ms_per_token,
-                metrics.decode_steps,
-                metrics.inference_repeats
-            );
-            if metrics.session_runs > 1 {
-                println!(
-                    "  Session medians: prefill {:.0} tok/s, decode {:.0} tok/s ({:.2} ms/token)",
-                    metrics.median_session_prefill_tok_per_sec,
-                    metrics.median_session_decode_tok_per_sec,
-                    metrics.median_session_decode_ms_per_token
-                );
-            }
         }
-        WorkloadBenchmarkSection::Skipped { reason } => {
-            println!("Inference");
-            println!("  Skipped: {reason}");
+        println!(
+            "  Prefill: {:.0} tok/s aggregate, {:.0} tok/s median over {} prompt tokens ({} samples, {} passes, {:.2} ms total)",
+            metrics.prefill_tok_per_sec,
+            metrics.median_prefill_tok_per_sec,
+            metrics.prompt_tokens,
+            metrics.prompt_samples,
+            metrics.measurement_passes,
+            metrics.total_prefill_ms
+        );
+        println!(
+            "  Warmup: {} untimed pass(es) per sample ({} total)",
+            report.workload.inference_warmup_passes, metrics.warmup_passes
+        );
+        println!(
+            "  Decode:  {:.0} tok/s aggregate, {:.0} tok/s median ({:.2} ms/token aggregate, {:.2} ms/token median over {} steps/sample x {} repeats)",
+            metrics.decode_tok_per_sec,
+            metrics.median_decode_tok_per_sec,
+            metrics.decode_ms_per_token,
+            metrics.median_decode_ms_per_token,
+            metrics.decode_steps,
+            metrics.inference_repeats
+        );
+        if metrics.session_runs > 1 {
+            println!(
+                "  Session medians: prefill {:.0} tok/s, decode {:.0} tok/s ({:.2} ms/token)",
+                metrics.median_session_prefill_tok_per_sec,
+                metrics.median_session_decode_tok_per_sec,
+                metrics.median_session_decode_ms_per_token
+            );
         }
-        WorkloadBenchmarkSection::Failed { error } => {
-            println!("Inference");
-            println!("  Failed: {error}");
-        }
-    }
+    });
 
-    match &report.training {
-        WorkloadBenchmarkSection::Completed(metrics) => {
-            println!("Training");
-            println!(
-                "  Seq len: {} ({}, sample p95 {}, {:.1}% truncated)",
-                report.workload.training_seq_len.effective_max_seq_len,
-                report.workload.training_seq_len.max_seq_len_source,
-                report.workload.training_seq_len.sample_p95_tokens,
-                report.workload.training_seq_len.sample_truncated_pct
-            );
-            println!(
-                "  Median step: {:.2} ms, median throughput: {:.0} tok/s",
-                metrics.median_step_ms, metrics.median_tok_sec
-            );
-            println!(
-                "  Final loss: {:.4} across {} steps / {} tokens",
-                metrics.final_loss, metrics.total_steps, metrics.total_tokens
-            );
-        }
-        WorkloadBenchmarkSection::Skipped { reason } => {
-            println!("Training");
-            println!("  Skipped: {reason}");
-        }
-        WorkloadBenchmarkSection::Failed { error } => {
-            println!("Training");
-            println!("  Failed: {error}");
-        }
-    }
+    print_workload_section("Training", &report.training, |metrics| {
+        println!(
+            "  Seq len: {} ({}, sample p95 {}, {:.1}% truncated)",
+            report.workload.training_seq_len.effective_max_seq_len,
+            report.workload.training_seq_len.max_seq_len_source,
+            report.workload.training_seq_len.sample_p95_tokens,
+            report.workload.training_seq_len.sample_truncated_pct
+        );
+        println!(
+            "  Median step: {:.2} ms, median throughput: {:.0} tok/s",
+            metrics.median_step_ms, metrics.median_tok_sec
+        );
+        println!(
+            "  Final loss: {:.4} across {} steps / {} tokens",
+            metrics.final_loss, metrics.total_steps, metrics.total_tokens
+        );
+    });
 
-    println!();
-    println!("Conditions: {}", report.conditions.describe());
-    if let Some(path) = output {
-        println!();
-        println!("Report written to {}", path.display());
-    }
+    print_report_footer(&report.conditions, output);
 }
 
 fn print_gdn_decode_benchmark_report(report: &GdnDecodeBenchmarkReport, output: Option<&Path>) {
@@ -3178,12 +2900,20 @@ fn print_gdn_decode_benchmark_report(report: &GdnDecodeBenchmarkReport, output: 
         }
     }
 
-    println!();
-    println!("Conditions: {}", report.conditions.describe());
-    if let Some(path) = output {
-        println!();
-        println!("Report written to {}", path.display());
-    }
+    print_report_footer(&report.conditions, output);
+}
+
+fn bench_eval_array(
+    warmup_iterations: usize,
+    benchmark_iterations: usize,
+    mut op: impl FnMut() -> anyhow::Result<Array>,
+) -> anyhow::Result<KernelBenchmarkOutcome> {
+    benchmark_operation(warmup_iterations, benchmark_iterations, || {
+        let output = op()?;
+        eval_each(&[&output])?;
+        std::hint::black_box(output);
+        Ok(())
+    })
 }
 
 fn run_kernel_benchmark_case(
@@ -3235,11 +2965,8 @@ fn run_kernel_benchmark_case(
                             ..Default::default()
                         };
                         let mut moe = Llama4MoE::new(&config)?;
-                        benchmark_operation(warmup_iterations, benchmark_iterations, || {
-                            let output = moe.forward(&input)?;
-                            pmetal_runtime::compat::transforms::eval([&output])?;
-                            std::hint::black_box(output);
-                            Ok(())
+                        bench_eval_array(warmup_iterations, benchmark_iterations, || {
+                            Ok(moe.forward(&input)?)
                         })
                     }
                     ModelMoeFamily::Qwen3 => {
@@ -3256,11 +2983,8 @@ fn run_kernel_benchmark_case(
                             ..Default::default()
                         };
                         let mut moe = Qwen3MoEBlock::new(&config)?;
-                        benchmark_operation(warmup_iterations, benchmark_iterations, || {
-                            let output = moe.forward(&input)?;
-                            pmetal_runtime::compat::transforms::eval([&output])?;
-                            std::hint::black_box(output);
-                            Ok(())
+                        bench_eval_array(warmup_iterations, benchmark_iterations, || {
+                            Ok(moe.forward(&input)?)
                         })
                     }
                     ModelMoeFamily::DeepSeek => {
@@ -3273,11 +2997,8 @@ fn run_kernel_benchmark_case(
                             ..Default::default()
                         };
                         let mut moe = DeepSeekMoE::new(&config)?;
-                        benchmark_operation(warmup_iterations, benchmark_iterations, || {
-                            let output = moe.forward(&input)?;
-                            pmetal_runtime::compat::transforms::eval([&output])?;
-                            std::hint::black_box(output);
-                            Ok(())
+                        bench_eval_array(warmup_iterations, benchmark_iterations, || {
+                            Ok(moe.forward(&input)?)
                         })
                     }
                 }
@@ -3352,103 +3073,42 @@ fn build_benchmark_corpus_for_profile(
 
 fn benchmark_tier_profile(tier: DeviceTier, quick: bool) -> KernelBenchmarkTierProfile {
     let scale = if quick { 1 } else { 2 };
-    match tier {
-        DeviceTier::Base => KernelBenchmarkTierProfile {
-            llama4_moe: ModelMoeCase {
-                name: "llama4_moe_dispatch",
-                family: ModelMoeFamily::Llama4,
-                batch_size: 1,
-                seq_len: 32 * scale,
-                hidden_size: 512,
-                intermediate_size: 1536,
-                num_experts: 8,
-                top_k: 1,
-            },
-            qwen3_moe: ModelMoeCase {
-                name: "qwen3_moe_dispatch",
-                family: ModelMoeFamily::Qwen3,
-                batch_size: 1,
-                seq_len: 32 * scale,
-                hidden_size: 512,
-                intermediate_size: 768,
-                num_experts: 8,
-                top_k: 2,
-            },
-            deepseek_moe: ModelMoeCase {
-                name: "deepseek_moe_dispatch",
-                family: ModelMoeFamily::DeepSeek,
-                batch_size: 1,
-                seq_len: 32 * scale,
-                hidden_size: 512,
-                intermediate_size: 768,
-                num_experts: 8,
-                top_k: 2,
-            },
-        },
-        DeviceTier::Pro => KernelBenchmarkTierProfile {
-            llama4_moe: ModelMoeCase {
-                name: "llama4_moe_dispatch",
-                family: ModelMoeFamily::Llama4,
-                batch_size: 1,
-                seq_len: 48 * scale,
-                hidden_size: 768,
-                intermediate_size: 2048,
-                num_experts: 8,
-                top_k: 1,
-            },
-            qwen3_moe: ModelMoeCase {
-                name: "qwen3_moe_dispatch",
-                family: ModelMoeFamily::Qwen3,
-                batch_size: 1,
-                seq_len: 48 * scale,
-                hidden_size: 768,
-                intermediate_size: 1024,
-                num_experts: 16,
-                top_k: 4,
-            },
-            deepseek_moe: ModelMoeCase {
-                name: "deepseek_moe_dispatch",
-                family: ModelMoeFamily::DeepSeek,
-                batch_size: 1,
-                seq_len: 48 * scale,
-                hidden_size: 768,
-                intermediate_size: 1024,
-                num_experts: 16,
-                top_k: 4,
-            },
-        },
-        DeviceTier::Max | DeviceTier::Ultra => KernelBenchmarkTierProfile {
-            llama4_moe: ModelMoeCase {
-                name: "llama4_moe_dispatch",
-                family: ModelMoeFamily::Llama4,
-                batch_size: 1,
-                seq_len: 64 * scale,
-                hidden_size: 1024,
-                intermediate_size: 2816,
-                num_experts: 16,
-                top_k: 1,
-            },
-            qwen3_moe: ModelMoeCase {
-                name: "qwen3_moe_dispatch",
-                family: ModelMoeFamily::Qwen3,
-                batch_size: 1,
-                seq_len: 64 * scale,
-                hidden_size: 1024,
-                intermediate_size: 1408,
-                num_experts: 32,
-                top_k: 4,
-            },
-            deepseek_moe: ModelMoeCase {
-                name: "deepseek_moe_dispatch",
-                family: ModelMoeFamily::DeepSeek,
-                batch_size: 1,
-                seq_len: 64 * scale,
-                hidden_size: 1024,
-                intermediate_size: 1408,
-                num_experts: 32,
-                top_k: 4,
-            },
-        },
+    let (seq, hidden, l4_inter, qd_inter, l4_exp, qd_exp, qd_topk) = match tier {
+        DeviceTier::Base => (32 * scale, 512, 1536, 768, 8, 8, 2),
+        DeviceTier::Pro => (48 * scale, 768, 2048, 1024, 8, 16, 4),
+        DeviceTier::Max | DeviceTier::Ultra => (64 * scale, 1024, 2816, 1408, 16, 32, 4),
+    };
+    KernelBenchmarkTierProfile {
+        llama4_moe: ModelMoeCase::new(
+            "llama4_moe_dispatch",
+            ModelMoeFamily::Llama4,
+            1,
+            seq,
+            hidden,
+            l4_inter,
+            l4_exp,
+            1,
+        ),
+        qwen3_moe: ModelMoeCase::new(
+            "qwen3_moe_dispatch",
+            ModelMoeFamily::Qwen3,
+            1,
+            seq,
+            hidden,
+            qd_inter,
+            qd_exp,
+            qd_topk,
+        ),
+        deepseek_moe: ModelMoeCase::new(
+            "deepseek_moe_dispatch",
+            ModelMoeFamily::DeepSeek,
+            1,
+            seq,
+            hidden,
+            qd_inter,
+            qd_exp,
+            qd_topk,
+        ),
     }
 }
 
@@ -3573,12 +3233,7 @@ fn print_kernel_benchmark_report(report: &KernelBenchmarkReport, output: Option<
         }
     }
 
-    println!();
-    println!("Conditions: {}", report.conditions.describe());
-    if let Some(path) = output {
-        println!();
-        println!("Report written to {}", path.display());
-    }
+    print_report_footer(&report.conditions, output);
 }
 
 /// Benchmark generation loop timing with a real model.
@@ -3589,94 +3244,7 @@ pub(crate) async fn run_gen_benchmark(model_id: &str) -> anyhow::Result<()> {
     use pmetal_runtime::compat::{Array, indexing::argmax, ops::async_eval, transforms::eval};
     use std::time::Instant;
 
-    let watch = ConditionsWatch::start();
-    println!("=== Generation Loop Benchmark ===");
-    println!("Model: {}\n", model_id);
-
-    // Resolve model
-    let model_path = pmetal_hub::resolve_model_path(model_id, None, None).await?;
-
-    // Load model
-    println!("Loading model...");
-    let mut model = DynamicModel::load(&model_path)?;
-    println!("Model loaded.\n");
-
-    // Create KV cache
-    let mut cache = model.create_cache(256);
-
-    // Warmup
-    println!("Warming up...");
-    let token = Array::from_slice(&[42i32], &[1, 1]);
-    let _ = model.forward_with_cache(&token, None, Some(&mut cache))?;
-    eval([&token])?;
-    cache = model.create_cache(256);
-    println!("Warmup complete.\n");
-
-    // Profile generation loop
-    let n_tokens = 50;
-    println!("Profiling {} token generation...\n", n_tokens);
-
-    // Initial forward pass
-    let logits = model.forward_with_cache(&token, None, Some(&mut cache))?;
-    let mut current_token = argmax(&logits.index((.., -1, ..)));
-    async_eval([&current_token]);
-
-    let mut times = std::collections::HashMap::new();
-    times.insert("reshape", Vec::new());
-    times.insert("forward", Vec::new());
-    times.insert("extract_logits", Vec::new());
-    times.insert("argmax", Vec::new());
-    times.insert("async_eval", Vec::new());
-    times.insert("item", Vec::new());
-    times.insert("total", Vec::new());
-
-    for _ in 0..n_tokens {
-        let total_start = Instant::now();
-
-        // Reshape token to [1, 1]
-        let t0 = Instant::now();
-        let next_input = current_token.reshape(&[1, 1]);
-        times.entry("reshape").or_default().push(t0.elapsed());
-
-        // Forward pass
-        let t0 = Instant::now();
-        let next_logits = model.forward_with_cache(&next_input, None, Some(&mut cache))?;
-        times.entry("forward").or_default().push(t0.elapsed());
-
-        // Extract last logits
-        let t0 = Instant::now();
-        let last_logits = next_logits.index((.., -1, ..));
-        times
-            .entry("extract_logits")
-            .or_default()
-            .push(t0.elapsed());
-
-        // Argmax
-        let t0 = Instant::now();
-        let next_token = argmax(&last_logits);
-        times.entry("argmax").or_default().push(t0.elapsed());
-
-        // Async eval for next
-        let t0 = Instant::now();
-        async_eval([&next_token]);
-        times.entry("async_eval").or_default().push(t0.elapsed());
-
-        // Extract current token (sync point)
-        let t0 = Instant::now();
-        let _ = current_token.item::<u32>();
-        times.entry("item").or_default().push(t0.elapsed());
-
-        times
-            .entry("total")
-            .or_default()
-            .push(total_start.elapsed());
-
-        current_token = next_token;
-    }
-
-    // Print results, in the order a token goes through them.
-    println!("=== Generation Loop Timing ({n_tokens} tokens, mean per token) ===");
-    for name in [
+    const STAGES: [&str; 7] = [
         "reshape",
         "forward",
         "extract_logits",
@@ -3684,20 +3252,76 @@ pub(crate) async fn run_gen_benchmark(model_id: &str) -> anyhow::Result<()> {
         "async_eval",
         "item",
         "total",
-    ] {
-        let durations = &times[name];
-        let avg_us: f64 =
-            durations.iter().map(|d| d.as_micros() as f64).sum::<f64>() / durations.len() as f64;
-        let avg_ms = avg_us / 1000.0;
-        println!("{:15}: {:7.3}ms", name, avg_ms);
+    ];
+
+    let watch = ConditionsWatch::start();
+    println!("=== Generation Loop Benchmark ===");
+    println!("Model: {}\n", model_id);
+
+    let model_path = pmetal_hub::resolve_model_path(model_id, None, None).await?;
+    println!("Loading model...");
+    let mut model = DynamicModel::load(&model_path)?;
+    println!("Model loaded.\n");
+
+    let mut cache = model.create_cache(256);
+
+    println!("Warming up...");
+    let token = Array::from_slice(&[42i32], &[1, 1]);
+    let _ = model.forward_with_cache(&token, None, Some(&mut cache))?;
+    eval([&token])?;
+    cache = model.create_cache(256);
+    println!("Warmup complete.\n");
+
+    let n_tokens = 50;
+    println!("Profiling {} token generation...\n", n_tokens);
+
+    let logits = model.forward_with_cache(&token, None, Some(&mut cache))?;
+    let mut current_token = argmax(&logits.index((.., -1, ..)));
+    async_eval([&current_token]);
+
+    let mut stage_totals = [Duration::ZERO; STAGES.len()];
+    for _ in 0..n_tokens {
+        let total_start = Instant::now();
+
+        let t0 = Instant::now();
+        let next_input = current_token.reshape(&[1, 1]);
+        stage_totals[0] += t0.elapsed();
+
+        let t0 = Instant::now();
+        let next_logits = model.forward_with_cache(&next_input, None, Some(&mut cache))?;
+        stage_totals[1] += t0.elapsed();
+
+        let t0 = Instant::now();
+        let last_logits = next_logits.index((.., -1, ..));
+        stage_totals[2] += t0.elapsed();
+
+        let t0 = Instant::now();
+        let next_token = argmax(&last_logits);
+        stage_totals[3] += t0.elapsed();
+
+        let t0 = Instant::now();
+        async_eval([&next_token]);
+        stage_totals[4] += t0.elapsed();
+
+        let t0 = Instant::now();
+        let _ = current_token.item::<u32>();
+        stage_totals[5] += t0.elapsed();
+
+        stage_totals[6] += total_start.elapsed();
+        current_token = next_token;
     }
 
-    let total_avg: f64 = times["total"]
-        .iter()
-        .map(|d| d.as_micros() as f64)
-        .sum::<f64>()
-        / times["total"].len() as f64;
-    println!("\nEffective tok/s: {:.0}", 1_000_000.0 / total_avg);
+    println!("=== Generation Loop Timing ({n_tokens} tokens, mean per token) ===");
+    for (name, total) in STAGES.iter().zip(stage_totals.iter()) {
+        println!(
+            "{:15}: {:7.3}ms",
+            name,
+            duration_to_ms(*total) / n_tokens as f64
+        );
+    }
+
+    let total_avg_us = stage_totals[6].as_secs_f64() * 1_000_000.0 / n_tokens as f64;
+    println!("\nEffective tok/s: {:.0}", 1_000_000.0 / total_avg_us);
     println!("\nConditions: {}", watch.finish().describe());
 
     Ok(())

@@ -33,6 +33,46 @@ fn every_dataset_and_ollama_tool_builds_a_command_the_cli_parses() {
     assert!(checked >= 28, "only {checked} command lines were checked");
 }
 
+/// Build a minimal valid JSON arguments map for an MCP spec tool, populating
+/// every required parameter plus the conditional defaults needed by `eval`,
+/// `infer`, and `serve`.
+pub(super) fn sample_mcp_args(
+    tool: &dyn pmetal_mcp::spec_tools::SpecTool,
+) -> serde_json::Map<String, Value> {
+    let definition = serde_json::to_value(tool.definition()).unwrap();
+    let mut args: serde_json::Map<String, Value> = definition["inputSchema"]["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|name| {
+            let name = name.as_str().unwrap();
+            let list = definition["inputSchema"]["properties"][name]["type"] == "array";
+            let value = if list {
+                json!(["owner/name"])
+            } else {
+                json!("owner/name")
+            };
+            (name.to_string(), value)
+        })
+        .collect();
+    // A spec's own rules can need a parameter no descriptor marks required:
+    // `eval` takes a dataset (perplexity) or a task, `infer` takes a prompt or
+    // messages file, and `serve` takes a language model or speech model.
+    match tool.name() {
+        "eval_perplexity" => {
+            args.insert("dataset".to_string(), json!("owner/name"));
+        }
+        "generate" => {
+            args.insert("prompt".to_string(), json!("hello"));
+        }
+        "start_serve" => {
+            args.insert("model".to_string(), json!("owner/name"));
+        }
+        _ => {}
+    }
+    args
+}
+
 #[test]
 fn every_spec_tool_builds_a_command_the_cli_parses() {
     let root = std::env::temp_dir().canonicalize().unwrap();
@@ -42,39 +82,8 @@ fn every_spec_tool_builds_a_command_the_cli_parses() {
         if cfg!(not(feature = "serve")) && tool.name() == "start_serve" {
             continue;
         }
-        let definition = serde_json::to_value(tool.definition()).unwrap();
-        // Each required parameter is a Hub-style name, which is also a valid
-        // relative path for the ones that name files.
-        let mut args: serde_json::Map<String, Value> = definition["inputSchema"]["required"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|name| {
-                let name = name.as_str().unwrap();
-                let list = definition["inputSchema"]["properties"][name]["type"] == "array";
-                let value = if list {
-                    json!(["owner/name"])
-                } else {
-                    json!("owner/name")
-                };
-                (name.to_string(), value)
-            })
-            .collect();
-        // A spec's own rules can need a parameter no descriptor marks required:
-        // `eval` takes a dataset (perplexity) or a task, so neither is.
-        if tool.name() == "eval_perplexity" {
-            args.insert("dataset".to_string(), json!("owner/name"));
-        }
-        // `infer` takes a prompt or a messages file, so neither is required.
-        if tool.name() == "generate" {
-            args.insert("prompt".to_string(), json!("hello"));
-        }
-        // `serve` takes a language model or a speech model, so neither is.
-        if tool.name() == "start_serve" {
-            args.insert("model".to_string(), json!("owner/name"));
-        }
         let prepared = tool
-            .prepare(Value::Object(args), &policy)
+            .prepare(Value::Object(sample_mcp_args(tool.as_ref())), &policy)
             .unwrap_or_else(|e| panic!("{}: {e}", tool.name()));
         let mut argv = vec![prepared.plan.subcommand];
         argv.extend(prepared.plan.argv);

@@ -26,6 +26,31 @@ fn json<S: serde::Serialize>(spec: &S) -> serde_json::Value {
     serde_json::to_value(spec).expect("a spec serializes")
 }
 
+/// Assert that a spec's `to_argv()` parses cleanly under `subcommand`.
+fn assert_argv_parses<S: JobFields>(subcommand: &str, spec: S) {
+    if let Err(err) = try_parse(subcommand, spec.to_argv()) {
+        panic!("`{subcommand}` argv failed to parse: {err}");
+    }
+}
+
+/// Assert every spec in `specs` survives spec -> argv -> parser -> spec,
+/// field by field.
+fn round_trips<S, A>(
+    subcommand: &str,
+    specs: impl IntoIterator<Item = S>,
+    args: impl Fn(Commands) -> Option<A>,
+) where
+    S: JobFields + serde::Serialize + From<A>,
+{
+    for spec in specs {
+        let parsed = try_parse(subcommand, spec.to_argv())
+            .unwrap_or_else(|e| panic!("`{subcommand}` argv failed to parse: {e}"));
+        let args =
+            args(parsed).unwrap_or_else(|| panic!("`{subcommand}` parsed as another command"));
+        assert_eq!(json(&S::from(args)), json(&spec), "{subcommand}");
+    }
+}
+
 /// A spec with every field off its default, so a field the parser drops or
 /// misreads shows as a difference.
 #[cfg(feature = "trainer")]
@@ -214,8 +239,8 @@ fn train_mtp_draft_and_diffusion_specs_round_trip() {
         let Commands::TrainMtp(args) = parsed else {
             panic!("not train-mtp")
         };
-        assert_eq!(args.shards, ["a.bin", "b.bin"]);
-        assert_eq!(args.lr_schedule, pmetal_core::LrSchedulerType::Wsd);
+        assert_eq!(args.shard.shards, ["a.bin", "b.bin"]);
+        assert_eq!(args.shard.lr_schedule, pmetal_core::LrSchedulerType::Wsd);
     }
     let spec = TrainDraftSpec {
         target: "t".into(),
@@ -282,8 +307,8 @@ fn a_schedule_the_trainer_supports_reaches_it_and_a_typo_is_refused() {
         };
         let parsed = parse("wsd").unwrap_or_else(|e| panic!("{subcommand}: {e}"));
         let got = match parsed {
-            Commands::TrainMtp(a) => a.lr_schedule,
-            Commands::TrainDraft(a) => a.lr_schedule,
+            Commands::TrainMtp(a) => a.shard.lr_schedule,
+            Commands::TrainDraft(a) => a.shard.lr_schedule,
             _ => panic!("{subcommand} parsed as another command"),
         };
         assert_eq!(got, pmetal_core::LrSchedulerType::Wsd);
@@ -294,32 +319,26 @@ fn a_schedule_the_trainer_supports_reaches_it_and_a_typo_is_refused() {
 
 #[test]
 fn distill_spec_round_trip() {
-    let spec = DistillSpec {
-        teacher: "Qwen/Qwen3-7B".into(),
-        student: "Qwen/Qwen3-0.6B".into(),
-        dataset: "data.jsonl".into(),
-        ..Default::default()
-    };
-    let result = try_parse("distill", spec.to_argv());
-    assert!(
-        result.is_ok(),
-        "DistillSpec argv failed to parse: {}",
-        result.unwrap_err()
+    assert_argv_parses(
+        "distill",
+        DistillSpec {
+            teacher: "Qwen/Qwen3-7B".into(),
+            student: "Qwen/Qwen3-0.6B".into(),
+            dataset: "data.jsonl".into(),
+            ..Default::default()
+        },
     );
 }
 
 #[test]
 fn grpo_spec_round_trip() {
-    let spec = GrpoSpec {
-        model: "model".into(),
-        dataset: "data.jsonl".into(),
-        ..Default::default()
-    };
-    let result = try_parse("grpo", spec.to_argv());
-    assert!(
-        result.is_ok(),
-        "GrpoSpec argv failed to parse: {}",
-        result.unwrap_err()
+    assert_argv_parses(
+        "grpo",
+        GrpoSpec {
+            model: "model".into(),
+            dataset: "data.jsonl".into(),
+            ..Default::default()
+        },
     );
 }
 
@@ -366,61 +385,49 @@ fn preference_spec_round_trip() {
 
 #[test]
 fn rlkd_spec_round_trip() {
-    let spec = RlkdSpec {
-        model: "model".into(),
-        teacher_model: "teacher".into(),
-        dataset: "data.jsonl".into(),
-        ..Default::default()
-    };
-    let result = try_parse("rlkd", spec.to_argv());
-    assert!(
-        result.is_ok(),
-        "RlkdSpec argv failed to parse: {}",
-        result.unwrap_err()
+    assert_argv_parses(
+        "rlkd",
+        RlkdSpec {
+            model: "model".into(),
+            teacher_model: "teacher".into(),
+            dataset: "data.jsonl".into(),
+            ..Default::default()
+        },
     );
 }
 
 #[test]
 fn embed_train_spec_round_trip() {
-    let spec = EmbedTrainSpec {
-        model: "model".into(),
-        dataset: "data.jsonl".into(),
-        ..Default::default()
-    };
-    let result = try_parse("embed-train", spec.to_argv());
-    assert!(
-        result.is_ok(),
-        "EmbedTrainSpec argv failed to parse: {}",
-        result.unwrap_err()
+    assert_argv_parses(
+        "embed-train",
+        EmbedTrainSpec {
+            model: "model".into(),
+            dataset: "data.jsonl".into(),
+            ..Default::default()
+        },
     );
 }
 
 #[test]
 fn pretrain_spec_round_trip() {
-    let spec = PretrainSpec {
-        arch: "gpt-oss".into(),
-        ..Default::default()
-    };
-    let result = try_parse("pretrain", spec.to_argv());
-    assert!(
-        result.is_ok(),
-        "PretrainSpec argv failed to parse: {}",
-        result.unwrap_err()
+    assert_argv_parses(
+        "pretrain",
+        PretrainSpec {
+            arch: "gpt-oss".into(),
+            ..Default::default()
+        },
     );
 }
 
 #[test]
 fn infer_spec_round_trip() {
-    let spec = InferSpec {
-        model: "model".into(),
-        prompt: "Hello".into(),
-        ..Default::default()
-    };
-    let result = try_parse("infer", spec.to_argv());
-    assert!(
-        result.is_ok(),
-        "InferSpec argv failed to parse: {}",
-        result.unwrap_err()
+    assert_argv_parses(
+        "infer",
+        InferSpec {
+            model: "model".into(),
+            prompt: "Hello".into(),
+            ..Default::default()
+        },
     );
 }
 
@@ -508,56 +515,41 @@ fn infer_backend_is_the_only_path_selector() {
 #[cfg(feature = "serve")]
 #[test]
 fn serve_spec_round_trip() {
-    let spec = ServeSpec {
-        model: "model".into(),
-        ..Default::default()
-    };
-    let result = try_parse("serve", spec.to_argv());
-    assert!(
-        result.is_ok(),
-        "ServeSpec argv failed to parse: {}",
-        result.unwrap_err()
+    assert_argv_parses(
+        "serve",
+        ServeSpec {
+            model: "model".into(),
+            ..Default::default()
+        },
     );
 }
 
 #[test]
 fn bench_spec_round_trip() {
-    let spec = BenchSpec::default();
-    let result = try_parse("bench", spec.to_argv());
-    assert!(
-        result.is_ok(),
-        "BenchSpec argv failed to parse: {}",
-        result.unwrap_err()
-    );
+    assert_argv_parses("bench", BenchSpec::default());
 }
 
 #[test]
 fn eval_spec_round_trip() {
-    let spec = EvalSpec {
-        model: "model".into(),
-        dataset: "data.jsonl".into(),
-        ..Default::default()
-    };
-    let result = try_parse("eval", spec.to_argv());
-    assert!(
-        result.is_ok(),
-        "EvalSpec argv failed to parse: {}",
-        result.unwrap_err()
+    assert_argv_parses(
+        "eval",
+        EvalSpec {
+            model: "model".into(),
+            dataset: "data.jsonl".into(),
+            ..Default::default()
+        },
     );
 }
 
 #[test]
 fn quantize_spec_round_trip() {
-    let spec = QuantizeSpec {
-        model: "model".into(),
-        output: "out.gguf".into(),
-        ..Default::default()
-    };
-    let result = try_parse("quantize", spec.to_argv());
-    assert!(
-        result.is_ok(),
-        "QuantizeSpec argv failed to parse: {}",
-        result.unwrap_err()
+    assert_argv_parses(
+        "quantize",
+        QuantizeSpec {
+            model: "model".into(),
+            output: "out.gguf".into(),
+            ..Default::default()
+        },
     );
 }
 
@@ -604,110 +596,78 @@ fn quantize_methods_parse_canonical_names() {
 #[cfg(feature = "merge")]
 #[test]
 fn merge_spec_round_trip() {
-    let spec = MergeSpec {
-        model_a: "a".into(),
-        model_b: "b".into(),
-        output: "out".into(),
-        ..Default::default()
-    };
-    let result = try_parse("merge", spec.to_argv());
-    assert!(
-        result.is_ok(),
-        "MergeSpec argv failed to parse: {}",
-        result.unwrap_err()
+    assert_argv_parses(
+        "merge",
+        MergeSpec {
+            model_a: "a".into(),
+            model_b: "b".into(),
+            output: "out".into(),
+            ..Default::default()
+        },
     );
 }
 
 #[test]
 fn fuse_spec_round_trip() {
-    let spec = FuseSpec {
-        model: "model".into(),
-        lora: "adapter".into(),
-        output: "out".into(),
-        ..Default::default()
-    };
-    let result = try_parse("fuse", spec.to_argv());
-    assert!(
-        result.is_ok(),
-        "FuseSpec argv failed to parse: {}",
-        result.unwrap_err()
+    assert_argv_parses(
+        "fuse",
+        FuseSpec {
+            model: "model".into(),
+            lora: "adapter".into(),
+            output: "out".into(),
+            ..Default::default()
+        },
     );
 }
 
 #[test]
 fn dflash_spec_round_trip() {
-    let spec = DflashSpec {
-        target: "target-model".into(),
-        draft: "draft-model".into(),
-        prompt: "Hello".into(),
-        ..Default::default()
-    };
-    let result = try_parse("dflash", spec.to_argv());
-    assert!(
-        result.is_ok(),
-        "DflashSpec argv failed to parse: {}",
-        result.unwrap_err()
+    assert_argv_parses(
+        "dflash",
+        DflashSpec {
+            target: "target-model".into(),
+            draft: "draft-model".into(),
+            prompt: "Hello".into(),
+            ..Default::default()
+        },
     );
 }
 
 #[test]
 fn pack_experts_spec_round_trip() {
-    let spec = PackExpertsSpec {
-        model: "model".into(),
-        ..Default::default()
-    };
-    let result = try_parse("pack-experts", spec.to_argv());
-    assert!(
-        result.is_ok(),
-        "PackExpertsSpec argv failed to parse: {}",
-        result.unwrap_err()
+    assert_argv_parses(
+        "pack-experts",
+        PackExpertsSpec {
+            model: "model".into(),
+            ..Default::default()
+        },
     );
 }
 
 #[test]
 fn decide_spec_round_trip() {
-    let spec = DecideSpec {
-        model: "Cloudflare/clef-flash".into(),
-        request: "request.json".into(),
-        compact: true,
-        ..Default::default()
-    };
-    let result = try_parse("decide", spec.to_argv());
-    assert!(
-        result.is_ok(),
-        "DecideSpec argv failed to parse: {}",
-        result.unwrap_err()
+    assert_argv_parses(
+        "decide",
+        DecideSpec {
+            model: "Cloudflare/clef-flash".into(),
+            request: "request.json".into(),
+            compact: true,
+            ..Default::default()
+        },
     );
 }
 
 #[test]
 fn tokenize_spec_round_trip() {
-    let spec = TokenizeSpec {
-        input: "corpus.jsonl".into(),
-        output: "shards/".into(),
-        tokenizer: "Qwen/Qwen3-0.6B".into(),
-        ..Default::default()
-    };
-    let result = try_parse("tokenize", spec.to_argv());
-    assert!(
-        result.is_ok(),
-        "TokenizeSpec argv failed to parse: {}",
-        result.unwrap_err()
+    assert_argv_parses(
+        "tokenize",
+        TokenizeSpec {
+            input: "corpus.jsonl".into(),
+            output: "shards/".into(),
+            tokenizer: "Qwen/Qwen3-0.6B".into(),
+            ..Default::default()
+        },
     );
-}
-
-/// Assert a spec survives spec -> argv -> parser -> spec, field by field.
-/// The specs below are written out in full, so a field added to one fails to
-/// compile here until the round trip covers it.
-#[cfg(feature = "trainer")]
-fn assert_round_trip<S, A>(spec: S, subcommand: &str, args: impl FnOnce(Commands) -> Option<A>)
-where
-    S: JobFields + serde::Serialize + From<A>,
-{
-    let parsed = try_parse(subcommand, spec.to_argv())
-        .unwrap_or_else(|e| panic!("`{subcommand}` argv failed to parse: {e}"));
-    let args = args(parsed).unwrap_or_else(|| panic!("parsed as another command"));
-    assert_eq!(json(&S::from(args)), json(&spec), "{subcommand}");
 }
 
 #[cfg(feature = "trainer")]
@@ -757,12 +717,10 @@ fn distill_spec_round_trips_every_field() {
         dataset: "d".into(),
         ..Default::default()
     };
-    for spec in [plain, busy] {
-        assert_round_trip(spec, "distill", |c| match c {
-            Commands::Distill(a) => Some(a),
-            _ => None,
-        });
-    }
+    round_trips("distill", [plain, busy], |c| match c {
+        Commands::Distill(a) => Some(a),
+        _ => None,
+    });
 }
 
 #[cfg(feature = "trainer")]
@@ -808,19 +766,21 @@ fn grpo_and_rlkd_specs_round_trip_every_field() {
         log_metrics: Some("m.jsonl".into()),
         resume: true,
     };
-    for spec in [
-        GrpoSpec {
-            model: "m".into(),
-            dataset: "d".into(),
-            ..Default::default()
-        },
-        grpo,
-    ] {
-        assert_round_trip(spec, "grpo", |c| match c {
+    round_trips(
+        "grpo",
+        [
+            GrpoSpec {
+                model: "m".into(),
+                dataset: "d".into(),
+                ..Default::default()
+            },
+            grpo,
+        ],
+        |c| match c {
             Commands::Grpo(a) => Some(a),
             _ => None,
-        });
-    }
+        },
+    );
     let rlkd = RlkdSpec {
         model: "m".into(),
         teacher_model: "t".into(),
@@ -844,20 +804,22 @@ fn grpo_and_rlkd_specs_round_trip_every_field() {
         response_column: Some("a".into()),
         log_metrics: Some("m.jsonl".into()),
     };
-    for spec in [
-        RlkdSpec {
-            model: "m".into(),
-            teacher_model: "t".into(),
-            dataset: "d".into(),
-            ..Default::default()
-        },
-        rlkd,
-    ] {
-        assert_round_trip(spec, "rlkd", |c| match c {
+    round_trips(
+        "rlkd",
+        [
+            RlkdSpec {
+                model: "m".into(),
+                teacher_model: "t".into(),
+                dataset: "d".into(),
+                ..Default::default()
+            },
+            rlkd,
+        ],
+        |c| match c {
             Commands::Rlkd(a) => Some(a),
             _ => None,
-        });
-    }
+        },
+    );
 }
 
 #[cfg(feature = "trainer")]
@@ -889,12 +851,10 @@ fn train_diffusion_spec_round_trips_every_field() {
         dataset: "d".into(),
         ..Default::default()
     };
-    for spec in [plain, busy] {
-        assert_round_trip(spec, "train-diffusion", |c| match c {
-            Commands::TrainDiffusion(a) => Some(a),
-            _ => None,
-        });
-    }
+    round_trips("train-diffusion", [plain, busy], |c| match c {
+        Commands::TrainDiffusion(a) => Some(a),
+        _ => None,
+    });
 }
 
 #[test]
@@ -962,27 +922,10 @@ fn infer_spec_round_trips_every_field() {
         messages_file: Some("chat.json".into()),
         ..Default::default()
     };
-    for spec in [plain, busy, conversation] {
-        let parsed = match try_parse("infer", spec.to_argv()) {
-            Ok(Commands::Infer(a)) => InferSpec::from(a),
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(json(&parsed), json(&spec));
-    }
-}
-
-/// Spec -> argv -> parser -> spec for a command whose `From<Args>` is plain.
-fn round_trips<S, A>(subcommand: &str, specs: [S; 2], args: impl Fn(Commands) -> Option<A>)
-where
-    S: JobFields + serde::Serialize + From<A>,
-{
-    for spec in specs {
-        let parsed = try_parse(subcommand, spec.to_argv())
-            .unwrap_or_else(|e| panic!("`{subcommand}` argv failed to parse: {e}"));
-        let args =
-            args(parsed).unwrap_or_else(|| panic!("`{subcommand}` parsed as another command"));
-        assert_eq!(json(&S::from(args)), json(&spec), "{subcommand}");
-    }
+    round_trips("infer", [plain, busy, conversation], |c| match c {
+        Commands::Infer(a) => Some(a),
+        _ => None,
+    });
 }
 
 #[test]

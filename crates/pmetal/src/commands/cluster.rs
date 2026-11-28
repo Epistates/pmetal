@@ -26,9 +26,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cli::cluster::{
-    BenchArgs, ClusterSubcommand, KeygenArgs, PipelineBenchArgs, PreviewArgs, RdmaArgs, StatusArgs,
-    UpArgs,
+    BenchArgs, ClusterDiscoveryArgs, ClusterSubcommand, KeygenArgs, PipelineBenchArgs, PreviewArgs,
+    RdmaArgs, StatusArgs, UpArgs,
 };
+
+fn discovery_config(discovery: &ClusterDiscoveryArgs, gradient_port: u16) -> AutoDiscoveryConfig {
+    AutoDiscoveryConfig {
+        gradient_port,
+        discovery_port: discovery.discovery_port,
+        min_peers: discovery.min_peers,
+        peer_timeout: Duration::from_secs(discovery.timeout_secs),
+        profile: NodeProfile::default(),
+        ..AutoDiscoveryConfig::default()
+    }
+}
 
 pub async fn run(cmd: ClusterSubcommand) -> Result<()> {
     match cmd {
@@ -70,18 +81,11 @@ fn run_keygen(args: KeygenArgs) -> Result<()> {
 }
 
 async fn run_up(args: UpArgs) -> Result<()> {
-    let cfg = AutoDiscoveryConfig {
-        gradient_port: args.gradient_port,
-        discovery_port: args.discovery_port,
-        min_peers: args.min_peers,
-        peer_timeout: Duration::from_secs(args.timeout_secs),
-        profile: NodeProfile::default(),
-        ..AutoDiscoveryConfig::default()
-    };
+    let cfg = discovery_config(&args.discovery, args.gradient_port);
 
     println!(
         "pmetal cluster up — joining cluster on ports {} (discovery) / {} (gradient)",
-        args.discovery_port, args.gradient_port
+        args.discovery.discovery_port, args.gradient_port
     );
 
     // Stand the backend up first so mDNS announcements start immediately;
@@ -97,16 +101,16 @@ async fn run_up(args: UpArgs) -> Result<()> {
     // again. Only Ctrl+C exits without a ring. This handles the common case
     // of the user starting `cluster up` on machine A several minutes before
     // machine B comes online.
-    let per_attempt = Duration::from_secs(args.timeout_secs.max(5));
+    let per_attempt = Duration::from_secs(args.discovery.timeout_secs.max(5));
     let mut attempt = 1usize;
     loop {
         tokio::select! {
-            res = backend.wait_for_peers(args.min_peers, per_attempt) => {
+            res = backend.wait_for_peers(args.discovery.min_peers, per_attempt) => {
                 match res {
                     Ok(found) => {
                         println!(
                             "Found {} peer(s) (≥ {} required). Establishing ring...",
-                            found, args.min_peers
+                            found, args.discovery.min_peers
                         );
                         if let Err(e) = backend.establish_ring().await {
                             eprintln!(
@@ -232,23 +236,20 @@ async fn run_status(args: StatusArgs) -> Result<()> {
 }
 
 async fn run_bench(args: BenchArgs) -> Result<()> {
-    let cfg = AutoDiscoveryConfig {
-        gradient_port: args.gradient_port,
-        discovery_port: args.discovery_port,
-        min_peers: args.min_peers,
-        peer_timeout: Duration::from_secs(args.timeout_secs),
-        profile: NodeProfile::default(),
-        ..AutoDiscoveryConfig::default()
-    };
+    let cfg = discovery_config(&args.discovery, args.gradient_port);
 
     println!(
         "pmetal cluster bench — discovering peers (timeout {}s, min={})",
-        args.timeout_secs, args.min_peers
+        args.discovery.timeout_secs, args.discovery.min_peers
     );
 
-    let backend = join_cluster(cfg, args.min_peers, Duration::from_secs(args.timeout_secs))
-        .await
-        .context("failed to join cluster for bench")?;
+    let backend = join_cluster(
+        cfg,
+        args.discovery.min_peers,
+        Duration::from_secs(args.discovery.timeout_secs),
+    )
+    .await
+    .context("failed to join cluster for bench")?;
 
     let world = backend.world_size();
     println!(
@@ -323,23 +324,20 @@ async fn run_pipeline_bench(args: PipelineBenchArgs) -> Result<()> {
             args.activation_port
         )
     })?;
-    let cfg = AutoDiscoveryConfig {
-        gradient_port,
-        discovery_port: args.discovery_port,
-        min_peers: args.min_peers,
-        peer_timeout: Duration::from_secs(args.timeout_secs),
-        profile: NodeProfile::default(),
-        ..AutoDiscoveryConfig::default()
-    };
+    let cfg = discovery_config(&args.discovery, gradient_port);
 
     println!(
         "pmetal cluster pipeline-bench — discovering peers (timeout {}s, min={})",
-        args.timeout_secs, args.min_peers
+        args.discovery.timeout_secs, args.discovery.min_peers
     );
 
-    let backend = join_cluster(cfg, args.min_peers, Duration::from_secs(args.timeout_secs))
-        .await
-        .context("failed to join cluster for pipeline bench")?;
+    let backend = join_cluster(
+        cfg,
+        args.discovery.min_peers,
+        Duration::from_secs(args.discovery.timeout_secs),
+    )
+    .await
+    .context("failed to join cluster for pipeline bench")?;
 
     let world = backend.world_size();
     if world < 2 {

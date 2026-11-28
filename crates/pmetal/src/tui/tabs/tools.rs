@@ -228,14 +228,8 @@ impl FormTab for ToolTab {
     fn render(&mut self, area: Rect, buf: &mut Buffer, _: &Telemetry<'_>) {
         let extras = self.status_extras();
         let height = 8 + extras.len() as u16;
-        let log_title = match self.tool {
-            Tool::Quantize => "Quantize Log",
-            Tool::Merge => "Merge Log",
-            Tool::Eval => "Eval Log",
-            Tool::Dflash => "DFlash Log",
-            Tool::Tokenize => "Tokenize Log",
-        };
-        render_standard(&mut self.panel, area, buf, height, extras, log_title);
+        let log_title = format!("{} Log", self.panel.title);
+        render_standard(&mut self.panel, area, buf, height, extras, &log_title);
     }
 }
 
@@ -274,24 +268,18 @@ fn read_quantize_line(line: &str, readout: &mut Readout) {
 /// `--json` a pretty-printed object with one key per line.
 fn read_eval_line(line: &str, readout: &mut Readout) {
     let trimmed = line.trim();
-    if let Some(n) =
-        number_after(trimmed, "Samples evaluated:").or_else(|| json_number(trimmed, "num_samples"))
-    {
+    let metric =
+        |label, json_key| number_after(trimmed, label).or_else(|| json_number(trimmed, json_key));
+    if let Some(n) = metric("Samples evaluated:", "num_samples") {
         readout.samples = Some(n as u64);
     }
-    if let Some(n) =
-        number_after(trimmed, "Total tokens:").or_else(|| json_number(trimmed, "total_tokens"))
-    {
+    if let Some(n) = metric("Total tokens:", "total_tokens") {
         readout.tokens = Some(n as u64);
     }
-    if let Some(v) =
-        number_after(trimmed, "Average NLL:").or_else(|| json_number(trimmed, "avg_nll"))
-    {
+    if let Some(v) = metric("Average NLL:", "avg_nll") {
         readout.avg_nll = Some(v);
     }
-    if let Some(v) =
-        number_after(trimmed, "Perplexity:").or_else(|| json_number(trimmed, "perplexity"))
-    {
+    if let Some(v) = metric("Perplexity:", "perplexity") {
         readout.perplexity = Some(v);
     }
 }

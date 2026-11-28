@@ -8,8 +8,9 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Gauge, Paragraph, Widget, Wrap};
+use ratatui::widgets::{Block, Gauge, Paragraph, Widget, Wrap};
 
+use crate::tui::tabs::render_panel;
 use crate::tui::theme::{THEME, gauge_color};
 use crate::tui::widgets::KeyValueList;
 use crate::tui::widgets::key_value::KvPair;
@@ -206,13 +207,7 @@ impl Widget for &DeviceTab {
 
 impl DeviceTab {
     fn render_gpu_info(&self, area: Rect, buf: &mut Buffer) {
-        let block = Block::default()
-            .title(" GPU ")
-            .title_style(THEME.block_title)
-            .borders(Borders::ALL)
-            .border_style(THEME.block);
-        let inner = block.inner(area);
-        block.render(area, buf);
+        let inner = render_panel(" GPU ", area, buf);
 
         let Some(dev) = &self.device else {
             Paragraph::new("No Metal device found")
@@ -263,13 +258,7 @@ impl DeviceTab {
     }
 
     fn render_features(&self, area: Rect, buf: &mut Buffer) {
-        let block = Block::default()
-            .title(" Features ")
-            .title_style(THEME.block_title)
-            .borders(Borders::ALL)
-            .border_style(THEME.block);
-        let inner = block.inner(area);
-        block.render(area, buf);
+        let inner = render_panel(" Features ", area, buf);
 
         let Some(dev) = &self.device else {
             return;
@@ -315,13 +304,7 @@ impl DeviceTab {
     }
 
     fn render_memory(&self, area: Rect, buf: &mut Buffer) {
-        let block = Block::default()
-            .title(" Memory ")
-            .title_style(THEME.block_title)
-            .borders(Borders::ALL)
-            .border_style(THEME.block);
-        let inner = block.inner(area);
-        block.render(area, buf);
+        let inner = render_panel(" Memory ", area, buf);
 
         let mem = &self.memory;
         let [gauge_area, stats_area] =
@@ -381,13 +364,7 @@ impl DeviceTab {
     }
 
     fn render_tuning(&self, area: Rect, buf: &mut Buffer) {
-        let block = Block::default()
-            .title(" Kernel Tuning ")
-            .title_style(THEME.block_title)
-            .borders(Borders::ALL)
-            .border_style(THEME.block);
-        let inner = block.inner(area);
-        block.render(area, buf);
+        let inner = render_panel(" Kernel Tuning ", area, buf);
 
         if self.device.is_none() {
             return;
@@ -451,13 +428,7 @@ Pages purgeable:                          10000.\n\
     }
 
     fn draw(tab: &DeviceTab, w: u16, h: u16) -> String {
-        let area = Rect::new(0, 0, w, h);
-        let mut buf = Buffer::empty(area);
-        tab.render(area, &mut buf);
-        (0..h)
-            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n")
+        crate::tui::tabs::test_util::render_screen(w, h, |area, buf| tab.render(area, buf))
     }
 
     #[test]

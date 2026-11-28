@@ -16,6 +16,7 @@ use ratatui::widgets::{
     Axis, Block, Borders, Chart, Dataset, Gauge, GraphType, Paragraph, Sparkline, Widget, Wrap,
 };
 
+use crate::tui::tabs::{kv_line, panel_block, render_panel};
 use crate::tui::theme::{THEME, chart};
 
 /// Steps kept for the stats and the timing panel (the newest).
@@ -314,20 +315,8 @@ impl DashboardTab {
     }
 
     fn render_stats(&self, area: Rect, buf: &mut Buffer) {
-        let block = Block::default()
-            .title(" Stats ")
-            .title_style(THEME.block_title)
-            .borders(Borders::ALL)
-            .border_style(THEME.block);
-        let inner = block.inner(area);
-        block.render(area, buf);
+        let inner = render_panel(" Stats ", area, buf);
 
-        let kv = |key: &'static str, value: String, style| {
-            Line::from(vec![
-                Span::styled(format!("{key:<10}"), THEME.kv_key),
-                Span::styled(value, style),
-            ])
-        };
         let mut lines: Vec<Line<'_>> = Vec::new();
         if let Some(last) = self.steps.last() {
             let trend = loss_trend(&self.steps);
@@ -341,28 +330,49 @@ impl DashboardTab {
             } else {
                 format!("{}", last.step)
             };
-            lines.push(kv("Epoch:", epoch, THEME.kv_value));
-            lines.push(kv("Step:", step, THEME.kv_value));
+            lines.push(kv_line("Epoch:", 10, epoch, THEME.kv_value));
+            lines.push(kv_line("Step:", 10, step, THEME.kv_value));
             lines.push(Line::from(vec![
                 Span::styled(format!("{:<10}", "Loss:"), THEME.kv_key),
                 Span::styled(format!("{:.4}", last.loss), THEME.kv_value),
                 Span::styled(trend, THEME.text_dim),
             ]));
-            lines.push(kv("LR:", format!("{:.2e}", last.lr), THEME.kv_value));
-            lines.push(kv(
+            lines.push(kv_line(
+                "LR:",
+                10,
+                format!("{:.2e}", last.lr),
+                THEME.kv_value,
+            ));
+            lines.push(kv_line(
                 "Tok/sec:",
+                10,
                 format!("{:.0}", last.tok_sec),
                 THEME.kv_value,
             ));
             if let Some(norm) = last.grad_norm {
-                lines.push(kv("Grad norm:", format!("{norm:.3}"), THEME.kv_value));
+                lines.push(kv_line(
+                    "Grad norm:",
+                    10,
+                    format!("{norm:.3}"),
+                    THEME.kv_value,
+                ));
             }
             lines.push(Line::from(""));
             let losses: Vec<f64> = self.steps.iter().map(|s| s.loss).collect();
             let min = losses.iter().copied().fold(f64::INFINITY, f64::min);
             let avg = losses.iter().sum::<f64>() / losses.len() as f64;
-            lines.push(kv("Min loss:", format!("{min:.4}"), THEME.text_success));
-            lines.push(kv("Avg loss:", format!("{avg:.4}"), THEME.text_dim));
+            lines.push(kv_line(
+                "Min loss:",
+                10,
+                format!("{min:.4}"),
+                THEME.text_success,
+            ));
+            lines.push(kv_line(
+                "Avg loss:",
+                10,
+                format!("{avg:.4}"),
+                THEME.text_dim,
+            ));
             if self.diverged > 0 {
                 lines.push(Line::from(Span::styled(
                     format!("{} NaN/inf loss step(s)", self.diverged),
@@ -389,11 +399,7 @@ impl DashboardTab {
     }
 
     fn render_throughput(&self, area: Rect, buf: &mut Buffer) {
-        let block = Block::default()
-            .title(" Throughput (tok/s) ")
-            .title_style(THEME.block_title)
-            .borders(Borders::ALL)
-            .border_style(THEME.block);
+        let block = panel_block(" Throughput (tok/s) ");
 
         if self.throughput.is_empty() {
             Paragraph::new("\n  No data")
@@ -454,13 +460,7 @@ pub fn render_timing(
     area: Rect,
     buf: &mut Buffer,
 ) {
-    let block = Block::default()
-        .title(" Timing Breakdown ")
-        .title_style(THEME.block_title)
-        .borders(Borders::ALL)
-        .border_style(THEME.block);
-    let inner = block.inner(area);
-    block.render(area, buf);
+    let inner = render_panel(" Timing Breakdown ", area, buf);
 
     let Some(last) = last else {
         Paragraph::new("No timing data")
@@ -557,13 +557,7 @@ mod tests {
     }
 
     fn draw(tab: &DashboardTab, w: u16, h: u16) -> String {
-        let area = Rect::new(0, 0, w, h);
-        let mut buf = Buffer::empty(area);
-        tab.render(area, &mut buf);
-        (0..h)
-            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n")
+        crate::tui::tabs::test_util::render_screen(w, h, |area, buf| tab.render(area, buf))
     }
 
     #[test]

@@ -15,10 +15,10 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget,
-    Widget,
+    Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget, Widget,
 };
 
+use crate::tui::tabs::focusable_block;
 use crate::tui::theme::THEME;
 use pmetal_data::infer_stream::{GenerationStats, InferStream, split_reasoning};
 
@@ -235,6 +235,42 @@ fn step_number(current: Option<f64>, start: f64, step: f64, direction: i32, fiel
     // Round to the step so repeated stepping does not drift (0.7000000001).
     let next = (next / step).round() * step;
     next.clamp(min, max)
+}
+
+fn cycle_slice<T: Copy>(items: &[T], direction: i32, is_current: impl Fn(&T) -> bool) -> T {
+    let at = items.iter().position(is_current).unwrap_or(0) as i32;
+    items[(at + direction).rem_euclid(items.len() as i32) as usize]
+}
+
+fn step_f32(slot: &mut Option<f32>, start: f64, step: f64, direction: i32, field: &str) {
+    *slot = Some(step_number(slot.map(f64::from), start, step, direction, field) as f32);
+}
+
+fn step_usize(
+    slot: &mut Option<usize>,
+    start: f64,
+    step: f64,
+    direction: i32,
+    field: &str,
+    min_value: f64,
+) {
+    let v = step_number(slot.map(|v| v as f64), start, step, direction, field);
+    *slot = Some(v.max(min_value) as usize);
+}
+
+fn fmt_model_or_value<T, D>(
+    current: Option<T>,
+    default: Option<D>,
+    fmt_cur: impl FnOnce(T) -> String,
+    fmt_def: impl FnOnce(D) -> String,
+) -> String {
+    current.map_or_else(
+        || match default {
+            Some(v) => format!("model ({})", fmt_def(v)),
+            None => "model default".to_string(),
+        },
+        fmt_cur,
+    )
 }
 
 /// Focus mode for the inference tab.
@@ -580,61 +616,19 @@ impl InferenceTab {
         let field = setting.field().unwrap_or("");
         let s = &mut self.spec;
         match setting {
-            Setting::Temperature => {
-                let v = step_number(s.temperature.map(f64::from), 0.7, 0.1, direction, field);
-                s.temperature = Some(v as f32);
-            }
-            Setting::MaxTokens => {
-                let v = step_number(
-                    s.max_tokens.map(|v| v as f64),
-                    512.0,
-                    64.0,
-                    direction,
-                    field,
-                );
-                s.max_tokens = Some(v.max(1.0) as usize);
-            }
-            Setting::TopK => {
-                let v = step_number(s.top_k.map(|v| v as f64), 40.0, 10.0, direction, field);
-                s.top_k = Some(v as usize);
-            }
-            Setting::TopP => {
-                let v = step_number(s.top_p.map(f64::from), 0.9, 0.05, direction, field);
-                s.top_p = Some(v as f32);
-            }
-            Setting::MinP => {
-                let v = step_number(s.min_p.map(f64::from), 0.05, 0.01, direction, field);
-                s.min_p = Some(v as f32);
-            }
+            Setting::Temperature => step_f32(&mut s.temperature, 0.7, 0.1, direction, field),
+            Setting::MaxTokens => step_usize(&mut s.max_tokens, 512.0, 64.0, direction, field, 1.0),
+            Setting::TopK => step_usize(&mut s.top_k, 40.0, 10.0, direction, field, 0.0),
+            Setting::TopP => step_f32(&mut s.top_p, 0.9, 0.05, direction, field),
+            Setting::MinP => step_f32(&mut s.min_p, 0.05, 0.01, direction, field),
             Setting::RepetitionPenalty => {
-                let v = step_number(
-                    s.repetition_penalty.map(f64::from),
-                    1.1,
-                    0.05,
-                    direction,
-                    field,
-                );
-                s.repetition_penalty = Some(v as f32);
+                step_f32(&mut s.repetition_penalty, 1.1, 0.05, direction, field);
             }
             Setting::FrequencyPenalty => {
-                let v = step_number(
-                    s.frequency_penalty.map(f64::from),
-                    0.1,
-                    0.05,
-                    direction,
-                    field,
-                );
-                s.frequency_penalty = Some(v as f32);
+                step_f32(&mut s.frequency_penalty, 0.1, 0.05, direction, field);
             }
             Setting::PresencePenalty => {
-                let v = step_number(
-                    s.presence_penalty.map(f64::from),
-                    0.1,
-                    0.05,
-                    direction,
-                    field,
-                );
-                s.presence_penalty = Some(v as f32);
+                step_f32(&mut s.presence_penalty, 0.1, 0.05, direction, field);
             }
             Setting::Seed => {
                 s.seed = match (s.seed, direction) {
@@ -645,29 +639,23 @@ impl InferenceTab {
                 };
             }
             Setting::KvCache => {
-                let modes = KvMode::ALL;
-                let at = modes.iter().position(|m| *m == KvMode::of(s)).unwrap_or(0) as i32;
-                let next = (at + direction).rem_euclid(modes.len() as i32) as usize;
-                modes[next].apply(s);
+                let current = KvMode::of(s);
+                cycle_slice(&KvMode::ALL, direction, |m| *m == current).apply(s);
             }
             Setting::Fp8 => s.fp8 = !s.fp8,
             Setting::NoThinking => s.no_thinking = !s.no_thinking,
             Setting::Backend => {
-                let all = InferenceBackend::ALL;
-                let current = all
-                    .iter()
-                    .position(|b| b.as_str() == s.backend)
-                    .unwrap_or(0) as i32;
-                let next = (current + direction).rem_euclid(all.len() as i32) as usize;
-                s.backend = all[next].as_str().to_string();
+                s.backend = cycle_slice(InferenceBackend::ALL, direction, |b| {
+                    b.as_str() == s.backend
+                })
+                .as_str()
+                .to_string();
             }
             Setting::Reasoning => {
-                let at = REASONING_EFFORTS
-                    .iter()
-                    .position(|e| *e == s.reasoning_effort.as_deref())
-                    .unwrap_or(0) as i32;
-                let next = (at + direction).rem_euclid(REASONING_EFFORTS.len() as i32) as usize;
-                s.reasoning_effort = REASONING_EFFORTS[next].map(str::to_string);
+                s.reasoning_effort = cycle_slice(REASONING_EFFORTS, direction, |e| {
+                    *e == s.reasoning_effort.as_deref()
+                })
+                .map(str::to_string);
             }
         }
     }
@@ -770,39 +758,39 @@ impl InferenceTab {
     /// The value the sidebar shows for a setting.
     fn setting_text(&self, setting: Setting) -> String {
         let s = &self.spec;
-        let model_default = |value: Option<String>| match value {
-            Some(v) => format!("model ({v})"),
-            None => "model default".to_string(),
-        };
+        let d = &self.model_defaults;
         match setting {
-            Setting::Temperature => s.temperature.map_or_else(
-                || model_default(self.model_defaults.temperature.map(|v| format!("{v:.1}"))),
+            Setting::Temperature => fmt_model_or_value(
+                s.temperature,
+                d.temperature,
+                |v| format!("{v:.1}"),
                 |v| format!("{v:.1}"),
             ),
-            Setting::MaxTokens => s.max_tokens.map_or_else(
-                || model_default(self.model_defaults.max_tokens.map(|v| v.to_string())),
+            Setting::MaxTokens => fmt_model_or_value(
+                s.max_tokens,
+                d.max_tokens,
+                |v| v.to_string(),
                 |v| v.to_string(),
             ),
-            Setting::TopK => s.top_k.map_or_else(
-                || model_default(self.model_defaults.top_k.map(|v| v.to_string())),
-                |v| v.to_string(),
-            ),
-            Setting::TopP => s.top_p.map_or_else(
-                || model_default(self.model_defaults.top_p.map(|v| format!("{v:.2}"))),
+            Setting::TopK => {
+                fmt_model_or_value(s.top_k, d.top_k, |v| v.to_string(), |v| v.to_string())
+            }
+            Setting::TopP => fmt_model_or_value(
+                s.top_p,
+                d.top_p,
+                |v| format!("{v:.2}"),
                 |v| format!("{v:.2}"),
             ),
-            Setting::MinP => s.min_p.map_or_else(
-                || model_default(self.model_defaults.min_p.map(|v| format!("{v:.2}"))),
+            Setting::MinP => fmt_model_or_value(
+                s.min_p,
+                d.min_p,
+                |v| format!("{v:.2}"),
                 |v| format!("{v:.2}"),
             ),
-            Setting::RepetitionPenalty => s.repetition_penalty.map_or_else(
-                || {
-                    model_default(
-                        self.model_defaults
-                            .repetition_penalty
-                            .map(|v| format!("{v:.2}")),
-                    )
-                },
+            Setting::RepetitionPenalty => fmt_model_or_value(
+                s.repetition_penalty,
+                d.repetition_penalty,
+                |v| format!("{v:.2}"),
                 |v| format!("{v:.2}"),
             ),
             Setting::FrequencyPenalty => s
@@ -1099,19 +1087,7 @@ impl InferenceTab {
             (Some(id), false) => format!(" Chat -- {id} "),
             (None, _) => " Chat (Ctrl+P to select a model) ".to_string(),
         };
-        let block = Block::default()
-            .title(title)
-            .title_style(if browsing {
-                THEME.block_title_focused
-            } else {
-                THEME.block_title
-            })
-            .borders(Borders::ALL)
-            .border_style(if browsing {
-                THEME.block_focused
-            } else {
-                THEME.block
-            });
+        let block = focusable_block(title, browsing);
         let inner = block.inner(area);
         block.render(area, buf);
 
@@ -1177,19 +1153,7 @@ impl InferenceTab {
         } else {
             " Input "
         };
-        let block = Block::default()
-            .title(title)
-            .title_style(if focused {
-                THEME.block_title_focused
-            } else {
-                THEME.block_title
-            })
-            .borders(Borders::ALL)
-            .border_style(if focused {
-                THEME.block_focused
-            } else {
-                THEME.block
-            });
+        let block = focusable_block(title, focused);
 
         let (text, style) = if self.input_buffer.is_empty() && !self.generating {
             ("Type a message...".to_string(), THEME.text_muted)
@@ -1214,19 +1178,7 @@ impl InferenceTab {
 
     fn render_settings(&self, area: Rect, buf: &mut Buffer) {
         let focused = self.focus == InferenceFocus::Settings;
-        let block = Block::default()
-            .title(" Settings ")
-            .title_style(if focused {
-                THEME.block_title_focused
-            } else {
-                THEME.block_title
-            })
-            .borders(Borders::ALL)
-            .border_style(if focused {
-                THEME.block_focused
-            } else {
-                THEME.block
-            });
+        let block = focusable_block(" Settings ", focused);
         let inner = block.inner(area);
         block.render(area, buf);
 
@@ -1308,13 +1260,7 @@ mod tests {
     }
 
     fn screen(tab: &mut InferenceTab, w: u16, h: u16) -> String {
-        let area = Rect::new(0, 0, w, h);
-        let mut buf = Buffer::empty(area);
-        tab.render(area, &mut buf);
-        (0..h)
-            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n")
+        crate::tui::tabs::test_util::render_screen(w, h, |area, buf| tab.render(area, buf))
     }
 
     #[test]

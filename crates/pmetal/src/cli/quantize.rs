@@ -158,35 +158,8 @@ pub enum QuantizeMethod {
 
 impl QuantizeMethod {
     /// Canonical display name matching the GGUF K-quant naming convention.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Dynamic => "dynamic",
-            Self::Q8_0 => "q8_0",
-            Self::Q8_1 => "q8_1",
-            Self::Q6K => "q6_k",
-            Self::Q5KM => "q5_k_m",
-            Self::Q5KS => "q5_k_s",
-            Self::Q5_0 => "q5_0",
-            Self::Q5_1 => "q5_1",
-            Self::Q4KM => "q4_k_m",
-            Self::Q4KS => "q4_k_s",
-            Self::Q4_0 => "q4_0",
-            Self::Q4_1 => "q4_1",
-            Self::Iq4Nl => "iq4_nl",
-            Self::Iq4Xs => "iq4_xs",
-            Self::Q3KM => "q3_k_m",
-            Self::Q3KS => "q3_k_s",
-            Self::Q3KL => "q3_k_l",
-            Self::Q2K => "q2_k",
-            Self::Q1_0 => "q1_0",
-            Self::Tq1_0 => "tq1_0",
-            Self::Tq2_0 => "tq2_0",
-            Self::Mxfp4 => "mxfp4",
-            Self::Nvfp4 => "nvfp4",
-            Self::Bf16 => "bf16",
-            Self::F16 => "f16",
-            Self::F32 => "f32",
-        }
+    pub fn name(self) -> String {
+        crate::cli::value_enum_string(self)
     }
 
     /// Map to the underlying `GgmlType`. Returns `None` for `Dynamic` (uses
@@ -232,7 +205,7 @@ impl From<QuantizeArgs> for QuantizeSpec {
             calibration_dataset: a.calibration_dataset,
             calibration_ctx_size: a.calibration_ctx_size,
             calibration_chunks: a.calibration_chunks,
-            method: a.method.as_str().to_string(),
+            method: a.method.name(),
             lora: a.lora,
             kl_calibrate: a.kl_calibrate,
             target_bpw: a.target_bpw,

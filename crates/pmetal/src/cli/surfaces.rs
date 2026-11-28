@@ -15,9 +15,10 @@ use pmetal_core::jobs::{
 };
 use pmetal_core::spec_from_text;
 use pmetal_mcp::policy::PathPolicy;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::Cli;
+use super::mcp_tools::sample_mcp_args;
 use crate::tui::tabs::panel::JobPanel;
 
 /// What every surface says about one spec.
@@ -99,36 +100,8 @@ fn mcp_tools() -> Vec<(&'static str, Option<bool>)> {
     let policy = PathPolicy::new(root.clone(), vec![root]);
     let mut found = Vec::new();
     for tool in pmetal_mcp::spec_tool_list() {
-        let definition = serde_json::to_value(tool.definition()).unwrap();
-        let mut args: serde_json::Map<String, Value> = definition["inputSchema"]["required"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|name| {
-                let name = name.as_str().unwrap();
-                let list = definition["inputSchema"]["properties"][name]["type"] == "array";
-                let value = if list {
-                    json!(["owner/name"])
-                } else {
-                    json!("owner/name")
-                };
-                (name.to_string(), value)
-            })
-            .collect();
-        // `infer` takes a prompt or a messages file, so neither is required.
-        if tool.name() == "generate" {
-            args.insert("prompt".to_string(), json!("hello"));
-        }
-        // `eval` takes a dataset (perplexity) or a task, so neither is required.
-        if tool.name() == "eval_perplexity" {
-            args.insert("dataset".to_string(), json!("owner/name"));
-        }
-        // `serve` takes a language model or a speech model, so neither is.
-        if tool.name() == "start_serve" {
-            args.insert("model".to_string(), json!("owner/name"));
-        }
         let prepared = tool
-            .prepare(Value::Object(args), &policy)
+            .prepare(Value::Object(sample_mcp_args(tool.as_ref())), &policy)
             .unwrap_or_else(|e| panic!("{}: {e}", tool.name()));
         let follows = matches!(tool.mode(), pmetal_mcp::spec_tools::Mode::Job)
             .then(|| prepared.plan.events_file.is_some());

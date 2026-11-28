@@ -133,25 +133,8 @@ pub struct DistillArgs {
     #[arg(long = "resume")]
     pub resume: bool,
 
-    /// Custom text column name in the dataset JSONL.
-    #[arg(long = "text-column")]
-    pub text_column: Option<String>,
-
-    /// Comma-separated list of columns to concatenate as the text field.
-    #[arg(long = "text-columns", value_delimiter = ',')]
-    pub text_columns: Option<Vec<String>>,
-
-    /// Separator used when joining multiple text columns (default: a blank line).
-    #[arg(long = "column-separator")]
-    pub column_separator: Option<String>,
-
-    /// Column name for the prompt portion (enables SFT label masking).
-    #[arg(long = "prompt-column")]
-    pub prompt_column: Option<String>,
-
-    /// Column name for the response portion (enables SFT label masking).
-    #[arg(long = "response-column")]
-    pub response_column: Option<String>,
+    #[command(flatten)]
+    pub columns: crate::cli::DatasetColumnArgs,
 
     /// Write per-step metrics as JSONL to this file (a relative path is relative to --output).
     #[arg(long = "log-metrics")]
@@ -169,16 +152,6 @@ pub enum DistillMethodArg {
     Progressive,
 }
 
-impl DistillMethodArg {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Online => "online",
-            Self::Offline => "offline",
-            Self::Progressive => "progressive",
-        }
-    }
-}
-
 /// How an offline logit cache is stored.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 #[value(rename_all = "snake_case")]
@@ -193,18 +166,6 @@ pub enum OfflineCompressionArg {
     Int4,
     /// Draws from the teacher's distribution
     Sampled,
-}
-
-impl OfflineCompressionArg {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::TopK => "top_k",
-            Self::None => "none",
-            Self::Int8 => "int8",
-            Self::Int4 => "int4",
-            Self::Sampled => "sampled",
-        }
-    }
 }
 
 /// The distillation loss.
@@ -231,22 +192,6 @@ pub enum LossTypeArg {
     UniversalLogit,
 }
 
-impl LossTypeArg {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::KlDivergence => "kl_divergence",
-            Self::ReverseKl => "reverse_kl",
-            Self::JensenShannon => "jensen_shannon",
-            Self::SoftCrossEntropy => "soft_cross_entropy",
-            Self::MseLoss => "mse_loss",
-            Self::JsdSkewed => "jsd_skewed",
-            Self::SkewKl => "skew_kl",
-            Self::SkewReverseKl => "skew_reverse_kl",
-            Self::UniversalLogit => "universal_logit",
-        }
-    }
-}
-
 impl From<DistillArgs> for DistillSpec {
     fn from(a: DistillArgs) -> Self {
         DistillSpec {
@@ -255,13 +200,13 @@ impl From<DistillArgs> for DistillSpec {
             dataset: a.dataset,
             eval_dataset: a.eval_dataset,
             output_dir: a.output,
-            method: a.method.as_str().to_string(),
+            method: crate::cli::value_enum_string(a.method),
             offline: a.offline,
             offline_cache: a.offline_cache,
             offline_generate: a.offline_generate,
-            offline_compression: a.offline_compression.as_str().to_string(),
+            offline_compression: crate::cli::value_enum_string(a.offline_compression),
             offline_top_k: a.offline_top_k,
-            loss_type: a.loss_type.as_str().to_string(),
+            loss_type: crate::cli::value_enum_string(a.loss_type),
             skew_alpha: a.skew_alpha,
             universal_logit_top_k: a.universal_logit_top_k,
             temperature: a.temperature,
@@ -279,11 +224,11 @@ impl From<DistillArgs> for DistillSpec {
             max_seq_len: a.max_seq_len,
             seed: a.seed,
             checkpoint_every: a.checkpoint_every,
-            text_column: a.text_column,
-            text_columns: a.text_columns.map(|names| names.join(",")),
-            column_separator: a.column_separator,
-            prompt_column: a.prompt_column,
-            response_column: a.response_column,
+            text_column: a.columns.text_column,
+            text_columns: crate::cli::DatasetColumnArgs::text_columns_csv(a.columns.text_columns),
+            column_separator: a.columns.column_separator,
+            prompt_column: a.columns.prompt_column,
+            response_column: a.columns.response_column,
             log_metrics: a.log_metrics,
             resume: a.resume,
         }
