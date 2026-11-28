@@ -594,18 +594,18 @@ fn run_preview(args: PreviewArgs) -> Result<()> {
         }
     };
     let rdma = LocalRdmaCapabilities::probe();
+    let mut profile = NodeProfile::default();
+    profile.total_ram = total_ram;
+    profile.available_ram = total_ram.saturating_sub(active_bytes);
+    profile.cpu_cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(8);
+    profile.gpu_memory = gpu_ws;
+    profile.chip_name = chip_name;
+    profile.unified_memory = true;
     let local_node = PlacementNodeState {
         node_id: std::env::var("HOSTNAME").unwrap_or_else(|_| "local-mac".to_owned()),
-        profile: NodeProfile {
-            total_ram,
-            available_ram: total_ram.saturating_sub(active_bytes),
-            cpu_cores: std::thread::available_parallelism()
-                .map(|n| n.get() as u32)
-                .unwrap_or(8),
-            gpu_memory: gpu_ws,
-            chip_name,
-            unified_memory: true,
-        },
+        profile,
         gpu_working_set_bytes: Some(gpu_ws),
         resident_bytes: active_bytes,
         pending_load_bytes: 0,

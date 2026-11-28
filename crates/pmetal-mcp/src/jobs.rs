@@ -406,5 +406,6 @@ fn mcp_error(e: SupervisorError) -> McpError {
         SupervisorError::Io(_) | SupervisorError::InvalidSpec(_) => {
             McpError::internal(e.to_string())
         }
+        _ => McpError::internal(e.to_string()),
     }
 }

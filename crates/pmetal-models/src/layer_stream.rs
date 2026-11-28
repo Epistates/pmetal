@@ -259,12 +259,7 @@ fn parse_safetensors_dtype(tag: &str) -> Option<Dtype> {
 }
 
 fn dtype_byte_size(dtype: Dtype) -> usize {
-    match dtype {
-        Dtype::Bool | Dtype::Uint8 | Dtype::Int8 => 1,
-        Dtype::Float16 | Dtype::Bfloat16 | Dtype::Uint16 | Dtype::Int16 => 2,
-        Dtype::Float32 | Dtype::Uint32 | Dtype::Int32 => 4,
-        Dtype::Uint64 | Dtype::Int64 | Dtype::Complex64 => 8,
-    }
+    dtype.size_in_bytes()
 }
 
 /// Extract decoder layer index from standard HF tensor key patterns

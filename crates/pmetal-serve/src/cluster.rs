@@ -98,16 +98,16 @@ pub fn local_placement_node_state() -> PlacementNodeState {
     let rdma = LocalRdmaCapabilities::probe();
 
     let node_id = std::env::var("HOSTNAME").unwrap_or_else(|_| "local-node".to_owned());
+    let mut profile = NodeProfile::default();
+    profile.total_ram = total_ram;
+    profile.available_ram = available_ram;
+    profile.cpu_cores = cpu_cores;
+    profile.gpu_memory = gpu_working_set;
+    profile.chip_name = "Apple Silicon".to_owned();
+    profile.unified_memory = true;
     PlacementNodeState {
         node_id,
-        profile: NodeProfile {
-            total_ram,
-            available_ram,
-            cpu_cores,
-            gpu_memory: gpu_working_set,
-            chip_name: "Apple Silicon".to_owned(),
-            unified_memory: true,
-        },
+        profile,
         gpu_working_set_bytes: Some(gpu_working_set),
         resident_bytes: active_bytes,
         pending_load_bytes: 0,

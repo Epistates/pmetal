@@ -302,6 +302,7 @@ impl From<pmetal_models::ModelArchitecture> for PyModelArchitecture {
             A::DiffusionGemma => Self::DiffusionGemma,
             A::Mllama => Self::Mllama,
             A::Qwen4Exp => Self::Qwen4Exp,
+            other => unreachable!("unhandled ModelArchitecture variant: {other:?}"),
         }
     }
 }

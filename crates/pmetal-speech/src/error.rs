@@ -4,6 +4,7 @@ use pmetal_runtime::compat::Exception;
 
 /// What can go wrong loading or running a speech model.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum SpeechError {
     /// A model's configuration is missing, malformed or unsupported.
     #[error("configuration: {0}")]

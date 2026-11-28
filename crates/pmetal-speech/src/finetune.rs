@@ -344,19 +344,18 @@ where
             step += 1;
             let tokens: usize = batch.iter().map(|e| tokens(e)).sum();
             let seconds = started.elapsed().as_secs_f64();
-            callbacks.on_step_end_with_metrics(&StepMetrics {
-                step,
-                epoch,
-                total_epochs: epochs,
-                total_steps: steps,
-                loss: f64::from(value),
-                lr,
-                tok_sec: tokens as f64 / seconds.max(1e-9),
-                total_ms: seconds * 1e3,
-                tokens,
-                grad_norm: grad_norm.map(|n| f64::from(n.item_f32())),
-                ..StepMetrics::default()
-            });
+            let mut step_metrics = StepMetrics::default();
+            step_metrics.step = step;
+            step_metrics.epoch = epoch;
+            step_metrics.total_epochs = epochs;
+            step_metrics.total_steps = steps;
+            step_metrics.loss = f64::from(value);
+            step_metrics.lr = lr;
+            step_metrics.tok_sec = tokens as f64 / seconds.max(1e-9);
+            step_metrics.total_ms = seconds * 1e3;
+            step_metrics.tokens = tokens;
+            step_metrics.grad_norm = grad_norm.map(|n| f64::from(n.item_f32()));
+            callbacks.on_step_end_with_metrics(&step_metrics);
             if options.eval_every > 0 && step % options.eval_every == 0 {
                 evaluated_at = Some(step);
                 if judge(&mut model, step, &mut report)? {
@@ -373,14 +372,10 @@ where
             evaluated_at = Some(step);
             let stop = judge(&mut model, step, &mut report)?;
             if let Some(&(_, held)) = report.evaluations.last() {
-                callbacks.on_epoch_end(
-                    epoch,
-                    &EvalMetrics {
-                        loss: f64::from(held),
-                        perplexity: f64::from(held).exp(),
-                        ..EvalMetrics::default()
-                    },
-                );
+                let mut eval_metrics = EvalMetrics::default();
+                eval_metrics.loss = f64::from(held);
+                eval_metrics.perplexity = f64::from(held).exp();
+                callbacks.on_epoch_end(epoch, &eval_metrics);
             }
             if stop {
                 report.stopped = step < steps;

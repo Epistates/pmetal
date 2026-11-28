@@ -19,16 +19,16 @@ use support::*;
 
 fn make_node(id: &str, ram_gb: u64, bw: f64, tflops: f64, rdma: bool) -> PlacementNodeState {
     let bytes = ram_gb * (1u64 << 30);
+    let mut profile = NodeProfile::default();
+    profile.total_ram = bytes;
+    profile.available_ram = bytes;
+    profile.cpu_cores = 16;
+    profile.gpu_memory = (bytes * 3) / 4;
+    profile.chip_name = "Apple M4 Max".to_owned();
+    profile.unified_memory = true;
     PlacementNodeState {
         node_id: id.to_owned(),
-        profile: NodeProfile {
-            total_ram: bytes,
-            available_ram: bytes,
-            cpu_cores: 16,
-            gpu_memory: (bytes * 3) / 4,
-            chip_name: "Apple M4 Max".to_owned(),
-            unified_memory: true,
-        },
+        profile,
         gpu_working_set_bytes: Some((bytes * 3) / 4),
         resident_bytes: 0,
         pending_load_bytes: 0,

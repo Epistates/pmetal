@@ -333,6 +333,12 @@ impl AppState {
                     .await
                     .map_err(|e| AppError::new(format!("Could not delete {}: {e}", model.path)))?;
             }
+            _ => {
+                return Err(AppError::new(format!(
+                    "Cannot delete {}: unrecognised model source.",
+                    model.id
+                )));
+            }
         }
         self.models.write().await.retain(|m| m.path != model.path);
         Ok(())
