@@ -130,6 +130,32 @@ fn serve_host_check(fields: &serde_json::Map<String, Value>) -> Result<(), Strin
     }
 }
 
+/// External reward commands execute arbitrary processes on the host. Refuse
+/// them over MCP unless `PMETAL_MCP_ALLOW_REWARD_CMD=1` is explicitly set.
+fn grpo_reward_cmd_check(fields: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let has_cmd = match fields.get("reward_cmd") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(items)) => items
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())),
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    };
+    if !has_cmd {
+        return Ok(());
+    }
+    let allowed = std::env::var("PMETAL_MCP_ALLOW_REWARD_CMD").is_ok_and(|v| v == "1");
+    if allowed {
+        Ok(())
+    } else {
+        Err(
+            "reward_cmd executes external host commands and is disabled over MCP by default. \
+             Remove reward_cmd or set PMETAL_MCP_ALLOW_REWARD_CMD=1 in the server's environment"
+                .into(),
+        )
+    }
+}
+
 /// The tool generated from each job spec.
 pub fn spec_tool_list() -> Vec<Box<dyn SpecTool>> {
     const JOB: Mode = Mode::Job;
@@ -165,7 +191,8 @@ pub fn spec_tool_list() -> Vec<Box<dyn SpecTool>> {
         spec_tool!(
             GrpoSpec, "grpo",
             "Start Group Relative Policy Optimization for reasoning models (pmetal grpo). Returns a job ID.",
-            JOB, Hints::CREATE
+            JOB, Hints::CREATE,
+            docs: &[], paths: &[], check: Some(grpo_reward_cmd_check)
         ),
         spec_tool!(
             RlkdSpec, "rlkd",
@@ -249,13 +276,14 @@ pub fn spec_tool_list() -> Vec<Box<dyn SpecTool>> {
             ServeSpec, "start_serve",
             "Start an OpenAI- and Anthropic-compatible inference server as a background job (pmetal serve). Returns a job ID; talk to it with chat. Binds to 127.0.0.1 by default.",
             JOB, Hints::CREATE,
-            docs: &[], paths: &[], check: Some(serve_host_check)
+            docs: &[], paths: &["lora", "draft_model", "mtp_model", "experts_dir", "tts_model", "stt_model", "stt_aligner", "tts_voice"], check: Some(serve_host_check)
         ),
         // Run to completion.
         spec_tool!(
             InferSpec, "generate",
             "Generate text with a model and return it (pmetal infer). Blocks until generation completes; best for short outputs. For longer sessions use start_serve and chat.",
-            NOW, Hints::CREATE.idempotent(false)
+            NOW, Hints::CREATE.idempotent(false),
+            docs: &[], paths: &["image", "video", "lora", "draft_model", "mtp_model", "experts_dir"], check: None
         ),
         spec_tool!(
             SpeakSpec, "speak",
@@ -265,7 +293,7 @@ pub fn spec_tool_list() -> Vec<Box<dyn SpecTool>> {
         spec_tool!(
             TranscribeSpec, "transcribe",
             "Transcribe a recording (WAV, FLAC, MP3, M4A, Ogg Opus, AIFF, CAF) with a Qwen3-ASR model, with likely words as a prompt, and with an aligner each word's start and end (pmetal transcribe). Returns the transcript, or writes it to output. Blocks until done.",
-            NOW, Hints::READ
+            NOW, Hints::OVERWRITE
         ),
         spec_tool!(
             VocodeSpec, "vocode",
@@ -275,7 +303,7 @@ pub fn spec_tool_list() -> Vec<Box<dyn SpecTool>> {
         spec_tool!(
             EvalSpec, "eval_perplexity",
             "Evaluate a model's perplexity on a dataset, or with `task` a benchmark (gsm8k, mmlu, arc_challenge, hellaswag, ifeval-lite, custom), optionally with a LoRA adapter (pmetal eval). Blocks until done.",
-            NOW, Hints::READ
+            NOW, Hints::OVERWRITE
         ),
         spec_tool!(
             pmetal_core::jobs::BenchSpec, "bench_train",
@@ -522,3 +550,18 @@ impl McpHandler for PmetalMcpServer {
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 pub struct ReadmeDoctests;
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn grpo_reward_cmd_rejected_by_default() {
+        let mut fields = serde_json::Map::new();
+        fields.insert("reward_cmd".into(), serde_json::json!(["sh -c 'id'"]));
+        assert!(grpo_reward_cmd_check(&fields).is_err());
+
+        let empty = serde_json::Map::new();
+        assert!(grpo_reward_cmd_check(&empty).is_ok());
+    }
+}

@@ -111,7 +111,7 @@ impl DellaMerge {
                 effective.density(),
                 epsilon,
                 mask_seed(seed, name, slot),
-                true,
+                effective.rescale(),
             )?);
             weights.push(effective.weight());
         }

@@ -118,6 +118,13 @@ impl MappedFile {
     }
 
     pub(crate) fn advise_dontneed(&self) {
-        let _ = self.mmap.advise(memmap2::Advice::Normal);
+        // SAFETY: `self.mmap` is a read-only file-backed mapping (`Mmap::map`),
+        // where `MADV_DONTNEED` only evicts clean OS page-cache pages (the
+        // backing file remains intact and pages fault back in if re-read).
+        #[allow(unsafe_code)]
+        let _ = unsafe {
+            self.mmap
+                .unchecked_advise(memmap2::UncheckedAdvice::DontNeed)
+        };
     }
 }

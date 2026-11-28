@@ -66,12 +66,28 @@ impl Resampler {
 
         // Anti-aliasing cutoff, relative to the lower of the two rates.
         let base_freq = f64::from(orig.min(new)) * rolloff;
-        let width = (f64::from(lowpass_filter_width) * f64::from(orig) / base_freq).ceil() as i32;
-        let taps = (2 * width + orig) as usize;
+        let width_f64 = (f64::from(lowpass_filter_width) * f64::from(orig) / base_freq).ceil();
+        if !width_f64.is_finite() || width_f64 < 0.0 || width_f64 > i32::MAX as f64 / 4.0 {
+            return Err(VocoderError::Audio(format!(
+                "resampler filter width overflow for {orig_freq} -> {new_freq} Hz"
+            )));
+        }
+        let width = width_f64 as i32;
+        let taps_i64 = i64::from(width) * 2 + i64::from(orig);
+        let total_elems = taps_i64.checked_mul(i64::from(new)).unwrap_or(i64::MAX);
+        // Cap polyphase filter bank to 16M f32 elements (64 MiB) so coprime
+        // untrusted sample rates cannot trigger multi-GB OOM allocations.
+        const MAX_RESAMPLER_KERNEL_ELEMS: i64 = 16 * 1024 * 1024;
+        if taps_i64 <= 0 || taps_i64 > i32::MAX as i64 || total_elems > MAX_RESAMPLER_KERNEL_ELEMS {
+            return Err(VocoderError::Audio(format!(
+                "resampler filter bank too large for {orig_freq} -> {new_freq} Hz ({new} phases x {taps_i64} taps)"
+            )));
+        }
+        let taps = taps_i64 as usize;
         let lw = f64::from(lowpass_filter_width);
         let scale = base_freq / f64::from(orig);
 
-        let mut kernel = Vec::with_capacity(new as usize * taps);
+        let mut kernel = Vec::with_capacity(total_elems as usize);
         for phase in 0..new {
             // The output phase offset is rounded to float32 first, as torch
             // computes `arange(0, -new, -1) / new` in its default dtype.
@@ -156,5 +172,16 @@ impl Resampler {
         let y = y.reshape(&[batch, -1]);
         let y = ops::slice_axis(&y, 1, 0, self.output_len(samples));
         Ok(if unbatched { y.squeeze_axes(&[0]) } else { y })
+    }
+}
+
+#[cfg(test)]
+mod dos_tests {
+    use super::*;
+
+    #[test]
+    fn resampler_rejects_coprime_oom_filter_bank() {
+        let err = Resampler::new(999_983, 1_000_000).unwrap_err();
+        assert!(err.to_string().contains("too large"), "unexpected: {err}");
     }
 }

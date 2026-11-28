@@ -93,7 +93,7 @@ impl Qwen3ForcedAligner {
         language: Option<&str>,
     ) -> Result<Vec<WordTiming>> {
         let words = words_in(transcript, language)?;
-        if words.is_empty() || audio.len() < SAMPLE_RATE as usize / 100 {
+        if words.is_empty() || audio.len() <= 200 {
             return Ok(Vec::new());
         }
         let seconds = audio.len() as f64 / f64::from(SAMPLE_RATE);

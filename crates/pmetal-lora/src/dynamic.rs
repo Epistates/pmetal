@@ -434,6 +434,18 @@ impl TrainableModel for DynamicLoraModel {
         )
     }
 
+    fn set_training(&mut self, training: bool) {
+        TrainableModel::set_training(&mut self.inner, training);
+    }
+
+    fn supports_adapter_bypass(&self) -> bool {
+        TrainableModel::supports_adapter_bypass(&self.inner)
+    }
+
+    fn set_adapters_enabled(&mut self, enabled: bool) {
+        TrainableModel::set_adapters_enabled(&mut self.inner, enabled);
+    }
+
     fn lm_head(&self) -> Option<pmetal_models::dispatcher::LmHead> {
         TrainableModel::lm_head(&self.inner)
     }

@@ -37,11 +37,14 @@ impl NormedWeight {
         }
     }
 
-    /// `||v||` per output channel, `[out, 1, ..., 1]`, in float32.
+    /// `||v||` per output channel, `[out, 1, ..., 1]`, in float32, floored to
+    /// `1e-12` so zero/underflowed channels never produce `Inf` weights or `NaN`
+    /// gradients.
     fn norm_of(v: &Array) -> Array {
         let axes: Vec<i32> = (1..v.ndim()).collect();
         let v32 = v.as_dtype(Dtype::Float32);
-        v32.multiply(&v32).sum_axes(&axes, true).sqrt()
+        let norm = v32.multiply(&v32).sum_axes(&axes, true).sqrt();
+        pmetal_runtime::compat::ops::maximum(&norm, &Array::from_f32(1e-12))
     }
 
     /// Whether the weight is currently weight-normalised.

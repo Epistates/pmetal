@@ -25,7 +25,7 @@ use pmetal_runtime::compat::{Array, Dtype};
 // =============================================================================
 
 /// RAM – Reinforced Agent Merging (basic variant).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RamMerge {
     /// Enable RAM+ (tensor-local adaptive rescaling).
     plus: bool,
@@ -35,6 +35,12 @@ pub struct RamMerge {
     alpha: f32,
     /// Threshold below which a delta is considered zero.
     epsilon: f32,
+}
+
+impl Default for RamMerge {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RamMerge {
@@ -70,9 +76,13 @@ impl RamMerge {
         self
     }
 
-    /// Set RAM+ `alpha` cap.
+    /// Set RAM+ `alpha` cap (clamped to `>= 0.0`).
     pub fn with_alpha(mut self, alpha: f32) -> Self {
-        self.alpha = alpha;
+        self.alpha = if alpha.is_finite() {
+            alpha.max(0.0)
+        } else {
+            0.2
+        };
         self
     }
 
@@ -111,7 +121,7 @@ impl RamMerge {
                     } else {
                         shared_count / unique_count
                     };
-                    1.0 + self.r * rho.clamp(0.0, self.alpha)
+                    1.0 + self.r * rho.clamp(0.0, self.alpha.max(0.0))
                 })
                 .collect()
         } else {

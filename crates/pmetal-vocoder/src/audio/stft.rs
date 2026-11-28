@@ -250,6 +250,19 @@ pub fn stft_parts(signal: &Array, config: &StftConfig) -> Result<(Array, Array)>
 /// Returns `[samples]` or `[batch, samples]`.
 pub fn istft(stft_matrix: &Array, config: &StftConfig, length: Option<i32>) -> Result<Array> {
     config.validate()?;
+    if !matches!(stft_matrix.ndim(), 2 | 3) {
+        return Err(VocoderError::ShapeMismatch {
+            expected: vec![-1, config.n_fft / 2 + 1, -1],
+            actual: stft_matrix.shape().to_vec(),
+        });
+    }
+    if let Some(l) = length
+        && l < 0
+    {
+        return Err(VocoderError::Config(format!(
+            "istft length must be non-negative, got {l}"
+        )));
+    }
     let unbatched = stft_matrix.ndim() == 2;
     let spec = if unbatched {
         stft_matrix.reshape(&[1, stft_matrix.dim(0), stft_matrix.dim(1)])
@@ -264,6 +277,15 @@ pub fn istft(stft_matrix: &Array, config: &StftConfig, length: Option<i32>) -> R
         });
     }
     let (batch, frames) = (spec.dim(0), spec.dim(2));
+    if frames == 0 {
+        let out_len = length.unwrap_or(0);
+        let zeros = ops::zeros(&[batch, out_len], Dtype::Float32);
+        return Ok(if unbatched {
+            zeros.squeeze_axes(&[0])
+        } else {
+            zeros
+        });
+    }
     let window = fft_window(config)?;
 
     let time = fft::irfft(&spec.transpose_axes(&[0, 2, 1]), Some(n), -1); // [batch, frames, n]

@@ -367,7 +367,25 @@ async fn model_info(policy: &PathPolicy, args: Value) -> McpResult<ToolResult> {
     let args: ModelArgs = parse(args)?;
     let dir = local_model_dir(policy, &args.model)?;
     let config_path = dir.join("config.json");
-    let bytes = tokio::fs::read(&config_path).await.map_err(|e| {
+    // Ensure config.json is not a symlink escaping the allowed directory.
+    let canonical_dir = dir
+        .canonicalize()
+        .map_err(|e| McpError::invalid_params(format!("cannot access {}: {e}", dir.display())))?;
+    let canonical_cfg = config_path.canonicalize().map_err(|e| {
+        McpError::invalid_params(format!("cannot read {}: {e}", config_path.display()))
+    })?;
+    if !canonical_cfg.starts_with(&canonical_dir) {
+        return Err(McpError::invalid_params(
+            "config.json resolves outside the model directory",
+        ));
+    }
+    let meta = tokio::fs::metadata(&canonical_cfg).await.map_err(|e| {
+        McpError::invalid_params(format!("cannot read {}: {e}", config_path.display()))
+    })?;
+    if meta.len() > 4 * 1024 * 1024 {
+        return Err(McpError::invalid_params("config.json is larger than 4 MiB"));
+    }
+    let bytes = tokio::fs::read(&canonical_cfg).await.map_err(|e| {
         McpError::invalid_params(format!("cannot read {}: {e}", config_path.display()))
     })?;
     if bytes.len() > 4 * 1024 * 1024 {
@@ -550,9 +568,12 @@ fn inspect_dir(root: &Path) -> McpResult<Value> {
             root.display()
         )));
     }
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| McpError::invalid_params(format!("cannot access {}: {e}", root.display())))?;
     let mut files = Vec::new();
     let mut truncated = false;
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut stack = vec![(canonical_root.clone(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -560,23 +581,33 @@ fn inspect_dir(root: &Path) -> McpResult<Value> {
         let mut entries: Vec<_> = entries.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
+            // Never follow symlinks: a symlink inside an output directory must
+            // not leak metadata or contents outside the allowed root.
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
             let Ok(meta) = entry.metadata() else { continue };
             let path = entry.path();
-            if meta.is_dir() {
+            if ft.is_dir() {
                 if depth + 1 < MAX_DEPTH {
                     stack.push((path, depth + 1));
                 }
             } else if files.len() < MAX_ENTRIES {
-                let relative = path.strip_prefix(root).unwrap_or(&path);
+                let relative = path.strip_prefix(&canonical_root).unwrap_or(&path);
                 files.push(json!({"path": relative.display().to_string(), "bytes": meta.len()}));
             } else {
                 truncated = true;
             }
         }
     }
-    let adapter_config = read_json_small(&root.join("adapter_config.json"));
-    let last_metrics = last_jsonl_record(&root.join("metrics.jsonl"));
-    let has = |name: &str| root.join(name).exists();
+    let safe_child = |name: &str| -> Option<PathBuf> {
+        let real = canonical_root.join(name).canonicalize().ok()?;
+        real.starts_with(&canonical_root).then_some(real)
+    };
+    let adapter_config = safe_child("adapter_config.json").and_then(|p| read_json_small(&p));
+    let last_metrics = safe_child("metrics.jsonl").and_then(|p| last_jsonl_record(&p));
+    let has = |name: &str| safe_child(name).is_some();
     Ok(json!({
         "path": root.display().to_string(),
         "files": files,

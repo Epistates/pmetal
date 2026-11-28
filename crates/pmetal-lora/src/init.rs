@@ -117,12 +117,22 @@ pub fn truncated_svd(w: &Array, rank: i32, niter: i32) -> Result<(Array, Array, 
 
 /// `U[:, :r]·√S` as `B` and `√S·Vt[:r]` as `A`, with `S` divided by the
 /// adapter's scale so that `scale·B·A` is the rank-`r` part itself.
-fn balanced_factors(u: &Array, s: &Array, vt: &Array, scale: f32) -> (Array, Array) {
+fn balanced_factors(
+    u: &Array,
+    s: &Array,
+    vt: &Array,
+    scale: f32,
+) -> Result<(Array, Array), LoraError> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(LoraError::InvalidState(format!(
+            "LoRA scaling must be finite and positive for PiSSA/LoftQ initialization, got {scale}"
+        )));
+    }
     let root = s.mul_scalar(1.0 / scale).sqrt();
     let rank = root.dim(0);
     let b = u.multiply(&root.reshape(&[1, rank]));
     let a = vt.multiply(&root.reshape(&[rank, 1]));
-    (a, b)
+    Ok((a, b))
 }
 
 /// PiSSA: the adapter holds `W`'s top-`rank` principal components, the base
@@ -130,7 +140,7 @@ fn balanced_factors(u: &Array, s: &Array, vt: &Array, scale: f32) -> (Array, Arr
 pub(crate) fn pissa(w: &Array, rank: i32, scale: f32, niter: i32) -> Result<Factors, LoraError> {
     let w = f32_of(w);
     let (u, s, vt) = truncated_svd(&w, rank, niter)?;
-    let (a, b) = balanced_factors(&u, &s, &vt, scale);
+    let (a, b) = balanced_factors(&u, &s, &vt, scale)?;
     let base = w.subtract(&b.matmul(&a).mul_scalar(scale));
     Ok(Factors { a, b, base })
 }
@@ -175,7 +185,7 @@ pub(crate) fn loftq(
         base = w.subtract(&b.matmul(&a).mul_scalar(scale));
         let q = f32_of(&quantize(&base)?);
         let (u, s, vt) = truncated_svd(&w.subtract(&q), rank, RANDOMIZED_SVD_ITERATIONS)?;
-        (a, b) = balanced_factors(&u, &s, &vt, scale);
+        (a, b) = balanced_factors(&u, &s, &vt, scale)?;
     }
     Ok(Factors { a, b, base })
 }

@@ -273,12 +273,15 @@ impl TranscriptStream {
     /// after the decoder's settled state, and settle the windows now heard
     /// in full.
     fn update(&mut self, asr: &mut Qwen3Asr) -> Result<()> {
-        if self.heard.len() < SAMPLE_RATE as usize / 100 {
+        if self.heard.len() <= 200 {
             return Ok(());
         }
         let waveform = Array::from_f32_slice(&self.heard, &[self.heard.len() as i32]);
         let log = asr.front_end.log_mel(&waveform)?;
         let frames = log.dim(1) as usize;
+        if frames <= self.settled.frames {
+            return Ok(());
+        }
         let top = log.max(None).item_f32();
         match self.settled.top {
             Some(kept) if top <= kept + TOP_TOLERANCE => {}

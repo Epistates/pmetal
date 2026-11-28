@@ -196,13 +196,13 @@ impl Qwen3Tts {
                 self.kind
             )));
         }
-        if self.model.dtype != Dtype::Float32 {
+        if options.lora_rank == 0 && self.model.dtype != Dtype::Float32 {
             return Err(SpeechError::Request(format!(
-                "fine-tuning needs the model in float32 (load it with from_dir_as); in {:?} a step at learning rate {} rounds away",
-                self.model.dtype, options.learning_rate
+                "full fine-tuning needs the model in float32 (load it with from_dir_as); in {:?} a step at learning rate {} rounds away (or set lora_rank > 0 to train f32 LoRA adapters over a {:?} base)",
+                self.model.dtype, options.learning_rate, self.model.dtype
             )));
         }
-        let embedding = data.embedding.as_dtype(Dtype::Float32);
+        let embedding = data.embedding.as_dtype(self.model.dtype);
         train(
             &mut self.model.weights.talker,
             &self.model.config,

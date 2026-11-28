@@ -41,6 +41,9 @@ pub fn validate_density(density: f32) -> Result<()> {
 /// How many of `n` entries a `density` fraction keeps: the nearest integer,
 /// and at least one for a positive density.
 fn keep_count(density: f32, n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
     let exact = f64::from(density) * n as f64;
     (exact.round() as usize).clamp(usize::from(density > 0.0), n)
 }

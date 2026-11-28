@@ -352,9 +352,6 @@ fn patch_output_config(
     edits: &ConfigEdits,
 ) -> Result<()> {
     crate::loader::patch_config_dtype(output_path, dtype)?;
-    if edits.vocab_rows.is_none() && edits.layer_map.is_none() {
-        return Ok(());
-    }
     let path = output_path.join("config.json");
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return Ok(());
@@ -365,6 +362,27 @@ fn patch_output_config(
     let Some(root) = config.as_object_mut() else {
         return Ok(());
     };
+    // Merged outputs are always written as dense tensors in `dtype`; strip any
+    // inherited quantization metadata (e.g. FP8 `quantization_config` or MLX
+    // `quantization`) so downstream loaders do not misread dense weights as
+    // quantized.
+    let mut changed = false;
+    let strip_quant = |map: &mut serde_json::Map<String, serde_json::Value>| -> bool {
+        let a = map.remove("quantization_config").is_some();
+        let b = map.remove("quantization").is_some();
+        a || b
+    };
+    if strip_quant(root) {
+        changed = true;
+    }
+    if let Some(nested) = root.get_mut("text_config").and_then(|v| v.as_object_mut()) {
+        if strip_quant(nested) {
+            changed = true;
+        }
+    }
+    if edits.vocab_rows.is_none() && edits.layer_map.is_none() && !changed {
+        return Ok(());
+    }
     let apply = |map: &mut serde_json::Map<String, serde_json::Value>| {
         if let Some(rows) = edits.vocab_rows {
             if map.contains_key("vocab_size") {
@@ -533,12 +551,17 @@ impl FlatMerge<'_> {
         let base_offset = usize::from(self.base_loader.is_some());
 
         for (idx, loader) in self.loaders.iter().enumerate() {
+            let model_idx = idx + base_offset;
             let lookup_name = match self.alignment {
-                Some(a) => a.remap_tensor_name(idx + base_offset, name),
+                Some(a) => a.remap_tensor_name(model_idx, name),
                 None => name.to_string(),
             };
             if loader.has_tensor(&lookup_name) {
-                tensors.push(loader.load_tensor(&lookup_name)?);
+                let mut tensor = loader.load_tensor(&lookup_name)?;
+                if let Some(a) = self.alignment {
+                    tensor = a.permute_router_tensor(model_idx, name, tensor);
+                }
+                tensors.push(tensor);
                 params.push(
                     self.config
                         .models
@@ -1069,14 +1092,13 @@ fn layer_container(loader: &SafetensorsLoader) -> Option<String> {
         .map(|(prefix, _)| prefix)
 }
 
-/// Compile the layer-index regex (matches `model.layers.{N}.` prefix).
-fn layer_index_regex() -> Regex {
-    // Matches the canonical transformer layer naming convention:
-    //   model.layers.<N>.<rest>
-    // Also handles models that use `transformer.h.<N>` or similar via a
-    // broader pattern that captures any `layers.<N>` or `.N.` between
-    // known layer container names.
-    Regex::new(r"(?:^|\.)(layers|h)\.(\d+)\.").expect("layer index regex is valid")
+/// Cached layer-index regex (matches `model.layers.{N}.`, `transformer.h.{N}.`,
+/// `blocks.{N}.`, or `layer.{N}.`).
+fn layer_index_regex() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:^|\.)(layers|h|blocks|layer)\.(\d+)\.").expect("layer index regex is valid")
+    })
 }
 
 /// Extract the layer index from a tensor name, if present.

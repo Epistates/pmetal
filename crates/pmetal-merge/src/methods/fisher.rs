@@ -137,10 +137,17 @@ impl FisherMerge {
             )));
         }
 
-        let eps = Array::from_f32(self.eps);
+        let eps = Array::from_f32(self.eps.max(0.0));
         let mut num: Option<Array> = None;
         let mut den: Option<Array> = None;
         for ((theta, fisher), &lambda) in tensors.iter().zip(fishers).zip(lambdas) {
+            if fisher.shape() != theta.shape() {
+                return Err(MergeError::ShapeMismatch {
+                    name: "fisher".to_string(),
+                    expected: theta.shape().to_vec(),
+                    actual: fisher.shape().to_vec(),
+                });
+            }
             let weight = fisher.add(&eps).multiply(&Array::from_f32(lambda));
             let term = weight.multiply(theta);
             num = Some(match num {
@@ -152,8 +159,14 @@ impl FisherMerge {
                 None => weight,
             });
         }
-        let (num, den) = (num.expect("non-empty"), den.expect("non-empty"));
-        Ok(num.divide(&den))
+        let (Some(num), Some(den)) = (num, den) else {
+            return Err(MergeError::NotEnoughModels {
+                expected: 1,
+                actual: 0,
+            });
+        };
+        let safe_den = ops::maximum(&den, &Array::from_f32(1e-12));
+        Ok(num.divide(&safe_den))
     }
 }
 

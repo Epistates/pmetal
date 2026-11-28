@@ -117,13 +117,24 @@ pub(crate) struct Examples<'a, E> {
 }
 
 /// A model as the optimizer sees it: every weight, or (with low-rank
-/// adapters attached) the adapters alone, the rest frozen.
-struct Trainable<'m, M> {
+/// adapters attached) the adapters alone, the rest frozen. When
+/// `detach_on_drop` is set (the default while LoRA training is in progress),
+/// dropping on an error path detaches the adapters so they never leak in place.
+struct Trainable<'m, M: VisitLinears> {
     model: &'m mut M,
     adapters_only: bool,
+    detach_on_drop: bool,
 }
 
-impl<M: ModuleParameters> ModuleParameters for Trainable<'_, M> {
+impl<M: VisitLinears> Drop for Trainable<'_, M> {
+    fn drop(&mut self) {
+        if self.detach_on_drop {
+            detach_adapters(self.model);
+        }
+    }
+}
+
+impl<M: ModuleParameters + VisitLinears> ModuleParameters for Trainable<'_, M> {
     fn num_parameters(&self) -> usize {
         self.model.num_parameters()
     }
@@ -195,6 +206,7 @@ where
     let mut model = Trainable {
         model,
         adapters_only: adapters,
+        detach_on_drop: adapters,
     };
 
     let epochs = options.epochs.max(1);
@@ -246,7 +258,7 @@ where
             }
             let held = evaluate(model)?;
             report.evaluations.push((step, held));
-            if best.as_ref().is_none_or(|(b, _, _)| held < *b) {
+            if held.is_finite() && best.as_ref().is_none_or(|(b, _, _)| held < *b) {
                 best = Some((held, step, model.flatten_trainable_params()));
                 worse = 0;
             } else {
@@ -394,13 +406,22 @@ where
     }
     if adapters {
         fuse_adapters(model.model);
+        model.detach_on_drop = false;
     }
     callbacks.on_train_end();
     Ok(report)
 }
 
+/// Detach every LoRA adapter from `model` without fusing (rollback on failure).
+fn detach_adapters<M: VisitLinears>(model: &mut M) {
+    model.visit_linears_mut("", &mut |_, linear| {
+        linear.adapter = None;
+    });
+}
+
 /// Attach low-rank adapters of `rank` (alpha twice the rank) to every
-/// linear layer `adapt` names.
+/// linear layer `adapt` names. On partial failure, detaches already-attached
+/// adapters so the model is never left in a half-adapted state.
 fn attach_adapters<M: VisitLinears>(
     model: &mut M,
     rank: usize,
@@ -417,6 +438,7 @@ fn attach_adapters<M: VisitLinears>(
         }
     });
     if let Some(e) = failed {
+        detach_adapters(model);
         return Err(e.into());
     }
     if attached == 0 {

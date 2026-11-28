@@ -81,9 +81,9 @@ pub use sparsify::*;
 
 /// Re-export merge methods for convenience
 pub use methods::{
-    BreadcrumbsMerge, ConsensusMerge, DareMerge, DellaMerge, LinearMerge, MergeMethod,
-    ModelStockMerge, MultiSlerpMerge, NearswapMerge, PassthroughMerge, RamMerge, SlerpMerge,
-    TaskArithmeticMerge, TiesMerge,
+    BreadcrumbsMerge, ConsensusMerge, DareMerge, DellaMerge, FisherMerge, LinearMerge, MergeMethod,
+    ModelStockMerge, MultiSlerpMerge, NearswapMerge, PassthroughMerge, RamMerge, RegMeanMerge,
+    SlerpMerge, TaskArithmeticMerge, TiesMerge,
 };
 
 /// Compiles the code blocks in `README.md` as doctests, so the crate's front

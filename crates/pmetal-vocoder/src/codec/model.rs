@@ -437,6 +437,9 @@ impl Qwen3TtsCodecStream<'_> {
                 actual: codes.shape().to_vec(),
             });
         }
+        if codes.dim(2) == 0 {
+            return Ok(ops::zeros(&[self.batch, 0], Dtype::Float32));
+        }
         let audio = self.model.forward(codes, &mut self.state)?;
         let mut pending = self.state.arrays();
         pending.push(&audio);

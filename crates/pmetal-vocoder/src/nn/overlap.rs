@@ -19,6 +19,9 @@ pub fn overlap_add(patches: &Array, hop: i32) -> Array {
         patches.dim(2),
         patches.dim(3),
     );
+    if count <= 0 || length <= 0 || hop <= 0 {
+        return ops::zeros(&[batch, 0, channels], patches.dtype());
+    }
     let blocks = (length + hop - 1) / hop;
     let padded = if blocks * hop != length {
         ops::pad(

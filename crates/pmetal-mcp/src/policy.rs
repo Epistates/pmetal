@@ -58,11 +58,16 @@ impl PathPolicy {
         &self.roots
     }
 
-    /// This policy with `more` roots allowed too.
+    /// This policy with `more` roots allowed too. Filesystem roots (`/`) are
+    /// ignored so a client cannot disable path containment via `file:///`.
     #[must_use]
     pub fn with_extra_roots(&self, more: impl IntoIterator<Item = PathBuf>) -> Self {
         let mut roots = self.roots.clone();
-        roots.extend(more.into_iter().map(|r| resolve(&r, &self.cwd)));
+        roots.extend(
+            more.into_iter()
+                .map(|r| resolve(&r, &self.cwd))
+                .filter(|r| r.parent().is_some()),
+        );
         Self {
             roots,
             cwd: self.cwd.clone(),

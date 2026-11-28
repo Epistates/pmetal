@@ -100,6 +100,13 @@ impl AdaptedModel {
         Self::attach_fitted(model, config, None)
     }
 
+    /// Consume the wrapper and return the underlying [`DynamicModel`] with its
+    /// attached adapters intact (e.g. for serving a LoRA-adapted model through
+    /// `pmetal-serve`).
+    pub fn into_inner(self) -> DynamicModel {
+        self.model
+    }
+
     /// Pack the base for QLoRA and attach adapters: the whole of QLoRA, in the
     /// order its initialisation needs.
     ///
@@ -130,10 +137,30 @@ impl AdaptedModel {
         config: LoraConfig,
         quantizer: Option<&QLoraConfig>,
     ) -> Result<Self, LoraError> {
-        let rank = config.r as i32;
+        let rank = i32::try_from(config.r).map_err(|_| {
+            LoraError::InvalidState(format!("LoRA rank {} exceeds i32::MAX", config.r))
+        })?;
         if rank <= 0 {
             return Err(LoraError::InvalidState(format!(
                 "LoRA rank must be positive, got {rank}"
+            )));
+        }
+        if !config.alpha.is_finite() {
+            return Err(LoraError::InvalidState(format!(
+                "LoRA alpha must be finite, got {}",
+                config.alpha
+            )));
+        }
+        if !config.dropout.is_finite() || !(0.0..1.0).contains(&config.dropout) {
+            return Err(LoraError::InvalidState(format!(
+                "LoRA dropout must be in [0.0, 1.0), got {}",
+                config.dropout
+            )));
+        }
+        if config.bias != pmetal_core::LoraBias::None {
+            return Err(LoraError::InvalidState(format!(
+                "unsupported LoRA bias mode {:?}; only LoraBias::None is implemented",
+                config.bias
             )));
         }
 
@@ -354,6 +381,16 @@ impl AdaptedModel {
             .visit_linears_mut("", &mut |_, linear| linear.set_adapter_training(training));
     }
 
+    /// Enable (`true`) or temporarily bypass (`false`) every attached adapter
+    /// without detaching or modifying weights.
+    pub fn set_adapters_enabled(&mut self, enabled: bool) {
+        self.model
+            .visit_linears_mut("", &mut |_, linear| linear.set_adapter_enabled(enabled));
+        self.model.visit_experts_mut("", 1, &mut |_, _, expert| {
+            expert.set_adapter_enabled(enabled)
+        });
+    }
+
     /// Fold every adapter into its base weight, keeping them attached.
     ///
     /// Reversible with [`unmerge`](Self::unmerge). A merged model runs one
@@ -363,17 +400,32 @@ impl AdaptedModel {
     /// Fails if a routed expert's weight is packed or FP8, which an adapter
     /// cannot be folded into without unpacking the whole stack.
     pub fn merge(&mut self) -> Result<(), LoraError> {
-        self.model
-            .visit_linears_mut("", &mut |_, linear| linear.merge_lora());
+        // Merge experts first (they are the only fallible merge path — packed
+        // or FP8 stacked experts cannot be folded without unpacking), so a
+        // failure never leaves Linears half-merged / half-dequantized.
+        let mut merged_experts = Vec::new();
         let mut failure = None;
         self.model.visit_experts_mut("", 1, &mut |path, _, expert| {
-            if failure.is_none()
-                && let Err(e) = expert.merge_lora()
-            {
-                failure = Some(LoraError::InvalidState(format!("merging `{path}`: {e}")));
+            if failure.is_none() {
+                match expert.merge_lora() {
+                    Ok(()) => merged_experts.push(path.to_owned()),
+                    Err(e) => {
+                        failure = Some(LoraError::InvalidState(format!("merging `{path}`: {e}")));
+                    }
+                }
             }
         });
-        failure.map_or(Ok(()), Err)
+        if let Some(err) = failure {
+            self.model.visit_experts_mut("", 1, &mut |path, _, expert| {
+                if merged_experts.iter().any(|p| p == path) {
+                    expert.unmerge_lora();
+                }
+            });
+            return Err(err);
+        }
+        self.model
+            .visit_linears_mut("", &mut |_, linear| linear.merge_lora());
+        Ok(())
     }
 
     /// Undo [`merge`](Self::merge) and resume training.
@@ -554,6 +606,22 @@ impl AdaptedModel {
     /// or one of another shape (a different rank): dropping or reshaping it
     /// would serve a different model than the one trained.
     pub fn load_lora_weights(&mut self, path: impl AsRef<Path>) -> Result<(), LoraError> {
+        if self.is_full_finetune() {
+            return Err(LoraError::InvalidState(
+                "cannot load LoRA weights into a full-fine-tune model".into(),
+            ));
+        }
+        let mut any_merged = false;
+        self.model.visit_linears_mut("", &mut |_, linear| {
+            if linear.adapter.as_deref().is_some_and(|a| a.merged) {
+                any_merged = true;
+            }
+        });
+        if any_merged {
+            return Err(LoraError::InvalidState(
+                "cannot load LoRA weights while adapters are merged; call unmerge() first".into(),
+            ));
+        }
         let path = path.as_ref();
         let file = find_adapter_weights(path).ok_or_else(|| {
             LoraError::Io(format!(
@@ -604,6 +672,21 @@ impl AdaptedModel {
                 unmatched.len(),
                 &unmatched[..unmatched.len().min(4)],
                 if unmatched.len() > 4 { ", ..." } else { "" },
+            )));
+        }
+        let mut missing: Vec<&str> = ours
+            .keys()
+            .map(|k| k.as_ref())
+            .filter(|k| !keyed.contains_key(*k))
+            .collect();
+        if !missing.is_empty() {
+            missing.sort_unstable();
+            return Err(LoraError::InvalidState(format!(
+                "adapter file {} is missing {} expected tensor(s) ({:?}{})",
+                file.display(),
+                missing.len(),
+                &missing[..missing.len().min(4)],
+                if missing.len() > 4 { ", ..." } else { "" },
             )));
         }
         self.set_lora_parameters(&keyed);
@@ -912,6 +995,18 @@ impl crate::TrainableModel for AdaptedModel {
                 .forward_hidden_with_positions(input_ids, mask, Some(position_ids))
                 .map_err(LoraError::Mlx),
         )
+    }
+
+    fn set_training(&mut self, training: bool) {
+        AdaptedModel::set_training(self, training);
+    }
+
+    fn supports_adapter_bypass(&self) -> bool {
+        true
+    }
+
+    fn set_adapters_enabled(&mut self, enabled: bool) {
+        AdaptedModel::set_adapters_enabled(self, enabled);
     }
 
     fn lm_head(&self) -> Option<pmetal_models::dispatcher::LmHead> {

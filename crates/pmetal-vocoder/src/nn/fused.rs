@@ -150,7 +150,7 @@ pub(crate) fn anti_alias_activation(x: &Array, p: &FusedParams) -> Result<Array>
     let g = &p.geometry;
     let (batch, len, channels) = (x.dim(0), x.dim(1), x.dim(2));
     let out_len = g.out_len(len);
-    if out_len < 1 {
+    if batch < 1 || len < 1 || channels < 1 || out_len < 1 {
         return Err(VocoderError::ShapeMismatch {
             expected: vec![-1, -1, channels],
             actual: x.shape().to_vec(),

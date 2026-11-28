@@ -137,7 +137,9 @@ impl Qwen3AsrConfig {
                 config.thinker_config.text_config.hidden_act
             )));
         }
-        if a.d_model % a.encoder_attention_heads != 0
+        if a.encoder_attention_heads <= 0
+            || a.d_model <= 0
+            || a.d_model % a.encoder_attention_heads != 0
             || a.n_window < 1
             || a.n_window_infer < 2 * a.n_window
         {

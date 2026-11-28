@@ -155,17 +155,33 @@ pub fn read_wav(bytes: &[u8]) -> Result<Wav> {
 }
 
 /// A mono 16-bit PCM WAVE file of `samples`.
+///
+/// # Panics
+///
+/// Panics if `sample_rate == 0`, `sample_rate > u32::MAX / 2`, or
+/// `samples.len() * 2` exceeds the 32-bit RIFF WAV payload limit.
 pub fn write_wav_pcm16(samples: &[i16], sample_rate: u32) -> Vec<u8> {
-    let data_len = (samples.len() * 2) as u32;
-    let mut out = Vec::with_capacity(44 + samples.len() * 2);
+    assert!(sample_rate > 0, "WAV sample_rate must be > 0");
+    let byte_rate = sample_rate
+        .checked_mul(2)
+        .expect("WAV byte_rate overflows u32");
+    let data_bytes = samples
+        .len()
+        .checked_mul(2)
+        .expect("WAV sample buffer length overflows usize");
+    let data_len = u32::try_from(data_bytes).expect("WAV payload exceeds 4 GiB RIFF limit");
+    let riff_size = data_len
+        .checked_add(36)
+        .expect("WAV RIFF chunk size overflows u32");
+    let mut out = Vec::with_capacity(44 + data_bytes);
     out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(&riff_size.to_le_bytes());
     out.extend_from_slice(b"WAVEfmt ");
     out.extend_from_slice(&16u32.to_le_bytes());
     out.extend_from_slice(&FORMAT_PCM.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes()); // mono
     out.extend_from_slice(&sample_rate.to_le_bytes());
-    out.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
+    out.extend_from_slice(&byte_rate.to_le_bytes()); // byte rate
     out.extend_from_slice(&2u16.to_le_bytes()); // block align
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");

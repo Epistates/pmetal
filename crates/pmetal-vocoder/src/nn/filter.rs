@@ -15,18 +15,27 @@ use std::f64::consts::PI;
 /// Power series `sum_k ((x/2)^k / k!)^2`; it converges for every finite `x`
 /// and the Kaiser windows here have `beta` of at most a few tens.
 pub fn bessel_i0(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x.is_infinite() {
+        return f64::INFINITY;
+    }
     let half_sq = (x / 2.0) * (x / 2.0);
     let mut term = 1.0;
     let mut sum = 1.0;
-    let mut k = 1.0;
-    loop {
+    for k_idx in 1..=2048usize {
+        let k = k_idx as f64;
         term *= half_sq / (k * k);
         sum += term;
+        if !sum.is_finite() {
+            return f64::INFINITY;
+        }
         if term < sum * 1e-17 {
             return sum;
         }
-        k += 1.0;
     }
+    sum
 }
 
 /// Normalised sinc, `sin(pi x) / (pi x)`, with `sinc(0) = 1`.

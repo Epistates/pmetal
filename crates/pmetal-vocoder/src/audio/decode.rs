@@ -18,10 +18,14 @@ use objc2_core_audio_types::{
     kAudioFormatFlagIsPacked, kAudioFormatLinearPCM,
 };
 use std::ffi::c_void;
+use std::marker::PhantomData;
 use std::ptr::NonNull;
 
 /// Frames decoded at a time.
 const BLOCK_FRAMES: u32 = 8192;
+/// Maximum audio channels accepted from untrusted headers (prevents u32 overflow
+/// and multi-GB heap allocations in `ExtAudioFileRead`).
+const MAX_CHANNELS: u32 = 64;
 
 fn audio_error(message: impl Into<String>) -> VocoderError {
     VocoderError::Audio(message.into())
@@ -33,6 +37,11 @@ fn audio_error(message: impl Into<String>) -> VocoderError {
 /// `max_seconds` is refused as it decodes, so a small compressed file can't
 /// grow into more memory than the caller allows.
 pub fn read_audio(bytes: &[u8], max_seconds: f64) -> Result<Wav> {
+    if !max_seconds.is_finite() || max_seconds <= 0.0 {
+        return Err(audio_error(format!(
+            "invalid max_seconds ({max_seconds}); must be finite and positive"
+        )));
+    }
     let wav = if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
         read_wav(bytes)?
     } else {
@@ -83,10 +92,11 @@ unsafe extern "C-unwind" fn byte_count(client: NonNull<c_void>) -> i64 {
     source.bytes.len() as i64
 }
 
-/// An open AudioFile, closed when dropped.
-struct File(AudioFileID);
+/// An open AudioFile, closed when dropped. Lifetime `'a` binds it to the
+/// `Source` passed to `AudioFileOpenWithCallbacks`.
+struct File<'a>(AudioFileID, PhantomData<&'a Source<'a>>);
 
-impl Drop for File {
+impl Drop for File<'_> {
     fn drop(&mut self) {
         // SAFETY: opened by `AudioFileOpenWithCallbacks`, closed once.
         unsafe { AudioFileClose(self.0) };
@@ -94,9 +104,9 @@ impl Drop for File {
 }
 
 /// An ExtAudioFile over a `File`, disposed when dropped (before the file).
-struct Reader(ExtAudioFileRef);
+struct Reader<'a>(ExtAudioFileRef, PhantomData<&'a File<'a>>);
 
-impl Drop for Reader {
+impl Drop for Reader<'_> {
     fn drop(&mut self) {
         // SAFETY: made by `ExtAudioFileWrapAudioFileID`, disposed once.
         unsafe { ExtAudioFileDispose(self.0) };
@@ -123,14 +133,14 @@ fn check(status: i32, what: &str) -> Result<()> {
     }
 }
 
-fn open(source: &Source<'_>) -> Result<File> {
+fn open<'a>(source: &'a Source<'a>) -> Result<File<'a>> {
     // Most formats announce themselves; a bare MP3 or ADTS stream may need
     // its type named.
     let hints: [AudioFileTypeID; 3] = [0, kAudioFileMP3Type, kAudioFileAAC_ADTSType];
     let mut last = 0;
     for hint in hints {
         let mut id: AudioFileID = std::ptr::null_mut();
-        // SAFETY: `source` outlives the file (`decode` drops the file first);
+        // SAFETY: `source` outlives `File<'a>` by lifetime `'a`;
         // the callbacks read it only.
         let status = unsafe {
             AudioFileOpenWithCallbacks(
@@ -144,7 +154,7 @@ fn open(source: &Source<'_>) -> Result<File> {
             )
         };
         if status == 0 && !id.is_null() {
-            return Ok(File(id));
+            return Ok(File(id, PhantomData));
         }
         last = status;
     }
@@ -155,12 +165,15 @@ fn decode(bytes: &[u8], max_seconds: f64) -> Result<Wav> {
     let source = Source { bytes };
     let file = open(&source)?;
     let mut ext: ExtAudioFileRef = std::ptr::null_mut();
-    // SAFETY: `file` is open; the reader is dropped before it.
+    // SAFETY: `file` is open; `Reader<'_>` borrows `file` so it drops before it.
     check(
         unsafe { ExtAudioFileWrapAudioFileID(file.0, false, NonNull::from(&mut ext)) },
         "reading the audio",
     )?;
-    let reader = Reader(ext);
+    if ext.is_null() {
+        return Err(audio_error("AudioToolbox returned a null ExtAudioFileRef"));
+    }
+    let reader = Reader(ext, PhantomData);
 
     let mut format = AudioStreamBasicDescription {
         mSampleRate: 0.0,
@@ -188,20 +201,31 @@ fn decode(bytes: &[u8], max_seconds: f64) -> Result<Wav> {
     )?;
     let channels = format.mChannelsPerFrame;
     let rate = format.mSampleRate;
-    if channels == 0 || !(1.0..=1_000_000.0).contains(&rate) {
+    if channels == 0 || channels > MAX_CHANNELS || !(1.0..=1_000_000.0).contains(&rate) {
         return Err(audio_error(format!(
             "the audio claims {channels} channels at {rate} Hz"
         )));
     }
+
+    let bytes_per_frame = channels
+        .checked_mul(4)
+        .ok_or_else(|| audio_error("audio frame byte size overflow"))?;
+    let block_samples = (BLOCK_FRAMES as usize)
+        .checked_mul(channels as usize)
+        .ok_or_else(|| audio_error("audio decode block size overflow"))?;
+    let block_bytes_u32 = block_samples
+        .checked_mul(4)
+        .and_then(|b| u32::try_from(b).ok())
+        .ok_or_else(|| audio_error("audio decode buffer byte size overflow"))?;
 
     // Read it as interleaved 32-bit float at its own rate and channels.
     let client = AudioStreamBasicDescription {
         mSampleRate: rate,
         mFormatID: kAudioFormatLinearPCM,
         mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
-        mBytesPerPacket: 4 * channels,
+        mBytesPerPacket: bytes_per_frame,
         mFramesPerPacket: 1,
-        mBytesPerFrame: 4 * channels,
+        mBytesPerFrame: bytes_per_frame,
         mChannelsPerFrame: channels,
         mBitsPerChannel: 32,
         mReserved: 0,
@@ -221,14 +245,14 @@ fn decode(bytes: &[u8], max_seconds: f64) -> Result<Wav> {
 
     let max_frames = (max_seconds * rate).ceil() as usize;
     let mut samples = Vec::new();
-    let mut block = vec![0f32; BLOCK_FRAMES as usize * channels as usize];
+    let mut block = vec![0f32; block_samples];
     loop {
         let mut frames = BLOCK_FRAMES;
         let mut list = AudioBufferList {
             mNumberBuffers: 1,
             mBuffers: [AudioBuffer {
                 mNumberChannels: channels,
-                mDataByteSize: (block.len() * 4) as u32,
+                mDataByteSize: block_bytes_u32,
                 mData: block.as_mut_ptr().cast(),
             }],
         };
@@ -246,7 +270,15 @@ fn decode(bytes: &[u8], max_seconds: f64) -> Result<Wav> {
         if frames == 0 {
             break;
         }
-        samples.extend_from_slice(&block[..frames as usize * channels as usize]);
+        if frames > BLOCK_FRAMES {
+            return Err(audio_error(format!(
+                "AudioToolbox returned {frames} frames exceeding buffer capacity {BLOCK_FRAMES}"
+            )));
+        }
+        let expected_samples = (frames as usize) * (channels as usize);
+        let reported_bytes = list.mBuffers[0].mDataByteSize as usize;
+        let written_samples = expected_samples.min(reported_bytes / 4).min(block.len());
+        samples.extend_from_slice(&block[..written_samples]);
         if samples.len() / channels as usize > max_frames {
             return Err(audio_error(format!(
                 "the audio runs longer than {max_seconds:.0} s"
@@ -264,4 +296,17 @@ fn decode(bytes: &[u8], max_seconds: f64) -> Result<Wav> {
             .map_err(|_| audio_error(format!("the audio has {channels} channels")))?,
         samples,
     })
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn read_audio_rejects_non_finite_or_non_positive_max_seconds() {
+        assert!(read_audio(b"RIFF0000WAVE", f64::NAN).is_err());
+        assert!(read_audio(b"RIFF0000WAVE", f64::INFINITY).is_err());
+        assert!(read_audio(b"RIFF0000WAVE", 0.0).is_err());
+        assert!(read_audio(b"RIFF0000WAVE", -5.0).is_err());
+    }
 }

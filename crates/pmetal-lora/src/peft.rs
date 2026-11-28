@@ -15,49 +15,20 @@
 //! Adapters written before this layout (`<module>.lora_a` and friends, in a
 //! file called `lora_weights.safetensors`) still load.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use pmetal_core::LoraConfig;
 use serde_json::{Value, json};
 
 use crate::LoraError;
 
-/// The weights file PEFT looks for.
-pub const ADAPTER_WEIGHTS: &str = "adapter_model.safetensors";
-
-/// The config file PEFT looks for.
-pub const ADAPTER_CONFIG: &str = "adapter_config.json";
-
-/// The weights file adapters were saved under before the PEFT layout.
-pub const LEGACY_ADAPTER_WEIGHTS: &str = "lora_weights.safetensors";
+pub use pmetal_core::paths::{
+    ADAPTER_CONFIG, ADAPTER_WEIGHTS, LEGACY_ADAPTER_WEIGHTS, adapter_base_model, adapter_dir,
+    find_adapter_weights,
+};
 
 /// What every tensor name in a PEFT adapter starts with.
 pub(crate) const PEFT_PREFIX: &str = "base_model.model.";
-
-/// The adapter weights `path` names: the file itself, or the weights file in
-/// the directory (PEFT's name first, then the older one).
-pub fn find_adapter_weights(path: impl AsRef<Path>) -> Option<PathBuf> {
-    let path = path.as_ref();
-    if path.is_file() {
-        return Some(path.to_path_buf());
-    }
-    [ADAPTER_WEIGHTS, LEGACY_ADAPTER_WEIGHTS]
-        .iter()
-        .map(|name| path.join(name))
-        .find(|candidate| candidate.is_file())
-}
-
-/// The directory an adapter's config sits in, given its weights file or the
-/// directory itself.
-pub fn adapter_dir(path: impl AsRef<Path>) -> PathBuf {
-    let path = path.as_ref();
-    if path.is_dir() {
-        path.to_path_buf()
-    } else {
-        path.parent()
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
-    }
-}
 
 /// A module's name in the Hugging Face model, from its path in the parameter
 /// tree: Gemma holds its layers under `layers.gemma1.N` or `layers.gemma2.N`
@@ -80,6 +51,12 @@ pub(crate) fn peft_tensor_name(module_path: &str, part: &str) -> String {
 /// `adapter_config.json` for an adapter trained with `config` on the
 /// projections `targets` (module names, as `target_modules` spells them).
 pub fn peft_config(config: &LoraConfig, targets: &[String], base_model: Option<&str>) -> Value {
+    let init_lora_weights = match config.init_lora_weights {
+        pmetal_core::LoraInit::Standard => Value::Bool(true),
+        pmetal_core::LoraInit::Pissa => Value::String("pissa".into()),
+        pmetal_core::LoraInit::Olora => Value::String("olora".into()),
+        pmetal_core::LoraInit::Loftq => Value::String("loftq".into()),
+    };
     json!({
         "peft_type": "LORA",
         "task_type": "CAUSAL_LM",
@@ -95,7 +72,7 @@ pub fn peft_config(config: &LoraConfig, targets: &[String], base_model: Option<&
         "target_modules": targets,
         "use_rslora": config.use_rslora,
         "use_dora": config.use_dora,
-        "init_lora_weights": true,
+        "init_lora_weights": init_lora_weights,
         "modules_to_save": null,
         "layers_to_transform": null,
         "layers_pattern": null,
@@ -115,15 +92,6 @@ pub fn write_adapter_config(
     let text = serde_json::to_string_pretty(&peft_config(config, targets, base_model))
         .map_err(|e| LoraError::Io(e.to_string()))?;
     std::fs::write(&path, text).map_err(|e| LoraError::Io(format!("{}: {e}", path.display())))
-}
-
-/// The base model an `adapter_config.json` names: PEFT's
-/// `base_model_name_or_path`, else the `base_model` earlier adapters carried.
-pub fn adapter_base_model(config: &Value) -> Option<String> {
-    ["base_model_name_or_path", "base_model"]
-        .iter()
-        .find_map(|key| config[key].as_str().filter(|s| !s.is_empty()))
-        .map(String::from)
 }
 
 /// The [`LoraConfig`] an `adapter_config.json` describes, so a model can be
@@ -178,6 +146,14 @@ pub fn lora_config_from_peft(config: &Value) -> Result<LoraConfig, LoraError> {
         Value::String(name) => vec![name.clone()],
         _ => Vec::new(),
     };
+    let init_lora_weights = match &config["init_lora_weights"] {
+        Value::Null | Value::Bool(true) => pmetal_core::LoraInit::Standard,
+        Value::String(s) if s.eq_ignore_ascii_case("pissa") => pmetal_core::LoraInit::Pissa,
+        Value::String(s) if s.eq_ignore_ascii_case("olora") => pmetal_core::LoraInit::Olora,
+        Value::String(s) if s.eq_ignore_ascii_case("loftq") => pmetal_core::LoraInit::Loftq,
+        Value::String(s) if s.eq_ignore_ascii_case("gaussian") => pmetal_core::LoraInit::Standard,
+        other => return refuse(&format!("init_lora_weights {other}")),
+    };
     Ok(LoraConfig {
         r: r as usize,
         alpha: alpha as f32,
@@ -185,6 +161,7 @@ pub fn lora_config_from_peft(config: &Value) -> Result<LoraConfig, LoraError> {
         target_modules,
         use_rslora: config["use_rslora"].as_bool().unwrap_or(false),
         use_dora: config["use_dora"].as_bool().unwrap_or(false),
+        init_lora_weights,
         ..LoraConfig::default()
     })
 }

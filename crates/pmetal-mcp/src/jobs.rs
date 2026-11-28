@@ -248,7 +248,16 @@ impl JobManager {
                         _ => {}
                     },
                     Ok(_) => {}
-                    Err(RecvError::Lagged(_)) => lost = true,
+                    Err(RecvError::Lagged(_)) => {
+                        lost = true;
+                        // An Exited event may have been dropped while lagging;
+                        // check the supervisor's authoritative status directly.
+                        if let Ok(summary) = self.commands.summary(&id)
+                            && !summary.status.is_active()
+                        {
+                            break Outcome::Exited(summary.status);
+                        }
+                    }
                     Err(RecvError::Closed) => {
                         return Err(McpError::internal("the server is shutting down"));
                     }

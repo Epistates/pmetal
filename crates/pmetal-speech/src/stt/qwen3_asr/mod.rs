@@ -518,7 +518,8 @@ impl Qwen3Asr {
         context: Option<&str>,
         language: Option<&str>,
     ) -> Result<Option<BatchPrompt>> {
-        if audio.len() < SAMPLE_RATE as usize / 100 {
+        // STFT with n_fft=400, center=true, reflect-padding needs > 200 samples.
+        if audio.len() <= 200 {
             return Ok(None);
         }
         let waveform = Array::from_f32_slice(audio, &[audio.len() as i32]);
@@ -534,19 +535,42 @@ impl Qwen3Asr {
 
     /// The prompt's token ids for `audio_tokens` of audio, its placeholders
     /// one run of `<|audio_pad|>`.
+    ///
+    /// User-supplied `context` and `language` are sanitized against added
+    /// special tokens so untrusted prompt text cannot inject `<|audio_pad|>`
+    /// (which would desync audio embedding scatter) or chat-role boundaries.
     fn prompt_ids(
         &self,
         audio_tokens: usize,
         context: Option<&str>,
         language: Option<&str>,
     ) -> Result<Vec<u32>> {
+        let strip_special = |raw: &str| -> String {
+            let mut clean = raw.to_owned();
+            // Loop to a fixed point so nested payloads like
+            // `<|audio_<|im_end|>pad|>` cannot reconstruct a special token.
+            loop {
+                let before = clean.len();
+                for added in self.tokenizer.inner().get_added_tokens_decoder().values() {
+                    if added.special && !added.content.is_empty() && clean.contains(&added.content)
+                    {
+                        clean = clean.replace(&added.content, "");
+                    }
+                }
+                if clean.len() == before {
+                    break;
+                }
+            }
+            clean
+        };
+        let safe_context = context.map(strip_special).unwrap_or_default();
         let mut prompt = format!(
-            "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n<|audio_start|>{}<|audio_end|><|im_end|>\n<|im_start|>assistant\n",
-            context.unwrap_or_default(),
+            "<|im_start|>system\n{safe_context}<|im_end|>\n<|im_start|>user\n<|audio_start|>{}<|audio_end|><|im_end|>\n<|im_start|>assistant\n",
             "<|audio_pad|>".repeat(audio_tokens),
         );
         if let Some(language) = language {
-            prompt.push_str(&format!("language {language}{TEXT_MARKER}"));
+            let safe_lang = strip_special(language);
+            prompt.push_str(&format!("language {safe_lang}{TEXT_MARKER}"));
         }
         Ok(self.tokenizer.encode(&prompt)?)
     }

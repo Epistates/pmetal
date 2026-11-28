@@ -211,10 +211,10 @@ impl Qwen3Asr {
                 "a quantized model cannot be fine-tuned; start from the official release".into(),
             ));
         }
-        if self.model.dtype != Dtype::Float32 {
+        if options.lora_rank == 0 && self.model.dtype != Dtype::Float32 {
             return Err(SpeechError::Request(format!(
-                "fine-tuning needs the model in float32 (load it with from_dir_as); in {:?} a step at learning rate {} rounds away",
-                self.model.dtype, options.learning_rate
+                "full fine-tuning needs the model in float32 (load it with from_dir_as); in {:?} a step at learning rate {} rounds away (or set lora_rank > 0 to train f32 LoRA adapters over a {:?} base)",
+                self.model.dtype, options.learning_rate, self.model.dtype
             )));
         }
         let none = TranscriptData::default();
@@ -235,11 +235,17 @@ impl Qwen3Asr {
     /// from in `base_dir`: that model's config, tokenizer and processor
     /// settings, and the weights in bfloat16 in the official release's layout.
     pub fn save(&self, base_dir: &Path, out_dir: &Path) -> Result<()> {
-        std::fs::create_dir_all(out_dir)?;
-        if std::fs::canonicalize(base_dir)? == std::fs::canonicalize(out_dir)? {
+        if self.model.config.quantization.is_some() {
             return Err(SpeechError::Request(
-                "the fine-tuned model is written beside the model it started from, not over it"
-                    .into(),
+                "cannot save a quantized ASR model as bfloat16 safetensors".into(),
+            ));
+        }
+        std::fs::create_dir_all(out_dir)?;
+        let canon_base = std::fs::canonicalize(base_dir)?;
+        let canon_out = std::fs::canonicalize(out_dir)?;
+        if canon_base == canon_out || canon_out.starts_with(&canon_base) {
+            return Err(SpeechError::Request(
+                "the fine-tuned model must be written outside the base model directory".into(),
             ));
         }
         copy_model_files(base_dir, out_dir)?;

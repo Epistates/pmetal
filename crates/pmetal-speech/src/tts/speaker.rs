@@ -239,9 +239,21 @@ impl SpeakerEncoder {
                     .into(),
             ));
         }
+        if c.enc_res2net_scale < 2 {
+            return Err(SpeechError::Config(format!(
+                "speaker encoder: enc_res2net_scale must be >= 2, got {}",
+                c.enc_res2net_scale
+            )));
+        }
         let layers = (1..n - 1)
             .map(|i| -> Result<SeRes2NetBlock> {
                 let (input, output) = (c.enc_channels[i - 1], c.enc_channels[i]);
+                if output <= 0 || output % c.enc_res2net_scale != 0 {
+                    return Err(SpeechError::Config(format!(
+                        "speaker encoder: block {i} channels ({output}) must be positive and divisible by enc_res2net_scale ({})",
+                        c.enc_res2net_scale
+                    )));
+                }
                 let width = output / c.enc_res2net_scale;
                 Ok(SeRes2NetBlock {
                     tdnn1: Tdnn::new(input, output, 1, 1)?,

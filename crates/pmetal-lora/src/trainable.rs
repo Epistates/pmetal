@@ -347,6 +347,22 @@ pub trait TrainableModel: ModuleParameters {
         None
     }
 
+    /// Toggle training mode (e.g. LoRA input dropout) on or off across the
+    /// model. Training loops enable this for gradient steps and disable it
+    /// during evaluation and inference.
+    fn set_training(&mut self, _training: bool) {}
+
+    /// Whether this model supports temporarily bypassing its LoRA adapters
+    /// via [`set_adapters_enabled`](Self::set_adapters_enabled) so reference
+    /// log-probs (e.g. GRPO/DPO KL) can be evaluated on the base weights
+    /// without loading a second copy of the model.
+    fn supports_adapter_bypass(&self) -> bool {
+        false
+    }
+
+    /// Enable (`true`) or temporarily bypass (`false`) attached LoRA adapters.
+    fn set_adapters_enabled(&mut self, _enabled: bool) {}
+
     /// The LM head as cut cross-entropy computes the loss from it, with any
     /// adapter on the head folded in and the architecture's logit scale and
     /// softcap; see [`pmetal_models::dispatcher::DynamicModel::lm_head`].

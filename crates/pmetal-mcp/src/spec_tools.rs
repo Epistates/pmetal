@@ -404,10 +404,19 @@ fn apply_policy(
 }
 
 /// Each comma-separated entry of `list` is a path that must be allowed.
+/// For `tts_voice`, entries take `NAME=RECORDING.wav`, so only the path side
+/// after `=` is validated and normalized.
 fn check_list(name: &str, list: &str, policy: &PathPolicy) -> Result<String, String> {
     let mut out = Vec::new();
     for entry in list.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-        out.push(policy.check_path(name, entry)?.display().to_string());
+        if name == "tts_voice"
+            && let Some((voice_name, raw_path)) = entry.split_once('=')
+        {
+            let checked = policy.check_path(name, raw_path.trim())?;
+            out.push(format!("{}={}", voice_name.trim(), checked.display()));
+        } else {
+            out.push(policy.check_path(name, entry)?.display().to_string());
+        }
     }
     Ok(out.join(","))
 }

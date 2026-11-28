@@ -32,7 +32,7 @@ pub(crate) fn split(audio: &[f32], rate: usize, max_seconds: f64) -> Vec<Range<u
     while total - start > max_len {
         let cut = start + max_len;
         let left = start.max(cut.saturating_sub(expand));
-        let right = total.min(cut + expand);
+        let right = total.min(cut);
         let boundary = quietest(audio, left..right, rate).unwrap_or(cut);
         let boundary = boundary.max(start + 1).min(total);
         chunks.push(start..boundary);
@@ -100,11 +100,28 @@ pub(crate) fn chunk_samples(
 /// `audio` scaled into `[-1, 1]` if its peak lies outside it, as the
 /// reference normalizes a recording before reading it.
 pub(crate) fn normalized(audio: &[f32]) -> std::borrow::Cow<'_, [f32]> {
-    let peak = audio.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-    if peak <= 1.0 || !peak.is_finite() {
+    let has_non_finite = audio.iter().any(|s| !s.is_finite());
+    let peak = audio
+        .iter()
+        .copied()
+        .filter(|s| s.is_finite())
+        .fold(0.0f32, |m, s| m.max(s.abs()));
+    if !has_non_finite && peak <= 1.0 {
         return std::borrow::Cow::Borrowed(audio);
     }
-    std::borrow::Cow::Owned(audio.iter().map(|s| (s / peak).clamp(-1.0, 1.0)).collect())
+    let denom = peak.max(1.0);
+    std::borrow::Cow::Owned(
+        audio
+            .iter()
+            .map(|&s| {
+                if s.is_finite() {
+                    (s / denom).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
+            .collect(),
+    )
 }
 
 /// Whether `c` belongs to a script written without spaces between words.

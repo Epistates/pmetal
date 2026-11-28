@@ -67,6 +67,35 @@ fn layers_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\.layers\.(\d+)\.").expect("layers regex compiles"))
 }
 
+/// Per-tensor parse — returns `layer_idx` if the name is a MoE router tensor
+/// (gate weight, bias, or score correction bias) inside a `layers.{N}` block.
+///
+/// Matches `<prefix>.layers.{N}.<block>.(gate|router).(weight|bias|e_score_correction_bias)`
+/// while explicitly excluding per-expert weights (`.experts.`), dense MLP
+/// `gate_proj`, and `shared_expert_gate`.
+fn parse_router_layer(name: &str) -> Option<usize> {
+    if name.contains(".experts.")
+        || name.contains("gate_proj")
+        || name.contains("shared_expert_gate")
+    {
+        return None;
+    }
+    let is_router_suffix = [
+        ".gate.weight",
+        ".gate.bias",
+        ".gate.e_score_correction_bias",
+        ".router.weight",
+        ".router.bias",
+        ".router.e_score_correction_bias",
+    ]
+    .iter()
+    .any(|s| name.ends_with(s));
+    if !is_router_suffix {
+        return None;
+    }
+    layers_re().captures(name)?.get(1)?.as_str().parse().ok()
+}
+
 /// Per-tensor parse — returns `(layer_idx, expert_idx)` if the name is an
 /// expert tensor inside a `layers.{N}` block.
 fn parse_layer_expert(name: &str) -> Option<(usize, usize)> {
@@ -168,6 +197,40 @@ impl MoeAlignment {
         let replacement = format!(".experts.{}.", new_expert);
         name.replacen(&needle, &replacement, 1)
     }
+
+    /// Permute axis 0 of an MoE router tensor from `model_idx` so its rows match
+    /// the aligned expert order in the base model's frame.
+    ///
+    /// Because `perm[base_idx] = model_idx` maps each base slot to the
+    /// corresponding expert in `model_idx`, gathering rows by `perm` aligns
+    /// router row `base_idx` with `experts.{base_idx}`. Non-router tensors,
+    /// unknown layers, or tensors whose leading dimension does not match the
+    /// layer's expert count are returned unchanged.
+    pub fn permute_router_tensor(
+        &self,
+        model_idx: usize,
+        name: &str,
+        tensor: pmetal_runtime::compat::Array,
+    ) -> pmetal_runtime::compat::Array {
+        let Some(perm) = self.permutations.get(model_idx) else {
+            return tensor;
+        };
+        let Some(layer) = parse_router_layer(name) else {
+            return tensor;
+        };
+        let Some(table) = perm.permutation_for(layer) else {
+            return tensor;
+        };
+        if tensor.ndim() == 0 || tensor.dim(0) as usize != table.len() {
+            return tensor;
+        }
+        if table.iter().enumerate().all(|(i, &j)| i == j) {
+            return tensor;
+        }
+        let indices: Vec<i32> = table.iter().map(|&j| j as i32).collect();
+        let idx = pmetal_runtime::compat::Array::from_i32_slice(&indices);
+        tensor.take_axis(&idx, 0)
+    }
 }
 
 /// Compute the alignment table given access to every loader. The first
@@ -248,14 +311,16 @@ pub fn align_experts(loaders: &[&dyn TensorLoader]) -> Result<MoeAlignment> {
                 }
             }
             let assignment = hungarian(&cost);
-            // assignment[i] = j means base expert i corresponds to model expert j.
-            // Therefore, in the model's frame, expert j should be remapped to i.
-            // We store the *model→base* permutation: perm[j] = i.
-            let mut perm = vec![0_usize; n];
-            for (i, &j) in assignment.iter().enumerate() {
-                perm[j] = i;
-            }
-            alignment.permutations[m_idx].per_layer.insert(layer, perm);
+            // assignment[i] = j means base expert `i` corresponds to model
+            // expert `j`. Store `base -> model` directly so
+            // `remap_tensor_name(model_idx, "layers.L.mlp.experts.i.w")` maps
+            // base slot `i` to the matching model expert `j`.
+            alignment
+                .permutations
+                .get_mut(m_idx)
+                .expect("alignment table sized to loaders.len()")
+                .per_layer
+                .insert(layer, assignment);
         }
     }
 
@@ -314,16 +379,26 @@ fn hungarian(cost: &[Vec<f32>]) -> Vec<usize> {
             let mut j1 = 0_usize;
             for j in 1..=n {
                 if !used[j] {
-                    let cur = cost[i0 - 1][j - 1] - u[i0] - v[j];
+                    let c = cost[i0 - 1][j - 1];
+                    let cur = if c.is_finite() {
+                        c - u[i0] - v[j]
+                    } else {
+                        // Treat NaN / non-finite costs as large finite penalties
+                        // so the inner loop always makes progress and terminates.
+                        1.0e30_f32
+                    };
                     if cur < minv[j] {
                         minv[j] = cur;
                         way[j] = j0;
                     }
-                    if minv[j] < delta {
+                    if minv[j] < delta || j1 == 0 {
                         delta = minv[j];
                         j1 = j;
                     }
                 }
+            }
+            if j1 == 0 {
+                break;
             }
             for j in 0..=n {
                 if used[j] {
@@ -441,5 +516,61 @@ mod tests {
             alignment.remap_tensor_name(0, "model.layers.0.mlp.experts.0.gate_proj.weight"),
             "model.layers.0.mlp.experts.0.gate_proj.weight"
         );
+    }
+
+    /// Non-involution 3-cycle: base [A, B, C], model [C, A, B] -> assignment [1, 2, 0].
+    /// Verifies lookup maps base 0->1, 1->2, 2->0 rather than inverting.
+    #[test]
+    fn align_and_remap_three_cycle_not_inverted() {
+        // Hungarian cost matrix for base=[A,B,C], model=[C,A,B]:
+        // base 0 (A) matches model 1 (A), base 1 (B) matches model 2 (B), base 2 (C) matches model 0 (C).
+        let cost = vec![
+            vec![1.0_f32, -1.0, 1.0],
+            vec![1.0, 1.0, -1.0],
+            vec![-1.0, 1.0, 1.0],
+        ];
+        let assignment = hungarian(&cost);
+        assert_eq!(assignment, vec![1, 2, 0]);
+        let alignment = MoeAlignment {
+            permutations: vec![ModelPermutation::default(), {
+                let mut p = ModelPermutation::default();
+                p.per_layer.insert(0, assignment);
+                p
+            }],
+        };
+        assert_eq!(
+            alignment.remap_tensor_name(1, "model.layers.0.mlp.experts.0.gate_proj.weight"),
+            "model.layers.0.mlp.experts.1.gate_proj.weight"
+        );
+        assert_eq!(
+            alignment.remap_tensor_name(1, "model.layers.0.mlp.experts.1.gate_proj.weight"),
+            "model.layers.0.mlp.experts.2.gate_proj.weight"
+        );
+        assert_eq!(
+            alignment.remap_tensor_name(1, "model.layers.0.mlp.experts.2.gate_proj.weight"),
+            "model.layers.0.mlp.experts.0.gate_proj.weight"
+        );
+
+        // Router weight rows must permute in the same base->model order so row `i`
+        // matches `experts.{i}` after alignment:
+        // model router rows = [[10, 11], [20, 21], [30, 31]] (for model experts 0, 1, 2)
+        // base->model = [1, 2, 0] => aligned router rows = [[20, 21], [30, 31], [10, 11]].
+        let router = pmetal_runtime::compat::Array::from_f32_slice(
+            &[10.0, 11.0, 20.0, 21.0, 30.0, 31.0],
+            &[3, 2],
+        );
+        let mut aligned_router =
+            alignment.permute_router_tensor(1, "model.layers.0.mlp.gate.weight", router);
+        let vals = aligned_router.to_f32_vec(6).expect("read aligned router");
+        assert_eq!(vals, vec![20.0, 21.0, 30.0, 31.0, 10.0, 11.0]);
+
+        // Non-router tensors (e.g. gate_proj or shared_expert_gate) must be untouched.
+        let non_router = pmetal_runtime::compat::Array::from_f32_slice(&[1.0, 2.0, 3.0], &[3]);
+        let mut same = alignment.permute_router_tensor(
+            1,
+            "model.layers.0.mlp.shared_expert_gate.weight",
+            non_router,
+        );
+        assert_eq!(same.to_f32_vec(3).unwrap(), vec![1.0, 2.0, 3.0]);
     }
 }
