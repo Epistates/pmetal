@@ -679,7 +679,7 @@ pub async fn responses(
     ApiJson(req): ApiJson<ResponsesRequest>,
 ) -> Result<Response, ServeError> {
     let engine = Arc::clone(state.llm()?);
-    engine.check_model(&req.model)?;
+    let resolved = state.resolve_model(&req.model, &engine)?;
     reject_unsupported(&req.other, UNSUPPORTED)?;
     if req.include.as_ref().is_some_and(|i| !i.is_empty()) {
         return Err(ServeError::unsupported(
@@ -701,7 +701,7 @@ pub async fn responses(
             effort,
         );
     }
-    let prepared = generate::prepare(
+    let mut prepared = generate::prepare(
         &engine,
         &messages,
         &plan,
@@ -718,10 +718,11 @@ pub async fn responses(
         format.as_ref(),
     )
     .await?;
+    prepared.params.adapter = resolved.adapter;
     let prompt_tokens = prepared.prompt.input_ids.len();
 
     let echo = Echo {
-        model: engine.model_id().to_string(),
+        model: resolved.model_id,
         instructions: req.instructions.clone(),
         max_output_tokens: req.max_output_tokens,
         temperature: req.temperature,

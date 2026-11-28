@@ -296,17 +296,40 @@ impl SpeechEngine {
                     ..SynthesisOptions::default()
                 };
                 let sent = tx.clone();
+                let send_bounded = |chan: &mpsc::Sender<SpeechEvent>, mut ev: SpeechEvent| -> bool {
+                    const STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+                    let deadline = std::time::Instant::now() + STALL_LIMIT;
+                    loop {
+                        match chan.try_send(ev) {
+                            Ok(()) => return true,
+                            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+                            Err(mpsc::error::TrySendError::Full(returned)) => {
+                                if std::time::Instant::now() >= deadline {
+                                    tracing::warn!(
+                                        "Cancelling stalled PCM streaming client (write backpressure exceeded 5s)"
+                                    );
+                                    return false;
+                                }
+                                ev = returned;
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                            }
+                        }
+                    }
+                };
                 let result = tts.synthesize(&line, &options, &mut |piece| {
-                    match sent.blocking_send(SpeechEvent::Audio(piece.to_vec())) {
-                        Ok(()) => ControlFlow::Continue(()),
-                        // The client went away.
-                        Err(_) => ControlFlow::Break(()),
+                    if send_bounded(&sent, SpeechEvent::Audio(piece.to_vec())) {
+                        ControlFlow::Continue(())
+                    } else {
+                        ControlFlow::Break(())
                     }
                 });
-                let _ = tx.blocking_send(match result {
-                    Ok(report) => SpeechEvent::Done(report),
-                    Err(e) => SpeechEvent::Failed(e.to_string()),
-                });
+                let _ = send_bounded(
+                    &tx,
+                    match result {
+                        Ok(report) => SpeechEvent::Done(report),
+                        Err(e) => SpeechEvent::Failed(e.to_string()),
+                    },
+                );
             })
             .map_err(|_| ServeError::ModelNotLoaded)?;
         Ok(rx)

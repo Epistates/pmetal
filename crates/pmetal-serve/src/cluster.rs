@@ -1,0 +1,418 @@
+//! Cluster introspection endpoints and disaggregated prefill/decode runtime.
+//!
+//! Exposes PMetal's distributed primitives over the serving HTTP plane:
+//! - `GET  /v1/cluster/rdma`               — local Thunderbolt 5 RDMA / JACCL capability & wire ABI tag
+//! - `POST /v1/cluster/previews`           — ranked placement plans (`LocalMetal`, `MlxJacclRdma`, `HybridJacclPp`, `MlxRing`, `DisaggregatedPd`, `SsdStreamed`)
+//! - `GET  /v1/cluster/incompatible-peers` — bounded multi-NIC coalesced version/build mismatch diagnostics
+//! - `GET  /v1/cluster/election`           — sticky leader session epoch & macOS sleep/wake hold status
+//!
+//! Also wires [`DisaggregatedPrefillServer`] directly into [`crate::server::run_server_loading`]
+//! so a node configured with [`DisaggregatedServeRole::Prefill`] streams real
+//! KV cache layers over TCP (`TCP_NODELAY`) to decode workers.
+
+use crate::engine::InferenceEngine;
+use crate::error::ServeError;
+use crate::extract::ApiJson;
+use crate::models::ModelSlot;
+use crate::routes::AppState;
+use axum::Json;
+use axum::extract::State;
+use axum::response::IntoResponse;
+use pmetal_distributed::{
+    CURRENT_WIRE_VERSION, DisaggregatedPrefillServer, IncompatiblePeerTracker, InterfaceKind,
+    KvStreamDone, KvWireCodec, LocalRdmaCapabilities, ModelWorkloadSpec, NodeProfile,
+    PeerCompatibility, PlacementNodeState, RdmaLink, SessionEpoch, SleepWakeHold,
+    WireCompatibilityTag, preview_cluster_placements,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// Disaggregated serving role for a `pmetal-serve` node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum DisaggregatedServeRole {
+    /// Standard co-located prefill + decode on this node.
+    #[default]
+    Standalone,
+    /// Dedicated prefill worker streaming computed KV caches to decode peers.
+    Prefill {
+        /// TCP listen address for incoming [`pmetal_distributed::PrefillJobRequest`]s.
+        bind: SocketAddr,
+        /// Wire codec applied to outgoing KV tensors (`raw` or `symmetric_int8`).
+        kv_codec: KvWireCodec,
+    },
+    /// Dedicated decode worker fetching prefilled KV caches from a prefill peer.
+    Decode {
+        /// Address of the remote [`DisaggregatedPrefillServer`].
+        prefill_addr: SocketAddr,
+        /// Preferred wire codec requested from the prefill server.
+        kv_codec: KvWireCodec,
+    },
+}
+
+/// Shared cluster diagnostics & disaggregated-role state held on [`AppState`].
+pub struct ClusterState {
+    pub wire_tag: WireCompatibilityTag,
+    pub incompatible_peers: IncompatiblePeerTracker,
+    pub sleep_wake: Mutex<SleepWakeHold>,
+    pub session_epoch: SessionEpoch,
+    pub disaggregated_role: DisaggregatedServeRole,
+}
+
+impl ClusterState {
+    /// Build default local cluster state with the current wire version and
+    /// package build fingerprint.
+    pub fn new(disaggregated_role: DisaggregatedServeRole) -> Self {
+        let cluster_name =
+            std::env::var("PMETAL_CLUSTER_NAME").unwrap_or_else(|_| "pmetal-default".to_owned());
+        let build_fp = format!("pmetal-{}", env!("CARGO_PKG_VERSION"));
+        let node_id = std::env::var("HOSTNAME")
+            .or_else(|_| std::env::var("USER"))
+            .unwrap_or_else(|_| "local-mac".to_owned());
+        Self {
+            wire_tag: WireCompatibilityTag::new(&cluster_name, CURRENT_WIRE_VERSION, &build_fp),
+            incompatible_peers: IncompatiblePeerTracker::default(),
+            sleep_wake: Mutex::new(SleepWakeHold::default()),
+            session_epoch: SessionEpoch {
+                leader_id: node_id,
+                election_clock: 1,
+            },
+            disaggregated_role,
+        }
+    }
+}
+
+/// Probe the local Apple Silicon host as a [`PlacementNodeState`] for placement
+/// previews when callers do not supply an explicit cluster topology.
+pub fn local_placement_node_state() -> PlacementNodeState {
+    let total_ram = pmetal_runtime::memory::get_system_memory().unwrap_or(16 * (1u64 << 30));
+    let active_bytes = pmetal_runtime::inline_array::get_active_memory() as u64;
+    let available_ram = total_ram.saturating_sub(active_bytes);
+    let gpu_working_set = (total_ram * 3) / 4;
+    let cpu_cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(8);
+    let rdma = LocalRdmaCapabilities::probe();
+
+    let node_id = std::env::var("HOSTNAME").unwrap_or_else(|_| "local-node".to_owned());
+    PlacementNodeState {
+        node_id,
+        profile: NodeProfile {
+            total_ram,
+            available_ram,
+            cpu_cores,
+            gpu_memory: gpu_working_set,
+            chip_name: "Apple Silicon".to_owned(),
+            unified_memory: true,
+        },
+        gpu_working_set_bytes: Some(gpu_working_set),
+        resident_bytes: active_bytes,
+        pending_load_bytes: 0,
+        cached_weight_fraction: 1.0,
+        rdma_enabled: rdma.is_ready(),
+        memory_bandwidth_gbps: 400.0,
+        prefill_tflops: 32.0,
+    }
+}
+
+/// `GET /v1/cluster/rdma`
+///
+/// Reports live macOS Thunderbolt 5 RDMA / JACCL capabilities alongside this
+/// node's wire-schema & build-ABI compatibility fingerprint.
+pub async fn rdma_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let caps = LocalRdmaCapabilities::probe();
+    let tag_hex: String = state
+        .cluster
+        .wire_tag
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Json(json!({
+        "rdma_ready": caps.is_ready(),
+        "capabilities": caps,
+        "wire_version": state.cluster.wire_tag.wire_version(),
+        "build_fingerprint": state.cluster.wire_tag.build_fingerprint(),
+        "compatibility_tag_hex": tag_hex,
+    }))
+}
+
+/// Request payload for `POST /v1/cluster/previews`.
+#[derive(Debug, Deserialize)]
+pub struct PlacementPreviewRequest {
+    #[serde(default = "default_model_id")]
+    pub model_id: String,
+    pub num_layers: usize,
+    #[serde(default = "default_num_heads")]
+    pub num_heads: usize,
+    #[serde(default = "default_num_kv_heads")]
+    pub num_kv_heads: usize,
+    pub param_bytes: u64,
+    #[serde(default)]
+    pub non_layer_bytes: u64,
+    #[serde(default)]
+    pub kv_cache_bytes: u64,
+    #[serde(default)]
+    pub limiting_fabric: Option<String>,
+    #[serde(default)]
+    pub nodes: Vec<PlacementNodeState>,
+    #[serde(default)]
+    pub rdma_links: Vec<RdmaLink>,
+}
+
+fn default_model_id() -> String {
+    "model".to_owned()
+}
+fn default_num_heads() -> usize {
+    32
+}
+fn default_num_kv_heads() -> usize {
+    8
+}
+
+fn parse_fabric(name: Option<&str>) -> InterfaceKind {
+    match name.map(str::to_ascii_lowercase).as_deref() {
+        Some("thunderbolt" | "tb" | "tb4" | "tb5" | "rdma") => InterfaceKind::Thunderbolt,
+        Some("ethernet" | "eth" | "lan") => InterfaceKind::Ethernet,
+        Some("wifi" | "wi-fi" | "wlan") => InterfaceKind::Wifi,
+        Some("loopback" | "lo") => InterfaceKind::Loopback,
+        _ => InterfaceKind::Thunderbolt,
+    }
+}
+
+/// Hard cap on cluster nodes accepted by `POST /v1/cluster/previews` to bound
+/// clique enumeration cost (Bron-Kerbosch) against DoS payloads.
+const MAX_PREVIEW_NODES: usize = 32;
+/// Hard cap on RDMA link descriptors accepted by `POST /v1/cluster/previews`.
+const MAX_PREVIEW_RDMA_LINKS: usize = 1024;
+
+/// `POST /v1/cluster/previews`
+///
+/// Computes ranked placement strategies across the provided nodes (or the live
+/// local Apple Silicon host when `nodes` is empty), covering `LocalMetal`,
+/// `MlxJacclRdma`, `HybridJacclPp`, `MlxRing`, `DisaggregatedPd`, and
+/// `SsdStreamed`.
+pub async fn placement_previews(
+    ApiJson(req): ApiJson<PlacementPreviewRequest>,
+) -> Result<impl IntoResponse, ServeError> {
+    if req.num_layers == 0 {
+        return Err(ServeError::invalid(
+            "num_layers",
+            "`num_layers` must be at least 1",
+        ));
+    }
+    if req.param_bytes == 0 {
+        return Err(ServeError::invalid(
+            "param_bytes",
+            "`param_bytes` must be greater than 0",
+        ));
+    }
+    if req.nodes.len() > MAX_PREVIEW_NODES {
+        return Err(ServeError::invalid(
+            "nodes",
+            format!("`nodes` exceeds maximum of {MAX_PREVIEW_NODES} cluster nodes"),
+        ));
+    }
+    if req.rdma_links.len() > MAX_PREVIEW_RDMA_LINKS {
+        return Err(ServeError::invalid(
+            "rdma_links",
+            format!("`rdma_links` exceeds maximum of {MAX_PREVIEW_RDMA_LINKS} link entries"),
+        ));
+    }
+    let nodes = if req.nodes.is_empty() {
+        vec![local_placement_node_state()]
+    } else {
+        req.nodes
+    };
+    let node_count = nodes.len();
+    let workload = ModelWorkloadSpec {
+        model_id: req.model_id,
+        num_layers: req.num_layers,
+        num_heads: req.num_heads.max(1),
+        num_kv_heads: req.num_kv_heads.max(1),
+        param_bytes: req.param_bytes,
+        non_layer_bytes: req.non_layer_bytes,
+        kv_cache_bytes: req.kv_cache_bytes,
+    };
+    let fabric = parse_fabric(req.limiting_fabric.as_deref());
+    let rdma_links = req.rdma_links;
+    let previews = tokio::task::spawn_blocking(move || {
+        preview_cluster_placements(&nodes, fabric, &rdma_links, &workload)
+    })
+    .await
+    .map_err(|e| ServeError::Internal(format!("placement preview task failed: {e}")))?;
+    Ok(Json(json!({
+        "node_count": node_count,
+        "previews": previews,
+    })))
+}
+
+/// `GET /v1/cluster/incompatible-peers`
+///
+/// Lists peers heard in our cluster namespace running another wire schema or
+/// incompatible build ABI (coalesced across multi-NIC announcements).
+pub async fn incompatible_peers(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let reports = state.cluster.incompatible_peers.snapshot(Instant::now());
+    let serialized: Vec<_> = reports
+        .into_iter()
+        .map(|rep| {
+            let reason = match rep.reason {
+                PeerCompatibility::IncompatibleWire { remote_version } => json!({
+                    "kind": "incompatible_wire",
+                    "remote_version": remote_version,
+                }),
+                PeerCompatibility::IncompatibleBuild => json!({
+                    "kind": "incompatible_build",
+                }),
+                PeerCompatibility::Compatible => json!({ "kind": "compatible" }),
+                PeerCompatibility::OtherCluster => json!({ "kind": "other_cluster" }),
+            };
+            json!({
+                "addresses": rep.addresses,
+                "reason": reason,
+            })
+        })
+        .collect();
+    Json(json!({
+        "wire_version": state.cluster.wire_tag.wire_version(),
+        "build_fingerprint": state.cluster.wire_tag.build_fingerprint(),
+        "peers": serialized,
+    }))
+}
+
+/// `GET /v1/cluster/election`
+///
+/// Reports local sticky-leader session epoch, macOS sleep/wake resume guard
+/// state, and disaggregated serving role.
+pub async fn election_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let resuming = state
+        .cluster
+        .sleep_wake
+        .lock()
+        .map(|hold| hold.is_resuming())
+        .unwrap_or(false);
+    Json(json!({
+        "session_epoch": state.cluster.session_epoch,
+        "resuming_from_sleep": resuming,
+        "disaggregated": state.cluster.disaggregated_role,
+    }))
+}
+
+async fn send_prefill_error(
+    writer: &mut pmetal_distributed::KvStreamWriter,
+    req: &pmetal_distributed::PrefillJobRequest,
+    codec: KvWireCodec,
+    code: u16,
+    message: impl Into<String>,
+) -> pmetal_distributed::DistributedResult<()> {
+    // DisaggregatedDecodeClient::request_prefill always reads KvStreamHeader
+    // as the first response frame, followed by KvStreamMessage frames. Emit a
+    // zero-layer header so clients cleanly observe KvStreamMessage::Error.
+    let header = pmetal_distributed::KvStreamHeader {
+        request_id: req.request_id.clone(),
+        model_id: req.model_id.clone(),
+        num_layers: 0,
+        dtype: pmetal_distributed::KvDtype::F32,
+        codec,
+        layout: pmetal_distributed::KvLayout::StandardKv,
+        start_pos: req.start_pos,
+    };
+    writer.send_header(&header).await?;
+    writer.send_error(code, message).await
+}
+
+/// Bind and spawn a live [`DisaggregatedPrefillServer`] backed by `llm` that
+/// runs real model prefill passes and streams each layer's KV cache back over
+/// TCP (`TCP_NODELAY`) using the requested or configured [`KvWireCodec`].
+pub async fn spawn_disaggregated_prefill_server(
+    bind: SocketAddr,
+    default_codec: KvWireCodec,
+    llm: Option<ModelSlot<InferenceEngine>>,
+) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let server = DisaggregatedPrefillServer::bind(bind)
+        .await
+        .map_err(|e| anyhow::anyhow!("bind disaggregated prefill server on {bind}: {e}"))?;
+    let local_addr = server.local_addr();
+    tracing::info!(
+        addr = %local_addr,
+        codec = ?default_codec,
+        "Disaggregated prefill KV server listening"
+    );
+    let handler = Arc::new(
+        move |req: pmetal_distributed::PrefillJobRequest,
+              mut writer: pmetal_distributed::KvStreamWriter| {
+            let llm = llm.clone();
+            async move {
+                let codec = match req.preferred_codec {
+                    KvWireCodec::Raw => default_codec,
+                    other => other,
+                };
+                let Some(slot) = llm else {
+                    send_prefill_error(
+                        &mut writer,
+                        &req,
+                        codec,
+                        404,
+                        "this prefill server has no language model",
+                    )
+                    .await?;
+                    return Ok(());
+                };
+                let engine = match slot.get() {
+                    Ok(engine) => Arc::clone(engine),
+                    Err(e) => {
+                        send_prefill_error(&mut writer, &req, codec, 503, e.to_string()).await?;
+                        return Ok(());
+                    }
+                };
+                if req.model_id != engine.model_id() {
+                    send_prefill_error(
+                        &mut writer,
+                        &req,
+                        codec,
+                        404,
+                        format!(
+                            "prefill worker serves '{}', not '{}'",
+                            engine.model_id(),
+                            req.model_id
+                        ),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                match engine
+                    .prefill_kv_chunks(&req.request_id, &req.token_ids, req.start_pos, codec)
+                    .await
+                {
+                    Ok((header, chunks, duration_us)) => {
+                        writer.send_header(&header).await?;
+                        for chunk in chunks {
+                            writer.send_kv_layer(chunk).await?;
+                        }
+                        writer
+                            .send_done(KvStreamDone {
+                                total_tokens: req.token_ids.len() as u32,
+                                prefill_duration_us: duration_us,
+                            })
+                            .await?;
+                    }
+                    Err(err) => {
+                        let status = err.describe().status.as_u16();
+                        send_prefill_error(&mut writer, &req, codec, status, err.to_string())
+                            .await?;
+                    }
+                }
+                Ok(())
+            }
+        },
+    );
+    let handle = tokio::spawn(async move {
+        if let Err(e) = server.serve(handler).await {
+            tracing::error!("disaggregated prefill server exited: {e}");
+        }
+    });
+    Ok((local_addr, handle))
+}

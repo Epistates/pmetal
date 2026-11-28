@@ -243,6 +243,7 @@ pub fn sampling_params(
         prompt_logprobs_top_n: req.prompt_logprobs_top_n,
         logit_bias: parse_logit_bias(req.logit_bias)?,
         constraint: None,
+        adapter: None,
     })
 }
 

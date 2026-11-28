@@ -47,6 +47,9 @@ pub struct ServeConfig {
     pub request_timeout: Option<Duration>,
     /// The most choices (`n`) a request may ask for.
     pub max_choices: usize,
+    /// Optional disaggregated prefill/decode role for multi-Mac serving.
+    #[cfg(feature = "distributed")]
+    pub disaggregated: crate::cluster::DisaggregatedServeRole,
 }
 
 impl Default for ServeConfig {
@@ -63,6 +66,8 @@ impl Default for ServeConfig {
             max_body_bytes: MAX_REQUEST_BODY_BYTES,
             request_timeout: Some(Duration::from_secs(30 * 60)),
             max_choices: 16,
+            #[cfg(feature = "distributed")]
+            disaggregated: crate::cluster::DisaggregatedServeRole::Standalone,
         }
     }
 }
@@ -112,6 +117,10 @@ pub fn build_router_for(models: ServedModels, config: &ServeConfig) -> Router {
         llm: models.llm,
         speech: models.speech,
         transcription: models.transcription,
+        adapters: crate::adapters::AdapterRegistry::new(),
+        adapter_ops: tokio::sync::Mutex::new(()),
+        #[cfg(feature = "distributed")]
+        cluster: crate::cluster::ClusterState::new(config.disaggregated.clone()),
         metrics: ServingMetrics::default(),
         request_permits: Arc::new(tokio::sync::Semaphore::new(permits)),
         configured_permits: permits,
@@ -123,6 +132,14 @@ pub fn build_router_for(models: ServedModels, config: &ServeConfig) -> Router {
         .route("/health", axum::routing::get(routes::health))
         .route("/v1/models", axum::routing::get(routes::list_models))
         .route("/v1/models/{*id}", axum::routing::get(routes::get_model))
+        .route(
+            "/v1/adapters",
+            axum::routing::get(routes::list_adapters).post(routes::register_adapter),
+        )
+        .route(
+            "/v1/adapters/{*name}",
+            axum::routing::delete(routes::unregister_adapter),
+        )
         .route("/v1/metrics", axum::routing::get(routes::serving_metrics))
         .route("/metrics", axum::routing::get(crate::telemetry::metrics))
         .route(
@@ -151,6 +168,47 @@ pub fn build_router_for(models: ServedModels, config: &ServeConfig) -> Router {
         .route(
             "/v1/systemone",
             axum::routing::post(crate::decision::not_a_decision_model),
+        )
+        // Native Ollama API compatibility (both `/api/*` for Ollama clients
+        // and `/ollama/api/*` for OpenWebUI / exo-compatible clients).
+        .route("/api/version", axum::routing::get(crate::ollama::version))
+        .route("/api/tags", axum::routing::get(crate::ollama::tags))
+        .route("/api/ps", axum::routing::get(crate::ollama::ps))
+        .route("/api/show", axum::routing::post(crate::ollama::show))
+        .route("/api/chat", axum::routing::post(crate::ollama::chat))
+        .route(
+            "/api/generate",
+            axum::routing::post(crate::ollama::generate_text),
+        )
+        .route(
+            "/ollama/api/version",
+            axum::routing::get(crate::ollama::version),
+        )
+        .route("/ollama/api/tags", axum::routing::get(crate::ollama::tags))
+        .route("/ollama/api/ps", axum::routing::get(crate::ollama::ps))
+        .route("/ollama/api/show", axum::routing::post(crate::ollama::show))
+        .route("/ollama/api/chat", axum::routing::post(crate::ollama::chat))
+        .route(
+            "/ollama/api/generate",
+            axum::routing::post(crate::ollama::generate_text),
+        );
+    #[cfg(feature = "distributed")]
+    let router = router
+        .route(
+            "/v1/cluster/rdma",
+            axum::routing::get(crate::cluster::rdma_status),
+        )
+        .route(
+            "/v1/cluster/previews",
+            axum::routing::post(crate::cluster::placement_previews),
+        )
+        .route(
+            "/v1/cluster/incompatible-peers",
+            axum::routing::get(crate::cluster::incompatible_peers),
+        )
+        .route(
+            "/v1/cluster/election",
+            axum::routing::get(crate::cluster::election_status),
         );
     // Outermost, so a request the API key refuses is counted too.
     harden(router, config)
@@ -200,7 +258,7 @@ fn cors_layer(origins: &[String]) -> Option<CorsLayer> {
     Some(
         CorsLayer::new()
             .allow_origin(allow_origin)
-            .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+            .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
             .allow_headers([
                 header::AUTHORIZATION,
                 header::CONTENT_TYPE,
@@ -229,14 +287,16 @@ where
 }
 
 /// Whether `candidate` is one of `keys`, without the time it takes depending
-/// on how many leading bytes match.
+/// on key length or how many leading bytes match.
 fn key_matches(keys: &[String], candidate: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let cand_hash = Sha256::digest(candidate.as_bytes());
     let mut found = false;
     for key in keys {
-        let (a, b) = (key.as_bytes(), candidate.as_bytes());
-        let mut diff = a.len() ^ b.len();
-        for i in 0..a.len().max(b.len()) {
-            diff |= usize::from(a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0));
+        let key_hash = Sha256::digest(key.as_bytes());
+        let mut diff = 0u8;
+        for (a, b) in key_hash.iter().zip(cand_hash.iter()) {
+            diff |= a ^ b;
         }
         found |= diff == 0;
     }
@@ -289,7 +349,9 @@ async fn require_api_key(
 /// empty body (a body over the limit, an unknown route, a wrong method) is
 /// given one here.
 async fn shape_errors(request: Request, next: Next) -> Response {
-    let anthropic = request.uri().path().starts_with("/v1/messages");
+    let path = request.uri().path();
+    let anthropic = path.starts_with("/v1/messages");
+    let ollama = path.starts_with("/api/") || path.starts_with("/ollama/api/");
     let mut response = next.run(request).await;
     let status = response.status();
     if !(status.is_client_error() || status.is_server_error()) {
@@ -302,6 +364,8 @@ async fn shape_errors(request: Request, next: Next) -> Response {
     };
     let body = if anthropic {
         info.anthropic_body()
+    } else if ollama {
+        info.ollama_body()
     } else {
         info.openai_body()
     };
@@ -339,9 +403,36 @@ pub async fn run_server(engine: InferenceEngine, config: ServeConfig) -> anyhow:
     tracing::info!("OpenAI-compatible API available at http://{}/v1", addr);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router).await?;
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
 
     Ok(())
+}
+
+/// Wait for SIGINT (Ctrl-C) or SIGTERM so in-flight HTTP requests can drain
+/// cleanly before the process exits.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("Received SIGINT; draining in-flight requests"),
+        _ = terminate => tracing::info!("Received SIGTERM; draining in-flight requests"),
+    }
 }
 
 /// A model to load while the server already answers.
@@ -391,6 +482,16 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
     tracing::info!("PMetal server listening on http://{addr}; loading models");
 
     let (failed, mut failures) = tokio::sync::mpsc::channel::<anyhow::Error>(3);
+    #[cfg(feature = "distributed")]
+    let disaggregated_prefill_handle = match config.disaggregated {
+        crate::cluster::DisaggregatedServeRole::Prefill { bind, kv_codec } => {
+            let (_addr, handle) =
+                crate::cluster::spawn_disaggregated_prefill_server(bind, kv_codec, llm.clone())
+                    .await?;
+            Some(handle)
+        }
+        _ => None,
+    };
     load_into(loads.llm, llm, "language model", failed.clone());
     load_into(loads.speech, speech, "speech model", failed.clone());
     load_into(
@@ -404,19 +505,26 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
     let stop = {
         let failure = Arc::clone(&failure);
         async move {
-            match failures.recv().await {
-                Some(e) => {
-                    tracing::error!("{e:#}");
-                    *failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
-                }
-                // Every model loaded: serve until stopped.
-                None => std::future::pending::<()>().await,
+            tokio::select! {
+                res = failures.recv() => match res {
+                    Some(e) => {
+                        tracing::error!("{e:#}");
+                        *failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                    }
+                    // Every model loaded: serve until signalled to stop.
+                    None => shutdown_signal().await,
+                },
+                _ = shutdown_signal() => {}
             }
         }
     };
     axum::serve(listener, router)
         .with_graceful_shutdown(stop)
         .await?;
+    #[cfg(feature = "distributed")]
+    if let Some(handle) = disaggregated_prefill_handle {
+        handle.abort();
+    }
     match failure.lock().unwrap_or_else(|p| p.into_inner()).take() {
         Some(e) => Err(e),
         None => Ok(()),

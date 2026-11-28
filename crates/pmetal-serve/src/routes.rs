@@ -67,11 +67,23 @@ pub(crate) fn stream_tokens(
     prompt: &PreparedPrompt,
     params: SamplingParams,
 ) -> tokio::sync::mpsc::Receiver<TokenEvent> {
+    // Adaptive speculation: when both a drafter and continuous batching are
+    // enabled, a lone text request without logprobs takes the speculative path
+    // for minimal latency while concurrent bursts flow into the fused batcher.
+    let prefer_speculation = engine.adaptive_speculation_active()
+        && params.logprobs_top_n.is_none()
+        && engine.continuous_batching_depth() == (0, 0)
+        && engine.queue_depth() == 0;
     // A request that scores its prompt needs every prompt position's logits,
-    // which a batch's prefill does not keep.
+    // which a batch's prefill does not keep. Requests targeting a LoRA adapter
+    // (or switching back from one) run atomically on the single-request model
+    // thread so adapter weight fusion never mixes with batched base slots.
     if !prompt.has_media()
         && params.prompt_logprobs_top_n.is_none()
+        && params.adapter.is_none()
+        && engine.active_adapter().is_none()
         && engine.continuous_batching_enabled()
+        && !prefer_speculation
     {
         match engine.generate_batched(&prompt.input_ids, params.clone()) {
             Ok(rx) => return rx,
@@ -170,6 +182,14 @@ pub struct AppState {
     /// The speech-to-text model, if the server serves one; see
     /// [`AppState::transcription_model`].
     pub transcription: Option<ModelSlot<crate::transcription::TranscriptionEngine>>,
+    /// Registered LoRA adapters advertised alongside the base model.
+    pub adapters: crate::adapters::AdapterRegistry,
+    /// Serializes adapter register/unregister operations to prevent TOCTOU races
+    /// between metadata checks and model-thread weight loading/unloading.
+    pub adapter_ops: tokio::sync::Mutex<()>,
+    /// Cluster RDMA, incompatible-peer tracking, election, and disaggregated role state.
+    #[cfg(feature = "distributed")]
+    pub cluster: crate::cluster::ClusterState,
     pub metrics: ServingMetrics,
     /// The Prometheus registry behind `GET /metrics`.
     pub telemetry: crate::telemetry::Telemetry,
@@ -227,6 +247,26 @@ impl AppState {
             .map_err(|_| ServeError::Busy)
     }
 
+    /// Resolve a requested `model` identifier against the base LLM and any
+    /// registered LoRA adapters. Increments the adapter's usage counter when
+    /// matched.
+    pub fn resolve_model(
+        &self,
+        requested: &str,
+        engine: &InferenceEngine,
+    ) -> Result<crate::adapters::ResolvedModel, ServeError> {
+        match self.adapters.resolve(requested, engine.model_id())? {
+            crate::adapters::ModelResolution::Base => Ok(crate::adapters::ResolvedModel {
+                model_id: engine.model_id().to_owned(),
+                adapter: None,
+            }),
+            crate::adapters::ModelResolution::Adapter(info) => Ok(crate::adapters::ResolvedModel {
+                model_id: info.name.clone(),
+                adapter: Some(info.name),
+            }),
+        }
+    }
+
     /// Count a finished generation in the JSON and the Prometheus metrics.
     pub(crate) fn record_request(&self, metrics: &RequestMetrics) {
         self.metrics.record(metrics);
@@ -263,6 +303,9 @@ fn ready_models(state: &AppState) -> Vec<ModelInfo> {
     let mut models = Vec::new();
     if let Ok(engine) = state.llm() {
         models.push(model_info(engine.model_id(), engine.created_at()));
+        for adapter in state.adapters.list() {
+            models.push(model_info(&adapter.name, adapter.created));
+        }
     }
     if let Some(Ok(engine)) = state.speech.as_ref().map(ModelSlot::get) {
         models.push(model_info(engine.model_id(), engine.created_at()));
@@ -293,11 +336,132 @@ pub async fn get_model(
         .ok_or(ServeError::ModelNotFound(id))
 }
 
+/// GET /v1/adapters
+///
+/// Lists all registered LoRA adapters and their usage counters.
+pub async fn list_adapters(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(json!({
+        "object": "list",
+        "data": state.adapters.list(),
+    }))
+}
+
+/// POST /v1/adapters
+///
+/// Validates and loads a LoRA adapter's `.safetensors` weights onto the
+/// inference engine, then registers it so it is advertised in `GET /v1/models`
+/// and executable on all inference endpoints.
+pub async fn register_adapter(
+    State(state): State<Arc<AppState>>,
+    ApiJson(req): ApiJson<crate::adapters::RegisterAdapterRequest>,
+) -> Result<impl IntoResponse, ServeError> {
+    let _op_guard = state.adapter_ops.lock().await;
+    let engine = Arc::clone(state.llm()?);
+    state
+        .adapters
+        .precheck_register(&req.name, &req.path, engine.model_id())?;
+    let name_for_load = req.name.clone();
+    let path_for_load = req.path.clone();
+    let engine_for_load = Arc::clone(&engine);
+    let meta = tokio::task::spawn_blocking(move || {
+        engine_for_load.load_adapter(&name_for_load, &path_for_load)
+    })
+    .await
+    .map_err(|e| ServeError::Internal(format!("adapter load task failed: {e}")))??;
+    match state
+        .adapters
+        .register_loaded(req.name.clone(), req.path, engine.model_id(), meta)
+    {
+        Ok(info) => Ok((axum::http::StatusCode::CREATED, Json(info))),
+        Err(err) => {
+            let name_for_unload = req.name;
+            let _ =
+                tokio::task::spawn_blocking(move || engine.unload_adapter(&name_for_unload)).await;
+            Err(err)
+        }
+    }
+}
+
+/// DELETE /v1/adapters/{name}
+///
+/// Unregisters a LoRA adapter by name and unloads its weights from the engine
+/// (restoring bit-exact base weights if it was active).
+pub async fn unregister_adapter(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Result<impl IntoResponse, ServeError> {
+    let _op_guard = state.adapter_ops.lock().await;
+    if state.adapters.get(&name).is_none() {
+        return Err(ServeError::ModelNotFound(name));
+    }
+    if let Ok(engine) = state.llm() {
+        let engine = Arc::clone(engine);
+        let name_for_unload = name.clone();
+        tokio::task::spawn_blocking(move || engine.unload_adapter(&name_for_unload))
+            .await
+            .map_err(|e| ServeError::Internal(format!("adapter unload task failed: {e}")))??;
+    }
+    let removed = state.adapters.unregister(&name)?;
+    Ok(Json(json!({
+        "deleted": true,
+        "adapter": removed,
+    })))
+}
+
 /// GET /v1/metrics
 ///
-/// Returns rolling aggregate serving metrics as JSON.
+/// Returns rolling aggregate serving metrics plus live GPU memory, prefix
+/// cache, continuous-batching, and adapter state as JSON.
 pub async fn serving_metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(state.metrics.snapshot())
+    let mut snapshot = state.metrics.snapshot();
+    if let Some(obj) = snapshot.as_object_mut() {
+        let engine = state.llm().ok();
+        let (active_slots, queued_requests) =
+            engine.map_or((0, 0), |e| e.continuous_batching_depth());
+        let max_slots = engine.map_or(0, |e| e.continuous_batching_capacity());
+        let (prefix_entries, prefix_bytes, prefix_hits, prefix_misses, prefix_hit_rate) =
+            engine.map_or((0, 0, 0, 0, 0.0), |e| e.prefix_cache_stats());
+        obj.insert(
+            "continuous_batching".to_string(),
+            json!({
+                "enabled": engine.is_some_and(|e| e.continuous_batching_enabled()),
+                "active_slots": active_slots,
+                "queued_requests": queued_requests,
+                "max_slots": max_slots,
+            }),
+        );
+        obj.insert(
+            "prefix_cache".to_string(),
+            json!({
+                "entries": prefix_entries,
+                "bytes": prefix_bytes,
+                "hits": prefix_hits,
+                "misses": prefix_misses,
+                "hit_rate": prefix_hit_rate,
+            }),
+        );
+        obj.insert(
+            "memory".to_string(),
+            json!({
+                "active_bytes": pmetal_runtime::inline_array::get_active_memory(),
+                "peak_bytes": pmetal_runtime::inline_array::get_peak_memory(),
+                "cache_bytes": pmetal_runtime::inline_array::get_cache_memory(),
+            }),
+        );
+        obj.insert(
+            "adaptive_speculation".to_string(),
+            json!(engine.is_some_and(|e| e.adaptive_speculation_active())),
+        );
+        obj.insert(
+            "registered_adapters".to_string(),
+            json!(state.adapters.len()),
+        );
+        obj.insert(
+            "active_adapter".to_string(),
+            json!(engine.and_then(|e| e.active_adapter())),
+        );
+    }
+    Json(snapshot)
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -538,19 +702,31 @@ fn plan_tools(
             }
         },
         Some(ToolChoiceParam::Object(object)) => match object.get("type").and_then(Value::as_str) {
-            Some("function") => named(object["function"]["name"].as_str())?,
+            Some("function") => named(
+                object
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str),
+            )?,
             // The set of tools the model may call this turn, and whether it
             // must call one.
             Some("allowed_tools") => {
-                let allowed = &object["allowed_tools"];
-                let names: Vec<&str> = allowed["tools"]
-                    .as_array()
+                let allowed = object.get("allowed_tools").ok_or_else(|| {
+                    bad_choice("`tool_choice.allowed_tools` must be an object".into())
+                })?;
+                let names: Vec<&str> = allowed
+                    .get("tools")
+                    .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
-                    .filter_map(|t| t["function"]["name"].as_str())
+                    .filter_map(|t| {
+                        t.get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(Value::as_str)
+                    })
                     .collect();
                 tools.retain(|t| names.contains(&t.function.name.as_str()));
-                match allowed["mode"].as_str() {
+                match allowed.get("mode").and_then(Value::as_str) {
                     Some("required") => ToolSelection::Required,
                     _ => ToolSelection::Auto,
                 }
@@ -692,7 +868,7 @@ pub async fn chat_completions(
     ApiJson(req): ApiJson<ChatCompletionRequest>,
 ) -> Result<Response, ServeError> {
     let engine = Arc::clone(state.llm()?);
-    engine.check_model(&req.model)?;
+    let resolved = state.resolve_model(&req.model, &engine)?;
     reject_unsupported(&req.other, CHAT_UNSUPPORTED)?;
     if let Some(modalities) = req.other.get("modalities") {
         if modalities != &json!(["text"]) {
@@ -744,7 +920,7 @@ pub async fn chat_completions(
     // sampling is settled against the context that is left.
     let template_kwargs = req.template_kwargs();
     let stops = resolve_stop_sequences(req.stop.as_deref(), Some(MAX_STOP_SEQUENCES), &engine)?;
-    let generate::Prepared { prompt, params } = generate::prepare(
+    let generate::Prepared { prompt, mut params } = generate::prepare(
         &engine,
         &messages,
         &tool_plan,
@@ -767,10 +943,11 @@ pub async fn chat_completions(
         req.response_format.as_ref(),
     )
     .await?;
+    params.adapter = resolved.adapter;
     let prompt_tokens = prompt.input_ids.len();
 
     let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
-    let model_id = engine.model_id().to_string();
+    let model_id = resolved.model_id;
     // Use request-time timestamp per OpenAI spec — not model creation time.
     let created = Utc::now().timestamp();
 
@@ -1044,7 +1221,7 @@ pub async fn completions(
     ApiJson(req): ApiJson<CompletionRequest>,
 ) -> Result<Response, ServeError> {
     let engine = Arc::clone(state.llm()?);
-    engine.check_model(&req.model)?;
+    let resolved = state.resolve_model(&req.model, &engine)?;
     reject_unsupported(&req.other, COMPLETION_UNSUPPORTED)?;
     if req.suffix.is_some() {
         return Err(ServeError::unsupported(
@@ -1085,12 +1262,22 @@ pub async fn completions(
     let permit = state.try_acquire_request_permit()?;
 
     let prompts = completion_prompts(&engine, &req.prompt)?;
+    if prompts.len().saturating_mul(n) > state.max_choices {
+        return Err(ServeError::invalid(
+            "prompt",
+            format!(
+                "total completions (prompts × n = {}) exceeds server limit of {}",
+                prompts.len().saturating_mul(n),
+                state.max_choices
+            ),
+        ));
+    }
     let stops = resolve_stop_sequences(req.stop.as_deref(), Some(MAX_STOP_SEQUENCES), &engine)?;
     let logprobs_top_n = req.logprobs.map(|n| n as usize);
     // An echoed prompt comes with its own log-probabilities.
     let prompt_logprobs_top_n = logprobs_top_n.filter(|_| echo);
     let request_id = format!("cmpl-{}", uuid::Uuid::new_v4());
-    let model_id = engine.model_id().to_string();
+    let model_id = resolved.model_id;
     // Use request-time timestamp per OpenAI spec — not model creation time.
     let created = Utc::now().timestamp();
 
@@ -1101,7 +1288,7 @@ pub async fn completions(
     let mut prompt_ids: Vec<Arc<Vec<u32>>> = Vec::new();
     let mut prompt_tokens = 0usize;
     for (ids, text) in &prompts {
-        let params = sampling_params(
+        let mut params = sampling_params(
             &engine,
             &SamplingRequest {
                 temperature: req.temperature,
@@ -1121,6 +1308,7 @@ pub async fn completions(
             false,
             ids.len(),
         )?;
+        params.adapter = resolved.adapter.clone();
         engine.validate_sampling_params(&params)?;
         prompt_tokens += ids.len();
         let prepared = PreparedPrompt::from_tokens(ids.clone());
@@ -1431,7 +1619,7 @@ pub async fn embeddings(
     ApiJson(req): ApiJson<EmbeddingsRequest>,
 ) -> Result<Json<EmbeddingsResponse>, ServeError> {
     let engine = Arc::clone(state.llm()?);
-    engine.check_model(&req.model)?;
+    let resolved = state.resolve_model(&req.model, &engine)?;
     let base64 = match req.encoding_format.as_deref() {
         None | Some("float") => false,
         Some("base64") => true,
@@ -1507,7 +1695,9 @@ pub async fn embeddings(
         ));
     }
 
-    let mut vectors = engine.embed(&tokenized, mode).await?;
+    let mut vectors = engine
+        .embed_for_adapter(&tokenized, mode, resolved.adapter)
+        .await?;
     drop(permit);
     if let Some(dimensions) = req.dimensions {
         let width = vectors.first().map_or(0, Vec::len);
@@ -1540,7 +1730,7 @@ pub async fn embeddings(
     Ok(Json(EmbeddingsResponse {
         object: "list",
         data,
-        model: engine.model_id().to_string(),
+        model: resolved.model_id,
         usage: EmbeddingsUsage {
             prompt_tokens,
             total_tokens: prompt_tokens,

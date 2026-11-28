@@ -265,8 +265,17 @@ async fn read_form(mut multipart: Multipart) -> ServeResult<Form> {
     Ok(form)
 }
 
-/// The checked request: the job, the format, and whether to time words.
-fn validate(engine: &TranscriptionEngine, form: Form) -> ServeResult<(Format, TranscriptionJob)> {
+/// The checked request metadata and raw audio bytes (decoding happens off the
+/// async runtime thread).
+struct ValidatedForm {
+    format: Format,
+    file: Vec<u8>,
+    options: TranscribeOptions,
+    words: bool,
+}
+
+/// The checked request: the format, raw audio bytes, and options.
+fn validate(engine: &TranscriptionEngine, form: Form) -> ServeResult<ValidatedForm> {
     let format = match form.response_format.as_deref().unwrap_or("json") {
         "json" => Format::Json,
         "text" => Format::Text,
@@ -328,30 +337,16 @@ fn validate(engine: &TranscriptionEngine, form: Form) -> ServeResult<(Format, Tr
     let file = form
         .file
         .ok_or_else(|| ServeError::invalid("file", "the form has no `file`"))?;
-    let wav = pmetal_vocoder::audio::read_audio(&file, MAX_AUDIO_SECONDS).map_err(|e| {
-        ServeError::invalid(
-            "file",
-            format!(
-                "`file` is not audio this server reads ({e}); send WAV, FLAC, MP3, M4A, Opus in Ogg, AIFF or CAF"
-            ),
-        )
-    })?;
-    if wav.frames() == 0 {
-        return Err(ServeError::invalid("file", "`file` holds no audio"));
-    }
     let nonempty = |s: Option<String>| s.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-    Ok((
+    Ok(ValidatedForm {
         format,
-        TranscriptionJob {
-            sample_rate: wav.sample_rate,
-            audio: wav.mono(),
-            options: TranscribeOptions {
-                language: nonempty(form.language),
-                context: nonempty(form.prompt),
-            },
-            words,
+        file,
+        options: TranscribeOptions {
+            language: nonempty(form.language),
+            context: nonempty(form.prompt),
         },
-    ))
+        words,
+    })
 }
 
 /// `POST /v1/audio/transcriptions`.
@@ -366,10 +361,42 @@ pub async fn transcriptions(
         .take()
         .ok_or_else(|| ServeError::invalid("model", "the form has no `model`"))?;
     let engine = Arc::clone(state.transcription_model(&model)?);
-    let (format, job) = validate(&engine, form)?;
-    let seconds = job.audio.len() as f64 / f64::from(job.sample_rate);
+    let validated = validate(&engine, form)?;
     let permit = state.try_acquire_request_permit()?;
-    let result = engine.run(job).await?;
+    // Decode audio off Tokio worker threads so CPU-bound codec work cannot
+    // stall HTTP I/O.
+    let raw_file = validated.file;
+    let (sample_rate, audio) = tokio::task::spawn_blocking(move || -> ServeResult<(u32, Vec<f32>)> {
+        let wav = pmetal_vocoder::audio::read_audio(&raw_file, MAX_AUDIO_SECONDS).map_err(|e| {
+            ServeError::invalid(
+                "file",
+                format!(
+                    "`file` is not audio this server reads ({e}); send WAV, FLAC, MP3, M4A, Opus in Ogg, AIFF or CAF"
+                ),
+            )
+        })?;
+        if wav.frames() == 0 {
+            return Err(ServeError::invalid("file", "`file` holds no audio"));
+        }
+        Ok((wav.sample_rate, wav.mono()))
+    })
+    .await
+    .map_err(|e| ServeError::Internal(format!("audio decode task failed: {e}")))??;
+    let seconds = audio.len() as f64 / f64::from(sample_rate);
+    let format = validated.format;
+    let job = TranscriptionJob {
+        audio,
+        sample_rate,
+        options: validated.options,
+        words: validated.words,
+    };
+    let result = if let Some(limit) = state.request_timeout {
+        tokio::time::timeout(limit, engine.run(job))
+            .await
+            .map_err(|_| ServeError::Timeout(limit.as_secs()))??
+    } else {
+        engine.run(job).await?
+    };
     drop(permit);
     let TranscriptionResult {
         transcription,

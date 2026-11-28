@@ -31,14 +31,14 @@ use serde_json::{Value, json};
 const TIE: f64 = 0.125;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PMETAL_MLLAMA_CHECKPOINT and PMETAL_MLLAMA_SERVE_REFERENCE"]
 async fn serve_replies_to_an_image_as_transformers_does() {
-    let (Some(dir), Some(reference_dir)) = (
-        std::env::var_os("PMETAL_MLLAMA_CHECKPOINT").map(PathBuf::from),
-        std::env::var_os("PMETAL_MLLAMA_SERVE_REFERENCE").map(PathBuf::from),
-    ) else {
-        eprintln!("PMETAL_MLLAMA_CHECKPOINT / PMETAL_MLLAMA_SERVE_REFERENCE not set; skipping");
-        return;
-    };
+    let dir = std::env::var_os("PMETAL_MLLAMA_CHECKPOINT")
+        .map(PathBuf::from)
+        .expect("PMETAL_MLLAMA_CHECKPOINT must be set");
+    let reference_dir = std::env::var_os("PMETAL_MLLAMA_SERVE_REFERENCE")
+        .map(PathBuf::from)
+        .expect("PMETAL_MLLAMA_SERVE_REFERENCE must be set");
     let reference: Value = serde_json::from_str(
         &std::fs::read_to_string(reference_dir.join("reference.json")).unwrap(),
     )
@@ -106,6 +106,7 @@ async fn serve_replies_to_an_image_as_transformers_does() {
                 prompt_logprobs_top_n: None,
                 logit_bias: Vec::new(),
                 constraint: None,
+                adapter: None,
             },
         )
         .await

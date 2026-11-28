@@ -571,9 +571,18 @@ pub async fn count_tokens(
     ApiJson(req): ApiJson<CountTokensRequest>,
 ) -> Result<Json<CountTokensResponse>, ServeError> {
     let engine = Arc::clone(state.llm()?);
-    engine.check_model(&req.model)?;
+    let _resolved = state.resolve_model(&req.model, &engine)?;
     let plan = plan_tools(req.tools.as_deref(), req.tool_choice.as_ref(), &engine)?;
     let messages = conversation(req.system.as_ref(), &req.messages)?;
+    // Media preprocessing (base64 image decoding/resizing) is expensive; gate
+    // multimodal count_tokens requests behind the concurrency permit so they
+    // cannot exhaust memory outside max_concurrent.
+    let has_media = messages.iter().any(|m| m.parts.is_some());
+    let _permit = if has_media {
+        Some(state.try_acquire_request_permit()?)
+    } else {
+        None
+    };
     let kwargs = thinking_kwargs(req.thinking.as_ref())?;
     let prompt = engine
         .prepare_chat(&messages, plan.prompt.as_deref(), &kwargs)
@@ -589,7 +598,7 @@ pub async fn messages(
     ApiJson(req): ApiJson<MessagesRequest>,
 ) -> Result<Response, ServeError> {
     let engine = Arc::clone(state.llm()?);
-    engine.check_model(&req.model)?;
+    let resolved = state.resolve_model(&req.model, &engine)?;
     // An empty list of connectors connects nothing.
     let mut requested = req.other.clone();
     requested.retain(|_, value| value.as_array().is_none_or(|list| !list.is_empty()));
@@ -606,8 +615,13 @@ pub async fn messages(
     let messages = conversation(req.system.as_ref(), &req.messages)?;
 
     let template_kwargs = thinking_kwargs(req.thinking.as_ref())?;
-    let stops = resolve_stop_sequences(req.stop_sequences.as_deref(), None, &engine)?;
-    let generate::Prepared { prompt, params } = generate::prepare(
+    const MAX_ANTHROPIC_STOP_SEQUENCES: usize = 64;
+    let stops = resolve_stop_sequences(
+        req.stop_sequences.as_deref(),
+        Some(MAX_ANTHROPIC_STOP_SEQUENCES),
+        &engine,
+    )?;
+    let generate::Prepared { prompt, mut params } = generate::prepare(
         &engine,
         &messages,
         &tool_plan,
@@ -623,10 +637,11 @@ pub async fn messages(
         None,
     )
     .await?;
+    params.adapter = resolved.adapter;
     let prompt_tokens = prompt.input_ids.len();
 
     let request_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
-    let model_id = engine.model_id().to_string();
+    let model_id = resolved.model_id;
     let make_assembler = |_: usize| {
         Assembler::new(AssemblerConfig {
             tokenizer: engine.tokenizer_arc(),

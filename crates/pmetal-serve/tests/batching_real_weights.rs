@@ -38,12 +38,10 @@ use pmetal_serve::continuous_batch::BatcherConfig;
 use pmetal_serve::engine::{SamplingParams, TokenEvent};
 use tokio::sync::mpsc::Receiver;
 
-fn checkpoint() -> Option<PathBuf> {
-    let dir = std::env::var_os("PMETAL_BATCH_CHECKPOINT").map(PathBuf::from);
-    if dir.is_none() {
-        eprintln!("PMETAL_BATCH_CHECKPOINT not set; skipping");
-    }
-    dir
+fn checkpoint() -> PathBuf {
+    std::env::var_os("PMETAL_BATCH_CHECKPOINT")
+        .map(PathBuf::from)
+        .expect("PMETAL_BATCH_CHECKPOINT must be set")
 }
 
 /// An engine over the checkpoint with batching on, decoding fused or, with
@@ -106,6 +104,7 @@ fn params(max_tokens: usize) -> SamplingParams {
         prompt_logprobs_top_n: None,
         logit_bias: Vec::new(),
         constraint: None,
+        adapter: None,
     }
 }
 
@@ -277,8 +276,9 @@ fn assert_same(label: &str, got: &Reply, want: &Reply, tolerance: f32) {
 /// with fewer slots than requests, a stop token, seeded sampling, penalties
 /// and a logit bias.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PMETAL_BATCH_CHECKPOINT"]
 async fn per_slot_decode_is_bit_identical_to_the_single_request_path() {
-    let Some(dir) = checkpoint() else { return };
+    let dir = checkpoint();
     let engine = engine(&dir, 3, Some(true));
     let mut requests = greedy_requests(&dir);
     requests.extend(sampled_requests(&dir));
@@ -311,8 +311,9 @@ async fn per_slot_decode_is_bit_identical_to_the_single_request_path() {
 /// requests decode one forward each: through joins and leaves they still get,
 /// bit for bit, what the single-request path gives them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PMETAL_BATCH_CHECKPOINT"]
 async fn compressed_caches_decode_per_slot_exactly() {
-    let Some(dir) = checkpoint() else { return };
+    let dir = checkpoint();
     let modes = [
         (
             "8-bit",
@@ -347,8 +348,9 @@ async fn compressed_caches_decode_per_slot_exactly() {
 /// A request that decodes alone in a fused pump gets exactly what the
 /// single-request path gives it, seeded sampling, penalties and bias included.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PMETAL_BATCH_CHECKPOINT"]
 async fn a_lone_request_in_a_fused_pump_matches_the_single_request_path() {
-    let Some(dir) = checkpoint() else { return };
+    let dir = checkpoint();
     let engine = engine(&dir, 8, Some(false));
     for (what, requests) in [
         ("greedy", greedy_requests(&dir)),
@@ -368,8 +370,9 @@ async fn a_lone_request_in_a_fused_pump_matches_the_single_request_path() {
 /// within the size of a bf16 step at these logits, and agreement token for
 /// token until a greedy near-tie falls the other way, which the test reports.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PMETAL_BATCH_CHECKPOINT"]
 async fn fused_replies_track_the_single_request_path_within_bf16() {
-    let Some(dir) = checkpoint() else { return };
+    let dir = checkpoint();
     let engine = engine(&dir, 8, Some(false));
     let requests = greedy_requests(&dir);
     let want = alone(&engine, &requests).await;
@@ -406,11 +409,12 @@ async fn fused_replies_track_the_single_request_path_within_bf16() {
 /// of 1100 keys or more is computed another way; this test reports that
 /// boundary rather than pinning it.)
 #[test]
+#[ignore = "requires PMETAL_BATCH_CHECKPOINT"]
 fn fused_rows_do_not_depend_on_the_contents_of_the_others() {
     use pmetal_cache::kv_cache::{FusedBatchKVCache, KVCache};
     use pmetal_runtime::compat::{Array, Dtype};
 
-    let Some(dir) = checkpoint() else { return };
+    let dir = checkpoint();
     let mut model = DynamicModel::load(&dir).unwrap();
     let base = prompts(&dir).remove(3);
     let prefill = |model: &mut DynamicModel, len: usize| -> KVCache {
@@ -488,9 +492,9 @@ fn fused_rows_do_not_depend_on_the_contents_of_the_others() {
 /// that decodes a request per forward, and through one that decodes a batch
 /// per forward. Run alone on the machine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "benchmark: run with --ignored on an idle machine"]
+#[ignore = "benchmark: requires PMETAL_BATCH_CHECKPOINT; run with --ignored on an idle machine"]
 async fn throughput_by_concurrency() {
-    let Some(dir) = checkpoint() else { return };
+    let dir = checkpoint();
     let tokenizer = pmetal_data::Tokenizer::from_model_dir(&dir).unwrap();
     let new_tokens = 128usize;
     // Distinct prompts of about 100 tokens each.
@@ -573,11 +577,12 @@ fn report(path: &str, concurrency: usize, replies: &[Reply], wall: Duration) {
 /// A lone row in the fused cache, step after step, against the serial
 /// forward: logits bit for bit.
 #[test]
+#[ignore = "requires PMETAL_BATCH_CHECKPOINT"]
 fn a_lone_fused_row_matches_the_serial_forward_step_by_step() {
     use pmetal_cache::kv_cache::FusedBatchKVCache;
     use pmetal_runtime::compat::{Array, Dtype};
 
-    let Some(dir) = checkpoint() else { return };
+    let dir = checkpoint();
     let mut model = DynamicModel::load(&dir).unwrap();
     let prompt = prompts(&dir).remove(3);
     let mut serial = model.create_cache(2048);
@@ -616,8 +621,9 @@ fn a_lone_fused_row_matches_the_serial_forward_step_by_step() {
 /// is what a cold prefill gives, within bf16 rounding (the prefix's keys and
 /// values were computed in another chunk shape).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PMETAL_BATCH_CHECKPOINT"]
 async fn prefix_hits_continue_as_a_cold_prefill_does() {
-    let Some(dir) = checkpoint() else { return };
+    let dir = checkpoint();
     let tokenizer = pmetal_data::Tokenizer::from_model_dir(&dir).unwrap();
     let system = "You are a careful assistant who answers questions about geography, history and \
         science in short, plain sentences. You never guess; when you do not know, you say so. \
@@ -677,10 +683,11 @@ async fn prefix_hits_continue_as_a_cold_prefill_does() {
 /// after a round of requests (and one whose clients hang up half way) is the
 /// model's alone, round after round.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PMETAL_BATCH_CHECKPOINT"]
 async fn memory_returns_to_the_models_when_requests_finish_or_hang_up() {
     use pmetal_runtime::inline_array::get_active_memory;
 
-    let Some(dir) = checkpoint() else { return };
+    let dir = checkpoint();
     for per_slot in [true, false] {
         let engine = engine(&dir, 4, Some(per_slot));
         let requests = greedy_requests(&dir);
@@ -715,22 +722,19 @@ async fn memory_returns_to_the_models_when_requests_finish_or_hang_up() {
     pmetal_runtime::check_unobserved_error().unwrap();
 }
 
-fn hybrid_checkpoint() -> Option<PathBuf> {
-    let dir = std::env::var_os("PMETAL_BATCH_HYBRID_CHECKPOINT").map(PathBuf::from);
-    if dir.is_none() {
-        eprintln!("PMETAL_BATCH_HYBRID_CHECKPOINT not set; skipping");
-    }
-    dir
+fn hybrid_checkpoint() -> PathBuf {
+    std::env::var_os("PMETAL_BATCH_HYBRID_CHECKPOINT")
+        .map(PathBuf::from)
+        .expect("PMETAL_BATCH_HYBRID_CHECKPOINT must be set")
 }
 
 /// A hybrid model (recurrent layers beside attention) in a batch: each
 /// request has state of its own, and gets bit for bit what the single-request
 /// path gives it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PMETAL_BATCH_HYBRID_CHECKPOINT"]
 async fn hybrid_requests_in_a_batch_match_the_single_request_path() {
-    let Some(dir) = hybrid_checkpoint() else {
-        return;
-    };
+    let dir = hybrid_checkpoint();
     let engine = engine(&dir, 3, Some(false));
     let mut requests = greedy_requests(&dir);
     requests.extend(sampled_requests(&dir).into_iter().take(3));
@@ -747,10 +751,9 @@ async fn hybrid_requests_in_a_batch_match_the_single_request_path() {
 /// runs only the new turn, and replies as a cold prefill would, within bf16
 /// rounding.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PMETAL_BATCH_HYBRID_CHECKPOINT"]
 async fn a_hybrid_conversation_reuses_the_state_its_earlier_prompt_left() {
-    let Some(dir) = hybrid_checkpoint() else {
-        return;
-    };
+    let dir = hybrid_checkpoint();
     let tokenizer = pmetal_data::Tokenizer::from_model_dir(&dir).unwrap();
     let turn_one = tokenizer
         .encode(
@@ -800,12 +803,12 @@ async fn a_hybrid_conversation_reuses_the_state_its_earlier_prompt_left() {
 /// number of rows, and with it the cost of a row), beside the serial step for
 /// one row. Run alone on the machine.
 #[test]
-#[ignore = "diagnostic: run with --ignored on an idle machine"]
+#[ignore = "diagnostic: requires PMETAL_BATCH_CHECKPOINT; run with --ignored on an idle machine"]
 fn fused_step_cost_by_rows() {
     use pmetal_cache::kv_cache::FusedBatchKVCache;
     use pmetal_runtime::compat::Array;
 
-    let Some(dir) = checkpoint() else { return };
+    let dir = checkpoint();
     let mut model = DynamicModel::load(&dir).unwrap();
     let base = prompts(&dir).remove(3);
     let mut tokens = Vec::new();

@@ -326,8 +326,8 @@ async fn the_acceptance_rate_is_in_both_metrics() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn speculation_and_continuous_batching_exclude_each_other() {
-    // Batching first, then a drafter.
+async fn speculation_and_continuous_batching_coexist_adaptively() {
+    // Batching first, then a drafter: both remain active together.
     let batching = tiny(256);
     batching
         .engine
@@ -336,26 +336,54 @@ async fn speculation_and_continuous_batching_exclude_each_other() {
             ..Default::default()
         })
         .unwrap();
-    let err = batching
+    let info = batching
         .engine
         .enable_speculation_with(|model, max| Speculator::from_dflash(model, draft(), None, max))
-        .expect_err("a drafter cannot join a batching server");
-    assert!(err.to_string().contains("continuous batching"), "{err}");
+        .expect("a drafter can coexist with continuous batching");
+    assert_eq!(info.draft_tokens, 4);
+    assert!(batching.engine.adaptive_speculation_active());
 
-    // A drafter first, then batching.
+    // A drafter first, then batching: both remain active together.
     let speculating = speculating_tiny(256);
-    let err = speculating
+    speculating
         .engine
-        .enable_continuous_batching_auto(BatcherConfig::default())
-        .expect_err("batching cannot join a drafting server");
-    assert!(err.to_string().contains("speculative decoding"), "{err}");
+        .enable_continuous_batching_auto(BatcherConfig {
+            max_slots: 2,
+            ..Default::default()
+        })
+        .expect("continuous batching can coexist with a drafter");
+    assert!(speculating.engine.adaptive_speculation_active());
 
-    // Twice is an error too.
+    // Enabling a second drafter is still refused.
     let err = speculating
         .engine
         .enable_speculation_with(|model, max| Speculator::from_dflash(model, draft(), None, max))
         .expect_err("one drafter at a time");
     assert!(err.to_string().contains("already"), "{err}");
+
+    // A lone request through the HTTP router while both are enabled takes the
+    // speculative path and reports speculative draft/accept telemetry.
+    let (router, _dir) = speculating.router(&ServeConfig::default());
+    let reply = post(
+        &router,
+        "/v1/completions",
+        &json!({
+            "model": MODEL_ID,
+            "prompt": "a b c",
+            "max_tokens": 6,
+            "temperature": 0,
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert_eq!(reply.json()["choices"][0]["finish_reason"], "length");
+    let metrics = get(&router, "/v1/metrics").await.json();
+    assert!(
+        metrics["speculative_drafted_tokens"].as_u64().unwrap() > 0,
+        "lone request should use speculative path when continuous batching is idle: {metrics}"
+    );
+    assert_eq!(metrics["continuous_batching"]["max_slots"], 2);
+    assert_eq!(metrics["adaptive_speculation"], true);
 }
 
 #[tokio::test(flavor = "multi_thread")]

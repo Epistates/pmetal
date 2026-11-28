@@ -25,8 +25,13 @@ pmetal-serve = "0.7"
 | `/v1/responses` | POST | OpenAI Responses API: output items, function tools, streaming events |
 | `/v1/messages` | POST | Anthropic-compatible messages, with image blocks |
 | `/v1/messages/count_tokens` | POST | The input tokens a messages request would use |
-| `/v1/models`, `/v1/models/{id}` | GET | List loaded models; fetch one |
-| `/v1/metrics` | GET | Rolling serving metrics as JSON (tok/s, latencies, request counts, speculative acceptance) |
+| `/v1/audio/speech` | POST | Text-to-speech synthesis (Qwen3-TTS, streamed PCM/WAV) |
+| `/v1/audio/transcriptions` | POST | Speech-to-text transcription with optional word timestamps (Qwen3-ASR) |
+| `/v1/models`, `/v1/models/{id}` | GET | List loaded models and LoRA adapters; fetch one |
+| `/v1/adapters`, `/v1/adapters/{name}` | GET/POST/DELETE | List, hot-load, and unload LoRA adapters with bit-exact base restoration |
+| `/api/*`, `/ollama/api/*` | GET/POST | Native Ollama API (`version`, `tags`, `ps`, `show`, `chat`, `generate`) |
+| `/v1/cluster/*` | GET/POST | Cluster RDMA probe, ranked placement previews, incompatible peers, election (`distributed`) |
+| `/v1/metrics` | GET | Rolling serving metrics as JSON (tok/s, latencies, memory, prefix cache, batcher, adapters) |
 | `/metrics` | GET | Prometheus / OpenMetrics metrics |
 | `/health` | GET | Liveness check |
 

@@ -64,6 +64,9 @@ pub struct SamplingParams {
     /// enforced by masking the logits at every step through the request's own
     /// sampler, in a batch as well as alone.
     pub constraint: Option<crate::structured::Constraint>,
+    /// Optional registered LoRA adapter name to fuse for this request (`None`
+    /// runs the unmodified base weights).
+    pub adapter: Option<String>,
 }
 
 /// Per-token logprob data returned from [`InferenceEngine::generate`] when
@@ -344,10 +347,10 @@ pub struct InferenceEngine {
     /// Detected chat template.
     chat_template: ChatTemplate,
     /// What bytes each token stands for, built on first use.
-    vocab: std::sync::OnceLock<Option<Arc<crate::vocab::ByteVocab>>>,
+    vocab: Arc<std::sync::OnceLock<Option<Arc<crate::vocab::ByteVocab>>>>,
     /// The grammar compiler for this tokenizer, built by the first request
     /// that has a grammar.
-    grammar: std::sync::OnceLock<Result<Arc<crate::structured::GrammarFactory>, String>>,
+    grammar: Arc<std::sync::OnceLock<Result<Arc<crate::structured::GrammarFactory>, String>>>,
     /// How many logits the model emits per step (its `vocab_size`).
     model_vocab: usize,
     /// How the model embeds text.
@@ -390,6 +393,9 @@ pub struct InferenceEngine {
     continuous: Mutex<Option<Arc<Mutex<ContinuousPump>>>>,
     /// How the engine drafts, when it does.
     speculation: Mutex<Option<SpeculationInfo>>,
+    /// Mirror of the currently active LoRA adapter on the model thread (`None`
+    /// = unmodified base model weights), readable without blocking the thread.
+    active_adapter: Arc<Mutex<Option<String>>>,
 }
 
 /// What lives on the model thread.
@@ -404,6 +410,8 @@ struct EngineState {
     /// The drafter that speeds single-request decoding up, once enabled (see
     /// [`InferenceEngine::enable_speculation`]).
     speculator: Option<Speculator>,
+    /// Hot-swappable LoRA weight deltas and bit-exact base weight snapshots.
+    adapters: crate::adapters::AdapterRuntime,
 }
 
 /// How the engine drafts, once speculative decoding is enabled.
@@ -646,6 +654,29 @@ impl EmbeddingDefaults {
     }
 }
 
+/// Push an event into a per-client channel without letting a stalled TCP
+/// reader deadlock the shared `ModelThread` (Slowloris DoS).
+fn send_bounded(tx: &tokio::sync::mpsc::Sender<TokenEvent>, mut ev: TokenEvent) -> bool {
+    const STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + STALL_LIMIT;
+    loop {
+        match tx.try_send(ev) {
+            Ok(()) => return true,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return false,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
+                if std::time::Instant::now() >= deadline {
+                    tracing::warn!(
+                        "Cancelling stalled streaming client (write backpressure exceeded 5s)"
+                    );
+                    return false;
+                }
+                ev = returned;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    }
+}
+
 /// One continuous-batching step, run by the model thread between jobs: a
 /// prefill chunk for one slot or a decode step for every decoding slot.
 /// Reports idle when no request is pending or in flight; the job that
@@ -660,6 +691,19 @@ fn continuous_step(state: &mut EngineState) -> Background {
         tracing::error!(target: "pmetal_serve::continuous_batch", "pump mutex poisoned");
         return Background::Idle;
     };
+    // Continuous batching serves unmodified base weights only. Never step a
+    // batch while a LoRA adapter is still fused into `state.model`.
+    if state.adapters.active_name().is_some() {
+        if pump.active_slots() == 0 && pump.pending_depth() == 0 {
+            return Background::Idle;
+        }
+        tracing::error!(
+            target: "pmetal_serve::continuous_batch",
+            active_adapter = ?state.adapters.active_name(),
+            "refusing to run continuous-batching step while a LoRA adapter is active"
+        );
+        return Background::Idle;
+    }
     let mut forward = ModelForward {
         model: &mut state.model,
     };
@@ -695,12 +739,15 @@ where
             first_token_time_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
         }
         completion_tokens += 1;
-        let sent = tx.blocking_send(TokenEvent::Token {
-            id: token,
-            logprob: None,
-        });
-        receiver_dropped = sent.is_err();
-        !receiver_dropped
+        let sent = send_bounded(
+            tx,
+            TokenEvent::Token {
+                id: token,
+                logprob: None,
+            },
+        );
+        receiver_dropped = !sent;
+        sent
     });
     if receiver_dropped {
         return;
@@ -713,15 +760,21 @@ where
                 completion_tokens,
                 first_token_time_ms,
             );
-            let _ = tx.blocking_send(TokenEvent::Done {
-                finish_reason: InferenceEngine::finish_reason(&output),
-                metrics,
-                stripped_tokens: 0,
-            });
+            let _ = send_bounded(
+                tx,
+                TokenEvent::Done {
+                    finish_reason: InferenceEngine::finish_reason(&output),
+                    metrics,
+                    stripped_tokens: 0,
+                },
+            );
         }
         Err(err) => {
             tracing::error!("the ANE engine failed after {completion_tokens} tokens: {err}");
-            let _ = tx.blocking_send(TokenEvent::Error(format!("the ANE engine failed: {err}")));
+            let _ = send_bounded(
+                tx,
+                TokenEvent::Error(format!("the ANE engine failed: {err}")),
+            );
         }
     }
 }
@@ -739,6 +792,7 @@ struct GpuRequestContext {
     cache_request: CacheModeRequest,
     tokenizer: Arc<pmetal_data::Tokenizer>,
     prefix_cache: Arc<Mutex<pmetal_cache::prefix_cache::PrefixCache>>,
+    active_adapter: Arc<Mutex<Option<String>>>,
 }
 
 /// One GPU generation request, run on the model thread.
@@ -753,6 +807,8 @@ struct GpuRequest {
     constraint: Option<crate::structured::Constraint>,
     /// The images and videos the prompt's media tokens stand for.
     media: Option<Arc<PromptMedia>>,
+    /// Registered LoRA adapter to activate before running the forward pass.
+    adapter: Option<String>,
 }
 
 impl InferenceEngine {
@@ -842,6 +898,7 @@ impl InferenceEngine {
                     continuous: None,
                     qwen_vision: None,
                     speculator: None,
+                    adapters: crate::adapters::AdapterRuntime::new(),
                 })
             },
             continuous_step,
@@ -868,8 +925,8 @@ impl InferenceEngine {
             model,
             tokenizer: Arc::new(tokenizer),
             chat_template,
-            vocab: std::sync::OnceLock::new(),
-            grammar: std::sync::OnceLock::new(),
+            vocab: Arc::new(std::sync::OnceLock::new()),
+            grammar: Arc::new(std::sync::OnceLock::new()),
             model_vocab: model_vocab_size(model_path),
             embedding: EmbeddingDefaults::read(model_path),
             vision: Vision::detect(model_path),
@@ -890,6 +947,7 @@ impl InferenceEngine {
             ))),
             continuous: Mutex::new(None),
             speculation: Mutex::new(None),
+            active_adapter: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -969,12 +1027,6 @@ impl InferenceEngine {
                 "speculative decoding on the GPU is not for --ane, which drafts with its own DFlash draft model",
             ));
         }
-        let batching = self.continuous.lock().map_err(|_| ServeError::Busy)?;
-        if batching.is_some() {
-            return Err(refuse(
-                "speculative decoding runs one request at a time, and continuous batching serves many: choose one",
-            ));
-        }
         let mut current = self.speculation.lock().map_err(|_| ServeError::Busy)?;
         if current.is_some() {
             return Err(refuse("speculative decoding is already enabled"));
@@ -1004,6 +1056,68 @@ impl InferenceEngine {
         self.speculation.lock().ok().and_then(|info| info.clone())
     }
 
+    /// Load and validate a LoRA adapter's `.safetensors` weights on the model
+    /// thread so requests can activate it on the data plane.
+    pub fn load_adapter(
+        &self,
+        name: &str,
+        path: &Path,
+    ) -> ServeResult<crate::adapters::LoadedAdapterMeta> {
+        if self.backend == PreferredGenerationBackend::Ane {
+            return Err(ServeError::unsupported(
+                "adapter",
+                "dynamic LoRA adapters are not supported on the ANE backend",
+            ));
+        }
+        let name = name.to_owned();
+        let path = path.to_path_buf();
+        self.model
+            .call(move |state| state.adapters.load_adapter(&name, &path, &mut state.model))
+            .map_err(|_| ServeError::ModelNotLoaded)?
+    }
+
+    /// Unload a LoRA adapter from the model thread. If it was currently fused
+    /// into the model, bit-exact base weights are restored immediately.
+    pub fn unload_adapter(&self, name: &str) -> ServeResult<()> {
+        let name = name.to_owned();
+        let prefix_cache = Arc::clone(&self.prefix_cache);
+        let active_mirror = Arc::clone(&self.active_adapter);
+        self.model
+            .call(move |state| {
+                let has_active_slots = state
+                    .continuous
+                    .as_ref()
+                    .and_then(|pump| pump.lock().ok())
+                    .is_some_and(|pump| pump.active_slots() > 0 || pump.pending_depth() > 0);
+                state.adapters.unload_adapter(
+                    &name,
+                    &mut state.model,
+                    &prefix_cache,
+                    has_active_slots,
+                )?;
+                if let Ok(mut guard) = active_mirror.lock() {
+                    *guard = state.adapters.active_name().map(str::to_owned);
+                }
+                Ok(())
+            })
+            .map_err(|_| ServeError::ModelNotLoaded)?
+    }
+
+    /// Currently active LoRA adapter fused into the model (`None` = unmodified
+    /// base weights).
+    pub fn active_adapter(&self) -> Option<String> {
+        self.active_adapter
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Whether both speculative decoding and continuous batching are enabled,
+    /// allowing lone requests to speculate while concurrent bursts batch.
+    pub fn adaptive_speculation_active(&self) -> bool {
+        self.speculation().is_some() && self.continuous_batching_enabled()
+    }
+
     /// Enable continuous batching with the given capacity. The model thread
     /// then runs one scheduler step (a prefill chunk or a decode step across
     /// the decoding slots) whenever no other request is queued, and sleeps
@@ -1031,12 +1145,6 @@ impl InferenceEngine {
         let mut guard = self.continuous.lock().map_err(|_| ServeError::Busy)?;
         if guard.is_some() {
             return Ok(());
-        }
-        if self.speculation().is_some() {
-            return Err(ServeError::Internal(
-                "continuous batching serves many requests at once, and speculative decoding runs one at a time: choose one"
-                    .into(),
-            ));
         }
         let tokenizer = Arc::clone(&self.tokenizer);
         let prefix_cache = Arc::clone(&self.prefix_cache);
@@ -1129,6 +1237,7 @@ impl InferenceEngine {
             prompt_logprobs_top_n: None,
             constraint: params.constraint,
             media: None,
+            adapter: params.adapter,
         };
         let ctx = self.gpu_request_context();
         // Room for every event the request can produce: the scheduler never
@@ -1140,6 +1249,33 @@ impl InferenceEngine {
         // the model thread too; queueing the job also wakes the scheduler.
         self.model
             .submit(move |state| {
+                // Continuous batching serves the base model only. If a prior
+                // single-request LoRA job fused an adapter between route check
+                // and execution, either restore base weights cleanly (when no
+                // slots are active) or execute this request on the single path.
+                if request.adapter.is_some() {
+                    Self::stream_on_model(state, &ctx, request, &tx);
+                    return;
+                }
+                if state.adapters.active_name().is_some() {
+                    let has_active = state
+                        .continuous
+                        .as_ref()
+                        .and_then(|pump| pump.lock().ok())
+                        .is_some_and(|pump| pump.active_slots() > 0 || pump.pending_depth() > 0);
+                    if let Err(err) = state.adapters.activate(
+                        None,
+                        &mut state.model,
+                        &ctx.prefix_cache,
+                        has_active,
+                    ) {
+                        let _ = send_bounded(&tx, TokenEvent::Error(err.to_string()));
+                        return;
+                    }
+                    if let Ok(mut guard) = ctx.active_adapter.lock() {
+                        *guard = state.adapters.active_name().map(str::to_owned);
+                    }
+                }
                 let enqueued = match state.continuous.as_ref().map(|pump| pump.lock()) {
                     Some(Ok(mut pump)) => pump.enqueue_with_sender(
                         request.input_ids.clone(),
@@ -1244,6 +1380,19 @@ impl InferenceEngine {
         }
     }
 
+    /// Configured maximum number of concurrent continuous-batching slots, or
+    /// `0` when continuous batching is disabled.
+    pub fn continuous_batching_capacity(&self) -> usize {
+        let pump = match self.continuous.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => return 0,
+        };
+        match pump.as_ref().map(|pump| pump.lock()) {
+            Some(Ok(pump)) => pump.max_slots(),
+            _ => 0,
+        }
+    }
+
     /// Model ID for API responses.
     pub fn model_id(&self) -> &str {
         &self.model_id
@@ -1325,35 +1474,46 @@ impl InferenceEngine {
         prompt: &[u32],
         thinks: bool,
     ) -> ServeResult<crate::structured::Constraint> {
-        let factory = self
-            .grammar
-            .get_or_init(|| {
-                let vocab = self.byte_vocab().ok_or_else(|| {
-                    "the tokenizer's vocabulary has no byte spelling to build a grammar on"
-                        .to_string()
-                })?;
-                crate::structured::GrammarFactory::new(
-                    Arc::clone(&self.tokenizer),
-                    &vocab,
-                    self.model_vocab,
-                    &self.stop_token_ids,
-                )
-                .map(Arc::new)
-            })
-            .clone()
-            .map_err(ServeError::Internal)?;
+        let grammar_cell = Arc::clone(&self.grammar);
+        let vocab_cell = Arc::clone(&self.vocab);
         let tokenizer = Arc::clone(&self.tokenizer);
+        let model_vocab = self.model_vocab;
+        let stop_token_ids = self.stop_token_ids.clone();
         let prompt = prompt.to_vec();
-        tokio::task::spawn_blocking(move || factory.compile(&spec, &tokenizer, &prompt, thinks))
-            .await
-            .map_err(|e| ServeError::Internal(e.to_string()))?
-            .map_err(|why| {
-                ServeError::invalid_with_code(
-                    "response_format",
-                    "invalid_json_schema",
-                    format!("the grammar could not be compiled: {why}"),
-                )
-            })
+        tokio::task::spawn_blocking(move || {
+            let factory = grammar_cell
+                .get_or_init(|| {
+                    let vocab = vocab_cell
+                        .get_or_init(|| {
+                            crate::vocab::ByteVocab::from_tokenizer(&tokenizer).map(Arc::new)
+                        })
+                        .clone()
+                        .ok_or_else(|| {
+                            "the tokenizer's vocabulary has no byte spelling to build a grammar on"
+                                .to_string()
+                        })?;
+                    crate::structured::GrammarFactory::new(
+                        Arc::clone(&tokenizer),
+                        &vocab,
+                        model_vocab,
+                        &stop_token_ids,
+                    )
+                    .map(Arc::new)
+                })
+                .clone()
+                .map_err(ServeError::Internal)?;
+            factory
+                .compile(&spec, &tokenizer, &prompt, thinks)
+                .map_err(|why| {
+                    ServeError::invalid_with_code(
+                        "response_format",
+                        "invalid_json_schema",
+                        format!("the grammar could not be compiled: {why}"),
+                    )
+                })
+        })
+        .await
+        .map_err(|e| ServeError::Internal(e.to_string()))?
     }
 
     /// The control token whose text is `text`, if the vocabulary has one.
@@ -2112,11 +2272,8 @@ impl InferenceEngine {
                     Ok(g) => g,
                     Err(_) => return Err(ServeError::Busy),
                 };
-                match guard
-                    .find_longest_prefix(input_ids, cache.config())
-                    .map_err(ServeError::Model)?
-                {
-                    Some(hit) => {
+                match guard.find_longest_prefix(input_ids, cache.config()) {
+                    Ok(Some(hit)) => {
                         // Replace the freshly-allocated cache with the
                         // restored one from the snapshot.
                         *cache = hit.restored_cache;
@@ -2128,7 +2285,18 @@ impl InferenceEngine {
                         );
                         hit.prefix_len
                     }
-                    None => 0,
+                    Ok(None) => 0,
+                    Err(e) => {
+                        // Dynamic KV cache policy can switch CacheMode (e.g.
+                        // Standard -> Quantized) as prompt length crosses a
+                        // memory threshold; treat a mode mismatch as a cache
+                        // miss rather than failing the request with 500.
+                        tracing::debug!(
+                            target: "pmetal_serve::prefix_cache",
+                            "prefix cache miss due to cache mode shift: {e}"
+                        );
+                        0
+                    }
                 }
             } else {
                 0
@@ -2302,6 +2470,7 @@ impl InferenceEngine {
             cache_request: self.cache_request,
             tokenizer: Arc::clone(&self.tokenizer),
             prefix_cache: Arc::clone(&self.prefix_cache),
+            active_adapter: Arc::clone(&self.active_adapter),
         }
     }
 
@@ -2319,6 +2488,20 @@ impl InferenceEngine {
     {
         if request.input_ids.is_empty() {
             return Err(ServeError::BadRequest("the prompt is empty".into()));
+        }
+        let has_active_slots = state
+            .continuous
+            .as_ref()
+            .and_then(|pump| pump.lock().ok())
+            .is_some_and(|pump| pump.active_slots() > 0 || pump.pending_depth() > 0);
+        state.adapters.activate(
+            request.adapter.as_deref(),
+            &mut state.model,
+            &ctx.prefix_cache,
+            has_active_slots,
+        )?;
+        if let Ok(mut guard) = ctx.active_adapter.lock() {
+            *guard = state.adapters.active_name().map(str::to_owned);
         }
         let start = Instant::now();
         let media = match request.media.as_deref() {
@@ -2477,19 +2660,17 @@ impl InferenceEngine {
         tx: &tokio::sync::mpsc::Sender<TokenEvent>,
     ) {
         let prompt_tokens = request.input_ids.len();
+
         let run = Self::generate_on_model(
             state,
             ctx,
             request,
             |scored| {
                 // A client that has gone shows at the first token.
-                let _ = tx.blocking_send(TokenEvent::PromptLogprobs(scored));
+                let _ = send_bounded(tx, TokenEvent::PromptLogprobs(scored));
             },
             |token, logprob| {
-                if tx
-                    .blocking_send(TokenEvent::Token { id: token, logprob })
-                    .is_err()
-                {
+                if !send_bounded(tx, TokenEvent::Token { id: token, logprob }) {
                     StepOutcome::Cancel
                 } else {
                     StepOutcome::Continue
@@ -2499,7 +2680,7 @@ impl InferenceEngine {
         let (run, start) = match run {
             Ok(r) => r,
             Err(e) => {
-                let _ = tx.blocking_send(TokenEvent::Error(e.to_string()));
+                let _ = send_bounded(tx, TokenEvent::Error(e.to_string()));
                 return;
             }
         };
@@ -2517,11 +2698,14 @@ impl InferenceEngine {
                 run.first_token_time_ms,
             )
         };
-        let _ = tx.blocking_send(TokenEvent::Done {
-            finish_reason: run.finish_reason.to_string(),
-            metrics,
-            stripped_tokens: 0,
-        });
+        let _ = send_bounded(
+            tx,
+            TokenEvent::Done {
+                finish_reason: run.finish_reason.to_string(),
+                metrics,
+                stripped_tokens: 0,
+            },
+        );
     }
 
     /// Generate tokens from input IDs (non-streaming).
@@ -2629,6 +2813,16 @@ impl InferenceEngine {
         inputs: &[Vec<u32>],
         mode: pmetal_models::pooling::PoolingMode,
     ) -> ServeResult<Vec<Vec<f32>>> {
+        self.embed_for_adapter(inputs, mode, None).await
+    }
+
+    /// Compute embeddings after activating an optional registered LoRA adapter.
+    pub async fn embed_for_adapter(
+        &self,
+        inputs: &[Vec<u32>],
+        mode: pmetal_models::pooling::PoolingMode,
+        adapter: Option<String>,
+    ) -> ServeResult<Vec<Vec<f32>>> {
         let mut vectors = Vec::with_capacity(inputs.len());
         let mut start = 0;
         while start < inputs.len() {
@@ -2643,7 +2837,10 @@ impl InferenceEngine {
                 longest = next;
                 end += 1;
             }
-            vectors.extend(self.embed_batch(inputs[start..end].to_vec(), mode).await?);
+            vectors.extend(
+                self.embed_batch(inputs[start..end].to_vec(), mode, adapter.clone())
+                    .await?,
+            );
             start = end;
         }
         Ok(vectors)
@@ -2653,12 +2850,29 @@ impl InferenceEngine {
         &self,
         tokenized: Vec<Vec<u32>>,
         mode: pmetal_models::pooling::PoolingMode,
+        adapter: Option<String>,
     ) -> ServeResult<Vec<Vec<f32>>> {
         let batch = tokenized.len();
+        let prefix_cache = Arc::clone(&self.prefix_cache);
+        let active_mirror = Arc::clone(&self.active_adapter);
         let (reply, answer) = tokio::sync::oneshot::channel();
         self.model
             .submit(move |state| {
                 let mut embed = || -> ServeResult<Vec<Vec<f32>>> {
+                    let has_active_slots = state
+                        .continuous
+                        .as_ref()
+                        .and_then(|pump| pump.lock().ok())
+                        .is_some_and(|pump| pump.active_slots() > 0);
+                    state.adapters.activate(
+                        adapter.as_deref(),
+                        &mut state.model,
+                        &prefix_cache,
+                        has_active_slots,
+                    )?;
+                    if let Ok(mut guard) = active_mirror.lock() {
+                        *guard = state.adapters.active_name().map(str::to_owned);
+                    }
                     let encoder = state.model.takes_padding_mask();
                     let seq_max = tokenized.iter().map(Vec::len).max().unwrap_or(0).max(1);
                     // Padded [batch, seq_max] token ids and mask.
@@ -2702,6 +2916,169 @@ impl InferenceEngine {
         answer
             .await
             .map_err(|_| ServeError::Internal("embedding panicked".into()))?
+    }
+
+    /// Run a real prompt prefill on the model thread and serialize each
+    /// layer's KV cache into disaggregated [`pmetal_distributed::KvLayerChunk`]s
+    /// (in either `Raw` f32 or per-group `SymmetricInt8` wire encoding).
+    #[cfg(feature = "distributed")]
+    pub async fn prefill_kv_chunks(
+        &self,
+        request_id: &str,
+        input_ids: &[u32],
+        start_pos: u32,
+        codec: pmetal_distributed::KvWireCodec,
+    ) -> ServeResult<(
+        pmetal_distributed::KvStreamHeader,
+        Vec<pmetal_distributed::KvLayerChunk>,
+        u64,
+    )> {
+        if input_ids.is_empty() {
+            return Err(ServeError::BadRequest(
+                "disaggregated prefill requires at least one token".into(),
+            ));
+        }
+        if input_ids.len() > self.max_seq_len {
+            return Err(ServeError::ContextLength(format!(
+                "disaggregated prefill prompt length ({}) exceeds model context window ({})",
+                input_ids.len(),
+                self.max_seq_len
+            )));
+        }
+        if start_pos != 0 {
+            return Err(ServeError::unsupported(
+                "start_pos",
+                "incremental non-zero start_pos disaggregated prefill is not yet supported",
+            ));
+        }
+        let request_id = request_id.to_owned();
+        let model_id = self.model_id.clone();
+        let tokens = input_ids.to_vec();
+        let max_seq = (tokens.len() + 1).max(16);
+        let prefix_cache = Arc::clone(&self.prefix_cache);
+        let active_mirror = Arc::clone(&self.active_adapter);
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        self.model
+            .submit(move |state| {
+                let run = || -> ServeResult<(
+                    pmetal_distributed::KvStreamHeader,
+                    Vec<pmetal_distributed::KvLayerChunk>,
+                    u64,
+                )> {
+                    let has_active_slots = state
+                        .continuous
+                        .as_ref()
+                        .and_then(|pump| pump.lock().ok())
+                        .is_some_and(|pump| pump.active_slots() > 0 || pump.pending_depth() > 0);
+                    state.adapters.activate(
+                        None,
+                        &mut state.model,
+                        &prefix_cache,
+                        has_active_slots,
+                    )?;
+                    if let Ok(mut guard) = active_mirror.lock() {
+                        *guard = state.adapters.active_name().map(str::to_owned);
+                    }
+                    let started = Instant::now();
+                    let mut cache = state.model.create_cache(max_seq);
+                    let mut mamba = state.model.create_mamba_cache();
+                    if mamba.is_some() {
+                        return Err(ServeError::unsupported(
+                            "model",
+                            "disaggregated KV prefill does not yet serialize hybrid recurrent/Mamba state",
+                        ));
+                    }
+                    let ids_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+                    let ids = Array::from_slice(&ids_i32, &[1, ids_i32.len() as i32]);
+                    let logits = state
+                        .model
+                        .forward_with_hybrid_cache(
+                            &ids,
+                            None,
+                            Some(&mut cache),
+                            mamba.as_mut(),
+                        )
+                        .map_err(ServeError::Model)?;
+                    logits.try_eval().map_err(|e| {
+                        ServeError::Model(pmetal_runtime::compat::Exception::custom(e.to_string()))
+                    })?;
+
+                    let num_layers = cache.config().num_layers;
+                    let mut chunks = Vec::with_capacity(num_layers);
+                    for layer_idx in 0..num_layers {
+                        let Some((k, v)) = cache.get(layer_idx) else {
+                            continue;
+                        };
+                        let k_f32 = k.as_dtype(Dtype::Float32.as_i32());
+                        let v_f32 = v.as_dtype(Dtype::Float32.as_i32());
+                        k_f32.try_eval().map_err(|e| {
+                            ServeError::Internal(format!("eval K layer {layer_idx}: {e}"))
+                        })?;
+                        v_f32.try_eval().map_err(|e| {
+                            ServeError::Internal(format!("eval V layer {layer_idx}: {e}"))
+                        })?;
+                        let shape = k_f32.shape();
+                        let (n_kv_heads, num_tokens, head_dim) = if shape.len() == 4 {
+                            (shape[1] as u32, shape[2] as u32, shape[3] as u32)
+                        } else {
+                            (1, tokens.len() as u32, (k_f32.size() / tokens.len().max(1)) as u32)
+                        };
+                        let k_slice = k_f32.as_slice::<f32>();
+                        let v_slice = v_f32.as_slice::<f32>();
+                        let (keys, values, k_scales, v_scales) = match codec {
+                            pmetal_distributed::KvWireCodec::Raw => (
+                                k_slice
+                                    .iter()
+                                    .flat_map(|x| x.to_le_bytes())
+                                    .collect::<Vec<u8>>(),
+                                v_slice
+                                    .iter()
+                                    .flat_map(|x| x.to_le_bytes())
+                                    .collect::<Vec<u8>>(),
+                                Vec::new(),
+                                Vec::new(),
+                            ),
+                            pmetal_distributed::KvWireCodec::SymmetricInt8 { group_size } => {
+                                let gs = (group_size as usize).max(1);
+                                let (kq, ks) =
+                                    pmetal_distributed::disaggregated::quantize_symmetric_i8(
+                                        k_slice, gs,
+                                    );
+                                let (vq, vs) =
+                                    pmetal_distributed::disaggregated::quantize_symmetric_i8(
+                                        v_slice, gs,
+                                    );
+                                (kq, vq, ks, vs)
+                            }
+                        };
+                        chunks.push(pmetal_distributed::KvLayerChunk {
+                            layer_idx: layer_idx as u32,
+                            num_tokens,
+                            n_kv_heads,
+                            head_dim,
+                            keys,
+                            values,
+                            k_scales,
+                            v_scales,
+                        });
+                    }
+                    let header = pmetal_distributed::KvStreamHeader {
+                        request_id,
+                        model_id,
+                        num_layers: chunks.len() as u32,
+                        dtype: pmetal_distributed::KvDtype::F32,
+                        codec,
+                        layout: pmetal_distributed::KvLayout::StandardKv,
+                        start_pos,
+                    };
+                    Ok((header, chunks, started.elapsed().as_micros() as u64))
+                };
+                let _ = reply.send(run());
+            })
+            .map_err(|_| ServeError::ModelNotLoaded)?;
+        answer
+            .await
+            .map_err(|_| ServeError::Internal("disaggregated prefill panicked".into()))?
     }
 
     /// Begin token-by-token streaming generation.
@@ -2754,11 +3131,18 @@ impl InferenceEngine {
             prompt_logprobs_top_n: params.prompt_logprobs_top_n,
             constraint: params.constraint.clone(),
             media: prompt.media.clone(),
+            adapter: params.adapter,
         };
         let ctx = self.gpu_request_context();
         let model = self.model.clone();
 
         if self.backend == PreferredGenerationBackend::Ane {
+            if request.adapter.is_some() {
+                let _ = tx.try_send(TokenEvent::Error(
+                    "dynamic LoRA adapters are not supported on the ANE backend".to_string(),
+                ));
+                return rx;
+            }
             // The ANE engine keeps its own models on its own thread, so the
             // request runs on the blocking pool. What it cannot do
             // (logprobs, a grammar, media) was refused before it got here.
@@ -2791,661 +3175,4 @@ impl InferenceEngine {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use pmetal_models::architectures::llama::{LlamaConfig, LlamaForCausalLM};
-    use pmetal_models::architectures::nemotron_h::{NemotronHConfig, NemotronHForCausalLM};
-    use tokenizers::models::wordlevel::WordLevel;
-    use tokenizers::pre_tokenizers::whitespace::Whitespace;
-
-    /// A single-file model (a GGUF) has no sibling configuration to read, and
-    /// serving it is not a warning about a directory it is not.
-    #[test]
-    fn a_single_file_model_has_the_default_embedding_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("model.gguf");
-        std::fs::write(&file, b"GGUF").unwrap();
-        let defaults = EmbeddingDefaults::read(&file);
-        assert!(defaults.normalize);
-        assert_eq!(defaults.max_input_tokens, None);
-        assert!(matches!(
-            defaults.pooling,
-            pmetal_models::pooling::PoolingMode::Mean
-        ));
-    }
-
-    fn dense_config(hidden_size: u64, num_layers: u64, vocab_size: u64) -> serde_json::Value {
-        serde_json::json!({
-            "model_type": "llama",
-            "hidden_size": hidden_size,
-            "num_hidden_layers": num_layers,
-            "vocab_size": vocab_size,
-            "num_experts": 0,
-            "num_local_experts": 0
-        })
-    }
-
-    fn tiny_nemotron_h_config() -> NemotronHConfig {
-        serde_json::from_value(serde_json::json!({
-            "vocab_size": 1000,
-            "hidden_size": 128,
-            "intermediate_size": 256,
-            "max_position_embeddings": 512,
-            "num_attention_heads": 4,
-            "num_key_value_heads": 2,
-            "head_dim": 32,
-            "mamba_num_heads": 4,
-            "mamba_head_dim": 32,
-            "ssm_state_size": 16,
-            "n_groups": 2,
-            "chunk_size": 16,
-            "tie_word_embeddings": true,
-            "hybrid_override_pattern": "M*-E",
-            "moe_intermediate_size": 64,
-            "moe_shared_expert_intermediate_size": 96,
-            "n_routed_experts": 2,
-            "num_experts_per_tok": 1
-        }))
-        .unwrap()
-    }
-
-    fn tiny_llama_config() -> LlamaConfig {
-        LlamaConfig {
-            vocab_size: 64,
-            hidden_size: 32,
-            intermediate_size: 64,
-            num_hidden_layers: 2,
-            num_attention_heads: 4,
-            num_key_value_heads: Some(2),
-            head_dim: Some(8),
-            max_position_embeddings: 64,
-            rms_norm_eps: 1e-5,
-            rope_theta: 10000.0,
-            rope_scaling: None,
-            hidden_act: "silu".to_string(),
-            tie_word_embeddings: true,
-            ..Default::default()
-        }
-    }
-
-    /// Which checkpoints read images, and what the 400 says for the rest.
-    #[test]
-    fn vision_is_detected_from_the_checkpoint() {
-        let why = |config: serde_json::Value| {
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
-            match Vision::detect(dir.path()) {
-                Vision::Unsupported(why) => why,
-                Vision::Qwen3_5 { .. } | Vision::Mllama { .. } => "reads images".into(),
-            }
-        };
-        assert_eq!(
-            why(serde_json::json!({"model_type": "llama"})),
-            "it is a text-only model"
-        );
-        assert_eq!(
-            why(serde_json::json!({"model_type": "gemma4", "vision_config": {}})),
-            "pmetal does not run the vision tower of gemma4 checkpoints in generation"
-        );
-        assert_eq!(
-            why(serde_json::json!({"model_type": "mllama", "vision_config": {}})),
-            "reads images"
-        );
-        assert!(
-            why(serde_json::json!({"model_type": "qwen3_5", "text_config": {}}))
-                .contains("text-only model")
-        );
-        let missing = tempfile::tempdir().unwrap();
-        assert!(matches!(
-            Vision::detect(missing.path()),
-            Vision::Unsupported(why) if why == "it has no config.json"
-        ));
-    }
-
-    #[test]
-    fn test_estimate_parameter_count() {
-        let config = dense_config(1024, 24, 32768);
-        let estimated = estimate_parameter_count(&config).unwrap();
-        assert_eq!(estimated, 12 * 1024 * 1024 * 24 + 1024 * 32768);
-    }
-
-    /// `--ane` is an instruction: a small model is run on the ANE as asked
-    /// (with a warning that the GPU is faster), not quietly on the GPU.
-    #[test]
-    fn test_select_accelerated_backend_honours_ane_for_a_small_model() {
-        let mut config = dense_config(1024, 24, 32768);
-        config["model_type"] = serde_json::json!("qwen3");
-        assert_eq!(
-            select_accelerated_backend(&config, true),
-            Ok(PreferredGenerationBackend::Ane)
-        );
-    }
-
-    #[test]
-    fn test_select_accelerated_backend_prefers_ane_for_large_dense_model() {
-        let mut config = dense_config(8192, 80, 128_256);
-        config["model_type"] = serde_json::json!("qwen3");
-        assert_eq!(
-            select_accelerated_backend(&config, true),
-            Ok(PreferredGenerationBackend::Ane)
-        );
-    }
-
-    /// The ANE inference engine is Qwen3-shaped: a Llama served there ran with
-    /// q/k norms it doesn't have (#34). Asked for with `--ane`, it is an error
-    /// that names the reason, not a quiet GPU run.
-    #[test]
-    fn test_select_accelerated_backend_refuses_a_model_the_ane_cannot_run() {
-        let config = dense_config(8192, 80, 128_256);
-        let err = select_accelerated_backend(&config, true).unwrap_err();
-        assert!(err.starts_with("--ane was asked for"), "{err}");
-        let config = serde_json::json!({
-            "model_type": "qwen3_next",
-            "hidden_size": 1024,
-            "num_hidden_layers": 24,
-            "vocab_size": 151936,
-            "num_experts": 0,
-            "num_local_experts": 0
-        });
-        assert!(select_accelerated_backend(&config, true).is_err());
-    }
-
-    #[test]
-    fn test_select_accelerated_backend_honors_no_ane() {
-        let config = dense_config(8192, 80, 128_256);
-        assert_eq!(
-            select_accelerated_backend(&config, false),
-            Ok(PreferredGenerationBackend::Gpu)
-        );
-    }
-
-    fn token_output(len: usize) -> GenerationOutput {
-        GenerationOutput {
-            token_ids: vec![0; len],
-            num_generated: len,
-            stopped_by_token: false,
-            stopped_by_length: true,
-            decode_metrics: None,
-            speculative_metrics: None,
-        }
-    }
-
-    /// An ANE generation that fails after some tokens ends in an error: the
-    /// tokens it sent stand, nothing is sent twice and no GPU run follows.
-    #[test]
-    fn a_failed_ane_run_is_an_error_after_its_tokens_not_a_restart() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        pump_accelerated(2, &tx, |on_token| {
-            for token in [10, 11, 12] {
-                assert!(on_token(token));
-            }
-            Err("the ANE died".to_string())
-        });
-        drop(tx);
-        let mut events = Vec::new();
-        while let Ok(event) = rx.try_recv() {
-            events.push(event);
-        }
-        let tokens: Vec<u32> = events
-            .iter()
-            .filter_map(|e| match e {
-                TokenEvent::Token { id, .. } => Some(*id),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(tokens, vec![10, 11, 12]);
-        assert!(matches!(
-            events.last(),
-            Some(TokenEvent::Error(message)) if message.contains("the ANE died")
-        ));
-        assert!(!events.iter().any(|e| matches!(e, TokenEvent::Done { .. })));
-    }
-
-    #[test]
-    fn a_finished_ane_run_reports_its_tokens_and_done() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        pump_accelerated(2, &tx, |on_token| {
-            on_token(5);
-            on_token(6);
-            Ok(token_output(4))
-        });
-        drop(tx);
-        let mut events = Vec::new();
-        while let Ok(event) = rx.try_recv() {
-            events.push(event);
-        }
-        assert_eq!(events.len(), 3);
-        assert!(matches!(
-            &events[2],
-            TokenEvent::Done { finish_reason, metrics, .. }
-                if finish_reason == "length" && metrics.completion_tokens == 2 && metrics.prompt_tokens == 2
-        ));
-    }
-
-    #[test]
-    fn a_client_that_leaves_stops_an_ane_run() {
-        let (tx, rx) = tokio::sync::mpsc::channel(16);
-        drop(rx);
-        let mut stopped = false;
-        pump_accelerated(1, &tx, |on_token| {
-            stopped = !on_token(1);
-            Ok(token_output(2))
-        });
-        assert!(stopped, "the callback must say the receiver is gone");
-    }
-
-    #[test]
-    fn test_build_generation_config_merges_request_params() {
-        let params = SamplingParams {
-            max_tokens: 64,
-            temperature: 0.8,
-            top_k: None,
-            top_p: None,
-            min_p: None,
-            repetition_penalty: None,
-            frequency_penalty: None,
-            presence_penalty: None,
-            seed: Some(7),
-            extra_stop_token_ids: vec![99],
-            stop_sequences: vec![],
-            logprobs_top_n: None,
-            prompt_logprobs_top_n: None,
-            logit_bias: Vec::new(),
-            constraint: None,
-        };
-
-        let config = build_generation_config_from_parts(&[1, 2], 32, &params);
-
-        assert_eq!(config.max_new_tokens, 32);
-        assert!(config.do_sample);
-        assert_eq!(config.seed, Some(7));
-        assert_eq!(config.stop_tokens, vec![1, 2, 99]);
-    }
-
-    #[test]
-    fn create_request_caches_allocates_mamba_cache_for_hybrid_models() {
-        let model =
-            DynamicModel::NemotronH(NemotronHForCausalLM::new(tiny_nemotron_h_config()).unwrap());
-        let (cache, mamba_cache) = InferenceEngine::create_request_caches(
-            &model,
-            std::env::temp_dir().as_path(),
-            64,
-            CacheModeRequest::default(),
-        );
-
-        assert_eq!(cache.config().max_seq_len, 64);
-        assert!(mamba_cache.is_some());
-    }
-
-    #[test]
-    fn continuous_cache_config_honors_the_cache_request() {
-        let override_mode = pmetal_cache::kv_cache::CacheMode::TurboQuant {
-            config: pmetal_cache::kv_cache::TurboQuantConfig::uniform(4, 4),
-        };
-        let engine = InferenceEngine::new_with_backend(
-            || {
-                Ok(DynamicModel::Llama(LlamaForCausalLM::new(
-                    tiny_llama_config(),
-                )?))
-            },
-            test_tokenizer(),
-            "tiny-llama".into(),
-            std::env::temp_dir().as_path(),
-            64,
-            false,
-            1024,
-        )
-        .unwrap()
-        .with_cache_request(CacheModeRequest {
-            kv_quant: Some(4),
-            kv_turboquant: true,
-            ..CacheModeRequest::default()
-        });
-
-        let cfg = engine.create_continuous_cache_config().unwrap();
-        assert_eq!(cfg.mode, override_mode);
-    }
-
-    /// Tiny Qwen 3.5 (gated-delta-net + attention): its decode step keeps
-    /// state of its own per sequence besides the caller's caches.
-    const TINY_QWEN3_NEXT: &str = r#"{
-        "model_type": "qwen3_next",
-        "vocab_size": 64, "hidden_size": 32, "intermediate_size": 64,
-        "num_hidden_layers": 4, "num_attention_heads": 2, "num_key_value_heads": 1,
-        "head_dim": 16, "linear_num_value_heads": 2, "linear_num_key_heads": 1,
-        "linear_key_head_dim": 32, "linear_value_head_dim": 32,
-        "linear_conv_kernel_dim": 4, "full_attention_interval": 2,
-        "num_experts": 0, "num_experts_per_tok": 0, "decoder_sparse_step": 1,
-        "moe_intermediate_size": 16, "shared_expert_intermediate_size": 32,
-        "mlp_only_layers": [], "norm_topk_prob": false, "tie_word_embeddings": true,
-        "max_position_embeddings": 256, "rms_norm_eps": 1e-6, "rope_theta": 10000.0
-    }"#;
-
-    /// Tiny Granite 4.0-H (Mamba-2 + NoPE attention, routed experts plus a
-    /// shared MLP): all of its recurrent state is in the caller's cache.
-    const TINY_GRANITE_HYBRID: &str = r#"{
-        "model_type": "granitemoehybrid",
-        "vocab_size": 64, "hidden_size": 32, "intermediate_size": 16,
-        "num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2,
-        "layer_types": ["mamba", "attention", "mamba", "mamba"],
-        "position_embedding_type": "nope",
-        "num_local_experts": 4, "num_experts_per_tok": 2, "shared_intermediate_size": 24,
-        "mamba_n_heads": 8, "mamba_d_state": 8, "mamba_chunk_size": 4,
-        "embedding_multiplier": 12.0, "residual_multiplier": 0.22,
-        "logits_scaling": 6.0, "attention_multiplier": 0.125,
-        "tie_word_embeddings": true,
-        "max_position_embeddings": 256, "rms_norm_eps": 1e-5
-    }"#;
-
-    /// Continuous batching on a hybrid model gives each request exactly what
-    /// it gets alone. Every slot carries its own recurrent state, so four
-    /// requests through two slots, decoded in alternation and then reusing
-    /// the rows, must match their single-request greedy replies token for
-    /// token. Without per-slot state the recurrent layers ran stateless, and
-    /// the slots shared Qwen 3.5's decode state.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn continuous_batching_on_hybrid_models_matches_single_requests() {
-        type Load = fn() -> anyhow::Result<DynamicModel>;
-        let models: [(&str, Load); 3] = [
-            ("qwen3_next", || {
-                Ok(DynamicModel::from_config(TINY_QWEN3_NEXT)?)
-            }),
-            ("nemotron_h", || {
-                Ok(DynamicModel::NemotronH(NemotronHForCausalLM::new(
-                    tiny_nemotron_h_config(),
-                )?))
-            }),
-            ("granitemoehybrid", || {
-                Ok(DynamicModel::from_config(TINY_GRANITE_HYBRID)?)
-            }),
-        ];
-        let prompts: [&[u32]; 4] = [&[1, 2, 3, 1], &[2, 3], &[3, 1, 2, 2, 1], &[1, 1, 1]];
-        for (name, load) in models {
-            let engine = InferenceEngine::new_with_backend(
-                load,
-                test_tokenizer(),
-                name.into(),
-                std::env::temp_dir().as_path(),
-                64,
-                false,
-                1024,
-            )
-            .unwrap();
-            // Each token's log-probability as well: a tiny random model
-            // can repeat one token whatever its state, but not with the same
-            // probabilities.
-            let params = SamplingParams {
-                logprobs_top_n: Some(0),
-                ..greedy(6)
-            };
-            let mut expected = Vec::new();
-            for prompt in prompts {
-                let (tokens, logprobs, ..) = engine.generate(prompt, params.clone()).await.unwrap();
-                let logprobs: Vec<f32> = logprobs.unwrap().iter().map(|e| e.logprob).collect();
-                expected.push((tokens, logprobs));
-            }
-            engine
-                .enable_continuous_batching_auto(crate::continuous_batch::BatcherConfig {
-                    max_slots: 2,
-                    ..Default::default()
-                })
-                .unwrap();
-            for round in 0..2 {
-                let streams: Vec<_> = prompts
-                    .iter()
-                    .map(|prompt| engine.generate_batched(prompt, params.clone()).unwrap())
-                    .collect();
-                for ((stream, (want, want_logprobs)), prompt) in
-                    streams.into_iter().zip(&expected).zip(prompts)
-                {
-                    let (got, got_logprobs) = collect_stream_with_logprobs(stream).await;
-                    assert_eq!(
-                        &got, want,
-                        "{name}, round {round}: batched reply to {prompt:?}"
-                    );
-                    for (step, (g, w)) in got_logprobs.iter().zip(want_logprobs).enumerate() {
-                        assert!(
-                            (g - w).abs() < 1e-4,
-                            "{name}, round {round}: reply to {prompt:?}, token {step} has \
-                             log-probability {g} batched and {w} alone"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    async fn collect_stream_with_logprobs(
-        mut rx: tokio::sync::mpsc::Receiver<TokenEvent>,
-    ) -> (Vec<u32>, Vec<f32>) {
-        let (mut tokens, mut logprobs) = (Vec::new(), Vec::new());
-        while let Some(event) = rx.recv().await {
-            match event {
-                TokenEvent::Token { id, logprob } => {
-                    tokens.push(id);
-                    logprobs.push(logprob.expect("requested logprobs").logprob);
-                }
-                TokenEvent::Done { .. } => return (tokens, logprobs),
-                TokenEvent::PromptLogprobs(_) => {}
-                TokenEvent::Error(e) => panic!("stream failed: {e}"),
-            }
-        }
-        panic!("stream closed without Done");
-    }
-
-    /// A request's `logit_bias` reaches the generation config the sampler is
-    /// built from, and a bias outside OpenAI's [-100, 100] is refused.
-    #[test]
-    fn logit_bias_reaches_the_sampler_and_is_range_checked() {
-        let params = SamplingParams {
-            logit_bias: vec![(5, -100.0), (9, 3.5)],
-            ..greedy(8)
-        };
-        let config = build_generation_config_from_parts(&[2], 64, &params);
-        assert_eq!(config.logit_bias, vec![(5, -100.0), (9, 3.5)]);
-        assert_eq!(config.sampling_params().logit_bias, config.logit_bias);
-        assert!(InferenceEngine::validate_params(&params, 64).is_ok());
-
-        let too_big = SamplingParams {
-            logit_bias: vec![(5, 101.0)],
-            ..greedy(8)
-        };
-        assert!(InferenceEngine::validate_params(&too_big, 64).is_err());
-        let not_finite = SamplingParams {
-            logit_bias: vec![(5, f32::NAN)],
-            ..greedy(8)
-        };
-        assert!(InferenceEngine::validate_params(&not_finite, 64).is_err());
-    }
-
-    fn greedy(max_tokens: usize) -> SamplingParams {
-        SamplingParams {
-            max_tokens,
-            temperature: 0.0,
-            top_k: None,
-            top_p: None,
-            min_p: None,
-            repetition_penalty: None,
-            frequency_penalty: None,
-            presence_penalty: None,
-            seed: None,
-            extra_stop_token_ids: vec![],
-            stop_sequences: vec![],
-            logprobs_top_n: None,
-            prompt_logprobs_top_n: None,
-            logit_bias: Vec::new(),
-            constraint: None,
-        }
-    }
-
-    async fn collect_stream(mut rx: tokio::sync::mpsc::Receiver<TokenEvent>) -> Vec<u32> {
-        let mut tokens = Vec::new();
-        while let Some(event) = rx.recv().await {
-            match event {
-                TokenEvent::Token { id, .. } => tokens.push(id),
-                TokenEvent::Done { .. } => return tokens,
-                TokenEvent::PromptLogprobs(_) => {}
-                TokenEvent::Error(e) => panic!("stream failed: {e}"),
-            }
-        }
-        panic!("stream closed without Done");
-    }
-
-    /// Requests arrive on whatever thread the runtime picks, many at once and
-    /// after idle gaps, and every one of them must see the same model. On
-    /// tokio's blocking pool the second concurrent request evaluated the
-    /// prefix-cache snapshot the first had made on another thread and failed
-    /// with "There is no Stream(gpu, N) in current thread".
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn requests_from_every_thread_share_one_model() {
-        let engine = Arc::new(
-            InferenceEngine::new_with_backend(
-                || {
-                    Ok(DynamicModel::Llama(LlamaForCausalLM::new(
-                        tiny_llama_config(),
-                    )?))
-                },
-                test_tokenizer(),
-                "tiny-llama".into(),
-                std::env::temp_dir().as_path(),
-                64,
-                false,
-                1024,
-            )
-            .unwrap(),
-        );
-        let prompt = [1u32, 2, 3, 1, 2];
-        let (expected, ..) = engine.generate(&prompt, greedy(6)).await.unwrap();
-
-        let mut tasks = Vec::new();
-        for i in 0..8 {
-            let engine = Arc::clone(&engine);
-            tasks.push(tokio::spawn(async move {
-                if i % 2 == 0 {
-                    engine.generate(&prompt, greedy(6)).await.unwrap().0
-                } else {
-                    collect_stream(engine.generate_streaming(&prompt, greedy(6))).await
-                }
-            }));
-        }
-        for task in tasks {
-            assert_eq!(task.await.unwrap(), expected);
-        }
-        let embeddings = engine
-            .embed(&[vec![1, 2]], pmetal_models::pooling::PoolingMode::Mean)
-            .await
-            .unwrap();
-        assert_eq!(embeddings[0].len(), 32);
-    }
-
-    fn test_tokenizer() -> pmetal_data::Tokenizer {
-        let model = WordLevel::builder()
-            .vocab(
-                [
-                    ("<unk>".to_string(), 0),
-                    ("alpha".to_string(), 1),
-                    ("beta".to_string(), 2),
-                    ("gamma".to_string(), 3),
-                ]
-                .into_iter()
-                .collect(),
-            )
-            .unk_token("<unk>".to_string())
-            .build()
-            .expect("wordlevel");
-        let mut tokenizer = tokenizers::Tokenizer::new(model);
-        tokenizer.with_pre_tokenizer(Some(Whitespace));
-        let json = tokenizer.to_string(false).expect("serialize tokenizer");
-        pmetal_data::Tokenizer::from_bytes(json.as_bytes()).expect("wrapper tokenizer")
-    }
-
-    #[test]
-    fn detect_stop_sequence_suffix_matches_multi_token_tail() {
-        let tokenizer = test_tokenizer();
-        let generated = vec![1, 2, 3];
-
-        let stripped =
-            detect_stop_sequence_suffix(&tokenizer, &generated, &["beta gamma".to_string()]);
-
-        assert_eq!(stripped, Some(2));
-    }
-
-    /// A tokenizer whose tokens are pieces of words and whose decoding
-    /// joins them with nothing between, as a byte-level BPE's does.
-    fn subword_tokenizer() -> pmetal_data::Tokenizer {
-        let model = WordLevel::builder()
-            .vocab(
-                [
-                    ("<unk>".to_string(), 0),
-                    ("so".to_string(), 1),
-                    (" E".to_string(), 2),
-                    ("ND".to_string(), 3),
-                    (" END".to_string(), 4),
-                    ("ne".to_string(), 5),
-                ]
-                .into_iter()
-                .collect(),
-            )
-            .unk_token("<unk>".to_string())
-            .build()
-            .expect("wordlevel");
-        let mut tokenizer = tokenizers::Tokenizer::new(model);
-        tokenizer.with_decoder(Some(tokenizers::decoders::fuse::Fuse::new()));
-        let json = tokenizer.to_string(false).expect("serialize tokenizer");
-        pmetal_data::Tokenizer::from_bytes(json.as_bytes()).expect("wrapper tokenizer")
-    }
-
-    /// A stop sequence that starts in the middle of a token is still a stop:
-    /// `END` arriving as ` E` then `ND` used to match nothing (no run of
-    /// whole tokens decodes to exactly `END`) and the generation went on.
-    #[test]
-    fn detect_stop_sequence_suffix_matches_a_sequence_that_starts_mid_token() {
-        let tokenizer = subword_tokenizer();
-        let stop = ["END".to_string()];
-        assert_eq!(
-            detect_stop_sequence_suffix(&tokenizer, &[1, 2, 3], &stop),
-            Some(2)
-        );
-        // A token that holds the whole of it, space included.
-        assert_eq!(
-            detect_stop_sequence_suffix(&tokenizer, &[1, 5, 4], &stop),
-            Some(1)
-        );
-        // Not there yet, or already past.
-        assert_eq!(
-            detect_stop_sequence_suffix(&tokenizer, &[1, 2], &stop),
-            None
-        );
-        assert_eq!(
-            detect_stop_sequence_suffix(&tokenizer, &[1, 2, 3, 5], &stop),
-            None
-        );
-    }
-
-    /// Only the tail is decoded, so a long generation is not decoded in
-    /// full at every token, and a stop sequence at its end is still found.
-    #[test]
-    fn detect_stop_sequence_suffix_finds_a_match_at_the_end_of_a_long_generation() {
-        let tokenizer = subword_tokenizer();
-        let mut generated = [1u32, 5].repeat(5000);
-        generated.extend([2, 3]);
-        assert_eq!(
-            detect_stop_sequence_suffix(&tokenizer, &generated, &["END".to_string()]),
-            Some(2)
-        );
-    }
-
-    #[test]
-    fn detect_stop_sequence_suffix_prefers_longest_match() {
-        let tokenizer = test_tokenizer();
-        let generated = vec![1, 2, 3];
-
-        let stripped = detect_stop_sequence_suffix(
-            &tokenizer,
-            &generated,
-            &["gamma".to_string(), "beta gamma".to_string()],
-        );
-
-        assert_eq!(stripped, Some(2));
-    }
-}
+mod tests;

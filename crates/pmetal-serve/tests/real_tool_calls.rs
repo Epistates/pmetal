@@ -64,11 +64,9 @@ async fn json_ok(router: &Router, path: &str, body: Value) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires PMETAL_TOOL_MODEL_DIR"]
 async fn a_real_model_calls_a_tool_through_every_endpoint() {
-    let Some(router) = router() else {
-        eprintln!("PMETAL_TOOL_MODEL_DIR not set; skipping");
-        return;
-    };
+    let router = router().expect("PMETAL_TOOL_MODEL_DIR must be set");
     let question = "What is the weather in Paris right now? Use the tool.";
 
     // Chat completions.

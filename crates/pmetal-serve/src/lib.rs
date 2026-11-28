@@ -1,7 +1,9 @@
-//! OpenAI-compatible inference server for PMetal.
+//! OpenAI, Anthropic, and Ollama-compatible inference server for PMetal.
 //!
-//! Provides a drop-in local inference backend compatible with the OpenAI API
-//! and the Anthropic Messages API.
+//! Provides a drop-in local inference backend compatible with the OpenAI API,
+//! the Anthropic Messages API, and the native Ollama API, plus hot-swappable
+//! multi-LoRA adapters and multi-Mac cluster introspection / disaggregated
+//! prefill streaming.
 //!
 //! # Supported Endpoints
 //!
@@ -13,16 +15,25 @@
 //! - `POST /v1/embeddings` — embeddings
 //! - `POST /v1/messages` — Anthropic-compatible message generation
 //! - `POST /v1/messages/count_tokens` — the input tokens a messages request would use
-//! - `GET /v1/models` — list loaded models
-//! - `GET /v1/metrics` — rolling serving metrics (tok/s, latencies, request counts)
-//! - `GET /metrics` — the same and more as Prometheus / OpenMetrics text (see [`telemetry`])
+//! - `POST /v1/audio/speech` — text-to-speech synthesis
+//! - `POST /v1/audio/transcriptions` — speech-to-text transcription
+//! - `GET /v1/models`, `GET /v1/models/{id}` — list and inspect loaded models & adapters
+//! - `GET /v1/adapters`, `POST /v1/adapters`, `DELETE /v1/adapters/{name}` — live multi-LoRA adapter management
+//! - `GET /api/*` & `/ollama/api/*` (`version`, `tags`, `ps`, `show`, `chat`, `generate`) — Ollama-compatible API
+//! - `GET /v1/cluster/rdma`, `POST /v1/cluster/previews`, `GET /v1/cluster/incompatible-peers`,
+//!   `GET /v1/cluster/election` — cluster RDMA & placement introspection (`distributed` feature)
+//! - `GET /v1/metrics` — rolling serving metrics (tok/s, latencies, memory, prefix cache, batcher, adapters)
+//! - `GET /metrics` — Prometheus / OpenMetrics text exposition (see [`telemetry`])
 //! - `GET /health` — liveness check
 //!
 //! A decision model (a Clef release) is served by its own router instead, with
 //! `POST /v1/systemone`, `GET /v1/models` and `GET /health`; see [`decision`].
 
+pub mod adapters;
 pub mod anthropic;
 pub mod assemble;
+#[cfg(feature = "distributed")]
+pub mod cluster;
 pub mod continuous_batch;
 pub mod continuous_driver;
 pub mod continuous_pump;
@@ -33,6 +44,7 @@ pub mod extract;
 pub(crate) mod generate;
 pub mod media;
 pub mod models;
+pub mod ollama;
 pub mod request;
 pub mod responses;
 pub mod routes;
@@ -47,6 +59,10 @@ pub mod transcription;
 pub mod types;
 pub mod vocab;
 
+pub use adapters::{
+    AdapterInfo, AdapterRegistry, LoadedAdapterMeta, ModelResolution, RegisterAdapterRequest,
+    ResolvedModel,
+};
 pub use continuous_batch::{
     BatcherConfig, ContinuousBatcher, EnqueueError, FinishReason, PrefillChunk, SlotId, SlotParams,
     SlotState, Step,

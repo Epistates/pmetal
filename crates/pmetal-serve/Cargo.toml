@@ -13,7 +13,10 @@ keywords = ["llm", "inference", "openai", "server", "apple-silicon"]
 categories = ["web-programming::http-server", "science"]
 
 [features]
-default = []
+default = ["distributed"]
+# Cluster RDMA probing, placement previews, version-mismatch diagnostics, and
+# disaggregated prefill/decode KV streaming.
+distributed = ["dep:pmetal-distributed"]
 # Word timings for Japanese and Korean (pmetal-speech's features of the same
 # names, which embed a dictionary each).
 japanese-word-timings = ["pmetal-speech/japanese-word-timings"]
@@ -26,6 +29,7 @@ pmetal-cache = { workspace = true }
 pmetal-runtime = { workspace = true }
 pmetal-speech = { workspace = true }
 pmetal-vocoder = { workspace = true }
+pmetal-distributed = { workspace = true, optional = true }
 tokenizers = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
@@ -43,6 +47,7 @@ futures = { workspace = true }
 base64 = { workspace = true }
 prometheus-client = { workspace = true }
 image = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 # Fail every test at the bridge op that throws (pmetal-runtime `strict-errors`).

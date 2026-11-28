@@ -268,6 +268,13 @@ impl ErrorInfo {
         })
     }
 
+    /// The Ollama error object (`{"error": "..."}`).
+    pub fn ollama_body(&self) -> serde_json::Value {
+        serde_json::json!({
+            "error": self.message
+        })
+    }
+
     /// The error of a failure the framework reported before a handler ran
     /// (a body past the size limit, an unknown route).
     pub fn from_status(status: StatusCode) -> Self {

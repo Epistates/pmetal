@@ -138,6 +138,7 @@ struct Snapshot {
     capacity: usize,
     batching_slots: usize,
     batching_queued: usize,
+    batching_max_slots: usize,
     prefix_entries: usize,
     prefix_bytes: usize,
     prefix_hits: u64,
@@ -153,6 +154,7 @@ impl Snapshot {
     fn read(engine: Option<&InferenceEngine>, permits_in_use: usize, capacity: usize) -> Self {
         let (batching_slots, batching_queued) =
             engine.map_or((0, 0), InferenceEngine::continuous_batching_depth);
+        let batching_max_slots = engine.map_or(0, InferenceEngine::continuous_batching_capacity);
         let (prefix_entries, prefix_bytes, prefix_hits, prefix_misses, _) =
             engine.map_or((0, 0, 0, 0, 0.0), InferenceEngine::prefix_cache_stats);
         Self {
@@ -161,6 +163,7 @@ impl Snapshot {
             capacity,
             batching_slots,
             batching_queued,
+            batching_max_slots,
             prefix_entries,
             prefix_bytes,
             prefix_hits,
@@ -190,6 +193,7 @@ pub struct Telemetry {
     capacity: Gauge,
     batching_slots: Gauge,
     batching_queued: Gauge,
+    batching_max_slots: Gauge,
     prefix_entries: Gauge,
     prefix_bytes: Gauge,
     prefix_hits: Counter,
@@ -218,7 +222,7 @@ impl Telemetry {
         let spec_accepted = Counter::default();
         let gauge = Gauge::default;
         let (running, queued, capacity) = (gauge(), gauge(), gauge());
-        let (batching_slots, batching_queued) = (gauge(), gauge());
+        let (batching_slots, batching_queued, batching_max_slots) = (gauge(), gauge(), gauge());
         let (prefix_entries, prefix_bytes) = (gauge(), gauge());
         let (prefix_hits, prefix_misses) = (Counter::default(), Counter::default());
         let (memory_active, memory_peak, memory_cache) = (gauge(), gauge(), gauge());
@@ -299,6 +303,11 @@ impl Telemetry {
             batching_queued.clone(),
         );
         registry.register(
+            "pmetal_continuous_batching_max_slots",
+            "Configured maximum concurrent slots for continuous batching",
+            batching_max_slots.clone(),
+        );
+        registry.register(
             "pmetal_prefix_cache_entries",
             "Prompt prefixes held in the prefix cache",
             prefix_entries.clone(),
@@ -374,6 +383,7 @@ impl Telemetry {
             capacity,
             batching_slots,
             batching_queued,
+            batching_max_slots,
             prefix_entries,
             prefix_bytes,
             prefix_hits,
@@ -456,6 +466,7 @@ impl Telemetry {
         gauge(&self.capacity, s.capacity);
         gauge(&self.batching_slots, s.batching_slots);
         gauge(&self.batching_queued, s.batching_queued);
+        gauge(&self.batching_max_slots, s.batching_max_slots);
         gauge(&self.prefix_entries, s.prefix_entries);
         gauge(&self.prefix_bytes, s.prefix_bytes);
         gauge(&self.memory_active, s.memory_active);
@@ -532,6 +543,15 @@ fn route_label(request: &Request) -> String {
         .map_or_else(|| "unmatched".to_string(), |p| p.as_str().to_string())
 }
 
+/// RAII guard for `http_in_flight` so cancelled futures never leak the gauge.
+struct InFlightGuard<'a>(&'a prometheus_client::metrics::gauge::Gauge);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.dec();
+    }
+}
+
 /// Middleware counting every request: by route, method and status, with its
 /// latency, and while it is in flight.
 pub(crate) async fn track_http(
@@ -543,8 +563,8 @@ pub(crate) async fn track_http(
     let method = request.method().as_str().to_string();
     let started = Instant::now();
     state.telemetry.http_in_flight.inc();
+    let _guard = InFlightGuard(&state.telemetry.http_in_flight);
     let response = next.run(request).await;
-    state.telemetry.http_in_flight.dec();
     state.telemetry.record_http(
         &route,
         &method,

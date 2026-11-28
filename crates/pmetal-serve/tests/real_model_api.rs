@@ -74,11 +74,9 @@ fn weather_tool() -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires PMETAL_QWEN3_DIR"]
 async fn structured_output_on_a_real_model() {
-    let Some(dir) = model_dir() else {
-        eprintln!("PMETAL_QWEN3_DIR not set; skipping");
-        return;
-    };
+    let dir = model_dir().expect("PMETAL_QWEN3_DIR must be set");
     let router = router(&dir);
     let schema = json!({
         "type": "object",
@@ -140,11 +138,9 @@ async fn structured_output_on_a_real_model() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires PMETAL_QWEN3_DIR"]
 async fn tool_calls_on_a_real_model() {
-    let Some(dir) = model_dir() else {
-        eprintln!("PMETAL_QWEN3_DIR not set; skipping");
-        return;
-    };
+    let dir = model_dir().expect("PMETAL_QWEN3_DIR must be set");
     let router = router(&dir);
     let messages = json!([{"role": "user", "content": "What is the weather in Paris?"}]);
     for choice in [
@@ -208,11 +204,9 @@ async fn tool_calls_on_a_real_model() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires PMETAL_QWEN3_DIR"]
 async fn a_stop_sequence_cuts_a_real_reply() {
-    let Some(dir) = model_dir() else {
-        eprintln!("PMETAL_QWEN3_DIR not set; skipping");
-        return;
-    };
+    let dir = model_dir().expect("PMETAL_QWEN3_DIR must be set");
     let router = router(&dir);
     let body = |extra: Value| {
         let mut body = json!({
@@ -244,11 +238,9 @@ async fn a_stop_sequence_cuts_a_real_reply() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires PMETAL_QWEN3_DIR"]
 async fn what_a_grammar_costs() {
-    let Some(dir) = model_dir() else {
-        eprintln!("PMETAL_QWEN3_DIR not set; skipping");
-        return;
-    };
+    let dir = model_dir().expect("PMETAL_QWEN3_DIR must be set");
     let router = router(&dir);
     let tokens = 160usize;
     let schema = json!({"type": "array", "items": {"type": "integer"}, "minItems": 100});

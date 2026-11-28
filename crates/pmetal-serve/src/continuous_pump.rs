@@ -213,6 +213,11 @@ impl ContinuousPump {
         self.state.has_fused_cache()
     }
 
+    /// Configured maximum number of concurrent batching slots.
+    pub fn max_slots(&self) -> usize {
+        self.batcher.config().max_slots
+    }
+
     /// Enqueue a new request. Returns its `SlotId` plus a receiver that
     /// will emit one `TokenEvent::Token` per generated token, followed
     /// by exactly one `TokenEvent::Done` (or `TokenEvent::Error`).
