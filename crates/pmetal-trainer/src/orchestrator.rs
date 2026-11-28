@@ -556,11 +556,17 @@ pub async fn run_training(
     // keeps the record of the run it continues.
     let record_dir = Path::new(&output_dir);
     if !(config.resume && TrainingInfo::read(record_dir).is_some()) {
-        let method = match (config.qlora.is_some(), config.lora.use_dora) {
-            (false, false) => "lora",
-            (true, false) => "qlora",
-            (false, true) => "dora",
-            (true, true) => "qdora",
+        let method = if config.dispatch.ane {
+            "ane"
+        } else if config.full.is_some() {
+            "full"
+        } else {
+            match (config.qlora.is_some(), config.lora.use_dora) {
+                (false, false) => "lora",
+                (true, false) => "qlora",
+                (false, true) => "dora",
+                (true, true) => "qdora",
+            }
         };
         TrainingInfo {
             base_model_path: Some(model_path.display().to_string()),
@@ -716,11 +722,12 @@ pub async fn run_training(
         }
     }
 
-    // Load evaluation dataset if provided
+    // Load evaluation dataset if provided (supports local paths & HF dataset IDs)
     let eval_dataset = if let Some(ref eval_path) = config.eval_dataset {
         tracing::info!("Loading evaluation dataset: {}", eval_path);
+        let resolved_eval = resolve_dataset_path(eval_path).await?;
         let ds = TrainingDataset::from_jsonl_tokenized(
-            eval_path,
+            &resolved_eval,
             &tokenizer,
             DatasetFormat::Auto,
             full_config.training.max_seq_len,
@@ -811,7 +818,7 @@ pub async fn run_training(
         // Create the metrics callback NOW (after ANE attempt).
         // This truncates the file — safe because ANE either succeeded
         // (and we returned early) or failed (and its partial metrics are stale).
-        let mut callback = MetricsJsonCallback::new(path)?
+        let callback = MetricsJsonCallback::new(path)?
                 .with_run_name(format!(
                     "{}-{}",
                     full_config.model.model_id.replace('/', "-"),
@@ -828,7 +835,6 @@ pub async fn run_training(
                     "gradient_checkpointing": config.dispatch.gradient_checkpointing,
                     "quantization": format!("{:?}", config.qlora.as_ref().map(|q| q.scheme).unwrap_or_default()),
                 }));
-        callback.on_train_start();
         Some(Box::new(callback) as Box<dyn TrainingCallback>)
     } else {
         None
@@ -1491,10 +1497,15 @@ async fn attempt_ane_training(
     let log_every = 1;
     let save_every = full_config.training.save_steps;
 
+    let effective_max_steps = full_config
+        .training
+        .max_steps
+        .map(|m| m.min(total_batches))
+        .unwrap_or(total_batches);
     let loop_config = AneTrainingLoopConfig {
         trainer: trainer_config,
         num_batches: total_batches,
-        max_steps: total_batches,
+        max_steps: effective_max_steps,
         log_every,
         save_every,
         output_dir: PathBuf::from(output_dir),
@@ -1545,8 +1556,9 @@ async fn attempt_ane_training(
     }
 
     // Wire user-provided callbacks (cancel, GUI metrics) into the ANE loop.
-    // These are consumed here — if ANE fails, the fallback path creates fresh
-    // callbacks or the orchestrator returns early.
+    // Remember how many metrics callbacks precede them so we can hand the user
+    // callbacks back intact if ANE training fails and falls back to GPU.
+    let metrics_cb_count = training_loop.callback_count();
     if let Some(cbs) = extra_callbacks.take() {
         for cb in cbs {
             training_loop.add_callback(cb);
@@ -1559,20 +1571,24 @@ async fn attempt_ane_training(
     emit_phase(phase_cb, TrainingPhase::Training);
     tokio::task::yield_now().await;
 
-    let mut final_loss = 0.0f64;
-    let mut total_tokens_processed = 0usize;
-    for epoch in 0..num_epochs {
-        tracing::info!(epoch = epoch + 1, total = num_epochs, "Starting epoch");
-        let state = training_loop.train(&batches)?;
-        final_loss = state.loss;
-        total_tokens_processed += state.tokens_processed;
-        tracing::info!(
-            loss = format!("{:.4}", state.loss),
-            tokens = state.tokens_processed,
-            tok_per_sec = format!("{:.1}", state.tokens_per_sec()),
-            "Epoch complete"
-        );
-    }
+    let state = match training_loop.train_epochs(&batches, num_epochs) {
+        Ok(state) => state,
+        Err(err) => {
+            let mut drained = training_loop.take_callbacks();
+            if drained.len() > metrics_cb_count {
+                *extra_callbacks = Some(drained.split_off(metrics_cb_count));
+            }
+            return Err(err.into());
+        }
+    };
+    let final_loss = state.loss;
+    let total_tokens_processed = state.tokens_processed;
+    tracing::info!(
+        loss = format!("{:.4}", state.loss),
+        tokens = state.tokens_processed,
+        tok_per_sec = format!("{:.1}", state.tokens_per_sec()),
+        "ANE epochs complete"
+    );
 
     tracing::info!("ANE training complete");
 

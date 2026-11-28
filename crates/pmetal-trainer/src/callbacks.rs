@@ -393,6 +393,22 @@ impl TrainingCallback for TensorBoardCallback {
             let _ = self.writer.flush();
         }
     }
+
+    fn on_step_end_with_metrics(&mut self, metrics: &StepMetrics) {
+        let mut scalars = vec![
+            ("train/loss", metrics.loss as f32),
+            ("train/lr", metrics.lr as f32),
+            ("train/tok_sec", metrics.tok_sec as f32),
+            ("train/epoch", metrics.epoch as f32),
+        ];
+        if let Some(grad_norm) = metrics.grad_norm {
+            scalars.push(("train/grad_norm", grad_norm as f32));
+        }
+        let _ = self.writer.add_scalars(&scalars, metrics.step as i64);
+        if metrics.step % 50 == 0 {
+            let _ = self.writer.flush();
+        }
+    }
 }
 
 /// Composite callback that forwards events to multiple callbacks.

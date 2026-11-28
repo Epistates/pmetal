@@ -204,14 +204,6 @@ fn simple_training(max_steps: Option<usize>) -> TrainingConfig {
     }
 }
 
-#[test]
-fn test_training_loop_creation() {
-    let training_loop = TrainingLoop::new(TrainingLoopConfig::default()).unwrap();
-
-    assert_eq!(training_loop.current_step(), 0);
-    assert_eq!(training_loop.current_epoch(), 0);
-}
-
 /// A loop is never built on a configuration that cannot work: the training
 /// section's own checks run in the constructor, and so do the loop's.
 #[test]

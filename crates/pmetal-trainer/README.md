@@ -267,6 +267,8 @@ fn score(model: DynamicModel, tokenizer: &Tokenizer, data: &TaskData) -> Result<
 | Module | Description |
 |--------|-------------|
 | `training_loop` | Main training orchestration |
+| `full_finetune` | Full-parameter fine-tuning save/load and weight plans |
+| `streamed_lora` | Layer-streamed LoRA memory budgeting, boundary checkpoints, and exact VJP |
 | `sft` | Supervised fine-tuning trainer |
 | `preference` | DPO, Robust DPO, IPO, hinge, SimPO, ORPO (`PreferenceTrainer`) and KTO (`KtoTrainer`) |
 | `grpo` | Group Relative Policy Optimization |
@@ -275,10 +277,12 @@ fn score(model: DynamicModel, tokenizer: &Tokenizer, data: &TaskData) -> Result<
 | `rlkd` | Reinforcement Learning with Knowledge Distillation |
 | `embedding_trainer` | Sentence-transformer fine-tuning |
 | `contrastive_loss` | InfoNCE, Triplet, CoSENT loss functions |
+| `eval` | Perplexity and benchmark harnesses (GSM8K, MMLU, ARC, HellaSwag, IFEval) |
 | `orchestrator` | `run_training`, the one pipeline behind the CLI, TUI, GUI, MCP server and Python bindings |
 | `pretrain` | Full-parameter pretraining |
 | `dflash_training`, `mtp_training` | Draft-model training for speculative decoding |
 | `diffusion_gemma_train` | DiffusionGemma objective and trainer |
+| `logprob_utils`, `step_check` | Selective f32 log-softmax helpers and NaN/Inf step guards |
 | `rollout`, `reward_model`, `ane_reward` | Batched completion sampling for RL and distillation; reward-model scoring, pipelined with the next step |
 | `tensorboard` | TensorBoard event files for scalar metrics (always built) |
 | `optimizer` | AdamW, SGD with momentum, Lion, Adafactor, Muon, schedule-free AdamW and 8-bit AdamW, in parameter groups |

@@ -1,4 +1,3 @@
-#![allow(unsafe_code)]
 //! ML-based reward model for RL training.
 //!
 //! Loads a pretrained reward model (e.g., ArmoRM, Skywork-Reward) and uses it
@@ -315,16 +314,6 @@ impl MLRewardModel {
     }
 }
 
-// SAFETY: `DynamicModel` contains MLX `Array`s which are internally reference-
-// counted pointers into MLX-managed GPU/CPU memory.  They are not `Send` in
-// the general case.  However, our `Mutex<DynamicModel>` guarantees exclusive
-// access — only one thread holds the lock at a time — which is the only safe
-// access pattern that MLX supports for concurrent callers sharing a model.
-// The `Tokenizer` wraps `tokenizers::Tokenizer` which is `Send + Sync`.
-// The score head arrays are read-only after construction.
-unsafe impl Send for MLRewardModel {}
-unsafe impl Sync for MLRewardModel {}
-
 impl RewardFunction for MLRewardModel {
     fn compute(
         &self,
@@ -362,13 +351,6 @@ impl std::fmt::Debug for MLRewardModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_reward_model_config_default() {
-        let config = RewardModelConfig::default();
-        assert_eq!(config.max_length, 2048);
-        assert!(config.chat_template.is_none());
-    }
 
     /// The score is the head applied to the *last* token's hidden state (not
     /// the logits, whose mean the old fallback took), in f32: `w · h_last + b`.

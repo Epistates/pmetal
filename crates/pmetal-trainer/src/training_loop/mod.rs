@@ -253,6 +253,9 @@ pub struct TrainingLoop {
     pub(crate) adaptive_lr: Option<crate::adaptive_lr::AdaptiveLrController>,
     /// Adaptive-adjusted LR for the next step (set by `apply_adaptive_lr`).
     pub(crate) adaptive_lr_override: Option<f32>,
+    /// Whether the most recent `apply_adaptive_lr` call set a new best EMA loss
+    /// and warrants snapshotting best weights.
+    pub(crate) best_snapshot_due: bool,
     /// In-memory snapshot of the best LoRA weights for rollback.
     /// LoRA params are typically a few MB, so this is cheap to hold in memory.
     pub(crate) best_lora_snapshot: Option<FlattenedModuleParam>,
@@ -300,6 +303,7 @@ impl TrainingLoop {
             callbacks: Vec::new(),
             adaptive_lr: None,
             adaptive_lr_override: None,
+            best_snapshot_due: false,
             best_lora_snapshot: None,
             snapshot_persist_dir: None,
             #[cfg(feature = "distributed")]
@@ -601,6 +605,7 @@ impl TrainingLoop {
     pub fn apply_adaptive_lr(&mut self, loss: f64) -> AdaptiveAction {
         let scheduled = self.get_scheduled_lr() as f64;
         let step = self.step;
+        self.best_snapshot_due = false;
         if let Some(ref mut ctrl) = self.adaptive_lr {
             let (adjusted, event) = ctrl.step(step, loss, scheduled);
             self.adaptive_lr_override = Some(adjusted as f32);
@@ -613,6 +618,10 @@ impl TrainingLoop {
                 crate::adaptive_lr::LrEvent::ControlStop => AdaptiveAction::GracefulStop,
                 _ => AdaptiveAction::Continue,
             };
+
+            if action == AdaptiveAction::Continue {
+                self.best_snapshot_due = ctrl.should_snapshot_best(step);
+            }
 
             // Log non-scheduled events
             if !matches!(event, crate::adaptive_lr::LrEvent::Scheduled) {
@@ -678,13 +687,7 @@ impl TrainingLoop {
 
     /// Check if the adaptive LR controller recommends snapshotting (new best EMA loss).
     pub fn should_snapshot_best(&self) -> bool {
-        if let Some(ref ctrl) = self.adaptive_lr {
-            // The controller's should_snapshot_best was already called in apply_adaptive_lr,
-            // so we check if the current EMA is the best we've seen
-            ctrl.best_ema_step() == self.step
-        } else {
-            false
-        }
+        self.best_snapshot_due
     }
 
     /// Whether this rank should perform checkpoint writes.
@@ -794,9 +797,15 @@ impl TrainingLoop {
             .try_next_batch()
             .map_err(|e| SftError::Mlx(Exception::custom(e.to_string())))?
         {
-            let logits = model
-                .forward(&batch.input_ids, None)
-                .map_err(|e| SftError::Mlx(Exception::custom(e.to_string())))?;
+            let logits = if let Some(ref pv) = batch.pixel_values {
+                model
+                    .forward_with_images(&batch.input_ids, None, Some(pv))
+                    .map_err(|e| SftError::Mlx(Exception::custom(e.to_string())))?
+            } else {
+                model
+                    .forward(&batch.input_ids, None)
+                    .map_err(|e| SftError::Mlx(Exception::custom(e.to_string())))?
+            };
 
             let loss = pmetal_runtime::training::causal_lm_loss(
                 &logits,
@@ -972,30 +981,6 @@ impl TrainingLoop {
         Ok(step_dir)
     }
 
-    /// Poll the pending checkpoint background thread.
-    ///
-    /// If the previous checkpoint I/O has completed, this checks for errors and
-    /// logs a warning if the write failed. Must be called before spawning a new
-    /// checkpoint thread to avoid unbounded handle accumulation.
-    fn poll_pending_checkpoint(&mut self) {
-        if let Some(handle) = self.pending_checkpoint.take() {
-            if handle.is_finished() {
-                match handle.join() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        tracing::warn!("Async checkpoint write failed: {}", e);
-                    }
-                    Err(_) => {
-                        tracing::warn!("Async checkpoint thread panicked");
-                    }
-                }
-            } else {
-                // Still running — put it back so we don't lose the handle
-                self.pending_checkpoint = Some(handle);
-            }
-        }
-    }
-
     /// Spawn checkpoint I/O on a background thread so the training loop is not stalled
     /// by safetensors serialization or metadata JSON writes.
     ///
@@ -1004,7 +989,7 @@ impl TrainingLoop {
     ///    optimizer state) so the background thread only performs I/O.
     /// 2. Converts the `Rc<str>`-keyed map to a `String`-keyed map that is `Send`.
     /// 3. Clones the metadata and extracts the manager state needed on the background thread.
-    /// 4. Polls the previous handle for completion/errors before spawning the new one.
+    /// 4. Joins any still-running previous checkpoint writer so writers never race or detach.
     ///
     /// Failures are logged as warnings rather than propagated, so a transient I/O error
     /// does not abort training.
@@ -1016,8 +1001,9 @@ impl TrainingLoop {
         is_best: bool,
         state: Option<TrainState>,
     ) -> Result<()> {
-        // Poll the previous handle so we surface any errors and free the handle.
-        self.poll_pending_checkpoint();
+        // Wait for any previous background writer before starting a new one so
+        // handles never detach and concurrent writes cannot race on disk.
+        self.finish_pending_checkpoint();
 
         {
             let mut arrays: Vec<&Array> = lora_params.values().collect();

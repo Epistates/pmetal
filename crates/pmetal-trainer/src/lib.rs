@@ -2,8 +2,12 @@
 //!
 //! This crate provides:
 //! - The whole pipeline behind `pmetal train` ([`orchestrator::run_training`])
-//! - Supervised Fine-Tuning (SFT) and LoRA / QLoRA fine-tuning
-//!   ([`TrainingLoop`])
+//! - Supervised Fine-Tuning (SFT), LoRA / QLoRA / DoRA, and full-parameter
+//!   fine-tuning ([`TrainingLoop`], [`full_finetune`])
+//! - Layer-streamed LoRA for training huge models in tight unified memory
+//!   ([`streamed_lora`])
+//! - Apple Neural Engine (ANE) full-parameter training ([`ane_training`],
+//!   feature `ane`) and DiffusionGemma LoRA training ([`diffusion_gemma_train`])
 //! - Full-parameter pretraining ([`pretrain`])
 //! - Offline preference optimization ([`preference`]): DPO, IPO, hinge,
 //!   SimPO and ORPO on preference pairs, and KTO on labelled completions
@@ -13,9 +17,9 @@
 //!   training ([`embedding_trainer`])
 //! - Draft-model training for speculative decoding ([`dflash_training`],
 //!   [`mtp_training`])
-//! - Learning rate schedulers
-//! - Training callbacks
-//! - Parameter grouping for per-layer learning rates
+//! - Benchmark evaluation harnesses ([`eval`])
+//! - Learning rate schedulers, step-health checks ([`step_check`]), callbacks,
+//!   and parameter grouping for per-layer learning rates
 //!
 //! # Separate Embedding Learning Rates
 //!
@@ -61,6 +65,7 @@ pub mod rollout;
 pub mod scheduler;
 pub mod sft;
 pub mod step_check;
+pub mod streamed_lora;
 pub mod tensorboard;
 pub mod training_loop;
 
@@ -107,6 +112,10 @@ pub use preference::{
 pub use rlkd::{RlkdConfig, RlkdStepStats, RlkdTrainer};
 pub use scheduler::*;
 pub use sft::*;
+pub use streamed_lora::{
+    BoundaryCheckpointStore, StreamedLoraConfig, StreamedLoraMemoryEstimate,
+    streamed_lora_linear_vjp,
+};
 pub use training_loop::*;
 
 // Orchestrator re-exports

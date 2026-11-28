@@ -108,7 +108,11 @@ pub fn grpo_loss(
             log_ratio.multiply(mask).sum_axis(-1, true).divide(&lengths)
         }
     };
-    let ratio = log_weights.exp();
+    // Clamp log-ratios before exp() so large off-policy or OOD divergences
+    // never overflow f32 to +inf (where inf * 0 = NaN would poison the step).
+    let exp_lo = Array::from_f32(-20.0);
+    let exp_hi = Array::from_f32(20.0);
+    let ratio = ops::clip(&log_weights, Some(&exp_lo), Some(&exp_hi)).exp();
 
     // [B] -> [B, 1], broadcasting over tokens.
     let adv = advantages.reshape(&[n_seqs, 1]);
@@ -137,7 +141,8 @@ pub fn grpo_loss(
     let (kl, total) = match ref_per_token_logps {
         Some(ref_logps) => {
             let d = ref_logps.subtract(per_token_logps);
-            let k3 = d.exp().subtract(&one).subtract(&d);
+            let d_clamped = ops::clip(&d, Some(&exp_lo), Some(&exp_hi));
+            let k3 = d_clamped.exp().subtract(&one).subtract(&d_clamped);
             let kl = k3.multiply(mask).sum(None).divide(&token_count);
             let total = if config.beta != 0.0 {
                 let penalty = match config.kl_estimator {

@@ -94,7 +94,11 @@ pub fn pretrain_step_batches<M: CausalLm>(
     z_loss_coef: Option<f32>,
     max_grad_norm: Option<f32>,
 ) -> Result<f32, PretrainError> {
-    assert!(!batches.is_empty(), "pretrain_step: empty micro_batches");
+    if batches.is_empty() {
+        return Err(PretrainError::Autograd(
+            "pretrain_step: empty micro_batches".into(),
+        ));
+    }
 
     let mut accumulator = GradAccumulator::default();
     for batch in batches {
@@ -122,18 +126,38 @@ pub fn pretrain_step_batches<M: CausalLm>(
         .finish(max_grad_norm.unwrap_or(0.0))
         .expect("at least one micro-batch was added");
 
+    // Validate loss and gradient norm BEFORE applying optimizer updates so
+    // NaN/Inf batches abort cleanly without poisoning weights or moments.
+    let mut pre_check: Vec<&Array> = vec![&finished.loss];
+    pre_check.extend(finished.grad_norm.iter());
+    transforms::eval(pre_check).map_err(|e| PretrainError::Autograd(e.to_string()))?;
+    let loss_val = finished.loss.item_f32();
+    if !loss_val.is_finite() {
+        return Err(PretrainError::Autograd(format!(
+            "pretrain step produced non-finite loss ({loss_val}); aborting before weight update"
+        )));
+    }
+    if let Some(ref norm) = finished.grad_norm {
+        let norm_val = norm.item_f32();
+        if !norm_val.is_finite() {
+            return Err(PretrainError::Autograd(format!(
+                "pretrain step produced non-finite grad_norm ({norm_val}); aborting before weight update"
+            )));
+        }
+    }
+
     optimizer
         .update(model, finished.grads)
         .map_err(|e| PretrainError::Optimizer(e.to_string()))?;
 
-    // One evaluation: the loss, the norm, every parameter, the optimizer's state.
+    // Materialize updated parameters and optimizer states in one evaluation.
     let params = model.flatten_trainable_params();
-    let mut arrays: Vec<&Array> = vec![&finished.loss];
-    arrays.extend(finished.grad_norm.iter());
+    let mut arrays: Vec<&Array> =
+        Vec::with_capacity(params.len() + optimizer.updatable_states_len());
     arrays.extend(params.values());
     arrays.extend(optimizer.updatable_states());
     transforms::eval(arrays).map_err(|e| PretrainError::Autograd(e.to_string()))?;
-    Ok(finished.loss.item_f32())
+    Ok(loss_val)
 }
 
 /// Compute eval loss over `n_batches` from the eval iterator (forward only,
@@ -224,7 +248,7 @@ where
     E: Iterator<Item = Array>,
 {
     config.validate()?;
-    if config.apply_init && config.n_layers > 0 {
+    if start_step == 0 && config.apply_init && config.n_layers > 0 {
         apply_depth_scaled_init(model, config.n_layers)
             .map_err(|e| PretrainError::Autograd(e.to_string()))?;
         zero_biases(model);
@@ -289,7 +313,7 @@ where
 
         // Logging
         if config.log_every > 0 && (step + 1) % config.log_every == 0 {
-            let elapsed = start.elapsed().as_secs_f64();
+            let elapsed = start.elapsed().as_secs_f64().max(1e-9);
             let tokens_per_batch = micro
                 .first()
                 .map(|b| b.tokens.dim(0) * b.tokens.dim(1))

@@ -45,7 +45,7 @@ use pmetal_core::{ConfigValidator, TrainingConfig};
 use pmetal_lora::TrainableModel;
 use pmetal_runtime::compat::FlattenedModuleParam;
 use pmetal_runtime::compat::{
-    Array, Exception,
+    Array, Exception, ModuleParametersExt as _,
     module::{Module, ModuleParameters},
     nn, ops,
     optimizers::Optimizer,
@@ -699,7 +699,7 @@ impl GrpoTrainer {
     where
         M: TrainableModel,
         R: ModuleParameters + Module<Array, Error = Exception, Output = Array>,
-        O: Optimizer,
+        O: Optimizer + pmetal_runtime::compat::optimizers::Updatable,
     {
         self.train_step_inner(policy_model, ref_model, groups, optimizer, set_lr, None)
     }
@@ -718,7 +718,7 @@ impl GrpoTrainer {
     where
         M: TrainableModel,
         R: ModuleParameters + Module<Array, Error = Exception, Output = Array>,
-        O: Optimizer,
+        O: Optimizer + pmetal_runtime::compat::optimizers::Updatable,
     {
         self.train_step_inner(
             policy_model,
@@ -749,7 +749,7 @@ impl GrpoTrainer {
     where
         M: TrainableModel,
         R: ModuleParameters + Module<Array, Error = Exception, Output = Array>,
-        O: Optimizer,
+        O: Optimizer + pmetal_runtime::compat::optimizers::Updatable,
         F: FnMut(&mut O, f32),
     {
         self.drive(
@@ -776,10 +776,12 @@ impl GrpoTrainer {
     where
         M: TrainableModel,
         R: ModuleParameters + Module<Array, Error = Exception, Output = Array>,
-        O: Optimizer,
+        O: Optimizer + pmetal_runtime::compat::optimizers::Updatable,
     {
         let start_time = Instant::now();
-        if self.config.beta > 0.0 && ref_model.is_none() {
+        let use_adapter_bypass_ref =
+            self.config.beta > 0.0 && ref_model.is_none() && policy_model.supports_adapter_bypass();
+        if self.config.beta > 0.0 && ref_model.is_none() && !use_adapter_bypass_ref {
             return Err(GrpoError::Config(format!(
                 "beta is {} but no reference model was given: the KL penalty needs one \
                  (or set beta to 0)",
@@ -859,11 +861,28 @@ impl GrpoTrainer {
             None
         };
 
-        // The reference model's log-probs, computed once for the batch. It is
-        // text-only (the original weights), so it takes the plain forward.
+        // The reference model's log-probs, computed once for the batch. When
+        // no separate reference model is provided on a LoRA policy, temporarily
+        // bypass adapters so the frozen base weights serve as the reference
+        // model at zero extra VRAM cost.
         let ref_per_token_logps = match ref_model {
             Some(ref_m) if self.config.beta > 0.0 => {
                 let ref_logits = ref_m.forward(input_ids.clone())?;
+                let (ref_logps, _) =
+                    self.compute_per_token_logps(&ref_logits, &labels, temperature)?;
+                ref_logps.eval();
+                Some(ref_logps)
+            }
+            None if use_adapter_bypass_ref => {
+                policy_model.set_adapters_enabled(false);
+                let ref_logits_res = if let Some(ref pv) = pixel_values {
+                    policy_model.forward_with_images(&input_ids, None, Some(pv))
+                } else {
+                    policy_model.forward(&input_ids, None)
+                };
+                policy_model.set_adapters_enabled(true);
+                let ref_logits =
+                    ref_logits_res.map_err(|e| GrpoError::Mlx(Exception::custom(e.to_string())))?;
                 let (ref_logps, _) =
                     self.compute_per_token_logps(&ref_logits, &labels, temperature)?;
                 ref_logps.eval();
@@ -950,15 +969,11 @@ impl GrpoTrainer {
             let (parts, detached, distill) = stash
                 .into_inner()
                 .expect("value_and_grad calls the loss closure once");
-            if max_grad_norm > 0.0 {
-                pmetal_runtime::training::clip_grad_norm_map(&mut grads, max_grad_norm);
-            }
-            optimizer.update(policy_model, grads)?;
-            // One evaluation for the iteration: the statistics (values of the
-            // policy before this update, which the graph holds on to) and the
-            // updated parameters.
-            let params = policy_model.lora_parameters();
-            let mut to_eval = vec![
+            let grad_norm = (max_grad_norm > 0.0)
+                .then(|| pmetal_runtime::training::clip_grad_norm_map(&mut grads, max_grad_norm));
+            // Evaluate loss, metrics, and gradient norm BEFORE optimizer.update
+            // so a NaN/Inf batch stops cleanly without poisoning policy weights.
+            let mut pre_eval = vec![
                 &loss,
                 &detached,
                 &parts.total,
@@ -966,9 +981,25 @@ impl GrpoTrainer {
                 &parts.kl,
                 &parts.clip_fraction,
             ];
-            to_eval.extend(distill.iter());
-            to_eval.extend(params.values());
-            transforms::eval(to_eval)?;
+            pre_eval.extend(distill.iter());
+            pre_eval.extend(grad_norm.iter());
+            transforms::eval(pre_eval)?;
+
+            let step_loss = crate::step_check::check_step(self.step + 1, loss.item_f32())?;
+            if let Some(ref norm) = grad_norm {
+                crate::step_check::check_grad_norm(self.step + 1, norm.item_f32())?;
+            }
+
+            optimizer.update(policy_model, grads)?;
+            // Materialize updated trainable parameters AND optimizer states so
+            // MLX lazy moment graphs never accumulate across GRPO steps.
+            let params = policy_model.flatten_trainable_params();
+            let mut post_eval: Vec<&Array> =
+                Vec::with_capacity(params.len() + optimizer.updatable_states_len());
+            post_eval.extend(params.values());
+            post_eval.extend(optimizer.updatable_states());
+            transforms::eval(post_eval)?;
+
             rl_losses.push(parts.total.item_f32());
             if let Some(distill) = &distill {
                 distill_losses.push(distill.item_f32());
@@ -976,10 +1007,7 @@ impl GrpoTrainer {
             if old_per_token_logps.is_none() {
                 old_per_token_logps = Some(detached);
             }
-            losses.push(crate::step_check::check_step(
-                self.step + 1,
-                loss.item_f32(),
-            )?);
+            losses.push(step_loss);
             policy_losses.push(parts.policy.item_f32());
             kls.push(parts.kl.item_f32());
             clip_fractions.push(parts.clip_fraction.item_f32());
@@ -1004,7 +1032,8 @@ impl GrpoTrainer {
             distill_loss: mean(&distill_losses),
             alpha: mean(&alphas),
             completion_length: tokens as f32 / n_completions as f32,
-            completions_per_second: n_completions as f32 / start_time.elapsed().as_secs_f32(),
+            completions_per_second: n_completions as f32
+                / start_time.elapsed().as_secs_f32().max(1e-9),
         })
     }
 
@@ -1072,7 +1101,7 @@ impl GrpoTrainer {
     where
         M: TrainableModel,
         R: ModuleParameters + Module<Array, Error = Exception, Output = Array>,
-        O: Optimizer,
+        O: Optimizer + pmetal_runtime::compat::optimizers::Updatable,
         F: FnMut(&mut O, f32),
     {
         info!("Starting GRPO training loop...");
@@ -1124,7 +1153,7 @@ impl GrpoTrainer {
     where
         M: TrainableModel,
         R: ModuleParameters + Module<Array, Error = Exception, Output = Array>,
-        O: Optimizer,
+        O: Optimizer + pmetal_runtime::compat::optimizers::Updatable,
         F: FnMut(&mut O, f32),
     {
         use crate::ane_reward::{AsyncRewardModel, PipelinedGrpoSession};
@@ -1164,7 +1193,7 @@ impl GrpoTrainer {
     where
         M: TrainableModel,
         R: ModuleParameters + Module<Array, Error = Exception, Output = Array>,
-        O: Optimizer,
+        O: Optimizer + pmetal_runtime::compat::optimizers::Updatable,
         F: FnMut(&mut O, f32),
     {
         if prompts.is_empty() {
@@ -1331,7 +1360,7 @@ impl GrpoTrainer {
     where
         M: TrainableModel,
         R: ModuleParameters + Module<Array, Error = Exception, Output = Array>,
-        O: Optimizer,
+        O: Optimizer + pmetal_runtime::compat::optimizers::Updatable,
     {
         let mut group = CompletionGroup::new(batch.prompt_ids, self.config.num_generations);
         for ((ids, by_length), reward) in batch.completions.into_iter().zip(rewards) {

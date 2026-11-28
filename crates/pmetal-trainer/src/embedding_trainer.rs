@@ -445,6 +445,16 @@ impl EmbeddingTrainer {
                 if self.step >= total_steps {
                     break 'epochs;
                 }
+                // In-batch contrastive losses require at least 2 examples per
+                // batch to form negatives; drop a trailing 1-sample remainder.
+                if matches!(
+                    self.config.loss_type,
+                    EmbeddingLossType::InfoNce | EmbeddingLossType::CoSent
+                ) && examples.len() > 1
+                    && chunk.len() < 2
+                {
+                    continue;
+                }
                 let started = std::time::Instant::now();
                 let batch: Vec<&Example<'_>> = chunk.iter().map(|&i| &examples[i]).collect();
                 // One padded tensor pair per text of the example.
@@ -480,17 +490,9 @@ impl EmbeddingTrainer {
                 let grad_norm = (max_grad_norm > 0.0).then(|| {
                     pmetal_runtime::training::clip_grad_norm_map(&mut grads, max_grad_norm)
                 });
-                let lr = scheduler.get_lr(self.step) as f32;
-                optimizer.set_lr(lr);
-                optimizer.update(model, grads)?;
-                // One evaluation: the updated parameters, the loss and the norm.
-                let trainable = model.flatten_trainable_params();
-                let mut to_eval: Vec<&Array> = trainable.values().collect();
-                to_eval.push(&loss);
-                to_eval.extend(grad_norm.iter());
-                eval(to_eval)?;
-                drop(trainable);
-
+                // Validate loss and gradient norm BEFORE optimizer.update so
+                // NaN/Inf batches cannot poison weights or optimizer moments.
+                eval(std::iter::once(&loss).chain(grad_norm.iter()))?;
                 let loss_val = crate::step_check::check_step(self.step + 1, loss.item_f32())?;
                 let grad_norm = match grad_norm {
                     Some(norm) => Some(crate::step_check::check_grad_norm(
@@ -499,6 +501,25 @@ impl EmbeddingTrainer {
                     )?),
                     None => None,
                 };
+
+                let lr = scheduler.get_lr(self.step) as f32;
+                optimizer.set_lr(lr);
+                optimizer.update(model, grads)?;
+                // Materialize updated trainable parameters AND optimizer states
+                // so MLX lazy moment graphs do not accumulate across steps.
+                let trainable = model.flatten_trainable_params();
+                let mut to_eval: Vec<&Array> = Vec::with_capacity(
+                    trainable.len()
+                        + pmetal_runtime::compat::optimizers::Updatable::updatable_states_len(
+                            &optimizer,
+                        ),
+                );
+                to_eval.extend(trainable.values());
+                to_eval.extend(
+                    pmetal_runtime::compat::optimizers::Updatable::updatable_states(&optimizer),
+                );
+                eval(to_eval)?;
+                drop(trainable);
                 losses.push(loss_val);
                 epoch_loss += loss_val as f64;
                 epoch_steps += 1;
@@ -540,6 +561,8 @@ impl EmbeddingTrainer {
             self.fire_epoch_end(epoch, avg_loss as f32);
         }
 
+        // Expose averaged x weights for ScheduleFreeAdamW before returning.
+        optimizer.eval_weights(model);
         self.fire_train_end();
         Ok(losses)
     }

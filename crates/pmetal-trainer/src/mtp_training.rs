@@ -298,20 +298,77 @@ pub fn gemma4_assistant_mtp_loss(
     }
     let batch = input_ids.dim(0);
     let seq = input_ids.dim(1);
+
+    // Run the frozen target backbone ONCE over the full sequence instead of
+    // re-running it on every prefix `0..=pos` (which is O(T^2) forwards / O(T^3)
+    // attention). Because target attention is strictly causal, position `pos`'s
+    // hidden state and KV cache entries `0..=pos` are identical to running on
+    // `input_ids[:, :pos+1]`, as long as no sliding-window layer evicted entries.
+    let mut full_cache = gemma4_target_cache(target, seq as usize);
+    let mut capture = SpecCapture::with_layers_and_embedding(Vec::new(), false);
+    let (full_hidden, _) =
+        target.forward_hidden_with_capture(input_ids, None, Some(&mut full_cache), &mut capture)?;
+    full_hidden.eval();
+    let full_shared = kv_sources.shared_states(&full_cache)?;
+    let can_slice_full = full_shared
+        .full_attention
+        .as_ref()
+        .is_none_or(|(k, _)| k.dim(2) == seq)
+        && full_shared
+            .sliding_attention
+            .as_ref()
+            .is_none_or(|(k, _)| k.dim(2) == seq);
+    let sliding_window = target.config.sliding_window;
+
     let mut total: Option<Array> = None;
 
     for pos in 0..(seq - 2) {
-        let prefix = input_ids.slice(&[0, 0], &[batch, pos + 1]);
-        let mut cache = gemma4_target_cache(target, seq as usize);
-        let mut capture = SpecCapture::with_layers_and_embedding(Vec::new(), false);
-        let (hidden, _) =
-            target.forward_hidden_with_capture(&prefix, None, Some(&mut cache), &mut capture)?;
-        hidden.eval();
-        let last_hidden = hidden.slice(&[0, pos, 0], &[batch, pos + 1, hidden.dim(2)]);
+        let (last_hidden, shared) = if can_slice_full {
+            let last_hidden =
+                full_hidden.slice(&[0, pos, 0], &[batch, pos + 1, full_hidden.dim(2)]);
+            let slice_kv = |(k, v): &(Array, Array), start: i32, end: i32| {
+                (
+                    k.slice(&[0, 0, start, 0], &[k.dim(0), k.dim(1), end, k.dim(3)]),
+                    v.slice(&[0, 0, start, 0], &[v.dim(0), v.dim(1), end, v.dim(3)]),
+                )
+            };
+            let full_attn = full_shared
+                .full_attention
+                .as_ref()
+                .map(|kv| slice_kv(kv, 0, pos + 1));
+            let sliding_attn = full_shared.sliding_attention.as_ref().map(|kv| {
+                let start = if sliding_window > 0 {
+                    (pos + 1 - sliding_window).max(0)
+                } else {
+                    0
+                };
+                slice_kv(kv, start, pos + 1)
+            });
+            (
+                last_hidden,
+                pmetal_models::architectures::gemma4_assistant::Gemma4AssistantSharedKvStates {
+                    full_attention: full_attn,
+                    sliding_attention: sliding_attn,
+                },
+            )
+        } else {
+            let prefix = input_ids.slice(&[0, 0], &[batch, pos + 1]);
+            let mut cache = gemma4_target_cache(target, seq as usize);
+            let mut prefix_capture = SpecCapture::with_layers_and_embedding(Vec::new(), false);
+            let (hidden, _) = target.forward_hidden_with_capture(
+                &prefix,
+                None,
+                Some(&mut cache),
+                &mut prefix_capture,
+            )?;
+            hidden.eval();
+            let last_hidden = hidden.slice(&[0, pos, 0], &[batch, pos + 1, hidden.dim(2)]);
+            let shared = kv_sources.shared_states(&cache)?;
+            (last_hidden, shared)
+        };
         let token = input_ids.slice(&[0, pos + 1], &[batch, pos + 2]);
         let token_embed = target.model.embed_scaled(&token);
         let inputs_embeds = ops::concatenate_axis(&[&token_embed, &last_hidden], -1);
-        let shared = kv_sources.shared_states(&cache)?;
         let (_, logits) = assistant.forward_logits(&inputs_embeds, &shared, pos + 1)?;
         let labels = input_ids.slice(&[0, pos + 2], &[batch, pos + 3]);
         let vocab = assistant.config.text_config.vocab_size;
@@ -351,7 +408,7 @@ where
         batches,
         callbacks,
         MtpCheckpointKind::Qwen3Next,
-        |model, batch| qwen3_next_mtp_loss(target, model, batch),
+        |model, _step, batch| qwen3_next_mtp_loss(target, model, batch),
         |dir, model, optimizer, meta| {
             save_qwen3_next_mtp_checkpoint(dir, model, &mtp_config, optimizer, meta)
         },
@@ -377,7 +434,7 @@ where
         batches,
         callbacks,
         MtpCheckpointKind::Gemma4Assistant,
-        |model, batch| gemma4_assistant_mtp_loss(target, model, batch),
+        |model, _step, batch| gemma4_assistant_mtp_loss(target, model, batch),
         |dir, model, optimizer, meta| {
             save_gemma4_assistant_checkpoint(
                 dir,
@@ -407,10 +464,10 @@ where
     run_training_loop(
         draft,
         config,
-        batches.enumerate(),
+        batches,
         callbacks,
         MtpCheckpointKind::DFlashDraft,
-        |model, (step, batch)| {
+        |model, step, batch| {
             let seq = batch.dim(1) as usize;
             let block_size = model.block_size();
             // An anchor needs a token of context before it and a whole block after.
@@ -423,10 +480,8 @@ where
             let anchors = config.dflash_blocks_per_step.max(1);
             let block_starts = (0..anchors)
                 .map(|i| {
-                    let draw = pmetal_runtime::decode::draw_bits(
-                        config.seed,
-                        (*step * anchors + i) as u64,
-                    );
+                    let draw =
+                        pmetal_runtime::decode::draw_bits(config.seed, (step * anchors + i) as u64);
                     1 + (draw % (seq - block_size) as u64) as usize
                 })
                 .collect();
@@ -458,7 +513,7 @@ fn run_training_loop<M, I, B, F, S>(
 where
     M: ModuleParameters,
     I: Iterator<Item = B>,
-    F: FnMut(&mut M, &B) -> Result<Array, Exception>,
+    F: FnMut(&mut M, usize, &B) -> Result<Array, Exception>,
     S: FnMut(&Path, &M, &AdamW, &MtpCheckpointMeta) -> Result<(), Exception>,
 {
     config.validate()?;
@@ -502,17 +557,27 @@ where
             Exception::custom(format!("MTP batch iterator exhausted at step {step}"))
         })?;
 
-        let mut vag = nn::value_and_grad(|model: &mut M, batch: &B| loss_fn(model, batch));
+        let mut vag = nn::value_and_grad(|model: &mut M, batch: &B| loss_fn(model, step, batch));
         let (loss, mut grads) = vag(model, &batch)?;
-        if let Some(max_norm) = config.max_grad_norm {
-            pmetal_runtime::training::clip_grad_norm_map(&mut grads, max_norm);
-        }
-        optimizer.update(model, grads)?;
-        // One evaluation: the updated parameters and the loss.
-        let trainable = model.flatten_trainable_params();
-        pmetal_runtime::compat::eval(trainable.values().chain([&loss]))?;
-        drop(trainable);
+        let grad_norm = config
+            .max_grad_norm
+            .map(|max_norm| pmetal_runtime::training::clip_grad_norm_map(&mut grads, max_norm));
+        // Check loss and gradient norm BEFORE optimizer.update so NaN/Inf
+        // gradients never poison model parameters or optimizer moments.
+        pmetal_runtime::compat::eval(std::iter::once(&loss).chain(grad_norm.iter()))?;
         let loss_value = crate::step_check::check_step(step + 1, loss.item::<f32>())?;
+        if let Some(ref norm) = grad_norm {
+            crate::step_check::check_grad_norm(step + 1, norm.item::<f32>())?;
+        }
+
+        optimizer.update(model, grads)?;
+        // Materialize both updated parameters and optimizer states so MLX
+        // lazy graphs do not accumulate across steps.
+        let trainable = model.flatten_trainable_params();
+        let opt_states =
+            pmetal_runtime::compat::optimizers::Updatable::updatable_states(&optimizer);
+        pmetal_runtime::compat::eval(trainable.values().chain(opt_states))?;
+        drop(trainable);
         losses.push(loss_value);
         callbacks.on_step_end_with_metrics(&crate::callbacks::plain_step_metrics(
             step + 1,
@@ -531,7 +596,7 @@ where
                 kind.as_str(),
                 loss_value,
                 lr,
-                (step + 1) as f64 / elapsed
+                (step + 1 - first_step) as f64 / elapsed
             );
         }
 

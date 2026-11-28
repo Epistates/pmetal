@@ -85,30 +85,29 @@ pub fn diffusion_denoising_loss(
 ) -> Array {
     let v = logits.dim(logits.ndim() - 1);
     let n = targets.dim(0) * targets.dim(1);
-    let per_token = per_token_cross_entropy_loss(
-        &logits.reshape(&[n, v]),
-        &targets.reshape(&[n]),
-        ignore_index,
-    );
+    let flat_targets = targets.reshape(&[n]);
+    let per_token =
+        per_token_cross_entropy_loss(&logits.reshape(&[n, v]), &flat_targets, ignore_index);
+    let valid_mask = flat_targets
+        .ne(&Array::from_int(ignore_index))
+        .as_type::<f32>();
 
-    match corrupted_mask {
-        Some(mask) => {
-            let mflat = mask.reshape(&[n]).as_type::<f32>();
-            let weighted = per_token.multiply(&mflat);
-            // Guard the empty-corruption case (all kept) against divide-by-zero.
-            let denom = mflat.sum(None).maximum(&Array::from_f32(1.0));
-            weighted.sum(None).divide(&denom)
-        }
-        None => per_token.mean(None),
-    }
+    let eff_mask = match corrupted_mask {
+        Some(mask) => mask.reshape(&[n]).as_type::<f32>().multiply(&valid_mask),
+        None => valid_mask,
+    };
+    let weighted = per_token.multiply(&eff_mask);
+    // Guard the all-ignored / all-uncorrupted case against divide-by-zero.
+    let denom = eff_mask.sum(None).maximum(&Array::from_f32(1.0));
+    weighted.sum(None).divide(&denom)
 }
 
 /// Encoder autoregressive (next-token) cross-entropy over the prompt.
 ///
 /// `encoder_logits` `[B, S, V]` are the tied-head logits of the causal encoder;
 /// this shifts by one (`logits[:, :-1]` predict `input_ids[:, 1:]`) and returns
-/// the mean CE. Optional auxiliary term — the primary objective is the decoder
-/// denoising loss.
+/// the mean CE over non-ignored positions. Optional auxiliary term — the
+/// primary objective is the decoder denoising loss.
 pub fn encoder_ar_loss(encoder_logits: &Array, input_ids: &Array, ignore_index: i32) -> Array {
     let b = encoder_logits.dim(0);
     let s = encoder_logits.dim(1);
@@ -117,12 +116,14 @@ pub fn encoder_ar_loss(encoder_logits: &Array, input_ids: &Array, ignore_index: 
     let shifted = ops::slice_axis(encoder_logits, 1, 0, s - 1);
     let labels = ops::slice_axis(input_ids, 1, 1, s);
     let n = b * (s - 1);
-    per_token_cross_entropy_loss(
-        &shifted.reshape(&[n, v]),
-        &labels.reshape(&[n]),
-        ignore_index,
-    )
-    .mean(None)
+    let flat_labels = labels.reshape(&[n]);
+    let per_token =
+        per_token_cross_entropy_loss(&shifted.reshape(&[n, v]), &flat_labels, ignore_index);
+    let valid_mask = flat_labels
+        .ne(&Array::from_int(ignore_index))
+        .as_type::<f32>();
+    let denom = valid_mask.sum(None).maximum(&Array::from_f32(1.0));
+    per_token.multiply(&valid_mask).sum(None).divide(&denom)
 }
 
 /// Hyperparameters for the DiffusionGemma LoRA training loop.
@@ -396,24 +397,42 @@ impl DiffusionGemmaTrainer {
             }
         };
         let (loss, grads) = value_and_grad_explicit(loss_fn, &param_arrays, &[])?;
+        // Always restore the concrete live parameters before returning early on
+        // error so traced autograd leaves never remain attached to `model`.
         if let Some(e) = failure {
+            model.set_lora_parameters(&live);
             return Err(e);
         }
-        // The gradient norm is read on the host to decide the clipping, so the
-        // loss and the norm are evaluated together.
+        // Compute global L2 norm in f32 to avoid fp16/bf16 squaring overflow,
+        // and evaluate alongside loss so NaN/Inf gradients abort before update.
         let norm = (self.config.max_grad_norm > 0.0).then(|| {
             let mut norm_sq = Array::from_f32(0.0);
             for g in &grads {
-                norm_sq = norm_sq.add(&g.multiply(g).sum(None));
+                let gf = g.as_type::<f32>();
+                norm_sq = norm_sq.add(&gf.multiply(&gf).sum(None));
             }
             ops::sqrt(&norm_sq)
         });
         eval(std::iter::once(&loss).chain(norm.iter()))?;
-        let loss_val = crate::step_check::check_step(self.step as usize + 1, loss.item_f32())?;
+        let loss_val = match crate::step_check::check_step(self.step as usize + 1, loss.item_f32())
+        {
+            Ok(v) => v,
+            Err(e) => {
+                model.set_lora_parameters(&live);
+                return Err(e);
+            }
+        };
 
-        // Global-norm gradient clipping.
+        // Global-norm gradient clipping (with explicit non-finite rejection).
         let (grads, grad_norm) = if let Some(norm) = norm {
-            let total = norm.item_f32();
+            let total =
+                match crate::step_check::check_grad_norm(self.step as usize + 1, norm.item_f32()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        model.set_lora_parameters(&live);
+                        return Err(e);
+                    }
+                };
             let max_norm = self.config.max_grad_norm;
             if total > max_norm {
                 let scale = Array::from_f32(max_norm / (total + 1e-6));

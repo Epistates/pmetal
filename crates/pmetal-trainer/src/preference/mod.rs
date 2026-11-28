@@ -31,7 +31,9 @@ use pmetal_core::{
 };
 use pmetal_lora::TrainableModel;
 use pmetal_runtime::compat::{
-    Array, Exception, FlattenedModuleParam, nn, optimizers::Optimizer, transforms,
+    Array, Exception, FlattenedModuleParam, ModuleParametersExt as _, nn,
+    optimizers::{Optimizer, Updatable},
+    transforms,
 };
 use rand::SeedableRng;
 use rand::seq::SliceRandom;
@@ -180,7 +182,7 @@ impl PreferenceTrainer {
     ) -> PreferenceResult<Vec<PreferenceStepMetrics>>
     where
         M: TrainableModel,
-        O: Optimizer,
+        O: Optimizer + Updatable,
     {
         if pairs.is_empty() {
             return Err(PreferenceError::Data("no preference pairs".into()));
@@ -385,7 +387,7 @@ pub(crate) fn optimize<M, O>(
 ) -> PreferenceResult<Vec<PreferenceStepMetrics>>
 where
     M: TrainableModel,
-    O: Optimizer,
+    O: Optimizer + Updatable,
 {
     let n = example_tokens.len();
     let batch = config.batch_size.max(1);
@@ -457,9 +459,16 @@ where
                 let out = stash
                     .into_inner()
                     .expect("value_and_grad calls the loss closure once");
-                let mut to_eval = vec![&loss, &out.chosen_rewards, &out.rejected_rewards];
+                let mut to_eval: Vec<&Array> =
+                    vec![&loss, &out.chosen_rewards, &out.rejected_rewards];
                 if let Some(kl) = &out.kl {
                     to_eval.push(kl);
+                }
+                // Materialize accumulated gradients between micro-batches so
+                // prior micro-batches' forward/backward graphs are freed instead
+                // of piling up in unified memory until OOM.
+                if let Some(acc) = &grads {
+                    to_eval.extend(acc.values());
                 }
                 transforms::eval(to_eval)?;
                 pmetal_runtime::check_unobserved_error()
@@ -480,6 +489,14 @@ where
                 tokens += idx.iter().map(|&i| example_tokens[i]).sum::<usize>();
             }
 
+            let step_loss = mean_of(&losses);
+            if !step_loss.is_finite() {
+                return Err(PreferenceError::Data(format!(
+                    "{objective}: loss is {step_loss} at step {}",
+                    step + 1
+                )));
+            }
+
             let mut grads = grads.expect("a step has at least one micro-batch");
             if group.len() > 1 {
                 let scale = Array::from_f32(1.0 / group.len() as f32);
@@ -491,35 +508,47 @@ where
                 &mut grads,
                 config.max_grad_norm as f32,
             );
+            // Validate grad_norm BEFORE optimizer.update so NaN/Inf gradients
+            // abort cleanly without poisoning model weights or optimizer moments.
+            let grad_norm_val = if config.max_grad_norm > 0.0 {
+                transforms::eval([&grad_norm])?;
+                let v = grad_norm.item_f32();
+                if !v.is_finite() {
+                    return Err(PreferenceError::Data(format!(
+                        "{objective}: grad_norm is {v} at step {}",
+                        step + 1
+                    )));
+                }
+                v
+            } else {
+                0.0
+            };
+
             let lr = scheduler.get_lr(step) as f32;
             set_lr(optimizer, lr);
             optimizer.update(model, grads)?;
-            let params = model.lora_parameters();
-            transforms::eval(params.values().chain([&grad_norm]))?;
+            // Materialize updated trainable weights AND optimizer states so MLX
+            // lazy moment graphs never accumulate across steps.
+            let params = model.flatten_trainable_params();
+            let mut post_eval: Vec<&Array> =
+                Vec::with_capacity(params.len() + optimizer.updatable_states_len());
+            post_eval.extend(params.values());
+            post_eval.extend(optimizer.updatable_states());
+            transforms::eval(post_eval)?;
             pmetal_runtime::check_unobserved_error()
                 .map_err(|e| Exception::custom(e.to_string()))?;
             step += 1;
 
             let metrics = PreferenceStepMetrics {
                 step,
-                loss: mean_of(&losses),
+                loss: step_loss,
                 learning_rate: lr,
-                grad_norm: if config.max_grad_norm > 0.0 {
-                    grad_norm.item_f32()
-                } else {
-                    0.0
-                },
+                grad_norm: grad_norm_val,
                 chosen_reward: mean_of(&chosen),
                 rejected_reward: mean_of(&rejected),
                 accuracy: (pairs > 0).then(|| wins as f32 / pairs as f32),
                 kl: (!kls.is_empty()).then(|| mean_of(&kls)),
             };
-            if !metrics.loss.is_finite() {
-                return Err(PreferenceError::Data(format!(
-                    "{objective}: loss is {} at step {step}",
-                    metrics.loss
-                )));
-            }
 
             let elapsed = started.elapsed().as_secs_f64();
             let step_metrics = StepMetrics {

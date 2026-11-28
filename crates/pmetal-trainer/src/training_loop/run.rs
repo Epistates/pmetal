@@ -118,6 +118,7 @@ impl TrainingLoop {
         }
 
         self.reset_log_interval();
+        run.model.set_training(true);
 
         #[cfg(feature = "distributed")]
         if let Some(ref dist) = self.distributed {
@@ -175,7 +176,8 @@ impl TrainingLoop {
             self.after_update(&mut run, stats, total_micro_batches)?;
         }
 
-        // Hand back the weights to evaluate and save.
+        // Hand back the weights to evaluate and save, with dropout disabled.
+        run.model.set_training(false);
         run.optimizer.eval_weights(run.model);
         let trainable = run.model.flatten_trainable_params();
         transforms::eval(trainable.values())?;
@@ -363,18 +365,42 @@ impl TrainingLoop {
         O: Optimizer + Updatable,
     {
         let max_norm = self.config.training.max_grad_norm as f32;
-        let Some(finished) = self.accumulator.finish(max_norm) else {
+        #[cfg(feature = "distributed")]
+        let defer_clip = self.distributed.is_some();
+        #[cfg(not(feature = "distributed"))]
+        let defer_clip = false;
+
+        #[cfg_attr(not(feature = "distributed"), allow(unused_mut))]
+        let Some(mut finished) = self
+            .accumulator
+            .finish(if defer_clip { 0.0 } else { max_norm })
+        else {
             return Err(SftError::Mlx(pmetal_runtime::compat::Exception::custom(
                 "no gradients to apply",
             )));
         };
         let mut grads = finished.grads;
 
-        // Data parallelism: every rank steps on the mean gradient.
+        // Data parallelism: all-reduce gradients FIRST, then clip the global
+        // averaged gradient so every rank clips identically without bias.
         #[cfg(feature = "distributed")]
         if let Some(ref mut dist) = self.distributed {
             crate::distributed_bridge::block_on(dist.sync_gradients(&mut grads))?;
+            finished.grad_norm =
+                super::step::GradAccumulator::clip_averaged_grads(&mut grads, max_norm);
         }
+
+        // Validate loss and gradient norm BEFORE applying the optimizer update
+        // so a NaN/Inf batch stops cleanly without poisoning weights or moments.
+        let mut pre_check: Vec<&Array> = vec![&finished.loss];
+        pre_check.extend(finished.grad_norm.iter());
+        transforms::eval(pre_check)?;
+
+        let loss = check_step(self.step + 1, finished.loss.item_f32())?;
+        let norm = finished
+            .grad_norm
+            .map(|n| check_grad_norm(self.step + 1, n.item_f32()))
+            .transpose()?;
 
         optimizer
             .update(model, std::mem::take(&mut grads))
@@ -385,20 +411,14 @@ impl TrainingLoop {
                 )))
             })?;
 
-        // The one evaluation: loss and norm, the parameters the optimizer
-        // changed, and its state.
+        // Materialize the parameters the optimizer changed and its state.
         let trainable = model.flatten_trainable_params();
-        let mut arrays: Vec<&Array> = vec![&finished.loss];
-        arrays.extend(finished.grad_norm.iter());
+        let mut arrays: Vec<&Array> =
+            Vec::with_capacity(trainable.len() + optimizer.updatable_states_len());
         arrays.extend(trainable.values());
         arrays.extend(optimizer.updatable_states());
         transforms::eval(arrays)?;
 
-        let loss = check_step(self.step + 1, finished.loss.item_f32())?;
-        let norm = finished
-            .grad_norm
-            .map(|n| check_grad_norm(self.step + 1, n.item_f32()))
-            .transpose()?;
         Ok((loss, norm))
     }
 
@@ -549,8 +569,10 @@ impl TrainingLoop {
             return Ok(Flow::Stop);
         }
 
-        self.maybe_evaluate(run)?;
-        self.maybe_save_regular_checkpoint(run)?;
+        let saved_eval_checkpoint = self.maybe_evaluate(run)?;
+        if !saved_eval_checkpoint {
+            self.maybe_save_regular_checkpoint(run)?;
+        }
 
         if self.reached_max_steps() {
             tracing::info!(
@@ -623,17 +645,19 @@ impl TrainingLoop {
     /// Run evaluation if the schedule calls for it and write a "best"
     /// checkpoint on improvement. The model is evaluated at the weights it
     /// would be saved at.
-    fn maybe_evaluate<M: TrainableModel>(&mut self, run: &mut Run<'_, M>) -> Result<()> {
+    fn maybe_evaluate<M: TrainableModel>(&mut self, run: &mut Run<'_, M>) -> Result<bool> {
         let every = self.config.eval_every;
         if every == 0 || self.optimizer_steps_taken() % every != 0 {
-            return Ok(());
+            return Ok(false);
         }
         let Some(eval) = run.eval.as_mut() else {
-            return Ok(());
+            return Ok(false);
         };
+        run.model.set_training(false);
         run.optimizer.eval_weights(run.model);
         let metrics = self.evaluate_with(run.model, eval);
         run.optimizer.train_weights(run.model);
+        run.model.set_training(true);
         let metrics = metrics?;
 
         let acc_str = metrics
@@ -647,13 +671,15 @@ impl TrainingLoop {
             metrics.perplexity,
             acc_str
         );
+        let mut saved_checkpoint = false;
         if metrics.loss < run.best_eval_loss {
             run.best_eval_loss = metrics.loss;
             if self.is_checkpoint_master() && run.checkpoints.is_some() {
                 self.save_run_checkpoint(run, true, Some(metrics.loss))?;
+                saved_checkpoint = true;
             }
         }
-        Ok(())
+        Ok(saved_checkpoint)
     }
 
     /// Save a regular checkpoint if the schedule calls for it and this rank

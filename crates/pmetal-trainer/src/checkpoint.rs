@@ -108,6 +108,23 @@ struct TrainStateJson {
     loader: Option<LoaderState>,
 }
 
+/// Atomically write `bytes` to `path` via a sibling temp file + rename so
+/// crashes mid-write never corrupt checkpoint metadata or `latest` markers.
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("checkpoint");
+    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let mut file = File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)
+}
+
 impl TrainState {
     /// Write the state into `dir`. Every array must be evaluated, as it is
     /// when this runs on a background thread.
@@ -134,7 +151,7 @@ impl TrainState {
                 format!("Failed to serialize the training state: {e}"),
             ))
         })?;
-        fs::write(dir.join(TRAIN_STATE_FILE), text).map_err(|e| {
+        write_file_atomic(&dir.join(TRAIN_STATE_FILE), text.as_bytes()).map_err(|e| {
             SftError::Io(std::io::Error::new(
                 e.kind(),
                 format!("Failed to write the training state: {e}"),
@@ -244,13 +261,9 @@ impl CheckpointMetadata {
     }
 }
 
-/// Get current timestamp in ISO 8601 format.
+/// Get current timestamp in ISO 8601 (RFC 3339 UTC) format.
 fn chrono_timestamp() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    format!("{}", duration.as_secs())
+    chrono::Utc::now().to_rfc3339()
 }
 
 /// Write checkpoint files (safetensors + metadata JSON) to a directory.
@@ -276,13 +289,7 @@ fn write_checkpoint_to_dir<'a>(
     Array::save_safetensors(path_as_str(&weights_path)?, &entries).map_err(Exception::from)?;
 
     let metadata_path = dir.join("metadata.json");
-    let mut file = File::create(&metadata_path).map_err(|e| {
-        SftError::Io(std::io::Error::new(
-            e.kind(),
-            format!("Failed to create metadata file: {e}"),
-        ))
-    })?;
-    file.write_all(metadata_json.as_bytes()).map_err(|e| {
+    write_file_atomic(&metadata_path, metadata_json.as_bytes()).map_err(|e| {
         SftError::Io(std::io::Error::new(
             e.kind(),
             format!("Failed to write metadata: {e}"),
@@ -403,19 +410,12 @@ impl CheckpointManager {
         Ok(step_dir)
     }
 
-    /// Update the "latest" symlink/marker.
+    /// Update the "latest" symlink/marker atomically.
     fn update_latest_link(&self, step: usize) -> Result<()> {
         let latest_path = self.checkpoint_dir.join("latest");
         let step_name = format!("step_{}", step);
 
-        // Write step name to file (cross-platform alternative to symlinks)
-        let mut file = File::create(&latest_path).map_err(|e| {
-            SftError::Io(std::io::Error::new(
-                e.kind(),
-                format!("Failed to create latest marker: {}", e),
-            ))
-        })?;
-        file.write_all(step_name.as_bytes()).map_err(|e| {
+        write_file_atomic(&latest_path, step_name.as_bytes()).map_err(|e| {
             SftError::Io(std::io::Error::new(
                 e.kind(),
                 format!("Failed to write latest marker: {}", e),

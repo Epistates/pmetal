@@ -97,7 +97,10 @@ pub fn save_checkpoint<M: ModuleParameters>(
         },
     })
     .map_err(|e| PretrainError::Checkpoint(format!("serialize meta: {e}")))?;
-    std::fs::write(dir.join("metadata.json"), json)
+    let meta_path = dir.join("metadata.json");
+    let meta_tmp = dir.join(format!(".metadata.json.tmp.{}", std::process::id()));
+    std::fs::write(&meta_tmp, json)
+        .and_then(|_| std::fs::rename(&meta_tmp, &meta_path))
         .map_err(|e| PretrainError::Checkpoint(format!("write meta: {e}")))?;
 
     Ok(())

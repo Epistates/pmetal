@@ -292,10 +292,6 @@ impl GradAccumulator {
 
         let inv = Array::from_f32(1.0).divide(&count.maximum(&Array::from_f32(1.0)));
         let (scale, grad_norm) = if max_norm > 0.0 {
-            // The norm of the sum; the mean's is that times `inv`. Clipping
-            // the mean to `max_norm` scales by `min(1, max_norm / norm_mean)`
-            // and the division by the count is another `inv`, so the one
-            // factor is `min(inv, max_norm / norm_sum)`.
             let norm_sum = global_grad_norm_of(&grads);
             let clip = Array::from_f32(max_norm).divide(&norm_sum);
             (inv.minimum(&clip), Some(norm_sum.multiply(&inv)))
@@ -310,5 +306,25 @@ impl GradAccumulator {
             loss: loss_sum.multiply(&inv),
             grad_norm,
         })
+    }
+
+    /// Clip an already-averaged gradient map (e.g. after distributed all-reduce)
+    /// to `max_norm` and return its pre-clip global norm.
+    #[cfg(feature = "distributed")]
+    pub(crate) fn clip_averaged_grads(
+        grads: &mut FlattenedModuleParam,
+        max_norm: f32,
+    ) -> Option<Array> {
+        if max_norm <= 0.0 {
+            return None;
+        }
+        let norm = global_grad_norm_of(grads);
+        let clip = Array::from_f32(max_norm)
+            .divide(&norm)
+            .minimum(&Array::from_f32(1.0));
+        for grad in grads.values_mut() {
+            *grad = grad.multiply(&clip);
+        }
+        Some(norm)
     }
 }

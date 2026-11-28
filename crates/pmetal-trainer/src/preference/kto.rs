@@ -141,7 +141,8 @@ impl KtoTrainer {
     ) -> PreferenceResult<Vec<PreferenceStepMetrics>>
     where
         M: TrainableModel,
-        O: pmetal_runtime::compat::optimizers::Optimizer,
+        O: pmetal_runtime::compat::optimizers::Optimizer
+            + pmetal_runtime::compat::optimizers::Updatable,
     {
         if samples.is_empty() {
             return Err(PreferenceError::Data("no KTO examples".into()));

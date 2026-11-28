@@ -368,15 +368,22 @@ pub async fn run_grpo_job(
     // 8. Run Training
     tracing::info!("Starting GRPO training loop");
 
-    // The reference model (frozen) is only the KL penalty's, so it is loaded
-    // only when the penalty is on.
-    let mut ref_model = if beta > 0.0 {
+    // The reference model (frozen) is only needed for the KL penalty. When
+    // the policy model supports zero-copy LoRA adapter bypass, `GrpoTrainer`
+    // evaluates the base weights directly by temporarily disabling adapters —
+    // avoiding a second full copy of the model in unified memory.
+    let mut ref_model = if beta > 0.0 && !model.supports_adapter_bypass() {
         tracing::info!("Loading reference model");
         Some(
             DynamicModel::load(&model_path)
                 .map_err(|e| anyhow::anyhow!("Failed to load reference model: {}", e))?,
         )
     } else {
+        if beta > 0.0 {
+            tracing::info!(
+                "Using zero-copy LoRA adapter bypass for reference log-probs (skipping duplicate reference model load)"
+            );
+        }
         None
     };
 
@@ -412,6 +419,8 @@ pub async fn run_grpo_job(
         Err(e) => return Err(anyhow::anyhow!("GRPO training error: {e}")),
     };
 
+    // Ensure ScheduleFreeAdamW exports its averaged evaluation weights before saving.
+    optimizer.eval_weights(&mut model);
     crate::orchestrator::save_adapter(
         &model,
         &PathBuf::from(output_dir),

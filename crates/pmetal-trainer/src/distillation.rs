@@ -25,7 +25,10 @@
 use pmetal_data::{DataLoader, TrainingBatch, TrainingDataset};
 use pmetal_distill::{DistillLossOutput, Distiller, LogitCache, SparseLogits, SparseTargets};
 use pmetal_lora::TrainableModel;
-use pmetal_runtime::compat::{Array, Dtype, Exception, nn, ops, optimizers::Optimizer};
+use pmetal_runtime::compat::{
+    Array, Dtype, Exception, ModuleParametersExt as _, nn, ops,
+    optimizers::{Optimizer, Updatable},
+};
 use pmetal_runtime::nn::with_training_mode;
 
 use crate::{
@@ -504,7 +507,7 @@ impl DistillationTrainer {
     where
         S: TrainableModel,
         T: TeacherModel,
-        O: Optimizer,
+        O: Optimizer + Updatable,
     {
         let signal = LiveTeacher(teacher).signal(batch)?;
         Ok(self
@@ -526,7 +529,7 @@ impl DistillationTrainer {
     ) -> Result<(StepStats, bool)>
     where
         S: TrainableModel,
-        O: Optimizer,
+        O: Optimizer + Updatable,
     {
         let start_time = std::time::Instant::now();
         let batch_tokens = batch.batch_size.saturating_mul(batch.seq_len);
@@ -574,6 +577,14 @@ impl DistillationTrainer {
                 )?);
             }
             optimizer.update(student, grads)?;
+            // Materialize updated trainable weights and optimizer states so MLX
+            // lazy graphs do not chain across steps until OOM.
+            let trainable = student.flatten_trainable_params();
+            let mut to_eval: Vec<&Array> =
+                Vec::with_capacity(trainable.len() + optimizer.updatable_states_len());
+            to_eval.extend(trainable.values());
+            to_eval.extend(optimizer.updatable_states());
+            pmetal_runtime::compat::transforms::eval(to_eval)?;
         }
 
         Ok((
@@ -732,11 +743,23 @@ impl DistillationTrainer {
             cb.on_train_start();
         }
 
+        let max_steps = self.loop_state.config.training.max_steps;
+        let start_epoch = self.loop_state.epoch;
+        let batches_per_epoch = total_micro / num_epochs.max(1);
+        let resume_in_epoch = if batches_per_epoch > 0 {
+            self.loop_state.step % batches_per_epoch
+        } else {
+            self.loop_state.step
+        };
+        let mut skipped_micro = 0usize;
+
+        student.set_training(true);
+
         tracing::info!(
             "Distilling for {total_steps} optimizer steps ({total_micro} micro-batches)"
         );
 
-        for epoch in 0..num_epochs {
+        'epochs: for epoch in start_epoch..num_epochs {
             self.loop_state.epoch = epoch;
 
             let mut dataloader = DataLoader::new(
@@ -753,6 +776,10 @@ impl DistillationTrainer {
                 .try_next_batch()
                 .map_err(|e| config_error(e.to_string()))?
             {
+                if epoch == start_epoch && skipped_micro < resume_in_epoch {
+                    skipped_micro += 1;
+                    continue;
+                }
                 let step_start = std::time::Instant::now();
 
                 // The student's own samples for a share of the batches.
@@ -765,7 +792,10 @@ impl DistillationTrainer {
                     ) >> 11) as f64
                         / (1u64 << 53) as f64;
                     if draw < f64::from(policy.probability) {
-                        match self.on_policy_batch(student, &batch, policy)? {
+                        student.set_training(false);
+                        let sampled = self.on_policy_batch(student, &batch, policy)?;
+                        student.set_training(true);
+                        match sampled {
                             Some(sampled) => {
                                 batch = sampled;
                                 hard_labels = false;
@@ -798,9 +828,14 @@ impl DistillationTrainer {
                 }
                 if action == AdaptiveAction::Rollback {
                     self.loop_state.restore_best_weights(student);
+                    optimizer = self
+                        .loop_state
+                        .build_optimizer(student.output_projection_path());
                 }
                 if action == AdaptiveAction::EarlyStop {
                     self.loop_state.restore_best_weights(student);
+                    optimizer.eval_weights(student);
+                    student.set_training(false);
                     tracing::info!("Early stopping distillation — best checkpoint restored.");
                     for cb in &mut self.loop_state.callbacks {
                         cb.on_train_end();
@@ -845,6 +880,7 @@ impl DistillationTrainer {
                     cb.on_step_end_with_metrics(&metrics);
                 }
                 if self.loop_state.callbacks.iter().any(|cb| cb.should_stop()) {
+                    student.set_training(false);
                     for cb in &mut self.loop_state.callbacks {
                         cb.on_train_end();
                     }
@@ -859,7 +895,12 @@ impl DistillationTrainer {
                     && optimizer_steps % checkpoint_every == 0
                 {
                     let eval_loss: Option<f64> = if let Some(ref eval_ds) = eval_dataset {
-                        let loss = self.evaluate(student, source, eval_ds, total_steps)?;
+                        student.set_training(false);
+                        optimizer.eval_weights(student);
+                        let res = self.evaluate(student, source, eval_ds, total_steps);
+                        optimizer.train_weights(student);
+                        student.set_training(true);
+                        let loss = res?;
                         tracing::info!("Step {}: eval_loss={:.4}", self.loop_state.step, loss);
                         Some(loss)
                     } else {
@@ -874,6 +915,7 @@ impl DistillationTrainer {
                     }
 
                     if let Some(manager) = checkpoint_manager {
+                        optimizer.eval_weights(student);
                         let lora_params = student.lora_parameters();
                         let mut metadata = CheckpointMetadata::new(
                             self.loop_state.step,
@@ -884,12 +926,25 @@ impl DistillationTrainer {
                         if let Some(loss) = eval_loss {
                             metadata = metadata.with_best_val_loss(loss);
                         }
-                        manager.save_checkpoint(&lora_params, &metadata, is_best)?;
+                        let save_res = manager.save_checkpoint(&lora_params, &metadata, is_best);
+                        optimizer.train_weights(student);
+                        save_res?;
                     }
+                }
+
+                if let Some(limit) = max_steps
+                    && optimizer_steps >= limit
+                {
+                    tracing::info!(
+                        "Reached max_steps={limit} optimizer steps; stopping distillation."
+                    );
+                    break 'epochs;
                 }
             }
         }
 
+        optimizer.eval_weights(student);
+        student.set_training(false);
         for cb in &mut self.loop_state.callbacks {
             cb.on_train_end();
         }

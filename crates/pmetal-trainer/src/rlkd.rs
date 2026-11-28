@@ -281,7 +281,7 @@ impl RlkdTrainer {
         M: TrainableModel,
         T: TeacherModel,
         R: ModuleParameters + Module<Array, Error = Exception, Output = Array>,
-        O: Optimizer,
+        O: Optimizer + pmetal_runtime::compat::optimizers::Updatable,
     {
         let mut term = self.teacher_term(teacher);
         let stats = self
@@ -331,7 +331,7 @@ impl RlkdTrainer {
         M: TrainableModel,
         T: TeacherModel,
         R: ModuleParameters + Module<Array, Error = Exception, Output = Array>,
-        O: Optimizer,
+        O: Optimizer + pmetal_runtime::compat::optimizers::Updatable,
         F: FnMut(&mut O, f32),
     {
         tracing::info!(

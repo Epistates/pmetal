@@ -88,6 +88,17 @@ impl AneTrainingLoop {
         self.trainer.load_weights_safetensors(path)
     }
 
+    /// Number of currently attached callbacks.
+    pub fn callback_count(&self) -> usize {
+        self.callbacks.len()
+    }
+
+    /// Take ownership of all attached callbacks (used to preserve caller
+    /// callbacks when ANE training falls back to GPU).
+    pub fn take_callbacks(&mut self) -> Vec<Box<dyn TrainingCallback>> {
+        std::mem::take(&mut self.callbacks)
+    }
+
     /// Write the trained weights to `path`, an f32 safetensors file under
     /// the checkpoint's own tensor names.
     pub fn save_model(&self, path: &Path) -> Result<(), pmetal_metal::error::MetalError> {
@@ -132,12 +143,24 @@ impl AneTrainingLoop {
     /// `data` is a slice of batches, where each batch is a slice of
     /// `(input_tokens, target_tokens)` pairs for gradient accumulation.
     ///
-    /// Kernels must be compiled before calling this method.
+    /// Run one epoch of training over `data`. Kernels must be compiled first.
     pub fn train(
         &mut self,
         data: &[Vec<(Vec<u16>, Vec<u16>)>],
     ) -> Result<TrainingState, pmetal_metal::error::MetalError> {
+        self.train_epochs(data, 1)
+    }
+
+    /// Run `num_epochs` epochs of training over `data`, firing `on_train_start`
+    /// and `on_train_end` once, tracking global step separately from within-epoch
+    /// batch index, and honoring callback cancellation (`cb.should_stop()`).
+    pub fn train_epochs(
+        &mut self,
+        data: &[Vec<(Vec<u16>, Vec<u16>)>],
+        num_epochs: usize,
+    ) -> Result<TrainingState, pmetal_metal::error::MetalError> {
         let start = Instant::now();
+        let num_epochs = num_epochs.max(1);
 
         for cb in &mut self.callbacks {
             cb.on_train_start();
@@ -147,98 +170,127 @@ impl AneTrainingLoop {
         let seq_len = self.config.trainer.seq_len;
         let max_steps = self.config.max_steps;
 
-        // A resumed run continues from the step it was saved at.
-        let first_batch = self.state.step;
-        for (batch_idx, batch) in data.iter().enumerate().take(num_batches).skip(first_batch) {
-            if batch_idx == 0 {
-                tracing::info!("ANE training: warming up (first step initializes optimizer)...");
+        // A resumed run continues from the epoch and batch it was saved at.
+        let start_epoch = self.state.step.checked_div(num_batches).unwrap_or(0);
+        let mut first_batch = self.state.step.checked_rem(num_batches).unwrap_or(0);
+
+        'epochs: for epoch in start_epoch..num_epochs {
+            tracing::info!(epoch = epoch + 1, total = num_epochs, "Starting epoch");
+            for (batch_idx, batch) in data.iter().enumerate().take(num_batches).skip(first_batch) {
+                if max_steps > 0 && self.state.step >= max_steps {
+                    tracing::info!(
+                        step = self.state.step,
+                        max_steps,
+                        "ANE training reached max_steps"
+                    );
+                    break 'epochs;
+                }
+                if self.callbacks.iter().any(|cb| cb.should_stop()) {
+                    tracing::info!(step = self.state.step, "ANE training stopped by callback");
+                    break 'epochs;
+                }
+
+                let global_step = self.state.step;
+                if global_step == 0 {
+                    tracing::info!(
+                        "ANE training: warming up (first step initializes optimizer)..."
+                    );
+                }
+
+                for cb in &mut self.callbacks {
+                    cb.on_step_start(global_step);
+                }
+
+                // No budget check needed — dynamic pipeline never recompiles.
+                let loss = self.trainer.train_batch(batch, max_steps)?;
+
+                // Detect ANE throughput degradation (~2-3x slowdown after ~40 steps)
+                // and recompile kernels to recover. The check is O(1) — ring buffer
+                // average vs. baseline — so it adds no measurable overhead.
+                if self.trainer.check_degradation() {
+                    tracing::info!(
+                        step = global_step + 1,
+                        "ANE throughput degradation detected, refreshing kernels"
+                    );
+                    self.trainer.refresh_kernels()?;
+                }
+
+                // Update state
+                self.state.step = global_step + 1;
+                self.state.loss = loss as f64;
+                let lr = self.trainer.last_learning_rate();
+                self.state.learning_rate = f64::from(lr);
+                self.state.tokens_processed += batch.len() * seq_len;
+                self.state.elapsed_secs = start.elapsed().as_secs_f64();
+
+                // Log
+                if self.state.step % self.config.log_every.max(1) == 0 {
+                    let tok_sec =
+                        self.state.tokens_processed as f64 / self.state.elapsed_secs.max(0.001);
+                    tracing::info!(
+                        epoch = epoch + 1,
+                        batch = batch_idx + 1,
+                        step = self.state.step,
+                        loss = format!("{:.4}", loss),
+                        tok_sec = format!("{:.0}", tok_sec),
+                        compiles = self.trainer.compile_count(),
+                        "Training step"
+                    );
+                }
+
+                let timings = &self.trainer.last_timings;
+                let tok_sec =
+                    self.state.tokens_processed as f64 / self.state.elapsed_secs.max(0.001);
+                let metrics = StepMetrics {
+                    step: self.state.step,
+                    epoch,
+                    total_epochs: num_epochs,
+                    total_steps: max_steps,
+                    loss: loss as f64,
+                    lr: f64::from(lr),
+                    tok_sec,
+                    ane_fwd_ms: timings.ane_fwd_us as f64 / 1000.0,
+                    ane_bwd_ms: timings.ane_bwd_us as f64 / 1000.0,
+                    rmsnorm_ms: timings.rmsnorm_us as f64 / 1000.0,
+                    cblas_ms: timings.cblas_dw_us as f64 / 1000.0,
+                    adam_ms: timings.adam_us as f64 / 1000.0,
+                    total_ms: timings.total_us as f64 / 1000.0,
+                    tokens: batch.len() * seq_len,
+                    grad_norm: None,
+                    io_staging_ms: timings.io_write_us as f64 / 1000.0
+                        + timings.io_read_us as f64 / 1000.0,
+                    optimizer_ms: timings.adam_us as f64 / 1000.0,
+                    ..Default::default()
+                };
+                for cb in &mut self.callbacks {
+                    cb.on_step_end_with_metrics(&metrics);
+                }
+
+                // Periodic checkpoint
+                if let Some(save_every) = self.config.save_every {
+                    if save_every > 0 && self.state.step % save_every == 0 {
+                        let path = self
+                            .config
+                            .output_dir
+                            .join(format!("checkpoint-{}", self.state.step));
+                        self.save_checkpoint(&path);
+                    }
+                }
             }
+            first_batch = 0;
 
-            for cb in &mut self.callbacks {
-                cb.on_step_start(batch_idx);
-            }
-
-            // No budget check needed — dynamic pipeline never recompiles.
-            let loss = self.trainer.train_batch(batch, max_steps)?;
-
-            // Detect ANE throughput degradation (~2-3x slowdown after ~40 steps)
-            // and recompile kernels to recover. The check is O(1) — ring buffer
-            // average vs. baseline — so it adds no measurable overhead.
-            if self.trainer.check_degradation() {
-                tracing::info!(
-                    step = batch_idx + 1,
-                    "ANE throughput degradation detected, refreshing kernels"
-                );
-                self.trainer.refresh_kernels()?;
-            }
-
-            // Update state
-            self.state.step = batch_idx + 1;
-            self.state.loss = loss as f64;
-            let lr = self.trainer.last_learning_rate();
-            self.state.learning_rate = f64::from(lr);
-            self.state.tokens_processed += batch.len() * seq_len;
-            self.state.elapsed_secs = start.elapsed().as_secs_f64();
-
-            // Log
-            if (batch_idx + 1) % self.config.log_every == 0 {
-                let tok_sec = self.state.tokens_processed as f64 / self.state.elapsed_secs;
-                tracing::info!(
-                    batch = batch_idx + 1,
-                    loss = format!("{:.4}", loss),
-                    tok_sec = format!("{:.0}", tok_sec),
-                    compiles = self.trainer.compile_count(),
-                    "Training step"
-                );
-            }
-
-            let timings = &self.trainer.last_timings;
-            let tok_sec = self.state.tokens_processed as f64 / self.state.elapsed_secs.max(0.001);
-            let metrics = StepMetrics {
-                step: batch_idx,
-                epoch: 0,
-                total_epochs: 1,
-                total_steps: max_steps,
-                loss: loss as f64,
-                lr: f64::from(lr),
-                tok_sec,
-                ane_fwd_ms: timings.ane_fwd_us as f64 / 1000.0,
-                ane_bwd_ms: timings.ane_bwd_us as f64 / 1000.0,
-                rmsnorm_ms: timings.rmsnorm_us as f64 / 1000.0,
-                cblas_ms: timings.cblas_dw_us as f64 / 1000.0,
-                adam_ms: timings.adam_us as f64 / 1000.0,
-                total_ms: timings.total_us as f64 / 1000.0,
-                tokens: batch.len() * seq_len,
-                grad_norm: None,
-                io_staging_ms: timings.io_write_us as f64 / 1000.0
-                    + timings.io_read_us as f64 / 1000.0,
-                optimizer_ms: timings.adam_us as f64 / 1000.0,
-                ..Default::default()
+            let metrics = EvalMetrics {
+                loss: self.state.loss,
+                perplexity: self.state.loss.exp(),
+                accuracy: None,
+                custom: Default::default(),
             };
             for cb in &mut self.callbacks {
-                cb.on_step_end_with_metrics(&metrics);
-            }
-
-            // Periodic checkpoint
-            if let Some(save_every) = self.config.save_every {
-                if (batch_idx + 1) % save_every == 0 {
-                    let path = self
-                        .config
-                        .output_dir
-                        .join(format!("checkpoint-{}", batch_idx + 1));
-                    self.save_checkpoint(&path);
-                }
+                cb.on_epoch_end(epoch, &metrics);
             }
         }
 
-        let metrics = EvalMetrics {
-            loss: self.state.loss,
-            perplexity: self.state.loss.exp(),
-            accuracy: None,
-            custom: Default::default(),
-        };
         for cb in &mut self.callbacks {
-            cb.on_epoch_end(0, &metrics);
             cb.on_train_end();
         }
 
