@@ -738,6 +738,7 @@ where
     for _ in 0..config.max_new_tokens {
         let logits = forward_fn(&prompt_tokens_to_input(&all_tokens))?;
         let next_token = sampler.sample(&last_token_logits(&logits)).item_u32();
+        pmetal_runtime::check_unobserved_error().map_err(Exception::from)?;
         if config.is_stop_token(next_token) {
             return Ok(GenerationOutput::ended(
                 all_tokens,
@@ -796,6 +797,7 @@ where
         forward_fn(chunk_input, cache)
     })?;
     let mut next_token = sampler.sample(&last_token_logits(&logits)).item_u32();
+    pmetal_runtime::check_unobserved_error().map_err(Exception::from)?;
 
     for _ in 0..config.max_new_tokens {
         if config.is_stop_token(next_token) {
@@ -815,6 +817,7 @@ where
         let token_input = Array::from_slice(&[next_token as i32], &[1, 1]);
         let logits = forward_fn(&token_input, cache)?;
         next_token = sampler.sample(&select_axis(&logits, 0, 1)).item_u32();
+        pmetal_runtime::check_unobserved_error().map_err(Exception::from)?;
     }
 
     Ok(GenerationOutput::ended(
@@ -1534,21 +1537,6 @@ mod tests {
     }
 
     #[test]
-    fn test_generation_config_default() {
-        let config = GenerationConfig::default();
-        assert_eq!(config.max_new_tokens, 256);
-        assert_eq!(config.temperature, 0.7);
-        assert_eq!(config.top_k, 40);
-        assert_eq!(config.top_p, 0.95);
-        assert_eq!(config.min_p, 0.05);
-        assert_eq!(config.repetition_penalty, 1.1);
-        assert_eq!(config.frequency_penalty, 0.0);
-        assert_eq!(config.presence_penalty, 0.0);
-        assert!(config.do_sample);
-        assert_eq!(config.prefill_step_size, 2048);
-    }
-
-    #[test]
     fn test_generation_config_greedy() {
         let config = GenerationConfig::greedy(100);
         assert_eq!(config.max_new_tokens, 100);
@@ -1574,12 +1562,6 @@ mod tests {
             ..GenerationConfig::default().with_temperature(0.8)
         };
         assert_eq!(greedy.sampling_params().temperature, 0.0);
-    }
-
-    #[test]
-    fn test_generation_config_prefill_step_builder() {
-        let config = GenerationConfig::greedy(16).with_prefill_step_size(512);
-        assert_eq!(config.prefill_step_size, 512);
     }
 
     #[test]

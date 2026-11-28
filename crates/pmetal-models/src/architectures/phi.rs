@@ -210,7 +210,7 @@ impl PhiConfig {
 }
 
 /// RMS LayerNorm for Phi.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PhiRMSNorm {
     pub weight: Param<Array>,
     pub eps: f32,
@@ -242,7 +242,7 @@ impl NormModule for PhiRMSNorm {
 }
 
 /// Phi attention with partial RoPE (and optional SuRoPE for 128K context models).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PhiAttention {
     pub q_proj: Linear,
     pub k_proj: Linear,
@@ -256,6 +256,8 @@ pub struct PhiAttention {
     /// Phi-4-mini): its short or long table by how far a forward reaches,
     /// and its attention factor on the rotated channels only.
     pub rotary: RotaryEmbedding,
+    /// Optional sliding window size from `config.sliding_window`.
+    pub sliding_window: Option<i32>,
 }
 impl_module_params!(PhiAttention; q_proj, k_proj, v_proj, o_proj);
 
@@ -294,6 +296,7 @@ impl PhiAttention {
             head_dim,
             scale,
             rotary,
+            sliding_window: config.sliding_window,
         })
     }
 
@@ -344,11 +347,13 @@ impl PhiAttention {
         let q = rope_embedding(&q, rope_positions, &self.rotary);
         let k_transposed = rope_embedding(&k, rope_positions, &self.rotary);
 
-        // Use fused attention
+        // Use fused attention (honoring `config.sliding_window` when set).
         let attn_config = FusedAttentionConfig::new(self.n_heads, self.n_kv_heads, self.head_dim)
             .with_scale(self.scale)
             .with_mask_type(if mask.is_some() {
                 AttentionMaskType::None
+            } else if let Some(window) = self.sliding_window {
+                AttentionMaskType::SlidingWindow(window)
             } else {
                 AttentionMaskType::Causal
             });
@@ -388,7 +393,7 @@ impl PhiAttention {
 }
 
 /// Phi MLP with SwiGLU or GELU.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PhiMLP {
     pub gate_up_proj: Linear,
     pub down_proj: Linear,
@@ -456,7 +461,7 @@ impl MlpModule for PhiMLP {
 }
 
 /// Phi decoder layer.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PhiDecoderLayer {
     pub self_attn: PhiAttention,
     pub mlp: PhiMLP,
@@ -530,7 +535,7 @@ impl DecoderLayer for PhiDecoderLayer {
 }
 
 /// Phi base model.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PhiModel {
     pub embed_tokens: Embedding,
     pub layers: Vec<PhiDecoderLayer>,
@@ -642,7 +647,7 @@ impl PhiModel {
 }
 
 /// Phi for causal language modeling.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PhiForCausalLM {
     pub model: PhiModel,
     /// `None` when the config ties word embeddings, because a tied checkpoint

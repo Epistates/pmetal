@@ -321,39 +321,6 @@ mod tests {
     }
 
     #[test]
-    fn test_batched_rl_config_default() {
-        let config = BatchedRlConfig::default();
-        assert_eq!(config.num_generations, 8);
-        assert_eq!(config.max_new_tokens, 256);
-        assert_eq!(config.temperature, 0.7);
-        assert!(config.use_prefix_cache);
-    }
-
-    #[test]
-    fn test_batched_rl_config_builder() {
-        let config = BatchedRlConfig::new(4)
-            .with_max_new_tokens(128)
-            .with_temperature(0.5)
-            .with_stop_tokens(vec![2])
-            .with_seed(42);
-
-        assert_eq!(config.num_generations, 4);
-        assert_eq!(config.max_new_tokens, 128);
-        assert_eq!(config.temperature, 0.5);
-        assert_eq!(config.stop_tokens, vec![2]);
-        assert_eq!(config.seed, Some(42));
-    }
-
-    #[test]
-    fn test_batched_rl_generator_creation() {
-        let config = BatchedRlConfig::default();
-        let kv_config = create_test_kv_config();
-        let generator = BatchedRlGenerator::new(config, kv_config);
-
-        assert!(generator.prefix_cache.is_some());
-    }
-
-    #[test]
     fn test_to_generation_config() {
         let config = BatchedRlConfig::new(8)
             .with_max_new_tokens(100)

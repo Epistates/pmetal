@@ -26,7 +26,7 @@
 //! the GPU has finished with it, so a layer's slab is never overwritten while
 //! the previous layer's work still reads it.
 
-use std::alloc::{Layout, alloc, dealloc};
+use std::alloc::{Layout, dealloc};
 use std::collections::HashMap;
 use std::path::Path;
 use std::ptr::NonNull;
@@ -185,9 +185,11 @@ impl SlabPool {
             None => {
                 let layout = Layout::from_size_align(capacity, PAGE)
                     .map_err(|e| Exception::custom(format!("expert slab layout: {e}")))?;
-                // SAFETY: non-zero size.
+                // SAFETY: non-zero size. Zero-initializing guarantees the slab
+                // is initialized before any `&mut [u8]` slice is created over it
+                // for `pread` (avoiding UB on uninitialized memory).
                 #[allow(unsafe_code)]
-                let ptr = unsafe { alloc(layout) };
+                let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
                 let ptr = NonNull::new(ptr).ok_or_else(|| {
                     Exception::custom(format!("could not allocate a {capacity} byte expert slab"))
                 })?;

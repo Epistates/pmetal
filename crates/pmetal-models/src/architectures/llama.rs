@@ -136,7 +136,7 @@ impl Default for LlamaConfig {
 }
 
 /// Llama attention layer.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LlamaAttention {
     /// Number of attention heads.
     pub n_heads: i32,
@@ -323,7 +323,7 @@ impl LlamaAttention {
 }
 
 /// Llama MLP layer (SwiGLU).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LlamaMLP {
     /// Gate projection.
     pub gate_proj: nn::Linear,
@@ -372,7 +372,7 @@ impl MlpModule for LlamaMLP {
 }
 
 /// Llama transformer block.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LlamaDecoderLayer {
     /// Self-attention layer.
     pub self_attn: LlamaAttention,
@@ -468,7 +468,7 @@ impl DecoderLayer for LlamaDecoderLayer {
 }
 
 /// Llama base model (without LM head).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LlamaModel {
     /// Configuration (not a parameter).
     pub config: LlamaConfig,
@@ -625,7 +625,7 @@ impl LlamaModel {
 }
 
 /// Llama model with language modeling head.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LlamaForCausalLM {
     /// Base model.
     pub model: LlamaModel,

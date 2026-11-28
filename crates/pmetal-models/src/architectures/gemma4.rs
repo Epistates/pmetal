@@ -727,19 +727,11 @@ pub struct Gemma4Experts {
     pub num_experts: i32,
     pub moe_intermediate_size: i32,
     pub hidden_size: i32,
-    /// Optional quantized base (QLoRA). `None` = dense path (the pre-transposed
-    /// cache below). Populated by [`Gemma4Experts::quantize`]; kept outside the
+    /// Optional quantized base (QLoRA). `None` = dense path (fused `gather_mm`
+    /// over a zero-copy transposed view of `gate_up_proj` and `down_proj`).
+    /// Populated by [`Gemma4Experts::quantize`]; kept outside the
     /// module-parameter tree.
     quant: Option<Gemma4ExpertsQuant>,
-    /// Cached pre-transposed, materialised-contiguous expert weights:
-    /// `gate_up_t [E, H, 2·I]` and `down_t [E, I, H]`. The per-token dispatch
-    /// matmul then reads a contiguous gathered operand instead of transposing
-    /// the fused `[E, 2·I, H]` / `[E, H, I]` params on every forward. Refreshed
-    /// when the `Param` handles change (weight load / merge), keyed by
-    /// `Array::id()` — the same change-detection gpt_oss's stacked cache uses.
-    gate_up_t: Option<Array>,
-    down_t: Option<Array>,
-    transposed_sig: Option<Vec<usize>>,
 }
 impl_module_params!(Gemma4Experts; gate_up_proj, down_proj);
 
@@ -764,9 +756,6 @@ impl Gemma4Experts {
             moe_intermediate_size,
             hidden_size,
             quant: None,
-            gate_up_t: None,
-            down_t: None,
-            transposed_sig: None,
         })
     }
 
@@ -834,9 +823,6 @@ impl Gemma4Experts {
             group_size,
             bits,
         });
-        self.gate_up_t = None;
-        self.down_t = None;
-        self.transposed_sig = None;
     }
 
     /// Whether the experts run from packed words.
@@ -905,54 +891,20 @@ impl Gemma4Experts {
         Ok(weighted.sum_axis(1, false)) // [N, H]
     }
 
-    /// Signature of the current fused-weight handles, used to invalidate the
-    /// transposed cache when the weights are replaced (load / merge).
-    fn current_signature(&self) -> Vec<usize> {
-        vec![
-            self.gate_up_proj.as_ref().id(),
-            self.down_proj.as_ref().id(),
-        ]
-    }
-
-    /// Build or refresh the pre-transposed, materialised expert weights.
-    fn ensure_transposed(&mut self) -> Result<(), Exception> {
-        let sig = self.current_signature();
-        if self.gate_up_t.is_some()
-            && self.down_t.is_some()
-            && self.transposed_sig.as_ref() == Some(&sig)
-        {
-            return Ok(());
-        }
-        // [E, 2I, H] -> [E, H, 2I] and [E, H, I] -> [E, I, H]; eval to force a
-        // contiguous materialisation so the per-forward gathered matmul reads a
-        // contiguous operand.
-        let gate_up_t = self.gate_up_proj.as_ref().transpose_axes(&[0, 2, 1]);
-        let down_t = self.down_proj.as_ref().transpose_axes(&[0, 2, 1]);
-        gate_up_t.eval();
-        down_t.eval();
-        self.gate_up_t = Some(gate_up_t);
-        self.down_t = Some(down_t);
-        self.transposed_sig = Some(sig);
-        Ok(())
-    }
-
-    /// Eagerly build the transposed-weight cache (optional warm-up; the forward
-    /// path builds it lazily on first use anyway).
+    /// Kept for API compatibility; dense experts now run via fused `gather_mm`
+    /// on zero-copy transposed views without duplicating weights in VRAM.
     pub fn init_expert_cache(&mut self) -> Result<(), Exception> {
-        // Packed experts run from their words; there is nothing to transpose.
-        if self.quant.is_some() {
-            return Ok(());
-        }
-        self.ensure_transposed()
+        Ok(())
     }
 
     /// Apply the experts to a `[N, hidden]` tensor, dispatching each token to
     /// its `top_indices` experts and weighting by `top_weights`
     /// (both `[N, top_k]`). Returns `[N, hidden]`.
     ///
-    /// Uses the pre-transposed weight cache (built lazily on first call and
-    /// refreshed when the params change) so the per-slot gathered matmul reads a
-    /// contiguous operand instead of transposing the fused params every forward.
+    /// Uses fused `gather_mm` on zero-copy transposed views of `gate_up_proj`
+    /// (`[E, 2I, H]` -> `[E, H, 2I]`) and `down_proj` (`[E, H, I]` -> `[E, I, H]`)
+    /// so expert weights are never duplicated in memory and autograd flows
+    /// through without eager `.eval()` barriers.
     pub fn forward(
         &mut self,
         hidden_flat: &Array,
@@ -962,37 +914,33 @@ impl Gemma4Experts {
         if self.quant.is_some() {
             return self.forward_quantized(hidden_flat, top_indices, top_weights);
         }
-        self.ensure_transposed()?;
-        let gate_up_t = self.gate_up_t.as_ref().expect("transposed cache built");
-        let down_t = self.down_t.as_ref().expect("transposed cache built");
 
         let n = hidden_flat.dim(0);
-        let h = self.hidden_size;
         let i = self.moe_intermediate_size;
-        let k = top_indices.dim(1);
+        let top_k = top_indices.dim(1);
+
+        // Zero-copy transposed views: [E, 2I, H] -> [E, H, 2I] and [E, H, I] -> [E, I, H].
+        let gate_up_t = self.gate_up_proj.as_ref().transpose_axes(&[0, 2, 1]);
+        let down_t = self.down_proj.as_ref().transpose_axes(&[0, 2, 1]);
+
+        // x: [N, H] -> [N, 1, 1, H] (SwitchGLU rank).
+        let switch_in = hidden_flat.expand_dims(1).expand_dims(2);
+        // gate_up: [N, top_k, 1, 2I]
+        let gate_up = switch_in.gather_mm(&gate_up_t, None, Some(top_indices), false);
+        let gate = ops::slice_axis(&gate_up, -1, 0, i);
+        let up = ops::slice_axis(&gate_up, -1, i, 2 * i);
+        let activated = geglu(&gate, &up); // [N, top_k, 1, I]
+
+        // down: [N, top_k, 1, H] -> squeeze singleton -> [N, top_k, H]
+        let down = activated
+            .gather_mm(&down_t, None, Some(top_indices), false)
+            .squeeze_axes(&[2]);
 
         // The routing weights are f32 (the softmax runs there); against bf16
         // activations they would promote the whole residual stream.
-        let top_weights = top_weights.as_dtype(hidden_flat.dtype_raw());
-        let mut out = ops::zeros_dtype(&[n, h], hidden_flat.dtype());
-        for slot in 0..k {
-            let slot_experts = ops::slice_axis(top_indices, -1, slot, slot + 1).reshape(&[n]);
-            let slot_weights = ops::slice_axis(&top_weights, -1, slot, slot + 1); // [N, 1]
-
-            let gate_up_w = gate_up_t.take_axis(&slot_experts, 0); // [N, H, 2I]
-            let x_b = hidden_flat.reshape(&[n, 1, h]);
-            let gate_up = ops::matmul(&x_b, &gate_up_w).squeeze_axes(&[1]); // [N, 2I]
-            let gate = ops::slice_axis(&gate_up, -1, 0, i);
-            let up = ops::slice_axis(&gate_up, -1, i, 2 * i);
-            let activated = geglu(&gate, &up); // [N, I]
-
-            let down_w = down_t.take_axis(&slot_experts, 0); // [N, I, H]
-            let act_b = activated.reshape(&[n, 1, i]);
-            let down = ops::matmul(&act_b, &down_w).squeeze_axes(&[1]); // [N, H]
-
-            out = out.add(&down.multiply(&slot_weights));
-        }
-        Ok(out)
+        let top_weights = top_weights.as_dtype(down.dtype_raw());
+        let weighted = down.multiply(&top_weights.reshape(&[n, top_k, 1]));
+        Ok(weighted.sum_axis(1, false)) // [N, H]
     }
 
     /// Reference forward that transposes the fused params inline every call (no

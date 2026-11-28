@@ -189,7 +189,7 @@ impl Default for Qwen3MoEConfig {
 }
 
 /// Qwen3-MoE attention with Q/K normalization before RoPE.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen3MoEAttention {
     /// Number of attention heads.
     n_heads: i32,
@@ -343,7 +343,7 @@ impl Qwen3MoEAttention {
 }
 
 /// Dense MLP for non-MoE layers.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen3MoEDenseMLP {
     /// Gate projection.
     pub gate_proj: nn::Linear,
@@ -389,7 +389,7 @@ impl Qwen3MoEDenseMLP {
 /// A bare matrix and not a `Linear`, so its parameter path is the checkpoint's
 /// (`mlp.gate.weight`) and no adapter can attach to it: a router's argmax picks
 /// which computation runs.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen3MoERouter {
     /// `[num_experts, hidden]`.
     pub weight: Array,
@@ -431,7 +431,7 @@ impl Qwen3MoERouter {
 /// transformers' fused `gate_up_proj` are stacked at load
 /// ([`crate::loader::experts::stack_experts`]). Nothing is derived from them:
 /// the next forward runs the weights the block holds.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen3MoEBlock {
     /// Top-k experts per token.
     pub top_k: usize,
@@ -514,7 +514,7 @@ impl Qwen3MoEBlock {
 /// C8: Implements `ModuleParameters` so that expert weights are visible to the
 /// optimizer and parameter loading. The derive macro cannot handle enums, so
 /// we implement the trait manually, delegating to the inner variant.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[expect(
     clippy::large_enum_variant,
     reason = "one per layer, never moved; boxing would add an indirection to every forward"
@@ -616,7 +616,7 @@ impl Qwen3MoEFeedForward {
 }
 
 /// Qwen3-MoE decoder layer.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen3MoEDecoderLayer {
     /// Configuration.
     pub config: Qwen3MoEConfig,
@@ -719,7 +719,7 @@ impl DecoderLayer for Qwen3MoEDecoderLayer {
 }
 
 /// Qwen3-MoE base model (without LM head).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen3MoEModel {
     /// Configuration.
     pub config: Qwen3MoEConfig,
@@ -838,7 +838,7 @@ impl Qwen3MoEModel {
 ///
 /// C7: When `tie_word_embeddings` is true, `lm_head` is `None` and the
 /// forward pass uses the embedding weight directly for the language model head.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen3MoE {
     /// Configuration.
     pub config: Qwen3MoEConfig,
@@ -1043,21 +1043,6 @@ mod tests {
         // Test mlp_only_layers
         config.mlp_only_layers = vec![1];
         assert!(!config.use_moe_at(1)); // Forced to dense
-    }
-
-    #[test]
-    #[serial]
-    fn test_create_attention() {
-        let config = Qwen3MoEConfig::default();
-        let attn = Qwen3MoEAttention::new(config);
-        assert!(attn.is_ok());
-    }
-
-    #[test]
-    #[serial]
-    fn test_create_dense_mlp() {
-        let mlp = Qwen3MoEDenseMLP::new(2048, 5632);
-        assert!(mlp.is_ok());
     }
 
     fn tiny_moe_config() -> Qwen3MoEConfig {

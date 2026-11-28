@@ -216,7 +216,7 @@ fn one_if_null<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i32,
     Ok(Option::<i32>::deserialize(deserializer)?.unwrap_or(1))
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DeepSeekAttention {
     pub config: DeepSeekConfig,
     pub n_heads: i32,
@@ -377,6 +377,125 @@ impl DeepSeekAttention {
         Ok((queries, keys, values))
     }
 
+    /// Whether `cache` uses MLA's compressed latent layout (`num_kv_heads == 1`,
+    /// `head_dim == qk_rope_head_dim` for `k_pe`, `value_head_dim == kv_lora_rank`
+    /// for `c_kv`) — 56–71x smaller than caching expanded multi-head K/V.
+    fn uses_latent_cache(&self, cache: &KVCache) -> bool {
+        let cfg = cache.config();
+        cfg.num_kv_heads == 1
+            && cfg.head_dim == self.config.qk_rope_head_dim as usize
+            && cfg.value_head_dim == self.config.kv_lora_rank as usize
+    }
+
+    /// Compressed-latent MLA forward pass (inference with MLA `KVCache`).
+    ///
+    /// Caches only `(k_pe [B, 1, T, rope_dim], c_kv [B, 1, T, kv_lora_rank])`
+    /// instead of expanded `[B, H, T, nope+rope]` / `[B, H, T, v_dim]`.
+    /// On single-token decode (`seq_len == 1`) with dense unadapted `kv_b_proj`,
+    /// absorbs `W_UK` into `q_nope` and `W_UV` after SDPA so full K/V are never
+    /// materialized.
+    fn forward_latent_cached(
+        &mut self,
+        x: &Array,
+        mask: Option<&Array>,
+        cache: &mut KVCache,
+        layer_idx: usize,
+        rope_positions: RopePositions<'_>,
+    ) -> Result<Array> {
+        let shape = x.shape();
+        let batch = shape[0];
+        let seq_len = shape[1];
+        let n_heads = self.n_heads;
+        let nope_dim = self.config.qk_nope_head_dim;
+        let rope_dim = self.config.qk_rope_head_dim;
+        let v_dim = self.config.v_head_dim;
+        let lora_rank = self.config.kv_lora_rank;
+
+        let q = if let Some(ref q_a) = self.q_a_proj {
+            let q_a_out = q_a.forward(x);
+            let q_a_norm = self.q_a_layernorm.as_ref().unwrap().forward(&q_a_out);
+            self.q_b_proj.as_ref().unwrap().forward(&q_a_norm)
+        } else {
+            self.q_proj.as_ref().unwrap().forward(x)
+        };
+        let q = q
+            .reshape(&[batch, seq_len, n_heads, self.config.q_head_dim()])
+            .transpose_axes(&[0, 2, 1, 3]);
+        let q_parts = ops::split_sections(&q, &[nope_dim], -1);
+        let q_nope = &q_parts[0]; // [B, H, S, nope]
+        let q_pe = rope_embedding(&q_parts[1], rope_positions, &self.rotary); // [B, H, S, rope]
+
+        let compressed_kv = self.kv_a_proj_with_mqa.forward(x);
+        let kv_parts = ops::split_sections(&compressed_kv, &[lora_rank], -1);
+        let c_kv = self
+            .kv_a_layernorm
+            .forward(&kv_parts[0])
+            .reshape(&[batch, 1, seq_len, lora_rank]);
+        let k_pe_raw = kv_parts[1]
+            .reshape(&[batch, seq_len, 1, rope_dim])
+            .transpose_axes(&[0, 2, 1, 3]);
+        let k_pe = rope_embedding(&k_pe_raw, rope_positions, &self.rotary);
+
+        // Cache stores K = k_pe [B, 1, T, rope_dim], V = c_kv [B, 1, T, lora_rank].
+        let (all_k_pe, all_c_kv) = cache.update_and_fetch(layer_idx, &k_pe, &c_kv)?;
+        let total_len = all_c_kv.dim(2);
+
+        let can_absorb = seq_len == 1
+            && mask.is_none()
+            && self.kv_b_proj.quant.is_none()
+            && self.kv_b_proj.adapter.is_none()
+            && self.kv_b_proj.weight.value.dtype() != Dtype::Uint8;
+
+        let output = if can_absorb {
+            // Absorbed decode path: project q_nope into latent space, run SDPA
+            // directly against cached latent c_kv, then project back via W_UV.
+            let kv_b_w =
+                self.kv_b_proj
+                    .weight
+                    .value
+                    .reshape(&[n_heads, nope_dim + v_dim, lora_rank]);
+            let w_parts = ops::split_sections(&kv_b_w, &[nope_dim], 1);
+            let w_uk = &w_parts[0]; // [H, nope, lora]
+            let w_uv = &w_parts[1]; // [H, v_dim, lora]
+
+            let q_nope_latent = q_nope.matmul(w_uk); // [B, H, 1, lora]
+            let scale_arr = pmetal_runtime::decode::scalar_f32_like(self.scale, &q_pe);
+            let pe_scores = q_pe
+                .multiply(&scale_arr)
+                .matmul(&all_k_pe.transpose_axes(&[0, 1, 3, 2])); // [B, H, 1, T]
+            let out_latent =
+                q_nope_latent.sdpa_with_mask(&all_c_kv, &all_c_kv, self.scale, Some(&pe_scores));
+            out_latent.matmul(&w_uv.transpose_axes(&[0, 2, 1])) // [B, H, 1, v_dim]
+        } else {
+            // Prefill / quantized / adapted path: expand K and V from cached latent.
+            let c_kv_3d = all_c_kv.squeeze_axes(&[1]); // [B, T, lora]
+            let kv = self.kv_b_proj.forward(&c_kv_3d);
+            let kv_dim = nope_dim + v_dim;
+            let kv = kv
+                .reshape(&[batch, total_len, n_heads, kv_dim])
+                .transpose_axes(&[0, 2, 1, 3]);
+            let kv_split = ops::split_sections(&kv, &[nope_dim], -1);
+            let k_nope = &kv_split[0];
+            let values = &kv_split[1];
+            let k_pe_rep = ops::broadcast_to(&all_k_pe, &[batch, n_heads, total_len, rope_dim]);
+            let keys = ops::concatenate_axis(&[k_nope, &k_pe_rep], -1);
+            let queries = ops::concatenate_axis(&[q_nope, &q_pe], -1);
+            let attn_config = FusedAttentionConfig::new(n_heads, n_heads, self.config.q_head_dim())
+                .with_scale(self.scale)
+                .with_mask_type(if mask.is_some() {
+                    AttentionMaskType::None
+                } else {
+                    AttentionMaskType::Causal
+                });
+            fused_sdpa(&queries, &keys, values, &attn_config, mask)?
+        };
+
+        let output = output
+            .transpose_axes(&[0, 2, 1, 3])
+            .reshape(&[batch, seq_len, -1]);
+        Ok(self.o_proj.forward(&output))
+    }
+
     pub fn forward(
         &mut self,
         x: &Array,
@@ -391,6 +510,11 @@ impl DeepSeekAttention {
                 .as_ref()
                 .map_or(0, |(c, layer)| c.rope_offset_for(*layer)),
         );
+        if let Some((cache_ref, layer_idx)) = cache.as_mut()
+            && self.uses_latent_cache(cache_ref)
+        {
+            return self.forward_latent_cached(x, mask, cache_ref, *layer_idx, rope_positions);
+        }
         let (queries, keys, values) = self.project_qkv_uncached(x, rope_positions)?;
         let batch = queries.shape()[0];
         let seq_len = queries.shape()[2];
@@ -443,7 +567,7 @@ impl DeepSeekAttention {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DeepSeekMLP {
     pub gate_proj: nn::Linear,
     pub up_proj: nn::Linear,
@@ -478,7 +602,7 @@ impl DeepSeekMLP {
 /// The gate is a bare matrix and not a `Linear`, so its parameter paths are the
 /// checkpoint's (`mlp.gate.weight`, `mlp.gate.e_score_correction_bias`) and no
 /// adapter can attach to it: a router's argmax picks which computation runs.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DeepSeekMoEGate {
     /// `[num_experts, hidden]`.
     pub weight: Array,
@@ -531,7 +655,7 @@ impl DeepSeekMoEGate {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DeepSeekMoE {
     pub gate: DeepSeekMoEGate,
     pub switch_mlp: SwitchMlp,
@@ -618,7 +742,7 @@ impl DeepSeekMoE {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[expect(
     clippy::large_enum_variant,
     reason = "one per layer, never moved; boxing would add an indirection to every forward"
@@ -707,7 +831,7 @@ impl DeepSeekMLPType {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DeepSeekDecoderLayer {
     pub layer_id: usize,
     pub self_attn: DeepSeekAttention,
@@ -792,7 +916,7 @@ impl DecoderLayer for DeepSeekDecoderLayer {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DeepSeekModel {
     pub config: DeepSeekConfig,
     pub embed_tokens: nn::Embedding,
@@ -894,7 +1018,7 @@ impl DeepSeekModel {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DeepSeekMTPModule {
     pub eh_proj: nn::Linear,
     pub enorm: nn::RmsNorm,
@@ -932,7 +1056,7 @@ impl DeepSeekMTPModule {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DeepSeek {
     pub config: DeepSeekConfig,
     pub model: DeepSeekModel,
@@ -1083,14 +1207,17 @@ impl DeepSeek {
     }
 
     pub fn create_cache(&self, max_seq_len: usize) -> KVCache {
+        // MLA compressed latent cache: stores only 1 head of k_pe (head_dim =
+        // qk_rope_head_dim) and c_kv (value_head_dim = kv_lora_rank) per layer,
+        // achieving a 56–71x KV memory reduction over expanded multi-head K/V.
         KVCache::new(
             pmetal_cache::kv_cache::KVCacheConfig::new(
                 self.config.num_hidden_layers as usize,
                 max_seq_len,
-                self.config.num_attention_heads as usize,
-                self.config.q_head_dim() as usize,
+                1,
+                self.config.qk_rope_head_dim as usize,
             )
-            .with_value_head_dim(self.config.v_head_dim as usize),
+            .with_value_head_dim(self.config.kv_lora_rank as usize),
         )
     }
 }
@@ -1231,8 +1358,35 @@ mod tests {
         let model = DeepSeek::new(config.clone()).unwrap();
         let cache = model.create_cache(128);
 
-        assert_eq!(cache.config().head_dim, config.q_head_dim() as usize);
-        assert_eq!(cache.config().value_head_dim, config.v_head_dim as usize);
+        assert_eq!(cache.config().num_kv_heads, 1);
+        assert_eq!(cache.config().head_dim, config.qk_rope_head_dim as usize);
+        assert_eq!(cache.config().value_head_dim, config.kv_lora_rank as usize);
+    }
+
+    #[test]
+    #[serial]
+    fn test_deepseek_latent_cache_matches_uncached_forward() {
+        let config = tiny_deepseek_moe_config();
+        let mut model = DeepSeek::new(config).unwrap();
+        let ids = Array::from_slice(&[1i32, 2, 3, 4], &[1, 4]);
+        let full = model.forward(&ids, None, None).unwrap();
+
+        let mut cache = model.create_cache(16);
+        let prefill = model
+            .forward(
+                &Array::from_slice(&[1i32, 2, 3], &[1, 3]),
+                None,
+                Some(&mut cache),
+            )
+            .unwrap();
+        let decode = model
+            .forward(&Array::from_slice(&[4i32], &[1, 1]), None, Some(&mut cache))
+            .unwrap();
+        let combined = ops::concatenate_axis(&[&prefill, &decode], 1);
+        assert!(
+            max_diff(&full, &combined) < 1e-4,
+            "MLA latent cached prefill+absorbed-decode drifted from uncached forward"
+        );
     }
 
     #[test]
@@ -1252,10 +1406,14 @@ mod tests {
         second_logits.eval().unwrap();
 
         assert_eq!(cache.seq_len(), 2);
-        assert_eq!(cache.config().head_dim, model.config.q_head_dim() as usize);
+        assert_eq!(cache.config().num_kv_heads, 1);
+        assert_eq!(
+            cache.config().head_dim,
+            model.config.qk_rope_head_dim as usize
+        );
         assert_eq!(
             cache.config().value_head_dim,
-            model.config.v_head_dim as usize
+            model.config.kv_lora_rank as usize
         );
         assert_eq!(first_logits.dim(0), 1);
         assert_eq!(second_logits.dim(0), 1);

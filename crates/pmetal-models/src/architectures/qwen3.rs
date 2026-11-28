@@ -249,7 +249,7 @@ impl Default for Qwen3Config {
 }
 
 /// Qwen3 MLP.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen3MLP {
     pub gate_proj: nn::Linear,
     pub up_proj: nn::Linear,
@@ -315,7 +315,7 @@ impl MlpModule for Qwen3MLP {
 }
 
 /// Qwen3 Attention with Q/K RMSNorm before RoPE.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen3Attention {
     pub q_proj: nn::Linear,
     pub k_proj: nn::Linear,
@@ -541,7 +541,7 @@ impl Qwen3Attention {
 }
 
 /// Qwen3 Layer.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen3Layer {
     pub input_layernorm: nn::RmsNorm,
     pub self_attn: Qwen3Attention,
@@ -670,7 +670,7 @@ impl DecoderLayer for Qwen3Layer {
 }
 
 /// Qwen3 Model.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen3Model {
     pub embed_tokens: nn::Embedding,
     pub layers: Vec<Qwen3Layer>,
@@ -832,7 +832,7 @@ impl Qwen3Model {
 }
 
 /// Qwen3 for Causal LM.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen3ForCausalLM {
     pub model: Qwen3Model,
     /// None when `tie_word_embeddings` is true (uses embed_tokens transposed).

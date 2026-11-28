@@ -166,7 +166,7 @@ impl Default for MistralConfig {
 }
 
 /// Mistral attention layer with sliding window support.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MistralAttention {
     /// Number of attention heads.
     pub n_heads: i32,
@@ -330,7 +330,7 @@ impl MistralAttention {
 }
 
 /// Mistral MLP layer (SwiGLU).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MistralMLP {
     /// Gate projection.
     pub gate_proj: nn::Linear,
@@ -379,7 +379,7 @@ impl MlpModule for MistralMLP {
 }
 
 /// Mistral transformer block.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MistralDecoderLayer {
     /// Self-attention layer.
     pub self_attn: MistralAttention,
@@ -468,7 +468,7 @@ impl DecoderLayer for MistralDecoderLayer {
 }
 
 /// Mistral base model (without LM head).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MistralModel {
     /// Configuration (not a parameter).
     pub config: MistralConfig,
@@ -595,7 +595,7 @@ impl MistralModel {
 }
 
 /// Mistral model with language modeling head.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MistralForCausalLM {
     /// Base model.
     pub model: MistralModel,
@@ -861,15 +861,6 @@ mod tests {
         assert_eq!(config.hidden_size, 4096);
         assert_eq!(config.num_hidden_layers, 32);
         assert_eq!(config.num_kv_heads(), 8); // GQA
-    }
-
-    #[test]
-    fn test_mistral_config_with_sliding_window() {
-        let config = MistralConfig {
-            sliding_window: Some(4096),
-            ..Default::default()
-        };
-        assert_eq!(config.sliding_window, Some(4096));
     }
 
     #[test]

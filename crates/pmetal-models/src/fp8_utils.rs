@@ -29,8 +29,9 @@ fn is_fp8_weight_candidate(key: &str, arr: &Array) -> bool {
 
     // A router is read as a float matrix by its own code, not through a
     // `Linear` that would unpack it, and its argmax picks which computation
-    // runs.
-    if key.ends_with(".gate.weight") {
+    // runs. Exclude all architecture router paths (Llama 4, Gemma 4, Granite,
+    // Qwen3-Next/Qwen4-Exp shared_expert_gate, etc.).
+    if crate::moe_routing::is_router_path(key) {
         return false;
     }
 

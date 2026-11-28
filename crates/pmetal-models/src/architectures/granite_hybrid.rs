@@ -30,7 +30,7 @@ use crate::fp8_utils::dequantize_fp8_weight_for_compute;
 
 /// The dense SwiGLU every `granitemoeshared` / `granitemoehybrid` layer runs:
 /// one fused `input_linear` whose output halves are `[gate | up]`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GraniteSharedMlp {
     pub input_linear: nn::Linear,
     pub output_linear: nn::Linear,
@@ -63,14 +63,14 @@ impl GraniteSharedMlp {
 
 /// A stacked expert weight, `[experts, out, in]`, under a `weight` key so it
 /// loads from `block_sparse_moe.input_linear.weight` as released.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GraniteExpertBank {
     pub weight: Param<Array>,
 }
 impl_module_params!(GraniteExpertBank; weight);
 
 /// The router: one bias-free linear, `router.layer.weight` `[experts, hidden]`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GraniteRouter {
     pub layer: nn::Linear,
 }
@@ -82,7 +82,7 @@ impl_module_params!(GraniteRouter; layer);
 /// (`GraniteMoeHybridTopKRouter`), so the weights always sum to one. The
 /// experts are `input_linear` `[E, 2I, H]` (`[gate | up]` on the output axis)
 /// and `output_linear` `[E, H, I]`, gathered per token by `gather_mm`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GraniteMoe {
     pub router: GraniteRouter,
     pub input_linear: GraniteExpertBank,

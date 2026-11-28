@@ -72,12 +72,12 @@ fn top_two(model: &mut DynamicModel, prefix: &[u32]) -> [(u32, f32); 2] {
 }
 
 #[test]
+#[ignore = "requires PMETAL_QWEN35_DIR"]
 #[serial]
 fn a_real_qwen_mtp_decode_is_plain_greedy_up_to_a_rounding() {
-    let Some(dir) = std::env::var_os("PMETAL_QWEN35_DIR").map(PathBuf::from) else {
-        eprintln!("PMETAL_QWEN35_DIR is not set; skipping");
-        return;
-    };
+    let dir = std::env::var_os("PMETAL_QWEN35_DIR")
+        .map(PathBuf::from)
+        .expect("PMETAL_QWEN35_DIR must be set");
     let tokenizer = Tokenizer::from_model_dir(&dir).unwrap();
     let mut model = DynamicModel::load(&dir).unwrap();
     let mut speculator = Speculator::load(

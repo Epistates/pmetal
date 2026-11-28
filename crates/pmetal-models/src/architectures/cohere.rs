@@ -327,7 +327,7 @@ impl ModelConfig for CohereConfig {
 // =============================================================================
 
 /// Cohere MLP layer.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CohereMLP {
     pub gate_proj: nn::Linear,
     pub up_proj: nn::Linear,
@@ -366,7 +366,7 @@ impl CohereMLP {
 /// `head_dim` (mean subtracted, no bias) whose weight is per head,
 /// `[heads, head_dim]`, as `transformers`' `CohereLayerNorm` with
 /// `hidden_size = (heads, head_dim)` holds it.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct HeadLayerNorm {
     /// `[heads, head_dim]`.
     pub weight: Array,
@@ -400,7 +400,7 @@ impl HeadLayerNorm {
 /// Cohere attention: grouped-query, interleaved RoPE, optional per-head
 /// query/key LayerNorm (Command R+), and for Cohere2 either a sliding window
 /// with RoPE or global attention with none.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CohereAttention {
     pub layer_idx: usize,
     pub n_heads: i32,
@@ -586,7 +586,7 @@ impl MlpModule for CohereMLP {
 }
 
 /// Cohere decoder layer.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CohereDecoderLayer {
     pub layer_idx: usize,
 
@@ -648,7 +648,7 @@ impl CohereDecoderLayer {
 }
 
 /// Cohere model.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CohereModel {
     pub config: CohereConfig,
 
@@ -754,7 +754,7 @@ impl CohereModel {
 }
 
 /// Cohere for causal language modeling.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CohereForCausalLM {
     pub config: CohereConfig,
 

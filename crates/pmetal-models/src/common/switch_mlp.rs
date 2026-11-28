@@ -81,7 +81,7 @@ fn named_parameters_mut<'a>(
 
 /// The routed experts of one MoE layer, each projection a weight
 /// `[experts, out, in]`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SwitchMlp {
     /// `[experts, moe_intermediate, hidden]`.
     pub gate_proj: MoeLinear,
@@ -210,7 +210,7 @@ impl SwitchMlp {
 /// an activation and a down projection, as Nemotron-H's squared-ReLU experts
 /// are. Stacked like [`SwitchMlp`], under the names an MLX conversion gives
 /// them (`switch_mlp.fc1`, `switch_mlp.fc2`).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PlainSwitchMlp {
     /// The up projection, `[experts, intermediate, in]`.
     pub fc1: MoeLinear,

@@ -327,7 +327,7 @@ impl GemmaConfig {
 ///
 /// Unlike standard RMSNorm (x * weight), Gemma uses:
 /// output = x * (1 + weight)
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GemmaRmsNorm {
     /// Weight parameter.
     pub weight: Param<Array>,
@@ -394,7 +394,7 @@ fn gelu_tanh(x: &Array) -> Array {
 }
 
 /// Gemma attention layer.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GemmaAttention {
     /// Number of attention heads.
     pub n_heads: i32,
@@ -623,7 +623,7 @@ impl GemmaAttention {
 }
 
 /// Gemma MLP layer (GeGLU).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GemmaMLP {
     /// Gate projection.
     pub gate_proj: nn::Linear,
@@ -684,7 +684,7 @@ impl MlpModule for GemmaMLP {
 }
 
 /// Gemma decoder layer.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GemmaDecoderLayer {
     /// Self-attention layer.
     pub self_attn: GemmaAttention,
@@ -770,7 +770,7 @@ impl DecoderLayer for GemmaDecoderLayer {
 }
 
 /// Gemma2 decoder layer with extra normalization.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Gemma2DecoderLayer {
     /// Self-attention layer.
     pub self_attn: GemmaAttention,
@@ -859,7 +859,7 @@ impl DecoderLayer for Gemma2DecoderLayer {
 }
 
 /// Gemma transformer layers container.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GemmaLayers {
     pub gemma1: Option<Vec<GemmaDecoderLayer>>,
     pub gemma2: Option<Vec<Gemma2DecoderLayer>>,
@@ -867,7 +867,7 @@ pub struct GemmaLayers {
 impl_module_params!(GemmaLayers; gemma1, gemma2);
 
 /// Gemma base model (without LM head).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GemmaModel {
     /// Configuration.
     pub config: GemmaConfig,
@@ -1052,7 +1052,7 @@ impl GemmaModel {
 }
 
 /// Gemma model with language modeling head.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GemmaForCausalLM {
     /// Base model.
     pub model: GemmaModel,

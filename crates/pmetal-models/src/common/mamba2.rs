@@ -82,7 +82,7 @@ impl Mamba2Config {
 }
 
 /// The gated RMS norm's scale, `norm.weight`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Mamba2Norm {
     pub weight: Param<Array>,
 }
@@ -90,7 +90,7 @@ impl_module_params!(Mamba2Norm; weight);
 
 /// A Mamba-2 mixer.
 #[allow(non_snake_case)]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Mamba2Mixer {
     pub in_proj: nn::Linear,
     /// Depthwise causal conv, MLX layout `[conv_dim, kernel, 1]`. A released

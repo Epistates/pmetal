@@ -65,10 +65,17 @@ pub mod expert_offload;
 pub mod fp8_utils;
 pub mod gemma4_mtp;
 pub mod generation;
+pub mod layer_stream;
 pub mod loader;
 pub mod model_thread;
 pub mod moe_routing;
 pub mod mtp;
+/// Compiled fast-path native inference engines (Qwen3, Gemma 4, DeepSeek,
+/// GPT-OSS, Llama 4) exposed alongside `architectures` / `DynamicModel` so
+/// `pmetal-models` serves as the single canonical model-layer entry point.
+pub mod native {
+    pub use pmetal_runtime::native::*;
+}
 pub mod ollama;
 pub mod pipelines;
 pub mod pooling;
@@ -86,6 +93,10 @@ pub mod weight_format;
 pub use dispatcher::{DynamicModel, ModelArchitecture};
 pub use gemma4_mtp::*;
 pub use generation::*;
+pub use layer_stream::{
+    LayerManifest, LayerResidencyPlan, LayerStreamStats, PrefetchedLayer, SafetensorsLayerStreamer,
+    StreamedLayerWeights, TensorSliceSpec,
+};
 pub use loader::*;
 pub use qwen3_next_mtp::*;
 pub use resolve::UnsupportedModel;

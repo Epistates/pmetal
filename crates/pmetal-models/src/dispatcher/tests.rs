@@ -1,0 +1,319 @@
+use super::*;
+use serial_test::serial;
+
+/// The 4B model's config as the authors released it (converted checkpoints
+/// carry it unchanged) lists five text keys and leaves the heads,
+/// vocabulary and rope bases to `Gemma3TextConfig`'s defaults.
+#[test]
+fn a_gemma_3_multimodal_config_that_states_only_what_differs_parses() {
+    let released = r#"{
+        "architectures": ["Gemma3ForConditionalGeneration"],
+        "model_type": "gemma3",
+        "text_config": {
+            "hidden_size": 2560, "intermediate_size": 10240,
+            "model_type": "gemma3_text", "num_hidden_layers": 34,
+            "rope_scaling": {"factor": 8.0, "rope_type": "linear"},
+            "sliding_window": 1024
+        },
+        "vision_config": {"model_type": "siglip_vision_model"}
+    }"#;
+    let config = parse_gemma_config(released).expect("the released config parses");
+    assert!(config.is_gemma3);
+    assert_eq!(
+        (
+            config.hidden_size,
+            config.num_hidden_layers,
+            config.sliding_window
+        ),
+        (2560, 34, Some(1024))
+    );
+    assert_eq!(
+        (
+            config.num_attention_heads,
+            config.num_kv_heads(),
+            config.head_dim
+        ),
+        (8, 4, Some(256))
+    );
+    assert_eq!(config.vocab_size, 262_208);
+    assert_eq!(config.query_pre_attn_scalar, Some(256));
+    assert_eq!(config.rope_theta, 1_000_000.0);
+    assert_eq!(config.rope_local_base_freq, Some(10_000.0));
+    assert_eq!(config.max_position_embeddings, 131_072);
+    // A key the config states wins, and another model type is untouched.
+    let stated = r#"{"model_type": "gemma3_text", "hidden_size": 8, "intermediate_size": 8,
+        "num_hidden_layers": 2, "num_attention_heads": 2, "vocab_size": 32}"#;
+    assert_eq!(parse_gemma_config(stated).unwrap().vocab_size, 32);
+    let mut gemma2 = serde_json::json!({"model_type": "gemma2"});
+    with_gemma3_text_defaults(&mut gemma2);
+    assert_eq!(gemma2, serde_json::json!({"model_type": "gemma2"}));
+}
+
+/// A bundled-MTP checkpoint is its base architecture plus draft layers.
+/// `mlx-community/Qwen3.8-27B-MTP-4bit` states `qwen3_5_mtp` with no
+/// `architectures` array to fall back on, so before the suffix was
+/// stripped the whole family resolved to `None` and never loaded.
+#[test]
+fn bundled_mtp_checkpoints_resolve_to_their_target_architecture() {
+    for mt in ["qwen3_5_mtp", "qwen3_6_mtp", "qwen3_5_moe_mtp"] {
+        assert_eq!(
+            ModelArchitecture::from_model_type(mt),
+            Some(ModelArchitecture::Qwen3Next),
+            "{mt} should run as its target architecture"
+        );
+    }
+    // The plain names keep resolving the same way.
+    assert_eq!(
+        ModelArchitecture::from_model_type("qwen3_5"),
+        Some(ModelArchitecture::Qwen3Next)
+    );
+    // A suffix on something we do not implement still resolves to nothing,
+    // rather than to a neighbouring architecture.
+    assert_eq!(ModelArchitecture::from_model_type("mamba_mtp"), None);
+}
+
+/// The literal `nvidia/Nemotron-H-8B-Base-8K` ships, reduced.
+///
+/// `serde_json` rejects the bare `Infinity`, which made every Nemotron-H
+/// checkpoint undetectable — `detect` failed on the JSON parse long before
+/// the architecture's own `json5` deserialization, which accepts it.
+const NEMOTRON_STYLE_CONFIG: &str = r#"{
+    "model_type": "nemotron_h",
+    "time_step_limit": [0.0, Infinity],
+    "hidden_size": 4096
+}"#;
+
+#[test]
+fn non_finite_literals_do_not_defeat_config_parsing() {
+    assert!(
+        serde_json::from_str::<serde_json::Value>(NEMOTRON_STYLE_CONFIG).is_err(),
+        "premise: strict JSON must reject this, or the fix is testing nothing"
+    );
+
+    let value = config_value(NEMOTRON_STYLE_CONFIG).expect("tolerant parse");
+    assert_eq!(value["model_type"], "nemotron_h");
+    assert_eq!(value["hidden_size"], 4096);
+    // `serde_json::Number` cannot hold a non-finite float at all, so the
+    // element is flattened rather than preserved. Nothing reads it from
+    // this view — the config struct is deserialized from the original text.
+    assert_eq!(value["time_step_limit"][1], serde_json::Value::Null);
+}
+
+#[test]
+fn sanitizing_leaves_strings_and_well_formed_configs_alone() {
+    // `Infinity` inside a string value is data, not a literal.
+    let quoted = r#"{"model_type": "llama", "note": "Infinity and NaN"}"#;
+    assert_eq!(sanitize_non_finite(quoted), quoted);
+
+    // Non-ASCII must survive the byte-level scan intact.
+    let unicode = r#"{"eos_token": "<|end▁of▁sentence|>", "x": NaN}"#;
+    let cleaned = sanitize_non_finite(unicode);
+    assert!(cleaned.contains("<|end▁of▁sentence|>"));
+    assert!(cleaned.contains("\"x\": null"));
+
+    // Negation is consumed with the literal, not left dangling as `-null`.
+    let negative = r#"{"lo": -Infinity}"#;
+    assert_eq!(sanitize_non_finite(negative), r#"{"lo": null}"#);
+}
+
+#[test]
+fn the_encoder_families_bert_computes_are_detected_and_lookalikes_are_not() {
+    for model_type in [
+        "bert",
+        "roberta",
+        "xlm-roberta",
+        "camembert",
+        "distilbert",
+        "modernbert",
+    ] {
+        assert_eq!(
+            ModelArchitecture::from_model_type(model_type),
+            Some(ModelArchitecture::Bert),
+            "{model_type}"
+        );
+    }
+    for class in [
+        "BertModel",
+        "BertForMaskedLM",
+        "RobertaForMaskedLM",
+        "XLMRobertaModel",
+        "CamembertModel",
+        "DistilBertForMaskedLM",
+        "ModernBertModel",
+        "ModernBertForMaskedLM",
+    ] {
+        assert_eq!(
+            ModelArchitecture::from_architectures(&[class.to_string()]),
+            Some(ModelArchitecture::Bert),
+            "{class}"
+        );
+    }
+    // Different architectures whose names contain "bert".
+    for model_type in ["albert", "deberta", "deberta-v2", "megatron-bert"] {
+        assert_eq!(
+            ModelArchitecture::from_model_type(model_type),
+            None,
+            "{model_type}"
+        );
+    }
+    for class in ["AlbertModel", "DebertaV2Model", "MegatronBertModel"] {
+        assert_eq!(
+            ModelArchitecture::from_architectures(&[class.to_string()]),
+            None,
+            "{class}: the name contains \"bert\" but the architecture differs"
+        );
+    }
+}
+
+fn tiny_qwen35_moe_text_config() -> Qwen3NextConfig {
+    Qwen3NextConfig {
+        model_type: "qwen3_5_moe_text".to_string(),
+        vocab_size: 100,
+        hidden_size: 32,
+        intermediate_size: 64,
+        num_hidden_layers: 2,
+        num_attention_heads: 2,
+        num_key_value_heads: Some(1),
+        head_dim: Some(16),
+        max_position_embeddings: 256,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10_000.0,
+        tie_word_embeddings: true,
+        linear_num_value_heads: 2,
+        linear_num_key_heads: 1,
+        linear_key_head_dim: 16,
+        linear_value_head_dim: 16,
+        linear_conv_kernel_dim: 4,
+        full_attention_interval: 4,
+        num_experts: 4,
+        num_experts_per_tok: 2,
+        decoder_sparse_step: 1,
+        moe_intermediate_size: 48,
+        shared_expert_intermediate_size: 32,
+        mlp_only_layers: Vec::new(),
+        norm_topk_prob: true,
+        partial_rotary_factor: 0.25,
+        attention_bias: false,
+        rope_scaling: None,
+        rope_parameters: None,
+        layer_types: Some(vec![
+            "linear_attention".to_string(),
+            "linear_attention".to_string(),
+        ]),
+        mtp_num_hidden_layers: None,
+        num_nextn_predict_layers: None,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn qwen35_moe_model_type_detects_as_qwen3_next() {
+    assert_eq!(
+        ModelArchitecture::from_model_type("qwen3_5_moe"),
+        Some(ModelArchitecture::Qwen3Next)
+    );
+    assert_eq!(
+        ModelArchitecture::from_model_type("qwen3_5_moe_text"),
+        Some(ModelArchitecture::Qwen3Next)
+    );
+}
+
+#[test]
+fn qwen36_moe_model_type_detects_as_qwen3_next() {
+    assert_eq!(
+        ModelArchitecture::from_model_type("qwen3_6_moe"),
+        Some(ModelArchitecture::Qwen3Next)
+    );
+    assert_eq!(
+        ModelArchitecture::from_model_type("qwen3_6_moe_text"),
+        Some(ModelArchitecture::Qwen3Next)
+    );
+}
+
+#[test]
+fn llama4_text_model_type_detects_as_llama4() {
+    assert_eq!(
+        ModelArchitecture::from_model_type("llama4_text"),
+        Some(ModelArchitecture::Llama4)
+    );
+}
+
+#[test]
+fn qwen35_moe_architecture_string_detects_as_qwen3_next() {
+    let architectures = vec!["Qwen3_5MoeForConditionalGeneration".to_string()];
+    assert_eq!(
+        ModelArchitecture::from_architectures(&architectures),
+        Some(ModelArchitecture::Qwen3Next)
+    );
+}
+
+#[test]
+fn qwen36_moe_architecture_string_detects_as_qwen3_next() {
+    let architectures = vec!["Qwen3_6MoeForConditionalGeneration".to_string()];
+    assert_eq!(
+        ModelArchitecture::from_architectures(&architectures),
+        Some(ModelArchitecture::Qwen3Next)
+    );
+}
+
+/// Qwen3.8-Flash-Next ships `qwen4_exp`. Its class name contains "qwen",
+/// which the generic fallback reads as Qwen 2.
+#[test]
+fn qwen4_exp_detects_from_model_type_and_architecture_string() {
+    for mt in ["qwen4_exp", "qwen4_exp_text"] {
+        assert_eq!(
+            ModelArchitecture::from_model_type(mt),
+            Some(ModelArchitecture::Qwen4Exp)
+        );
+    }
+    let architectures = vec!["Qwen4ExpForConditionalGeneration".to_string()];
+    assert_eq!(
+        ModelArchitecture::from_architectures(&architectures),
+        Some(ModelArchitecture::Qwen4Exp)
+    );
+}
+
+#[test]
+fn gemma4_architecture_string_detects_as_gemma4_not_gemma3() {
+    let architectures = vec!["Gemma4ForConditionalGeneration".to_string()];
+    assert_eq!(
+        ModelArchitecture::from_architectures(&architectures),
+        Some(ModelArchitecture::Gemma4)
+    );
+}
+
+#[test]
+fn diffusion_gemma_model_type_detects() {
+    assert_eq!(
+        ModelArchitecture::from_model_type("diffusion_gemma"),
+        Some(ModelArchitecture::DiffusionGemma)
+    );
+    assert_eq!(
+        ModelArchitecture::from_model_type("diffusion_gemma_text"),
+        Some(ModelArchitecture::DiffusionGemma)
+    );
+}
+
+#[test]
+fn diffusion_gemma_architecture_string_does_not_fall_through_to_gemma() {
+    // `DiffusionGemmaForBlockDiffusion` contains "gemma"; the dedicated
+    // check must win over the generic Gemma fallback.
+    let architectures = vec!["DiffusionGemmaForBlockDiffusion".to_string()];
+    assert_eq!(
+        ModelArchitecture::from_architectures(&architectures),
+        Some(ModelArchitecture::DiffusionGemma)
+    );
+}
+
+#[test]
+#[serial]
+fn qwen35_placeholder_model_requires_expert_offloading() {
+    let model = DynamicModel::Qwen3Next(
+        Qwen3NextForCausalLM::new_with_routed_expert_mode(
+            tiny_qwen35_moe_text_config(),
+            Qwen3NextRoutedExpertMode::Placeholder,
+        )
+        .unwrap(),
+    );
+    assert!(model.requires_expert_offloading());
+}

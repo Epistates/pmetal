@@ -779,18 +779,11 @@ fn run_synthetic_parity(
 /// sidecar `<file>.meta.json` next to it gives `model_id` (a local checkpoint
 /// directory, used to load the real weights) and `tap_layers`.
 #[test]
+#[ignore = "requires PMETAL_GEMMA4_REFERENCE"]
 fn gemma4_31b_parity() {
-    let ref_path = match std::env::var("PMETAL_GEMMA4_REFERENCE") {
-        Ok(v) => PathBuf::from(v),
-        Err(_) => {
-            eprintln!(
-                "PMETAL_GEMMA4_REFERENCE not set — skipping gemma4_31b_parity. \
-                 To run: set it to transformers taps of a gemma-4-31B \
-                 checkpoint (layout in the test's docs)."
-            );
-            return;
-        }
-    };
+    let ref_path = PathBuf::from(std::env::var("PMETAL_GEMMA4_REFERENCE").expect(
+        "PMETAL_GEMMA4_REFERENCE must be set to transformers taps of a gemma-4-31B checkpoint",
+    ));
     if !ref_path.exists() {
         panic!("PMETAL_GEMMA4_REFERENCE points at {ref_path:?} but the file does not exist");
     }

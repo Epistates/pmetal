@@ -1,25 +1,9 @@
 //! Running a decoder layer under gradient checkpointing.
 //!
-//! The mechanism is [`pmetal_runtime::compat::checkpointed`], which is `unsafe`
-//! for a specific reason: `mlx::core::checkpoint` re-invokes the forward
-//! function during the backward pass, so MLX keeps the closure (and everything
-//! it borrows) alive for as long as any array still references the graph. The
-//! borrow therefore has to outlive the call that created it, which Rust cannot
-//! check here.
-//!
-//! This module is the one place in the crate that opts back into `unsafe`, and
-//! it is confined to `pub(crate)` so the invariant only has to hold for callers
-//! inside this crate. It does, by construction: [`checkpointed_layer`] is only
-//! ever called by a model on a layer it owns, from inside that model's own
-//! forward pass. The layer cannot outlive the model, the model belongs to the
-//! training loop, and the loop differentiates each step's graph before moving
-//! on. Exposing this publicly would hand out a contract an outside caller could
-//! break by keeping an output array past the model's lifetime.
-
-// SAFETY: see the module docs. The single `unsafe` call below is a lifetime
-// contract on a borrow, not a memory-layout or FFI-pointer claim, and the
-// `pub(crate)` bound is what discharges it.
-#![allow(unsafe_code)]
+//! Uses [`pmetal_runtime::compat::checkpointed_owned`], which clones the layer's
+//! cheap reference-counted MLX handles into the `'static + Send` recompute
+//! closure. No `unsafe` code is required: dropping or moving the model after
+//! `forward()` or calling `forward()` twice before backward is completely sound.
 
 use pmetal_runtime::compat::{Array, Exception, ModuleParametersExt};
 
@@ -35,8 +19,6 @@ use pmetal_runtime::compat::{Array, Exception, ModuleParametersExt};
 /// callers gate this on there being no KV cache.
 ///
 /// `mask` and `positions` are threaded through as inputs rather than captured.
-/// The closure outlives this call, so a captured reference to either would be a
-/// dangling read on the recompute.
 pub(crate) fn checkpointed_layer<L, F>(
     layer: &mut L,
     h: &Array,
@@ -45,11 +27,11 @@ pub(crate) fn checkpointed_layer<L, F>(
     mut forward: F,
 ) -> Result<Array, Exception>
 where
-    L: ModuleParametersExt,
-    F: FnMut(&mut L, &Array, Option<&Array>, Option<&Array>) -> Result<Array, Exception>,
+    L: ModuleParametersExt + Clone + Send + 'static,
+    F: FnMut(&mut L, &Array, Option<&Array>, Option<&Array>) -> Result<Array, Exception>
+        + Send
+        + 'static,
 {
-    // Slot order is fixed rather than positional-by-presence, so the closure
-    // indexes the same way whatever the caller passed.
     let mut inputs = vec![h.clone()];
     let mask_slot = mask.map(|mask| {
         inputs.push(mask.clone());
@@ -60,16 +42,12 @@ where
         inputs.len() - 1
     });
 
-    // SAFETY: `layer` is borrowed from the model running this forward pass, so
-    // it outlives the graph being built. See the module docs.
-    unsafe {
-        pmetal_runtime::compat::checkpointed(layer, &inputs, move |layer, inputs| {
-            forward(
-                layer,
-                &inputs[0],
-                mask_slot.map(|slot| &inputs[slot]),
-                positions_slot.map(|slot| &inputs[slot]),
-            )
-        })
-    }
+    pmetal_runtime::compat::checkpointed_owned(layer, &inputs, move |layer, inputs| {
+        forward(
+            layer,
+            &inputs[0],
+            mask_slot.map(|slot| &inputs[slot]),
+            positions_slot.map(|slot| &inputs[slot]),
+        )
+    })
 }

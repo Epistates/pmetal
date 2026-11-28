@@ -63,15 +63,12 @@ fn last_row(logits: &Array) -> Vec<f32> {
 }
 
 #[test]
+#[ignore = "requires PMETAL_QWEN3_5_VL_DIR and PMETAL_QWEN3_5_VL_REFERENCE"]
 #[serial]
 fn real_checkpoint_matches_transformers() {
-    let (Some(model_dir), Some(reference_dir)) = (
-        env_dir("PMETAL_QWEN3_5_VL_DIR"),
-        env_dir("PMETAL_QWEN3_5_VL_REFERENCE"),
-    ) else {
-        eprintln!("skipping: set PMETAL_QWEN3_5_VL_DIR and PMETAL_QWEN3_5_VL_REFERENCE");
-        return;
-    };
+    let model_dir = env_dir("PMETAL_QWEN3_5_VL_DIR").expect("PMETAL_QWEN3_5_VL_DIR must be set");
+    let reference_dir =
+        env_dir("PMETAL_QWEN3_5_VL_REFERENCE").expect("PMETAL_QWEN3_5_VL_REFERENCE must be set");
     let reference = load_shard(&reference_dir.join("reference.safetensors"));
     let get = |key: &str| {
         reference

@@ -33,11 +33,13 @@ const MAX_PROBABILITY_DIFF: f64 = 1e-2;
 const MAX_MEDIA_PROBABILITY_DIFF: f64 = 2e-2;
 
 #[test]
+#[ignore = "requires PMETAL_CLEF_DIR"]
 fn clef_flash_matches_reference() {
     check_fixture("clef_flash_reference.json", MAX_PROBABILITY_DIFF);
 }
 
 #[test]
+#[ignore = "requires PMETAL_CLEF_DIR"]
 fn clef_flash_media_matches_reference() {
     check_fixture(
         "clef_flash_media_reference.json",
@@ -46,12 +48,8 @@ fn clef_flash_media_matches_reference() {
 }
 
 fn check_fixture(name: &str, max_probability_diff: f64) {
-    let Ok(dir) = std::env::var("PMETAL_CLEF_DIR") else {
-        eprintln!(
-            "SKIPPED: set PMETAL_CLEF_DIR to a Clef-flash snapshot to run real-weight parity"
-        );
-        return;
-    };
+    let dir = std::env::var("PMETAL_CLEF_DIR")
+        .expect("PMETAL_CLEF_DIR must be set to a Clef-flash snapshot");
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(name);

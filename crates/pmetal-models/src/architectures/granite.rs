@@ -634,7 +634,7 @@ impl ModelConfig for GraniteConfig {
 // =============================================================================
 
 /// SwiGLU MLP for plain Granite.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GraniteMLP {
     pub gate_proj: nn::Linear,
     pub up_proj: nn::Linear,
@@ -672,7 +672,7 @@ impl GraniteMLP {
 }
 
 /// Granite attention with GQA, and RoPE unless the config says NoPE.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GraniteAttention {
     pub n_heads: i32,
     pub n_kv_heads: i32,
@@ -830,7 +830,7 @@ type MambaSlot<'a> = Option<&'a mut pmetal_cache::kv_cache::MambaCacheEntry>;
 /// either the plain-Granite `mlp` or the MoE family's `block_sparse_moe`
 /// and/or `shared_mlp`, summed when both are present. Field names are the
 /// checkpoint's, which is what lets the loader match by exact path.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GraniteDecoderLayer {
     pub layer_type: GraniteLayerType,
     /// `config.residual_multiplier`, applied to both residual branches.
@@ -1017,7 +1017,7 @@ impl DecoderLayer for GraniteDecoderLayer {
 }
 
 /// Granite model.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GraniteModel {
     pub config: GraniteConfig,
 
@@ -1147,7 +1147,7 @@ impl GraniteModel {
 }
 
 /// Granite for causal language modeling.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GraniteForCausalLM {
     pub config: GraniteConfig,
 

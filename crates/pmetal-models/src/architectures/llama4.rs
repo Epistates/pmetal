@@ -241,7 +241,7 @@ impl ModelConfig for Llama4TextConfig {
 
 /// A gated MLP (SwiGLU): a dense layer's feed-forward and the MoE layers'
 /// shared expert.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Llama4Mlp {
     pub gate_proj: nn::Linear,
     pub up_proj: nn::Linear,
@@ -282,7 +282,7 @@ impl Llama4Mlp {
 /// They are the checkpoint's tensors as they are, not a copy per expert, so a
 /// layer is two arrays whatever the expert count, the gate and up halves
 /// come out of one gather matmul, and no weight is copied to run them.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Llama4Experts {
     /// `[experts, hidden, 2 * expert_hidden]`, gate then up along the last
     /// axis (`gate_up.chunk(2, dim=-1)`).
@@ -317,7 +317,7 @@ impl Llama4Experts {
 ///
 /// Parameter paths are the checkpoint's: `router.weight`,
 /// `experts.{gate_up_proj,down_proj}`, `shared_expert.*`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Llama4MoE {
     /// Experts per token.
     pub top_k: i32,
@@ -384,7 +384,7 @@ impl Llama4MoE {
 
 /// A layer's feed-forward: a dense MLP or the mixture of experts. Parameter
 /// paths are the checkpoint's, `feed_forward.*`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[expect(
     clippy::large_enum_variant,
     reason = "one per layer, never moved; boxing would add an indirection to every forward"
@@ -444,7 +444,7 @@ impl Llama4FeedForward {
 // =============================================================================
 
 /// Llama 4 attention with iRoPE (interleaved RoPE/NoPE) and QK norm.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Llama4Attention {
     pub layer_idx: usize,
     pub uses_rope: bool,
@@ -728,7 +728,7 @@ impl Llama4Attention {
 // =============================================================================
 
 /// Llama 4 decoder layer (dense or MoE).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Llama4DecoderLayer {
     pub layer_idx: usize,
 
@@ -805,7 +805,7 @@ impl Llama4DecoderLayer {
 // =============================================================================
 
 /// Llama 4 text model.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Llama4TextModel {
     pub config: Llama4TextConfig,
 
@@ -883,7 +883,7 @@ impl Llama4TextModel {
 }
 
 /// Llama 4 for causal language modeling.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Llama4ForCausalLM {
     pub config: Llama4TextConfig,
 

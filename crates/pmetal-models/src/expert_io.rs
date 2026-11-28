@@ -95,8 +95,12 @@ impl ExpertIoPool {
                         let Ok(task) = task else {
                             break; // Channel closed
                         };
-                        let result =
-                            Self::do_pread_into(&task.file, task.offset, task.size, task.dst_addr);
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            Self::do_pread_into(&task.file, task.offset, task.size, task.dst_addr)
+                        }))
+                        .unwrap_or_else(|_| {
+                            Err(std::io::Error::other("expert-io worker panicked"))
+                        });
                         let _ = task.result_tx.send((task.index, result));
                     }
                 })
@@ -171,8 +175,11 @@ impl ExpertIoPool {
         }
 
         let (result_tx, result_rx) = mpsc::channel();
+        let mut sent = 0usize;
+        let mut send_error: Option<std::io::Error> = None;
         for (index, (&offset, &dst_addr)) in offsets.iter().zip(dst_addrs).enumerate() {
-            self.task_tx
+            if self
+                .task_tx
                 .send(ReadTask {
                     file: file.clone(),
                     offset,
@@ -181,30 +188,47 @@ impl ExpertIoPool {
                     index,
                     result_tx: result_tx.clone(),
                 })
-                .map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "IO pool shut down")
-                })?;
+                .is_err()
+            {
+                send_error = Some(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "IO pool shut down",
+                ));
+                break;
+            }
+            sent += 1;
         }
         drop(result_tx);
 
-        // Every read must finish before this returns, failed or not: a worker
-        // still writing into the caller's memory after an early return would be
-        // a use after free.
-        let mut first_error = None;
-        for _ in 0..n {
-            let (index, result) = result_rx.recv().map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "IO pool result channel closed",
-                )
-            })?;
-            if let Err(e) = result
-                && first_error.is_none()
-            {
-                first_error = Some(std::io::Error::new(
-                    e.kind(),
-                    format!("pread failed for task {index}: {e}"),
-                ));
+        // Every task already submitted MUST finish before this returns, even on
+        // partial send failure or worker error: a worker still writing into the
+        // caller's memory after an early return would be a use-after-free.
+        let mut first_error = send_error;
+        let mut received = 0usize;
+        while received < sent {
+            match result_rx.recv() {
+                Ok((index, result)) => {
+                    received += 1;
+                    if let Err(e) = result
+                        && first_error.is_none()
+                    {
+                        first_error = Some(std::io::Error::new(
+                            e.kind(),
+                            format!("pread failed for task {index}: {e}"),
+                        ));
+                    }
+                }
+                Err(_) => {
+                    // All senders (including every worker that picked up a task)
+                    // have been dropped, so no worker can still write to `dst_addrs`.
+                    if first_error.is_none() {
+                        first_error = Some(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "IO pool result channel closed",
+                        ));
+                    }
+                    break;
+                }
             }
         }
         first_error.map_or(Ok(()), Err)

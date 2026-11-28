@@ -108,11 +108,9 @@ fn check(label: &str, got: &Array, real: &Real, tol: Tolerance, min_cosine: f32)
 }
 
 #[test]
+#[ignore = "requires PMETAL_GEMMA_REAL_DIR and PMETAL_GEMMA_REAL_REF"]
 fn real_checkpoint_native_matches_transformers() {
-    let Some(real) = real() else {
-        eprintln!("PMETAL_GEMMA_REAL_DIR / PMETAL_GEMMA_REAL_REF unset; skipping");
-        return;
-    };
+    let real = real().expect("PMETAL_GEMMA_REAL_DIR and PMETAL_GEMMA_REAL_REF must be set");
     // Only Gemma 4 has a native engine.
     let model_type = std::fs::read_to_string(real.dir.join("config.json")).unwrap();
     if !model_type.contains("\"gemma4") {
@@ -127,11 +125,9 @@ fn real_checkpoint_native_matches_transformers() {
 }
 
 #[test]
+#[ignore = "requires PMETAL_GEMMA_REAL_DIR and PMETAL_GEMMA_REAL_REF"]
 fn real_checkpoint_module_port_matches_transformers() {
-    let Some(real) = real() else {
-        eprintln!("PMETAL_GEMMA_REAL_DIR / PMETAL_GEMMA_REAL_REF unset; skipping");
-        return;
-    };
+    let real = real().expect("PMETAL_GEMMA_REAL_DIR and PMETAL_GEMMA_REAL_REF must be set");
     let mut model = DynamicModel::load(&real.dir).expect("module port loads it");
     let logits = model.forward(&real.ids, None).expect("forward");
     check("module port", &logits, &real, tolerance(), 0.99);

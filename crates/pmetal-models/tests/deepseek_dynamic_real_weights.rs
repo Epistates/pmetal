@@ -64,11 +64,10 @@ fn input_ids() -> Array {
 #[ignore = "needs the 31 GB DeepSeek-V2-Lite checkpoint"]
 #[serial]
 fn dynamic_deepseek_v2_lite_tracks_the_native_engine_by_depth() {
-    let Some(dir) = std::env::var_os("PMETAL_DEEPSEEK_V2_LITE_DIR") else {
-        eprintln!("PMETAL_DEEPSEEK_V2_LITE_DIR not set; nothing to check");
-        return;
-    };
-    let dir = PathBuf::from(dir);
+    let dir = PathBuf::from(
+        std::env::var_os("PMETAL_DEEPSEEK_V2_LITE_DIR")
+            .expect("PMETAL_DEEPSEEK_V2_LITE_DIR must be set"),
+    );
     let reference = std::env::var_os("PMETAL_DEEPSEEK_V2_LITE_REFERENCE")
         .map(|file| load_shard(&PathBuf::from(file)));
     let ids = reference
@@ -111,11 +110,13 @@ fn dynamic_deepseek_v2_lite_tracks_the_native_engine_by_depth() {
         drain("shared-path forward");
 
         let cos = cosines(&logits, &native);
-        println!(
-            "{n:>2} layers: shared path vs native engine, worst cosine {:.6}",
-            worst(&cos)
-        );
+        let min_cos = worst(&cos);
+        println!("{n:>2} layers: shared path vs native engine, worst cosine {min_cos:.6}");
         println!("    per position: {cos:.5?}");
+        assert!(
+            min_cos > 0.99,
+            "{n} layers: shared path vs native engine worst cosine {min_cos:.6} < 0.99"
+        );
         if let Some(r) = &reference
             && n == 27
         {

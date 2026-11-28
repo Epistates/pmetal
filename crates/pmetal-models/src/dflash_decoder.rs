@@ -1345,7 +1345,13 @@ impl DFlashTarget for DynamicModel {
                 Some(lm) => Ok(Module::forward(lm, hidden)?),
                 None => Ok(m.model.embed_tokens.as_linear(hidden)),
             },
-            Self::Gemma(m) => Ok(m.model.embed_tokens.as_linear(hidden)),
+            Self::Gemma(m) => {
+                let logits = m.model.embed_tokens.as_linear(hidden);
+                Ok(apply_logit_softcap(
+                    &logits,
+                    m.config().final_logit_softcapping,
+                ))
+            }
             Self::Mistral(m) => match &mut m.lm_head {
                 Some(lm) => Ok(Module::forward(lm, hidden)?),
                 None => Ok(m.model.embed_tokens.as_linear(hidden)),
@@ -1357,10 +1363,11 @@ impl DFlashTarget for DynamicModel {
             Self::DeepSeek(m) => Ok(m.lm_head_forward(hidden)),
             Self::Qwen3MoE(m) => match &mut m.lm_head {
                 Some(lm) => Ok(Module::forward(lm, hidden)?),
-                None => {
-                    let embed_w = m.model.embed_tokens.weight.value.as_ref();
-                    Ok(hidden.matmul(&embed_w.t()))
-                }
+                None => Ok(m.model.embed_tokens.as_linear(hidden)),
+            },
+            Self::GptOss(m) => match &mut m.lm_head {
+                Some(lm) => Ok(Module::forward(lm, hidden)?),
+                None => Ok(m.model.embed_tokens.as_linear(hidden)),
             },
             Self::Gemma4(m) => {
                 // Gemma 4 ties embeddings + applies final-logit softcap.

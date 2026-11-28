@@ -282,7 +282,7 @@ impl Qwen2Config {
 }
 
 /// Qwen2 attention layer.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen2Attention {
     /// Number of attention heads.
     pub n_heads: i32,
@@ -470,7 +470,7 @@ impl Qwen2Attention {
 }
 
 /// Qwen2 MLP layer (SwiGLU).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen2MLP {
     /// Gate projection.
     pub gate_proj: nn::Linear,
@@ -520,7 +520,7 @@ impl MlpModule for Qwen2MLP {
 }
 
 /// Qwen2 transformer block.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen2DecoderLayer {
     /// Self-attention layer.
     pub self_attn: Qwen2Attention,
@@ -609,7 +609,7 @@ impl DecoderLayer for Qwen2DecoderLayer {
 }
 
 /// Qwen2 base model (without LM head).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen2Model {
     /// Configuration (not a parameter).
     pub config: Qwen2Config,
@@ -748,7 +748,7 @@ impl Qwen2Model {
 }
 
 /// Qwen2 model with language modeling head.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen2ForCausalLM {
     /// Base model.
     pub model: Qwen2Model,

@@ -41,13 +41,10 @@ fn render_matches_python_json_dumps() {
 }
 
 #[test]
+#[ignore = "requires PMETAL_CLEF_DIR"]
 fn records_encode_token_for_token() {
-    let Ok(dir) = std::env::var("PMETAL_CLEF_DIR") else {
-        eprintln!(
-            "SKIPPED: set PMETAL_CLEF_DIR to a Clef release directory to run encoding parity"
-        );
-        return;
-    };
+    let dir = std::env::var("PMETAL_CLEF_DIR")
+        .expect("PMETAL_CLEF_DIR must be set to a Clef release directory");
     let tokenizer = pmetal_data::Tokenizer::from_model_dir(&dir).expect("release tokenizer");
     let fixture = fixture();
     let records = fixture["records"].as_array().unwrap();

@@ -34,12 +34,12 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 }
 
 #[test]
+#[ignore = "requires PMETAL_QWEN3_DIR"]
 #[serial]
 fn the_dynamic_target_taps_what_the_native_one_does() {
-    let Some(dir) = std::env::var_os("PMETAL_QWEN3_DIR").map(PathBuf::from) else {
-        eprintln!("PMETAL_QWEN3_DIR is not set; skipping");
-        return;
-    };
+    let dir = std::env::var_os("PMETAL_QWEN3_DIR")
+        .map(PathBuf::from)
+        .expect("PMETAL_QWEN3_DIR must be set");
     let layers: Vec<usize> = std::env::var("PMETAL_DFLASH_LAYERS")
         .unwrap_or_else(|_| "1,9,17,25,33".into())
         .split(',')
@@ -80,15 +80,22 @@ fn the_dynamic_target_taps_what_the_native_one_does() {
             floats(&dyn_capture.hidden_states[layer]),
             floats(&nat_capture.hidden_states[layer]),
         );
-        eprintln!("layer {layer}: cosine {:.5}", cosine(&d, &n));
+        let cos = cosine(&d, &n);
+        eprintln!("layer {layer}: cosine {cos:.5}");
+        assert!(
+            cos > 0.99,
+            "layer {layer} dynamic vs native tapped hidden cosine {cos:.5} < 0.99"
+        );
     }
     let last = |logits: &Array| {
         let v = floats(logits);
         let vocab = v.len() / ids.len();
         v[v.len() - vocab..].to_vec()
     };
-    eprintln!(
-        "last-position logits: cosine {:.5}",
-        cosine(&last(&dyn_logits), &last(&nat_logits))
+    let logits_cos = cosine(&last(&dyn_logits), &last(&nat_logits));
+    eprintln!("last-position logits: cosine {logits_cos:.5}");
+    assert!(
+        logits_cos > 0.99,
+        "last-position logits cosine {logits_cos:.5} < 0.99"
     );
 }

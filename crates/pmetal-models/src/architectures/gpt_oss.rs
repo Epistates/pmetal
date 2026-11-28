@@ -356,7 +356,7 @@ impl Default for GptOssConfig {
 }
 
 /// GPT-OSS attention with alternating sliding/full patterns and GQA.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GptOssAttention {
     /// Number of attention heads.
     n_heads: i32,
@@ -514,7 +514,7 @@ impl GptOssAttention {
 }
 
 /// SwiGLU MLP with clamping for GPT-OSS.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GptOssMLP {
     /// SwiGLU limit (clamp value).
     swiglu_limit: f32,
@@ -583,7 +583,7 @@ fn clamp_swiglu_hidden(gate: &Array, up: &Array, limit: f32) -> Result<Array, Ex
 }
 
 /// GPT-OSS expert MLP with bias and SwiGLU clamping.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GptOssMoEExpert {
     /// SwiGLU limit (clamp value).
     swiglu_limit: f32,
@@ -629,7 +629,7 @@ impl GptOssMoEExpert {
 /// The per-expert weights and biases of a [`GptOssMoE`] stacked over a leading
 /// expert axis, as the gather matmuls read them, and the identity of every
 /// handle they were built from (a replaced weight makes them stale).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct StackedExperts {
     experts: GptOssExperts,
     signature: Vec<usize>,
@@ -637,7 +637,7 @@ struct StackedExperts {
 
 /// GPT-OSS MoE block: a biased top-k router with a softmax over the chosen
 /// logits, and clamped-GLU experts with biases.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GptOssMoE {
     /// Top-k experts per token.
     top_k: usize,
@@ -907,7 +907,7 @@ impl crate::decoder_layer::MlpModule for GptOssMoE {
 }
 
 /// GPT-OSS decoder layer.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GptOssDecoderLayer {
     /// Self-attention.
     pub self_attn: GptOssAttention,
@@ -977,7 +977,7 @@ impl GptOssDecoderLayer {
 }
 
 /// GPT-OSS model.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GptOssModel {
     /// Configuration.
     config: GptOssConfig,
@@ -1139,7 +1139,7 @@ fn stacked_experts(
 }
 
 /// GPT-OSS for causal language modeling.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GptOssForCausalLM {
     /// Base model.
     pub model: GptOssModel,

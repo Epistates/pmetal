@@ -404,7 +404,7 @@ fn relu2(x: &Array) -> Array {
 }
 
 /// An MLP: `down(relu2(up(x)))`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NemotronHMlp {
     pub up_proj: nn::Linear,
     pub down_proj: nn::Linear,
@@ -432,7 +432,7 @@ impl NemotronHMlp {
 /// Attention with no positional encoding: `NemotronHAttention.forward`
 /// projects Q, K and V and goes straight to the attention, because the
 /// interleaved Mamba layers are what supply position.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NemotronHAttention {
     pub q_proj: nn::Linear,
     pub k_proj: nn::Linear,
@@ -511,7 +511,7 @@ impl NemotronHAttention {
 /// parameter paths are the checkpoint's (`gate.weight`,
 /// `gate.e_score_correction_bias`) and no adapter attaches to a router, whose
 /// argmax picks which computation runs.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NemotronHRouter {
     /// `[experts, hidden]`.
     pub weight: Array,
@@ -562,7 +562,7 @@ impl NemotronHRouter {
 /// expert axis (`switch_mlp.fc1`, `switch_mlp.fc2`), the router, a shared
 /// expert every token runs, and optionally the latent projections the experts
 /// work between.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NemotronHMoe {
     pub gate: NemotronHRouter,
     pub switch_mlp: PlainSwitchMlp,
@@ -655,7 +655,7 @@ impl NemotronHMoe {
 /// layer's parameter paths are the checkpoint's whichever kind it is
 /// (`mixer.in_proj.weight`, `mixer.q_proj.weight`, `mixer.up_proj.weight`,
 /// `mixer.gate.weight`, ...).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[expect(
     clippy::large_enum_variant,
     reason = "one per layer, never moved; boxing would add an indirection to every forward"
@@ -786,7 +786,7 @@ impl NemotronHMixer {
 }
 
 /// Nemotron-H hybrid block: a pre-norm and a residual around the mixer.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NemotronHBlock {
     pub norm: nn::RmsNorm,
     pub mixer: NemotronHMixer,
@@ -840,7 +840,7 @@ impl NemotronHBlock {
 // ============================================================================
 
 /// Nemotron-H model backbone.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NemotronHModel {
     pub embeddings: nn::Embedding,
     pub layers: Vec<NemotronHBlock>,
@@ -979,7 +979,7 @@ impl NemotronHModel {
 }
 
 /// Nemotron-H for causal language modeling.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NemotronHForCausalLM {
     pub backbone: NemotronHModel,
     pub lm_head: Option<nn::Linear>,

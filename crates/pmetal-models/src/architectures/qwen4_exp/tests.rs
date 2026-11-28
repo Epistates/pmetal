@@ -1,0 +1,344 @@
+use super::*;
+
+/// The released text tower's geometry. Written out here rather than
+/// committed as the released `config.json`, which carries the model's own
+/// (non-permissive) license.
+fn released_text_config() -> String {
+    serde_json::json!({
+        "model_type": "qwen4_exp_text",
+        "vocab_size": 248_320,
+        "hidden_size": 2560,
+        "num_hidden_layers": 48,
+        "full_attention_interval": 4,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "hidden_act": "silu",
+        "output_gate_type": "sigmoid",
+        "rms_norm_eps": 1e-6,
+        "max_position_embeddings": 262_144,
+        "partial_rotary_factor": 0.25,
+        "rope_parameters": {
+            "rope_type": "default",
+            "rope_theta": 10_000_000,
+            "partial_rotary_factor": 0.25,
+            "mrope_interleaved": true,
+            "mrope_section": [11, 11, 10]
+        },
+        "linear_conv_kernel_dim": 4,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 48,
+        "num_experts": 512,
+        "num_experts_per_tok": 10,
+        "moe_intermediate_size": 640,
+        "shared_expert_intermediate_size": 640,
+        "hc_count": 4,
+        "hc_lowrank": 320,
+        "ple_layer_ids": [2],
+        "ple_embed_dim": 2560,
+        "ple_conv_kernel_size": 4,
+        "ngram_size": 3,
+        "heads_per_ngram": 8,
+        "ngram_vocab_size_base": 20_000_000,
+        "make_ngram_vocab_size_divisible_by": 128,
+        "split_ngram_parts": 128,
+        "indexer_n_heads": 4,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 128,
+        "indexer_budget": 2048,
+        "indexer_compress_ratio": 4,
+        "eos_token_id": 248_044,
+        "tie_word_embeddings": false
+    })
+    .to_string()
+}
+
+fn released_config() -> Qwen4ExpConfig {
+    Qwen4ExpConfig::from_json(&released_text_config()).expect("released config parses")
+}
+
+#[test]
+fn released_config_resolves_like_the_reference() {
+    let config = released_config();
+    let types = config.layer_types();
+    assert_eq!(types.len(), 48);
+    assert_eq!(
+        types.iter().filter(|t| *t == "indexed_attention").count(),
+        12
+    );
+    assert!(config.is_linear_layer(0) && !config.is_linear_layer(3));
+    let rope = config.rope().unwrap();
+    assert_eq!(rope.theta, 1e7);
+    assert_eq!(rope.partial_rotary_factor, 0.25);
+    assert_eq!(config.gate_activation().unwrap(), GateActivation::Sigmoid);
+    assert_eq!(config.indexer().unwrap().block_topk(), 512);
+    assert_eq!(config.ple_index(1), Some(0));
+    assert_eq!(config.ple_index(2), None);
+    assert_eq!(config.ngram_heads(), 16);
+    assert_eq!(config.eos_id(), Some(248_044));
+    assert_eq!(
+        config.cache_layout(),
+        Qwen4ExpCacheLayout {
+            num_layers: 48,
+            ple_layers: 1
+        }
+    );
+    let view = config.qwen3_next_view();
+    assert_eq!(view.rope_dims(), 64);
+    assert_eq!(view.get_num_kv_heads(), 2);
+    assert!(view.norm_topk_prob);
+}
+
+/// The hash buffers shipped in `Qwen/Qwen3.8-Flash-Next` (read from the
+/// checkpoint with HTTP range requests), reproduced from the config alone.
+#[test]
+fn ngram_hash_reproduces_the_released_buffers() {
+    let hash = NgramHash::new(&released_config(), 0);
+    assert_eq!(
+        hash.multipliers,
+        vec![23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071]
+    );
+    assert_eq!(
+        hash.head_vocab_sizes,
+        vec![
+            20_000_003, 20_000_023, 20_000_033, 20_000_047, 20_000_059, 20_000_063, 20_000_069,
+            20_000_077, 20_000_081, 20_000_093, 20_000_107, 20_000_147, 20_000_153, 20_000_159,
+            20_000_161, 20_000_171,
+        ]
+    );
+    assert_eq!(
+        hash.head_offsets,
+        vec![
+            0,
+            20_000_003,
+            40_000_026,
+            60_000_059,
+            80_000_106,
+            100_000_165,
+            120_000_228,
+            140_000_297,
+            160_000_374,
+            180_000_455,
+            200_000_548,
+            220_000_655,
+            240_000_802,
+            260_000_955,
+            280_001_114,
+            300_001_275,
+        ]
+    );
+    // 128 shards of 2,500,012 rows each in the checkpoint.
+    assert_eq!(hash.rows, 128 * 2_500_012);
+}
+
+#[test]
+fn ngram_rows_reset_at_eos_and_pad_with_it() {
+    let mut config = released_config();
+    config.vocab_size = 64;
+    config.ngram_vocab_size_base = 37;
+    config.heads_per_ngram = 1;
+    config.make_ngram_vocab_size_divisible_by = 8;
+    config.eos_token_id = Some(TokenIds::One(1));
+    let hash = NgramHash::new(&config, 0);
+    let row = |a: i64, b: i64, c: i64| -> Vec<i32> {
+        let m = &hash.multipliers;
+        let bigram = (a * m[0]) ^ (b * m[1]);
+        let trigram = bigram ^ (c * m[2]);
+        vec![
+            (bigram.rem_euclid(hash.head_vocab_sizes[0]) + hash.head_offsets[0]) as i32,
+            (trigram.rem_euclid(hash.head_vocab_sizes[1]) + hash.head_offsets[1]) as i32,
+        ]
+    };
+    // Tokens 5 6 1(EOS) 7 8 from an empty context: an n-gram reaching back
+    // past the start or across the EOS reads EOS instead.
+    let rows = hash.rows_for(&[1, 1], &[5, 6, 1, 7, 8]);
+    let expected: Vec<i32> = [
+        row(5, 1, 1),
+        row(6, 5, 1),
+        row(1, 6, 5),
+        row(7, 1, 1),
+        row(8, 7, 1),
+    ]
+    .concat();
+    assert_eq!(rows, expected);
+    // A chunk continuing from cached context hashes as the whole would.
+    assert_eq!(hash.rows_for(&[1, 7], &[8]), row(8, 7, 1));
+}
+
+/// `"swish"` is SiLU, as Qwen3.6 and 3.8 spell it, for the gate and for
+/// `hidden_act` alike.
+#[test]
+fn gate_accepts_the_family_spellings() {
+    let base: serde_json::Value = serde_json::from_str(&released_text_config()).unwrap();
+    let gate = |patch: serde_json::Value| {
+        let mut config = base.clone();
+        for (k, v) in patch.as_object().unwrap() {
+            config[k] = v.clone();
+        }
+        Qwen4ExpConfig::from_json(&config.to_string())
+            .expect("config parses")
+            .gate_activation()
+            .unwrap()
+    };
+    assert_eq!(
+        gate(serde_json::json!({"output_gate_type": "swish"})),
+        GateActivation::Silu
+    );
+    assert_eq!(
+        gate(serde_json::json!({"output_gate_type": null, "hidden_act": "swish"})),
+        GateActivation::Silu
+    );
+    assert_eq!(
+        gate(serde_json::json!({"output_gate_type": null, "hidden_act": "silu"})),
+        GateActivation::Silu
+    );
+}
+
+#[test]
+fn config_refuses_math_it_does_not_implement() {
+    let base: serde_json::Value = serde_json::from_str(&released_text_config()).unwrap();
+    let refuses = |patch: serde_json::Value, needle: &str| {
+        let mut config = base.clone();
+        for (k, v) in patch.as_object().unwrap() {
+            config[k] = v.clone();
+        }
+        let err = Qwen4ExpConfig::from_json(&config.to_string())
+            .expect_err("config should be refused")
+            .to_string();
+        assert!(err.contains(needle), "{needle:?} not in {err:?}");
+    };
+    refuses(serde_json::json!({"hidden_act": "gelu"}), "hidden_act");
+    refuses(
+        serde_json::json!({"output_gate_type": "tanh"}),
+        "gate activation",
+    );
+    refuses(
+        serde_json::json!({"rope_parameters": {"rope_type": "yarn", "rope_theta": 1e7}}),
+        "rope_type",
+    );
+    refuses(
+        serde_json::json!({"indexer_budget": null}),
+        "indexer_budget",
+    );
+    refuses(serde_json::json!({"indexer_kv_heads": 2}), "one key head");
+    refuses(serde_json::json!({"indexer_budget": 2047}), "multiple");
+    refuses(
+        serde_json::json!({"ple_layer_ids": [4]}),
+        "not a linear-attention",
+    );
+    refuses(serde_json::json!({"hc_count": 1}), "hc_count");
+    refuses(serde_json::json!({"eos_token_id": null}), "eos_token_id");
+}
+
+/// E4M3 (bias 7, no infinities) to f32, written out independently of MLX.
+fn e4m3(byte: u8) -> f32 {
+    let sign = if byte & 0x80 != 0 { -1.0 } else { 1.0 };
+    let exponent = i32::from((byte >> 3) & 0xf);
+    let mantissa = f32::from(byte & 0x7);
+    let magnitude = if exponent == 0 {
+        mantissa / 8.0 * 2f32.powi(-6)
+    } else {
+        (1.0 + mantissa / 8.0) * 2f32.powi(exponent - 7)
+    };
+    sign * magnitude
+}
+
+/// The FP8 release stores the n-gram table as E4M3 shards plus one
+/// per-tensor `weight_scale`; served rows must be the bytes times it, in
+/// table order across the shards.
+#[test]
+fn fp8_ngram_rows_decode_with_their_scale() {
+    let mut config = released_config();
+    config.ple_embed_dim = Some(16);
+    config.heads_per_ngram = 2;
+    config.split_ngram_parts = 2;
+    let (rows_per_shard, dim) = (6usize, 4usize);
+    let bytes: Vec<u8> = (0..2 * rows_per_shard * dim)
+        .map(|i| ((i * 5) % 0x70) as u8 | if i % 3 == 0 { 0x80 } else { 0 })
+        .collect();
+    let scale_bits = 0x3e80u16.to_le_bytes(); // bf16 0.25
+    let base = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
+    let half = rows_per_shard * dim;
+    let views = vec![
+        (
+            format!("{base}.shard_0.weight"),
+            safetensors::tensor::TensorView::new(
+                safetensors::Dtype::F8_E4M3,
+                vec![rows_per_shard, dim],
+                &bytes[..half],
+            )
+            .unwrap(),
+        ),
+        (
+            format!("{base}.shard_1.weight"),
+            safetensors::tensor::TensorView::new(
+                safetensors::Dtype::F8_E4M3,
+                vec![rows_per_shard, dim],
+                &bytes[half..],
+            )
+            .unwrap(),
+        ),
+        (
+            format!("{base}.weight_scale"),
+            safetensors::tensor::TensorView::new(safetensors::Dtype::BF16, vec![1], &scale_bits)
+                .unwrap(),
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    safetensors::serialize_to_file(views, None, &dir.path().join("model.safetensors")).unwrap();
+
+    let mut files = CheckpointFiles::open(dir.path()).unwrap();
+    let rows = ngram_row_source(&mut files, &config, 1, Dtype::Float32).unwrap();
+    assert_eq!(rows.encoding, NgramRowEncoding::Fp8E4m3 { scale: 0.25 });
+    let ids: Vec<i32> = vec![11, 0, 6, 5, 7];
+    let got = rows.gather(&ids).unwrap();
+    got.eval();
+    let got: Vec<f32> = got.as_slice::<f32>().to_vec();
+    let expected: Vec<f32> = ids
+        .iter()
+        .flat_map(|&r| {
+            let r = r as usize;
+            bytes[r * dim..(r + 1) * dim]
+                .iter()
+                .map(|&b| e4m3(b) * 0.25)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn checkpoint_keys_classify_by_role() {
+    use CheckpointKeyRole::*;
+    let p = "model.language_model.layers.1.ple.ple_embedding.";
+    assert_eq!(
+        checkpoint_key_role(&format!("{p}ngram_embedding.shard_7.weight")),
+        NgramTable { layer: 1 }
+    );
+    assert_eq!(
+        checkpoint_key_role(&format!("{p}ngram_embedding.weight_scale")),
+        NgramScale { layer: 1 }
+    );
+    assert_eq!(
+        checkpoint_key_role(&format!("{p}layer_multipliers")),
+        HashBuffer { layer: 1 }
+    );
+    assert_eq!(
+        checkpoint_key_role("model.language_model.layers.1.ple.key_proj.weight"),
+        Weight
+    );
+    assert_eq!(
+        checkpoint_key_role("model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight"),
+        Weight
+    );
+    assert!(matches!(
+        checkpoint_key_role("mtp.layers.0.mlp.gate.weight"),
+        Skipped(_)
+    ));
+    assert!(matches!(
+        checkpoint_key_role("model.visual.blocks.0.attn.qkv.weight"),
+        Skipped(_)
+    ));
+}
