@@ -434,34 +434,56 @@ impl ModelArchitecture {
     }
 }
 
+/// Dispatch an expression uniformly across all 21 `DynamicModel` variants,
+/// binding the inner model to `$m`.
+macro_rules! dispatch_all {
+    ($self:expr, |$m:ident| $body:expr) => {
+        match $self {
+            Self::Llama($m) => $body,
+            Self::Llama4($m) => $body,
+            Self::Qwen2($m) => $body,
+            Self::Qwen3($m) => $body,
+            Self::Qwen3MoE($m) => $body,
+            Self::Gemma($m) => $body,
+            Self::Mistral($m) => $body,
+            Self::Phi($m) => $body,
+            Self::Phi4($m) => $body,
+            Self::DeepSeek($m) => $body,
+            Self::Cohere($m) => $body,
+            Self::Granite($m) => $body,
+            Self::NemotronH($m) => $body,
+            Self::Qwen3Next($m) => $body,
+            Self::GptOss($m) => $body,
+            Self::Gemma4($m) => $body,
+            Self::Flux($m) => $body,
+            Self::Bert($m) => $body,
+            Self::DiffusionGemma($m) => $body,
+            Self::Mllama($m) => $body,
+            Self::Qwen4Exp($m) => $body,
+        }
+    };
+}
+
 /// Dispatch a method call uniformly across all `DynamicModel` variants.
-///
-/// Every arm expands to `m.$method($args...)` where `m` is the inner model.
-/// Use this only for methods where ALL variants have identical call signatures.
 macro_rules! dispatch_uniform {
     ($self:expr, $method:ident $(, $arg:expr)*) => {
+        dispatch_all!($self, |m| m.$method($($arg),*))
+    };
+}
+
+/// Dispatch grouped `DynamicModel` variant subsets that share identical arm
+/// bodies, followed by any per-variant override or fallback arms.
+macro_rules! dispatch_groups {
+    (
+        $self:expr;
+        $( [ $($Variant:ident),+ $(,)? ] => |$m:ident| $body:expr ),+ $(,)?
+        $( ; $($rest:tt)* )?
+    ) => {
         match $self {
-            Self::Llama(m) => m.$method($($arg),*),
-            Self::Llama4(m) => m.$method($($arg),*),
-            Self::Qwen2(m) => m.$method($($arg),*),
-            Self::Qwen3(m) => m.$method($($arg),*),
-            Self::Qwen3MoE(m) => m.$method($($arg),*),
-            Self::Gemma(m) => m.$method($($arg),*),
-            Self::Mistral(m) => m.$method($($arg),*),
-            Self::Phi(m) => m.$method($($arg),*),
-            Self::Phi4(m) => m.$method($($arg),*),
-            Self::DeepSeek(m) => m.$method($($arg),*),
-            Self::Cohere(m) => m.$method($($arg),*),
-            Self::Granite(m) => m.$method($($arg),*),
-            Self::NemotronH(m) => m.$method($($arg),*),
-            Self::Qwen3Next(m) => m.$method($($arg),*),
-            Self::GptOss(m) => m.$method($($arg),*),
-            Self::Gemma4(m) => m.$method($($arg),*),
-            Self::Flux(m) => m.$method($($arg),*),
-            Self::Bert(m) => m.$method($($arg),*),
-            Self::DiffusionGemma(m) => m.$method($($arg),*),
-            Self::Mllama(m) => m.$method($($arg),*),
-            Self::Qwen4Exp(m) => m.$method($($arg),*),
+            $(
+                $( Self::$Variant($m) => $body, )+
+            )+
+            $( $($rest)* )?
         }
     };
 }
@@ -753,29 +775,7 @@ pub enum DynamicModel {
 
 impl std::fmt::Debug for DynamicModel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Llama(_) => write!(f, "DynamicModel::Llama"),
-            Self::Llama4(_) => write!(f, "DynamicModel::Llama4"),
-            Self::Qwen2(_) => write!(f, "DynamicModel::Qwen2"),
-            Self::Qwen3(_) => write!(f, "DynamicModel::Qwen3"),
-            Self::Qwen3MoE(_) => write!(f, "DynamicModel::Qwen3MoE"),
-            Self::Gemma(_) => write!(f, "DynamicModel::Gemma"),
-            Self::Mistral(_) => write!(f, "DynamicModel::Mistral"),
-            Self::Phi(_) => write!(f, "DynamicModel::Phi"),
-            Self::Phi4(_) => write!(f, "DynamicModel::Phi4"),
-            Self::DeepSeek(_) => write!(f, "DynamicModel::DeepSeek"),
-            Self::Cohere(_) => write!(f, "DynamicModel::Cohere"),
-            Self::Granite(_) => write!(f, "DynamicModel::Granite"),
-            Self::NemotronH(_) => write!(f, "DynamicModel::NemotronH"),
-            Self::Qwen3Next(_) => write!(f, "DynamicModel::Qwen3Next"),
-            Self::GptOss(_) => write!(f, "DynamicModel::GptOss"),
-            Self::Gemma4(_) => write!(f, "DynamicModel::Gemma4"),
-            Self::Flux(_) => write!(f, "DynamicModel::Flux"),
-            Self::Bert(_) => write!(f, "DynamicModel::Bert"),
-            Self::DiffusionGemma(_) => write!(f, "DynamicModel::DiffusionGemma"),
-            Self::Mllama(_) => write!(f, "DynamicModel::Mllama"),
-            Self::Qwen4Exp(_) => write!(f, "DynamicModel::Qwen4Exp"),
-        }
+        write!(f, "DynamicModel::{}", self.architecture().identifier())
     }
 }
 
@@ -1608,45 +1608,26 @@ impl DynamicModel {
     }
 
     pub fn forward(&mut self, input_ids: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
-        match self {
-            Self::Llama(m) => m.forward(input_ids, mask),
-            Self::Llama4(m) => m.forward(input_ids, mask, None),
-            Self::Qwen2(m) => m.forward(input_ids, mask),
-            Self::Qwen3(m) => m.forward(input_ids, mask),
-            Self::Qwen3MoE(m) => m.forward(input_ids, mask, None),
-            Self::Gemma(m) => m.forward(input_ids, mask),
-            Self::Mistral(m) => m.forward(input_ids, mask),
-            Self::Phi(m) => m.forward(input_ids, mask),
-            Self::Phi4(m) => m.forward(input_ids, mask),
-            Self::DeepSeek(m) => m.forward(input_ids, mask, None),
-            Self::Cohere(m) => m.forward(input_ids, mask, None),
-            Self::Granite(m) => m.forward(input_ids, mask, None),
-            Self::NemotronH(m) => m.forward(input_ids, mask),
-            Self::Qwen3Next(m) => m.forward(input_ids, mask),
-            Self::Qwen4Exp(m) => m.forward(input_ids, mask),
-            Self::GptOss(m) => m.forward(input_ids, mask, None),
-            Self::Gemma4(m) => m.forward(input_ids, mask),
-            // Text-only: this signature carries no images, so the
-            // cross-attention layers are skipped exactly as the reference does
-            // for text-only inputs. Image conditioning goes through
-            // `as_mllama_mut()`.
+        dispatch_groups!(self;
+            [Llama, Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Qwen4Exp, Gemma4]
+                => |m| m.forward(input_ids, mask),
+            [Llama4, Qwen3MoE, DeepSeek, Cohere, Granite, GptOss]
+                => |m| m.forward(input_ids, mask, None);
+            // Text-only: this signature carries no images, so the cross-attention
+            // layers are skipped. Image conditioning goes through `as_mllama_mut()`.
             Self::Mllama(m) => m.forward_with_cache(input_ids, mask, None),
             Self::Flux(_) => Err(Exception::custom(
                 "Flux is not a CausalLM and does not support standard forward(input_ids, mask)",
             )),
             // BERT encoder: forward returns hidden states [batch, seq, hidden], not logits.
-            // Use EmbeddingTrainer::encode() / pmetal_models::pooling::pool() for embeddings.
             Self::Bert(m) => EncoderModel::forward(m, input_ids, mask),
-            // DiffusionGemma is a block-autoregressive discrete-diffusion model:
-            // it has no single causal next-token forward. Use
-            // `as_diffusion_gemma_mut().generate(...)` for sampling, or
-            // `forward_hidden` for the encoder trunk representation.
+            // DiffusionGemma is a block-autoregressive discrete-diffusion model.
             Self::DiffusionGemma(_) => Err(Exception::custom(
                 "DiffusionGemma has no causal forward(input_ids, mask). Use \
                  DynamicModel::as_diffusion_gemma_mut().generate(...) for block-diffusion \
                  sampling, or forward_hidden() for the encoder trunk.",
             )),
-        }
+        )
     }
 
     /// Forward pass with one rotary position per token, `[seq_len]`.
@@ -1672,33 +1653,17 @@ impl DynamicModel {
         mask: Option<&Array>,
         positions: Option<&Array>,
     ) -> Result<Array, Exception> {
-        match self {
-            Self::Llama(m) => m.forward_with_positions(input_ids, mask, positions),
-            Self::Llama4(m) => m.forward_with_positions(input_ids, mask, positions),
-            Self::Qwen2(m) => m.forward_with_positions(input_ids, mask, positions),
-            Self::Qwen3(m) => m.forward_with_positions(input_ids, mask, positions),
-            Self::Qwen3MoE(m) => m.forward_with_positions(input_ids, mask, positions),
-            Self::Qwen3Next(m) => m.forward_with_positions(input_ids, mask, positions),
-            Self::Gemma(m) => m.forward_with_positions(input_ids, mask, positions),
-            Self::Gemma4(m) => m.forward_with_positions(input_ids, mask, positions),
-            Self::Mistral(m) => m.forward_with_positions(input_ids, mask, positions),
-            Self::Phi(m) | Self::Phi4(m) => m.forward_with_positions(input_ids, mask, positions),
-            Self::DeepSeek(m) => m.forward_with_positions(input_ids, mask, positions),
-            Self::Cohere(m) => m.forward_with_positions(input_ids, mask, positions),
-            Self::Granite(m) => m.forward_with_positions(input_ids, mask, positions),
-            // Its attention carries no positional encoding; the positions tell
-            // the Mamba layers where one packed sequence ends and the next
-            // begins.
-            Self::NemotronH(m) => m.forward_with_positions(input_ids, mask, positions),
-            Self::GptOss(m) => m.forward_with_positions(input_ids, mask, positions),
-            // Text-only, as for `forward`.
-            Self::Mllama(m) => m.forward_with_positions(input_ids, mask, positions),
-            // Flux / BERT / DiffusionGemma are not causal LMs.
+        dispatch_groups!(self;
+            [
+                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Qwen3Next, Gemma, Gemma4,
+                Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, NemotronH, GptOss, Mllama
+            ] => |m| m.forward_with_positions(input_ids, mask, positions);
+            // Flux / BERT / DiffusionGemma / Qwen4Exp are not packed-position causal LMs.
             other => Err(Exception::custom(format!(
                 "forward_with_positions is not implemented for {other:?}; \
                  check supports_packed_positions() before calling"
             ))),
-        }
+        )
     }
 
     /// Forward conditioned on **already projected** vision features,
@@ -1830,40 +1795,16 @@ impl DynamicModel {
         input_ids: &Array,
         mask: Option<&Array>,
     ) -> Result<Array, Exception> {
-        match self {
-            Self::Llama(m) => m.model.forward(input_ids, mask),
-            // Llama4TextModel takes position_ids in the 3rd slot; None
-            // lets the forward derive positions internally. MoD routing
-            // in the decoder layers runs fine without a cache.
-            Self::Llama4(m) => m.model.forward(input_ids, mask, None),
-            Self::Qwen2(m) => m.model.forward(input_ids, mask),
-            Self::Qwen3(m) => m.model.forward(input_ids, mask, None),
-            Self::Qwen3MoE(m) => m.model.forward(input_ids, mask, None),
-            Self::DeepSeek(m) => m.model.forward(input_ids, mask, None),
-            // Cohere / Granite inner models take position_ids in the
-            // 3rd slot (not cache); `None` is fine for embeddings.
-            Self::Cohere(m) => m.model.forward(input_ids, mask, None),
-            Self::Granite(m) => m.model.forward(input_ids, mask, None),
-            Self::GptOss(m) => m.model.forward(input_ids, mask, None),
-            // Hybrid attn+mamba / linear-attn archs — forward runs with
-            // caches elided (None).
+        dispatch_groups!(self;
+            [Llama, Qwen2, Qwen3Next, Qwen4Exp, Mistral, Gemma]
+                => |m| m.model.forward(input_ids, mask),
+            [Llama4, Qwen3, Qwen3MoE, DeepSeek, Cohere, Granite, GptOss]
+                => |m| m.model.forward(input_ids, mask, None),
+            [Gemma4, Phi, Phi4]
+                => |m| m.model.forward_with_cache(input_ids, mask, None);
             Self::NemotronH(m) => m.backbone.forward(input_ids, mask),
-            // Qwen3Next linear-attn + Mamba hybrid — cacheless forward
-            // wraps the standard dispatch with None/None caches.
-            Self::Qwen3Next(m) => m.model.forward(input_ids, mask),
-            // The final hyper-connection mix, which is what the LM head reads.
-            Self::Qwen4Exp(m) => m.model.forward(input_ids, mask),
-            Self::Mistral(m) => m.model.forward(input_ids, mask),
-            Self::Gemma(m) => m.model.forward(input_ids, mask),
-            // Gemma4 / Phi / Phi4 inner models expose only forward_with_cache;
-            // pass None for the cache — embeddings don't need incremental decode.
-            Self::Gemma4(m) => m.model.forward_with_cache(input_ids, mask, None),
-            Self::Phi(m) => m.model.forward_with_cache(input_ids, mask, None),
-            Self::Phi4(m) => m.model.forward_with_cache(input_ids, mask, None),
             Self::Bert(m) => EncoderModel::forward(m, input_ids, mask),
-            // DiffusionGemma: the causal encoder trunk is the natural
-            // pre-LM-head representation to pool over (the decoder denoises a
-            // canvas and has no single hidden-state-per-input-token output).
+            // DiffusionGemma: the causal encoder trunk is the pre-LM-head representation.
             Self::DiffusionGemma(m) => m.encode_hidden(input_ids),
             // Text-only trunk, as for `forward`.
             Self::Mllama(m) => m.forward_hidden(input_ids, mask),
@@ -1874,7 +1815,7 @@ impl DynamicModel {
                  NemotronH, Qwen3Next, BERT, DiffusionGemma, Mllama",
                 other
             ))),
-        }
+        )
     }
 
     /// [`forward_hidden`] with one rotary position per token, `[seq_len]`:
@@ -1898,22 +1839,13 @@ impl DynamicModel {
             return self.forward_hidden(input_ids, mask);
         };
         let p = Some(p);
-        match self {
-            Self::Llama(m) => m.model.forward_with_positions(input_ids, mask, p),
+        dispatch_groups!(self;
+            [
+                Llama, Qwen2, Qwen3, Qwen3MoE, Qwen3Next, Gemma, Gemma4,
+                Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss
+            ] => |m| m.model.forward_with_positions(input_ids, mask, p);
             Self::Llama4(m) => m.model.forward(input_ids, mask, p),
-            Self::Qwen2(m) => m.model.forward_with_positions(input_ids, mask, p),
-            Self::Qwen3(m) => m.model.forward_with_positions(input_ids, mask, p),
-            Self::Qwen3MoE(m) => m.model.forward_with_positions(input_ids, mask, p),
-            Self::Qwen3Next(m) => m.model.forward_with_positions(input_ids, mask, p),
-            Self::Gemma(m) => m.model.forward_with_positions(input_ids, mask, p),
-            Self::Gemma4(m) => m.model.forward_with_positions(input_ids, mask, p),
-            Self::Mistral(m) => m.model.forward_with_positions(input_ids, mask, p),
-            Self::Phi(m) | Self::Phi4(m) => m.model.forward_with_positions(input_ids, mask, p),
-            Self::DeepSeek(m) => m.model.forward_with_positions(input_ids, mask, p),
-            Self::Cohere(m) => m.model.forward_with_positions(input_ids, mask, p),
-            Self::Granite(m) => m.model.forward_with_positions(input_ids, mask, p),
             Self::NemotronH(m) => m.backbone.forward_with_positions(input_ids, mask, p),
-            Self::GptOss(m) => m.model.forward_with_positions(input_ids, mask, p),
             Self::Mllama(m) => m
                 .language_model
                 .forward_with_positions(input_ids, None, mask, p),
@@ -1921,7 +1853,7 @@ impl DynamicModel {
                 "forward_hidden_with_positions is not implemented for {other:?}; \
                  check supports_packed_positions() before calling"
             ))),
-        }
+        )
     }
 
     /// [`forward_with_cache`](Self::forward_with_cache) returning the last
@@ -1941,22 +1873,11 @@ impl DynamicModel {
         mask: Option<&Array>,
         cache: Option<&mut KVCache>,
     ) -> Result<Array, Exception> {
-        match self {
-            Self::Llama(m) => m.forward_with_cache_last(input_ids, mask, cache),
-            Self::Llama4(m) => m.forward_with_cache_last(input_ids, mask, cache),
-            Self::Qwen2(m) => m.forward_with_cache_last(input_ids, mask, cache),
-            Self::Qwen3(m) => m.forward_with_cache_last(input_ids, mask, cache),
-            Self::Qwen3MoE(m) => m.forward_with_cache_last(input_ids, mask, cache),
-            Self::Gemma(m) => m.forward_with_cache_last(input_ids, mask, cache),
-            Self::Mistral(m) => m.forward_with_cache_last(input_ids, mask, cache),
-            Self::Phi(m) | Self::Phi4(m) => m.forward_with_cache_last(input_ids, mask, cache),
-            Self::DeepSeek(m) => m.forward_with_cache_last(input_ids, mask, cache),
-            Self::Cohere(m) => m.forward_with_cache_last(input_ids, mask, cache),
-            Self::Granite(m) => m.forward_with_cache_last(input_ids, mask, cache),
-            Self::GptOss(m) => m.forward_with_cache_last(input_ids, mask, cache),
-            Self::Gemma4(m) => m.forward_with_cache_last(input_ids, mask, cache),
-            // Text-only, as for `forward_with_cache`.
-            Self::Mllama(m) => m.forward_with_cache_last(input_ids, mask, cache),
+        dispatch_groups!(self;
+            [
+                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Gemma, Mistral, Phi, Phi4,
+                DeepSeek, Cohere, Granite, GptOss, Gemma4, Mllama
+            ] => |m| m.forward_with_cache_last(input_ids, mask, cache);
             Self::NemotronH(_)
             | Self::Qwen3Next(_)
             | Self::Qwen4Exp(_)
@@ -1965,7 +1886,7 @@ impl DynamicModel {
             | Self::DiffusionGemma(_) => Ok(last_token_hidden(
                 &self.forward_with_cache(input_ids, mask, cache)?,
             )),
-        }
+        )
     }
 
     pub fn forward_with_cache(
@@ -1974,25 +1895,11 @@ impl DynamicModel {
         mask: Option<&Array>,
         cache: Option<&mut KVCache>,
     ) -> Result<Array, Exception> {
-        match self {
-            Self::Llama(m) => m.forward_with_cache(input_ids, mask, cache),
-            Self::Llama4(m) => m.forward_with_cache(input_ids, mask, cache),
-            Self::Qwen2(m) => m.forward_with_cache(input_ids, mask, cache),
-            Self::Qwen3(m) => m.forward_with_cache(input_ids, mask, cache),
-            Self::Qwen3MoE(m) => m.forward_with_cache(input_ids, mask, cache),
-            Self::Gemma(m) => m.forward_with_cache(input_ids, mask, cache),
-            Self::Mistral(m) => m.forward_with_cache(input_ids, mask, cache),
-            Self::Phi(m) | Self::Phi4(m) => m.forward_with_cache(input_ids, mask, cache),
-            Self::DeepSeek(m) => m.forward_with_cache(input_ids, mask, cache),
-            Self::Cohere(m) => m.forward_with_cache(input_ids, mask, cache),
-            Self::Granite(m) => m.forward_with_cache(input_ids, mask, cache),
-            Self::GptOss(m) => m.forward_with_cache(input_ids, mask, cache),
-            Self::Gemma4(m) => m.forward_with_cache(input_ids, mask, cache),
-            // Text-only cached decode. Image-conditioned decoding needs the
-            // vision features re-supplied every step, which this signature
-            // cannot express — use
-            // `as_mllama_mut().prepare_cross_attention(..)` + `forward_full`.
-            Self::Mllama(m) => m.forward_with_cache(input_ids, mask, cache),
+        dispatch_groups!(self;
+            [
+                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Gemma, Mistral, Phi, Phi4,
+                DeepSeek, Cohere, Granite, GptOss, Gemma4, Mllama
+            ] => |m| m.forward_with_cache(input_ids, mask, cache);
             // Hybrid recurrent+attention models require both a KV cache and a
             // Mamba/GDN state cache. Use `forward_with_hybrid_cache` instead.
             Self::NemotronH(_) | Self::Qwen3Next(_) | Self::Qwen4Exp(_) => Err(Exception::custom(
@@ -2011,7 +1918,7 @@ impl DynamicModel {
                 "DiffusionGemma does not support forward_with_cache. Use \
                  DynamicModel::as_diffusion_gemma_mut().generate(...).",
             )),
-        }
+        )
     }
 
     /// Recompute each decoder layer's activations during the backward pass
@@ -2055,48 +1962,27 @@ impl DynamicModel {
     /// supported architectures. Adding one means adding an arm to both, which
     /// `the_support_check_and_the_setter_agree` in `pmetal-lora` holds together.
     fn grad_checkpoint_flag_mut(&mut self) -> Option<&mut bool> {
-        match self {
-            Self::Llama(m) => Some(&mut m.model.grad_checkpoint),
-            Self::Llama4(m) => Some(&mut m.model.grad_checkpoint),
-            Self::Qwen2(m) => Some(&mut m.model.grad_checkpoint),
-            Self::Qwen3(m) => Some(&mut m.model.grad_checkpoint),
-            Self::Qwen3MoE(m) => Some(&mut m.model.grad_checkpoint),
-            Self::Gemma(m) => Some(&mut m.model.grad_checkpoint),
-            Self::Mistral(m) => Some(&mut m.model.grad_checkpoint),
-            Self::Phi(m) | Self::Phi4(m) => Some(&mut m.model.grad_checkpoint),
-            Self::DeepSeek(m) => Some(&mut m.model.grad_checkpoint),
-            Self::Cohere(m) => Some(&mut m.model.grad_checkpoint),
-            Self::Granite(m) => Some(&mut m.model.grad_checkpoint),
+        dispatch_groups!(self;
+            [
+                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Gemma, Mistral,
+                Phi, Phi4, DeepSeek, Cohere, Granite, GptOss
+            ] => |m| Some(&mut m.model.grad_checkpoint);
             Self::NemotronH(m) => Some(&mut m.backbone.grad_checkpoint),
-            Self::GptOss(m) => Some(&mut m.model.grad_checkpoint),
-            // Gemma 4, Qwen3-Next and Mllama are left out on
-            // purpose. Each has a trunk whose layers read or write state
-            // belonging to another layer (Gemma 4's shared KV, Qwen 3.5's
-            // recurrent caches, Mllama's cross-attention), and a
-            // recompute would replay those side effects a second time. They
-            // need the state threading through `checkpoint` as an input, not
-            // just an extra call site.
+            // Gemma 4, Qwen3-Next and Mllama have cross-layer/recurrent state
+            // that cannot be replayed by stateless layer checkpointing.
             _ => None,
-        }
+        )
     }
 
     fn grad_checkpoint_flag(&self) -> Option<bool> {
-        match self {
-            Self::Llama(m) => Some(m.model.grad_checkpoint),
-            Self::Llama4(m) => Some(m.model.grad_checkpoint),
-            Self::Qwen2(m) => Some(m.model.grad_checkpoint),
-            Self::Qwen3(m) => Some(m.model.grad_checkpoint),
-            Self::Qwen3MoE(m) => Some(m.model.grad_checkpoint),
-            Self::Gemma(m) => Some(m.model.grad_checkpoint),
-            Self::Mistral(m) => Some(m.model.grad_checkpoint),
-            Self::Phi(m) | Self::Phi4(m) => Some(m.model.grad_checkpoint),
-            Self::DeepSeek(m) => Some(m.model.grad_checkpoint),
-            Self::Cohere(m) => Some(m.model.grad_checkpoint),
-            Self::Granite(m) => Some(m.model.grad_checkpoint),
+        dispatch_groups!(self;
+            [
+                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Gemma, Mistral,
+                Phi, Phi4, DeepSeek, Cohere, Granite, GptOss
+            ] => |m| Some(m.model.grad_checkpoint);
             Self::NemotronH(m) => Some(m.backbone.grad_checkpoint),
-            Self::GptOss(m) => Some(m.model.grad_checkpoint),
             _ => None,
-        }
+        )
     }
 
     /// The token-embedding layer, for architectures that have a single one.
@@ -2105,52 +1991,31 @@ impl DynamicModel {
     /// wants to run the trunk on embeddings it built itself (multimodal, soft
     /// prompts) has to reach. Excludes Flux, which has no token embedding.
     pub fn token_embedding_mut(&mut self) -> Option<&mut nn::Embedding> {
-        match self {
-            Self::Llama(m) => Some(&mut m.model.embed_tokens),
-            Self::Llama4(m) => Some(&mut m.model.embed_tokens),
-            Self::Qwen2(m) => Some(&mut m.model.embed_tokens),
-            Self::Qwen3(m) => Some(&mut m.model.embed_tokens),
-            Self::Qwen3MoE(m) => Some(&mut m.model.embed_tokens),
-            Self::Qwen3Next(m) => Some(&mut m.model.embed_tokens),
-            Self::Qwen4Exp(m) => Some(&mut m.model.embed_tokens),
-            Self::Gemma(m) => Some(&mut m.model.embed_tokens),
-            Self::Gemma4(m) => Some(&mut m.model.embed_tokens),
-            Self::Mistral(m) => Some(&mut m.model.embed_tokens),
-            Self::Phi(m) | Self::Phi4(m) => Some(&mut m.model.embed_tokens),
-            Self::DeepSeek(m) => Some(&mut m.model.embed_tokens),
-            Self::Cohere(m) => Some(&mut m.model.embed_tokens),
-            Self::Granite(m) => Some(&mut m.model.embed_tokens),
-            Self::GptOss(m) => Some(&mut m.model.embed_tokens),
+        dispatch_groups!(self;
+            [
+                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Qwen3Next, Qwen4Exp, Gemma,
+                Gemma4, Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss
+            ] => |m| Some(&mut m.model.embed_tokens);
             Self::NemotronH(m) => Some(&mut m.backbone.embeddings),
             Self::Mllama(m) => Some(&mut m.language_model.embed_tokens),
             Self::Bert(_) | Self::DiffusionGemma(_) | Self::Flux(_) => None,
-        }
+        )
     }
 
     /// The untied LM head, when this architecture has one.
     fn lm_head_layer(&self) -> Option<&nn::Linear> {
-        match self {
-            Self::Llama(m) => m.lm_head.as_ref(),
-            Self::Llama4(m) => m.lm_head.as_ref(),
-            Self::Qwen2(m) => m.lm_head.as_ref(),
-            Self::Qwen3(m) => m.lm_head.as_ref(),
-            Self::Qwen3MoE(m) => m.lm_head.as_ref(),
-            Self::Qwen3Next(m) => m.lm_head.as_ref(),
-            Self::Qwen4Exp(m) => m.lm_head.as_ref(),
-            Self::Mistral(m) => m.lm_head.as_ref(),
-            Self::Phi(m) | Self::Phi4(m) => m.lm_head.as_ref(),
-            Self::DeepSeek(m) => m.lm_head.as_ref(),
-            Self::Cohere(m) => m.lm_head.as_ref(),
-            Self::Granite(m) => m.lm_head.as_ref(),
-            Self::GptOss(m) => m.lm_head.as_ref(),
-            Self::NemotronH(m) => m.lm_head.as_ref(),
+        dispatch_groups!(self;
+            [
+                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Qwen3Next, Qwen4Exp,
+                Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, NemotronH
+            ] => |m| m.lm_head.as_ref();
             Self::Mllama(m) => Some(&m.lm_head),
             Self::Gemma(_)
             | Self::Gemma4(_)
             | Self::Bert(_)
             | Self::DiffusionGemma(_)
             | Self::Flux(_) => None,
-        }
+        )
     }
 
     /// Where the projection onto the vocabulary sits in the walk
@@ -2241,43 +2106,20 @@ impl DynamicModel {
     }
 
     pub fn quantize_fp8(&mut self) -> Result<(), Exception> {
-        match self {
-            // Flux is a diffusion model whose weight graph is not a flat set of
-            // `nn::Linear` layers reachable through a single `ModuleParameters`
-            // root.  Callers should use `FluxPipeline` and quantize each
-            // component (transformer, VAE, text encoders) individually.
+        dispatch_groups!(self;
+            // Traverse the flattened parameter map and quantize every `.weight`
+            // linear tensor generically (3D MoE experts and embeddings stay untouched).
+            [
+                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Gemma, Mistral, Phi, Phi4,
+                DeepSeek, Cohere, Granite, NemotronH, Qwen3Next, Qwen4Exp,
+                GptOss, Gemma4, Bert, DiffusionGemma, Mllama
+            ] => |m| crate::fp8_utils::quantize_model_linears(m);
             Self::Flux(_) => Err(Exception::custom(
                 "Flux FP8 quantization is not exposed through DynamicModel. \
                  Load the diffusion pipeline via pmetal_models::pipelines::FluxPipeline \
                  and quantize its components explicitly.",
             )),
-
-            // All other causal-LM architectures: traverse the flattened
-            // parameter map and quantize every `.weight` tensor generically.
-            Self::Llama(m) => crate::fp8_utils::quantize_model_linears(m),
-            Self::Llama4(m) => crate::fp8_utils::quantize_model_linears(m),
-            Self::Qwen2(m) => crate::fp8_utils::quantize_model_linears(m),
-            Self::Qwen3(m) => crate::fp8_utils::quantize_model_linears(m),
-            Self::Qwen3MoE(m) => crate::fp8_utils::quantize_model_linears(m),
-            Self::Gemma(m) => crate::fp8_utils::quantize_model_linears(m),
-            Self::Mistral(m) => crate::fp8_utils::quantize_model_linears(m),
-            Self::Phi(m) => crate::fp8_utils::quantize_model_linears(m),
-            Self::Phi4(m) => crate::fp8_utils::quantize_model_linears(m),
-            Self::DeepSeek(m) => crate::fp8_utils::quantize_model_linears(m),
-            Self::Cohere(m) => crate::fp8_utils::quantize_model_linears(m),
-            Self::Granite(m) => crate::fp8_utils::quantize_model_linears(m),
-            Self::NemotronH(m) => crate::fp8_utils::quantize_model_linears(m),
-            Self::Qwen3Next(m) => crate::fp8_utils::quantize_model_linears(m),
-            // The n-gram tables are embeddings, which the generic pass leaves alone.
-            Self::Qwen4Exp(m) => crate::fp8_utils::quantize_model_linears(m),
-            Self::GptOss(m) => crate::fp8_utils::quantize_model_linears(m),
-            Self::Gemma4(m) => crate::fp8_utils::quantize_model_linears(m),
-            Self::Bert(m) => crate::fp8_utils::quantize_model_linears(m),
-            // Generic linear-weight quantization; the fused 3-D expert tensors
-            // (not `.weight`) stay in their loaded dtype, same as other MoE archs.
-            Self::DiffusionGemma(m) => crate::fp8_utils::quantize_model_linears(m),
-            Self::Mllama(m) => crate::fp8_utils::quantize_model_linears(m),
-        }
+        )
     }
 
     /// The dtype the model computes in: that of its floating-point parameters.
@@ -2314,78 +2156,44 @@ impl DynamicModel {
     }
 
     fn create_cache_layout(&self, max_seq_len: usize) -> KVCache {
-        match self {
-            Self::Llama(m) => m.create_cache(max_seq_len),
-            Self::Llama4(m) => KVCache::new(KVCacheConfig::new(
+        dispatch_groups!(self;
+            [Llama, Gemma, Mistral, Phi, Phi4, DeepSeek, Granite, Qwen4Exp]
+                => |m| m.create_cache(max_seq_len),
+            [Qwen2, Qwen3, NemotronH, Qwen3Next] => |m| KVCache::new(KVCacheConfig::new(
+                m.config().num_hidden_layers() as usize,
+                max_seq_len,
+                m.config().num_kv_heads() as usize,
+                m.config().head_dim() as usize,
+            )),
+            [Llama4, Gemma4] => |m| KVCache::new(KVCacheConfig::new(
                 m.config.num_hidden_layers as usize,
                 max_seq_len,
                 m.config.num_key_value_heads as usize,
                 m.config.head_dim as usize,
-            )),
-            Self::Qwen2(m) => KVCache::new(KVCacheConfig::new(
-                m.config().num_hidden_layers() as usize,
-                max_seq_len,
-                m.config().num_kv_heads() as usize,
-                m.config().head_dim() as usize,
-            )),
-            Self::Qwen3(m) => KVCache::new(KVCacheConfig::new(
-                m.config().num_hidden_layers() as usize,
-                max_seq_len,
-                m.config().num_kv_heads() as usize,
-                m.config().head_dim() as usize,
-            )),
+            ));
             Self::Qwen3MoE(m) => KVCache::new(KVCacheConfig::new(
                 m.config.num_hidden_layers as usize,
                 max_seq_len,
                 m.config.num_kv_heads() as usize,
                 m.config.head_dim as usize,
             )),
-            Self::Gemma(m) => m.create_cache(max_seq_len),
-            Self::Mistral(m) => m.create_cache(max_seq_len),
-            Self::Phi(m) => m.create_cache(max_seq_len),
-            Self::Phi4(m) => m.create_cache(max_seq_len),
-            Self::DeepSeek(m) => m.create_cache(max_seq_len),
             Self::Cohere(m) => KVCache::new(KVCacheConfig::new(
                 m.config.num_hidden_layers as usize,
                 max_seq_len,
                 m.config.num_key_value_heads as usize,
                 m.config.head_dim() as usize,
             )),
-            Self::Granite(m) => m.create_cache(max_seq_len),
-            Self::NemotronH(m) => KVCache::new(KVCacheConfig::new(
-                m.config().num_hidden_layers() as usize,
-                max_seq_len,
-                m.config().num_kv_heads() as usize,
-                m.config().head_dim() as usize,
-            )),
-            Self::Qwen3Next(m) => KVCache::new(KVCacheConfig::new(
-                m.config().num_hidden_layers() as usize,
-                max_seq_len,
-                m.config().num_kv_heads() as usize,
-                m.config().head_dim() as usize,
-            )),
-            Self::Qwen4Exp(m) => m.create_cache(max_seq_len),
             Self::GptOss(m) => KVCache::new(KVCacheConfig::new(
                 m.config().num_hidden_layers as usize,
                 max_seq_len,
                 m.config().num_key_value_heads as usize,
                 m.config().head_dim as usize,
             )),
-            Self::Gemma4(m) => KVCache::new(KVCacheConfig::new(
-                m.config.num_hidden_layers as usize,
-                max_seq_len,
-                m.config.num_key_value_heads as usize,
-                m.config.head_dim as usize,
-            )),
-            Self::Flux(_) => KVCache::new(KVCacheConfig::new(0, 0, 0, 0)),
-            // BERT is encoder-only with no autoregressive KV cache.
-            Self::Bert(_) => KVCache::new(KVCacheConfig::new(0, 0, 0, 0)),
-            // DiffusionGemma manages its encoder KV internally inside generate();
-            // there is no external standard causal cache.
-            Self::DiffusionGemma(_) => KVCache::new(KVCacheConfig::new(0, 0, 0, 0)),
-            // Sized for the text decoder. Cross-attention layers hold no
-            // self-attention KV, so their slots are allocated and left unused —
-            // that keeps slot indices equal to layer indices.
+            Self::Flux(_) | Self::Bert(_) | Self::DiffusionGemma(_) => {
+                KVCache::new(KVCacheConfig::new(0, 0, 0, 0))
+            }
+            // Sized for the text decoder; cross-attention layers hold unused slots
+            // so slot indices stay equal to layer indices.
             Self::Mllama(m) => {
                 let tc = &m.config.text_config.llama;
                 KVCache::new(KVCacheConfig::new(
@@ -2395,7 +2203,7 @@ impl DynamicModel {
                     tc.get_head_dim() as usize,
                 ))
             }
-        }
+        )
     }
 
     /// Create a KV cache with a specific cache mode (e.g., quantized).
@@ -2597,26 +2405,15 @@ impl DynamicModel {
         active_indices: &[usize],
         cache: &mut FusedBatchKVCache,
     ) -> Result<Array, Exception> {
-        match self {
-            Self::Llama(m) => m.forward_batched_impl(input_ids, active_indices, cache),
-            Self::Mistral(m) => m.forward_batched_impl(input_ids, active_indices, cache),
-            Self::Qwen2(m) => m.forward_batched_impl(input_ids, active_indices, cache),
-            Self::Qwen3(m) => m.forward_batched_impl(input_ids, active_indices, cache),
-            Self::Qwen3MoE(m) => m.forward_batched_impl(input_ids, active_indices, cache),
-            // GPT-OSS intentionally omitted — `supports_fused_batched` returns
-            // false (sinks/YARN can't ride the shared fused block), so this
-            // falls through to the typed error below rather than silently
-            // dropping the sink term on a mis-gated call.
-            Self::Gemma(m) => m.forward_batched_impl(input_ids, active_indices, cache),
-            Self::Phi(m) => m.forward_batched_impl(input_ids, active_indices, cache),
-            Self::Phi4(m) => m.forward_batched_impl(input_ids, active_indices, cache),
-            Self::Cohere(m) => m.forward_batched_impl(input_ids, active_indices, cache),
-            Self::Granite(m) => m.forward_batched_impl(input_ids, active_indices, cache),
+        dispatch_groups!(self;
+            // GPT-OSS intentionally omitted — `supports_fused_batched` returns false.
+            [Llama, Mistral, Qwen2, Qwen3, Qwen3MoE, Gemma, Phi, Phi4, Cohere, Granite]
+                => |m| m.forward_batched_impl(input_ids, active_indices, cache);
             other => Err(Exception::custom(format!(
                 "forward_batched not implemented for {:?} — check supports_fused_batched first",
                 other.architecture()
             ))),
-        }
+        )
     }
 
     pub fn architecture(&self) -> ModelArchitecture {
@@ -2653,81 +2450,37 @@ impl DynamicModel {
     }
 
     pub fn vocab_size(&self) -> i32 {
-        match self {
+        dispatch_groups!(self;
+            [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next]
+                => |m| m.config().vocab_size(),
+            [Llama4, Qwen3MoE, DeepSeek, Cohere, Granite, Gemma4, Qwen4Exp]
+                => |m| m.config.vocab_size;
             Self::Llama(m) => m.model.config.vocab_size,
-            Self::Llama4(m) => m.config.vocab_size,
-            Self::Qwen2(m) => m.config().vocab_size(),
-            Self::Qwen3(m) => m.config().vocab_size(),
-            Self::Qwen3MoE(m) => m.config.vocab_size,
-            Self::Gemma(m) => m.config().vocab_size(),
-            Self::Mistral(m) => m.config().vocab_size(),
-            Self::Phi(m) => m.config().vocab_size(),
-            Self::Phi4(m) => m.config().vocab_size(),
-            Self::DeepSeek(m) => m.config.vocab_size,
-            Self::Cohere(m) => m.config.vocab_size,
-            Self::Granite(m) => m.config.vocab_size,
-            Self::NemotronH(m) => m.config().vocab_size(),
-            Self::Qwen3Next(m) => m.config().vocab_size(),
             Self::GptOss(m) => m.config().vocab_size,
-            Self::Gemma4(m) => m.config.vocab_size,
             Self::Flux(_) => 0,
             Self::Bert(m) => m.vocab_size() as i32,
             Self::DiffusionGemma(m) => m.vocab_size,
             Self::Mllama(m) => m.config.text_config.llama.vocab_size,
-            Self::Qwen4Exp(m) => m.config.vocab_size,
-        }
+        )
     }
 
     pub fn hidden_size(&self) -> i32 {
-        match self {
+        dispatch_groups!(self;
+            [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next]
+                => |m| m.config().hidden_size(),
+            [Llama4, Qwen3MoE, DeepSeek, Cohere, Granite, Gemma4, Qwen4Exp]
+                => |m| m.config.hidden_size;
             Self::Llama(m) => m.model.config.hidden_size,
-            Self::Llama4(m) => m.config.hidden_size,
-            Self::Qwen2(m) => m.config().hidden_size(),
-            Self::Qwen3(m) => m.config().hidden_size(),
-            Self::Qwen3MoE(m) => m.config.hidden_size,
-            Self::Gemma(m) => m.config().hidden_size(),
-            Self::Mistral(m) => m.config().hidden_size(),
-            Self::Phi(m) => m.config().hidden_size(),
-            Self::Phi4(m) => m.config().hidden_size(),
-            Self::DeepSeek(m) => m.config.hidden_size,
-            Self::Cohere(m) => m.config.hidden_size,
-            Self::Granite(m) => m.config.hidden_size,
-            Self::NemotronH(m) => m.config().hidden_size(),
-            Self::Qwen3Next(m) => m.config().hidden_size(),
             Self::GptOss(m) => m.config().hidden_size,
-            Self::Gemma4(m) => m.config.hidden_size,
             Self::Flux(m) => m.config().hidden_size() as i32,
             Self::Bert(m) => m.hidden_size() as i32,
             Self::DiffusionGemma(m) => m.encoder.config.hidden_size,
             Self::Mllama(m) => m.config.text_config.llama.hidden_size,
-            Self::Qwen4Exp(m) => m.config.hidden_size,
-        }
+        )
     }
 
     pub fn eval(&self) -> Result<(), Exception> {
-        match self {
-            Self::Llama(m) => eval_module_parameters_batched(m),
-            Self::Llama4(m) => eval_module_parameters_batched(m),
-            Self::Qwen2(m) => eval_module_parameters_batched(m),
-            Self::Qwen3(m) => eval_module_parameters_batched(m),
-            Self::Qwen3MoE(m) => eval_module_parameters_batched(m),
-            Self::Gemma(m) => eval_module_parameters_batched(m),
-            Self::Mistral(m) => eval_module_parameters_batched(m),
-            Self::Phi(m) => eval_module_parameters_batched(m),
-            Self::Phi4(m) => eval_module_parameters_batched(m),
-            Self::DeepSeek(m) => eval_module_parameters_batched(m),
-            Self::Cohere(m) => eval_module_parameters_batched(m),
-            Self::Granite(m) => eval_module_parameters_batched(m),
-            Self::NemotronH(m) => eval_module_parameters_batched(m),
-            Self::Qwen3Next(m) => eval_module_parameters_batched(m),
-            Self::GptOss(m) => eval_module_parameters_batched(m),
-            Self::Gemma4(m) => eval_module_parameters_batched(m),
-            Self::Flux(m) => eval_module_parameters_batched(m),
-            Self::Bert(m) => eval_module_parameters_batched(m),
-            Self::DiffusionGemma(m) => eval_module_parameters_batched(m),
-            Self::Mllama(m) => eval_module_parameters_batched(m),
-            Self::Qwen4Exp(m) => eval_module_parameters_batched(m),
-        }
+        dispatch_all!(self, |m| eval_module_parameters_batched(m))
     }
 
     /// Enable SSD-offloaded MoE inference: each sparse layer reads the experts
