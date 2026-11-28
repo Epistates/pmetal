@@ -283,8 +283,10 @@ bump new_version:
     sed -i '' "s/\"version\": \"$OLD\"/\"version\": \"$NEW\"/" crates/pmetal-gui/package.json
     sed -i '' "s/\"version\": \"$OLD\"/\"version\": \"$NEW\"/" crates/pmetal-gui/src-tauri/tauri.conf.json
     sed -i '' "s/appVersion = \$state('$OLD')/appVersion = \$state('$NEW')/" crates/pmetal-gui/src/routes/+layout.svelte
-    # Update lockfile
+    # Update lockfiles across all three Cargo workspaces
     cargo update --workspace
+    cargo update --workspace --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml
+    cargo update --workspace --manifest-path fuzz/Cargo.toml
     echo "Bumped to $NEW -- update CHANGELOG.md before publishing"
 
 # ─── Dependencies ───────────────────────────────────────────────────

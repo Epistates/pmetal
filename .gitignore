@@ -87,6 +87,9 @@ crates/pmetal-gui/build/
 # CLI sidecar + metallib staged into the Tauri bundle at release time
 crates/pmetal-gui/src-tauri/binaries/
 .mcp.json
+.claude/
+.strategy/
+.worktrees/
 
 *.gputrace
 # Binaries kept outside target/ (a served build, its MLX), safe from cleaning
