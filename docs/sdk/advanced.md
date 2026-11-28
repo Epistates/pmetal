@@ -7,7 +7,7 @@ need. Each sub-crate is also publishable on its own if you want a narrower depen
 
 ## Architecture
 
-PMetal is a Rust workspace of 21 crates, plus the desktop app (`pmetal-gui`, its own workspace):
+PMetal is a Rust workspace of 22 crates, plus the desktop app (`pmetal-gui`, its own workspace):
 
 | Crate | Purpose |
 |-------|---------|
@@ -15,22 +15,23 @@ PMetal is a Rust workspace of 21 crates, plus the desktop app (`pmetal-gui`, its
 | `pmetal-core` | Foundation: configs, traits, types, error handling, the job specs |
 | `pmetal-core-derive` | Derive macro for the job specs |
 | `pmetal-runtime` | Tensor runtime: arrays, autodiff, native engines, optimizers, custom Metal kernels |
-| `pmetal-metal` | Metal context, ANE runtime and kernels |
-| `pmetal-cache` | KV caches, prefix reuse, speculative-decoding state |
-| `pmetal-models` | LLM architectures, the dispatcher and speculative decoders |
-| `pmetal-lora` | LoRA/QLoRA as a property of `Linear` (`AdaptedModel`, `DynamicLoraModel`) |
-| `pmetal-trainer` | Training loops (SFT, preference, GRPO, MTP, ...) |
-| `pmetal-data` | Dataset loading, chat templates, tokenization, image processing |
+| `pmetal-metal` | Metal 3/4 context, MPP kernels, ANE runtime and kernels |
+| `pmetal-cache` | KV caches, TurboQuant compression, prefix reuse, speculative-decoding state |
+| `pmetal-models` | LLM & VLM architectures, dispatcher, speculative decoders, SSD layer streaming |
+| `pmetal-lora` | LoRA/QLoRA/DoRA/rsLoRA/PiSSA/LoRA+ as a property of `Linear` (`AdaptedModel`, `DynamicLoraModel`) |
+| `pmetal-trainer` | Training loops (SFT, preference, GRPO, RLKD, MTP, DFlash, diffusion, streamed LoRA) |
+| `pmetal-data` | Dataset loading, chat templates, tokenization, image/video processing |
 | `pmetal-hub` | Hugging Face Hub integration + model fit estimation |
 | `pmetal-distill` | Knowledge distillation (losses, offline caches, TAID) |
-| `pmetal-merge` | Model merging and LoRA fusing |
-| `pmetal-gguf` | GGUF reader, writer and quantization |
+| `pmetal-merge` | Model merging (18 strategies) and LoRA fusing |
+| `pmetal-gguf` | GGUF reader, writer, imatrix, and KL-calibrated quantization |
 | `pmetal-mhc` | Manifold-Constrained Hyper-Connections |
-| `pmetal-distributed` | Distributed training (mDNS discovery, authenticated ring all-reduce) |
-| `pmetal-vocoder` | BigVGAN neural vocoder |
-| `pmetal-serve` | OpenAI- and Anthropic-compatible inference server |
+| `pmetal-distributed` | Distributed training, TB5 RDMA/JACCL, leader election, shard planning, disaggregated KV |
+| `pmetal-vocoder` | BigVGAN neural vocoder & Qwen3-TTS 12 Hz causal speech codec |
+| `pmetal-speech` | Qwen3-TTS, Qwen3-ASR, Qwen3-ForcedAligner, and speech fine-tuning |
+| `pmetal-serve` | OpenAI-, Anthropic-, Ollama-, and Audio-compatible server with hot-swap multi-LoRA |
 | `pmetal-supervisor` | Runs `pmetal` commands as supervised child processes (TUI, MCP server, GUI, Python) |
-| `pmetal-mcp` | MCP server for Claude Desktop and other MCP clients |
+| `pmetal-mcp` | MCP server for Claude Desktop and other MCP clients (62 tools via `turbomcp`) |
 | `pmetal-py` | Python bindings (maturin/PyO3) |
 
 ## Model Loading
@@ -146,5 +147,9 @@ default implementation forwards to `on_step_end`. `ProgressCallback`, `LoggingCa
 
 ## See Also
 
+- [SDK Overview](/sdk/overview/): Crate dependency map, minimal feature profiles, and 0.8.0 API stability (`#[non_exhaustive]`)
+- [Inference & Serving SDK](/sdk/inference-and-serving/): `InferenceRunner`, `DynamicModel`, ANE `WeightFormat`, embedded `pmetal-serve`, multi-LoRA, and `pmetal-supervisor`
+- [Training & Adaptation SDK](/sdk/training-and-adaptation/): SFT, LoRA/DoRA/PiSSA/LoRA+, GRPO/DAPO/GSPO, Preference/KTO, Distillation, RLKD, and custom callbacks
+- [Speech & Distributed SDK](/sdk/speech-and-distributed/): Qwen3-TTS/ASR/Aligner, speech fine-tuning, TB5 RDMA/JACCL, cluster planning, and model merging
 - [`crates/pmetal/examples/`](https://github.com/Epistates/pmetal/tree/main/crates/pmetal/examples/): complete working examples, including `finetune_manual.rs`, which this page mirrors
 - [Python SDK](/python/full-control/): the same pipeline from Python

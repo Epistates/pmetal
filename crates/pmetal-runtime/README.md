@@ -55,7 +55,7 @@ workspace's `unsafe_code = "deny"` lint: only the FFI boundary modules opt into
 
 ```toml
 [dependencies]
-pmetal-runtime = "0.7"
+pmetal-runtime = "0.8"
 ```
 
 The first build compiles MLX (see [Building](#building)).

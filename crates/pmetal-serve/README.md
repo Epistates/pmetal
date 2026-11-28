@@ -12,7 +12,7 @@ It builds on `pmetal-models`, `pmetal-data`, `pmetal-cache`, `pmetal-metal` and 
 
 ```toml
 [dependencies]
-pmetal-serve = "0.7"
+pmetal-serve = "0.8"
 ```
 
 ## Endpoints
@@ -158,6 +158,9 @@ async fn serve(model_dir: &str) -> anyhow::Result<()> {
 | `max_body_bytes` | Largest request body | 64 MiB |
 | `request_timeout` | Longest one request may run; a request past it ends with a timeout error | 30 minutes |
 | `max_choices` | Largest `n` a request may ask for | 16 |
+| `max_adapters` | Maximum number of hot-loaded LoRA adapters kept in `AdapterRegistry` | 32 |
+| `startup_adapters` | `(name, path)` LoRA adapters pre-loaded when the server starts | none |
+| `disaggregated` | Optional prefill/decode role (`DisaggregatedServeRole`, requires `distributed`) | `None` (standalone) |
 
 Errors are the APIs' own: OpenAI's `{"error": {"message", "type", "param", "code"}}` on every
 route but `/v1/messages`, whose errors are Anthropic's `{"type": "error", "error": {"type",
@@ -205,17 +208,23 @@ frees a request's slot the moment its client hangs up.
 
 | Module | Description |
 |--------|-------------|
-| `engine` | `InferenceEngine`: model loading and generation |
+| `engine` | `InferenceEngine`: model loading, generation, adapter syncing |
+| `adapters` | `AdapterRegistry` and `/v1/adapters` hot-swap multi-LoRA management |
 | `decision` | `DecisionEngine` and the `/v1/systemone` router for decision models |
 | `continuous_batch` | The scheduler: slots, fair admission by KV memory, the iteration plan |
 | `continuous_driver` | Per-slot and fused KV caches, batched sampling, the decode step |
 | `continuous_pump` | The pump that runs the scheduler against the model, per request events |
-| `routes` | Axum route handlers and `ServingMetrics` |
+| `routes` | Axum route handlers, `AppState`, `ModelSlot`, and `ServingMetrics` |
+| `ollama` | Native Ollama HTTP wire protocol (`/api/*` and `/ollama/api/*`) |
+| `speech` | `SpeechEngine`, `Synthesizer`, `Qwen3Voices`, and `/v1/audio/speech` |
+| `transcription` | `TranscriptionEngine`, `Transcriber`, `Qwen3Transcriber`, and `/v1/audio/transcriptions` |
+| `cluster` | RDMA probe, ranked placement preview, election, and disaggregated prefill/decode (`distributed`) |
+| `models` | Model discovery/metadata routes (`/v1/models`, `/v1/models/{id}`) |
 | `telemetry` | The Prometheus registry, the request-counting middleware and `GET /metrics` |
-| `server` | `ServeConfig` and server startup |
+| `server` | `ServeConfig`, `run_server`, and `run_server_loading` |
 | `types` | OpenAI-compatible request/response types |
 | `media` | Image and video content parts: parsing, validation, decoding |
-| `anthropic` | The `/v1/messages` endpoint |
+| `anthropic` | The `/v1/messages` and `/v1/messages/count_tokens` endpoints |
 | `responses` | The `/v1/responses` endpoint |
 | `request` | Parameter validation and the engine's sampling parameters |
 | `assemble` | From generated tokens to a reply: text, reasoning, stop sequences, tool calls |
@@ -236,7 +245,11 @@ frees a request's slot the moment its client hangs up.
 
 ## Feature flags
 
-None.
+| Feature | Default | Description |
+|---------|---------|-------------|
+| `distributed` | Yes | Cluster diagnostics (`/v1/cluster/*`) and disaggregated prefill/decode KV streaming (`pmetal-distributed`) |
+| `japanese-word-timings` | No | Word-level Japanese timestamps on `/v1/audio/transcriptions` (embeds UniDic ~190 MB) |
+| `korean-word-timings` | No | Word-level Korean timestamps on `/v1/audio/transcriptions` (embeds mecab-ko-dic ~80 MB) |
 
 ## Requirements
 

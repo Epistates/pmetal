@@ -122,19 +122,20 @@ pmetal infer --model Qwen/Qwen3.6-35B-A3B --mtp --mtp-model ./qwen-mtp --prompt 
 pmetal tui
 ```
 
-21 tabs. Every job tab is a form built from the command's job spec; `S` shows the exact `pmetal` command and starts it as a supervised child process with a scrollable log, and quitting stops what you started.
+33 tabs covering all 27 job specs. Every job tab is a form built from the command's job spec; `S` shows the exact `pmetal` command and starts it as a supervised child process with a scrollable log, and quitting stops what you started.
 
 | Tab | Description |
 |-----|-------------|
-| **System** | GPU and Neural Engine info, Metal features, memory against the device's working-set limit, UltraFusion topology |
+| **System** | GPU, Metal 4 / MPP, NAX, Neural Engine, TB5 RDMA / JACCL status, working-set memory, UltraFusion topology |
 | **Models** | Cached and local models with a fit estimate for this Mac; Hub search (`S`), download, fuse |
 | **Datasets** | Local datasets (JSONL, Parquet, Arrow, CSV) with format readiness and a preview; convert to pmetal JSONL |
 | **Tokenize**, **Pretrain** | Build pretraining shards; pretrain from scratch |
-| **Training**, **EmbedTrain**, **Distill**, **RLKD**, **GRPO**, **Preference** | The training commands (`L` changes the learning rate of a running job) |
+| **Training**, **EmbedTrain**, **Distill**, **RLKD**, **GRPO**, **Preference**, **TrainMTP**, **TrainDraft**, **TrainDiffusion**, **TrainTTS**, **TrainASR** | Every training command (`L` changes the learning rate of a running job) |
 | **Monitor** | Live loss, learning rate, throughput and timing of a running or recorded run |
-| **Inference** | Chat with a generation-settings sidebar |
-| **DFlash**, **Serve** | Speculative decoding; the OpenAI-compatible server |
-| **Quantize**, **Merge**, **Bench**, **Eval**, **Modelfile** | Model operations, benchmarks, Ollama Modelfiles |
+| **Inference** | Chat with a generation-settings sidebar (sampling, KV cache, thinking, backend, ANE weights, MTP) |
+| **DFlash**, **Decide**, **Serve** | Speculative decoding; Clef decision models; the OpenAI/Anthropic/Ollama/Audio HTTP server |
+| **Speak**, **Transcribe**, **Vocode** | Qwen3-TTS synthesis, Qwen3-ASR transcription + alignment, BigVGAN vocoding |
+| **Fuse**, **Quantize**, **Imatrix**, **PackExperts**, **Merge**, **Bench**, **Eval**, **Modelfile** | Adapter fusing, quantization & importance matrices, MoE packing, merging, benchmarks, evaluation, Ollama Modelfiles |
 | **Jobs** | Jobs from this session and finished runs found on disk, with logs |
 
 `Ctrl+P` jumps to any tab, `Tab`/`Shift+Tab` cycle, `Alt+1`..`Alt+9` pick one of the first nine, `?` lists the keys of the current tab. See [`docs/cli/tui.md`](docs/cli/tui.md).
@@ -293,7 +294,7 @@ Common to the training commands: optimizers `adamw`, `sgd`, `lion`, `adafactor`,
 - **Neural Engine**: training kernels compiled once, with weights packed beside activations in IOSurfaces; inference with the whole model on the ANE, several layers per program over a KV cache in IOSurfaces, int8 weights by default (`infer --ane`, `serve --ane`).
 - **Server**: OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/transcriptions`), Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), native Ollama (`/api/*`, `/ollama/api/*`), live multi-LoRA adapters (`/v1/adapters`), and cluster diagnostics (`/v1/cluster/*`), with streaming, tool calls parsed per model family, JSON-schema and `tool_choice` enforced by constrained decoding, `logit_bias`, logprobs (including prompt logprobs with `echo`), `reasoning_content`, images and videos (Qwen3.5 family, Llama 3.2 Vision), prefix caching, `--continuous-batch`, adaptive speculative decoding on the GPU (`--mtp`, `--draft-model`), Prometheus metrics at `/metrics`, optional API keys and CORS origins. See [`crates/pmetal-serve/README.md`](crates/pmetal-serve/README.md).
 - **Datasets**: JSONL, JSON, Parquet, Arrow and CSV, or a directory of shards; messages, ShareGPT, Alpaca, prompt/completion, reasoning and plain-text rows are detected automatically. `pmetal dataset` analyzes, converts, filters, splits and prepares them.
-- **Merging**: 18 strategies in the library (14 on the command line: linear, SLERP, TIES, DARE, DELLA, task arithmetic, Breadcrumbs, Model Stock, consensus, Multi-SLERP, nearswap, passthrough and variants), streamed tensor by tensor from memory-mapped checkpoints, with FP8 inputs, layer slices and reproducible masks. See [`docs/models/merging.md`](docs/models/merging.md).
+- **Merging**: 18 strategies in the library (16 on the command line: linear, SLERP, TIES, DARE-TIES, DARE-Linear, DELLA, DELLA-Linear, task arithmetic, Breadcrumbs, Model Stock, consensus, Multi-SLERP, nearswap, passthrough, RAM, RAM+, plus `--config` YAML recipes), streamed tensor by tensor from memory-mapped checkpoints, with FP8 inputs, layer slices, MoE expert alignment, and reproducible masks. See [`docs/models/merging.md`](docs/models/merging.md).
 - **Quantization**: GGUF (26 methods including K-quants, IQ4_NL and IQ4_XS, ternary, MXFP4 and NVFP4, with importance matrices measured by `pmetal imatrix` or on the fly with `--calibration-dataset`, and KL-calibrated `--kl-calibrate --target-bpw`) and MLX-format output. See [`docs/models/quantization.md`](docs/models/quantization.md).
 - **Distillation**: online, offline (compressed top-k, int8/int4 or sampled logit caches) and progressive; KL, reverse KL, Jensen-Shannon, skew KL, soft cross-entropy, MSE and cross-vocabulary universal-logit losses; rationale distillation; on-policy generation. See [`docs/training/distillation.md`](docs/training/distillation.md).
 
@@ -355,7 +356,7 @@ pmetal --version
 cargo install pmetal --features serve,mcp
 ```
 
-`serve` and `mcp` are off by default so library users do not inherit axum and rmcp; leave them out if you only want the training CLI and TUI. Building needs the Xcode command line tools, the Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`) and CMake (`brew install cmake`). MLX is linked statically, so the installed binary is self-contained.
+`serve` and `mcp` are off by default so library users do not inherit axum and `turbomcp`; leave them out if you only want the training CLI and TUI. Building needs the Xcode command line tools, the Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`) and CMake (`brew install cmake`). MLX is linked statically, so the installed binary is self-contained.
 
 **From source:**
 
@@ -395,10 +396,11 @@ crates/
 ├── pmetal-gguf         # GGUF reader, writer and quantization
 ├── pmetal-mhc          # Manifold-Constrained Hyper-Connections
 ├── pmetal-distributed  # Ring all-reduce, mDNS discovery, authenticated transport
-├── pmetal-vocoder      # BigVGAN neural vocoder
-├── pmetal-serve        # OpenAI- and Anthropic-compatible server
+├── pmetal-vocoder      # BigVGAN neural vocoder & Qwen3-TTS 12 Hz codec
+├── pmetal-speech       # Qwen3-TTS, Qwen3-ASR, Qwen3-ForcedAligner, speech fine-tuning
+├── pmetal-serve        # OpenAI-, Anthropic-, Ollama-, and Audio-compatible HTTP server
 ├── pmetal-supervisor   # Runs pmetal commands as supervised child processes
-├── pmetal-mcp          # MCP server (61 tools)
+├── pmetal-mcp          # MCP server (62 tools)
 ├── pmetal-py           # Python bindings (maturin / PyO3)
 ├── pmetal              # Umbrella crate: the CLI, the TUI and re-exports of the rest
 └── pmetal-gui          # Desktop app (Tauri + Svelte), its own workspace
@@ -408,10 +410,10 @@ Cargo features of the umbrella crate (defaults: `cli`, `dashboard`, `trainer`, `
 
 ## Documentation
 
-- [Getting started](docs/getting-started.md) and [installation](docs/installation.md)
+- [Documentation index](docs/README.md), [getting started](docs/getting-started.md), and [installation](docs/installation.md)
 - [CLI reference](docs/cli/train.md): one page per command
-- [Training](docs/training/overview.md), [models](docs/models/supported.md), [Python](docs/python/quick-start.md) and [Rust SDK](docs/sdk/advanced.md)
-- [Configuration file](docs/configuration/config-file.md) and [feature flags](docs/configuration/feature-flags.md)
+- [Rust SDK guides](docs/sdk/overview.md) ([inference & serving](docs/sdk/inference-and-serving.md), [training & adaptation](docs/sdk/training-and-adaptation.md), [speech & distributed](docs/sdk/speech-and-distributed.md), [advanced](docs/sdk/advanced.md)) and [Python SDK](docs/python/quick-start.md)
+- [Training](docs/training/overview.md), [models](docs/models/supported.md), [configuration file](docs/configuration/config-file.md), and [feature flags](docs/configuration/feature-flags.md)
 - [Hardware](docs/hardware-support.md), [contributing](CONTRIBUTING.md), [security policy](SECURITY.md) and the [changelog](CHANGELOG.md)
 
 ## Development

@@ -126,7 +126,7 @@ result = job.wait()        # JobFailedError if the command fails; job.cancel() t
 `pmetal train` finishes its step and saves the adapter first. The command line is found from `cli=`,
 then `PMETAL_BIN`, then the copy shipped in the package, then `PATH`.
 
-## Model loading and generation
+## Model loading, streaming, and metrics
 
 ```python
 model = pmetal.Model.load("Qwen/Qwen3-0.6B")
@@ -136,14 +136,30 @@ output = model.generate(
     seed=42,
     logit_bias={tokenizer_id: -100.0},
 )
+# Token-by-token streaming iterator (TextStream)
+for chunk in model.stream("Hello world", max_tokens=64):
+    print(chunk, end="", flush=True)
+
+# One-shot inference returning InferResult (text, num_generated, generation_seconds,
+# stopped_by_token, stopped_by_length)
+res = pmetal.infer_with_metrics("Qwen/Qwen3-0.6B", "What is 2+2?", chat=True)
 ```
 
 `Model` keeps its weights on a thread of its own: it is safe to share between threads, generation
 releases the GIL, and Ctrl-C stops it at the next token. `pmetal.GenerationConfig` bundles sampling
-settings; what a config leaves unset takes the model's own default.
+settings; what a config leaves unset takes the model's own default. `pmetal.ModelArchitecture`
+exposes detected architectures, and `pmetal.INFER_COMMAND_LINE_ONLY` lists `InferSpec` flags that
+only apply when invoked via `pmetal.run(InferSpec(...))` rather than in-process `pmetal.infer()`.
 
 `pmetal.DFlashGenerator(target, draft).generate(prompt_ids, seed=...)` does block-diffusion
 speculative decoding; its tokens are the target's own.
+
+## System inspection and CLI discovery
+
+```python
+info = pmetal.system_info()   # GPU name, cores, Metal 4 / NAX / ANE, unified memory
+cli = pmetal.find_cli()       # Path to the `pmetal` binary used by run() / start()
+```
 
 ## Hub operations
 

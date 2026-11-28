@@ -7,34 +7,46 @@
 //!
 //! ```toml
 //! [dependencies]
-//! pmetal = "0.7"
-//! pmetal = { version = "0.7", features = ["full"] }  # all library sub-crates
+//! pmetal = "0.8"
+//! pmetal = { version = "0.8", features = ["full"] }  # all library sub-crates
+//! # Slim library dependency without CLI, TUI, or libp2p:
+//! pmetal = { version = "0.8", default-features = false, features = ["hub", "data", "models"] }
 //! ```
 //!
 //! ## Feature Flags
 //!
 //! | Feature | Crate | Default | Notes |
 //! |---------|-------|---------|-------|
-//! | `core` | `pmetal-core` | yes | Foundation types, configs, traits |
-//! | `gguf` | `pmetal-gguf` | yes | GGUF format support |
-//! | `metal` | `pmetal-metal` | yes | Metal GPU kernels |
-//! | `hub` | `pmetal-hub` | yes | HuggingFace Hub integration + model resolution |
-//! | `runtime` | `pmetal-runtime` | yes | Tensor runtime: arrays, ops, native engines |
-//! | `cache` | `pmetal-cache` | yes | KV caches, prefix reuse, speculative-decoding state |
-//! | `models` | `pmetal-models` | yes | LLM architectures |
-//! | `lora` | `pmetal-lora` | yes | LoRA/QLoRA training |
+//! | `cli` | `pmetal` | yes | CLI binary and CLI-only dependencies |
+//! | `dashboard` | `pmetal-supervisor` | yes | TUI control center (enables `cli`, re-exports `supervisor`) |
+//! | `core` | `pmetal-core` | yes* | Foundation types, configs, traits, job specs |
+//! | `gguf` | `pmetal-gguf` | yes* | GGUF format reader, writer, quantization |
+//! | `metal` | `pmetal-metal` | yes* | Metal 3/4 GPU kernels & context |
+//! | `hub` | `pmetal-hub` | yes* | HuggingFace Hub integration + model fit estimation |
+//! | `runtime` | `pmetal-runtime` | yes* | Tensor runtime: arrays, ops, native engines |
+//! | `cache` | `pmetal-cache` | yes* | KV caches, prefix reuse, speculative-decoding state |
+//! | `models` | `pmetal-models` | yes* | LLM & VLM architectures, dispatcher, layer streaming |
+//! | `lora` | `pmetal-lora` | yes | LoRA/QLoRA/DoRA/rsLoRA/PiSSA/LoRA+ adaptation |
 //! | `trainer` | `pmetal-trainer` | yes | Training loops (enables `data` + `distill`) |
 //! | `ane` | `pmetal-metal` | yes | Apple Neural Engine integration |
-//! | `data` | `pmetal-data` | yes | Dataset loading |
-//! | `distill` | `pmetal-distill` | yes | Knowledge distillation |
-//! | `merge` | `pmetal-merge` | yes | Model merging strategies |
-//! | `vocoder` | `pmetal-vocoder` | yes | BigVGAN neural vocoder |
-//! | `speech` | `pmetal-speech` | yes | Qwen3-TTS, Qwen3-ASR, forced aligner |
-//! | `distributed` | `pmetal-distributed` | yes | Distributed training & cluster discovery |
+//! | `data` | `pmetal-data` | yes* | Dataset loading, chat templates, tokenization |
+//! | `distill` | `pmetal-distill` | yes* | Knowledge distillation |
+//! | `merge` | `pmetal-merge` | yes | Model merging & LoRA fusing |
+//! | `vocoder` | `pmetal-vocoder` | yes | BigVGAN neural vocoder & Qwen3-TTS codec |
+//! | `speech` | `pmetal-speech` | yes | Qwen3-TTS, Qwen3-ASR, forced aligner, speech fine-tuning |
+//! | `distributed` | `pmetal-distributed` | yes | Distributed training, TB5 RDMA/JACCL, cluster planning |
+//! | `native-only` | `pmetal-runtime` | no | Minimal bridge-native inference without `cache` or `models` |
 //! | `mhc` | `pmetal-mhc` | no | Manifold-Constrained Hyper-Connections |
-//! | `serve` | `pmetal-serve` | no | OpenAI & Anthropic HTTP inference server |
-//! | `mcp` | `pmetal-mcp` | no | Model Context Protocol server |
-//! | `full` | (all) | no | All library features |
+//! | `serve` | `pmetal-serve` | no | OpenAI, Anthropic, Ollama & Audio HTTP server |
+//! | `mcp` | `pmetal-mcp` | no | Model Context Protocol server (via `turbomcp`) |
+//! | `japanese-word-timings` | `pmetal-speech` | no | Embeds UniDic dictionary (~190 MB) for Japanese word timings |
+//! | `korean-word-timings` | `pmetal-speech` | no | Embeds mecab-ko-dic (~80 MB) for Korean word timings |
+//! | `full` | (all) | no | All library sub-crates (excludes `cli`, `serve`, `mcp`) |
+//!
+//! Entries marked `yes*` arrive transitively through the default feature set.
+//! Library consumers who do not want the CLI binary, TUI, or `libp2p` in their
+//! dependency tree should set `default-features = false` and opt in to the
+//! specific modules they need (or depend on individual `pmetal-*` crates).
 //!
 //! ## Direct SDK Usage
 //!

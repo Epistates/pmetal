@@ -52,6 +52,13 @@ text = pmetal.infer(
 
 # Sampling options are InferSpec's; a sampling option you leave out takes the model's own value
 text = pmetal.infer("Qwen/Qwen3-0.6B", "Tell me a story", temperature=0.8, max_tokens=512, seed=1)
+# Inspect Apple Silicon chip, Metal 4 / NAX / ANE, and memory
+info = pmetal.system_info()
+print(info["gpu_name"], info["total_memory_gb"], "GB")
+
+# One prompt with decode throughput and stop metrics
+res = pmetal.infer_with_metrics("Qwen/Qwen3-0.6B", "What is 2+2?", chat=True, no_thinking=True)
+print(res.text, f"({res.num_generated} tokens in {res.generation_seconds:.2f}s)")
 ```
 
 For many prompts against one model, keep a `Model` loaded:

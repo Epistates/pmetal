@@ -33,20 +33,35 @@ The server listens as soon as it starts and loads its models behind it. `/health
 | `--experts-dir` | none | Packed expert directory for SSD-offloaded MoE inference (see [`pmetal pack-experts`](/cli/pack-experts/)) |
 | `--fp8` | `false` | Quantize weights to FP8 (E4M3) at load time, about 2x memory savings |
 | `--kv-quant` | engine default | KV cache quantization bits: `8` (q8_0), `4` (q4_0) or `0` (fp16) |
+| `--kv-k-bits` | none | Asymmetric K cache quantization bits (`2`..`8`, overrides `--kv-quant` for keys) |
+| `--kv-v-bits` | none | Asymmetric V cache quantization bits (`2`..`8`, overrides `--kv-quant` for values) |
 | `--no-kv-quant` | `false` | Use an fp16 KV cache |
 | `--kv-group-size` | `64` | KV cache quantization group size |
 | `--kv-turboquant` | `false` | TurboQuant KV cache compression |
 | `--kv-turboquant-preset` | none | TurboQuant quality preset: `q2_5` or `q3_5` |
 | `--ane` | `false` | Generate on the Apple Neural Engine (experimental). A model the ANE cannot run is an error, not a quiet GPU run |
 | `--ane-max-seq-len` | `4096` | Largest context (prompt plus output) the ANE compiles a model for |
-| `--draft-model` | none | DFlash draft model drafting for the model on the ANE: it runs on the GPU and the ANE verifies its guesses. Needs `--ane` |
+| `--draft-model` | none | Speculative drafter: a Gemma 4 assistant or DFlash draft model on the GPU (or, with `--ane`, a GPU DFlash drafter verified on the ANE) |
+| `--mtp` | `false` | Enable Qwen3.5/3.6/3.8 bundled multi-token-prediction speculative decoding on the GPU |
+| `--mtp-model` | none | External MTP checkpoint directory (used with `--mtp`) |
+| `--draft-tokens` | drafter default | Draft tokens proposed per speculative step |
 | `--continuous-batch` | `false` | Serve requests together (see [Continuous batching](#continuous-batching)) |
 | `--cb-max-slots` | `8` | Requests running at once |
 | `--cb-max-queue-depth` | `256` | Requests that may wait for a slot |
 | `--cb-block-size` | `32` | Tokens per block that admission counts KV memory in |
 | `--cb-max-blocks` | `0` | KV blocks that may be reserved at once (`0` is what the device can hold beside the model) |
 | `--cb-exact` | `false` | One forward per request, bit for bit the single-request reply |
-| `--lora` | none | Pre-load one or more LoRA adapters as `NAME=PATH` (or bare `PATH`); repeatable. Adapters are also hot-swappable at runtime via `/v1/adapters` |
+| `--adapter`, `--lora` | none | Pre-load one or more LoRA adapters as `NAME=PATH` (or bare `PATH`); repeatable. Adapters are also hot-swappable at runtime via `/v1/adapters` |
+| `--max-adapters` | `32` | Maximum number of hot-loaded LoRA adapters kept in memory |
+| `--max-concurrent` | `16` | Maximum concurrent requests admitted before returning 429 |
+| `--max-body-bytes` | `67108864` | Maximum HTTP request body size in bytes (64 MiB default) |
+| `--max-choices` | `16` | Maximum `n` choices a request may ask for |
+| `--prefix-cache-entries` | `64` | Maximum cached prompt prefixes |
+| `--prefix-cache-mb` | `2048` | Memory budget in MiB for the prefix KV cache |
+| `--pd-role` | `standalone` | Disaggregated serving role: `standalone`, `prefill`, or `decode` (`distributed` feature) |
+| `--prefill-bind` | none | Listen address for disaggregated prefill KV streaming (`--pd-role prefill`) |
+| `--prefill-peer` | none | Prefill worker address to pull KV chunks from (`--pd-role decode`) |
+| `--kv-codec` | `raw` | Wire codec for disaggregated KV transfer: `raw` or `symmetric_int8` |
 
 ## Examples
 

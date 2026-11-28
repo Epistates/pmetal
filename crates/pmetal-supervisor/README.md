@@ -35,7 +35,7 @@ desktop app run their jobs through it.
 
 ```toml
 [dependencies]
-pmetal-supervisor = "0.7"
+pmetal-supervisor = "0.8"
 ```
 
 ## Usage

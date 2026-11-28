@@ -1,6 +1,6 @@
 # pmetal tui
 
-Launch the terminal control center: 21 tabs for monitoring, configuring and running jobs, and chatting with a model.
+Launch the terminal control center: 33 tabs covering all 27 job specs for monitoring, configuring and running jobs, and chatting with a model.
 
 ## Usage
 
@@ -27,25 +27,37 @@ Listed in tab order, which is also the `Alt+N` order. The tab bar scrolls when t
 
 | Tab | Description |
 |-----|-------------|
-| **System** | GPU/ANE info, Metal feature detection, memory in use against the device's working-set limit, kernel tuning, UltraFusion topology |
+| **System** | GPU/ANE info, Metal 4 / MPP & NAX detection, TB5 RDMA / JACCL status, memory in use against the device's working-set limit, kernel tuning, UltraFusion topology |
 | **Models** | Models in the Hugging Face cache and your own directories, with parameters and whether each fits the device; Hub search (`S`), download, fuse |
 | **Datasets** | Local datasets (JSONL, Parquet, CSV, Arrow) with line counts, format readiness and a column preview; convert to pmetal JSONL |
 | **Tokenize** | Tokenize a text corpus into binary shards for pretraining |
-| **Training** | SFT/LoRA/QLoRA training |
+| **Training** | SFT/LoRA/QLoRA/DoRA/rsLoRA/PiSSA/LoRA+ training |
 | **EmbedTrain** | Train a sentence-embedding (encoder-only) model with contrastive losses |
 | **Pretrain** | Full-parameter pretraining from scratch |
-| **Distill** | Knowledge distillation (online, offline, progressive) |
+| **TrainMTP** | Train a Gemma 4 assistant or Qwen3Next/3.6 MTP speculative predictor |
+| **TrainDraft** | Train a DFlash block-diffusion draft checkpoint |
+| **TrainDiffusion** | LoRA/QLoRA fine-tune a DiffusionGemma block-diffusion model |
+| **TrainTTS** | Fine-tune a Qwen3-TTS Base model on one speaker into a CustomVoice model |
+| **TrainASR** | Fine-tune a Qwen3-ASR model on recordings and transcripts |
+| **Distill** | Knowledge distillation (online, offline, progressive, on-policy) |
 | **RLKD** | Reinforcement learning with knowledge distillation |
-| **GRPO** | GRPO/DAPO reasoning training with reward functions and sampling parameters |
-| **Preference** | DPO, Robust DPO, IPO, hinge, SimPO, ORPO and KTO with LoRA |
+| **GRPO** | GRPO/DAPO/GSPO reasoning training with reward functions and sampling parameters |
+| **Preference** | DPO, Robust DPO, IPO, hinge, SimPO, ORPO and KTO with LoRA or full fine-tuning |
 | **Monitor** | Live loss curves, learning-rate schedule, throughput and timing of a running or recorded training run (`pmetal dashboard` opens here) |
-| **Inference** | Chat with generation settings in a sidebar; settings left alone are not passed to the CLI |
+| **Inference** | Chat with generation settings in a sidebar (sampling, KV cache, thinking, backend, ANE weights, MTP, repetition guard); settings left alone are not passed to the CLI |
 | **DFlash** | Block-diffusion speculative decoding |
-| **Serve** | OpenAI-compatible server; shows when it is accepting connections and warns before binding a non-loopback address |
-| **Quantize** | GGUF and MLX quantization |
-| **Merge** | SLERP, TIES, DARE and linear model merging |
+| **Decide** | Typed decisions from a Clef decision model |
+| **Serve** | OpenAI-, Anthropic-, Ollama-, and Audio-compatible server with multi-LoRA and cluster diagnostics; shows active routes once reachable and warns before binding a non-loopback address |
+| **Speak** | Text-to-speech synthesis with Qwen3-TTS |
+| **Transcribe** | Speech-to-text transcription and word alignment with Qwen3-ASR |
+| **Vocode** | Mel-to-waveform synthesis with BigVGAN |
+| **Fuse** | Fold a LoRA adapter into its base model's weights |
+| **Quantize** | GGUF and MLX quantization with optional KL calibration and imatrix |
+| **Imatrix** | Measure an importance matrix on calibration data |
+| **PackExperts** | Pack MoE routed experts for SSD-offloaded inference |
+| **Merge** | Model merging across all 16 CLI strategies or a YAML `--config` recipe |
 | **Bench** | Training and inference benchmarks, and the workload mode |
-| **Eval** | Perplexity evaluation against a dataset |
+| **Eval** | Perplexity and benchmark task (`gsm8k`, `mmlu`, `arc_challenge`, `hellaswag`, `ifeval-lite`) evaluation |
 | **Modelfile** | Modelfile generation for Ollama |
 | **Jobs** | Jobs started in this session, and finished runs found on disk, each with its log |
 

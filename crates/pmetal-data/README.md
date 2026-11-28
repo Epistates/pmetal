@@ -43,7 +43,7 @@ every shard in order (`rows::RowReader`).
 
 ```toml
 [dependencies]
-pmetal-data = "0.7"
+pmetal-data = "0.8"
 ```
 
 ## Usage

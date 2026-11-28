@@ -10,8 +10,8 @@ This is the umbrella crate that re-exports all PMetal sub-crates behind feature 
 
 ```toml
 [dependencies]
-pmetal = "0.7"                                      # default features
-pmetal = { version = "0.7", features = ["full"] }   # every sub-crate
+pmetal = "0.8"                                      # default features
+pmetal = { version = "0.8", features = ["full"] }   # every sub-crate
 ```
 
 ## Quick Start

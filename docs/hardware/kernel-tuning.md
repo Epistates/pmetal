@@ -20,11 +20,12 @@ Dense GEMM, attention, RoPE, SwiGLU, LoRA and cross-entropy run as tensor-runtim
 | Kernel | Where | Description |
 |--------|-------|-------------|
 | Gated DeltaNet recurrence | `pmetal-runtime` (`nn::gated_delta`) | Fused Metal kernel for Qwen3.5-family linear-attention layers at inference; training uses the differentiable chunkwise algorithm |
-| Fused AdamW | `pmetal-metal` | One-dispatch optimizer update over every parameter |
+| Fused AdamW | `pmetal-runtime` (`kernels::fused_adamw`) | One-dispatch optimizer update over every parameter |
+| Metal 4 / MPP ops | `pmetal-metal` (`metal4_ops`) | Metal 4 shader dispatch on Metal 4 / SDK 27+ toolchains |
 | Weight-gradient GEMM | `pmetal-metal` | The f32 dW GEMM the ANE trainer batches into one command buffer |
 | Custom kernels from Rust | `pmetal_runtime::MetalKernel` | Runs a Metal kernel source through MLX's `metal_kernel` |
 
-Per-device choices that are made at run time, not by a tuning table: the KV cache mode (`bench-workload` records which it picked), the memory bandwidth figure (measured once by a GPU copy benchmark and cached), and the NAX path on M5 with macOS 26.2 or later.
+Per-device choices that are made at run time, not by a tuning table: the KV cache mode (`bench-workload` records which it picked), the memory bandwidth figure (measured once by a GPU copy benchmark and cached), Metal 4 / MPP availability (`MetalContext::supports_mpp()`), and the NAX path on M5 with macOS 26.2 or later.
 
 ## See Also
 

@@ -89,9 +89,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("{text}\n");
     println!("---");
     println!(
-        "Generated {} tokens ({:.1} tok/s)",
+        "Generated {} tokens ({:.1} tok/s, stop_reason: {}, load: {:.2}s)",
         output.num_generated,
-        output.num_generated as f64 / elapsed.as_secs_f64()
+        output.num_generated as f64 / elapsed.as_secs_f64(),
+        output.stop_reason,
+        output.load_time.as_secs_f64(),
     );
 
     Ok(())

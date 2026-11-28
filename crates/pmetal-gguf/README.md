@@ -33,7 +33,7 @@ with it.
 
 ```toml
 [dependencies]
-pmetal-gguf = "0.7"
+pmetal-gguf = "0.8"
 ```
 
 ## Usage

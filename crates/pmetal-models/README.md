@@ -65,7 +65,7 @@ These are loaded by the Flux pipeline rather than by `DynamicModel`:
 
 ```toml
 [dependencies]
-pmetal-models = "0.7"
+pmetal-models = "0.8"
 ```
 
 ## Usage

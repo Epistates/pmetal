@@ -136,8 +136,9 @@ crates/
 ├── pmetal-gguf/        # GGUF reader, writer and quantization
 ├── pmetal-mhc/         # Manifold-Constrained Hyper-Connections
 ├── pmetal-distributed/ # Distributed training (mDNS, ring all-reduce)
-├── pmetal-vocoder/     # BigVGAN vocoder
-├── pmetal-serve/       # OpenAI- and Anthropic-compatible inference server
+├── pmetal-vocoder/     # BigVGAN neural vocoder & Qwen3-TTS 12 Hz codec
+├── pmetal-speech/      # Qwen3-TTS, Qwen3-ASR, Qwen3-ForcedAligner, speech fine-tuning
+├── pmetal-serve/       # OpenAI-, Anthropic-, Ollama-, and Audio-compatible inference server
 ├── pmetal-supervisor/  # Runs pmetal commands as supervised child processes
 ├── pmetal-mcp/         # MCP server
 ├── pmetal-py/          # Python bindings (maturin/PyO3)

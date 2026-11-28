@@ -1,0 +1,136 @@
+# Rust SDK Overview
+
+How PMetal's 22 workspace crates fit together, how to pick a minimal dependency footprint, and how to work with v0.8.0's API stability guarantees.
+
+## Umbrella Crate vs. Sub-Crates
+
+You can consume PMetal either through the umbrella crate (`pmetal`) or by depending on individual `pmetal-*` crates directly. Every crate is published at the same version (`0.8`).
+
+**Important for library authors:** `pmetal`'s default features are tailored for `cargo install pmetal` and include the CLI (`clap`, `indicatif`), the TUI (`ratatui`, `crossterm`), and `pmetal-distributed` (`libp2p`). For library code, set `default-features = false` and opt in to the modules you actually use:
+
+```toml
+[dependencies]
+# Inference-only SDK (no CLI, TUI, trainer, or libp2p)
+pmetal = { version = "0.8", default-features = false, features = ["hub", "data", "models"] }
+
+# Training + LoRA + distillation (no CLI, TUI, or libp2p)
+pmetal = { version = "0.8", default-features = false, features = ["hub", "trainer", "ane"] }
+
+# Embedded HTTP server with multi-LoRA & Ollama API
+pmetal-serve = { version = "0.8", default-features = false }
+
+# Speech synthesis & transcription only
+pmetal-speech = "0.8"
+
+# Job specs & supervised subprocess runner only (zero MLX/Metal dependency!)
+pmetal-core = "0.8"
+pmetal-supervisor = "0.8"
+```
+
+### Recommended Feature Profiles
+
+| Use Case | Dependency / Features | Pulls in MLX? | Pulls in `libp2p`? |
+|----------|-----------------------|---------------|--------------------|
+| Job spec validation & CLI launching | `pmetal-core`, `pmetal-supervisor` | No | No |
+| Hub search, download & device fit | `pmetal-hub`, `pmetal-metal` | No | No |
+| GGUF reading, writing & quantization | `pmetal-gguf` | No | No |
+| Text & vision inference | `pmetal` (`default-features = false, features = ["hub", "data", "models"]`) | Yes | No |
+| Ultra-lean bridge-native inference | `pmetal` (`default-features = false, features = ["native-only"]`) | Yes | No |
+| Embedded HTTP server (OpenAI/Anthropic/Ollama/Audio) | `pmetal-serve` (`default-features = false` or default with `distributed`) | Yes | Only with `distributed` |
+| SFT / LoRA / GRPO / DPO / Distillation | `pmetal` (`default-features = false, features = ["hub", "trainer", "ane"]`) | Yes | No |
+| Speech TTS / ASR / Forced Alignment | `pmetal-speech` | Yes | No |
+| Model merging & LoRA fusing | `pmetal-merge` | Yes | No |
+| Multi-Mac cluster, RDMA/JACCL & placement | `pmetal-distributed` | Only with `mlx-collectives` | Yes |
+
+## Dependency Layering
+
+```text
+Layer 0 (Pure Rust / Metal FFI — no MLX):
+  pmetal-core-derive -> pmetal-core -> { pmetal-gguf, pmetal-hub, pmetal-metal, pmetal-supervisor }
+                                       pmetal-distributed (pure Rust by default; optional mlx-collectives)
+
+Layer 1 (Tensor Runtime & Caching):
+  pmetal-runtime (MLX bridge, autodiff, native engines, custom Metal kernels)
+  ├── pmetal-cache (KV caches, TurboQuant, prefix cache, speculative state)
+  ├── pmetal-data  (tokenizers, chat templates, datasets, image/video preprocessing)
+  ├── pmetal-mhc   (Manifold-Constrained Hyper-Connections)
+  └── pmetal-vocoder (BigVGAN vocoder, Qwen3-TTS 12 Hz codec, AudioToolbox decoding)
+
+Layer 2 (Models, Adaptation & Engines):
+  pmetal-models (DynamicModel, EncoderModel, PretrainModel, speculators, ANE, SSD layer streaming)
+  ├── pmetal-lora    (DynamicLoraModel, AdaptedModel, QLoRA, DoRA, rsLoRA, PiSSA/OLoRA/LoftQ)
+  ├── pmetal-distill (Distiller, TaidDistiller, offline logit caches)
+  ├── pmetal-merge   (18 merge strategies, LoRA fusion, memory-mapped streaming)
+  └── pmetal-speech  (Qwen3Tts, Qwen3Asr, Qwen3ForcedAligner, TTS/ASR fine-tuning)
+
+Layer 3 (Training, Serving & Surfaces):
+  pmetal-trainer (orchestrator, TrainingLoop, GRPO, Preference, KTO, RLKD, MTP/DFlash, Diffusion)
+  pmetal-serve   (InferenceEngine, AdapterRegistry, SpeechEngine, TranscriptionEngine, Axum router)
+  pmetal-mcp     (62-tool MCP stdio server via turbomcp)
+  pmetal-py      (PyO3 / abi3 Python extension module)
+  pmetal         (Umbrella facade, CLI binary, 33-tab TUI)
+```
+
+## Single Source of Truth: `pmetal-core` Job Specs
+
+Every PMetal workflow (`train`, `grpo`, `serve`, `infer`, `merge`, `quantize`, `speak`, `transcribe`, `train-tts`, `train-asr`, etc.) has a strongly typed spec struct in `pmetal_core::jobs` (27 specs total). Every spec implements `pmetal_core::jobs::Spec` and `pmetal_core::JobFields`:
+
+```rust,no_run
+use pmetal_core::jobs::{Spec, TrainSpec};
+
+fn build_validated_spec() -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut spec = TrainSpec {
+        model: "Qwen/Qwen3-0.6B".into(),
+        dataset: "train.jsonl".into(),
+        output_dir: "./output".into(),
+        lora_r: 16,
+        lora_init: "pissa".into(),
+        loraplus_lr_ratio: Some(16.0),
+        optimizer: "muon".into(),
+        lr_schedule: "wsd".into(),
+        ..TrainSpec::default()
+    };
+    spec.normalize().map_err(|errs| format!("{errs:?}"))?;
+    Ok(spec.to_argv())
+}
+```
+
+Use specs directly to validate user configurations, serialize reproducible recipes to JSON/YAML, derive `LoraConfig` / `TrainingConfig`, or launch supervised subprocesses with `pmetal_supervisor::LaunchPlan::for_spec`.
+
+## Runtime Memory & Buffer Cache Management
+
+Since v0.8.0, MLX's freed-buffer cache is bounded by default to 10% of the GPU's recommended working set (preventing unbounded cache growth when sequence lengths vary). SDK callers can inspect or override it explicitly:
+
+```rust,no_run
+use pmetal_runtime::memory::{
+    buffer_cache_limit, default_buffer_cache_limit, set_buffer_cache_limit,
+};
+
+// Keep at most 512 MiB of freed GPU buffers cached for reuse (e.g. multi-model server)
+set_buffer_cache_limit(512 * 1024 * 1024);
+// Or restore unbounded MLX caching: set_buffer_cache_limit(usize::MAX);
+let current = buffer_cache_limit();
+let default_bound = default_buffer_cache_limit();
+let _ = (current, default_bound);
+```
+
+When embedding `pmetal` in a standalone macOS binary, `pmetal_runtime::metallib::locate` discovers `mlx.metallib` from `PMETAL_METALLIB_PATH`, the per-version cache, the build directory, or next to the executable.
+
+## v0.8.0 API Stability & Migration Notes
+
+Starting in v0.8.0, PMetal follows strict semver-friendly patterns for downstream Rust callers:
+
+1. **`#[non_exhaustive]` outputs, events, and errors**: Enums such as `DynamicModel`, `ModelArchitecture`, `StopReason`, `JobEvent`, `ProcessStatus`, and crate error enums, as well as result/metric structs such as `GenerationOutput`, `StepMetrics`, `EvalMetrics`, and `TrainingInfo`, are `#[non_exhaustive]`.
+   - Always include a wildcard `_ => ...` arm when matching on these enums.
+   - Always end struct destructuring patterns with `..`.
+   - Construct `GenerationOutput` with `GenerationOutput::new(token_ids, num_generated, stop_reason)` and `StepMetrics` / `EvalMetrics` via `Default::default()` + field assignment.
+2. **Opaque third-party error sources**: Public error variants wrapping third-party errors (`safetensors`, `serde_json`, `serde_saphyr`, `bitcode`) store `Box<dyn std::error::Error + Send + Sync>` instead of naming the external error type in the signature. Use `std::error::Error::source()` and `.downcast_ref::<serde_json::Error>()` when inspecting causes.
+3. **`GenerationOutput::stop_reason` and `load_time`**: Replace `output.stopped_by_token` with `output.stop_reason == StopReason::StopToken`. `output.load_time` separates model load time from TTFT on every engine.
+4. **`AppState::llm()` in `pmetal-serve`**: `AppState::engine` is now an optional `ModelSlot` accessed via `state.llm()?`, allowing audio-only servers and non-blocking startup while models load.
+
+## Next Guides
+
+- [Inference & Serving SDK](inference-and-serving.md)
+- [Training & Adaptation SDK](training-and-adaptation.md)
+- [Speech, Distributed & Merging SDK](speech-and-distributed.md)
+- [Advanced SDK Usage](advanced.md)

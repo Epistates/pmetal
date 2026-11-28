@@ -51,7 +51,10 @@ pmetal infer \
 | `--experts-dir` | none | Packed expert directory for SSD-offloaded MoE inference (see [`pmetal pack-experts`](/cli/pack-experts/)) |
 | `--backend` | `auto` | Generation path: `auto` (the GPU, or the ANE with `--ane`), `standard` (the GPU, whatever `--ane` says) or `ane` (Apple Neural Engine) |
 | `--ane` | `false` | Run on the Apple Neural Engine (experimental) |
+| `--ane-weights` | `int8` | ANE weight quantization format: `fp16`, `int8`, `lut6`, or `lut4` |
 | `--ane-max-seq-len` | `4096` | Largest context (prompt plus output) the ANE compiles a model for. Each request gets the smallest power of two from 512 that fits it, up to this; a smaller context runs faster |
+| `--prefill-step-size` | `2048` | Tokens processed per prompt prefill chunk |
+| `--stop-token` | none | Extra stop token ID (repeatable) |
 | `--draft-model` | none | Draft model for exact speculative decoding: a Gemma 4 MTP assistant, or with `--ane` a DFlash draft model (which runs on the GPU, drafting for the model on the ANE) |
 | `--mtp` | `false` | Bundled Qwen3Next/Qwen3.6 MTP exact speculative decoding |
 | `--mtp-model` | bundled `mtp.*` in `--model` | External Qwen MTP checkpoint directory (needs `--mtp`) |

@@ -138,17 +138,23 @@ not cut at a log line's limit). The command line is found from `cli=`,
 ## Inference
 
 ```python
+# System capabilities (Apple Silicon chip, Metal 4 / NAX / ANE, unified memory)
+info = pmetal.system_info()
+
 model = pmetal.Model.load("Qwen/Qwen3-0.6B")  # lives on its own thread; share it freely
 model.generate("The capital of France is", max_tokens=16, temperature=0.0)
-for piece in model.stream("Once upon a time", max_tokens=64):
+for piece in model.stream("Once upon a time", max_tokens=64):  # TextStream iterator
     print(piece, end="", flush=True)
 
 pmetal.infer("Qwen/Qwen3-0.6B", "What is 2+2?", chat=True, no_thinking=True)  # InferSpec fields
+res = pmetal.infer_with_metrics("Qwen/Qwen3-0.6B", "What is 2+2?", chat=True)  # InferResult
 gen = pmetal.DFlashGenerator("Qwen/Qwen3-4B", "z-lab/Qwen3-4B-DFlash-b16")
 tokens, metrics = gen.generate(prompt_ids, max_new_tokens=128, temperature=0.7, seed=1)
 ```
 
-Sampling starts from the model's own `generation_config.json`; what you pass
+`pmetal.INFER_COMMAND_LINE_ONLY` names `InferSpec` options that require `pmetal.run(InferSpec(...))`
+(such as `--benchmark`, `--profile-layers`, or `--messages-file`), and `pmetal.find_cli()` returns
+the `pmetal` executable that `run()` / `start()` invoke. Sampling starts from the model's own `generation_config.json`; what you pass
 overrides it. Temperature 0 or less is greedy.
 
 ## The Hub

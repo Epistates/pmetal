@@ -166,6 +166,11 @@ name = "finetune_ane"
 path = "examples/finetune_ane.rs"
 required-features = ["trainer", "ane"]
 
+[[example]]
+name = "sdk_supervisor"
+path = "examples/sdk_supervisor.rs"
+required-features = ["core", "dashboard"]
+
 [lints]
 workspace = true
 

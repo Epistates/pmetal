@@ -64,7 +64,7 @@ A fresh layer is a plain residual connection when its streams are equal (the usu
 
 ```toml
 [dependencies]
-pmetal-mhc = "0.7"
+pmetal-mhc = "0.8"
 ```
 
 ## Usage

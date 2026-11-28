@@ -6,7 +6,7 @@ PMetal uses Cargo feature flags to control which crates and capabilities are com
 
 ## Feature Matrix
 
-The default set is `cli`, `dashboard`, `trainer`, `lora`, `merge`, `vocoder`, `ane` and `distributed`.
+The default set is `cli`, `dashboard`, `trainer`, `lora`, `merge`, `vocoder`, `speech`, `ane` and `distributed`.
 Entries marked `Yes*` are not listed in `default` but arrive through one of those.
 
 | Feature | Default | Crate | Description |
@@ -37,7 +37,7 @@ Entries marked `Yes*` are not listed in `default` but arrive through one of thos
 | `japanese-word-timings` | **No** | `pmetal-speech` | Word timings for Japanese (`pmetal transcribe --aligner`, and the server's transcription route); embeds the UniDic dictionary (about 190 MB), downloaded when the crate builds. Turns on `speech` |
 | `korean-word-timings` | **No** | `pmetal-speech` | Word timings for Korean (`pmetal transcribe --aligner`, and the server's transcription route); embeds the mecab-ko-dic dictionary (about 80 MB), downloaded when the crate builds. Turns on `speech` |
 
-`serve` and `mcp` are opt-in so library consumers don't inherit axum and rmcp. The prebuilt release
+`serve` and `mcp` are opt-in so library consumers don't inherit axum and `turbomcp`. The prebuilt release
 binary and the Homebrew formula both enable them, so only a build-it-yourself install needs the
 flags.
 
@@ -65,13 +65,16 @@ cargo build --release --no-default-features --features dashboard
 
 ```toml
 [dependencies]
-pmetal = "0.7"                                    # default features
-pmetal = { version = "0.7", features = ["full"] } # every sub-crate
+pmetal = "0.8"                                    # default features
+pmetal = { version = "0.8", features = ["full"] } # every sub-crate
+
+# Minimal library usage without CLI, TUI, or libp2p:
+pmetal = { version = "0.8", default-features = false, features = ["hub", "data", "models"] }
 
 # Or depend on the crates you need directly
-pmetal-models = "0.7"
-pmetal-trainer = "0.7"
-pmetal-lora = "0.7"
+pmetal-models = "0.8"
+pmetal-trainer = "0.8"
+pmetal-lora = "0.8"
 ```
 
 ## See Also

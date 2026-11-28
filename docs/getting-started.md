@@ -63,7 +63,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model": "Qwen/Qwen3-0.6B", "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
-The server speaks the OpenAI Chat Completions, Completions, Responses and Embeddings APIs and the Anthropic Messages API, and listens on loopback unless you pass `--host`.
+The server speaks the OpenAI Chat Completions, Completions, Responses, Embeddings, Audio Speech/Transcriptions APIs, the Anthropic Messages API, and the native Ollama API (`/api/*`), with hot-swappable multi-LoRA adapters (`/v1/adapters`), and listens on loopback unless you pass `--host`.
 
 ## Use the SDK
 
@@ -100,7 +100,7 @@ result = pmetal.finetune(
 ## Explore Further
 
 - **[CLI Reference](/cli/train/)**: Command reference
-- **[Rust SDK](/sdk/advanced/)**: Crate-level API reference
+- **[Rust SDK Guides](/sdk/overview/)**: Overview, inference & serving, training & adaptation, speech & distributed, advanced APIs
 - **[Python SDK](/python/quick-start/)**: PyO3 bindings
 - **[Training Methods](/training/overview/)**: SFT, DPO, GRPO, distillation, and more
 - **[Supported Models](/models/supported/)**: All supported architectures

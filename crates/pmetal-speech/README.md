@@ -8,9 +8,24 @@ Speech for [PMetal](https://github.com/epistates/pmetal) on Apple Silicon.
   a few seconds of a recording. Reproducible by seed, its audio streamed as
   it is generated through the 12 Hz codec decoder of `pmetal-vocoder`.
 - **Speech to text** with Qwen3-ASR, steered toward the names a clip is likely
-  to hold ("TurboClipboard mcpotion pmetal"), and each word timed by
-  Qwen3-ForcedAligner. The official releases load, and so do MLX conversions,
-  whose quantized weights stay packed.
+  to hold ("TurboClipboard mcpotion pmetal"), streaming transcription
+  (`Qwen3Asr::stream`), batched transcription (`transcribe_batch`), and word
+  timings by Qwen3-ForcedAligner. The official releases load, and so do MLX
+  conversions, whose quantized weights stay packed.
+- **Speech fine-tuning**: `Qwen3Tts::finetune_speaker` adapts a Qwen3-TTS Base
+  model on a single speaker's recordings into a CustomVoice model;
+  `Qwen3Asr::finetune` adapts Qwen3-ASR with optional LoRA, replay anti-forgetting,
+  and held-out early stopping.
+
+## Installation
+
+```toml
+[dependencies]
+pmetal-speech = "0.8"
+
+# Optional word-timing dictionaries for Japanese (~190 MB) and Korean (~80 MB):
+# pmetal-speech = { version = "0.8", features = ["japanese-word-timings", "korean-word-timings"] }
+```
 
 The decoders are pmetal's own Qwen3 layers, checked against the reference
 implementations: the same prompt embeddings and logits, the same codes and

@@ -63,7 +63,7 @@ The ANE module provides a complete training and inference pipeline using Apple's
 
 ```toml
 [dependencies]
-pmetal-metal = "0.7"
+pmetal-metal = "0.8"
 ```
 
 ## Usage

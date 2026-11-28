@@ -31,7 +31,7 @@ It computes on `pmetal-runtime` arrays and resolves Hugging Face ids through
 
 ```toml
 [dependencies]
-pmetal-vocoder = "0.7"
+pmetal-vocoder = "0.8"
 ```
 
 ## Usage
