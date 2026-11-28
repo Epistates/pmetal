@@ -119,12 +119,19 @@ pub(crate) fn write_ref(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    // Beside the ref, named after it: `v1.0` and `v1.1` must not share one.
+    // Beside the ref, uniquely named per writer so concurrent downloads do not
+    // collide on the same staging file.
+    static REF_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = REF_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".pmetal-tmp");
+    tmp_name.push(format!(".{}.{seq}.pmetal-tmp", std::process::id()));
     let tmp = path.with_file_name(tmp_name);
     std::fs::write(&tmp, sha)?;
-    std::fs::rename(&tmp, &path)
+    let res = std::fs::rename(&tmp, &path);
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// The snapshot directory of a commit.

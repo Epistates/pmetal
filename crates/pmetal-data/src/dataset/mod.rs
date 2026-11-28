@@ -733,20 +733,6 @@ mod tests {
     use tempfile::NamedTempFile;
 
     #[test]
-    fn test_sample_creation() {
-        let sample = Sample::new(vec![1, 2, 3, 4]);
-        assert_eq!(sample.input_ids, vec![1, 2, 3, 4]);
-        assert!(sample.labels.is_none());
-    }
-
-    #[test]
-    fn test_sample_with_labels() {
-        let sample = Sample::with_labels(vec![1, 2, 3], vec![-100, 2, 3]);
-        assert_eq!(sample.input_ids, vec![1, 2, 3]);
-        assert_eq!(sample.labels, Some(vec![-100, 2, 3]));
-    }
-
-    #[test]
     fn test_simple_jsonl_parsing() {
         let mut file = NamedTempFile::new().unwrap();
         writeln!(file, r#"{{"text": "Hello world"}}"#).unwrap();

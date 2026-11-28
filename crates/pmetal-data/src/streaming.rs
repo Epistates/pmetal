@@ -100,6 +100,9 @@ pub enum StreamError {
     /// No shard paths were provided.
     #[error("shard_paths must not be empty")]
     NoShards,
+    /// Invalid streaming configuration (e.g., zero `seq_len` or `batch_size`).
+    #[error("invalid stream config: {0}")]
+    InvalidConfig(String),
     /// A shard file could not be opened or memory-mapped.
     #[error("failed to open shard {path}: {source}")]
     ShardOpen {
@@ -238,16 +241,21 @@ impl ShardCursor {
                 return Err(truncated(0, data.len() - header_at));
             };
             let doc_len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
-            self.byte_offset += 4;
-
+            let payload_start = header_at + 4;
             if doc_len == 0 {
+                self.byte_offset = payload_start;
                 continue; // skip zero-length records
             }
-            let available = data.len() - self.byte_offset;
-            if doc_len * 4 > available {
+            let available = data.len() - payload_start;
+            let needed = doc_len
+                .checked_mul(4)
+                .ok_or_else(|| truncated(doc_len, available))?;
+            if needed > available {
                 return Err(truncated(doc_len, available));
             }
-
+            // Advance cursor ONLY after validating the complete record fits, so
+            // a fault leaves the reader sitting at `header_at`.
+            self.byte_offset = payload_start;
             self.tokens_in_current_doc = doc_len;
             return Ok(true);
         }
@@ -257,14 +265,19 @@ impl ShardCursor {
     ///
     /// Returns the number actually written (may be less if the doc ends).
     fn read_tokens(&mut self, max_tokens: usize, out: &mut Vec<u32>) -> usize {
-        let take = max_tokens.min(self.tokens_in_current_doc);
-        if take == 0 {
+        if max_tokens == 0 || self.tokens_in_current_doc == 0 {
             return 0;
         }
         let data = match self.mmap.as_ref() {
             Some(m) => m.as_ref(),
             None => return 0,
         };
+        let avail_tokens = data.len().saturating_sub(self.byte_offset) / 4;
+        let take = max_tokens.min(self.tokens_in_current_doc).min(avail_tokens);
+        if take == 0 {
+            self.tokens_in_current_doc = 0;
+            return 0;
+        }
         let end = self.byte_offset + take * 4;
         out.extend(
             data[self.byte_offset..end]
@@ -273,7 +286,7 @@ impl ShardCursor {
                 .iter()
                 .map(|c| u32::from_le_bytes(*c)),
         );
-        self.byte_offset += take * 4;
+        self.byte_offset = end;
         self.tokens_in_current_doc -= take;
         take
     }
@@ -303,13 +316,24 @@ impl StreamingShardReader {
         if config.shard_paths.is_empty() {
             return Err(StreamError::NoShards);
         }
+        if config.seq_len == 0 || config.batch_size == 0 {
+            return Err(StreamError::InvalidConfig(format!(
+                "seq_len ({}) and batch_size ({}) must both be >= 1",
+                config.seq_len, config.batch_size
+            )));
+        }
 
         let (shard_idx, byte_offset, tokens_remaining) = match config.resume_from {
-            Some(ref pos) => (
-                pos.shard_idx % config.shard_paths.len(),
-                pos.byte_offset,
-                pos.tokens_remaining_in_doc,
-            ),
+            Some(ref pos) => {
+                if pos.shard_idx >= config.shard_paths.len() {
+                    return Err(StreamError::ResumeOutOfBounds {
+                        idx: pos.shard_idx,
+                        offset: pos.byte_offset,
+                        size: config.shard_paths.len(),
+                    });
+                }
+                (pos.shard_idx, pos.byte_offset, pos.tokens_remaining_in_doc)
+            }
             None => (0, 0, 0),
         };
 
@@ -322,7 +346,9 @@ impl StreamingShardReader {
         if byte_offset > 0 || tokens_remaining > 0 {
             cursor.ensure_mapped()?;
             let shard_size = cursor.mapped_len();
-            if byte_offset > shard_size {
+            let remaining_bytes = tokens_remaining.checked_mul(4);
+            let end_offset = remaining_bytes.and_then(|b| byte_offset.checked_add(b));
+            if byte_offset > shard_size || end_offset.is_none_or(|end| end > shard_size) {
                 return Err(StreamError::ResumeOutOfBounds {
                     idx: shard_idx,
                     offset: byte_offset,

@@ -16,11 +16,11 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::broadcast;
 
-use crate::group::{kill_group, terminate_group};
+use crate::group::{kill_group, kill_group_only, terminate_group};
 use crate::log::{LineAssembler, LogBuffer, LogLine, LogPage, MAX_LINE_BYTES, Stream, Utf8Stream};
 use crate::metrics::{JobMetrics, parse_record};
 use crate::tail::Tail;
-use crate::text::{redact_argv, redact_secrets, sanitize_line};
+use crate::text::{redact_argv, redact_secrets, sanitize_delta, sanitize_line};
 
 /// A supervised job's identifier.
 pub type JobId = String;
@@ -231,6 +231,9 @@ struct Job {
     state: Mutex<JobState>,
     logs: Mutex<LogBuffer>,
     stop_requested: AtomicBool,
+    /// Set as soon as `child.wait()` reaps the leader PID, preventing delayed
+    /// `SIGKILL` or `kill_all_now()` from signalling a recycled PID.
+    reaped: AtomicBool,
     events: broadcast::Sender<Event>,
 }
 
@@ -317,9 +320,10 @@ struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        // The last handle is gone: no child outlives it.
+        // The last handle is gone: no child outlives it. Never signal a job
+        // whose leader was already reaped (avoids signalling a recycled PID).
         for job in locked(&self.jobs).values() {
-            if job.status().is_active() {
+            if job.status().is_active() && !job.reaped.load(Ordering::SeqCst) {
                 kill_group(job.pid);
             }
         }
@@ -485,6 +489,7 @@ impl Supervisor {
             }),
             logs: Mutex::new(LogBuffer::default()),
             stop_requested: AtomicBool::new(false),
+            reaped: AtomicBool::new(false),
             events: self.inner.events.clone(),
         });
         guard.insert(id.clone(), job.clone());
@@ -550,14 +555,19 @@ impl Supervisor {
             .cloned()
             .collect();
         for job in &active {
-            {
+            let needs_terminate = {
                 let mut state = locked(&job.state);
                 if state.status == ProcessStatus::Running {
                     state.status = ProcessStatus::Stopping;
+                    true
+                } else {
+                    false
                 }
+            };
+            if needs_terminate {
+                job.stop_requested.store(true, Ordering::SeqCst);
+                terminate(job.clone(), self.inner.limits.stop_grace);
             }
-            job.stop_requested.store(true, Ordering::SeqCst);
-            terminate(job.clone(), self.inner.limits.stop_grace);
         }
         let deadline = tokio::time::Instant::now() + self.stop_deadline();
         while active.iter().any(|j| j.status().is_active())
@@ -573,7 +583,7 @@ impl Supervisor {
     /// what they are writing.
     pub fn kill_all_now(&self) {
         for job in locked(&self.inner.jobs).values() {
-            if job.status().is_active() {
+            if job.status().is_active() && !job.reaped.load(Ordering::SeqCst) {
                 job.stop_requested.store(true, Ordering::SeqCst);
                 kill_group(job.pid);
             }
@@ -658,10 +668,13 @@ impl Supervisor {
 /// SIGTERM the job's process group, then SIGKILL it after `grace` if it is
 /// still running.
 fn terminate(job: Arc<Job>, grace: Duration) {
+    if job.reaped.load(Ordering::SeqCst) {
+        return;
+    }
     terminate_group(job.pid);
     tokio::spawn(async move {
         tokio::time::sleep(grace).await;
-        if job.status().is_active() {
+        if job.status().is_active() && !job.reaped.load(Ordering::SeqCst) {
             kill_group(job.pid);
         }
     });
@@ -690,6 +703,9 @@ async fn supervise(
         .collect();
 
     let exit = child.wait().await;
+    // Mark leader as reaped immediately so delayed SIGKILL / kill_all_now()
+    // cannot signal a recycled PID while we drain pipes and tail files.
+    job.reaped.store(true, Ordering::SeqCst);
 
     // The pipes close when every process holding them is gone. A helper that
     // outlived the job keeps them open, so the wait for them is bounded, and
@@ -703,7 +719,7 @@ async fn supervise(
         }
     }
     if leftovers {
-        kill_group(job.pid);
+        kill_group_only(job.pid);
     }
     tail_done.store(true, Ordering::SeqCst);
     for task in tail_tasks {
@@ -763,7 +779,13 @@ async fn read_stream<R: tokio::io::AsyncRead + Unpin>(job: Arc<Job>, mut stream:
         if job.deltas && which == Stream::Stdout {
             let delta = text.push(&chunk[..n]);
             if !delta.is_empty() {
-                job.emit(EventKind::Delta(redact_secrets(&delta).into_owned()));
+                // Sanitize ANSI/control sequences BEFORE secret redaction so an
+                // escape sequence embedded inside a token cannot bypass redaction.
+                let clean = sanitize_delta(&delta);
+                let redacted = redact_secrets(&clean);
+                if !redacted.is_empty() {
+                    job.emit(EventKind::Delta(redacted.into_owned()));
+                }
             }
         }
         lines.feed(&chunk[..n], |line| job.line(which, &line));
@@ -772,14 +794,21 @@ async fn read_stream<R: tokio::io::AsyncRead + Unpin>(job: Arc<Job>, mut stream:
 }
 
 /// Follow a JSONL file the job writes, applying each record as it appears
-/// until told to stop; then read what is left.
+/// until told to stop; then drain everything left (not just one 256 KiB chunk).
 async fn tail_records(job: Arc<Job>, file: PathBuf, done: Arc<AtomicBool>) {
     let mut tail = Tail::new(file);
     loop {
         let finished = done.load(Ordering::SeqCst);
-        for line in tail.poll(finished).await {
-            if let Some(event) = parse_record(&line, &job.id) {
-                job.apply(event);
+        loop {
+            let lines = tail.poll(finished).await;
+            let had_lines = !lines.is_empty();
+            for line in lines {
+                if let Some(event) = parse_record(&line, &job.id) {
+                    job.apply(event);
+                }
+            }
+            if !finished || !had_lines {
+                break;
             }
         }
         if finished {

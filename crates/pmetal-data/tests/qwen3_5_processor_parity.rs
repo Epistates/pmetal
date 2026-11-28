@@ -351,11 +351,9 @@ fn prompt_expansion_matches_the_reference_processor() {
 /// Token ids through a real Qwen3.5-family tokenizer. Opt-in, since the
 /// tokenizer is not committed: set `PMETAL_QWEN3_5_DIR` to a checkpoint.
 #[test]
+#[ignore = "requires PMETAL_QWEN3_5_DIR"]
 fn prompt_tokens_match_the_reference_processor() {
-    let Some(dir) = std::env::var_os("PMETAL_QWEN3_5_DIR") else {
-        eprintln!("skipping: PMETAL_QWEN3_5_DIR is not set");
-        return;
-    };
+    let dir = std::env::var_os("PMETAL_QWEN3_5_DIR").expect("PMETAL_QWEN3_5_DIR must be set");
     let fx = fixture();
     let prompt = &fx.meta["prompt"];
     let (image, video) = prompt_media(&fx);

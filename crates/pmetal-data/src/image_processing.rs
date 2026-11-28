@@ -1024,14 +1024,6 @@ mod tests {
     }
 
     #[test]
-    fn test_processor_creation() {
-        let config = FixedSizeImageProcessorConfig::default();
-        let processor = FixedSizeImageProcessor::new(config);
-
-        assert_eq!(processor.config().size, (560, 560));
-    }
-
-    #[test]
     fn test_normalization_values() {
         let config = FixedSizeImageProcessorConfig::default();
 

@@ -293,6 +293,14 @@ impl StreamFormatter {
         }
     }
 
+    /// Prime the internal [`ReasoningSplitter`] from the already-encoded prompt
+    /// tokens so models whose chat template opens `<think>\n` in the prompt
+    /// (e.g. Qwen3.5/3.6/3.8) start inside the thinking channel.
+    pub fn prime(&mut self, prompt_tokens: &[u32]) {
+        self.splitter.prime(prompt_tokens);
+        self.in_thinking = self.splitter.in_reasoning();
+    }
+
     /// Called for every sampled token. Returns the incremental text the
     /// caller should emit to stdout (may be empty, may include labels).
     pub fn push_token(&mut self, tokenizer: &Tokenizer, token_id: u32) -> String {
@@ -329,18 +337,33 @@ impl StreamFormatter {
             return out;
         }
 
-        // 4. Visible token: push to decode buffer, emit the delta.
+        // 4. Visible token: push to bounded decode buffer, emit complete UTF-8
+        //    delta (holding back trailing U+FFFD from split multi-byte BPE tokens).
         self.decode_buf.push(token_id);
         if let Ok(text) = tokenizer.decode(&self.decode_buf) {
-            if text.len() > self.streamed_bytes {
-                let idx = self.streamed_bytes.min(text.len());
-                let start = (idx..=text.len())
+            // Do not emit incomplete multi-byte UTF-8 replacement characters yet;
+            // they resolve once the remaining byte tokens arrive.
+            let safe_end = text
+                .rfind(|c| c != '\u{FFFD}')
+                .map(|i| i + text[i..].chars().next().map_or(0, char::len_utf8))
+                .unwrap_or(0);
+            if safe_end > self.streamed_bytes {
+                let idx = self.streamed_bytes.min(safe_end);
+                let start = (idx..=safe_end)
                     .find(|&i| text.is_char_boundary(i))
-                    .unwrap_or(text.len());
-                if start < text.len() {
-                    out.push_str(&text[start..]);
+                    .unwrap_or(safe_end);
+                if start < safe_end {
+                    out.push_str(&text[start..safe_end]);
                 }
-                self.streamed_bytes = text.len();
+                self.streamed_bytes = safe_end;
+            }
+            // Keep decode work O(1) per token instead of O(N^2) by compacting
+            // once all buffered bytes are cleanly committed with no trailing U+FFFD.
+            if safe_end == text.len() && self.decode_buf.len() >= 16 {
+                let keep = self.decode_buf.split_off(self.decode_buf.len() - 1);
+                let prefix_len = tokenizer.decode(&keep).map(|s| s.len()).unwrap_or(0);
+                self.decode_buf = keep;
+                self.streamed_bytes = prefix_len;
             }
         }
         out

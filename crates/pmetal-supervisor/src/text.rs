@@ -14,7 +14,10 @@ pub fn redact_secrets(text: &str) -> Cow<'_, str> {
     let mut rest = text;
     while !rest.is_empty() {
         let hf = rest.find("hf_");
-        let bearer = rest.find("Bearer ").or_else(|| rest.find("bearer "));
+        let bearer = [rest.find("Bearer "), rest.find("bearer ")]
+            .into_iter()
+            .flatten()
+            .min();
         let (at, prefix_len) = match (hf, bearer) {
             (Some(h), Some(b)) if b < h => (b, 7),
             (Some(h), _) => (h, 3),
@@ -107,6 +110,32 @@ pub fn sanitize_line(line: &str) -> Cow<'_, str> {
                 '\t' => out.push_str("    "),
                 c if c.is_control() || is_bidi_override(c) => {}
                 c => out.push(c),
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Make a streaming stdout delta safe to show in a terminal or UI while
+/// preserving line breaks (`\n`, `\r`) and tabs (`\t`) needed by streaming
+/// model output. Strips ANSI escape sequences, bidirectional override
+/// characters, and other non-whitespace control characters.
+pub fn sanitize_delta(delta: &str) -> Cow<'_, str> {
+    let clean = delta.chars().all(|c| {
+        (!c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+            && c != '\u{7f}'
+            && !is_bidi_override(c)
+    });
+    if clean {
+        return Cow::Borrowed(delta);
+    }
+    let mut out = String::with_capacity(delta.len());
+    for piece in anstream::adapter::strip_str(delta) {
+        for c in piece.chars() {
+            if matches!(c, '\n' | '\r' | '\t')
+                || (!c.is_control() && c != '\u{7f}' && !is_bidi_override(c))
+            {
+                out.push(c);
             }
         }
     }

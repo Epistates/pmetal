@@ -172,8 +172,11 @@ impl Tracker {
                 self.upload.files = self.total_files;
             }
         }
-        let eta = self.upload.rate.filter(|r| *r > 0.0).map(|r| {
-            Duration::from_secs_f64(self.total_bytes.saturating_sub(self.upload.bytes) as f64 / r)
+        let eta = self.upload.rate.filter(|r| *r > 0.0).and_then(|r| {
+            Duration::try_from_secs_f64(
+                self.total_bytes.saturating_sub(self.upload.bytes) as f64 / r,
+            )
+            .ok()
         });
         Some(TransferProgress {
             files_done: self.upload.files,
@@ -196,9 +199,9 @@ impl Tracker {
             .total_bytes
             .max(self.files.values().map(|f| f.total).sum());
         let rate = self.rate(now, done);
-        let eta = rate
-            .filter(|r| *r > 0.0)
-            .map(|r| Duration::from_secs_f64(total_bytes.saturating_sub(done) as f64 / r));
+        let eta = rate.filter(|r| *r > 0.0).and_then(|r| {
+            Duration::try_from_secs_f64(total_bytes.saturating_sub(done) as f64 / r).ok()
+        });
         TransferProgress {
             files_done: self.files.values().filter(|f| f.done).count(),
             total_files: self.total_files.max(self.files.len()),

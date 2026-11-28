@@ -128,6 +128,39 @@ pub(crate) enum Obj {
     Mark,
 }
 
+impl Drop for Obj {
+    fn drop(&mut self) {
+        // Iteratively drain deeply nested containers so a hostile pickle with
+        // thousands of nested TUPLE1/LIST/DICT layers cannot overflow the stack.
+        let mut work = Vec::new();
+        let drain_into = |obj: &mut Obj, work: &mut Vec<Obj>| match obj {
+            Obj::Tuple(rc) => {
+                if let Some(items) = Rc::get_mut(rc) {
+                    work.append(items);
+                }
+            }
+            Obj::List(rc) => {
+                if let Some(cell) = Rc::get_mut(rc) {
+                    work.append(cell.get_mut());
+                }
+            }
+            Obj::Dict(rc) => {
+                if let Some(cell) = Rc::get_mut(rc) {
+                    for (k, v) in cell.get_mut().drain(..) {
+                        work.push(k);
+                        work.push(v);
+                    }
+                }
+            }
+            _ => {}
+        };
+        drain_into(self, &mut work);
+        while let Some(mut item) = work.pop() {
+            drain_into(&mut item, &mut work);
+        }
+    }
+}
+
 impl Obj {
     /// The string, if this is one.
     pub(crate) fn as_str(&self) -> Option<&str> {
@@ -232,6 +265,11 @@ pub(crate) fn load(data: &[u8]) -> Result<Obj> {
         let Obj::Dict(d) = dict else {
             return Err(bad("SETITEM(S) on a non-dict"));
         };
+        if items.len() % 2 != 0 {
+            return Err(bad(
+                "SETITEMS/DICT expects an even number of key/value items",
+            ));
+        }
         let mut d = d.borrow_mut();
         for kv in items.as_chunks::<2>().0 {
             d.push((kv[0].clone(), kv[1].clone()));

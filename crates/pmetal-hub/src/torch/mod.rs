@@ -36,6 +36,12 @@ use pmetal_core::{PMetalError, Result};
 pub use convert::{convert_pytorch_dir, write_safetensors};
 pub use pickle::TorchDtype;
 
+/// Fuzzing entry point for the restricted PyTorch pickle interpreter.
+#[doc(hidden)]
+pub fn fuzz_unpickle(data: &[u8]) {
+    let _ = pickle::load(data);
+}
+
 use pickle::Obj;
 
 /// Most tensors a checkpoint may declare.
@@ -118,9 +124,15 @@ impl TorchArchive {
         let root = pickle::load(pickle_bytes).map_err(|e| bad(path, e))?;
 
         let mut entries = Vec::new();
+        // Bound total tensor bytes per group relative to archive size to stop
+        // storage-aliasing disk bombs (e.g. 10,000 tensors aliasing one 100 MB
+        // storage entry). Legitimate weight tying (e.g. embed_tokens + lm_head)
+        // at most duplicates a small fraction of the file, well under 4x.
+        let max_group_bytes = (map.len() as u64).saturating_mul(4).max(64 * 1024 * 1024);
         let mut collect = |group: Option<&str>, dict: &Obj| -> Result<()> {
+            let mut group_bytes = 0u64;
             for (name, value) in dict.dict_items().unwrap_or_default() {
-                let (Some(name), Obj::Tensor(t)) = (name.as_str(), value) else {
+                let (Some(name), Obj::Tensor(t)) = (name.as_str(), &value) else {
                     // Non-tensor entries (`_metadata`, step counters) are not weights.
                     continue;
                 };
@@ -135,6 +147,18 @@ impl TorchArchive {
                     .ok_or_else(|| {
                         bad(path, format!("tensor `{name}` has an overflowing shape"))
                     })?;
+                let byte_len = numel
+                    .checked_mul(width)
+                    .ok_or_else(|| bad(path, format!("tensor `{name}` byte size overflows")))?;
+                group_bytes = group_bytes.saturating_add(byte_len as u64);
+                if group_bytes > max_group_bytes {
+                    return Err(bad(
+                        path,
+                        format!(
+                            "declared tensor bytes ({group_bytes}) exceed archive amplification limit ({max_group_bytes})"
+                        ),
+                    ));
+                }
                 // Only densely packed row-major tensors are what a state
                 // dict holds; a view with other strides is not one.
                 let mut expected = 1usize;
@@ -170,7 +194,7 @@ impl TorchArchive {
                     group: group.map(str::to_owned),
                     name: name.to_owned(),
                     dtype: t.storage.dtype,
-                    shape: t.shape,
+                    shape: t.shape.clone(),
                     range: storage_range.0 + start.0..storage_range.0 + start.1,
                 });
             }

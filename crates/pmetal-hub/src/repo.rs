@@ -117,7 +117,14 @@ impl RepoHandle {
                     .sha
             }
         };
-        sha.ok_or_else(|| HFError::malformed_response("the repository info has no commit id"))
+        let sha =
+            sha.ok_or_else(|| HFError::malformed_response("the repository info has no commit id"))?;
+        if !crate::is_commit_sha(&sha) {
+            return Err(HFError::malformed_response(format!(
+                "the repository info returned an invalid commit sha: {sha:?}"
+            )));
+        }
+        Ok(sha)
     }
 
     /// Every file of the repository at `commit`, with sizes and (for

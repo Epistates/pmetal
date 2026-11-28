@@ -141,6 +141,13 @@ impl GgufModel {
         if count <= 1 {
             return Self::from_shards(vec![first]);
         }
+        const MAX_GGUF_SHARDS: u64 = 4096;
+        if count > MAX_GGUF_SHARDS {
+            return Err(GgufReadError::Split(format!(
+                "{} declares {count} shards (exceeds limit {MAX_GGUF_SHARDS})",
+                path.display()
+            )));
+        }
         if no >= count {
             return Err(GgufReadError::Split(format!(
                 "{} is shard {no} of {count}",

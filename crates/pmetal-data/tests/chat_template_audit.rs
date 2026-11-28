@@ -344,6 +344,7 @@ fn fmt_row(r: &ModelReport) -> String {
 }
 
 #[test]
+#[ignore = "requires PMETAL_CHAT_AUDIT_DIR"]
 #[allow(unsafe_code)]
 fn chat_template_audit() {
     // Freeze the clock that Llama 3 / gpt-oss chat templates see through
@@ -361,13 +362,10 @@ fn chat_template_audit() {
         std::env::set_var("PMETAL_CHAT_TEMPLATE_FROZEN_DATE", "2026-04-14");
     }
 
-    let Some(audit_root) = audit_dir() else {
-        eprintln!(
-            "chat_template_audit: skipped; set PMETAL_CHAT_AUDIT_DIR to a directory of \
-             model config dirs, each with an expected.json (see the module docs)."
-        );
-        return;
-    };
+    let audit_root = audit_dir().expect(
+        "PMETAL_CHAT_AUDIT_DIR must be set to a directory of model config dirs, \
+         each with an expected.json (see the module docs)",
+    );
 
     let mut entries: Vec<PathBuf> = std::fs::read_dir(&audit_root)
         .expect("read audit dir")

@@ -243,6 +243,9 @@ pub fn smart_resize(
     if height == 0 || width == 0 {
         return Err(invalid("image has no pixels"));
     }
+    if factor == 0 {
+        return Err(invalid("smart_resize factor must be >= 1"));
+    }
     let (h, w, f) = (height as f64, width as f64, factor as f64);
     if h.max(w) / h.min(w) > 200.0 {
         return Err(invalid(format!(
@@ -250,8 +253,8 @@ pub fn smart_resize(
             h.max(w) / h.min(w)
         )));
     }
-    let mut h_bar = py_round(h / f) * f;
-    let mut w_bar = py_round(w / f) * f;
+    let mut h_bar = f.max(py_round(h / f) * f);
+    let mut w_bar = f.max(py_round(w / f) * f);
     let (min_pixels, max_pixels) = (budget.shortest_edge as f64, budget.longest_edge as f64);
     if h_bar * w_bar > max_pixels {
         let beta = ((h * w) / max_pixels).sqrt();

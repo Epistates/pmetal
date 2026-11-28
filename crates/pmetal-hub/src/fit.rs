@@ -414,11 +414,16 @@ pub fn estimate_fit(model: &ModelSpec, device: &DeviceSpec) -> FitEstimate {
 
     // --- Notes ---
     if model.is_moe {
-        notes.push(format!(
-            "MoE model: {}/{} experts active per token",
-            model.active_experts.unwrap_or(0),
-            model.num_experts.unwrap_or(0)
-        ));
+        match (model.active_experts, model.num_experts) {
+            (Some(active), Some(total)) if total > 0 => {
+                notes.push(format!(
+                    "MoE model: {active}/{total} experts active per token"
+                ));
+            }
+            _ => {
+                notes.push("MoE model: sparse expert routing".to_string());
+            }
+        }
     }
     if fit_level == FitLevel::Tight {
         notes.push("Memory is tight — close other apps for stability".to_string());

@@ -203,9 +203,14 @@ fn wanted_aux(file: &RepoFile) -> bool {
 /// The paths of the index files that decide which shards of `files` to fetch:
 /// the ones the plan must read before it can be completed.
 pub fn index_files_to_read(files: &[RepoFile], format: WeightFormat) -> Vec<String> {
+    let has_safetensors = files.iter().any(|f| f.name().ends_with(".safetensors"));
+    let has_gguf = !gguf_variants(files).is_empty();
     let wanted = |name: &str| match format {
-        WeightFormat::Safetensors | WeightFormat::Auto => is_index(name, ".safetensors"),
+        WeightFormat::Safetensors => is_index(name, ".safetensors"),
         WeightFormat::PyTorch => is_index(name, ".bin"),
+        WeightFormat::Auto if has_safetensors => is_index(name, ".safetensors"),
+        WeightFormat::Auto if has_gguf => false,
+        WeightFormat::Auto => is_index(name, ".bin"),
         WeightFormat::Gguf => false,
     };
     files

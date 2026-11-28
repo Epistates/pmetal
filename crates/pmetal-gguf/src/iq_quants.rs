@@ -369,7 +369,7 @@ fn quantize_iq4_block(
             sumqx += weight[j] * q * xb[j];
             sumq2 += weight[j] * q * q;
         }
-        d = sumqx / sumq2;
+        d = if sumq2 > 0.0 { sumqx / sumq2 } else { 0.0 };
         let mut best = d * sumqx;
         for itry in -ntry..=ntry {
             id = (itry as f32 + v0) / max;

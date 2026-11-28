@@ -218,6 +218,14 @@ pub enum GgufReadError {
         /// Elements in the tensor's innermost dimension.
         row_len: u64,
     },
+    /// Two tensors declare overlapping byte ranges in the data section.
+    #[error("Overlapping tensor byte ranges: '{first}' and '{second}'")]
+    OverlappingTensors {
+        /// Earlier tensor name.
+        first: String,
+        /// Overlapping tensor name.
+        second: String,
+    },
     /// A tensor's data offset is not a multiple of `general.alignment`.
     #[error("Tensor {name} has offset {offset}, not a multiple of the alignment {alignment}")]
     MisalignedTensor {
@@ -569,6 +577,7 @@ fn parse_header<R: Read>(
     let header_len = file_len - reader.remaining;
     let tensor_data_offset = align_offset_checked(header_len, alignment)?;
 
+    let mut ranges: Vec<(u64, u64, &str)> = Vec::with_capacity(tensor_infos.len());
     for info in tensor_infos.values() {
         if info.offset % alignment != 0 {
             return Err(GgufReadError::MisalignedTensor {
@@ -583,6 +592,22 @@ fn parse_header<R: Read>(
                 name: info.name.clone(),
                 end: range.end,
                 file_len,
+            });
+        }
+        if range.end > range.start {
+            ranges.push((range.start, range.end, info.name.as_str()));
+        }
+    }
+    // Reject overlapping non-empty tensor byte ranges so a small GGUF file
+    // cannot trigger memory amplification via thousands of aliased tensors.
+    ranges.sort_unstable_by_key(|&(start, end, _)| (start, end));
+    for pair in ranges.windows(2) {
+        let (_, prev_end, prev_name) = pair[0];
+        let (curr_start, _, curr_name) = pair[1];
+        if curr_start < prev_end {
+            return Err(GgufReadError::OverlappingTensors {
+                first: prev_name.to_string(),
+                second: curr_name.to_string(),
             });
         }
     }

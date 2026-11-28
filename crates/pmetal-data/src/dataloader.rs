@@ -167,6 +167,7 @@ pub(crate) fn epoch_order(
     if world_size <= 1 {
         return order;
     }
+    let rank = rank % world_size;
     let share = n / world_size;
     if share == 0 {
         return order.get(rank % n.max(1)).copied().into_iter().collect();

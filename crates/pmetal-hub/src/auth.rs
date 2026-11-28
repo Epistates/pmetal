@@ -109,12 +109,18 @@ fn find_secret_start(s: &str) -> Option<usize> {
             from = start + prefix.len();
         }
     }
-    // `Bearer <credential>`: the credential is whatever follows.
-    if let Some(i) = s.to_ascii_lowercase().find("bearer ") {
-        let start = i + "bearer ".len();
+    // `Bearer <credential>`: the credential is whatever follows. Scan every
+    // occurrence so a short prose "bearer of ..." before a real token doesn't
+    // hide the credential.
+    let lower = s.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(i) = lower[from..].find("bearer ") {
+        let start = from + i + "bearer ".len();
         if token_run(start) >= MIN_RUN {
             best = Some(best.map_or(start, |b| b.min(start)));
+            break;
         }
+        from = start;
     }
     best
 }

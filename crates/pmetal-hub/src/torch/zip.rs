@@ -126,25 +126,43 @@ impl<'a> StoredZip<'a> {
             // ZIP64 extended information: only the fields whose 32-bit value
             // is the sentinel are present, in this order.
             if size == 0xFFFF_FFFF || compressed == 0xFFFF_FFFF || local == 0xFFFF_FFFF {
+                let extra_end = name_end
+                    .checked_add(extra_len)
+                    .ok_or_else(|| corrupt("extra field offset overflow"))?;
                 let extra = bytes
-                    .get(name_end..name_end + extra_len)
+                    .get(name_end..extra_end)
                     .ok_or_else(|| corrupt("truncated extra field"))?;
                 let (mut s, mut c, mut l) = (size, compressed, local);
+                let mut found_zip64 = false;
                 let mut p = 0;
                 while p + 4 <= extra.len() {
                     let id = le16(extra, p)?;
                     let len = usize_of(le16(extra, p + 2)?)?;
+                    let sub_end = p
+                        .checked_add(4)
+                        .and_then(|v| v.checked_add(len))
+                        .ok_or_else(|| corrupt("ZIP64 extra field overflow"))?;
+                    if sub_end > extra.len() {
+                        return Err(corrupt("truncated ZIP extra sub-field"));
+                    }
                     if id == 0x0001 {
+                        found_zip64 = true;
                         let mut q = p + 4;
                         for field in [&mut s, &mut c, &mut l] {
                             if *field == 0xFFFF_FFFF {
+                                if q + 8 > sub_end {
+                                    return Err(corrupt("truncated ZIP64 extended information"));
+                                }
                                 *field = le64(extra, q)?;
                                 q += 8;
                             }
                         }
                         break;
                     }
-                    p += 4 + len;
+                    p = sub_end;
+                }
+                if !found_zip64 {
+                    return Err(corrupt("missing ZIP64 extended information field"));
                 }
                 (size, compressed, local) = (s, c, l);
             }

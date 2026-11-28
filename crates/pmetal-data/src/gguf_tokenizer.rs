@@ -756,10 +756,10 @@ mod tests {
     /// without BOS). Every text must tokenize identically; a vocabulary with
     /// no reference must at least round-trip the fixture's texts.
     #[test]
+    #[ignore = "requires PMETAL_GGUF_TOKENIZER_DIR"]
     fn real_vocabularies_match_when_given() {
-        let Some(dir) = std::env::var_os("PMETAL_GGUF_TOKENIZER_DIR") else {
-            return;
-        };
+        let dir = std::env::var_os("PMETAL_GGUF_TOKENIZER_DIR")
+            .expect("PMETAL_GGUF_TOKENIZER_DIR must be set");
         let dir = std::path::PathBuf::from(dir);
         let mut checked = 0;
         for entry in std::fs::read_dir(&dir).unwrap() {

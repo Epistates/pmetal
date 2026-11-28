@@ -80,7 +80,7 @@ pub struct PackedBatch {
 /// Fill the causal block of one document in an `n x n` additive mask.
 fn fill_causal_block(mask: &mut [f32], n: usize, start: usize, len: usize, window: Option<usize>) {
     for i in 0..len {
-        let first = window.map_or(0, |w| (i + 1).saturating_sub(w));
+        let first = window.map_or(0, |w| (i + 1).saturating_sub(w.max(1)));
         let row = (start + i) * n + start;
         mask[row + first..=row + i].fill(0.0);
     }
@@ -530,6 +530,11 @@ impl SequencePacker {
         }
 
         let cap = config.sequence_cap();
+        if cap == 0 {
+            return Err(PMetalError::InvalidArgument(
+                "packing max_seq_length must be >= 1".to_string(),
+            ));
+        }
         let min_length = config.min_length.max(1);
         let (mut truncated, mut dropped) = (0, 0);
         let mut lens: Vec<(u32, usize)> = Vec::with_capacity(samples.len());

@@ -126,9 +126,17 @@ impl TrainingDataset {
                     h.write_i64(*l);
                 }
             }
+            if let Some(images) = &s.images {
+                h.write_usize(images.len());
+                for img in images {
+                    std::hash::Hash::hash(img, &mut h);
+                }
+            }
             h.finish()
         };
-        let same = |a: &Sample, b: &Sample| a.input_ids == b.input_ids && a.labels == b.labels;
+        let same = |a: &Sample, b: &Sample| {
+            a.input_ids == b.input_ids && a.labels == b.labels && a.images == b.images
+        };
 
         let mut seen: HashMap<u64, Vec<usize>> = HashMap::with_capacity(self.samples.len());
         let mut keep = vec![true; self.samples.len()];

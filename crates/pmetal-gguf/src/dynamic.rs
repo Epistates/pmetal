@@ -57,7 +57,9 @@ impl Default for DynamicQuantizationConfig {
 impl DynamicQuantizationConfig {
     /// Validate the configuration.
     pub fn validate(&self) -> Result<(), String> {
-        if self.importance_percentile < 0.0 || self.importance_percentile > 1.0 {
+        if !self.importance_percentile.is_finite()
+            || !(0.0..=1.0).contains(&self.importance_percentile)
+        {
             return Err(format!(
                 "importance_percentile must be between 0.0 and 1.0, got {}",
                 self.importance_percentile
@@ -276,7 +278,11 @@ impl DynamicQuantizer {
             return true;
         }
         // Final layer norm
-        if name.contains("final_norm") || name.contains("ln_f") {
+        if name.contains("final_norm")
+            || name.contains("ln_f")
+            || name == "output_norm.weight"
+            || name.ends_with(".output_norm.weight")
+        {
             return true;
         }
         false
@@ -375,16 +381,19 @@ impl DynamicQuantizer {
             tensor_scores.iter().map(|(k, v)| (k.clone(), *v)).collect();
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
-        // Find the threshold for top percentile
-        let cutoff_idx = ((ranked.len() as f32) * self.config.importance_percentile) as usize;
-        let threshold = if cutoff_idx < ranked.len() && cutoff_idx > 0 {
-            // Threshold is the importance score at the cutoff position
-            ranked[cutoff_idx.saturating_sub(1)].1
-        } else if !ranked.is_empty() {
-            // If percentile is 0 or very small, use the minimum score
+        // Find the threshold for top percentile:
+        // - `percentile <= 0.0` promotes nothing (`f32::INFINITY`).
+        // - `percentile >= 1.0` promotes everything (minimum score).
+        // - `0 < percentile < 1` promotes the top `ceil(n * p)` tensors.
+        let p = self.config.importance_percentile;
+        let threshold = if ranked.is_empty() || !p.is_finite() || p <= 0.0 {
+            f32::INFINITY
+        } else if p >= 1.0 {
             ranked.last().map(|(_, s)| *s).unwrap_or(0.0)
         } else {
-            0.0
+            let cutoff_idx = ((ranked.len() as f32) * p).ceil() as usize;
+            let idx = cutoff_idx.clamp(1, ranked.len()) - 1;
+            ranked[idx].1
         };
 
         Some(ImportanceThresholds {
@@ -532,22 +541,27 @@ impl DynamicQuantizer {
             };
         }
 
-        // Candidates are ordered highest-quality first.  We want the most-compressed
-        // (last in list) type whose score is ≤ threshold.  If none meet the threshold
-        // we pick the highest-quality (first) evaluated type.
-        let mut best_type = all_scores[0].0;
-        let mut best_score = all_scores[0].1;
-
+        // Candidates are ordered highest-quality first. Pick the most-compressed
+        // (last in list) candidate whose score is <= threshold. If none meet the
+        // threshold, honor `kl_config.fallback_type`.
+        let mut matched: Option<(GgmlType, f64)> = None;
         for &(candidate, score) in all_scores.iter().rev() {
             if score <= kl_config.kl_threshold {
-                best_type = candidate;
-                best_score = score;
+                matched = Some((candidate, score));
                 break;
             }
         }
-
-        // If none met the threshold, best_type/best_score are already set to the
-        // highest-quality evaluated candidate (index 0), which is the safest choice.
+        let (best_type, best_score) = match matched {
+            Some(hit) => hit,
+            None => {
+                let fallback_score = all_scores
+                    .iter()
+                    .find(|&&(t, _)| t == kl_config.fallback_type)
+                    .map(|&(_, s)| s)
+                    .unwrap_or(all_scores[0].1);
+                (kl_config.fallback_type, fallback_score)
+            }
+        };
 
         CalibratedTensor {
             quant_type: best_type,

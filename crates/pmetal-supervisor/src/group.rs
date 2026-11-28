@@ -19,6 +19,16 @@ pub fn kill_group(pid: u32) -> bool {
     signal_group(pid, Signal::KILL)
 }
 
+/// Signal ONLY the process group `-pid` (never falling back to signalling
+/// `pid` individually). Safe to call after the group leader has been reaped
+/// to clean up surviving helpers without risking a recycled-PID collision.
+pub(crate) fn kill_group_only(pid: u32) -> bool {
+    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return false;
+    };
+    kill_process_group(pid, Signal::KILL).is_ok()
+}
+
 /// Send `signal` to the group led by `pid`; if there is no such group (the
 /// child never formed one), to the process itself. Whether anything was
 /// signalled.

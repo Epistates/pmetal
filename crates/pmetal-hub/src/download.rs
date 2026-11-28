@@ -198,11 +198,11 @@ async fn fetch_model(model_id: &str, options: &DownloadOptions) -> Result<PathBu
         Err(PlanError::Failed(e)) => return Err(e),
     };
 
+    let short_commit: String = plan.commit.chars().take(8).collect();
     tracing::info!(
-        "Downloading {} files ({}) of {model_id} at {}",
+        "Downloading {} files ({}) of {model_id} at {short_commit}",
         plan.model.files.len(),
         pmetal_core::format::human_size(plan.model.total_bytes()),
-        &plan.commit[..plan.commit.len().min(8)],
     );
     let progress = options
         .progress

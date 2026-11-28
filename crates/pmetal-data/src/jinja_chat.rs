@@ -157,6 +157,9 @@ fn environment_for(jinja_src: &str) -> Result<Arc<Environment<'static>>, String>
 /// with `jinja_src` registered in it.
 fn build_environment(jinja_src: &str) -> Result<Environment<'static>, String> {
     let mut env = Environment::new();
+    // Bound evaluation fuel so untrusted `tokenizer_config.json` chat templates
+    // cannot hang or DoS the process with exponential loops or deep recursion.
+    env.set_fuel(Some(1_000_000));
     // transformers compiles chat templates with `trim_blocks=True,
     // lstrip_blocks=True`: the newline after a block tag and the whitespace
     // before one are dropped. Templates that write every tag with `-` render
@@ -281,8 +284,25 @@ fn py_tojson(value: &Value, kwargs: Kwargs) -> Result<Value, Error> {
         None => None,
         Some(v) if v.is_none() => None,
         Some(v) => match v.as_str() {
-            Some(s) => Some(s.to_string()),
-            None => Some(" ".repeat(usize::try_from(v)?)),
+            Some(s) => {
+                if s.len() > 64 {
+                    return Err(Error::new(
+                        ErrorKind::InvalidOperation,
+                        "tojson: indent string exceeds 64 bytes",
+                    ));
+                }
+                Some(s.to_string())
+            }
+            None => {
+                let n = usize::try_from(v)?;
+                if n > 64 {
+                    return Err(Error::new(
+                        ErrorKind::InvalidOperation,
+                        "tojson: indent exceeds maximum of 64 spaces",
+                    ));
+                }
+                Some(" ".repeat(n))
+            }
         },
     };
     let (item_sep, key_sep) = match separators {
