@@ -46,6 +46,7 @@ The server listens as soon as it starts and loads its models behind it. `/health
 | `--cb-block-size` | `32` | Tokens per block that admission counts KV memory in |
 | `--cb-max-blocks` | `0` | KV blocks that may be reserved at once (`0` is what the device can hold beside the model) |
 | `--cb-exact` | `false` | One forward per request, bit for bit the single-request reply |
+| `--lora` | none | Pre-load one or more LoRA adapters as `NAME=PATH` (or bare `PATH`); repeatable. Adapters are also hot-swappable at runtime via `/v1/adapters` |
 
 ## Examples
 
@@ -78,7 +79,7 @@ pmetal serve --model Qwen/Qwen3-0.6B \
 
 ## API Compatibility
 
-The server speaks both the OpenAI and the Anthropic wire formats:
+The server speaks the OpenAI, Anthropic, and native Ollama wire formats, plus live multi-LoRA adapter and cluster introspection routes:
 
 - `POST /v1/chat/completions`: chat completions (streaming and non-streaming, tool calling, token logprobs, images and videos)
 - `POST /v1/responses`: the OpenAI Responses API (text and image input, function tools, structured output, streaming events); server-side state such as `previous_response_id` is refused by name
@@ -88,8 +89,11 @@ The server speaks both the OpenAI and the Anthropic wire formats:
 - `POST /v1/messages/count_tokens`: the input tokens a messages request would use
 - `POST /v1/audio/speech`: text to speech in OpenAI's shape, the audio streamed as it is synthesized (see [Text to speech](#text-to-speech))
 - `POST /v1/audio/transcriptions`: speech to text in OpenAI's shape, with word timestamps (see [Speech to text](#speech-to-text))
-- `GET /v1/models` and `GET /v1/models/{id}`: list the models that have loaded, or describe one
-- `GET /v1/metrics`: serving metrics as JSON
+- `GET /v1/models` and `GET /v1/models/{id}`: list loaded base models and registered LoRA adapters, or describe one
+- `GET /v1/adapters`, `POST /v1/adapters`, `DELETE /v1/adapters/{name}`: inspect, hot-load, and unload LoRA adapters with bit-exact base weight restoration
+- `GET /api/version`, `/api/tags`, `/api/ps`, `POST /api/show`, `/api/chat`, `/api/generate` (and `/ollama/api/*` aliases): native Ollama API with NDJSON streaming
+- `GET /v1/cluster/rdma`, `POST /v1/cluster/previews`, `GET /v1/cluster/incompatible-peers`, `GET /v1/cluster/election`: Thunderbolt 5 RDMA, ranked placement planning, and cluster election status (when compiled with `distributed`)
+- `GET /v1/metrics`: serving metrics as JSON (throughput, memory, prefix cache, continuous batcher, active adapter)
 - `GET /metrics`: Prometheus / OpenMetrics metrics
 - `GET /health`: liveness check
 

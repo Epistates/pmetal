@@ -10,11 +10,35 @@ Machines find each other over mDNS and libp2p. Every link between ranks is authe
 
 ```bash
 pmetal cluster keygen [OPTIONS]
+pmetal cluster rdma [--json]
+pmetal cluster preview [OPTIONS]
 pmetal cluster up [OPTIONS]
 pmetal cluster status [OPTIONS]
 pmetal cluster bench [OPTIONS]
 pmetal cluster pipeline-bench [OPTIONS]
 ```
+
+## pmetal cluster rdma
+
+Probe local macOS Thunderbolt 5 RDMA / JACCL readiness (macOS 26.2+, `rdma_ctl` status, active `rdma_en*` ibverbs devices, and this node's wire-schema & build-ABI compatibility fingerprint).
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--json` | `false` | Print the RDMA capability and wire ABI report as JSON |
+
+## pmetal cluster preview
+
+Compute ranked placement plans (`LocalMetal`, `MlxJacclRdma`, `HybridJacclPp`, `MlxRing`, `DisaggregatedPd`, and zero-copy `SsdStreamed` safetensors layer streaming + streamed LoRA memory estimates) for a model workload on this host.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--model` | none | Optional local checkpoint directory (auto-reads `config.json`, safetensors total bytes, and computes exact layer-streaming residency) |
+| `--layers` | inferred or required | Number of decoder layers |
+| `--heads` | `32` | Number of attention query heads |
+| `--kv-heads` | `8` | Number of KV heads |
+| `--weight-gb` | inferred or required | Total model weight footprint in GiB |
+| `--kv-gb` | `2.0` | Target KV cache memory budget in GiB |
+| `--json` | `false` | Print ranked plans and streaming residency estimates as JSON |
 
 ## pmetal cluster keygen
 

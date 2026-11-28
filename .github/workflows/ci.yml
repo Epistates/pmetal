@@ -1,16 +1,25 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main]
     paths-ignore:
-      - '**.md'
+      - 'README.md'
+      - 'CHANGELOG.md'
+      - 'CONTRIBUTING.md'
+      - 'SECURITY.md'
       - 'docs/**'
       - 'LICENSE*'
   pull_request:
     branches: [main]
     paths-ignore:
-      - '**.md'
+      - 'README.md'
+      - 'CHANGELOG.md'
+      - 'CONTRIBUTING.md'
+      - 'SECURITY.md'
       - 'docs/**'
       - 'LICENSE*'
 
@@ -30,10 +39,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Honors rust-toolchain.toml's pinned channel + clippy/rustfmt components.
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-          components: clippy, rustfmt
 
       # Extract the pinned MLX revision (tag or commit) from build.rs so the
       # cache key tracks it.
@@ -62,12 +69,18 @@ jobs:
           cache-all-crates: true
 
       - name: Check formatting
-        run: cargo fmt --all -- --check
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml -- --check
 
       # Clippy first — triggers the bridge build. If the MLX prefix cache
       # hit, cmake is skipped and only the bridge C++ sources compile.
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --profile ci -- -D warnings
+      - name: Clippy (default, all-features, minimal-features)
+        run: |
+          cargo clippy --workspace --all-targets --profile ci -- -D warnings
+          cargo clippy --workspace --all-targets --all-features --profile ci -- -D warnings
+          cargo clippy -p pmetal --all-targets --no-default-features --features cli --profile ci -- -D warnings
+          cargo clippy -p pmetal-trainer --all-targets --profile ci -- -D warnings
 
       # Broken or private intra-doc links and stray HTML in doc comments.
       - name: Docs
@@ -106,9 +119,43 @@ jobs:
       - name: crates.io limits
         run: scripts/check-crates-io.sh
 
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
       # The GUI is a separate workspace; same deny.toml, found by walking up.
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           manifest-path: crates/pmetal-gui/src-tauri/Cargo.toml
+
+  gui:
+    name: GUI (Frontend & Tauri)
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: crates/pmetal-gui/package.json
+
+      - name: Install frontend dependencies
+        working-directory: crates/pmetal-gui
+        run: bun install --frozen-lockfile
+
+      - name: Type-check, test, and build frontend
+        working-directory: crates/pmetal-gui
+        run: |
+          bun run check
+          bun test
+          bun run build
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # honors rust-toolchain.toml
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: './crates/pmetal-gui/src-tauri -> target'
+          shared-key: ci-gui
+
+      - name: Check GUI Rust crate
+        run: |
+          cargo clippy --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml -- --test-threads=1

@@ -45,16 +45,16 @@ MLX keeps the GPU buffers it frees for reuse, a cache it fills up to its whole m
 
 `PMETAL_CACHE_LIMIT_MB` sets the default for every command (megabytes, or `unbounded` for MLX's own limit), and `pmetal serve --cache-limit` overrides it. In the SDK, `pmetal_runtime::memory::set_buffer_cache_limit` sets the limit, and a limit set there always stands; `usize::MAX` leaves the cache unbounded. A larger limit can be a little faster for work that reuses the same large buffers step after step, such as training on batches of one fixed length.
 
-## M5: NAX
+## M5: NAX & Metal 4 / MPP
 
-M5-generation GPUs have neural accelerator units in each GPU core, reached through Metal 4 tensor operations, which the runtime uses (through MLX's NAX kernels) for matrix multiplication, quantized matmul and attention. Detection and the runtime apply the same gate, so both agree on which device takes the NAX path.
+M5-generation GPUs (Apple10) have neural accelerator units in each GPU core, reached through Metal 4 / Metal Performance Primitives (`Metal 4.0`, macOS 26.2+). PMetal compiles dedicated Metal 4 / MPP shaders alongside MLX's NAX kernels for matrix multiplication, quantized matmul, fused RMSNorm+SwiGLU, and FlashAttention. Detection (`MetalContext::supports_mpp()`) and the runtime apply the same gate, so both agree on which device takes the NAX / Metal 4 path.
 
 ## ANE (Apple Neural Engine)
 
 PMetal's ANE pipeline uses Apple's private framework APIs (experimental):
 
 - **Training** (`train --ane`): training kernels compiled once, with weights packed alongside activations in IOSurfaces. Attention and FFN kernels too large for ANE memory fall back to per-projection kernels
-- **Inference** (`infer --ane`, `serve --ane`): the whole model on the ANE, several layers per program over a KV cache held in IOSurfaces, int8 weights by default. Tokens are sampled from its logits as on the GPU: temperature, top-k, top-p, min-p, the seed, and the repetition, frequency and presence penalties
+- **Inference** (`infer --ane`, `serve --ane`): the whole model on the ANE, several layers per program over a KV cache held in IOSurfaces, with int8 and LUT4/LUT6 palettized weight formats plus automatic dynamic FP16 preflight scaling for residual/logit stability. Tokens are sampled from its logits as on the GPU: temperature, top-k, top-p, min-p, the seed, and the repetition, frequency and presence penalties
 - **Power-of-2 bucketing**: kernels are compiled for context lengths from 512 up to `--ane-max-seq-len`
 - **CPU RMSNorm**: f32 computation on the CPU in training to avoid fp16 ANE overflow
 - **IOSurface zero-copy**: shared memory surfaces for CPU-ANE transfer

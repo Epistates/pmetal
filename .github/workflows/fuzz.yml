@@ -1,5 +1,8 @@
 name: Fuzz Testing
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [ "main" ]
@@ -31,5 +34,9 @@ jobs:
 
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-    - name: Fuzz GGUF Reader
-      run: cargo +nightly fuzz run gguf_reader -- -max_total_time=300
+    - name: Fuzz GGUF and PyTorch Pickle Parsers
+      run: |
+        cargo +nightly fuzz run gguf_reader -- -max_total_time=120
+        cargo +nightly fuzz run gguf_dequant -- -max_total_time=90
+        cargo +nightly fuzz run gguf_quantize -- -max_total_time=90
+        cargo +nightly fuzz run torch_pickle -- -max_total_time=90

@@ -13,13 +13,13 @@ We take all security issues seriously and will respond to your initial report wi
 ## Security Practices
 
 ### Fuzzing
-The GGUF decoders have fuzz targets (`gguf_reader`, `gguf_dequant` and `gguf_quantize`, under `fuzz/`) that must not panic on malformed input. CI runs `gguf_reader` with `cargo-fuzz` on every push and pull request to `main` and daily on a schedule; run the others locally with `cargo +nightly fuzz run <target>`.
+The GGUF decoders and restricted PyTorch pickle loader have fuzz targets (`gguf_reader`, `gguf_dequant`, `gguf_quantize`, and `torch_pickle`, under `fuzz/`) that must not panic on malformed input. CI runs all four targets with `cargo-fuzz` on every push and pull request to `main` and daily on a schedule; run them locally with `cargo +nightly fuzz run <target>`.
 
 ### Error Handling
 Library crates return typed errors (`thiserror`) instead of calling `.unwrap()` or `.expect()` on fallible operations, so a malformed file or request is an error the caller can handle, not a panic. Unsafe code is denied workspace-wide by lint and allowed only in the modules that need it for FFI (the Metal, Neural Engine and tensor runtime layers).
 
 ### Supply Chain
-Every dependency is checked against `deny.toml` by `cargo-deny` in CI: licenses (permissive only, with a short list of named exceptions), RustSec advisories, banned crates and allowed sources, for the main workspace and the GUI. A scheduled job checks the lockfiles against the advisory database daily. The repository also carries a `cargo-vet` configuration under `supply-chain/`.
+Every dependency is checked against `deny.toml` by `cargo-deny` in CI: licenses (permissive only, with a short list of named exceptions), RustSec advisories, banned crates and allowed sources, for the main workspace and the GUI. A scheduled job checks the lockfiles against the advisory database daily, and releases publish SHA-256 checksums and SLSA build provenance attestations.
 
 ### Defaults That Limit Exposure
 - `pmetal serve` listens on loopback unless you pass `--host`, can require API keys (`--api-key`, or `PMETAL_API_KEY`) and allows browser origins only when named (`--cors-origin`), and bounds request bodies and request time.

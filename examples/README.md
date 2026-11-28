@@ -11,16 +11,18 @@ The scripts use small models (`Qwen/Qwen3-0.6B`), which are downloaded to the Hu
 - `lora_finetune.sh` - Basic LoRA fine-tuning workflow
 - `qlora_finetune.sh` - QLoRA fine-tuning with a 4-bit quantized base
 
-### Inference
+### Inference & Serving
 
 - `inference.sh` - Text generation with a base model
 - `inference_lora.sh` - Text generation with a LoRA adapter
 - `serve_openai.sh` - OpenAI-compatible local server with continuous batching
+- `serve_multilora_ollama.sh` - Unified OpenAI + Anthropic + Ollama server with live multi-LoRA adapters and cluster introspection
 
 The prebuilt release binary and the Homebrew formula include `serve`. A binary built from source needs it enabled: `cargo build -p pmetal --release --features serve,mcp`.
 
-### Quantization and Benchmarking
+### Cluster, Quantization and Benchmarking
 
+- `cluster_preview.sh` - Hardware report, Thunderbolt 5 RDMA / JACCL readiness probe, and ranked multi-Mac / SSD-streamed placement preview
 - `quantize_gguf.sh` - GGUF quantization with a configurable method
 - `bench_workload.sh` - End-to-end inference and LoRA workload benchmark
 

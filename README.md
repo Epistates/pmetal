@@ -17,10 +17,10 @@ What sets it apart:
 - **Training adapts the model the server runs.** LoRA attaches to the same module graph inference uses, and the architectures are checked against reference outputs from `transformers`, so what you tune is what you serve.
 - **Drafters trained on a Mac.** `train-mtp` and `train-draft` produce MTP predictors and DFlash block-diffusion drafts; `infer --mtp`, `infer --draft-model` and `dflash` use them for exact speculative decoding (every drafted token is verified).
 - **Packed weights stay packed.** NVFP4, FP8 and MXFP4 checkpoints run in their stored form, MoE experts can be offloaded to SSD, and the KV cache can be TurboQuant-compressed to 2 to 4 bits.
-- **One server, both API families.** OpenAI Chat Completions, Completions, Responses and Embeddings plus Anthropic Messages, with tool calls, grammar-constrained JSON-schema output, vision input and continuous batching.
-- **The Neural Engine, for training and inference.** Whole-model inference on the ANE (with DFlash drafting), and an ANE training path.
+- **One server, three API families.** OpenAI (`chat/completions`, `completions`, `responses`, `embeddings`, `audio/speech`, `audio/transcriptions`), Anthropic Messages, and native Ollama (`/api/*` and `/ollama/api/*`), with hot-swappable multi-LoRA adapters (`/v1/adapters`), tool calls, grammar-constrained JSON-schema output, vision input, adaptive speculation, and continuous batching.
+- **The Neural Engine, for training and inference.** Whole-model inference on the ANE (int8 and LUT4/LUT6 palettized weights, dynamic FP16 preflight scaling, multi-layer chunking, DFlash drafting), and a dynamic ANE training path.
 - **Quantization you can budget.** GGUF output with importance matrices and KL-calibrated per-tensor types under a bits-per-weight target.
-- **Multi-Mac training.** Thunderbolt-aware ring all-reduce with authenticated, encrypted links; ZeRO-1/2 optimizer sharding and DiLoCo are in the `pmetal-distributed` library.
+- **Multi-Mac cluster & SSD layer streaming.** Thunderbolt 5 RDMA / JACCL capability probing (`cluster rdma`), ranked placement planning across `MlxJacclRdma`, `HybridJacclPp`, `MlxRing`, `DisaggregatedPd`, and zero-copy `SsdStreamed` (`cluster preview`), plus authenticated, encrypted Thunderbolt-preferred ring all-reduce for training (`ZeRO-1/2` and `DiLoCo` in `pmetal-distributed`).
 
 Around that: GRPO, DAPO and GSPO; DPO, IPO, SimPO, ORPO and KTO; distillation; embedding-model training; pretraining; Hugging Face Hub search, download, upload and verification; model merging; and LoRA fusing.
 
@@ -92,7 +92,7 @@ pmetal infer --model Qwen/Qwen3.6-35B-A3B --mtp --mtp-model ./qwen-mtp --prompt 
 | `embed-train` | Sentence-embedding fine-tuning (InfoNCE, triplet, CoSENT) |
 | `infer` | Generation with chat, tools, thinking mode, images and video, speculative decoding |
 | `decide` | Typed decisions from a Clef decision model in one forward pass |
-| `serve` | OpenAI- and Anthropic-compatible server |
+| `serve` | OpenAI-, Anthropic-, and Ollama-compatible server with live multi-LoRA adapters and cluster endpoints |
 | `dflash` | Block-diffusion speculative decoding |
 | `search`, `download`, `upload`, `verify` | Hugging Face Hub search with device fit, download, publish, integrity check |
 | `merge`, `fuse`, `quantize` | Model merging, LoRA fusing, GGUF and MLX quantization |
@@ -107,7 +107,7 @@ pmetal infer --model Qwen/Qwen3.6-35B-A3B --mtp --mtp-model ./qwen-mtp --prompt 
 | `ollama` | Modelfile generation for Ollama |
 | `tui`, `dashboard` | The terminal UI; `dashboard` opens it on the Monitor tab |
 | `mcp` | MCP server over stdio (61 tools) |
-| `cluster` | Multi-Mac cluster: keys, discovery, status, benchmarks |
+| `cluster` | Multi-Mac cluster: keys, RDMA/JACCL probe, placement preview, discovery, status, benchmarks |
 | `info`, `memory`, `init`, `completions` | Device report, memory report, sample training config, shell completions |
 | `bench`, `bench-gen`, `bench-workload`, `bench-corpus`, `bench-gdn` | Training, generation, workload and kernel benchmarks |
 | `pack-experts` | Pack MoE expert weights for SSD-offloaded inference |
@@ -291,7 +291,7 @@ Common to the training commands: optimizers `adamw`, `sgd`, `lion`, `adafactor`,
 - **Own tensor runtime** (`pmetal-runtime`): arrays, autodiff, compiled graphs, native inference engines and custom Metal kernels, with MLX as the backend. Dense attention, RoPE, SwiGLU, LoRA and GEMM run as runtime ops; custom kernels cover what the runtime has no op for (fused Gated DeltaNet recurrence, fused AdamW, the Neural Engine's weight-gradient GEMM).
 - **TurboQuant KV cache** (`infer --kv-turboquant`, native Qwen3, Qwen3.5 and Llama 4 engines): rotated, Lloyd-Max-quantized keys and values stored bit-packed, 1 to 8 bits per coordinate, with decode attending straight from the packed cache. At head dimension 128 that is 3.8x smaller than bf16 at 4 bits, 4.9x at 3 bits and 7.1x at 2 bits. Sinks and a recent window stay exact; each KV head's keys are centred and scaled from the first tokens the cache sees. On Qwen3-0.6B text this keeps 4-bit keys and values within 0.3% perplexity of bf16 and 3-bit within 2.3%.
 - **Neural Engine**: training kernels compiled once, with weights packed beside activations in IOSurfaces; inference with the whole model on the ANE, several layers per program over a KV cache in IOSurfaces, int8 weights by default (`infer --ane`, `serve --ane`).
-- **Server**: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/messages` (with `/v1/messages/count_tokens`) and `/v1/models`, with streaming, tool calls parsed per model family, JSON-schema and `tool_choice` enforced by constrained decoding, `logit_bias`, logprobs (the prompt's too, with `echo`, for loglikelihood evaluation), `reasoning_content`, images and videos (Qwen3.5 family, Llama 3.2 Vision), prefix caching, `--continuous-batch`, speculative decoding on the GPU (`--mtp`, `--draft-model`: the model's own tokens, sooner), Prometheus metrics at `/metrics`, optional API keys and CORS origins. See [`crates/pmetal-serve/README.md`](crates/pmetal-serve/README.md).
+- **Server**: OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/transcriptions`), Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), native Ollama (`/api/*`, `/ollama/api/*`), live multi-LoRA adapters (`/v1/adapters`), and cluster diagnostics (`/v1/cluster/*`), with streaming, tool calls parsed per model family, JSON-schema and `tool_choice` enforced by constrained decoding, `logit_bias`, logprobs (including prompt logprobs with `echo`), `reasoning_content`, images and videos (Qwen3.5 family, Llama 3.2 Vision), prefix caching, `--continuous-batch`, adaptive speculative decoding on the GPU (`--mtp`, `--draft-model`), Prometheus metrics at `/metrics`, optional API keys and CORS origins. See [`crates/pmetal-serve/README.md`](crates/pmetal-serve/README.md).
 - **Datasets**: JSONL, JSON, Parquet, Arrow and CSV, or a directory of shards; messages, ShareGPT, Alpaca, prompt/completion, reasoning and plain-text rows are detected automatically. `pmetal dataset` analyzes, converts, filters, splits and prepares them.
 - **Merging**: 18 strategies in the library (14 on the command line: linear, SLERP, TIES, DARE, DELLA, task arithmetic, Breadcrumbs, Model Stock, consensus, Multi-SLERP, nearswap, passthrough and variants), streamed tensor by tensor from memory-mapped checkpoints, with FP8 inputs, layer slices and reproducible masks. See [`docs/models/merging.md`](docs/models/merging.md).
 - **Quantization**: GGUF (26 methods including K-quants, IQ4_NL and IQ4_XS, ternary, MXFP4 and NVFP4, with importance matrices measured by `pmetal imatrix` or on the fly with `--calibration-dataset`, and KL-calibrated `--kl-calibrate --target-bpw`) and MLX-format output. See [`docs/models/quantization.md`](docs/models/quantization.md).
@@ -306,6 +306,8 @@ Connect two or more Apple Silicon Macs for data-parallel training. PMetal enumer
 pmetal cluster keygen
 
 # On every Mac
+pmetal cluster rdma          # inspect Thunderbolt 5 RDMA / JACCL readiness & wire ABI tag
+pmetal cluster preview --layers 80 --weight-gb 140 --kv-gb 4  # ranked cluster & SSD-streamed placement plans
 pmetal cluster status        # local interfaces and any peers already announcing
 pmetal cluster up            # join the cluster and hold the connection open
 pmetal cluster bench --mb 64 --iters 10                 # all-reduce throughput per fabric
@@ -315,7 +317,7 @@ pmetal cluster pipeline-bench --tokens 16 --layers 32   # pipeline activation tr
 pmetal train --model Qwen/Qwen3-0.6B --dataset train.jsonl --distributed-auto
 ```
 
-Wired today: gradient all-reduce for multi-machine training, fabric-aware ring formation with fallback when a cable is unplugged, gradient compression (`--compression-strategy none|topk|fp16|random`), and a transport-tested pipeline harness. Serving a model that does not fit on one Mac (per-architecture partial-layer execution) is not wired yet.
+Wired today: gradient all-reduce for multi-machine training, fabric-aware ring formation with fallback when a cable is unplugged, gradient compression (`--compression-strategy none|topk|fp16|random`), live Thunderbolt 5 RDMA / JACCL readiness probing (`cluster rdma`), ranked placement planning across `LocalMetal`, `MlxJacclRdma`, `HybridJacclPp`, `MlxRing`, `DisaggregatedPd`, and zero-copy `SsdStreamed` safetensors streaming (`cluster preview`), live TCP disaggregated KV prefill streaming in `pmetal-serve`, and a transport-tested pipeline harness.
 
 ## Hardware support
 

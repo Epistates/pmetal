@@ -1,0 +1,81 @@
+name: Nightly Real-Weight Parity & Throughput
+
+permissions:
+  contents: read
+
+on:
+  schedule:
+    # 07:00 UTC daily on dedicated self-hosted Apple Silicon hardware
+    - cron: '0 7 * * *'
+  workflow_dispatch:
+    inputs:
+      checkpoint_root:
+        description: 'Directory on the runner holding cached HF checkpoints'
+        required: false
+        default: '/var/cache/pmetal-checkpoints'
+
+env:
+  CARGO_TERM_COLOR: always
+  PMETAL_MLX_PREFIX: ${{ github.workspace }}/.mlx-cache
+  CHECKPOINT_ROOT: ${{ inputs.checkpoint_root || '/var/cache/pmetal-checkpoints' }}
+
+jobs:
+  real-weights:
+    name: Apple Silicon Real-Weight Gate
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - name: Hardware & Toolchain Info
+        run: |
+          sysctl -n machdep.cpu.brand_string
+          sw_vers
+          cargo run --release -p pmetal -- info --json | tee info.json
+
+      - name: Metal 4 / MPP & ANE Hardware Suite
+        run: |
+          cargo test --release -p pmetal-metal -- --test-threads=1
+          cargo test --release -p pmetal-metal -- --ignored --test-threads=1 ane::
+
+      - name: Qwen3 Structured Output, Tools & Continuous Batching Parity
+        if: ${{ hashFiles(format('{0}/qwen3-0.6b/config.json', env.CHECKPOINT_ROOT)) != '' || env.PMETAL_QWEN3_DIR != '' }}
+        env:
+          PMETAL_QWEN3_DIR: ${{ env.PMETAL_QWEN3_DIR || format('{0}/qwen3-0.6b', env.CHECKPOINT_ROOT) }}
+          PMETAL_BATCH_CHECKPOINT: ${{ env.PMETAL_BATCH_CHECKPOINT || format('{0}/qwen3-0.6b', env.CHECKPOINT_ROOT) }}
+          PMETAL_DECODE_MODEL: ${{ env.PMETAL_DECODE_MODEL || format('{0}/qwen3-0.6b', env.CHECKPOINT_ROOT) }}
+        run: |
+          set -o pipefail
+          cargo test --release -p pmetal-serve --test real_model_api -- --ignored --test-threads=1 --nocapture | tee real_model_api.log
+          cargo test --release -p pmetal-serve --test batching_real_weights -- --ignored --test-threads=1 --nocapture \
+            per_slot_decode_is_bit_identical_to_the_single_request_path \
+            a_lone_request_in_a_fused_pump_matches_the_single_request_path \
+            prefix_hits_continue_as_a_cold_prefill_does \
+            memory_returns_to_the_models_when_requests_finish_or_hang_up | tee batching.log
+          cargo test --release -p pmetal-models --test decode_throughput -- --ignored --test-threads=1 --nocapture | tee decode_tps.log
+
+      - name: Gemma Real-Checkpoint Parity
+        if: ${{ env.PMETAL_GEMMA_REAL_DIR != '' && env.PMETAL_GEMMA_REAL_REF != '' }}
+        run: |
+          cargo test --release -p pmetal-models --test gemma_real_checkpoint -- --ignored --test-threads=1 --nocapture
+
+      - name: Publish Step Summary
+        if: always()
+        run: |
+          {
+            echo "## Nightly Apple Silicon Real-Weight Report"
+            echo ""
+            echo "| Metric | Value |"
+            echo "| --- | --- |"
+            if [ -f decode_tps.log ]; then
+              tps=$(grep -E '^decode:' decode_tps.log | tail -n 1 || echo "n/a")
+              echo "| Decode Throughput | \`$tps\` |"
+            fi
+            if [ -f real_model_api.log ]; then
+              grammar=$(grep -E '^decode, fastest' real_model_api.log | tail -n 1 || echo "n/a")
+              echo "| Grammar Overhead | \`$grammar\` |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
