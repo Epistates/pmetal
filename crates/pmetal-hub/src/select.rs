@@ -13,6 +13,7 @@ use pmetal_core::{PMetalError, Result};
 
 /// A file of a repository at one commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RepoFile {
     /// Path relative to the repository root, `/`-separated.
     pub path: String,
@@ -63,6 +64,7 @@ pub enum WeightFormat {
 
 /// What kind of weights a plan selected.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SelectedWeights {
     /// Safetensors files.
     Safetensors,
@@ -77,6 +79,7 @@ pub enum SelectedWeights {
 
 /// The files a model download fetches.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ModelPlan {
     /// The weight format selected.
     pub weights: SelectedWeights,
@@ -99,6 +102,7 @@ impl ModelPlan {
 
 /// A GGUF quantization available in a repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct GgufVariant {
     /// The quantization label, e.g. `Q4_K_M`, `IQ4_XS`, `BF16`.
     pub quant: String,

@@ -130,6 +130,7 @@ fn resolve_cache_mode(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CacheModeSource {
     ForcedFp16,
     Explicit,
@@ -149,6 +150,7 @@ impl CacheModeSource {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CacheModeSelection {
     pub mode: CacheMode,
     pub source: CacheModeSource,
@@ -321,6 +323,7 @@ pub(crate) fn estimate_weight_bytes_from_param_count(param_count: usize, fp8: bo
 
 /// The context a server holds per sequence when none is given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DefaultContextLength {
     /// The chosen length.
     pub tokens: usize,

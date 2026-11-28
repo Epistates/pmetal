@@ -457,6 +457,7 @@ impl TrainableModel for DynamicLoraModel {
 
 /// Errors during dynamic LoRA model loading.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum DynamicLoraError {
     /// MLX exception.
     #[error("MLX error: {0}")]
@@ -464,9 +465,10 @@ pub enum DynamicLoraError {
     /// IO error.
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
-    /// JSON parsing error.
+    /// A config that did not parse as JSON. The parser's error is the
+    /// error's `source()`; its type is not part of this API.
     #[error("JSON error: {0}")]
-    Json(#[from] serde_json::Error),
+    Json(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// LoRA-specific error.
     #[error("LoRA error: {0}")]
     Lora(#[from] LoraError),
@@ -482,6 +484,18 @@ pub enum DynamicLoraError {
 mod tests {
     use super::*;
     use pmetal_runtime::compat::ModuleParameters;
+
+    #[test]
+    fn a_json_failure_is_the_source() {
+        use std::error::Error as _;
+
+        let cause = serde_json::from_str::<u32>("{").unwrap_err();
+        let message = cause.to_string();
+        let error = DynamicLoraError::Json(Box::new(cause));
+        let source = error.source().expect("the parser's error is the source");
+        assert!(source.downcast_ref::<serde_json::Error>().is_some());
+        assert_eq!(error.to_string(), format!("JSON error: {message}"));
+    }
 
     /// Every architecture the dispatcher builds is now trainable, where the
     /// enum covered fourteen of twenty.

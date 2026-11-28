@@ -708,12 +708,9 @@ mod tests {
     #[test]
     fn a_base_model_is_recorded_and_read_back_without_losing_the_rest() {
         let dir = tempfile::tempdir().unwrap();
-        pmetal_core::TrainingInfo {
-            dataset: Some("acme/data".into()),
-            ..Default::default()
-        }
-        .write(dir.path())
-        .unwrap();
+        let mut info = pmetal_core::TrainingInfo::default();
+        info.dataset = Some("acme/data".into());
+        info.write(dir.path()).unwrap();
         record_base_model(dir.path(), "org/base", "/cache/base");
         let info = pmetal_core::TrainingInfo::read(dir.path()).unwrap();
         assert_eq!(info.base_model.as_deref(), Some("org/base"));

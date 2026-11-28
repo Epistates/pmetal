@@ -408,6 +408,7 @@ fn probe_abi_capabilities(
 
 /// ANE hardware performance stats from a single evaluation.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct AnePerformanceStats {
     /// Hardware execution time in nanoseconds.
     pub hw_execution_time_ns: u64,

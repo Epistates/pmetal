@@ -96,6 +96,7 @@ const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
 
 /// What a model download would fetch: the commit, the files, their size.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DownloadPlan {
     /// The repository.
     pub repo_id: String,

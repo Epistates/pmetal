@@ -196,6 +196,7 @@ impl Cache {
 
 /// Where [`locate`] found a metallib.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Source {
     /// [`OVERRIDE_VAR`].
     Override,
@@ -209,6 +210,7 @@ pub enum Source {
 
 /// A metallib [`locate`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Located {
     pub path: PathBuf,
     pub source: Source,

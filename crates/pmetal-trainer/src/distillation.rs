@@ -855,19 +855,17 @@ impl DistillationTrainer {
                 } else {
                     0.0
                 };
-                let metrics = pmetal_core::StepMetrics {
-                    step: self.loop_state.step,
-                    epoch,
-                    total_epochs: num_epochs,
-                    total_steps: total_micro,
-                    loss: stats.loss as f64,
-                    lr: next_lr as f64,
-                    tok_sec,
-                    total_ms: step_ms,
-                    tokens: stats.tokens,
-                    grad_norm: stats.grad_norm.map(f64::from),
-                    ..Default::default()
-                };
+                let mut metrics = pmetal_core::StepMetrics::default();
+                metrics.step = self.loop_state.step;
+                metrics.epoch = epoch;
+                metrics.total_epochs = num_epochs;
+                metrics.total_steps = total_micro;
+                metrics.loss = stats.loss as f64;
+                metrics.lr = next_lr as f64;
+                metrics.tok_sec = tok_sec;
+                metrics.total_ms = step_ms;
+                metrics.tokens = stats.tokens;
+                metrics.grad_norm = stats.grad_norm.map(f64::from);
                 for cb in &mut self.loop_state.callbacks {
                     cb.on_step_end_with_metrics(&metrics);
                 }

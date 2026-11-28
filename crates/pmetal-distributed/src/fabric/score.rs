@@ -16,6 +16,7 @@ use std::time::Duration;
 /// chunk in mid-size LLM training. The exact constant doesn't matter for
 /// ordering — bandwidth dominates above ~1 MiB.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct LinkScore {
     /// Lower is better.
     pub cost_us: f64,

@@ -37,6 +37,7 @@ use crate::architectures::utils::{Activation, additive_padding_mask, resolve_act
 
 /// Which `transformers` family a checkpoint is, from its `model_type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EncoderFamily {
     Bert,
     Roberta,

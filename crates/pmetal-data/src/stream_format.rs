@@ -221,6 +221,7 @@ impl ReasoningSplitter {
 
 /// A finished generation split into its reasoning and its answer.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct SplitOutput {
     /// The reasoning's tokens, markup excluded.
     pub reasoning: Vec<u32>,

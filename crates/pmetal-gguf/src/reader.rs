@@ -43,6 +43,7 @@ use crate::{GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC, GgmlType, MetadataValue, TensorI
 
 /// GGUF file version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GgufVersion {
     /// Version 1 (legacy format, 32-bit counts and lengths).
     V1,
@@ -98,6 +99,7 @@ pub const MAX_ALIGNMENT: u64 = 1 << 20;
 
 /// Error type for GGUF reading.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum GgufReadError {
     /// IO error (including a file that ends in the middle of a field).
     #[error("IO error: {0}")]
@@ -256,6 +258,7 @@ pub enum GgufReadError {
 /// This struct contains all the metadata and tensor information from a GGUF file,
 /// but not the actual tensor data. Use `read_tensor_data` to lazily load tensor data.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct GgufContent {
     /// GGUF version.
     pub version: GgufVersion,

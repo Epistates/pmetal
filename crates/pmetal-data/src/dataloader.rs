@@ -8,6 +8,7 @@ use crate::image_processing::FixedSizeImageProcessor;
 
 /// Errors produced while constructing a training batch.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum DataLoaderError {
     /// Failed to convert batch contents into MLX arrays.
     #[error("failed to create MLX arrays for batch: {0}")]
@@ -68,6 +69,7 @@ pub enum DataLoaderError {
 /// configuration: the rest of the epoch is the one the first run would have
 /// served.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub struct LoaderState {
     /// The seed the epoch was started with (the order is a function of it).
     pub epoch_seed: u64,

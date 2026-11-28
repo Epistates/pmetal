@@ -253,6 +253,7 @@ pub fn find_cached_model_in(
 
 /// A model repository in the local cache, and the snapshot to use.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CachedModel {
     /// The repository id (`owner/name`).
     pub repo_id: String,
@@ -262,6 +263,7 @@ pub struct CachedModel {
 
 /// A dataset repository in the local cache, and the snapshot to use.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CachedDataset {
     /// The repository id (`owner/name`).
     pub repo_id: String,
@@ -334,6 +336,7 @@ pub fn find_cached_dataset(repo_id: &str) -> Option<PathBuf> {
 
 /// Where a path sits in a Hub cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CacheLocation {
     /// The cache directory (the one holding `models--owner--name`, the shared
     /// `blobs/` store and `.locks`).

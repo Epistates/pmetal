@@ -2065,13 +2065,17 @@ fn read_header(path: &Path) -> Result<(u64, HashMap<String, TensorHeader>), Load
     let len = u64::from_le_bytes(len);
     let mut json = vec![0u8; len as usize];
     file.read_exact_at(&mut json, 8)?;
-    let raw: HashMap<String, serde_json::Value> = serde_json::from_slice(&json)?;
+    let raw: HashMap<String, serde_json::Value> =
+        serde_json::from_slice(&json).map_err(LoadError::json)?;
     let mut tensors = HashMap::new();
     for (name, value) in raw {
         if name == "__metadata__" {
             continue;
         }
-        tensors.insert(name, serde_json::from_value(value)?);
+        tensors.insert(
+            name,
+            serde_json::from_value(value).map_err(LoadError::json)?,
+        );
     }
     Ok((8 + len, tensors))
 }

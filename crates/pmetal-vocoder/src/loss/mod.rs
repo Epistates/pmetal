@@ -127,6 +127,7 @@ impl Default for GeneratorLossConfig {
 
 /// The components of the combined generator loss.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct GeneratorLossOutput {
     /// Weighted total, the quantity to differentiate.
     pub total: Array,
@@ -180,6 +181,7 @@ pub fn generator_loss(
 
 /// The components of the discriminator loss.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct DiscriminatorLossOutput {
     /// Total loss, `real + fake`.
     pub total: Array,

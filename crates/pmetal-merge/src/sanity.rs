@@ -29,6 +29,7 @@ pub enum SanityLevel {
 
 /// Aggregate report for one merged tensor under [`SanityLevel::Full`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct MergedTensorReport {
     /// Tensor name.
     pub name: String,

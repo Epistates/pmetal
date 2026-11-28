@@ -114,6 +114,7 @@ const TRANSFORMERS_TEMPERATURE: f32 = 1.0;
 
 /// Sampling hyperparameter defaults loaded from model config.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct SamplingDefaults {
     /// Sampling temperature (0 = greedy).
     pub temperature: f32,
@@ -300,6 +301,7 @@ impl std::str::FromStr for InferenceBackend {
 /// `generation_config.json` and transformers' defaults apply
 /// ([`load_sampling_from_generation_config`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ModelFamily {
     /// Qwen3 with switchable thinking (Qwen3-0.6B to 235B-A22B, April 2025).
     Qwen3,
@@ -618,6 +620,7 @@ pub const FALLBACK_MAX_TOKENS: usize = 256;
 
 /// Where a default output budget came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MaxTokensSource {
     /// `generation_config.json` `max_new_tokens`.
     GenerationConfigMaxNewTokens,
@@ -645,6 +648,7 @@ impl std::fmt::Display for MaxTokensSource {
 
 /// A model's default output budget, before the context window bounds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MaxTokensDefault {
     /// The budget. With [`MaxTokensSource::GenerationConfigMaxLength`] it
     /// counts the prompt too.

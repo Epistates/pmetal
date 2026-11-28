@@ -24,6 +24,7 @@ pub(crate) fn ensure_native_runtime_metal_available() -> Result<(), String> {
 
 /// Supported model architectures for native inference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NativeArch {
     /// Qwen3 and Qwen3-MoE (`model_type = "qwen3"` / `"qwen3_moe"`).
     Qwen3,
@@ -71,6 +72,7 @@ impl NativeArch {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct NativeRuntimeInfo {
     pub arch: NativeArch,
     pub num_layers: usize,
@@ -86,6 +88,7 @@ pub struct NativeRuntimeInfo {
 
 /// Which implementation decodes a checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Engine {
     /// The architecture's own engine in `pmetal-runtime`.
     Native,
@@ -95,6 +98,7 @@ pub enum Engine {
 
 /// The engine a checkpoint runs on, and why, for the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EngineChoice {
     pub engine: Engine,
     pub reason: String,
@@ -599,6 +603,7 @@ pub struct NativeGenerationOutput {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct BenchmarkTrialMetrics {
     pub prompt_tps: f64,
     pub generation_tps: f64,

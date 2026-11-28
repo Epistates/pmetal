@@ -405,6 +405,17 @@ impl JobHub {
                 Some(*exit_code),
             ),
             ProcessStatus::Stopped => (State::Stopped, None, None),
+            // A state a newer pmetal adds: still going, or an end this app
+            // shows as a failure that names it, so updating is the fix.
+            other if other.is_active() => (State::Running, None, None),
+            other => (
+                State::Failed,
+                Some(format!(
+                    "The job ended with a status this version of pmetal doesn't recognise ({}).",
+                    other.state()
+                )),
+                None,
+            ),
         };
         let m = &summary.metrics;
         let best_loss = meta.best_loss.or_else(|| {
@@ -582,7 +593,7 @@ impl JobHub {
         dirty: &mut HashSet<JobId>,
         lines: &mut HashMap<JobId, Vec<OutputLine>>,
     ) {
-        let Event { job, kind } = event;
+        let Event { job, kind, .. } = event;
         match kind {
             EventKind::Started => {
                 self.send_now(&job, sink);
@@ -598,7 +609,6 @@ impl JobHub {
                 }
                 lines.entry(job).or_default().push(OutputLine::of(&line));
             }
-            EventKind::Delta(_) => {}
             EventKind::Job(event) => {
                 if let JobEvent::Metric {
                     payload: MetricPayload::Step(step),
@@ -627,6 +637,8 @@ impl JobHub {
                 dirty.remove(&job);
                 self.send_now(&job, sink);
             }
+            // Streamed text, and any event the app does not show.
+            _ => {}
         }
     }
 

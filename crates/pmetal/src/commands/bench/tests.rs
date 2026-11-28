@@ -2,11 +2,10 @@ use super::*;
 use tempfile::NamedTempFile;
 
 fn step(ms: f64, tokens: usize) -> StepMetrics {
-    StepMetrics {
-        total_ms: ms,
-        tokens,
-        ..Default::default()
-    }
+    let mut metrics = StepMetrics::default();
+    metrics.total_ms = ms;
+    metrics.tokens = tokens;
+    metrics
 }
 
 #[test]

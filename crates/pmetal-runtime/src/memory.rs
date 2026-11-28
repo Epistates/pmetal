@@ -18,6 +18,7 @@ static SYSTEM_MEMORY_BYTES: OnceLock<Option<u64>> = OnceLock::new();
 
 /// Memory statistics.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct MemoryStats {
     /// Total memory in bytes.
     pub total_bytes: u64,

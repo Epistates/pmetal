@@ -572,7 +572,7 @@ pub fn patch_config_dtype(dst_dir: &Path, dtype: safetensors::Dtype) -> Result<(
             map.insert("dtype".to_string(), label.clone());
         }
         map.insert("torch_dtype".to_string(), label);
-        let pretty = serde_json::to_string_pretty(&value)?;
+        let pretty = serde_json::to_string_pretty(&value).map_err(MergeError::json)?;
         write_atomic(&path, pretty.as_bytes())?;
     }
     Ok(())
@@ -833,7 +833,7 @@ impl TensorWriter {
                 }),
             );
         }
-        let mut header_bytes = serde_json::to_vec(&header)?;
+        let mut header_bytes = serde_json::to_vec(&header).map_err(MergeError::json)?;
         let fits = 8 + header_bytes.len() as u64 <= HEADER_RESERVE;
         if fits {
             header_bytes.resize((HEADER_RESERVE - 8) as usize, b' ');

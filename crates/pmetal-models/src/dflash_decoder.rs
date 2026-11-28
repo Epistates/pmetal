@@ -385,6 +385,7 @@ impl Default for DFlashConfig {
 
 /// End-of-run metrics for one [`DFlashDecoder::generate`] call.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct DFlashMetrics {
     /// Accepted-token counts per speculative step. One entry per iteration.
     pub acceptance_lengths: Vec<usize>,
@@ -419,6 +420,7 @@ impl DFlashMetrics {
 
 /// Result of a [`DFlashDecoder::generate`] call.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DFlashOutput {
     /// Token ids, including the prompt. A stop token ends the generation and
     /// is not part of the output.

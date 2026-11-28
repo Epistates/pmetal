@@ -54,6 +54,7 @@ impl Default for DiLoCoConfig {
 
 /// What a synchronisation reports.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct SyncStats {
     /// Global L2 norm of the averaged pseudo-gradient.
     pub pseudo_gradient_norm: f64,

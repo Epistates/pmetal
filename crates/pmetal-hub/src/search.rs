@@ -23,6 +23,7 @@ use crate::tensors::dtype_bits;
 
 /// A search result from HuggingFace Hub.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HfSearchResult {
     /// Model ID (e.g., "Qwen/Qwen3-0.6B").
     pub model_id: String,
@@ -356,6 +357,7 @@ fn license_from_tags(tags: &[String]) -> Option<String> {
 
 /// A dataset search result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct DatasetSearchResult {
     /// The repository id, `owner/name` or a bare name.
     pub dataset_id: String,
@@ -455,6 +457,7 @@ pub(crate) fn parse_dataset_results(body: &[u8]) -> Result<Vec<DatasetSearchResu
 
 /// Detailed model metadata fetched from HuggingFace Hub.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HfModelMeta {
     /// Model ID.
     pub model_id: String,
@@ -639,6 +642,7 @@ pub async fn list_gguf_variants(model_id: &str, options: &HubOptions) -> Result<
 /// A model's README: the front matter the Hub reads (license, languages,
 /// base model, ...) and the text after it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ModelCard {
     /// The YAML front matter as JSON (`null` when there is none).
     pub front_matter: Value,

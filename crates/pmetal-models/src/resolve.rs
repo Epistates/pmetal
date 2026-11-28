@@ -25,6 +25,7 @@ use pmetal_runtime::compat::Exception;
 /// families that are. A family pmetal knows it declines carries its name and
 /// the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UnsupportedModel {
     /// The canonical `model_type` the config states; empty when it states none.
     pub model_type: String,

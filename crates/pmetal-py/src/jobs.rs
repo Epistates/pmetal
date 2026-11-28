@@ -119,11 +119,13 @@ impl Core {
 async fn collect(core: Arc<Core>, mut events: tokio::sync::broadcast::Receiver<Event>) {
     loop {
         match events.recv().await {
-            Ok(Event { job, kind }) if job == core.id => match kind {
+            Ok(Event { job, kind, .. }) if job == core.id => match kind {
                 EventKind::Delta(text) => core.push_stdout(&text),
                 EventKind::Job(event) => core.job_event(&event),
                 EventKind::Exited(_) => break,
-                EventKind::Started | EventKind::Output(_) => {}
+                // Its start and its output lines, and any event a Python job
+                // does not report.
+                _ => {}
             },
             Ok(_) => {}
             // Deltas were lost: the whole standard output is no longer in hand.
@@ -150,16 +152,15 @@ pub struct PyJob {
     core: Arc<Core>,
 }
 
+/// The state's name, which is the supervisor's own so a state it adds reaches
+/// Python by name, and the exit code and error a finished job has.
 fn status_parts(status: &ProcessStatus) -> (&'static str, Option<i32>, Option<String>) {
-    match status {
-        ProcessStatus::Running => ("running", None, None),
-        ProcessStatus::Stopping => ("stopping", None, None),
-        ProcessStatus::Completed { exit_code } => ("completed", Some(*exit_code), None),
-        ProcessStatus::Failed { exit_code, error } => {
-            ("failed", Some(*exit_code), Some(error.clone()))
-        }
-        ProcessStatus::Stopped => ("stopped", None, None),
-    }
+    let (exit_code, error) = match status {
+        ProcessStatus::Completed { exit_code } => (Some(*exit_code), None),
+        ProcessStatus::Failed { exit_code, error } => (Some(*exit_code), Some(error.clone())),
+        _ => (None, None),
+    };
+    (status.state(), exit_code, error)
 }
 
 #[pymethods]

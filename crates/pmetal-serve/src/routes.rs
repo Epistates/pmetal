@@ -35,6 +35,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// - Latency sums: microseconds (integer) for precision without f64 atomics.
 /// - Token counts: plain integers.
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct ServingMetrics {
     /// Total completed requests.
     pub total_requests: AtomicU64,

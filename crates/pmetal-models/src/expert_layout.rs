@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 /// Quantization bit width for packed experts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum PackedBits {
     /// 4-bit affine quantization (8 values per uint32).
     Four,
@@ -50,6 +51,7 @@ impl PackedBits {
 
 /// A single component (weight/scales/biases) within an expert.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ExpertComponent {
     /// Byte offset from start of expert record.
     pub offset: usize,
@@ -61,6 +63,7 @@ pub struct ExpertComponent {
 
 /// Layout of a single expert's projections within the packed file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ExpertRecord {
     /// Gate projection packed weights.
     pub gate_weight: ExpertComponent,
@@ -143,6 +146,7 @@ impl ExpertRecord {
 
 /// Full layout metadata for a packed expert directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ExpertPackLayout {
     /// Model name or identifier.
     pub model_name: String,

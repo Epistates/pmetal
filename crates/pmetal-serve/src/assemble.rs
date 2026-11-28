@@ -46,6 +46,7 @@ pub struct AssemblerConfig {
 
 /// A step of a reply.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum Piece {
     Reasoning(String),
     /// Answer text, with the logprobs of the tokens behind it.
@@ -58,6 +59,7 @@ pub enum Piece {
 
 /// How a choice ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Finish {
     /// `stop`, `length` or `tool_calls`.
     pub reason: &'static str,
@@ -273,6 +275,7 @@ impl Assembler {
 
 /// Why a choice failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Failure {
     /// The request ran past the server's time limit (seconds).
     Timeout(u64),
@@ -282,6 +285,7 @@ pub enum Failure {
 
 /// How a finished choice is accounted.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ChoiceDone {
     pub finish: Finish,
     /// The engine's timing for the request, when it reported any.
@@ -289,6 +293,7 @@ pub struct ChoiceDone {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ChoiceEvent {
     Piece(Piece),
     /// The prompt's own log-probabilities, ahead of every piece, when the

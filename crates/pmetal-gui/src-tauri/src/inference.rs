@@ -419,8 +419,15 @@ async fn follow(
                 error
             });
         }
-        ProcessStatus::Running | ProcessStatus::Stopping => {
-            return Err("The chat did not end.".to_string());
+        // Running or stopping, or a state the supervisor adds that has not
+        // ended the job either.
+        other if other.is_active() => return Err("The chat did not end.".to_string()),
+        // An end a newer pmetal adds: said, not taken for an answer.
+        other => {
+            return Err(format!(
+                "The chat ended with a status this version of pmetal doesn't recognise ({}).",
+                other.state()
+            ));
         }
     };
     let (thinking, answer) = split_reasoning(&text);

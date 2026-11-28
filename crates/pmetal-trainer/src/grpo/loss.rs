@@ -7,6 +7,7 @@ use super::{GrpoError, GrpoResult};
 
 /// The parts of one GRPO loss evaluation.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct GrpoLoss {
     /// Policy loss plus `beta` times the KL to the reference: what the
     /// optimizer minimizes.

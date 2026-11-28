@@ -48,6 +48,7 @@ use std::path::Path;
 
 /// Error type for Modelfile operations.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ModelfileError {
     /// FROM instruction is required.
     #[error("FROM instruction is required - specify a base model")]
@@ -75,6 +76,7 @@ pub enum ModelfileError {
 
 /// Known Ollama parameters with their defaults.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Parameter {
     /// Controls randomness (0.0 - 2.0, default: 0.8)
     Temperature(f32),
@@ -477,6 +479,7 @@ fn line_value(what: &str, value: &str) -> Result<String, ModelfileError> {
 /// `FROM` is `model`, a `MESSAGE` carries `role: content`, and a `PARAMETER` is
 /// named by the parameter.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ModelfileCommand {
     /// Lowercased instruction (`model`, `template`, `system`, `adapter`,
     /// `license`, `message`, ...) or the parameter's name.

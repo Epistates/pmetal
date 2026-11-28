@@ -58,6 +58,7 @@ pub enum PreferenceLoss {
 }
 
 /// The loss over a batch and the per-pair implicit rewards behind it.
+#[non_exhaustive]
 pub struct PairLoss {
     /// Mean loss over the batch (scalar).
     pub loss: Array,

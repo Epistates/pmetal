@@ -56,6 +56,7 @@ pub struct LogitCache {
 
 /// Metadata for the logit cache.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CacheMetadata {
     /// Number of cached sequences.
     pub num_sequences: usize,
@@ -107,7 +108,7 @@ impl LogitCache {
         let metadata_path = cache_dir.join("metadata.json");
         let metadata = if metadata_path.exists() {
             let file = File::open(&metadata_path)?;
-            serde_json::from_reader(file)?
+            serde_json::from_reader(file).map_err(DistillError::json)?
         } else {
             CacheMetadata {
                 compression: compression_name(&compression).to_string(),
@@ -137,7 +138,7 @@ impl LogitCache {
         }
 
         let file = File::open(&metadata_path)?;
-        let metadata: CacheMetadata = serde_json::from_reader(file)?;
+        let metadata: CacheMetadata = serde_json::from_reader(file).map_err(DistillError::json)?;
 
         let compression = match metadata.compression.as_str() {
             "none" => CompressionMethod::None,
@@ -190,7 +191,9 @@ impl LogitCache {
         let staging = path.with_extension("bin.tmp");
         {
             let mut writer = BufWriter::new(File::create(&staging)?);
-            writer.write_all(&bitcode::serialize(&compressed)?)?;
+            let encoded =
+                bitcode::serialize(&compressed).map_err(|e| DistillError::Bitcode(Box::new(e)))?;
+            writer.write_all(&encoded)?;
             writer.flush()?;
         }
         std::fs::rename(&staging, &path)?;
@@ -213,7 +216,8 @@ impl LogitCache {
         let mut reader = BufReader::new(File::open(self.sequence_path(sequence_id))?);
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes)?;
-        let compressed: CompressedLogits = bitcode::deserialize(&bytes)?;
+        let compressed: CompressedLogits =
+            bitcode::deserialize(&bytes).map_err(|e| DistillError::Bitcode(Box::new(e)))?;
         compressed.validate()?;
         Ok(compressed)
     }
@@ -308,7 +312,7 @@ impl LogitCache {
             .join(format!("metadata.{}.json.tmp", std::process::id()));
         let write_result = (|| -> Result<()> {
             let mut file = File::create(&tmp_path)?;
-            serde_json::to_writer_pretty(&mut file, &self.metadata)?;
+            serde_json::to_writer_pretty(&mut file, &self.metadata).map_err(DistillError::json)?;
             file.sync_all()?;
             std::fs::rename(&tmp_path, &metadata_path)?;
             Ok(())
@@ -579,6 +583,7 @@ impl SparseTargets {
 /// Variants are serialized by position: new ones go at the end, and the old
 /// ones stay readable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum CompressedLogits {
     /// Full logits (no compression).
     Full {

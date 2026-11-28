@@ -460,13 +460,11 @@ mod tests {
 
     #[test]
     fn charts_belong_to_the_job_the_monitor_follows() {
-        let step = pmetal_core::StepMetrics {
-            step: 1,
-            loss: 2.0,
-            total_ms: 100.0,
-            gpu_fwd_bwd_ms: 80.0,
-            ..Default::default()
-        };
+        let mut step = pmetal_core::StepMetrics::default();
+        step.step = 1;
+        step.loss = 2.0;
+        step.total_ms = 100.0;
+        step.gpu_fwd_bwd_ms = 80.0;
         let steps = [step];
         let loss = [(1.0, 2.0)];
         let telemetry = Telemetry {

@@ -32,6 +32,7 @@ pub struct ActivationMessage {
 /// Data type tag for wire format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
+#[non_exhaustive]
 pub enum DtypeTag {
     Float16 = 0,
     Float32 = 1,

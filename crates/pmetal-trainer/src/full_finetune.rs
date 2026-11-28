@@ -40,6 +40,7 @@ pub struct FullFineTuneConfig {
 
 /// Why a full fine-tune cannot run or cannot be saved.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum FullFineTuneError {
     /// The run would not fit the device.
     #[error("{0}")]
@@ -108,6 +109,7 @@ pub struct MemoryRequest {
 
 /// The memory a full fine-tune needs, by part, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct MemoryEstimate {
     /// The weights.
     pub weights: u64,

@@ -69,6 +69,7 @@ impl std::fmt::Debug for UploadOptions {
 
 /// Where an upload landed.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct UploadReport {
     /// URL of the repository.
     pub repo_url: String,

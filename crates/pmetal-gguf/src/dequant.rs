@@ -36,6 +36,7 @@ use crate::k_quants as kq;
 
 /// Error type for dequantization.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum DequantError {
     /// Unsupported quantization type.
     #[error("Unsupported quantization type: {0:?}")]

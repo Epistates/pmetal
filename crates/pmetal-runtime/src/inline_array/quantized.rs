@@ -13,6 +13,7 @@ use super::ffi::*;
 
 /// Quantized matmul/quantize mode understood by MLX.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum QuantizedMode {
     Affine = 0,
     Mxfp8 = 1,

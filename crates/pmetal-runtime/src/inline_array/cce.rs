@@ -28,6 +28,7 @@ pub struct FusedCceParams {
 
 /// Each token's logsumexp over the vocabulary and its target logit.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct FusedCceOutput {
     /// `[tokens]`, f32.
     pub lse: InlineArray,
@@ -116,6 +117,7 @@ pub fn cut_cross_entropy_fused(
 /// What a cross-entropy needs of each row of a `[tokens, vocab]` logit
 /// matrix, all `[tokens]` f32.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct LogitRowStats {
     /// The row's logsumexp.
     pub lse: InlineArray,

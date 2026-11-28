@@ -206,6 +206,7 @@ impl TrainState {
 
 /// Training state metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CheckpointMetadata {
     /// Current training step.
     pub step: usize,

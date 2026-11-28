@@ -49,6 +49,7 @@ pub const MAX_ENTRIES: i32 = 100_000;
 
 /// Importance Matrix data.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct IMatrix {
     /// Map of tensor name to importance data.
     /// The data represents the accumulated squared activations (Hessian approximation).

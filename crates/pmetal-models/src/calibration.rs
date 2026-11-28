@@ -36,6 +36,7 @@ use crate::weight_format::WeightLoader;
 
 /// What a calibration run measured.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ImatrixRun {
     /// The measured matrices, by GGUF tensor name.
     pub imatrix: IMatrix,

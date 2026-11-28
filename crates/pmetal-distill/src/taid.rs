@@ -67,6 +67,7 @@ use pmetal_runtime::training::CrossEntropy;
 
 /// Error type for TAID operations.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum TaidError {
     /// MLX computation error.
     #[error("MLX error: {0}")]
@@ -339,6 +340,7 @@ impl TaidDistiller {
 
 /// Output from TAID loss computation.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct TaidLossOutput {
     /// Total combined loss.
     pub total: Array,

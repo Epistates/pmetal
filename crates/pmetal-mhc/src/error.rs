@@ -4,6 +4,7 @@ use crate::config::MhcConfigError;
 
 /// Everything the fallible parts of the crate can report.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum MhcError {
     /// The configuration is invalid.
     #[error(transparent)]

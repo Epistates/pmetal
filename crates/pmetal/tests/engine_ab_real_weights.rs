@@ -317,6 +317,7 @@ fn the_engine_selection_picks_the_faster_engine_on_a_real_model() {
     let chosen_over_other = match choice.engine {
         Engine::Native => ratio,
         Engine::Shared => 1.0 / ratio,
+        other => panic!("{other:?} is not one of the two engines this test times"),
     };
     assert!(
         chosen_over_other >= 0.9,

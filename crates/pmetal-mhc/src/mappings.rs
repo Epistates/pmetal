@@ -271,6 +271,7 @@ pub fn apply_post_res_mapping(
 
 /// Gradients of [`apply_post_res_mapping`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct PostResGrads {
     /// With respect to the residual stream through `H^res`. `[batch, n, C]`
     pub grad_x: Array3<f32>,

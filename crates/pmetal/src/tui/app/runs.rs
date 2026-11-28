@@ -173,7 +173,7 @@ impl App {
     // ── Job events ──────────────────────────────────────────────────────
 
     pub(crate) fn on_job_event(&mut self, event: pmetal_supervisor::Event) {
-        let pmetal_supervisor::Event { job, kind } = event;
+        let pmetal_supervisor::Event { job, kind, .. } = event;
         let Some(owner) = self.hub.as_ref().and_then(|hub| hub.owner(&job)).cloned() else {
             return;
         };
@@ -295,7 +295,8 @@ impl App {
                 self.modal_stack
                     .push(Modal::error("Job Failed", error.clone()));
             }
-            ProcessStatus::Stopped | ProcessStatus::Running | ProcessStatus::Stopping => {}
+            // Stopped, or any other end: nothing to announce.
+            _ => {}
         }
     }
 

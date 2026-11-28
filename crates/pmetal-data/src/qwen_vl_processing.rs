@@ -51,6 +51,7 @@ pub const VISION_END: &str = "<|vision_end|>";
 
 /// Why preprocessing failed.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum MediaError {
     /// The input is unusable; the message is the caller's to read.
     #[error("{0}")]

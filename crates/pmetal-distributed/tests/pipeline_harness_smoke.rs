@@ -54,16 +54,9 @@ async fn run_worker() {
     // Per-rank fabric-ranked address list; only one entry each since we're
     // on loopback. The harness binds 0.0.0.0:port internally.
     let peer_addrs = vec![vec![addr_0], vec![addr_1]];
-    let profiles = vec![
-        NodeProfile {
-            available_ram: 1 << 30,
-            ..NodeProfile::default()
-        },
-        NodeProfile {
-            available_ram: 1 << 30,
-            ..NodeProfile::default()
-        },
-    ];
+    let mut profile = NodeProfile::default();
+    profile.available_ram = 1 << 30;
+    let profiles = vec![profile.clone(), profile];
 
     let cfg = PipelineHarnessConfig {
         num_layers: NUM_LAYERS,

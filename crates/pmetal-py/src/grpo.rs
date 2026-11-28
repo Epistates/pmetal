@@ -319,7 +319,7 @@ impl PyGrpoTrainer {
         if let Some(err) = state.take_error() {
             return Err(err);
         }
-        let GrpoJobResult { steps, stopped } = outcome.map_err(anyhow_to_pyerr)?;
+        let GrpoJobResult { steps, stopped, .. } = outcome.map_err(anyhow_to_pyerr)?;
         Ok(PyGrpoResult {
             total_steps: steps,
             stopped,

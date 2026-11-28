@@ -250,26 +250,25 @@ mod tests {
         );
 
         let steps: Vec<StepMetrics> = (1..=3)
-            .map(|n| StepMetrics {
-                step: n,
-                epoch: 1,
-                total_epochs: 3,
-                total_steps: 30,
-                loss: 3.0 / n as f64,
-                lr: 2e-4,
-                tok_sec: 1500.0 + n as f64,
-                total_ms: 90.0,
-                gpu_fwd_bwd_ms: 70.0,
-                optimizer_ms: 12.0,
-                grad_norm: Some(0.5),
-                ..StepMetrics::default()
+            .map(|n| {
+                let mut step = StepMetrics::default();
+                step.step = n;
+                step.epoch = 1;
+                step.total_epochs = 3;
+                step.total_steps = 30;
+                step.loss = 3.0 / n as f64;
+                step.lr = 2e-4;
+                step.tok_sec = 1500.0 + n as f64;
+                step.total_ms = 90.0;
+                step.gpu_fwd_bwd_ms = 70.0;
+                step.optimizer_ms = 12.0;
+                step.grad_norm = Some(0.5);
+                step
             })
             .collect();
-        let eval = EvalMetrics {
-            loss: 1.25,
-            perplexity: 3.49,
-            ..EvalMetrics::default()
-        };
+        let mut eval = EvalMetrics::default();
+        eval.loss = 1.25;
+        eval.perplexity = 3.49;
         for writer in [&mut flat as &mut dyn TrainingCallback, &mut events] {
             writer.on_train_start();
             for step in &steps {

@@ -27,6 +27,7 @@ pub const DEFAULT_LOCAL_CHANNEL_CAPACITY: usize = 8;
 
 /// Per-die hardware slice used for local execution planning.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UltraFusionDieProfile {
     /// Logical die identifier within the local machine.
     pub die_id: usize,
@@ -55,6 +56,7 @@ pub struct UltraFusionExecutionConfig {
 
 /// Planned local execution stage.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UltraFusionStagePlan {
     /// Local stage rank.
     pub rank: usize,
@@ -76,6 +78,7 @@ pub struct UltraFusionStagePlan {
 
 /// Complete local UltraFusion plan for one model shape.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct UltraFusionPlan {
     /// Total decoder layer count this plan covers.
     pub num_layers: usize,

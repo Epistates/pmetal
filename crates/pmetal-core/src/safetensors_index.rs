@@ -49,6 +49,7 @@ pub fn dtype_bits(dtype: &str) -> Option<u64> {
 
 /// Why an index could not be read or written.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum IndexError {
     /// The file could not be read, or written.
     #[error("{}: {source}", path.display())]
@@ -58,9 +59,10 @@ pub enum IndexError {
         /// The underlying error.
         source: std::io::Error,
     },
-    /// The text is not JSON.
+    /// The text is not JSON. The parser's error is the error's `source()`;
+    /// its type is not part of this API.
     #[error("weight index is not valid JSON: {0}")]
-    Json(#[from] serde_json::Error),
+    Json(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The JSON is not an index: no `weight_map` object, or an entry that is
     /// not a tensor name and a shard file name.
     #[error("{0}")]
@@ -100,7 +102,8 @@ impl ShardIndex {
     /// directory. An index with an empty `weight_map` parses; check
     /// [`shards`](Self::shards) if a caller needs at least one.
     pub fn parse(json: &[u8]) -> Result<Self, IndexError> {
-        let value: serde_json::Value = serde_json::from_slice(json)?;
+        let value: serde_json::Value =
+            serde_json::from_slice(json).map_err(|e| IndexError::Json(Box::new(e)))?;
         let map = value
             .get("weight_map")
             .and_then(|m| m.as_object())
@@ -239,6 +242,17 @@ mod tests {
             );
             assert!(err.to_string().contains("outside"), "{err}");
         }
+    }
+
+    #[test]
+    fn a_json_failure_is_the_source() {
+        let err = ShardIndex::parse(b"not json").unwrap_err();
+        let source = std::error::Error::source(&err).expect("the parser's error is the source");
+        assert!(source.downcast_ref::<serde_json::Error>().is_some());
+        assert_eq!(
+            err.to_string(),
+            format!("weight index is not valid JSON: {source}")
+        );
     }
 
     #[test]

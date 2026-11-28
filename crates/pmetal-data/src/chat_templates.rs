@@ -14,6 +14,7 @@ use std::ops::Range;
 /// The messages name the setting or the template at fault and are shown to
 /// the caller as written (an API client sees them in a 400 response).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum ChatTemplateError {
     /// The template keyword arguments are not valid, are reserved, or are
     /// not supported by this template.
@@ -412,6 +413,7 @@ pub fn documented_reasoning_effort_levels(
 
 /// Known chat template types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ChatTemplateType {
     /// ChatML format: <|im_start|>role\ncontent<|im_end|>
     ChatMl,
@@ -499,6 +501,7 @@ impl ChatTemplateType {
 /// A conversation rendered by a chat template, with where the model's own
 /// output sits in it.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct FormattedChat {
     /// The full formatted text.
     pub text: String,

@@ -42,6 +42,7 @@ use crate::logprob_utils::{compute_log_probs, compute_log_probs_with_avg};
 
 /// Error from preference training.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum PreferenceError {
     /// MLX error.
     #[error("MLX error: {0}")]
@@ -109,6 +110,7 @@ impl PreferencePair {
 
 /// Metrics of one optimizer step, averaged over its micro-batches.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct PreferenceStepMetrics {
     /// Optimizer step, from 1.
     pub step: usize,
@@ -543,23 +545,22 @@ where
             };
 
             let elapsed = started.elapsed().as_secs_f64();
-            let step_metrics = StepMetrics {
-                step,
-                epoch,
-                total_epochs: epochs,
-                total_steps,
-                loss: metrics.loss as f64,
-                lr: lr as f64,
-                tok_sec: if elapsed > 0.0 {
-                    tokens as f64 / elapsed
-                } else {
-                    0.0
-                },
-                total_ms: elapsed * 1000.0,
-                tokens,
-                grad_norm: (config.max_grad_norm > 0.0).then_some(metrics.grad_norm as f64),
-                ..Default::default()
+            let mut step_metrics = StepMetrics::default();
+            step_metrics.step = step;
+            step_metrics.epoch = epoch;
+            step_metrics.total_epochs = epochs;
+            step_metrics.total_steps = total_steps;
+            step_metrics.loss = metrics.loss as f64;
+            step_metrics.lr = lr as f64;
+            step_metrics.tok_sec = if elapsed > 0.0 {
+                tokens as f64 / elapsed
+            } else {
+                0.0
             };
+            step_metrics.total_ms = elapsed * 1000.0;
+            step_metrics.tokens = tokens;
+            step_metrics.grad_norm =
+                (config.max_grad_norm > 0.0).then_some(metrics.grad_norm as f64);
             for cb in callbacks.iter_mut() {
                 cb.on_step_end_with_metrics(&step_metrics);
             }
@@ -593,12 +594,9 @@ where
         }
     }
 
-    let eval = EvalMetrics {
-        loss: history.last().map(|m| m.loss as f64).unwrap_or(0.0),
-        perplexity: 0.0,
-        accuracy: history.last().and_then(|m| m.accuracy.map(f64::from)),
-        custom: std::collections::HashMap::new(),
-    };
+    let mut eval = EvalMetrics::default();
+    eval.loss = history.last().map(|m| m.loss as f64).unwrap_or(0.0);
+    eval.accuracy = history.last().and_then(|m| m.accuracy.map(f64::from));
     for cb in callbacks.iter_mut() {
         cb.on_epoch_end(last_epoch, &eval);
         cb.on_train_end();

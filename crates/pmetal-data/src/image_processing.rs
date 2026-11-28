@@ -322,6 +322,7 @@ impl Default for MllamaImageProcessorConfig {
 
 /// Preprocessed images in the layout `MllamaVisionModel::forward` consumes.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct MllamaImageBatch {
     /// `[B, max_num_images, max_image_tiles, 3, tile, tile]`. Unused image and
     /// tile slots are zero.
@@ -713,6 +714,7 @@ impl Default for Gemma4ImageProcessorConfig {
 
 /// Preprocessed images in the layout `Gemma4VisionModel::forward` consumes.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Gemma4ImageBatch {
     /// `[B, max_patches, 3 · patch_size²]`. Within a patch the layout is
     /// row-major with the channel innermost (`(row, col, channel)`), and rows

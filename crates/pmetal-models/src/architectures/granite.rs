@@ -38,6 +38,7 @@ use crate::{impl_attention_module, impl_decoder_layer, impl_model_config};
 
 /// Which Granite family a config describes, from its `model_type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GraniteFamily {
     /// `granite`: attention + SwiGLU `mlp`.
     Dense,

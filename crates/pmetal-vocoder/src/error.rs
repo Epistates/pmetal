@@ -8,6 +8,7 @@ pub type Result<T> = std::result::Result<T, VocoderError>;
 
 /// Error type for vocoder operations.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum VocoderError {
     /// MLX operation error.
     #[error("MLX error: {0}")]

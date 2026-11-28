@@ -177,6 +177,7 @@ impl QLoraConfig {
 
 /// What [`quantize_base`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PackedBase {
     /// Projections now packed.
     pub packed: usize,

@@ -120,6 +120,7 @@ impl AccurateMergeConfig {
 
 /// Statistics returned after a successful merge.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct LoraMergeStats {
     /// Number of tensors merged (base + LoRA delta).
     pub tensors_merged: usize,
@@ -494,7 +495,7 @@ fn build_header(
     if let Some(meta) = metadata {
         header.insert(
             "__metadata__".to_string(),
-            serde_json::to_value(meta).map_err(MergeError::Serde)?,
+            serde_json::to_value(meta).map_err(MergeError::json)?,
         );
     }
 
@@ -512,7 +513,7 @@ fn build_header(
         offset += byte_size;
     }
 
-    serde_json::to_vec(&header).map_err(MergeError::Serde)
+    serde_json::to_vec(&header).map_err(MergeError::json)
 }
 
 // ---------------------------------------------------------------------------

@@ -241,6 +241,7 @@ impl RadixNode {
 
 /// The result of a prefix-cache lookup.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct PrefixHit {
     /// Leading tokens of the request the restored cache already covers.
     pub prefix_len: usize,

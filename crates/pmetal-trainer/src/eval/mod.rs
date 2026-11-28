@@ -51,6 +51,7 @@ use serde_json::Value;
 
 /// Why an evaluation could not run.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum EvalError {
     /// The task's data is missing, unreadable or not the task's layout.
     #[error("{0}")]
@@ -178,6 +179,7 @@ impl Default for TaskOptions {
 
 /// The score of one subject of a task.
 #[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
 pub struct GroupReport {
     /// Items scored.
     pub samples: usize,
@@ -187,6 +189,7 @@ pub struct GroupReport {
 
 /// What a task run measured.
 #[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
 pub struct TaskReport {
     /// The task.
     pub task: String,

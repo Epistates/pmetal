@@ -16,6 +16,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ServeError {
     #[error("model error: {0}")]
     Model(#[from] pmetal_runtime::compat::Exception),
@@ -228,6 +229,7 @@ impl ServeError {
 
 /// An error as the wire carries it.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ErrorInfo {
     pub status: StatusCode,
     /// OpenAI's `error.type`.

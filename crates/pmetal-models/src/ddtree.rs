@@ -80,6 +80,7 @@ impl Eq for HeapEntry {}
 /// The arrays are in DFS-ish order (prioritised by cumulative log-prob)
 /// with index 0 being the FIRST non-root node — the root itself is
 /// implicit and carries the seed token.
+#[non_exhaustive]
 pub struct TreeBuildResult {
     /// Per-node token ids, length = N (= `1 + tree_budget` - 1 minus
     /// unused slots). Index 0 is the first non-root node.

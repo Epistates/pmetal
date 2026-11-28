@@ -6,6 +6,7 @@ use thiserror::Error;
 
 /// Errors that can occur during distributed operations.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum DistributedError {
     // === IO & Network Errors ===
     #[error("IO error: {0}")]
@@ -123,8 +124,10 @@ pub enum DistributedError {
     PortInUse(u16),
 
     // === Serialization Errors ===
+    /// A message that could not be encoded or decoded. The encoder's error is
+    /// the error's `source()`; its type is not part of this API.
     #[error("Serialization error: {0}")]
-    Serialization(#[from] bitcode::Error),
+    Serialization(#[source] Box<dyn std::error::Error + Send + Sync>),
 
     // === Shutdown Errors ===
     #[error("Shutdown in progress")]
@@ -182,3 +185,22 @@ impl DistributedError {
 
 /// Result type alias for distributed operations.
 pub type DistributedResult<T> = Result<T, DistributedError>;
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+
+    use super::DistributedError;
+
+    #[test]
+    fn an_encoding_failure_is_the_source() {
+        let Err(cause) = bitcode::deserialize::<u64>(b"") else {
+            panic!("no bytes decoded as a number");
+        };
+        let message = cause.to_string();
+        let error = DistributedError::Serialization(Box::new(cause));
+        let source = error.source().expect("the decoder's error is the source");
+        assert!(source.downcast_ref::<bitcode::Error>().is_some());
+        assert_eq!(error.to_string(), format!("Serialization error: {message}"));
+    }
+}

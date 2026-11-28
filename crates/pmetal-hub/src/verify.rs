@@ -13,6 +13,7 @@ use crate::tensors::{SafetensorsSummary, summarize_safetensors};
 
 /// What [`verify_model_dir`] found.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ModelDirReport {
     /// The weight format present (`None` when there are no weights).
     pub format: Option<WeightFormat>,

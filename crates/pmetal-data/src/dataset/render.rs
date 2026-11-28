@@ -33,6 +33,7 @@ pub enum AssistantLoss {
 
 /// A sample rendered to text, before tokenization.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TextSample {
     /// The full text to tokenize.
     pub text: String,

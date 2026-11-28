@@ -542,18 +542,17 @@ mod tests {
     use super::*;
 
     fn step(n: usize, loss: f64) -> StepMetrics {
-        StepMetrics {
-            step: n,
-            total_steps: 100,
-            total_epochs: 2,
-            loss,
-            lr: 1e-4,
-            tok_sec: 1000.0 + n as f64,
-            total_ms: 200.0,
-            gpu_fwd_bwd_ms: 150.0,
-            optimizer_ms: 30.0,
-            ..StepMetrics::default()
-        }
+        let mut metrics = StepMetrics::default();
+        metrics.step = n;
+        metrics.total_steps = 100;
+        metrics.total_epochs = 2;
+        metrics.loss = loss;
+        metrics.lr = 1e-4;
+        metrics.tok_sec = 1000.0 + n as f64;
+        metrics.total_ms = 200.0;
+        metrics.gpu_fwd_bwd_ms = 150.0;
+        metrics.optimizer_ms = 30.0;
+        metrics
     }
 
     fn draw(tab: &DashboardTab, w: u16, h: u16) -> String {

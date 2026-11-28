@@ -242,6 +242,7 @@ impl CLIPEncoderLayer {
 
 /// What a CLIP text forward returns.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CLIPTextOutput {
     /// The sentence embedding, `[batch, embed_dim]`: the final-norm state at the
     /// end-of-text token (through `text_projection`, if the model has one).

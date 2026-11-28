@@ -7,6 +7,7 @@ use pmetal_runtime::compat::{Array, Exception};
 
 /// Error type for LoRA operations.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum LoraError {
     /// MLX error.
     #[error("MLX error: {0}")]

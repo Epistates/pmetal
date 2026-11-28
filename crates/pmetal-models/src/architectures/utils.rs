@@ -11,6 +11,7 @@ use pmetal_runtime::compat::{Array, Dtype, Exception, Param, nn, ops};
 /// weights by explicit key and report what they found here, so a partial load
 /// is visible instead of silently leaving random init in place.
 #[derive(Debug, Default, Clone)]
+#[non_exhaustive]
 pub struct LoadReport {
     /// Number of weights successfully assigned.
     pub loaded: usize,

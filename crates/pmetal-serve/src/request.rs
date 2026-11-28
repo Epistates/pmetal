@@ -44,6 +44,7 @@ pub struct SamplingRequest<'a> {
 /// Stop sequences, resolved: the ones that are a single token end generation
 /// before the token is taken, and all of them are matched in the text.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ResolvedStops {
     pub token_ids: Vec<u32>,
     pub sequences: Vec<String>,

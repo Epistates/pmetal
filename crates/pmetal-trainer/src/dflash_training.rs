@@ -77,6 +77,7 @@ pub fn dflash_position_weights(block_size: usize, decay: f32) -> Vec<f32> {
 
 /// Output of [`dflash_train_step`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DFlashTrainStepOutput {
     /// Position-weighted cross-entropy loss, mean over the blocks, shape `[]`.
     pub loss: Array,

@@ -8,6 +8,7 @@ pub type Result<T> = std::result::Result<T, MetalError>;
 
 /// Errors that can occur during Metal operations.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum MetalError {
     /// No Metal device found on the system.
     NoDevice,

@@ -181,6 +181,7 @@ pub struct CountTokensRequest {
 
 /// Anthropic `/v1/messages/count_tokens` response body.
 #[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
 pub struct CountTokensResponse {
     pub input_tokens: usize,
 }
@@ -364,6 +365,7 @@ fn conversation(
 /// Block inside an assistant response — `thinking`, `text` or `tool_use`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ResponseContentBlock {
     /// The model's reasoning, ahead of its answer. A local model's thinking
     /// is not signed, so `signature` is empty.
@@ -383,6 +385,7 @@ pub enum ResponseContentBlock {
 
 /// Token counts for an Anthropic response.
 #[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
 pub struct AnthropicUsage {
     pub input_tokens: usize,
     pub output_tokens: usize,
@@ -412,6 +415,7 @@ impl AnthropicUsage {
 
 /// Anthropic `/v1/messages` non-streaming response.
 #[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
 pub struct MessagesResponse {
     pub id: String,
     #[serde(rename = "type")]

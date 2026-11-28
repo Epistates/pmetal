@@ -535,29 +535,27 @@ mod tests {
     }
 
     fn spm_data(spm: &Value) -> GgufTokenizerData {
-        GgufTokenizerData {
-            model: "llama".into(),
-            tokens: strings(&spm["tokens"]),
-            scores: scores(&spm["scores"]),
-            token_types: types(&spm["token_types"]),
-            bos_id: Some(1),
-            eos_id: Some(2),
-            unk_id: Some(0),
-            add_space_prefix: Some(spm["add_space_prefix"].as_bool().unwrap()),
-            ..Default::default()
-        }
+        let mut data = GgufTokenizerData::default();
+        data.model = "llama".into();
+        data.tokens = strings(&spm["tokens"]);
+        data.scores = scores(&spm["scores"]);
+        data.token_types = types(&spm["token_types"]);
+        data.bos_id = Some(1);
+        data.eos_id = Some(2);
+        data.unk_id = Some(0);
+        data.add_space_prefix = Some(spm["add_space_prefix"].as_bool().unwrap());
+        data
     }
 
     fn tiny_bpe() -> GgufTokenizerData {
         let bpe = &fixture()["bpe"];
-        GgufTokenizerData {
-            model: "gpt2".into(),
-            pre: Some("llama-bpe".into()),
-            tokens: strings(&bpe["tokens"]),
-            token_types: types(&bpe["token_types"]),
-            merges: strings(&bpe["merges"]),
-            ..Default::default()
-        }
+        let mut data = GgufTokenizerData::default();
+        data.model = "gpt2".into();
+        data.pre = Some("llama-bpe".into());
+        data.tokens = strings(&bpe["tokens"]);
+        data.token_types = types(&bpe["token_types"]);
+        data.merges = strings(&bpe["merges"]);
+        data
     }
 
     /// Every `tokenizer.ggml.pre` name cuts text the way the format's own
@@ -570,10 +568,8 @@ mod tests {
         let cases = strings(&fixture["cases"]);
         let mut checked = 0;
         for (pre, expected) in fixture["bpe"]["ids"].as_object().unwrap() {
-            let data = GgufTokenizerData {
-                pre: Some(pre.clone()),
-                ..tiny_bpe()
-            };
+            let mut data = tiny_bpe();
+            data.pre = Some(pre.clone());
             let tokenizer = build_tokenizer(&data).unwrap_or_else(|e| panic!("{pre}: {e}"));
             for (text, want) in cases.iter().zip(expected.as_array().unwrap()) {
                 // Qwen's tokenizer composes combining marks first, which the
@@ -633,30 +629,24 @@ mod tests {
     #[test]
     fn every_pre_tokenizer_pattern_compiles() {
         for name in pre_table::NAMES {
-            let data = GgufTokenizerData {
-                pre: Some((*name).to_string()),
-                ..tiny_bpe()
-            };
+            let mut data = tiny_bpe();
+            data.pre = Some((*name).to_string());
             build_tokenizer(&data).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
     }
 
     #[test]
     fn an_unknown_pre_tokenizer_or_model_is_refused_not_guessed() {
-        let data = GgufTokenizerData {
-            pre: Some("a-new-model".into()),
-            ..tiny_bpe()
-        };
+        let mut data = tiny_bpe();
+        data.pre = Some("a-new-model".into());
         let e = build_tokenizer(&data).unwrap_err().to_string();
         assert!(
             e.contains("a-new-model") && e.contains("tokenizer.json"),
             "{e}"
         );
 
-        let data = GgufTokenizerData {
-            model: "bert".into(),
-            ..tiny_bpe()
-        };
+        let mut data = tiny_bpe();
+        data.model = "bert".into();
         let e = build_tokenizer(&data).unwrap_err().to_string();
         assert!(e.contains("bert"), "{e}");
         assert!(build_tokenizer(&GgufTokenizerData::default()).is_err());
@@ -689,14 +679,12 @@ mod tests {
             .unwrap() as u32;
         let eos = base.tokens.iter().position(|t| t == "<|im_end|>").unwrap() as u32;
         let with = |pre: &str, add_bos, add_eos| {
-            let data = GgufTokenizerData {
-                pre: Some(pre.into()),
-                bos_id: Some(bos),
-                eos_id: Some(eos),
-                add_bos,
-                add_eos,
-                ..tiny_bpe()
-            };
+            let mut data = tiny_bpe();
+            data.pre = Some(pre.into());
+            data.bos_id = Some(bos);
+            data.eos_id = Some(eos);
+            data.add_bos = add_bos;
+            data.add_eos = add_eos;
             encode(&build_tokenizer(&data).unwrap(), "hi", true)
         };
         let plain = with("qwen2", None, None);
@@ -713,10 +701,8 @@ mod tests {
     /// ids as the composed one.
     #[test]
     fn qwen_text_is_normalized_to_nfc() {
-        let data = GgufTokenizerData {
-            pre: Some("qwen35".into()),
-            ..tiny_bpe()
-        };
+        let mut data = tiny_bpe();
+        data.pre = Some("qwen35".into());
         let tokenizer = build_tokenizer(&data).unwrap();
         assert_eq!(
             encode(&tokenizer, "cafe\u{301}", false),

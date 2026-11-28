@@ -189,6 +189,7 @@ impl TrainingLoopConfig {
 
 /// Statistics for a single training step.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct StepStats {
     /// Step number.
     pub step: usize,
@@ -844,12 +845,11 @@ impl TrainingLoop {
             None
         };
 
-        Ok(EvalMetrics {
-            loss: avg_loss,
-            perplexity,
-            accuracy,
-            custom: std::collections::HashMap::new(),
-        })
+        let mut metrics = EvalMetrics::default();
+        metrics.loss = avg_loss;
+        metrics.perplexity = perplexity;
+        metrics.accuracy = accuracy;
+        Ok(metrics)
     }
 
     /// Compute token-level accuracy.

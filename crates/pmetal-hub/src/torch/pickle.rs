@@ -14,6 +14,7 @@ use std::rc::Rc;
 
 /// Element type of a tensor storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TorchDtype {
     /// 32-bit float.
     F32,

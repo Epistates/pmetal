@@ -19,6 +19,7 @@ const FOOTER: &str = "\n---\n";
 
 /// What a finished generation reports.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
 pub struct GenerationStats {
     /// Tokens generated.
     pub tokens: usize,

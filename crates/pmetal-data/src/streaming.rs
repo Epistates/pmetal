@@ -96,6 +96,7 @@ pub struct StreamConfig {
 
 /// Errors produced by the streaming reader.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum StreamError {
     /// No shard paths were provided.
     #[error("shard_paths must not be empty")]
@@ -151,6 +152,7 @@ pub enum StreamError {
 /// what a block-diagonal attention mask and per-document positions need to
 /// keep documents from attending to each other.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PackedRow {
     /// The row's tokens.
     pub tokens: Vec<u32>,
@@ -512,6 +514,7 @@ impl Iterator for StreamingShardReader {
 
 /// What [`tokenize_corpus`] wrote.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CorpusStats {
     /// Documents tokenized into shards.
     pub documents: u64,

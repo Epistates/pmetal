@@ -57,6 +57,7 @@ pub enum MediaSource {
 
 /// One image or video, decoded.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum DecodedMedia {
     Image(RgbImage),
     Video(VideoFrames),
@@ -65,6 +66,7 @@ pub enum DecodedMedia {
 /// A chat request split for a vision model: the messages as the chat template
 /// takes them, and the media in prompt order.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct ChatMedia {
     pub messages: Vec<Message>,
     pub media: Vec<MediaSource>,

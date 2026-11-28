@@ -85,6 +85,7 @@ pub struct MambaCacheEntry {
 /// arrays are ref-counted so cloning here does not copy data, but any future
 /// in-place update on the live cache leaves the snapshot unchanged.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct MambaSnapshot {
     /// Conv state as of the snapshot, shape `[B, kernel-1, conv_dim]`.
     pub conv_state: Option<Array>,

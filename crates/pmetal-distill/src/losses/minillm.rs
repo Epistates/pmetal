@@ -53,6 +53,7 @@ pub struct MiniLlmLoss {
 
 /// The terms of [`MiniLlmLoss::compute`].
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct MiniLlmOutput {
     /// The surrogate to differentiate: `single_step + long_term`.
     pub total: Array,

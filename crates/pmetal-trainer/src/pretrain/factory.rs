@@ -14,6 +14,7 @@ use super::CausalLm;
 
 /// Concrete model enum covering every architecture that has a [`CausalLm`]
 /// implementation. Sized, so it works with the generic `run_pretrain<M>`.
+#[non_exhaustive]
 pub enum PretrainModel {
     GptOss(architectures::GptOssForCausalLM),
     Llama(architectures::LlamaForCausalLM),

@@ -81,6 +81,7 @@ pub struct Costs {
 
 /// A compute action that ran, with when.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct Event {
     /// The action.
     pub op: Op,
@@ -92,6 +93,7 @@ pub struct Event {
 
 /// The outcome of running a schedule.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Timeline {
     /// Compute events per stage, in order.
     pub events: Vec<Vec<Event>>,
@@ -162,6 +164,7 @@ impl Timeline {
 
 /// A schedule that cannot run.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum ScheduleError {
     /// Every unfinished stage waits for a message no stage will send.
     #[error("pipeline deadlock: {waiting:?}")]

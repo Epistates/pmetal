@@ -369,7 +369,7 @@ sleep 0.3"#,
 
     let mut seen: Vec<String> = Vec::new();
     loop {
-        let Event { job, kind } = rx.recv().await.unwrap();
+        let Event { job, kind, .. } = rx.recv().await.unwrap();
         assert_eq!(job, id);
         match kind {
             EventKind::Started => seen.push("started".into()),
@@ -383,6 +383,7 @@ sleep 0.3"#,
                 seen.push(format!("exited:{status:?}"));
                 break;
             }
+            other => panic!("an event this job does not send: {other:?}"),
         }
     }
     assert_eq!(seen.first().map(String::as_str), Some("started"));

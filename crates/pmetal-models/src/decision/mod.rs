@@ -45,6 +45,7 @@ pub const HEAD_WEIGHTS_FILE: &str = "joint_head.safetensors";
 
 /// Why a decision could not be made.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum DecisionError {
     /// The request is malformed; the message is the client's to read.
     #[error("{0}")]

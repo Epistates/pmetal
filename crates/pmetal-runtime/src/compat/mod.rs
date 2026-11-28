@@ -43,6 +43,7 @@ pub use lora::LoraAdapter;
 /// accepts a `dtype: i32` parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i32)]
+#[non_exhaustive]
 pub enum Dtype {
     Bool = 0,
     Uint8 = 1,
@@ -99,6 +100,17 @@ impl Dtype {
             self,
             Dtype::Float16 | Dtype::Float32 | Dtype::Bfloat16 | Dtype::Complex64
         )
+    }
+
+    /// The bytes one element of this type takes.
+    #[inline]
+    pub fn size_in_bytes(self) -> usize {
+        match self {
+            Dtype::Bool | Dtype::Uint8 | Dtype::Int8 => 1,
+            Dtype::Uint16 | Dtype::Int16 | Dtype::Float16 | Dtype::Bfloat16 => 2,
+            Dtype::Uint32 | Dtype::Int32 | Dtype::Float32 => 4,
+            Dtype::Uint64 | Dtype::Int64 | Dtype::Complex64 => 8,
+        }
     }
 
     /// Type promotion following MLX's rules (subset — covers float/int cases).

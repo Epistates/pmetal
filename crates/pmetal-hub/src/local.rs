@@ -28,6 +28,7 @@ const CUSTOM_DEPTH: usize = 2;
 /// Where a model was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ModelSource {
     /// The Hugging Face Hub cache.
     HfCache,
@@ -39,6 +40,7 @@ pub enum ModelSource {
 
 /// A model on disk.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct LocalModel {
     /// What the model is called: its Hub id, or what its folder says it is
     /// (`_name_or_path` when that is not a path), else the folder's name.

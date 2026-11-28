@@ -22,6 +22,7 @@ use serde_json::{Map, Value};
 
 /// How a model family writes its tool calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ToolFormat {
     /// `<tool_call>` ... `</tool_call>` around a JSON object.
     Hermes,
@@ -121,6 +122,7 @@ pub enum ToolChoice {
 /// What a request does with the tools it offers: what the prompt lists, how
 /// the reply's calls are read, and what the model must do with them.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ToolPlan {
     /// Tools to render into the prompt.
     pub prompt: Option<Vec<ToolDefinition>>,
@@ -184,6 +186,7 @@ impl ToolPlan {
 
 /// A call parsed from the reply.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ParsedCall {
     pub name: String,
     /// The arguments as JSON text, an object.

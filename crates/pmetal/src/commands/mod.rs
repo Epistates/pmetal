@@ -129,13 +129,11 @@ pub(crate) fn record_training(
     dataset: &str,
     method: &str,
 ) {
-    pmetal_core::TrainingInfo {
-        base_model_path: Some(base_model_path.display().to_string()),
-        dataset: Some(dataset.to_string()),
-        method: Some(method.to_string()),
-        ..pmetal_core::TrainingInfo::starting(base_model)
-    }
-    .write_or_warn(output_dir);
+    let mut info = pmetal_core::TrainingInfo::starting(base_model);
+    info.base_model_path = Some(base_model_path.display().to_string());
+    info.dataset = Some(dataset.to_string());
+    info.method = Some(method.to_string());
+    info.write_or_warn(output_dir);
 }
 
 /// Run a trainer command the way the command line does: `--log-events`

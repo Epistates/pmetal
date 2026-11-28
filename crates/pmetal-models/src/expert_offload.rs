@@ -57,6 +57,7 @@ pub const SLAB_BYTES_ENV_VAR: &str = "PMETAL_EXPERT_SLAB_BYTES";
 
 /// What the expert files have been asked for since the last reset.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ExpertReadStats {
     /// Experts read (each unique expert of each window of each layer).
     pub experts: u64,
