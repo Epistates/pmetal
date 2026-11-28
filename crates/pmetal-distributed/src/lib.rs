@@ -128,12 +128,16 @@ pub mod namespace;
 // and ZeRO MoE partitioning to enforce a single invariant.
 pub mod expert_shard;
 
-// Pipeline inference modules
+// Pipeline & cluster leapfrog modules
 pub mod activation_codec;
 pub mod activation_transport;
+pub mod disaggregated;
+pub mod election;
 pub mod layer_assignment;
 pub mod pipeline;
 pub mod pipeline_harness;
+pub mod rdma;
+pub mod shard_plan;
 pub mod ultrafusion;
 
 // ─── Feature-gated modules ──────────────────────────────────────────────────
@@ -175,6 +179,16 @@ pub use activation_transport::{ActivationMessage, DtypeTag};
 pub use auto::{AutoDiscoveryBackend, AutoDiscoveryConfig};
 pub use compression::{CompressionStrategy, GradientCompressor, QuantizationType};
 pub use config::DistributedConfig;
+pub use disaggregated::{
+    DisaggregatedDecodeClient, DisaggregatedKvStream, DisaggregatedPrefillServer, KvDtype,
+    KvLayerChunk, KvLayout, KvStreamDone, KvStreamError, KvStreamHeader, KvStreamMessage,
+    KvStreamWriter, KvWireCodec, MAX_KV_FRAME_BYTES, PrefillJobRequest, RecurrentStateChunk,
+    StateTensorBlob, dequantize_symmetric_i8, quantize_symmetric_i8,
+};
+pub use election::{
+    DEFAULT_STALL_THRESHOLD, ElectionBallot, ElectionOutcome, HEARTBEAT_INTERVAL,
+    LEADER_SILENCE_TIMEOUT, MembershipEvent, SessionEpoch, SleepWakeHold, choose_leader,
+};
 pub use error::{DistributedError, DistributedResult};
 pub use fabric::{
     InterfaceInfo, InterfaceKind, LinkScore, LocalFabric, is_link_local_ipv4, nominal_score,
@@ -185,12 +199,25 @@ pub use layer_assignment::{
     LayerProblem, StageNode, assign_layers, assign_layers_proportional, best_ring_order,
 };
 pub use metrics::{DistributedMetrics, MetricsSnapshot, SharedMetrics};
-pub use namespace::NetworkNamespace;
+pub use namespace::{
+    CURRENT_WIRE_VERSION, INCOMPATIBLE_PEER_TTL, IncompatiblePeerReport, IncompatiblePeerTracker,
+    MAX_TRACKED_INCOMPATIBLE_ADDRS, NetworkNamespace, PeerCompatibility, WireCompatibilityTag,
+};
 pub use pipeline::{
     PipelineGenerationLoop, PipelineStageConfig, PipelineStageRuntime, StreamMultiplexer,
 };
+pub use rdma::{
+    JacclLaunchEnv, JacclMeshMatrix, LocalRdmaCapabilities, RdmaCtlStatus, RdmaLink,
+    build_jaccl_mesh, find_rdma_cliques, is_rdma_interface_name, parse_rdma_ctl_output,
+    partition_into_rdma_cliques,
+};
 pub use ring::RingBackend;
 pub use secret::ClusterSecret;
+pub use shard_plan::{
+    ClusterShardPlan, DEFAULT_MEMORY_HEADROOM, ModelWorkloadSpec, ParallelismStrategy,
+    PlacementBackend, PlacementNodeState, PlacementPreview, RankShardAssignment,
+    plan_cluster_sharding, preview_cluster_placements,
+};
 pub use topology::{ClusterTopology, ConnectionProfile, NodeProfile, SharedTopology};
 pub use ultrafusion::{
     DEFAULT_LOCAL_CHANNEL_CAPACITY, DEFAULT_ULTRAFUSION_INTERCONNECT_BYTES_PER_SEC,

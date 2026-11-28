@@ -19,8 +19,8 @@ use crate::pipeline::{PipelineStageConfig, PipelineStageRuntime};
 use crate::transport::in_memory_channel;
 use std::ops::Range;
 
-/// Heuristic UltraFusion interconnect bandwidth: ~32 TB/s.
-pub const DEFAULT_ULTRAFUSION_INTERCONNECT_BYTES_PER_SEC: u64 = 32_000_000_000_000;
+/// Apple UltraFusion die-to-die interconnect bandwidth: 2.5 TB/s.
+pub const DEFAULT_ULTRAFUSION_INTERCONNECT_BYTES_PER_SEC: u64 = 2_500_000_000_000;
 
 /// Default channel capacity for local stage-to-stage activation flow.
 pub const DEFAULT_LOCAL_CHANNEL_CAPACITY: usize = 8;

@@ -37,7 +37,7 @@ use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::sync::{Mutex, OnceCell, mpsc};
+use tokio::sync::{OnceCell, mpsc};
 use tracing::{debug, error, info, warn};
 
 /// Default port for gradient exchange.
@@ -106,8 +106,19 @@ pub struct AutoDiscoveryBackend {
     /// retried. Its rank and world size are fixed from here on, whatever
     /// discovery later reports.
     ring: OnceCell<RingCollective>,
-    /// Event receiver from discovery service.
-    event_rx: Mutex<mpsc::Receiver<DiscoveryEvent>>,
+    /// Background task running the libp2p discovery swarm; aborted on Drop so
+    /// the discovery socket (default port 52415) is released immediately.
+    discovery_handle: tokio::task::JoinHandle<()>,
+    /// Background task continuously draining discovery events into `topology`
+    /// so the bounded channel never fills and deadlocks the swarm.
+    event_pump_handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for AutoDiscoveryBackend {
+    fn drop(&mut self) {
+        self.discovery_handle.abort();
+        self.event_pump_handle.abort();
+    }
 }
 
 impl AutoDiscoveryBackend {
@@ -140,7 +151,7 @@ impl AutoDiscoveryBackend {
             t.set_local_addrs(local_addrs);
         }
 
-        let (event_tx, event_rx) = mpsc::channel(256);
+        let (event_tx, mut event_rx) = mpsc::channel(256);
 
         let mut discovery = DiscoveryService::new(
             identity.clone(),
@@ -155,9 +166,20 @@ impl AutoDiscoveryBackend {
         }
         let discovery_state = discovery.state();
 
-        tokio::spawn(async move {
+        let discovery_handle = tokio::spawn(async move {
             if let Err(e) = discovery.run().await {
                 error!("Discovery service error: {}", e);
+            }
+        });
+
+        // Continuously pump discovery events into `topology` so the bounded
+        // channel can never fill and stall the libp2p swarm after wait_for_peers.
+        let pump_fabric = Arc::clone(&fabric);
+        let pump_topology = Arc::clone(&topology);
+        let pump_state = Arc::clone(&discovery_state);
+        let event_pump_handle = tokio::spawn(async move {
+            while let Some(event) = event_rx.recv().await {
+                apply_discovery_event(&pump_fabric, &pump_topology, &pump_state, event);
             }
         });
 
@@ -182,7 +204,8 @@ impl AutoDiscoveryBackend {
             discovery_state,
             security,
             ring: OnceCell::new(),
-            event_rx: Mutex::new(event_rx),
+            discovery_handle,
+            event_pump_handle,
         })
     }
 
@@ -228,14 +251,6 @@ impl AutoDiscoveryBackend {
         let start = std::time::Instant::now();
 
         while start.elapsed() < timeout_duration {
-            // Process discovery events
-            {
-                let mut rx = self.event_rx.lock().await;
-                while let Ok(event) = rx.try_recv() {
-                    self.handle_discovery_event(event).await;
-                }
-            }
-
             let count = self.peer_count();
             if count >= min_peers {
                 info!("Found {} peers, proceeding", count);
@@ -243,7 +258,7 @@ impl AutoDiscoveryBackend {
             }
 
             // Brief sleep before checking again
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
         let count = self.peer_count();
@@ -257,55 +272,53 @@ impl AutoDiscoveryBackend {
             .into())
         }
     }
+}
 
-    /// Handle a discovery event.
-    async fn handle_discovery_event(&self, event: DiscoveryEvent) {
-        match event {
-            DiscoveryEvent::PeerDiscovered { peer_id, addresses } => {
-                debug!("Discovered peer: {} at {:?}", peer_id, addresses);
-            }
-            DiscoveryEvent::PeerConnected { peer_id, address } => {
-                let kind = self.fabric.classify_peer(&address.ip());
-                info!(
-                    "Connected to peer: {} at {} via {}",
-                    peer_id,
-                    address,
-                    kind.tag()
-                );
+/// Apply a discovery event to the shared cluster topology.
+fn apply_discovery_event(
+    fabric: &LocalFabric,
+    topology: &SharedTopology,
+    discovery_state: &Arc<RwLock<crate::discovery::DiscoveryState>>,
+    event: DiscoveryEvent,
+) {
+    match event {
+        DiscoveryEvent::PeerDiscovered { peer_id, addresses } => {
+            debug!("Discovered peer: {} at {:?}", peer_id, addresses);
+        }
+        DiscoveryEvent::PeerConnected { peer_id, address } => {
+            let kind = fabric.classify_peer(&address.ip());
+            info!(
+                "Connected to peer: {} at {} via {}",
+                peer_id,
+                address,
+                kind.tag()
+            );
 
-                // Pull every fabric path the peer advertised (one multiaddr
-                // per local NIC the peer is willing to accept connections
-                // on). Classify each against our local fabric so the topology
-                // has the full set of fallback addresses, not just the one
-                // libp2p happened to dial first.
-                let extra = read_locked(&self.discovery_state)
-                    .get_peer(&peer_id)
-                    .map(|p| p.all_socket_addrs())
-                    .unwrap_or_default();
-                let all_addrs = compose_peer_addrs(&self.fabric, address, kind, &extra);
+            let extra = read_locked(discovery_state)
+                .get_peer(&peer_id)
+                .map(|p| p.all_socket_addrs())
+                .unwrap_or_default();
+            let all_addrs = compose_peer_addrs(fabric, address, kind, &extra);
 
-                let mut topology = write_locked(&self.topology);
-                topology.add_node(peer_id, all_addrs);
-            }
-            DiscoveryEvent::PeerDisconnected { peer_id } => {
-                warn!("Disconnected from peer: {}", peer_id);
+            let mut topology = write_locked(topology);
+            topology.add_node(peer_id, all_addrs);
+        }
+        DiscoveryEvent::PeerDisconnected { peer_id } => {
+            warn!("Disconnected from peer: {}", peer_id);
 
-                let mut topology = write_locked(&self.topology);
-                topology.remove_node(&peer_id);
-
-                // Note: ring_init is a OnceCell and cannot be reset.  A peer
-                // disconnect means the ring is broken; callers must create a
-                // new AutoDiscoveryBackend to reform the ring.
-            }
-            DiscoveryEvent::PeerExpired { peer_id } => {
-                debug!("Peer expired: {}", peer_id);
-            }
-            DiscoveryEvent::Message { peer_id, data } => {
-                debug!("Message from {}: {} bytes", peer_id, data.len());
-            }
+            let mut topology = write_locked(topology);
+            topology.remove_node(&peer_id);
+        }
+        DiscoveryEvent::PeerExpired { peer_id } => {
+            debug!("Peer expired: {}", peer_id);
+        }
+        DiscoveryEvent::Message { peer_id, data } => {
+            debug!("Message from {}: {} bytes", peer_id, data.len());
         }
     }
+}
 
+impl AutoDiscoveryBackend {
     /// Internal ring setup — performs the actual TCP connection work.
     ///
     /// Called at most once successfully, via `ring.get_or_try_init(...)`.

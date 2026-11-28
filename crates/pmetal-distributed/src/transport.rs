@@ -1236,19 +1236,66 @@ fn is_membership_error(e: &DistributedError) -> bool {
 /// Accept connections until one completes the handshake. Peers that cannot
 /// authenticate (or never finish) are dropped and the wait goes on; a peer
 /// that authenticates but disagrees about the cluster is an error.
+///
+/// Handshakes run concurrently (up to `MAX_CONCURRENT_HANDSHAKES`) so a
+/// stalled or hostile TCP peer cannot block legitimate peers from connecting.
 pub(crate) async fn accept_authenticated(
     listener: &TcpListener,
     params: &LinkParams,
 ) -> Result<Link, DistributedError> {
+    const MAX_CONCURRENT_HANDSHAKES: usize = 16;
+    let mut handshakes: tokio::task::JoinSet<(SocketAddr, Result<Link, DistributedError>)> =
+        tokio::task::JoinSet::new();
+    let params = Arc::new(params.clone());
+
     loop {
-        let (stream, addr) = listener.accept().await?;
-        match server_handshake(stream, params).await {
-            Ok(link) => {
-                info!("Accepted authenticated connection from {}", addr);
-                return Ok(link);
+        if handshakes.len() >= MAX_CONCURRENT_HANDSHAKES {
+            if let Some(joined) = handshakes.join_next().await {
+                match joined {
+                    Ok((addr, Ok(link))) => {
+                        info!("Accepted authenticated connection from {}", addr);
+                        handshakes.abort_all();
+                        return Ok(link);
+                    }
+                    Ok((_, Err(e))) if is_membership_error(&e) => {
+                        handshakes.abort_all();
+                        return Err(e);
+                    }
+                    Ok((addr, Err(e))) => {
+                        warn!("Rejected incoming connection from {}: {}", addr, e);
+                    }
+                    Err(e) => warn!("Handshake task aborted: {}", e),
+                }
             }
-            Err(e) if is_membership_error(&e) => return Err(e),
-            Err(e) => warn!("Rejected incoming connection from {}: {}", addr, e),
+            continue;
+        }
+
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, addr) = accepted?;
+                let params = Arc::clone(&params);
+                handshakes.spawn(async move {
+                    let res = server_handshake(stream, &params).await;
+                    (addr, res)
+                });
+            }
+            Some(joined) = handshakes.join_next(), if !handshakes.is_empty() => {
+                match joined {
+                    Ok((addr, Ok(link))) => {
+                        info!("Accepted authenticated connection from {}", addr);
+                        handshakes.abort_all();
+                        return Ok(link);
+                    }
+                    Ok((_, Err(e))) if is_membership_error(&e) => {
+                        handshakes.abort_all();
+                        return Err(e);
+                    }
+                    Ok((addr, Err(e))) => {
+                        warn!("Rejected incoming connection from {}: {}", addr, e);
+                    }
+                    Err(e) => warn!("Handshake task aborted: {}", e),
+                }
+            }
         }
     }
 }

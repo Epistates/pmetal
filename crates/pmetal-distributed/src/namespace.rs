@@ -20,8 +20,23 @@
 //! The namespace can be overridden via `PMETAL_NAMESPACE` environment variable.
 
 use sha3::{Digest, Sha3_256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tracing::info;
+
+/// Current distributed wire protocol version. Bumped whenever incompatible
+/// collective / activation / control-plane schemas change.
+pub const CURRENT_WIRE_VERSION: u16 = 1;
+
+/// Duration after which an incompatible peer is forgotten if no new Hello arrives.
+pub const INCOMPATIBLE_PEER_TTL: Duration = Duration::from_secs(30);
+
+/// Upper bound on tracked incompatible peer addresses to bound memory under
+/// spoofed discovery floods.
+pub const MAX_TRACKED_INCOMPATIBLE_ADDRS: usize = 64;
 
 /// Default version string.
 const DEFAULT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -161,6 +176,195 @@ pub fn validate_peer_namespace(local: &NetworkNamespace, remote_protocol: &str) 
             .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
+// ────────────────────────────────────────────────────────────────────────────
+// Wire-schema & build-ABI compatibility gating (discovery layer)
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Why a peer heard in our cluster namespace cannot join collectives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PeerCompatibility {
+    /// Same cluster, same wire version, same build/MLX ABI fingerprint.
+    Compatible,
+    /// Same cluster, different wire schema version.
+    IncompatibleWire { remote_version: u16 },
+    /// Same cluster and wire version, different pmetal/MLX build ABI.
+    IncompatibleBuild,
+    /// Different cluster namespace entirely (or non-pmetal traffic).
+    OtherCluster,
+}
+
+/// Compact 12-byte discovery compatibility tag carried in peer announcements.
+///
+/// Layout:
+/// - `bytes[0..4]`: first 4 bytes of `SHA3-256(cluster_name)`
+/// - `bytes[4..6]`: `wire_version` (little-endian `u16`)
+/// - `bytes[6..12]`: first 6 bytes of `SHA3-256(build_fingerprint)`
+///
+/// Prevents nodes running mismatched wire schemas or incompatible MLX/sharding
+/// builds from joining collectives and hanging mid-step, while distinguishing
+/// "another cluster" from "same cluster on another version" for diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireCompatibilityTag {
+    bytes: [u8; 12],
+    wire_version: u16,
+    build_fingerprint: String,
+}
+
+fn sha3_prefix<const N: usize>(input: &str) -> [u8; N] {
+    let digest = Sha3_256::digest(input.as_bytes());
+    let mut out = [0u8; N];
+    out.copy_from_slice(&digest[..N]);
+    out
+}
+
+impl WireCompatibilityTag {
+    /// Build a compatibility tag for `(cluster_name, wire_version, build_fingerprint)`.
+    pub fn new(cluster_name: &str, wire_version: u16, build_fingerprint: &str) -> Self {
+        let mut bytes = [0u8; 12];
+        bytes[..4].copy_from_slice(&sha3_prefix::<4>(cluster_name));
+        bytes[4..6].copy_from_slice(&wire_version.to_le_bytes());
+        bytes[6..12].copy_from_slice(&sha3_prefix::<6>(build_fingerprint));
+        Self {
+            bytes,
+            wire_version,
+            build_fingerprint: build_fingerprint.to_owned(),
+        }
+    }
+
+    /// Raw 12-byte wire representation.
+    pub const fn as_bytes(&self) -> &[u8; 12] {
+        &self.bytes
+    }
+
+    /// Wire schema version encoded in this tag.
+    pub const fn wire_version(&self) -> u16 {
+        self.wire_version
+    }
+
+    /// Human-readable build/ABI fingerprint.
+    pub fn build_fingerprint(&self) -> &str {
+        &self.build_fingerprint
+    }
+
+    /// Classify a remote peer's 12-byte discovery tag against ours.
+    pub fn classify(&self, remote: &[u8; 12]) -> PeerCompatibility {
+        if remote[..4] != self.bytes[..4] {
+            return PeerCompatibility::OtherCluster;
+        }
+        let remote_wire = u16::from_le_bytes([remote[4], remote[5]]);
+        if remote_wire != self.wire_version {
+            return PeerCompatibility::IncompatibleWire {
+                remote_version: remote_wire,
+            };
+        }
+        if remote[6..12] == self.bytes[6..12] {
+            PeerCompatibility::Compatible
+        } else {
+            PeerCompatibility::IncompatibleBuild
+        }
+    }
+}
+
+/// Diagnostic report of a peer heard in our cluster running an incompatible
+/// wire schema or build (surfaced in CLI/API health diagnostics).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncompatiblePeerReport {
+    /// Distinct IP addresses on which this peer was observed.
+    pub addresses: Vec<IpAddr>,
+    /// Why this peer was gated out.
+    pub reason: PeerCompatibility,
+}
+
+#[derive(Debug, Clone)]
+struct ObservedPeer {
+    reason: PeerCompatibility,
+    /// Last two nonces/hello hashes heard from this address to merge multi-NIC
+    /// announcements belonging to one physical Mac.
+    hellos: [[u8; 8]; 2],
+    last_seen: Instant,
+}
+
+/// Bounded, TTL-evicting registry of peers in our cluster running another
+/// version or build. Safe against spoofed-source memory growth.
+#[derive(Clone, Default)]
+pub struct IncompatiblePeerTracker {
+    entries: Arc<Mutex<BTreeMap<IpAddr, ObservedPeer>>>,
+}
+
+impl IncompatiblePeerTracker {
+    /// Record an incompatible discovery Hello heard from `addr`.
+    pub fn record(
+        &self,
+        addr: IpAddr,
+        reason: PeerCompatibility,
+        hello_nonce: [u8; 8],
+        now: Instant,
+    ) {
+        if matches!(
+            reason,
+            PeerCompatibility::Compatible | PeerCompatibility::OtherCluster
+        ) {
+            return;
+        }
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        prune_expired(&mut map, now);
+        let prev = map.get(&addr).map_or(hello_nonce, |e| e.hellos[0]);
+        map.insert(
+            addr,
+            ObservedPeer {
+                reason,
+                hellos: [hello_nonce, prev],
+                last_seen: now,
+            },
+        );
+        while map.len() > MAX_TRACKED_INCOMPATIBLE_ADDRS {
+            if let Some(oldest) = map.iter().min_by_key(|(_, v)| v.last_seen).map(|(k, _)| *k) {
+                map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Snapshot currently active incompatible peers, coalescing multiple NICs
+    /// that transmitted the same Hello nonce into one report per device.
+    pub fn snapshot(&self, now: Instant) -> Vec<IncompatiblePeerReport> {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        prune_expired(&mut map, now);
+
+        let mut merged: Vec<(BTreeSet<[u8; 8]>, IncompatiblePeerReport)> = Vec::new();
+        for (&addr, obs) in map.iter() {
+            let set: BTreeSet<[u8; 8]> = obs.hellos.into_iter().collect();
+            let (same, mut rest): (Vec<_>, Vec<_>) = merged
+                .into_iter()
+                .partition(|(seen, rep)| rep.reason == obs.reason && !seen.is_disjoint(&set));
+            let mut combined = (
+                set,
+                IncompatiblePeerReport {
+                    addresses: vec![addr],
+                    reason: obs.reason,
+                },
+            );
+            for (seen, rep) in same {
+                combined.0.extend(seen);
+                combined.1.addresses.extend(rep.addresses);
+            }
+            combined.1.addresses.sort();
+            combined.1.addresses.dedup();
+            rest.push(combined);
+            merged = rest;
+        }
+
+        let mut out: Vec<IncompatiblePeerReport> = merged.into_iter().map(|(_, r)| r).collect();
+        out.sort_by_key(|r| r.addresses.first().copied());
+        out
+    }
+}
+
+fn prune_expired(map: &mut BTreeMap<IpAddr, ObservedPeer>, now: Instant) {
+    map.retain(|_, v| now.saturating_duration_since(v.last_seen) < INCOMPATIBLE_PEER_TTL);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,5 +433,65 @@ mod tests {
             &format!("{expected}/identify")
         ));
         assert!(!validate_peer_namespace(&ns, &format!("{expected}-evil")));
+    }
+
+    #[test]
+    fn wire_compatibility_distinguishes_cluster_wire_and_build() {
+        let ours =
+            WireCompatibilityTag::new("studio", CURRENT_WIRE_VERSION, "pmetal-0.7.1-mlx-0.32.5");
+        let same =
+            WireCompatibilityTag::new("studio", CURRENT_WIRE_VERSION, "pmetal-0.7.1-mlx-0.32.5");
+        let diff_build =
+            WireCompatibilityTag::new("studio", CURRENT_WIRE_VERSION, "pmetal-0.7.1-mlx-0.32.4");
+        let diff_wire = WireCompatibilityTag::new(
+            "studio",
+            CURRENT_WIRE_VERSION + 1,
+            "pmetal-0.7.1-mlx-0.32.5",
+        );
+        let diff_cluster =
+            WireCompatibilityTag::new("lab", CURRENT_WIRE_VERSION, "pmetal-0.7.1-mlx-0.32.5");
+
+        assert_eq!(
+            ours.classify(same.as_bytes()),
+            PeerCompatibility::Compatible
+        );
+        assert_eq!(
+            ours.classify(diff_build.as_bytes()),
+            PeerCompatibility::IncompatibleBuild
+        );
+        assert_eq!(
+            ours.classify(diff_wire.as_bytes()),
+            PeerCompatibility::IncompatibleWire {
+                remote_version: CURRENT_WIRE_VERSION + 1
+            }
+        );
+        assert_eq!(
+            ours.classify(diff_cluster.as_bytes()),
+            PeerCompatibility::OtherCluster
+        );
+    }
+
+    #[test]
+    fn incompatible_peer_tracker_coalesces_multi_nic_and_expires() {
+        let tracker = IncompatiblePeerTracker::default();
+        let t0 = Instant::now();
+        let nonce = [7u8; 8];
+        let ip1: IpAddr = "192.168.1.10".parse().unwrap();
+        let ip2: IpAddr = "169.254.1.10".parse().unwrap();
+
+        tracker.record(ip1, PeerCompatibility::IncompatibleBuild, nonce, t0);
+        tracker.record(ip2, PeerCompatibility::IncompatibleBuild, nonce, t0);
+
+        let reports = tracker.snapshot(t0 + Duration::from_secs(1));
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].addresses, vec![ip2, ip1]);
+        assert_eq!(reports[0].reason, PeerCompatibility::IncompatibleBuild);
+
+        // Expires cleanly after INCOMPATIBLE_PEER_TTL.
+        assert!(
+            tracker
+                .snapshot(t0 + INCOMPATIBLE_PEER_TTL + Duration::from_secs(1))
+                .is_empty()
+        );
     }
 }

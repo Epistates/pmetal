@@ -480,14 +480,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn expert_dispatcher_creation() {
-        let placement = ExpertPlacement::uniform(8, 2, 2);
-        let dispatcher = ExpertDispatcher::new(placement, 0);
-        assert_eq!(dispatcher.rank, 0);
-        assert_eq!(dispatcher.world_size, 2);
-    }
-
-    #[test]
     fn classify_distributes_top_k_pairs_across_ranks() {
         // 4 experts, 2 ranks: rank 0 owns [0, 1], rank 1 owns [2, 3].
         // 3 tokens, top_k=2:

@@ -253,7 +253,18 @@ impl DiscoveryService {
                         self.mark_connected(peer_id, socket_addr).await;
                     }
                 }
-                SwarmEvent::ConnectionClosed { peer_id, .. } => {
+                SwarmEvent::ConnectionClosed {
+                    peer_id,
+                    num_established,
+                    ..
+                } => {
+                    if num_established > 0 {
+                        debug!(
+                            "One connection closed with {}, {} still active",
+                            peer_id, num_established
+                        );
+                        continue;
+                    }
                     info!("Connection closed with {}", peer_id);
                     if unattested.remove(&peer_id).is_some() {
                         // Never admitted, so nothing to retract.
@@ -325,18 +336,19 @@ impl DiscoveryService {
                 yamux::Config::default,
             )
             .map_err(|e| DistributedError::Config(format!("TCP config error: {}", e)))?
-            .with_behaviour(|key| {
-                let peer_id = PeerId::from(key.public());
-                let mdns = mdns::tokio::Behaviour::new(mdns_config, peer_id)
-                    .expect("mDNS behaviour creation failed");
+            .with_behaviour(
+                |key| -> Result<PMetalBehaviour, Box<dyn std::error::Error + Send + Sync>> {
+                    let peer_id = PeerId::from(key.public());
+                    let mdns = mdns::tokio::Behaviour::new(mdns_config, peer_id)?;
 
-                PMetalBehaviour {
-                    mdns,
-                    gossipsub,
-                    identify,
-                    ping,
-                }
-            })
+                    Ok(PMetalBehaviour {
+                        mdns,
+                        gossipsub,
+                        identify,
+                        ping,
+                    })
+                },
+            )
             .map_err(|e| DistributedError::Config(format!("Behaviour error: {}", e)))?
             .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
             .build();
@@ -430,8 +442,14 @@ impl DiscoveryService {
     async fn mark_connected(&self, peer_id: PeerId, socket_addr: Option<SocketAddr>) {
         {
             let mut state = write_locked(&self.state);
-            if let Some(peer) = state.peers.get_mut(&peer_id) {
-                peer.connected = true;
+            let peer = state.peers.entry(peer_id).or_insert_with(|| PeerInfo {
+                peer_id,
+                addresses: Vec::new(),
+                socket_addr,
+                connected: true,
+            });
+            peer.connected = true;
+            if socket_addr.is_some() {
                 peer.socket_addr = socket_addr;
             }
             if !state.connected_order.contains(&peer_id) {

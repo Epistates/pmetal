@@ -103,13 +103,61 @@ pub fn sharded_to_all_forward(
 mod tests {
     use super::*;
 
-    // Note: These tests verify the local compute path. The distributed
-    // all_sum calls require a multi-process environment and are tested
-    // in integration tests.
-
     #[test]
-    fn sharded_linear_types_compile() {
-        // Verify the module compiles with all type signatures.
-        let _ = std::mem::size_of::<DistributedGroup>();
+    fn all_to_sharded_and_sharded_to_all_match_dense_linear_on_single_rank() {
+        let group = DistributedGroup::init(false)
+            .expect("single-rank DistributedGroup should initialize when MLX is available");
+        assert_eq!(group.size(), 1);
+
+        // x: [2, 3], weight: [4, 3], bias: [4]
+        let x_vals = [1.0f32, -2.0, 0.5, 0.25, 3.0, -1.5];
+        let w_vals = [
+            0.5f32, 1.0, -0.5, // row 0
+            -1.0, 0.25, 2.0, // row 1
+            0.75, -0.5, 1.5, // row 2
+            2.0, 0.0, -1.0, // row 3
+        ];
+        let b_vals = [0.1f32, -0.2, 0.3, -0.4];
+
+        let x = Array::from_f32_slice(&x_vals, &[2, 3]);
+        let w = Array::from_f32_slice(&w_vals, &[4, 3]);
+        let b = Array::from_f32_slice(&b_vals, &[4]);
+
+        let mut expected_no_bias = [0.0f32; 8];
+        let mut expected_with_bias = [0.0f32; 8];
+        for row in 0..2 {
+            for out_c in 0..4 {
+                let mut acc = 0.0f32;
+                for k in 0..3 {
+                    acc += x_vals[row * 3 + k] * w_vals[out_c * 3 + k];
+                }
+                expected_no_bias[row * 4 + out_c] = acc;
+                expected_with_bias[row * 4 + out_c] = acc + b_vals[out_c];
+            }
+        }
+
+        let mut a2s = all_to_sharded_forward(&x, &w, None, &group).unwrap();
+        let a2s_vals = a2s.to_f32_vec(8).unwrap();
+        for (got, want) in a2s_vals.iter().zip(&expected_no_bias) {
+            assert!((got - want).abs() < 1e-5, "a2s no bias: {got} vs {want}");
+        }
+
+        let mut a2s_b = all_to_sharded_forward(&x, &w, Some(&b), &group).unwrap();
+        let a2s_b_vals = a2s_b.to_f32_vec(8).unwrap();
+        for (got, want) in a2s_b_vals.iter().zip(&expected_with_bias) {
+            assert!((got - want).abs() < 1e-5, "a2s bias: {got} vs {want}");
+        }
+
+        let mut s2a = sharded_to_all_forward(&x, &w, None, &group).unwrap();
+        let s2a_vals = s2a.to_f32_vec(8).unwrap();
+        for (got, want) in s2a_vals.iter().zip(&expected_no_bias) {
+            assert!((got - want).abs() < 1e-5, "s2a no bias: {got} vs {want}");
+        }
+
+        let mut s2a_b = sharded_to_all_forward(&x, &w, Some(&b), &group).unwrap();
+        let s2a_b_vals = s2a_b.to_f32_vec(8).unwrap();
+        for (got, want) in s2a_b_vals.iter().zip(&expected_with_bias) {
+            assert!((got - want).abs() < 1e-5, "s2a bias: {got} vs {want}");
+        }
     }
 }
