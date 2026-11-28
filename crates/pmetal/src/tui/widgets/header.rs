@@ -210,7 +210,7 @@ mod tests {
         assert!(!first.contains('‹'), "{first}");
         assert!(first.contains('›'));
         // Plenty of room shows them all and no markers.
-        let wide = drawn(400, Tab::Merge);
+        let wide = drawn(600, Tab::Merge);
         assert!(!wide.contains('‹') && !wide.contains('›'));
         assert!(wide.contains("Jobs"));
     }

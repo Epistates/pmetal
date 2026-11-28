@@ -254,7 +254,11 @@ impl DashboardTab {
                     Line::from(Span::styled("  No run to show.", THEME.text_muted)),
                     Line::from(""),
                     Line::from(Span::styled(
-                        "  Start one from the Training, Distill, GRPO, RLKD or Preference tab,",
+                        "  Start a run from Training, Pretrain, EmbedTrain, Distill, GRPO, RLKD,",
+                        THEME.text_dim,
+                    )),
+                    Line::from(Span::styled(
+                        "  Preference, TrainMTP, TrainDraft, Diffusion, TrainTTS or TrainASR,",
                         THEME.text_dim,
                     )),
                     Line::from(Span::styled(

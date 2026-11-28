@@ -19,9 +19,12 @@ use crate::tui::tabs::status_panel::render_standard;
 use crate::tui::theme::THEME;
 use crate::tui::widgets::{FormIssue, format_duration};
 
-/// The line the server logs once it has built its router and is about to
-/// bind (pmetal-serve, `run_server`).
-const ANNOUNCEMENT: &str = "OpenAI-compatible API available at http://";
+/// Log lines the server emits once its listener is bound (`run_server` and
+/// `run_server_loading` in `pmetal-serve`).
+const ANNOUNCEMENTS: &[&str] = &[
+    "OpenAI-compatible API available at http://",
+    "PMetal server listening on http://",
+];
 
 /// Whether a bind address is this machine only.
 fn is_loopback(host: &str) -> bool {
@@ -102,11 +105,14 @@ impl FormTab for ServeTab {
 
     fn on_line(&mut self, line: &str) {
         if self.announced.is_none() && self.serving.is_none() {
-            if let Some(at) = line.find(ANNOUNCEMENT) {
-                let rest = &line[at + ANNOUNCEMENT.len()..];
-                let address = rest.split(['/', ' ']).next().unwrap_or("");
-                if !address.is_empty() {
-                    self.announced = Some(address.to_string());
+            for prefix in ANNOUNCEMENTS {
+                if let Some(at) = line.find(prefix) {
+                    let rest = &line[at + prefix.len()..];
+                    let address = rest.split(['/', ' ', ';']).next().unwrap_or("");
+                    if !address.is_empty() {
+                        self.announced = Some(address.to_string());
+                        break;
+                    }
                 }
             }
         }
@@ -134,8 +140,25 @@ impl FormTab for ServeTab {
                     Span::styled("  Up for      ", THEME.kv_key),
                     Span::styled(format_duration(since.elapsed()), THEME.kv_value),
                 ]));
+                let mut apis = vec![
+                    "/v1/chat/completions",
+                    "/v1/responses",
+                    "/v1/messages",
+                    "/api/*",
+                    "/v1/adapters",
+                    "/v1/metrics",
+                ];
+                if !self.panel.form.value("TTS Model").is_empty() {
+                    apis.push("/v1/audio/speech");
+                }
+                if !self.panel.form.value("STT Model").is_empty() {
+                    apis.push("/v1/audio/transcriptions");
+                }
+                if cfg!(feature = "distributed") {
+                    apis.push("/v1/cluster/*");
+                }
                 extras.push(Line::from(Span::styled(
-                    "  API: /v1/chat/completions, /v1/completions, /v1/models",
+                    format!("  API: {}", apis.join(", ")),
                     THEME.text_dim,
                 )));
             }

@@ -33,7 +33,10 @@ pub struct DeviceInfo {
     pub has_ray_tracing: bool,
     pub has_mesh_shaders: bool,
     pub has_nax: bool,
+    pub supports_metal4: bool,
     pub supports_ane: bool,
+    pub rdma_available: bool,
+    pub rdma_summary: String,
     pub batch_size_multiplier: usize,
     pub architecture_gen: u32,
     pub memory_bandwidth_gbps: f64,
@@ -48,6 +51,29 @@ impl DeviceInfo {
     pub fn query() -> Option<Self> {
         let ctx = pmetal_metal::context::MetalContext::global().ok()?;
         let props = ctx.properties();
+        #[cfg(feature = "distributed")]
+        let (rdma_available, rdma_summary) = {
+            let caps = pmetal_distributed::LocalRdmaCapabilities::probe();
+            let ready = caps.is_ready();
+            let summary = if ready {
+                format!(
+                    "TB5 RDMA / JACCL ready ({})",
+                    caps.rdma_interfaces.join(", ")
+                )
+            } else if !caps.rdma_interfaces.is_empty() {
+                format!(
+                    "RDMA interfaces found ({}), rdma_ctl: {:?}",
+                    caps.rdma_interfaces.len(),
+                    caps.rdma_ctl
+                )
+            } else {
+                "TCP / Ring (no TB5 RDMA)".to_string()
+            };
+            (ready, summary)
+        };
+        #[cfg(not(feature = "distributed"))]
+        let (rdma_available, rdma_summary) =
+            (false, "disabled (no distributed feature)".to_string());
         Some(Self {
             name: props.name.clone(),
             gpu_family: format!("{:?}", props.gpu_family),
@@ -61,7 +87,10 @@ impl DeviceInfo {
             has_ray_tracing: props.has_hardware_ray_tracing,
             has_mesh_shaders: props.has_mesh_shaders,
             has_nax: props.has_nax,
+            supports_metal4: ctx.supports_mpp(),
             supports_ane: ctx.supports_neural_engine(),
+            rdma_available,
+            rdma_summary,
             batch_size_multiplier: props.batch_size_multiplier(),
             architecture_gen: props.architecture_gen,
             memory_bandwidth_gbps: props.memory_bandwidth_gbps,
@@ -268,8 +297,10 @@ impl DeviceTab {
             ("Dynamic Caching", dev.has_dynamic_caching),
             ("Ray Tracing", dev.has_ray_tracing),
             ("Mesh Shaders", dev.has_mesh_shaders),
+            ("Metal 4 / MPP", dev.supports_metal4),
             ("NAX (GPU Neural)", dev.has_nax),
             ("Neural Engine", dev.supports_ane),
+            ("TB5 RDMA / JACCL", dev.rdma_available),
             ("UltraFusion", dev.is_ultra_fusion),
         ];
 
@@ -364,20 +395,28 @@ impl DeviceTab {
     }
 
     fn render_tuning(&self, area: Rect, buf: &mut Buffer) {
-        let inner = render_panel(" Kernel Tuning ", area, buf);
+        let inner = render_panel(" Kernel & Cluster ", area, buf);
 
-        if self.device.is_none() {
+        let Some(dev) = &self.device else {
             return;
-        }
+        };
 
         let lines = vec![
             Line::from(vec![
                 Span::styled("Attention, GEMM, RoPE, MLP, LoRA: ", THEME.kv_key),
                 Span::styled("tensor runtime", THEME.kv_value),
             ]),
+            Line::from(vec![
+                Span::styled("Cluster Transport: ", THEME.kv_key),
+                Span::styled(dev.rdma_summary.clone(), THEME.kv_value),
+            ]),
             Line::from(""),
             Line::from(Span::styled(
-                "Tuning is tier-based. See docs/hardware-support.md",
+                "Cluster CLI: `pmetal cluster rdma` · `pmetal cluster preview`",
+                THEME.text_dim,
+            )),
+            Line::from(Span::styled(
+                "Tuning is tier-based. See docs/hardware/kernel-tuning.md",
                 THEME.text_muted,
             )),
         ];
@@ -416,7 +455,10 @@ Pages purgeable:                          10000.\n\
             has_ray_tracing: true,
             has_mesh_shaders: true,
             has_nax: false,
+            supports_metal4: true,
             supports_ane: true,
+            rdma_available: false,
+            rdma_summary: "TCP / Ring (no RDMA)".into(),
             batch_size_multiplier: 4,
             architecture_gen: 16,
             memory_bandwidth_gbps: 546.0,

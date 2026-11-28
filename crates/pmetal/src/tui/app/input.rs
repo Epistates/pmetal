@@ -458,7 +458,13 @@ impl App {
             KeyCode::Char('L')
                 if matches!(
                     tab,
-                    Tab::Training | Tab::Pretrain | Tab::Distillation | Tab::Grpo
+                    Tab::Training
+                        | Tab::Pretrain
+                        | Tab::Distillation
+                        | Tab::Grpo
+                        | Tab::Rlkd
+                        | Tab::Preference
+                        | Tab::EmbedTrain
                 ) =>
             {
                 self.open_learning_rate_modal(tab);

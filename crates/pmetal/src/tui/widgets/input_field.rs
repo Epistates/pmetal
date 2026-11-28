@@ -173,14 +173,36 @@ impl FormField {
                 };
             }
             FieldKind::Enum { options } => {
-                let count = options.len() as isize;
-                if count == 0 {
+                if options.is_empty() {
                     return;
                 }
-                self.value = match options.iter().position(|o| o == &self.value) {
-                    Some(idx) => options[(idx as isize + step).rem_euclid(count) as usize].clone(),
-                    None => options[0].clone(),
-                };
+                if self.optional {
+                    // Include an empty ("unset") slot before options[0] so
+                    // optional enums can always be cleared back to None.
+                    let total = (options.len() + 1) as isize;
+                    let cur = if self.value.is_empty() {
+                        0isize
+                    } else {
+                        options
+                            .iter()
+                            .position(|o| o == &self.value)
+                            .map_or(0, |idx| (idx + 1) as isize)
+                    };
+                    let next = (cur + step).rem_euclid(total) as usize;
+                    self.value = if next == 0 {
+                        String::new()
+                    } else {
+                        options[next - 1].clone()
+                    };
+                } else {
+                    let count = options.len() as isize;
+                    self.value = match options.iter().position(|o| o == &self.value) {
+                        Some(idx) => {
+                            options[(idx as isize + step).rem_euclid(count) as usize].clone()
+                        }
+                        None => options[0].clone(),
+                    };
+                }
             }
             _ => {}
         }
@@ -619,6 +641,9 @@ mod tests {
         assert_eq!(quant.value, options[1]);
         quant.cycle_back();
         assert_eq!(quant.value, options[0]);
+        // Optional enums cycle through "" (unset) before wrapping to the last option.
+        quant.cycle_back();
+        assert_eq!(quant.value, "");
         quant.cycle_back();
         assert_eq!(quant.value, *options.last().unwrap());
         let mut toggle = field_of::<TrainSpec>("cut_cross_entropy", "false");

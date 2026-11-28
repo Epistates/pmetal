@@ -9,8 +9,10 @@
 
 use pmetal_core::JobFields;
 use pmetal_core::jobs::{
-    BenchSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, GrpoSpec, MergeSpec,
-    PreferenceSpec, PretrainSpec, QuantizeSpec, RlkdSpec, ServeSpec, Spec, TokenizeSpec, TrainSpec,
+    BenchSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec,
+    ImatrixSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec, RlkdSpec,
+    ServeSpec, SpeakSpec, Spec, TokenizeSpec, TrainAsrSpec, TrainDiffusionSpec, TrainDraftSpec,
+    TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec, VocodeSpec,
 };
 use serde_json::{Value, json};
 
@@ -52,16 +54,52 @@ fn filled() -> Forms {
         .on_pick("Dataset", Pick::Dataset("pairs.jsonl"));
     set(&mut f.pretrain, "Architecture", "llama");
     set(&mut f.pretrain, "Shards (csv)", "a.bin,b.bin");
+    f.train_mtp.on_pick("Target Model", model("org/Base"));
+    set(&mut f.train_mtp, "Shards (csv)", "a.bin");
+    f.train_draft.on_pick("Target Model", model("org/Target"));
+    set(&mut f.train_draft, "Draft Config", "draft.json");
+    set(&mut f.train_draft, "Shards (csv)", "a.bin");
+    f.train_diffusion.on_pick("Model", model("org/Base"));
+    f.train_diffusion
+        .on_pick("Dataset", Pick::Dataset("data.jsonl"));
+    f.train_tts
+        .on_pick("Base Model", model("Qwen/Qwen3-TTS-Base"));
+    f.train_tts
+        .on_pick("Recordings", Pick::Dataset("lines.jsonl"));
+    set(&mut f.train_tts, "Speaker Name", "ada");
+    f.train_asr
+        .on_pick("Transcription Model", model("Qwen/Qwen3-ASR"));
+    f.train_asr
+        .on_pick("Recordings", Pick::Dataset("lines.jsonl"));
     set(&mut f.tokenize, "Input JSONL", "in.jsonl");
     set(&mut f.tokenize, "Output Dir", "shards");
     f.tokenize.on_pick("Tokenizer Model", model("org/Base"));
     f.dflash.on_pick("Target Model", model("org/Target"));
     f.dflash.on_pick("Draft Model", model("org/Draft"));
     set(&mut f.dflash, "Prompt", "hello");
+    f.decide.on_pick("Model", model("org/Clef"));
+    set(&mut f.decide, "Request JSON", "req.json");
     f.serve.on_pick("Model", model("org/Base"));
+    f.speak.on_pick("Speech Model", model("Qwen/Qwen3-TTS"));
+    set(&mut f.speak, "Text", "Hello.");
+    set(&mut f.speak, "Output WAV", "out.wav");
+    f.transcribe
+        .on_pick("Transcription Model", model("Qwen/Qwen3-ASR"));
+    set(&mut f.transcribe, "Recording", "clip.wav");
+    f.vocode.on_pick("Vocoder", model("nvidia/bigvgan"));
+    set(&mut f.vocode, "Input", "in.wav");
+    set(&mut f.vocode, "Output WAV", "out.wav");
+    f.fuse.on_pick("Base Model", model("org/Base"));
+    set(&mut f.fuse, "LoRA Adapter", "adapter");
+    set(&mut f.fuse, "Output Dir", "fused");
     f.quantize.on_pick("Model", model("org/Base"));
+    f.imatrix.on_pick("Model", model("org/Base"));
+    f.imatrix
+        .on_pick("Calibration Data", Pick::Dataset("calib.txt"));
+    f.pack_experts.on_pick("Model", model("org/MoE"));
     f.merge.on_pick("Model A", model("org/A"));
     f.merge.on_pick("Model B", model("org/B"));
+    set(&mut f.merge, "Output Dir", "merged");
     f.eval.on_pick("Model", model("org/Base"));
     f.eval.on_pick("Dataset", Pick::Dataset("eval.jsonl"));
     set(&mut f.ollama, "Base Model", "/m.gguf");
@@ -146,10 +184,22 @@ fn every_spec_flag_is_on_the_form_or_left_off_for_a_stated_reason() {
     check!(PreferenceSpec);
     check!(PretrainSpec);
     check!(EmbedTrainSpec);
+    check!(TrainMtpSpec);
+    check!(TrainDraftSpec);
+    check!(TrainDiffusionSpec);
+    check!(TrainTtsSpec);
+    check!(TrainAsrSpec);
     check!(TokenizeSpec);
     check!(DflashSpec);
+    check!(DecideSpec);
     check!(ServeSpec);
+    check!(SpeakSpec);
+    check!(TranscribeSpec);
+    check!(VocodeSpec);
+    check!(FuseSpec);
     check!(QuantizeSpec);
+    check!(ImatrixSpec);
+    check!(PackExpertsSpec);
     check!(MergeSpec);
     check!(EvalSpec);
     check!(BenchSpec);

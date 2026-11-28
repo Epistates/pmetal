@@ -6,7 +6,10 @@
 //! read against the strings the commands print (the tests below carry them
 //! verbatim); a line that matches nothing is simply left in the log.
 
-use pmetal_core::jobs::{DflashSpec, EvalSpec, MergeSpec, QuantizeSpec, TokenizeSpec};
+use pmetal_core::jobs::{
+    DecideSpec, DflashSpec, EvalSpec, FuseSpec, ImatrixSpec, MergeSpec, PackExpertsSpec,
+    QuantizeSpec, SpeakSpec, TokenizeSpec, TranscribeSpec, VocodeSpec,
+};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -23,10 +26,17 @@ use crate::tui::widgets::{FormField, FormIssue, FormTabState, FormView};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tool {
     Quantize,
+    Imatrix,
+    Fuse,
     Merge,
+    PackExperts,
     Eval,
     Dflash,
     Tokenize,
+    Decide,
+    Speak,
+    Transcribe,
+    Vocode,
 }
 
 /// What a command has said about itself so far.
@@ -36,6 +46,7 @@ struct Readout {
     stage: Option<&'static str>,
     perplexity: Option<f64>,
     avg_nll: Option<f64>,
+    accuracy: Option<f64>,
     samples: Option<u64>,
     tokens: Option<u64>,
     bits_per_weight: Option<f64>,
@@ -102,6 +113,34 @@ impl ToolTab {
         Self::build::<TokenizeSpec>("Tokenize", Tool::Tokenize, None)
     }
 
+    pub fn imatrix() -> Self {
+        Self::build::<ImatrixSpec>("IMatrix", Tool::Imatrix, None)
+    }
+
+    pub fn fuse() -> Self {
+        Self::build::<FuseSpec>("Fuse", Tool::Fuse, None)
+    }
+
+    pub fn pack_experts() -> Self {
+        Self::build::<PackExpertsSpec>("Pack Experts", Tool::PackExperts, None)
+    }
+
+    pub fn decide() -> Self {
+        Self::build::<DecideSpec>("Decide", Tool::Decide, None)
+    }
+
+    pub fn speak() -> Self {
+        Self::build::<SpeakSpec>("Speak", Tool::Speak, None)
+    }
+
+    pub fn transcribe() -> Self {
+        Self::build::<TranscribeSpec>("Transcribe", Tool::Transcribe, None)
+    }
+
+    pub fn vocode() -> Self {
+        Self::build::<VocodeSpec>("Vocode", Tool::Vocode, None)
+    }
+
     /// Keep the output path's ending in step with the format: a GGUF is one
     /// file, an MLX conversion is a directory.
     fn sync_quantize_output(&mut self) {
@@ -154,8 +193,20 @@ impl ToolTab {
                 if let Some(ppl) = r.perplexity {
                     lines.push(kv("Perplexity", format!("{ppl:.3}")));
                 }
+                if let Some(acc) = r.accuracy {
+                    lines.push(kv("Accuracy", format!("{:.2}%", acc * 100.0)));
+                }
             }
-            Tool::Merge | Tool::Tokenize | Tool::Dflash => {
+            Tool::Merge
+            | Tool::Imatrix
+            | Tool::Fuse
+            | Tool::PackExperts
+            | Tool::Tokenize
+            | Tool::Dflash
+            | Tool::Decide
+            | Tool::Speak
+            | Tool::Transcribe
+            | Tool::Vocode => {
                 if matches!(self.panel.run, RunState::Completed { .. }) {
                     // The commands print their result as the last lines.
                     for line in self.panel.log.tail_text(6) {
@@ -281,6 +332,12 @@ fn read_eval_line(line: &str, readout: &mut Readout) {
     }
     if let Some(v) = metric("Perplexity:", "perplexity") {
         readout.perplexity = Some(v);
+    }
+    if let Some(v) = metric("Accuracy:", "accuracy")
+        .or_else(|| metric("Score:", "score"))
+        .or_else(|| json_number(trimmed, "pass_at_1"))
+    {
+        readout.accuracy = Some(if v > 1.0 { v / 100.0 } else { v });
     }
 }
 

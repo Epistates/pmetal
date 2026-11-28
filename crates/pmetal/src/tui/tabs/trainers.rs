@@ -6,7 +6,8 @@
 //! on the right. One struct serves all seven; each constructor names its spec.
 
 use pmetal_core::jobs::{
-    DistillSpec, EmbedTrainSpec, GrpoSpec, PreferenceSpec, PretrainSpec, RlkdSpec, Spec, TrainSpec,
+    DistillSpec, EmbedTrainSpec, GrpoSpec, PreferenceSpec, PretrainSpec, RlkdSpec, Spec,
+    TrainAsrSpec, TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec, TrainSpec, TrainTtsSpec,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -86,6 +87,26 @@ impl TrainerTab {
 
     pub fn embed_train() -> Self {
         Self::build::<EmbedTrainSpec>("Embed-Train", "Model", "embed")
+    }
+
+    pub fn train_mtp() -> Self {
+        Self::build::<TrainMtpSpec>("Train MTP", "Target Model", "mtp")
+    }
+
+    pub fn train_draft() -> Self {
+        Self::build::<TrainDraftSpec>("Train Draft", "Target Model", "draft")
+    }
+
+    pub fn train_diffusion() -> Self {
+        Self::build::<TrainDiffusionSpec>("Train Diffusion", "Model", "diffusion")
+    }
+
+    pub fn train_tts() -> Self {
+        Self::build::<TrainTtsSpec>("Train TTS", "Base Model", "tts")
+    }
+
+    pub fn train_asr() -> Self {
+        Self::build::<TrainAsrSpec>("Train ASR", "Transcription Model", "asr")
     }
 
     /// The dataset sample and the warnings the tab's context length earns.

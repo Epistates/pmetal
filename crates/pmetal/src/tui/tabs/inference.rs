@@ -140,6 +140,17 @@ const REASONING_EFFORTS: &[Option<&str>] = &[
     Some("xhigh"),
 ];
 
+const SAMPLING_MODES: &[&str] = &[
+    "auto",
+    "thinking-general",
+    "thinking-coding",
+    "thinking-reasoning",
+    "instruct-general",
+    "instruct-reasoning",
+];
+
+const ANE_WEIGHT_FORMATS: &[&str] = &["int8", "fp16", "lut6", "lut4"];
+
 /// What the sidebar can edit, in the order it lists them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Setting {
@@ -152,14 +163,21 @@ enum Setting {
     FrequencyPenalty,
     PresencePenalty,
     Seed,
+    Mode,
     KvCache,
+    KvQjl,
     Fp8,
     NoThinking,
+    NoPreserveThinking,
+    HideThinking,
+    DetectRepetition,
+    Mtp,
     Backend,
+    AneWeights,
     Reasoning,
 }
 
-const SETTINGS: [Setting; 14] = [
+const SETTINGS: [Setting; 21] = [
     Setting::Temperature,
     Setting::MaxTokens,
     Setting::TopK,
@@ -169,10 +187,17 @@ const SETTINGS: [Setting; 14] = [
     Setting::FrequencyPenalty,
     Setting::PresencePenalty,
     Setting::Seed,
+    Setting::Mode,
     Setting::KvCache,
+    Setting::KvQjl,
     Setting::Fp8,
     Setting::NoThinking,
+    Setting::NoPreserveThinking,
+    Setting::HideThinking,
+    Setting::DetectRepetition,
+    Setting::Mtp,
     Setting::Backend,
+    Setting::AneWeights,
     Setting::Reasoning,
 ];
 
@@ -188,10 +213,17 @@ impl Setting {
             Setting::FrequencyPenalty => "Freq Penalty",
             Setting::PresencePenalty => "Pres Penalty",
             Setting::Seed => "Seed",
+            Setting::Mode => "Mode",
             Setting::KvCache => "KV Cache",
+            Setting::KvQjl => "KV QJL",
             Setting::Fp8 => "FP8",
             Setting::NoThinking => "No Thinking",
+            Setting::NoPreserveThinking => "Drop Think",
+            Setting::HideThinking => "Hide Think",
+            Setting::DetectRepetition => "Rep Guard",
+            Setting::Mtp => "MTP Draft",
             Setting::Backend => "Backend",
+            Setting::AneWeights => "ANE Weights",
             Setting::Reasoning => "Reasoning",
         }
     }
@@ -638,18 +670,30 @@ impl InferenceTab {
                     (Some(n), _) => Some(n - 1),
                 };
             }
+            Setting::Mode => {
+                s.mode = cycle_slice(SAMPLING_MODES, direction, |m| *m == s.mode).to_string();
+            }
             Setting::KvCache => {
                 let current = KvMode::of(s);
                 cycle_slice(&KvMode::ALL, direction, |m| *m == current).apply(s);
             }
+            Setting::KvQjl => s.kv_qjl = !s.kv_qjl,
             Setting::Fp8 => s.fp8 = !s.fp8,
             Setting::NoThinking => s.no_thinking = !s.no_thinking,
+            Setting::NoPreserveThinking => s.no_preserve_thinking = !s.no_preserve_thinking,
+            Setting::HideThinking => s.hide_thinking = !s.hide_thinking,
+            Setting::DetectRepetition => s.detect_repetition = !s.detect_repetition,
+            Setting::Mtp => s.mtp = !s.mtp,
             Setting::Backend => {
                 s.backend = cycle_slice(InferenceBackend::ALL, direction, |b| {
                     b.as_str() == s.backend
                 })
                 .as_str()
                 .to_string();
+            }
+            Setting::AneWeights => {
+                s.ane_weights =
+                    cycle_slice(ANE_WEIGHT_FORMATS, direction, |w| *w == s.ane_weights).to_string();
             }
             Setting::Reasoning => {
                 s.reasoning_effort = cycle_slice(REASONING_EFFORTS, direction, |e| {
@@ -674,10 +718,17 @@ impl InferenceTab {
             Setting::FrequencyPenalty => s.frequency_penalty = defaults.frequency_penalty,
             Setting::PresencePenalty => s.presence_penalty = defaults.presence_penalty,
             Setting::Seed => s.seed = defaults.seed,
+            Setting::Mode => s.mode = defaults.mode,
             Setting::KvCache => KvMode::Auto.apply(s),
+            Setting::KvQjl => s.kv_qjl = defaults.kv_qjl,
             Setting::Fp8 => s.fp8 = defaults.fp8,
             Setting::NoThinking => s.no_thinking = defaults.no_thinking,
+            Setting::NoPreserveThinking => s.no_preserve_thinking = defaults.no_preserve_thinking,
+            Setting::HideThinking => s.hide_thinking = defaults.hide_thinking,
+            Setting::DetectRepetition => s.detect_repetition = defaults.detect_repetition,
+            Setting::Mtp => s.mtp = defaults.mtp,
             Setting::Backend => s.backend = defaults.backend,
+            Setting::AneWeights => s.ane_weights = defaults.ane_weights,
             Setting::Reasoning => s.reasoning_effort = defaults.reasoning_effort,
         }
     }
@@ -712,10 +763,18 @@ impl InferenceTab {
                     ChatRole::User => "user",
                     ChatRole::Assistant => "assistant",
                 };
-                conversation.push(pmetal_core::jobs::ChatMessage::new(
-                    role,
-                    msg.content.clone(),
-                ));
+                let mut entry = if msg.role == ChatRole::Assistant {
+                    let (reasoning, answer) = split_reasoning(&msg.content);
+                    let mut m = pmetal_core::jobs::ChatMessage::new(role, answer.to_string());
+                    m.reasoning_content = reasoning.map(str::to_string);
+                    m
+                } else {
+                    pmetal_core::jobs::ChatMessage::new(role, msg.content.clone())
+                };
+                if entry.content.trim().is_empty() && entry.reasoning_content.is_some() {
+                    entry.content = msg.content.clone();
+                }
+                conversation.push(entry);
             }
             conversation.push(pmetal_core::jobs::ChatMessage::new("user", prompt));
             if let Ok(json) = serde_json::to_string(&conversation)
@@ -802,13 +861,20 @@ impl InferenceTab {
             Setting::Seed => s
                 .seed
                 .map_or_else(|| "Random".to_string(), |v| v.to_string()),
+            Setting::Mode => s.mode.clone(),
             Setting::KvCache => KvMode::of(s).label().to_string(),
+            Setting::KvQjl => on_off(s.kv_qjl),
             Setting::Fp8 => on_off(s.fp8),
             Setting::NoThinking => on_off(s.no_thinking),
+            Setting::NoPreserveThinking => on_off(s.no_preserve_thinking),
+            Setting::HideThinking => on_off(s.hide_thinking),
+            Setting::DetectRepetition => on_off(s.detect_repetition),
+            Setting::Mtp => on_off(s.mtp),
             Setting::Backend => InferenceBackend::ALL
                 .iter()
                 .find(|b| b.as_str() == s.backend)
                 .map_or_else(|| s.backend.clone(), |b| b.label().to_string()),
+            Setting::AneWeights => s.ane_weights.clone(),
             Setting::Reasoning => s
                 .reasoning_effort
                 .clone()
@@ -1352,7 +1418,10 @@ mod tests {
     #[test]
     fn the_kv_cache_choice_stands_for_the_specs_fields() {
         let mut tab = InferenceTab::new();
-        tab.settings_selected = 9;
+        tab.settings_selected = SETTINGS
+            .iter()
+            .position(|s| *s == Setting::KvCache)
+            .expect("KvCache setting");
         let mut seen = Vec::new();
         for _ in 0..KvMode::ALL.len() {
             tab.increment_setting();

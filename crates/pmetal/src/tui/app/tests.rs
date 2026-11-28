@@ -218,7 +218,10 @@ async fn a_click_on_the_tab_bar_switches_tabs() {
         Tab::ALL,
         Tab::Device,
     );
-    let (tab, from, _) = *slots.iter().find(|(t, _, _)| *t == Tab::Serve).unwrap();
+    let (tab, from, _) = *slots
+        .iter()
+        .find(|(t, _, _)| *t != Tab::Device)
+        .expect("at least one other visible tab");
     app.handle_event(Event::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: crate::tui::widgets::LOGO_WIDTH + from + 1,
@@ -1045,7 +1048,13 @@ async fn every_key_the_tables_document_does_something() {
                     .find(|f| f.is_cycleable())
                     .map(|f| f.label.clone())
                 else {
-                    assert_eq!(tab, Tab::Tokenize, "{tab} has no option to cycle");
+                    assert!(
+                        matches!(
+                            tab,
+                            Tab::Tokenize | Tab::Imatrix | Tab::PackExperts | Tab::Vocode
+                        ),
+                        "{tab} has no option to cycle"
+                    );
                     continue;
                 };
                 form.panel_mut().form.focus_field(&label);
