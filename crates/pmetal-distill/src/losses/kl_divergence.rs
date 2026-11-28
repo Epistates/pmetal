@@ -11,7 +11,9 @@
 //! al. §2 is applied once, by [`Distiller::compute_loss`](crate::Distiller::compute_loss),
 //! not here, so the value is the divergence itself.
 
-use super::{DistillLoss, SPARSE_TOPK_DEFAULT, aligned_log_probs, reduce_per_token};
+use super::{
+    DistillLoss, SPARSE_TOPK_DEFAULT, aligned_log_probs, kl_from_log_probs, reduce_per_token,
+};
 use crate::Result;
 use pmetal_runtime::compat::{Array, ops};
 
@@ -105,17 +107,9 @@ impl KlDivergenceLoss {
             self.sparse_top_k,
         )?;
         Ok(if self.reverse {
-            let log_ratio = student_log_probs.subtract(&teacher_log_probs);
-            student_log_probs
-                .exp()
-                .multiply(&log_ratio)
-                .sum_axes(&[-1], false)
+            kl_from_log_probs(&student_log_probs, &teacher_log_probs)
         } else {
-            let log_ratio = teacher_log_probs.subtract(&student_log_probs);
-            teacher_log_probs
-                .exp()
-                .multiply(&log_ratio)
-                .sum_axes(&[-1], false)
+            kl_from_log_probs(&teacher_log_probs, &student_log_probs)
         })
     }
 }

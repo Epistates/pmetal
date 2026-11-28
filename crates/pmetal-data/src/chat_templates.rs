@@ -582,9 +582,7 @@ impl ChatTemplate {
 
     /// Create a Llama-3 template.
     pub fn llama3() -> Self {
-        let mut template = Self::new(ChatTemplateType::Llama3);
-        template.bos_token = Some("<|begin_of_text|>".to_string());
-        template
+        Self::new(ChatTemplateType::Llama3)
     }
 
     /// Create a Mistral template.
@@ -627,16 +625,12 @@ impl ChatTemplate {
     /// - Special EOS token: `<|return|>`
     /// - Roles: system, developer, user, assistant
     pub fn gpt_oss() -> Self {
-        let mut template = Self::new(ChatTemplateType::GptOss);
-        template.eos_token = "<|return|>".to_string();
-        template
+        Self::new(ChatTemplateType::GptOss)
     }
 
     /// Create a Llama-4 template.
     pub fn llama4() -> Self {
-        let mut template = Self::new(ChatTemplateType::Llama4);
-        template.bos_token = Some("<|begin_of_text|>".to_string());
-        template
+        Self::new(ChatTemplateType::Llama4)
     }
 
     /// Create a DeepSeek template.
@@ -646,9 +640,7 @@ impl ChatTemplate {
 
     /// Create a Cohere Command R template.
     pub fn cohere() -> Self {
-        let mut template = Self::new(ChatTemplateType::Cohere);
-        template.bos_token = Some("<BOS_TOKEN>".to_string());
-        template
+        Self::new(ChatTemplateType::Cohere)
     }
 
     /// The chat template a model ships, from its Jinja `source` and the
