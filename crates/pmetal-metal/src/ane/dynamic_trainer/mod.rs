@@ -493,6 +493,40 @@ struct DynIoPool {
     ffn_bwd_w13t_out: IoSurface,
 }
 
+/// Reusable per-step working buffers for [`DynamicAneTrainer::train_step_weighted`]
+/// and [`DynamicAneTrainer::forward_layer`].
+///
+/// Pre-allocated lazily on first step and reused across micro-steps so the
+/// classifier `[vocab, seq]` logit/gradient buffers (~150 MB+ on large-vocab
+/// models) and per-layer ANE tap readback buffers do not trigger `mmap`/`munmap`
+/// page-fault storms on every micro-step.
+struct StepBuffers {
+    x: Vec<f32>,
+    x_final: Vec<f32>,
+    logits: Vec<f32>,
+    dlogits: Vec<f32>,
+    dx: Vec<f32>,
+    dy_final: Vec<f32>,
+    sdpa_taps: Vec<f32>,
+    ffn_taps: Vec<f32>,
+}
+
+impl StepBuffers {
+    fn new(d: usize, h: usize, s: usize, v: usize, qd: usize, kvd: usize) -> Self {
+        let sdpa_out_ch = d + 2 * qd + 2 * kvd;
+        Self {
+            x: vec![0.0; d * s],
+            x_final: vec![0.0; d * s],
+            logits: vec![0.0; v * s],
+            dlogits: vec![0.0; v * s],
+            dx: vec![0.0; d * s],
+            dy_final: vec![0.0; d * s],
+            sdpa_taps: vec![0.0; sdpa_out_ch * s],
+            ffn_taps: vec![0.0; 3 * h * s],
+        }
+    }
+}
+
 /// Dynamic weight ANE trainer. Compiles 9+ kernels once, then trains forever.
 pub struct DynamicAneTrainer {
     config: DynamicAneTrainerConfig,
@@ -529,6 +563,8 @@ pub struct DynamicAneTrainer {
     bwd_scratch: Option<BackwardScratch>,
     /// Scratch region IDs for backward_layer.
     bwd_ids: Option<BackwardScratchIds>,
+    /// Lazily allocated reusable step working buffers (logits, dlogits, taps).
+    step_bufs: Option<StepBuffers>,
     /// Pluggable loss function (default: CrossEntropyLoss).
     loss_fn: Option<Box<dyn AneTrainingLoss>>,
     /// Use decomposed attention (ANE projections + Accelerate BLAS attention)
@@ -584,17 +620,19 @@ fn encode_dw_gemm(
     m: usize,
     n: usize,
     k: usize,
-) {
+) -> Result<()> {
     if let (Some(dw), Some(scratch), Some(batch)) = (gpu_dw, scratch, batch) {
         // GPU path: stage the activations in buffers of their own (the batch
         // runs after every one of its GEMMs has been encoded), encode the GEMM.
-        dw.queue_gemm_accum_staged(batch, scratch, a_data, b_data, c_buf, m, n, k, 1.0, 1.0)
-            .unwrap();
+        dw.queue_gemm_accum_staged(batch, scratch, a_data, b_data, c_buf, m, n, k, 1.0, 1.0)?;
     } else {
-        // CPU cblas fallback
-        let c_slice = c_buf.as_mut_slice_unchecked();
+        // CPU cblas fallback: no GPU batch is active (`gpu_dw`/`batch` are None),
+        // and the trainer owns `c_buf` exclusively for this backward step.
+        #[allow(unsafe_code)]
+        let c_slice = unsafe { c_buf.as_mut_slice_unchecked() };
         accelerate::gemm(a_data, b_data, c_slice, m, n, k, 1.0, 1.0, false, true);
     }
+    Ok(())
 }
 
 impl DynamicAneTrainer {
@@ -624,23 +662,24 @@ impl DynamicAneTrainer {
             rope_theta: config.rope_theta,
         };
 
-        // Try to initialize Metal GPU dW path
+        // Try to initialize Metal GPU dW path using the process-wide global context.
         let (metal_ctx, gpu_dw, dw_scratch) = if d >= GPU_DW_MIN_DIM {
-            match MetalContext::new() {
-                Ok(ctx) => {
-                    let ctx = Arc::new(ctx);
-                    match DwGemm::new(ctx.clone()) {
-                        Ok(dw) => {
-                            info!(dim = d, "GPU dW path enabled (Metal GEMM)");
-                            let scratch = ScratchPool::new(ctx.clone());
-                            (Some(ctx), Some(dw), Some(scratch))
-                        }
-                        Err(e) => {
-                            info!("GPU dW init failed, falling back to cblas: {e}");
-                            (None, None, None)
-                        }
+            match MetalContext::global() {
+                Ok(ctx) => match DwGemm::new(ctx.clone()) {
+                    Ok(dw) => {
+                        info!(
+                            dim = d,
+                            metal4 = dw.uses_metal4(),
+                            "GPU dW path enabled (Metal GEMM)"
+                        );
+                        let scratch = ScratchPool::new(ctx.clone());
+                        (Some(ctx), Some(dw), Some(scratch))
                     }
-                }
+                    Err(e) => {
+                        info!("GPU dW init failed, falling back to cblas: {e}");
+                        (None, None, None)
+                    }
+                },
                 Err(e) => {
                     info!("MetalContext init failed, falling back to cblas: {e}");
                     (None, None, None)
@@ -654,6 +693,12 @@ impl DynamicAneTrainer {
             );
             (None, None, None)
         };
+
+        // Shared Metal context for allocating unified-memory LayerGradients buffers
+        // (reuses `MetalContext::global()` instead of constructing one context per layer).
+        let grad_ctx = metal_ctx
+            .clone()
+            .unwrap_or_else(|| MetalContext::global().expect("Metal required on Apple Silicon"));
 
         let mut layer_weights = Vec::with_capacity(nl);
         let mut layer_acts = Vec::with_capacity(nl);
@@ -699,35 +744,23 @@ impl DynamicAneTrainer {
                 ffn_out: vec![0.0; d * s],
             });
 
-            // Allocate gradient buffers as MetalBuffer (GPU-visible) or fallback Vec
-            let lg = if let Some(ref ctx) = metal_ctx {
-                LayerGradients {
-                    wq: MetalBuffer::zeros(ctx, qd * d, BufferUsage::Shared).unwrap(),
-                    wk: MetalBuffer::zeros(ctx, kvd * d, BufferUsage::Shared).unwrap(),
-                    wv: MetalBuffer::zeros(ctx, kvd * d, BufferUsage::Shared).unwrap(),
-                    wo: MetalBuffer::zeros(ctx, d * qd, BufferUsage::Shared).unwrap(),
-                    w1: MetalBuffer::zeros(ctx, h * d, BufferUsage::Shared).unwrap(),
-                    w2: MetalBuffer::zeros(ctx, d * h, BufferUsage::Shared).unwrap(),
-                    w3: MetalBuffer::zeros(ctx, h * d, BufferUsage::Shared).unwrap(),
-                    rms_att: vec![0.0; d],
-                    rms_ffn: vec![0.0; d],
-                }
-            } else {
-                // CPU-only fallback: create MetalBuffer from Vec (panics if no Metal,
-                // but this should never happen on Apple Silicon)
-                let fallback_ctx = MetalContext::new().expect("Metal required on Apple Silicon");
-                let fallback_ctx = Arc::new(fallback_ctx);
-                LayerGradients {
-                    wq: MetalBuffer::zeros(&fallback_ctx, qd * d, BufferUsage::Shared).unwrap(),
-                    wk: MetalBuffer::zeros(&fallback_ctx, kvd * d, BufferUsage::Shared).unwrap(),
-                    wv: MetalBuffer::zeros(&fallback_ctx, kvd * d, BufferUsage::Shared).unwrap(),
-                    wo: MetalBuffer::zeros(&fallback_ctx, d * qd, BufferUsage::Shared).unwrap(),
-                    w1: MetalBuffer::zeros(&fallback_ctx, h * d, BufferUsage::Shared).unwrap(),
-                    w2: MetalBuffer::zeros(&fallback_ctx, d * h, BufferUsage::Shared).unwrap(),
-                    w3: MetalBuffer::zeros(&fallback_ctx, h * d, BufferUsage::Shared).unwrap(),
-                    rms_att: vec![0.0; d],
-                    rms_ffn: vec![0.0; d],
-                }
+            let lg = LayerGradients {
+                wq: MetalBuffer::zeros(&grad_ctx, qd * d, BufferUsage::Shared)
+                    .expect("failed to allocate wq gradient buffer"),
+                wk: MetalBuffer::zeros(&grad_ctx, kvd * d, BufferUsage::Shared)
+                    .expect("failed to allocate wk gradient buffer"),
+                wv: MetalBuffer::zeros(&grad_ctx, kvd * d, BufferUsage::Shared)
+                    .expect("failed to allocate wv gradient buffer"),
+                wo: MetalBuffer::zeros(&grad_ctx, d * qd, BufferUsage::Shared)
+                    .expect("failed to allocate wo gradient buffer"),
+                w1: MetalBuffer::zeros(&grad_ctx, h * d, BufferUsage::Shared)
+                    .expect("failed to allocate w1 gradient buffer"),
+                w2: MetalBuffer::zeros(&grad_ctx, d * h, BufferUsage::Shared)
+                    .expect("failed to allocate w2 gradient buffer"),
+                w3: MetalBuffer::zeros(&grad_ctx, h * d, BufferUsage::Shared)
+                    .expect("failed to allocate w3 gradient buffer"),
+                rms_att: vec![0.0; d],
+                rms_ffn: vec![0.0; d],
             };
             layer_grads.push(lg);
 
@@ -769,6 +802,7 @@ impl DynamicAneTrainer {
             last_timings: StepTimings::default(),
             bwd_scratch: None,
             bwd_ids: None,
+            step_bufs: None,
             loss_fn: None,
             decomposed_attn: false,
             decomposed_ffn: false,
@@ -1219,6 +1253,7 @@ impl DynamicAneTrainer {
                 ffn_bwd_w13t_out: IoSurface::for_tensor_f32(d, s)?,
             };
 
+            let was_first_compile = self.kernels_b.is_none();
             self.kernels_b = Some(DynamicKernels {
                 projections: proj_b,
                 sdpa_fwd: sdpa_fwd_b,
@@ -1230,9 +1265,11 @@ impl DynamicAneTrainer {
             });
             self.io_pool_b = Some(io_pool_b);
 
-            // Double the safety refresh window: with two dies, degradation
-            // occurs at roughly twice the rate of evaluations.
-            self.max_evals_before_refresh *= 2;
+            // Double the safety refresh window once (on first compile): with two
+            // dies, degradation occurs at roughly twice the rate of evaluations.
+            if was_first_compile {
+                self.max_evals_before_refresh = self.max_evals_before_refresh.saturating_mul(2);
+            }
 
             info!(
                 max_evals = self.max_evals_before_refresh,
@@ -1309,8 +1346,12 @@ impl DynamicAneTrainer {
         let kernel = kernels.projections.get(&key).ok_or_else(|| {
             MetalError::InvalidConfig(format!("No projection kernel for ({ic}, {oc})"))
         })?;
-        let io_in = io.proj_inputs.get(&key).unwrap();
-        let io_out = io.proj_outputs.get(&key).unwrap();
+        let io_in = io.proj_inputs.get(&key).ok_or_else(|| {
+            MetalError::InvalidConfig(format!("No input IOSurface for projection ({ic}, {oc})"))
+        })?;
+        let io_out = io.proj_outputs.get(&key).ok_or_else(|| {
+            MetalError::InvalidConfig(format!("No output IOSurface for projection ({ic}, {oc})"))
+        })?;
 
         io_in.write_packed_f32(act, &[(weight, oc)], ic, seq);
         kernel.evaluate(&[io_in.as_ptr()], &[io_out.as_ptr()])?;
@@ -1322,7 +1363,13 @@ impl DynamicAneTrainer {
     ///
     /// Each projection (Q, K, V, Wo, W1, W3, W2) is a separate ANE kernel.
     /// Attention is a standalone weight-free kernel. SiLU gate runs on CPU.
-    fn forward_layer(&mut self, l: usize, x: &mut [f32]) -> Result<()> {
+    fn forward_layer(
+        &mut self,
+        l: usize,
+        x: &mut [f32],
+        sdpa_taps: &mut [f32],
+        ffn_taps: &mut [f32],
+    ) -> Result<()> {
         let d = self.config.dim;
         let h = self.config.hidden_dim;
         let s = self.config.seq_len;
@@ -1390,8 +1437,16 @@ impl DynamicAneTrainer {
                 let q_kernel = kernels.projections.get(&q_key).ok_or_else(|| {
                     MetalError::InvalidConfig(format!("No projection kernel for ({d}, {qd})"))
                 })?;
-                let io_in = io.proj_inputs.get(&q_key).unwrap();
-                let io_out = io.proj_outputs.get(&q_key).unwrap();
+                let io_in = io.proj_inputs.get(&q_key).ok_or_else(|| {
+                    MetalError::InvalidConfig(format!(
+                        "No input IOSurface for projection ({d}, {qd})"
+                    ))
+                })?;
+                let io_out = io.proj_outputs.get(&q_key).ok_or_else(|| {
+                    MetalError::InvalidConfig(format!(
+                        "No output IOSurface for projection ({d}, {qd})"
+                    ))
+                })?;
                 io_in.write_packed_f32(&acts.xnorm, &[(&lw.wq_t, qd)], d, s);
                 let stats = q_kernel.evaluate_with_stats(&[io_in.as_ptr()], &[io_out.as_ptr()])?;
                 io_out.read_f32(&mut acts.q, 0, qd, s);
@@ -1525,13 +1580,12 @@ impl DynamicAneTrainer {
             // Read back all taps for backward pass
             // Taps: [o_out, q, k, v, attn_flat], q and k after RoPE
             let out_ch = d + 2 * qd + 2 * kvd;
-            let mut taps = vec![0.0f32; out_ch * s];
-            io.sdpa_fwd_out.read_f32(&mut taps, 0, out_ch, s);
+            io.sdpa_fwd_out.read_f32(sdpa_taps, 0, out_ch, s);
 
             // De-interleave taps into acts
             let mut tap_off = 0;
             let mut copy_tap = |dst: &mut [f32], ch: usize| {
-                dst.copy_from_slice(&taps[tap_off * s..(tap_off + ch) * s]);
+                dst.copy_from_slice(&sdpa_taps[tap_off * s..(tap_off + ch) * s]);
                 tap_off += ch;
             };
 
@@ -1602,8 +1656,7 @@ impl DynamicAneTrainer {
 
             // Read back taps: [h1, h3, gate]
             let ffn_out_ch = 3 * h;
-            let mut ffn_taps = vec![0.0f32; ffn_out_ch * s];
-            io.ffn_fwd_out.read_f32(&mut ffn_taps, 0, ffn_out_ch, s);
+            io.ffn_fwd_out.read_f32(ffn_taps, 0, ffn_out_ch, s);
 
             let mut ft_off = 0;
             let mut copy_ft = |dst: &mut [f32], ch: usize| {
@@ -1702,7 +1755,7 @@ impl DynamicAneTrainer {
             d,
             h,
             s,
-        );
+        )?;
 
         // 3. SiLU derivative on CPU
         // Copy dsilu_raw out so we can mutably borrow scratch for dh1/dh3
@@ -1737,7 +1790,7 @@ impl DynamicAneTrainer {
             h,
             d,
             s,
-        );
+        )?;
         encode_dw_gemm(
             gpu_dw,
             dw_scratch,
@@ -1748,7 +1801,7 @@ impl DynamicAneTrainer {
             h,
             d,
             s,
-        );
+        )?;
 
         // 4. dh1@W1^T + dh3@W3^T → dx_ffn (fused ANE kernel)
         io.ffn_bwd_w13t_in.write_packed_f32(
@@ -1827,7 +1880,7 @@ impl DynamicAneTrainer {
                 d,
                 qd,
                 s,
-            );
+            )?;
 
             // 6b-6c. Per-head attention backward on CPU
             // Recompute: scores = Q @ K^T * scale, softmax → probs
@@ -2013,7 +2066,7 @@ impl DynamicAneTrainer {
                 d,
                 qd,
                 s,
-            );
+            )?;
 
             // 7. SDPA backward part 2: Q, K, probs, dp → dQ, dK
             io.sdpa_bwd2_in
@@ -2054,7 +2107,7 @@ impl DynamicAneTrainer {
             qd,
             d,
             s,
-        );
+        )?;
         encode_dw_gemm(
             gpu_dw,
             dw_scratch,
@@ -2065,7 +2118,7 @@ impl DynamicAneTrainer {
             kvd,
             d,
             s,
-        );
+        )?;
         encode_dw_gemm(
             gpu_dw,
             dw_scratch,
@@ -2076,7 +2129,7 @@ impl DynamicAneTrainer {
             kvd,
             d,
             s,
-        );
+        )?;
 
         // 8. QKV backward projections (dxq, dxk, dxv)
         // Copy inputs out to avoid borrow conflicts (scratch.get + scratch.get_mut)
@@ -2180,7 +2233,11 @@ impl DynamicAneTrainer {
         weight: f32,
     ) -> Result<(f32, usize)> {
         let d = self.config.dim;
+        let h = self.config.hidden_dim;
         let s = self.config.seq_len;
+        let v = self.config.vocab_size;
+        let qd = self.kernel_config.q_dim();
+        let kvd = self.kernel_config.kv_dim();
 
         assert_eq!(input_tokens.len(), s);
         assert_eq!(target_tokens.len(), s);
@@ -2188,49 +2245,48 @@ impl DynamicAneTrainer {
         let inputs = self.model_ids(input_tokens);
         let targets = self.model_ids(target_tokens);
 
-        // === Forward pass ===
-        let mut x = vec![0.0f32; d * s];
-        accelerate::embed_lookup(&mut x, &self.embed_weights, &inputs, d, s);
+        // Take ownership of the reusable step buffers for the duration of this
+        // micro-step (returned before exit) so `forward_layer` and `backward_layer`
+        // can borrow `&mut self` freely without re-allocating ~300 MB per step.
+        let mut bufs = self
+            .step_bufs
+            .take()
+            .unwrap_or_else(|| StepBuffers::new(d, h, s, v, qd, kvd));
 
-        let fwd_start = std::time::Instant::now();
-        for l in 0..self.config.n_layers {
-            self.layer_acts[l].layer_in.copy_from_slice(&x);
-            self.forward_layer(l, &mut x)?;
-        }
-        // Flip the dual-die toggle after all layers have run.
-        // All layers in a given step use the same kernel set (A or B), so we
-        // flip once here rather than inside forward_layer.
-        if self.kernels_b.is_some() {
-            self.use_kernel_set_b = !self.use_kernel_set_b;
-        }
-        self.last_timings.ane_fwd_us += fwd_start.elapsed().as_micros() as u64;
+        let step_result = (|| -> Result<(f32, usize)> {
+            // === Forward pass ===
+            accelerate::embed_lookup(&mut bufs.x, &self.embed_weights, &inputs, d, s);
 
-        // Final RMSNorm (timed)
-        let rms_start = std::time::Instant::now();
-        let mut x_final = vec![0.0f32; d * s];
-        accelerate::rmsnorm(
-            &mut x_final,
-            &x,
-            &self.rms_final,
-            d,
-            s,
-            self.config.rms_norm_eps,
-        );
-        self.last_timings.rmsnorm_us += rms_start.elapsed().as_micros() as u64;
+            let fwd_start = std::time::Instant::now();
+            for l in 0..self.config.n_layers {
+                self.layer_acts[l].layer_in.copy_from_slice(&bufs.x);
+                self.forward_layer(l, &mut bufs.x, &mut bufs.sdpa_taps, &mut bufs.ffn_taps)?;
+            }
+            // Flip the dual-die toggle after all layers have run.
+            // All layers in a given step use the same kernel set (A or B), so we
+            // flip once here rather than inside forward_layer.
+            if self.kernels_b.is_some() {
+                self.use_kernel_set_b = !self.use_kernel_set_b;
+            }
+            self.last_timings.ane_fwd_us += fwd_start.elapsed().as_micros() as u64;
 
-        // Classifier + loss + backward over the whole vocabulary. It used to
-        // run over only the tokens in the training data when a vocab map was
-        // installed (always, from the CLI), which isn't the cross-entropy the
-        // model is trained on: the loss read far too low, and the logits of
-        // every token absent from the data went unpenalized.
-        let (loss, tokens, mut dx) = {
-            let v = self.config.vocab_size;
+            // Final RMSNorm (timed)
+            let rms_start = std::time::Instant::now();
+            accelerate::rmsnorm(
+                &mut bufs.x_final,
+                &bufs.x,
+                &self.rms_final,
+                d,
+                s,
+                self.config.rms_norm_eps,
+            );
+            self.last_timings.rmsnorm_us += rms_start.elapsed().as_micros() as u64;
 
-            let mut logits = vec![0.0f32; v * s];
+            // Classifier + loss + backward over the whole vocabulary.
             accelerate::gemm(
                 &self.embed_weights,
-                &x_final,
-                &mut logits,
+                &bufs.x_final,
+                &mut bufs.logits,
                 v,
                 s,
                 d,
@@ -2240,23 +2296,22 @@ impl DynamicAneTrainer {
                 false,
             );
 
-            let mut dlogits = vec![0.0f32; v * s];
+            bufs.dlogits.fill(0.0);
             let grad_scale = self.grad_scale() * weight;
-            let output = self.loss_fn.as_mut().unwrap().compute(
-                &logits,
-                &targets,
-                v,
-                s,
-                grad_scale,
-                &mut dlogits,
-            );
+            let loss_fn = self.loss_fn.as_mut().ok_or_else(|| {
+                MetalError::InvalidConfig(
+                    "Loss function not initialized — call compile_kernels() or set_loss() first"
+                        .into(),
+                )
+            })?;
+            let output =
+                loss_fn.compute(&bufs.logits, &targets, v, s, grad_scale, &mut bufs.dlogits);
             let (loss, tokens) = (output.loss, output.tokens);
 
-            let mut dx = vec![0.0f32; d * s];
             accelerate::gemm(
                 &self.embed_weights,
-                &dlogits,
-                &mut dx,
+                &bufs.dlogits,
+                &mut bufs.dx,
                 d,
                 s,
                 v,
@@ -2268,8 +2323,8 @@ impl DynamicAneTrainer {
 
             // Full embed gradient accumulation (stays on CPU — too large for GPU scratch)
             accelerate::gemm(
-                &dlogits,
-                &x_final,
+                &bufs.dlogits,
+                &bufs.x_final,
                 &mut self.embed_grad,
                 v,
                 d,
@@ -2280,34 +2335,34 @@ impl DynamicAneTrainer {
                 true,
             );
 
-            (loss, tokens, dx)
-        };
+            // Final RMSNorm backward
+            bufs.dy_final.copy_from_slice(&bufs.dx);
+            accelerate::rmsnorm_backward(
+                &mut bufs.dx,
+                &mut self.rms_final_grad,
+                &bufs.dy_final,
+                &bufs.x,
+                &self.rms_final,
+                d,
+                s,
+                self.config.rms_norm_eps,
+            );
 
-        // Final RMSNorm backward
-        let x_before_final = x;
-        let dy_final = dx.clone();
-        accelerate::rmsnorm_backward(
-            &mut dx,
-            &mut self.rms_final_grad,
-            &dy_final,
-            &x_before_final,
-            &self.rms_final,
-            d,
-            s,
-            self.config.rms_norm_eps,
-        );
+            // Per-layer backward (reverse order, timed)
+            let bwd_start = std::time::Instant::now();
+            for l in (0..self.config.n_layers).rev() {
+                self.backward_layer(l, &mut bufs.dx, batch)?;
+            }
+            self.last_timings.ane_bwd_us += bwd_start.elapsed().as_micros() as u64;
 
-        // Per-layer backward (reverse order, timed)
-        let bwd_start = std::time::Instant::now();
-        for l in (0..self.config.n_layers).rev() {
-            self.backward_layer(l, &mut dx, batch)?;
-        }
-        self.last_timings.ane_bwd_us += bwd_start.elapsed().as_micros() as u64;
+            // Embedding backward (scatter: stays CPU, sparse op)
+            accelerate::embed_backward(&mut self.embed_grad, &bufs.dx, &inputs, d, s);
 
-        // Embedding backward (scatter: stays CPU, sparse op)
-        accelerate::embed_backward(&mut self.embed_grad, &dx, &inputs, d, s);
+            Ok((loss, tokens))
+        })();
 
-        Ok((loss, tokens))
+        self.step_bufs = Some(bufs);
+        step_result
     }
 
     /// The factor the gradient carries through the backward pass, undone on
@@ -2353,6 +2408,11 @@ impl DynamicAneTrainer {
 
         // Accumulate gradients
         let steps = data.len().min(self.config.accum_steps);
+        if steps == 0 {
+            return Err(MetalError::InvalidConfig(
+                "train_batch called with empty data or accum_steps == 0".into(),
+            ));
+        }
         // The loss and the gradient are means over the batch's *tokens*: each
         // sequence carries its own mean, so it is weighted by its share of the
         // counted positions (a sequence padded with ignored targets counts for
@@ -2434,6 +2494,17 @@ impl DynamicAneTrainer {
         grad_norm_sq += accelerate::sum_of_squares(&self.rms_final_grad);
 
         let grad_norm = grad_norm_sq.sqrt();
+        if !grad_norm.is_finite() {
+            tracing::warn!(
+                step = self.adam_t + 1,
+                grad_norm,
+                "ANE training step produced non-finite gradients; skipping optimizer update to preserve weights"
+            );
+            return Err(MetalError::ExecutionFailed(format!(
+                "non-finite gradient norm ({grad_norm}) at step {}; optimizer update skipped",
+                self.adam_t + 1
+            )));
+        }
         if grad_norm > self.config.gradient_clip_norm {
             let clip_scale = self.config.gradient_clip_norm / grad_norm;
             for lg in &mut self.layer_grads {
@@ -2827,577 +2898,4 @@ fn transpose_weight(src: &[f32], dst: &mut [f32], rows: usize, cols: usize) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_dynamic_trainer_creation() {
-        let config = DynamicAneTrainerConfig {
-            dim: 64,
-            hidden_dim: 128,
-            n_heads: 4,
-            n_kv_heads: 4,
-            n_layers: 2,
-            vocab_size: 100,
-            seq_len: 16,
-            ..Default::default()
-        };
-        let trainer = DynamicAneTrainer::new(config);
-        assert_eq!(trainer.adam_t(), 0);
-        assert_eq!(trainer.compile_count(), 0);
-        assert_eq!(trainer.config().n_layers, 2);
-    }
-
-    /// Warmup to the base rate, cosine down to the floor by the last step,
-    /// and the floor after it: a run that overshoots `max_steps` (a resumed
-    /// run, a caller counting differently) must not see the rate climb back
-    /// up the cosine's next arch.
-    #[test]
-    fn the_schedule_warms_up_decays_and_holds_its_floor() {
-        let trainer = DynamicAneTrainer::new(DynamicAneTrainerConfig {
-            dim: 64,
-            hidden_dim: 128,
-            n_heads: 4,
-            n_kv_heads: 4,
-            n_layers: 1,
-            vocab_size: 100,
-            seq_len: 16,
-            learning_rate: 1e-3,
-            warmup_steps: 4,
-            min_lr_ratio: 0.1,
-            ..Default::default()
-        });
-        let lr = |step| trainer.get_lr(step, 20);
-        assert!(lr(1) < lr(2) && lr(2) < lr(3), "warmup rises");
-        assert!((lr(4) - 1e-3).abs() < 1e-9, "base rate when warmup ends");
-        assert!(lr(12) < lr(4) && lr(12) > lr(20), "cosine decays");
-        assert!((lr(20) - 1e-4).abs() < 1e-9, "floor at the last step");
-        for step in [21, 35, 60, 1000] {
-            assert!(
-                (lr(step) - 1e-4).abs() < 1e-9,
-                "step {step}: {} should still be the floor",
-                lr(step)
-            );
-        }
-    }
-
-    #[test]
-    fn test_dynamic_trainer_gqa_creation() {
-        let config = DynamicAneTrainerConfig {
-            dim: 64,
-            hidden_dim: 128,
-            n_heads: 4,
-            n_kv_heads: 2,
-            n_layers: 2,
-            vocab_size: 100,
-            seq_len: 16,
-            ..Default::default()
-        };
-        let trainer = DynamicAneTrainer::new(config);
-        assert_eq!(trainer.kernel_config.n_heads, 4);
-        assert_eq!(trainer.kernel_config.n_kv_heads, 2);
-        assert_eq!(trainer.kernel_config.n_groups(), 2);
-    }
-
-    #[test]
-    fn test_dynamic_trainer_no_recompile_needed() {
-        let config = DynamicAneTrainerConfig {
-            dim: 64,
-            hidden_dim: 128,
-            n_heads: 4,
-            n_kv_heads: 4,
-            n_layers: 2,
-            vocab_size: 100,
-            seq_len: 16,
-            ..Default::default()
-        };
-        let trainer = DynamicAneTrainer::new(config);
-        assert_eq!(trainer.compile_count(), 0);
-    }
-
-    /// On the Neural Engine: a batch's loss is the mean over its *tokens*, so
-    /// a sequence padded with ignored targets weighs in proportion to the
-    /// positions that count, and the learning rate a step reports is the
-    /// schedule's, not the peak.
-    #[test]
-    #[ignore = "needs the Neural Engine"]
-    fn a_batch_loss_is_the_token_weighted_mean_and_the_reported_rate_follows_the_schedule() {
-        let config = DynamicAneTrainerConfig {
-            dim: 64,
-            hidden_dim: 128,
-            n_heads: 4,
-            n_kv_heads: 4,
-            n_layers: 2,
-            vocab_size: 100,
-            seq_len: 16,
-            accum_steps: 2,
-            // No update moves a weight, so every batch below is scored by the
-            // same model.
-            learning_rate: 0.0,
-            ..Default::default()
-        };
-        let mut trainer = DynamicAneTrainer::new(config.clone());
-        let n = trainer.export_weights_flat().len();
-        let weights: Vec<f32> = (0..n).map(|i| (i % 89) as f32 * 0.002 - 0.08).collect();
-        trainer.load_weights_flat(&weights);
-        trainer.compile_kernels().expect("the ANE compiles");
-
-        let seq = |offset: u16, ignored: usize| {
-            let input: Vec<u16> = (0..16).map(|i| (i * 3 + offset) % 100).collect();
-            let mut target: Vec<u16> = (0..16).map(|i| (i * 3 + offset + 1) % 100).collect();
-            for t in target.iter_mut().take(ignored) {
-                *t = IGNORE_TARGET;
-            }
-            (input, target)
-        };
-        // All 16 positions count, against 4.
-        let (a, b) = (seq(1, 0), seq(7, 12));
-        let loss_a = trainer.train_batch(std::slice::from_ref(&a), 10).unwrap();
-        assert_eq!(trainer.last_batch_tokens(), 16);
-        let loss_b = trainer.train_batch(std::slice::from_ref(&b), 10).unwrap();
-        assert_eq!(trainer.last_batch_tokens(), 4);
-        let loss_ab = trainer.train_batch(&[a, b], 10).unwrap();
-        assert_eq!(trainer.last_batch_tokens(), 20);
-        let want = (16.0 * loss_a + 4.0 * loss_b) / 20.0;
-        assert!(
-            (loss_ab - want).abs() < 1e-3 * want.abs().max(1.0),
-            "batch loss {loss_ab}, token-weighted {want}, plain mean {}",
-            (loss_a + loss_b) / 2.0
-        );
-    }
-
-    // ======== GPU dW Tests ========
-
-    /// A step's dW GEMMs share one command buffer that runs after every
-    /// operand has been copied in, so each GEMM must read the operands that
-    /// were copied for it, not the last ones copied. The trainer once
-    /// reused one pair of scratch buffers for all of them, which handed
-    /// every GEMM in the step the final pair.
-    #[test]
-    fn gpu_dw_gemms_in_one_step_each_read_their_own_operands() {
-        let Ok(ctx) = MetalContext::new() else {
-            return; // no Metal device
-        };
-        let ctx = Arc::new(ctx);
-        let gemm = DwGemm::new(ctx.clone()).unwrap();
-        let pool = ScratchPool::new(ctx.clone());
-
-        // Shapes like a layer's backward: a few GEMMs of different sizes,
-        // two of them with operands of equal length.
-        let shapes = [
-            (64usize, 96usize, 48usize),
-            (96, 64, 48),
-            (64, 64, 48),
-            (32, 80, 48),
-        ];
-        let data = |len: usize, seed: usize| -> Vec<f32> {
-            (0..len)
-                .map(|i| (((i * 31 + seed * 17) % 97) as f32 - 48.0) / 48.0)
-                .collect()
-        };
-        let mut batch = BatchedCommandBuffer::new(ctx.clone()).unwrap();
-        let mut outputs = Vec::new();
-        let mut expected = Vec::new();
-        for (i, &(m, n, k)) in shapes.iter().enumerate() {
-            let a = data(m * k, 2 * i + 1);
-            let b = data(n * k, 2 * i + 2);
-            let c = MetalBuffer::<f32>::zeros(&ctx, m * n, BufferUsage::Shared).unwrap();
-            encode_dw_gemm(
-                Some(&gemm),
-                Some(&pool),
-                Some(&mut batch),
-                &a,
-                &b,
-                &c,
-                m,
-                n,
-                k,
-            );
-            let mut want = vec![0.0f32; m * n];
-            accelerate::gemm(&a, &b, &mut want, m, n, k, 1.0, 0.0, false, true);
-            outputs.push(c);
-            expected.push(want);
-        }
-        batch.execute().unwrap();
-
-        for (i, (c, want)) in outputs.iter().zip(&expected).enumerate() {
-            let (m, n, k) = shapes[i];
-            let worst = c
-                .as_slice()
-                .iter()
-                .zip(want)
-                .fold(0.0f32, |w, (got, want)| w.max((got - want).abs()));
-            assert!(
-                worst < 1e-3,
-                "GEMM {i} ({m} x {n} x {k}) read someone else's operands: worst error {worst}"
-            );
-        }
-    }
-
-    // ======== Vocab Compaction Tests ========
-
-    #[test]
-    fn test_vocab_map_from_batches() {
-        let batches = vec![vec![
-            (vec![0u16, 5, 10, 50], vec![5u16, 10, 50, 99]),
-            (vec![1u16, 3, 5, 10], vec![3u16, 5, 10, 50]),
-        ]];
-        let vm = VocabMap::from_batches(&batches, 100);
-
-        // Used tokens: 0, 1, 3, 5, 10, 50, 99 = 7 unique
-        assert_eq!(vm.compact_vocab, 7);
-        assert_eq!(vm.compact_to_full.len(), 7);
-
-        // Verify roundtrip: full→compact→full
-        for &full_id in &vm.compact_to_full {
-            let compact_id = vm.full_to_compact[full_id];
-            assert!(compact_id >= 0);
-            assert_eq!(vm.compact_to_full[compact_id as usize], full_id);
-        }
-
-        // Verify unused tokens map to -1
-        assert_eq!(vm.full_to_compact[2], -1);
-        assert_eq!(vm.full_to_compact[4], -1);
-        assert_eq!(vm.full_to_compact[98], -1);
-    }
-
-    #[test]
-    fn test_vocab_map_remap_tokens() {
-        let batches = vec![vec![(vec![0u16, 5, 10], vec![5u16, 10, 0])]];
-        let vm = VocabMap::from_batches(&batches, 100);
-        assert_eq!(vm.compact_vocab, 3);
-
-        let remapped = vm.remap_tokens(&[0, 5, 10]);
-        // All remapped ids should be in [0, 3)
-        for &r in &remapped {
-            assert!((r as usize) < vm.compact_vocab);
-        }
-
-        // Same full token → same compact token
-        let r2 = vm.remap_tokens(&[5, 5, 0]);
-        assert_eq!(r2[0], r2[1]); // both are token 5
-    }
-
-    #[test]
-    fn saved_weights_load_back_unchanged() {
-        let config = DynamicAneTrainerConfig {
-            dim: 16,
-            hidden_dim: 32,
-            n_heads: 4,
-            n_kv_heads: 2,
-            n_layers: 2,
-            vocab_size: 50,
-            seq_len: 4,
-            ..Default::default()
-        };
-        let mut trainer = DynamicAneTrainer::new(config.clone());
-        let n = trainer.export_weights_flat().len();
-        let weights: Vec<f32> = (0..n).map(|i| (i % 97) as f32 * 0.001 - 0.04).collect();
-        trainer.load_weights_flat(&weights);
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("model.safetensors");
-        trainer.save_safetensors(&path).unwrap();
-
-        // The strict loader refuses a missing or misshapen tensor.
-        let mut reloaded = DynamicAneTrainer::new(config);
-        reloaded.load_weights_safetensors(&path).unwrap();
-        assert_eq!(reloaded.export_weights_flat(), weights);
-    }
-
-    /// A resumed run continues its optimizer: the moments and the step count
-    /// come back as they were saved, so the first update after a resume is
-    /// the one the uninterrupted run would have taken. (A resume from weights
-    /// alone restarts Adam cold, with its bias correction at step 1.)
-    #[test]
-    fn the_optimizer_state_resumes_exactly() {
-        let (config, mut trainer, _) = small_trainer_with_weights();
-        // A trained-looking state: distinct moments in every tensor.
-        let mut fill = 0.0f32;
-        for (_, m, v, _) in trainer.adam_tensors_mut() {
-            for (i, (m, v)) in m.iter_mut().zip(v.iter_mut()).enumerate() {
-                fill += 1.0;
-                *m = (fill + i as f32) * 1e-4;
-                *v = (fill + i as f32) * 1e-6;
-            }
-        }
-        trainer.adam_t = 37;
-
-        let dir = tempfile::tempdir().unwrap();
-        trainer.save_optimizer_state(dir.path()).unwrap();
-
-        let mut resumed = DynamicAneTrainer::new(config);
-        assert_eq!(resumed.adam_t(), 0);
-        resumed.load_optimizer_state(dir.path()).unwrap();
-        assert_eq!(resumed.adam_t(), 37);
-        let saved: Vec<(String, Vec<f32>, Vec<f32>)> = trainer
-            .adam_tensors_mut()
-            .into_iter()
-            .map(|(n, m, v, _)| (n, m.clone(), v.clone()))
-            .collect();
-        let loaded: Vec<(String, Vec<f32>, Vec<f32>)> = resumed
-            .adam_tensors_mut()
-            .into_iter()
-            .map(|(n, m, v, _)| (n, m.clone(), v.clone()))
-            .collect();
-        assert_eq!(saved, loaded);
-        assert!(saved.len() > 10 && saved.iter().all(|(_, m, _)| m.iter().any(|&x| x != 0.0)));
-
-        // A missing or misshapen state is refused, not zero-filled.
-        let empty = tempfile::tempdir().unwrap();
-        assert!(resumed.load_optimizer_state(empty.path()).is_err());
-    }
-
-    fn small_trainer_with_weights() -> (DynamicAneTrainerConfig, DynamicAneTrainer, Vec<f32>) {
-        let config = DynamicAneTrainerConfig {
-            dim: 16,
-            hidden_dim: 32,
-            n_heads: 4,
-            n_kv_heads: 2,
-            n_layers: 2,
-            vocab_size: 50,
-            seq_len: 4,
-            ..Default::default()
-        };
-        let mut trainer = DynamicAneTrainer::new(config.clone());
-        let n = trainer.export_weights_flat().len();
-        let weights: Vec<f32> = (0..n).map(|i| (i % 89) as f32 * 0.002 - 0.08).collect();
-        trainer.load_weights_flat(&weights);
-        (config, trainer, weights)
-    }
-
-    /// A model split over shards named in an index loads the same as one
-    /// file, and one tensor short of a full set is refused by name instead of
-    /// training with a layer of zeros.
-    #[test]
-    fn a_sharded_checkpoint_loads_and_a_missing_tensor_is_refused() {
-        use safetensors::{Dtype, tensor::TensorView};
-        let (config, trainer, weights) = small_trainer_with_weights();
-        let dir = tempfile::tempdir().unwrap();
-        let whole = dir.path().join("whole.safetensors");
-        trainer.save_safetensors(&whole).unwrap();
-
-        // Re-split by layer: shard 0 holds layer 0 and the embeddings,
-        // shard 1 the rest.
-        let bytes = std::fs::read(&whole).unwrap();
-        let tensors = safetensors::SafeTensors::deserialize(&bytes).unwrap();
-        let mut shards: [Vec<(String, TensorView<'_>)>; 2] = [Vec::new(), Vec::new()];
-        let mut weight_map = std::collections::BTreeMap::new();
-        for (name, view) in tensors.tensors() {
-            let shard =
-                usize::from(name.starts_with("model.layers.1.") || name == "model.norm.weight");
-            let file = format!("shard-{shard}.safetensors");
-            weight_map.insert(name.clone(), file.clone());
-            shards[shard].push((
-                name,
-                TensorView::new(Dtype::F32, view.shape().to_vec(), view.data()).unwrap(),
-            ));
-        }
-        let split = dir.path().join("split");
-        std::fs::create_dir(&split).unwrap();
-        for (i, shard) in shards.into_iter().enumerate() {
-            safetensors::serialize_to_file(
-                shard,
-                None,
-                &split.join(format!("shard-{i}.safetensors")),
-            )
-            .unwrap();
-        }
-        pmetal_core::safetensors_index::ShardIndex::new(weight_map, 0)
-            .write(&split.join(pmetal_core::safetensors_index::INDEX_FILE))
-            .unwrap();
-
-        let mut reloaded = DynamicAneTrainer::new(config.clone());
-        reloaded.load_weights_safetensors(&split).unwrap();
-        assert_eq!(reloaded.export_weights_flat(), weights);
-
-        // Layer 1 without its down projection.
-        let short = dir.path().join("short");
-        std::fs::create_dir(&short).unwrap();
-        let kept: Vec<_> = tensors
-            .tensors()
-            .into_iter()
-            .filter(|(name, _)| name != "model.layers.1.mlp.down_proj.weight")
-            .map(|(name, view)| {
-                let view = TensorView::new(Dtype::F32, view.shape().to_vec(), view.data()).unwrap();
-                (name, view)
-            })
-            .collect();
-        safetensors::serialize_to_file(kept, None, &short.join("model.safetensors")).unwrap();
-        let err = DynamicAneTrainer::new(config)
-            .load_weights_safetensors(&short)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("model.layers.1.mlp.down_proj.weight"), "{err}");
-    }
-
-    /// A save replaces the file whole or not at all: a run killed while
-    /// writing a periodic checkpoint must leave the previous one readable.
-    #[test]
-    fn a_save_leaves_no_partial_file_and_replaces_the_old_one() {
-        let (config, mut trainer, weights) = small_trainer_with_weights();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("model.safetensors");
-        trainer.save_safetensors(&path).unwrap();
-
-        let changed: Vec<f32> = weights.iter().map(|w| w + 0.5).collect();
-        trainer.load_weights_flat(&changed);
-        trainer.save_safetensors(&path).unwrap();
-        let entries: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            entries,
-            ["model.safetensors"],
-            "no temporary file left behind"
-        );
-        let mut reloaded = DynamicAneTrainer::new(config);
-        reloaded.load_weights_safetensors(&path).unwrap();
-        assert_eq!(reloaded.export_weights_flat(), changed);
-
-        // A destination that can't be written fails and leaves nothing.
-        let missing = dir.path().join("no-such-dir").join("model.safetensors");
-        assert!(trainer.save_safetensors(&missing).is_err());
-        assert!(!dir.path().join("no-such-dir").exists());
-    }
-
-    #[test]
-    fn test_vocab_compaction_install() {
-        let config = DynamicAneTrainerConfig {
-            dim: 8,
-            hidden_dim: 16,
-            n_heads: 2,
-            n_kv_heads: 2,
-            n_layers: 1,
-            vocab_size: 100,
-            seq_len: 4,
-            ..Default::default()
-        };
-        let mut trainer = DynamicAneTrainer::new(config);
-
-        // Set some embedding weights
-        for i in 0..trainer.embed_weights.len() {
-            trainer.embed_weights[i] = i as f32 * 0.01;
-        }
-
-        let batches = vec![vec![(vec![0u16, 5, 10, 50], vec![5u16, 10, 50, 0])]];
-        let vm = VocabMap::from_batches(&batches, 100);
-        assert_eq!(vm.compact_vocab, 4);
-
-        let compact = vm.remap_tokens(&[50, 0, 10]);
-        trainer.install_vocab_map(vm);
-        assert!(trainer.has_vocab_compaction());
-
-        // Compact ids map back to the model's, and an ignored target to the
-        // loss's ignore index.
-        let mut tokens = compact;
-        tokens.push(IGNORE_TARGET);
-        assert_eq!(trainer.model_ids(&tokens), vec![50, 0, 10, IGNORE_INDEX]);
-    }
-
-    // ======== Architecture Validation Tests ========
-
-    #[test]
-    fn a_plain_llama_is_trainable() {
-        let config = serde_json::json!({
-            "model_type": "llama",
-            "hidden_size": 768,
-            "num_attention_heads": 12,
-            "rope_scaling": null,
-            "tie_word_embeddings": true,
-        });
-        assert!(DynamicAneTrainerConfig::is_ane_trainable(&config).is_ok());
-    }
-
-    /// ⚠️ Qwen3 was admitted before (#34). Its per-head q/k norm is not in the
-    /// training kernels, and the loader never read q_norm/k_norm.
-    #[test]
-    fn qwen3_is_not_trainable() {
-        let config = serde_json::json!({"model_type": "qwen3", "hidden_size": 768});
-        let err = DynamicAneTrainerConfig::is_ane_trainable(&config).unwrap_err();
-        assert!(err.contains("qwen3"), "{err}");
-    }
-
-    #[test]
-    fn hybrid_and_other_architectures_are_not_trainable() {
-        for model_type in ["qwen3_next", "nemotron_h", "gemma4_text", "gemma3", ""] {
-            let config = serde_json::json!({"model_type": model_type});
-            assert!(
-                DynamicAneTrainerConfig::is_ane_trainable(&config).is_err(),
-                "{model_type:?} should be rejected"
-            );
-        }
-    }
-
-    #[test]
-    fn the_model_shape_comes_from_config_json_in_either_rope_layout() {
-        let mut config = serde_json::json!({
-            "model_type": "llama",
-            "hidden_size": 576,
-            "intermediate_size": 1536,
-            "num_attention_heads": 9,
-            "num_key_value_heads": 3,
-            "num_hidden_layers": 30,
-            "vocab_size": 49152,
-            "rms_norm_eps": 1e-5,
-            "rope_theta": 100000.0,
-        });
-        let c = DynamicAneTrainerConfig::from_model_config(&config).unwrap();
-        assert_eq!(
-            (
-                c.dim,
-                c.hidden_dim,
-                c.n_heads,
-                c.n_kv_heads,
-                c.n_layers,
-                c.vocab_size
-            ),
-            (576, 1536, 9, 3, 30, 49152)
-        );
-        assert_eq!(
-            (c.head_dim, c.rms_norm_eps, c.rope_theta),
-            (None, 1e-5, 100000.0)
-        );
-
-        // The layout newer Transformers write, and a config naming neither.
-        config.as_object_mut().unwrap().remove("rope_theta");
-        config["rope_parameters"] =
-            serde_json::json!({"rope_type": "default", "rope_theta": 500000.0});
-        config["head_dim"] = serde_json::json!(64);
-        let c = DynamicAneTrainerConfig::from_model_config(&config).unwrap();
-        assert_eq!((c.rope_theta, c.head_dim), (500000.0, Some(64)));
-        config.as_object_mut().unwrap().remove("rope_parameters");
-        let c = DynamicAneTrainerConfig::from_model_config(&config).unwrap();
-        assert_eq!(c.rope_theta, 10_000.0, "Llama's default");
-
-        // Missing keys name themselves, and a model that isn't trainable is
-        // refused before any of that.
-        config.as_object_mut().unwrap().remove("num_hidden_layers");
-        let err = DynamicAneTrainerConfig::from_model_config(&config).unwrap_err();
-        assert!(err.contains("num_hidden_layers"), "{err}");
-        config["model_type"] = serde_json::json!("qwen3");
-        let err = DynamicAneTrainerConfig::from_model_config(&config).unwrap_err();
-        assert!(err.contains("qwen3"), "{err}");
-    }
-
-    #[test]
-    fn llama_variants_the_kernels_dont_implement_are_not_trainable() {
-        for (key, value) in [
-            ("num_experts", serde_json::json!(8)),
-            ("num_local_experts", serde_json::json!(8)),
-            (
-                "rope_scaling",
-                serde_json::json!({"rope_type": "llama3", "factor": 32.0}),
-            ),
-            ("tie_word_embeddings", serde_json::json!(false)),
-        ] {
-            let mut config = serde_json::json!({"model_type": "llama"});
-            config[key] = value;
-            assert!(
-                DynamicAneTrainerConfig::is_ane_trainable(&config).is_err(),
-                "{key} should be rejected"
-            );
-        }
-    }
-}
+mod tests;

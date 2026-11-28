@@ -16,6 +16,7 @@ use std::marker::PhantomData;
 use std::mem;
 use std::ptr::NonNull;
 use std::slice;
+use std::sync::Arc;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::context::{CommandQueueExt, MetalContext};
@@ -81,22 +82,28 @@ pub struct MetalBuffer<T: Copy + FromBytes + IntoBytes> {
     len: usize,
     /// Buffer usage mode.
     usage: BufferUsage,
+    /// Reference-counted ownership token shared across `Clone` and `reinterpret`
+    /// handles so safe mutable slice accessors (`as_mut_slice`, `copy_from_slice`)
+    /// can enforce unique CPU ownership at runtime and prevent `&mut` aliasing UB.
+    owner: Arc<()>,
     /// Phantom data for type safety.
     _phantom: PhantomData<T>,
 }
 
-/// Cloning a buffer clones the handle, not the memory: both values name the
-/// same allocation (as does [`MetalBuffer::reinterpret`]). That is what a
-/// kernel wants, but the slice accessors ([`as_slice`](MetalBuffer::as_slice),
-/// [`as_mut_slice`](MetalBuffer::as_mut_slice), [`copy_from_slice`](MetalBuffer::copy_from_slice))
-/// trust that nothing else is reading or writing the memory through another
-/// handle or the GPU while they are used; `&mut self` does not prove it.
+/// Cloning a buffer clones the GPU handle, not the underlying memory: both
+/// values refer to the same `MTLBuffer` allocation (as does [`MetalBuffer::reinterpret`]).
+///
+/// While multiple handles exist (`Arc::strong_count > 1`), read-only access
+/// (`as_slice`, `copy_to_slice`, `to_vec`) remains allowed, whereas safe mutable
+/// CPU access (`as_mut_slice`, `copy_from_slice`) refuses aliasing to uphold
+/// Rust's `&mut` exclusivity invariant.
 impl<T: Copy + FromBytes + IntoBytes> Clone for MetalBuffer<T> {
     fn clone(&self) -> Self {
         Self {
             buffer: self.buffer.clone(),
             len: self.len,
             usage: self.usage,
+            owner: Arc::clone(&self.owner),
             _phantom: PhantomData,
         }
     }
@@ -151,6 +158,7 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
             buffer,
             len,
             usage,
+            owner: Arc::new(()),
             _phantom: PhantomData,
         })
     }
@@ -159,14 +167,13 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
     ///
     /// A private buffer has no CPU access, so the GPU clears it.
     pub fn zeros(ctx: &MetalContext, len: usize, usage: BufferUsage) -> Result<Self> {
-        let buffer = Self::new(ctx, len, usage)?;
+        let mut buffer = Self::new(ctx, len, usage)?;
 
         if usage == BufferUsage::Private {
             buffer.clear_on_gpu(ctx)?;
         } else {
             // Zero the buffer contents
-            let slice = buffer.as_mut_slice_unchecked();
-            slice.fill(T::new_zeroed());
+            buffer.as_mut_slice().fill(T::new_zeroed());
         }
 
         Ok(buffer)
@@ -237,6 +244,7 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
             buffer,
             len: data.len(),
             usage,
+            owner: Arc::new(()),
             _phantom: PhantomData,
         })
     }
@@ -300,12 +308,24 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
             assert!(
                 mem::size_of::<T>() == mem::size_of::<U>(),
                 "reinterpret requires equal element sizes"
-            )
+            );
+            assert!(
+                mem::align_of::<U>() <= mem::align_of::<T>(),
+                "reinterpret target alignment must not exceed source alignment"
+            );
         };
+        if self.usage != BufferUsage::Private && self.len > 0 {
+            let ptr = self.buffer.contents().as_ptr() as usize;
+            assert!(
+                ptr.is_multiple_of(mem::align_of::<U>()),
+                "reinterpret buffer pointer is not aligned for target type"
+            );
+        }
         MetalBuffer {
             buffer: self.buffer.clone(),
             len: self.len,
             usage: self.usage,
+            owner: Arc::clone(&self.owner),
             _phantom: PhantomData,
         }
     }
@@ -334,8 +354,12 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
         Some(contents.as_ptr() as *mut T)
     }
 
-    /// Get the raw underlying pointer.
+    /// Get the raw underlying pointer (returns null for `BufferUsage::Private`
+    /// without invoking `MTLBuffer::contents()` UB).
     pub fn contents_ptr(&self) -> *mut std::ffi::c_void {
+        if self.usage == BufferUsage::Private {
+            return std::ptr::null_mut();
+        }
         self.buffer.contents().as_ptr()
     }
 
@@ -356,23 +380,23 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
     ///
     /// # Panics
     ///
-    /// Panics if the buffer is private (no CPU access).
+    /// Panics if the buffer is private (no CPU access) or if another handle
+    /// aliases this allocation (via `Clone` or `reinterpret`).
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         assert!(
             self.usage != BufferUsage::Private,
             "Cannot get mutable slice of private buffer"
         );
-        self.as_mut_slice_unchecked()
+        assert!(
+            Arc::get_mut(&mut self.owner).is_some(),
+            "Cannot get mutable slice of aliased MetalBuffer (drop cloned/reinterpreted handles first)"
+        );
+        // SAFETY: `self.usage != Private` and `Arc::get_mut` proves this handle
+        // is the unique Rust reference to the underlying allocation.
+        unsafe { self.as_mut_slice_unchecked() }
     }
 
     /// Get the buffer contents as a slice without checking usage.
-    ///
-    /// # Safety Contract (not marked unsafe but internal-only)
-    ///
-    /// Caller must ensure:
-    /// - The buffer is not private (no CPU access for private buffers)
-    /// - The GPU is not concurrently writing to this data (data races)
-    /// - The buffer has been properly initialized
     #[inline]
     fn as_slice_unchecked(&self) -> &[T] {
         // SAFETY:
@@ -380,32 +404,23 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
         // 2. The memory is valid for self.len elements of type T
         // 3. T: Copy + FromBytes + IntoBytes ensures safe transmutation from raw bytes
         // 4. The buffer's StorageModeShared ensures CPU-accessible unified memory
-        // 5. Caller is responsible for ensuring no concurrent GPU writes
         unsafe {
             let ptr = self.buffer.contents().as_ptr() as *const T;
             slice::from_raw_parts(ptr, self.len)
         }
     }
 
-    /// Get the buffer contents as a mutable slice without checking usage.
+    /// Get the buffer contents as a mutable slice without checking usage or aliasing.
     ///
-    /// # Safety Contract (not marked unsafe but internal-only)
+    /// # Safety
     ///
     /// Caller must ensure:
-    /// - The buffer is not private (no CPU access for private buffers)
-    /// - The GPU is not concurrently accessing this data (data races)
-    /// - The buffer has been properly initialized
+    /// - The buffer is not `BufferUsage::Private`
+    /// - No other CPU reference (including cloned/reinterpreted `MetalBuffer` handles)
+    ///   or concurrent GPU command is reading or writing this allocation
     #[inline]
-    #[allow(clippy::mut_from_ref)] // Metal buffers have interior mutability via unified memory
-    pub(crate) fn as_mut_slice_unchecked(&self) -> &mut [T] {
-        // SAFETY:
-        // 1. buffer.contents() returns a NonNull pointer to the buffer's memory
-        // 2. The memory is valid for self.len elements of type T
-        // 3. T: Copy + FromBytes + IntoBytes ensures safe transmutation from raw bytes
-        // 4. The buffer's StorageModeShared ensures CPU-accessible unified memory
-        // 5. Caller is responsible for ensuring no concurrent GPU access
-        // 6. The &self receiver is intentional - Metal buffers allow interior
-        //    mutability through their unified memory model
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) unsafe fn as_mut_slice_unchecked(&self) -> &mut [T] {
         unsafe {
             let ptr = self.buffer.contents().as_ptr() as *mut T;
             slice::from_raw_parts_mut(ptr, self.len)
@@ -419,6 +434,7 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
     /// Returns an error if:
     /// - The buffer is private
     /// - The slice length doesn't match the buffer length
+    /// - Another handle aliases this buffer
     pub fn copy_from_slice(&mut self, data: &[T]) -> Result<()> {
         if self.usage == BufferUsage::Private {
             return Err(MetalError::InvalidConfig(
@@ -433,7 +449,14 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
             });
         }
 
-        let dst = self.as_mut_slice_unchecked();
+        if Arc::get_mut(&mut self.owner).is_none() {
+            return Err(MetalError::InvalidConfig(
+                "Cannot copy into aliased MetalBuffer".to_string(),
+            ));
+        }
+
+        // SAFETY: checked non-private, exact length, and unique ownership via Arc::get_mut.
+        let dst = unsafe { self.as_mut_slice_unchecked() };
         dst.copy_from_slice(data);
 
         Ok(())
@@ -482,31 +505,16 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
     }
 }
 
-// SAFETY: MetalBuffer can be sent between threads
-//
-// Metal's buffer objects are reference-counted and thread-safe at the API level.
-// The underlying MTLBuffer is an Objective-C object with its own reference counting.
-// Apple's Metal documentation states that MTLBuffer objects can be safely accessed
-// from multiple threads, provided proper synchronization is used for the data contents.
-//
-// Our implementation ensures:
-// 1. The Retained<ProtocolObject<dyn MTLBuffer>> provides thread-safe reference counting
-// 2. Shared storage mode uses unified memory accessible from any thread
-// 3. PhantomData<T> ensures T's Send/Sync requirements are respected
-// 4. Data access methods require proper synchronization (GPU work must complete
-//    before CPU access)
-unsafe impl<T: Copy + FromBytes + IntoBytes> Send for MetalBuffer<T> {}
+// SAFETY: MetalBuffer can be sent between threads when `T: Send`.
+// Retained<ProtocolObject<dyn MTLBuffer>> and Arc<()> are thread-safe, and
+// safe mutable access requires unique ownership (`Arc::get_mut`).
+unsafe impl<T: Copy + FromBytes + IntoBytes + Send> Send for MetalBuffer<T> {}
 
-// SAFETY: MetalBuffer can be shared between threads via &reference
-//
-// The buffer's contents are only modified through:
-// 1. as_mut_slice() which requires &mut self (exclusive access)
-// 2. copy_from_slice() which requires &mut self (exclusive access)
-// 3. GPU compute/render operations (external synchronization required)
-//
-// Read-only access via as_slice() is safe to share between threads as long as
-// no concurrent writes are happening (standard Rust borrowing rules).
-unsafe impl<T: Copy + FromBytes + IntoBytes> Sync for MetalBuffer<T> {}
+// SAFETY: MetalBuffer can be shared between threads when `T: Sync`.
+// Shared references only allow read-only CPU access; mutable CPU access
+// requires `&mut self` AND unique ownership (`Arc::get_mut`), so safe Rust
+// cannot race or alias mutable slices across threads or clones.
+unsafe impl<T: Copy + FromBytes + IntoBytes + Sync> Sync for MetalBuffer<T> {}
 
 impl<T: Copy + FromBytes + IntoBytes> std::fmt::Debug for MetalBuffer<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

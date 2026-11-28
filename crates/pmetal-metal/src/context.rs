@@ -40,10 +40,10 @@ static DEVICE_AVAILABLE: OnceLock<bool> = OnceLock::new();
 const METAL_LIBRARY_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/pmetal_kernels.metallib"));
 
-/// Embedded Metal 4 / MPP library binary (compiled at build time on macOS 26+).
+/// Embedded Metal 4 / MPP library binary (compiled at build time on macOS 26.2+).
 /// Contains NAX-accelerated kernels for M5+ GPUs.
 #[cfg(has_metal4)]
-const METAL4_LIBRARY_BYTES: &[u8] =
+pub(crate) const METAL4_LIBRARY_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/pmetal_kernels_metal4.metallib"));
 
 /// Metal execution context.
@@ -673,6 +673,14 @@ impl MetalContext {
     #[inline]
     pub fn device(&self) -> &ProtocolObject<dyn MTLDevice> {
         &self.device
+    }
+
+    /// Build the Metal 4.0 / MPP fused compute pipeline bundle on this context.
+    ///
+    /// Fails cleanly with [`MetalError::InvalidConfig`] on GPUs or toolchains
+    /// without Metal 4 shader support.
+    pub fn metal4_ops(self: &Arc<Self>) -> Result<crate::kernels::Metal4Ops> {
+        crate::kernels::Metal4Ops::new(self)
     }
 
     /// Get a reference to the command queue.

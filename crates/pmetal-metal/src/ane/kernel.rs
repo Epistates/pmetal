@@ -137,6 +137,10 @@ impl WeightBlob {
 /// them).
 const BLOB_FP16: u8 = 1;
 const BLOB_INT8: u8 = 4;
+/// Packed unsigned 4-bit LUT index blob code.
+pub(crate) const BLOB_UINT4: u8 = 5;
+/// Packed unsigned 6-bit LUT index blob code.
+pub(crate) const BLOB_UINT6: u8 = 6;
 
 /// Quantize `[rows, cols]` row-major weights to int8, symmetric per row (per
 /// output channel): `w[r, c] ≈ scale[r] * q[r, c]`. The scale is rounded to
@@ -169,6 +173,15 @@ impl WeightBlob {
         data[128..].copy_from_slice(q.as_bytes());
         let bits: Vec<u16> = scales.iter().map(|s| s.to_bits()).collect();
         (data, Self::from_fp16(&bits))
+    }
+
+    /// Wrap arbitrary packed bytes (e.g. LUT4/LUT6 index streams) with the
+    /// 128-byte CoreML/ANE weight blob header.
+    pub fn from_raw_typed(bytes: &[u8], dtype: u8) -> Vec<u8> {
+        let mut blob = vec![0u8; 128 + bytes.len()];
+        write_typed_header(&mut blob, bytes.len(), dtype);
+        blob[128..].copy_from_slice(bytes);
+        blob
     }
 }
 

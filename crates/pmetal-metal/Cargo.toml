@@ -62,10 +62,23 @@ workspace = true
 [[bench]]
 name = "ane_kernels"
 harness = false
+required-features = ["ane"]
 
 [[bench]]
 name = "vs_runtime"
 harness = false
+
+[[test]]
+name = "ane_extend"
+required-features = ["ane"]
+
+[[test]]
+name = "ane_lm"
+required-features = ["ane"]
+
+[[test]]
+name = "ane_training_e2e"
+required-features = ["ane"]
 
 [package.metadata.docs.rs]
 # Apple Silicon only: document the platform the crate runs on.

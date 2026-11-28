@@ -63,7 +63,9 @@ fn greedy_generation_matches_the_reference() {
                 WeightFormat::Fp16 => assert_eq!(got, want, "fp16 greedy continuation"),
                 // int8 per output channel is lossy on a model this small; it
                 // agrees for the first several tokens.
-                WeightFormat::Int8 => assert_eq!(got[..5], want[..5], "int8 greedy continuation"),
+                WeightFormat::Int8 | WeightFormat::Lut6 | WeightFormat::Lut4 => {
+                    assert_eq!(got[..5], want[..5], "{weights:?} greedy continuation")
+                }
             }
         }
     }

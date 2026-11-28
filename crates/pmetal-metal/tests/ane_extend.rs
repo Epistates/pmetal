@@ -60,6 +60,24 @@ fn as_stored(layer: &LayerWeights, format: WeightFormat, cfg: &ExtendConfig) -> 
                     .map(|(i, &v)| v as f32 * s[i / cols].to_f32())
                     .collect()
             }
+            WeightFormat::Lut4 => pmetal_metal::ane::palettize::palettize_rows(
+                w,
+                rows,
+                cols,
+                pmetal_metal::ane::palettize::LutBits::Lut4,
+                None,
+                12,
+            )
+            .dequantize(),
+            WeightFormat::Lut6 => pmetal_metal::ane::palettize::palettize_rows(
+                w,
+                rows,
+                cols,
+                pmetal_metal::ane::palettize::LutBits::Lut6,
+                None,
+                12,
+            )
+            .dequantize(),
         }
     };
     LayerWeights {

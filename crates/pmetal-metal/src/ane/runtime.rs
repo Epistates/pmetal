@@ -16,10 +16,10 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock};
 
-use objc2::runtime::{AnyClass, AnyObject, Bool};
+use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
 use objc2::{
     encode::{Encode, Encoding, RefEncode},
-    msg_send,
+    msg_send, sel,
 };
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSError, NSFileManager, NSNumber, NSString};
 use pmetal_core::sync::locked;
@@ -53,6 +53,44 @@ unsafe impl RefEncode for __IOSurface {
 /// Global ANE runtime singleton.
 static ANE_RUNTIME: OnceLock<std::result::Result<AneRuntime, MetalError>> = OnceLock::new();
 
+/// Runtime ABI capability probe for `AppleNeuralEngine.framework`.
+///
+/// Probed once during [`AneRuntime::global()`] using Objective-C selector
+/// reflection (`respondsToSelector:` / `instancesRespondToSelector:`) so a
+/// future macOS point-release that renames a private selector fails with
+/// [`MetalError::AneAbiIncompatible`] instead of aborting with an uncaught
+/// Objective-C exception.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AneAbiCapabilities {
+    /// `_ANEInMemoryModelDescriptor` responds to `+modelWithMILText:weights:optionsPlist:`.
+    pub has_descriptor_factory: bool,
+    /// `_ANEInMemoryModel` responds to `+inMemoryModelWithDescriptor:`.
+    pub has_model_factory: bool,
+    /// `_ANEInMemoryModel` instances respond to `-compileWithQoS:options:error:`.
+    pub has_compile_qos: bool,
+    /// `_ANEInMemoryModel` instances respond to `-loadWithQoS:options:error:`.
+    pub has_load_qos: bool,
+    /// `_ANEInMemoryModel` instances respond to `-evaluateWithQoS:options:request:error:`.
+    pub has_eval_qos: bool,
+    /// `_ANEInMemoryModel` instances respond to `-unloadWithQoS:error:`.
+    pub has_unload_qos: bool,
+    /// `_ANEInMemoryModel` instances respond to `-compiledModelExists`.
+    pub has_cached_check: bool,
+    /// `_ANEIOSurfaceObject` responds to `+objectWithIOSurface:`.
+    pub has_iosurface_wrapper: bool,
+    /// `_ANEPerformanceStats` class is present.
+    pub has_perf_stats: bool,
+    /// Missing required selectors (empty when fully compatible).
+    pub missing_required: Vec<String>,
+}
+
+impl AneAbiCapabilities {
+    /// Whether every required ANE compilation and evaluation selector is present.
+    pub fn is_compatible(&self) -> bool {
+        self.missing_required.is_empty()
+    }
+}
+
 /// Safe wrapper around the ANE private API runtime.
 ///
 /// Holds references to the private ObjC classes needed for
@@ -69,6 +107,8 @@ pub struct AneRuntime {
     /// `_ANEPerformanceStats` — hardware execution time counters.
     /// Available on all Apple Silicon; populated after eval when perfStatsMask is set.
     perf_stats_class: Option<&'static AnyClass>,
+    /// Probed ABI capability report for this macOS runtime.
+    abi: AneAbiCapabilities,
 }
 
 // SAFETY: The ObjC classes are process-global singletons and thread-safe for class method dispatch.
@@ -108,13 +148,31 @@ impl AneRuntime {
             tracing::debug!("ANE performance stats API (_ANEPerformanceStats) detected");
         }
 
+        let abi = probe_abi_capabilities(
+            descriptor_class,
+            model_class,
+            io_surface_class,
+            perf_stats_class.is_some(),
+        );
+        if !abi.is_compatible() {
+            return Err(MetalError::AneAbiIncompatible {
+                missing: abi.missing_required.join(", "),
+            });
+        }
+
         Ok(AneRuntime {
             descriptor_class,
             model_class,
             request_class,
             io_surface_class,
             perf_stats_class,
+            abi,
         })
+    }
+
+    /// Runtime ABI capability probe results captured when loading the framework.
+    pub fn abi_capabilities(&self) -> &AneAbiCapabilities {
+        &self.abi
     }
 
     /// Compile a MIL program with weights into an ANE model.
@@ -185,6 +243,17 @@ impl AneRuntime {
 
             // Get temp directory from hexStringIdentifier
             let hex_id: *mut AnyObject = msg_send![model, hexStringIdentifier];
+            if hex_id.is_null() {
+                return Err(MetalError::AneCompileFailed(
+                    "model hexStringIdentifier returned nil".into(),
+                ));
+            }
+            let hex_str = ns_string_to_rust(hex_id as *const AnyObject);
+            if hex_str.is_empty() || hex_str.contains('/') || hex_str.contains("..") {
+                return Err(MetalError::AneCompileFailed(format!(
+                    "invalid model hexStringIdentifier: {hex_str:?}"
+                )));
+            }
             let tmp_base = NSString::from_str(&std::env::temp_dir().to_string_lossy());
             let tmp_dir: *mut AnyObject =
                 msg_send![&*tmp_base, stringByAppendingPathComponent: hex_id];
@@ -258,6 +327,82 @@ impl AneRuntime {
     /// Check if ANE performance stats can be requested on this system.
     pub fn perf_stats_available(&self) -> bool {
         self.perf_stats_class.is_some() && perf_stats_request_supported()
+    }
+}
+
+fn class_responds_to(cls: &'static AnyClass, selector: Sel) -> bool {
+    let ok: Bool = unsafe { msg_send![cls, respondsToSelector: selector] };
+    ok.as_bool()
+}
+
+fn instances_respond_to(cls: &'static AnyClass, selector: Sel) -> bool {
+    let ok: Bool = unsafe { msg_send![cls, instancesRespondToSelector: selector] };
+    ok.as_bool()
+}
+
+fn probe_abi_capabilities(
+    descriptor_class: &'static AnyClass,
+    model_class: &'static AnyClass,
+    io_surface_class: &'static AnyClass,
+    has_perf_stats: bool,
+) -> AneAbiCapabilities {
+    let has_descriptor_factory = class_responds_to(
+        descriptor_class,
+        sel!(modelWithMILText:weights:optionsPlist:),
+    );
+    let has_model_factory = class_responds_to(model_class, sel!(inMemoryModelWithDescriptor:));
+    let has_compile_qos = instances_respond_to(model_class, sel!(compileWithQoS:options:error:));
+    let has_load_qos = instances_respond_to(model_class, sel!(loadWithQoS:options:error:));
+    let has_eval_qos =
+        instances_respond_to(model_class, sel!(evaluateWithQoS:options:request:error:));
+    let has_unload_qos = instances_respond_to(model_class, sel!(unloadWithQoS:error:));
+    let has_cached_check = instances_respond_to(model_class, sel!(compiledModelExists));
+    let has_iosurface_wrapper = class_responds_to(io_surface_class, sel!(objectWithIOSurface:));
+
+    let mut missing_required = Vec::new();
+    for (present, label) in [
+        (
+            has_descriptor_factory,
+            "_ANEInMemoryModelDescriptor +modelWithMILText:weights:optionsPlist:",
+        ),
+        (
+            has_model_factory,
+            "_ANEInMemoryModel +inMemoryModelWithDescriptor:",
+        ),
+        (
+            has_compile_qos,
+            "_ANEInMemoryModel -compileWithQoS:options:error:",
+        ),
+        (
+            has_load_qos,
+            "_ANEInMemoryModel -loadWithQoS:options:error:",
+        ),
+        (
+            has_eval_qos,
+            "_ANEInMemoryModel -evaluateWithQoS:options:request:error:",
+        ),
+        (has_unload_qos, "_ANEInMemoryModel -unloadWithQoS:error:"),
+        (
+            has_iosurface_wrapper,
+            "_ANEIOSurfaceObject +objectWithIOSurface:",
+        ),
+    ] {
+        if !present {
+            missing_required.push(label.to_string());
+        }
+    }
+
+    AneAbiCapabilities {
+        has_descriptor_factory,
+        has_model_factory,
+        has_compile_qos,
+        has_load_qos,
+        has_eval_qos,
+        has_unload_qos,
+        has_cached_check,
+        has_iosurface_wrapper,
+        has_perf_stats,
+        missing_required,
     }
 }
 
@@ -665,8 +810,9 @@ unsafe fn read_io_layouts(model: *mut AnyObject) -> (Vec<AneTensorLayout>, Vec<A
                             0
                         } else {
                             match ns_string_to_rust(t as *const AnyObject).as_str() {
-                                "Float16" => 2,
-                                "Float32" => 4,
+                                "Float16" | "Int16" | "UInt16" => 2,
+                                "Float32" | "Int32" | "UInt32" => 4,
+                                "Int8" | "UInt8" | "Bool" => 1,
                                 _ => 0,
                             }
                         }
@@ -986,16 +1132,26 @@ unsafe fn stage_and_compile(
 ) -> Result<()> {
     let fm = NSFileManager::defaultManager();
     let weights_dir = NSString::from_str(&format!("{dir}/weights"));
-    let _: Bool = msg_send![
+    let created: Bool = msg_send![
         &*fm,
         createDirectoryAtPath: &*weights_dir,
         withIntermediateDirectories: Bool::YES,
         attributes: std::ptr::null::<AnyObject>(),
         error: std::ptr::null_mut::<*mut NSError>()
     ];
+    if !created.as_bool() {
+        return Err(MetalError::AneCompileFailed(format!(
+            "failed to create ANE staging directory {dir}/weights"
+        )));
+    }
 
     let mil_path = NSString::from_str(&format!("{dir}/model.mil"));
-    let _: Bool = msg_send![mil_data, writeToFile: &*mil_path, atomically: Bool::YES];
+    let mil_ok: Bool = msg_send![mil_data, writeToFile: &*mil_path, atomically: Bool::YES];
+    if !mil_ok.as_bool() {
+        return Err(MetalError::AneCompileFailed(format!(
+            "failed to write ANE MIL program to {dir}/model.mil"
+        )));
+    }
 
     for (name, data) in weight_dict.map_or(&[][..], |wd| &wd.entries[..]) {
         let rel = name.replace("@model_path/", "");
@@ -1008,7 +1164,12 @@ unsafe fn stage_and_compile(
         }
         let path = NSString::from_str(&format!("{dir}/{rel}"));
         let ns_data = NSData::with_bytes(data);
-        let _: Bool = msg_send![&*ns_data, writeToFile: &*path, atomically: Bool::YES];
+        let ok: Bool = msg_send![&*ns_data, writeToFile: &*path, atomically: Bool::YES];
+        if !ok.as_bool() {
+            return Err(MetalError::AneCompileFailed(format!(
+                "failed to write ANE weight blob {dir}/{rel}"
+            )));
+        }
     }
 
     let mut error: *mut NSError = std::ptr::null_mut();
@@ -1179,6 +1340,29 @@ mod tests {
             }
             Err(MetalError::AneNotAvailable) => {}
             Err(e) => panic!("Unexpected error: {e}"),
+        }
+    }
+
+    #[test]
+    fn ane_abi_capabilities_probe_reports_compatible_runtime_when_available() {
+        match AneRuntime::global() {
+            Ok(rt) => {
+                let abi = rt.abi_capabilities();
+                assert!(
+                    abi.is_compatible(),
+                    "missing selectors: {:?}",
+                    abi.missing_required
+                );
+                assert!(abi.has_descriptor_factory);
+                assert!(abi.has_model_factory);
+                assert!(abi.has_compile_qos);
+                assert!(abi.has_load_qos);
+                assert!(abi.has_eval_qos);
+                assert!(abi.has_unload_qos);
+                assert!(abi.has_iosurface_wrapper);
+            }
+            Err(MetalError::AneNotAvailable) => {}
+            Err(e) => panic!("Unexpected error probing ANE ABI: {e}"),
         }
     }
 

@@ -43,6 +43,23 @@ fn main() {
         return;
     }
 
+    // Optional prebuilt metallib override (analogous to PMETAL_MLX_PREFIX in
+    // pmetal-runtime): allows reproducible builds or environments without the
+    // Metal compiler component to supply a pre-compiled `pmetal_kernels.metallib`.
+    println!("cargo:rerun-if-env-changed=PMETAL_PREBUILT_METALLIB");
+    if let Ok(prebuilt) = env::var("PMETAL_PREBUILT_METALLIB") {
+        let src = PathBuf::from(&prebuilt);
+        println!("cargo:rerun-if-changed={}", src.display());
+        fs::copy(&src, out_dir.join("pmetal_kernels.metallib")).unwrap_or_else(|e| {
+            panic!(
+                "Failed to copy PMETAL_PREBUILT_METALLIB from {}: {e}",
+                src.display()
+            )
+        });
+        link_macos_frameworks();
+        return;
+    }
+
     // Re-run if shaders change, or the toolchain they are built with moves
     // The kernels' parent directory, not each kernel directory: Cargo treats a
     // watched path that does not exist as changed on every build, and
@@ -53,16 +70,17 @@ fn main() {
     println!("cargo:rerun-if-env-changed=SDKROOT");
 
     // Verify Metal toolchain is available before attempting compilation
-    check_metal_toolchain();
+    let toolchain = resolve_metal_toolchain();
 
     // Detect Metal compiler version and SDK version
-    let metal_version = detect_metal_version();
+    let metal_version = detect_metal_version(&toolchain);
     let sdk_version = detect_sdk_version();
-    let compiler_id = compiler_identity();
+    let compiler_id = compiler_identity(&toolchain);
 
     // Compile Metal 3 shaders (always)
     if shaders_dir.exists() {
         compile_metal_shaders(
+            &toolchain,
             &shaders_dir,
             &out_dir,
             "air64-apple-macos14.0",
@@ -77,12 +95,13 @@ fn main() {
     }
 
     // Compile Metal 4 / MPP shaders (conditional on toolchain support)
-    let has_metal4 = metal_version >= 400 && sdk_version >= 26.0;
+    let has_metal4 = metal_version >= 400 && sdk_version >= 26.2;
     if has_metal4 && metal4_dir.exists() && metal_sources(&metal4_dir).next().is_some() {
         compile_metal_shaders(
+            &toolchain,
             &metal4_dir,
             &out_dir,
-            "air64-apple-macos26.0",
+            "air64-apple-macos26.2",
             "pmetal_kernels_metal4",
             &compiler_id,
         );
@@ -92,6 +111,67 @@ fn main() {
         );
     }
 
+    link_macos_frameworks();
+}
+
+/// Resolved Metal compiler/linker invocation.
+///
+/// On Xcode 15–16 `xcrun -sdk macosx metal` resolves the compiler directly.
+/// On Xcode 26/27+ Apple ships the Metal compiler as a cryptex-mounted
+/// `MobileAsset` (`MetalToolchain`), which `xcrun` can fail to resolve in
+/// non-interactive or restricted environments even when installed; we fall back
+/// to `xcodebuild -showComponent MetalToolchain` and the cryptex mount path.
+#[derive(Debug, Clone)]
+enum MetalToolchain {
+    Xcrun {
+        toolchain_id: Option<String>,
+    },
+    Direct {
+        metal: PathBuf,
+        metallib: PathBuf,
+        sdk_path: Option<PathBuf>,
+    },
+}
+
+impl MetalToolchain {
+    fn metal_command(&self) -> Command {
+        match self {
+            Self::Xcrun { toolchain_id } => {
+                let mut cmd = Command::new("xcrun");
+                if let Some(id) = toolchain_id {
+                    cmd.env("TOOLCHAINS", id);
+                }
+                cmd.args(["-sdk", "macosx", "metal"]);
+                cmd
+            }
+            Self::Direct {
+                metal, sdk_path, ..
+            } => {
+                let mut cmd = Command::new(metal);
+                if let Some(sdk) = sdk_path {
+                    cmd.arg("-isysroot").arg(sdk);
+                }
+                cmd
+            }
+        }
+    }
+
+    fn metallib_command(&self) -> Command {
+        match self {
+            Self::Xcrun { toolchain_id } => {
+                let mut cmd = Command::new("xcrun");
+                if let Some(id) = toolchain_id {
+                    cmd.env("TOOLCHAINS", id);
+                }
+                cmd.args(["-sdk", "macosx", "metallib"]);
+                cmd
+            }
+            Self::Direct { metallib, .. } => Command::new(metallib),
+        }
+    }
+}
+
+fn link_macos_frameworks() {
     // Link against Accelerate.framework for vDSP vector operations
     println!("cargo:rustc-link-lib=framework=Accelerate");
 
@@ -103,10 +183,14 @@ fn main() {
     }
 }
 
-/// Run `xcrun -sdk macosx metal <args>`, feeding `stdin` if given.
-fn run_metal(args: &[&str], stdin: Option<&str>) -> Option<std::process::Output> {
-    let mut command = Command::new("xcrun");
-    command.args(["-sdk", "macosx", "metal"]).args(args);
+/// Run the resolved `metal` compiler with `args`, feeding `stdin` if given.
+fn run_metal(
+    toolchain: &MetalToolchain,
+    args: &[&str],
+    stdin: Option<&str>,
+) -> Option<std::process::Output> {
+    let mut command = toolchain.metal_command();
+    command.args(args);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     command.stdin(if stdin.is_some() {
         Stdio::piped()
@@ -129,10 +213,11 @@ fn run_metal(args: &[&str], stdin: Option<&str>) -> Option<std::process::Output>
 /// it preprocesses `__METAL_VERSION__` to `400`; otherwise it errors and we
 /// fall back to probing `metal3.1`. Returns 0 when nothing works (should be
 /// rare — means the toolchain is broken, not just old).
-fn detect_metal_version() -> u32 {
+fn detect_metal_version(toolchain: &MetalToolchain) -> u32 {
     for std_flag in ["metal4.0", "metal3.1"] {
         let std_arg = format!("-std={std_flag}");
         let output = run_metal(
+            toolchain,
             &[&std_arg, "-E", "-x", "metal", "-P", "-"],
             Some("__METAL_VERSION__\n"),
         );
@@ -155,13 +240,13 @@ fn detect_metal_version() -> u32 {
 
 /// The compiler's own version banner. A shader compiled by another compiler is
 /// not the same shader, so a change in this invalidates every object.
-fn compiler_identity() -> String {
-    run_metal(&["--version"], None)
+fn compiler_identity(toolchain: &MetalToolchain) -> String {
+    run_metal(toolchain, &["--version"], None)
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default()
 }
 
-/// Detect macOS SDK version (e.g. 14.5, 26.2).
+/// Detect macOS SDK version (e.g. `14.5`, `26.2`, or `26.2.1` -> `26.2`).
 fn detect_sdk_version() -> f64 {
     let output = Command::new("xcrun")
         .args(["-sdk", "macosx", "--show-sdk-version"])
@@ -170,56 +255,162 @@ fn detect_sdk_version() -> f64 {
     match output {
         Ok(o) if o.status.success() => {
             let version_str = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            version_str.parse::<f64>().unwrap_or(0.0)
+            let mut parts = version_str.split('.');
+            let major = parts.next().and_then(|s| s.parse::<f64>().ok());
+            let minor = parts
+                .next()
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            major.map_or(0.0, |m| m + minor / 10.0)
         }
         _ => 0.0,
     }
 }
 
-/// Verify that the Metal compiler toolchain is available via xcrun.
+fn detect_sdk_path() -> Option<PathBuf> {
+    let output = Command::new("xcrun")
+        .args(["-sdk", "macosx", "--show-sdk-path"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+fn direct_toolchain_from_root(root: &Path, sdk_path: Option<PathBuf>) -> Option<MetalToolchain> {
+    let bin = root.join("Metal.xctoolchain/usr/bin");
+    let metal = bin.join("metal");
+    let metallib = bin.join("metallib");
+    if metal.is_file() && metallib.is_file() {
+        let tc = MetalToolchain::Direct {
+            metal,
+            metallib,
+            sdk_path,
+        };
+        if run_metal(&tc, &["--version"], None).is_some_and(|o| o.status.success()) {
+            return Some(tc);
+        }
+    }
+    None
+}
+
+fn resolve_cryptex_metal_toolchain() -> Option<MetalToolchain> {
+    let sdk_path = detect_sdk_path();
+
+    // 1. Ask xcodebuild for the mounted MetalToolchain identifier and search path.
+    if let Ok(output) = Command::new("xcodebuild")
+        .args(["-showComponent", "MetalToolchain"])
+        .output()
+        && output.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut toolchain_id = None;
+        let mut search_path = None;
+        for line in stdout.lines() {
+            if let Some(raw) = line.strip_prefix("Toolchain Identifier:") {
+                let id = raw.trim();
+                if !id.is_empty() {
+                    toolchain_id = Some(id.to_string());
+                }
+            } else if let Some(raw) = line.strip_prefix("Toolchain Search Path:") {
+                let root = raw.trim();
+                if !root.is_empty() {
+                    search_path = Some(PathBuf::from(root));
+                }
+            }
+        }
+
+        // Prefer `TOOLCHAINS=<id> xcrun -sdk macosx metal` so xcrun supplies
+        // the exact SDK, framework search paths, and compiler environment.
+        if let Some(id) = toolchain_id {
+            let tc = MetalToolchain::Xcrun {
+                toolchain_id: Some(id),
+            };
+            if run_metal(&tc, &["--version"], None).is_some_and(|o| o.status.success()) {
+                return Some(tc);
+            }
+        }
+
+        if let Some(root) = search_path
+            && let Some(tc) = direct_toolchain_from_root(&root, sdk_path.clone())
+        {
+            return Some(tc);
+        }
+    }
+
+    // 2. Scan cryptexd mounts directly (newest version first) in case xcodebuild
+    //    IPC is unavailable in the build environment.
+    let mnt_dir = Path::new("/private/var/run/com.apple.security.cryptexd/mnt");
+    let mut mounts: Vec<PathBuf> = fs::read_dir(mnt_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("com.apple.MobileAsset.MetalToolchain-"))
+        })
+        .collect();
+    mounts.sort();
+    mounts.reverse();
+    for root in mounts {
+        if let Some(tc) = direct_toolchain_from_root(&root, sdk_path.clone()) {
+            return Some(tc);
+        }
+    }
+    None
+}
+
+/// Resolve the Metal compiler toolchain via `xcrun` or the Xcode 26/27 cryptex
+/// `MetalToolchain` mount.
 ///
 /// Provides actionable installation instructions on failure instead of
 /// a cryptic "Failed to run Metal compiler" panic.
-fn check_metal_toolchain() {
-    // Check xcrun itself
-    let xcrun_ok = Command::new("xcrun").args(["--find", "metal"]).output();
+fn resolve_metal_toolchain() -> MetalToolchain {
+    // Prefer standard `xcrun -sdk macosx metal` when it actually executes.
+    let default_xcrun = MetalToolchain::Xcrun { toolchain_id: None };
+    if run_metal(&default_xcrun, &["--version"], None).is_some_and(|o| o.status.success()) {
+        return default_xcrun;
+    }
 
-    match xcrun_ok {
-        Ok(output) if output.status.success() => {} // Metal compiler found
-        Ok(_) => {
-            // xcrun exists but can't find metal
-            panic!(
-                "\n\
-                 ╔══════════════════════════════════════════════════════════════════╗\n\
-                 ║  Metal compiler not found                                       ║\n\
-                 ╚══════════════════════════════════════════════════════════════════╝\n\n\
-                 PMetal requires the Metal shader compiler to build.\n\n\
-                 To install:\n\
-                 1. Install Xcode from the App Store (or Command Line Tools):\n\
-                    xcode-select --install\n\n\
-                 2. Accept the Xcode license:\n\
-                    sudo xcodebuild -license accept\n\n\
-                 3. Download the Metal toolchain:\n\
-                    xcodebuild -downloadComponent MetalToolchain\n\n\
-                 4. Restart your terminal (or reboot) after installation.\n\n\
-                 If you have Xcode installed but metal is not found, try:\n\
-                    sudo xcode-select -s /Applications/Xcode.app/Contents/Developer\n"
-            );
-        }
-        Err(e) => {
-            // xcrun itself not found
-            panic!(
-                "\n\
-                 ╔══════════════════════════════════════════════════════════════════╗\n\
-                 ║  xcrun not found — Xcode Command Line Tools required            ║\n\
-                 ╚══════════════════════════════════════════════════════════════════╝\n\n\
-                 PMetal requires Xcode Command Line Tools to compile Metal shaders.\n\n\
-                 To install:\n\
-                    xcode-select --install\n\n\
-                 After installation, restart your terminal and try again.\n\n\
-                 Error: {e}\n"
-            );
-        }
+    // Fall back to the mounted Xcode 26/27 MetalToolchain cryptex.
+    if let Some(tc) = resolve_cryptex_metal_toolchain() {
+        return tc;
+    }
+
+    // Check whether xcrun exists at all so the error message stays specific.
+    match Command::new("xcrun").args(["--find", "metal"]).output() {
+        Ok(_) => panic!(
+            "\n\
+             ╔══════════════════════════════════════════════════════════════════╗\n\
+             ║  Metal compiler not found                                       ║\n\
+             ╚══════════════════════════════════════════════════════════════════╝\n\n\
+             PMetal requires the Metal shader compiler to build.\n\n\
+             To install:\n\
+             1. Install Xcode from the App Store (or Command Line Tools):\n\
+                xcode-select --install\n\n\
+             2. Accept the Xcode license:\n\
+                sudo xcodebuild -license accept\n\n\
+             3. Download the Metal toolchain:\n\
+                xcodebuild -downloadComponent MetalToolchain\n\n\
+             4. Restart your terminal (or reboot) after installation.\n\n\
+             If you have Xcode installed but metal is not found, try:\n\
+                sudo xcode-select -s /Applications/Xcode.app/Contents/Developer\n"
+        ),
+        Err(e) => panic!(
+            "\n\
+             ╔══════════════════════════════════════════════════════════════════╗\n\
+             ║  xcrun not found — Xcode Command Line Tools required            ║\n\
+             ╚══════════════════════════════════════════════════════════════════╝\n\n\
+             PMetal requires Xcode Command Line Tools to compile Metal shaders.\n\n\
+             To install:\n\
+                xcode-select --install\n\n\
+             After installation, restart your terminal and try again.\n\n\
+             Error: {e}\n"
+        ),
     }
 }
 
@@ -247,6 +438,7 @@ fn newest_input(dirs: &[&Path]) -> Option<SystemTime> {
 /// Compile `shaders_dir`'s `.metal` files into `<lib_name>.metallib` in
 /// `out_dir`, and return that path.
 fn compile_metal_shaders(
+    toolchain: &MetalToolchain,
     shaders_dir: &Path,
     out_dir: &Path,
     target: &str,
@@ -326,6 +518,7 @@ fn compile_metal_shaders(
                         break;
                     };
                     compile_to_air(
+                        toolchain,
                         &metal_files[i],
                         &air_files[i],
                         shaders_dir,
@@ -345,10 +538,9 @@ fn compile_metal_shaders(
 
     // Link all .air files into a single .metallib
     if library_stale {
-        let mut cmd = Command::new("xcrun");
+        let mut cmd = toolchain.metallib_command();
         cmd.env("HOME", out_dir);
         cmd.env("XDG_CACHE_HOME", &cache_root);
-        cmd.args(["-sdk", "macosx", "metallib"]);
 
         for air_file in &air_files {
             cmd.arg(air_file);
@@ -391,6 +583,7 @@ fn compile_metal_shaders(
 /// if it fails.
 #[allow(clippy::too_many_arguments)]
 fn compile_to_air(
+    toolchain: &MetalToolchain,
     metal_file: &Path,
     air_file: &Path,
     shaders_dir: &Path,
@@ -400,13 +593,11 @@ fn compile_to_air(
     out_dir: &Path,
     cache_root: &Path,
 ) {
-    let output = Command::new("xcrun")
+    let mut cmd = toolchain.metal_command();
+    let output = cmd
         .env("HOME", out_dir)
         .env("XDG_CACHE_HOME", cache_root)
         .args([
-            "-sdk",
-            "macosx",
-            "metal",
             // Metal language standard
             std_flag,
             // Optimization flags
@@ -428,7 +619,7 @@ fn compile_to_air(
         .arg("-o")
         .arg(air_file)
         .output()
-        .expect("Failed to run Metal compiler (xcrun verified but execution failed)");
+        .expect("Failed to run Metal compiler (toolchain verified but execution failed)");
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

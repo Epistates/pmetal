@@ -48,6 +48,12 @@ pub enum WeightFormat {
     /// int8 per output channel, dequantized on the ANE: half the bytes, and
     /// decode reads the weights, so about half the time.
     Int8,
+    /// 6-bit per-channel Lloyd-Max LUT palettization (`constexpr_lut_to_dense`,
+    /// ~2.67× smaller than FP16).
+    Lut6,
+    /// 4-bit per-channel Lloyd-Max LUT palettization (`constexpr_lut_to_dense`,
+    /// ~4× smaller than FP16).
+    Lut4,
 }
 
 /// Shape of an extend kernel.
@@ -338,6 +344,25 @@ fn emit_projection_weight(
             weights.add(&path, data);
             weights.add(&scale_path, scales);
         }
+        WeightFormat::Lut4 | WeightFormat::Lut6 => {
+            let bits = match cfg.weights {
+                WeightFormat::Lut4 => crate::ane::palettize::LutBits::Lut4,
+                WeightFormat::Lut6 => crate::ane::palettize::LutBits::Lut6,
+                _ => unreachable!(),
+            };
+            let pal = crate::ane::palettize::palettize_rows(w, rows, cols, bits, None, 12);
+            let lut_path = format!("@model_path/weights/{name}_lut.bin");
+            p.emit_lut_weight_const(
+                name,
+                &[rows, cols, 1, 1],
+                bits.mil_index_dtype(),
+                &path,
+                &[rows, 1, 1, 1, bits.entries()],
+                &lut_path,
+            );
+            weights.add(&path, pal.indices_blob());
+            weights.add(&lut_path, pal.lut_blob());
+        }
     }
 }
 
@@ -550,7 +575,7 @@ fn emit_layer(
     // it.
     let down_scale = match cfg.weights {
         WeightFormat::Int8 => DOWN_SCALE,
-        WeightFormat::Fp16 => 1.0,
+        WeightFormat::Fp16 | WeightFormat::Lut4 | WeightFormat::Lut6 => 1.0,
     };
     let up_scaled: Vec<f32> = t.w_up.iter().map(|v| v / down_scale).collect();
     emit_projection_weight(p, weights, cfg, &n("w3"), &up_scaled, h, d);
@@ -580,10 +605,11 @@ fn emit_layer(
 /// also kept to 16384 rows, the widest tensor dimension the ANE handles
 /// natively.
 pub fn lm_head_pieces(vocab: usize, dim: usize) -> Vec<(usize, usize)> {
-    let piece = (4 * dim).clamp(1024, 16384);
-    (0..vocab)
-        .step_by(piece)
-        .map(|start| (start, piece.min(vocab - start)))
+    let cap = (4 * dim).clamp(1024, crate::ane::lm_head::DEFAULT_MAX_LM_HEAD_CHUNK);
+    let plan = crate::ane::lm_head::AneSplitLmHeadPlan::new(vocab, dim, cap);
+    plan.chunks
+        .into_iter()
+        .map(|r| (r.start, r.end - r.start))
         .collect()
 }
 

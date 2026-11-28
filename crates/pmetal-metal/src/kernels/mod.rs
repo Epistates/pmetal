@@ -10,7 +10,9 @@
 
 pub mod batched_command_buffer;
 pub mod dw_gemm;
+pub mod metal4_ops;
 
 // Re-export main types
 pub use batched_command_buffer::BatchedCommandBuffer;
 pub use dw_gemm::{DwGemm, GPU_DW_MIN_DIM, ScratchPool};
+pub use metal4_ops::Metal4Ops;

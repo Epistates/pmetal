@@ -15,6 +15,7 @@
 //! zero-fills partial tiles, so M, N and K may be anything, and with
 //! `beta == 0` it never reads `C`, so a fresh buffer is fine as the output.
 
+use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
@@ -24,7 +25,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use crate::buffer::{BufferUsage, MetalBuffer};
 use crate::context::MetalContext;
-use crate::error::Result;
+use crate::error::{MetalError, Result};
 use crate::kernels::BatchedCommandBuffer;
 
 // Must match the Metal shader struct layout exactly.
@@ -60,19 +61,43 @@ pub const GPU_DW_MIN_DIM: usize = 256;
 ///
 /// Encodes `C += alpha * A @ B^T` into an existing [`BatchedCommandBuffer`].
 /// Typical usage: 7 per-layer dW GEMMs + 1 embedding GEMM, all in one buffer.
+/// Automatically selects the Metal 4.0 / MPP NAX kernel (`dw_gemm_accum_metal4`)
+/// on M5+ GPUs when built with Metal 4 support, and the Metal 3 simdgroup-matrix
+/// kernel (`dw_gemm_accum`) otherwise.
 pub struct DwGemm {
     ctx: Arc<MetalContext>,
+    use_metal4: bool,
 }
 
 impl DwGemm {
-    /// Create a new dispatcher, eagerly compiling the pipeline.
+    /// Create a new dispatcher, eagerly compiling the active pipeline.
     pub fn new(ctx: Arc<MetalContext>) -> Result<Self> {
         // Eagerly compile to catch shader errors at init, not first dispatch.
-        {
+        let use_metal4 = if ctx.supports_mpp() {
+            let mut cache = ctx.pipeline_cache_mut();
+            match cache.get_or_create_metal4_pipeline(
+                ctx.device(),
+                "dw_gemm_accum_metal4",
+                &HashMap::new(),
+            ) {
+                Ok(_) => true,
+                Err(_) => {
+                    cache.get_or_create_pipeline(ctx.device(), "dw_gemm_accum", None)?;
+                    false
+                }
+            }
+        } else {
             let mut cache = ctx.pipeline_cache_mut();
             cache.get_or_create_pipeline(ctx.device(), "dw_gemm_accum", None)?;
-        }
-        Ok(Self { ctx })
+            false
+        };
+        Ok(Self { ctx, use_metal4 })
+    }
+
+    /// Whether this dispatcher uses the Metal 4 / MPP NAX kernel.
+    #[inline]
+    pub fn uses_metal4(&self) -> bool {
+        self.use_metal4
     }
 
     /// Encode `C = alpha * A @ B^T + beta * C` into `batch`.
@@ -95,28 +120,56 @@ impl DwGemm {
         alpha: f32,
         beta: f32,
     ) -> Result<()> {
-        debug_assert!(
-            a.len() >= m * k,
-            "A buffer too small: {} < {}",
-            a.len(),
-            m * k
-        );
-        debug_assert!(
-            b.len() >= n * k,
-            "B buffer too small: {} < {}",
-            b.len(),
-            n * k
-        );
-        debug_assert!(
-            c.len() >= m * n,
-            "C buffer too small: {} < {}",
-            c.len(),
-            m * n
-        );
+        if m == 0 || n == 0 {
+            return Ok(());
+        }
+        let mk = m.checked_mul(k).ok_or_else(|| {
+            MetalError::InvalidConfig(format!("DwGemm dimensions overflow m*k: {m}*{k}"))
+        })?;
+        let nk = n.checked_mul(k).ok_or_else(|| {
+            MetalError::InvalidConfig(format!("DwGemm dimensions overflow n*k: {n}*{k}"))
+        })?;
+        let mn = m.checked_mul(n).ok_or_else(|| {
+            MetalError::InvalidConfig(format!("DwGemm dimensions overflow m*n: {m}*{n}"))
+        })?;
+        if m > u32::MAX as usize || n > u32::MAX as usize || k > u32::MAX as usize {
+            return Err(MetalError::InvalidConfig(format!(
+                "DwGemm dimensions exceed u32::MAX: m={m}, n={n}, k={k}"
+            )));
+        }
+        if a.len() < mk {
+            return Err(MetalError::BufferSizeMismatch {
+                expected: mk,
+                actual: a.len(),
+            });
+        }
+        if b.len() < nk {
+            return Err(MetalError::BufferSizeMismatch {
+                expected: nk,
+                actual: b.len(),
+            });
+        }
+        if c.len() < mn {
+            return Err(MetalError::BufferSizeMismatch {
+                expected: mn,
+                actual: c.len(),
+            });
+        }
+        if k == 0 {
+            return Ok(());
+        }
 
         let pipeline = {
             let mut cache = self.ctx.pipeline_cache_mut();
-            cache.get_or_create_pipeline(self.ctx.device(), "dw_gemm_accum", None)?
+            if self.use_metal4 {
+                cache.get_or_create_metal4_pipeline(
+                    self.ctx.device(),
+                    "dw_gemm_accum_metal4",
+                    &HashMap::new(),
+                )?
+            } else {
+                cache.get_or_create_pipeline(self.ctx.device(), "dw_gemm_accum", None)?
+            }
         };
 
         let encoder = batch.encoder_mut()?;
@@ -180,8 +233,29 @@ impl DwGemm {
         alpha: f32,
         beta: f32,
     ) -> Result<()> {
-        let a = pool.stage(&a[..m * k])?;
-        let b = pool.stage(&b[..n * k])?;
+        let mk = m.checked_mul(k).ok_or_else(|| {
+            MetalError::InvalidConfig(format!("DwGemm dimensions overflow m*k: {m}*{k}"))
+        })?;
+        let nk = n.checked_mul(k).ok_or_else(|| {
+            MetalError::InvalidConfig(format!("DwGemm dimensions overflow n*k: {n}*{k}"))
+        })?;
+        if a.len() < mk {
+            return Err(MetalError::BufferSizeMismatch {
+                expected: mk,
+                actual: a.len(),
+            });
+        }
+        if b.len() < nk {
+            return Err(MetalError::BufferSizeMismatch {
+                expected: nk,
+                actual: b.len(),
+            });
+        }
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        let a = pool.stage(&a[..mk])?;
+        let b = pool.stage(&b[..nk])?;
         self.queue_gemm_accum(batch, &a, &b, c, m, n, k, alpha, beta)
     }
 }
@@ -236,9 +310,13 @@ impl ScratchPool {
         }
         state.next = slot + 1;
         let buffer = state.buffers[slot].clone();
-        // The GPU is not using this buffer: it was not handed out since the
-        // last reset, and a reset is only valid once the work has finished.
-        buffer.as_mut_slice_unchecked()[..data.len()].copy_from_slice(data);
+        // SAFETY: The scratch pool mutex is held, this slot was not handed out
+        // since the last reset (which only occurs after GPU batches complete),
+        // and `BufferUsage::Shared` guarantees CPU accessibility.
+        #[allow(unsafe_code)]
+        unsafe {
+            buffer.as_mut_slice_unchecked()[..data.len()].copy_from_slice(data);
+        }
         Ok(buffer)
     }
 
@@ -257,10 +335,7 @@ mod tests {
     /// Compare GPU dw_gemm_accum output against Accelerate cblas_sgemm for correctness.
     #[test]
     fn test_dw_gemm_correctness() {
-        let ctx = match MetalContext::new() {
-            Ok(c) => Arc::new(c),
-            Err(_) => return, // skip on non-Metal systems
-        };
+        let ctx = Arc::new(MetalContext::new().expect("MetalContext creation failed"));
 
         let m = 128;
         let n = 64;
@@ -322,10 +397,7 @@ mod tests {
     /// Test with non-tile-aligned dimensions (boundary handling).
     #[test]
     fn test_dw_gemm_boundary() {
-        let ctx = match MetalContext::new() {
-            Ok(c) => Arc::new(c),
-            Err(_) => return,
-        };
+        let ctx = Arc::new(MetalContext::new().expect("MetalContext creation failed"));
 
         // Non-aligned: 70 not divisible by 64, 50 not divisible by 64, 19 not divisible by 16
         let m = 70;
@@ -378,10 +450,7 @@ mod tests {
 
     #[test]
     fn test_scratch_pool() {
-        let ctx = match MetalContext::new() {
-            Ok(c) => Arc::new(c),
-            Err(_) => return,
-        };
+        let ctx = Arc::new(MetalContext::new().expect("MetalContext creation failed"));
 
         let pool = ScratchPool::new(ctx);
         let first = pool.stage(&[1.0, 2.0, 3.0, 4.0]).unwrap();
@@ -397,5 +466,111 @@ mod tests {
         let again = pool.stage(&[1.5; 6]).unwrap();
         assert!(again.len() >= 6);
         assert_eq!(&again.as_slice()[..6], &[1.5; 6]);
+    }
+
+    #[cfg(has_metal4)]
+    #[test]
+    fn test_dw_gemm_metal4_library_and_execution() {
+        let ctx = Arc::new(MetalContext::new().expect("MetalContext creation failed"));
+
+        // Load the compiled Metal 4 / MPP metallib and create the pipeline.
+        let mut cache = crate::pipeline::PipelineCache::new();
+        cache
+            .load_metal4_library(ctx.device(), crate::context::METAL4_LIBRARY_BYTES)
+            .expect("Metal 4 metallib should load on macOS 26.2+");
+        let pipeline = cache
+            .get_or_create_metal4_pipeline(ctx.device(), "dw_gemm_accum_metal4", &HashMap::new())
+            .expect("dw_gemm_accum_metal4 pipeline should compile");
+
+        // Verify execution on both aligned and non-aligned shapes with alpha/beta.
+        for &(m, n, k, alpha, beta) in &[
+            (128usize, 64usize, 32usize, 1.0f32, 1.0f32),
+            (70, 50, 19, 2.0, 0.0),
+            (65, 65, 33, 0.5, 0.25),
+        ] {
+            let a_data: Vec<f32> = (0..m * k)
+                .map(|i| ((i * 7 + 3) % 100) as f32 * 0.01)
+                .collect();
+            let b_data: Vec<f32> = (0..n * k)
+                .map(|i| ((i * 11 + 5) % 100) as f32 * 0.01)
+                .collect();
+            let c_init: Vec<f32> = (0..m * n)
+                .map(|i| {
+                    if beta == 0.0 {
+                        f32::NAN
+                    } else {
+                        ((i * 13 + 7) % 100) as f32 * 0.001
+                    }
+                })
+                .collect();
+
+            let mut c_ref = vec![0.0f32; m * n];
+            for row in 0..m {
+                for col in 0..n {
+                    let mut dot = 0.0f64;
+                    for kk in 0..k {
+                        dot += f64::from(a_data[row * k + kk]) * f64::from(b_data[col * k + kk]);
+                    }
+                    let prev = if beta == 0.0 {
+                        0.0
+                    } else {
+                        f64::from(c_init[row * n + col])
+                    };
+                    c_ref[row * n + col] = (f64::from(alpha) * dot + f64::from(beta) * prev) as f32;
+                }
+            }
+
+            let a_buf = MetalBuffer::from_slice(&ctx, &a_data, BufferUsage::Shared).unwrap();
+            let b_buf = MetalBuffer::from_slice(&ctx, &b_data, BufferUsage::Shared).unwrap();
+            let c_buf = MetalBuffer::from_slice(&ctx, &c_init, BufferUsage::Shared).unwrap();
+
+            let mut batch = BatchedCommandBuffer::new(ctx.clone()).unwrap();
+            let encoder = batch.encoder_mut().unwrap();
+            encoder.setComputePipelineState(&pipeline);
+            let params = DwGemmParams {
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                alpha,
+                beta,
+            };
+            unsafe {
+                encoder.setBuffer_offset_atIndex(Some(a_buf.metal_buffer()), 0, 0);
+                encoder.setBuffer_offset_atIndex(Some(b_buf.metal_buffer()), 0, 1);
+                encoder.setBuffer_offset_atIndex(Some(c_buf.metal_buffer()), 0, 2);
+                let params_ptr = NonNull::from(&params).cast();
+                encoder.setBytes_length_atIndex(params_ptr, std::mem::size_of::<DwGemmParams>(), 3);
+            }
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                MTLSize {
+                    width: n.div_ceil(BN),
+                    height: m.div_ceil(BM),
+                    depth: 1,
+                },
+                MTLSize {
+                    width: THREADS_PER_GROUP,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            batch.add_dispatch();
+            batch.execute().unwrap();
+
+            let c_gpu = c_buf.as_slice();
+            for i in 0..m * n {
+                assert!(
+                    c_gpu[i].is_finite(),
+                    "Metal 4 non-finite output at {i} for ({m},{n},{k}) beta={beta}: {}",
+                    c_gpu[i]
+                );
+                let err = (c_gpu[i] - c_ref[i]).abs();
+                assert!(
+                    err < 1e-3,
+                    "Metal 4 mismatch at {i} for ({m},{n},{k}): gpu={}, ref={}, err={err}",
+                    c_gpu[i],
+                    c_ref[i]
+                );
+            }
+        }
     }
 }

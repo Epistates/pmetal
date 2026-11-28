@@ -44,11 +44,79 @@ pub struct IoSurface {
     surface: *mut c_void,
     /// Total size in bytes.
     size_bytes: usize,
+    /// Rust-level mutual exclusion for CPU slice/write access.
+    /// `IOSurfaceLock` only ensures kernel cache coherency and purgeability —
+    /// it does NOT prevent concurrent threads or re-entrant closures from
+    /// creating aliasing `&mut` slices over the same backing memory.
+    access: std::sync::RwLock<()>,
 }
 
-// SAFETY: IOSurface is a kernel-backed shared memory object, safe to send between threads.
+// SAFETY: IOSurface is a kernel-backed shared memory object, and every CPU
+// access is serialized through `self.access` (`RwLock`) + RAII `IOSurfaceLock`.
 unsafe impl Send for IoSurface {}
 unsafe impl Sync for IoSurface {}
+
+/// RAII guard for `IOSurfaceLock` / `IOSurfaceUnlock` so panics can never leak
+/// a kernel lock, checking `IOReturn == 0` and non-null base pointer.
+struct SurfaceLockGuard {
+    surface: *mut c_void,
+    options: u32,
+    base: *mut u8,
+}
+
+impl SurfaceLockGuard {
+    unsafe fn lock_raw(surface: *mut c_void, options: u32, require_non_null: bool) -> Self {
+        let rc = unsafe { ffi::IOSurfaceLock(surface, options, std::ptr::null_mut()) };
+        assert_eq!(rc, 0, "IOSurfaceLock failed with IOReturn {rc}");
+        let base = unsafe { ffi::IOSurfaceGetBaseAddress(surface) } as *mut u8;
+        if require_non_null {
+            assert!(
+                !base.is_null(),
+                "IOSurfaceGetBaseAddress returned NULL for non-empty surface"
+            );
+        }
+        Self {
+            surface,
+            options,
+            base,
+        }
+    }
+}
+
+impl Drop for SurfaceLockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::IOSurfaceUnlock(self.surface, self.options, std::ptr::null_mut());
+        }
+    }
+}
+
+#[inline]
+fn checked_elem_range(
+    ch_offset: usize,
+    channels: usize,
+    spatial: usize,
+    elem_bytes: usize,
+    size_bytes: usize,
+) -> (usize, usize) {
+    let n = channels
+        .checked_mul(spatial)
+        .expect("IoSurface element count overflow");
+    let offset = ch_offset
+        .checked_mul(spatial)
+        .expect("IoSurface channel offset overflow");
+    let end_elems = offset
+        .checked_add(n)
+        .expect("IoSurface end element overflow");
+    let end_bytes = end_elems
+        .checked_mul(elem_bytes)
+        .expect("IoSurface byte range overflow");
+    assert!(
+        end_bytes <= size_bytes,
+        "IoSurface out of bounds: need {end_bytes} bytes, surface has {size_bytes}"
+    );
+    (offset, n)
+}
 
 impl IoSurface {
     /// Create a new IOSurface with the given size in bytes.
@@ -65,12 +133,20 @@ impl IoSurface {
         Ok(Self {
             surface,
             size_bytes,
+            access: std::sync::RwLock::new(()),
         })
     }
 
     /// Create an IOSurface sized for `channels * spatial` fp16 elements.
     pub fn for_tensor(channels: usize, spatial: usize) -> Result<Self> {
-        Self::new(channels * spatial * 2) // 2 bytes per fp16
+        let bytes = channels
+            .checked_mul(spatial)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| MetalError::IoSurfaceCreation {
+                size: usize::MAX,
+                reason: "fp16 tensor byte size overflow".into(),
+            })?;
+        Self::new(bytes)
     }
 
     /// Create an IOSurface sized for `channels * spatial` fp32 elements.
@@ -78,7 +154,14 @@ impl IoSurface {
     /// Used by the dynamic weight pipeline where activations and weights are
     /// packed as fp32 in the spatial dimension (MIL handles fp32→fp16 cast).
     pub fn for_tensor_f32(channels: usize, spatial: usize) -> Result<Self> {
-        Self::new(channels * spatial * 4) // 4 bytes per fp32
+        let bytes = channels
+            .checked_mul(spatial)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| MetalError::IoSurfaceCreation {
+                size: usize::MAX,
+                reason: "fp32 tensor byte size overflow".into(),
+            })?;
+        Self::new(bytes)
     }
 
     /// Get the raw IOSurfaceRef pointer (for use with ANE APIs).
@@ -116,49 +199,58 @@ impl IoSurface {
         src_at: impl Fn(usize) -> usize,
         dst_at: impl Fn(usize) -> usize,
     ) {
+        if rows == 0 || row_bytes == 0 {
+            return;
+        }
         unsafe {
-            ffi::IOSurfaceLock(src, ffi::K_IO_SURFACE_LOCK_READ_ONLY, std::ptr::null_mut());
-            ffi::IOSurfaceLock(dst, 0, std::ptr::null_mut());
-            let from = ffi::IOSurfaceGetBaseAddress(src) as *const u8;
-            let to = ffi::IOSurfaceGetBaseAddress(dst) as *mut u8;
+            let src_guard = SurfaceLockGuard::lock_raw(src, ffi::K_IO_SURFACE_LOCK_READ_ONLY, true);
+            let dst_guard = SurfaceLockGuard::lock_raw(dst, 0, true);
             for r in 0..rows {
-                std::ptr::copy_nonoverlapping(from.add(src_at(r)), to.add(dst_at(r)), row_bytes);
+                std::ptr::copy_nonoverlapping(
+                    src_guard.base.add(src_at(r)),
+                    dst_guard.base.add(dst_at(r)),
+                    row_bytes,
+                );
             }
-            ffi::IOSurfaceUnlock(dst, 0, std::ptr::null_mut());
-            ffi::IOSurfaceUnlock(src, ffi::K_IO_SURFACE_LOCK_READ_ONLY, std::ptr::null_mut());
         }
     }
 
     /// Run `f` on the surface's contents as fp16 bits, locked for writing.
+    ///
+    /// Panics if the surface is already locked for reading or writing on this
+    /// thread (preventing re-entrant `&mut` aliasing).
     pub fn with_fp16_mut<R>(&self, f: impl FnOnce(&mut [u16]) -> R) -> R {
-        // SAFETY: the surface is locked for the slice's lifetime, and its
-        // allocation holds at least `size_bytes`.
+        let _write_guard = self
+            .access
+            .try_write()
+            .expect("IoSurface::with_fp16_mut: surface is already borrowed (aliasing prevented)");
+        let len = self.size_bytes / 2;
+        if len == 0 {
+            return f(&mut []);
+        }
+        // SAFETY: `_write_guard` guarantees exclusive CPU access; `lock_guard`
+        // unlocks on drop even if `f` panics and verified `base` is non-null.
         unsafe {
-            ffi::IOSurfaceLock(self.surface, 0, std::ptr::null_mut());
-            let base = ffi::IOSurfaceGetBaseAddress(self.surface) as *mut u16;
-            let out = f(std::slice::from_raw_parts_mut(base, self.size_bytes / 2));
-            ffi::IOSurfaceUnlock(self.surface, 0, std::ptr::null_mut());
-            out
+            let lock_guard = SurfaceLockGuard::lock_raw(self.surface, 0, true);
+            let base = lock_guard.base as *mut u16;
+            f(std::slice::from_raw_parts_mut(base, len))
         }
     }
 
     /// Run `f` on the surface's contents as fp16 bits, locked for reading.
     pub fn with_fp16<R>(&self, f: impl FnOnce(&[u16]) -> R) -> R {
-        // SAFETY: as for `with_fp16_mut`.
+        let _read_guard = self.access.read().unwrap_or_else(|e| e.into_inner());
+        let len = self.size_bytes / 2;
+        if len == 0 {
+            return f(&[]);
+        }
+        // SAFETY: `_read_guard` prevents concurrent CPU writers; `lock_guard`
+        // unlocks on drop even if `f` panics.
         unsafe {
-            ffi::IOSurfaceLock(
-                self.surface,
-                ffi::K_IO_SURFACE_LOCK_READ_ONLY,
-                std::ptr::null_mut(),
-            );
-            let base = ffi::IOSurfaceGetBaseAddress(self.surface) as *const u16;
-            let out = f(std::slice::from_raw_parts(base, self.size_bytes / 2));
-            ffi::IOSurfaceUnlock(
-                self.surface,
-                ffi::K_IO_SURFACE_LOCK_READ_ONLY,
-                std::ptr::null_mut(),
-            );
-            out
+            let lock_guard =
+                SurfaceLockGuard::lock_raw(self.surface, ffi::K_IO_SURFACE_LOCK_READ_ONLY, true);
+            let base = lock_guard.base as *const u16;
+            f(std::slice::from_raw_parts(base, len))
         }
     }
 
@@ -167,15 +259,20 @@ impl IoSurface {
     /// Converts `data` (f32, channel-first `[C, S]`) to fp16 and writes to the surface.
     /// Uses NEON 8-wide vectorized conversion.
     pub fn write_f32_as_fp16(&self, data: &[f32], channels: usize, spatial: usize) {
-        let n = channels * spatial;
-        assert!(n * 2 <= self.size_bytes);
-
+        let (_, n) = checked_elem_range(0, channels, spatial, 2, self.size_bytes);
+        assert!(
+            data.len() >= n,
+            "input data shorter than channels * spatial"
+        );
+        if n == 0 {
+            return;
+        }
+        let _write_guard = self.access.write().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            ffi::IOSurfaceLock(self.surface, 0, std::ptr::null_mut());
-            let base = ffi::IOSurfaceGetBaseAddress(self.surface) as *mut u16;
+            let lock_guard = SurfaceLockGuard::lock_raw(self.surface, 0, true);
+            let base = lock_guard.base as *mut u16;
             let dst = std::slice::from_raw_parts_mut(base, n);
-            f32_to_f16_bulk(data, dst);
-            ffi::IOSurfaceUnlock(self.surface, 0, std::ptr::null_mut());
+            f32_to_f16_bulk(&data[..n], dst);
         }
     }
 
@@ -189,16 +286,20 @@ impl IoSurface {
         channels: usize,
         spatial: usize,
     ) {
-        let n = channels * spatial;
-        let offset = ch_offset * spatial;
-        assert!((offset + n) * 2 <= self.size_bytes);
-
+        let (offset, n) = checked_elem_range(ch_offset, channels, spatial, 2, self.size_bytes);
+        assert!(
+            data.len() >= n,
+            "input data shorter than channels * spatial"
+        );
+        if n == 0 {
+            return;
+        }
+        let _write_guard = self.access.write().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            ffi::IOSurfaceLock(self.surface, 0, std::ptr::null_mut());
-            let base = ffi::IOSurfaceGetBaseAddress(self.surface) as *mut u16;
+            let lock_guard = SurfaceLockGuard::lock_raw(self.surface, 0, true);
+            let base = lock_guard.base as *mut u16;
             let dst = std::slice::from_raw_parts_mut(base.add(offset), n);
-            f32_to_f16_bulk(data, dst);
-            ffi::IOSurfaceUnlock(self.surface, 0, std::ptr::null_mut());
+            f32_to_f16_bulk(&data[..n], dst);
         }
     }
 
@@ -213,25 +314,18 @@ impl IoSurface {
         channels: usize,
         spatial: usize,
     ) {
-        let n = channels * spatial;
-        let offset = ch_offset * spatial;
+        let (offset, n) = checked_elem_range(ch_offset, channels, spatial, 2, self.size_bytes);
         assert_eq!(dst.len(), n);
-        assert!((offset + n) * 2 <= self.size_bytes);
-
+        if n == 0 {
+            return;
+        }
+        let _read_guard = self.access.read().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            ffi::IOSurfaceLock(
-                self.surface,
-                ffi::K_IO_SURFACE_LOCK_READ_ONLY,
-                std::ptr::null_mut(),
-            );
-            let base = ffi::IOSurfaceGetBaseAddress(self.surface) as *const u16;
+            let lock_guard =
+                SurfaceLockGuard::lock_raw(self.surface, ffi::K_IO_SURFACE_LOCK_READ_ONLY, true);
+            let base = lock_guard.base as *const u16;
             let src = std::slice::from_raw_parts(base.add(offset), n);
             f16_to_f32_bulk(src, dst);
-            ffi::IOSurfaceUnlock(
-                self.surface,
-                ffi::K_IO_SURFACE_LOCK_READ_ONLY,
-                std::ptr::null_mut(),
-            );
         }
     }
 
@@ -241,16 +335,16 @@ impl IoSurface {
     /// No dtype conversion — used for writing activations into fp32 surfaces
     /// (e.g. concatenating Q, K, V for the attention kernel).
     pub fn write_f32_at(&self, ch_offset: usize, data: &[f32], channels: usize, spatial: usize) {
-        let n = channels * spatial;
-        let offset = ch_offset * spatial;
+        let (offset, n) = checked_elem_range(ch_offset, channels, spatial, 4, self.size_bytes);
         assert_eq!(data.len(), n);
-        assert!((offset + n) * 4 <= self.size_bytes);
-
+        if n == 0 {
+            return;
+        }
+        let _write_guard = self.access.write().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            ffi::IOSurfaceLock(self.surface, 0, std::ptr::null_mut());
-            let base = ffi::IOSurfaceGetBaseAddress(self.surface) as *mut f32;
+            let lock_guard = SurfaceLockGuard::lock_raw(self.surface, 0, true);
+            let base = lock_guard.base as *mut f32;
             std::ptr::copy_nonoverlapping(data.as_ptr(), base.add(offset), n);
-            ffi::IOSurfaceUnlock(self.surface, 0, std::ptr::null_mut());
         }
     }
 
@@ -273,20 +367,24 @@ impl IoSurface {
         act_cols: usize,
         stride_sp: usize,
     ) {
-        assert_eq!(data.len(), channels * act_cols);
-        assert!((ch_offset + channels) * stride_sp * 4 <= self.size_bytes);
-
+        let expected_data = channels
+            .checked_mul(act_cols)
+            .expect("write_f32_strided_at overflow");
+        assert_eq!(data.len(), expected_data);
+        assert!(act_cols <= stride_sp);
+        let _ = checked_elem_range(ch_offset, channels, stride_sp, 4, self.size_bytes);
+        if expected_data == 0 {
+            return;
+        }
+        let _write_guard = self.access.write().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            ffi::IOSurfaceLock(self.surface, 0, std::ptr::null_mut());
-            let base = ffi::IOSurfaceGetBaseAddress(self.surface) as *mut f32;
-
+            let lock_guard = SurfaceLockGuard::lock_raw(self.surface, 0, true);
+            let base = lock_guard.base as *mut f32;
             for ch in 0..channels {
                 let src = data.as_ptr().add(ch * act_cols);
                 let dst = base.add((ch_offset + ch) * stride_sp);
                 std::ptr::copy_nonoverlapping(src, dst, act_cols);
             }
-
-            ffi::IOSurfaceUnlock(self.surface, 0, std::ptr::null_mut());
         }
     }
 
@@ -308,21 +406,27 @@ impl IoSurface {
         col_offset: usize,
         stride_sp: usize,
     ) {
-        assert_eq!(data.len(), channels * data_cols);
-        assert!((ch_offset + channels) * stride_sp * 4 <= self.size_bytes);
-        assert!(col_offset + data_cols <= stride_sp);
-
+        let expected_data = channels
+            .checked_mul(data_cols)
+            .expect("write_f32_at_col_offset overflow");
+        assert_eq!(data.len(), expected_data);
+        let col_end = col_offset
+            .checked_add(data_cols)
+            .expect("col_offset + data_cols overflow");
+        assert!(col_end <= stride_sp);
+        let _ = checked_elem_range(ch_offset, channels, stride_sp, 4, self.size_bytes);
+        if expected_data == 0 {
+            return;
+        }
+        let _write_guard = self.access.write().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            ffi::IOSurfaceLock(self.surface, 0, std::ptr::null_mut());
-            let base = ffi::IOSurfaceGetBaseAddress(self.surface) as *mut f32;
-
+            let lock_guard = SurfaceLockGuard::lock_raw(self.surface, 0, true);
+            let base = lock_guard.base as *mut f32;
             for ch in 0..channels {
                 let src = data.as_ptr().add(ch * data_cols);
                 let dst = base.add((ch_offset + ch) * stride_sp + col_offset);
                 std::ptr::copy_nonoverlapping(src, dst, data_cols);
             }
-
-            ffi::IOSurfaceUnlock(self.surface, 0, std::ptr::null_mut());
         }
     }
 
@@ -332,15 +436,15 @@ impl IoSurface {
     /// Used to clear padding columns before writing activation data with
     /// `write_f32_strided_at`.
     pub fn zero_channel_range_f32(&self, ch_offset: usize, channels: usize, stride_sp: usize) {
-        let n = channels * stride_sp;
-        let offset = ch_offset * stride_sp;
-        assert!((offset + n) * 4 <= self.size_bytes);
-
+        let (offset, n) = checked_elem_range(ch_offset, channels, stride_sp, 4, self.size_bytes);
+        if n == 0 {
+            return;
+        }
+        let _write_guard = self.access.write().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            ffi::IOSurfaceLock(self.surface, 0, std::ptr::null_mut());
-            let base = ffi::IOSurfaceGetBaseAddress(self.surface) as *mut f32;
+            let lock_guard = SurfaceLockGuard::lock_raw(self.surface, 0, true);
+            let base = lock_guard.base as *mut f32;
             std::ptr::write_bytes(base.add(offset), 0, n);
-            ffi::IOSurfaceUnlock(self.surface, 0, std::ptr::null_mut());
         }
     }
 
@@ -365,23 +469,31 @@ impl IoSurface {
         ic: usize,
         seq: usize,
     ) {
-        let total_weight_cols: usize = weights.iter().map(|(_, c)| *c).sum();
-        let sp = seq + total_weight_cols;
-        assert!(ic * sp * 4 <= self.size_bytes);
-        assert_eq!(act.len(), ic * seq);
-
+        let mut total_weight_cols: usize = 0;
+        for &(w_data, w_cols) in weights {
+            let expected = ic.checked_mul(w_cols).expect("weight size overflow");
+            assert_eq!(w_data.len(), expected);
+            total_weight_cols = total_weight_cols
+                .checked_add(w_cols)
+                .expect("weight cols overflow");
+        }
+        let sp = seq
+            .checked_add(total_weight_cols)
+            .expect("packed spatial overflow");
+        let _ = checked_elem_range(0, ic, sp, 4, self.size_bytes);
+        assert_eq!(act.len(), ic.checked_mul(seq).expect("act size overflow"));
+        if ic == 0 || sp == 0 {
+            return;
+        }
+        let _write_guard = self.access.write().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            ffi::IOSurfaceLock(self.surface, 0, std::ptr::null_mut());
-            let base = ffi::IOSurfaceGetBaseAddress(self.surface) as *mut f32;
+            let lock_guard = SurfaceLockGuard::lock_raw(self.surface, 0, true);
+            let base = lock_guard.base as *mut f32;
 
             for ch in 0..ic {
-                // Copy activation row: act[ch*seq .. ch*seq + seq]
                 std::ptr::copy_nonoverlapping(act.as_ptr().add(ch * seq), base.add(ch * sp), seq);
-
-                // Copy weight rows at spatial offsets
                 let mut w_off = seq;
                 for &(w_data, w_cols) in weights {
-                    assert_eq!(w_data.len(), ic * w_cols);
                     std::ptr::copy_nonoverlapping(
                         w_data.as_ptr().add(ch * w_cols),
                         base.add(ch * sp + w_off),
@@ -390,8 +502,6 @@ impl IoSurface {
                     w_off += w_cols;
                 }
             }
-
-            ffi::IOSurfaceUnlock(self.surface, 0, std::ptr::null_mut());
         }
     }
 
@@ -408,21 +518,37 @@ impl IoSurface {
         weights: &[(&[f32], usize)],
         ic: usize,
     ) {
-        let total_act_cols: usize = acts.iter().map(|(_, c)| *c).sum();
-        let total_weight_cols: usize = weights.iter().map(|(_, c)| *c).sum();
-        let sp = total_act_cols + total_weight_cols;
-        assert!(ic * sp * 4 <= self.size_bytes);
-
+        let mut total_act_cols: usize = 0;
+        for &(a_data, a_cols) in acts {
+            let expected = ic.checked_mul(a_cols).expect("act size overflow");
+            assert_eq!(a_data.len(), expected);
+            total_act_cols = total_act_cols
+                .checked_add(a_cols)
+                .expect("act cols overflow");
+        }
+        let mut total_weight_cols: usize = 0;
+        for &(w_data, w_cols) in weights {
+            let expected = ic.checked_mul(w_cols).expect("weight size overflow");
+            assert_eq!(w_data.len(), expected);
+            total_weight_cols = total_weight_cols
+                .checked_add(w_cols)
+                .expect("weight cols overflow");
+        }
+        let sp = total_act_cols
+            .checked_add(total_weight_cols)
+            .expect("packed spatial overflow");
+        let _ = checked_elem_range(0, ic, sp, 4, self.size_bytes);
+        if ic == 0 || sp == 0 {
+            return;
+        }
+        let _write_guard = self.access.write().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            ffi::IOSurfaceLock(self.surface, 0, std::ptr::null_mut());
-            let base = ffi::IOSurfaceGetBaseAddress(self.surface) as *mut f32;
+            let lock_guard = SurfaceLockGuard::lock_raw(self.surface, 0, true);
+            let base = lock_guard.base as *mut f32;
 
             for ch in 0..ic {
                 let mut off = 0;
-
-                // Copy activation rows
                 for &(a_data, a_cols) in acts {
-                    assert_eq!(a_data.len(), ic * a_cols);
                     std::ptr::copy_nonoverlapping(
                         a_data.as_ptr().add(ch * a_cols),
                         base.add(ch * sp + off),
@@ -430,10 +556,7 @@ impl IoSurface {
                     );
                     off += a_cols;
                 }
-
-                // Copy weight rows
                 for &(w_data, w_cols) in weights {
-                    assert_eq!(w_data.len(), ic * w_cols);
                     std::ptr::copy_nonoverlapping(
                         w_data.as_ptr().add(ch * w_cols),
                         base.add(ch * sp + off),
@@ -442,8 +565,6 @@ impl IoSurface {
                     off += w_cols;
                 }
             }
-
-            ffi::IOSurfaceUnlock(self.surface, 0, std::ptr::null_mut());
         }
     }
 
@@ -452,31 +573,24 @@ impl IoSurface {
     /// Reads `channels * spatial` fp32 elements starting at `ch_offset`.
     /// No dtype conversion — used with dynamic pipeline fp32 output surfaces.
     pub fn read_f32(&self, dst: &mut [f32], ch_offset: usize, channels: usize, spatial: usize) {
-        let n = channels * spatial;
-        let offset = ch_offset * spatial;
+        let (offset, n) = checked_elem_range(ch_offset, channels, spatial, 4, self.size_bytes);
         assert_eq!(dst.len(), n);
-        assert!((offset + n) * 4 <= self.size_bytes);
-
+        if n == 0 {
+            return;
+        }
+        let _read_guard = self.access.read().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            ffi::IOSurfaceLock(
-                self.surface,
-                ffi::K_IO_SURFACE_LOCK_READ_ONLY,
-                std::ptr::null_mut(),
-            );
-            let base = ffi::IOSurfaceGetBaseAddress(self.surface) as *const f32;
+            let lock_guard =
+                SurfaceLockGuard::lock_raw(self.surface, ffi::K_IO_SURFACE_LOCK_READ_ONLY, true);
+            let base = lock_guard.base as *const f32;
             std::ptr::copy_nonoverlapping(base.add(offset), dst.as_mut_ptr(), n);
-            ffi::IOSurfaceUnlock(
-                self.surface,
-                ffi::K_IO_SURFACE_LOCK_READ_ONLY,
-                std::ptr::null_mut(),
-            );
         }
     }
 
     /// Copy fp16 data directly between IOSurfaces (avoids f32 round-trip).
     ///
     /// Copies `channels * spatial` fp16 elements from `src` (at `src_ch_offset`)
-    /// to `self` (at `dst_ch_offset`).
+    /// to `self` (at `dst_ch_offset`). Safe even when `self` and `src` alias.
     pub fn copy_from(
         &self,
         dst_ch_offset: usize,
@@ -485,37 +599,48 @@ impl IoSurface {
         channels: usize,
         spatial: usize,
     ) {
-        let n = channels * spatial;
-        let dst_off = dst_ch_offset * spatial;
-        let src_off = src_ch_offset * spatial;
-        let bytes = n * 2; // fp16 = 2 bytes
+        let (dst_off, n) = checked_elem_range(dst_ch_offset, channels, spatial, 2, self.size_bytes);
+        let (src_off, _) = checked_elem_range(src_ch_offset, channels, spatial, 2, src.size_bytes);
+        let bytes = n.checked_mul(2).expect("copy_from byte count overflow");
+        if bytes == 0 {
+            return;
+        }
 
-        assert!((dst_off + n) * 2 <= self.size_bytes);
-        assert!((src_off + n) * 2 <= src.size_bytes);
+        if std::ptr::eq(self.surface, src.surface) {
+            let _write_guard = self.access.write().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                let guard = SurfaceLockGuard::lock_raw(self.surface, 0, true);
+                std::ptr::copy(
+                    guard.base.add(src_off * 2),
+                    guard.base.add(dst_off * 2),
+                    bytes,
+                );
+            }
+            return;
+        }
+
+        // Lock in deterministic address order to prevent AB-BA deadlocks.
+        let (first_w, _second_r);
+        let (_first_r, second_w);
+        if (self as *const IoSurface as usize) < (src as *const IoSurface as usize) {
+            first_w = self.access.write().unwrap_or_else(|e| e.into_inner());
+            _second_r = src.access.read().unwrap_or_else(|e| e.into_inner());
+            let _ = &first_w;
+        } else {
+            _first_r = src.access.read().unwrap_or_else(|e| e.into_inner());
+            second_w = self.access.write().unwrap_or_else(|e| e.into_inner());
+            let _ = &second_w;
+        }
 
         unsafe {
-            ffi::IOSurfaceLock(self.surface, 0, std::ptr::null_mut());
-            ffi::IOSurfaceLock(
-                src.surface,
-                ffi::K_IO_SURFACE_LOCK_READ_ONLY,
-                std::ptr::null_mut(),
-            );
-
-            let dst_base = ffi::IOSurfaceGetBaseAddress(self.surface) as *mut u8;
-            let src_base = ffi::IOSurfaceGetBaseAddress(src.surface) as *const u8;
-
+            let dst_guard = SurfaceLockGuard::lock_raw(self.surface, 0, true);
+            let src_guard =
+                SurfaceLockGuard::lock_raw(src.surface, ffi::K_IO_SURFACE_LOCK_READ_ONLY, true);
             std::ptr::copy_nonoverlapping(
-                src_base.add(src_off * 2),
-                dst_base.add(dst_off * 2),
+                src_guard.base.add(src_off * 2),
+                dst_guard.base.add(dst_off * 2),
                 bytes,
             );
-
-            ffi::IOSurfaceUnlock(
-                src.surface,
-                ffi::K_IO_SURFACE_LOCK_READ_ONLY,
-                std::ptr::null_mut(),
-            );
-            ffi::IOSurfaceUnlock(self.surface, 0, std::ptr::null_mut());
         }
     }
 }
@@ -563,26 +688,16 @@ mod tests {
 
     #[test]
     fn test_iosurface_create() {
-        let surface = IoSurface::new(1024);
-        match surface {
-            Ok(s) => {
-                assert_eq!(s.size_bytes(), 1024);
-                assert!(!s.as_ptr().is_null());
-            }
-            Err(_) => {
-                // May fail on non-macOS or restricted environments
-            }
-        }
+        let surface = IoSurface::new(1024).expect("IOSurface creation failed");
+        assert_eq!(surface.size_bytes(), 1024);
+        assert!(!surface.as_ptr().is_null());
     }
 
     #[test]
     fn test_iosurface_write_read_roundtrip() {
         let channels = 4;
         let spatial = 8;
-        let surface = match IoSurface::for_tensor(channels, spatial) {
-            Ok(s) => s,
-            Err(_) => return, // Skip on unsupported platforms
-        };
+        let surface = IoSurface::for_tensor(channels, spatial).expect("IOSurface creation failed");
 
         // Write known data
         let data: Vec<f32> = (0..channels * spatial).map(|i| i as f32 * 0.1).collect();
@@ -633,10 +748,8 @@ mod tests {
     fn test_iosurface_f32_write_read() {
         let channels = 4;
         let spatial = 8;
-        let surface = match IoSurface::for_tensor_f32(channels, spatial) {
-            Ok(s) => s,
-            Err(_) => return,
-        };
+        let surface =
+            IoSurface::for_tensor_f32(channels, spatial).expect("IOSurface creation failed");
 
         // Write known f32 data using packed write (no weights)
         let data: Vec<f32> = (0..channels * spatial).map(|i| i as f32 * 0.5).collect();
@@ -660,10 +773,7 @@ mod tests {
         let seq = 8;
         let oc = 3;
         let sp = seq + oc;
-        let surface = match IoSurface::for_tensor_f32(ic, sp) {
-            Ok(s) => s,
-            Err(_) => return,
-        };
+        let surface = IoSurface::for_tensor_f32(ic, sp).expect("IOSurface creation failed");
 
         let act: Vec<f32> = (0..ic * seq).map(|i| i as f32).collect();
         let weight: Vec<f32> = (0..ic * oc).map(|i| 100.0 + i as f32).collect();
@@ -695,14 +805,8 @@ mod tests {
     fn test_iosurface_copy() {
         let channels = 4;
         let spatial = 8;
-        let src = match IoSurface::for_tensor(channels, spatial) {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        let dst = match IoSurface::for_tensor(channels, spatial) {
-            Ok(s) => s,
-            Err(_) => return,
-        };
+        let src = IoSurface::for_tensor(channels, spatial).expect("src IOSurface creation failed");
+        let dst = IoSurface::for_tensor(channels, spatial).expect("dst IOSurface creation failed");
 
         let data: Vec<f32> = (0..channels * spatial).map(|i| i as f32).collect();
         src.write_f32_as_fp16(&data, channels, spatial);

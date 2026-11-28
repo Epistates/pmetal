@@ -415,6 +415,75 @@ impl MilProgram {
         .unwrap();
     }
 
+    /// Emit a palettized LUT4 or LUT6 weight constant dequantized on-chip via
+    /// MIL 1.3 `constexpr_lut_to_dense(indices=..., lut=...)`.
+    pub fn emit_lut_weight_const(
+        &mut self,
+        name: &str,
+        shape: &[usize],
+        index_dtype: &str,
+        indices_path: &str,
+        lut_shape: &[usize],
+        lut_path: &str,
+    ) {
+        let shape_str = format_shape(shape);
+        let lut_shape_str = format_shape(lut_shape);
+        writeln!(
+            self.text,
+            "        tensor<fp16, {shape_str}> {name} = constexpr_lut_to_dense(indices=tensor<{index_dtype}, {shape_str}>(BLOBFILE(path=string(\"{indices_path}\"), offset=uint64(64))), lut=tensor<fp16, {lut_shape_str}>(BLOBFILE(path=string(\"{lut_path}\"), offset=uint64(64))))[name=string(\"{name}\")];"
+        )
+        .unwrap();
+    }
+
+    /// Emit an `int32` scalar constant.
+    pub fn emit_int32_scalar(&mut self, name: &str, value: i32) {
+        writeln!(
+            self.text,
+            "        int32 {name} = const()[name=string(\"{name}\"), val=int32({value})];"
+        )
+        .unwrap();
+    }
+
+    /// Emit a `bool` scalar constant.
+    pub fn emit_bool_scalar(&mut self, name: &str, value: bool) {
+        writeln!(
+            self.text,
+            "        bool {name} = const()[name=string(\"{name}\"), val=bool({value})];"
+        )
+        .unwrap();
+    }
+
+    /// Emit a 1D `int32` constant tensor (used for `axes` in reductions).
+    pub fn emit_int32_1d(&mut self, name: &str, values: &[i32]) {
+        let elems: Vec<String> = values.iter().map(i32::to_string).collect();
+        writeln!(
+            self.text,
+            "        tensor<int32, [{}]> {name} = const()[name=string(\"{name}\"), val=tensor<int32, [{}]>([{}])];",
+            values.len(),
+            values.len(),
+            elems.join(",")
+        )
+        .unwrap();
+    }
+
+    /// Emit an in-graph `reduce_argmax` producing `int32` winner indices along
+    /// scalar `axis_var`.
+    pub fn emit_reduce_argmax_i32(
+        &mut self,
+        result_name: &str,
+        shape: &[usize],
+        input: &str,
+        axis_var: &str,
+        keep_dims_var: &str,
+    ) {
+        let shape_str = format_shape(shape);
+        writeln!(
+            self.text,
+            "        tensor<int32, {shape_str}> {result_name} = reduce_argmax(x={input},axis={axis_var},keep_dims={keep_dims_var})[name=string(\"{result_name}\")];"
+        )
+        .unwrap();
+    }
+
     /// Emit a raw line of MIL text.
     pub fn emit_raw(&mut self, line: &str) {
         self.text.push_str(line);

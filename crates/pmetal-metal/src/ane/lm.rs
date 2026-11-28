@@ -39,6 +39,12 @@ pub struct AneLmOptions {
     /// Layers whose output a [`Drafter`] reads ([`Drafter::taps`]),
     /// ascending; empty for none.
     pub taps: Vec<usize>,
+    /// Run FP16 overflow preflight on embedding/norm weights before ANE
+    /// compilation and apply zero-overhead RMSNorm weight scaling if needed.
+    pub fp16_preflight: bool,
+    /// Adaptively tune the speculative draft horizon `K` using
+    /// [`crate::ane::heterogeneous::AdaptiveDraftController`].
+    pub adaptive_draft: bool,
 }
 
 impl Default for AneLmOptions {
@@ -49,6 +55,8 @@ impl Default for AneLmOptions {
             weights: WeightFormat::Int8,
             max_program_bytes: 1 << 30,
             taps: Vec::new(),
+            fp16_preflight: true,
+            adaptive_draft: true,
         }
     }
 }
@@ -202,6 +210,8 @@ pub struct AneLm {
     /// Positions the last [`step`](AneLm::step) ran, whose logits the head
     /// surfaces hold.
     last_n: usize,
+    /// Whether speculative generation dynamically tunes draft horizon `K`.
+    adaptive_draft: bool,
 }
 
 /// The tensors one layer reads, under `model.layers.{i}.`.
@@ -318,7 +328,7 @@ impl AneLm {
                 .map_err(|e| MetalError::InvalidConfig(format!("config.json: {e}")))?
         };
         let ModelShape {
-            cfg,
+            mut cfg,
             n_layers,
             vocab,
             rope_theta,
@@ -343,15 +353,45 @@ impl AneLm {
         )?;
 
         // Embedding table, final norm and LM head.
-        let embed_f32 = ckpt.f32("model.embed_tokens.weight", vocab * d)?;
-        let embed: Vec<half::f16> = embed_f32.iter().map(|&v| half::f16::from_f32(v)).collect();
+        let mut embed_f32 = ckpt.f32("model.embed_tokens.weight", vocab * d)?;
+        let final_norm = ckpt.f32("model.norm.weight", d)?;
         let head_weight = if tied {
-            embed_f32
+            embed_f32.clone()
         } else {
-            drop(embed_f32);
             ckpt.f32(head_name, vocab * d)?
         };
-        let final_norm = ckpt.f32("model.norm.weight", d)?;
+        let mut fp16_alpha: Option<f32> = None;
+        if opts.fp16_preflight {
+            let report = crate::ane::fp16_preflight::analyze_fp16_compatibility(
+                &[&embed_f32],
+                None,
+                crate::ane::fp16_preflight::DEFAULT_FP16_SAFE_CEILING,
+            );
+            if report.needs_scaling {
+                let alpha = report.recommended_alpha;
+                tracing::warn!(
+                    max_weight_abs = report.max_weight_abs,
+                    overflowing = report.overflowing_tensors,
+                    alpha,
+                    "ANE FP16 preflight detected overflow risk; applying residual-invariant weight scaling"
+                );
+                // Scale the residual stream (embed + every layer's wo & w_down)
+                // and adjust rms_norm_eps by alpha^2 while keeping final_norm
+                // and head_weight unscaled so every RMSNorm output and final
+                // logits remain mathematically invariant.
+                let mut empty_res: [&mut [f32]; 0] = [];
+                crate::ane::fp16_preflight::apply_rmsnorm_weight_scaling(
+                    &mut embed_f32,
+                    &mut empty_res,
+                    alpha,
+                );
+                cfg.rms_norm_eps =
+                    crate::ane::fp16_preflight::scaled_rms_eps(cfg.rms_norm_eps, alpha);
+                fp16_alpha = Some(alpha);
+            }
+        }
+        let embed: Vec<half::f16> = embed_f32.iter().map(|&v| half::f16::from_f32(v)).collect();
+        drop(embed_f32);
         let rt = AneRuntime::global()?;
         let head_kernel = gen_lm_head(&cfg, &final_norm, &head_weight, vocab)?;
         drop(head_weight);
@@ -359,11 +399,14 @@ impl AneLm {
         drop(head_kernel);
 
         // Layers, a program's worth at a time.
-        let per_weight = match opts.weights {
-            WeightFormat::Fp16 => 2,
-            WeightFormat::Int8 => 1,
-        };
-        let layer_bytes = (2 * qd * d + 2 * kvd * d + 3 * h * d) * per_weight;
+        let layer_elems = 2 * qd * d + 2 * kvd * d + 3 * h * d;
+        let layer_bytes = match opts.weights {
+            WeightFormat::Fp16 => layer_elems * 2,
+            WeightFormat::Int8 => layer_elems,
+            WeightFormat::Lut6 => (layer_elems * 3).div_ceil(4),
+            WeightFormat::Lut4 => layer_elems.div_ceil(2),
+        }
+        .max(1);
         let per_program = (opts.max_program_bytes / layer_bytes).clamp(1, n_layers);
         let started = Instant::now();
         let layers = ExtendModel::compile(
@@ -374,18 +417,28 @@ impl AneLm {
             &opts.taps,
             |i| {
                 let t = |name: &str, n: usize| ckpt.f32(&format!("model.layers.{i}.{name}"), n);
+                let mut wo = t("self_attn.o_proj.weight", d * qd)?;
+                let mut w_down = t("mlp.down_proj.weight", d * h)?;
+                if let Some(alpha) = fp16_alpha {
+                    for v in &mut wo {
+                        *v *= alpha;
+                    }
+                    for v in &mut w_down {
+                        *v *= alpha;
+                    }
+                }
                 Ok(LayerWeights {
                     rms_att: t("input_layernorm.weight", d)?,
                     wq: t("self_attn.q_proj.weight", qd * d)?,
                     wk: t("self_attn.k_proj.weight", kvd * d)?,
                     wv: t("self_attn.v_proj.weight", kvd * d)?,
-                    wo: t("self_attn.o_proj.weight", d * qd)?,
+                    wo,
                     q_norm: t("self_attn.q_norm.weight", hd)?,
                     k_norm: t("self_attn.k_norm.weight", hd)?,
                     rms_ffn: t("post_attention_layernorm.weight", d)?,
                     w_gate: t("mlp.gate_proj.weight", h * d)?,
                     w_up: t("mlp.up_proj.weight", h * d)?,
-                    w_down: t("mlp.down_proj.weight", d * h)?,
+                    w_down,
                 })
             },
         )?;
@@ -409,6 +462,7 @@ impl AneLm {
             embed,
             taps: opts.taps.clone(),
             last_n: 0,
+            adaptive_draft: opts.adaptive_draft,
         })
     }
 
@@ -516,6 +570,10 @@ trait Pass {
     fn truncate(&mut self, pos: usize);
     /// The layers whose output the model keeps for a drafter.
     fn taps(&self) -> &[usize];
+    /// Whether speculative drafting should adapt its draft horizon `K`.
+    fn adaptive_draft(&self) -> bool {
+        false
+    }
     /// Run `tokens` at the next positions, keeping their logits for
     /// [`row`](Self::row) and tapped output for [`tapped`](Self::tapped).
     fn run(&mut self, tokens: &[u32]) -> Result<()>;
@@ -540,6 +598,9 @@ impl Pass for AneLm {
     }
     fn taps(&self) -> &[usize] {
         &self.taps
+    }
+    fn adaptive_draft(&self) -> bool {
+        self.adaptive_draft
     }
     fn run(&mut self, tokens: &[u32]) -> Result<()> {
         self.step(tokens).map(|_| ())
@@ -609,6 +670,17 @@ fn generate_loop<P: Pass>(
     let started = Instant::now();
     let mut context = prompt.to_vec();
     let mut out = Vec::with_capacity(max_new);
+    let max_width_guesses = pass.width().saturating_sub(1).max(1);
+    let mut adaptive_controller = pass.adaptive_draft().then(|| {
+        crate::ane::heterogeneous::AdaptiveDraftController::new(
+            crate::ane::heterogeneous::HeterogeneousSpecConfig {
+                min_draft_tokens: 1,
+                max_draft_tokens: max_width_guesses,
+                initial_draft_tokens: max_width_guesses.min(4),
+                ..Default::default()
+            },
+        )
+    });
     'decode: loop {
         // `next` is decided; emit it.
         out.push(next);
@@ -623,7 +695,10 @@ fn generate_loop<P: Pass>(
         let room = (max_new - out.len()).min(pass.capacity() - pass.position() - 1);
         let mut feed = vec![next];
         let drafting = Instant::now();
-        let max_guesses = room.min(pass.width() - 1);
+        let target_horizon = adaptive_controller
+            .as_ref()
+            .map_or(pass.width() - 1, |c| c.draft_tokens());
+        let max_guesses = room.min(pass.width() - 1).min(target_horizon);
         // A drafter asked for `max_guesses` may return more; the pass takes
         // no more than that.
         feed.extend(
@@ -632,11 +707,15 @@ fn generate_loop<P: Pass>(
                 .into_iter()
                 .take(max_guesses),
         );
-        stats.draft_secs += drafting.elapsed().as_secs_f64();
+        let draft_elapsed = drafting.elapsed();
+        stats.draft_secs += draft_elapsed.as_secs_f64();
         let start = pass.position();
+        let verifying = Instant::now();
         pass.run(&feed)?;
+        let verify_elapsed = verifying.elapsed();
         stats.passes += 1;
-        stats.drafted_tokens += feed.len() - 1;
+        let drafted_this_round = feed.len() - 1;
+        stats.drafted_tokens += drafted_this_round;
         // The sampler decides the position after `next`, then, while it
         // agrees with the guess there, the one after that guess.
         let mut kept = 0;
@@ -647,6 +726,16 @@ fn generate_loop<P: Pass>(
         }
         pass.truncate(start + 1 + kept);
         stats.accepted_tokens += kept;
+        if let Some(controller) = adaptive_controller.as_mut()
+            && drafted_this_round > 0
+        {
+            controller.observe(crate::ane::heterogeneous::HeterogeneousStepMetrics {
+                drafted: drafted_this_round,
+                accepted: kept,
+                draft_time: draft_elapsed,
+                verify_time: verify_elapsed,
+            });
+        }
         if tapping {
             let observing = Instant::now();
             drafter.observe(&pass.tapped(0..kept + 1), kept + 1)?;
@@ -665,10 +754,13 @@ fn generate_loop<P: Pass>(
     Ok((out, stats))
 }
 
-/// Index of the largest value; the first one on a tie.
+/// Index of the largest value; the first one on a tie (0 if empty).
 fn argmax(values: &[f32]) -> u32 {
+    if values.is_empty() {
+        return 0;
+    }
     let mut best = 0;
-    for (i, v) in values.iter().enumerate() {
+    for (i, v) in values.iter().enumerate().skip(1) {
         if *v > values[best] {
             best = i;
         }

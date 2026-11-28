@@ -541,22 +541,24 @@ pub fn gen_dynamic_sdpa_fwd(dkc: &DynamicKernelConfig, variant: u8) -> DynamicKe
         (k_rope.clone(), v_h)
     };
 
+    // Scale Q before the matmul (matching `sdpa_bwd1`) so `Q @ K^T` stays
+    // within fp16 range instead of overflowing before scaling.
+    let scale_var = p.next_var("sc");
+    p.emit_scalar_const(&scale_var, "fp16", &format!("{scale}"));
+    let qt_scaled = p.next_var("qts");
+    p.emit_mul(&qt_scaled, &[1, nh, s, hd], &qt, &scale_var);
+
     let mm_false = p.next_var("mmf");
     p.emit_scalar_const(&mm_false, "bool", "false");
-    let scores_raw = p.next_var("sr");
+    let scores_scaled = p.next_var("ss");
     p.emit_matmul(
-        &scores_raw,
+        &scores_scaled,
         &[1, nh, s, s],
         &mm_false,
         &mm_false,
-        &qt,
+        &qt_scaled,
         &k_heads,
     );
-
-    let scale_var = p.next_var("sc");
-    p.emit_scalar_const(&scale_var, "fp16", &format!("{scale}"));
-    let scores_scaled = p.next_var("ss");
-    p.emit_mul(&scores_scaled, &[1, nh, s, s], &scores_raw, &scale_var);
 
     let mask_path = "@model_path/weights/mask.bin";
     p.emit_weight_const("mask", &[1, 1, s, s], mask_path);

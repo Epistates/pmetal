@@ -83,6 +83,14 @@ pub enum MetalError {
     #[cfg(feature = "ane")]
     AneNotAvailable,
 
+    /// Private `AppleNeuralEngine.framework` selectors changed or are absent on
+    /// this macOS version.
+    #[cfg(feature = "ane")]
+    AneAbiIncompatible {
+        /// Human-readable list of missing classes/selectors.
+        missing: String,
+    },
+
     /// ANE model compilation failed.
     #[cfg(feature = "ane")]
     AneCompileFailed(String),
@@ -185,6 +193,13 @@ impl fmt::Display for MetalError {
             #[cfg(feature = "ane")]
             MetalError::AneNotAvailable => {
                 write!(f, "Apple Neural Engine not available on this device")
+            }
+            #[cfg(feature = "ane")]
+            MetalError::AneAbiIncompatible { missing } => {
+                write!(
+                    f,
+                    "AppleNeuralEngine.framework ABI incompatible on this macOS version (missing: {missing})"
+                )
             }
             #[cfg(feature = "ane")]
             MetalError::AneCompileFailed(msg) => {
