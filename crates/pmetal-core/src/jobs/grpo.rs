@@ -382,6 +382,120 @@ pub struct GrpoSpec {
     )]
     #[serde(default)]
     pub resume: bool,
+
+    #[job(
+        label = "Rollout Temperature",
+        group = "GRPO",
+        argv = "--temperature",
+        min = 0.01,
+        max = 5.0,
+        default_float = 1.0,
+        help = "Sampling temperature for rollout completions (must be > 0)"
+    )]
+    #[serde(default = "default_temperature")]
+    pub temperature: f64,
+
+    #[job(
+        label = "Rollout Top-p",
+        group = "GRPO",
+        argv = "--top-p",
+        min = 0.01,
+        max = 1.0,
+        default_float = 1.0,
+        help = "Nucleus sampling threshold for rollouts (1.0 = full distribution)"
+    )]
+    #[serde(default = "default_top_p")]
+    pub top_p: f64,
+
+    #[job(
+        label = "Rollout Top-k",
+        group = "GRPO",
+        argv = "--top-k",
+        min = 0,
+        max = 100000,
+        default_int = 0,
+        help = "Top-k sampling for rollouts (0 disables)"
+    )]
+    #[serde(default)]
+    pub top_k: usize,
+
+    #[job(
+        label = "KL Estimator",
+        group = "GRPO",
+        argv = "--kl-estimator",
+        kind = "enum",
+        enum_options = ["k2", "k3"],
+        default = "k2",
+        help = "Per-token KL penalty estimator (k2 = unbiased reverse-KL gradient, k3 = Schulman)"
+    )]
+    #[serde(default = "default_kl_estimator")]
+    pub kl_estimator: String,
+
+    #[job(
+        label = "Clip ε Low",
+        group = "GRPO",
+        argv = "--epsilon-low",
+        min = 0.0,
+        max = 1.0,
+        help = "Override lower PPO clip epsilon (default: preset value, 0.2 for GRPO/DAPO)"
+    )]
+    #[serde(default)]
+    pub epsilon_low: Option<f64>,
+
+    #[job(
+        label = "Clip ε High",
+        group = "GRPO",
+        argv = "--epsilon-high",
+        min = 0.0,
+        max = 1.0,
+        help = "Override upper PPO clip epsilon (default: preset value, 0.28 for DAPO)"
+    )]
+    #[serde(default)]
+    pub epsilon_high: Option<f64>,
+
+    #[job(
+        label = "LR Schedule",
+        group = "Optimization",
+        argv = "--lr-schedule",
+        kind = "enum",
+        enum_options = ["constant", "linear", "cosine", "cosine_with_restarts", "polynomial", "wsd"],
+        default = "cosine"
+    )]
+    #[serde(default = "default_lr_schedule")]
+    pub lr_schedule: String,
+
+    #[job(
+        label = "Weight Decay",
+        group = "Optimization",
+        argv = "--weight-decay",
+        min = 0.0,
+        max = 1.0,
+        default_float = 0.01
+    )]
+    #[serde(default = "default_weight_decay")]
+    pub weight_decay: f64,
+
+    #[job(
+        label = "Max Grad Norm",
+        group = "Optimization",
+        argv = "--max-grad-norm",
+        min = 0.0,
+        max = 1000.0,
+        default_float = 1.0
+    )]
+    #[serde(default = "default_max_grad_norm")]
+    pub max_grad_norm: f64,
+
+    #[job(
+        label = "Gradient Accumulation",
+        group = "Optimization",
+        argv = "--gradient-accumulation-steps",
+        min = 1,
+        max = 1024,
+        default_int = 1
+    )]
+    #[serde(default = "default_grad_accum")]
+    pub gradient_accumulation_steps: usize,
 }
 
 impl Default for GrpoSpec {
@@ -425,6 +539,16 @@ impl Default for GrpoSpec {
             grpo_kv_bits: None,
             log_metrics: None,
             resume: false,
+            temperature: default_temperature(),
+            top_p: default_top_p(),
+            top_k: 0,
+            kl_estimator: default_kl_estimator(),
+            epsilon_low: None,
+            epsilon_high: None,
+            lr_schedule: default_lr_schedule(),
+            weight_decay: default_weight_decay(),
+            max_grad_norm: default_max_grad_norm(),
+            gradient_accumulation_steps: default_grad_accum(),
         }
     }
 }
@@ -512,6 +636,27 @@ fn default_reward_model_weight() -> f64 {
 }
 fn default_reward_timeout() -> u64 {
     120
+}
+fn default_temperature() -> f64 {
+    1.0
+}
+fn default_top_p() -> f64 {
+    1.0
+}
+fn default_kl_estimator() -> String {
+    "k2".to_string()
+}
+fn default_lr_schedule() -> String {
+    "cosine".to_string()
+}
+fn default_weight_decay() -> f64 {
+    0.01
+}
+fn default_max_grad_norm() -> f64 {
+    1.0
+}
+fn default_grad_accum() -> usize {
+    1
 }
 
 #[cfg(test)]

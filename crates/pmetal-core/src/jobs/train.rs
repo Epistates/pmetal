@@ -408,6 +408,29 @@ pub struct TrainSpec {
     pub lora_targets: Vec<String>,
 
     #[job(
+        label = "LoRA Init",
+        group = "LoRA",
+        argv = "--lora-init",
+        kind = "enum",
+        enum_options = ["standard", "pissa", "olora", "loftq"],
+        default = "standard",
+        help = "How LoRA A/B weights are initialized (standard, pissa, olora, loftq)"
+    )]
+    #[serde(default = "default_lora_init")]
+    pub lora_init: String,
+
+    #[job(
+        label = "LoRA+ LR Ratio",
+        group = "LoRA",
+        argv = "--loraplus-lr-ratio",
+        min = 1.0,
+        max = 100.0,
+        help = "LoRA+ learning-rate multiplier for B matrices relative to A matrices (e.g. 16.0)"
+    )]
+    #[serde(default)]
+    pub loraplus_lr_ratio: Option<f32>,
+
+    #[job(
         label = "Quantization",
         group = "LoRA",
         argv = "--quantization",
@@ -569,6 +592,41 @@ pub struct TrainSpec {
     #[serde(default = "default_compression_strategy")]
     pub compression_strategy: String,
 
+    #[job(
+        label = "Gradient Port",
+        group = "Distributed",
+        argv = "--gradient-port",
+        min = 1,
+        max = 65535,
+        default_int = 52416,
+        help = "Port used for ring gradient synchronization"
+    )]
+    #[serde(default = "default_gradient_port")]
+    pub gradient_port: u16,
+
+    #[job(
+        label = "Top-K Ratio",
+        group = "Distributed",
+        argv = "--topk-ratio",
+        min = 0.0001,
+        max = 1.0,
+        default_float = 0.01,
+        help = "Fraction of gradient elements kept per step under topk compression"
+    )]
+    #[serde(default = "default_topk_ratio")]
+    pub topk_ratio: f32,
+
+    #[job(
+        label = "Disable Error Feedback",
+        group = "Distributed",
+        argv = "--no-error-feedback",
+        flag,
+        default_bool = false,
+        help = "Disable residual error feedback accumulation for lossy gradient compression"
+    )]
+    #[serde(default)]
+    pub no_error_feedback: bool,
+
     // -- CLI-only -------------------------------------------------------------
     /// YAML config file to load defaults from.
     #[job(skip_descriptor, argv = "--config")]
@@ -633,6 +691,8 @@ impl Default for TrainSpec {
             rslora: false,
             lora_dropout: 0.0,
             lora_targets: Vec::new(),
+            lora_init: default_lora_init(),
+            loraplus_lr_ratio: None,
             quantization: None,
             quant_block_size: default_quant_block_size(),
             double_quant: false,
@@ -652,6 +712,9 @@ impl Default for TrainSpec {
             distributed_peers: None,
             distributed_auto: false,
             compression_strategy: default_compression_strategy(),
+            gradient_port: default_gradient_port(),
+            topk_ratio: default_topk_ratio(),
+            no_error_feedback: false,
             config_path: None,
             resume: false,
             log_metrics: None,
@@ -702,10 +765,15 @@ impl TrainSpec {
                 "cannot be combined with --full: the Neural Engine path already trains every weight",
             ));
         }
-        if self.dora || self.rslora || !self.lora_targets.is_empty() {
+        if self.dora
+            || self.rslora
+            || !self.lora_targets.is_empty()
+            || self.lora_init != "standard"
+            || self.loraplus_lr_ratio.is_some()
+        {
             errs.push(FieldError::new(
                 "full_finetune",
-                "has no adapters, so --dora, --rslora and --lora-targets do not apply",
+                "has no adapters, so --dora, --rslora, --lora-targets, --lora-init and --loraplus-lr-ratio do not apply",
             ));
         }
         // The default rate is LoRA's: at it a full fine-tune diverges. (A config
@@ -736,6 +804,8 @@ impl TrainSpec {
             use_rslora: self.rslora,
             use_dora: self.dora,
             target_modules: self.lora_targets.clone(),
+            init_lora_weights: self.lora_init.parse().unwrap_or_default(),
+            loraplus_lr_ratio: self.loraplus_lr_ratio,
             ..Default::default()
         }
     }
@@ -799,8 +869,10 @@ impl TrainSpec {
         Ok(Some(DistributedTrainingConfig {
             peers,
             auto_discover: self.distributed_auto,
+            gradient_port: self.gradient_port,
             compression,
-            ..Default::default()
+            topk_ratio: self.topk_ratio,
+            error_feedback: !self.no_error_feedback,
         }))
     }
 }
@@ -889,6 +961,12 @@ pub const FILE_KEYS: &[(&str, FileSection, &str)] = &[
     ("--rslora", FileSection::Lora, "use_rslora"),
     ("--dora", FileSection::Lora, "use_dora"),
     ("--lora-targets", FileSection::Lora, "target_modules"),
+    ("--lora-init", FileSection::Lora, "init_lora_weights"),
+    (
+        "--loraplus-lr-ratio",
+        FileSection::Lora,
+        "loraplus_lr_ratio",
+    ),
 ];
 
 /// The flag that overrides `key` of `section` of the config file, if one does.
@@ -903,6 +981,15 @@ pub fn file_key_flag(section: FileSection, key: &str) -> Option<&'static str> {
 
 fn default_train_output_dir() -> String {
     defaults::TRAIN_OUTPUT_DIR.to_string()
+}
+fn default_lora_init() -> String {
+    "standard".to_string()
+}
+fn default_gradient_port() -> u16 {
+    52416
+}
+fn default_topk_ratio() -> f32 {
+    0.01
 }
 fn default_lr() -> f64 {
     defaults::LEARNING_RATE
@@ -1310,12 +1397,15 @@ mod tests {
                 }
                 FileSection::Lora => (&default_lora, keys(&spec.lora_config())),
             };
-            let changed: Vec<&String> = after.keys().filter(|k| after[*k] != before[*k]).collect();
+            let changed: Vec<&String> = after
+                .keys()
+                .filter(|k| before.get(*k) != Some(&after[*k]))
+                .collect();
             assert_eq!(changed, [&key.to_string()], "{flag}");
         }
 
         // Every key of the two sections is a flag's or is known to have none.
-        const FILE_ONLY_LORA: &[&str] = &["bias", "init_lora_weights", "loraplus_lr_ratio"];
+        const FILE_ONLY_LORA: &[&str] = &["bias"];
         for key in default_training.keys() {
             assert!(
                 file_key_flag(FileSection::Training, key).is_some(),

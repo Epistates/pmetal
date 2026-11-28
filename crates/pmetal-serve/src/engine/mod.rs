@@ -1094,6 +1094,14 @@ impl InferenceEngine {
         self.speculation.lock().ok().and_then(|info| info.clone())
     }
 
+    /// Configure the maximum number of dynamically loaded LoRA adapters
+    /// held simultaneously in unified memory.
+    pub fn set_max_adapters(&self, max_loaded: usize) -> ServeResult<()> {
+        self.model
+            .call(move |state| state.adapters.set_max_loaded(max_loaded))
+            .map_err(|_| ServeError::ModelNotLoaded)
+    }
+
     /// Load and validate a LoRA adapter's `.safetensors` weights on the model
     /// thread so requests can activate it on the data plane.
     pub fn load_adapter(

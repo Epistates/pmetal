@@ -94,6 +94,38 @@ pub struct RlkdArgs {
     /// Write per-step metrics as JSONL to this file (a relative path is relative to --output).
     #[arg(long = "log-metrics")]
     pub log_metrics: Option<String>,
+
+    /// Use mode-seeking reverse KL(policy || teacher) instead of forward KL(teacher || policy).
+    #[arg(long = "reverse-kl")]
+    pub reverse_kl: bool,
+
+    /// Optimizer: adamw, sgd, lion, adafactor, muon, adamw_schedule_free or adamw_8bit.
+    #[arg(long = "optimizer", default_value = "adamw")]
+    pub optimizer: pmetal_core::OptimizerType,
+
+    /// Learning rate schedule.
+    #[arg(long = "lr-schedule", default_value_t = pmetal_core::LrSchedulerType::Cosine)]
+    pub lr_schedule: pmetal_core::LrSchedulerType,
+
+    /// Enable the DAPO recipe (clip-higher, dynamic sampling, overlong penalty).
+    #[arg(long = "dapo")]
+    pub dapo: bool,
+
+    /// GRPO loss aggregation preset (dapo, grpo, dr_grpo, gspo).
+    #[arg(long = "loss-type", default_value = "dapo")]
+    pub loss_type: String,
+
+    /// Optimizer updates per generation batch.
+    #[arg(long = "num-iterations", default_value_t = 1)]
+    pub num_iterations: usize,
+
+    /// Weight decay coefficient.
+    #[arg(long = "weight-decay", default_value_t = 0.01)]
+    pub weight_decay: f64,
+
+    /// Maximum gradient norm for clipping (0 disables).
+    #[arg(long = "max-grad-norm", default_value_t = 1.0)]
+    pub max_grad_norm: f64,
 }
 
 impl From<RlkdArgs> for RlkdSpec {
@@ -120,6 +152,14 @@ impl From<RlkdArgs> for RlkdSpec {
             prompt_column: a.prompt_column,
             response_column: a.response_column,
             log_metrics: a.log_metrics,
+            reverse_kl: a.reverse_kl,
+            optimizer: a.optimizer.to_string(),
+            lr_schedule: a.lr_schedule.to_string(),
+            dapo: a.dapo,
+            loss_type: a.loss_type,
+            num_iterations: a.num_iterations,
+            weight_decay: a.weight_decay,
+            max_grad_norm: a.max_grad_norm,
         }
     }
 }

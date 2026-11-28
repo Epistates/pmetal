@@ -300,6 +300,50 @@ pub struct PreferenceSpec {
     )]
     #[serde(default)]
     pub log_metrics: Option<String>,
+
+    #[job(
+        label = "LR Schedule",
+        group = "Optimization",
+        argv = "--lr-schedule",
+        kind = "enum",
+        enum_options = ["constant", "linear", "cosine", "cosine_with_restarts", "polynomial", "wsd"],
+        default = "cosine"
+    )]
+    #[serde(default = "default_lr_schedule")]
+    pub lr_schedule: String,
+
+    #[job(
+        label = "Use DoRA",
+        group = "LoRA",
+        argv = "--dora",
+        flag,
+        default_bool = false,
+        help = "Weight-decomposed low-rank adaptation"
+    )]
+    #[serde(default)]
+    pub dora: bool,
+
+    #[job(
+        label = "Use RSLoRA",
+        group = "LoRA",
+        argv = "--rslora",
+        flag,
+        default_bool = false,
+        help = "Rank-stabilized LoRA scaling (alpha / sqrt(r))"
+    )]
+    #[serde(default)]
+    pub rslora: bool,
+
+    #[job(
+        label = "LoRA Dropout",
+        group = "LoRA",
+        argv = "--lora-dropout",
+        min = 0.0,
+        max = 0.5,
+        default_float = 0.0
+    )]
+    #[serde(default)]
+    pub lora_dropout: f32,
 }
 
 impl Default for PreferenceSpec {
@@ -332,6 +376,10 @@ impl Default for PreferenceSpec {
             max_length: default_max_length(),
             seed: default_seed(),
             log_metrics: None,
+            lr_schedule: default_lr_schedule(),
+            dora: false,
+            rslora: false,
+            lora_dropout: 0.0,
         }
     }
 }
@@ -426,6 +474,9 @@ fn default_max_prompt_length() -> usize {
 }
 fn default_max_length() -> usize {
     1024
+}
+fn default_lr_schedule() -> String {
+    "cosine".to_string()
 }
 
 #[cfg(test)]

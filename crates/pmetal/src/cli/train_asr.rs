@@ -83,6 +83,10 @@ pub struct TrainAsrArgs {
     /// The order the recordings come in
     #[arg(long = "seed", default_value_t = 42)]
     pub seed: u64,
+
+    /// Learning rate schedule after warmup
+    #[arg(long = "lr-schedule", default_value = "linear", value_parser = ["constant", "linear", "cosine", "cosine_with_restarts", "polynomial", "wsd"])]
+    pub lr_schedule: String,
 }
 
 impl From<TrainAsrArgs> for TrainAsrSpec {
@@ -105,6 +109,7 @@ impl From<TrainAsrArgs> for TrainAsrSpec {
             patience: a.patience,
             lora_r: a.lora_r,
             seed: a.seed,
+            lr_schedule: a.lr_schedule,
         }
     }
 }

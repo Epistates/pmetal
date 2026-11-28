@@ -179,6 +179,11 @@ pub(crate) async fn run_quantize(spec: pmetal_core::jobs::QuantizeSpec) -> anyho
     } else {
         ImportanceSource::None
     };
+    let dynamic_opts = DynamicOptions {
+        importance_percentile: spec.importance_percentile,
+        attention_high_precision: spec.attention_high_precision,
+        edge_layers_high_precision: spec.edge_layers_high_precision,
+    };
     let Some(lora) = spec.lora.as_deref() else {
         return run_quantization(
             &spec.model,
@@ -188,6 +193,7 @@ pub(crate) async fn run_quantize(spec: pmetal_core::jobs::QuantizeSpec) -> anyho
             spec.kl_calibrate,
             spec.target_bpw,
             spec.kl_threshold,
+            dynamic_opts,
         )
         .await;
     };
@@ -231,8 +237,27 @@ pub(crate) async fn run_quantize(spec: pmetal_core::jobs::QuantizeSpec) -> anyho
             spec.kl_calibrate,
             spec.target_bpw,
             spec.kl_threshold,
+            dynamic_opts,
         )
         .await
+    }
+}
+
+/// Dynamic mixed-precision quantization policy overrides.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DynamicOptions {
+    pub importance_percentile: f32,
+    pub attention_high_precision: bool,
+    pub edge_layers_high_precision: usize,
+}
+
+impl Default for DynamicOptions {
+    fn default() -> Self {
+        Self {
+            importance_percentile: 0.2,
+            attention_high_precision: false,
+            edge_layers_high_precision: 0,
+        }
     }
 }
 
@@ -253,6 +278,7 @@ pub(crate) enum ImportanceSource<'a> {
 }
 
 /// Run model quantization.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_quantization(
     model_path: &str,
     output_path: &str,
@@ -261,6 +287,7 @@ pub(crate) async fn run_quantization(
     kl_calibrate: bool,
     target_bpw: Option<f32>,
     kl_threshold: f64,
+    dynamic_opts: DynamicOptions,
 ) -> anyhow::Result<()> {
     use pmetal_gguf::{
         GgufBuilder, TensorInfo,
@@ -354,7 +381,12 @@ pub(crate) async fn run_quantization(
         // method; every tier is the same type, so it does not change the type.
         DynamicQuantizer::new(config, imatrix)
     } else {
-        let config = DynamicQuantizationConfig::default();
+        let config = DynamicQuantizationConfig {
+            importance_percentile: dynamic_opts.importance_percentile,
+            attention_high_precision: dynamic_opts.attention_high_precision,
+            edge_layers_high_precision: dynamic_opts.edge_layers_high_precision,
+            ..Default::default()
+        };
         DynamicQuantizer::new(config, imatrix)
     };
 
@@ -942,6 +974,7 @@ mod tests {
             kl,
             bpw,
             0.01,
+            DynamicOptions::default(),
         )
         .await
     }
@@ -1118,6 +1151,7 @@ mod tests {
             false,
             None,
             0.01,
+            DynamicOptions::default(),
         )
         .await
         .unwrap();
@@ -1195,6 +1229,7 @@ mod tests {
             false,
             None,
             0.01,
+            DynamicOptions::default(),
         )
         .await
         .unwrap();
@@ -1240,6 +1275,7 @@ mod tests {
             false,
             None,
             0.01,
+            DynamicOptions::default(),
         )
         .await;
         let error = result.unwrap_err().to_string();

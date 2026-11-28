@@ -204,6 +204,8 @@ class TrainOptions(TypedDict, total=False):
     rslora: bool
     lora_dropout: float
     lora_targets: list[str]
+    lora_init: Literal['standard', 'pissa', 'olora', 'loftq']
+    loraplus_lr_ratio: float | None
     quantization: Literal['none', 'nf4', 'fp4', 'int8'] | None
     quant_block_size: int
     double_quant: bool
@@ -223,6 +225,9 @@ class TrainOptions(TypedDict, total=False):
     distributed_peers: str | None
     distributed_auto: bool
     compression_strategy: Literal['none', 'topk', 'fp16', 'random']
+    gradient_port: int
+    topk_ratio: float
+    no_error_feedback: bool
     config_path: str | None
     resume: bool
     log_metrics: str | None
@@ -322,6 +327,10 @@ class TrainSpec(_Spec):
     """LoRA Dropout. Flag: ``--lora-dropout``. From 0 to 1. Default: ``0.0``."""
     lora_targets: list[str]
     """LoRA Targets (csv). Projections to adapt, e.g. q_proj,v_proj; empty adapts every linear layer. MoE routers never are. Flag: ``--lora-targets``. Default: ``[]``."""
+    lora_init: Literal['standard', 'pissa', 'olora', 'loftq']
+    """LoRA Init. How LoRA A/B weights are initialized (standard, pissa, olora, loftq). Flag: ``--lora-init``. One of: ``standard``, ``pissa``, ``olora``, ``loftq``. Default: ``'standard'``."""
+    loraplus_lr_ratio: float | None
+    """LoRA+ LR Ratio. LoRA+ learning-rate multiplier for B matrices relative to A matrices (e.g. 16.0). Flag: ``--loraplus-lr-ratio``. From 1 to 100. Default: ``None``."""
     quantization: Literal['none', 'nf4', 'fp4', 'int8'] | None
     """Quantization. Flag: ``--quantization``. One of: ``none``, ``nf4``, ``fp4``, ``int8``. Default: ``None``."""
     quant_block_size: int
@@ -360,6 +369,12 @@ class TrainSpec(_Spec):
     """Distributed Auto. Flag: ``--distributed-auto``. Default: ``False``."""
     compression_strategy: Literal['none', 'topk', 'fp16', 'random']
     """Compression. Flag: ``--compression-strategy``. One of: ``none``, ``topk``, ``fp16``, ``random``. Default: ``'none'``."""
+    gradient_port: int
+    """Gradient Port. Port used for ring gradient synchronization. Flag: ``--gradient-port``. From 1 to 65535. Default: ``52416``."""
+    topk_ratio: float
+    """Top-K Ratio. Fraction of gradient elements kept per step under topk compression. Flag: ``--topk-ratio``. From 0.0001 to 1. Default: ``0.01``."""
+    no_error_feedback: bool
+    """Disable Error Feedback. Disable residual error feedback accumulation for lossy gradient compression. Flag: ``--no-error-feedback``. Default: ``False``."""
     config_path: str | None
     """config_path. Default: ``None``."""
     resume: bool
@@ -421,6 +436,9 @@ class InferOptions(TypedDict, total=False):
     no_kv_quant: bool
     kv_qjl: bool
     detect_repetition: bool
+    ane_weights: Literal['fp16', 'int8', 'lut6', 'lut4']
+    prefill_step_size: int
+    stop_token: list[str]
 
 @final
 class InferSpec(_Spec):
@@ -535,6 +553,12 @@ class InferSpec(_Spec):
     """KV QJL Correction. Flag: ``--kv-qjl``. Default: ``False``."""
     detect_repetition: bool
     """Detect Repetition. Flag: ``--detect-repetition``. Default: ``False``."""
+    ane_weights: Literal['fp16', 'int8', 'lut6', 'lut4']
+    """ANE Weight Format. Weight encoding for ANE execution (fp16, int8, lut6, lut4). Flag: ``--ane-weights``. One of: ``fp16``, ``int8``, ``lut6``, ``lut4``. Default: ``'int8'``."""
+    prefill_step_size: int
+    """Prefill Step Size. Tokens per prefill chunk (smaller uses less peak memory). Flag: ``--prefill-step-size``. From 64 to 65536. Default: ``2048``."""
+    stop_token: list[str]
+    """Extra Stop Tokens. Additional stop token IDs to halt generation on. Flag: ``--stop-token``. Default: ``[]``."""
 
 @type_check_only
 class ServeOptions(TypedDict, total=False):
@@ -553,8 +577,12 @@ class ServeOptions(TypedDict, total=False):
     max_seq_len: int | None
     experts_dir: str | None
     lora: str | None
+    adapter: list[str]
+    max_adapters: int
     fp8: bool
     kv_quant: int | None
+    kv_k_bits: int | None
+    kv_v_bits: int | None
     no_kv_quant: bool
     kv_group_size: int
     kv_turboquant: bool
@@ -571,6 +599,15 @@ class ServeOptions(TypedDict, total=False):
     cb_block_size: int
     cb_max_blocks: int
     cb_exact: bool
+    max_concurrent: int
+    max_body_bytes: int
+    max_choices: int
+    prefix_cache_entries: int | None
+    prefix_cache_mb: int | None
+    pd_role: Literal['standalone', 'prefill', 'decode']
+    prefill_bind: str | None
+    prefill_peer: str | None
+    kv_codec: Literal['raw', 'symmetric_int8']
 
 @final
 class ServeSpec(_Spec):
@@ -611,10 +648,18 @@ class ServeSpec(_Spec):
     """Experts Dir. Flag: ``--experts-dir``. Default: ``None``."""
     lora: str | None
     """LoRA Adapter. LoRA adapter directory or weights file to serve on top of the base model. Flag: ``--lora``. Default: ``None``."""
+    adapter: list[str]
+    """Multi-LoRA Adapters. Pre-register a hot-swap LoRA adapter at startup as NAME=PATH (served when model=NAME or base:NAME). Flag: ``--adapter``. Default: ``[]``."""
+    max_adapters: int
+    """Max Loaded Adapters. Maximum hot-swap LoRA adapters kept loaded in the adapter registry. Flag: ``--max-adapters``. From 1 to 256. Default: ``32``."""
     fp8: bool
     """FP8 Weights. Flag: ``--fp8``. Default: ``False``."""
     kv_quant: int | None
     """KV Cache Bits. 8 / 4 / 0 (fp16); omit for auto. Flag: ``--kv-quant``. From 0 to 255. Default: ``None``."""
+    kv_k_bits: int | None
+    """KV K Bits. Flag: ``--kv-k-bits``. From 0 to 255. Default: ``None``."""
+    kv_v_bits: int | None
+    """KV V Bits. Flag: ``--kv-v-bits``. From 0 to 255. Default: ``None``."""
     no_kv_quant: bool
     """Disable KV Quant. Flag: ``--no-kv-quant``. Default: ``False``."""
     kv_group_size: int
@@ -647,6 +692,24 @@ class ServeSpec(_Spec):
     """CB Max Blocks. Flag: ``--cb-max-blocks``. From 0 to 1.04858e+06. Default: ``0``."""
     cb_exact: bool
     """CB Exact. Flag: ``--cb-exact``. Default: ``False``."""
+    max_concurrent: int
+    """Max Concurrent Requests. Flag: ``--max-concurrent``. From 1 to 1024. Default: ``16``."""
+    max_body_bytes: int
+    """Max Request Body (bytes). Flag: ``--max-body-bytes``. From 1024 to 1.07374e+09. Default: ``67108864``."""
+    max_choices: int
+    """Max Choices (n). Flag: ``--max-choices``. From 1 to 128. Default: ``16``."""
+    prefix_cache_entries: int | None
+    """Prefix Cache Entries. Maximum cached prompt prefixes (0 disables prefix caching). Flag: ``--prefix-cache-entries``. From 0 to 100000. Default: ``None``."""
+    prefix_cache_mb: int | None
+    """Prefix Cache (MB). Maximum GPU memory budget for cached prompt prefixes in MB. Flag: ``--prefix-cache-mb``. From 0 to 1.04858e+06. Default: ``None``."""
+    pd_role: Literal['standalone', 'prefill', 'decode']
+    """Disaggregated Role. Disaggregated prefill/decode role for multi-Mac clusters. Flag: ``--pd-role``. One of: ``standalone``, ``prefill``, ``decode``. Default: ``'standalone'``."""
+    prefill_bind: str | None
+    """Prefill Bind Addr. Listen address for the disaggregated KV stream server (e.g. 0.0.0.0:9090; used with --pd-role prefill). Flag: ``--prefill-bind``. Default: ``None``."""
+    prefill_peer: str | None
+    """Prefill Peer Addr. Prefill server address to pull KV caches from (e.g. 192.168.1.10:9090; used with --pd-role decode). Flag: ``--prefill-peer``. Default: ``None``."""
+    kv_codec: Literal['raw', 'symmetric_int8']
+    """KV Wire Codec. Wire codec for disaggregated KV transfers (raw or symmetric_int8). Flag: ``--kv-codec``. One of: ``raw``, ``symmetric_int8``. Default: ``'raw'``."""
 
 @type_check_only
 class GrpoOptions(TypedDict, total=False):
@@ -690,6 +753,16 @@ class GrpoOptions(TypedDict, total=False):
     grpo_kv_bits: int | None
     log_metrics: str | None
     resume: bool
+    temperature: float
+    top_p: float
+    top_k: int
+    kl_estimator: Literal['k2', 'k3']
+    epsilon_low: float | None
+    epsilon_high: float | None
+    lr_schedule: Literal['constant', 'linear', 'cosine', 'cosine_with_restarts', 'polynomial', 'wsd']
+    weight_decay: float
+    max_grad_norm: float
+    gradient_accumulation_steps: int
 
 @final
 class GrpoSpec(_Spec):
@@ -780,6 +853,26 @@ class GrpoSpec(_Spec):
     """Log Metrics Path. Flag: ``--log-metrics``. Default: ``None``."""
     resume: bool
     """Resume. Continue the LoRA weights from the latest checkpoint in the output directory. Flag: ``--resume``. Default: ``False``."""
+    temperature: float
+    """Rollout Temperature. Sampling temperature for rollout completions (must be > 0). Flag: ``--temperature``. From 0.01 to 5. Default: ``1.0``."""
+    top_p: float
+    """Rollout Top-p. Nucleus sampling threshold for rollouts (1.0 = full distribution). Flag: ``--top-p``. From 0.01 to 1. Default: ``1.0``."""
+    top_k: int
+    """Rollout Top-k. Top-k sampling for rollouts (0 disables). Flag: ``--top-k``. From 0 to 100000. Default: ``0``."""
+    kl_estimator: Literal['k2', 'k3']
+    """KL Estimator. Per-token KL penalty estimator (k2 = unbiased reverse-KL gradient, k3 = Schulman). Flag: ``--kl-estimator``. One of: ``k2``, ``k3``. Default: ``'k2'``."""
+    epsilon_low: float | None
+    """Clip ε Low. Override lower PPO clip epsilon (default: preset value, 0.2 for GRPO/DAPO). Flag: ``--epsilon-low``. From 0 to 1. Default: ``None``."""
+    epsilon_high: float | None
+    """Clip ε High. Override upper PPO clip epsilon (default: preset value, 0.28 for DAPO). Flag: ``--epsilon-high``. From 0 to 1. Default: ``None``."""
+    lr_schedule: Literal['constant', 'linear', 'cosine', 'cosine_with_restarts', 'polynomial', 'wsd']
+    """LR Schedule. Flag: ``--lr-schedule``. One of: ``constant``, ``linear``, ``cosine``, ``cosine_with_restarts``, ``polynomial``, ``wsd``. Default: ``'cosine'``."""
+    weight_decay: float
+    """Weight Decay. Flag: ``--weight-decay``. From 0 to 1. Default: ``0.01``."""
+    max_grad_norm: float
+    """Max Grad Norm. Flag: ``--max-grad-norm``. From 0 to 1000. Default: ``1.0``."""
+    gradient_accumulation_steps: int
+    """Gradient Accumulation. Flag: ``--gradient-accumulation-steps``. From 1 to 1024. Default: ``1``."""
 
 @type_check_only
 class PreferenceOptions(TypedDict, total=False):
@@ -812,6 +905,10 @@ class PreferenceOptions(TypedDict, total=False):
     max_length: int
     seed: int
     log_metrics: str | None
+    lr_schedule: Literal['constant', 'linear', 'cosine', 'cosine_with_restarts', 'polynomial', 'wsd']
+    dora: bool
+    rslora: bool
+    lora_dropout: float
 
 @final
 class PreferenceSpec(_Spec):
@@ -880,6 +977,14 @@ class PreferenceSpec(_Spec):
     """Seed. Flag: ``--seed``. From 0 to 9.22337e+18. Default: ``42``."""
     log_metrics: str | None
     """Log Metrics Path. Flag: ``--log-metrics``. Default: ``None``."""
+    lr_schedule: Literal['constant', 'linear', 'cosine', 'cosine_with_restarts', 'polynomial', 'wsd']
+    """LR Schedule. Flag: ``--lr-schedule``. One of: ``constant``, ``linear``, ``cosine``, ``cosine_with_restarts``, ``polynomial``, ``wsd``. Default: ``'cosine'``."""
+    dora: bool
+    """Use DoRA. Weight-decomposed low-rank adaptation. Flag: ``--dora``. Default: ``False``."""
+    rslora: bool
+    """Use RSLoRA. Rank-stabilized LoRA scaling (alpha / sqrt(r)). Flag: ``--rslora``. Default: ``False``."""
+    lora_dropout: float
+    """LoRA Dropout. Flag: ``--lora-dropout``. From 0 to 0.5. Default: ``0.0``."""
 
 @type_check_only
 class DistillOptions(TypedDict, total=False):
@@ -921,6 +1026,13 @@ class DistillOptions(TypedDict, total=False):
     response_column: str | None
     log_metrics: str | None
     resume: bool
+    on_policy_temperature: float
+    lr_schedule: Literal['constant', 'linear', 'cosine', 'cosine_with_restarts', 'polynomial', 'wsd']
+    weight_decay: float
+    max_grad_norm: float
+    gradient_accumulation_steps: int
+    dora: bool
+    rslora: bool
 
 @final
 class DistillSpec(_Spec):
@@ -1007,6 +1119,20 @@ class DistillSpec(_Spec):
     """Log Metrics Path. Flag: ``--log-metrics``. Default: ``None``."""
     resume: bool
     """Resume. Continue from the latest checkpoint in the output directory. Flag: ``--resume``. Default: ``False``."""
+    on_policy_temperature: float
+    """On-policy Temperature. Sampling temperature when the student generates on-policy responses. Flag: ``--on-policy-temperature``. From 0.01 to 5. Default: ``1.0``."""
+    lr_schedule: Literal['constant', 'linear', 'cosine', 'cosine_with_restarts', 'polynomial', 'wsd']
+    """LR Schedule. Flag: ``--lr-schedule``. One of: ``constant``, ``linear``, ``cosine``, ``cosine_with_restarts``, ``polynomial``, ``wsd``. Default: ``'cosine'``."""
+    weight_decay: float
+    """Weight Decay. Flag: ``--weight-decay``. From 0 to 1. Default: ``0.01``."""
+    max_grad_norm: float
+    """Max Grad Norm. Flag: ``--max-grad-norm``. From 0 to 1000. Default: ``1.0``."""
+    gradient_accumulation_steps: int
+    """Gradient Accumulation. Flag: ``--gradient-accumulation-steps``. From 1 to 1024. Default: ``1``."""
+    dora: bool
+    """Use DoRA. Weight-decomposed low-rank adaptation on student LoRA layers. Flag: ``--dora``. Default: ``False``."""
+    rslora: bool
+    """Use RSLoRA. Rank-stabilized LoRA scaling (alpha / sqrt(r)). Flag: ``--rslora``. Default: ``False``."""
 
 @type_check_only
 class RlkdOptions(TypedDict, total=False):
@@ -1033,6 +1159,14 @@ class RlkdOptions(TypedDict, total=False):
     prompt_column: str | None
     response_column: str | None
     log_metrics: str | None
+    reverse_kl: bool
+    optimizer: Literal['adamw', 'sgd', 'lion', 'adafactor', 'muon', 'adamw_schedule_free', 'adamw_8bit']
+    lr_schedule: Literal['constant', 'linear', 'cosine', 'cosine_with_restarts', 'polynomial', 'wsd']
+    dapo: bool
+    loss_type: Literal['dapo', 'grpo', 'dr_grpo', 'gspo']
+    num_iterations: int
+    weight_decay: float
+    max_grad_norm: float
 
 @final
 class RlkdSpec(_Spec):
@@ -1089,6 +1223,22 @@ class RlkdSpec(_Spec):
     """Response Column. Flag: ``--response-column``. Default: ``None``."""
     log_metrics: str | None
     """Log Metrics Path. Flag: ``--log-metrics``. Default: ``None``."""
+    reverse_kl: bool
+    """Reverse KL. Use mode-seeking reverse KL(policy || teacher) instead of forward KL(teacher || policy). Flag: ``--reverse-kl``. Default: ``False``."""
+    optimizer: Literal['adamw', 'sgd', 'lion', 'adafactor', 'muon', 'adamw_schedule_free', 'adamw_8bit']
+    """Optimizer. Flag: ``--optimizer``. One of: ``adamw``, ``sgd``, ``lion``, ``adafactor``, ``muon``, ``adamw_schedule_free``, ``adamw_8bit``. Default: ``'adamw'``."""
+    lr_schedule: Literal['constant', 'linear', 'cosine', 'cosine_with_restarts', 'polynomial', 'wsd']
+    """LR Schedule. Flag: ``--lr-schedule``. One of: ``constant``, ``linear``, ``cosine``, ``cosine_with_restarts``, ``polynomial``, ``wsd``. Default: ``'cosine'``."""
+    dapo: bool
+    """DAPO. Enable the DAPO recipe (clip-higher, dynamic sampling, overlong penalty). Flag: ``--dapo``. Default: ``False``."""
+    loss_type: Literal['dapo', 'grpo', 'dr_grpo', 'gspo']
+    """Loss Type. Flag: ``--loss-type``. One of: ``dapo``, ``grpo``, ``dr_grpo``, ``gspo``. Default: ``'dapo'``."""
+    num_iterations: int
+    """Updates per Batch. Flag: ``--num-iterations``. From 1 to 64. Default: ``1``."""
+    weight_decay: float
+    """Weight Decay. Flag: ``--weight-decay``. From 0 to 1. Default: ``0.01``."""
+    max_grad_norm: float
+    """Max Grad Norm. Flag: ``--max-grad-norm``. From 0 to 1000. Default: ``1.0``."""
 
 @type_check_only
 class EmbedTrainOptions(TypedDict, total=False):
@@ -1176,7 +1326,7 @@ class PretrainOptions(TypedDict, total=False):
     learning_rate: float
     min_lr: float
     warmup_steps: int
-    lr_schedule: Literal['constant', 'linear', 'cosine']
+    lr_schedule: Literal['constant', 'linear', 'cosine', 'cosine_with_restarts', 'polynomial', 'wsd']
     weight_decay: float
     max_grad_norm: float
     eos_token_id: int
@@ -1223,8 +1373,8 @@ class PretrainSpec(_Spec):
     """Min LR. Flag: ``--min-lr``. From 0 to 1. Default: ``1e-05``."""
     warmup_steps: int
     """Warmup Steps. Flag: ``--warmup-steps``. From 0 to 9.22337e+18. Default: ``1000``."""
-    lr_schedule: Literal['constant', 'linear', 'cosine']
-    """LR Schedule. Flag: ``--lr-schedule``. One of: ``constant``, ``linear``, ``cosine``. Default: ``'cosine'``."""
+    lr_schedule: Literal['constant', 'linear', 'cosine', 'cosine_with_restarts', 'polynomial', 'wsd']
+    """LR Schedule. Flag: ``--lr-schedule``. One of: ``constant``, ``linear``, ``cosine``, ``cosine_with_restarts``, ``polynomial``, ``wsd``. Default: ``'cosine'``."""
     weight_decay: float
     """Weight Decay. Flag: ``--weight-decay``. From 0 to 1. Default: ``0.1``."""
     max_grad_norm: float
@@ -1269,6 +1419,9 @@ class QuantizeOptions(TypedDict, total=False):
     kl_calibrate: bool
     target_bpw: float | None
     kl_threshold: float
+    importance_percentile: float
+    attention_high_precision: bool
+    edge_layers_high_precision: int
     format: Literal['gguf', 'mlx']
     bits: int
     group_size: int
@@ -1308,6 +1461,12 @@ class QuantizeSpec(_Spec):
     """Target BPW. Flag: ``--target-bpw``. From 1 to 16. Default: ``None``."""
     kl_threshold: float
     """KL Threshold. Flag: ``--kl-threshold``. From 0 to 1. Default: ``0.01``."""
+    importance_percentile: float
+    """Importance Percentile. Fraction of highest-importance tensors promoted to high precision in dynamic quantization. Flag: ``--importance-percentile``. From 0 to 1. Default: ``0.2``."""
+    attention_high_precision: bool
+    """High-Prec Attention. Keep attention projections at high precision in dynamic quantization. Flag: ``--attention-high-precision``. Default: ``False``."""
+    edge_layers_high_precision: int
+    """High-Prec Edge Layers. Number of first and last transformer layers kept at high precision in dynamic quantization. Flag: ``--edge-layers-high-precision``. From 0 to 64. Default: ``0``."""
     format: Literal['gguf', 'mlx']
     """Format. Flag: ``--format``. One of: ``gguf``, ``mlx``. Default: ``'gguf'``."""
     bits: int
@@ -1356,6 +1515,7 @@ class ImatrixSpec(_Spec):
 class MergeOptions(TypedDict, total=False):
     """The fields of ``MergeSpec``, as keyword arguments."""
 
+    config: str | None
     model_a: str
     model_b: str
     output: str
@@ -1365,6 +1525,16 @@ class MergeOptions(TypedDict, total=False):
     weight_a: float
     weight_b: float
     density: float
+    lambda_scale: float | None
+    epsilon: float | None
+    gamma: float | None
+    tall_lambda: float | None
+    min_tasks: int | None
+    seed: int | None
+    align_moe_experts: bool
+    vocab_mismatch: Literal['error', 'truncate', 'extend']
+    allow_mixed_dtype: bool
+    dry_run: bool
     dtype: Literal['float32', 'float16', 'bfloat16']
 
 @final
@@ -1380,12 +1550,14 @@ class MergeSpec(_Spec):
     def copy(self, **changes: Unpack[MergeOptions]) -> Self:
         """A copy with the given fields replaced."""
 
+    config: str | None
+    """Config YAML. Optional YAML MergeConfig file (unlocks 3+ models, frankenmerge slices, and layer-gradient parameters). Flag: ``--config``. Default: ``None``."""
     model_a: str
-    """Model A. Flag: ``--model-a``. Default: ``''``."""
+    """Model A. First model (required unless --config is given). Flag: ``--model-a``. Default: ``''``."""
     model_b: str
-    """Model B. Flag: ``--model-b``. Default: ``''``."""
+    """Model B. Second model (required unless --config is given). Flag: ``--model-b``. Default: ``''``."""
     output: str
-    """Output Dir. Flag: ``--output``. Default: ``''``."""
+    """Output Dir. Output directory for the merged model (required unless --config sets output_path). Flag: ``--output``. Default: ``''``."""
     method: Literal['linear', 'slerp', 'ties', 'dare_ties', 'dare_linear', 'task_arithmetic', 'della', 'della_linear', 'breadcrumbs', 'model_stock', 'consensus', 'multislerp', 'nearswap', 'ram', 'ram_plus', 'passthrough']
     """Method. Every method but linear, slerp, multislerp and passthrough merges what each model changed from a base model, which it then needs. Flag: ``--method``. One of: ``linear``, ``slerp``, ``ties``, ``dare_ties``, ``dare_linear``, ``task_arithmetic``, ``della``, ``della_linear``, ``breadcrumbs``, ``model_stock``, ``consensus``, ``multislerp``, ``nearswap``, ``ram``, ``ram_plus``, ``passthrough``. Default: ``'slerp'``."""
     base: str | None
@@ -1398,6 +1570,26 @@ class MergeSpec(_Spec):
     """Weight B. Flag: ``--weight-b``. From 0 to 10. Default: ``0.5``."""
     density: float
     """Density. Flag: ``--density``. From 0 to 1. Default: ``0.5``."""
+    lambda_scale: float | None
+    """Task Vector λ. Global scaling factor for task vectors (TIES, DARE, Task Arithmetic). Flag: ``--lambda``. From 0 to 10. Default: ``None``."""
+    epsilon: float | None
+    """DELLA ε. Adaptive density half-width for DELLA merging. Flag: ``--epsilon``. From 0 to 1. Default: ``None``."""
+    gamma: float | None
+    """Breadcrumbs γ. Outlier removal fraction for Model Breadcrumbs. Flag: ``--gamma``. From 0 to 1. Default: ``None``."""
+    tall_lambda: float | None
+    """Consensus TALL λ. TALL-mask threshold for consensus merging (default 0.4). Flag: ``--tall-lambda``. From 0 to 10. Default: ``None``."""
+    min_tasks: int | None
+    """Consensus Min Tasks. Minimum tasks claiming a coordinate for consensus merging (default 2). Flag: ``--min-tasks``. From 1 to 64. Default: ``None``."""
+    seed: int | None
+    """Seed. Seed for stochastic DARE / DELLA sparsification masks. Flag: ``--seed``. From 0 to 9.22337e+18. Default: ``None``."""
+    align_moe_experts: bool
+    """Align MoE Experts. Align MoE expert permutations via Hungarian matching before merging. Flag: ``--align-moe-experts``. Default: ``False``."""
+    vocab_mismatch: Literal['error', 'truncate', 'extend']
+    """Vocab Mismatch. How to handle mismatched embedding/lm_head vocabulary row counts. Flag: ``--vocab-mismatch``. One of: ``error``, ``truncate``, ``extend``. Default: ``'error'``."""
+    allow_mixed_dtype: bool
+    """Allow Mixed Dtype. Upcast mismatched source dtypes to f32 instead of failing. Flag: ``--allow-mixed-dtype``. Default: ``False``."""
+    dry_run: bool
+    """Dry Run. Validate shapes, dtypes, and sanity checks without writing output tensors. Flag: ``--dry-run``. Default: ``False``."""
     dtype: Literal['float32', 'float16', 'bfloat16']
     """Output Dtype. Flag: ``--dtype``. One of: ``float32``, ``float16``, ``bfloat16``. Default: ``'bfloat16'``."""
 
@@ -1923,6 +2115,8 @@ class SpeakOptions(TypedDict, total=False):
     top_k: int | None
     top_p: float | None
     repetition_penalty: float | None
+    max_frames: int | None
+    text_input: Literal['prompt', 'interleaved'] | None
 
 @final
 class SpeakSpec(_Spec):
@@ -1963,6 +2157,10 @@ class SpeakSpec(_Spec):
     """Top-p. Default: the model's (1). Flag: ``--top-p``. From 0 to 1. Default: ``None``."""
     repetition_penalty: float | None
     """Repetition Penalty. Default: the model's (1.05). Flag: ``--repetition-penalty``. From 0 to 10. Default: ``None``."""
+    max_frames: int | None
+    """Max Frames. Maximum 12.5 Hz speech frames to synthesize (default: 8192). Flag: ``--max-frames``. From 1 to 65536. Default: ``None``."""
+    text_input: Literal['prompt', 'interleaved'] | None
+    """Text Input Mode. How text tokens are fed to the talker: whole text in the prompt (prompt) or one token per frame (interleaved); default depends on the model kind. Flag: ``--text-input``. One of: ``prompt``, ``interleaved``. Default: ``None``."""
 
 @type_check_only
 class TranscribeOptions(TypedDict, total=False):
@@ -2020,6 +2218,8 @@ class TrainTtsOptions(TypedDict, total=False):
     warmup_steps: int
     weight_decay: float
     max_grad_norm: float
+    lr_schedule: Literal['constant', 'linear', 'cosine', 'cosine_with_restarts', 'polynomial', 'wsd']
+    lora_r: int
     seed: int
 
 @final
@@ -2059,6 +2259,10 @@ class TrainTtsSpec(_Spec):
     """Weight Decay. Flag: ``--weight-decay``. From 0 to 1. Default: ``0.01``."""
     max_grad_norm: float
     """Max Grad Norm. 0 disables clipping. Flag: ``--max-grad-norm``. From 0 to 1000. Default: ``1.0``."""
+    lr_schedule: Literal['constant', 'linear', 'cosine', 'cosine_with_restarts', 'polynomial', 'wsd']
+    """LR Schedule. Flag: ``--lr-schedule``. One of: ``constant``, ``linear``, ``cosine``, ``cosine_with_restarts``, ``polynomial``, ``wsd``. Default: ``'constant'``."""
+    lora_r: int
+    """LoRA Rank. Train low-rank adapters of this rank in the talker and code predictor (folded in at the end; 0 trains every weight in float32). Flag: ``--lora-r``. From 0 to 1024. Default: ``0``."""
     seed: int
     """Seed. The order the recordings come in. Flag: ``--seed``. From 0 to 9.22337e+18. Default: ``42``."""
 
@@ -2082,6 +2286,7 @@ class TrainAsrOptions(TypedDict, total=False):
     eval_every: int
     patience: int
     lora_r: int
+    lr_schedule: Literal['constant', 'linear', 'cosine', 'cosine_with_restarts', 'polynomial', 'wsd']
     seed: int
 
 @final
@@ -2129,6 +2334,8 @@ class TrainAsrSpec(_Spec):
     """Patience. Stop once this many evaluations in a row find no lower held-out loss, keeping the best weights; 0 runs every step. Flag: ``--patience``. From 0 to 9.22337e+18. Default: ``0``."""
     lora_r: int
     """LoRA Rank. Train low-rank adapters of this rank in the language model, folded into the weights at the end; 0 trains every weight. Flag: ``--lora-r``. From 0 to 1024. Default: ``16``."""
+    lr_schedule: Literal['constant', 'linear', 'cosine', 'cosine_with_restarts', 'polynomial', 'wsd']
+    """LR Schedule. Flag: ``--lr-schedule``. One of: ``constant``, ``linear``, ``cosine``, ``cosine_with_restarts``, ``polynomial``, ``wsd``. Default: ``'linear'``."""
     seed: int
     """Seed. The order the recordings come in. Flag: ``--seed``. From 0 to 9.22337e+18. Default: ``42``."""
 
@@ -2199,6 +2406,8 @@ class TrainCallOptions(TypedDict, total=False):
     rslora: bool
     lora_dropout: float
     lora_targets: list[str]
+    lora_init: Literal['standard', 'pissa', 'olora', 'loftq']
+    loraplus_lr_ratio: float | None
     quantization: Literal['none', 'nf4', 'fp4', 'int8'] | None
     quant_block_size: int
     double_quant: bool
@@ -2218,6 +2427,9 @@ class TrainCallOptions(TypedDict, total=False):
     distributed_peers: str | None
     distributed_auto: bool
     compression_strategy: Literal['none', 'topk', 'fp16', 'random']
+    gradient_port: int
+    topk_ratio: float
+    no_error_feedback: bool
     config_path: str | None
     resume: bool
     log_metrics: str | None
@@ -2262,6 +2474,16 @@ class GrpoCallOptions(TypedDict, total=False):
     grpo_kv_bits: int | None
     log_metrics: str | None
     resume: bool
+    temperature: float
+    top_p: float
+    top_k: int
+    kl_estimator: Literal['k2', 'k3']
+    epsilon_low: float | None
+    epsilon_high: float | None
+    lr_schedule: Literal['constant', 'linear', 'cosine', 'cosine_with_restarts', 'polynomial', 'wsd']
+    weight_decay: float
+    max_grad_norm: float
+    gradient_accumulation_steps: int
 
 
 # --------------------------------------------------------------------------
@@ -2812,6 +3034,9 @@ class InferCallOptions(TypedDict, total=False):
     no_kv_quant: bool
     kv_qjl: bool
     detect_repetition: bool
+    ane_weights: Literal['fp16', 'int8', 'lut6', 'lut4']
+    prefill_step_size: int
+    stop_token: list[str]
 
 INFER_COMMAND_LINE_ONLY: tuple[str, ...]
 """The ``InferSpec`` fields only the command line honours: ``infer`` raises ``ConfigError`` for one that is set. Run the spec with ``pmetal.run``."""

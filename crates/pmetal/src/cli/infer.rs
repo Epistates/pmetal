@@ -246,6 +246,18 @@ pub struct InferArgs {
     /// Enable n-gram repetition loop detection.
     #[arg(long = "detect-repetition")]
     pub detect_repetition: bool,
+
+    /// Weight encoding for ANE execution (fp16, int8, lut6, lut4).
+    #[arg(long = "ane-weights", default_value = "int8", value_parser = ["fp16", "int8", "lut6", "lut4"])]
+    pub ane_weights: String,
+
+    /// Tokens per prefill chunk (smaller uses less peak memory).
+    #[arg(long = "prefill-step-size", default_value_t = 2048)]
+    pub prefill_step_size: usize,
+
+    /// Additional stop token IDs to halt generation on (repeatable).
+    #[arg(long = "stop-token")]
+    pub stop_token: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -318,6 +330,9 @@ impl From<InferArgs> for InferSpec {
             no_kv_quant: a.no_kv_quant,
             kv_qjl: a.kv_qjl,
             detect_repetition: a.detect_repetition,
+            ane_weights: a.ane_weights,
+            prefill_step_size: a.prefill_step_size,
+            stop_token: a.stop_token,
         }
     }
 }

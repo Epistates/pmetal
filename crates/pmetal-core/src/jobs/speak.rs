@@ -141,6 +141,28 @@ pub struct SpeakSpec {
     )]
     #[serde(default)]
     pub repetition_penalty: Option<f32>,
+
+    #[job(
+        label = "Max Frames",
+        group = "Sampling",
+        argv = "--max-frames",
+        min = 1,
+        max = 65536,
+        help = "Maximum 12.5 Hz speech frames to synthesize (default: 8192)"
+    )]
+    #[serde(default)]
+    pub max_frames: Option<usize>,
+
+    #[job(
+        label = "Text Input Mode",
+        group = "Sampling",
+        argv = "--text-input",
+        kind = "enum",
+        enum_options = ["prompt", "interleaved"],
+        help = "How text tokens are fed to the talker: whole text in the prompt (prompt) or one token per frame (interleaved); default depends on the model kind"
+    )]
+    #[serde(default)]
+    pub text_input: Option<String>,
 }
 
 fn default_language() -> String {
@@ -167,6 +189,8 @@ impl Default for SpeakSpec {
             top_k: None,
             top_p: None,
             repetition_penalty: None,
+            max_frames: None,
+            text_input: None,
         }
     }
 }

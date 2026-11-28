@@ -4,7 +4,77 @@ use pmetal_core::jobs::ServeSpec;
 /// CORS origins and request limit, with `api_keys` (`--api-key`) and the keys of
 /// `PMETAL_API_KEY` (comma-separated) as the keys clients must send.
 #[cfg(feature = "serve")]
-fn access_config(spec: &ServeSpec, mut api_keys: Vec<String>) -> pmetal_serve::ServeConfig {
+fn parse_startup_adapters(
+    adapters: &[String],
+) -> anyhow::Result<Vec<(String, std::path::PathBuf)>> {
+    adapters
+        .iter()
+        .map(|entry| {
+            let (name, path) = entry
+                .split_once('=')
+                .ok_or_else(|| anyhow::anyhow!("--adapter '{entry}' must be NAME=PATH"))?;
+            let name = name.trim();
+            let path = path.trim();
+            if name.is_empty() || path.is_empty() {
+                anyhow::bail!("--adapter '{entry}' must have non-empty NAME and PATH");
+            }
+            Ok((name.to_owned(), std::path::PathBuf::from(path)))
+        })
+        .collect()
+}
+
+#[cfg(all(feature = "serve", feature = "distributed"))]
+fn parse_disaggregated_role(
+    spec: &ServeSpec,
+) -> anyhow::Result<pmetal_serve::cluster::DisaggregatedServeRole> {
+    use pmetal_distributed::KvWireCodec;
+    use pmetal_serve::cluster::DisaggregatedServeRole;
+
+    let kv_codec = match spec.kv_codec.as_str() {
+        "raw" => KvWireCodec::Raw,
+        "symmetric_int8" => KvWireCodec::SymmetricInt8 {
+            group_size: u16::try_from(spec.kv_group_size.clamp(1, 4096)).unwrap_or(64),
+        },
+        other => {
+            anyhow::bail!("--kv-codec: unknown codec '{other}' (expected raw or symmetric_int8)")
+        }
+    };
+    match spec.pd_role.as_str() {
+        "standalone" => Ok(DisaggregatedServeRole::Standalone),
+        "prefill" => {
+            let bind_str = spec
+                .prefill_bind
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("--pd-role prefill requires --prefill-bind"))?;
+            let bind: std::net::SocketAddr = bind_str
+                .parse()
+                .map_err(|e| anyhow::anyhow!("--prefill-bind '{bind_str}': {e}"))?;
+            Ok(DisaggregatedServeRole::Prefill { bind, kv_codec })
+        }
+        "decode" => {
+            let peer_str = spec
+                .prefill_peer
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("--pd-role decode requires --prefill-peer"))?;
+            let prefill_addr: std::net::SocketAddr = peer_str
+                .parse()
+                .map_err(|e| anyhow::anyhow!("--prefill-peer '{peer_str}': {e}"))?;
+            Ok(DisaggregatedServeRole::Decode {
+                prefill_addr,
+                kv_codec,
+            })
+        }
+        other => anyhow::bail!(
+            "--pd-role: unknown role '{other}' (expected standalone, prefill, decode)"
+        ),
+    }
+}
+
+#[cfg(feature = "serve")]
+fn access_config(
+    spec: &ServeSpec,
+    mut api_keys: Vec<String>,
+) -> anyhow::Result<pmetal_serve::ServeConfig> {
     if let Ok(from_env) = std::env::var("PMETAL_API_KEY") {
         api_keys.extend(
             from_env
@@ -14,15 +84,32 @@ fn access_config(spec: &ServeSpec, mut api_keys: Vec<String>) -> pmetal_serve::S
                 .map(str::to_owned),
         );
     }
-    pmetal_serve::ServeConfig {
+    let startup_adapters = parse_startup_adapters(&spec.adapter)?;
+    #[cfg(feature = "distributed")]
+    let disaggregated = parse_disaggregated_role(spec)?;
+    #[cfg(not(feature = "distributed"))]
+    if spec.pd_role != "standalone" {
+        anyhow::bail!(
+            "--pd-role {} requires the 'distributed' feature: cargo build --features serve,distributed",
+            spec.pd_role
+        );
+    }
+    Ok(pmetal_serve::ServeConfig {
         port: spec.port,
         host: spec.host.clone(),
+        max_concurrent: spec.max_concurrent,
         api_keys,
         cors_allowed_origins: spec.cors_origin.clone(),
+        max_body_bytes: spec.max_body_bytes,
         request_timeout: (spec.request_timeout > 0)
             .then(|| std::time::Duration::from_secs(spec.request_timeout)),
+        max_choices: spec.max_choices,
+        max_adapters: spec.max_adapters,
+        startup_adapters,
+        #[cfg(feature = "distributed")]
+        disaggregated,
         ..Default::default()
-    }
+    })
 }
 
 /// The speech model of `--tts-model`, resolved (and downloaded) now and loaded
@@ -106,7 +193,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
             speech,
             transcription,
         };
-        return run_server_loading(loads, access_config(&spec, api_keys)).await;
+        return run_server_loading(loads, access_config(&spec, api_keys)?).await;
     }
     let ServeSpec {
         model: ref model_id,
@@ -115,10 +202,14 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         ref lora,
         fp8,
         kv_quant,
+        kv_k_bits,
+        kv_v_bits,
         no_kv_quant,
         kv_group_size,
         kv_turboquant,
         ref kv_turboquant_preset,
+        prefix_cache_entries,
+        prefix_cache_mb,
         ane: ane_enabled,
         ane_max_seq_len,
         ref draft_model,
@@ -156,7 +247,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
                 "a decision model serves alone on /v1/systemone; serve the speech models from their own `pmetal serve --tts-model` / `--stt-model`"
             );
         }
-        return run_decision_serve(model_id, &model_path, access_config(&spec, api_keys)).await;
+        return run_decision_serve(model_id, &model_path, access_config(&spec, api_keys)?).await;
     }
     let max_seq_len = match max_seq_len {
         Some(tokens) => tokens,
@@ -219,8 +310,8 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         .map_err(|e| anyhow::anyhow!("--kv-turboquant-preset: {e}"))?;
     let cache_mode_request = CacheModeRequest {
         kv_quant,
-        kv_k_bits: None,
-        kv_v_bits: None,
+        kv_k_bits,
+        kv_v_bits,
         kv_group_size,
         kv_turboquant,
         kv_turboquant_preset,
@@ -320,6 +411,13 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         // Each request's cache is chosen on the model thread by the policy
         // `pmetal infer` uses, from the model's own cache layout.
         let engine = engine.with_cache_request(cache_mode_request);
+        if prefix_cache_entries.is_some() || prefix_cache_mb.is_some() {
+            let max_entries = prefix_cache_entries.unwrap_or(64);
+            let max_bytes = prefix_cache_mb
+                .map(|mb| mb.saturating_mul(1024 * 1024))
+                .unwrap_or(2 * 1024 * 1024 * 1024);
+            engine.set_prefix_cache_limits(max_entries, max_bytes);
+        }
         let engine = match draft_path.filter(|_| ane_enabled) {
             Some(path) => engine.with_ane_drafter(path),
             None => engine,
@@ -355,7 +453,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         speech,
         transcription,
     };
-    run_server_loading(loads, access_config(&spec, api_keys)).await
+    run_server_loading(loads, access_config(&spec, api_keys)?).await
 }
 
 /// Serve a decision model (a Clef release) on `/v1/systemone`.

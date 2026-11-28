@@ -96,14 +96,20 @@ pub(crate) async fn run_train_tts(spec: TrainTtsSpec, ctx: RunContext) -> anyhow
         data.frames()
     );
 
+    let schedule: pmetal_core::LrSchedulerType = spec
+        .lr_schedule
+        .parse()
+        .map_err(|e: String| anyhow::anyhow!("--lr-schedule: {e}"))?;
     let options = FinetuneOptions {
         epochs: spec.epochs,
         batch_size: spec.batch_size,
         learning_rate: spec.learning_rate,
         warmup_steps: spec.warmup_steps,
+        schedule,
         weight_decay: spec.weight_decay,
         max_grad_norm: spec.max_grad_norm,
         seed: spec.seed,
+        lora_rank: spec.lora_r,
         ..FinetuneOptions::speaker()
     };
     let start = Instant::now();

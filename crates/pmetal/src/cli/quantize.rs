@@ -52,6 +52,18 @@ pub struct QuantizeArgs {
     #[arg(long = "kl-threshold", default_value = "0.01")]
     pub kl_threshold: f64,
 
+    /// Fraction of highest-importance tensors promoted to high precision in dynamic quantization.
+    #[arg(long = "importance-percentile", default_value_t = 0.2)]
+    pub importance_percentile: f32,
+
+    /// Keep attention projections at high precision in dynamic quantization.
+    #[arg(long = "attention-high-precision")]
+    pub attention_high_precision: bool,
+
+    /// Number of first and last transformer layers kept at high precision in dynamic quantization.
+    #[arg(long = "edge-layers-high-precision", default_value_t = 0)]
+    pub edge_layers_high_precision: usize,
+
     /// Output format: "gguf" (default) or "mlx".
     #[arg(long = "format", default_value = "gguf", value_parser = ["gguf", "mlx"])]
     pub format: String,
@@ -210,6 +222,9 @@ impl From<QuantizeArgs> for QuantizeSpec {
             kl_calibrate: a.kl_calibrate,
             target_bpw: a.target_bpw,
             kl_threshold: a.kl_threshold,
+            importance_percentile: a.importance_percentile,
+            attention_high_precision: a.attention_high_precision,
+            edge_layers_high_precision: a.edge_layers_high_precision,
             format: a.format,
             bits: a.bits,
             group_size: a.group_size,

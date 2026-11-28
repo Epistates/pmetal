@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use pmetal_metal::ane::extend::WeightFormat;
 use pmetal_metal::ane::lm::{
     AneLm, AneLmOptions, Drafter, GenerateOptions, GenerationStats, PromptLookup,
 };
@@ -42,6 +43,7 @@ const DRAFT_QUANT: pmetal_runtime::native_weight::QuantParams =
 struct AneEngine {
     lm: AneLm,
     drafter: Option<(PathBuf, DFlashDrafter)>,
+    weights: WeightFormat,
 }
 
 /// The ANE thread's models, by checkpoint.
@@ -54,6 +56,8 @@ pub(crate) struct AneRequest {
     pub draft_path: Option<PathBuf>,
     /// KV cache slots the request needs.
     pub context: usize,
+    /// Weight encoding for ANE execution (fp16, int8, lut6, lut4).
+    pub weights: WeightFormat,
     pub input_ids: Vec<u32>,
     pub opts: GenerateOptions,
     /// How each token is sampled: a [`HostLogitsSampler`] built from it on
@@ -146,6 +150,7 @@ fn run(
         &request.model_path,
         request.draft_path.as_deref(),
         request.context,
+        request.weights,
     )?;
     let load_time = started.elapsed();
     let mut lookup = PromptLookup::default();
@@ -173,9 +178,11 @@ fn engine_for<'a>(
     model_path: &Path,
     draft_path: Option<&Path>,
     context: usize,
+    weights: WeightFormat,
 ) -> Result<&'a mut AneEngine> {
     let fits = engines.get(model_path).is_some_and(|engine| {
         engine.lm.capacity() >= context
+            && engine.weights == weights
             && engine.drafter.as_ref().map(|(path, _)| path.as_path()) == draft_path
     });
     if !fits {
@@ -193,10 +200,12 @@ fn engine_for<'a>(
         tracing::info!(
             model = %model_path.display(),
             context,
+            ?weights,
             "Compiling the model for the ANE (cached by the system after the first run)"
         );
         let opts = AneLmOptions {
             capacity: context,
+            weights,
             taps: drafter
                 .as_ref()
                 .map(|(_, d)| d.target_layer_ids().to_vec())
@@ -204,7 +213,14 @@ fn engine_for<'a>(
             ..AneLmOptions::default()
         };
         let lm = AneLm::load(model_path, &opts)?;
-        engines.insert(model_path.to_path_buf(), AneEngine { lm, drafter });
+        engines.insert(
+            model_path.to_path_buf(),
+            AneEngine {
+                lm,
+                drafter,
+                weights,
+            },
+        );
     }
     Ok(engines.get_mut(model_path).expect("inserted above"))
 }

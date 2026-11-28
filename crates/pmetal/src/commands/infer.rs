@@ -376,6 +376,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
         ref experts_dir,
         ane,
         ane_max_seq_len,
+        ref ane_weights,
         benchmark,
         benchmark_iters,
         benchmark_prompt_tokens,
@@ -397,8 +398,8 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     }
     #[cfg(not(feature = "ane"))]
     {
-        // Only the ANE engine reads it.
-        let _ = ane_max_seq_len;
+        // Only the ANE engine reads these.
+        let _ = (ane_max_seq_len, ane_weights);
         if ane {
             anyhow::bail!("ANE inference requires the 'ane' feature: cargo build --features ane");
         }
@@ -720,12 +721,22 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             let mut formatter =
                 pmetal_data::stream_format::StreamFormatter::new(tokenizer, show_thinking);
             formatter.prime(&input_ids);
-            let output = pmetal_models::generate_cached_ane_streaming(
+            let ane_weight_format = match ane_weights.as_str() {
+                "fp16" => pmetal_metal::ane::extend::WeightFormat::Fp16,
+                "int8" => pmetal_metal::ane::extend::WeightFormat::Int8,
+                "lut6" => pmetal_metal::ane::extend::WeightFormat::Lut6,
+                "lut4" => pmetal_metal::ane::extend::WeightFormat::Lut4,
+                other => anyhow::bail!(
+                    "--ane-weights: unknown format '{other}'; expected fp16, int8, lut6, or lut4"
+                ),
+            };
+            let output = pmetal_models::generate_cached_ane_streaming_with_weights(
                 &model_path,
                 draft_path.as_deref().filter(|_| dflash_draft),
                 &input_ids,
                 &gen_config,
                 ane_max_seq_len,
+                ane_weight_format,
                 |token_id| {
                     let now = std::time::Instant::now();
                     first_token_at.get_or_insert(now);

@@ -139,6 +139,34 @@ pub struct DistillArgs {
     /// Write per-step metrics as JSONL to this file (a relative path is relative to --output).
     #[arg(long = "log-metrics")]
     pub log_metrics: Option<String>,
+
+    /// Sampling temperature when the student generates on-policy responses.
+    #[arg(long = "on-policy-temperature", default_value_t = 1.0)]
+    pub on_policy_temperature: f32,
+
+    /// Learning rate schedule.
+    #[arg(long = "lr-schedule", default_value_t = pmetal_core::LrSchedulerType::Cosine)]
+    pub lr_schedule: pmetal_core::LrSchedulerType,
+
+    /// Weight decay coefficient.
+    #[arg(long = "weight-decay", default_value_t = 0.01)]
+    pub weight_decay: f64,
+
+    /// Maximum gradient norm for clipping (0 disables).
+    #[arg(long = "max-grad-norm", default_value_t = 1.0)]
+    pub max_grad_norm: f64,
+
+    /// Gradient accumulation steps.
+    #[arg(long = "gradient-accumulation-steps", default_value_t = 1)]
+    pub gradient_accumulation_steps: usize,
+
+    /// Weight-decomposed low-rank adaptation (DoRA) on student LoRA layers.
+    #[arg(long = "dora")]
+    pub dora: bool,
+
+    /// Rank-stabilized LoRA scaling (alpha / sqrt(r)).
+    #[arg(long = "rslora")]
+    pub rslora: bool,
 }
 
 /// The distillation method.
@@ -231,6 +259,13 @@ impl From<DistillArgs> for DistillSpec {
             response_column: a.columns.response_column,
             log_metrics: a.log_metrics,
             resume: a.resume,
+            on_policy_temperature: a.on_policy_temperature,
+            lr_schedule: a.lr_schedule.to_string(),
+            weight_decay: a.weight_decay,
+            max_grad_norm: a.max_grad_norm,
+            gradient_accumulation_steps: a.gradient_accumulation_steps,
+            dora: a.dora,
+            rslora: a.rslora,
         }
     }
 }

@@ -142,6 +142,29 @@ pub struct TrainTtsSpec {
     pub max_grad_norm: f32,
 
     #[job(
+        label = "LR Schedule",
+        group = "Optimization",
+        argv = "--lr-schedule",
+        kind = "enum",
+        enum_options = ["constant", "linear", "cosine", "cosine_with_restarts", "polynomial", "wsd"],
+        default = "constant"
+    )]
+    #[serde(default = "default_lr_schedule")]
+    pub lr_schedule: String,
+
+    #[job(
+        label = "LoRA Rank",
+        group = "Training",
+        argv = "--lora-r",
+        help = "Train low-rank adapters of this rank in the talker and code predictor (folded in at the end; 0 trains every weight in float32)",
+        min = 0,
+        max = 1024,
+        default_int = 0
+    )]
+    #[serde(default)]
+    pub lora_r: usize,
+
+    #[job(
         label = "Seed",
         group = "Training",
         argv = "--seed",
@@ -167,6 +190,8 @@ impl Default for TrainTtsSpec {
             warmup_steps: 0,
             weight_decay: default_weight_decay(),
             max_grad_norm: default_grad_norm(),
+            lr_schedule: default_lr_schedule(),
+            lora_r: 0,
             seed: default_seed(),
         }
     }
@@ -216,6 +241,9 @@ fn default_weight_decay() -> f32 {
 }
 fn default_grad_norm() -> f32 {
     1.0
+}
+fn default_lr_schedule() -> String {
+    "constant".to_owned()
 }
 
 #[cfg(test)]

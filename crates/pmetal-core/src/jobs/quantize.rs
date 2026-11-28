@@ -143,6 +143,41 @@ pub struct QuantizeSpec {
     #[serde(default = "default_kl_threshold")]
     pub kl_threshold: f64,
 
+    #[job(
+        label = "Importance Percentile",
+        group = "Method",
+        argv = "--importance-percentile",
+        min = 0.0,
+        max = 1.0,
+        default_float = 0.2,
+        help = "Fraction of highest-importance tensors promoted to high precision in dynamic quantization"
+    )]
+    #[serde(default = "default_importance_percentile")]
+    pub importance_percentile: f32,
+
+    #[job(
+        label = "High-Prec Attention",
+        group = "Method",
+        argv = "--attention-high-precision",
+        flag,
+        default_bool = false,
+        help = "Keep attention projections at high precision in dynamic quantization"
+    )]
+    #[serde(default)]
+    pub attention_high_precision: bool,
+
+    #[job(
+        label = "High-Prec Edge Layers",
+        group = "Method",
+        argv = "--edge-layers-high-precision",
+        min = 0,
+        max = 64,
+        default_int = 0,
+        help = "Number of first and last transformer layers kept at high precision in dynamic quantization"
+    )]
+    #[serde(default)]
+    pub edge_layers_high_precision: usize,
+
     #[job(label = "Format", group = "Output", argv = "--format", kind = "enum",
           enum_options = ["gguf", "mlx"], default = "gguf")]
     #[serde(default = "default_format")]
@@ -176,6 +211,9 @@ impl Default for QuantizeSpec {
             kl_calibrate: false,
             target_bpw: None,
             kl_threshold: default_kl_threshold(),
+            importance_percentile: default_importance_percentile(),
+            attention_high_precision: false,
+            edge_layers_high_precision: 0,
             format: default_format(),
             bits: default_bits(),
             group_size: default_group_size(),
@@ -206,6 +244,9 @@ fn default_method() -> String {
 }
 fn default_kl_threshold() -> f64 {
     0.01
+}
+fn default_importance_percentile() -> f32 {
+    0.2
 }
 fn default_format() -> String {
     "gguf".to_string()

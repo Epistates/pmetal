@@ -64,6 +64,14 @@ pub struct TrainTtsArgs {
     /// The order the recordings come in
     #[arg(long = "seed", default_value_t = 42)]
     pub seed: u64,
+
+    /// Learning rate schedule after warmup
+    #[arg(long = "lr-schedule", default_value = "constant", value_parser = ["constant", "linear", "cosine", "cosine_with_restarts", "polynomial", "wsd"])]
+    pub lr_schedule: String,
+
+    /// Train low-rank adapters of this rank in the talker and fold them in on save; 0 trains every weight
+    #[arg(long = "lora-r", default_value_t = 0)]
+    pub lora_r: usize,
 }
 
 impl From<TrainTtsArgs> for TrainTtsSpec {
@@ -82,6 +90,8 @@ impl From<TrainTtsArgs> for TrainTtsSpec {
             weight_decay: a.weight_decay,
             max_grad_norm: a.max_grad_norm,
             seed: a.seed,
+            lr_schedule: a.lr_schedule,
+            lora_r: a.lora_r,
         }
     }
 }

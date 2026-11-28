@@ -32,8 +32,20 @@ pub(crate) async fn run_rlkd(spec: RlkdSpec, ctx: RunContext) -> anyhow::Result<
         ref prompt_column,
         ref response_column,
         log_metrics: ref _log_metrics,
+        reverse_kl,
+        ref optimizer,
+        ref lr_schedule,
+        dapo,
+        ref loss_type,
+        num_iterations,
+        weight_decay,
+        max_grad_norm,
         ..
     } = spec;
+    let optimizer_type: pmetal_core::OptimizerType =
+        optimizer.parse().map_err(anyhow::Error::msg)?;
+    let lr_scheduler: pmetal_core::LrSchedulerType =
+        lr_schedule.parse().map_err(anyhow::Error::msg)?;
     let RunContext {
         emit_console_output,
         callbacks: extra_callbacks,
@@ -134,10 +146,21 @@ pub(crate) async fn run_rlkd(spec: RlkdSpec, ctx: RunContext) -> anyhow::Result<
         &tokenizer,
         Some(chat_template.template_type),
     );
+    if dapo {
+        grpo_config = grpo_config.for_dapo();
+    }
+    grpo_config = grpo_config
+        .with_loss_preset(loss_type)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    grpo_config.num_iterations = num_iterations.max(1);
 
     // 8. Setup RLKD config
     let training_config = TrainingConfig {
         learning_rate,
+        optimizer: optimizer_type,
+        lr_scheduler,
+        weight_decay,
+        max_grad_norm,
         batch_size: 1,
         num_epochs: epochs,
         max_seq_len,
@@ -150,7 +173,7 @@ pub(crate) async fn run_rlkd(spec: RlkdSpec, ctx: RunContext) -> anyhow::Result<
         training: training_config,
         distill_alpha,
         distill_temperature,
-        reverse_kl: false,
+        reverse_kl,
         anneal_alpha,
         final_alpha,
     };

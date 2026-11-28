@@ -185,6 +185,17 @@ pub struct TrainAsrSpec {
     pub lora_r: usize,
 
     #[job(
+        label = "LR Schedule",
+        group = "Optimization",
+        argv = "--lr-schedule",
+        kind = "enum",
+        enum_options = ["constant", "linear", "cosine", "cosine_with_restarts", "polynomial", "wsd"],
+        default = "linear"
+    )]
+    #[serde(default = "default_lr_schedule")]
+    pub lr_schedule: String,
+
+    #[job(
         label = "Seed",
         group = "Training",
         argv = "--seed",
@@ -214,6 +225,7 @@ impl Default for TrainAsrSpec {
             eval_every: 0,
             patience: 0,
             lora_r: default_lora_r(),
+            lr_schedule: default_lr_schedule(),
             seed: default_seed(),
         }
     }
@@ -243,6 +255,9 @@ impl TrainAsrSpec {
 
 fn default_output() -> String {
     "./asr-finetuned".to_owned()
+}
+fn default_lr_schedule() -> String {
+    "linear".to_owned()
 }
 fn default_epochs() -> usize {
     2

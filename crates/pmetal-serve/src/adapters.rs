@@ -114,15 +114,34 @@ impl StoredAdapter {
 pub const MAX_LOADED_ADAPTERS: usize = 32;
 
 /// Thread-safe registry of LoRA adapters available on a serving instance.
-#[derive(Default)]
 pub struct AdapterRegistry {
     adapters: RwLock<BTreeMap<String, StoredAdapter>>,
+    max_loaded: usize,
+}
+
+impl Default for AdapterRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AdapterRegistry {
-    /// Create an empty adapter registry.
+    /// Create an empty adapter registry with the default capacity ([`MAX_LOADED_ADAPTERS`]).
     pub fn new() -> Self {
-        Self::default()
+        Self::with_max_loaded(MAX_LOADED_ADAPTERS)
+    }
+
+    /// Create an empty adapter registry capped at `max_loaded` simultaneous adapters.
+    pub fn with_max_loaded(max_loaded: usize) -> Self {
+        Self {
+            adapters: RwLock::new(BTreeMap::new()),
+            max_loaded: max_loaded.max(1),
+        }
+    }
+
+    /// Configured maximum number of simultaneously loaded adapters.
+    pub fn max_loaded(&self) -> usize {
+        self.max_loaded
     }
 
     /// Validate an adapter name: non-empty, ASCII alphanumeric plus `._:-/`,
@@ -176,11 +195,12 @@ impl AdapterRegistry {
                 format!("adapter '{name}' is already registered"),
             ));
         }
-        if guard.len() >= MAX_LOADED_ADAPTERS {
+        if guard.len() >= self.max_loaded {
             return Err(ServeError::invalid(
                 "name",
                 format!(
-                    "adapter limit reached ({MAX_LOADED_ADAPTERS}); delete an existing adapter before loading another"
+                    "adapter limit reached ({}); delete an existing adapter before loading another",
+                    self.max_loaded
                 ),
             ));
         }
@@ -242,11 +262,12 @@ impl AdapterRegistry {
                 format!("adapter '{name}' is already registered"),
             ));
         }
-        if guard.len() >= MAX_LOADED_ADAPTERS {
+        if guard.len() >= self.max_loaded {
             return Err(ServeError::invalid(
                 "name",
                 format!(
-                    "adapter limit reached ({MAX_LOADED_ADAPTERS}); delete an existing adapter before loading another"
+                    "adapter limit reached ({}); delete an existing adapter before loading another",
+                    self.max_loaded
                 ),
             ));
         }
@@ -492,7 +513,6 @@ fn resolve_target_param_key(module: &str, params: &BTreeMap<String, &mut Array>)
 
 /// Single-owner data-plane runtime for hot-swappable LoRA adapters on the
 /// model thread.
-#[derive(Default)]
 pub(crate) struct AdapterRuntime {
     /// Currently fused adapter name (`None` = unmodified base model weights).
     active: Option<String>,
@@ -501,11 +521,28 @@ pub(crate) struct AdapterRuntime {
     base_snapshots: HashMap<String, Array>,
     /// Loaded adapters: adapter name -> `(base_param_key -> precomputed delta)`.
     loaded: HashMap<String, HashMap<String, Array>>,
+    /// Configured capacity cap for simultaneously loaded adapters.
+    max_loaded: usize,
+}
+
+impl Default for AdapterRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AdapterRuntime {
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self {
+            active: None,
+            base_snapshots: HashMap::new(),
+            loaded: HashMap::new(),
+            max_loaded: MAX_LOADED_ADAPTERS,
+        }
+    }
+
+    pub(crate) fn set_max_loaded(&mut self, max_loaded: usize) {
+        self.max_loaded = max_loaded.max(1);
     }
 
     pub(crate) fn active_name(&self) -> Option<&str> {
@@ -519,11 +556,12 @@ impl AdapterRuntime {
         path: &Path,
         model: &mut DynamicModel,
     ) -> ServeResult<LoadedAdapterMeta> {
-        if self.loaded.len() >= MAX_LOADED_ADAPTERS && !self.loaded.contains_key(name) {
+        if self.loaded.len() >= self.max_loaded && !self.loaded.contains_key(name) {
             return Err(ServeError::invalid(
                 "name",
                 format!(
-                    "adapter limit reached ({MAX_LOADED_ADAPTERS}); delete an existing adapter before loading another"
+                    "adapter limit reached ({}); delete an existing adapter before loading another",
+                    self.max_loaded
                 ),
             ));
         }

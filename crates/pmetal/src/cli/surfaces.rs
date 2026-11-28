@@ -9,9 +9,9 @@
 use clap::Parser;
 use pmetal_core::jobs::{
     BenchSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec,
-    InferSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec, RlkdSpec,
-    ServeSpec, SpeakSpec, Spec, TokenizeSpec, TrainAsrSpec, TrainDiffusionSpec, TrainDraftSpec,
-    TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec, VocodeSpec,
+    ImatrixSpec, InferSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec,
+    RlkdSpec, ServeSpec, SpeakSpec, Spec, TokenizeSpec, TrainAsrSpec, TrainDiffusionSpec,
+    TrainDraftSpec, TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec, VocodeSpec,
 };
 use pmetal_core::spec_from_text;
 use pmetal_mcp::policy::PathPolicy;
@@ -44,7 +44,12 @@ fn needs_value<S: Spec>(d: &pmetal_core::FieldDescriptor) -> bool {
     d.required
         || matches!(
             (S::subcommand(), d.name),
-            ("infer", "prompt") | ("eval", "dataset") | ("serve", "model")
+            ("infer", "prompt")
+                | ("eval", "dataset")
+                | ("serve", "model")
+                | ("merge", "model_a")
+                | ("merge", "model_b")
+                | ("merge", "output")
         )
 }
 
@@ -137,6 +142,7 @@ fn every_surface_agrees_which_commands_write_an_event_log() {
         row::<MergeSpec>(&tools),
         row::<FuseSpec>(&tools),
         row::<QuantizeSpec>(&tools),
+        row::<ImatrixSpec>(&tools),
         row::<PackExpertsSpec>(&tools),
         row::<TokenizeSpec>(&tools),
         row::<VocodeSpec>(&tools),

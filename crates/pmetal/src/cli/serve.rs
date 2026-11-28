@@ -166,6 +166,58 @@ pub struct ServeArgs {
     /// the other way).
     #[arg(long = "cb-exact")]
     pub cb_exact: bool,
+
+    /// Pre-load a named LoRA adapter at startup as NAME=PATH; repeat for several.
+    #[arg(long = "adapter")]
+    pub adapter: Vec<String>,
+
+    /// Maximum number of LoRA adapters that may be loaded simultaneously.
+    #[arg(long = "max-adapters", default_value_t = 32)]
+    pub max_adapters: usize,
+
+    /// Asymmetric KV cache key bit width (overrides --kv-quant for keys).
+    #[arg(long = "kv-k-bits")]
+    pub kv_k_bits: Option<u8>,
+
+    /// Asymmetric KV cache value bit width (overrides --kv-quant for values).
+    #[arg(long = "kv-v-bits")]
+    pub kv_v_bits: Option<u8>,
+
+    /// Maximum concurrent in-flight HTTP requests.
+    #[arg(long = "max-concurrent", default_value_t = 16)]
+    pub max_concurrent: usize,
+
+    /// Maximum HTTP request body size in bytes (default: 64 MiB).
+    #[arg(long = "max-body-bytes", default_value_t = 67_108_864)]
+    pub max_body_bytes: usize,
+
+    /// Maximum choices (`n`) a single completion request may ask for.
+    #[arg(long = "max-choices", default_value_t = 16)]
+    pub max_choices: usize,
+
+    /// Maximum number of cached KV prefixes (0 disables prefix caching).
+    #[arg(long = "prefix-cache-entries")]
+    pub prefix_cache_entries: Option<usize>,
+
+    /// Maximum memory budget in MiB for the KV prefix cache (0 = unbounded).
+    #[arg(long = "prefix-cache-mb")]
+    pub prefix_cache_mb: Option<usize>,
+
+    /// Disaggregated prefill/decode role for multi-Mac serving.
+    #[arg(long = "pd-role", default_value = "standalone", value_parser = ["standalone", "prefill", "decode"])]
+    pub pd_role: String,
+
+    /// Bind address (HOST:PORT) for the disaggregated prefill KV server (--pd-role prefill).
+    #[arg(long = "prefill-bind")]
+    pub prefill_bind: Option<String>,
+
+    /// Prefill peer address (HOST:PORT) for disaggregated decode (--pd-role decode).
+    #[arg(long = "prefill-peer")]
+    pub prefill_peer: Option<String>,
+
+    /// Wire codec for disaggregated KV transfer (raw, symmetric_int8).
+    #[arg(long = "kv-codec", default_value = "raw", value_parser = ["raw", "symmetric_int8"])]
+    pub kv_codec: String,
 }
 
 impl ServeArgs {
@@ -205,6 +257,19 @@ impl ServeArgs {
             cb_block_size: self.cb_block_size,
             cb_max_blocks: self.cb_max_blocks,
             cb_exact: self.cb_exact,
+            adapter: self.adapter,
+            max_adapters: self.max_adapters,
+            kv_k_bits: self.kv_k_bits,
+            kv_v_bits: self.kv_v_bits,
+            max_concurrent: self.max_concurrent,
+            max_body_bytes: self.max_body_bytes,
+            max_choices: self.max_choices,
+            prefix_cache_entries: self.prefix_cache_entries,
+            prefix_cache_mb: self.prefix_cache_mb,
+            pd_role: self.pd_role,
+            prefill_bind: self.prefill_bind,
+            prefill_peer: self.prefill_peer,
+            kv_codec: self.kv_codec,
         };
         (spec, self.api_key)
     }

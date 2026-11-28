@@ -446,6 +446,40 @@ pub struct InferSpec {
     )]
     #[serde(default)]
     pub detect_repetition: bool,
+
+    #[job(
+        label = "ANE Weight Format",
+        group = "Compute",
+        argv = "--ane-weights",
+        kind = "enum",
+        enum_options = ["fp16", "int8", "lut6", "lut4"],
+        default = "int8",
+        help = "Weight encoding for ANE execution (fp16, int8, lut6, lut4)"
+    )]
+    #[serde(default = "default_ane_weights")]
+    pub ane_weights: String,
+
+    #[job(
+        label = "Prefill Step Size",
+        group = "Inference",
+        argv = "--prefill-step-size",
+        min = 64,
+        max = 65536,
+        default_int = 2048,
+        help = "Tokens per prefill chunk (smaller uses less peak memory)"
+    )]
+    #[serde(default = "default_prefill_step_size")]
+    pub prefill_step_size: usize,
+
+    #[job(
+        label = "Extra Stop Tokens",
+        group = "Sampling",
+        argv = "--stop-token",
+        repeat,
+        help = "Additional stop token IDs to halt generation on"
+    )]
+    #[serde(default)]
+    pub stop_token: Vec<String>,
 }
 
 impl Default for InferSpec {
@@ -501,6 +535,9 @@ impl Default for InferSpec {
             no_kv_quant: false,
             kv_qjl: false,
             detect_repetition: false,
+            ane_weights: default_ane_weights(),
+            prefill_step_size: default_prefill_step_size(),
+            stop_token: Vec::new(),
         }
     }
 }
@@ -570,6 +607,14 @@ impl InferSpec {
                 "kv_turboquant_preset",
                 "needs --kv-turboquant",
             ));
+        }
+        for tok in &self.stop_token {
+            if tok.trim().parse::<u32>().is_err() {
+                errs.push(FieldError::new(
+                    "stop_token",
+                    format!("`{tok}` is not a valid token ID (expected non-negative integer)"),
+                ));
+            }
         }
         if errs.is_empty() { Ok(()) } else { Err(errs) }
     }
@@ -673,6 +718,12 @@ fn default_mtp_draft_tokens() -> usize {
 }
 fn default_kv_group_size() -> usize {
     64
+}
+fn default_ane_weights() -> String {
+    "int8".to_string()
+}
+fn default_prefill_step_size() -> usize {
+    2048
 }
 
 #[cfg(test)]

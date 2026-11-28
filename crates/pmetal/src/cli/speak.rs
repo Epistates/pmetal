@@ -63,6 +63,14 @@ pub struct SpeakArgs {
     /// Default: the model's (1.05)
     #[arg(long = "repetition-penalty")]
     pub repetition_penalty: Option<f32>,
+
+    /// Maximum 12.5 Hz speech frames to synthesize (default: 8192)
+    #[arg(long = "max-frames")]
+    pub max_frames: Option<usize>,
+
+    /// How text tokens are fed to the talker: prompt or interleaved
+    #[arg(long = "text-input", value_parser = ["prompt", "interleaved"])]
+    pub text_input: Option<String>,
 }
 
 impl From<SpeakArgs> for SpeakSpec {
@@ -81,6 +89,8 @@ impl From<SpeakArgs> for SpeakSpec {
             top_k: a.top_k,
             top_p: a.top_p,
             repetition_penalty: a.repetition_penalty,
+            max_frames: a.max_frames,
+            text_input: a.text_input,
         }
     }
 }

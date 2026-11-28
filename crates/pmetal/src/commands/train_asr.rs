@@ -109,11 +109,16 @@ pub(crate) async fn run_train_asr(spec: TrainAsrSpec, ctx: RunContext) -> anyhow
     let learning_rate = spec
         .learning_rate
         .unwrap_or(if spec.lora_r > 0 { 1e-4 } else { 5e-6 });
+    let schedule: pmetal_core::LrSchedulerType = spec
+        .lr_schedule
+        .parse()
+        .map_err(|e: String| anyhow::anyhow!("--lr-schedule: {e}"))?;
     let options = FinetuneOptions {
         epochs: spec.epochs,
         batch_size: spec.batch_size,
         learning_rate,
         warmup_steps: spec.warmup_steps,
+        schedule,
         weight_decay: spec.weight_decay,
         max_grad_norm: spec.max_grad_norm,
         seed: spec.seed,
@@ -121,7 +126,6 @@ pub(crate) async fn run_train_asr(spec: TrainAsrSpec, ctx: RunContext) -> anyhow
         eval_every: spec.eval_every,
         patience: spec.patience,
         lora_rank: spec.lora_r,
-        ..FinetuneOptions::transcription()
     };
     let start = Instant::now();
     let sets = TranscriptSets {

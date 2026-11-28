@@ -340,6 +340,84 @@ pub struct DistillSpec {
     )]
     #[serde(default)]
     pub resume: bool,
+
+    #[job(
+        label = "On-policy Temperature",
+        group = "Distillation",
+        argv = "--on-policy-temperature",
+        min = 0.01,
+        max = 5.0,
+        default_float = 1.0,
+        help = "Sampling temperature when the student generates on-policy responses"
+    )]
+    #[serde(default = "default_on_policy_temperature")]
+    pub on_policy_temperature: f32,
+
+    #[job(
+        label = "LR Schedule",
+        group = "Optimization",
+        argv = "--lr-schedule",
+        kind = "enum",
+        enum_options = ["constant", "linear", "cosine", "cosine_with_restarts", "polynomial", "wsd"],
+        default = "cosine"
+    )]
+    #[serde(default = "default_lr_schedule")]
+    pub lr_schedule: String,
+
+    #[job(
+        label = "Weight Decay",
+        group = "Optimization",
+        argv = "--weight-decay",
+        min = 0.0,
+        max = 1.0,
+        default_float = 0.01
+    )]
+    #[serde(default = "default_weight_decay")]
+    pub weight_decay: f64,
+
+    #[job(
+        label = "Max Grad Norm",
+        group = "Optimization",
+        argv = "--max-grad-norm",
+        min = 0.0,
+        max = 1000.0,
+        default_float = 1.0
+    )]
+    #[serde(default = "default_max_grad_norm")]
+    pub max_grad_norm: f64,
+
+    #[job(
+        label = "Gradient Accumulation",
+        group = "Optimization",
+        argv = "--gradient-accumulation-steps",
+        min = 1,
+        max = 1024,
+        default_int = 1
+    )]
+    #[serde(default = "default_grad_accum")]
+    pub gradient_accumulation_steps: usize,
+
+    #[job(
+        label = "Use DoRA",
+        group = "LoRA",
+        argv = "--dora",
+        flag,
+        default_bool = false,
+        help = "Weight-decomposed low-rank adaptation on student LoRA layers"
+    )]
+    #[serde(default)]
+    pub dora: bool,
+
+    #[job(
+        label = "Use RSLoRA",
+        group = "LoRA",
+        argv = "--rslora",
+        flag,
+        default_bool = false,
+        help = "Rank-stabilized LoRA scaling (alpha / sqrt(r))"
+    )]
+    #[serde(default)]
+    pub rslora: bool,
 }
 
 impl Default for DistillSpec {
@@ -381,6 +459,13 @@ impl Default for DistillSpec {
             response_column: None,
             log_metrics: None,
             resume: false,
+            on_policy_temperature: default_on_policy_temperature(),
+            lr_schedule: default_lr_schedule(),
+            weight_decay: default_weight_decay(),
+            max_grad_norm: default_max_grad_norm(),
+            gradient_accumulation_steps: default_grad_accum(),
+            dora: false,
+            rslora: false,
         }
     }
 }
@@ -473,6 +558,21 @@ fn default_epochs() -> usize {
 }
 fn default_checkpoint_every() -> usize {
     100
+}
+fn default_on_policy_temperature() -> f32 {
+    1.0
+}
+fn default_lr_schedule() -> String {
+    "cosine".to_string()
+}
+fn default_weight_decay() -> f64 {
+    0.01
+}
+fn default_max_grad_norm() -> f64 {
+    1.0
+}
+fn default_grad_accum() -> usize {
+    1
 }
 
 #[cfg(test)]

@@ -85,7 +85,7 @@ pub struct PretrainSpec {
     pub warmup_steps: usize,
 
     #[job(label = "LR Schedule", group = "Optimization", argv = "--lr-schedule", kind = "enum",
-          enum_options = ["constant", "linear", "cosine"], default = "cosine")]
+          enum_options = ["constant", "linear", "cosine", "cosine_with_restarts", "polynomial", "wsd"], default = "cosine")]
     #[serde(default = "default_lr_schedule")]
     pub lr_schedule: String,
 

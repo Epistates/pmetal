@@ -214,10 +214,19 @@ pub(crate) async fn run_distillation(spec: DistillSpec, ctx: RunContext) -> anyh
         checkpoint_every,
         resume,
         ref log_metrics,
+        on_policy_temperature,
+        ref lr_schedule,
+        weight_decay,
+        max_grad_norm,
+        gradient_accumulation_steps,
+        dora,
+        rslora,
         ..
     } = spec;
     let optimizer: pmetal_core::OptimizerType =
         spec.optimizer.parse().map_err(anyhow::Error::msg)?;
+    let lr_scheduler: pmetal_core::LrSchedulerType =
+        lr_schedule.parse().map_err(anyhow::Error::msg)?;
     let RunContext {
         emit_console_output,
         callbacks: extra_callbacks,
@@ -343,6 +352,8 @@ pub(crate) async fn run_distillation(spec: DistillSpec, ctx: RunContext) -> anyh
     let student_lora_config = LoraConfig {
         r: lora_r,
         alpha: lora_alpha,
+        use_dora: dora,
+        use_rslora: rslora,
         ..Default::default()
     };
     let mut student_model =
@@ -379,11 +390,13 @@ pub(crate) async fn run_distillation(spec: DistillSpec, ctx: RunContext) -> anyh
         training: pmetal_core::TrainingConfig {
             learning_rate: learning_rate as f64,
             optimizer,
+            lr_scheduler,
+            weight_decay,
+            max_grad_norm,
             batch_size,
             num_epochs: epochs,
             max_seq_len,
-            // One optimizer step per batch.
-            gradient_accumulation_steps: 1,
+            gradient_accumulation_steps,
             output_dir: validated_distill_output.display().to_string(),
             ..Default::default()
         },
@@ -417,7 +430,7 @@ pub(crate) async fn run_distillation(spec: DistillSpec, ctx: RunContext) -> anyh
         trainer = trainer.with_on_policy(pmetal_trainer::OnPolicyConfig {
             probability: on_policy,
             max_new_tokens: on_policy_max_tokens,
-            temperature: 1.0,
+            temperature: on_policy_temperature,
             stop_tokens: pmetal_data::inference_config::collect_all_stop_tokens(
                 &student_path,
                 &tokenizer,

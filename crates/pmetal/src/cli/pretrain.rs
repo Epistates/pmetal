@@ -43,7 +43,7 @@ pub struct PretrainArgs {
     #[arg(long = "warmup-steps", default_value = "1000")]
     pub warmup_steps: usize,
 
-    /// LR schedule (constant, linear, cosine)
+    /// LR schedule (constant, linear, cosine, cosine_with_restarts, polynomial, wsd)
     #[arg(long = "lr-schedule", default_value = "cosine")]
     pub lr_schedule: String,
 

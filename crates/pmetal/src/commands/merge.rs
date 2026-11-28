@@ -27,101 +27,170 @@ fn merge_method_names() -> Vec<&'static str> {
         .unwrap_or_default()
 }
 
-/// Merge two models using the pmetal-merge crate.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_merge_command(
-    model_a: &str,
-    model_b: &str,
-    output: &str,
-    method: &str,
-    base: Option<&str>,
-    t: f32,
-    weight_a: f32,
-    weight_b: f32,
-    density: f32,
-    dtype: &str,
-) -> anyhow::Result<()> {
+/// Merge models using the pmetal-merge crate, either from a YAML config file
+/// (`--config`) or from two CLI models (`--model-a` / `--model-b`).
+pub(crate) async fn run_merge_command(spec: pmetal_core::jobs::MergeSpec) -> anyhow::Result<()> {
     use pmetal_merge::{
         MergeConfig, MergeParameters, ModelConfig as MergeModelConfig, ParameterSetting,
-        TokenizerConfig,
+        TokenizerConfig, VocabMismatch,
     };
 
-    println!("PMetal Model Merge");
-    println!("==================");
-    println!("Model A: {model_a}");
-    println!("Model B: {model_b}");
-    println!("Method:  {method}");
-    println!("Output:  {output}");
-    println!();
+    let parse_vocab_mismatch = |v: &str| -> anyhow::Result<VocabMismatch> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "error" => Ok(VocabMismatch::Error),
+            "truncate" => Ok(VocabMismatch::Truncate),
+            "extend" => Ok(VocabMismatch::Extend),
+            other => anyhow::bail!(
+                "unknown --vocab-mismatch '{other}'; expected error, truncate, or extend"
+            ),
+        }
+    };
 
-    // Resolve HuggingFace model IDs to local paths
-    println!("Resolving model A...");
-    let path_a = pmetal_hub::resolve_model_path(model_a, None, None).await?;
-
-    println!("Resolving model B...");
-    let path_b = pmetal_hub::resolve_model_path(model_b, None, None).await?;
-
-    let base_path = if let Some(base_id) = base {
-        println!("Resolving base model...");
-        Some(
-            pmetal_hub::resolve_model_path(base_id, None, None)
-                .await?
-                .to_string_lossy()
-                .to_string(),
-        )
+    let config = if let Some(ref config_path) = spec.config {
+        println!("PMetal Model Merge (YAML config)");
+        println!("================================");
+        println!("Config: {config_path}");
+        let mut cfg = MergeConfig::from_yaml_file(config_path)
+            .map_err(|e| anyhow::anyhow!("failed to load merge config '{config_path}': {e}"))?;
+        if !spec.output.trim().is_empty() {
+            cfg.output_path = Some(std::path::PathBuf::from(&spec.output));
+        }
+        if spec.align_moe_experts {
+            cfg.align_moe_experts = true;
+        }
+        if spec.allow_mixed_dtype {
+            cfg.allow_mixed_dtype = true;
+        }
+        if spec.dry_run {
+            cfg.dry_run = true;
+        }
+        if spec.vocab_mismatch != "error" {
+            cfg.vocab_mismatch = parse_vocab_mismatch(&spec.vocab_mismatch)?;
+        }
+        // Resolve HF model IDs in flat `models` and `base_model` if they aren't local dirs.
+        for entry in &mut cfg.models {
+            if !std::path::Path::new(&entry.model).exists() {
+                let resolved = pmetal_hub::resolve_model_path(&entry.model, None, None).await?;
+                entry.model = resolved.to_string_lossy().into_owned();
+            }
+        }
+        if let Some(ref mut base_id) = cfg.base_model
+            && !std::path::Path::new(base_id.as_str()).exists()
+        {
+            let resolved = pmetal_hub::resolve_model_path(base_id, None, None).await?;
+            *base_id = resolved.to_string_lossy().into_owned();
+        }
+        if let Some(ref mut slices) = cfg.slices {
+            for slice in slices {
+                for src in &mut slice.sources {
+                    if !std::path::Path::new(&src.model).exists() {
+                        let resolved =
+                            pmetal_hub::resolve_model_path(&src.model, None, None).await?;
+                        src.model = resolved.to_string_lossy().into_owned();
+                    }
+                }
+            }
+        }
+        if let Some(ref out) = cfg.output_path {
+            println!("Output: {}", out.display());
+        }
+        println!();
+        cfg
     } else {
-        None
-    };
+        println!("PMetal Model Merge");
+        println!("==================");
+        println!("Model A: {}", spec.model_a);
+        println!("Model B: {}", spec.model_b);
+        println!("Method:  {}", spec.method);
+        println!("Output:  {}", spec.output);
+        if spec.dry_run {
+            println!("Mode:    dry-run (validation only)");
+        }
+        println!();
 
-    let merge_method = parse_method(method)?;
+        println!("Resolving model A...");
+        let path_a = pmetal_hub::resolve_model_path(&spec.model_a, None, None).await?;
 
-    let config = MergeConfig {
-        merge_method,
-        models: vec![
-            MergeModelConfig {
-                model: path_a.to_string_lossy().to_string(),
-                parameters: MergeParameters {
-                    weight: Some(ParameterSetting::Scalar(weight_a)),
-                    density: Some(ParameterSetting::Scalar(density)),
-                    t: Some(ParameterSetting::Scalar(t)),
-                    ..Default::default()
+        println!("Resolving model B...");
+        let path_b = pmetal_hub::resolve_model_path(&spec.model_b, None, None).await?;
+
+        let base_path = if let Some(ref base_id) = spec.base {
+            println!("Resolving base model...");
+            Some(
+                pmetal_hub::resolve_model_path(base_id, None, None)
+                    .await?
+                    .to_string_lossy()
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+
+        let merge_method = parse_method(&spec.method)?;
+        let global_params = MergeParameters {
+            lambda: spec.lambda_scale.map(ParameterSetting::Scalar),
+            epsilon: spec.epsilon,
+            gamma: spec.gamma,
+            tall_lambda: spec.tall_lambda,
+            min_tasks: spec.min_tasks,
+            seed: spec.seed,
+            ..Default::default()
+        };
+
+        MergeConfig {
+            merge_method,
+            models: vec![
+                MergeModelConfig {
+                    model: path_a.to_string_lossy().to_string(),
+                    parameters: MergeParameters {
+                        weight: Some(ParameterSetting::Scalar(spec.weight_a)),
+                        density: Some(ParameterSetting::Scalar(spec.density)),
+                        t: Some(ParameterSetting::Scalar(spec.t)),
+                        ..Default::default()
+                    },
                 },
-            },
-            MergeModelConfig {
-                model: path_b.to_string_lossy().to_string(),
-                parameters: MergeParameters {
-                    weight: Some(ParameterSetting::Scalar(weight_b)),
-                    density: Some(ParameterSetting::Scalar(density)),
-                    t: Some(ParameterSetting::Scalar(1.0 - t)),
-                    ..Default::default()
+                MergeModelConfig {
+                    model: path_b.to_string_lossy().to_string(),
+                    parameters: MergeParameters {
+                        weight: Some(ParameterSetting::Scalar(spec.weight_b)),
+                        density: Some(ParameterSetting::Scalar(spec.density)),
+                        t: Some(ParameterSetting::Scalar(1.0 - spec.t)),
+                        ..Default::default()
+                    },
                 },
-            },
-        ],
-        base_model: base_path,
-        output_path: Some(std::path::PathBuf::from(output)),
-        dtype: dtype.to_string(),
-        parameters: MergeParameters::default(),
-        tokenizer: Some(TokenizerConfig {
-            source: "first".to_string(),
-        }),
-        slices: None,
-        allow_mixed_dtype: false,
-        sanity: pmetal_merge::SanityLevel::default(),
-        dry_run: false,
-        ..Default::default()
+            ],
+            base_model: base_path,
+            output_path: Some(std::path::PathBuf::from(&spec.output)),
+            dtype: spec.dtype.clone(),
+            parameters: global_params,
+            tokenizer: Some(TokenizerConfig {
+                source: "first".to_string(),
+            }),
+            slices: None,
+            allow_mixed_dtype: spec.allow_mixed_dtype,
+            sanity: pmetal_merge::SanityLevel::default(),
+            dry_run: spec.dry_run,
+            align_moe_experts: spec.align_moe_experts,
+            vocab_mismatch: parse_vocab_mismatch(&spec.vocab_mismatch)?,
+            ..Default::default()
+        }
     };
 
     println!("Running merge...");
     let result_path =
         pmetal_merge::run_merge(&config).map_err(|e| anyhow::anyhow!("Merge failed: {}", e))?;
 
-    println!("\nMerge complete!");
-    println!("Output: {}", result_path.display());
-    println!("\nNext steps:");
-    println!(
-        "  pmetal infer -m {} -p \"Your prompt\"",
-        result_path.display()
-    );
+    if config.dry_run {
+        println!("\nDry-run passed! No tensors were written.");
+    } else {
+        println!("\nMerge complete!");
+        println!("Output: {}", result_path.display());
+        println!("\nNext steps:");
+        println!(
+            "  pmetal infer -m {} -p \"Your prompt\"",
+            result_path.display()
+        );
+    }
     Ok(())
 }
 

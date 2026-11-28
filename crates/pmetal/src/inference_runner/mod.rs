@@ -156,6 +156,10 @@ pub struct InferenceRunnerConfig {
     /// additive correction to attention scores. Only active for bits <= 3,
     /// uniform (non-mixed-bit) KV cache.
     pub kv_qjl: bool,
+    /// Tokens per prefill chunk (smaller uses less peak memory; default 2048).
+    pub prefill_step_size: usize,
+    /// Additional stop token IDs beyond those discovered from the model/template.
+    pub extra_stop_tokens: Vec<u32>,
 }
 
 impl Default for InferenceRunnerConfig {
@@ -198,6 +202,8 @@ impl Default for InferenceRunnerConfig {
             kv_qjl: false,
             mode: pmetal_data::inference_config::SamplingMode::Auto,
             detect_repetition: false,
+            prefill_step_size: 2048,
+            extra_stop_tokens: Vec::new(),
         }
     }
 }
@@ -279,6 +285,16 @@ impl InferenceRunnerConfig {
             kv_qjl: spec.kv_qjl,
             mode: spec.mode.parse()?,
             detect_repetition: spec.detect_repetition,
+            prefill_step_size: spec.prefill_step_size,
+            extra_stop_tokens: spec
+                .stop_token
+                .iter()
+                .map(|s| {
+                    s.trim()
+                        .parse::<u32>()
+                        .map_err(|_| format!("stop_token: `{s}` is not a valid token ID"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
         })
     }
 }
@@ -654,16 +670,23 @@ impl InferenceRunner {
         let presence_penalty = config.presence_penalty.unwrap_or(defaults.presence_penalty);
 
         // 7. Collect stop tokens from all sources
-        let stop_tokens = pmetal_data::inference_config::collect_all_stop_tokens(
+        let mut stop_tokens = pmetal_data::inference_config::collect_all_stop_tokens(
             model_path,
             &tokenizer,
             template_type,
         );
+        for &tok in &config.extra_stop_tokens {
+            if !stop_tokens.contains(&tok) {
+                stop_tokens.push(tok);
+            }
+        }
         tracing::info!(count = stop_tokens.len(), "Stop tokens collected");
 
         // 8. Build GenerationConfig
         let gen_config = if temperature < 1e-6 {
-            GenerationConfig::greedy(max_tokens).with_stop_tokens(stop_tokens)
+            GenerationConfig::greedy(max_tokens)
+                .with_stop_tokens(stop_tokens)
+                .with_prefill_step_size(config.prefill_step_size)
         } else {
             let mut gc = GenerationConfig::sampling(max_tokens, temperature)
                 .with_top_k(top_k)
@@ -672,7 +695,8 @@ impl InferenceRunner {
                 .with_repetition_penalty(repetition_penalty)
                 .with_frequency_penalty(frequency_penalty)
                 .with_presence_penalty(presence_penalty)
-                .with_stop_tokens(stop_tokens);
+                .with_stop_tokens(stop_tokens)
+                .with_prefill_step_size(config.prefill_step_size);
             if let Some(s) = config.seed {
                 gc = gc.with_seed(s);
             }

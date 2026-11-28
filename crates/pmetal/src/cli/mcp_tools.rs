@@ -68,6 +68,11 @@ pub(super) fn sample_mcp_args(
         "start_serve" => {
             args.insert("model".to_string(), json!("owner/name"));
         }
+        "merge_models" => {
+            args.insert("model_a".to_string(), json!("owner/a"));
+            args.insert("model_b".to_string(), json!("owner/b"));
+            args.insert("output".to_string(), json!("owner/out"));
+        }
         _ => {}
     }
     args

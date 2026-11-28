@@ -183,6 +183,46 @@ pub struct GrpoArgs {
     /// Write per-step metrics as JSONL to this file (a relative path is relative to --output).
     #[arg(long = "log-metrics")]
     pub log_metrics: Option<String>,
+
+    /// Sampling temperature for rollout completions (must be > 0).
+    #[arg(long = "temperature", default_value_t = 1.0)]
+    pub temperature: f64,
+
+    /// Nucleus sampling threshold for rollouts (1.0 = full distribution).
+    #[arg(long = "top-p", default_value_t = 1.0)]
+    pub top_p: f64,
+
+    /// Top-k sampling for rollouts (0 disables).
+    #[arg(long = "top-k", default_value_t = 0)]
+    pub top_k: usize,
+
+    /// Per-token KL penalty estimator (k2 or k3).
+    #[arg(long = "kl-estimator", default_value = "k2", value_parser = ["k2", "k3"])]
+    pub kl_estimator: String,
+
+    /// Override lower PPO clip epsilon.
+    #[arg(long = "epsilon-low")]
+    pub epsilon_low: Option<f64>,
+
+    /// Override upper PPO clip epsilon.
+    #[arg(long = "epsilon-high")]
+    pub epsilon_high: Option<f64>,
+
+    /// Learning rate schedule.
+    #[arg(long = "lr-schedule", default_value_t = pmetal_core::LrSchedulerType::Cosine)]
+    pub lr_schedule: pmetal_core::LrSchedulerType,
+
+    /// Weight decay coefficient.
+    #[arg(long = "weight-decay", default_value_t = 0.01)]
+    pub weight_decay: f64,
+
+    /// Maximum gradient norm for clipping (0 disables).
+    #[arg(long = "max-grad-norm", default_value_t = 1.0)]
+    pub max_grad_norm: f64,
+
+    /// Gradient accumulation steps.
+    #[arg(long = "gradient-accumulation-steps", default_value_t = 1)]
+    pub gradient_accumulation_steps: usize,
 }
 
 impl From<GrpoArgs> for GrpoSpec {
@@ -226,6 +266,16 @@ impl From<GrpoArgs> for GrpoSpec {
             response_column: a.response_column,
             log_metrics: a.log_metrics,
             resume: a.resume,
+            temperature: a.temperature,
+            top_p: a.top_p,
+            top_k: a.top_k,
+            kl_estimator: a.kl_estimator,
+            epsilon_low: a.epsilon_low,
+            epsilon_high: a.epsilon_high,
+            lr_schedule: a.lr_schedule.to_string(),
+            weight_decay: a.weight_decay,
+            max_grad_norm: a.max_grad_norm,
+            gradient_accumulation_steps: a.gradient_accumulation_steps,
         }
     }
 }

@@ -150,6 +150,7 @@ fn leaving_a_parameter_out_gives_the_specs_default() {
         let needed_by_rules: &[&str] = match tool.name() {
             "eval_perplexity" => &["dataset"],
             "start_serve" => &["model"],
+            "merge_models" => &["model_a", "model_b", "output"],
             _ => &[],
         };
         for name in needed_by_rules {

@@ -682,31 +682,11 @@ async fn tokio_main(
 
         #[cfg(feature = "merge")]
         Commands::Merge(args) => {
-            let crate::cli::merge::MergeArgs {
-                model_a,
-                model_b,
-                output,
-                method,
-                base,
-                t,
-                weight_a,
-                weight_b,
-                density,
-                dtype,
-            } = args;
-            commands::merge::run_merge_command(
-                &model_a,
-                &model_b,
-                &output,
-                &method,
-                base.as_deref(),
-                t,
-                weight_a,
-                weight_b,
-                density,
-                &dtype,
-            )
-            .await?;
+            use pmetal_core::jobs::MergeSpec;
+            let mut spec = MergeSpec::from(args);
+            spec.normalize()
+                .map_err(|errors| commands::invalid_spec::<MergeSpec>(&errors))?;
+            commands::merge::run_merge_command(spec).await?;
         }
 
         #[cfg(all(feature = "lora", feature = "trainer"))]

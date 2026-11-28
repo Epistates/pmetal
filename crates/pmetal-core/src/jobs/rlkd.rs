@@ -206,6 +206,94 @@ pub struct RlkdSpec {
     )]
     #[serde(default)]
     pub log_metrics: Option<String>,
+
+    #[job(
+        label = "Reverse KL",
+        group = "Distillation",
+        argv = "--reverse-kl",
+        flag,
+        default_bool = false,
+        help = "Use mode-seeking reverse KL(policy || teacher) instead of forward KL(teacher || policy)"
+    )]
+    #[serde(default)]
+    pub reverse_kl: bool,
+
+    #[job(
+        label = "Optimizer",
+        group = "Optimization",
+        argv = "--optimizer",
+        kind = "enum",
+        enum_options = ["adamw", "sgd", "lion", "adafactor", "muon", "adamw_schedule_free", "adamw_8bit"],
+        default = "adamw"
+    )]
+    #[serde(default = "super::default_optimizer")]
+    pub optimizer: String,
+
+    #[job(
+        label = "LR Schedule",
+        group = "Optimization",
+        argv = "--lr-schedule",
+        kind = "enum",
+        enum_options = ["constant", "linear", "cosine", "cosine_with_restarts", "polynomial", "wsd"],
+        default = "cosine"
+    )]
+    #[serde(default = "default_lr_schedule")]
+    pub lr_schedule: String,
+
+    #[job(
+        label = "DAPO",
+        group = "GRPO",
+        argv = "--dapo",
+        flag,
+        default_bool = false,
+        help = "Enable the DAPO recipe (clip-higher, dynamic sampling, overlong penalty)"
+    )]
+    #[serde(default)]
+    pub dapo: bool,
+
+    #[job(
+        label = "Loss Type",
+        group = "GRPO",
+        argv = "--loss-type",
+        kind = "enum",
+        enum_options = ["dapo", "grpo", "dr_grpo", "gspo"],
+        default = "dapo"
+    )]
+    #[serde(default = "default_loss_type")]
+    pub loss_type: String,
+
+    #[job(
+        label = "Updates per Batch",
+        group = "GRPO",
+        argv = "--num-iterations",
+        min = 1,
+        max = 64,
+        default_int = 1
+    )]
+    #[serde(default = "default_num_iterations")]
+    pub num_iterations: usize,
+
+    #[job(
+        label = "Weight Decay",
+        group = "Optimization",
+        argv = "--weight-decay",
+        min = 0.0,
+        max = 1.0,
+        default_float = 0.01
+    )]
+    #[serde(default = "default_weight_decay")]
+    pub weight_decay: f64,
+
+    #[job(
+        label = "Max Grad Norm",
+        group = "Optimization",
+        argv = "--max-grad-norm",
+        min = 0.0,
+        max = 1000.0,
+        default_float = 1.0
+    )]
+    #[serde(default = "default_max_grad_norm")]
+    pub max_grad_norm: f64,
 }
 
 impl Default for RlkdSpec {
@@ -232,6 +320,14 @@ impl Default for RlkdSpec {
             prompt_column: None,
             response_column: None,
             log_metrics: None,
+            reverse_kl: false,
+            optimizer: super::default_optimizer(),
+            lr_schedule: default_lr_schedule(),
+            dapo: false,
+            loss_type: default_loss_type(),
+            num_iterations: default_num_iterations(),
+            weight_decay: default_weight_decay(),
+            max_grad_norm: default_max_grad_norm(),
         }
     }
 }
@@ -272,6 +368,21 @@ fn default_max_seq_len() -> usize {
 }
 fn default_max_completion() -> usize {
     512
+}
+fn default_lr_schedule() -> String {
+    "cosine".to_string()
+}
+fn default_loss_type() -> String {
+    "dapo".to_string()
+}
+fn default_num_iterations() -> usize {
+    1
+}
+fn default_weight_decay() -> f64 {
+    0.01
+}
+fn default_max_grad_norm() -> f64 {
+    1.0
 }
 
 #[cfg(test)]

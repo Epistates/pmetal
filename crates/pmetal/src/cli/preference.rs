@@ -111,6 +111,22 @@ pub struct PreferenceArgs {
     /// Write per-step metrics as JSONL to this file (a relative path is relative to --output).
     #[arg(long = "log-metrics")]
     pub log_metrics: Option<String>,
+
+    /// Learning rate schedule.
+    #[arg(long = "lr-schedule", default_value_t = pmetal_core::LrSchedulerType::Cosine)]
+    pub lr_schedule: pmetal_core::LrSchedulerType,
+
+    /// Weight-decomposed low-rank adaptation (DoRA).
+    #[arg(long = "dora")]
+    pub dora: bool,
+
+    /// Rank-stabilized LoRA scaling (alpha / sqrt(r)).
+    #[arg(long = "rslora")]
+    pub rslora: bool,
+
+    /// Dropout applied to the LoRA branch during training.
+    #[arg(long = "lora-dropout", default_value_t = 0.0)]
+    pub lora_dropout: f32,
 }
 
 impl From<PreferenceArgs> for PreferenceSpec {
@@ -143,6 +159,10 @@ impl From<PreferenceArgs> for PreferenceSpec {
             max_length: a.max_length,
             seed: a.seed,
             log_metrics: a.log_metrics,
+            lr_schedule: a.lr_schedule.to_string(),
+            dora: a.dora,
+            rslora: a.rslora,
+            lora_dropout: a.lora_dropout,
         }
     }
 }

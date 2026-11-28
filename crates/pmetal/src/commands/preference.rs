@@ -52,6 +52,10 @@ fn training_config(spec: &PreferenceSpec) -> anyhow::Result<TrainingConfig> {
         weight_decay: spec.weight_decay,
         optimizer: pmetal_core::jobs::parse_optimizer(&spec.optimizer)
             .map_err(|e| anyhow::anyhow!(e))?,
+        lr_scheduler: spec
+            .lr_schedule
+            .parse()
+            .map_err(|e: String| anyhow::anyhow!(e))?,
         max_grad_norm: spec.max_grad_norm,
         seed: spec.seed,
         logging_steps: 1,
@@ -120,7 +124,9 @@ pub(crate) async fn run_preference(spec: PreferenceSpec, ctx: RunContext) -> any
     let lora_config = LoraConfig {
         r: spec.lora_r,
         alpha: spec.lora_alpha,
-        dropout: 0.0,
+        dropout: spec.lora_dropout,
+        use_dora: spec.dora,
+        use_rslora: spec.rslora,
         ..Default::default()
     };
     let training = training_config(&spec)?;

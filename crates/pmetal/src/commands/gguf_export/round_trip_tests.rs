@@ -201,6 +201,7 @@ async fn export(dir: &Path, method: crate::cli::quantize::QuantizeMethod) -> Dyn
         false,
         None,
         0.01,
+        crate::commands::quantize::DynamicOptions::default(),
     )
     .await
     .expect("export");

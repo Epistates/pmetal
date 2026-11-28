@@ -59,6 +59,14 @@ pub struct TrainArgs {
     #[arg(long = "lora-targets", value_delimiter = ',')]
     pub lora_targets: Vec<String>,
 
+    /// How LoRA A/B weights are initialized (standard, pissa, olora, loftq).
+    #[arg(long = "lora-init", default_value = "standard", value_parser = ["standard", "pissa", "olora", "loftq"])]
+    pub lora_init: String,
+
+    /// LoRA+ learning-rate multiplier for B matrices relative to A matrices (e.g. 16.0).
+    #[arg(long = "loraplus-lr-ratio")]
+    pub loraplus_lr_ratio: Option<f32>,
+
     /// Learning rate. Recommended: 2e-4 for most tasks.
     #[arg(long = "learning-rate", default_value_t = defaults::LEARNING_RATE)]
     pub learning_rate: f64,
@@ -236,6 +244,18 @@ pub struct TrainArgs {
     /// Gradient compression strategy for distributed training.
     #[arg(long = "compression-strategy", default_value_t = pmetal_core::DistributedCompression::None)]
     pub compression_strategy: pmetal_core::DistributedCompression,
+
+    /// Port used for ring gradient synchronization.
+    #[arg(long = "gradient-port", default_value_t = 52416)]
+    pub gradient_port: u16,
+
+    /// Fraction of gradient elements kept per step under topk compression.
+    #[arg(long = "topk-ratio", default_value_t = 0.01)]
+    pub topk_ratio: f32,
+
+    /// Disable residual error feedback accumulation for lossy gradient compression.
+    #[arg(long = "no-error-feedback")]
+    pub no_error_feedback: bool,
 }
 
 impl From<TrainArgs> for TrainSpec {
@@ -279,6 +299,8 @@ impl From<TrainArgs> for TrainSpec {
             rslora: a.rslora,
             lora_dropout: a.lora_dropout,
             lora_targets: a.lora_targets,
+            lora_init: a.lora_init,
+            loraplus_lr_ratio: a.loraplus_lr_ratio,
             quantization: a.quantization.map(value_enum_string),
             quant_block_size: a.quant_block_size,
             double_quant: a.double_quant,
@@ -298,6 +320,9 @@ impl From<TrainArgs> for TrainSpec {
             distributed_peers: DatasetColumnArgs::text_columns_csv(a.distributed_peers),
             distributed_auto: a.distributed_auto,
             compression_strategy: a.compression_strategy.to_string(),
+            gradient_port: a.gradient_port,
+            topk_ratio: a.topk_ratio,
+            no_error_feedback: a.no_error_feedback,
             config_path: a.config,
             resume: a.resume,
             log_metrics: a.log_metrics,

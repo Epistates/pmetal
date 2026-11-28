@@ -15,11 +15,21 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub struct MergeSpec {
     #[job(
+        label = "Config YAML",
+        group = "Models",
+        argv = "--config",
+        kind = "path",
+        help = "Optional YAML MergeConfig file (unlocks 3+ models, frankenmerge slices, and layer-gradient parameters)"
+    )]
+    #[serde(default)]
+    pub config: Option<String>,
+
+    #[job(
         label = "Model A",
         group = "Models",
         argv = "--model-a",
         kind = "model_picker",
-        required
+        help = "First model (required unless --config is given)"
     )]
     #[serde(default)]
     pub model_a: String,
@@ -29,7 +39,7 @@ pub struct MergeSpec {
         group = "Models",
         argv = "--model-b",
         kind = "model_picker",
-        required
+        help = "Second model (required unless --config is given)"
     )]
     #[serde(default)]
     pub model_b: String,
@@ -39,7 +49,7 @@ pub struct MergeSpec {
         group = "Output",
         argv = "--output",
         kind = "path",
-        required
+        help = "Output directory for the merged model (required unless --config sets output_path)"
     )]
     #[serde(default)]
     pub output: String,
@@ -107,6 +117,115 @@ pub struct MergeSpec {
     #[serde(default = "default_density")]
     pub density: f32,
 
+    #[job(
+        label = "Task Vector λ",
+        group = "Advanced",
+        argv = "--lambda",
+        min = 0.0,
+        max = 10.0,
+        help = "Global scaling factor for task vectors (TIES, DARE, Task Arithmetic)"
+    )]
+    #[serde(default)]
+    pub lambda_scale: Option<f32>,
+
+    #[job(
+        label = "DELLA ε",
+        group = "Advanced",
+        argv = "--epsilon",
+        min = 0.0,
+        max = 1.0,
+        help = "Adaptive density half-width for DELLA merging"
+    )]
+    #[serde(default)]
+    pub epsilon: Option<f32>,
+
+    #[job(
+        label = "Breadcrumbs γ",
+        group = "Advanced",
+        argv = "--gamma",
+        min = 0.0,
+        max = 1.0,
+        help = "Outlier removal fraction for Model Breadcrumbs"
+    )]
+    #[serde(default)]
+    pub gamma: Option<f32>,
+
+    #[job(
+        label = "Consensus TALL λ",
+        group = "Advanced",
+        argv = "--tall-lambda",
+        min = 0.0,
+        max = 10.0,
+        help = "TALL-mask threshold for consensus merging (default 0.4)"
+    )]
+    #[serde(default)]
+    pub tall_lambda: Option<f32>,
+
+    #[job(
+        label = "Consensus Min Tasks",
+        group = "Advanced",
+        argv = "--min-tasks",
+        min = 1,
+        max = 64,
+        help = "Minimum tasks claiming a coordinate for consensus merging (default 2)"
+    )]
+    #[serde(default)]
+    pub min_tasks: Option<u32>,
+
+    #[job(
+        label = "Seed",
+        group = "Advanced",
+        argv = "--seed",
+        help = "Seed for stochastic DARE / DELLA sparsification masks"
+    )]
+    #[serde(default)]
+    pub seed: Option<u64>,
+
+    #[job(
+        label = "Align MoE Experts",
+        group = "Advanced",
+        argv = "--align-moe-experts",
+        flag,
+        default_bool = false,
+        help = "Align MoE expert permutations via Hungarian matching before merging"
+    )]
+    #[serde(default)]
+    pub align_moe_experts: bool,
+
+    #[job(
+        label = "Vocab Mismatch",
+        group = "Advanced",
+        argv = "--vocab-mismatch",
+        kind = "enum",
+        enum_options = ["error", "truncate", "extend"],
+        default = "error",
+        help = "How to handle mismatched embedding/lm_head vocabulary row counts"
+    )]
+    #[serde(default = "default_vocab_mismatch")]
+    pub vocab_mismatch: String,
+
+    #[job(
+        label = "Allow Mixed Dtype",
+        group = "Advanced",
+        argv = "--allow-mixed-dtype",
+        flag,
+        default_bool = false,
+        help = "Upcast mismatched source dtypes to f32 instead of failing"
+    )]
+    #[serde(default)]
+    pub allow_mixed_dtype: bool,
+
+    #[job(
+        label = "Dry Run",
+        group = "Output",
+        argv = "--dry-run",
+        flag,
+        default_bool = false,
+        help = "Validate shapes, dtypes, and sanity checks without writing output tensors"
+    )]
+    #[serde(default)]
+    pub dry_run: bool,
+
     #[job(label = "Output Dtype", group = "Output", argv = "--dtype", kind = "enum",
           enum_options = ["float32", "float16", "bfloat16"], default = "bfloat16")]
     #[serde(default = "default_dtype")]
@@ -116,6 +235,7 @@ pub struct MergeSpec {
 impl Default for MergeSpec {
     fn default() -> Self {
         Self {
+            config: None,
             model_a: String::new(),
             model_b: String::new(),
             output: String::new(),
@@ -125,6 +245,16 @@ impl Default for MergeSpec {
             weight_a: default_weight(),
             weight_b: default_weight(),
             density: default_density(),
+            lambda_scale: None,
+            epsilon: None,
+            gamma: None,
+            tall_lambda: None,
+            min_tasks: None,
+            seed: None,
+            align_moe_experts: false,
+            vocab_mismatch: default_vocab_mismatch(),
+            allow_mixed_dtype: false,
+            dry_run: false,
             dtype: default_dtype(),
         }
     }
@@ -136,16 +266,40 @@ pub const METHODS_WITHOUT_BASE: &[&str] = &["linear", "slerp", "multislerp", "pa
 
 impl MergeSpec {
     pub fn normalize(&mut self) -> Result<(), Vec<FieldError>> {
+        if self.config.as_deref().is_some_and(|c| c.trim().is_empty()) {
+            self.config = None;
+        }
         let mut errs = self.validate_descriptors();
-        let has_base = self.base.as_deref().is_some_and(|b| !b.trim().is_empty());
-        if errs.is_empty() && !has_base && !METHODS_WITHOUT_BASE.contains(&self.method.as_str()) {
-            errs.push(FieldError::new(
-                "base",
-                format!(
-                    "{} merges what each model changed from a base model: give the model both were trained from",
-                    self.method
-                ),
-            ));
+        if self.config.is_none() {
+            if self.model_a.trim().is_empty() {
+                errs.push(FieldError::new(
+                    "model_a",
+                    "required unless --config is given",
+                ));
+            }
+            if self.model_b.trim().is_empty() {
+                errs.push(FieldError::new(
+                    "model_b",
+                    "required unless --config is given",
+                ));
+            }
+            if self.output.trim().is_empty() {
+                errs.push(FieldError::new(
+                    "output",
+                    "required unless --config sets output_path",
+                ));
+            }
+            let has_base = self.base.as_deref().is_some_and(|b| !b.trim().is_empty());
+            if errs.is_empty() && !has_base && !METHODS_WITHOUT_BASE.contains(&self.method.as_str())
+            {
+                errs.push(FieldError::new(
+                    "base",
+                    format!(
+                        "{} merges what each model changed from a base model: give the model both were trained from",
+                        self.method
+                    ),
+                ));
+            }
         }
         if errs.is_empty() { Ok(()) } else { Err(errs) }
     }
@@ -162,6 +316,9 @@ fn default_weight() -> f32 {
 }
 fn default_density() -> f32 {
     0.5
+}
+fn default_vocab_mismatch() -> String {
+    "error".to_string()
 }
 fn default_dtype() -> String {
     "bfloat16".to_string()

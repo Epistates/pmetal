@@ -1115,6 +1115,32 @@ pub fn generate_cached_ane_streaming<F>(
     input_ids: &[u32],
     gen_config: &GenerationConfig,
     ane_max_context: usize,
+    on_token: F,
+) -> std::result::Result<GenerationOutput, pmetal_metal::error::MetalError>
+where
+    F: FnMut(u32) -> bool,
+{
+    generate_cached_ane_streaming_with_weights(
+        model_path,
+        draft_path,
+        input_ids,
+        gen_config,
+        ane_max_context,
+        pmetal_metal::ane::extend::WeightFormat::Int8,
+        on_token,
+    )
+}
+
+/// Like [`generate_cached_ane_streaming`], selecting the ANE weight encoding
+/// (`Fp16`, `Int8`, `Lut6`, or `Lut4`).
+#[cfg(feature = "ane")]
+pub fn generate_cached_ane_streaming_with_weights<F>(
+    model_path: &std::path::Path,
+    draft_path: Option<&std::path::Path>,
+    input_ids: &[u32],
+    gen_config: &GenerationConfig,
+    ane_max_context: usize,
+    weights: pmetal_metal::ane::extend::WeightFormat,
     mut on_token: F,
 ) -> std::result::Result<GenerationOutput, pmetal_metal::error::MetalError>
 where
@@ -1138,6 +1164,7 @@ where
         model_path: model_path.to_path_buf(),
         draft_path: draft_path.map(std::path::Path::to_path_buf),
         context,
+        weights,
         input_ids: input_ids.to_vec(),
         opts,
         sampling: gen_config.clone(),

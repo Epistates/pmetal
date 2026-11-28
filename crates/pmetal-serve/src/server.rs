@@ -47,6 +47,10 @@ pub struct ServeConfig {
     pub request_timeout: Option<Duration>,
     /// The most choices (`n`) a request may ask for.
     pub max_choices: usize,
+    /// Maximum number of LoRA adapters that may be loaded simultaneously.
+    pub max_adapters: usize,
+    /// Named LoRA adapters `(name, path)` to pre-load and register at startup.
+    pub startup_adapters: Vec<(String, std::path::PathBuf)>,
     /// Optional disaggregated prefill/decode role for multi-Mac serving.
     #[cfg(feature = "distributed")]
     pub disaggregated: crate::cluster::DisaggregatedServeRole,
@@ -66,6 +70,8 @@ impl Default for ServeConfig {
             max_body_bytes: MAX_REQUEST_BODY_BYTES,
             request_timeout: Some(Duration::from_secs(30 * 60)),
             max_choices: 16,
+            max_adapters: crate::adapters::MAX_LOADED_ADAPTERS,
+            startup_adapters: Vec::new(),
             #[cfg(feature = "distributed")]
             disaggregated: crate::cluster::DisaggregatedServeRole::Standalone,
         }
@@ -103,6 +109,13 @@ pub fn build_router_with(engine: InferenceEngine, config: &ServeConfig) -> Route
 /// Build the axum router for the models in `models`, under `config`. A slot
 /// still loading answers `503` until its loader fills it.
 pub fn build_router_for(models: ServedModels, config: &ServeConfig) -> Router {
+    build_router_for_with_state(models, config).0
+}
+
+fn build_router_for_with_state(
+    models: ServedModels,
+    config: &ServeConfig,
+) -> (Router, Arc<AppState>) {
     let permits = config.max_concurrent.max(1);
     let label = models
         .llm
@@ -117,7 +130,7 @@ pub fn build_router_for(models: ServedModels, config: &ServeConfig) -> Router {
         llm: models.llm,
         speech: models.speech,
         transcription: models.transcription,
-        adapters: crate::adapters::AdapterRegistry::new(),
+        adapters: crate::adapters::AdapterRegistry::with_max_loaded(config.max_adapters),
         adapter_ops: tokio::sync::Mutex::new(()),
         #[cfg(feature = "distributed")]
         cluster: crate::cluster::ClusterState::new(config.disaggregated.clone()),
@@ -211,12 +224,13 @@ pub fn build_router_for(models: ServedModels, config: &ServeConfig) -> Router {
             axum::routing::get(crate::cluster::election_status),
         );
     // Outermost, so a request the API key refuses is counted too.
-    harden(router, config)
+    let router = harden(router, config)
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             crate::telemetry::track_http,
         ))
-        .with_state(state)
+        .with_state(Arc::clone(&state));
+    (router, state)
 }
 
 /// The layers every router of this server carries, outermost last: request
@@ -378,6 +392,39 @@ async fn shape_errors(request: Request, next: Next) -> Response {
     (parts, axum::Json(body)).into_response()
 }
 
+fn configure_engine_adapters(
+    engine: &InferenceEngine,
+    state: &AppState,
+    max_adapters: usize,
+    startup_adapters: &[(String, std::path::PathBuf)],
+) -> anyhow::Result<()> {
+    engine
+        .set_max_adapters(max_adapters)
+        .map_err(|e| anyhow::anyhow!("configuring max adapters: {e}"))?;
+    let base_model = engine.model_id().to_owned();
+    for (name, path) in startup_adapters {
+        state
+            .adapters
+            .precheck_register(name, path, &base_model)
+            .map_err(|e| anyhow::anyhow!("startup adapter '{name}': {e}"))?;
+        let meta = engine
+            .load_adapter(name, path)
+            .map_err(|e| anyhow::anyhow!("loading startup adapter '{name}': {e}"))?;
+        let info = state
+            .adapters
+            .register_loaded(name.clone(), path.clone(), base_model.clone(), meta)
+            .map_err(|e| anyhow::anyhow!("registering startup adapter '{name}': {e}"))?;
+        tracing::info!(
+            adapter = %info.name,
+            path = %info.path.display(),
+            rank = ?info.rank,
+            matched_tensors = info.matched_tensors,
+            "Pre-loaded LoRA adapter"
+        );
+    }
+    Ok(())
+}
+
 /// Start the server.
 pub async fn run_server(engine: InferenceEngine, config: ServeConfig) -> anyhow::Result<()> {
     // Opt-in continuous batching. Enabled here (before building the
@@ -395,7 +442,17 @@ pub async fn run_server(engine: InferenceEngine, config: ServeConfig) -> anyhow:
         engine.enable_continuous_batching_auto(batcher_config)?;
     }
 
-    let router = build_router_with(engine, &config);
+    let llm = ModelSlot::ready(engine.model_id().to_owned(), engine);
+    let (router, state) = build_router_for_with_state(
+        ServedModels {
+            llm: Some(llm.clone()),
+            ..ServedModels::default()
+        },
+        &config,
+    );
+    if let Ok(eng) = llm.get() {
+        configure_engine_adapters(eng, &state, config.max_adapters, &config.startup_adapters)?;
+    }
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     warn_if_exposed(&addr, &config);
 
@@ -468,7 +525,7 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
         .transcription
         .as_ref()
         .map(|l| ModelSlot::loading(l.id.clone()));
-    let router = build_router_for(
+    let (router, state) = build_router_for_with_state(
         ServedModels {
             llm: llm.clone(),
             speech: speech.clone(),
@@ -492,7 +549,20 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
         }
         _ => None,
     };
-    load_into(loads.llm, llm, "language model", failed.clone());
+    let max_adapters = config.max_adapters;
+    let startup_adapters = config.startup_adapters.clone();
+    let llm_load = loads.llm.map(|l| {
+        let state = Arc::clone(&state);
+        ModelLoad {
+            id: l.id,
+            load: Box::new(move || {
+                let engine = (l.load)()?;
+                configure_engine_adapters(&engine, &state, max_adapters, &startup_adapters)?;
+                Ok(engine)
+            }),
+        }
+    });
+    load_into(llm_load, llm, "language model", failed.clone());
     load_into(loads.speech, speech, "speech model", failed.clone());
     load_into(
         loads.transcription,

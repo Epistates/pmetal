@@ -131,10 +131,22 @@ pub async fn run_grpo_job(
         ref prompt_column,
         ref response_column,
         ref log_metrics,
+        temperature,
+        top_p,
+        top_k,
+        ref kl_estimator,
+        epsilon_low,
+        epsilon_high,
+        ref lr_schedule,
+        weight_decay,
+        max_grad_norm,
+        gradient_accumulation_steps,
         ..
     } = spec;
     let optimizer: pmetal_core::OptimizerType =
         spec.optimizer.parse().map_err(anyhow::Error::msg)?;
+    let lr_scheduler: pmetal_core::LrSchedulerType =
+        lr_schedule.parse().map_err(anyhow::Error::msg)?;
     let GrpoJobOptions {
         callbacks: extra_callbacks,
         extra_rewards,
@@ -233,6 +245,14 @@ pub async fn run_grpo_job(
     grpo_config.async_rewards = async_rewards;
     grpo_config.kv_cache_bits = kv_cache_bits;
     grpo_config.seed = Some(seed);
+    grpo_config.temperature = temperature;
+    grpo_config.top_p = top_p;
+    grpo_config.top_k = top_k;
+    grpo_config.kl_estimator = match kl_estimator.as_str() {
+        "k2" => super::KlEstimator::K2,
+        "k3" => super::KlEstimator::K3,
+        other => anyhow::bail!("unknown --kl-estimator '{other}'; expected k2 or k3"),
+    };
     // A completion ends where the model would stop: every end-of-turn and
     // end-of-text token it declares, not only the tokenizer's EOS.
     grpo_config.stop_tokens = pmetal_data::inference_config::collect_all_stop_tokens(
@@ -247,6 +267,12 @@ pub async fn run_grpo_job(
     grpo_config = grpo_config
         .with_loss_preset(loss_type)
         .map_err(|e| anyhow::anyhow!(e))?;
+    if let Some(eps_lo) = epsilon_low {
+        grpo_config.epsilon_low = eps_lo;
+    }
+    if let Some(eps_hi) = epsilon_high {
+        grpo_config.epsilon_high = eps_hi;
+    }
     grpo_config.num_iterations = num_iterations.max(1);
     if grpo_config.importance_sampling == ImportanceSampling::Sequence
         && grpo_config.num_iterations == 1
@@ -309,6 +335,10 @@ pub async fn run_grpo_job(
     let training_config = TrainingConfig {
         learning_rate,
         optimizer,
+        lr_scheduler,
+        weight_decay,
+        max_grad_norm,
+        gradient_accumulation_steps,
         batch_size: 1, // GRPO generates num_generations per prompt, so batch_size 1 is typical
         num_epochs: epochs,
         max_seq_len,

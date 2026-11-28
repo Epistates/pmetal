@@ -64,14 +64,27 @@ pub(crate) async fn run_speak(spec: SpeakSpec) -> anyhow::Result<()> {
         language: &spec.language,
         delivery: spec.instructions.as_deref(),
     };
+    let mut sampling = SpeechSampling::default().with(
+        spec.temperature,
+        spec.top_k,
+        spec.top_p,
+        spec.repetition_penalty,
+    );
+    if let Some(max_frames) = spec.max_frames {
+        sampling.max_frames = max_frames;
+    }
+    let text_input = match spec.text_input.as_deref() {
+        Some("prompt") => Some(pmetal_speech::TextInput::Prompt),
+        Some("interleaved") => Some(pmetal_speech::TextInput::Interleaved),
+        Some(other) => {
+            bail!("--text-input: unknown mode '{other}'; expected prompt or interleaved")
+        }
+        None => None,
+    };
     let options = SynthesisOptions {
         seed: spec.seed,
-        sampling: SpeechSampling::default().with(
-            spec.temperature,
-            spec.top_k,
-            spec.top_p,
-            spec.repetition_penalty,
-        ),
+        sampling,
+        text_input,
         ..SynthesisOptions::default()
     };
 

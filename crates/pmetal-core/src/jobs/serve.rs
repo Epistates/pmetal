@@ -157,6 +157,30 @@ pub struct ServeSpec {
     #[serde(default)]
     pub lora: Option<String>,
 
+    /// Hot-swap LoRA adapters to pre-register at startup, as `NAME=PATH`.
+    #[job(
+        label = "Multi-LoRA Adapters",
+        group = "Model",
+        argv = "--adapter",
+        repeat,
+        help = "Pre-register a hot-swap LoRA adapter at startup as NAME=PATH (served when model=NAME or base:NAME)"
+    )]
+    #[serde(default)]
+    pub adapter: Vec<String>,
+
+    /// Maximum number of hot-swap LoRA adapters kept loaded simultaneously.
+    #[job(
+        label = "Max Loaded Adapters",
+        group = "Model",
+        argv = "--max-adapters",
+        min = 1,
+        max = 256,
+        default_int = 32,
+        help = "Maximum hot-swap LoRA adapters kept loaded in the adapter registry"
+    )]
+    #[serde(default = "default_max_adapters")]
+    pub max_adapters: usize,
+
     #[job(
         label = "FP8 Weights",
         group = "Quantization",
@@ -175,6 +199,14 @@ pub struct ServeSpec {
     )]
     #[serde(default)]
     pub kv_quant: Option<u8>,
+
+    #[job(label = "KV K Bits", group = "Quantization", argv = "--kv-k-bits")]
+    #[serde(default)]
+    pub kv_k_bits: Option<u8>,
+
+    #[job(label = "KV V Bits", group = "Quantization", argv = "--kv-v-bits")]
+    #[serde(default)]
+    pub kv_v_bits: Option<u8>,
 
     #[job(
         label = "Disable KV Quant",
@@ -339,6 +371,103 @@ pub struct ServeSpec {
     )]
     #[serde(default)]
     pub cb_exact: bool,
+
+    #[job(
+        label = "Max Concurrent Requests",
+        group = "Server",
+        argv = "--max-concurrent",
+        min = 1,
+        max = 1024,
+        default_int = 16
+    )]
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent: usize,
+
+    #[job(
+        label = "Max Request Body (bytes)",
+        group = "Server",
+        argv = "--max-body-bytes",
+        min = 1024,
+        max = 1_073_741_824,
+        default_int = 67_108_864
+    )]
+    #[serde(default = "default_max_body_bytes")]
+    pub max_body_bytes: usize,
+
+    #[job(
+        label = "Max Choices (n)",
+        group = "Server",
+        argv = "--max-choices",
+        min = 1,
+        max = 128,
+        default_int = 16
+    )]
+    #[serde(default = "default_max_choices")]
+    pub max_choices: usize,
+
+    #[job(
+        label = "Prefix Cache Entries",
+        group = "Server",
+        argv = "--prefix-cache-entries",
+        min = 0,
+        max = 100_000,
+        help = "Maximum cached prompt prefixes (0 disables prefix caching)"
+    )]
+    #[serde(default)]
+    pub prefix_cache_entries: Option<usize>,
+
+    #[job(
+        label = "Prefix Cache (MB)",
+        group = "Server",
+        argv = "--prefix-cache-mb",
+        min = 0,
+        max = 1_048_576,
+        help = "Maximum GPU memory budget for cached prompt prefixes in MB"
+    )]
+    #[serde(default)]
+    pub prefix_cache_mb: Option<usize>,
+
+    #[job(
+        label = "Disaggregated Role",
+        group = "Cluster",
+        argv = "--pd-role",
+        kind = "enum",
+        enum_options = ["standalone", "prefill", "decode"],
+        default = "standalone",
+        help = "Disaggregated prefill/decode role for multi-Mac clusters"
+    )]
+    #[serde(default = "default_pd_role")]
+    pub pd_role: String,
+
+    #[job(
+        label = "Prefill Bind Addr",
+        group = "Cluster",
+        argv = "--prefill-bind",
+        help = "Listen address for the disaggregated KV stream server (e.g. 0.0.0.0:9090; used with --pd-role prefill)"
+    )]
+    #[serde(default)]
+    pub prefill_bind: Option<String>,
+
+    #[job(
+        label = "Prefill Peer Addr",
+        group = "Cluster",
+        argv = "--prefill-peer",
+        help = "Prefill server address to pull KV caches from (e.g. 192.168.1.10:9090; used with --pd-role decode)"
+    )]
+    #[serde(default)]
+    pub prefill_peer: Option<String>,
+
+    #[job(
+        label = "KV Wire Codec",
+        group = "Cluster",
+        argv = "--kv-codec",
+        kind = "enum",
+        enum_options = ["raw", "symmetric_int8"],
+        default = "raw",
+        help = "Wire codec for disaggregated KV transfers (raw or symmetric_int8)"
+    )]
+    #[serde(default = "default_kv_codec")]
+    pub kv_codec: String,
 }
 
 impl Default for ServeSpec {
@@ -357,8 +486,12 @@ impl Default for ServeSpec {
             max_seq_len: None,
             experts_dir: None,
             lora: None,
+            adapter: Vec::new(),
+            max_adapters: default_max_adapters(),
             fp8: false,
             kv_quant: None,
+            kv_k_bits: None,
+            kv_v_bits: None,
             no_kv_quant: false,
             kv_group_size: default_kv_group_size(),
             kv_turboquant: false,
@@ -375,6 +508,15 @@ impl Default for ServeSpec {
             cb_block_size: default_cb_block_size(),
             cb_max_blocks: 0,
             cb_exact: false,
+            max_concurrent: default_max_concurrent(),
+            max_body_bytes: default_max_body_bytes(),
+            max_choices: default_max_choices(),
+            prefix_cache_entries: None,
+            prefix_cache_mb: None,
+            pd_role: default_pd_role(),
+            prefill_bind: None,
+            prefill_peer: None,
+            kv_codec: default_kv_codec(),
         }
     }
 }
@@ -470,6 +612,37 @@ impl ServeSpec {
                 ));
             }
         }
+        if let Some(bad) = self.adapter.iter().find(|a| {
+            a.split_once('=')
+                .is_none_or(|(n, p)| n.trim().is_empty() || p.trim().is_empty())
+        }) {
+            errs.push(FieldError::new(
+                "adapter",
+                format!("`{bad}` is not NAME=PATH"),
+            ));
+        }
+        if self.pd_role == "prefill"
+            && self
+                .prefill_bind
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            errs.push(FieldError::new(
+                "prefill_bind",
+                "required when --pd-role is prefill (e.g. 0.0.0.0:9090)",
+            ));
+        }
+        if self.pd_role == "decode"
+            && self
+                .prefill_peer
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            errs.push(FieldError::new(
+                "prefill_peer",
+                "required when --pd-role is decode (e.g. 192.168.1.10:9090)",
+            ));
+        }
         if errs.is_empty() { Ok(()) } else { Err(errs) }
     }
 }
@@ -486,6 +659,24 @@ fn default_request_timeout() -> u64 {
 /// Serve keeps 256 MB of freed GPU buffers (MLX keeps as many as fit).
 fn default_cache_limit() -> u64 {
     256
+}
+fn default_max_adapters() -> usize {
+    32
+}
+fn default_max_concurrent() -> usize {
+    16
+}
+fn default_max_body_bytes() -> usize {
+    64 * 1024 * 1024
+}
+fn default_max_choices() -> usize {
+    16
+}
+fn default_pd_role() -> String {
+    "standalone".to_string()
+}
+fn default_kv_codec() -> String {
+    "raw".to_string()
 }
 fn default_kv_group_size() -> usize {
     64
