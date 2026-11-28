@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 use super::{
     Array, Buffer, Exception, FlattenedModuleParam, ModuleParamMut, ModuleParamRef,
     ModuleParameters, NestedValue, Param,
@@ -74,10 +76,15 @@ pub trait Parameter {
     fn count_params(&self) -> usize;
 }
 
-// Param<Array> — always contributes one leaf
+// Param<Array> — contributes one leaf; excluded from trainable_parameters when frozen.
 impl Parameter for Param<Array> {
     fn collect_params<'a>(&'a self, key: &str, out: &mut ModuleParamRef<'a>) {
         out.insert(std::rc::Rc::from(key), NestedValue::Value(&self.value));
+    }
+    fn collect_trainable_params<'a>(&'a self, key: &str, out: &mut ModuleParamRef<'a>) {
+        if !self.is_frozen {
+            out.insert(std::rc::Rc::from(key), NestedValue::Value(&self.value));
+        }
     }
     fn collect_params_mut<'a>(&'a mut self, key: &str, out: &mut ModuleParamMut<'a>) {
         out.insert(std::rc::Rc::from(key), NestedValue::Value(&mut self.value));
@@ -110,10 +117,17 @@ impl VisitLinears for Buffer {
     }
 }
 
-// Param<Option<Array>> — contributes one leaf only when Some
+// Param<Option<Array>> — contributes one leaf only when Some; excluded from trainable when frozen.
 impl Parameter for Param<Option<Array>> {
     fn collect_params<'a>(&'a self, key: &str, out: &mut ModuleParamRef<'a>) {
         if let Some(ref arr) = self.value {
+            out.insert(std::rc::Rc::from(key), NestedValue::Value(arr));
+        }
+    }
+    fn collect_trainable_params<'a>(&'a self, key: &str, out: &mut ModuleParamRef<'a>) {
+        if !self.is_frozen
+            && let Some(ref arr) = self.value
+        {
             out.insert(std::rc::Rc::from(key), NestedValue::Value(arr));
         }
     }

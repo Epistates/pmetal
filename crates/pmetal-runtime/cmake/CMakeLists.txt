@@ -15,17 +15,19 @@ set(MLX_BUILD_EXAMPLES OFF)
 set(MLX_BUILD_BENCHMARKS OFF)
 set(MLX_BUILD_PYTHON_BINDINGS OFF)
 
-# Pinned to the commit of the v0.32.4 release (2026-10-14). It carries the
-# fused Metal SDPA backward (#4563), the expert-offset gather_qmm rework
-# (#4572), f32 split-K qmm accumulation (#4641), the M1/M2 SDPA threadgroup
-# fix (#4643), the macOS 27 build fix for the gated-delta VJP kernels (#4594)
-# and the Metal fence deadlock fix (#4689). A commit, not the tag, so the pin
-# cannot move. `just deps-check` reports how far this is behind main and the
-# latest tag. build.rs's BUNDLED_MLX_GIT_TAG must name the same commit.
+# Pinned to the commit of the v0.32.5 release (2026-11). Carries staged
+# `affine_qmm_t_nax` split-K (#4682), fast FP4-to-half `fp_qmm_t` (#4709),
+# `qmv_mma`/`qmv_nax` for 6-16 rows (#4712), `sdpa_split` mid-row kernels for
+# speculative decoding (#4723), M1/M2 head_dim 256/512 SDPA fixes (#4708/#4719),
+# distributed ring data-race fix (#4737), `gated_delta_update` f32 `g`/`beta`
+# (#4760), softmax/rms_norm grid truncation fix (#4717), and strided_scan OOB
+# fix (#4430). A commit, not the tag, so the pin cannot move. `just deps-check`
+# reports how far this is behind main and the latest tag. build.rs's
+# BUNDLED_MLX_GIT_TAG must name the same commit.
 FetchContent_Declare(
   mlx
   GIT_REPOSITORY "https://github.com/ml-explore/mlx.git"
-  GIT_TAG 36969c094354086e15d2a327a9c50feb20b9cf11)
+  GIT_TAG cfc675e9e59cb6ee29a647cf8fe87ef844eff879)
 FetchContent_MakeAvailable(mlx)
 
 # ── Expose include dir and libmlx.a for the cc::Build step ──

@@ -163,6 +163,11 @@ void mlx_inline_gdn_metal_state_update(
         int Hv = v_ref.shape(2);
         int Dv = v_ref.shape(3);
 
+        if (T <= 0 || B <= 0 || Hk <= 0 || Hv <= 0 || Dv <= 0 || (Hv % Hk) != 0) {
+            throw std::invalid_argument(
+                "invalid GDN geometry: require B,T,Hk,Hv,Dv > 0 and Hv % Hk == 0");
+        }
+
         bool use_metal = (Dk % 32 == 0) && (Dk <= 256) && (Dk > 0) && (g_ref.ndim() == 3);
 
         if (use_metal) {
@@ -238,6 +243,11 @@ void mlx_inline_gdn_metal_step(
         int Hv = v_ref.shape(2);
         int Dv = v_ref.shape(3);
 
+        if (T <= 0 || B <= 0 || Hk <= 0 || Hv <= 0 || Dv <= 0 || (Hv % Hk) != 0) {
+            throw std::invalid_argument(
+                "invalid GDN geometry: require B,T,Hk,Hv,Dv > 0 and Hv % Hk == 0");
+        }
+
         bool use_metal = (Dk % 32 == 0) && (Dk <= 256) && (Dk > 0) && (g_ref.ndim() == 3);
 
         if (use_metal) {
@@ -290,12 +300,10 @@ void mlx_inline_gdn_metal_step(
         pmetal_runtime_clear_error_internal();
     } catch (const std::exception& e) {
         pmetal_runtime_set_last_error("gdn_metal_step", e.what());
-        bridge_placeholder(dst_y);
-        bridge_placeholder(dst_state);
+        bridge_placeholders(dst_y, dst_state);
     } catch (...) {
         pmetal_runtime_set_last_error("gdn_metal_step", "unknown C++ exception");
-        bridge_placeholder(dst_y);
-        bridge_placeholder(dst_state);
+        bridge_placeholders(dst_y, dst_state);
     }
 }
 

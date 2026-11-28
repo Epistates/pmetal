@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Safetensors I/O and the global MLX random-seed setter.
 //!
 //! [`try_load_safetensors_shard`] parses a `.safetensors` file once and returns

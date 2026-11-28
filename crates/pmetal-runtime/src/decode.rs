@@ -208,7 +208,7 @@ impl SamplingParams {
 /// distribution [`DecodeSampler::log_probs`] reports.
 pub fn filtered_log_probs(logits_2d: &InlineArray, params: &SamplingParams) -> InlineArray {
     let mut scores = logits_2d.as_dtype(crate::compat::Dtype::Float32.as_i32());
-    if params.temperature > 0.0 && params.temperature != 1.0 {
+    if params.temperature.is_finite() && params.temperature > 0.0 && params.temperature != 1.0 {
         scores = scores.multiply(&InlineArray::from_f32(1.0 / params.temperature));
     }
     let mut log_probs = scores.subtract(&scores.logsumexp(-1, true));
@@ -256,6 +256,9 @@ pub fn filtered_log_probs(logits_2d: &InlineArray, params: &SamplingParams) -> I
 /// (CTRL, Keskar et al., arXiv 1909.05858; transformers'
 /// `RepetitionPenaltyLogitsProcessor`).
 pub fn repetition_penalized(logits: &InlineArray, penalty: f32) -> InlineArray {
+    if !penalty.is_finite() || penalty <= 0.0 || penalty == 1.0 {
+        return logits.clone();
+    }
     let penalty = scalar_f32_like(penalty, logits);
     let zero = scalar_f32_like(0.0, logits);
     logits
@@ -307,6 +310,17 @@ impl DecodePenalties {
     /// The penalties of a generation from `prompt`, or `None` when none is
     /// active (a repetition penalty of 1, frequency and presence 0).
     pub fn new(repetition: f32, frequency: f32, presence: f32, prompt: &[u32]) -> Option<Self> {
+        let repetition = if repetition.is_finite() && repetition > 0.0 {
+            repetition
+        } else {
+            1.0
+        };
+        let frequency = if frequency.is_finite() {
+            frequency
+        } else {
+            0.0
+        };
+        let presence = if presence.is_finite() { presence } else { 0.0 };
         (repetition != 1.0 || frequency != 0.0 || presence != 0.0).then(|| Self {
             repetition,
             frequency,
@@ -803,9 +817,11 @@ pub fn try_sdpa_causal_like_mlx(
     scale: f32,
     query_len: i32,
 ) -> crate::error::RuntimeResult<InlineArray> {
-    let output = sdpa_causal_like_mlx(queries, keys, values, scale, query_len);
-    crate::error::check_last_error()?;
-    Ok(output)
+    crate::expect_runtime_errors(|| {
+        let output = sdpa_causal_like_mlx(queries, keys, values, scale, query_len);
+        crate::error::check_last_error()?;
+        Ok(output)
+    })
 }
 
 /// Quantized scaled-dot-product attention using MLX's fused `quantized_matmul`.
@@ -1391,10 +1407,10 @@ pub fn generate_from_primed_sample<Weights, Cache>(
     let _session = GenerationSession::enter();
     let mut tokens = Vec::with_capacity(max_tokens);
     let mut step_times: Vec<f64> = Vec::new();
+    let mut prev_sync = std::time::Instant::now();
 
     for step in 0..max_tokens {
         let next_y = if step + 1 < max_tokens {
-            let t_step = std::time::Instant::now();
             let next_input = current_y.reshape(&[1, 1]);
             let next_logits = forward_step(weights, &next_input, cache);
             let next_logits_2d = next_logits.squeeze(1);
@@ -1404,7 +1420,6 @@ pub fn generate_from_primed_sample<Weights, Cache>(
 
             trace_decode_graph(tag, step, &next_logits_2d, &next_y);
             next_y.async_eval_ref();
-            step_times.push(t_step.elapsed().as_secs_f64() * 1000.0);
             Some(next_y)
         } else {
             None
@@ -1414,6 +1429,12 @@ pub fn generate_from_primed_sample<Weights, Cache>(
             current_y.eval();
         }
         let token_val = current_y.item_u32();
+        let now = std::time::Instant::now();
+        if step > 0 {
+            // Inter-token wall-clock latency (includes GPU completion of step).
+            step_times.push(now.duration_since(prev_sync).as_secs_f64() * 1000.0);
+        }
+        prev_sync = now;
 
         tokens.push(token_val);
         if !on_token(token_val) {
@@ -1430,30 +1451,23 @@ pub fn generate_from_primed_sample<Weights, Cache>(
     }
 
     let metrics = if log_stats && !step_times.is_empty() {
-        step_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        // Skip warmup steps: 10 for long runs, proportionally fewer for short ones.
-        let skip = step_times.len().min(10);
-        let measured = &step_times[skip..];
-        if measured.is_empty() {
-            // Fewer steps than the skip window — use all of them.
-            let avg = step_times.iter().sum::<f64>() / step_times.len() as f64;
-            let p50 = step_times[step_times.len() / 2];
-            Some(DecodeMetrics {
-                tok_per_sec: 1000.0 / avg,
-                avg_step_ms: avg,
-                p50_step_ms: p50,
-                measured_steps: step_times.len(),
-            })
+        // Drop chronological warmup steps FIRST, before sorting for p50.
+        let skip = if step_times.len() > 10 {
+            10
         } else {
-            let avg = measured.iter().sum::<f64>() / measured.len() as f64;
-            let p50 = step_times[step_times.len() / 2];
-            Some(DecodeMetrics {
-                tok_per_sec: 1000.0 / avg,
-                avg_step_ms: avg,
-                p50_step_ms: p50,
-                measured_steps: measured.len(),
-            })
-        }
+            step_times.len() / 4
+        };
+        let measured = &step_times[skip..];
+        let mut sorted = measured.to_vec();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let avg = measured.iter().sum::<f64>() / measured.len() as f64;
+        let p50 = sorted[sorted.len() / 2];
+        Some(DecodeMetrics {
+            tok_per_sec: if avg > 0.0 { 1000.0 / avg } else { 0.0 },
+            avg_step_ms: avg,
+            p50_step_ms: p50,
+            measured_steps: measured.len(),
+        })
     } else {
         None
     };

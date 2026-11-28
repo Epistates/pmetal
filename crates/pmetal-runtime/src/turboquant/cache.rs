@@ -262,10 +262,11 @@ impl QuantizedKvCache {
                 layout.value_dim
             )));
         }
-        let ring_capacity = self
-            .config
-            .recent_window
-            .map_or(0, |w| w + eviction_chunk(w));
+        let conditioned = self.config.center_keys || self.config.scale_key_channels;
+        let ring_capacity = self.config.recent_window.map_or_else(
+            || if conditioned { FRAME_MIN_TOKENS } else { 0 },
+            |w| w + eviction_chunk(w),
+        );
         self.dense = Some(DenseStore::new(
             layout.kv_rows(),
             layout.dim,
@@ -330,7 +331,24 @@ impl QuantizedKvCache {
             let rest_k = slice_tokens(&keys, layout, to_sink, seq, true);
             let rest_v = slice_tokens(&values, layout, to_sink, seq, false);
             match window {
-                None => self.compress(&rest_k, &rest_v, rest)?,
+                None => {
+                    let conditioned = self.config.center_keys || self.config.scale_key_channels;
+                    let need_frame =
+                        conditioned && self.cold.as_ref().is_some_and(|c| c.frame.is_none());
+                    if need_frame && ring_len + rest < FRAME_MIN_TOKENS {
+                        // Buffer short prompts in the dense store until enough
+                        // tokens accumulate to calibrate a real KeyFrame.
+                        self.push_ring(&rest_k, &rest_v, rest);
+                    } else if need_frame && ring_len > 0 {
+                        let (prev_k, prev_v) =
+                            self.dense.as_mut().expect("dense store").evict(ring_len);
+                        let all_k = prev_k.concatenate_2(&rest_k, 1);
+                        let all_v = prev_v.concatenate_2(&rest_v, 1);
+                        self.compress(&all_k, &all_v, ring_len + rest)?;
+                    } else {
+                        self.compress(&rest_k, &rest_v, rest)?;
+                    }
+                }
                 Some(window) => {
                     if ring_len + rest > ring_capacity {
                         if rest >= window {

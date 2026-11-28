@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Shape queries and shape-changing operations on [`InlineArray`].
 //!
 //! Covers layout queries (ndim, dim, shape, dtype), indexing/slicing

@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Constructors for [`InlineArray`].
 //!
 //! Covers scalar constructors (`from_f32`, `from_i32`), shaped-slice loaders
@@ -178,7 +180,13 @@ impl InlineArray {
         owner: O,
     ) -> Self {
         unsafe extern "C" fn release<O>(ctx: *mut std::ffi::c_void) {
-            drop(unsafe { Box::from_raw(ctx.cast::<O>()) });
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(unsafe { Box::from_raw(ctx.cast::<O>()) });
+            }))
+            .is_err()
+            {
+                std::process::abort();
+            }
         }
         let dtype = dtype.dtype_code();
         let ctx = Box::into_raw(Box::new(owner)).cast::<std::ffi::c_void>();

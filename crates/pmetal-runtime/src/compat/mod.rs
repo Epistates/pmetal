@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! The model-building API the rest of the workspace programs against: arrays,
 //! modules, parameters, layers and ops, all backed by [`InlineArray`](crate::InlineArray).
 //!
@@ -28,7 +30,7 @@ pub mod optimizers;
 /// Re-export InlineArray as Array for source compatibility.
 pub use crate::InlineArray as Array;
 
-pub use checkpoint::checkpointed;
+pub use checkpoint::{checkpointed, checkpointed_owned};
 pub use layers::{Embedding, Linear, LinearQuant};
 pub use lora::LoraAdapter;
 
@@ -106,6 +108,7 @@ impl Dtype {
         // full promotion table.
         match (self, other) {
             (a, b) if a == b => a,
+            (Complex64, _) | (_, Complex64) => Complex64,
             (Float32, _) | (_, Float32) => Float32,
             (Bfloat16, Float16) | (Float16, Bfloat16) => Float32,
             (Bfloat16, _) | (_, Bfloat16) => Bfloat16,
@@ -384,7 +387,7 @@ pub trait ModuleParameters {
 /// evaluated.
 pub fn eval<'a>(arrays: impl IntoIterator<Item = &'a Array>) -> Result<(), Exception> {
     Array::eval_many(arrays);
-    Ok(())
+    crate::check_last_error().map_err(Exception::from)
 }
 
 /// Evaluate a borrowed parameter tree in place, as one evaluation.

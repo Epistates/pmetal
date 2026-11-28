@@ -17,8 +17,9 @@ This is the bottom of the workspace. `pmetal-cache`, `pmetal-models`,
 `pmetal-lora`, `pmetal-trainer`, `pmetal-data`, `pmetal-distill`,
 `pmetal-distributed`, `pmetal-merge`, `pmetal-vocoder`, `pmetal-serve`, the
 `pmetal` CLI and the Python bindings all depend on it; it depends on no other
-workspace crate. It is an unsafe-FFI crate by nature (`unsafe_code` is allowed
-here and denied everywhere else in the workspace).
+workspace crate. It wraps pinned MLX `v0.32.5` statically and inherits the
+workspace's `unsafe_code = "deny"` lint: only the FFI boundary modules opt into
+`unsafe`, keeping the pure-Rust native engines and quantization code `unsafe`-free.
 
 ## Features
 
@@ -113,13 +114,13 @@ assert!((values[1] - 1.4621172).abs() < 1e-5);
 | `logits_processor` | `LogitsProcessor`, `LogitBias`, `AllowedTokens` |
 | `turboquant`, `turboquant_dispatch` | The TurboQuant KV cache and its attention dispatch |
 | `mlx_quant` | MLX-format weight quantization |
-| `native_checkpoint`, `native_loader`, `native_weight`, `native_moe`, `native_common` | What the native engines share: checkpoint reading, packed weights, expert dispatch |
-| `qwen3_native`, `gemma4_native`, `deepseek_native`, `gpt_oss_native`, `llama4_native` | The native inference engines |
+| `native` | Unified facade over the 5 native inference engines (`qwen3`, `gemma4`, `deepseek`, `gpt_oss`, `llama4`) and shared native plumbing (gated behind `native-models`) |
+| `native_weight` | Core quantized/dense weight abstractions (`LayerWeight`, `QuantParams`, `EmbeddingWeight`) |
 | `optimizer`, `training` | `AdamW` and parameter groups over `InlineArray`s; the language-model loss and gradient clipping |
 | `distributed` | Process groups and collectives |
 | `memory` | Allocator counters, system memory and the estimates the trainers size a run with |
 | `metallib` | Locating and caching the `mlx.metallib` the runtime loads |
-| `error`, `try_ops`, `scalar` | The error channel, checked ops, and dtype-safe scalars |
+| `error`, `try_ops`, `scalar`, `dtype`, `activation_stats` | The error channel, checked ops, dtype utilities, and activation telemetry |
 
 ## Feature flags
 
@@ -127,6 +128,7 @@ assert!((values[1] - 1.4621172).abs() < 1e-5);
 |---------|---------|-------------|
 | `metal` | yes | The Metal backend and its compiled kernels |
 | `accelerate` | yes | Apple's Accelerate framework for the CPU paths |
+| `native-models` | yes | The 5 compiled native model engines (`pub mod native`, `qwen3_native`, `gemma4_native`, `deepseek_native`, `gpt_oss_native`, `llama4_native`). Disable via `--no-default-features --features accelerate,metal` for a pure tensor-runtime build |
 | `strict-errors` | no | Tests only: an op whose C++ side throws panics at that op, naming it, instead of returning a placeholder; also seeds a thread's random key from its name, so a test does not take its inputs from the clock. Every workspace crate turns it on in its own `[dev-dependencies]` |
 
 ## Building

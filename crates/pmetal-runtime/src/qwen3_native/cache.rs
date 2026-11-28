@@ -18,60 +18,9 @@ pub struct GdnCache {
     pub ssm_state: Option<InlineArray>,
 }
 
-/// Affine-quantized KV cache tuple: (packed_uint32, scales, biases).
-///
-/// Same storage format as the reference `QuantizedKVCache`. The packed data, scales,
-/// and biases are passed directly to `quantized_matmul` which dequantizes inside
-/// the Metal kernel — zero-overhead vs bf16 SDPA.
-#[derive(Clone)]
-pub struct QuantizedTuple {
-    pub packed: InlineArray, // [B, H, T, D_packed] uint32
-    pub scales: InlineArray, // [B, H, T, D/group_size]
-    pub biases: InlineArray, // [B, H, T, D/group_size]
-}
-
-impl QuantizedTuple {
-    /// Allocate or grow this packed/scales/biases trio along the time axis.
-    ///
-    /// The affine-quantized cache layout is shared by Qwen, GPT-OSS, Llama 4,
-    /// and DeepSeek MLA; keeping growth here prevents those attention paths
-    /// from drifting in capacity policy or tuple shape handling.
-    #[allow(clippy::too_many_arguments)]
-    pub fn ensure_capacity(
-        slot: &mut Option<Self>,
-        policy: crate::native_common::kv_cache::GrowthPolicy,
-        batch: i32,
-        head_count: i32,
-        next: i32,
-        packed_last_dim: i32,
-        scales_last_dim: i32,
-        packed_dtype: i32,
-        scales_dtype: i32,
-    ) {
-        let (mut packed, mut scales, mut biases) = match slot.take() {
-            Some(tuple) => (Some(tuple.packed), Some(tuple.scales), Some(tuple.biases)),
-            None => (None, None, None),
-        };
-        crate::native_common::kv_cache::alloc_or_grow_quantized_tuple(
-            policy,
-            &mut packed,
-            &mut scales,
-            &mut biases,
-            batch,
-            head_count,
-            next,
-            packed_last_dim,
-            scales_last_dim,
-            packed_dtype,
-            scales_dtype,
-        );
-        *slot = Some(Self {
-            packed: packed.expect("quantized tuple packed buffer allocated"),
-            scales: scales.expect("quantized tuple scales buffer allocated"),
-            biases: biases.expect("quantized tuple biases buffer allocated"),
-        });
-    }
-}
+/// Affine-quantized KV cache tuple shared with `pmetal-cache` and all native
+/// inference engines.
+pub use crate::native_common::kv_cache::QuantizedTuple;
 
 /// Mixed-bit configuration for TurboQuant v2 presets (Q2.5, Q3.5).
 ///
@@ -195,6 +144,25 @@ impl NativeCache {
             if let Some(ref mut v) = c.values {
                 to_eval.push(v);
             }
+            for qt in [
+                c.quantized_keys.as_mut(),
+                c.quantized_values.as_mut(),
+                c.quantized_keys_hi.as_mut(),
+                c.quantized_values_hi.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                to_eval.push(&mut qt.packed);
+                to_eval.push(&mut qt.scales);
+                to_eval.push(&mut qt.biases);
+            }
+            if let Some(ref mut s) = c.qjl_signs {
+                to_eval.push(s);
+            }
+            if let Some(ref mut n) = c.qjl_residual_norms {
+                to_eval.push(n);
+            }
             if let Some(ref mut tq) = c.turboquant {
                 tq.eval_and_detach_gpu_state();
             }
@@ -312,21 +280,23 @@ impl NativeCache {
             return;
         }
 
-        let mut changed_ptrs: Vec<*mut InlineArray> = Vec::new();
+        let mut is_changed = vec![false; self.kv_caches.len()];
         for idx in changed_indices {
-            let cache = &mut self.kv_caches[idx];
-            if let Some(ref mut keys) = cache.keys {
-                changed_ptrs.push(keys as *mut InlineArray);
-            }
-            if let Some(ref mut values) = cache.values {
-                changed_ptrs.push(values as *mut InlineArray);
-            }
+            is_changed[idx] = true;
         }
 
-        let mut to_eval: Vec<&mut InlineArray> = changed_ptrs
-            .into_iter()
-            .map(|ptr| unsafe { &mut *ptr })
-            .collect();
+        let mut to_eval: Vec<&mut InlineArray> = Vec::new();
+        for (idx, cache) in self.kv_caches.iter_mut().enumerate() {
+            if !is_changed[idx] {
+                continue;
+            }
+            if let Some(ref mut keys) = cache.keys {
+                to_eval.push(keys);
+            }
+            if let Some(ref mut values) = cache.values {
+                to_eval.push(values);
+            }
+        }
         bridge::eval_and_detach_many(&mut to_eval);
     }
 }

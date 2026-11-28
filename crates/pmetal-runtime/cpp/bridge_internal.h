@@ -5,10 +5,13 @@
 #include "bridge.h"
 #include "mlx/mlx.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <cstdlib>
 #include <exception>
+#include <functional>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -68,6 +71,88 @@ static inline void bridge_placeholder(mlx_inline_array* dst) noexcept {
     }
 }
 
+// Like `bridge_placeholder`, but initializes `dst` to scalar NaN when the
+// allocator is usable (used by `value_and_grad` so a training loop sees NaN
+// loss on failure), falling back to an empty zero-allocation array if the
+// Metal allocator itself throws. Guaranteed noexcept so catch blocks can
+// never trigger `std::terminate()`.
+static inline void bridge_nan_placeholder(mlx_inline_array* dst) noexcept {
+    try {
+        new (dst->buf) array(std::numeric_limits<float>::quiet_NaN());
+    } catch (...) {
+        bridge_placeholder(dst);
+    }
+}
+
+template <typename... Dsts>
+static inline void bridge_placeholders(Dsts*... dsts) noexcept {
+    (bridge_placeholder(dsts), ...);
+}
+
+// ---------------------------------------------------------------------------
+// Bounded LRU cache for compiled MLX traces (`shapeless=false`)
+// ---------------------------------------------------------------------------
+//
+// Each call site with a shape/hyperparameter/quantization key keeps at most
+// `kMaxCompiledEntries` traces. Hits promote the entry to most-recently-used
+// (back of vector); evictions drop the least-recently-used entry (front) and
+// destroy its `CompiledFn` so MLX erases the evicted trace from its global
+// compile table. The backing vector is intentionally heap-leaked so cross-DSO
+// static destruction order at process exit can never race libmlx teardown.
+//
+// Callers MUST hold `CompileCacheLock` while calling `get_or_compile`.
+using CompiledFn = std::function<std::vector<array>(const std::vector<array>&)>;
+static constexpr std::size_t kMaxCompiledEntries = 64;
+
+template <typename Key>
+class CompiledTraceCache {
+public:
+    struct Entry {
+        Key key;
+        CompiledFn compiled;
+    };
+
+    template <typename Builder>
+    CompiledFn& get_or_compile(const Key& key, Builder&& builder) {
+        for (std::size_t i = 0; i < entries_->size(); ++i) {
+            if ((*entries_)[i].key == key) {
+                if (i + 1 < entries_->size()) {
+                    Entry hit = std::move((*entries_)[i]);
+                    entries_->erase(entries_->begin() + static_cast<std::ptrdiff_t>(i));
+                    entries_->push_back(std::move(hit));
+                }
+                return entries_->back().compiled;
+            }
+        }
+        if (entries_->size() >= kMaxCompiledEntries) {
+            entries_->erase(entries_->begin());
+        }
+        entries_->push_back(Entry{
+            key,
+            mlx::core::compile(CompiledFn(std::forward<Builder>(builder)), /*shapeless=*/false),
+        });
+        return entries_->back().compiled;
+    }
+
+private:
+    std::vector<Entry>* entries_ = new std::vector<Entry>();
+};
+
+// Tanh-approximation GELU preserving the input's dtype (bf16/f16 stay low
+// precision — avoids silent fp32 promotion inside fused MLP / GeGLU graphs).
+static inline array gelu_tanh_same_dtype(const array& g) {
+    using namespace mlx::core;
+    const auto dt = g.dtype();
+    const auto half = astype(array(0.5f), dt);
+    const auto one = astype(array(1.0f), dt);
+    const auto sqrt2_pi = astype(array(0.7978845608f), dt);
+    const auto coef = astype(array(0.044715f), dt);
+    const auto g3 = multiply(multiply(g, g), g);
+    const auto inner = add(g, multiply(coef, g3));
+    const auto t = tanh(multiply(sqrt2_pi, inner));
+    return multiply(half, multiply(g, add(one, t)));
+}
+
 // How many autograd traces the bridge has open on this thread
 // (`value_and_grad`, and `checkpoint`'s forward). MLX keeps the same count
 // (`detail::in_grad_tracing`), but its counter is a thread-local that
@@ -111,9 +196,10 @@ static inline array bridge_sdpa(const array& q, const array& k, const array& v, 
                   mx::expand_dims(mx::arange(k_len, mx::int32), 0))
             : mx::ones({q_len, k_len}, mx::bool_);
         return mx::fast::scaled_dot_product_attention(
-            q, k, v, scale, "", std::optional<array>(explicit_mask), sinks);
+            q, k, v, scale, /*window_size=*/-1, "", std::optional<array>(explicit_mask), sinks);
     }
-    return mx::fast::scaled_dot_product_attention(q, k, v, scale, mask_mode, mask, sinks);
+    return mx::fast::scaled_dot_product_attention(
+        q, k, v, scale, /*window_size=*/-1, mask_mode, mask, sinks);
 }
 
 // ---------------------------------------------------------------------------
@@ -137,6 +223,26 @@ inline std::recursive_mutex& compile_cache_mutex() {
 class CompileCacheLock {
 public:
     CompileCacheLock() : guard_(compile_cache_mutex()) {}
+
+private:
+    std::lock_guard<std::recursive_mutex> guard_;
+};
+
+// Serializes graph evaluation and strided-to-contiguous buffer swaps on shared
+// `InlineArray` handles (`eval`, `async_eval`, `eval_many`, `eval_2`, `detach`,
+// `make_row_contiguous_for_read`). MLX does not lock an unevaluated `ArrayDesc`
+// while evaluating it, so concurrent `eval(&self)` or `as_slice(&self)` across
+// threads sharing an `&InlineArray` (or cloned handles) would otherwise race.
+// Recursive so any re-entrant bridge callback cannot self-deadlock, and leaked
+// so its destructor never races libmlx teardown at process exit.
+inline std::recursive_mutex& eval_mutex() {
+    static auto* mutex = new std::recursive_mutex;
+    return *mutex;
+}
+
+class EvalLock {
+public:
+    EvalLock() : guard_(eval_mutex()) {}
 
 private:
     std::lock_guard<std::recursive_mutex> guard_;
@@ -298,6 +404,7 @@ inline void bridge_settle_cache_limit() {
 // buffer. A row-contiguous array is left alone, so the common case stays
 // zero-copy.
 static inline void make_row_contiguous_for_read(array& x) {
+    EvalLock lock;
     x.eval();
     if (x.size() == 0 || x.flags().row_contiguous) {
         return;
@@ -411,9 +518,10 @@ static inline QProjSig qproj_sig(const mlx_inline_qweight* w) {
 
 // A stand-in for a slot the projection does not use. Shared across every
 // block: a compiled trace keys on shape and dtype, so one scalar serves all.
+// Heap-leaked so static destruction never races libmlx teardown across DSOs.
 static inline const array& qproj_dummy() {
-    static array dummy(0.0f);
-    return dummy;
+    static auto* dummy = new array(0.0f);
+    return *dummy;
 }
 
 // Append one projection's four slots: weight, scales, biases, tensor scale.

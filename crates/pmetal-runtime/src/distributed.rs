@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! MLX distributed: process groups and collective operations.
 //!
 //! Whichever backends MLX was built with (ring over TCP, JACCL over
@@ -79,8 +81,10 @@ impl Group {
     /// distributed configuration gets a group of one, whose collectives
     /// return their input.
     pub fn init(strict: bool) -> RuntimeResult<Self> {
-        // SAFETY: the C side catches every exception and returns null.
-        Self::from_raw(unsafe { mlx_inline_distributed_init(strict) }, "init")
+        crate::expect_runtime_errors(|| {
+            // SAFETY: the C side catches every exception and returns null.
+            Self::from_raw(unsafe { mlx_inline_distributed_init(strict) }, "init")
+        })
     }
 
     /// This process's rank in the group, from 0.
@@ -98,12 +102,14 @@ impl Group {
     /// Split into sub-groups: processes passing the same `color` share one,
     /// ranked by `key` (a negative key keeps the current order).
     pub fn split(&self, color: i32, key: i32) -> RuntimeResult<Self> {
-        // SAFETY: `self.0` is a live group handle; the C side catches every
-        // exception and returns null.
-        Self::from_raw(
-            unsafe { mlx_inline_distributed_group_split(self.0.as_ptr(), color, key) },
-            "split",
-        )
+        crate::expect_runtime_errors(|| {
+            // SAFETY: `self.0` is a live group handle; the C side catches every
+            // exception and returns null.
+            Self::from_raw(
+                unsafe { mlx_inline_distributed_group_split(self.0.as_ptr(), color, key) },
+                "split",
+            )
+        })
     }
 
     fn from_raw(raw: *mut c_void, what: &str) -> RuntimeResult<Self> {
@@ -139,13 +145,15 @@ fn group_ptr(group: Option<&Group>) -> *const c_void {
 /// Build one array through `op`, which placement-news it into the buffer it
 /// is given (or a placeholder on error), and surface a C++ exception.
 fn checked(op: impl FnOnce(*mut RawBuf)) -> RuntimeResult<InlineArray> {
-    let mut dst = MaybeUninit::<RawBuf>::uninit();
-    op(dst.as_mut_ptr());
-    // SAFETY: every `mlx_inline_distributed_*` op initialises `dst`, with
-    // the result or, on an exception, a placeholder.
-    let out = unsafe { from_raw_buf(dst.assume_init()) };
-    check_last_error()?;
-    Ok(out)
+    crate::expect_runtime_errors(|| {
+        let mut dst = MaybeUninit::<RawBuf>::uninit();
+        op(dst.as_mut_ptr());
+        // SAFETY: every `mlx_inline_distributed_*` op initialises `dst`, with
+        // the result or, on an exception, a placeholder.
+        let out = unsafe { from_raw_buf(dst.assume_init()) };
+        check_last_error()?;
+        Ok(out)
+    })
 }
 
 /// Element-wise sum over the group.

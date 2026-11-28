@@ -193,6 +193,9 @@ pub fn generate(
     mut sampler: DecodeSampler,
     on_token: impl FnMut(u32) -> bool,
 ) -> (Vec<u32>, Option<crate::decode::DecodeMetrics>) {
+    if max_tokens == 0 {
+        return (Vec::new(), None);
+    }
     let current_y = prime_generation_impl(
         weights,
         cache,

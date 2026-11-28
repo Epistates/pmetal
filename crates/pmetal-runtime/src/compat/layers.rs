@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 use super::{
     Array, Exception, LoraAdapter, ModuleParamMut, ModuleParamRef, ModuleParameters, NestedValue,
     Param, Parameter, ops, random,
@@ -257,6 +259,13 @@ impl Linear {
     pub fn set_adapter_training(&mut self, training: bool) {
         if let Some(adapter) = self.adapter.as_mut() {
             adapter.training = training;
+        }
+    }
+
+    /// Enable or temporarily bypass any attached adapter without detaching it.
+    pub fn set_adapter_enabled(&mut self, enabled: bool) {
+        if let Some(adapter) = self.adapter.as_mut() {
+            adapter.enabled = enabled;
         }
     }
 
@@ -527,7 +536,7 @@ impl Linear {
     pub fn effective_weight(&self) -> Option<Array> {
         let dense = self.dense_weight();
         match self.adapter.as_deref() {
-            Some(adapter) if !adapter.merged => {
+            Some(adapter) if adapter.enabled && !adapter.merged => {
                 if adapter.training && adapter.dropout > 0.0 {
                     None
                 } else {

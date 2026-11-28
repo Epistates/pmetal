@@ -358,6 +358,10 @@ pub fn forward_step_tree_verify(
     tap_layers: &[usize],
     captured: &mut Vec<InlineArray>,
 ) -> InlineArray {
+    assert!(
+        cache.gdn_caches.is_empty(),
+        "Qwen tree verify does not support hybrid linear-attention (GDN) layers: tree branches would corrupt recurrent GDN state"
+    );
     assert_tree_verify_plain_kv(cache, "Qwen tree verify");
     captured.clear();
     let b = token_ids.dim(0);
@@ -456,6 +460,10 @@ pub fn compact_tree_cache(
     if accepted_indices.is_empty() {
         return;
     }
+    assert!(
+        cache.gdn_caches.is_empty(),
+        "Qwen tree cache compaction does not support hybrid linear-attention (GDN) layers"
+    );
     assert_tree_verify_plain_kv(cache, "Qwen tree cache compaction");
     let keep_len = accepted_indices.len() as i32;
     let kept_indices: Vec<i32> = accepted_indices

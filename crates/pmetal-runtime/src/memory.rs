@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Memory figures for Apple Silicon: the allocator's counters, the process's
 //! resident size, the installed RAM as the device reports it, and the
 //! estimates the trainers use to size a run.

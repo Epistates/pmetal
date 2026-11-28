@@ -43,6 +43,9 @@ pub struct ExpertLora {
     /// Set once folded into the experts' weight, after which it contributes
     /// nothing further.
     pub merged: bool,
+    /// When `false`, the expert adapter is temporarily bypassed so forward
+    /// passes run the unmodified base experts.
+    pub enabled: bool,
 }
 
 impl ExpertLora {
@@ -73,6 +76,7 @@ impl ExpertLora {
             rank,
             scale,
             merged: false,
+            enabled: true,
         })
     }
 
@@ -97,7 +101,7 @@ impl ExpertLora {
     /// Add the adapter's contribution to `base`, the projection's own output
     /// for the same rows, keeping `base`'s dtype.
     pub fn apply(&self, base: Array, x: &Array, ids: &Array, sorted: bool) -> Array {
-        if self.merged {
+        if self.merged || !self.enabled {
             return base;
         }
         let dtype = base.dtype_raw();
@@ -228,6 +232,13 @@ impl Linear {
     /// Whether an adapter is attached.
     pub fn is_adapted(&self) -> bool {
         self.adapter.is_some()
+    }
+
+    /// Enable or temporarily bypass any attached expert adapter.
+    pub fn set_adapter_enabled(&mut self, enabled: bool) {
+        if let Some(adapter) = self.adapter.as_mut() {
+            adapter.enabled = enabled;
+        }
     }
 
     /// Fold the adapter into the weight, keeping it attached (reversible with

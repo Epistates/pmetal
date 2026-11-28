@@ -189,6 +189,59 @@ pub fn alloc_or_grow_quantized_tuple(
     });
 }
 
+/// Affine-quantized KV cache tuple: `(packed_uint32, scales, biases)`.
+///
+/// Shared storage layout for MLX's fused `quantized_matmul` / `quantized_sdpa`
+/// kernels across both `pmetal-cache` and the native inference engines.
+#[derive(Clone)]
+pub struct QuantizedTuple {
+    /// Packed `uint32` codes of shape `[B, H, T, D_packed]`.
+    pub packed: InlineArray,
+    /// Per-group scales of shape `[B, H, T, D/group_size]`.
+    pub scales: InlineArray,
+    /// Per-group biases of shape `[B, H, T, D/group_size]`.
+    pub biases: InlineArray,
+}
+
+impl QuantizedTuple {
+    /// Allocate or grow this packed/scales/biases trio along the time axis.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_capacity(
+        slot: &mut Option<Self>,
+        policy: GrowthPolicy,
+        batch: i32,
+        head_count: i32,
+        next: i32,
+        packed_last_dim: i32,
+        scales_last_dim: i32,
+        packed_dtype: i32,
+        scales_dtype: i32,
+    ) {
+        let (mut packed, mut scales, mut biases) = match slot.take() {
+            Some(tuple) => (Some(tuple.packed), Some(tuple.scales), Some(tuple.biases)),
+            None => (None, None, None),
+        };
+        alloc_or_grow_quantized_tuple(
+            policy,
+            &mut packed,
+            &mut scales,
+            &mut biases,
+            batch,
+            head_count,
+            next,
+            packed_last_dim,
+            scales_last_dim,
+            packed_dtype,
+            scales_dtype,
+        );
+        *slot = Some(Self {
+            packed: packed.expect("quantized tuple packed buffer allocated"),
+            scales: scales.expect("quantized tuple scales buffer allocated"),
+            biases: biases.expect("quantized tuple biases buffer allocated"),
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

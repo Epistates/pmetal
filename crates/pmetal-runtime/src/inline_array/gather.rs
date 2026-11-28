@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Indexing and embedding lookups: gather_mm, argpartition, take_along_axis,
 //! take_axis (embedding lookup), and kv_cache_append (sequence-axis concat).
 

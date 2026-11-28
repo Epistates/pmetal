@@ -458,6 +458,10 @@ void mlx_inline_rope_with_pos_ids(mlx_inline_array* dst,
 // output slot so Rust's Drop doesn't `~array()` uninitialised memory.
 void mlx_inline_split(const mlx_inline_array* input, const int* indices, int num_indices,
                        int axis, mlx_inline_array* outputs) {
+    if (num_indices < 0) {
+        pmetal_runtime_set_last_error("split", "num_indices must be non-negative");
+        return;
+    }
     try {
         auto results = mlx::core::split(as_arr(input), {indices, indices + num_indices}, axis);
         for (size_t i = 0; i < results.size(); i++) {
@@ -479,8 +483,11 @@ void mlx_inline_split(const mlx_inline_array* input, const int* indices, int num
 void mlx_inline_concatenate(mlx_inline_array* dst, const mlx_inline_array* arrays,
                               int num, int axis) {
     BRIDGE_TRY_DST("concatenate", dst, {
+        if (num <= 0) {
+            throw std::invalid_argument("concatenate requires at least one array");
+        }
         std::vector<array> arrs;
-        arrs.reserve(num);
+        arrs.reserve(static_cast<size_t>(num));
         for (int i = 0; i < num; i++) arrs.push_back(as_arr(&arrays[i]));
         new (dst->buf) array(mlx::core::concatenate(arrs, axis));
     });
@@ -498,12 +505,20 @@ void mlx_inline_take_along_axis(mlx_inline_array* dst, const mlx_inline_array* a
 }
 
 // Eval — no dst to re-initialise; just routes any thrown exception into the
-// thread-local error channel.
+// thread-local error channel. Serialized under `EvalLock` so concurrent
+// `eval(&self)` on shared/cloned `InlineArray` handles cannot race MLX's
+// unlocked `ArrayDesc`.
 void mlx_inline_eval(mlx_inline_array* a) {
-    BRIDGE_TRY_VOID("eval", as_arr(a).eval());
+    BRIDGE_TRY_VOID("eval", {
+        EvalLock lock;
+        as_arr(a).eval();
+    });
 }
 void mlx_inline_async_eval(mlx_inline_array* a) {
-    BRIDGE_TRY_VOID("async_eval", mlx::core::async_eval(as_arr(a)));
+    BRIDGE_TRY_VOID("async_eval", {
+        EvalLock lock;
+        mlx::core::async_eval(as_arr(a));
+    });
 }
 
 // Factory
@@ -568,6 +583,7 @@ extern "C++" {
 template <typename T>
 static T item_as(mlx_inline_array* a, mlx::core::Dtype dtype, const char* op, T fallback) {
     try {
+        EvalLock lock;
         array& src = as_arr(a);
         src.eval();
         T v;
@@ -735,8 +751,11 @@ int mlx_inline_to_f32_slice(mlx_inline_array* a, float* out, size_t n) {
 
 void mlx_inline_stack(mlx_inline_array* dst, const mlx_inline_array* arrays, int num, int axis) {
     BRIDGE_TRY_DST("stack", dst, {
+        if (num <= 0) {
+            throw std::invalid_argument("stack requires at least one array");
+        }
         std::vector<array> arrs;
-        arrs.reserve(num);
+        arrs.reserve(static_cast<size_t>(num));
         for (int i = 0; i < num; ++i) {
             arrs.push_back(*reinterpret_cast<const array*>(arrays[i].buf));
         }
@@ -763,8 +782,18 @@ void mlx_inline_conv1d(mlx_inline_array* dst, const mlx_inline_array* input,
 size_t mlx_inline_array_size(void) { return sizeof(array); }
 size_t mlx_inline_array_align(void) { return alignof(array); }
 
-void mlx_inline_enable_compile(void) { mlx::core::enable_compile(); }
-void mlx_inline_disable_compile(void) { mlx::core::disable_compile(); }
+void mlx_inline_enable_compile(void) {
+    BRIDGE_GUARD("enable_compile", {
+        CompileCacheLock cache_lock;
+        mlx::core::enable_compile();
+    });
+}
+void mlx_inline_disable_compile(void) {
+    BRIDGE_GUARD("disable_compile", {
+        CompileCacheLock cache_lock;
+        mlx::core::disable_compile();
+    });
+}
 void mlx_inline_clear_cache(void) { BRIDGE_GUARD("clear_cache", mlx::core::clear_cache()); }
 
 // One per thread: an MLX stream belongs to the thread that created it, and
@@ -882,7 +911,12 @@ void mlx_inline_release_thread_streams(void) {
 }
 
 void mlx_inline_set_metallib_path(const char* path) {
-    mlx::core::metal::set_metallib_path(path);
+    BRIDGE_GUARD("set_metallib_path", {
+        if (path == nullptr) {
+            throw std::invalid_argument("metallib path must not be null");
+        }
+        mlx::core::metal::set_metallib_path(path);
+    });
 }
 
 // ── Default metallib, and the headers this was compiled against ──────────

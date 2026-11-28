@@ -14,9 +14,12 @@ categories = ["science", "hardware-support"]
 links = "pmetal_runtime"
 
 [features]
-default = ["accelerate", "metal"]
+default = ["accelerate", "metal", "native-models"]
 accelerate = []
 metal = []
+# Compiled fast-path native LLM engines (Qwen3, Gemma 4, DeepSeek, GPT-OSS, Llama 4).
+# Pure tensor-runtime consumers can disable this via `--no-default-features --features accelerate,metal`.
+native-models = []
 # Tests only: a bridge op whose C++ side throws panics the calling thread at
 # that op, naming it, instead of handing back a placeholder array for the
 # caller to check. Every workspace crate turns it on through its
@@ -54,26 +57,28 @@ cc = { workspace = true }
 cmake = { workspace = true }
 sha2 = { workspace = true }
 
-# This crate is the C++ FFI boundary to MLX and must use `unsafe` pervasively
-# (`inline_array` wraps mlx::core::array via extern "C" calls; ~280 unsafe blocks).
-# We declare an explicit `[lints.rust]` section so the `unsafe_code = "allow"`
-# exemption is documented rather than relying on the implicit bypass that
-# occurs when a crate omits `workspace = true`. The workspace-level
-# `unsafe_code = "deny"` still applies to every other crate.
-[lints.rust]
-unsafe_code = "allow"
-# The rest mirrors [workspace.lints.rust].
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
-rust_2018_idioms = { level = "warn", priority = -1 }
-redundant_lifetimes = "warn"
-trivial_numeric_casts = "warn"
-unit_bindings = "warn"
-unused_import_braces = "warn"
-unused_lifetimes = "warn"
+# Inherit workspace lints (`unsafe_code = "deny"`). The FFI boundary modules
+# (`inline_array/*`, `bridge_extern`, `compat/*`, etc.) opt in individually via
+# module-scoped `#![allow(unsafe_code)]` so pure-Rust native inference and
+# quantization modules remain `unsafe`-free by construction.
+[lints]
+workspace = true
 
-[lints.clippy]
-collapsible_if = "allow"
-manual_is_multiple_of = "allow"
+[[example]]
+name = "native_generate"
+required-features = ["native-models"]
+
+[[example]]
+name = "native_prefill_bench"
+required-features = ["native-models"]
+
+[[example]]
+name = "native_qwen35"
+required-features = ["native-models"]
+
+[[test]]
+name = "moe_prefill_bench"
+required-features = ["native-models"]
 
 [package.metadata.docs.rs]
 # Apple Silicon only: document the platform the crate runs on.

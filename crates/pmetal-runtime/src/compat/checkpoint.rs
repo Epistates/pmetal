@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Gradient checkpointing for a module's forward pass.
 //!
 //! Activation memory, not weight memory, is what caps batch size and sequence
@@ -19,9 +21,101 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use crate::compat::{Array, Exception, ModuleParametersExt, random};
-use crate::inline_array::checkpoint_apply_unchecked;
+use crate::inline_array::{checkpoint_apply, checkpoint_apply_unchecked};
+
+/// Safe variant of [`checkpointed`] for cloneable, `Send + 'static` modules.
+///
+/// Cloning a layer whose weights are MLX `Array` handles is an O(1) refcount
+/// bump (no tensor data is copied). Because the closure owns its cloned layer,
+/// dropping or moving the original model after `forward()` — or differentiating
+/// the resulting graph on another thread — cannot dangle or alias `&mut M`.
+pub fn checkpointed_owned<M, F>(
+    module: &M,
+    inputs: &[Array],
+    mut forward: F,
+) -> Result<Array, Exception>
+where
+    M: ModuleParametersExt + Clone + Send + 'static,
+    F: FnMut(&mut M, &[Array]) -> Result<Array, Exception> + Send + 'static,
+{
+    let mut layer = module.clone();
+    let names: Vec<String> = layer
+        .flatten_trainable_params()
+        .keys()
+        .map(|k| k.to_string())
+        .collect();
+
+    if names.is_empty() {
+        return forward(&mut layer, inputs);
+    }
+
+    let n_inputs = inputs.len();
+    let mut all_inputs: Vec<Array> = inputs.to_vec();
+    {
+        let live = layer.flatten_params_mut();
+        for name in &names {
+            match live.get(name.as_str()) {
+                Some(value) => all_inputs.push((*value).clone()),
+                None => {
+                    return Err(Exception::from(format!(
+                        "checkpointing: trainable parameter `{name}` is missing from the \
+                         module's parameter tree"
+                    )));
+                }
+            }
+        }
+    }
+
+    let failure: Arc<Mutex<Option<Exception>>> = Arc::new(Mutex::new(None));
+    let closure_failure = Arc::clone(&failure);
+    let stream_start = random::dropout_position();
+    let mut forward_done = false;
+
+    let outputs = checkpoint_apply(&all_inputs, move |arrays| {
+        {
+            let mut live = layer.flatten_params_mut();
+            for (name, traced) in names.iter().zip(&arrays[n_inputs..]) {
+                if let Some(slot) = live.get_mut(name.as_str()) {
+                    **slot = traced.clone();
+                }
+            }
+        }
+
+        let outer_position = random::dropout_position();
+        if forward_done {
+            random::set_dropout_position(stream_start);
+        }
+        let result = forward(&mut layer, &arrays[..n_inputs]);
+        if forward_done {
+            random::set_dropout_position(outer_position);
+        }
+        forward_done = true;
+
+        match result {
+            Ok(out) => vec![out],
+            Err(e) => {
+                *closure_failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                Vec::new()
+            }
+        }
+    });
+
+    if let Some(e) = failure.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        return Err(e);
+    }
+    match outputs.into_iter().next() {
+        Some(out) => Ok(out),
+        None => Err(crate::check_last_error()
+            .err()
+            .map(|e| Exception::from(e.to_string()))
+            .unwrap_or_else(|| {
+                Exception::from("checkpointing: the forward pass produced no output")
+            })),
+    }
+}
 
 /// Run `forward` on `module` under gradient checkpointing.
 ///

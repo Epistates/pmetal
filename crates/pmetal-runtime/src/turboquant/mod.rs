@@ -71,6 +71,7 @@ pub use config::{
     DEFAULT_RECENT_WINDOW, DEFAULT_SINK_TOKENS, TurboQuantConfig, TurboQuantTensorConfig,
 };
 pub use math::{beta_codebook, generate_rademacher_signs, signed_fwht_forward};
+#[cfg(any(test, feature = "native-models"))]
 pub(crate) use math::{generate_random_orthogonal, generate_random_projection};
 pub use mixed::{MixedQuantizedKvCache, MixedTurboQuantState};
 pub use quantizer::{Encoded, Quantizer, words_per_row};

@@ -232,6 +232,7 @@ pub(crate) fn rotation_matrix(dim: usize) -> Arc<Vec<f32>> {
 }
 
 /// Row-major [dim × dim] Gaussian random matrix for QJL projection.
+#[cfg(any(test, feature = "native-models"))]
 pub(crate) fn generate_random_projection(dim: usize, rng: &mut StdRng) -> Vec<f32> {
     let mut projection = Vec::with_capacity(dim * dim);
     for _ in 0..(dim * dim) {

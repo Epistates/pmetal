@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Custom Metal kernels (`mlx.fast.metal_kernel`).
 //!
 //! [`MetalKernel`] wraps a kernel *body* written in the Metal Shading
@@ -165,7 +167,7 @@ impl MetalKernel {
             (0..outputs.len()).map(|_| MaybeUninit::uninit()).collect();
         // SAFETY: every pointer is valid for the call; C++ initialises all
         // `outputs.len()` output slots on every path, with placeholders on error.
-        unsafe {
+        crate::expect_runtime_errors(|| unsafe {
             pmetal_runtime_metal_kernel(
                 out.as_mut_ptr().cast(),
                 outputs.len() as i32,
@@ -187,7 +189,7 @@ impl MetalKernel {
                 template.len() as i32,
                 self.ensure_row_contiguous,
             );
-        }
+        });
         let arrays: Vec<InlineArray> = out
             .into_iter()
             // SAFETY: initialised by the call above.

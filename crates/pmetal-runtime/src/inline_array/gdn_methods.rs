@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! GDN (Gated Delta Network) recurrence methods on [`InlineArray`].
 //!
 //! - `gdn_metal_step` / `gdn_metal_state_update` dispatch to the fused Metal

@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Fused cut cross-entropy: the Metal kernels and custom VJP in
 //! `cpp/bridge_cce.cpp`.
 
@@ -61,7 +63,7 @@ pub fn cut_cross_entropy_fused(
     let mut lse = MaybeUninit::<RawBuf>::uninit();
     let mut target = MaybeUninit::<RawBuf>::uninit();
     let mut reason: *const std::ffi::c_char = std::ptr::null();
-    let status = unsafe {
+    let status = crate::expect_runtime_errors(|| unsafe {
         mlx_inline_cce_fused(
             lse.as_mut_ptr(),
             target.as_mut_ptr(),
@@ -77,7 +79,7 @@ pub fn cut_cross_entropy_fused(
             want_dw,
             &mut reason,
         )
-    };
+    });
     // Every path leaves both outputs holding an array.
     let (lse, target) = unsafe {
         (

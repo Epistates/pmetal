@@ -7,9 +7,9 @@ use std::{
 
 /// The MLX revision this crate builds against, tag or commit.
 ///
-/// Currently the commit of upstream's v0.32.4 release: see
+/// Currently the commit of upstream's v0.32.5 release: see
 /// `cmake/CMakeLists.txt`.
-const BUNDLED_MLX_GIT_TAG: &str = "36969c094354086e15d2a327a9c50feb20b9cf11";
+const BUNDLED_MLX_GIT_TAG: &str = "cfc675e9e59cb6ee29a647cf8fe87ef844eff879";
 
 // ── Deployment target ──────────────────────────────────────────────────────
 
@@ -295,6 +295,45 @@ fn populate_mlx_prefix(dst: &std::path::Path, prefix: &std::path::Path) -> std::
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn resolve_metal_toolchain_id() -> Option<String> {
+    // If default `xcrun -sdk macosx metal` already executes cleanly, leave
+    // TOOLCHAINS alone.
+    if Command::new("xcrun")
+        .args(["-sdk", "macosx", "metal", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return None;
+    }
+
+    // Xcode 26/27 ships Metal as a cryptex-mounted MobileAsset (`MetalToolchain`);
+    // passing its identifier in `TOOLCHAINS` makes MLX's own `xcrun -sdk macosx metal`
+    // invocations resolve cleanly with no patches to MLX.
+    let output = Command::new("xcodebuild")
+        .args(["-showComponent", "MetalToolchain"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let id = stdout.lines().find_map(|line| {
+        let raw = line.strip_prefix("Toolchain Identifier:")?.trim();
+        (!raw.is_empty()).then(|| raw.to_string())
+    })?;
+
+    if Command::new("xcrun")
+        .env("TOOLCHAINS", &id)
+        .args(["-sdk", "macosx", "metal", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return Some(id);
+    }
+    None
+}
+
 fn run_cmake_build() -> PathBuf {
     let cmake_src = prepare_cmake_source();
 
@@ -303,6 +342,11 @@ fn run_cmake_build() -> PathBuf {
     config.define("CMAKE_INSTALL_PREFIX", ".");
     config.define("CMAKE_C_COMPILER", "/usr/bin/cc");
     config.define("CMAKE_CXX_COMPILER", "/usr/bin/c++");
+
+    #[cfg(target_os = "macos")]
+    if let Some(toolchain_id) = resolve_metal_toolchain_id() {
+        config.env("TOOLCHAINS", &toolchain_id);
+    }
 
     // Allow offline/sandbox builds (e.g., MacPorts): forward any
     // FETCHCONTENT_SOURCE_DIR_* and FETCHCONTENT_FULLY_DISCONNECTED env vars
@@ -333,16 +377,21 @@ fn run_cmake_build() -> PathBuf {
 
     // Metal + Accelerate mirror the features this crate exposes
     #[cfg(feature = "metal")]
-    config.define("MLX_BUILD_METAL", "ON");
-    // CRITICAL: Enable JIT compilation for Metal kernels.
-    // Without this, MLX uses pre-compiled shaders (air64_v26 / Metal 3.2).
-    // With JIT, kernels are compiled at RUNTIME using the system's Metal compiler
-    // (Metal 4.0 / air64_v28 on macOS 16+), enabling NAX kernels and better
-    // code generation. This is what Python's pip wheel uses, and it's the
-    // primary cause of a ~3x performance difference.
-    config.define("MLX_METAL_JIT", "ON");
+    {
+        config.define("MLX_BUILD_METAL", "ON");
+        // CRITICAL: Enable JIT compilation for Metal kernels.
+        // Without this, MLX uses pre-compiled shaders (air64_v26 / Metal 3.2).
+        // With JIT, kernels are compiled at RUNTIME using the system's Metal compiler
+        // (Metal 4.0 / air64_v28 on macOS 16+), enabling NAX kernels and better
+        // code generation. This is what Python's pip wheel uses, and it's the
+        // primary cause of a ~3x performance difference.
+        config.define("MLX_METAL_JIT", "ON");
+    }
     #[cfg(not(feature = "metal"))]
-    config.define("MLX_BUILD_METAL", "OFF");
+    {
+        config.define("MLX_BUILD_METAL", "OFF");
+        config.define("MLX_METAL_JIT", "OFF");
+    }
 
     #[cfg(feature = "accelerate")]
     config.define("MLX_BUILD_ACCELERATE", "ON");
@@ -514,7 +563,10 @@ fn build_and_link() {
     {
         let target = resolve_deployment_target();
         // SAFETY: build scripts are single-threaded; no other threads exist yet.
-        unsafe { env::set_var("MACOSX_DEPLOYMENT_TARGET", &target) };
+        #[allow(unsafe_code)]
+        unsafe {
+            env::set_var("MACOSX_DEPLOYMENT_TARGET", &target)
+        };
         // Dependents link against objects built for this floor, so publish it.
         emit_bridge_metadata("min_macos", &target);
     }

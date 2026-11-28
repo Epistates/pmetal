@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Fused neural-net ops: rms_norm, rope*, sdpa*, conv*, layer_norm,
 //! linalg (tri_inv, svd, addmm), and other "fast" math primitives
 //! (clip, log_softmax, cross_entropy, pad, split).

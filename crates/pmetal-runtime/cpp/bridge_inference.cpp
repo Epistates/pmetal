@@ -201,13 +201,23 @@ void mlx_inline_sdpa_sinks(mlx_inline_array* dst,
 }
 
 void mlx_inline_eval_2(mlx_inline_array* a, mlx_inline_array* b) {
-    BRIDGE_TRY_VOID("eval_2", mlx::core::eval({as_arr(a), as_arr(b)}));
+    BRIDGE_TRY_VOID("eval_2", {
+        EvalLock lock;
+        mlx::core::eval({as_arr(a), as_arr(b)});
+    });
 }
 
 void mlx_inline_eval_many(mlx_inline_array** arrays, int count) {
     BRIDGE_TRY_VOID("eval_many", {
+        if (count < 0) {
+            throw std::invalid_argument("eval_many count must be non-negative");
+        }
+        if (count == 0) {
+            return;
+        }
+        EvalLock lock;
         std::vector<array> arrs;
-        arrs.reserve(count);
+        arrs.reserve(static_cast<size_t>(count));
         for (int i = 0; i < count; ++i) {
             arrs.push_back(as_arr(arrays[i]));
         }
@@ -271,7 +281,10 @@ void mlx_inline_kv_cache_append(mlx_inline_array* dst,
 }
 
 void mlx_inline_async_eval_arr(const mlx_inline_array* a) {
-    BRIDGE_TRY_VOID("async_eval_arr", mlx::core::async_eval({as_arr(a)}));
+    BRIDGE_TRY_VOID("async_eval_arr", {
+        EvalLock lock;
+        mlx::core::async_eval({as_arr(a)});
+    });
 }
 
 // ── Sampling ops ──
@@ -342,7 +355,22 @@ int mlx_inline_load_safetensors_all(
         char** key_buf,
         mlx_inline_array* arr_buf,
         int max_entries) {
+    int count = 0;
+    auto rollback = [&]() noexcept {
+        for (int i = 0; i < count; ++i) {
+            std::free(key_buf[i]);
+            key_buf[i] = nullptr;
+            as_arr(&arr_buf[i]).~array();
+        }
+        count = 0;
+    };
     try {
+        if (path == nullptr) {
+            throw std::invalid_argument("path must not be null");
+        }
+        if (max_entries < 0) {
+            throw std::invalid_argument("max_entries must be non-negative");
+        }
         auto [arrays, metadata] = mlx::core::load_safetensors(std::string(path));
         // Truncating would be indistinguishable from a complete load, since the
         // caller only sees a count. Fail instead and let it fall back.
@@ -352,18 +380,28 @@ int mlx_inline_load_safetensors_all(
                 "buffer smaller than the number of tensors in the shard");
             return -1;
         }
-        int count = 0;
         for (auto& [key, arr] : arrays) {
-            key_buf[count] = strdup(key.c_str());
-            new (arr_buf[count].buf) array(arr);
+            char* dup = strdup(key.c_str());
+            if (dup == nullptr) {
+                throw std::bad_alloc();
+            }
+            try {
+                new (arr_buf[count].buf) array(std::move(arr));
+            } catch (...) {
+                std::free(dup);
+                throw;
+            }
+            key_buf[count] = dup;
             count++;
         }
         pmetal_runtime_clear_error_internal();
         return count;
     } catch (const std::exception& e) {
+        rollback();
         pmetal_runtime_set_last_error("load_safetensors_all", e.what());
         return -1;
     } catch (...) {
+        rollback();
         pmetal_runtime_set_last_error("load_safetensors_all", "unknown C++ exception");
         return -1;
     }
@@ -375,7 +413,10 @@ void mlx_inline_from_i32_slice(mlx_inline_array* dst, const int32_t* data, int l
 }
 
 void mlx_inline_detach(mlx_inline_array* a) {
-    BRIDGE_TRY_VOID("detach", as_arr(a).detach());
+    BRIDGE_TRY_VOID("detach", {
+        EvalLock lock;
+        as_arr(a).detach();
+    });
 }
 
 // ── Metal memory instrumentation ──

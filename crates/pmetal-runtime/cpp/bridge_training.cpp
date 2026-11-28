@@ -38,7 +38,7 @@ void mlx_inline_random_bernoulli(mlx_inline_array* dst, const mlx_inline_array* 
 }
 
 void mlx_inline_random_seed(uint64_t seed) {
-    mlx::core::random::seed(seed);
+    BRIDGE_GUARD("random_seed", mlx::core::random::seed(seed));
 }
 
 void mlx_inline_random_key(mlx_inline_array* dst, uint64_t seed) {
@@ -300,7 +300,12 @@ namespace {
 class SyncedFileWriter : public mlx::core::io::Writer {
 public:
     explicit SyncedFileWriter(const std::string& path)
-        : label_(path), fd_(::open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644)) {}
+        : label_(path), fd_(::open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644)) {
+        if (fd_ < 0) {
+            throw std::runtime_error(
+                "unable to open " + label_ + " for writing: " + std::strerror(errno));
+        }
+    }
     ~SyncedFileWriter() override {
         if (fd_ >= 0) {
             ::close(fd_);
@@ -318,6 +323,9 @@ public:
     void write(const char* data, size_t n) override {
         while (n != 0) {
             const ssize_t m = ::write(fd_, data, std::min(n, static_cast<size_t>(INT32_MAX)));
+            if (m < 0 && errno == EINTR) {
+                continue;
+            }
             if (m <= 0) {
                 throw std::runtime_error(
                     "unable to write " + std::to_string(n) + " bytes to " + label_ + ": "
@@ -401,14 +409,10 @@ void mlx_inline_quantize(mlx_inline_array* dst_w, mlx_inline_array* dst_scales,
         pmetal_runtime_clear_error_internal();
     } catch (const std::exception& e) {
         pmetal_runtime_set_last_error("quantize", e.what());
-        new (dst_w->buf)      array(0.0f);
-        bridge_placeholder(dst_scales);
-        bridge_placeholder(dst_biases);
+        bridge_placeholders(dst_w, dst_scales, dst_biases);
     } catch (...) {
         pmetal_runtime_set_last_error("quantize", "unknown C++ exception");
-        new (dst_w->buf)      array(0.0f);
-        bridge_placeholder(dst_scales);
-        bridge_placeholder(dst_biases);
+        bridge_placeholders(dst_w, dst_scales, dst_biases);
     }
 }
 
@@ -422,12 +426,10 @@ void mlx_inline_quantize_mode(mlx_inline_array* dst_w, mlx_inline_array* dst_sca
         pmetal_runtime_clear_error_internal();
     } catch (const std::exception& e) {
         pmetal_runtime_set_last_error("quantize_mode", e.what());
-        new (dst_w->buf)      array(0.0f);
-        bridge_placeholder(dst_scales);
+        bridge_placeholders(dst_w, dst_scales);
     } catch (...) {
         pmetal_runtime_set_last_error("quantize_mode", "unknown C++ exception");
-        new (dst_w->buf)      array(0.0f);
-        bridge_placeholder(dst_scales);
+        bridge_placeholders(dst_w, dst_scales);
     }
 }
 
@@ -521,14 +523,10 @@ void mlx_inline_svd(
         pmetal_runtime_clear_error_internal();
     } catch (const std::exception& e) {
         pmetal_runtime_set_last_error("svd", e.what());
-        new (dst_u->buf)  array(0.0f);
-        new (dst_s->buf)  array(0.0f);
-        bridge_placeholder(dst_vt);
+        bridge_placeholders(dst_u, dst_s, dst_vt);
     } catch (...) {
         pmetal_runtime_set_last_error("svd", "unknown C++ exception");
-        new (dst_u->buf)  array(0.0f);
-        new (dst_s->buf)  array(0.0f);
-        bridge_placeholder(dst_vt);
+        bridge_placeholders(dst_u, dst_s, dst_vt);
     }
 }
 
@@ -547,12 +545,10 @@ void mlx_inline_qr(
         pmetal_runtime_clear_error_internal();
     } catch (const std::exception& e) {
         pmetal_runtime_set_last_error("qr", e.what());
-        new (dst_q->buf) array(0.0f);
-        bridge_placeholder(dst_r);
+        bridge_placeholders(dst_q, dst_r);
     } catch (...) {
         pmetal_runtime_set_last_error("qr", "unknown C++ exception");
-        new (dst_q->buf) array(0.0f);
-        bridge_placeholder(dst_r);
+        bridge_placeholders(dst_q, dst_r);
     }
 }
 
@@ -580,37 +576,45 @@ void mlx_inline_value_and_grad(
     mlx_inline_array* loss_out,
     mlx_inline_array** grads_out
 ) {
-    // Snapshot input arrays (they will be moved into the lambda capture).
-    std::vector<array> inputs;
-    inputs.reserve(n_total);
-    for (int i = 0; i < n_total; i++) {
-        inputs.push_back(as_arr(all_arrays[i]));
-    }
-
-    // C++ closure that calls back into Rust to build the forward graph.
-    // The lambda takes a std::vector<array> (MLX convention) and returns one.
-    auto cpp_forward = [&](std::vector<array> args) -> std::vector<array> {
-        // Wrap each array in a temporary InlineArray so Rust can read them.
-        CallbackInputs in(args);
-
-        // The callback placement-news the loss on success, so the slot is
-        // left uninitialised (an initialised one would leak when overwritten).
-        mlx_inline_array loss_buf;
-        if (forward_fn(in.data(), in.size(), &loss_buf, ctx) != 0) {
-            throw RustCallbackPanicked();
-        }
-        array result = as_arr(&loss_buf);
-        as_arr(&loss_buf).~array();
-        return {std::move(result)};
-    };
-
-    // argnums: differentiate w.r.t. the first n_params inputs.
-    std::vector<int> argnums(n_params);
-    std::iota(argnums.begin(), argnums.end(), 0);
-
-    // mlx::core::value_and_grad returns a function that produces
-    // pair<vector<array>, vector<array>> = (values, grads).
+    // Everything that can throw (bounds checks, vector allocations, MLX trace)
+    // lives inside the try block so no C++ exception can unwind into Rust.
     try {
+        if (forward_fn == nullptr) {
+            throw std::invalid_argument("forward_fn must not be null");
+        }
+        if (n_params < 0 || n_total < 0 || n_params > n_total) {
+            throw std::invalid_argument(
+                "invalid value_and_grad counts: require 0 <= n_params <= n_total");
+        }
+
+        // Snapshot input arrays (they will be moved into the lambda capture).
+        std::vector<array> inputs;
+        inputs.reserve(static_cast<size_t>(n_total));
+        for (int i = 0; i < n_total; i++) {
+            inputs.push_back(as_arr(all_arrays[i]));
+        }
+
+        // C++ closure that calls back into Rust to build the forward graph.
+        // The lambda takes a std::vector<array> (MLX convention) and returns one.
+        auto cpp_forward = [&](std::vector<array> args) -> std::vector<array> {
+            // Wrap each array in a temporary InlineArray so Rust can read them.
+            CallbackInputs in(args);
+
+            // The callback placement-news the loss on success, so the slot is
+            // left uninitialised (an initialised one would leak when overwritten).
+            mlx_inline_array loss_buf;
+            if (forward_fn(in.data(), in.size(), &loss_buf, ctx) != 0) {
+                throw RustCallbackPanicked();
+            }
+            array result = as_arr(&loss_buf);
+            as_arr(&loss_buf).~array();
+            return {std::move(result)};
+        };
+
+        // argnums: differentiate w.r.t. the first n_params inputs.
+        std::vector<int> argnums(static_cast<size_t>(n_params));
+        std::iota(argnums.begin(), argnums.end(), 0);
+
         // The forward and the backward graph are both built inside this call
         // (a checkpoint's recomputed forward included), so attention built in
         // either sees the trace (see `bridge_sdpa`).
@@ -622,21 +626,21 @@ void mlx_inline_value_and_grad(
         auto& values = result.first;
         auto& grads = result.second;
 
-        new (loss_out->buf) array(values[0]);
+        new (loss_out->buf) array(std::move(values[0]));
         for (int i = 0; i < n_params; i++) {
-            new (grads_out[i]->buf) array(grads[i]);
+            new (grads_out[i]->buf) array(std::move(grads[i]));
         }
         pmetal_runtime_clear_error_internal();
     } catch (const std::exception& e) {
         pmetal_runtime_set_last_error("value_and_grad", e.what());
-        // Return scalar NaN loss and zero gradients so the training loop can detect failure.
-        new (loss_out->buf) array(std::numeric_limits<float>::quiet_NaN());
+        // Return scalar NaN loss and placeholder gradients so the training loop detects failure.
+        bridge_nan_placeholder(loss_out);
         for (int i = 0; i < n_params; i++) {
             bridge_placeholder(grads_out[i]);
         }
     } catch (...) {
         pmetal_runtime_set_last_error("value_and_grad", "unknown C++ exception");
-        new (loss_out->buf) array(std::numeric_limits<float>::quiet_NaN());
+        bridge_nan_placeholder(loss_out);
         for (int i = 0; i < n_params; i++) {
             bridge_placeholder(grads_out[i]);
         }
@@ -859,56 +863,67 @@ void mlx_inline_checkpoint(
     mlx_inline_array* dst_outputs,
     int* n_outputs_written
 ) {
-    // Snapshot inputs so the lambda can capture by value.
-    std::vector<array> inputs;
-    inputs.reserve(n_total);
-    for (int i = 0; i < n_total; i++) {
-        inputs.push_back(as_arr(all_arrays[i]));
-    }
-
-    // Adopt `ctx`. Every copy of the closure below shares this guard, so the
-    // Rust box stays alive exactly as long as MLX can still call back into it.
+    // Adopt `ctx` first (before any throwable operation) so the Rust box is
+    // always dropped even on invalid arguments or allocation failure.
     std::shared_ptr<void> ctx_guard(ctx, [drop_fn](void* p) {
         if (drop_fn != nullptr && p != nullptr) {
             drop_fn(p);
         }
     });
 
-    // Lambda that calls back into Rust to build the forward graph.
-    // Returns a std::vector<array> matching the outputs the callback emits.
-    auto cpp_forward = [forward_fn, ctx_guard, n_outputs_max](
-                           const std::vector<array>& args) -> std::vector<array> {
-        // Wrap each array as a temporary InlineArray for the Rust callback.
-        CallbackInputs in(args);
-
-        // Raw storage for the callback to placement-new its outputs into;
-        // only the slots it reports are read back and destroyed.
-        CallbackOutputs out(n_outputs_max);
-        int n_out = 0;
-        int status;
-        {
-            // A checkpointed forward exists to be differentiated; its
-            // recomputation runs inside the backward pass.
-            RuntimeGradScope grad_scope;
-            status = forward_fn(in.data(), in.size(), out.data(), &n_out, ctx_guard.get());
-        }
-        if (status != 0) {
-            throw RustCallbackPanicked();
-        }
-        if (n_out > out.capacity()) {
-            n_out = out.capacity();
-        }
-        out.adopt(n_out);
-
-        std::vector<array> results;
-        results.reserve(n_out);
-        for (int i = 0; i < n_out; i++) {
-            results.push_back(out[i]);
-        }
-        return results;
-    };
-
     try {
+        if (forward_fn == nullptr) {
+            throw std::invalid_argument("forward_fn must not be null");
+        }
+        if (n_total < 0 || n_outputs_max < 0) {
+            throw std::invalid_argument(
+                "invalid checkpoint counts: require n_total >= 0 and n_outputs_max >= 0");
+        }
+
+        // Snapshot inputs so the lambda can capture by value.
+        std::vector<array> inputs;
+        inputs.reserve(static_cast<size_t>(n_total));
+        for (int i = 0; i < n_total; i++) {
+            inputs.push_back(as_arr(all_arrays[i]));
+        }
+
+        // Lambda that calls back into Rust to build the forward graph.
+        // Returns a std::vector<array> matching the outputs the callback emits.
+        auto cpp_forward = [forward_fn, ctx_guard, n_outputs_max](
+                               const std::vector<array>& args) -> std::vector<array> {
+            // Wrap each array as a temporary InlineArray for the Rust callback.
+            CallbackInputs in(args);
+
+            // Raw storage for the callback to placement-new its outputs into;
+            // only the slots it reports are read back and destroyed.
+            CallbackOutputs out(n_outputs_max);
+            int n_out = 0;
+            int status;
+            {
+                // A checkpointed forward exists to be differentiated; its
+                // recomputation runs inside the backward pass.
+                RuntimeGradScope grad_scope;
+                status = forward_fn(in.data(), in.size(), out.data(), &n_out, ctx_guard.get());
+            }
+            if (status != 0) {
+                throw RustCallbackPanicked();
+            }
+            if (n_out < 0) {
+                n_out = 0;
+            }
+            if (n_out > out.capacity()) {
+                n_out = out.capacity();
+            }
+            out.adopt(n_out);
+
+            std::vector<array> results;
+            results.reserve(static_cast<size_t>(n_out));
+            for (int i = 0; i < n_out; i++) {
+                results.push_back(out[i]);
+            }
+            return results;
+        };
+
         // `mlx::core::checkpoint(forward)` in the form that frees memory.
         //
         // MLX evaluates a graph from its far end, nodes furthest from the
@@ -940,18 +955,18 @@ void mlx_inline_checkpoint(
         auto checkpointed = mlx::core::custom_vjp(forward, vjp_fun);
         auto results = checkpointed(inputs);
 
-        int n = (int)results.size();
-        for (int i = 0; i < n && i < n_outputs_max; i++) {
+        int n = std::min((int)results.size(), n_outputs_max);
+        for (int i = 0; i < n; i++) {
             new (dst_outputs[i].buf) array(std::move(results[i]));
         }
-        *n_outputs_written = n;
+        if (n_outputs_written != nullptr) *n_outputs_written = n;
         pmetal_runtime_clear_error_internal();
     } catch (const std::exception& e) {
         pmetal_runtime_set_last_error("checkpoint", e.what());
-        *n_outputs_written = 0;
+        if (n_outputs_written != nullptr) *n_outputs_written = 0;
     } catch (...) {
         pmetal_runtime_set_last_error("checkpoint", "unknown C++ exception");
-        *n_outputs_written = 0;
+        if (n_outputs_written != nullptr) *n_outputs_written = 0;
     }
 }
 

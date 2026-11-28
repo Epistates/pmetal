@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Gradient checkpointing has to actually save memory.
 //!
 //! The correctness tests next door prove checkpointed gradients match retained

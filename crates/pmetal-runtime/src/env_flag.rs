@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Environment switches read once.
 //!
 //! A forward pass or a decode step runs thousands of times a second, and

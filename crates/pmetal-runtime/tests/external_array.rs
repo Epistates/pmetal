@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! An array over caller-owned memory: no copy, the owner lives as long as MLX
 //! can read the memory, and is dropped once.
 

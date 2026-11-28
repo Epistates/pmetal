@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! `PMETAL_CACHE_LIMIT_MB` names the buffer-cache limit the first op sets,
 //! for commands with no flag of their own. Its own test binary, so the
 //! variable is read before any op.

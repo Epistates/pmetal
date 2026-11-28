@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Compiled and fused op entry points on [`InlineArray`].
 //!
 //! `compiled_*` methods wrap whole transformer sub-layers into a single

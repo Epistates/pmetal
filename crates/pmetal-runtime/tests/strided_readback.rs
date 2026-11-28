@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Reading an MLX array back to Rust returns its logical elements in row-major
 //! order, whatever its memory layout.
 //!

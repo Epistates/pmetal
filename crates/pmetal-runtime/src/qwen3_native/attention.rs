@@ -147,16 +147,21 @@ pub(super) fn attn_forward_with_tree_ctx(
     let scale = lw.attn_scale;
     let prev = cache.offset;
     let next = prev + s;
-    crate::native_common::kv_cache::alloc_or_grow_kv(
-        crate::native_common::kv_cache::GrowthPolicy::AmortizedChunked,
-        &mut cache.keys,
-        &mut cache.values,
-        b,
-        n_kv_heads,
-        next,
-        head_dim,
-        dtype,
-    );
+    // Only allocate dense bf16 KV buffers on the uncompressed path; compressed
+    // modes (TurboQuant / affine KV quantization) store tokens in their own
+    // packed buffers and must not waste full bf16 memory alongside them.
+    if cache.turboquant.is_none() && cache.quant_config.is_none() {
+        crate::native_common::kv_cache::alloc_or_grow_kv(
+            crate::native_common::kv_cache::GrowthPolicy::AmortizedChunked,
+            &mut cache.keys,
+            &mut cache.values,
+            b,
+            n_kv_heads,
+            next,
+            head_dim,
+            dtype,
+        );
+    }
 
     // The compiled layer rotates as the per-op path below does: from
     // `(base, scale)`, or from a scaled rotary embedding's period table and

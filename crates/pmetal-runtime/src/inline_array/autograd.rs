@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Autograd entry points: `value_and_grad` and `checkpoint_apply`.
 //!
 //! Both cross the FFI boundary via trampoline callbacks so the inner closure
@@ -161,11 +163,21 @@ const MAX_OUTPUTS: usize = 64;
 /// [`crate::check_last_error`].
 pub fn checkpoint_apply<F>(inputs: &[InlineArray], inner_fn: F) -> Vec<InlineArray>
 where
-    F: FnMut(&[InlineArray]) -> Vec<InlineArray> + 'static,
+    F: FnMut(&[InlineArray]) -> Vec<InlineArray> + Send + 'static,
 {
-    // Safety: `F: 'static`, so the closure cannot dangle no matter how long MLX
-    // holds on to the graph.
-    unsafe { checkpoint_apply_unchecked(inputs, inner_fn) }
+    // Wrap `inner_fn` in a `Mutex` so even if cloned checkpoint outputs are
+    // differentiated concurrently across threads, the closure is never aliased
+    // mutably (`&mut F` aliasing UB).
+    let guarded = std::sync::Mutex::new(inner_fn);
+    // Safety: `F: Send + 'static` and `Mutex` serializes every invocation, so
+    // the closure cannot dangle or alias no matter how long or on which thread
+    // MLX holds and differentiates the graph.
+    unsafe {
+        checkpoint_apply_unchecked(inputs, move |arrays| {
+            let mut f = guarded.lock().unwrap_or_else(|e| e.into_inner());
+            f(arrays)
+        })
+    }
 }
 
 /// [`checkpoint_apply`] without the `'static` bound on the closure.
@@ -237,9 +249,16 @@ where
     }
 
     // Frees the boxed closure once C++ drops the last copy of the checkpointed
-    // function.  Paired with the `Box::into_raw` below.
+    // function. Paired with the `Box::into_raw` below. Guarded with
+    // `catch_unwind` so a panicking `Drop` never unwinds across `extern "C"`.
     unsafe extern "C" fn drop_ctx<F>(ctx: *mut std::ffi::c_void) {
-        drop(unsafe { Box::from_raw(ctx as *mut F) });
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(unsafe { Box::from_raw(ctx as *mut F) });
+        }))
+        .is_err()
+        {
+            std::process::abort();
+        }
     }
 
     let n_total = inputs.len();
@@ -272,8 +291,8 @@ where
     }
 
     // Safety: C++ placement-new'd exactly `n_written` slots (clamped to
-    // MAX_OUTPUTS on its side), and wrote 0 if it threw.
-    let n = (n_written as usize).min(MAX_OUTPUTS);
+    // 0..=MAX_OUTPUTS on both sides), and wrote 0 if it threw.
+    let n = (n_written.max(0) as usize).min(MAX_OUTPUTS);
     unsafe { output_storage.set_len(n) };
     crate::callback::resume_pending();
     output_storage

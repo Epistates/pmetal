@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Safe wrappers over the TurboQuant Metal kernels.
 //!
 //! Each wrapper checks the bridge's error channel after its call and returns

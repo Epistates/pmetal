@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Diagnostic and resource-management entry points.
 //!
 //! These free functions are thin wrappers around global MLX runtime state:
@@ -33,7 +35,10 @@ pub fn graph_dump(arr: &InlineArray) {
 ///
 /// Diagnostic entry point for Xcode GPU traces — retained for ad-hoc profiling.
 pub fn metal_start_capture(path: &str) -> bool {
-    let c_path = std::ffi::CString::new(path).unwrap();
+    let Ok(c_path) = std::ffi::CString::new(path) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated C string for the duration of the call.
     unsafe { mlx_inline_metal_start_capture(c_path.as_ptr()) == 0 }
 }
 
@@ -45,7 +50,10 @@ pub fn metal_start_capture(path: &str) -> bool {
 /// (see [`crate::metallib`]); an application that ships its own copy calls
 /// this to use that one instead.
 pub fn set_metallib_path(path: &str) {
-    let c_path = std::ffi::CString::new(path).unwrap();
+    let Ok(c_path) = std::ffi::CString::new(path) else {
+        return;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated C string for the duration of the call.
     unsafe { mlx_inline_set_metallib_path(c_path.as_ptr()) }
 }
 
@@ -78,8 +86,11 @@ pub fn metallib_path() -> Option<std::path::PathBuf> {
 /// this also catches one whose header is intact but whose contents MLX
 /// rejects, such as a metallib format it no longer supports.
 pub fn init_device() -> crate::RuntimeResult<()> {
-    unsafe { mlx_inline_init_device() };
-    crate::check_last_error()
+    crate::expect_runtime_errors(|| {
+        // SAFETY: C++ catches every exception and reports it via the thread-local error channel.
+        unsafe { mlx_inline_init_device() };
+        crate::check_last_error()
+    })
 }
 
 /// Check that `path` looks like a whole Metal library before handing it to
@@ -239,20 +250,22 @@ pub struct DeviceInfo {
 /// When there is no Metal device, or MLX can't build it.
 pub fn device_info() -> crate::RuntimeResult<DeviceInfo> {
     let mut buf: Vec<std::ffi::c_char> = vec![0; 1024];
-    let len = loop {
-        // SAFETY: `buf` is `buf.len()` writable bytes.
-        let len = unsafe { mlx_inline_device_info_json(buf.as_mut_ptr(), buf.len()) };
-        if len == 0 {
-            crate::check_last_error()?;
-            return Err(crate::RuntimeError::CxxException(
-                "[device_info] MLX reports no device".into(),
-            ));
+    let len = crate::expect_runtime_errors(|| {
+        loop {
+            // SAFETY: `buf` is `buf.len()` writable bytes.
+            let len = unsafe { mlx_inline_device_info_json(buf.as_mut_ptr(), buf.len()) };
+            if len == 0 {
+                crate::check_last_error()?;
+                return Err(crate::RuntimeError::CxxException(
+                    "[device_info] MLX reports no device".into(),
+                ));
+            }
+            if len < buf.len() {
+                return Ok(len);
+            }
+            buf = vec![0; len + 1];
         }
-        if len < buf.len() {
-            break len;
-        }
-        buf = vec![0; len + 1];
-    };
+    })?;
     // SAFETY: the callee wrote `len` bytes and a NUL into `buf`.
     let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
     serde_json::from_slice(bytes).map_err(|e| {

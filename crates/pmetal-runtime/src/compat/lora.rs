@@ -50,6 +50,10 @@ pub struct LoraAdapter {
     /// Set once the adapter has been folded into the base weight, after which
     /// it contributes nothing further.
     pub merged: bool,
+    /// When `false`, the adapter is temporarily bypassed so forward passes run
+    /// the unmodified base weight (e.g. reference-policy log-probs in GRPO/DPO
+    /// without keeping a second copy of the base model in memory).
+    pub enabled: bool,
     /// The base weight as it stood before a merge.
     ///
     /// Only populated for DoRA, whose merge is
@@ -92,6 +96,7 @@ impl LoraAdapter {
             training: false,
             magnitude: None,
             merged: false,
+            enabled: true,
             unmerged_weight: None,
         })
     }
@@ -207,7 +212,7 @@ impl LoraAdapter {
         weight: &dyn Fn() -> Array,
         bias: Option<&Array>,
     ) -> Array {
-        if self.merged {
+        if self.merged || !self.enabled {
             return add_bias(y, bias);
         }
         let out_dtype = y.dtype_raw();
@@ -950,5 +955,37 @@ mod tests {
         let (e1, e2) = (err(&single), err(&double));
         crate::check_unobserved_error().expect("no bridge error");
         assert!(e2 < e1 * 1.05 + 1e-6, "double quant error {e2} vs {e1}");
+    }
+
+    #[test]
+    fn disabling_adapter_restores_exact_base_output() {
+        let base = Linear::new(32, 16, true).expect("layer");
+        let x = random::uniform_range(-1.0, 1.0, &[2, 32], Dtype::Float32);
+        let base_y = values(base.forward(&x));
+
+        let mut adapted = base.clone();
+        {
+            let adapter = adapted.attach_lora(4, 8.0, false).expect("attach");
+            adapter.b = random::uniform_range(-0.5, 0.5, &[16, 4], Dtype::Float32);
+        }
+        let adapted_y = values(adapted.forward(&x));
+        let delta_norm: f32 = adapted_y
+            .iter()
+            .zip(&base_y)
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(delta_norm > 1e-3, "adapter should change output");
+
+        adapted.set_adapter_enabled(false);
+        let bypassed_y = values(adapted.forward(&x));
+        for (a, b) in bypassed_y.iter().zip(&base_y) {
+            assert!((a - b).abs() < 1e-6, "bypassed {a} != base {b}");
+        }
+
+        adapted.set_adapter_enabled(true);
+        let restored_y = values(adapted.forward(&x));
+        for (a, b) in restored_y.iter().zip(&adapted_y) {
+            assert!((a - b).abs() < 1e-6, "restored {a} != adapted {b}");
+        }
     }
 }

@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Reductions and sampling on [`InlineArray`].
 //!
 //! Covers arg*-returning reductions (argmax, argmin, argsort, topk),

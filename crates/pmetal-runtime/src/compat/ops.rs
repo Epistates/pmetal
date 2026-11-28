@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 use super::{Array, Dtype};
 pub use crate::inline_array::PadMode;
 use crate::inline_array::RawBuf;

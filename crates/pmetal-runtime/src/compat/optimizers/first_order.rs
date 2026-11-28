@@ -73,13 +73,13 @@ impl Optimizer for Sgd {
 
 impl Updatable for Sgd {
     fn updatable_states_len(&self) -> usize {
-        0
+        self.updatable_states().len()
     }
     fn updatable_states(&self) -> Vec<&Array> {
-        Vec::new()
+        masters_of(&self.masters).collect()
     }
     fn updatable_states_mut(&mut self) -> Vec<&mut Array> {
-        Vec::new()
+        masters_of_mut(&mut self.masters).collect()
     }
 }
 

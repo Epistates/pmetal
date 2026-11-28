@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Zero-allocation MLX array — stores `mlx::core::array` inline on the Rust stack.
 //!
 //! This eliminates ALL per-op heap allocation, matching Python/nanobind's direct
@@ -164,13 +166,11 @@ impl Clone for InlineArray {
 
 // SAFETY: an `mlx::core::array` is a handle to a reference-counted
 // description, so cloning, dropping and reading the metadata of a handle from
-// any thread is sound.
-//
-// What this does NOT promise is that two threads may *evaluate* the same
-// unevaluated array at once: MLX does not lock a graph while it is being
-// evaluated, and `eval(&self)` takes a shared reference. An array that more
-// than one thread reads (shared weights, say) should be evaluated on one
-// thread before it is shared, as model loading does.
+// any thread is sound. Graph evaluation (`eval`, `async_eval`, `eval_many`,
+// `eval_2`, `detach`) and strided-to-contiguous buffer materialization
+// (`make_row_contiguous_for_read` behind `data_ptr`/`as_slice`) are serialized
+// under `EvalLock` in the C++ bridge, preventing data races on MLX's unlocked
+// `ArrayDesc` when shared handles are evaluated or read concurrently.
 unsafe impl Send for InlineArray {}
 unsafe impl Sync for InlineArray {}
 

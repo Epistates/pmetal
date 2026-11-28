@@ -140,12 +140,17 @@ pub fn prefill_first_token(
     input_ids: &[u32],
     params: crate::decode::SamplingParams,
 ) -> (u32, crate::decode::DecodeSampler) {
+    let chunk = if cache.turboquant_state.is_some() {
+        input_ids.len().max(1)
+    } else {
+        crate::decode::PREFILL_CHUNK
+    };
     crate::decode::prefill_first_token_chunked(
         weights,
         cache,
         input_ids,
         params,
-        crate::decode::PREFILL_CHUNK,
+        chunk,
         forward_step_last,
     )
 }
@@ -263,6 +268,9 @@ pub fn generate(
     mut sampler: crate::decode::DecodeSampler,
     on_token: impl FnMut(u32) -> bool,
 ) -> (Vec<u32>, Option<crate::decode::DecodeMetrics>) {
+    if max_tokens == 0 {
+        return (Vec::new(), None);
+    }
     let current_y = prime_generation_impl(weights, cache, first_token, &mut sampler, true, true);
     generate_from_primed_sample_impl(
         weights, cache, current_y, max_tokens, sampler, true, on_token,

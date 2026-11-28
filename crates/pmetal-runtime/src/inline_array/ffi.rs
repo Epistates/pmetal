@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Central FFI surface for the inline-array bridge.
 //!
 //! All `mlx_inline_*` extern declarations live here with `pub(super)` visibility

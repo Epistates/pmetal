@@ -147,3 +147,50 @@ fn reusing_a_kernel_name_for_different_source_is_an_error() {
     assert!(result.is_err());
     let _ = check_unobserved_error();
 }
+
+#[test]
+fn reusing_a_kernel_name_for_different_header_or_names_is_an_error() {
+    let a = InlineArray::from_f32_slice(&[1.0], &[1]);
+    let first = MetalKernel::new(
+        "runtime_test_same_name_sig",
+        &["a"],
+        &["out"],
+        "out[0] = a[0];",
+        "/* header v1 */\n",
+    )
+    .unwrap();
+    first
+        .call(&[&a], &[(&[1], Dtype::Float32)], [1, 1, 1], [1, 1, 1], &[])
+        .unwrap()[0]
+        .eval();
+
+    // Same source, different header must be rejected.
+    let diff_header = MetalKernel::new(
+        "runtime_test_same_name_sig",
+        &["a"],
+        &["out"],
+        "out[0] = a[0];",
+        "/* header v2 */\n",
+    )
+    .unwrap();
+    let res = expect_runtime_errors(|| {
+        diff_header.call(&[&a], &[(&[1], Dtype::Float32)], [1, 1, 1], [1, 1, 1], &[])
+    });
+    assert!(res.is_err());
+    let _ = check_unobserved_error();
+
+    // Same source & header, different input name must be rejected.
+    let diff_in = MetalKernel::new(
+        "runtime_test_same_name_sig",
+        &["x"],
+        &["out"],
+        "out[0] = a[0];",
+        "/* header v1 */\n",
+    )
+    .unwrap();
+    let res = expect_runtime_errors(|| {
+        diff_in.call(&[&a], &[(&[1], Dtype::Float32)], [1, 1, 1], [1, 1, 1], &[])
+    });
+    assert!(res.is_err());
+    let _ = check_unobserved_error();
+}

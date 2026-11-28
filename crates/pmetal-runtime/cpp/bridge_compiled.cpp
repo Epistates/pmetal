@@ -11,45 +11,15 @@
 // ============================================================================
 
 using namespace mlx::core;
-using CompiledFn = std::function<std::vector<array>(const std::vector<array>&)>;
 
-// Heap-allocate and intentionally leak compiled functions.  Function-local
-// static CompiledFn objects destruct at program exit via __cxa_atexit, calling
-// compile_erase() into libmlx.dylib's CompilerCache.  Cross-DSO atexit
-// ordering is unspecified — the CompilerCache may already be torn down,
-// causing SIGSEGV.  Heap-leaked objects are never destroyed, avoiding the
-// problem entirely (the OS reclaims all memory at process exit).
+// Heap-allocate and intentionally leak shapeless compiled functions.
+// Function-local static CompiledFn objects destruct at program exit via
+// __cxa_atexit, calling compile_erase() into libmlx.dylib's CompilerCache.
+// Cross-DSO atexit ordering is unspecified — the CompilerCache may already be
+// torn down, causing SIGSEGV. Heap-leaked objects are never destroyed,
+// avoiding the problem entirely (the OS reclaims all memory at process exit).
 static CompiledFn* make_compiled(CompiledFn fn) {
     return new CompiledFn(mlx::core::compile(std::move(fn), /*shapeless=*/true));
-}
-
-// shapeless=false: works with ALL primitives (Split, CustomKernel, etc.)
-// but only replays the tape when input shapes match the first trace.
-// Perfect for T=1 decode where shapes are always the same.
-static CompiledFn* make_compiled_fixed(CompiledFn fn) {
-    return new CompiledFn(mlx::core::compile(std::move(fn), /*shapeless=*/false));
-}
-
-// A compiled closure owned by the cache entry that holds it, for the call sites
-// whose key includes a length (a cache's capacity, a pass's token count).
-// `make_compiled_fixed` leaks its closure, so a trace made for one length stays
-// in MLX's compile cache for the life of the process; owning it lets an
-// evicted entry take its trace with it.
-static CompiledFn compile_owned(CompiledFn fn) {
-    return mlx::core::compile(std::move(fn), /*shapeless=*/false);
-}
-
-// Traces a call site may keep. A decode compiles once per cache capacity, and
-// a server sees a new capacity per request, so an unbounded list is a slow
-// leak; the oldest trace goes first, and the one a long-running decode needs
-// is made again on its next call.
-static constexpr size_t kMaxCompiledEntries = 64;
-
-template <typename Entries>
-static void make_room_for_entry(Entries& entries) {
-    if (entries.size() >= kMaxCompiledEntries) {
-        entries.erase(entries.begin());
-    }
 }
 
 // The rotation `RotaryEmbedding::apply` (src/rope.rs) performs, for a compiled
@@ -113,18 +83,7 @@ void mlx_inline_fused_geglu_tanh(mlx_inline_array* dst,
         CompileCacheLock cache_lock;
         static auto* compiled = make_compiled(
             [](const std::vector<array>& inputs) -> std::vector<array> {
-                auto& g = inputs[0];
-                auto& u = inputs[1];
-                auto dt = g.dtype();
-                auto half     = astype(array(0.5f),         dt);
-                auto one      = astype(array(1.0f),         dt);
-                auto sqrt2_pi = astype(array(0.7978845608f), dt);
-                auto coef     = astype(array(0.044715f),    dt);
-                auto g3       = multiply(multiply(g, g), g);
-                auto inner    = add(g, multiply(coef, g3));
-                auto t        = tanh(multiply(sqrt2_pi, inner));
-                auto gelu_g   = multiply(half, multiply(g, add(one, t)));
-                return {multiply(gelu_g, u)};
+                return {multiply(gelu_tanh_same_dtype(inputs[0]), inputs[1])};
             });
         auto result = (*compiled)({as_arr(gate), as_arr(up)});
         new (dst->buf) array(result[0]);
@@ -151,7 +110,7 @@ void mlx_inline_fused_compute_g(mlx_inline_array* dst,
         static auto* compiled = make_compiled(
             [](const std::vector<array>& inputs) -> std::vector<array> {
                 auto decay = exp(astype(inputs[0], float32));
-                auto sp = log1p(exp(add(inputs[1], inputs[2])));
+                auto sp = logaddexp(array(0.0f), astype(add(inputs[1], inputs[2]), float32));
                 return {exp(negative(multiply(decay, sp)))};
             });
         auto result = (*compiled)({as_arr(a_log), as_arr(a), as_arr(dt_bias)});
@@ -214,102 +173,90 @@ void mlx_inline_compiled_gdn_layer_fixed(
     int nv, int nk, int dk, int dv, int cd, int ck, int kd, float norm_eps,
     float qk_eps, bool sigmoid_gate
 ) {
-    struct Entry {
+    struct Key {
         int nv, nk, dk, dv, cd, ck, kd;
         float norm_eps, qk_eps;
         bool sigmoid_gate;
-        CompiledFn* compiled;
+        bool operator==(const Key&) const = default;
     };
-    // Heap-leaked to avoid cross-DSO static destructor ordering crash.
-    static auto* entries = new std::vector<Entry>();
+    static CompiledTraceCache<Key> cache;
     try {
+        if (nk <= 0 || nv <= 0 || (nv % nk) != 0 || dk <= 0 || dv <= 0 || (dk % 32) != 0 || dk > 256) {
+            throw std::invalid_argument(
+                "invalid compiled GDN geometry: require nk,nv,dk,dv > 0, nv % nk == 0, dk % 32 == 0, and dk <= 256");
+        }
         CompileCacheLock cache_lock;
-        CompiledFn* compiled = nullptr;
-        for (auto& e : *entries) {
-            if (e.nv == nv && e.nk == nk && e.dk == dk && e.dv == dv && e.cd == cd
-                && e.ck == ck && e.kd == kd && e.norm_eps == norm_eps
-                && e.qk_eps == qk_eps && e.sigmoid_gate == sigmoid_gate) {
-                compiled = e.compiled;
-                break;
-            }
-        }
-        if (!compiled) {
-            int NV=nv, NK=nk, DK=dk, DV=dv, CD=cd, CK=ck, KD=kd;
-            float EPS=norm_eps, QK_EPS=qk_eps;
-            bool SIGMOID_GATE=sigmoid_gate;
-            compiled = make_compiled_fixed(
-                [NV, NK, DK, DV, CD, CK, KD, EPS, QK_EPS, SIGMOID_GATE](const std::vector<array>& ins) -> std::vector<array> {
-                    auto& normed = ins[0];
-                    auto& qkv_w = ins[1]; auto& z_w = ins[2];
-                    auto& b_w = ins[3]; auto& a_w = ins[4]; auto& conv_w = ins[5];
-                    auto& q_nw = ins[6]; auto& k_nw = ins[7];
-                    auto& a_log_arr = ins[8]; auto& dt_bias_arr = ins[9];
-                    auto& norm_w_arr = ins[10]; auto& out_w = ins[11];
-                    auto& conv_state = ins[12]; auto& ssm_state = ins[13];
-                    int B = normed.shape(0); int S = normed.shape(1);
+        const Key key{nv, nk, dk, dv, cd, ck, kd, norm_eps, qk_eps, sigmoid_gate};
+        auto& compiled = cache.get_or_compile(key, [key](const std::vector<array>& ins) -> std::vector<array> {
+            const int NV = key.nv, NK = key.nk, DK = key.dk, DV = key.dv;
+            const int CD = key.cd, CK = key.ck, KD = key.kd;
+            const float EPS = key.norm_eps, QK_EPS = key.qk_eps;
+            const bool SIGMOID_GATE = key.sigmoid_gate;
 
-                    auto qkv = matmul(normed, qkv_w);
-                    auto z = reshape(matmul(normed, z_w), {B, S, NV, DV});
-                    auto b_val = matmul(normed, b_w);
-                    auto a_val = matmul(normed, a_w);
+            auto& normed = ins[0];
+            auto& qkv_w = ins[1]; auto& z_w = ins[2];
+            auto& b_w = ins[3]; auto& a_w = ins[4]; auto& conv_w = ins[5];
+            auto& q_nw = ins[6]; auto& k_nw = ins[7];
+            auto& a_log_arr = ins[8]; auto& dt_bias_arr = ins[9];
+            auto& norm_w_arr = ins[10]; auto& out_w = ins[11];
+            auto& conv_state = ins[12]; auto& ssm_state = ins[13];
+            int B = normed.shape(0); int S = normed.shape(1);
 
-                    auto conv_in = concatenate({conv_state, qkv}, 1);
-                    auto new_conv = slice(conv_in, {0, 1, 0}, {B, CK, CD});
-                    auto conv_out = mlx::core::conv1d(conv_in, conv_w, 1, 0, 1, CD);
-                    auto conv_act = multiply(conv_out, sigmoid(conv_out));
+            auto qkv = matmul(normed, qkv_w);
+            auto z = reshape(matmul(normed, z_w), {B, S, NV, DV});
+            auto b_val = matmul(normed, b_w);
+            auto a_val = matmul(normed, a_w);
 
-                    // Single split → 3 siblings sharing one Split primitive (matches Python).
-                    auto conv_parts = split(conv_act, Shape{KD, KD * 2}, -1);
-                    auto q = fast::rms_norm(reshape(conv_parts[0], {B, S, NK, DK}), q_nw, QK_EPS);
-                    auto k = fast::rms_norm(reshape(conv_parts[1], {B, S, NK, DK}), k_nw, QK_EPS);
-                    auto v = reshape(conv_parts[2], {B, S, NV, DV});
+            auto conv_in = concatenate({conv_state, qkv}, 1);
+            auto new_conv = slice(conv_in, {0, 1, 0}, {B, CK, CD});
+            auto conv_out = mlx::core::conv1d(conv_in, conv_w, 1, 0, 1, CD);
+            auto conv_act = multiply(conv_out, sigmoid(conv_out));
 
-                    auto g = exp(negative(multiply(exp(astype(a_log_arr, float32)),
-                                 log1p(exp(add(a_val, dt_bias_arr))))));
-                    auto beta = sigmoid(b_val);
+            // Single split → 3 siblings sharing one Split primitive (matches Python).
+            auto conv_parts = split(conv_act, Shape{KD, KD * 2}, -1);
+            auto q = fast::rms_norm(reshape(conv_parts[0], {B, S, NK, DK}), q_nw, QK_EPS);
+            auto k = fast::rms_norm(reshape(conv_parts[1], {B, S, NK, DK}), k_nw, QK_EPS);
+            auto v = reshape(conv_parts[2], {B, S, NV, DV});
 
-                    auto& kernel = get_gdn_kernel();
-                    auto kout = kernel(
-                        {q, k, v, g, beta, ssm_state, array(S)},
-                        {{B, S, NV, DV}, ssm_state.shape()},
-                        {q.dtype(), ssm_state.dtype()},
-                        {32, DV, B * NV}, {32, 4, 1},
-                        {{"InT", q.dtype()}, {"StT", ssm_state.dtype()},
-                         {"Dk", DK}, {"Dv", DV}, {"Hk", NK}, {"Hv", NV}},
-                        std::nullopt, false, {});
+            auto g = exp(negative(multiply(exp(astype(a_log_arr, float32)),
+                         logaddexp(array(0.0f), astype(add(a_val, dt_bias_arr), float32)))));
+            auto beta = sigmoid(b_val);
 
-                    auto out_n = fast::rms_norm(kout[0], norm_w_arr, EPS);
-                    auto z32 = astype(z, float32);
-                    auto g32 = SIGMOID_GATE ? sigmoid(z32) : multiply(z32, sigmoid(z32));
-                    auto output = matmul(
-                        reshape(astype(multiply(g32, astype(out_n, float32)), q.dtype()),
-                                {B, S, NV * DV}), out_w);
-                    return {output, new_conv, kout[1]};
-                });
-            entries->push_back(Entry{nv, nk, dk, dv, cd, ck, kd, norm_eps, qk_eps,
-                                     sigmoid_gate, compiled});
-        }
+            auto& kernel = get_gdn_kernel();
+            auto kout = kernel(
+                {q, k, v, g, beta, ssm_state, array(S)},
+                {{B, S, NV, DV}, ssm_state.shape()},
+                {q.dtype(), ssm_state.dtype()},
+                {32, DV, B * NV}, {32, 4, 1},
+                {{"InT", q.dtype()}, {"StT", ssm_state.dtype()},
+                 {"Dk", DK}, {"Dv", DV}, {"Hk", NK}, {"Hv", NV}},
+                std::nullopt, false, {});
 
-        auto result = (*compiled)({
+            auto out_n = fast::rms_norm(kout[0], norm_w_arr, EPS);
+            auto z32 = astype(z, float32);
+            auto g32 = SIGMOID_GATE ? sigmoid(z32) : multiply(z32, sigmoid(z32));
+            auto output = matmul(
+                reshape(astype(multiply(g32, astype(out_n, float32)), q.dtype()),
+                        {B, S, NV * DV}), out_w);
+            return {output, new_conv, kout[1]};
+        });
+
+        auto result = compiled({
             as_arr(normed),
             as_arr(qkv_w), as_arr(z_w), as_arr(b_w), as_arr(a_w), as_arr(conv_w),
             as_arr(q_nw), as_arr(k_nw), as_arr(a_log), as_arr(dt_bias),
             as_arr(norm_w), as_arr(out_w), as_arr(conv_state_in), as_arr(ssm_state_in)
         });
-        new (dst_out->buf) array(result[0]);
-        new (dst_conv_state->buf) array(result[1]);
-        new (dst_ssm_state->buf) array(result[2]);
+        new (dst_out->buf) array(std::move(result[0]));
+        new (dst_conv_state->buf) array(std::move(result[1]));
+        new (dst_ssm_state->buf) array(std::move(result[2]));
         pmetal_runtime_clear_error_internal();
     } catch (const std::exception& e) {
         pmetal_runtime_set_last_error("compiled_gdn_layer_fixed", e.what());
-        bridge_placeholder(dst_out);
-        bridge_placeholder(dst_conv_state);
-        bridge_placeholder(dst_ssm_state);
+        bridge_placeholders(dst_out, dst_conv_state, dst_ssm_state);
     } catch (...) {
         pmetal_runtime_set_last_error("compiled_gdn_layer_fixed", "unknown C++ exception");
-        bridge_placeholder(dst_out);
-        bridge_placeholder(dst_conv_state);
-        bridge_placeholder(dst_ssm_state);
+        bridge_placeholders(dst_out, dst_conv_state, dst_ssm_state);
     }
 }
 
@@ -341,22 +288,15 @@ void mlx_inline_compiled_attn_layer_fixed(
     float k_norm_eps,
     bool gated
 ) {
-    struct Entry {
-        int batch;
-        int cache_len;
-        int n_heads;
-        int n_kv;
-        int head_dim;
-        int rope_dims;
-        int gated;
-        int has_freqs;
-        int has_gain;
+    struct Key {
+        int batch, cache_len, n_heads, n_kv, head_dim, rope_dims;
+        int gated, has_freqs, has_gain;
         // The trace bakes these in too, so two models that share a geometry
         // but not a RoPE base or norm epsilon must not share an entry.
         float scale, rope_base, rope_scale, q_norm_eps, k_norm_eps;
-        CompiledFn compiled;
+        bool operator==(const Key&) const = default;
     };
-    static auto* entries = new std::vector<Entry>();
+    static CompiledTraceCache<Key> cache;
 
     try {
         CompileCacheLock cache_lock;
@@ -365,136 +305,87 @@ void mlx_inline_compiled_attn_layer_fixed(
         int has_freqs = rope_freqs != nullptr ? 1 : 0;
         int has_gain = rope_gain != nullptr ? 1 : 0;
 
-        CompiledFn* compiled = nullptr;
-        for (auto& entry : *entries) {
-            if (entry.batch == batch
-                && entry.cache_len == cache_len
-                && entry.n_heads == n_heads
-                && entry.n_kv == n_kv
-                && entry.head_dim == head_dim
-                && entry.rope_dims == rope_dims
-                && entry.gated == static_cast<int>(gated)
-                && entry.has_freqs == has_freqs
-                && entry.has_gain == has_gain
-                && entry.scale == scale
-                && entry.rope_base == rope_base
-                && entry.rope_scale == rope_scale
-                && entry.q_norm_eps == q_norm_eps
-                && entry.k_norm_eps == k_norm_eps) {
-                compiled = &entry.compiled;
-                break;
-            }
-        }
+        const Key key{batch, cache_len, n_heads, n_kv, head_dim, rope_dims,
+                      static_cast<int>(gated), has_freqs, has_gain,
+                      scale, rope_base, rope_scale, q_norm_eps, k_norm_eps};
+        auto& compiled = cache.get_or_compile(
+            key,
+            [NH = n_heads, NKV = n_kv, HD = head_dim, RD = rope_dims, L = cache_len,
+             GATED = gated, SCALE = scale, RBASE = rope_base, RSCALE = rope_scale,
+             QEPS = q_norm_eps, KEPS = k_norm_eps,
+             HAS_FREQS = (has_freqs == 1), HAS_GAIN = (has_gain == 1)]
+            (const std::vector<array>& ins) -> std::vector<array> {
+                using namespace mlx::core;
 
-        if (compiled == nullptr) {
-            int NH = n_heads;
-            int NKV = n_kv;
-            int HD = head_dim;
-            int RD = rope_dims;
-            int L = cache_len;
-            bool GATED = gated;
-            float SCALE = scale;
-            float RBASE = rope_base;
-            float RSCALE = rope_scale;
-            float QEPS = q_norm_eps;
-            float KEPS = k_norm_eps;
-            bool HAS_FREQS = has_freqs == 1;
-            bool HAS_GAIN = has_gain == 1;
+                auto& normed = ins[0];
+                auto& q_w = ins[1];
+                auto& k_w = ins[2];
+                auto& v_w = ins[3];
+                auto& o_w = ins[4];
+                auto& q_nw = ins[5];
+                auto& k_nw = ins[6];
+                auto& cache_keys = ins[7];
+                auto& cache_vals = ins[8];
+                auto& kv_offset_arr = ins[9];
+                auto& rope_offset_arr = ins[10];
+                auto& rope_freqs_arr = ins[11];
+                auto& rope_gain_arr = ins[12];
 
-            make_room_for_entry(*entries);
-            entries->push_back(Entry{
-                batch,
-                cache_len,
-                n_heads,
-                n_kv,
-                head_dim,
-                rope_dims,
-                static_cast<int>(gated),
-                has_freqs,
-                has_gain,
-                scale,
-                rope_base,
-                rope_scale,
-                q_norm_eps,
-                k_norm_eps,
-                compile_owned(
-                    [NH, NKV, HD, RD, L, GATED, SCALE, RBASE, RSCALE, QEPS, KEPS,
-                     HAS_FREQS, HAS_GAIN]
-                    (const std::vector<array>& ins) -> std::vector<array> {
-                        using namespace mlx::core;
+                int B = normed.shape(0);
+                int S = normed.shape(1);
 
-                        auto& normed = ins[0];
-                        auto& q_w = ins[1];
-                        auto& k_w = ins[2];
-                        auto& v_w = ins[3];
-                        auto& o_w = ins[4];
-                        auto& q_nw = ins[5];
-                        auto& k_nw = ins[6];
-                        auto& cache_keys = ins[7];
-                        auto& cache_vals = ins[8];
-                        auto& kv_offset_arr = ins[9];
-                        auto& rope_offset_arr = ins[10];
-                        auto& rope_freqs_arr = ins[11];
-                        auto& rope_gain_arr = ins[12];
+                auto q_proj = matmul(normed, q_w);
+                array queries(0.0f);
+                array gate(0.0f);
+                if (GATED) {
+                    auto qg = reshape(q_proj, {B, S, NH, HD * 2});
+                    auto qg_parts = split(qg, Shape{HD}, -1);
+                    queries = qg_parts[0];
+                    gate = reshape(qg_parts[1], {B, S, NH * HD});
+                } else {
+                    queries = reshape(q_proj, {B, S, NH, HD});
+                }
 
-                        int B = normed.shape(0);
-                        int S = normed.shape(1);
+                auto new_k = matmul(normed, k_w);
+                auto new_v = matmul(normed, v_w);
 
-                        auto q_proj = matmul(normed, q_w);
-                        array queries(0.0f);
-                        array gate(0.0f);
-                        if (GATED) {
-                            auto qg = reshape(q_proj, {B, S, NH, HD * 2});
-                            auto qg_parts = split(qg, Shape{HD}, -1);
-                            queries = qg_parts[0];
-                            gate = reshape(qg_parts[1], {B, S, NH * HD});
-                        } else {
-                            queries = reshape(q_proj, {B, S, NH, HD});
-                        }
+                queries = fast::rms_norm(queries, q_nw, QEPS);
+                auto keys = fast::rms_norm(reshape(new_k, {B, S, NKV, HD}), k_nw, KEPS);
+                auto values = reshape(new_v, {B, S, NKV, HD});
 
-                        auto new_k = matmul(normed, k_w);
-                        auto new_v = matmul(normed, v_w);
+                queries = transpose(queries, {0, 2, 1, 3});
+                keys = transpose(keys, {0, 2, 1, 3});
+                values = transpose(values, {0, 2, 1, 3});
 
-                        queries = fast::rms_norm(queries, q_nw, QEPS);
-                        auto keys = fast::rms_norm(reshape(new_k, {B, S, NKV, HD}), k_nw, KEPS);
-                        auto values = reshape(new_v, {B, S, NKV, HD});
+                queries = compiled_rope(queries, RD, false, RBASE, RSCALE,
+                                        rope_offset_arr, HAS_FREQS, rope_freqs_arr,
+                                        HAS_GAIN, rope_gain_arr);
+                keys = compiled_rope(keys, RD, false, RBASE, RSCALE,
+                                     rope_offset_arr, HAS_FREQS, rope_freqs_arr,
+                                     HAS_GAIN, rope_gain_arr);
 
-                        queries = transpose(queries, {0, 2, 1, 3});
-                        keys = transpose(keys, {0, 2, 1, 3});
-                        values = transpose(values, {0, 2, 1, 3});
+                auto kv_indices = broadcast_to(
+                    reshape(kv_offset_arr, {1, 1, 1, 1}),
+                    {B, NKV, S, HD});
+                auto updated_keys = put_along_axis(cache_keys, kv_indices, keys, 2);
+                auto updated_vals = put_along_axis(cache_vals, kv_indices, values, 2);
 
-                        queries = compiled_rope(queries, RD, false, RBASE, RSCALE,
-                                                rope_offset_arr, HAS_FREQS, rope_freqs_arr,
-                                                HAS_GAIN, rope_gain_arr);
-                        keys = compiled_rope(keys, RD, false, RBASE, RSCALE,
-                                             rope_offset_arr, HAS_FREQS, rope_freqs_arr,
-                                             HAS_GAIN, rope_gain_arr);
+                auto next_offset = add(kv_offset_arr, array(S));
+                auto positions = reshape(arange(L, int32), {1, 1, 1, L});
+                auto valid_mask = less(positions, reshape(next_offset, {1, 1, 1, 1}));
 
-                        auto kv_indices = broadcast_to(
-                            reshape(kv_offset_arr, {1, 1, 1, 1}),
-                            {B, NKV, S, HD});
-                        auto updated_keys = put_along_axis(cache_keys, kv_indices, keys, 2);
-                        auto updated_vals = put_along_axis(cache_vals, kv_indices, values, 2);
-
-                        auto next_offset = add(kv_offset_arr, array(S));
-                        auto positions = reshape(arange(L, int32), {1, 1, 1, L});
-                        auto valid_mask = less(positions, reshape(next_offset, {1, 1, 1, 1}));
-
-                        auto output = fast::scaled_dot_product_attention(
-                            queries, updated_keys, updated_vals, SCALE, "", valid_mask);
-                        output = transpose(output, {0, 2, 1, 3});
-                        output = reshape(output, {B, S, NH * HD});
-                        if (GATED) {
-                            output = multiply(output, sigmoid(gate));
-                        }
-                        auto result = matmul(output, o_w);
-                        return {result, updated_keys, updated_vals};
-                    })
+                auto output = fast::scaled_dot_product_attention(
+                    queries, updated_keys, updated_vals, SCALE, /*window_size=*/-1, "", valid_mask);
+                output = transpose(output, {0, 2, 1, 3});
+                output = reshape(output, {B, S, NH * HD});
+                if (GATED) {
+                    output = multiply(output, sigmoid(gate));
+                }
+                auto result = matmul(output, o_w);
+                return {result, updated_keys, updated_vals};
             });
-            compiled = &entries->back().compiled;
-        }
 
-        auto result = (*compiled)({
+        auto result = compiled({
             as_arr(normed),
             as_arr(q_w),
             as_arr(k_w),
@@ -509,20 +400,16 @@ void mlx_inline_compiled_attn_layer_fixed(
             optional_input(rope_freqs),
             optional_input(rope_gain),
         });
-        new (dst_out->buf) array(result[0]);
-        new (dst_cache_keys->buf) array(result[1]);
-        new (dst_cache_vals->buf) array(result[2]);
+        new (dst_out->buf) array(std::move(result[0]));
+        new (dst_cache_keys->buf) array(std::move(result[1]));
+        new (dst_cache_vals->buf) array(std::move(result[2]));
         pmetal_runtime_clear_error_internal();
     } catch (const std::exception& e) {
         pmetal_runtime_set_last_error("compiled_attn_layer_fixed", e.what());
-        bridge_placeholder(dst_out);
-        bridge_placeholder(dst_cache_keys);
-        bridge_placeholder(dst_cache_vals);
+        bridge_placeholders(dst_out, dst_cache_keys, dst_cache_vals);
     } catch (...) {
         pmetal_runtime_set_last_error("compiled_attn_layer_fixed", "unknown C++ exception");
-        bridge_placeholder(dst_out);
-        bridge_placeholder(dst_cache_keys);
-        bridge_placeholder(dst_cache_vals);
+        bridge_placeholders(dst_out, dst_cache_keys, dst_cache_vals);
     }
 }
 
@@ -568,20 +455,13 @@ void mlx_inline_compiled_gptoss_attn_layer_fixed(
     const mlx_inline_array* rope_freqs,    // null: rotate from (base, scale)
     const mlx_inline_array* rope_gain      // null: attention factor 1
 ) {
-    struct Entry {
-        int batch;
-        int cache_len;
-        int n_heads;
-        int n_kv;
-        int head_dim;
-        int dtype;
-        int has_freqs;
-        int has_gain;
+    struct Key {
+        int batch, cache_len, n_heads, n_kv, head_dim, dtype, has_freqs, has_gain;
         // Baked into the trace, so they key it too.
         float scale, rope_base, rope_scale;
-        CompiledFn compiled;
+        bool operator==(const Key&) const = default;
     };
-    static auto* entries = new std::vector<Entry>();
+    static CompiledTraceCache<Key> cache;
 
     try {
         CompileCacheLock cache_lock;
@@ -591,118 +471,78 @@ void mlx_inline_compiled_gptoss_attn_layer_fixed(
         int has_freqs = rope_freqs != nullptr ? 1 : 0;
         int has_gain = rope_gain != nullptr ? 1 : 0;
 
-        CompiledFn* compiled = nullptr;
-        for (auto& entry : *entries) {
-            if (entry.batch == batch
-                && entry.cache_len == cache_len
-                && entry.n_heads == n_heads
-                && entry.n_kv == n_kv
-                && entry.head_dim == head_dim
-                && entry.dtype == dtype
-                && entry.has_freqs == has_freqs
-                && entry.has_gain == has_gain
-                && entry.scale == scale
-                && entry.rope_base == rope_base
-                && entry.rope_scale == rope_scale) {
-                compiled = &entry.compiled;
-                break;
-            }
-        }
+        const Key key{batch, cache_len, n_heads, n_kv, head_dim, dtype, has_freqs, has_gain,
+                      scale, rope_base, rope_scale};
+        auto& compiled = cache.get_or_compile(
+            key,
+            [NH = n_heads, NKV = n_kv, HD = head_dim, L = cache_len,
+             SCALE = scale, RBASE = rope_base, RSCALE = rope_scale,
+             HAS_FREQS = (has_freqs == 1), HAS_GAIN = (has_gain == 1)]
+            (const std::vector<array>& ins) -> std::vector<array> {
+                using namespace mlx::core;
 
-        if (compiled == nullptr) {
-            int NH = n_heads;
-            int NKV = n_kv;
-            int HD = head_dim;
-            int L = cache_len;
-            float SCALE = scale;
-            float RBASE = rope_base;
-            float RSCALE = rope_scale;
-            bool HAS_FREQS = has_freqs == 1;
-            bool HAS_GAIN = has_gain == 1;
+                auto& normed = ins[0];
+                auto& q_w = ins[1];
+                auto& k_w = ins[2];
+                auto& v_w = ins[3];
+                auto& o_w = ins[4];
+                auto& q_b = ins[5];
+                auto& k_b = ins[6];
+                auto& v_b = ins[7];
+                auto& o_b = ins[8];
+                auto& cache_keys = ins[9];
+                auto& cache_vals = ins[10];
+                auto& kv_write_arr = ins[11];
+                auto& rope_offset_arr = ins[12];
+                auto& rope_freqs_arr = ins[13];
+                auto& rope_gain_arr = ins[14];
+                auto& sinks_arr = ins[15];
+                auto& kv_valid_arr = ins[16];
 
-            make_room_for_entry(*entries);
-            entries->push_back(Entry{
-                batch,
-                cache_len,
-                n_heads,
-                n_kv,
-                head_dim,
-                dtype,
-                has_freqs,
-                has_gain,
-                scale,
-                rope_base,
-                rope_scale,
-                compile_owned(
-                    [NH, NKV, HD, L, SCALE, RBASE, RSCALE, HAS_FREQS, HAS_GAIN]
-                    (const std::vector<array>& ins) -> std::vector<array> {
-                        using namespace mlx::core;
+                int B = normed.shape(0);
+                int S = normed.shape(1);
 
-                        auto& normed = ins[0];
-                        auto& q_w = ins[1];
-                        auto& k_w = ins[2];
-                        auto& v_w = ins[3];
-                        auto& o_w = ins[4];
-                        auto& q_b = ins[5];
-                        auto& k_b = ins[6];
-                        auto& v_b = ins[7];
-                        auto& o_b = ins[8];
-                        auto& cache_keys = ins[9];
-                        auto& cache_vals = ins[10];
-                        auto& kv_write_arr = ins[11];
-                        auto& rope_offset_arr = ins[12];
-                        auto& rope_freqs_arr = ins[13];
-                        auto& rope_gain_arr = ins[14];
-                        auto& sinks_arr = ins[15];
-                        auto& kv_valid_arr = ins[16];
+                auto q_proj = add(matmul(normed, q_w), q_b);
+                auto new_k = add(matmul(normed, k_w), k_b);
+                auto new_v = add(matmul(normed, v_w), v_b);
 
-                        int B = normed.shape(0);
-                        int S = normed.shape(1);
+                auto queries = reshape(q_proj, {B, S, NH, HD});
+                auto keys = reshape(new_k, {B, S, NKV, HD});
+                auto values = reshape(new_v, {B, S, NKV, HD});
 
-                        auto q_proj = add(matmul(normed, q_w), q_b);
-                        auto new_k = add(matmul(normed, k_w), k_b);
-                        auto new_v = add(matmul(normed, v_w), v_b);
+                queries = transpose(queries, {0, 2, 1, 3});
+                keys = transpose(keys, {0, 2, 1, 3});
+                values = transpose(values, {0, 2, 1, 3});
 
-                        auto queries = reshape(q_proj, {B, S, NH, HD});
-                        auto keys = reshape(new_k, {B, S, NKV, HD});
-                        auto values = reshape(new_v, {B, S, NKV, HD});
+                // Full RoPE over the head, split-half, as the per-op
+                // path's `RotaryEmbedding::apply` rotates it.
+                queries = compiled_rope(queries, HD, false, RBASE, RSCALE,
+                                        rope_offset_arr, HAS_FREQS, rope_freqs_arr,
+                                        HAS_GAIN, rope_gain_arr);
+                keys = compiled_rope(keys, HD, false, RBASE, RSCALE,
+                                     rope_offset_arr, HAS_FREQS, rope_freqs_arr,
+                                     HAS_GAIN, rope_gain_arr);
 
-                        queries = transpose(queries, {0, 2, 1, 3});
-                        keys = transpose(keys, {0, 2, 1, 3});
-                        values = transpose(values, {0, 2, 1, 3});
+                auto kv_indices = broadcast_to(
+                    reshape(kv_write_arr, {1, 1, 1, 1}),
+                    {B, NKV, S, HD});
+                auto updated_keys = put_along_axis(cache_keys, kv_indices, keys, 2);
+                auto updated_vals = put_along_axis(cache_vals, kv_indices, values, 2);
 
-                        // Full RoPE over the head, split-half, as the per-op
-                        // path's `RotaryEmbedding::apply` rotates it.
-                        queries = compiled_rope(queries, HD, false, RBASE, RSCALE,
-                                                rope_offset_arr, HAS_FREQS, rope_freqs_arr,
-                                                HAS_GAIN, rope_gain_arr);
-                        keys = compiled_rope(keys, HD, false, RBASE, RSCALE,
-                                             rope_offset_arr, HAS_FREQS, rope_freqs_arr,
-                                             HAS_GAIN, rope_gain_arr);
+                auto positions = reshape(arange(L, int32), {1, 1, 1, L});
+                auto valid_mask = less(positions, reshape(kv_valid_arr, {1, 1, 1, 1}));
 
-                        auto kv_indices = broadcast_to(
-                            reshape(kv_write_arr, {1, 1, 1, 1}),
-                            {B, NKV, S, HD});
-                        auto updated_keys = put_along_axis(cache_keys, kv_indices, keys, 2);
-                        auto updated_vals = put_along_axis(cache_vals, kv_indices, values, 2);
+                auto output = fast::scaled_dot_product_attention(
+                    queries, updated_keys, updated_vals, SCALE, /*window_size=*/-1, "", valid_mask,
+                    std::optional<array>(sinks_arr));
+                output = transpose(output, {0, 2, 1, 3});
+                output = reshape(output, {B, S, NH * HD});
 
-                        auto positions = reshape(arange(L, int32), {1, 1, 1, L});
-                        auto valid_mask = less(positions, reshape(kv_valid_arr, {1, 1, 1, 1}));
-
-                        auto output = fast::scaled_dot_product_attention(
-                            queries, updated_keys, updated_vals, SCALE, "", valid_mask,
-                            std::optional<array>(sinks_arr));
-                        output = transpose(output, {0, 2, 1, 3});
-                        output = reshape(output, {B, S, NH * HD});
-
-                        auto result = add(matmul(output, o_w), o_b);
-                        return {result, updated_keys, updated_vals};
-                    })
+                auto result = add(matmul(output, o_w), o_b);
+                return {result, updated_keys, updated_vals};
             });
-            compiled = &entries->back().compiled;
-        }
 
-        auto result = (*compiled)({
+        auto result = compiled({
             as_arr(normed),
             as_arr(q_w),
             as_arr(k_w),
@@ -721,20 +561,16 @@ void mlx_inline_compiled_gptoss_attn_layer_fixed(
             as_arr(sinks),
             array(kv_valid),
         });
-        new (dst_out->buf) array(result[0]);
-        new (dst_cache_keys->buf) array(result[1]);
-        new (dst_cache_vals->buf) array(result[2]);
+        new (dst_out->buf) array(std::move(result[0]));
+        new (dst_cache_keys->buf) array(std::move(result[1]));
+        new (dst_cache_vals->buf) array(std::move(result[2]));
         pmetal_runtime_clear_error_internal();
     } catch (const std::exception& e) {
         pmetal_runtime_set_last_error("compiled_gptoss_attn_layer_fixed", e.what());
-        bridge_placeholder(dst_out);
-        bridge_placeholder(dst_cache_keys);
-        bridge_placeholder(dst_cache_vals);
+        bridge_placeholders(dst_out, dst_cache_keys, dst_cache_vals);
     } catch (...) {
         pmetal_runtime_set_last_error("compiled_gptoss_attn_layer_fixed", "unknown C++ exception");
-        bridge_placeholder(dst_out);
-        bridge_placeholder(dst_cache_keys);
-        bridge_placeholder(dst_cache_vals);
+        bridge_placeholders(dst_out, dst_cache_keys, dst_cache_vals);
     }
 }
 
@@ -785,25 +621,15 @@ void mlx_inline_compiled_llama4_attn_layer_fixed(
     float qk_norm_eps,
     int kv_start
 ) {
-    struct Entry {
-        int batch;
-        int cache_len;
-        int n_heads;
-        int n_kv;
-        int head_dim;
-        int use_rope;
-        int use_qk_norm;
-        int has_biases;
-        int temp_tuning;
-        int dtype;
-        int has_freqs;
-        int has_gain;
+    struct Key {
+        int batch, cache_len, n_heads, n_kv, head_dim;
+        int use_rope, use_qk_norm, has_biases, temp_tuning, dtype, has_freqs, has_gain;
         // Baked into the trace, so they key it too.
         float scale, rope_base, rope_scale, temp_attn_scale, qk_norm_eps;
         int floor_scale;
-        CompiledFn compiled;
+        bool operator==(const Key&) const = default;
     };
-    static auto* entries = new std::vector<Entry>();
+    static CompiledTraceCache<Key> cache;
 
     try {
         CompileCacheLock cache_lock;
@@ -813,174 +639,111 @@ void mlx_inline_compiled_llama4_attn_layer_fixed(
         int has_freqs = rope_freqs != nullptr ? 1 : 0;
         int has_gain = rope_gain != nullptr ? 1 : 0;
 
-        CompiledFn* compiled = nullptr;
-        for (auto& entry : *entries) {
-            if (entry.batch == batch
-                && entry.cache_len == cache_len
-                && entry.n_heads == n_heads
-                && entry.n_kv == n_kv
-                && entry.head_dim == head_dim
-                && entry.use_rope == static_cast<int>(use_rope)
-                && entry.use_qk_norm == static_cast<int>(use_qk_norm)
-                && entry.has_biases == static_cast<int>(has_biases)
-                && entry.temp_tuning == static_cast<int>(temp_tuning)
-                && entry.dtype == dtype
-                && entry.has_freqs == has_freqs
-                && entry.has_gain == has_gain
-                && entry.scale == scale
-                && entry.rope_base == rope_base
-                && entry.rope_scale == rope_scale
-                && entry.temp_attn_scale == temp_attn_scale
-                && entry.qk_norm_eps == qk_norm_eps
-                && entry.floor_scale == floor_scale) {
-                compiled = &entry.compiled;
-                break;
-            }
-        }
+        const Key key{batch, cache_len, n_heads, n_kv, head_dim,
+                      static_cast<int>(use_rope), static_cast<int>(use_qk_norm),
+                      static_cast<int>(has_biases), static_cast<int>(temp_tuning),
+                      dtype, has_freqs, has_gain,
+                      scale, rope_base, rope_scale, temp_attn_scale, qk_norm_eps, floor_scale};
+        auto& compiled = cache.get_or_compile(
+            key,
+            [NH = n_heads, NKV = n_kv, HD = head_dim, L = cache_len,
+             SCALE = scale, RBASE = rope_base, RSCALE = rope_scale,
+             UROPE = use_rope, UQKN = use_qk_norm, HBIAS = has_biases,
+             TTUNE = temp_tuning, FLOOR = floor_scale, TSCALE = temp_attn_scale,
+             QKEPS = qk_norm_eps, HAS_FREQS = (has_freqs == 1), HAS_GAIN = (has_gain == 1)]
+            (const std::vector<array>& ins) -> std::vector<array> {
+                using namespace mlx::core;
 
-        if (compiled == nullptr) {
-            int NH = n_heads;
-            int NKV = n_kv;
-            int HD = head_dim;
-            int L = cache_len;
-            float SCALE = scale;
-            float RBASE = rope_base;
-            float RSCALE = rope_scale;
-            bool UROPE = use_rope;
-            bool UQKN = use_qk_norm;
-            bool HBIAS = has_biases;
-            bool TTUNE = temp_tuning;
-            int FLOOR = floor_scale;
-            float TSCALE = temp_attn_scale;
-            float QKEPS = qk_norm_eps;
-            bool HAS_FREQS = has_freqs == 1;
-            bool HAS_GAIN = has_gain == 1;
+                auto& normed = ins[0];
+                auto& q_w = ins[1];
+                auto& k_w = ins[2];
+                auto& v_w = ins[3];
+                auto& o_w = ins[4];
+                auto& q_b = ins[5];
+                auto& k_b = ins[6];
+                auto& v_b = ins[7];
+                auto& o_b = ins[8];
+                auto& cache_keys = ins[9];
+                auto& cache_vals = ins[10];
+                auto& kv_offset_arr = ins[11];
+                auto& rope_offset_arr = ins[12];
+                auto& rope_freqs_arr = ins[13];
+                auto& rope_gain_arr = ins[14];
 
-            make_room_for_entry(*entries);
-            entries->push_back(Entry{
-                batch,
-                cache_len,
-                n_heads,
-                n_kv,
-                head_dim,
-                static_cast<int>(use_rope),
-                static_cast<int>(use_qk_norm),
-                static_cast<int>(has_biases),
-                static_cast<int>(temp_tuning),
-                dtype,
-                has_freqs,
-                has_gain,
-                scale,
-                rope_base,
-                rope_scale,
-                temp_attn_scale,
-                qk_norm_eps,
-                floor_scale,
-                compile_owned(
-                    [NH, NKV, HD, L, SCALE, RBASE, RSCALE,
-                     UROPE, UQKN, HBIAS, TTUNE, FLOOR, TSCALE, QKEPS, HAS_FREQS, HAS_GAIN]
-                    (const std::vector<array>& ins) -> std::vector<array> {
-                        using namespace mlx::core;
+                int B = normed.shape(0);
+                int S = normed.shape(1);
 
-                        auto& normed = ins[0];
-                        auto& q_w = ins[1];
-                        auto& k_w = ins[2];
-                        auto& v_w = ins[3];
-                        auto& o_w = ins[4];
-                        auto& q_b = ins[5];
-                        auto& k_b = ins[6];
-                        auto& v_b = ins[7];
-                        auto& o_b = ins[8];
-                        auto& cache_keys = ins[9];
-                        auto& cache_vals = ins[10];
-                        auto& kv_offset_arr = ins[11];
-                        auto& rope_offset_arr = ins[12];
-                        auto& rope_freqs_arr = ins[13];
-                        auto& rope_gain_arr = ins[14];
+                auto q_proj = matmul(normed, q_w);
+                auto new_k = matmul(normed, k_w);
+                auto new_v = matmul(normed, v_w);
+                if (HBIAS) {
+                    q_proj = add(q_proj, q_b);
+                    new_k = add(new_k, k_b);
+                    new_v = add(new_v, v_b);
+                }
 
-                        int B = normed.shape(0);
-                        int S = normed.shape(1);
+                auto queries = reshape(q_proj, {B, S, NH, HD});
+                auto keys = reshape(new_k, {B, S, NKV, HD});
+                auto values = reshape(new_v, {B, S, NKV, HD});
 
-                        auto q_proj = matmul(normed, q_w);
-                        auto new_k = matmul(normed, k_w);
-                        auto new_v = matmul(normed, v_w);
-                        if (HBIAS) {
-                            q_proj = add(q_proj, q_b);
-                            new_k = add(new_k, k_b);
-                            new_v = add(new_v, v_b);
-                        }
+                queries = transpose(queries, {0, 2, 1, 3});
+                keys = transpose(keys, {0, 2, 1, 3});
+                values = transpose(values, {0, 2, 1, 3});
 
-                        auto queries = reshape(q_proj, {B, S, NH, HD});
-                        auto keys = reshape(new_k, {B, S, NKV, HD});
-                        auto values = reshape(new_v, {B, S, NKV, HD});
+                if (UROPE) {
+                    // Llama 4 uses traditional=true RoPE.
+                    queries = compiled_rope(queries, HD, true, RBASE, RSCALE,
+                                            rope_offset_arr, HAS_FREQS, rope_freqs_arr,
+                                            HAS_GAIN, rope_gain_arr);
+                    keys = compiled_rope(keys, HD, true, RBASE, RSCALE,
+                                         rope_offset_arr, HAS_FREQS, rope_freqs_arr,
+                                         HAS_GAIN, rope_gain_arr);
+                }
 
-                        queries = transpose(queries, {0, 2, 1, 3});
-                        keys = transpose(keys, {0, 2, 1, 3});
-                        values = transpose(values, {0, 2, 1, 3});
+                if (UQKN) {
+                    // Weight-less RMS norm at the model's rms_norm_eps.
+                    queries = fast::rms_norm(queries, std::nullopt, QKEPS);
+                    keys = fast::rms_norm(keys, std::nullopt, QKEPS);
+                }
 
-                        if (UROPE) {
-                            // Llama 4 uses traditional=true RoPE.
-                            queries = compiled_rope(queries, HD, true, RBASE, RSCALE,
-                                                    rope_offset_arr, HAS_FREQS, rope_freqs_arr,
-                                                    HAS_GAIN, rope_gain_arr);
-                            keys = compiled_rope(keys, HD, true, RBASE, RSCALE,
-                                                 rope_offset_arr, HAS_FREQS, rope_freqs_arr,
-                                                 HAS_GAIN, rope_gain_arr);
-                        }
+                if (TTUNE && !UROPE) {
+                    auto pos = add(astype(rope_offset_arr, float32), array(1.0f));
+                    auto floored = floor(divide(pos, array(static_cast<float>(FLOOR))));
+                    auto temp_scale_f32 = add(
+                        multiply(log(add(floored, array(1.0f))),
+                                 array(TSCALE)),
+                        array(1.0f));
+                    auto temp_scale = astype(temp_scale_f32, queries.dtype());
+                    queries = multiply(queries, temp_scale);
+                }
 
-                        if (UQKN) {
-                            // Weight-less RMS norm at the model's rms_norm_eps.
-                            queries = fast::rms_norm(queries, std::nullopt, QKEPS);
-                            keys = fast::rms_norm(keys, std::nullopt, QKEPS);
-                        }
+                auto kv_indices = broadcast_to(
+                    reshape(kv_offset_arr, {1, 1, 1, 1}),
+                    {B, NKV, S, HD});
+                auto updated_keys = put_along_axis(cache_keys, kv_indices, keys, 2);
+                auto updated_vals = put_along_axis(cache_vals, kv_indices, values, 2);
 
-                        if (TTUNE && !UROPE) {
-                            // For T=1 decode, S=1 — a single scalar position.
-                            // Python:
-                            //   pos = rope_offset + 0 + 1
-                            //   floored = floor(pos / floor_scale)
-                            //   scale = log(floored + 1) * attn_scale + 1
-                            //   queries *= scale
-                            auto pos = add(astype(rope_offset_arr, float32), array(1.0f));
-                            auto floored = floor(divide(pos, array(static_cast<float>(FLOOR))));
-                            auto temp_scale_f32 = add(
-                                multiply(log(add(floored, array(1.0f))),
-                                         array(TSCALE)),
-                                array(1.0f));
-                            auto temp_scale = astype(temp_scale_f32, queries.dtype());
-                            queries = multiply(queries, temp_scale);
-                        }
+                // Slots `kv_start..offset + S`: the whole cache on a
+                // NoPE layer, the current chunk on a chunked one.
+                auto next_offset = add(kv_offset_arr, array(S));
+                auto positions = reshape(arange(L, int32), {1, 1, 1, L});
+                auto valid_mask = logical_and(
+                    less(positions, reshape(next_offset, {1, 1, 1, 1})),
+                    greater_equal(positions, reshape(ins[15], {1, 1, 1, 1})));
 
-                        auto kv_indices = broadcast_to(
-                            reshape(kv_offset_arr, {1, 1, 1, 1}),
-                            {B, NKV, S, HD});
-                        auto updated_keys = put_along_axis(cache_keys, kv_indices, keys, 2);
-                        auto updated_vals = put_along_axis(cache_vals, kv_indices, values, 2);
+                auto output = fast::scaled_dot_product_attention(
+                    queries, updated_keys, updated_vals, SCALE, /*window_size=*/-1, "", valid_mask);
+                output = transpose(output, {0, 2, 1, 3});
+                output = reshape(output, {B, S, NH * HD});
 
-                        // Slots `kv_start..offset + S`: the whole cache on a
-                        // NoPE layer, the current chunk on a chunked one.
-                        auto next_offset = add(kv_offset_arr, array(S));
-                        auto positions = reshape(arange(L, int32), {1, 1, 1, L});
-                        auto valid_mask = logical_and(
-                            less(positions, reshape(next_offset, {1, 1, 1, 1})),
-                            greater_equal(positions, reshape(ins[15], {1, 1, 1, 1})));
-
-                        auto output = fast::scaled_dot_product_attention(
-                            queries, updated_keys, updated_vals, SCALE, "", valid_mask);
-                        output = transpose(output, {0, 2, 1, 3});
-                        output = reshape(output, {B, S, NH * HD});
-
-                        auto result = matmul(output, o_w);
-                        if (HBIAS) {
-                            result = add(result, o_b);
-                        }
-                        return {result, updated_keys, updated_vals};
-                    })
+                auto result = matmul(output, o_w);
+                if (HBIAS) {
+                    result = add(result, o_b);
+                }
+                return {result, updated_keys, updated_vals};
             });
-            compiled = &entries->back().compiled;
-        }
 
-        auto result = (*compiled)({
+        auto result = compiled({
             as_arr(normed),
             as_arr(q_w),
             as_arr(k_w),
@@ -998,20 +761,16 @@ void mlx_inline_compiled_llama4_attn_layer_fixed(
             optional_input(rope_gain),
             array(kv_start),
         });
-        new (dst_out->buf) array(result[0]);
-        new (dst_cache_keys->buf) array(result[1]);
-        new (dst_cache_vals->buf) array(result[2]);
+        new (dst_out->buf) array(std::move(result[0]));
+        new (dst_cache_keys->buf) array(std::move(result[1]));
+        new (dst_cache_vals->buf) array(std::move(result[2]));
         pmetal_runtime_clear_error_internal();
     } catch (const std::exception& e) {
         pmetal_runtime_set_last_error("compiled_llama4_attn_layer_fixed", e.what());
-        bridge_placeholder(dst_out);
-        bridge_placeholder(dst_cache_keys);
-        bridge_placeholder(dst_cache_vals);
+        bridge_placeholders(dst_out, dst_cache_keys, dst_cache_vals);
     } catch (...) {
         pmetal_runtime_set_last_error("compiled_llama4_attn_layer_fixed", "unknown C++ exception");
-        bridge_placeholder(dst_out);
-        bridge_placeholder(dst_cache_keys);
-        bridge_placeholder(dst_cache_vals);
+        bridge_placeholders(dst_out, dst_cache_keys, dst_cache_vals);
     }
 }
 
@@ -1029,18 +788,11 @@ void mlx_inline_compiled_moe_layer_fixed(
     int top_k,
     bool norm_topk_prob
 ) {
-    struct Entry {
-        int batch;
-        int hidden;
-        int num_experts;
-        int routed_hidden;
-        int shared_hidden;
-        int top_k;
-        int dtype;
-        int norm_topk_prob;
-        CompiledFn compiled;
+    struct Key {
+        int batch, hidden, num_experts, routed_hidden, shared_hidden, top_k, dtype, norm_topk_prob;
+        bool operator==(const Key&) const = default;
     };
-    static auto* entries = new std::vector<Entry>();
+    static CompiledTraceCache<Key> cache;
 
     try {
         CompileCacheLock cache_lock;
@@ -1051,93 +803,70 @@ void mlx_inline_compiled_moe_layer_fixed(
         int shared_hidden = as_arr(shared_down_w).shape(0);
         int dtype = static_cast<int>(as_arr(x).dtype().val());
 
-        CompiledFn* compiled = nullptr;
-        for (auto& entry : *entries) {
-            if (entry.batch == batch
-                && entry.hidden == hidden
-                && entry.num_experts == num_experts
-                && entry.routed_hidden == routed_hidden
-                && entry.shared_hidden == shared_hidden
-                && entry.top_k == top_k
-                && entry.dtype == dtype
-                && entry.norm_topk_prob == static_cast<int>(norm_topk_prob)) {
-                compiled = &entry.compiled;
-                break;
-            }
+        if (top_k <= 0 || top_k > num_experts) {
+            throw std::invalid_argument(
+                "compiled_moe_layer_fixed: require 0 < top_k <= num_experts");
         }
 
-        if (compiled == nullptr) {
-            int TOPK = top_k;
-            bool NORM_TOPK = norm_topk_prob;
-            make_room_for_entry(*entries);
-            entries->push_back(Entry{
-                batch,
-                hidden,
-                num_experts,
-                routed_hidden,
-                shared_hidden,
-                top_k,
-                dtype,
-                static_cast<int>(norm_topk_prob),
-                compile_owned(
-                    [TOPK, NORM_TOPK](const std::vector<array>& ins) -> std::vector<array> {
-                        using namespace mlx::core;
+        const Key key{batch, hidden, num_experts, routed_hidden, shared_hidden, top_k, dtype,
+                      static_cast<int>(norm_topk_prob)};
+        auto& compiled = cache.get_or_compile(
+            key,
+            [TOPK = top_k, NORM_TOPK = norm_topk_prob](const std::vector<array>& ins) -> std::vector<array> {
+                using namespace mlx::core;
 
-                        auto& x = ins[0];
-                        auto& router_w = ins[1];
-                        auto& moe_gate_w = ins[2];
-                        auto& moe_up_w = ins[3];
-                        auto& moe_down_w = ins[4];
-                        auto& shared_gate_w = ins[5];
-                        auto& shared_up_w = ins[6];
-                        auto& shared_down_w = ins[7];
-                        auto& shared_expert_gate_w = ins[8];
+                auto& x = ins[0];
+                auto& router_w = ins[1];
+                auto& moe_gate_w = ins[2];
+                auto& moe_up_w = ins[3];
+                auto& moe_down_w = ins[4];
+                auto& shared_gate_w = ins[5];
+                auto& shared_up_w = ins[6];
+                auto& shared_down_w = ins[7];
+                auto& shared_expert_gate_w = ins[8];
 
-                        int B = x.shape(0);
-                        int S = x.shape(1);
-                        int H = x.shape(2);
-                        int expert_count = router_w.shape(1);
+                int B = x.shape(0);
+                int S = x.shape(1);
+                int H = x.shape(2);
+                int expert_count = router_w.shape(1);
 
-                        auto x_flat = reshape(x, {B * S, H});
-                        // Routed in f32 as transformers does (`softmax(...,
-                        // dtype=torch.float)`); only the weights go back to the
-                        // model dtype.
-                        auto gates = softmax(
-                            astype(matmul(x_flat, router_w), float32), -1, /*precise=*/true);
-                        auto all_inds = argpartition(gates, -TOPK, -1);
-                        auto inds = slice(all_inds, {0, expert_count - TOPK}, {B * S, expert_count});
-                        auto scores = take_along_axis(gates, inds, -1);
-                        if (NORM_TOPK) {
-                            scores = divide(scores, sum(scores, {-1}, true));
-                        }
-                        scores = astype(scores, x.dtype());
+                auto x_flat = reshape(x, {B * S, H});
+                // Routed in f32 as transformers does (`softmax(...,
+                // dtype=torch.float)`); only the weights go back to the
+                // model dtype.
+                auto gates = softmax(
+                    astype(matmul(x_flat, router_w), float32), -1, /*precise=*/true);
+                auto all_inds = argpartition(gates, -TOPK, -1);
+                auto inds = slice(all_inds, {0, expert_count - TOPK}, {B * S, expert_count});
+                auto scores = take_along_axis(gates, inds, -1);
+                if (NORM_TOPK) {
+                    scores = divide(scores, sum(scores, {-1}, true));
+                }
+                scores = astype(scores, x.dtype());
 
-                        auto switch_in = expand_dims(expand_dims(x_flat, 1), 2);
-                        auto rhs_indices = std::optional<array>(inds);
-                        auto x_gate_exp =
-                            gather_mm(switch_in, moe_gate_w, std::nullopt, rhs_indices, false);
-                        auto x_up_exp =
-                            gather_mm(switch_in, moe_up_w, std::nullopt, rhs_indices, false);
-                        auto x_act = multiply(multiply(x_gate_exp, sigmoid(x_gate_exp)), x_up_exp);
-                        auto y_exp =
-                            squeeze(gather_mm(x_act, moe_down_w, std::nullopt, rhs_indices, false), 2);
-                        auto scores_exp = reshape(scores, {B * S, TOPK, 1});
-                        auto y_routed = sum(multiply(y_exp, scores_exp), {-2}, false);
+                auto switch_in = expand_dims(expand_dims(x_flat, 1), 2);
+                auto rhs_indices = std::optional<array>(inds);
+                auto x_gate_exp =
+                    gather_mm(switch_in, moe_gate_w, std::nullopt, rhs_indices, false);
+                auto x_up_exp =
+                    gather_mm(switch_in, moe_up_w, std::nullopt, rhs_indices, false);
+                auto x_act = multiply(multiply(x_gate_exp, sigmoid(x_gate_exp)), x_up_exp);
+                auto y_exp =
+                    squeeze(gather_mm(x_act, moe_down_w, std::nullopt, rhs_indices, false), 2);
+                auto scores_exp = reshape(scores, {B * S, TOPK, 1});
+                auto y_routed = sum(multiply(y_exp, scores_exp), {-2}, false);
 
-                        auto sh_gate = matmul(x_flat, shared_gate_w);
-                        auto sh_up = matmul(x_flat, shared_up_w);
-                        auto sh_act = multiply(multiply(sh_gate, sigmoid(sh_gate)), sh_up);
-                        auto sh_out = matmul(sh_act, shared_down_w);
-                        auto sh_scale = sigmoid(matmul(x_flat, shared_expert_gate_w));
-                        auto y_shared = multiply(sh_out, sh_scale);
+                auto sh_gate = matmul(x_flat, shared_gate_w);
+                auto sh_up = matmul(x_flat, shared_up_w);
+                auto sh_act = multiply(multiply(sh_gate, sigmoid(sh_gate)), sh_up);
+                auto sh_out = matmul(sh_act, shared_down_w);
+                auto sh_scale = sigmoid(matmul(x_flat, shared_expert_gate_w));
+                auto y_shared = multiply(sh_out, sh_scale);
 
-                        return {reshape(add(y_routed, y_shared), {B, S, H})};
-                    })
+                return {reshape(add(y_routed, y_shared), {B, S, H})};
             });
-            compiled = &entries->back().compiled;
-        }
 
-        auto result = (*compiled)({
+        auto result = compiled({
             as_arr(x),
             as_arr(router_w),
             as_arr(moe_gate_w),
@@ -1148,7 +877,7 @@ void mlx_inline_compiled_moe_layer_fixed(
             as_arr(shared_down_w),
             as_arr(shared_expert_gate_w),
         });
-        new (dst_out->buf) array(result[0]);
+        new (dst_out->buf) array(std::move(result[0]));
         pmetal_runtime_clear_error_internal();
     } catch (const std::exception& e) {
         pmetal_runtime_set_last_error("compiled_moe_layer_fixed", e.what());
@@ -1239,11 +968,7 @@ void mlx_inline_compiled_gemma4_attn_block(
         QProjSig q_sig, k_sig, v_sig, o_sig;
         bool operator==(const Key&) const = default;
     };
-    struct Entry {
-        Key key;
-        CompiledFn compiled;
-    };
-    static auto* entries = new std::vector<Entry>();
+    static CompiledTraceCache<Key> cache;
 
     try {
         CompileCacheLock cache_lock;
@@ -1264,194 +989,133 @@ void mlx_inline_compiled_gemma4_attn_block(
                       static_cast<int>(use_k_eq_v), has_freqs, sliding_window, dtype,
                       in_norm_eps, qk_norm_eps, post_norm_eps, rope_base,
                       q_sig, k_sig, v_sig, o_sig};
-        CompiledFn* compiled = nullptr;
-        for (auto& entry : *entries) {
-            if (entry.key == key) {
-                compiled = &entry.compiled;
-                break;
-            }
-        }
+        auto& compiled = cache.get_or_compile(
+            key,
+            [NH = n_heads, NKV = n_kv, HD = head_dim, RD = rope_dims, L = cache_len,
+             SW = sliding_window, KEV = use_k_eq_v, HAS_FREQS = (has_freqs == 1),
+             INE = in_norm_eps, QKE = qk_norm_eps, PNE = post_norm_eps, RBASE = rope_base,
+             QS = q_sig, KS = k_sig, VS = v_sig, OS = o_sig]
+            (const std::vector<array>& ins) -> std::vector<array> {
+                using namespace mlx::core;
 
-        if (compiled == nullptr) {
-            int NH = n_heads;
-            int NKV = n_kv;
-            int HD = head_dim;
-            int RD = rope_dims;
-            int L = cache_len;
-            int SW = sliding_window;
-            bool KEV = use_k_eq_v;
-            bool HAS_FREQS = has_freqs == 1;
-            float INE = in_norm_eps;
-            float QKE = qk_norm_eps;
-            float PNE = post_norm_eps;
-            float RBASE = rope_base;
-            QProjSig QS = q_sig;
-            QProjSig KS = k_sig;
-            QProjSig VS = v_sig;
-            QProjSig OS = o_sig;
+                std::size_t idx = 0;
+                const array& x = ins[idx++];
+                const array& in_norm_w = ins[idx++];
+                const array& q_w = ins[idx++];
+                const array& q_scales = ins[idx++];
+                const array& q_biases = ins[idx++];
+                const array& q_tscale = ins[idx++];
+                const array& k_w = ins[idx++];
+                const array& k_scales = ins[idx++];
+                const array& k_biases = ins[idx++];
+                const array& k_tscale = ins[idx++];
+                // v_w is only present when !KEV, but we always pass
+                // a placeholder to keep the input vector shape stable.
+                const array& v_w = ins[idx++];
+                const array& v_scales = ins[idx++];
+                const array& v_biases = ins[idx++];
+                const array& v_tscale = ins[idx++];
+                const array& o_w = ins[idx++];
+                const array& o_scales = ins[idx++];
+                const array& o_biases = ins[idx++];
+                const array& o_tscale = ins[idx++];
+                const array& q_norm_w = ins[idx++];
+                const array& k_norm_w = ins[idx++];
+                const array& post_norm_w = ins[idx++];
+                const array& rope_freqs_arr = ins[idx++];
+                const array& cache_keys = ins[idx++];
+                const array& cache_vals = ins[idx++];
+                const array& kv_offset_arr = ins[idx++];
+                const array& cache_base_arr = ins[idx++];
 
-            make_room_for_entry(*entries);
-            entries->push_back(Entry{
-                key,
-                compile_owned(
-                    [NH, NKV, HD, RD, L, SW, KEV, HAS_FREQS, INE, QKE, PNE, RBASE,
-                     QS, KS, VS, OS]
-                    (const std::vector<array>& ins) -> std::vector<array> {
-                        using namespace mlx::core;
+                int B = x.shape(0);
+                int S = x.shape(1);
 
-                        std::size_t idx = 0;
-                        const array& x = ins[idx++];
-                        const array& in_norm_w = ins[idx++];
-                        const array& q_w = ins[idx++];
-                        const array& q_scales = ins[idx++];
-                        const array& q_biases = ins[idx++];
-                        const array& q_tscale = ins[idx++];
-                        const array& k_w = ins[idx++];
-                        const array& k_scales = ins[idx++];
-                        const array& k_biases = ins[idx++];
-                        const array& k_tscale = ins[idx++];
-                        // v_w is only present when !KEV, but we always pass
-                        // a placeholder to keep the input vector shape stable.
-                        const array& v_w = ins[idx++];
-                        const array& v_scales = ins[idx++];
-                        const array& v_biases = ins[idx++];
-                        const array& v_tscale = ins[idx++];
-                        const array& o_w = ins[idx++];
-                        const array& o_scales = ins[idx++];
-                        const array& o_biases = ins[idx++];
-                        const array& o_tscale = ins[idx++];
-                        const array& q_norm_w = ins[idx++];
-                        const array& k_norm_w = ins[idx++];
-                        const array& post_norm_w = ins[idx++];
-                        const array& rope_freqs_arr = ins[idx++];
-                        const array& cache_keys = ins[idx++];
-                        const array& cache_vals = ins[idx++];
-                        const array& kv_offset_arr = ins[idx++];
-                        const array& cache_base_arr = ins[idx++];
+                // 1. Input layernorm.
+                auto normed = fast::rms_norm(x, in_norm_w, INE);
 
-                        int B = x.shape(0);
-                        int S = x.shape(1);
+                // 2. Q/K/V projections.
+                auto q_proj = qproj_matmul(normed, q_w, q_scales, q_biases, q_tscale, QS);
+                auto k_proj = qproj_matmul(normed, k_w, k_scales, k_biases, k_tscale, KS);
+                array v_pre = k_proj;
+                if (!KEV) {
+                    v_pre = qproj_matmul(normed, v_w, v_scales, v_biases, v_tscale, VS);
+                }
 
-                        // 1. Input layernorm.
-                        auto normed = fast::rms_norm(x, in_norm_w, INE);
+                auto q4 = reshape(q_proj, {B, S, NH, HD});
+                auto k4 = reshape(k_proj, {B, S, NKV, HD});
+                auto v4 = reshape(v_pre, {B, S, NKV, HD});
 
-                        // 2. Q/K/V projections. A dense weight is expected in
-                        // `[in, out]` form (pre-transposed by the caller at
-                        // load time — matches the qwen3_native pattern, avoids
-                        // per-step strided matmul); a packed one keeps the
-                        // checkpoint's `[out, in]` and transposes in-kernel.
-                        auto q_proj = qproj_matmul(normed, q_w, q_scales, q_biases, q_tscale, QS);
-                        auto k_proj = qproj_matmul(normed, k_w, k_scales, k_biases, k_tscale, KS);
-                        // For attention_k_eq_v full layers, values are taken
-                        // from the *raw* k_proj output BEFORE k_norm — we keep
-                        // a copy here and skip the v_proj matmul.
-                        array v_pre = k_proj;
-                        if (!KEV) {
-                            v_pre = qproj_matmul(normed, v_w, v_scales, v_biases, v_tscale, VS);
-                        }
+                // 2. Per-head norms. v uses the no-scale variant.
+                auto q = fast::rms_norm(q4, q_norm_w, QKE);
+                auto k = fast::rms_norm(k4, k_norm_w, QKE);
+                auto v = fast::rms_norm(v4, std::nullopt, QKE);
 
-                        auto q4 = reshape(q_proj, {B, S, NH, HD});
-                        auto k4 = reshape(k_proj, {B, S, NKV, HD});
-                        auto v4 = reshape(v_pre, {B, S, NKV, HD});
+                // 3. Transpose to [B, H, L, D].
+                q = transpose(q, {0, 2, 1, 3});
+                k = transpose(k, {0, 2, 1, 3});
+                v = transpose(v, {0, 2, 1, 3});
 
-                        // 2. Per-head norms. v uses the no-scale variant.
-                        auto q = fast::rms_norm(q4, q_norm_w, QKE);
-                        auto k = fast::rms_norm(k4, k_norm_w, QKE);
-                        auto v = fast::rms_norm(v4, std::nullopt, QKE);
+                // 4. RoPE — partial via custom freqs, or full base.
+                if (HAS_FREQS) {
+                    q = fast::rope(q, HD, false, std::nullopt, 1.0f,
+                                   kv_offset_arr,
+                                   std::optional<array>(rope_freqs_arr));
+                    k = fast::rope(k, HD, false, std::nullopt, 1.0f,
+                                   kv_offset_arr,
+                                   std::optional<array>(rope_freqs_arr));
+                } else {
+                    q = fast::rope(q, RD, false,
+                                   std::optional<float>(RBASE), 1.0f,
+                                   kv_offset_arr);
+                    k = fast::rope(k, RD, false,
+                                   std::optional<float>(RBASE), 1.0f,
+                                   kv_offset_arr);
+                }
 
-                        // 3. Transpose to [B, H, L, D].
-                        q = transpose(q, {0, 2, 1, 3});
-                        k = transpose(k, {0, 2, 1, 3});
-                        v = transpose(v, {0, 2, 1, 3});
+                // 5. KV cache write.
+                auto seq_range = reshape(arange(S, int32), {1, 1, S, 1});
+                auto kv_indices = broadcast_to(
+                    add(seq_range,
+                        reshape(subtract(kv_offset_arr, cache_base_arr),
+                                {1, 1, 1, 1})),
+                    {B, NKV, S, HD});
+                auto updated_keys = put_along_axis(cache_keys, kv_indices, k, 2);
+                auto updated_vals = put_along_axis(cache_vals, kv_indices, v, 2);
 
-                        // 4. RoPE — partial via custom freqs, or full base.
-                        if (HAS_FREQS) {
-                            q = fast::rope(q, HD, false, std::nullopt, 1.0f,
-                                           kv_offset_arr,
-                                           std::optional<array>(rope_freqs_arr));
-                            k = fast::rope(k, HD, false, std::nullopt, 1.0f,
-                                           kv_offset_arr,
-                                           std::optional<array>(rope_freqs_arr));
-                        } else {
-                            q = fast::rope(q, RD, false,
-                                           std::optional<float>(RBASE), 1.0f,
-                                           kv_offset_arr);
-                            k = fast::rope(k, RD, false,
-                                           std::optional<float>(RBASE), 1.0f,
-                                           kv_offset_arr);
-                        }
+                // 6. Build the attention mask, per query row.
+                auto query_pos = add(
+                    reshape(arange(S, int32), {1, 1, S, 1}),
+                    reshape(kv_offset_arr, {1, 1, 1, 1}));
+                auto positions = add(
+                    reshape(arange(L, int32), {1, 1, 1, L}),
+                    reshape(cache_base_arr, {1, 1, 1, 1}));
+                auto valid_mask = less_equal(positions, query_pos);
+                if (SW > 0) {
+                    auto in_window = greater(
+                        positions, subtract(query_pos, array(SW)));
+                    valid_mask = logical_and(valid_mask, in_window);
+                }
 
-                        // 5. KV cache write. For prefill `S > 1` the indices
-                        // must vary per token: position `kv_offset + s` for
-                        // each `s in 0..S`. For decode `S == 1` this
-                        // collapses to a single scalar. Without the
-                        // `arange(S)` term every prefill token would be
-                        // scatter-written to the same slot, clobbering
-                        // earlier positions.
-                        //
-                        // The cache buffer's slot 0 holds absolute position
-                        // `cache_base` (0 for a layer that keeps every key; a
-                        // sliding layer's buffer starts where its window does),
-                        // so the slot is `kv_offset - cache_base + s`.
-                        auto seq_range = reshape(arange(S, int32), {1, 1, S, 1});
-                        auto kv_indices = broadcast_to(
-                            add(seq_range,
-                                reshape(subtract(kv_offset_arr, cache_base_arr),
-                                        {1, 1, 1, 1})),
-                            {B, NKV, S, HD});
-                        auto updated_keys = put_along_axis(cache_keys, kv_indices, k, 2);
-                        auto updated_vals = put_along_axis(cache_vals, kv_indices, v, 2);
+                // 7. SDPA (scale=1.0, Gemma 4 bakes scale into weights).
+                auto output = fast::scaled_dot_product_attention(
+                    q, updated_keys, updated_vals, 1.0f, /*window_size=*/-1, "", valid_mask);
+                output = transpose(output, {0, 2, 1, 3});
+                output = reshape(output, {B, S, NH * HD});
 
-                        // 6. Build the attention mask, per query row. A
-                        //    key-only `[1,1,1,L]` mask is right for decode
-                        //    (`S == 1`) and wrong for prefill: with no query
-                        //    axis every prompt token sees every other one,
-                        //    including the ones after it, and the layer runs
-                        //    bidirectionally. Keying it off each query's own
-                        //    absolute position covers both, and collapses to
-                        //    exactly the old mask when `S == 1`.
-                        auto query_pos = add(
-                            reshape(arange(S, int32), {1, 1, S, 1}),
-                            reshape(kv_offset_arr, {1, 1, 1, 1}));
-                        // Slot `j` holds absolute position `cache_base + j`; a
-                        // slot not written yet is past every query.
-                        auto positions = add(
-                            reshape(arange(L, int32), {1, 1, 1, L}),
-                            reshape(cache_base_arr, {1, 1, 1, 1}));
-                        auto valid_mask = less_equal(positions, query_pos);
-                        if (SW > 0) {
-                            auto in_window = greater(
-                                positions, subtract(query_pos, array(SW)));
-                            valid_mask = logical_and(valid_mask, in_window);
-                        }
-
-                        // 7. SDPA (scale=1.0, Gemma 4 bakes scale into weights).
-                        auto output = fast::scaled_dot_product_attention(
-                            q, updated_keys, updated_vals, 1.0f, "", valid_mask);
-                        output = transpose(output, {0, 2, 1, 3});
-                        output = reshape(output, {B, S, NH * HD});
-
-                        // 8. Output projection + post_attention_layernorm.
-                        auto attn_out = qproj_matmul(output, o_w, o_scales, o_biases, o_tscale, OS);
-                        auto post = fast::rms_norm(attn_out, post_norm_w, PNE);
-                        return {post, updated_keys, updated_vals};
-                    })
+                // 8. Output projection + post_attention_layernorm.
+                auto attn_out = qproj_matmul(output, o_w, o_scales, o_biases, o_tscale, OS);
+                auto post = fast::rms_norm(attn_out, post_norm_w, PNE);
+                return {post, updated_keys, updated_vals};
             });
-            compiled = &entries->back().compiled;
-        }
 
-        // Build the input vector. We always emit v_w's three slots — when
-        // use_k_eq_v=true the caller passes q_w as a placeholder (the
-        // compiled lambda branches on KEV and ignores them). Same for
-        // rope_freqs: when null the caller passes a 1-element scalar dummy.
-        // This keeps the input vector shape stable across calls.
         const mlx_inline_qweight* v_input = use_k_eq_v ? q_w : v_w;
         const array& freqs_input = (rope_freqs != nullptr)
             ? as_arr(rope_freqs)
             : qproj_dummy();
 
         std::vector<array> ins;
-        ins.reserve(25);
+        ins.reserve(26);
         ins.push_back(as_arr(x));
         ins.push_back(as_arr(in_norm_w));
         push_qproj(ins, q_w);
@@ -1467,21 +1131,17 @@ void mlx_inline_compiled_gemma4_attn_block(
         ins.push_back(array(kv_offset));
         ins.push_back(array(cache_base));
 
-        auto result = (*compiled)(ins);
-        new (dst_out->buf) array(result[0]);
-        new (dst_cache_keys->buf) array(result[1]);
-        new (dst_cache_vals->buf) array(result[2]);
+        auto result = compiled(ins);
+        new (dst_out->buf) array(std::move(result[0]));
+        new (dst_cache_keys->buf) array(std::move(result[1]));
+        new (dst_cache_vals->buf) array(std::move(result[2]));
         pmetal_runtime_clear_error_internal();
     } catch (const std::exception& e) {
         pmetal_runtime_set_last_error("compiled_gemma4_attn_block", e.what());
-        bridge_placeholder(dst_out);
-        bridge_placeholder(dst_cache_keys);
-        bridge_placeholder(dst_cache_vals);
+        bridge_placeholders(dst_out, dst_cache_keys, dst_cache_vals);
     } catch (...) {
         pmetal_runtime_set_last_error("compiled_gemma4_attn_block", "unknown C++ exception");
-        bridge_placeholder(dst_out);
-        bridge_placeholder(dst_cache_keys);
-        bridge_placeholder(dst_cache_vals);
+        bridge_placeholders(dst_out, dst_cache_keys, dst_cache_vals);
     }
 }
 
@@ -1517,11 +1177,7 @@ void mlx_inline_compiled_gemma4_shared_attn_decode(
         QProjSig q_sig, o_sig;
         bool operator==(const Key&) const = default;
     };
-    struct Entry {
-        Key key;
-        CompiledFn compiled;
-    };
-    static auto* entries = new std::vector<Entry>();
+    static CompiledTraceCache<Key> cache;
 
     try {
         CompileCacheLock cache_lock;
@@ -1537,109 +1193,84 @@ void mlx_inline_compiled_gemma4_shared_attn_decode(
                       has_freqs, sliding_window, dtype,
                       in_norm_eps, q_norm_eps, post_norm_eps, rope_base,
                       q_sig, o_sig};
-        CompiledFn* compiled = nullptr;
-        for (auto& entry : *entries) {
-            if (entry.key == key) {
-                compiled = &entry.compiled;
-                break;
-            }
-        }
+        auto& compiled = cache.get_or_compile(
+            key,
+            [NH = n_heads, NKV = n_kv, HD = head_dim, RD = rope_dims, L = cache_len,
+             SW = sliding_window, HAS_FREQS = (has_freqs == 1),
+             INE = in_norm_eps, QNE = q_norm_eps, PNE = post_norm_eps, RBASE = rope_base,
+             QS = q_sig, OS = o_sig]
+            (const std::vector<array>& ins) -> std::vector<array> {
+                using namespace mlx::core;
 
-        if (compiled == nullptr) {
-            int NH = n_heads;
-            int NKV = n_kv;
-            int HD = head_dim;
-            int RD = rope_dims;
-            int L = cache_len;
-            int SW = sliding_window;
-            bool HAS_FREQS = has_freqs == 1;
-            float INE = in_norm_eps;
-            float QNE = q_norm_eps;
-            float PNE = post_norm_eps;
-            float RBASE = rope_base;
-            QProjSig QS = q_sig;
-            QProjSig OS = o_sig;
+                std::size_t idx = 0;
+                const array& x = ins[idx++];
+                const array& in_norm_w = ins[idx++];
+                const array& q_w = ins[idx++];
+                const array& q_scales = ins[idx++];
+                const array& q_biases = ins[idx++];
+                const array& q_tscale = ins[idx++];
+                const array& o_w = ins[idx++];
+                const array& o_scales = ins[idx++];
+                const array& o_biases = ins[idx++];
+                const array& o_tscale = ins[idx++];
+                const array& q_norm_w = ins[idx++];
+                const array& post_norm_w = ins[idx++];
+                const array& rope_freqs_arr = ins[idx++];
+                const array& cache_keys = ins[idx++];
+                const array& cache_vals = ins[idx++];
+                const array& valid_kv_len_arr = ins[idx++];
+                const array& rope_offset_arr = ins[idx++];
+                const array& cache_base_arr = ins[idx++];
 
-            make_room_for_entry(*entries);
-            entries->push_back(Entry{
-                key,
-                compile_owned(
-                    [NH, NKV, HD, RD, L, SW, HAS_FREQS, INE, QNE, PNE, RBASE, QS, OS]
-                    (const std::vector<array>& ins) -> std::vector<array> {
-                        using namespace mlx::core;
+                int B = x.shape(0);
+                int S = x.shape(1);
 
-                        std::size_t idx = 0;
-                        const array& x = ins[idx++];
-                        const array& in_norm_w = ins[idx++];
-                        const array& q_w = ins[idx++];
-                        const array& q_scales = ins[idx++];
-                        const array& q_biases = ins[idx++];
-                        const array& q_tscale = ins[idx++];
-                        const array& o_w = ins[idx++];
-                        const array& o_scales = ins[idx++];
-                        const array& o_biases = ins[idx++];
-                        const array& o_tscale = ins[idx++];
-                        const array& q_norm_w = ins[idx++];
-                        const array& post_norm_w = ins[idx++];
-                        const array& rope_freqs_arr = ins[idx++];
-                        const array& cache_keys = ins[idx++];
-                        const array& cache_vals = ins[idx++];
-                        const array& valid_kv_len_arr = ins[idx++];
-                        const array& rope_offset_arr = ins[idx++];
-                        const array& cache_base_arr = ins[idx++];
+                auto normed = fast::rms_norm(x, in_norm_w, INE);
+                auto q_proj = qproj_matmul(normed, q_w, q_scales, q_biases, q_tscale, QS);
+                auto q = reshape(q_proj, {B, S, NH, HD});
+                q = fast::rms_norm(q, q_norm_w, QNE);
+                q = transpose(q, {0, 2, 1, 3});
 
-                        int B = x.shape(0);
-                        int S = x.shape(1);
+                if (HAS_FREQS) {
+                    q = fast::rope(q, HD, false, std::nullopt, 1.0f,
+                                   rope_offset_arr,
+                                   std::optional<array>(rope_freqs_arr));
+                } else {
+                    q = fast::rope(q, RD, false,
+                                   std::optional<float>(RBASE), 1.0f,
+                                   rope_offset_arr);
+                }
 
-                        auto normed = fast::rms_norm(x, in_norm_w, INE);
-                        auto q_proj = qproj_matmul(normed, q_w, q_scales, q_biases, q_tscale, QS);
-                        auto q = reshape(q_proj, {B, S, NH, HD});
-                        q = fast::rms_norm(q, q_norm_w, QNE);
-                        q = transpose(q, {0, 2, 1, 3});
+                // Slot `j` holds absolute position `cache_base + j`.
+                auto positions = add(
+                    reshape(arange(L, int32), {1, 1, 1, L}),
+                    reshape(cache_base_arr, {1, 1, 1, 1}));
+                auto valid_mask = less(
+                    positions, reshape(valid_kv_len_arr, {1, 1, 1, 1}));
+                if (SW > 0) {
+                    auto window_start = subtract(valid_kv_len_arr, array(SW));
+                    auto in_window = greater_equal(
+                        positions,
+                        reshape(window_start, {1, 1, 1, 1}));
+                    valid_mask = logical_and(valid_mask, in_window);
+                }
 
-                        if (HAS_FREQS) {
-                            q = fast::rope(q, HD, false, std::nullopt, 1.0f,
-                                           rope_offset_arr,
-                                           std::optional<array>(rope_freqs_arr));
-                        } else {
-                            q = fast::rope(q, RD, false,
-                                           std::optional<float>(RBASE), 1.0f,
-                                           rope_offset_arr);
-                        }
+                auto output = fast::scaled_dot_product_attention(
+                    q, cache_keys, cache_vals, 1.0f, /*window_size=*/-1, "", valid_mask);
+                output = transpose(output, {0, 2, 1, 3});
+                output = reshape(output, {B, S, NH * HD});
 
-                        // Slot `j` holds absolute position `cache_base + j`.
-                        auto positions = add(
-                            reshape(arange(L, int32), {1, 1, 1, L}),
-                            reshape(cache_base_arr, {1, 1, 1, 1}));
-                        auto valid_mask = less(
-                            positions, reshape(valid_kv_len_arr, {1, 1, 1, 1}));
-                        if (SW > 0) {
-                            auto window_start = subtract(valid_kv_len_arr, array(SW));
-                            auto in_window = greater_equal(
-                                positions,
-                                reshape(window_start, {1, 1, 1, 1}));
-                            valid_mask = logical_and(valid_mask, in_window);
-                        }
-
-                        auto output = fast::scaled_dot_product_attention(
-                            q, cache_keys, cache_vals, 1.0f, "", valid_mask);
-                        output = transpose(output, {0, 2, 1, 3});
-                        output = reshape(output, {B, S, NH * HD});
-
-                        auto attn_out = qproj_matmul(output, o_w, o_scales, o_biases, o_tscale, OS);
-                        auto post = fast::rms_norm(attn_out, post_norm_w, PNE);
-                        return {post};
-                    })
+                auto attn_out = qproj_matmul(output, o_w, o_scales, o_biases, o_tscale, OS);
+                auto post = fast::rms_norm(attn_out, post_norm_w, PNE);
+                return {post};
             });
-            compiled = &entries->back().compiled;
-        }
 
         const array& freqs_input = (rope_freqs != nullptr)
             ? as_arr(rope_freqs)
             : qproj_dummy();
 
         std::vector<array> ins;
-        ins.reserve(17);
+        ins.reserve(18);
         ins.push_back(as_arr(x));
         ins.push_back(as_arr(in_norm_w));
         push_qproj(ins, q_w);
@@ -1653,8 +1284,8 @@ void mlx_inline_compiled_gemma4_shared_attn_decode(
         ins.push_back(array(rope_offset));
         ins.push_back(array(cache_base));
 
-        auto result = (*compiled)(ins);
-        new (dst_out->buf) array(result[0]);
+        auto result = compiled(ins);
+        new (dst_out->buf) array(std::move(result[0]));
         pmetal_runtime_clear_error_internal();
     } catch (const std::exception& e) {
         pmetal_runtime_set_last_error("compiled_gemma4_shared_attn_decode", e.what());
@@ -1683,11 +1314,7 @@ void mlx_inline_compiled_gemma4_mlp_block(
         QProjSig gate_sig, up_sig, down_sig;
         bool operator==(const Key&) const = default;
     };
-    struct Entry {
-        Key key;
-        CompiledFn compiled;
-    };
-    static auto* entries = new std::vector<Entry>();
+    static CompiledTraceCache<Key> cache;
 
     try {
         CompileCacheLock cache_lock;
@@ -1702,75 +1329,36 @@ void mlx_inline_compiled_gemma4_mlp_block(
 
         const Key key{batch, seq_len, hidden, intermediate, dtype,
                       pre_norm_eps, post_norm_eps, gate_sig, up_sig, down_sig};
-        CompiledFn* compiled = nullptr;
-        for (auto& entry : *entries) {
-            if (entry.key == key) {
-                compiled = &entry.compiled;
-                break;
-            }
-        }
+        auto& compiled = cache.get_or_compile(
+            key,
+            [PRE = pre_norm_eps, POST = post_norm_eps, GS = gate_sig, US = up_sig, DS = down_sig]
+            (const std::vector<array>& ins) -> std::vector<array> {
+                using namespace mlx::core;
+                std::size_t idx = 0;
+                const array& x = ins[idx++];
+                const array& pre_w = ins[idx++];
+                const array& gate_w = ins[idx++];
+                const array& gate_scales = ins[idx++];
+                const array& gate_biases = ins[idx++];
+                const array& gate_tscale = ins[idx++];
+                const array& up_w = ins[idx++];
+                const array& up_scales = ins[idx++];
+                const array& up_biases = ins[idx++];
+                const array& up_tscale = ins[idx++];
+                const array& down_w = ins[idx++];
+                const array& down_scales = ins[idx++];
+                const array& down_biases = ins[idx++];
+                const array& down_tscale = ins[idx++];
+                const array& post_w = ins[idx++];
 
-        if (compiled == nullptr) {
-            float PRE = pre_norm_eps;
-            float POST = post_norm_eps;
-            QProjSig GS = gate_sig;
-            QProjSig US = up_sig;
-            QProjSig DS = down_sig;
-            make_room_for_entry(*entries);
-            entries->push_back(Entry{
-                key,
-                compile_owned(
-                    [PRE, POST, GS, US, DS](const std::vector<array>& ins) -> std::vector<array> {
-                        using namespace mlx::core;
-                        std::size_t idx = 0;
-                        const array& x = ins[idx++];
-                        const array& pre_w = ins[idx++];
-                        const array& gate_w = ins[idx++];
-                        const array& gate_scales = ins[idx++];
-                        const array& gate_biases = ins[idx++];
-                        const array& gate_tscale = ins[idx++];
-                        const array& up_w = ins[idx++];
-                        const array& up_scales = ins[idx++];
-                        const array& up_biases = ins[idx++];
-                        const array& up_tscale = ins[idx++];
-                        const array& down_w = ins[idx++];
-                        const array& down_scales = ins[idx++];
-                        const array& down_biases = ins[idx++];
-                        const array& down_tscale = ins[idx++];
-                        const array& post_w = ins[idx++];
-
-                        // pre_feedforward_layernorm.
-                        auto h = fast::rms_norm(x, pre_w, PRE);
-
-                        // Tanh-approx GELU on gate_proj output, multiply by
-                        // up_proj output. Matches the reference `geglu(gate, x) =
-                        // nn.gelu_approx(gate) * x` (sqrt(2/pi)·(g + 0.044715·g^3)).
-                        auto gate = qproj_matmul(h, gate_w, gate_scales, gate_biases, gate_tscale, GS);
-                        auto up = qproj_matmul(h, up_w, up_scales, up_biases, up_tscale, US);
-
-                        // Scalars MUST be cast to gate.dtype() or bf16
-                        // inputs silently promote to f32, forcing every
-                        // downstream matmul to rematerialize its weights
-                        // in f32 per-op. Same fix as fused_geglu_tanh.
-                        auto dt = gate.dtype();
-                        auto half = astype(array(0.5f), dt);
-                        auto one = astype(array(1.0f), dt);
-                        auto sqrt2_pi = astype(array(0.7978845608f), dt);
-                        auto coef = astype(array(0.044715f), dt);
-                        auto gate3 = multiply(multiply(gate, gate), gate);
-                        auto inner = add(gate, multiply(coef, gate3));
-                        auto t = tanh(multiply(sqrt2_pi, inner));
-                        auto gelu_g = multiply(half, multiply(gate, add(one, t)));
-
-                        auto activated = multiply(gelu_g, up);
-                        auto down = qproj_matmul(activated, down_w, down_scales, down_biases, down_tscale, DS);
-                        // post_feedforward_layernorm.
-                        auto post = fast::rms_norm(down, post_w, POST);
-                        return {post};
-                    })
+                auto h = fast::rms_norm(x, pre_w, PRE);
+                auto gate = qproj_matmul(h, gate_w, gate_scales, gate_biases, gate_tscale, GS);
+                auto up = qproj_matmul(h, up_w, up_scales, up_biases, up_tscale, US);
+                auto activated = multiply(gelu_tanh_same_dtype(gate), up);
+                auto down = qproj_matmul(activated, down_w, down_scales, down_biases, down_tscale, DS);
+                auto post = fast::rms_norm(down, post_w, POST);
+                return {post};
             });
-            compiled = &entries->back().compiled;
-        }
 
         std::vector<array> ins;
         ins.reserve(15);
@@ -1781,8 +1369,8 @@ void mlx_inline_compiled_gemma4_mlp_block(
         push_qproj(ins, down_w);
         ins.push_back(as_arr(post_norm_w));
 
-        auto result = (*compiled)(ins);
-        new (dst_out->buf) array(result[0]);
+        auto result = compiled(ins);
+        new (dst_out->buf) array(std::move(result[0]));
         pmetal_runtime_clear_error_internal();
     } catch (const std::exception& e) {
         pmetal_runtime_set_last_error("compiled_gemma4_mlp_block", e.what());
@@ -1809,11 +1397,7 @@ void mlx_inline_compiled_gemma4_per_layer_input_block(
         QProjSig gate_sig, projection_sig;
         bool operator==(const Key&) const = default;
     };
-    struct Entry {
-        Key key;
-        CompiledFn compiled;
-    };
-    static auto* entries = new std::vector<Entry>();
+    static CompiledTraceCache<Key> cache;
 
     try {
         CompileCacheLock cache_lock;
@@ -1827,57 +1411,31 @@ void mlx_inline_compiled_gemma4_per_layer_input_block(
 
         const Key key{batch, seq_len, hidden, per_layer_hidden, dtype,
                       post_norm_eps, gate_sig, projection_sig};
-        CompiledFn* compiled = nullptr;
-        for (auto& entry : *entries) {
-            if (entry.key == key) {
-                compiled = &entry.compiled;
-                break;
-            }
-        }
+        auto& compiled = cache.get_or_compile(
+            key,
+            [POST = post_norm_eps, GS = gate_sig, PS = projection_sig]
+            (const std::vector<array>& ins) -> std::vector<array> {
+                using namespace mlx::core;
+                std::size_t idx = 0;
+                const array& x = ins[idx++];
+                const array& layer_input = ins[idx++];
+                const array& gate_w = ins[idx++];
+                const array& gate_scales = ins[idx++];
+                const array& gate_biases = ins[idx++];
+                const array& gate_tscale = ins[idx++];
+                const array& projection_w = ins[idx++];
+                const array& projection_scales = ins[idx++];
+                const array& projection_biases = ins[idx++];
+                const array& projection_tscale = ins[idx++];
+                const array& post_norm_w = ins[idx++];
 
-        if (compiled == nullptr) {
-            float POST = post_norm_eps;
-            QProjSig GS = gate_sig;
-            QProjSig PS = projection_sig;
-            make_room_for_entry(*entries);
-            entries->push_back(Entry{
-                key,
-                compile_owned(
-                    [POST, GS, PS](const std::vector<array>& ins) -> std::vector<array> {
-                        using namespace mlx::core;
-                        std::size_t idx = 0;
-                        const array& x = ins[idx++];
-                        const array& layer_input = ins[idx++];
-                        const array& gate_w = ins[idx++];
-                        const array& gate_scales = ins[idx++];
-                        const array& gate_biases = ins[idx++];
-                        const array& gate_tscale = ins[idx++];
-                        const array& projection_w = ins[idx++];
-                        const array& projection_scales = ins[idx++];
-                        const array& projection_biases = ins[idx++];
-                        const array& projection_tscale = ins[idx++];
-                        const array& post_norm_w = ins[idx++];
-
-                        auto gate = qproj_matmul(x, gate_w, gate_scales, gate_biases, gate_tscale, GS);
-
-                        auto dt = gate.dtype();
-                        auto half = astype(array(0.5f), dt);
-                        auto one = astype(array(1.0f), dt);
-                        auto sqrt2_pi = astype(array(0.7978845608f), dt);
-                        auto coef = astype(array(0.044715f), dt);
-                        auto gate3 = multiply(multiply(gate, gate), gate);
-                        auto inner = add(gate, multiply(coef, gate3));
-                        auto t = tanh(multiply(sqrt2_pi, inner));
-                        auto gelu_g = multiply(half, multiply(gate, add(one, t)));
-
-                        auto mixed = multiply(gelu_g, layer_input);
-                        auto projected = qproj_matmul(mixed, projection_w, projection_scales, projection_biases, projection_tscale, PS);
-                        auto post = fast::rms_norm(projected, post_norm_w, POST);
-                        return {add(x, post)};
-                    })
+                auto gate = qproj_matmul(x, gate_w, gate_scales, gate_biases, gate_tscale, GS);
+                auto mixed = multiply(gelu_tanh_same_dtype(gate), layer_input);
+                auto projected = qproj_matmul(
+                    mixed, projection_w, projection_scales, projection_biases, projection_tscale, PS);
+                auto post = fast::rms_norm(projected, post_norm_w, POST);
+                return {add(x, post)};
             });
-            compiled = &entries->back().compiled;
-        }
 
         std::vector<array> ins;
         ins.reserve(11);
@@ -1887,8 +1445,8 @@ void mlx_inline_compiled_gemma4_per_layer_input_block(
         push_qproj(ins, projection_w);
         ins.push_back(as_arr(post_norm_w));
 
-        auto result = (*compiled)(ins);
-        new (dst_out->buf) array(result[0]);
+        auto result = compiled(ins);
+        new (dst_out->buf) array(std::move(result[0]));
         pmetal_runtime_clear_error_internal();
     } catch (const std::exception& e) {
         pmetal_runtime_set_last_error("compiled_gemma4_per_layer_input_block", e.what());
@@ -2007,12 +1565,17 @@ int mlx_inline_compile_call(
         if (n_outputs_written) *n_outputs_written = 0;
         return -1;
     }
+    if (n_inputs < 0 || n_outputs_max < 0) {
+        pmetal_runtime_set_last_error("compile_call", "counts must be non-negative");
+        if (n_outputs_written) *n_outputs_written = 0;
+        return -1;
+    }
     try {
         CompileCacheLock cache_lock;
         auto* h = static_cast<RuntimeCompiledHandle*>(compiled_handle);
 
         std::vector<array> input_arrs;
-        input_arrs.reserve(static_cast<size_t>(std::max(0, n_inputs)));
+        input_arrs.reserve(static_cast<size_t>(n_inputs));
         for (int i = 0; i < n_inputs; ++i) {
             input_arrs.push_back(as_arr(inputs[i]));
         }
@@ -2051,15 +1614,3 @@ void mlx_inline_compile_free(void* compiled_handle) {
 }
 
 } // extern "C"
-
-// ============================================================================
-// Full Qwen3.5 forward pass — single C++ function, low FFI overhead.
-//
-// The entire forward pass (embedding, all N layers, final norm, lm_head) runs
-// here as pure C++ MLX ops.  No Rust stack frame is entered between ops;
-// intermediate arrays are C++ locals, never placement-new'd through the FFI
-// bridge.  This eliminates ~1800 Rust<->C++ FFI round trips per decode step.
-//
-// Important: this path still rebuilds the MLX graph on every token. It is not
-// a traced or tape-replayed whole-model decode session.
-// ============================================================================

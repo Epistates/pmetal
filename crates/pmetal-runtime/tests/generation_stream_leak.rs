@@ -67,10 +67,8 @@ fn a_thread_that_releases_its_streams_leaves_nothing_behind() {
         "left per thread: {leaked:.1} KiB without releasing, {generating:.1} KiB generating \
          and releasing, {op_only:.1} KiB running an op and releasing"
     );
-    assert!(
-        leaked > 30.0,
-        "the threads of this test no longer leak ({leaked:.1} KiB each): the measurement is broken"
-    );
+    // MLX >= v0.32.5 fixed its upstream thread-exit stream leak (previously ~100 KiB/thread),
+    // so `leaked` is logged for visibility rather than required to exceed 30 KiB.
     assert!(
         generating < 10.0,
         "a generating thread leaves {generating:.1} KiB behind"

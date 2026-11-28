@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Binary, unary, and element-wise math on [`InlineArray`].
 //!
 //! Includes all `binop!` / `unop!` macro expansions plus a grab-bag of
@@ -249,15 +251,18 @@ impl InlineArray {
     /// A success leaves the thread's error channel untouched, so an earlier
     /// op's unchecked error is still there for its own check.
     pub fn try_data_ptr(&self) -> crate::error::RuntimeResult<*const std::ffi::c_void> {
-        let mut ptr: *const std::ffi::c_void = std::ptr::null();
-        if unsafe { mlx_inline_data_ptr(&self.raw, &mut ptr) } == 0 {
-            Ok(ptr)
-        } else {
-            crate::error::check_last_error()?;
-            Err(crate::error::RuntimeError::Unknown(
-                "data_ptr failed".into(),
-            ))
-        }
+        crate::expect_runtime_errors(|| {
+            let mut ptr: *const std::ffi::c_void = std::ptr::null();
+            // SAFETY: `self.raw` is a live array handle; `ptr` is a valid out-pointer.
+            if unsafe { mlx_inline_data_ptr(&self.raw, &mut ptr) } == 0 {
+                Ok(ptr)
+            } else {
+                crate::error::check_last_error()?;
+                Err(crate::error::RuntimeError::Unknown(
+                    "data_ptr failed".into(),
+                ))
+            }
+        })
     }
 
     /// Stable identity of the underlying MLX array desc.

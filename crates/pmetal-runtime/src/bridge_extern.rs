@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! `bridge_extern!`, the one way this crate declares its C entry points.
 
 /// Declares the bridge's C entry points: an `unsafe extern "C"` block, item

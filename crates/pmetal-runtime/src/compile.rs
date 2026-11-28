@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Generic `mlx::core::compile()` wrapper.
 //!
 //! mlx::core::compile traces a callable into a single fused graph on first

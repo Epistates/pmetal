@@ -76,6 +76,15 @@ void pmetal_runtime_metal_kernel(
     int n_tmpl,
     bool ensure_row_contiguous) {
     try {
+        if (name == nullptr || source == nullptr || header == nullptr) {
+            throw std::invalid_argument("metal_kernel name, source, and header must not be null");
+        }
+        if (n_in < 0 || n_out < 0 || n_tmpl < 0) {
+            throw std::invalid_argument("metal_kernel input, output, and template counts must be non-negative");
+        }
+        auto in_name_vec = to_strings(in_names, n_in);
+        auto out_name_vec = to_strings(out_names, n_out);
+
         mx::fast::CustomKernelFunction* fn = nullptr;
         {
             std::lock_guard<std::mutex> lock(kernel_mutex());
@@ -85,14 +94,18 @@ void pmetal_runtime_metal_kernel(
                 CachedKernel k;
                 k.source = source;
                 k.header = header;
-                k.input_names = to_strings(in_names, n_in);
-                k.output_names = to_strings(out_names, n_out);
+                k.input_names = std::move(in_name_vec);
+                k.output_names = std::move(out_name_vec);
                 k.ensure_row_contiguous = ensure_row_contiguous;
                 k.fn = std::make_unique<mx::fast::CustomKernelFunction>(mx::fast::metal_kernel(
                     name, k.input_names, k.output_names, k.source, k.header,
                     ensure_row_contiguous, /*atomic_outputs=*/false));
                 it = cache.emplace(name, std::move(k)).first;
-            } else if (it->second.source != source) {
+            } else if (it->second.source != source
+                       || it->second.header != header
+                       || it->second.input_names != in_name_vec
+                       || it->second.output_names != out_name_vec
+                       || it->second.ensure_row_contiguous != ensure_row_contiguous) {
                 throw std::invalid_argument(
                     std::string("a different Metal kernel is already registered as `") + name + "`");
             }

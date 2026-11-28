@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Error-propagation helpers for the C++ bridge.
 //!
 //! Every `mlx_inline_*` entry point that can throw a C++ exception writes

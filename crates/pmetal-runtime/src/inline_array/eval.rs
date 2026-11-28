@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Evaluation and readback on [`InlineArray`].
 //!
 //! - `eval` / `async_eval` / `eval_2`: materialize the backing computation
@@ -60,12 +62,12 @@ impl InlineArray {
 
     /// Evaluate and return any bridge-side exception as a Rust error.
     pub fn try_eval(&self) -> RuntimeResult<()> {
-        self.eval().into_result()
+        crate::expect_runtime_errors(|| self.eval().into_result())
     }
 
     /// Asynchronously evaluate and return any bridge-side exception as a Rust error.
     pub fn try_async_eval(&self) -> RuntimeResult<()> {
-        self.async_eval().into_result()
+        crate::expect_runtime_errors(|| self.async_eval().into_result())
     }
 
     /// Eval two arrays in one call (avoids two FFI round-trips).

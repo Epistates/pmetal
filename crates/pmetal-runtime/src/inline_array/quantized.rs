@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 //! Quantization primitives on [`InlineArray`].
 //!
 //! - `quantize_weights` / `dequantize`: per-group int4 / int8 quantization.
