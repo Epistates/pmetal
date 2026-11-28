@@ -88,20 +88,18 @@ pub fn save_checkpoint<M: ModuleParameters>(
     )
     .map_err(|e| PretrainError::Checkpoint(format!("save optimizer state: {e}")))?;
 
-    // Metadata JSON
-    let json = serde_json::to_string_pretty(&MetadataOut {
-        meta,
-        optimizer: OptimizerMeta {
-            kind: state.kind.clone(),
-            scalars: state.scalars.clone(),
+    // Metadata JSON (atomic temp + fsync + rename)
+    crate::checkpoint::write_json_atomic(
+        &dir.join("metadata.json"),
+        &MetadataOut {
+            meta,
+            optimizer: OptimizerMeta {
+                kind: state.kind.clone(),
+                scalars: state.scalars.clone(),
+            },
         },
-    })
-    .map_err(|e| PretrainError::Checkpoint(format!("serialize meta: {e}")))?;
-    let meta_path = dir.join("metadata.json");
-    let meta_tmp = dir.join(format!(".metadata.json.tmp.{}", std::process::id()));
-    std::fs::write(&meta_tmp, json)
-        .and_then(|_| std::fs::rename(&meta_tmp, &meta_path))
-        .map_err(|e| PretrainError::Checkpoint(format!("write meta: {e}")))?;
+    )
+    .map_err(|e| PretrainError::Checkpoint(format!("write meta: {e}")))?;
 
     Ok(())
 }

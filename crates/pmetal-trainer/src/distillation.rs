@@ -26,7 +26,7 @@ use pmetal_data::{DataLoader, TrainingBatch, TrainingDataset};
 use pmetal_distill::{DistillLossOutput, Distiller, LogitCache, SparseLogits, SparseTargets};
 use pmetal_lora::TrainableModel;
 use pmetal_runtime::compat::{
-    Array, Dtype, Exception, ModuleParametersExt as _, nn, ops,
+    Array, Dtype, Exception, nn, ops,
     optimizers::{Optimizer, Updatable},
 };
 use pmetal_runtime::nn::with_training_mode;
@@ -576,15 +576,7 @@ impl DistillationTrainer {
                     norm.item_f32(),
                 )?);
             }
-            optimizer.update(student, grads)?;
-            // Materialize updated trainable weights and optimizer states so MLX
-            // lazy graphs do not chain across steps until OOM.
-            let trainable = student.flatten_trainable_params();
-            let mut to_eval: Vec<&Array> =
-                Vec::with_capacity(trainable.len() + optimizer.updatable_states_len());
-            to_eval.extend(trainable.values());
-            to_eval.extend(optimizer.updatable_states());
-            pmetal_runtime::compat::transforms::eval(to_eval)?;
+            crate::step_check::apply_and_materialize(student, optimizer, grads)?;
         }
 
         Ok((

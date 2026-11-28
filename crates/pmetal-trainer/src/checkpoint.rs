@@ -108,9 +108,9 @@ struct TrainStateJson {
     loader: Option<LoaderState>,
 }
 
-/// Atomically write `bytes` to `path` via a sibling temp file + rename so
-/// crashes mid-write never corrupt checkpoint metadata or `latest` markers.
-fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Atomically write `bytes` to `path` via a sibling temp file + `sync_all` +
+/// rename so crashes mid-write never corrupt checkpoint metadata or markers.
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -123,6 +123,13 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     fs::rename(&tmp, path)
+}
+
+/// Serialize `value` as pretty JSON and atomically write it to `path`.
+pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    let json = serde_json::to_string_pretty(value)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    write_file_atomic(path, json.as_bytes())
 }
 
 impl TrainState {

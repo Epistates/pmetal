@@ -14,10 +14,9 @@ use super::{CausalLm, PretrainBatch, PretrainConfig, PretrainError, document_mas
 use pmetal_core::{LearningRateScheduler, TrainingCallback};
 use pmetal_data::streaming::StreamPosition;
 use pmetal_runtime::compat::{
-    Array, Exception, ModuleParametersExt,
+    Array, Exception,
     nn::value_and_grad,
-    optimizers::{AdamW, AdamWBuilder, Optimizer, Updatable},
-    transforms,
+    optimizers::{AdamW, AdamWBuilder},
 };
 
 use crate::training_loop::step::{GradAccumulator, MicroOutput};
@@ -128,35 +127,16 @@ pub fn pretrain_step_batches<M: CausalLm>(
 
     // Validate loss and gradient norm BEFORE applying optimizer updates so
     // NaN/Inf batches abort cleanly without poisoning weights or moments.
-    let mut pre_check: Vec<&Array> = vec![&finished.loss];
-    pre_check.extend(finished.grad_norm.iter());
-    transforms::eval(pre_check).map_err(|e| PretrainError::Autograd(e.to_string()))?;
-    let loss_val = finished.loss.item_f32();
-    if !loss_val.is_finite() {
-        return Err(PretrainError::Autograd(format!(
-            "pretrain step produced non-finite loss ({loss_val}); aborting before weight update"
-        )));
-    }
-    if let Some(ref norm) = finished.grad_norm {
-        let norm_val = norm.item_f32();
-        if !norm_val.is_finite() {
-            return Err(PretrainError::Autograd(format!(
-                "pretrain step produced non-finite grad_norm ({norm_val}); aborting before weight update"
-            )));
-        }
-    }
+    let (loss_val, _) = crate::step_check::eval_and_check_step(
+        0,
+        &finished.loss,
+        finished.grad_norm.as_ref(),
+        std::iter::empty(),
+    )
+    .map_err(|e| PretrainError::Autograd(e.to_string()))?;
 
-    optimizer
-        .update(model, finished.grads)
+    crate::step_check::apply_and_materialize(model, optimizer, finished.grads)
         .map_err(|e| PretrainError::Optimizer(e.to_string()))?;
-
-    // Materialize updated parameters and optimizer states in one evaluation.
-    let params = model.flatten_trainable_params();
-    let mut arrays: Vec<&Array> =
-        Vec::with_capacity(params.len() + optimizer.updatable_states_len());
-    arrays.extend(params.values());
-    arrays.extend(optimizer.updatable_states());
-    transforms::eval(arrays).map_err(|e| PretrainError::Autograd(e.to_string()))?;
     Ok(loss_val)
 }
 

@@ -24,7 +24,7 @@ use pmetal_models::architectures::{
 use pmetal_models::{Gemma4MtpKvSources, validate_gemma4_mtp_pair, validate_qwen3_next_mtp_pair};
 use pmetal_runtime::compat::{
     Array, Exception, ModuleParameters, ModuleParametersExt, Param, nn, ops,
-    optimizers::{AdamW, AdamWBuilder, Optimizer, StatefulOptimizer},
+    optimizers::{AdamW, AdamWBuilder, StatefulOptimizer},
 };
 use serde::{Deserialize, Serialize};
 
@@ -559,25 +559,14 @@ where
 
         let mut vag = nn::value_and_grad(|model: &mut M, batch: &B| loss_fn(model, step, batch));
         let (loss, mut grads) = vag(model, &batch)?;
-        let grad_norm = config
-            .max_grad_norm
-            .map(|max_norm| pmetal_runtime::training::clip_grad_norm_map(&mut grads, max_norm));
-        // Check loss and gradient norm BEFORE optimizer.update so NaN/Inf
-        // gradients never poison model parameters or optimizer moments.
-        pmetal_runtime::compat::eval(std::iter::once(&loss).chain(grad_norm.iter()))?;
-        let loss_value = crate::step_check::check_step(step + 1, loss.item::<f32>())?;
-        if let Some(ref norm) = grad_norm {
-            crate::step_check::check_grad_norm(step + 1, norm.item::<f32>())?;
-        }
-
-        optimizer.update(model, grads)?;
-        // Materialize both updated parameters and optimizer states so MLX
-        // lazy graphs do not accumulate across steps.
-        let trainable = model.flatten_trainable_params();
-        let opt_states =
-            pmetal_runtime::compat::optimizers::Updatable::updatable_states(&optimizer);
-        pmetal_runtime::compat::eval(trainable.values().chain(opt_states))?;
-        drop(trainable);
+        let (loss_value, _) = crate::step_check::clip_and_check_step(
+            step + 1,
+            &mut grads,
+            config.max_grad_norm.unwrap_or(0.0),
+            &loss,
+            std::iter::empty(),
+        )?;
+        crate::step_check::apply_and_materialize(model, &mut optimizer, grads)?;
         losses.push(loss_value);
         callbacks.on_step_end_with_metrics(&crate::callbacks::plain_step_metrics(
             step + 1,
@@ -812,9 +801,7 @@ fn dflash_export_key(key: &str) -> String {
 }
 
 fn write_json<T: Serialize>(path: impl AsRef<Path>, value: &T) -> Result<(), Exception> {
-    let json = serde_json::to_string_pretty(value)
-        .map_err(|e| Exception::custom(format!("serialize json: {e}")))?;
-    std::fs::write(path.as_ref(), json)
+    crate::checkpoint::write_json_atomic(path.as_ref(), value)
         .map_err(|e| Exception::custom(format!("write {}: {e}", path.as_ref().display())))
 }
 
@@ -850,6 +837,7 @@ mod tests {
     use super::*;
     use crate::callbacks::CompositeCallback;
     use pmetal_models::architectures::{DFlashDraftConfig, DFlashExtras};
+    use pmetal_runtime::compat::optimizers::Optimizer;
 
     fn tiny_qwen_config() -> Qwen3NextConfig {
         Qwen3NextConfig {

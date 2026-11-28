@@ -31,7 +31,7 @@ use pmetal_core::{
 };
 use pmetal_lora::TrainableModel;
 use pmetal_runtime::compat::{
-    Array, Exception, FlattenedModuleParam, ModuleParametersExt as _, nn,
+    Array, Exception, FlattenedModuleParam, nn,
     optimizers::{Optimizer, Updatable},
     transforms,
 };
@@ -526,15 +526,7 @@ where
 
             let lr = scheduler.get_lr(step) as f32;
             set_lr(optimizer, lr);
-            optimizer.update(model, grads)?;
-            // Materialize updated trainable weights AND optimizer states so MLX
-            // lazy moment graphs never accumulate across steps.
-            let params = model.flatten_trainable_params();
-            let mut post_eval: Vec<&Array> =
-                Vec::with_capacity(params.len() + optimizer.updatable_states_len());
-            post_eval.extend(params.values());
-            post_eval.extend(optimizer.updatable_states());
-            transforms::eval(post_eval)?;
+            crate::step_check::apply_and_materialize(model, optimizer, grads)?;
             pmetal_runtime::check_unobserved_error()
                 .map_err(|e| Exception::custom(e.to_string()))?;
             step += 1;

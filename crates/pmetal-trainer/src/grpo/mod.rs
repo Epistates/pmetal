@@ -45,11 +45,10 @@ use pmetal_core::{ConfigValidator, TrainingConfig};
 use pmetal_lora::TrainableModel;
 use pmetal_runtime::compat::FlattenedModuleParam;
 use pmetal_runtime::compat::{
-    Array, Exception, ModuleParametersExt as _,
+    Array, Exception,
     module::{Module, ModuleParameters},
     nn, ops,
     optimizers::Optimizer,
-    transforms,
 };
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -969,36 +968,22 @@ impl GrpoTrainer {
             let (parts, detached, distill) = stash
                 .into_inner()
                 .expect("value_and_grad calls the loss closure once");
-            let grad_norm = (max_grad_norm > 0.0)
-                .then(|| pmetal_runtime::training::clip_grad_norm_map(&mut grads, max_grad_norm));
-            // Evaluate loss, metrics, and gradient norm BEFORE optimizer.update
-            // so a NaN/Inf batch stops cleanly without poisoning policy weights.
-            let mut pre_eval = vec![
+            let (step_loss, _) = crate::step_check::clip_and_check_step(
+                self.step + 1,
+                &mut grads,
+                max_grad_norm,
                 &loss,
-                &detached,
-                &parts.total,
-                &parts.policy,
-                &parts.kl,
-                &parts.clip_fraction,
-            ];
-            pre_eval.extend(distill.iter());
-            pre_eval.extend(grad_norm.iter());
-            transforms::eval(pre_eval)?;
-
-            let step_loss = crate::step_check::check_step(self.step + 1, loss.item_f32())?;
-            if let Some(ref norm) = grad_norm {
-                crate::step_check::check_grad_norm(self.step + 1, norm.item_f32())?;
-            }
-
-            optimizer.update(policy_model, grads)?;
-            // Materialize updated trainable parameters AND optimizer states so
-            // MLX lazy moment graphs never accumulate across GRPO steps.
-            let params = policy_model.flatten_trainable_params();
-            let mut post_eval: Vec<&Array> =
-                Vec::with_capacity(params.len() + optimizer.updatable_states_len());
-            post_eval.extend(params.values());
-            post_eval.extend(optimizer.updatable_states());
-            transforms::eval(post_eval)?;
+                [
+                    &detached,
+                    &parts.total,
+                    &parts.policy,
+                    &parts.kl,
+                    &parts.clip_fraction,
+                ]
+                .into_iter()
+                .chain(distill.iter()),
+            )?;
+            crate::step_check::apply_and_materialize(policy_model, optimizer, grads)?;
 
             rl_losses.push(parts.total.item_f32());
             if let Some(distill) = &distill {

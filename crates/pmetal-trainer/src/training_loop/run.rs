@@ -16,7 +16,7 @@ use super::source::{BatchSource, BatchView};
 use super::step::loss_and_grads;
 use super::{AdaptiveAction, StepStats, TrainingLoop};
 use crate::checkpoint::TrainState;
-use crate::step_check::{check_grad_norm, check_step};
+use crate::step_check::{check_step, eval_and_check_step, materialize_step};
 use crate::{CheckpointManager, ParamGroupOptimizer, Result, SftError};
 
 /// What a micro-batch did.
@@ -392,15 +392,12 @@ impl TrainingLoop {
 
         // Validate loss and gradient norm BEFORE applying the optimizer update
         // so a NaN/Inf batch stops cleanly without poisoning weights or moments.
-        let mut pre_check: Vec<&Array> = vec![&finished.loss];
-        pre_check.extend(finished.grad_norm.iter());
-        transforms::eval(pre_check)?;
-
-        let loss = check_step(self.step + 1, finished.loss.item_f32())?;
-        let norm = finished
-            .grad_norm
-            .map(|n| check_grad_norm(self.step + 1, n.item_f32()))
-            .transpose()?;
+        let (loss, norm) = eval_and_check_step(
+            self.step + 1,
+            &finished.loss,
+            finished.grad_norm.as_ref(),
+            std::iter::empty(),
+        )?;
 
         optimizer
             .update(model, std::mem::take(&mut grads))
@@ -412,12 +409,7 @@ impl TrainingLoop {
             })?;
 
         // Materialize the parameters the optimizer changed and its state.
-        let trainable = model.flatten_trainable_params();
-        let mut arrays: Vec<&Array> =
-            Vec::with_capacity(trainable.len() + optimizer.updatable_states_len());
-        arrays.extend(trainable.values());
-        arrays.extend(optimizer.updatable_states());
-        transforms::eval(arrays)?;
+        materialize_step(model, optimizer)?;
 
         Ok((loss, norm))
     }

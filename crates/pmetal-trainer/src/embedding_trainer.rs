@@ -34,9 +34,7 @@ use pmetal_data::{EmbeddingDataset, Tokenizer};
 use pmetal_lora::AdaptedModel;
 use pmetal_models::architectures::encoder::EncoderModel;
 use pmetal_models::pooling::{PoolingMode, normalize_embeddings, pool};
-use pmetal_runtime::compat::{
-    Array, Dtype, Exception, ModuleParameters, ModuleParametersExt, eval, nn, optimizers::Optimizer,
-};
+use pmetal_runtime::compat::{Array, Dtype, Exception, ModuleParameters, nn};
 
 use crate::contrastive_loss;
 
@@ -487,39 +485,17 @@ impl EmbeddingTrainer {
                 let mut loss_and_grad = nn::value_and_grad(loss_fn);
                 let (loss, mut grads) = loss_and_grad(model, (&groups, &labels))?;
 
-                let grad_norm = (max_grad_norm > 0.0).then(|| {
-                    pmetal_runtime::training::clip_grad_norm_map(&mut grads, max_grad_norm)
-                });
-                // Validate loss and gradient norm BEFORE optimizer.update so
-                // NaN/Inf batches cannot poison weights or optimizer moments.
-                eval(std::iter::once(&loss).chain(grad_norm.iter()))?;
-                let loss_val = crate::step_check::check_step(self.step + 1, loss.item_f32())?;
-                let grad_norm = match grad_norm {
-                    Some(norm) => Some(crate::step_check::check_grad_norm(
-                        self.step + 1,
-                        norm.item_f32(),
-                    )?),
-                    None => None,
-                };
+                let (loss_val, grad_norm) = crate::step_check::clip_and_check_step(
+                    self.step + 1,
+                    &mut grads,
+                    max_grad_norm,
+                    &loss,
+                    std::iter::empty(),
+                )?;
 
                 let lr = scheduler.get_lr(self.step) as f32;
                 optimizer.set_lr(lr);
-                optimizer.update(model, grads)?;
-                // Materialize updated trainable parameters AND optimizer states
-                // so MLX lazy moment graphs do not accumulate across steps.
-                let trainable = model.flatten_trainable_params();
-                let mut to_eval: Vec<&Array> = Vec::with_capacity(
-                    trainable.len()
-                        + pmetal_runtime::compat::optimizers::Updatable::updatable_states_len(
-                            &optimizer,
-                        ),
-                );
-                to_eval.extend(trainable.values());
-                to_eval.extend(
-                    pmetal_runtime::compat::optimizers::Updatable::updatable_states(&optimizer),
-                );
-                eval(to_eval)?;
-                drop(trainable);
+                crate::step_check::apply_and_materialize(model, &mut optimizer, grads)?;
                 losses.push(loss_val);
                 epoch_loss += loss_val as f64;
                 epoch_steps += 1;
