@@ -65,6 +65,40 @@ pub struct DecodeMetrics {
     pub measured_steps: usize,
 }
 
+impl DecodeMetrics {
+    /// The metrics of a decode whose steps took `step_times`, in the order
+    /// they ran. The first step is the warm-up (it also takes up the
+    /// prefill's fall-out and the first kernels' compilation) and is left
+    /// out, whatever its time; `None` unless a step follows it.
+    pub fn from_step_times(step_times: &[std::time::Duration]) -> Option<Self> {
+        let measured = step_times.get(1..).filter(|steps| !steps.is_empty())?;
+        let total: std::time::Duration = measured.iter().sum();
+        let mut sorted = measured.to_vec();
+        sorted.sort_unstable();
+        let ms = |t: std::time::Duration| t.as_secs_f64() * 1000.0;
+        Some(Self {
+            tok_per_sec: if total.is_zero() {
+                0.0
+            } else {
+                measured.len() as f64 / total.as_secs_f64()
+            },
+            avg_step_ms: ms(total) / measured.len() as f64,
+            p50_step_ms: ms(sorted[sorted.len() / 2]),
+            measured_steps: measured.len(),
+        })
+    }
+}
+
+/// The decode rate of a generation of `tokens` tokens whose first and last
+/// came `first_to_last` apart, in tokens per second: n tokens span n - 1
+/// intervals, so `(n - 1) / first_to_last` (the inverse of the time per
+/// output token vLLM and llama.cpp report). `None` below two tokens, or when
+/// no time passed between them.
+pub fn decode_rate(tokens: usize, first_to_last: std::time::Duration) -> Option<f64> {
+    (tokens >= 2 && !first_to_last.is_zero())
+        .then(|| (tokens - 1) as f64 / first_to_last.as_secs_f64())
+}
+
 /// Convert token ids (a prompt, or tokens to feed or verify) to the `[1, T]`
 /// int32 input bridge-backed forward passes take.
 pub fn prompt_tokens_to_input(input_ids: &[u32]) -> InlineArray {
@@ -1390,8 +1424,43 @@ pub fn prime_generation<Weights, Cache>(
 
 /// Continue generation from an already-primed async sample, drawing every
 /// token with `sampler` (the one that drew `current_y`).
+///
+/// `on_token` sees each token as it is drawn and returns `false` to stop
+/// after it. The tokens returned are all those `on_token` saw, the one it
+/// stopped on included: a caller that refuses a token it does not want in
+/// its output, such as a stop token, takes it off the end.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_from_primed_sample<Weights, Cache>(
+    tag: &str,
+    weights: &Weights,
+    cache: &mut Cache,
+    current_y: InlineArray,
+    max_tokens: usize,
+    sampler: DecodeSampler,
+    log_stats: bool,
+    on_token: impl FnMut(u32) -> bool,
+    forward_step: impl FnMut(&Weights, &InlineArray, &mut Cache) -> InlineArray,
+) -> (Vec<u32>, Option<DecodeMetrics>) {
+    decode_from_primed_sample(
+        tag,
+        weights,
+        cache,
+        current_y,
+        max_tokens,
+        sampler,
+        log_stats,
+        on_token,
+        forward_step,
+        std::time::Instant::now,
+        InlineArray::item_u32,
+    )
+}
+
+/// [`generate_from_primed_sample`]'s loop, with the clock its step times
+/// are read from (`now`) and the readback of each token (`read`) passed in,
+/// so a test can see where a step's time starts and ends.
+#[allow(clippy::too_many_arguments)]
+fn decode_from_primed_sample<Weights, Cache>(
     tag: &str,
     weights: &Weights,
     cache: &mut Cache,
@@ -1401,15 +1470,19 @@ pub fn generate_from_primed_sample<Weights, Cache>(
     log_stats: bool,
     mut on_token: impl FnMut(u32) -> bool,
     mut forward_step: impl FnMut(&Weights, &InlineArray, &mut Cache) -> InlineArray,
+    mut now: impl FnMut() -> std::time::Instant,
+    mut read: impl FnMut(&InlineArray) -> u32,
 ) -> (Vec<u32>, Option<DecodeMetrics>) {
     // On the generation stream and under the raised wired limit until the
     // loop is done, whichever way it ends.
     let _session = GenerationSession::enter();
     let mut tokens = Vec::with_capacity(max_tokens);
-    let mut step_times: Vec<f64> = Vec::new();
-    let mut prev_sync = std::time::Instant::now();
+    let mut step_times = Vec::new();
 
     for step in 0..max_tokens {
+        // A step runs from here to its token's readback, which waits for the
+        // GPU, and leaves out `on_token`, so a slow consumer does not count.
+        let t_step = now();
         let next_y = if step + 1 < max_tokens {
             let next_input = current_y.reshape(&[1, 1]);
             let next_logits = forward_step(weights, &next_input, cache);
@@ -1428,13 +1501,8 @@ pub fn generate_from_primed_sample<Weights, Cache>(
         if step == 0 {
             current_y.eval();
         }
-        let token_val = current_y.item_u32();
-        let now = std::time::Instant::now();
-        if step > 0 {
-            // Inter-token wall-clock latency (includes GPU completion of step).
-            step_times.push(now.duration_since(prev_sync).as_secs_f64() * 1000.0);
-        }
-        prev_sync = now;
+        let token_val = read(&current_y);
+        step_times.push(now().duration_since(t_step));
 
         tokens.push(token_val);
         if !on_token(token_val) {
@@ -1450,24 +1518,8 @@ pub fn generate_from_primed_sample<Weights, Cache>(
         }
     }
 
-    let metrics = if log_stats && !step_times.is_empty() {
-        // Drop chronological warmup steps FIRST, before sorting for p50.
-        let skip = if step_times.len() > 10 {
-            10
-        } else {
-            step_times.len() / 4
-        };
-        let measured = &step_times[skip..];
-        let mut sorted = measured.to_vec();
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        let avg = measured.iter().sum::<f64>() / measured.len() as f64;
-        let p50 = sorted[sorted.len() / 2];
-        Some(DecodeMetrics {
-            tok_per_sec: if avg > 0.0 { 1000.0 / avg } else { 0.0 },
-            avg_step_ms: avg,
-            p50_step_ms: p50,
-            measured_steps: measured.len(),
-        })
+    let metrics = if log_stats {
+        DecodeMetrics::from_step_times(&step_times)
     } else {
         None
     };
@@ -1481,6 +1533,108 @@ pub fn generate_from_primed_sample<Weights, Cache>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ms(steps: &[u64]) -> Vec<std::time::Duration> {
+        steps
+            .iter()
+            .map(|&m| std::time::Duration::from_millis(m))
+            .collect()
+    }
+
+    /// The first step is the warm-up in the order the steps ran, however fast
+    /// the steps after it are: ten fast steps that come first are measured,
+    /// not dropped as if they were the warm-up.
+    #[test]
+    fn decode_metrics_leave_out_the_first_step_in_time_order() {
+        let mut steps = vec![40];
+        steps.extend([2; 10]);
+        steps.extend([10; 10]);
+        let m = DecodeMetrics::from_step_times(&ms(&steps)).unwrap();
+        assert_eq!(m.measured_steps, 20);
+        assert!((m.avg_step_ms - 6.0).abs() < 1e-9, "avg {}", m.avg_step_ms);
+        assert!(
+            (m.tok_per_sec - 1000.0 / 6.0).abs() < 1e-9,
+            "rate {}",
+            m.tok_per_sec
+        );
+        assert!((m.p50_step_ms - 10.0).abs() < 1e-9, "p50 {}", m.p50_step_ms);
+    }
+
+    #[test]
+    fn decode_metrics_need_a_step_after_the_warm_up() {
+        assert!(DecodeMetrics::from_step_times(&[]).is_none());
+        assert!(DecodeMetrics::from_step_times(&ms(&[5])).is_none());
+        let m = DecodeMetrics::from_step_times(&ms(&[5, 3])).unwrap();
+        assert_eq!(m.measured_steps, 1);
+        assert!((m.avg_step_ms - 3.0).abs() < 1e-9);
+    }
+
+    /// A decode step runs from the start of its iteration, through queueing
+    /// the next forward, to its token's readback, and leaves the callback out,
+    /// as the shared engine's steps do. The wait for the GPU happens in the
+    /// readback, so a step timed only to the queueing leaves it out.
+    #[test]
+    fn a_decode_step_is_timed_through_its_tokens_readback() {
+        use std::cell::{Cell, RefCell};
+        use std::time::{Duration, Instant};
+
+        // A clock that moves only as the loop's parts say they take time.
+        let start = Instant::now();
+        let elapsed = Cell::new(Duration::ZERO);
+        let events = RefCell::new(Vec::new());
+        let happen = |event: &'static str, takes_ms: u64| {
+            events.borrow_mut().push(event);
+            elapsed.set(elapsed.get() + Duration::from_millis(takes_ms));
+        };
+        let (tokens, metrics) = decode_from_primed_sample(
+            "TEST",
+            &(),
+            &mut (),
+            InlineArray::from_i32(2).reshape(&[1]),
+            4,
+            DecodeSampler::new(SamplingParams::new(0.0), &[]),
+            true,
+            |_| {
+                happen("token", 5);
+                true
+            },
+            |_, _, _| {
+                happen("forward", 0);
+                // Logits whose argmax is token 2.
+                InlineArray::from_f32_slice(&[0.0, 1.0, 3.0, 2.0], &[1, 1, 4])
+            },
+            || {
+                happen("clock", 0);
+                start + elapsed.get()
+            },
+            |y| {
+                happen("read", 10);
+                y.item_u32()
+            },
+        );
+        assert_eq!(tokens, [2, 2, 2, 2]);
+        let queueing = ["clock", "forward", "read", "clock", "token"];
+        let last = ["clock", "read", "clock", "token"];
+        let want: Vec<&str> = queueing.repeat(3).into_iter().chain(last).collect();
+        assert_eq!(*events.borrow(), want);
+        // Four steps of 10 ms each, the readback's, without the callback's
+        // 5 ms; the first is the warm-up.
+        let m = metrics.unwrap();
+        assert_eq!(m.measured_steps, 3);
+        assert!((m.avg_step_ms - 10.0).abs() < 1e-9, "avg {}", m.avg_step_ms);
+        assert!((m.p50_step_ms - 10.0).abs() < 1e-9, "p50 {}", m.p50_step_ms);
+    }
+
+    /// n tokens span n - 1 intervals from the first to the last.
+    #[test]
+    fn the_decode_rate_counts_the_intervals_between_tokens() {
+        let secs = std::time::Duration::from_secs;
+        assert_eq!(decode_rate(0, secs(1)), None);
+        assert_eq!(decode_rate(1, secs(1)), None);
+        assert_eq!(decode_rate(2, std::time::Duration::ZERO), None);
+        assert_eq!(decode_rate(5, secs(2)), Some(2.0));
+        assert_eq!(decode_rate(101, secs(4)), Some(25.0));
+    }
 
     #[test]
     fn scalar_like_matches_reference_dtype() {

@@ -6,7 +6,7 @@ Give `--prompt`, or `--messages-file` to continue a conversation (see [Continuin
 
 `--model` may also be a `.gguf` file, or a directory holding one: the configuration and the tokenizer are read from the file. The dense Llama, Qwen 2, Qwen 3, Mistral, Gemma 1 to 4 and Phi 3 / Phi 4 decoders load this way (see [GGUF Checkpoints](/models/supported/#gguf-checkpoints)).
 
-Ctrl-C, or SIGTERM (how a supervisor such as the desktop app stops it), ends the generation after the token in flight; the text so far is kept and the statistics are printed (with `--json`, `stopped_by` is `interrupted`), and the command exits with status 130.
+Ctrl-C, or SIGTERM (how a supervisor such as the desktop app stops it), ends the generation after the token in flight; the text so far is kept and the statistics are printed (`Stopped by: interruption`, and with `--json`, `stopped_by` is `interrupted`), and the command exits with status 130.
 
 ## Usage
 
@@ -46,7 +46,7 @@ pmetal infer \
 | `--no-preserve-thinking` | `false` | Keep only the current turn's thinking in the prompt, for chat templates with a `preserve_thinking` control |
 | `--chat-template-kwargs` | none | Extra chat template keyword arguments as a JSON object; `--no-thinking`, `--reasoning-effort` and `--no-preserve-thinking` win over the same keys |
 | `--tools` | none | JSON file of tool definitions (OpenAI format) |
-| `--json` | `false` | Print one JSON object on stdout instead of streaming the text: `model`, `text`, `prompt_tokens`, `generated_tokens`, `stopped_by` (`eos`, `length` or `interrupted`), `seconds`, `time_to_first_token_seconds`, `model_load_seconds`, `decode_tokens_per_second` and `speculative_acceptance` (see [Statistics](#statistics)). The banner and statistics go to stderr |
+| `--json` | `false` | Print one JSON object on stdout instead of streaming the text: `model`, `text`, `prompt_tokens`, `generated_tokens`, `stopped_by` (`eos`, `length`, `interrupted` or `repetition`: see [Statistics](#statistics)), `seconds`, `time_to_first_token_seconds`, `model_load_seconds`, `decode_tokens_per_second` and `speculative_acceptance` (see [Statistics](#statistics)). The banner and statistics go to stderr |
 | `--fp8` | `false` | FP8 weights (about 2x memory reduction) |
 | `--experts-dir` | none | Packed expert directory for SSD-offloaded MoE inference (see [`pmetal pack-experts`](/cli/pack-experts/)) |
 | `--backend` | `auto` | Generation path: `auto` (the GPU, or the ANE with `--ane`), `standard` (the GPU, whatever `--ane` says) or `ane` (Apple Neural Engine) |
@@ -64,7 +64,7 @@ pmetal infer \
 | `--kv-quant-preset` | none | Mixed-bit affine preset: `q2_5` or `q3_5` |
 | `--kv-qjl` | `false` | QJL residual correction for 2- and 3-bit key quantization |
 | `--no-kv-quant` | `false` | Use an fp16 KV cache |
-| `--detect-repetition` | `false` | Stop on n-gram repetition loops |
+| `--detect-repetition` | `false` | Stop a run that goes round a loop: the same 8 tokens four times running (`stopped_by` is `repetition`) |
 | `--benchmark` | `false` | Time prompt processing and generation instead of answering, on whichever engine runs the model (see [Benchmark](#benchmark)); needs `--benchmark-prompt-tokens` |
 | `--benchmark-iters` | `5` | Measured trials for `--benchmark` |
 | `--benchmark-prompt-tokens` | none | Synthetic prompt length for `--benchmark` |
@@ -153,7 +153,22 @@ A model is decoded by one of two implementations, and `pmetal infer` logs which 
 - **The architecture's own engine.** Qwen3 (dense and MoE), Qwen3.5/3.6/3.8, Gemma 4 (dense, MoE and the QAT releases), Llama 4, DeepSeek V3 and gpt-oss each have one, built for that architecture's layers and cache. It is the default for these.
 - **The shared model**, the one `pmetal serve` runs, for every other architecture, and for a run that asks for something only it does: `--lora`, `--fp8`, `--experts-dir`, a Gemma 4 `--draft-model`, or a KV cache mode the architecture's engine does not have (for example `--kv-quant` on Gemma 4, whose cache is not quantized).
 
-An architecture's engine is used only while it is no slower than the shared model. On an M4 Max, decoding the same prompt on both from the same rest, the engines measure 1.0x to 1.6x the shared model's speed (Qwen3 1.0x, Gemma 4 1.0x to 1.2x, Qwen3.5 1.6x), and their greedy outputs agree except where two tokens are within bf16 rounding of each other. `tests/engine_ab_real_weights.rs` repeats that measurement on a checkpoint you point it at.
+pmetal runs a model on its architecture's own engine whenever it recognises the architecture, and on the shared model when `PMETAL_DISABLE_NATIVE_BRIDGE` is set or the run uses a LoRA adapter (`--lora`), FP8 weights (`--fp8`), expert offload (`--experts-dir`), a Gemma 4 draft model (`--draft-model`) or a KV cache mode the architecture's engine does not have. The speeds measured so far, on 2026-11-27:
+
+| Checkpoint | Quantization | Machine | Architecture's engine | Shared model | Ratio |
+|---|---|---|---|---|---|
+| [`mlx-community/Qwen3.5-0.8B-4bit`](https://huggingface.co/mlx-community/Qwen3.5-0.8B-4bit/tree/da28692b5f139cb0ec58a356b437486b7dac7462) at `da28692b` | MLX 4-bit, groups of 64 | Apple M4 Max, macOS 27.2.1 | 486.3 tok/s | 459.4 tok/s | 1.06x |
+
+The rate is the one `pmetal infer` reports as `decode_tokens_per_second`: the tokens after the first, over the time from the first token to the last. Each figure is the median of three runs of the release build (`just build-cli`), one process per run, each started after 20 s of rest with the machine's 1-minute load average under 8:
+
+```bash
+model=$(hf download mlx-community/Qwen3.5-0.8B-4bit --revision da28692b5f139cb0ec58a356b437486b7dac7462 --quiet)
+pmetal infer --model "$model" --prompt "Write a short story about a lighthouse keeper who finds a message in a bottle." \
+  --chat --no-thinking --temperature 0 --max-tokens 128 --json
+# the shared model: the same with PMETAL_DISABLE_NATIVE_BRIDGE=1 in front
+```
+
+On this checkpoint the two engines choose the same greedy tokens until two candidates fall within bf16 rounding of each other.
 
 Setting `PMETAL_DISABLE_NATIVE_BRIDGE` runs the shared model whatever the checkpoint, to compare the two on the same files.
 
@@ -174,8 +189,9 @@ Decode: 63 tok/s (avg=15.90ms p50=15.80ms over 94 steps) [M4 Max]
 - **Model load** is the time spent loading the model: its tokenizer, weights and caches. The architectures' own engines load their weights as generation starts and the shared model loads them beforehand; the figure is the same thing on both.
 - **The time to the first token** runs from the start of generation, the prompt already tokenized, to the first generated token, without the model load on any engine, as mlx-lm, llama.cpp and vLLM measure it: their model is loaded before the clock starts.
 - **Generated N tokens in** is the time from the first token to the last.
+- **Stopped by** is what ended the run: `EOS token` (the model produced a stop token), `max length` (it generated `--max-tokens` tokens), `interruption` (Ctrl-C or SIGTERM) or `repetition loop` (`--detect-repetition`). A run a stop token or the repetition guard ends does not count the token that ended it, which is not in the reply.
 
-`--json` gives the same figures as `model_load_seconds`, `time_to_first_token_seconds` and `seconds`.
+`--json` gives the same figures as `model_load_seconds`, `time_to_first_token_seconds` and `seconds`, and the stop as `stopped_by`: `eos`, `length`, `interrupted` or `repetition`. Later releases may add values; read one you don't know as the run having ended for a reason this list doesn't have yet.
 
 ## Benchmark
 

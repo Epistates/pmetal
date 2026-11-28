@@ -114,17 +114,12 @@ pub struct EngineRequest {
     pub gemma_draft_model: bool,
 }
 
-/// Choose the engine for the checkpoint in `model_path`.
-///
-/// The rule is: the architecture's native engine, unless the run asks for
-/// something only the shared model does. A native engine is never the slower
-/// choice for a checkpoint it accepts: `tests/engine_ab_real_weights.rs`
-/// decodes the same prompt on both, from the same rest, and fails when the
-/// selected one is more than 10% behind (it measures 1.0x to 1.6x for Qwen3,
-/// Qwen3.5 and Gemma 4, dense and mixture-of-experts, bf16 and 4-bit). A
-/// checkpoint that decodes slowly decodes slowly on both: on the M4 Max that
-/// was measured on, a GPU that has just been busy for a couple of seconds runs
-/// at about half the speed of one that has rested.
+/// Choose the engine for the checkpoint in `model_path`: the architecture's
+/// native engine whenever [`detect_arch`] recognises it, and the shared model
+/// for any other architecture, when `PMETAL_DISABLE_NATIVE_BRIDGE` is set, or
+/// when the run asks for something only the shared model does (a LoRA
+/// adapter, FP8 weights, expert offload or a Gemma 4 draft model). The speeds
+/// measured on both are in `docs/cli/infer.md`.
 pub fn select_engine(model_path: &Path, request: &EngineRequest) -> EngineChoice {
     let shared = |reason: &str| EngineChoice {
         engine: Engine::Shared,
@@ -152,7 +147,7 @@ pub fn select_engine(model_path: &Path, request: &EngineRequest) -> EngineChoice
         Some(arch) => EngineChoice {
             engine: Engine::Native,
             reason: format!(
-                "the {} native engine decodes as fast or faster",
+                "the {} native engine (pmetal's default for this architecture)",
                 arch.label()
             ),
         },
@@ -584,9 +579,11 @@ mod tests {
 /// Output produced by a native generation run. Fields may be added.
 #[non_exhaustive]
 pub struct NativeGenerationOutput {
-    /// All token IDs: prompt + generated.
+    /// All token IDs: prompt + generated, the token `on_token` stopped the
+    /// run on included (a stop token too: the caller takes it off).
     pub token_ids: Vec<u32>,
-    /// Number of tokens generated (excludes prompt).
+    /// Number of tokens generated (excludes prompt), counted as `token_ids`
+    /// has them.
     pub num_generated: usize,
     /// True when generation stopped because `on_token` returned `false`
     /// (i.e. an EOS or stop token was hit).

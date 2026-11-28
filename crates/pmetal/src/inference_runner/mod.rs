@@ -28,9 +28,10 @@ pub use pmetal_models::cache_policy::{
 use pmetal_models::dispatcher::DynamicModel;
 use pmetal_models::generation::GenerationConfig;
 use pmetal_models::{
-    Gemma4MtpConfig, GenerationOutput, Qwen3NextMtpConfig, generate_cached_async_streaming,
-    generate_gemma4_mtp_streaming, generate_qwen3_native_mtp_streaming,
-    generate_qwen3_next_mtp_streaming, validate_gemma4_mtp_pair, validate_qwen3_next_mtp_pair,
+    Gemma4MtpConfig, GenerationOutput, Qwen3NextMtpConfig, StopReason,
+    generate_cached_async_streaming, generate_gemma4_mtp_streaming,
+    generate_qwen3_native_mtp_streaming, generate_qwen3_next_mtp_streaming,
+    validate_gemma4_mtp_pair, validate_qwen3_next_mtp_pair,
 };
 use pmetal_runtime::compat::{Array, Dtype, Exception, ModuleParameters as _};
 
@@ -1059,8 +1060,9 @@ impl InferenceGenState {
             .detect_repetition
             .then(|| RepetitionDetector::new(8, 4));
         let mut token_count = 0usize;
+        let mut looped = false;
         let mut on_token = on_token;
-        let mut on_token_guarded = |token: u32| -> bool {
+        let on_token_guarded = |token: u32| -> bool {
             token_count += 1;
             if let Some(ref mut det) = detector {
                 if det.push_and_check(token) {
@@ -1068,12 +1070,34 @@ impl InferenceGenState {
                         "Repetition loop detected after {} tokens, stopping",
                         token_count
                     );
+                    looped = true;
                     return false;
                 }
             }
             on_token(token)
         };
+        let mut output = self.generate_guarded(on_token_guarded)?;
+        if looped {
+            // The guard refuses the token that closes the loop before the
+            // caller sees it, and every engine keeps the token its callback
+            // stopped on: it comes off, and the reply ends before it.
+            output.token_ids.pop();
+            output.num_generated -= 1;
+            output.stop_reason = StopReason::Repetition;
+        }
+        Ok(output)
+    }
 
+    /// [`Self::generate_streaming`]'s generation, on the engine the model
+    /// runs on, with `on_token_guarded` the caller's callback behind the
+    /// repetition guard.
+    fn generate_guarded<G>(
+        &mut self,
+        mut on_token_guarded: G,
+    ) -> Result<GenerationOutput, Exception>
+    where
+        G: FnMut(u32) -> bool,
+    {
         if let Some(ref mut assistant) = self.mtp_assistant {
             let mtp_config = self.mtp_config.clone().unwrap_or_default();
             let output = match self.model {
@@ -1172,8 +1196,14 @@ impl InferenceGenState {
             // The native engines sample with the filters and penalties the
             // other paths use.
             let sampling_params = self.gen_config.sampling_params();
-            let on_native_token =
-                |token| forward_native_token(&stop_tokens, &mut on_token_guarded, token);
+            // Whether the callback stopped the run, on a stop token or for
+            // the caller, rather than the length.
+            let mut stopped = false;
+            let on_native_token = |token| {
+                let go_on = forward_native_token(&stop_tokens, &mut on_token_guarded, token);
+                stopped |= !go_on;
+                go_on
+            };
             let output = if self.images.is_empty() && self.videos.is_empty() {
                 crate::native_inference::run_native_inference_ext(
                     &self.model_path,
@@ -1200,11 +1230,29 @@ impl InferenceGenState {
             .map_err(Exception::custom)?;
 
             self.last_decode_metrics = output.decode_metrics;
+            // A stop token ends the reply without being part of it. The
+            // engine keeps the token its callback stopped on, so the one
+            // `forward_native_token` refused comes off here: the last token
+            // is a stop token only when one ended the run.
+            let mut token_ids = output.token_ids;
+            let ended_on_stop = output.num_generated > 0
+                && token_ids
+                    .last()
+                    .is_some_and(|token| stop_tokens.contains(token));
+            if ended_on_stop {
+                token_ids.pop();
+            }
+            let stop_reason = if ended_on_stop {
+                StopReason::StopToken
+            } else if stopped {
+                StopReason::Interrupted
+            } else {
+                StopReason::Length
+            };
             let mut generated = GenerationOutput::new(
-                output.token_ids,
-                output.num_generated,
-                output.stopped_by_token,
-                output.stopped_by_length,
+                token_ids,
+                output.num_generated - usize::from(ended_on_stop),
+                stop_reason,
             );
             generated.decode_metrics = output.decode_metrics;
             generated.load_time = output.load_time;
@@ -1367,6 +1415,11 @@ where
     }
 }
 
+/// The native engines' token callback: `token` goes on to `on_token` unless
+/// it is one of `stop_tokens`, which stops the run before the caller sees
+/// it. The engine's loop keeps the token its callback stopped on, as the
+/// shared model's does (a `false` stops the run after that token), so the
+/// runner takes a stop token off the output afterwards.
 fn forward_native_token<F>(stop_tokens: &[u32], on_token: &mut F, token: u32) -> bool
 where
     F: FnMut(u32) -> bool,

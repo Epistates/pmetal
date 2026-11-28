@@ -378,7 +378,7 @@ has one (Prometheus sends it as `Authorization: Bearer <key>`).
 | `pmetal_http_request_duration_seconds{route,method}` | seconds to the response headers (a streamed reply's end is in the generation series) |
 | `pmetal_http_requests_in_flight` | requests being handled, scrapes included |
 | `pmetal_generation_requests_total`, `pmetal_tokens_total{kind}` | generations finished; prompt, cached-prompt and completion tokens |
-| `pmetal_time_to_first_token_seconds`, `pmetal_generation_duration_seconds`, `pmetal_generation_tokens_per_second` | histograms per generation |
+| `pmetal_time_to_first_token_seconds`, `pmetal_generation_duration_seconds`, `pmetal_generation_tokens_per_second` | histograms per generation; the last is completion tokens over the generation's whole time, the prompt included, not the decode rate |
 | `pmetal_speculative_drafted_tokens_total`, `pmetal_speculative_accepted_tokens_total` | the drafter's work; accepted over drafted is the acceptance rate |
 | `pmetal_requests_running`, `pmetal_requests_queued`, `pmetal_request_capacity` | requests holding a slot, waiting for the model, and the limit before a 429 |
 | `pmetal_continuous_batching_active_slots`, `pmetal_continuous_batching_queued_requests` | the batching scheduler |
@@ -387,7 +387,7 @@ has one (Prometheus sends it as `Authorization: Bearer <key>`).
 | `pmetal_build_info{version,model}`, `pmetal_start_time_seconds` | what runs, and since when |
 
 `/v1/metrics` keeps its JSON: totals, mean latencies, `rolling_tokens_per_second`
-and the speculative counts.
+(completion tokens over the requests' whole time, the prompt included) and the speculative counts.
 
 ### Text to speech
 

@@ -1917,11 +1917,15 @@ impl InferenceEngine {
         build_generation_config_from_parts(&self.stop_token_ids, self.max_seq_len, params)
     }
 
+    /// OpenAI's `finish_reason` for a finished generation: `length` when the
+    /// length limit ended it, and `stop` for every other end. OpenAI's set
+    /// (`stop`, `length`, `tool_calls`, `content_filter`, `function_call`)
+    /// has nothing closer for a stop token or a deliberate stop.
     fn finish_reason(output: &GenerationOutput) -> String {
-        if output.stopped_by_token {
-            "stop".to_string()
-        } else {
+        if output.stop_reason.ends_at_length_limit() {
             "length".to_string()
+        } else {
+            "stop".to_string()
         }
     }
 

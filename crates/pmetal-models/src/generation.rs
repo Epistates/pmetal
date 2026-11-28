@@ -496,10 +496,8 @@ pub struct GenerationOutput {
     pub token_ids: Vec<u32>,
     /// Number of tokens generated (excluding prompt).
     pub num_generated: usize,
-    /// Whether generation stopped due to stop token.
-    pub stopped_by_token: bool,
-    /// Whether generation stopped due to max length.
-    pub stopped_by_length: bool,
+    /// Why the generation ended.
+    pub stop_reason: StopReason,
     /// Per-step decode timing, populated by `generate_cached_async_streaming`.
     /// The native path on `inference_runner` also produces the same struct
     /// via `pmetal_runtime::decode::DecodeMetrics`, which is what the CLI
@@ -514,33 +512,68 @@ pub struct GenerationOutput {
     pub load_time: Duration,
 }
 
-/// Why a generation ended.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Ended {
-    /// The model produced a stop token.
-    Stop,
-    /// `max_new_tokens` tokens were generated.
+/// Why a generation ended. Reasons may be added.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StopReason {
+    /// The model produced a stop token: the end of its text, of its turn or
+    /// of a message.
+    StopToken,
+    /// It generated as many tokens as it was allowed (`max_new_tokens`).
+    #[default]
     Length,
-    /// The caller's token callback asked to stop.
-    Caller,
+    /// Its token callback stopped it: Ctrl-C, a supervisor's stop, or a
+    /// caller that has what it needs.
+    Interrupted,
+    /// A repetition guard stopped it going round a loop (`pmetal infer
+    /// --detect-repetition`).
+    Repetition,
+}
+
+impl StopReason {
+    /// Its name in `pmetal infer --json`'s `stopped_by`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StopToken => "eos",
+            Self::Length => "length",
+            Self::Interrupted => "interrupted",
+            Self::Repetition => "repetition",
+        }
+    }
+
+    /// Whether the length limit ended the generation. Every other reason
+    /// ended it before the limit, which an API with only the two, such as
+    /// OpenAI's `finish_reason` (`length` or `stop`), calls a stop.
+    pub const fn ends_at_length_limit(self) -> bool {
+        match self {
+            Self::Length => true,
+            Self::StopToken | Self::Interrupted | Self::Repetition => false,
+        }
+    }
+}
+
+/// The words `pmetal infer`'s footer gives it: `Stopped by: EOS token`.
+impl std::fmt::Display for StopReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::StopToken => "EOS token",
+            Self::Length => "max length",
+            Self::Interrupted => "interruption",
+            Self::Repetition => "repetition loop",
+        })
+    }
 }
 
 impl GenerationOutput {
     /// The output of a generation an engine outside this module ran: its
     /// tokens (the prompt, then those generated), how many it generated, and
-    /// whether a stop token or the length limit ended it. It has no decode or
-    /// speculative metrics and no load time; set the fields the engine has.
-    pub fn new(
-        token_ids: Vec<u32>,
-        num_generated: usize,
-        stopped_by_token: bool,
-        stopped_by_length: bool,
-    ) -> Self {
+    /// why it ended. It has no decode or speculative metrics and no load
+    /// time; set the fields the engine has.
+    pub fn new(token_ids: Vec<u32>, num_generated: usize, stop_reason: StopReason) -> Self {
         Self {
             token_ids,
             num_generated,
-            stopped_by_token,
-            stopped_by_length,
+            stop_reason,
             ..Self::default()
         }
     }
@@ -548,14 +581,13 @@ impl GenerationOutput {
     fn ended(
         token_ids: Vec<u32>,
         prompt_len: usize,
-        ended: Ended,
+        stop_reason: StopReason,
         decode_metrics: Option<pmetal_runtime::decode::DecodeMetrics>,
     ) -> Self {
         Self {
             num_generated: token_ids.len() - prompt_len,
             token_ids,
-            stopped_by_token: ended == Ended::Stop,
-            stopped_by_length: ended == Ended::Length,
+            stop_reason,
             decode_metrics,
             speculative_metrics: None,
             load_time: Duration::ZERO,
@@ -773,7 +805,7 @@ where
             return Ok(GenerationOutput::ended(
                 all_tokens,
                 prompt_len,
-                Ended::Stop,
+                StopReason::StopToken,
                 None,
             ));
         }
@@ -782,7 +814,7 @@ where
     Ok(GenerationOutput::ended(
         all_tokens,
         prompt_len,
-        Ended::Length,
+        StopReason::Length,
         None,
     ))
 }
@@ -834,7 +866,7 @@ where
             return Ok(GenerationOutput::ended(
                 all_tokens,
                 prompt_len,
-                Ended::Stop,
+                StopReason::StopToken,
                 None,
             ));
         }
@@ -853,7 +885,7 @@ where
     Ok(GenerationOutput::ended(
         all_tokens,
         prompt_len,
-        Ended::Length,
+        StopReason::Length,
         None,
     ))
 }
@@ -1004,7 +1036,7 @@ where
     let logits = run_cached_prefill_chunks(input_ids, config.prefill_step_size, |chunk_input| {
         forward_fn(chunk_input, cache)
     })?;
-    let mut ended = Ended::Length;
+    let mut ended = StopReason::Length;
     let step_ns = decode_pipelined(
         &last_token_logits(&logits),
         &mut sampler,
@@ -1012,12 +1044,12 @@ where
         |input, _| Ok(select_axis(&forward_fn(input, cache)?, 0, 1)),
         |token, _| {
             if config.is_stop_token(token) {
-                ended = Ended::Stop;
+                ended = StopReason::StopToken;
                 return std::ops::ControlFlow::Break(());
             }
             all_tokens.push(token);
             if !on_token(token) {
-                ended = Ended::Caller;
+                ended = StopReason::Interrupted;
                 return std::ops::ControlFlow::Break(());
             }
             std::ops::ControlFlow::Continue(())
@@ -1027,40 +1059,13 @@ where
         all_tokens,
         prompt_len,
         ended,
-        build_decode_metrics(&step_ns),
+        pmetal_runtime::decode::DecodeMetrics::from_step_times(
+            &step_ns
+                .iter()
+                .map(|&ns| Duration::from_nanos(ns as u64))
+                .collect::<Vec<_>>(),
+        ),
     ))
-}
-
-/// Compute a [`DecodeMetrics`] summary from raw per-step latencies (ns).
-///
-/// Drops the first step as warmup (it covers prefill fall-out / JIT caches)
-/// and returns `None` if fewer than 2 usable samples are available. The
-/// shape is identical to `pmetal_runtime::decode::DecodeMetrics` so the CLI
-/// summary print path works for both the native and dynamic-model routes.
-fn build_decode_metrics(step_ns: &[u128]) -> Option<pmetal_runtime::decode::DecodeMetrics> {
-    // n=0 is warmup (includes prefill fall-out / JIT caches).
-    let body = step_ns.get(1..)?;
-    if body.is_empty() {
-        return None;
-    }
-    let measured_steps = body.len();
-    let total_ns: u128 = body.iter().sum();
-    let avg_step_ms = (total_ns as f64 / measured_steps as f64) / 1_000_000.0;
-    let mut sorted: Vec<u128> = body.to_vec();
-    sorted.sort_unstable();
-    let p50_ns = sorted[measured_steps / 2];
-    let p50_step_ms = (p50_ns as f64) / 1_000_000.0;
-    let tok_per_sec = if total_ns > 0 {
-        measured_steps as f64 / (total_ns as f64 / 1_000_000_000.0)
-    } else {
-        0.0
-    };
-    Some(pmetal_runtime::decode::DecodeMetrics {
-        tok_per_sec,
-        avg_step_ms,
-        p50_step_ms,
-        measured_steps,
-    })
 }
 
 // ============================================================================
@@ -1076,16 +1081,18 @@ fn build_cached_generation_output(
     saw_stop_token: bool,
 ) -> GenerationOutput {
     let num_generated = token_ids.len().saturating_sub(input_len);
-    let stopped_by_token =
-        !cancelled && (saw_stop_token || num_generated < gen_config.max_new_tokens);
+    let stop_reason = if cancelled {
+        StopReason::Interrupted
+    } else if saw_stop_token || num_generated < gen_config.max_new_tokens {
+        StopReason::StopToken
+    } else {
+        StopReason::Length
+    };
 
     GenerationOutput {
         token_ids,
         num_generated,
-        stopped_by_token,
-        stopped_by_length: !cancelled
-            && !stopped_by_token
-            && num_generated >= gen_config.max_new_tokens,
+        stop_reason,
         decode_metrics: None,
         speculative_metrics: None,
         load_time: Duration::ZERO,
@@ -1217,10 +1224,10 @@ mod tests {
     /// An engine's output is what it reports, with nothing it did not.
     #[test]
     fn an_outside_engines_output_holds_what_it_reported() {
-        let output = GenerationOutput::new(vec![3, 9, 1, 20, 7, 8], 2, false, true);
+        let output = GenerationOutput::new(vec![3, 9, 1, 20, 7, 8], 2, StopReason::Length);
         assert_eq!(output.token_ids, [3, 9, 1, 20, 7, 8]);
         assert_eq!(output.num_generated, 2);
-        assert!(!output.stopped_by_token && output.stopped_by_length);
+        assert_eq!(output.stop_reason, StopReason::Length);
         assert!(output.decode_metrics.is_none() && output.speculative_metrics.is_none());
         assert_eq!(output.load_time, Duration::ZERO);
     }
@@ -1308,7 +1315,7 @@ mod tests {
                 "pipelined, config {i}"
             );
             for out in [&plain, &cached, &pipelined] {
-                assert!(out.stopped_by_length && !out.stopped_by_token, "config {i}");
+                assert_eq!(out.stop_reason, StopReason::Length, "config {i}");
             }
             let made = &plain.token_ids[PROMPT.len()..];
             if i == 1 {
@@ -1323,7 +1330,7 @@ mod tests {
             let [plain, cached, pipelined] = run_all(&stopped);
             for out in [&plain, &cached, &pipelined] {
                 assert_eq!(out.num_generated, at, "config {i}");
-                assert!(out.stopped_by_token && !out.stopped_by_length, "config {i}");
+                assert_eq!(out.stop_reason, StopReason::StopToken, "config {i}");
                 assert!(!out.token_ids[PROMPT.len()..].contains(&stop), "config {i}");
             }
             assert_eq!(cached.token_ids, plain.token_ids, "cached stop, config {i}");
@@ -1343,7 +1350,7 @@ mod tests {
             for out in [&plain, &cached, &pipelined] {
                 assert_eq!(out.num_generated, n);
                 assert_eq!(out.token_ids.len(), PROMPT.len() + n);
-                assert!(out.stopped_by_length);
+                assert_eq!(out.stop_reason, StopReason::Length);
             }
             assert_eq!(cached.token_ids, plain.token_ids);
             assert_eq!(pipelined.token_ids, plain.token_ids);
@@ -1363,7 +1370,50 @@ mod tests {
         .unwrap();
         assert_eq!(out.num_generated, 3);
         assert_eq!(seen, out.token_ids[PROMPT.len()..]);
-        assert!(!out.stopped_by_token && !out.stopped_by_length);
+        assert_eq!(out.stop_reason, StopReason::Interrupted);
+
+        // Stopped on the last token the length allows, it is still the
+        // caller's stop.
+        let mut seen = 0;
+        let out = generate_cached_async_streaming(
+            table_cached,
+            &PROMPT,
+            GenerationConfig::greedy(3),
+            &mut tiny_cache(),
+            |_| {
+                seen += 1;
+                seen < 3
+            },
+        )
+        .unwrap();
+        assert_eq!(out.num_generated, 3);
+        assert_eq!(out.stop_reason, StopReason::Interrupted);
+    }
+
+    /// `pmetal infer` names a reason in `--json` and in its footer from
+    /// here, so the two agree.
+    #[test]
+    fn a_stop_reason_has_its_json_name_and_its_footer_words() {
+        for (reason, name, words, at_limit) in [
+            (StopReason::StopToken, "eos", "EOS token", false),
+            (StopReason::Length, "length", "max length", true),
+            (
+                StopReason::Interrupted,
+                "interrupted",
+                "interruption",
+                false,
+            ),
+            (
+                StopReason::Repetition,
+                "repetition",
+                "repetition loop",
+                false,
+            ),
+        ] {
+            assert_eq!(reason.as_str(), name);
+            assert_eq!(reason.to_string(), words);
+            assert_eq!(reason.ends_at_length_limit(), at_limit, "{reason:?}");
+        }
     }
 
     /// The wired limit a generation takes is put back when it returns.
@@ -1732,8 +1782,7 @@ mod tests {
             build_cached_generation_output(3, vec![10, 11, 12, 13], &gen_config, false, false);
 
         assert_eq!(output.num_generated, 1);
-        assert!(output.stopped_by_token);
-        assert!(!output.stopped_by_length);
+        assert_eq!(output.stop_reason, StopReason::StopToken);
     }
 
     #[cfg(feature = "ane")]
@@ -1744,8 +1793,7 @@ mod tests {
             build_cached_generation_output(3, vec![10, 11, 12, 13], &gen_config, true, false);
 
         assert_eq!(output.num_generated, 1);
-        assert!(!output.stopped_by_token);
-        assert!(!output.stopped_by_length);
+        assert_eq!(output.stop_reason, StopReason::Interrupted);
     }
 
     #[cfg(feature = "ane")]

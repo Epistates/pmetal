@@ -15,7 +15,7 @@
 //!   runs matches the exact one, and does not match the draft's.
 //! * A seeded run is reproducible.
 
-use pmetal_models::generation::{GenerationConfig, GenerationOutput};
+use pmetal_models::generation::{GenerationConfig, GenerationOutput, StopReason};
 use pmetal_models::mtp::{MtpDrafter, MtpTarget, generate_mtp_streaming};
 use pmetal_runtime::compat::{Array, Exception};
 use serial_test::serial;
@@ -206,10 +206,7 @@ fn a_stop_token_ends_a_speculative_run_and_is_not_emitted() {
         );
         assert_eq!(out.num_generated, first, "budget {budget}");
         assert_eq!(seen, made[..first], "budget {budget}: streamed tokens");
-        assert!(
-            out.stopped_by_token && !out.stopped_by_length,
-            "budget {budget}"
-        );
+        assert_eq!(out.stop_reason, StopReason::StopToken, "budget {budget}");
     }
 }
 
@@ -388,4 +385,31 @@ fn a_seeded_speculative_run_repeats() {
         decode(&GenerationConfig::sampling(12, 1.0).with_seed(78), 3).token_ids,
         first.token_ids
     );
+}
+
+/// A run its callback stops is the caller's stop, as for plain generation,
+/// also when the callback stops on the last token the length allows.
+#[test]
+#[serial]
+fn a_speculative_run_its_callback_stops_is_interrupted() {
+    for max_tokens in [16, 3] {
+        for budget in [1, 3] {
+            let mut seen = 0;
+            let out = generate_mtp_streaming(
+                &mut TableTarget::new(),
+                &mut TableDrafter,
+                &PROMPT,
+                &GenerationConfig::greedy(max_tokens),
+                budget,
+                |_| {
+                    seen += 1;
+                    seen < 3
+                },
+            )
+            .expect("decode");
+            let context = format!("--max-tokens {max_tokens}, budget {budget}");
+            assert_eq!(out.num_generated, 3, "{context}");
+            assert_eq!(out.stop_reason, StopReason::Interrupted, "{context}");
+        }
+    }
 }

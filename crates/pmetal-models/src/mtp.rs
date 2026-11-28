@@ -32,7 +32,7 @@ use pmetal_runtime::compat::ops::{concatenate_axis, select_axis, slice_axis, tak
 use pmetal_runtime::compat::{Array, Exception};
 use pmetal_runtime::decode::{DecodeSampler, greedy_token, last_token_hidden, last_token_logits};
 
-use crate::generation::{GenerationConfig, GenerationOutput};
+use crate::generation::{GenerationConfig, GenerationOutput, StopReason};
 use crate::speculative::{SpeculativeDecodeMetrics, SpeculativeDraws, correction_log_probs};
 
 /// The model whose tokens an MTP decode emits: it checks the drafts.
@@ -150,6 +150,7 @@ where
         sampler,
         num_generated: 0,
         stopped_by_token: false,
+        interrupted: false,
         stopped: false,
         gen_config,
     };
@@ -258,6 +259,8 @@ struct Emitter<'a> {
     sampler: DecodeSampler,
     num_generated: usize,
     stopped_by_token: bool,
+    /// The caller's callback ended the decode.
+    interrupted: bool,
     /// A stop token, the length limit, or the caller ended the decode.
     stopped: bool,
     gen_config: &'a GenerationConfig,
@@ -276,16 +279,22 @@ impl Emitter<'_> {
         self.sampler.record_id(token);
         self.num_generated += 1;
         let go_on = on_token(token);
+        self.interrupted = !go_on;
         self.stopped = !go_on || self.num_generated >= self.gen_config.max_new_tokens;
     }
 
     fn finish(self, metrics: Option<SpeculativeDecodeMetrics>) -> GenerationOutput {
+        let stop_reason = if self.stopped_by_token {
+            StopReason::StopToken
+        } else if self.interrupted {
+            StopReason::Interrupted
+        } else {
+            StopReason::Length
+        };
         GenerationOutput {
-            stopped_by_length: self.num_generated >= self.gen_config.max_new_tokens
-                && !self.stopped_by_token,
             token_ids: self.token_ids,
             num_generated: self.num_generated,
-            stopped_by_token: self.stopped_by_token,
+            stop_reason,
             decode_metrics: None,
             speculative_metrics: metrics,
             load_time: std::time::Duration::ZERO,

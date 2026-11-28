@@ -167,7 +167,7 @@ fn test_select_accelerated_backend_honors_no_ane() {
 
 /// `len` tokens that the length limit ended.
 fn token_output(len: usize) -> GenerationOutput {
-    GenerationOutput::new(vec![0; len], len, false, true)
+    GenerationOutput::new(vec![0; len], len, pmetal_models::StopReason::Length)
 }
 
 /// An ANE generation that fails after some tokens ends in an error: the

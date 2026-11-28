@@ -7,11 +7,12 @@
 mod tiny_model;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::time::Duration;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use pmetal::data::infer_stream::InferStream;
 use pmetal::inference_runner::{InferenceRunner, InferenceRunnerConfig};
+use pmetal::models::StopReason;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -40,8 +41,8 @@ fn workspace() -> (TempDir, PathBuf) {
     (dir, model)
 }
 
-/// `pmetal infer --model <model> <args>` on `engine`.
-fn infer(model: &Path, engine: Engine, args: &[&str]) -> Output {
+/// `pmetal infer --model <model> <args>` on `engine`, to start.
+fn infer_command(model: &Path, engine: Engine, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pmetal"));
     command
         .arg("infer")
@@ -53,7 +54,14 @@ fn infer(model: &Path, engine: Engine, args: &[&str]) -> Output {
         Engine::Native => command.env_remove("PMETAL_DISABLE_NATIVE_BRIDGE"),
         Engine::Shared => command.env("PMETAL_DISABLE_NATIVE_BRIDGE", "1"),
     };
-    command.output().expect("start the pmetal binary")
+    command
+}
+
+/// `pmetal infer --model <model> <args>` on `engine`.
+fn infer(model: &Path, engine: Engine, args: &[&str]) -> Output {
+    infer_command(model, engine, args)
+        .output()
+        .expect("start the pmetal binary")
 }
 
 /// A successful run's standard output and error, or a failure showing both.
@@ -223,4 +231,201 @@ fn the_native_engine_reports_the_load_it_does_while_generating() {
     let output = runner.state.generate_streaming(|_| true).expect("generate");
     assert!(output.load_time > Duration::ZERO);
     assert!(runner.load_time() > Duration::ZERO);
+}
+
+/// A stop token ends the reply without being part of it, on either engine:
+/// the run counts the tokens it showed and says the stop token ended it,
+/// also when the stop token comes in the last slot the length allows.
+#[test]
+fn a_stop_token_ends_the_reply_without_being_counted() {
+    let report = |model: &Path, engine: Engine, max_tokens: usize| -> Value {
+        let max_tokens = max_tokens.to_string();
+        // Sampled, with a seed whose first eight tokens are eight characters
+        // (",,bymtka"): the tiny model's greedy reply is one character over
+        // and over, and some draws are `<unk>`, which shows as nothing. The
+        // draws come from MLX's random generator: if an MLX upgrade changes
+        // them so that the reply no longer fits, the checks on the reply
+        // below fail and show it.
+        let ask = [
+            "--prompt",
+            "the cat",
+            "--temperature",
+            "1",
+            "--seed",
+            "2",
+            "--json",
+        ];
+        let output = infer(
+            model,
+            engine,
+            &[&ask[..], &["--max-tokens", &max_tokens]].concat(),
+        );
+        let (stdout, stderr) = succeeded(engine, &output);
+        serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("{engine:?} engine: {e}:\n{stdout}\n{stderr}"))
+    };
+    for engine in [Engine::Shared, Engine::Native] {
+        let (_dir, model) = workspace();
+        // The tiny model's reply, one character per token.
+        let reply = report(&model, engine, 8);
+        assert_eq!(reply["stopped_by"], "length", "{engine:?} engine: {reply}");
+        let text: Vec<char> = reply["text"].as_str().unwrap().chars().collect();
+        assert_eq!(
+            reply["generated_tokens"],
+            text.len(),
+            "{engine:?} engine: {reply}"
+        );
+        // The token of its first character that is not also an earlier one
+        // becomes a stop token, so the reply ends before that character.
+        let at = (1..text.len())
+            .find(|&i| !text[..i].contains(&text[i]))
+            .unwrap_or_else(|| panic!("{engine:?} engine: no new character in {text:?}"));
+        let path = model.join("generation_config.json");
+        let mut config: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        config["eos_token_id"] = serde_json::json!([1, tiny_model::vocab()[&text[at].to_string()]]);
+        std::fs::write(&path, config.to_string()).unwrap();
+        let shown: String = text[..at].iter().collect();
+        // With room for more tokens, and with the stop token in the last slot.
+        for max_tokens in [8, at + 1] {
+            let stopped = report(&model, engine, max_tokens);
+            let context = format!("{engine:?} engine, --max-tokens {max_tokens}: {stopped}");
+            assert_eq!(stopped["text"], shown.as_str(), "{context}");
+            assert_eq!(stopped["generated_tokens"], at, "{context}");
+            assert_eq!(stopped["stopped_by"], "eos", "{context}");
+        }
+    }
+}
+
+/// Ctrl-C ends a run after the token in flight, on either engine, and the
+/// footer says the run was interrupted, as `--json`'s `stopped_by` does.
+#[test]
+fn ctrl_c_is_reported_as_an_interruption() {
+    let (dir, model) = workspace();
+    for engine in [Engine::Shared, Engine::Native] {
+        let stdout = dir.path().join(format!("{engine:?}.stdout"));
+        let ask = ["--prompt", "the cat", "--temperature", "0"];
+        let mut child = infer_command(
+            &model,
+            engine,
+            &[&ask[..], &["--max-tokens", "1000000"]].concat(),
+        )
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&stdout).unwrap())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start the pmetal binary");
+        let printed = || std::fs::read_to_string(&stdout).unwrap_or_default();
+        // Text after the banner's last line means generation, and its Ctrl-C
+        // handling, has started.
+        let streaming = |out: &str| {
+            ["Generating...\n", "Loading model...\n"]
+                .iter()
+                .find_map(|banner| out.split_once(banner))
+                .is_some_and(|(_, text)| text.len() >= 4)
+        };
+        let started = Instant::now();
+        while !streaming(&printed()) {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "{engine:?} engine ended before it streamed:\n{}",
+                printed()
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(120),
+                "{engine:?} engine streamed nothing:\n{}",
+                printed()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let sent = Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        let status = child.wait().unwrap();
+        let out = printed();
+        assert_eq!(status.code(), Some(130), "{engine:?} engine:\n{out}");
+        assert!(
+            out.lines().any(|line| line == "Stopped by: interruption"),
+            "{engine:?} engine:\n{out}"
+        );
+    }
+}
+
+/// A run its caller stops is the caller's stop on the native engine, as on
+/// the shared model: neither a stop token nor the length, also when the
+/// caller stops on the last token the length allows.
+#[test]
+fn the_native_engine_reports_a_stop_by_its_caller() {
+    let (_dir, model) = workspace();
+    for max_tokens in [8, 3] {
+        let mut runner = InferenceRunner::prepare(InferenceRunnerConfig {
+            model_path: model.clone(),
+            prompt: "the cat".into(),
+            temperature: Some(0.0),
+            max_tokens: Some(max_tokens),
+            ..Default::default()
+        })
+        .expect("prepare");
+        assert!(runner.state.is_native_only());
+        let mut seen = 0;
+        let output = runner
+            .state
+            .generate_streaming(|_| {
+                seen += 1;
+                seen < 3
+            })
+            .expect("generate");
+        assert_eq!(output.num_generated, 3, "--max-tokens {max_tokens}");
+        assert_eq!(
+            output.stop_reason,
+            StopReason::Interrupted,
+            "--max-tokens {max_tokens}"
+        );
+    }
+}
+
+/// `--detect-repetition` stops a run that goes round a loop, on either
+/// engine, and says so in `--json` and the footer; the token that closed the
+/// loop, which the guard kept from the reply, is not counted.
+#[test]
+fn a_repetition_stop_is_reported_and_counts_what_was_shown() {
+    // The tiny model's greedy reply is one character over and over: the
+    // guard refuses the 32nd, which closes four rounds of the same 8.
+    let (_dir, model) = workspace();
+    let ask = [
+        "--prompt",
+        "the cat",
+        "--temperature",
+        "0",
+        "--max-tokens",
+        "200",
+        "--detect-repetition",
+    ];
+    for engine in [Engine::Shared, Engine::Native] {
+        let output = infer(&model, engine, &[&ask[..], &["--json"]].concat());
+        let (stdout, stderr) = succeeded(engine, &output);
+        let report: Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("{engine:?} engine: {e}:\n{stdout}\n{stderr}"));
+        assert_eq!(
+            report["stopped_by"], "repetition",
+            "{engine:?} engine: {report}"
+        );
+        let shown = report["text"].as_str().unwrap().chars().count();
+        assert_eq!(shown, 31, "{engine:?} engine: {report}");
+        assert_eq!(
+            report["generated_tokens"], shown,
+            "{engine:?} engine: {report}"
+        );
+
+        let output = infer(&model, engine, &ask);
+        let (stdout, _) = succeeded(engine, &output);
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line == "Stopped by: repetition loop"),
+            "{engine:?} engine:\n{stdout}"
+        );
+    }
 }

@@ -13,7 +13,9 @@
 //! has rested, and what else shares it moves the number too, which is more
 //! than the engines differ by. Here both engines are resident, and a round is
 //! one decode of each, native first on even rounds and shared first on odd
-//! ones, each from the same rest. The verdict is the median of the per-round
+//! ones, each from the same rest. A decode's speed is the rate `pmetal infer`
+//! reports, the tokens after the first over the time from the first to the
+//! last ([`decode_rate`]), and the verdict is the median of the per-round
 //! ratios, not a ratio of two runs.
 //!
 //! `PMETAL_ENGINE_AB_ROUNDS` (default 6), `PMETAL_ENGINE_AB_TOKENS` (default
@@ -24,19 +26,43 @@
 //! outputs part at a token the model does not score as a near-tie.
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use pmetal::native_inference::{Engine, EngineRequest, NativeArch, detect_arch, select_engine};
 use pmetal_data::chat_templates::{ChatTemplateKwargs, Message, detect_chat_template};
 use pmetal_models::dispatcher::{DynamicModel, DynamicModelLoadOptions};
 use pmetal_models::generation::{GenerationConfig, generate_cached_async_streaming};
-use pmetal_runtime::decode::{DecodeMetrics, SamplingParams};
+use pmetal_runtime::decode::{SamplingParams, decode_rate};
 
 const PROMPT: &str = "Write a short story about a lighthouse keeper.";
 
 /// What one engine produced for one decode.
 struct Decode {
     tokens: Vec<u32>,
-    metrics: DecodeMetrics,
+    /// Its decode rate, in tokens per second.
+    rate: f64,
+}
+
+/// When a decode's tokens arrived, as `pmetal infer` times them for its rate.
+#[derive(Default)]
+struct Arrivals {
+    first: Option<Instant>,
+    last: Option<Instant>,
+    count: usize,
+}
+
+impl Arrivals {
+    fn token(&mut self) {
+        let now = Instant::now();
+        self.first.get_or_insert(now);
+        self.last = Some(now);
+        self.count += 1;
+    }
+
+    fn rate(&self) -> f64 {
+        let span = self.last.zip(self.first).map(|(last, first)| last - first);
+        decode_rate(self.count, span.unwrap_or_default()).expect("two tokens, time apart")
+    }
 }
 
 /// A native engine with its weights resident, ready to decode a prompt.
@@ -50,25 +76,27 @@ impl NativeDecoder for Gemma4 {
     fn decode(&self, prompt: &[u32], tokens: usize) -> Decode {
         use pmetal_runtime::gemma4_native as g;
         let mut cache = g::build_cache(&self.0, &self.0.config);
+        let mut arrivals = Arrivals::default();
         let (first, sampler) =
             g::prefill_first_token(&self.0, &mut cache, prompt, SamplingParams::new(0.0));
+        arrivals.token();
         let mut out = vec![first];
-        let (rest, metrics) = g::generate(
+        let (rest, _) = g::generate(
             &self.0,
             &self.0.config,
             &mut cache,
             first,
             tokens - 1,
             sampler,
-            &mut |t| {
-                let _ = t;
+            &mut |_| {
+                arrivals.token();
                 true
             },
         );
         out.extend(rest);
         Decode {
             tokens: out,
-            metrics: metrics.expect("decode metrics"),
+            rate: arrivals.rate(),
         }
     }
 }
@@ -79,17 +107,19 @@ impl NativeDecoder for Qwen3 {
     fn decode(&self, prompt: &[u32], tokens: usize) -> Decode {
         use pmetal_runtime::qwen3_native as q;
         let mut cache = q::NativeCache::new_empty(&self.0);
+        let mut arrivals = Arrivals::default();
         let (first, sampler) =
             q::prefill_first_token(&self.0, &mut cache, prompt, SamplingParams::new(0.0));
+        arrivals.token();
         let mut out = vec![first];
-        let (rest, metrics) =
-            q::generate(&self.0, &mut cache, first, tokens - 1, sampler, &mut |_| {
-                true
-            });
+        let (rest, _) = q::generate(&self.0, &mut cache, first, tokens - 1, sampler, &mut |_| {
+            arrivals.token();
+            true
+        });
         out.extend(rest);
         Decode {
             tokens: out,
-            metrics: metrics.expect("decode metrics"),
+            rate: arrivals.rate(),
         }
     }
 }
@@ -115,6 +145,7 @@ fn load_native(dir: &Path, arch: NativeArch) -> Box<dyn NativeDecoder> {
 fn decode_shared(model: &mut DynamicModel, prompt: &[u32], tokens: usize) -> Decode {
     let mut cache = model.create_cache(prompt.len() + tokens + 64);
     let mut mamba = model.create_mamba_cache();
+    let mut arrivals = Arrivals::default();
     let out = generate_cached_async_streaming(
         |input, cache| {
             model.forward_with_hybrid_cache_last(input, None, Some(cache), mamba.as_mut())
@@ -122,13 +153,16 @@ fn decode_shared(model: &mut DynamicModel, prompt: &[u32], tokens: usize) -> Dec
         prompt,
         GenerationConfig::greedy(tokens),
         &mut cache,
-        |_| true,
+        |_| {
+            arrivals.token();
+            true
+        },
     )
     .expect("shared decode");
     Decode {
         // The output carries the prompt first.
         tokens: out.token_ids[prompt.len()..].to_vec(),
-        metrics: out.decode_metrics.expect("decode metrics"),
+        rate: arrivals.rate(),
     }
 }
 
@@ -263,15 +297,9 @@ fn the_engine_selection_picks_the_faster_engine_on_a_real_model() {
                 disagreement = Some((agree, gap, top));
             }
         }
-        // The median step, so a stall that hit one engine's decode does not
-        // set the round's speed.
-        let (nt, st) = (
-            1000.0 / n.metrics.p50_step_ms,
-            1000.0 / s.metrics.p50_step_ms,
-        );
+        let (nt, st) = (n.rate, s.rate);
         eprintln!(
-            "round {round}: native {nt:.1} tok/s (mean {:.1}), shared {st:.1} tok/s (mean {:.1}), agree on {agree}/{} tokens",
-            n.metrics.tok_per_sec, s.metrics.tok_per_sec, tokens
+            "round {round}: native {nt:.1} tok/s, shared {st:.1} tok/s, agree on {agree}/{tokens} tokens"
         );
         ratios.push(nt / st);
         native_tps.push(nt);

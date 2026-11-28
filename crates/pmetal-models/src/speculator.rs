@@ -41,7 +41,7 @@ use crate::dispatcher::DynamicModel;
 use crate::gemma4_mtp::{
     Gemma4MtpConfig, Gemma4MtpDrafter, Gemma4MtpVerifier, validate_gemma4_mtp_pair,
 };
-use crate::generation::GenerationConfig;
+use crate::generation::{GenerationConfig, StopReason};
 use crate::mtp::generate_mtp_streaming_with;
 use crate::qwen3_next_mtp::{
     Qwen3NextMtpDrafter, Qwen3NextMtpVerifier, validate_qwen3_next_mtp_pair,
@@ -410,7 +410,7 @@ impl Speculator {
         let metrics = out.speculative_metrics.clone().unwrap_or_default();
         SpeculativeRun {
             num_generated: out.num_generated,
-            stopped_by_token: out.stopped_by_token,
+            stopped_by_token: out.stop_reason == StopReason::StopToken,
             drafted_tokens: metrics.drafted_tokens,
             accepted_tokens: metrics.accepted_draft_tokens,
         }
