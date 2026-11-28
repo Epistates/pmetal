@@ -51,7 +51,13 @@ pub fn run() {
         binary,
         downloads,
     );
-    logging::install_panic_hook(log_path, state.jobs.supervisor().clone());
+    logging::install_panic_hook(
+        log_path,
+        vec![
+            state.jobs.supervisor().clone(),
+            state.chat.supervisor().clone(),
+        ],
+    );
 
     let quitting = Arc::new(AtomicBool::new(false));
     let quitting_for_events = quitting.clone();

@@ -26,6 +26,9 @@ def configure_metallib(package_dir: str | os.PathLike[str]) -> str | None:
     and ``package_dir``. Called by the package on import.
     """
 
+def system_info() -> dict[str, Any]:
+    """Return Apple Silicon GPU, ANE, Metal 4 / NAX capabilities, and live MLX memory counters."""
+
 # --------------------------------------------------------------------------
 # Errors
 # --------------------------------------------------------------------------
@@ -567,6 +570,7 @@ class ServeOptions(TypedDict, total=False):
     cb_block_size: int
     cb_max_blocks: int
     cb_exact: bool
+    lora: list[str]
 
 @final
 class ServeSpec(_Spec):
@@ -641,6 +645,8 @@ class ServeSpec(_Spec):
     """CB Max Blocks. Flag: ``--cb-max-blocks``. From 0 to 1.04858e+06. Default: ``0``."""
     cb_exact: bool
     """CB Exact. Flag: ``--cb-exact``. Default: ``False``."""
+    lora: list[str]
+    """LoRA Adapters. Pre-load one or more LoRA adapters as NAME=PATH (or bare PATH). Flag: ``--lora``. Default: ``[]``."""
 
 @type_check_only
 class GrpoOptions(TypedDict, total=False):

@@ -21,7 +21,10 @@ pub fn init(component: &str) -> Option<PathBuf> {
 /// On a panic: write what happened to the log file, and end the jobs. The jobs
 /// are processes of their own, so an app that dies without stopping them
 /// leaves them training with nobody to watch.
-pub fn install_panic_hook(log_path: Option<PathBuf>, supervisor: pmetal_supervisor::Supervisor) {
+pub fn install_panic_hook(
+    log_path: Option<PathBuf>,
+    supervisors: Vec<pmetal_supervisor::Supervisor>,
+) {
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if let Some(path) = &log_path
@@ -35,7 +38,9 @@ pub fn install_panic_hook(log_path: Option<PathBuf>, supervisor: pmetal_supervis
         // A panic in a worker thread is survivable; the jobs are stopped only
         // when the main thread goes down.
         if std::thread::current().name() == Some("main") {
-            supervisor.kill_all_now();
+            for supervisor in &supervisors {
+                supervisor.kill_all_now();
+            }
         }
         original(info);
     }));

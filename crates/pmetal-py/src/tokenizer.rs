@@ -18,16 +18,28 @@ pub struct PyTokenizer {
     pub(crate) inner: Arc<Tokenizer>,
 }
 
-/// The tokenizer of the model in `dir`, with its special tokens read from the
-/// model's own configuration.
-pub(crate) fn load_from_dir(dir: &std::path::Path) -> PyResult<Tokenizer> {
-    if !dir.join("tokenizer.json").is_file() {
+/// The tokenizer of the model in `path` (directory with `tokenizer.json` or
+/// `vocab.json`+`merges.txt`, or a GGUF file with an embedded tokenizer).
+pub(crate) fn load_from_dir(path: &std::path::Path) -> PyResult<Tokenizer> {
+    if !path.exists() {
         return Err(pyo3::exceptions::PyFileNotFoundError::new_err(format!(
-            "{}: no tokenizer.json",
-            dir.display()
+            "{}: no such model path",
+            path.display()
         )));
     }
-    Tokenizer::from_model_dir(dir).map_err(|e| tokenizer_err(format!("{}: {e}", dir.display())))
+    Tokenizer::from_model_path(path).map_err(|e| {
+        if path.is_dir()
+            && !path.join("tokenizer.json").is_file()
+            && !path.join("vocab.json").is_file()
+        {
+            pyo3::exceptions::PyFileNotFoundError::new_err(format!(
+                "{}: no tokenizer.json ({e})",
+                path.display()
+            ))
+        } else {
+            tokenizer_err(format!("{}: {e}", path.display()))
+        }
+    })
 }
 
 #[pymethods]

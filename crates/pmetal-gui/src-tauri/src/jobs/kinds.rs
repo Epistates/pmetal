@@ -233,7 +233,9 @@ impl<S: Spec> Kind for SpecKind<S> {
         // placeholder: a new folder of its own. Typed: that place, if it is one
         // the app lets a job write to.
         let mut output: Option<PathBuf> = None;
+        let mut output_field_name: &'static str = "output";
         if let Some(d) = descriptors.iter().find(|d| d.argv == Some("--output")) {
+            output_field_name = d.name;
             let given = json
                 .get(d.name)
                 .and_then(Value::as_str)
@@ -262,6 +264,34 @@ impl<S: Spec> Kind for SpecKind<S> {
             }
         }
 
+        // Reject arbitrary shell/process execution via GRPO `reward_cmd` from
+        // the webview so IPC stays within the Tauri capability sandbox.
+        if let Some(cmd) = json.get("reward_cmd").and_then(Value::as_str)
+            && !cmd.trim().is_empty()
+        {
+            issues.push(FieldIssue::new(
+                "reward_cmd",
+                "External reward commands cannot be launched from the desktop GUI for sandbox \
+                 safety; run `pmetal grpo --reward-cmd` from a terminal instead.",
+            ));
+        }
+
+        // Validate auxiliary write-target paths (such as distillation's
+        // `--offline-cache`) through the same output sandbox checks.
+        if let Some(given) = json.get("offline_cache").and_then(Value::as_str)
+            && !given.trim().is_empty()
+        {
+            match paths::resolve_output(given, &ctx.output_root) {
+                Ok(path) => {
+                    json.insert(
+                        "offline_cache".into(),
+                        Value::String(path.display().to_string()),
+                    );
+                }
+                Err(message) => issues.push(FieldIssue::new("offline_cache", message)),
+            }
+        }
+
         // The job must not write over, into or around something it reads.
         if let Some(out) = &output {
             for d in descriptors.iter().filter(|d| d.argv != Some("--output")) {
@@ -279,7 +309,7 @@ impl<S: Spec> Kind for SpecKind<S> {
                 // a Hub id, whatever the working directory holds.
                 if input.is_absolute() && input.exists() && paths::overlaps(out, &input) {
                     issues.push(FieldIssue::new(
-                        "output",
+                        output_field_name,
                         format!(
                             "{} is {}. Choose a different output location, so the original is not overwritten.",
                             out.display(),

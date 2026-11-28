@@ -399,6 +399,16 @@ impl PyTextStream {
                     if let Some(piece) = text.get(state.emitted..).filter(|p| !p.is_empty()) {
                         let piece = piece.to_string();
                         state.emitted = text.len();
+                        // Keep decode cost O(1) per token instead of O(N^2) by
+                        // retaining only the last token as SentencePiece context.
+                        if state.tokens.len() >= 16 {
+                            let split_at = state.tokens.len() - 1;
+                            let tail = state.tokens.split_off(split_at);
+                            let tail_len =
+                                self.tokenizer.decode(&tail).map(|s| s.len()).unwrap_or(0);
+                            state.tokens = tail;
+                            state.emitted = tail_len;
+                        }
                         state.rx = Some(rx);
                         return Ok(Some(piece));
                     }

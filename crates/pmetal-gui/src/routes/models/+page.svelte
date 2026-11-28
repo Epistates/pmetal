@@ -31,15 +31,20 @@
 
   async function select(model: CachedModel) {
     selected = model;
+    const requestedPath = model.path;
     info = null;
     fit = null;
     detailError = null;
     try {
-      [info, fit] = await Promise.all([
-        getModelInfo(model.id),
-        getModelFit(model.id).catch(() => null),
+      const [nextInfo, nextFit] = await Promise.all([
+        getModelInfo(model.path),
+        getModelFit(model.path).catch(() => null),
       ]);
+      if (selected?.path !== requestedPath) return;
+      info = nextInfo;
+      fit = nextFit;
     } catch (e) {
+      if (selected?.path !== requestedPath) return;
       detailError = errorMessage(e);
     }
   }
@@ -117,8 +122,8 @@
     deleting = true;
     deleteError = null;
     try {
-      await modelsStore.delete(toDelete.id);
-      if (selected?.id === toDelete.id) selected = null;
+      await modelsStore.delete(toDelete.path);
+      if (selected?.path === toDelete.path) selected = null;
       toDelete = null;
     } catch (e) {
       deleteError = errorMessage(e);

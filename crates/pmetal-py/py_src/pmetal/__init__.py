@@ -104,6 +104,7 @@ from .pmetal import (
     infer_with_metrics as infer_with_metrics,
     plan_download as plan_download,
     search_models as search_models,
+    system_info as system_info,
     upload_model as upload_model,
     verify_model as verify_model,
 )

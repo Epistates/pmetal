@@ -23,6 +23,10 @@ pub struct SystemInfo {
     pub memory_bandwidth_gbps: Option<f64>,
     pub has_ane: bool,
     pub has_nax: bool,
+    pub has_metal4: bool,
+    pub memory_active_bytes: u64,
+    pub memory_peak_bytes: u64,
+    pub memory_cache_bytes: u64,
 }
 
 pub fn system_info() -> SystemInfo {
@@ -50,6 +54,10 @@ pub fn system_info() -> SystemInfo {
         memory_bandwidth_gbps: None,
         has_ane: is_apple_silicon,
         has_nax: false,
+        has_metal4: false,
+        memory_active_bytes: pmetal::runtime::inline_array::get_active_memory() as u64,
+        memory_peak_bytes: pmetal::runtime::inline_array::get_peak_memory() as u64,
+        memory_cache_bytes: pmetal::runtime::inline_array::get_cache_memory() as u64,
     };
     if let Ok(ctx) = pmetal::metal::MetalContext::global() {
         let props = ctx.properties();
@@ -59,6 +67,7 @@ pub fn system_info() -> SystemInfo {
         info.memory_bandwidth_gbps = Some(props.memory_bandwidth_gbps);
         info.has_ane = props.ane_core_count > 0;
         info.has_nax = props.has_nax;
+        info.has_metal4 = ctx.pipeline_cache().metal4_library().is_some() || props.has_nax;
         info.chip_tier = Some(format!("{:?}", props.device_tier).to_lowercase());
     }
     info

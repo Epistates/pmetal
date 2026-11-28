@@ -69,13 +69,22 @@ pub trait Sink: Send + Sync + 'static {
     fn failed(&self, session_id: &str, message: &str);
 }
 
+enum LiveSlot {
+    /// Registered before `supervisor.spawn` returns; if `cancel()` runs during
+    /// that window, `cancelled` is set so `start()` immediately stops the job.
+    Starting {
+        cancelled: bool,
+    },
+    Running(JobId),
+}
+
 struct Shared {
     supervisor: Supervisor,
     /// `Err` when no `pmetal` could be found: the reason, shown on start.
     binary: std::result::Result<PathBuf, String>,
     /// The replies being generated: session to job. A session is registered
     /// before its job exists, so a second start for it is refused at once.
-    live: Mutex<HashMap<String, Option<JobId>>>,
+    live: Mutex<HashMap<String, LiveSlot>>,
 }
 
 /// The generations in progress.
@@ -105,6 +114,12 @@ impl Chat {
         }
     }
 
+    /// Underlying process supervisor (used by the panic hook to avoid orphaning
+    /// running `pmetal infer` child processes on a main-thread panic).
+    pub fn supervisor(&self) -> &Supervisor {
+        &self.shared.supervisor
+    }
+
     fn begin(&self, id: &str) -> Result<()> {
         let valid = !id.is_empty()
             && id.len() <= 64
@@ -120,7 +135,7 @@ impl Chat {
         if live.contains_key(id) {
             return Err(AppError::new("That chat session is already generating."));
         }
-        live.insert(id.to_string(), None);
+        live.insert(id.to_string(), LiveSlot::Starting { cancelled: false });
         Ok(())
     }
 
@@ -131,11 +146,19 @@ impl Chat {
     /// Ask one generation, or with `None` every generation, to stop. The reply
     /// ends after the token in flight and keeps what was written.
     pub fn cancel(&self, id: Option<&str>) {
-        let jobs: Vec<JobId> = locked(&self.shared.live)
-            .iter()
-            .filter(|(key, _)| id.is_none_or(|id| id == key.as_str()))
-            .filter_map(|(_, job)| job.clone())
-            .collect();
+        let mut jobs = Vec::new();
+        {
+            let mut live = locked(&self.shared.live);
+            for (key, slot) in live.iter_mut() {
+                if id.is_some_and(|want| want != key.as_str()) {
+                    continue;
+                }
+                match slot {
+                    LiveSlot::Starting { cancelled } => *cancelled = true,
+                    LiveSlot::Running(job) => jobs.push(job.clone()),
+                }
+            }
+        }
         for job in jobs {
             // A reply that has just finished cannot be stopped; that is fine.
             let _ = self.shared.supervisor.stop(&job);
@@ -173,6 +196,32 @@ impl Chat {
         }
         if let Err(reason) = &self.shared.binary {
             return Err(AppError::new(reason.clone()));
+        }
+        // Scrub CLI-only file-writing / diagnostic options so the chat IPC
+        // endpoint cannot write arbitrary files outside the GUI sandbox.
+        spec.profile_layers = false;
+        spec.profile_output = None;
+        spec.benchmark = false;
+        spec.json = false;
+        spec.tools = None;
+        for opt_path in [
+            spec.lora.as_deref(),
+            spec.experts_dir.as_deref(),
+            spec.draft_model.as_deref(),
+            spec.mtp_model.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(spec.image.iter().map(String::as_str))
+        .chain(spec.video.iter().map(String::as_str))
+        {
+            let expanded = pmetal::core::paths::expand_home(opt_path.trim());
+            if let Some(reason) = crate::paths::is_protected(&expanded) {
+                return Err(AppError::new(format!(
+                    "'{}' points into {reason} and cannot be accessed from chat.",
+                    opt_path
+                )));
+            }
         }
         let mut conversation = Vec::with_capacity(history.len() + 2);
         if let Some(system) = spec.system.take().filter(|s| !s.trim().is_empty()) {
@@ -249,7 +298,18 @@ impl Chat {
                 }));
             }
         };
-        locked(&self.shared.live).insert(session_id.clone(), Some(job.clone()));
+        let cancelled_during_start = {
+            let mut live = locked(&self.shared.live);
+            let was_cancelled = matches!(
+                live.get(&session_id),
+                Some(LiveSlot::Starting { cancelled: true })
+            );
+            live.insert(session_id.clone(), LiveSlot::Running(job.clone()));
+            was_cancelled
+        };
+        if cancelled_during_start {
+            let _ = self.shared.supervisor.stop(&job);
+        }
 
         let chat = self.clone();
         tokio::spawn(async move {
@@ -320,8 +380,16 @@ async fn follow(
             },
             Ok(_) => {}
             // The webview is slower than the command: the pieces that were
-            // dropped are in the command's output.
-            Err(RecvError::Lagged(_)) => missed = true,
+            // dropped are in the command's output. If the exit event itself was
+            // among the dropped events, break out instead of waiting forever.
+            Err(RecvError::Lagged(_)) => {
+                missed = true;
+                if let Ok(summary) = supervisor.summary(job)
+                    && !summary.status.is_active()
+                {
+                    break summary.status;
+                }
+            }
             Err(RecvError::Closed) => return Err("The chat ended unexpectedly.".to_string()),
         }
     };

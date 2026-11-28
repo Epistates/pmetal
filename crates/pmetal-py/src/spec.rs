@@ -517,10 +517,15 @@ macro_rules! py_spec {
                 repr(py, &self.inner)
             }
 
-            fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
+            fn __eq__<'py>(&self, other: &Bound<'py, PyAny>) -> PyResult<Py<PyAny>> {
+                let py = other.py();
                 match other.extract::<PyRef<'_, Self>>() {
-                    Ok(other) => equal(&self.inner, &other.inner),
-                    Err(_) => Ok(false),
+                    Ok(other) => Ok(equal(&self.inner, &other.inner)?
+                        .into_pyobject(py)?
+                        .to_owned()
+                        .into_any()
+                        .unbind()),
+                    Err(_) => Ok(py.NotImplemented()),
                 }
             }
 

@@ -74,9 +74,16 @@ export function formatMetric(value: number | null | undefined, digits = 4): stri
 export function renderMarkdown(text: string): string {
   if (!text) return '';
 
-  // Escape HTML entities first to prevent XSS
+  // Escape HTML entities (including attribute quotes) first to prevent XSS
+  // and HTML attribute injection.
   const escape = (s: string) =>
-    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    s
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  const sanitizeLang = (s: string) => s.replace(/[^a-zA-Z0-9_+-]/g, '');
 
   // Split into lines for block-level processing
   const lines = text.split('\n');
@@ -91,7 +98,7 @@ export function renderMarkdown(text: string): string {
       if (inCodeBlock) {
         // Close code block
         result.push(
-          `<pre class="code-block"><code class="language-${escape(codeBlockLang)}">${codeBlockLines
+          `<pre class="code-block"><code class="language-${sanitizeLang(codeBlockLang)}">${codeBlockLines
             .map(escape)
             .join('\n')}</code></pre>`
         );

@@ -15,10 +15,10 @@ field, its default and its range are the command line's own.
 |------|-------------|
 | **Dashboard** | Models on this Mac, what is running, the device |
 | **Jobs** | Every job since the app was opened, with progress, output and the result |
-| **Train** | Fine-tune (LoRA, QLoRA, full), GRPO, RLKD, preference tuning, distillation, embedding training, pretraining |
-| **Run** | Chat, the OpenAI-compatible server, DFlash decoding |
+| **Train** | Fine-tune (LoRA, QLoRA, full), GRPO, RLKD, preference tuning, distillation, embedding training, pretraining, Voice (`train-tts`), Transcription (`train-asr`) |
+| **Run** | Chat, the OpenAI/Anthropic/Ollama-compatible server, DFlash decoding, Speak (`speak`), Transcribe (`transcribe`) |
 | **Models**, **Datasets** | What is on this Mac, search and download from the Hub, fit estimates |
-| **Tools** | Merge, fuse an adapter, quantize, write an Ollama Modelfile, pack experts |
+| **Tools** | Merge, fuse an adapter, quantize, importance matrix (`imatrix`), write an Ollama Modelfile, pack experts |
 | **Measure** | Perplexity, training throughput, a real workload |
 | **Advanced** | MTP and draft training, diffusion LoRA, tokenize, vocode, decide |
 | **Settings** | Theme, Hugging Face token (Keychain), model folders |

@@ -147,7 +147,11 @@
     const prompt = userInput.trim();
     userInput = '';
     const history = messages
-      .filter((m) => m.role === 'user' || m.role === 'assistant')
+      .filter(
+        (m) =>
+          (m.role === 'user' || m.role === 'assistant') &&
+          m.content.trim().length > 0,
+      )
       .map((m) => ({ role: m.role, content: m.content }));
 
     messages = [
@@ -231,13 +235,17 @@
               ? 4
               : kvQuant === 'tq8'
                 ? 8
-                : kvQuant === 'auto'
+                : kvQuant === 'auto' || kvQuant === '0' || kvQuant.startsWith('tq')
                   ? undefined
-                  : kvQuant.startsWith('tq')
-                    ? undefined
-                    : parseInt(kvQuant),
+                  : parseInt(kvQuant),
           no_kv_quant: kvQuant === '0' ? true : undefined,
-          kv_turboquant: kvQuant === 'tq4' || kvQuant === 'tq8' ? true : undefined,
+          kv_turboquant:
+            kvQuant === 'tq4' ||
+            kvQuant === 'tq8' ||
+            kvQuant === 'tq2_5' ||
+            kvQuant === 'tq3_5'
+              ? true
+              : undefined,
           kv_turboquant_preset:
             kvQuant === 'tq2_5' ? 'q2_5' : kvQuant === 'tq3_5' ? 'q3_5' : undefined,
         },
@@ -258,7 +266,13 @@
     // The reply stops at its next token; what was written is kept.
   }
 
-  function clearChat() {
+  async function clearChat() {
+    if (isGenerating) {
+      await stopChat(session ?? undefined).catch(console.error);
+      session = null;
+      isGenerating = false;
+      inferenceStatus = 'idle';
+    }
     messages = [];
     error = null;
   }

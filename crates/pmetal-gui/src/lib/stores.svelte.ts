@@ -45,9 +45,11 @@ class ModelsStore {
     }
   }
 
-  async delete(modelId: string) {
-    await api.deleteModel(modelId);
-    this.models = this.models.filter((m) => m.id !== modelId);
+  async delete(modelPathOrId: string) {
+    await api.deleteModel(modelPathOrId);
+    this.models = this.models.filter(
+      (m) => m.path !== modelPathOrId && m.id !== modelPathOrId,
+    );
   }
 
   async addDirectory(path: string) {

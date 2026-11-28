@@ -35,6 +35,7 @@ mod model;
 mod runtime;
 mod spec;
 mod specs;
+mod system;
 mod tokenizer;
 mod trainer;
 
@@ -49,6 +50,7 @@ fn pmetal(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("UNWINDS_ON_PANIC", cfg!(panic = "unwind"))?;
 
     m.add_function(wrap_pyfunction!(metallib::configure_metallib, m)?)?;
+    m.add_function(wrap_pyfunction!(system::system_info, m)?)?;
     error::register(m)?;
     specs::register(m)?;
 

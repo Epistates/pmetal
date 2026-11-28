@@ -61,10 +61,15 @@ pub fn resolve_model(py: Python<'_>, reference: &str, hub: &HubArgs) -> PyResult
         pmetal_hub::resolve_model_path_with(&id, &options).await
     })?
     .map_err(pmetal_to_pyerr)?;
-    // A reference that is neither a Hub id nor a directory resolves to itself.
-    if !dir.is_dir() {
+    // A reference that is neither a Hub id nor a directory/GGUF file resolves to itself.
+    let is_gguf_file = dir.is_file()
+        && dir
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
+    if !dir.is_dir() && !is_gguf_file {
         return Err(PyFileNotFoundError::new_err(format!(
-            "{reference}: not a model directory, and not a Hub id (org/name)"
+            "{reference}: not a model directory or .gguf file, and not a Hub id (org/name)"
         )));
     }
     Ok(dir)

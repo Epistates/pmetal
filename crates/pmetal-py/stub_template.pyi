@@ -26,6 +26,9 @@ def configure_metallib(package_dir: str | os.PathLike[str]) -> str | None:
     and ``package_dir``. Called by the package on import.
     """
 
+def system_info() -> dict[str, Any]:
+    """Return Apple Silicon GPU, ANE, Metal 4 / NAX capabilities, and live MLX memory counters."""
+
 # --------------------------------------------------------------------------
 # Errors
 # --------------------------------------------------------------------------

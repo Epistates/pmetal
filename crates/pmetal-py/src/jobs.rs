@@ -99,6 +99,7 @@ impl Core {
             let result = to_py(py, &value).and_then(|dict| callback.bind(py).call1((dict,)));
             if let Err(e) = result {
                 *locked(&self.failure) = Some(e);
+                let _ = self.supervisor.stop(&self.id);
             }
         });
     }
@@ -126,7 +127,17 @@ async fn collect(core: Arc<Core>, mut events: tokio::sync::broadcast::Receiver<E
             },
             Ok(_) => {}
             // Deltas were lost: the whole standard output is no longer in hand.
-            Err(RecvError::Lagged(_)) => locked(&core.stdout).complete = false,
+            // An Exited event may also have been dropped, so check supervisor status.
+            Err(RecvError::Lagged(_)) => {
+                locked(&core.stdout).complete = false;
+                if core
+                    .supervisor
+                    .summary(&core.id)
+                    .is_ok_and(|s| !s.status.is_active())
+                {
+                    break;
+                }
+            }
             Err(RecvError::Closed) => break,
         }
     }
@@ -189,16 +200,36 @@ impl PyJob {
     /// raises `KeyboardInterrupt` (the job keeps running).
     #[pyo3(signature = (timeout=None))]
     fn wait(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<bool> {
-        let deadline = timeout.map(|t| Instant::now() + Duration::from_secs_f64(t.max(0.0)));
+        let deadline = match timeout {
+            Some(t) => {
+                if !t.is_finite() || t < 0.0 || t > 1e12 {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "timeout must be a finite non-negative number of seconds, got {t}"
+                    )));
+                }
+                let dur = Duration::from_secs_f64(t);
+                Some(Instant::now().checked_add(dur).ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err("timeout overflows system clock")
+                })?)
+            }
+            None => None,
+        };
         loop {
             py.check_signals()?;
+            let wait_for = match deadline {
+                Some(d) => d.saturating_duration_since(Instant::now()).min(SIGNAL_POLL),
+                None => SIGNAL_POLL,
+            };
             let core = &self.core;
             let done = py.detach(|| {
                 let guard = locked(&core.finished.0);
+                if *guard || wait_for.is_zero() {
+                    return *guard;
+                }
                 let (guard, _) = core
                     .finished
                     .1
-                    .wait_timeout_while(guard, SIGNAL_POLL, |finished| !*finished)
+                    .wait_timeout_while(guard, wait_for, |finished| !*finished)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 *guard
             });
@@ -360,12 +391,17 @@ pub fn _start_job(
     let rt = runtime()?;
     let events_dir = events_dir.map(Scratch);
 
+    if !stop_grace.is_finite() || stop_grace < 0.0 || stop_grace > 86_400.0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "stop_grace must be finite and in [0, 86400] seconds, got {stop_grace}"
+        )));
+    }
     let supervisor = Supervisor::new(
         binary.clone(),
         Limits {
             max_running: 1,
             max_finished: 1,
-            stop_grace: Duration::from_secs_f64(stop_grace.max(0.0)),
+            stop_grace: Duration::from_secs_f64(stop_grace),
         },
     );
     // Subscribed first, so nothing the job does is missed.
@@ -404,14 +440,16 @@ pub fn _start_job(
 }
 
 /// Stop every job still running, for the interpreter's exit: none outlives the
-/// program that started it.
+/// program that started it. Releases the GIL while waiting for subprocesses.
 #[pyfunction]
-pub fn _stop_all_jobs() {
+pub fn _stop_all_jobs(py: Python<'_>) {
     let Ok(rt) = runtime() else {
         return;
     };
     let supervisors: Vec<Supervisor> = live(|jobs| jobs.values().cloned().collect());
-    for supervisor in supervisors {
-        rt.block_on(supervisor.shutdown());
-    }
+    py.detach(|| {
+        for supervisor in supervisors {
+            rt.block_on(supervisor.shutdown());
+        }
+    });
 }

@@ -27,16 +27,26 @@ pub struct DatasetPeek {
 /// Peek at the dataset at `path`: a file (JSONL, Parquet, CSV, ...) or a folder
 /// of them.
 pub fn peek(path: &str, limit: Option<usize>) -> Result<DatasetPeek> {
-    let path = Path::new(path.trim());
-    if !path.is_absolute() {
+    let raw = Path::new(path.trim());
+    if !raw.is_absolute() {
         return Err(AppError::new(
             "Give the full path of the dataset, or choose it with the Browse button. \
              A Hub dataset can be looked at once it is downloaded.",
         ));
     }
-    if !path.exists() {
-        return Err(AppError::new(format!("{} does not exist.", path.display())));
+    if !raw.exists() {
+        return Err(AppError::new(format!("{} does not exist.", raw.display())));
     }
+    let real = raw
+        .canonicalize()
+        .map_err(|_| AppError::new(format!("{} does not exist.", raw.display())))?;
+    if let Some(why) = crate::paths::is_protected(&real) {
+        return Err(AppError::new(format!(
+            "{} is {why}; it cannot be read as a dataset.",
+            raw.display()
+        )));
+    }
+    let path = real.as_path();
     let sample = limit.unwrap_or(DEFAULT_SAMPLE).clamp(1, MAX_SAMPLE);
 
     let columns = pmetal::data::peek_columns(path).map_err(|e| {

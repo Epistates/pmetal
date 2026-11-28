@@ -70,6 +70,10 @@ export interface SystemInfo {
   memory_bandwidth_gbps: number | null;
   has_ane: boolean;
   has_nax: boolean;
+  has_metal4: boolean;
+  memory_active_bytes: number;
+  memory_peak_bytes: number;
+  memory_cache_bytes: number;
 }
 
 export type Theme = 'system' | 'light' | 'dark';

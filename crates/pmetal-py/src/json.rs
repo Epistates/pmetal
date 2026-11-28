@@ -24,6 +24,17 @@ pub fn value_of<T: serde::Serialize>(value: &T) -> Result<Value, serde_json::Err
 /// `str` keys, and `os.PathLike` (as its `os.fspath`). Anything else is a
 /// `TypeError`; a NaN or infinity a `ValueError`, since JSON has neither.
 pub fn to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
+    to_value_bounded(obj, 0)
+}
+
+const MAX_JSON_DEPTH: usize = 64;
+
+fn to_value_bounded(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<Value> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(pyo3::exceptions::PyRecursionError::new_err(
+            "maximum nesting depth exceeded while converting Python value to JSON",
+        ));
+    }
     if obj.is_none() {
         return Ok(Value::Null);
     }
@@ -48,10 +59,16 @@ pub fn to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
         return Ok(Value::String(obj.extract::<String>()?));
     }
     if let Ok(list) = obj.cast::<PyList>() {
-        return list.iter().map(|item| to_value(&item)).collect();
+        return list
+            .iter()
+            .map(|item| to_value_bounded(&item, depth + 1))
+            .collect();
     }
     if let Ok(tuple) = obj.cast::<PyTuple>() {
-        return tuple.iter().map(|item| to_value(&item)).collect();
+        return tuple
+            .iter()
+            .map(|item| to_value_bounded(&item, depth + 1))
+            .collect();
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
         let mut map = Map::with_capacity(dict.len());
@@ -59,13 +76,13 @@ pub fn to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
             let key = key.extract::<String>().map_err(|_| {
                 PyTypeError::new_err(format!("dict keys must be str, got {}", type_name(&key)))
             })?;
-            map.insert(key, to_value(&value)?);
+            map.insert(key, to_value_bounded(&value, depth + 1)?);
         }
         return Ok(Value::Object(map));
     }
     if obj.hasattr("__fspath__")? {
         let path = obj.py().import("os")?.call_method1("fspath", (obj,))?;
-        return to_value(&path);
+        return to_value_bounded(&path, depth + 1);
     }
     Err(PyTypeError::new_err(format!(
         "cannot use a {} here",

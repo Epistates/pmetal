@@ -48,7 +48,7 @@ fn add(dir: &Path, adapters: &mut Vec<TrainedAdapter>, seen: &mut HashSet<PathBu
         return;
     }
     let has_config = dir.join("adapter_config.json").exists();
-    let weights = pmetal::lora::peft::find_adapter_weights(dir);
+    let weights = pmetal::core::paths::find_adapter_weights(dir);
     if !has_config && weights.is_none() {
         return;
     }
@@ -65,7 +65,7 @@ fn add(dir: &Path, adapters: &mut Vec<TrainedAdapter>, seen: &mut HashSet<PathBu
     let info = pmetal::core::TrainingInfo::read(dir);
     let base_model = config
         .as_ref()
-        .and_then(pmetal::lora::peft::adapter_base_model)
+        .and_then(pmetal::core::paths::adapter_base_model)
         .or_else(|| info.as_ref().and_then(|i| i.base_model.clone()));
     let dataset = info.and_then(|i| i.dataset);
     let folder = dir.file_name().map_or_else(

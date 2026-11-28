@@ -215,7 +215,9 @@ def _warn_on_version_mismatch(cli: Path) -> None:
         ).stdout.split()
     except (OSError, subprocess.SubprocessError):
         return
-    version = out[-1] if out else ""
+    # `pmetal --version` prints e.g. `pmetal 0.7.1 (abc1234 2026-...)`; extract
+    # the semver token right after the program name rather than the trailing hash.
+    version = out[1] if len(out) >= 2 and out[0] == "pmetal" else (out[0] if out else "")
     if version and version != __version__:
         warnings.warn(
             f"{cli} is pmetal {version} but this package is {__version__}; "

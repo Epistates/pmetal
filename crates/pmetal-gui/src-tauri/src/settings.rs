@@ -127,15 +127,17 @@ fn set_aside(path: &Path) -> Option<PathBuf> {
 pub fn save(path: &Path, settings: &Settings) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
 
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let temporary = path.with_extension(format!("json.tmp{}", std::process::id()));
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
     let result = (|| {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&temporary)?;
         file.write_all(serde_json::to_string_pretty(settings)?.as_bytes())?;

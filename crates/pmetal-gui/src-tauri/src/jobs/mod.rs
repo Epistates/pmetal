@@ -181,6 +181,12 @@ struct Meta {
     /// When the first step was seen and which it was: the pace is measured
     /// from there, not from the start, which includes loading the model.
     first_step: Option<(Instant, u64)>,
+    /// Lowest finite training loss seen so far (maintained incrementally to
+    /// avoid O(N^2) step-history scans on every view flush).
+    best_loss: Option<f64>,
+    /// Cached URL announced by `pmetal serve` (retained even after >2,000 log
+    /// lines scroll past the startup banner).
+    serve_url: Option<String>,
     reachable: bool,
 }
 
@@ -401,17 +407,19 @@ impl JobHub {
             ProcessStatus::Stopped => (State::Stopped, None, None),
         };
         let m = &summary.metrics;
-        let best_loss = if m.last_loss.is_some() {
-            supervisor.steps(id, 0).ok().and_then(|page| {
-                page.steps
-                    .iter()
-                    .map(|s| s.loss)
-                    .filter(|l| l.is_finite())
-                    .reduce(f64::min)
-            })
-        } else {
-            None
-        };
+        let best_loss = meta.best_loss.or_else(|| {
+            if m.last_loss.is_some() {
+                supervisor.steps(id, 0).ok().and_then(|page| {
+                    page.steps
+                        .iter()
+                        .map(|s| s.loss)
+                        .filter(|l| l.is_finite())
+                        .reduce(f64::min)
+                })
+            } else {
+                None
+            }
+        });
         let progress = match (m.last_step, m.total_steps) {
             (Some(step), Some(total)) if total > 0 => {
                 Some((step as f64 / total as f64).clamp(0.0, 1.0))
@@ -428,7 +436,10 @@ impl JobHub {
             _ => None,
         };
         let serve = (meta.kind == "serve").then(|| {
-            let url = server_url(&supervisor.logs(id, 2000, None).ok());
+            let url = meta
+                .serve_url
+                .clone()
+                .or_else(|| server_url(&supervisor.logs(id, 2000, None).ok()));
             url.map(|url| ServeView {
                 url,
                 reachable: meta.reachable && state == State::Running,
@@ -578,6 +589,11 @@ impl JobHub {
             }
             EventKind::Output(line) => {
                 if let Some(address) = announced_address(&line.text) {
+                    if let Some(meta) = locked(&self.shared.meta).get_mut(&job)
+                        && meta.serve_url.is_none()
+                    {
+                        meta.serve_url = Some(format!("http://{address}"));
+                    }
                     self.probe_server(&job, address);
                 }
                 lines.entry(job).or_default().push(OutputLine::of(&line));
@@ -590,10 +606,14 @@ impl JobHub {
                 } = &event
                 {
                     let mut meta = locked(&self.shared.meta);
-                    if let Some(meta) = meta.get_mut(&job)
-                        && meta.first_step.is_none()
-                    {
-                        meta.first_step = Some((Instant::now(), step.step as u64));
+                    if let Some(meta) = meta.get_mut(&job) {
+                        if meta.first_step.is_none() {
+                            meta.first_step = Some((Instant::now(), step.step as u64));
+                        }
+                        if step.loss.is_finite() {
+                            meta.best_loss =
+                                Some(meta.best_loss.map_or(step.loss, |prev| prev.min(step.loss)));
+                        }
                     }
                 }
                 dirty.insert(job);
@@ -638,7 +658,8 @@ impl JobHub {
         let id = id.to_string();
         tokio::spawn(async move {
             let port = address.rsplit(':').next().unwrap_or("").to_string();
-            let target = format!("127.0.0.1:{port}");
+            let target_v4 = format!("127.0.0.1:{port}");
+            let target_v6 = format!("[::1]:{port}");
             let deadline = Instant::now() + SERVE_PROBE_FOR;
             while Instant::now() < deadline {
                 let alive = hub
@@ -649,7 +670,9 @@ impl JobHub {
                 if !alive {
                     return;
                 }
-                if tokio::net::TcpStream::connect(&target).await.is_ok() {
+                let connected = tokio::net::TcpStream::connect(&target_v4).await.is_ok()
+                    || tokio::net::TcpStream::connect(&target_v6).await.is_ok();
+                if connected {
                     if let Some(meta) = locked(&hub.shared.meta).get_mut(&id) {
                         meta.reachable = true;
                     }

@@ -79,10 +79,27 @@ impl PythonCallbackBridge {
         }
     }
 
-    /// Tell the callbacks the run is over. The trainer says so to its own
-    /// metrics callback only, so the caller of the run does, after it.
+    /// Tell the callbacks the run is over, even if a prior callback failed or
+    /// Ctrl-C interrupted training (honoring the documented cleanup contract).
     pub fn train_end(&self) {
-        self.dispatch("on_train_end", |py| tuple(py, ()));
+        if self.callbacks.is_empty() {
+            return;
+        }
+        Python::attach(|py| {
+            for callback in self.callbacks.iter() {
+                let result = (|| {
+                    let method = match callback.bind(py).getattr("on_train_end") {
+                        Ok(method) => method,
+                        Err(e) if e.is_instance_of::<PyAttributeError>(py) => return Ok(()),
+                        Err(e) => return Err(e),
+                    };
+                    method.call0().map(|_| ())
+                })();
+                if let Err(e) = result {
+                    self.state.fail(e);
+                }
+            }
+        });
     }
 
     /// Call `name` on each callback that has it, with the GIL held for the
@@ -157,8 +174,10 @@ impl TrainingCallback for PythonCallbackBridge {
             };
             for callback in self.callbacks.iter() {
                 let bound = callback.bind(py);
-                let Ok(method) = bound.getattr("on_step_metrics") else {
-                    continue;
+                let method = match bound.getattr("on_step_metrics") {
+                    Ok(method) => method,
+                    Err(e) if e.is_instance_of::<PyAttributeError>(py) => continue,
+                    Err(e) => return self.state.fail(e),
                 };
                 if let Err(e) = method.call1((&dict,)) {
                     return self.state.fail(e);
@@ -179,8 +198,13 @@ impl TrainingCallback for PythonCallbackBridge {
             }
             for callback in self.callbacks.iter() {
                 let bound = callback.bind(py);
-                let Ok(method) = bound.getattr("should_stop") else {
-                    continue;
+                let method = match bound.getattr("should_stop") {
+                    Ok(method) => method,
+                    Err(e) if e.is_instance_of::<PyAttributeError>(py) => continue,
+                    Err(e) => {
+                        self.state.fail(e);
+                        return true;
+                    }
                 };
                 match method.call0().and_then(|v| v.is_truthy()) {
                     Ok(true) => {

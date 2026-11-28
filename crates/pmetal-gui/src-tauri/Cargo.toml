@@ -48,18 +48,21 @@ tracing = "0.1"
 
 # Utilities
 dirs = "7"
-pmetal = { path = "../../pmetal", features = ["full"] }
+# Enable only the foundation crates the GUI uses directly; heavy training,
+# model, serving, speech and distributed crates run inside the supervised
+# `pmetal` CLI subprocess rather than being linked into the desktop binary.
+pmetal = { path = "../../pmetal", default-features = false, features = ["core", "hub", "data", "metal"] }
 pmetal-runtime = { path = "../../pmetal-runtime" }
 pmetal-supervisor = { path = "../../pmetal-supervisor" }
 
 # The Hugging Face token lives in the system keychain, never in a file.
-keyring-core = "1.0.1"
+keyring-core = "1.1.0"
 
 # The conversation a reply answers is a private file that goes when it is done.
 tempfile = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
+apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
 
 
 # Optimize all dependencies in dev builds — training/tokenization is CPU-bound
