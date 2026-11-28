@@ -12,7 +12,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
-use pmetal_core::{JsonlSink, TrainingCallback, TrainingCallbackToSink};
+use pmetal_core::{JobKind, JsonlSink, TrainingCallback, TrainingCallbackToSink};
+
+fn job_kind_from_id(job_id: &str) -> JobKind {
+    match job_id.split(':').next().unwrap_or("") {
+        "train-mtp" => JobKind::TrainMtp,
+        "train-draft" => JobKind::TrainDraft,
+        "train-diffusion" => JobKind::TrainDiffusion,
+        "train-tts" => JobKind::TrainTts,
+        "train-asr" => JobKind::TrainAsr,
+        "distill" => JobKind::Distill,
+        "grpo" => JobKind::Grpo,
+        "rlkd" => JobKind::Rlkd,
+        "preference" | "dpo" => JobKind::Preference,
+        "embed-train" => JobKind::EmbedTrain,
+        "pretrain" => JobKind::Pretrain,
+        _ => JobKind::Train,
+    }
+}
 
 /// An open event log.
 pub(crate) struct EventLog<W: Write + Send + Sync + 'static = File> {
@@ -39,9 +56,14 @@ impl<W: Write + Send + Sync + 'static> EventLog<W> {
     }
 
     /// The trainer callback that writes the run's events. `job_id` names the
-    /// run in the stream.
+    /// run in the stream and determines its [`JobKind`] when prefixed with the
+    /// subcommand (e.g. `grpo:model`, `distill:model`).
     pub(crate) fn callback(&self, job_id: &str) -> Box<dyn TrainingCallback> {
-        Box::new(TrainingCallbackToSink::new(job_id, Arc::clone(&self.sink)))
+        Box::new(TrainingCallbackToSink::with_kind(
+            job_id,
+            job_kind_from_id(job_id),
+            Arc::clone(&self.sink),
+        ))
     }
 
     /// The run's result, with a failed log write reported when the run itself

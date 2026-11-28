@@ -7,8 +7,8 @@
 //!
 //! ```toml
 //! [dependencies]
-//! pmetal = "0.3"           # default features: core, gguf, metal, hub, runtime, cache, models, data, ane
-//! pmetal = { version = "0.3", features = ["full"] }  # everything
+//! pmetal = "0.7"
+//! pmetal = { version = "0.7", features = ["full"] }  # all library sub-crates
 //! ```
 //!
 //! ## Feature Flags
@@ -22,16 +22,19 @@
 //! | `runtime` | `pmetal-runtime` | yes | Tensor runtime: arrays, ops, native engines |
 //! | `cache` | `pmetal-cache` | yes | KV caches, prefix reuse, speculative-decoding state |
 //! | `models` | `pmetal-models` | yes | LLM architectures |
-//! | `lora` | `pmetal-lora` | no | LoRA/QLoRA training |
-//! | `trainer` | `pmetal-trainer` | no | Training loops (enables `data` + `distill`) |
+//! | `lora` | `pmetal-lora` | yes | LoRA/QLoRA training |
+//! | `trainer` | `pmetal-trainer` | yes | Training loops (enables `data` + `distill`) |
 //! | `ane` | `pmetal-metal` | yes | Apple Neural Engine integration |
 //! | `data` | `pmetal-data` | yes | Dataset loading |
-//! | `distill` | `pmetal-distill` | yes* | Knowledge distillation (*enabled transitively via `trainer`) |
-//! | `merge` | `pmetal-merge` | no | Model merging strategies |
-//! | `vocoder` | `pmetal-vocoder` | no | BigVGAN neural vocoder |
-//! | `distributed` | `pmetal-distributed` | no | Distributed training |
+//! | `distill` | `pmetal-distill` | yes | Knowledge distillation |
+//! | `merge` | `pmetal-merge` | yes | Model merging strategies |
+//! | `vocoder` | `pmetal-vocoder` | yes | BigVGAN neural vocoder |
+//! | `speech` | `pmetal-speech` | yes | Qwen3-TTS, Qwen3-ASR, forced aligner |
+//! | `distributed` | `pmetal-distributed` | yes | Distributed training & cluster discovery |
 //! | `mhc` | `pmetal-mhc` | no | Manifold-Constrained Hyper-Connections |
-//! | `full` | (all) | no | All features |
+//! | `serve` | `pmetal-serve` | no | OpenAI & Anthropic HTTP inference server |
+//! | `mcp` | `pmetal-mcp` | no | Model Context Protocol server |
+//! | `full` | (all) | no | All library features |
 //!
 //! ## Direct SDK Usage
 //!
@@ -122,6 +125,18 @@ pub use pmetal_merge as merge;
 
 #[cfg(feature = "vocoder")]
 pub use pmetal_vocoder as vocoder;
+
+#[cfg(feature = "speech")]
+pub use pmetal_speech as speech;
+
+#[cfg(feature = "serve")]
+pub use pmetal_serve as serve;
+
+#[cfg(feature = "mcp")]
+pub use pmetal_mcp as mcp;
+
+#[cfg(feature = "dashboard")]
+pub use pmetal_supervisor as supervisor;
 
 /// Convenience re-exports of the most commonly used types.
 ///

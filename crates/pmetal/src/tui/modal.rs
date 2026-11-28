@@ -240,7 +240,19 @@ impl Modal {
             },
 
             Modal::TextInput { value, cursor, .. } => match key.code {
-                KeyCode::Char(c) => {
+                KeyCode::Char('c')
+                    if key
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                {
+                    Some(ModalAction::None)
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.intersects(
+                        crossterm::event::KeyModifiers::CONTROL
+                            | crossterm::event::KeyModifiers::ALT,
+                    ) =>
+                {
                     value.insert(*cursor, c);
                     *cursor += c.len_utf8();
                     None

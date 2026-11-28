@@ -167,11 +167,11 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 #[test]
+#[ignore = "requires PMETAL_ENGINE_AB_MODEL_DIR"]
 fn the_engine_selection_picks_the_faster_engine_on_a_real_model() {
-    let Some(dir) = std::env::var_os("PMETAL_ENGINE_AB_MODEL_DIR").map(PathBuf::from) else {
-        eprintln!("PMETAL_ENGINE_AB_MODEL_DIR is not set; skipping");
-        return;
-    };
+    let dir = std::env::var_os("PMETAL_ENGINE_AB_MODEL_DIR")
+        .map(PathBuf::from)
+        .expect("PMETAL_ENGINE_AB_MODEL_DIR must be set");
     let rounds: usize = std::env::var("PMETAL_ENGINE_AB_ROUNDS")
         .ok()
         .and_then(|v| v.parse().ok())

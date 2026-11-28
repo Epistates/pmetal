@@ -55,6 +55,7 @@ fn greedy() -> SamplingParams {
         prompt_logprobs_top_n: None,
         logit_bias: Vec::new(),
         constraint: None,
+        adapter: None,
     }
 }
 
@@ -67,11 +68,9 @@ fn streamed(chunks: &[Value], field: &str) -> String {
 }
 
 #[test]
+#[ignore = "requires PMETAL_QWEN3_5_DIR"]
 fn serve_returns_reasoning_apart_from_the_answer() {
-    let Some(dir) = model_dir() else {
-        eprintln!("PMETAL_QWEN3_5_DIR is not set; skipping");
-        return;
-    };
+    let dir = model_dir().expect("PMETAL_QWEN3_5_DIR must be set");
     let tokenizer = pmetal_data::Tokenizer::from_model_dir(&dir).unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)

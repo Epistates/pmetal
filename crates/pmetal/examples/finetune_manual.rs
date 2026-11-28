@@ -15,8 +15,7 @@ use pmetal::prelude::*;
 
 type BoxResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-#[tokio::main]
-async fn main() -> BoxResult<()> {
+fn main() -> BoxResult<()> {
     tracing_subscriber::fmt::init();
 
     let args: Vec<String> = env::args().collect();

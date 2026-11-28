@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -97,7 +97,17 @@ impl ShardReader {
         file.read_exact(&mut header_len_bytes).with_context(|| {
             format!("Failed to read safetensors header from {}", path.display())
         })?;
-        let header_len = u64::from_le_bytes(header_len_bytes) as usize;
+        let header_len_u64 = u64::from_le_bytes(header_len_bytes);
+        const MAX_SAFETENSORS_HEADER_BYTES: u64 = 128 * 1024 * 1024;
+        if header_len_u64 > MAX_SAFETENSORS_HEADER_BYTES {
+            bail!(
+                "Safetensors header in {} is {} bytes, exceeding safety limit ({} bytes)",
+                path.display(),
+                header_len_u64,
+                MAX_SAFETENSORS_HEADER_BYTES
+            );
+        }
+        let header_len = header_len_u64 as usize;
 
         let mut header_bytes = vec![0u8; header_len];
         file.read_exact(&mut header_bytes).with_context(|| {
@@ -145,8 +155,21 @@ impl ShardReader {
                     );
                 }
 
-                let start = self.data_offset + info.data_offsets.0 as u64;
-                let len = info.data_offsets.1 - info.data_offsets.0;
+                let start = self
+                    .data_offset
+                    .checked_add(info.data_offsets.0 as u64)
+                    .ok_or_else(|| anyhow::anyhow!("Tensor `{}` offset overflow", source.key))?;
+                let len = info
+                    .data_offsets
+                    .1
+                    .checked_sub(info.data_offsets.0)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Tensor `{}` has inverted safetensors offsets {:?}",
+                            source.key,
+                            info.data_offsets
+                        )
+                    })?;
                 let mut data = vec![0u8; len];
                 self.file.seek(std::io::SeekFrom::Start(start))?;
                 self.file.read_exact(&mut data)?;
@@ -543,28 +566,10 @@ pub fn pack_experts(model_dir: &Path, output_dir: &Path, bits: Option<u8>) -> Re
             .set_len(total_layer_bytes as u64)
             .with_context(|| format!("set_len failed for {}", layer_path.display()))?;
 
-        // Pre-load all shards needed for this layer (deduplicated).
-        let needed_shards = collect_needed_shards(
-            layer_idx,
-            num_experts,
-            &tensor_layout,
-            hidden_dim,
-            intermediate,
-            is_prequantized,
-            &shard_map,
-            model_dir,
-        );
-        for shard_name in &needed_shards {
-            if !shard_readers.contains_key(shard_name) {
-                let shard_path = model_dir.join(shard_name);
-                let reader = ShardReader::open(&shard_path)?;
-                shard_readers.insert(shard_name.clone(), reader);
-            }
-        }
-
-        // Write each expert.  The inner write_component call receives the raw
-        // shard bytes; it parses the safetensors header once per call (O(header)),
-        // which is cheap compared to the disk read we already paid.
+        // Open shards lazily on demand with an LRU-bounded cache so every
+        // expert's shard is loaded (never skipped) while staying well below
+        // macOS's 256 soft open-FD limit.
+        const MAX_OPEN_SHARDS: usize = 64;
         for expert_idx in 0..num_experts {
             let expert_base = layout.expert_offset(expert_idx);
 
@@ -578,31 +583,55 @@ pub fn pack_experts(model_dir: &Path, output_dir: &Path, bits: Option<u8>) -> Re
                     intermediate,
                 );
                 let file_offset = (expert_base + component.offset) as u64;
-                let shard_name = resolve_shard(&source.key, &shard_map, model_dir);
+                let Some(sn) = resolve_shard(&source.key, &shard_map, model_dir) else {
+                    bail!(
+                        "Missing source tensor `{}` for layer {layer_idx} expert {expert_idx} \
+                         ({projection:?}/{field:?})",
+                        source.key
+                    );
+                };
 
-                match shard_name {
-                    None => {
-                        write_zeros(&mut layer_file, file_offset, component.size)?;
-                    }
-                    Some(ref sn) => {
-                        if let Some(reader) = shard_readers.get_mut(sn) {
-                            write_component(
-                                &mut layer_file,
-                                reader,
-                                &source,
-                                *field,
-                                component,
-                                file_offset,
-                                is_prequantized,
-                                bits,
-                                group_size,
-                            )?;
-                        } else {
-                            // Shard expected but not in cache — write zeros.
-                            write_zeros(&mut layer_file, file_offset, component.size)?;
+                if !shard_readers.contains_key(&sn) {
+                    if shard_readers.len() >= MAX_OPEN_SHARDS {
+                        if let Some(evict) = shard_readers.keys().next().cloned() {
+                            shard_readers.remove(&evict);
                         }
                     }
+                    let sn_path = Path::new(&sn);
+                    if sn_path.is_absolute()
+                        || sn_path.components().any(|c| {
+                            matches!(
+                                c,
+                                std::path::Component::ParentDir
+                                    | std::path::Component::RootDir
+                                    | std::path::Component::Prefix(_)
+                            )
+                        })
+                    {
+                        bail!(
+                            "Unsafe shard path `{sn}` in safetensors index escapes {}",
+                            model_dir.display()
+                        );
+                    }
+                    let shard_path = model_dir.join(sn_path);
+                    let reader = ShardReader::open(&shard_path)?;
+                    shard_readers.insert(sn.clone(), reader);
                 }
+
+                let reader = shard_readers
+                    .get_mut(&sn)
+                    .expect("shard just inserted into cache");
+                write_component(
+                    &mut layer_file,
+                    reader,
+                    &source,
+                    *field,
+                    component,
+                    file_offset,
+                    is_prequantized,
+                    bits,
+                    group_size,
+                )?;
             }
         }
 
@@ -892,61 +921,6 @@ fn quantize_and_write_matrix(
 ///
 /// Probes expert 0 (and expert 1 for large models where experts may span shard
 /// boundaries) for each projection and suffix.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the layout of one layer's expert tensors"
-)]
-fn collect_needed_shards(
-    layer_idx: usize,
-    num_experts: usize,
-    tensor_layout: &ExpertTensorLayout,
-    hidden_dim: usize,
-    intermediate_dim: usize,
-    is_prequantized: bool,
-    shard_map: &HashMap<String, String>,
-    model_dir: &Path,
-) -> Vec<String> {
-    let projections = [
-        ProjectionKind::Gate,
-        ProjectionKind::Up,
-        ProjectionKind::Down,
-    ];
-    let mut fields = vec![ComponentField::Weight];
-    if is_prequantized {
-        fields.push(ComponentField::Scales);
-        fields.push(ComponentField::Biases);
-    }
-
-    let mut shards: Vec<String> = Vec::new();
-    let probe_experts: &[usize] =
-        if matches!(tensor_layout, ExpertTensorLayout::SplitPerExpert { .. }) && num_experts > 1 {
-            &[0, 1]
-        } else {
-            &[0]
-        };
-
-    for &expert_idx in probe_experts {
-        for projection in &projections {
-            for field in &fields {
-                let source = tensor_layout.resolve_source(
-                    layer_idx,
-                    expert_idx,
-                    *projection,
-                    *field,
-                    hidden_dim,
-                    intermediate_dim,
-                );
-                if let Some(s) = resolve_shard(&source.key, shard_map, model_dir) {
-                    if !shards.contains(&s) {
-                        shards.push(s);
-                    }
-                }
-            }
-        }
-    }
-    shards
-}
-
 fn dtype_nbytes(dtype: safetensors::Dtype) -> Result<usize> {
     use safetensors::Dtype;
 
@@ -1059,18 +1033,30 @@ fn verify_output(layout: &ExpertPackLayout, output_dir: &Path) -> Result<()> {
 
     for layer_idx in verify_layers {
         let path = layout.layer_file_path(output_dir, layer_idx);
-        let data =
-            fs::read(&path).with_context(|| format!("Readback failed for {}", path.display()))?;
+        let mut file = fs::File::open(&path)
+            .with_context(|| format!("Readback open failed for {}", path.display()))?;
+        let mut sample = [0u8; 64];
+        let check_len = 64.min(layout.record.gate_weight.size);
 
-        let sample_offset = layout.record.gate_weight.offset;
-        let sample_end = (sample_offset + 64).min(data.len());
-        let sample = &data[sample_offset..sample_end];
+        for expert_idx in 0..layout.num_experts {
+            let offset =
+                (layout.expert_offset(expert_idx) + layout.record.gate_weight.offset) as u64;
+            file.seek(SeekFrom::Start(offset)).with_context(|| {
+                format!(
+                    "Seek failed for {} expert {expert_idx} at offset {offset}",
+                    path.display()
+                )
+            })?;
+            file.read_exact(&mut sample[..check_len]).with_context(|| {
+                format!("Readback failed for {} expert {expert_idx}", path.display())
+            })?;
 
-        if sample.iter().all(|&b| b == 0) {
-            bail!(
-                "Verification failed: layer {layer_idx} gate_weight bytes are all zero — \
-                 this may indicate missing expert tensors in the source checkpoint"
-            );
+            if sample[..check_len].iter().all(|&b| b == 0) {
+                bail!(
+                    "Verification failed: layer {layer_idx} expert {expert_idx} gate_weight \
+                     bytes are all zero — missing or corrupted expert tensor"
+                );
+            }
         }
     }
 

@@ -1433,6 +1433,7 @@ fn serve_spec_round_trips_every_field_but_the_keys() {
         cache_limit: 64,
         max_seq_len: Some(8192),
         experts_dir: Some("experts".into()),
+        lora: Some("adapter".into()),
         fp8: true,
         kv_quant: Some(4),
         no_kv_quant: true,

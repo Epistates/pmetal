@@ -703,6 +703,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             let show_thinking = use_chat && !hide_thinking && !no_thinking;
             let mut formatter =
                 pmetal_data::stream_format::StreamFormatter::new(tokenizer, show_thinking);
+            formatter.prime(&input_ids);
             let output = pmetal_models::generate_cached_ane_streaming(
                 &model_path,
                 draft_path.as_deref().filter(|_| dflash_draft),
@@ -734,6 +735,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             let show_thinking = use_chat && !hide_thinking && !no_thinking;
             let mut formatter =
                 pmetal_data::stream_format::StreamFormatter::new(tokenizer, show_thinking);
+            formatter.prime(&input_ids);
             runner.state.generate_streaming(|token_id| {
                 first_token_at.get_or_insert_with(std::time::Instant::now);
                 let delta = formatter.push_token(tokenizer, token_id);
@@ -751,12 +753,16 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     say!();
     say!("---");
     match first_token_at {
-        Some(first) => say!(
-            "Generated {} tokens in {:.2}s ({:.2}s to the first token, model load included)",
-            output.num_generated,
-            (elapsed - (first - start)).as_secs_f64(),
-            (first - start).as_secs_f64(),
-        ),
+        Some(first) => {
+            let ttft = first.saturating_duration_since(start);
+            let decode_elapsed = elapsed.saturating_sub(ttft);
+            say!(
+                "Generated {} tokens in {:.2}s ({:.2}s to the first token, model load included)",
+                output.num_generated,
+                decode_elapsed.as_secs_f64(),
+                ttft.as_secs_f64(),
+            );
+        }
         None => say!(
             "Generated {} tokens in {:.2}s",
             output.num_generated,

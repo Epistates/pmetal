@@ -42,7 +42,7 @@ pub(crate) async fn run_pretrain(args: PretrainArgs, ctx: RunContext) -> anyhow:
     } = args;
 
     random::seed(seed);
-    let _output_dir = pmetal_core::paths::output_path(&output, "pretrain output")?;
+    let output_dir = pmetal_core::paths::output_path(&output, "pretrain output")?;
 
     // Collect shard paths (each CLI value is a literal path)
     let shard_paths: Vec<std::path::PathBuf> =
@@ -92,7 +92,7 @@ pub(crate) async fn run_pretrain(args: PretrainArgs, ctx: RunContext) -> anyhow:
         } else {
             None
         },
-        checkpoint_dir: Some(std::path::PathBuf::from(&output)),
+        checkpoint_dir: Some(output_dir),
         gradient_accumulation_steps,
         log_every,
         eval_every,

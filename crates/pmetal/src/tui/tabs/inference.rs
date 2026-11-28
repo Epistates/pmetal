@@ -303,6 +303,8 @@ pub struct InferenceTab {
     stream: Option<InferStream>,
     /// The job generating the reply.
     pub job: Option<String>,
+    /// Temporary JSON messages file kept alive while a multi-turn reply runs.
+    messages_file: Option<tempfile::NamedTempFile>,
 }
 
 impl InferenceTab {
@@ -325,6 +327,7 @@ impl InferenceTab {
             sidebar_visible: true,
             stream: None,
             job: None,
+            messages_file: None,
         }
     }
 
@@ -450,6 +453,7 @@ impl InferenceTab {
         self.generating = false;
         self.stream = None;
         self.job = None;
+        self.messages_file = None;
         if let Some(msg) = self.messages.last_mut() {
             if msg.role == ChatRole::Assistant {
                 if !text.is_empty() || msg.content.is_empty() {
@@ -690,20 +694,56 @@ impl InferenceTab {
         }
     }
 
-    /// The spec to run for `prompt`: the settings, the model, an adapter.
+    /// The spec to run for `prompt`: the settings, the model, an adapter,
+    /// and (for multi-turn chats) a temporary `--messages-file` carrying the
+    /// full conversation history so earlier turns are preserved.
     pub fn build_infer_spec(
-        &self,
+        &mut self,
         model: String,
         prompt: String,
         lora: Option<String>,
     ) -> InferSpec {
-        InferSpec {
+        let mut spec = InferSpec {
             model,
-            prompt,
+            prompt: prompt.clone(),
             lora,
             chat: true,
             ..self.spec.clone()
+        };
+        if !self.messages.is_empty() {
+            let mut conversation = Vec::with_capacity(self.messages.len() + 2);
+            if let Some(system) = spec.system.take().filter(|s| !s.trim().is_empty()) {
+                conversation.push(pmetal_core::jobs::ChatMessage::new("system", system));
+            }
+            for msg in &self.messages {
+                if msg.content.trim().is_empty() {
+                    continue;
+                }
+                let role = match msg.role {
+                    ChatRole::System => "system",
+                    ChatRole::User => "user",
+                    ChatRole::Assistant => "assistant",
+                };
+                conversation.push(pmetal_core::jobs::ChatMessage::new(
+                    role,
+                    msg.content.clone(),
+                ));
+            }
+            conversation.push(pmetal_core::jobs::ChatMessage::new("user", prompt));
+            if let Ok(json) = serde_json::to_string(&conversation)
+                && let Ok(mut file) = tempfile::Builder::new()
+                    .prefix("pmetal-tui-chat-")
+                    .suffix(".json")
+                    .tempfile()
+                && std::io::Write::write_all(&mut file, json.as_bytes()).is_ok()
+                && std::io::Write::flush(&mut file).is_ok()
+            {
+                spec.messages_file = Some(file.path().display().to_string());
+                spec.prompt.clear();
+                self.messages_file = Some(file);
+            }
         }
+        spec
     }
 
     // ── Scrolling ───────────────────────────────────────────────────────
@@ -1257,7 +1297,7 @@ mod tests {
     use crate::tui::jobs::LaunchPlan;
     use pmetal_data::stream_format::{ANSWER_LABEL, THINKING_LABEL};
 
-    fn plan_of(tab: &InferenceTab) -> LaunchPlan {
+    fn plan_of(tab: &mut InferenceTab) -> LaunchPlan {
         let spec = tab.build_infer_spec("/models/m".into(), "hello".into(), None);
         LaunchPlan {
             subcommand: "infer".into(),
@@ -1279,8 +1319,8 @@ mod tests {
 
     #[test]
     fn a_fresh_chat_passes_nothing_the_model_decides() {
-        let tab = InferenceTab::new();
-        let plan = plan_of(&tab);
+        let mut tab = InferenceTab::new();
+        let plan = plan_of(&mut tab);
         // Temperature, sampling and the token limit are the model's own until
         // someone sets them.
         for flag in [
@@ -1316,7 +1356,7 @@ mod tests {
             tab.increment_setting();
         }
         tab.spec.reasoning_effort = Some("high".into());
-        let plan = plan_of(&tab);
+        let plan = plan_of(&mut tab);
         assert!(!plan.argv.contains(&"--show-thinking".to_string()));
         assert_parses(&plan);
     }
@@ -1329,7 +1369,7 @@ mod tests {
         tab.spec.temperature = Some(0.1);
         tab.decrement_setting();
         assert_eq!(tab.spec.temperature, Some(0.0));
-        let plan = plan_of(&tab);
+        let plan = plan_of(&mut tab);
         let at = plan.argv.iter().position(|a| a == "--temperature").unwrap();
         assert_eq!(plan.argv[at + 1], "0");
         assert_parses(&plan);
@@ -1381,7 +1421,29 @@ mod tests {
         assert!(tab.spec.no_kv_quant && tab.spec.kv_quant.is_none());
         KvMode::TurboQuant4.apply(&mut tab.spec);
         assert!(!tab.spec.no_kv_quant && tab.spec.kv_turboquant && tab.spec.kv_quant == Some(4));
-        assert_parses(&plan_of(&tab));
+        assert_parses(&plan_of(&mut tab));
+    }
+
+    #[test]
+    fn multi_turn_chat_passes_messages_file_with_history() {
+        let mut tab = InferenceTab::new();
+        tab.add_user_message("My name is Ada.");
+        tab.messages.push(ChatMessage {
+            role: ChatRole::Assistant,
+            content: "Hello Ada!".into(),
+            tokens: Some(3),
+            tok_sec: Some(100.0),
+        });
+        let spec = tab.build_infer_spec("/models/m".into(), "What is my name?".into(), None);
+        let path = spec
+            .messages_file
+            .as_deref()
+            .expect("multi-turn chat should populate messages_file");
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("My name is Ada."), "{text}");
+        assert!(text.contains("Hello Ada!"), "{text}");
+        assert!(text.contains("What is my name?"), "{text}");
+        assert!(spec.prompt.is_empty());
     }
 
     #[test]

@@ -3,16 +3,46 @@ pub(crate) async fn run_info(json_output: bool) -> anyhow::Result<()> {
     let ctx_result = pmetal_metal::context::MetalContext::global();
 
     if json_output {
-        let mut obj = match ctx_result {
+        let mut obj = match &ctx_result {
             Ok(ctx) => {
                 let props = ctx.properties();
-                build_info_json(props, pmetal_runtime::memory::get_system_memory())
+                let mut v = build_info_json(props, pmetal_runtime::memory::get_system_memory());
+                v["metal4_mpp_ready"] = serde_json::json!(ctx.supports_mpp());
+                v
             }
             Err(e) => serde_json::json!({
                 "metal_available": false,
+                "metal4_mpp_ready": false,
                 "error": e.to_string(),
             }),
         };
+        #[cfg(feature = "ane")]
+        {
+            obj["ane_abi"] = match pmetal_metal::ane::runtime::AneRuntime::global() {
+                Ok(rt) => {
+                    let abi = rt.abi_capabilities();
+                    serde_json::json!({
+                        "available": true,
+                        "is_compatible": abi.is_compatible(),
+                        "has_perf_stats": abi.has_perf_stats,
+                        "has_cached_check": abi.has_cached_check,
+                    })
+                }
+                Err(e) => serde_json::json!({
+                    "available": false,
+                    "error": e.to_string(),
+                }),
+            };
+        }
+        #[cfg(feature = "distributed")]
+        {
+            let rdma = pmetal_distributed::rdma::LocalRdmaCapabilities::probe();
+            obj["rdma"] = serde_json::json!({
+                "ready": rdma.is_ready(),
+                "rdma_ctl": rdma.rdma_ctl,
+                "interfaces": rdma.rdma_interfaces,
+            });
+        }
         obj["mlx"] = serde_json::json!({
             "revision": pmetal_runtime::metallib::MLX_REVISION,
             "metallib": metallib_in_use(),
@@ -26,16 +56,50 @@ pub(crate) async fn run_info(json_output: bool) -> anyhow::Result<()> {
     } else {
         println!("PMetal Device Information");
         println!("=========================");
-        match ctx_result {
+        match &ctx_result {
             Ok(ctx) => {
                 let props = ctx.properties();
                 for line in build_info_lines(props, pmetal_runtime::memory::get_system_memory()) {
                     println!("{line}");
                 }
+                println!(
+                    "Metal 4 / MPP:  {}",
+                    if ctx.supports_mpp() {
+                        "ready"
+                    } else {
+                        "unavailable"
+                    }
+                );
             }
             Err(e) => {
                 println!("Metal:          unavailable ({})", e);
             }
+        }
+        #[cfg(feature = "ane")]
+        match pmetal_metal::ane::runtime::AneRuntime::global() {
+            Ok(rt) => {
+                let abi = rt.abi_capabilities();
+                println!(
+                    "ANE Runtime:    ready (ABI compatible={}, perf_stats={})",
+                    abi.is_compatible(),
+                    abi.has_perf_stats
+                );
+            }
+            Err(e) => println!("ANE Runtime:    unavailable ({e})"),
+        }
+        #[cfg(feature = "distributed")]
+        {
+            let rdma = pmetal_distributed::rdma::LocalRdmaCapabilities::probe();
+            println!(
+                "TB5 RDMA/JACCL: {} (rdma_ctl={:?}, ifaces={:?})",
+                if rdma.is_ready() {
+                    "ready"
+                } else {
+                    "not ready"
+                },
+                rdma.rdma_ctl,
+                rdma.rdma_interfaces
+            );
         }
         println!("PMetal Version: {}", env!("CARGO_PKG_VERSION"));
         println!("MLX Revision:   {}", pmetal_runtime::metallib::MLX_REVISION);
@@ -64,7 +128,12 @@ fn environment() -> Environment {
     for (name, on) in [
         ("ane", cfg!(feature = "ane")),
         ("distributed", cfg!(feature = "distributed")),
+        ("lora", cfg!(feature = "lora")),
+        ("trainer", cfg!(feature = "trainer")),
+        ("merge", cfg!(feature = "merge")),
+        ("mhc", cfg!(feature = "mhc")),
         ("vocoder", cfg!(feature = "vocoder")),
+        ("speech", cfg!(feature = "speech")),
         ("serve", cfg!(feature = "serve")),
         ("mcp", cfg!(feature = "mcp")),
         ("dashboard", cfg!(feature = "dashboard")),

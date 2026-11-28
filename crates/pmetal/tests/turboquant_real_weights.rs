@@ -71,11 +71,11 @@ fn run(weights: &NativeWeights, tokens: &[i32], quantized: Option<TurboQuantConf
 }
 
 #[test]
+#[ignore = "requires PMETAL_TQ_MODEL_DIR"]
 fn turboquant_costs_little_perplexity_on_a_real_model() {
-    let Some(dir) = std::env::var_os("PMETAL_TQ_MODEL_DIR").map(PathBuf::from) else {
-        eprintln!("PMETAL_TQ_MODEL_DIR is not set; skipping");
-        return;
-    };
+    let dir = std::env::var_os("PMETAL_TQ_MODEL_DIR")
+        .map(PathBuf::from)
+        .expect("PMETAL_TQ_MODEL_DIR must be set");
     let tokenizer = pmetal_data::Tokenizer::from_model_dir(&dir).expect("tokenizer");
     let text = include_str!("../../../CHANGELOG.md");
     let tokens: Vec<i32> = tokenizer

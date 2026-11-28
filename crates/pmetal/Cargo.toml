@@ -154,7 +154,7 @@ path = "examples/device_info.rs"
 [[example]]
 name = "inference"
 path = "examples/inference.rs"
-required-features = ["hub", "data", "models"]
+required-features = ["cli", "hub", "data", "models"]
 
 [[example]]
 name = "finetune_manual"

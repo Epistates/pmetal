@@ -36,6 +36,54 @@ pub enum ClusterSubcommand {
     /// and encrypted with keys derived from it, so every machine in the
     /// cluster needs the same one and no other machine can join.
     Keygen(KeygenArgs),
+
+    /// Probe local Thunderbolt 5 RDMA / JACCL capabilities (`rdma_ctl`,
+    /// `rdma_en*` interfaces) and wire-schema compatibility fingerprint.
+    Rdma(RdmaArgs),
+
+    /// Compute ranked cluster placement previews (`LocalMetal`, `MlxJacclRdma`,
+    /// `HybridJacclPp`, `MlxRing`, `DisaggregatedPd`, `SsdStreamed`) for a
+    /// model footprint across the local host or discovered cluster.
+    Preview(PreviewArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct RdmaArgs {
+    /// Output as JSON instead of a human-readable summary.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct PreviewArgs {
+    /// Model identifier for labeling (or local checkpoint directory whose
+    /// `config.json` and `.safetensors` sizes are read automatically).
+    #[arg(short, long = "model")]
+    pub model: Option<String>,
+
+    /// Number of transformer decoder layers (auto-read from `--model` if omitted).
+    #[arg(long = "layers")]
+    pub layers: Option<usize>,
+
+    /// Total parameter weight footprint in GiB (auto-read from `--model` if omitted).
+    #[arg(long = "weight-gb")]
+    pub weight_gb: Option<f64>,
+
+    /// Estimated KV cache + activation budget in GiB.
+    #[arg(long = "kv-gb", default_value_t = 2.0)]
+    pub kv_gb: f64,
+
+    /// Number of query heads.
+    #[arg(long = "heads", default_value_t = 32)]
+    pub heads: usize,
+
+    /// Number of key/value heads (for GQA tensor-parallel divisibility checks).
+    #[arg(long = "kv-heads", default_value_t = 8)]
+    pub kv_heads: usize,
+
+    /// Output as JSON instead of a human-readable table.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]

@@ -702,6 +702,7 @@ pub fn run_native_inference_ext(
 /// first and is dropped before the text weights load; the prompt is then
 /// prefilled from the merged embeddings at its 3-D positions and decoded on the
 /// ordinary native path, from one past the prompt's largest position.
+#[cfg(all(feature = "models", feature = "data"))]
 #[allow(clippy::too_many_arguments)]
 pub fn run_native_multimodal_inference_ext(
     model_path: &Path,

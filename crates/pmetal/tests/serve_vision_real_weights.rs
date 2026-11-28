@@ -163,6 +163,7 @@ fn greedy(max_tokens: usize, logprobs_top_n: Option<usize>) -> SamplingParams {
         prompt_logprobs_top_n: None,
         logit_bias: Vec::new(),
         constraint: None,
+        adapter: None,
     }
 }
 
@@ -238,11 +239,9 @@ async fn assert_same_reply(
 }
 
 #[test]
+#[ignore = "requires PMETAL_QWEN3_5_VL_DIR"]
 fn serve_replies_to_media_as_infer_does() {
-    let Some(dir) = model_dir() else {
-        eprintln!("PMETAL_QWEN3_5_VL_DIR is not set; skipping");
-        return;
-    };
+    let dir = model_dir().expect("PMETAL_QWEN3_5_VL_DIR must be set");
     let scratch = tempfile::tempdir().unwrap();
     let tokenizer = pmetal_data::Tokenizer::from_model_dir(&dir).unwrap();
 

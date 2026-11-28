@@ -79,7 +79,7 @@ fn main() {
 
 ## Feature Flags
 
-The default set is `cli`, `dashboard`, `trainer`, `lora`, `merge`, `vocoder`, `ane` and `distributed`; the
+The default set is `cli`, `dashboard`, `trainer`, `lora`, `merge`, `vocoder`, `speech`, `ane` and `distributed`; the
 rest come in transitively.
 
 | Feature | Crate | Default | Description |
@@ -102,12 +102,13 @@ rest come in transitively.
 | `dashboard` | — | yes | TUI control center |
 | `native-only` | `pmetal-runtime` | no | Bridge-only build, without `pmetal-cache` or `pmetal-models` |
 | `vocoder` | `pmetal-vocoder` | yes | BigVGAN neural vocoder (`pmetal vocode`) |
+| `speech` | `pmetal-speech` | yes | Qwen3-TTS & Qwen3-ASR synthesis, transcription, forced alignment, and fine-tuning |
 | `mhc` | `pmetal-mhc` | no | Manifold-Constrained Hyper-Connections |
-| `serve` | `pmetal-serve` | no | OpenAI-compatible inference server (`pmetal serve`) |
-| `mcp` | `pmetal-mcp` | no | MCP server for Claude Desktop (`pmetal mcp`) |
+| `serve` | `pmetal-serve` | no | OpenAI-, Anthropic-, and Ollama-compatible inference server (`pmetal serve`) |
+| `mcp` | `pmetal-mcp` | no | MCP server over stdio (`pmetal mcp`) |
 | `full` | sub-crates | no | Every sub-crate feature (not `cli`, `serve` or `mcp`) |
 
-`serve` and `mcp` stay opt-in so library consumers don't inherit axum and rmcp. The prebuilt
+`serve` and `mcp` stay opt-in so library consumers don't inherit axum and turbomcp. The prebuilt
 release binary and the Homebrew formula both enable them; a build from source does with
 `cargo install pmetal --features serve,mcp`.
 

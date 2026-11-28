@@ -5,8 +5,8 @@
 //!     --dim 768 --seq 256 --steps 5
 //! ```
 
-use pmetal_metal::ane::dynamic_trainer::DynamicAneTrainerConfig;
-use pmetal_trainer::ane_training::{AneTrainingLoop, AneTrainingLoopConfig};
+use pmetal::metal::ane::dynamic_trainer::DynamicAneTrainerConfig;
+use pmetal::trainer::ane_training::{AneTrainingLoop, AneTrainingLoopConfig};
 use std::env;
 use std::path::PathBuf;
 

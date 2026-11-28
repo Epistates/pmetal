@@ -211,19 +211,21 @@ pub fn render_training_status(
                 _ => None,
             };
             if let Some((ratio, label)) = &progress {
-                Gauge::default()
-                    .gauge_style(chart(1))
-                    .ratio(*ratio)
-                    .label(Span::styled(label.clone(), THEME.text))
-                    .render(
-                        Rect::new(
-                            stats_area.x + 1,
-                            stats_area.y + 2,
-                            stats_area.width.saturating_sub(2),
-                            1,
-                        ),
-                        buf,
-                    );
+                if stats_area.height > 2 && stats_area.width > 2 {
+                    Gauge::default()
+                        .gauge_style(chart(1))
+                        .ratio(*ratio)
+                        .label(Span::styled(label.clone(), THEME.text))
+                        .render(
+                            Rect::new(
+                                stats_area.x + 1,
+                                stats_area.y + 2,
+                                stats_area.width.saturating_sub(2),
+                                1,
+                            ),
+                            buf,
+                        );
+                }
                 lines.push(Line::from(""));
             } else if m.last_step.is_some() {
                 lines.push(Line::from(vec![

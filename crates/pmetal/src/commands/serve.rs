@@ -112,6 +112,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         model: ref model_id,
         max_seq_len,
         ref experts_dir,
+        ref lora,
         fp8,
         kv_quant,
         no_kv_quant,
@@ -134,6 +135,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
     } = spec;
     let model_id = model_id.clone();
     let experts_dir = experts_dir.clone();
+    let lora = lora.clone();
     let kv_turboquant_preset = kv_turboquant_preset.clone();
     let draft_model = draft_model.clone();
     let mtp_model = mtp_model.clone();
@@ -226,6 +228,25 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         fp8,
     };
 
+    // Validate LoRA adapter configuration upfront before spawning the model thread.
+    #[cfg(feature = "lora")]
+    let lora_adapter: Option<(std::path::PathBuf, pmetal_core::LoraConfig)> = match lora {
+        Some(ref lp) => {
+            let path = std::path::PathBuf::from(lp);
+            let cfg = pmetal::inference_runner::lora_config_for_adapter(&path)
+                .map_err(anyhow::Error::msg)?;
+            if ane_enabled {
+                anyhow::bail!("--lora is not supported with --ane");
+            }
+            Some((path, cfg))
+        }
+        None => None,
+    };
+    #[cfg(not(feature = "lora"))]
+    if lora.is_some() {
+        anyhow::bail!("--lora needs the 'lora' feature: cargo build --features serve,lora");
+    }
+
     // The model loads on the engine's own thread, where every request will
     // run: arrays it leaves unevaluated can't be evaluated anywhere else.
     tracing::info!("Loading model from {:?}...", model_path);
@@ -254,6 +275,18 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
             anyhow::bail!(
                 "this model requires expert offloading; repack routed experts with `pmetal pack-experts` and pass --experts-dir <packed_dir>"
             );
+        }
+
+        // Attach LoRA adapter weights if requested.
+        #[cfg(feature = "lora")]
+        if let Some((ref lora_path, ref lora_cfg)) = lora_adapter {
+            tracing::info!("Attaching LoRA adapter from {}...", lora_path.display());
+            let mut adapted = pmetal_lora::AdaptedModel::attach(model, lora_cfg.clone())
+                .map_err(|e| anyhow::anyhow!("failed to attach LoRA adapter: {e}"))?;
+            adapted
+                .load_lora_weights(lora_path)
+                .map_err(|e| anyhow::anyhow!("failed to load LoRA adapter weights: {e}"))?;
+            model = adapted.into_inner();
         }
         Ok(model)
     };

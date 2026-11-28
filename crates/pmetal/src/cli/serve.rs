@@ -75,6 +75,10 @@ pub struct ServeArgs {
     #[arg(long = "experts-dir")]
     pub experts_dir: Option<String>,
 
+    /// Path to a LoRA adapter directory or safetensors file to serve on top of the base model.
+    #[arg(long = "lora")]
+    pub lora: Option<String>,
+
     /// Quantize weights to FP8 E4M3 at load time (~2x memory savings).
     #[arg(long = "fp8")]
     pub fp8: bool,
@@ -182,6 +186,7 @@ impl ServeArgs {
             cache_limit: self.cache_limit,
             max_seq_len: self.max_seq_len,
             experts_dir: self.experts_dir,
+            lora: self.lora,
             fp8: self.fp8,
             kv_quant: self.kv_quant,
             no_kv_quant: self.no_kv_quant,

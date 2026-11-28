@@ -52,11 +52,16 @@ impl std::fmt::Display for DeviceInfo {
 pub fn device_info() -> DeviceInfo {
     let (memory_total_gb, memory_available_gb) = get_memory_info();
 
+    #[cfg(feature = "metal")]
+    let metal_available = pmetal_metal::MetalContext::device_available();
+    #[cfg(not(feature = "metal"))]
+    let metal_available = cfg!(target_os = "macos") && std::env::consts::ARCH == "aarch64";
+
     DeviceInfo {
         pmetal_version: VERSION.to_string(),
         os_version: get_os_version(),
         arch: std::env::consts::ARCH,
-        metal_available: cfg!(target_os = "macos") && std::env::consts::ARCH == "aarch64",
+        metal_available,
         memory_total_gb,
         memory_available_gb,
     }

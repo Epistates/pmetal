@@ -70,11 +70,11 @@ fn describe(model: &Path, video: PathBuf) -> String {
 }
 
 #[test]
+#[ignore = "requires PMETAL_QWEN3_5_DIR"]
 fn the_model_sees_which_way_the_ball_moves() {
-    let Some(model) = std::env::var_os("PMETAL_QWEN3_5_DIR").map(PathBuf::from) else {
-        eprintln!("PMETAL_QWEN3_5_DIR is not set; skipping");
-        return;
-    };
+    let model = std::env::var_os("PMETAL_QWEN3_5_DIR")
+        .map(PathBuf::from)
+        .expect("PMETAL_QWEN3_5_DIR must be set");
     let root = tempfile::tempdir().unwrap();
     let (rightwards, leftwards) = (
         root.path().join("rightwards"),

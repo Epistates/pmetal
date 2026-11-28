@@ -539,13 +539,26 @@ impl Commands {
         match self {
             #[cfg(feature = "trainer")]
             Commands::Init { .. } => false,
+            #[cfg(feature = "dashboard")]
+            Commands::Tui { .. } | Commands::Dashboard { .. } => false,
+            #[cfg(feature = "mcp")]
+            Commands::Mcp => false,
+            #[cfg(feature = "distributed")]
+            Commands::Cluster(cluster::ClusterArgs {
+                command:
+                    cluster::ClusterSubcommand::Keygen(_)
+                    | cluster::ClusterSubcommand::Rdma(_)
+                    | cluster::ClusterSubcommand::Status(_),
+            }) => false,
             Commands::Download(_)
             | Commands::Upload(_)
             | Commands::Verify(_)
             | Commands::Completions(_)
             | Commands::Search(_)
             | Commands::Dataset { .. }
-            | Commands::Tokenize(_) => false,
+            | Commands::Tokenize(_)
+            | Commands::Ollama { .. }
+            | Commands::PackExperts(_) => false,
             _ => true,
         }
     }
