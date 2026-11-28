@@ -30,8 +30,7 @@ use std::fmt;
 
 use pmetal_runtime::compat::{Array, Dtype, Exception, ops};
 use pmetal_runtime::decode::quantized_sdpa_kv;
-use pmetal_runtime::native_common::kv_cache::GrowthPolicy;
-use pmetal_runtime::qwen3_native::QuantizedTuple;
+use pmetal_runtime::native_common::kv_cache::{GrowthPolicy, QuantizedTuple};
 
 /// Bit widths MLX's affine quantizer packs.
 pub(super) const SUPPORTED_BITS: [u8; 6] = [2, 3, 4, 5, 6, 8];
@@ -82,6 +81,16 @@ impl Side {
         let tuple = self.tuple.as_mut().expect("ensure_capacity allocated");
         let start = [0, 0, at as i32, 0];
         let stop = |last: i32| [b, h, at as i32 + s, last];
+        let scales = if scales.dtype_raw() == tuple.scales.dtype_raw() {
+            scales
+        } else {
+            scales.as_dtype(tuple.scales.dtype_raw())
+        };
+        let biases = if biases.dtype_raw() == tuple.biases.dtype_raw() {
+            biases
+        } else {
+            biases.as_dtype(tuple.biases.dtype_raw())
+        };
         tuple.packed = tuple
             .packed
             .slice_set(&packed, &start, &stop(packed.dim(3)));
@@ -238,30 +247,49 @@ impl AffineLayer {
                 self.group_size
             )));
         }
-        if keys.ndim() != 4 || values.ndim() != 4 || keys.dim(2) != values.dim(2) {
+        if keys.ndim() != 4
+            || values.ndim() != 4
+            || keys.dim(0) != values.dim(0)
+            || keys.dim(1) != values.dim(1)
+            || keys.dim(2) != values.dim(2)
+        {
             return Err(Exception::custom(format!(
-                "quantized KV cache: expected [B, heads, seq, dim] keys {:?} and values {:?} of equal length",
+                "quantized KV cache: expected matching [B, heads, seq, dim] keys {:?} and values {:?}",
                 keys.shape(),
                 values.shape()
             )));
         }
         for (what, dim) in [("key", keys.dim(3)), ("value", values.dim(3))] {
-            if dim as usize % self.group_size != 0 {
+            if dim <= 0 || dim as usize % self.group_size != 0 {
                 return Err(Exception::custom(format!(
-                    "quantized KV cache: the {what} head dimension {dim} is not a multiple of the group size {}",
+                    "quantized KV cache: the {what} head dimension {dim} is not a positive multiple of the group size {}",
                     self.group_size
                 )));
             }
         }
-        if let Some(held) = &self.keys.tuple
-            && (held.packed.dim(0), held.packed.dim(1)) != (keys.dim(0), keys.dim(1))
-        {
-            return Err(Exception::custom(format!(
-                "quantized KV cache holds [{}, {}, *, *]; cannot append {:?}",
-                held.packed.dim(0),
-                held.packed.dim(1),
-                keys.shape()
-            )));
+        if let Some(held) = &self.keys.tuple {
+            let expected_k_words = packed_words(keys.dim(3) as usize, self.keys.bits) as i32;
+            if (held.packed.dim(0), held.packed.dim(1), held.packed.dim(3))
+                != (keys.dim(0), keys.dim(1), expected_k_words)
+            {
+                return Err(Exception::custom(format!(
+                    "quantized KV cache holds [{}, {}, *, {}w]; cannot append keys {:?}",
+                    held.packed.dim(0),
+                    held.packed.dim(1),
+                    held.packed.dim(3),
+                    keys.shape()
+                )));
+            }
+        }
+        if let Some(held) = &self.values.tuple {
+            let expected_v_words = packed_words(values.dim(3) as usize, self.values.bits) as i32;
+            if held.packed.dim(3) != expected_v_words {
+                return Err(Exception::custom(format!(
+                    "quantized KV cache holds value width {}w; cannot append values {:?}",
+                    held.packed.dim(3),
+                    values.shape()
+                )));
+            }
         }
         Ok(())
     }
@@ -320,7 +348,12 @@ impl AffineLayer {
         window: Option<usize>,
     ) -> Result<Array, Exception> {
         self.check(keys, values)?;
-        if queries.dim(0) != keys.dim(0) || queries.dim(1) % keys.dim(1) != 0 {
+        if queries.ndim() != 4
+            || keys.dim(1) == 0
+            || queries.dim(0) != keys.dim(0)
+            || queries.dim(1) % keys.dim(1) != 0
+            || queries.dim(3) != keys.dim(3)
+        {
             return Err(Exception::custom(format!(
                 "quantized KV cache: queries {:?} do not fit keys {:?}",
                 queries.shape(),

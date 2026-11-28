@@ -127,6 +127,7 @@ fn forward(x: &ArrayView3<'_, f32>, params: &MhcParams, config: &MhcConfig) -> F
 ///
 /// If `x` or `params` do not match `config`.
 pub fn compute_mappings(x: &Array3<f32>, params: &MhcParams, config: &MhcConfig) -> MhcMappings {
+    expect_ok(config.validate().map_err(MhcError::from));
     expect_ok(check_stream_shape(&x.view(), config));
     expect_ok(params.validate(config));
     let f = forward(&x.view(), params, config);
@@ -348,6 +349,7 @@ pub fn compute_mappings_backward(
     grad_h_post: &Array2<f32>,
     grad_h_res: &Array3<f32>,
 ) -> (Array3<f32>, MhcGradients) {
+    expect_ok(config.validate().map_err(MhcError::from));
     expect_ok(check_stream_shape(&x.view(), config));
     expect_ok(params.validate(config));
     let batch = x.shape()[0];

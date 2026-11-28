@@ -53,6 +53,8 @@
 //! since diverged do not share storage, and each entry is counted at the
 //! bytes its own arrays hold.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
+
 use pmetal_runtime::compat::Exception;
 
 use crate::kv_cache::{KVCache, KVCacheConfig, MambaCache};
@@ -69,6 +71,174 @@ struct Entry {
     bytes: usize,
 }
 
+/// Compressed edge in the radix tree. Invariant: `!tokens.is_empty()`.
+#[derive(Debug)]
+struct RadixEdge {
+    tokens: Vec<u32>,
+    child: RadixNode,
+}
+
+/// Node in the compressed radix tree (Patricia trie) indexing cached prefixes
+/// by their token sequences.
+///
+/// Lookup walks the incoming prompt down the tree in `O(L)` time (where `L` is
+/// the matched prefix length), independent of the total number of cached
+/// prefixes. Each node tracks `stateless_count` — the number of non-stateful
+/// entries stored at or below it — so rollback-eligible branches are identified
+/// in `O(1)` without scanning unrelated subtrees.
+#[derive(Debug, Default)]
+struct RadixNode {
+    edges: HashMap<u32, RadixEdge>,
+    /// Entry whose token sequence ends at this exact node, if any.
+    entry: Option<u64>,
+    /// Count of non-stateful (`state.is_none()`) entries at or beneath this node.
+    stateless_count: usize,
+}
+
+impl RadixNode {
+    fn get(&self, mut tokens: &[u32]) -> Option<u64> {
+        let mut node = self;
+        while let Some(&first) = tokens.first() {
+            let edge = node.edges.get(&first)?;
+            if tokens.len() < edge.tokens.len() || !tokens.starts_with(&edge.tokens) {
+                return None;
+            }
+            tokens = &tokens[edge.tokens.len()..];
+            node = &edge.child;
+        }
+        node.entry
+    }
+
+    fn insert(&mut self, tokens: &[u32], id: u64, is_stateless: bool) {
+        if is_stateless {
+            self.stateless_count += 1;
+        }
+        let Some(&first) = tokens.first() else {
+            self.entry = Some(id);
+            return;
+        };
+        let Some(mut edge) = self.edges.remove(&first) else {
+            let mut leaf = RadixNode {
+                edges: HashMap::new(),
+                entry: Some(id),
+                stateless_count: usize::from(is_stateless),
+            };
+            let _ = &mut leaf;
+            self.edges.insert(
+                first,
+                RadixEdge {
+                    tokens: tokens.to_vec(),
+                    child: leaf,
+                },
+            );
+            return;
+        };
+
+        let shared = common_prefix(&edge.tokens, tokens);
+        if shared == edge.tokens.len() {
+            edge.child.insert(&tokens[shared..], id, is_stateless);
+            self.edges.insert(first, edge);
+            return;
+        }
+
+        // Split `edge` at `shared`.
+        let old_tail = edge.tokens.split_off(shared);
+        let old_first = old_tail[0];
+        let old_stateless = edge.child.stateless_count;
+        let old_child = edge.child;
+
+        let mut mid = RadixNode {
+            edges: HashMap::new(),
+            entry: None,
+            stateless_count: old_stateless + usize::from(is_stateless),
+        };
+        mid.edges.insert(
+            old_first,
+            RadixEdge {
+                tokens: old_tail,
+                child: old_child,
+            },
+        );
+        if shared == tokens.len() {
+            mid.entry = Some(id);
+        } else {
+            let new_tail = tokens[shared..].to_vec();
+            let new_first = new_tail[0];
+            mid.edges.insert(
+                new_first,
+                RadixEdge {
+                    tokens: new_tail,
+                    child: RadixNode {
+                        edges: HashMap::new(),
+                        entry: Some(id),
+                        stateless_count: usize::from(is_stateless),
+                    },
+                },
+            );
+        }
+        self.edges.insert(
+            first,
+            RadixEdge {
+                tokens: edge.tokens,
+                child: mid,
+            },
+        );
+    }
+
+    fn remove(&mut self, tokens: &[u32], is_stateless: bool) -> bool {
+        let Some(&first) = tokens.first() else {
+            if self.entry.take().is_some() {
+                if is_stateless {
+                    self.stateless_count = self.stateless_count.saturating_sub(1);
+                }
+                return true;
+            }
+            return false;
+        };
+        let Some(mut edge) = self.edges.remove(&first) else {
+            return false;
+        };
+        if tokens.len() < edge.tokens.len() || !tokens.starts_with(&edge.tokens) {
+            self.edges.insert(first, edge);
+            return false;
+        }
+        let removed = edge
+            .child
+            .remove(&tokens[edge.tokens.len()..], is_stateless);
+        if removed && is_stateless {
+            self.stateless_count = self.stateless_count.saturating_sub(1);
+        }
+
+        // Prune empty nodes and re-compress single-child internal nodes.
+        if edge.child.entry.is_none() && edge.child.edges.is_empty() {
+            return removed;
+        }
+        if edge.child.entry.is_none() && edge.child.edges.len() == 1 {
+            let (_, grand) = edge.child.edges.drain().next().expect("len == 1");
+            edge.tokens.extend_from_slice(&grand.tokens);
+            edge.child = grand.child;
+        }
+        self.edges.insert(first, edge);
+        removed
+    }
+
+    fn collect_stateless_ids(&self, entries: &HashMap<u64, Entry>, out: &mut Vec<u64>) {
+        if self.stateless_count == 0 {
+            return;
+        }
+        if let Some(id) = self.entry
+            && entries.get(&id).is_some_and(|e| e.state.is_none())
+        {
+            out.push(id);
+        }
+        for edge in self.edges.values() {
+            if edge.child.stateless_count > 0 {
+                edge.child.collect_stateless_ids(entries, out);
+            }
+        }
+    }
+}
+
 /// The result of a prefix-cache lookup.
 #[derive(Debug)]
 pub struct PrefixHit {
@@ -82,12 +252,16 @@ pub struct PrefixHit {
     pub restored_state: Option<MambaCache>,
 }
 
-/// Bounded prefix cache; see the module docs.
+/// Bounded radix-tree prefix cache; see the module docs.
 ///
 /// Not internally synchronised: share it behind a `Mutex`.
 #[derive(Debug)]
 pub struct PrefixCache {
-    entries: Vec<Entry>,
+    entries: HashMap<u64, Entry>,
+    radix: RadixNode,
+    /// `(last_used, entry_id)` ordered oldest-first for `O(log N)` LRU eviction.
+    lru: BTreeSet<(u64, u64)>,
+    next_id: u64,
     max_entries: usize,
     max_bytes: usize,
     current_bytes: usize,
@@ -115,7 +289,10 @@ impl PrefixCache {
     /// when `max_bytes` is non-zero, at most that many bytes.
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            entries: Vec::new(),
+            entries: HashMap::new(),
+            radix: RadixNode::default(),
+            lru: BTreeSet::new(),
+            next_id: 1,
             max_entries,
             max_bytes,
             current_bytes: 0,
@@ -128,6 +305,53 @@ impl PrefixCache {
     fn tick(&mut self) -> u64 {
         self.clock = self.clock.saturating_add(1);
         self.clock
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
+    fn remove_entry(&mut self, id: u64) {
+        if let Some(old) = self.entries.remove(&id) {
+            self.lru.remove(&(old.last_used, id));
+            self.current_bytes = self.current_bytes.saturating_sub(old.bytes);
+            self.radix.remove(&old.tokens, old.state.is_none());
+        }
+    }
+
+    fn try_restore_entry(
+        &mut self,
+        id: u64,
+        usable: usize,
+        kv_config: &KVCacheConfig,
+    ) -> Result<Option<PrefixHit>, Exception> {
+        let stored = &self.entries[&id];
+        let mut restored = stored.cache.fork();
+        if restored.config() != kv_config {
+            return Err(Exception::custom(
+                "prefix-cache hit had a mismatched KVCacheConfig",
+            ));
+        }
+        let cut = stored.tokens.len() - usable;
+        if cut > 0 && restored.rollback(cut) != cut {
+            return Ok(None);
+        }
+        let old_ts = stored.last_used;
+        let restored_state = stored.state.clone();
+        self.hits = self.hits.saturating_add(1);
+        let now = self.tick();
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.last_used = now;
+        }
+        self.lru.remove(&(old_ts, id));
+        self.lru.insert((now, id));
+        Ok(Some(PrefixHit {
+            prefix_len: usable,
+            restored_cache: restored,
+            restored_state,
+        }))
     }
 
     /// Find the entry sharing the most leading tokens with `incoming` and
@@ -143,51 +367,120 @@ impl PrefixCache {
         incoming: &[u32],
         kv_config: &KVCacheConfig,
     ) -> Result<Option<PrefixHit>, Exception> {
-        // Candidates by how many tokens they would serve, longest first.
-        let mut candidates: Vec<(usize, usize)> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(i, entry)| {
-                let shared = common_prefix(&entry.tokens, incoming);
-                let usable = if entry.state.is_some() {
-                    // State is not per-token: it serves a request that begins
-                    // with all of the entry and has a token left to run.
-                    if shared == entry.tokens.len() && incoming.len() > shared {
-                        shared
-                    } else {
-                        0
-                    }
-                } else {
-                    shared.min(incoming.len().saturating_sub(1))
-                };
-                (usable > 0).then_some((usable, i))
-            })
-            .collect();
-        candidates.sort_by_key(|&(usable, _)| std::cmp::Reverse(usable));
+        if incoming.len() < 2 || self.entries.is_empty() {
+            self.misses = self.misses.saturating_add(1);
+            return Ok(None);
+        }
 
-        for (usable, idx) in candidates {
-            let stored = &self.entries[idx];
-            let mut restored = stored.cache.fork();
-            if restored.config() != kv_config {
-                return Err(Exception::custom(
-                    "prefix-cache hit had a mismatched KVCacheConfig",
-                ));
+        let max_usable = incoming.len() - 1;
+
+        // Walk down the compressed radix tree in O(L) time, collecting the
+        // matched path and any mid-edge divergence branch.
+        let levels: Vec<(usize, Vec<u64>)> = {
+            let mut path: Vec<(usize, &RadixNode)> = Vec::new();
+            let mut div_branch: Option<(usize, &RadixNode)> = None;
+            let mut depth = 0usize;
+            let mut node = &self.radix;
+
+            loop {
+                path.push((depth, node));
+                if depth >= incoming.len() {
+                    break;
+                }
+                let Some(edge) = node.edges.get(&incoming[depth]) else {
+                    break;
+                };
+                let m = common_prefix(&edge.tokens, &incoming[depth..]);
+                if m < edge.tokens.len() {
+                    let div_usable = (depth + m).min(max_usable);
+                    if div_usable > 0 && edge.child.stateless_count > 0 {
+                        div_branch = Some((div_usable, &edge.child));
+                    }
+                    break;
+                }
+                depth += m;
+                node = &edge.child;
             }
-            let cut = stored.tokens.len() - usable;
-            if cut > 0 && restored.rollback(cut) != cut {
-                // The cache cannot be cut that far back (a window moved
-                // past it): another entry may serve.
-                continue;
+
+            let mut out: Vec<(usize, Vec<u64>)> = Vec::new();
+            let mut seen: HashSet<u64> = HashSet::new();
+
+            if let Some((usable, branch)) = div_branch {
+                let mut ids = Vec::new();
+                branch.collect_stateless_ids(&self.entries, &mut ids);
+                ids.retain(|id| seen.insert(*id));
+                ids.sort_by_key(|id| self.entries[id].tokens.len());
+                if !ids.is_empty() {
+                    out.push((usable, ids));
+                }
             }
-            self.hits = self.hits.saturating_add(1);
-            let now = self.tick();
-            self.entries[idx].last_used = now;
-            return Ok(Some(PrefixHit {
-                prefix_len: usable,
-                restored_cache: restored,
-                restored_state: self.entries[idx].state.clone(),
-            }));
+
+            for &(node_depth, node) in path.iter().rev() {
+                if node_depth == 0 {
+                    break;
+                }
+                let mut level_ids: Vec<(usize, u64)> = Vec::new();
+                if let Some(id) = node.entry
+                    && seen.insert(id)
+                {
+                    let e = &self.entries[&id];
+                    let usable = if e.state.is_some() {
+                        if incoming.len() > node_depth {
+                            node_depth
+                        } else {
+                            0
+                        }
+                    } else {
+                        node_depth.min(max_usable)
+                    };
+                    if usable > 0 {
+                        level_ids.push((usable, id));
+                    }
+                }
+                let stateless_usable = node_depth.min(max_usable);
+                if stateless_usable > 0 && node.stateless_count > 0 {
+                    let mut ids = Vec::new();
+                    node.collect_stateless_ids(&self.entries, &mut ids);
+                    for id in ids {
+                        if seen.insert(id) {
+                            level_ids.push((stateless_usable, id));
+                        }
+                    }
+                }
+                if !level_ids.is_empty() {
+                    // Prefer longer usable prefix, then shorter stored sequence
+                    // (smallest rollback distance, maximizing windowed cache reuse).
+                    level_ids.sort_by_key(|&(u, id)| {
+                        (std::cmp::Reverse(u), self.entries[&id].tokens.len())
+                    });
+                    for (u, id) in level_ids {
+                        if let Some((last_u, last_ids)) = out.last_mut()
+                            && *last_u == u
+                        {
+                            last_ids.push(id);
+                        } else {
+                            out.push((u, vec![id]));
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        // Ensure strict descending order of usable prefix length across all
+        // candidate levels (e.g., if `div_branch` tied with the deepest path node).
+        let mut flat: Vec<(usize, u64)> = Vec::new();
+        for (usable, ids) in levels {
+            for id in ids {
+                flat.push((usable, id));
+            }
+        }
+        flat.sort_by_key(|&(u, id)| (std::cmp::Reverse(u), self.entries[&id].tokens.len()));
+
+        for (usable, id) in flat {
+            if let Some(hit) = self.try_restore_entry(id, usable, kv_config)? {
+                return Ok(Some(hit));
+            }
         }
         self.misses = self.misses.saturating_add(1);
         Ok(None)
@@ -218,11 +511,7 @@ impl PrefixCache {
         }
         // A hybrid model's first layers may keep no KV, so the tokens its
         // attention layers hold are the longest of any layer's.
-        let held = if state.is_some() {
-            cache.seq_len()
-        } else {
-            cache.total_tokens()
-        };
+        let held = cache.total_tokens();
         if held != tokens.len() {
             tracing::debug!(
                 target = "pmetal_cache::prefix_cache",
@@ -233,23 +522,42 @@ impl PrefixCache {
             return;
         }
 
-        if let Some(pos) = self.entries.iter().position(|e| e.tokens == tokens) {
-            let old = self.entries.swap_remove(pos);
-            self.current_bytes = self.current_bytes.saturating_sub(old.bytes);
-        }
-
         let cached = cache.fork();
         let state = state.cloned();
         let bytes = cached.memory_usage() + state.as_ref().map_or(0, MambaCache::memory_usage);
+        // Never insert an entry that alone exceeds the byte budget — doing so
+        // would make `evict_to_budget()` wipe every valid cached prefix and
+        // then evict the new entry too.
+        if self.max_bytes > 0 && bytes > self.max_bytes {
+            tracing::debug!(
+                target = "pmetal_cache::prefix_cache",
+                entry_bytes = bytes,
+                max_bytes = self.max_bytes,
+                "skipping prefix save: entry exceeds cache byte budget"
+            );
+            return;
+        }
+
+        if let Some(old_id) = self.radix.get(tokens) {
+            self.remove_entry(old_id);
+        }
+
+        let id = self.alloc_id();
         let last_used = self.tick();
+        let is_stateless = state.is_none();
         self.current_bytes = self.current_bytes.saturating_add(bytes);
-        self.entries.push(Entry {
-            tokens: tokens.to_vec(),
-            cache: cached,
-            state,
-            last_used,
-            bytes,
-        });
+        self.entries.insert(
+            id,
+            Entry {
+                tokens: tokens.to_vec(),
+                cache: cached,
+                state,
+                last_used,
+                bytes,
+            },
+        );
+        self.lru.insert((last_used, id));
+        self.radix.insert(tokens, id, is_stateless);
         self.evict_to_budget();
     }
 
@@ -257,22 +565,18 @@ impl PrefixCache {
         while self.entries.len() > self.max_entries
             || (self.max_bytes > 0 && self.current_bytes > self.max_bytes)
         {
-            let Some((oldest, _)) = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, entry)| entry.last_used)
-            else {
+            let Some(&(_, oldest_id)) = self.lru.first() else {
                 break;
             };
-            let removed = self.entries.swap_remove(oldest);
-            self.current_bytes = self.current_bytes.saturating_sub(removed.bytes);
+            self.remove_entry(oldest_id);
         }
     }
 
     /// Drop every entry (a model swap, say).
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.radix = RadixNode::default();
+        self.lru.clear();
         self.current_bytes = 0;
     }
 
@@ -608,25 +912,111 @@ mod tests {
             config: TurboQuantConfig::uniform(4, 3).with_recent_window(None),
         });
         let mut cache = KVCache::new(cfg.clone());
-        let k = Array::zeros_f32(&[1, 4, 8, 64]);
+        // 24 tokens exceeds sink_tokens (4) + FRAME_MIN_TOKENS (16) so the
+        // KeyFrame calibrates and cold compression activates.
+        let k = Array::zeros_f32(&[1, 4, 24, 64]);
         cache.update_and_fetch(0, &k, &k).unwrap();
         cache.update_and_fetch(1, &k, &k).unwrap();
         assert!(cache.turboquant_compression_active());
 
         let mut pc = PrefixCache::new(8, 0);
-        pc.insert(&[1, 2, 3, 4, 5, 6, 7, 8], &cache);
-        let hit = pc
-            .find_longest_prefix(&[1, 2, 3, 4, 5, 6, 7, 8, 9], &cfg)
-            .unwrap()
-            .expect("hit");
-        assert_eq!(hit.prefix_len, 8);
+        let prompt: Vec<u32> = (1..=24).collect();
+        let mut query = prompt.clone();
+        query.push(25);
+        pc.insert(&prompt, &cache);
+        let hit = pc.find_longest_prefix(&query, &cfg).unwrap().expect("hit");
+        assert_eq!(hit.prefix_len, 24);
         assert!(hit.restored_cache.turboquant_compression_active());
         // A shorter shared prefix cuts the compressed history.
+        let mut short_query: Vec<u32> = (1..=10).collect();
+        short_query.extend([0, 0]);
         let hit = pc
-            .find_longest_prefix(&[1, 2, 3, 4, 5, 0, 0], &cfg)
+            .find_longest_prefix(&short_query, &cfg)
             .unwrap()
             .expect("hit");
+        assert_eq!(hit.prefix_len, 10);
+        assert_eq!(hit.restored_cache.total_tokens(), 10);
+    }
+
+    #[test]
+    fn oversized_entry_does_not_wipe_existing_cache() {
+        let big_cfg = KVCacheConfig::new(2, 1024, 4, 64);
+        let make = |n: usize| {
+            let mut c = KVCache::new(big_cfg.clone());
+            let k = Array::zeros_f32(&[1, 4, n as i32, 64]);
+            c.update_and_fetch(0, &k, &k).unwrap();
+            c.update_and_fetch(1, &k, &k).unwrap();
+            c
+        };
+        let small = make(2); // allocates 1 chunk (256 tokens)
+        let big = make(600); // allocates 3 chunks (768 tokens)
+        let small_bytes = small.memory_usage();
+        let big_bytes = big.memory_usage();
+        assert!(big_bytes > small_bytes * 2);
+
+        let mut pc = PrefixCache::new(8, small_bytes * 2);
+        pc.insert(&[1, 2], &small);
+        assert_eq!(pc.len(), 1);
+
+        // Inserting an entry larger than max_bytes must be skipped, leaving the
+        // existing cached prefix intact.
+        let big_tokens: Vec<u32> = (10..610).collect();
+        pc.insert(&big_tokens, &big);
+        assert_eq!(pc.len(), 1);
+        assert!(
+            pc.find_longest_prefix(&[1, 2, 3], &big_cfg)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn radix_tree_handles_many_branching_prefixes_and_eviction() {
+        let cfg = config();
+        let mut pc = PrefixCache::new(64, 0);
+
+        // Insert 64 branching prefixes sharing a common system prompt [10, 20, 30, 40]
+        // plus per-group sub-prefixes.
+        let c8 = cache_with_len(8);
+        let c6 = cache_with_len(6);
+        for g in 0..8u32 {
+            for b in 0..8u32 {
+                let tokens = vec![10, 20, 30, 40, 100 + g, 200 + b, 300 + g, 400 + b];
+                pc.insert(&tokens, &c8);
+            }
+        }
+        assert_eq!(pc.len(), 64);
+
+        // Exact extension of one leaf matches all 8 tokens.
+        let hit = pc
+            .find_longest_prefix(&[10, 20, 30, 40, 103, 205, 303, 405, 999], &cfg)
+            .unwrap()
+            .expect("leaf extension hit");
+        assert_eq!(hit.prefix_len, 8);
+
+        // Diverging inside the shared group branch matches 5 tokens (system + group).
+        let hit = pc
+            .find_longest_prefix(&[10, 20, 30, 40, 103, 888, 999], &cfg)
+            .unwrap()
+            .expect("mid-edge divergence hit");
         assert_eq!(hit.prefix_len, 5);
-        assert_eq!(hit.restored_cache.total_tokens(), 5);
+
+        // Diverging right after the system prompt matches 4 tokens.
+        let hit = pc
+            .find_longest_prefix(&[10, 20, 30, 40, 777, 888], &cfg)
+            .unwrap()
+            .expect("system prompt hit");
+        assert_eq!(hit.prefix_len, 4);
+
+        // Inserting a shorter prefix splits an existing compressed edge cleanly.
+        pc.insert(&[10, 20, 30, 40, 103, 205], &c6);
+        assert_eq!(pc.len(), 64); // oldest evicted
+
+        // Evicting down to 0 leaves the radix tree completely empty.
+        pc.set_limits(0, 0);
+        assert!(pc.is_empty());
+        assert_eq!(pc.radix.edges.len(), 0);
+        assert_eq!(pc.radix.stateless_count, 0);
+        assert!(pc.lru.is_empty());
     }
 }

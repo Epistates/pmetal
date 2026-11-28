@@ -29,6 +29,9 @@ pub struct KVCache {
     turboquant_layers: Option<Vec<TurboLayer>>,
     /// Total number of tokens processed.
     total_tokens: usize,
+    /// First layer index that received tokens (layer 0 on dense models; the
+    /// first attention layer on hybrid GDN/Mamba models where layer 0 has no KV).
+    token_count_layer: Option<usize>,
 }
 
 impl KVCache {
@@ -76,6 +79,7 @@ impl KVCache {
             quantized_layers,
             turboquant_layers,
             total_tokens: 0,
+            token_count_layer: None,
         }
     }
 
@@ -148,9 +152,9 @@ impl KVCache {
     /// at most the window of a sliding or rotating mode.
     pub fn seq_len(&self) -> usize {
         if let Some(ref q_layers) = self.quantized_layers {
-            q_layers.first().map(|c| c.len()).unwrap_or(0)
+            q_layers.iter().map(|c| c.len()).max().unwrap_or(0)
         } else if let Some(ref tq_layers) = self.turboquant_layers {
-            tq_layers.first().map(|c| c.len()).unwrap_or(0)
+            tq_layers.iter().map(|c| c.len()).max().unwrap_or(0)
         } else {
             self.layer_caches
                 .iter()
@@ -193,6 +197,7 @@ impl KVCache {
             }
         }
         self.total_tokens = 0;
+        self.token_count_layer = None;
     }
 
     /// Roll back (discard) the last `n` tokens from every layer in the cache
@@ -213,19 +218,36 @@ impl KVCache {
     /// TurboQuant variants physically reclaim storage via sliced
     /// re-assignment.
     pub fn rollback(&mut self, n: usize) -> usize {
-        let mut trimmed = n.min(self.seq_len());
-        if trimmed == 0 {
+        if n == 0 {
             return 0;
         }
-        if let Some(ref mut q_layers) = self.quantized_layers {
+        let current_seq = self.seq_len();
+        let trimmed = if let Some(ref mut q_layers) = self.quantized_layers {
+            let trimmed = n.min(current_seq);
+            if trimmed == 0 {
+                return 0;
+            }
             for cache in q_layers {
                 cache.rollback(trimmed);
             }
+            trimmed
         } else if let Some(ref mut tq_layers) = self.turboquant_layers {
+            let trimmed = n.min(current_seq);
+            if trimmed == 0 {
+                return 0;
+            }
             for cache in tq_layers {
                 cache.truncate(trimmed);
             }
+            trimmed
         } else {
+            // Un-compacted windowed layers can roll back up to `max_rollback`
+            // (`self.seen`), which may exceed `window.size()` (`self.seq_len()`).
+            let mut trimmed = if self.window.is_some() {
+                n.min(self.total_tokens)
+            } else {
+                n.min(current_seq)
+            };
             if let Some(window) = self.window {
                 // Every layer must give back the same count.
                 trimmed = self
@@ -235,9 +257,16 @@ impl KVCache {
                     .map(|layer| layer.max_rollback(Some(window)))
                     .fold(trimmed, usize::min);
             }
+            if trimmed == 0 {
+                return 0;
+            }
             for layer in &mut self.layer_caches {
                 layer.rollback(trimmed, self.window);
             }
+            trimmed
+        };
+        if trimmed == 0 {
+            return 0;
         }
         self.total_tokens = self.total_tokens.saturating_sub(trimmed);
         trimmed
@@ -276,18 +305,50 @@ impl KVCache {
             )));
         }
 
+        if new_keys.ndim() != 4 || new_values.ndim() != 4 {
+            return Err(Exception::custom(format!(
+                "KV cache expects 4D [B, heads, seq, head_dim] tensors, got keys {:?} and values {:?}",
+                new_keys.shape(),
+                new_values.shape()
+            )));
+        }
+        let new_len = new_keys.dim(2) as usize;
+        let is_count_layer = match self.token_count_layer {
+            Some(idx) => idx == layer_idx,
+            None => {
+                self.token_count_layer = Some(layer_idx);
+                true
+            }
+        };
+
         // Quantized path: delegate to the per-layer affine cache
         if let Some(ref mut q_layers) = self.quantized_layers {
-            if layer_idx == 0 {
-                self.total_tokens += new_keys.dim(2) as usize;
+            let projected = q_layers[layer_idx].len() + new_len;
+            if projected > self.config.max_seq_len {
+                return Err(Exception::custom(format!(
+                    "KV cache overflow: {projected} tokens exceed max_seq_len {}",
+                    self.config.max_seq_len
+                )));
             }
-            return q_layers[layer_idx].update(new_keys, new_values);
+            let fetched = q_layers[layer_idx].update(new_keys, new_values)?;
+            if is_count_layer {
+                self.total_tokens += new_len;
+            }
+            return Ok(fetched);
         }
         if let Some(ref mut tq_layers) = self.turboquant_layers {
-            if layer_idx == 0 {
-                self.total_tokens += new_keys.dim(2) as usize;
+            let projected = tq_layers[layer_idx].len() + new_len;
+            if projected > self.config.max_seq_len {
+                return Err(Exception::custom(format!(
+                    "KV cache overflow: {projected} tokens exceed max_seq_len {}",
+                    self.config.max_seq_len
+                )));
             }
-            return tq_layers[layer_idx].update(new_keys, new_values);
+            let fetched = tq_layers[layer_idx].update(new_keys, new_values)?;
+            if is_count_layer {
+                self.total_tokens += new_len;
+            }
+            return Ok(fetched);
         }
 
         let fetched = self.layer_caches[layer_idx].update(
@@ -296,8 +357,8 @@ impl KVCache {
             self.window,
             self.config.max_seq_len,
         )?;
-        if layer_idx == 0 {
-            self.total_tokens += new_keys.dim(2) as usize;
+        if is_count_layer {
+            self.total_tokens += new_len;
         }
         Ok(fetched)
     }
@@ -345,16 +406,24 @@ impl KVCache {
             && queries.dim(2) == 1
             && new_keys.ndim() == 4
             && new_keys.dim(2) == 1
+            && new_values.ndim() == 4
             && new_values.dim(2) == 1;
         let window = match attn_config.mask_type {
             AttentionMaskType::None | AttentionMaskType::Causal => None,
             AttentionMaskType::SlidingWindow(w) => Some(w.max(1) as usize),
         };
-        if !single_token || attn_config.logit_softcapping.is_some() {
+        if !single_token || attn_config.logit_softcapping.is_some() || new_keys.dim(1) == 0 {
             return Ok(None);
         }
 
         let output = if let Some(q_layers) = self.quantized_layers.as_mut() {
+            if q_layers[layer_idx].len() + 1 > self.config.max_seq_len {
+                return Err(Exception::custom(format!(
+                    "KV cache overflow: {} tokens exceed max_seq_len {}",
+                    q_layers[layer_idx].len() + 1,
+                    self.config.max_seq_len
+                )));
+            }
             q_layers[layer_idx].attend(queries, new_keys, new_values, attn_config.scale, window)?
         } else if let Some(tq_layers) = self.turboquant_layers.as_mut() {
             let layer = &mut tq_layers[layer_idx];
@@ -363,11 +432,25 @@ impl KVCache {
             if !layer.attends_packed() || queries.dim(1) % new_keys.dim(1) != 0 {
                 return Ok(None);
             }
+            if layer.len() + 1 > self.config.max_seq_len {
+                return Err(Exception::custom(format!(
+                    "KV cache overflow: {} tokens exceed max_seq_len {}",
+                    layer.len() + 1,
+                    self.config.max_seq_len
+                )));
+            }
             layer.attend(queries, new_keys, new_values, attn_config.scale, window)?
         } else {
             return Ok(None);
         };
-        if layer_idx == 0 {
+        let is_count_layer = match self.token_count_layer {
+            Some(idx) => idx == layer_idx,
+            None => {
+                self.token_count_layer = Some(layer_idx);
+                true
+            }
+        };
+        if is_count_layer {
             self.total_tokens += 1;
         }
         Ok(Some(output))

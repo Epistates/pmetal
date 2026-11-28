@@ -109,7 +109,11 @@ impl LogitCache {
             let file = File::open(&metadata_path)?;
             serde_json::from_reader(file)?
         } else {
-            CacheMetadata::default()
+            CacheMetadata {
+                compression: compression_name(&compression).to_string(),
+                top_k,
+                ..CacheMetadata::default()
+            }
         };
 
         Ok(Self {
@@ -296,12 +300,23 @@ impl LogitCache {
         self.sequence_path(sequence_id).exists()
     }
 
-    /// Save metadata.
+    /// Save metadata atomically via a temporary file and rename.
     pub fn save_metadata(&self) -> Result<()> {
         let metadata_path = self.cache_dir.join("metadata.json");
-        let file = File::create(&metadata_path)?;
-        serde_json::to_writer_pretty(file, &self.metadata)?;
-        Ok(())
+        let tmp_path = self
+            .cache_dir
+            .join(format!("metadata.{}.json.tmp", std::process::id()));
+        let write_result = (|| -> Result<()> {
+            let mut file = File::create(&tmp_path)?;
+            serde_json::to_writer_pretty(&mut file, &self.metadata)?;
+            file.sync_all()?;
+            std::fs::rename(&tmp_path, &metadata_path)?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        write_result
     }
 
     /// Update metadata.
@@ -687,8 +702,18 @@ fn token_layout(shape: &[i32]) -> Result<(usize, usize)> {
             "logit tensor shape {shape:?} has an empty axis"
         )));
     }
-    let num_tokens = leading.iter().map(|&d| d as usize).product::<usize>();
+    let num_tokens = leading
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d as usize))
+        .ok_or_else(|| {
+            DistillError::LogitCache(format!("logit tensor shape {shape:?} overflows usize"))
+        })?;
     Ok((num_tokens, last as usize))
+}
+
+fn checked_mul(a: usize, b: usize, what: &str) -> Result<usize> {
+    a.checked_mul(b)
+        .ok_or_else(|| DistillError::LogitCache(format!("{what} size overflow ({a} * {b})")))
 }
 
 impl CompressedLogits {
@@ -697,13 +722,27 @@ impl CompressedLogits {
     /// Returns an error with a descriptive message if any invariant is violated.
     pub fn validate(&self) -> Result<()> {
         match self {
+            CompressedLogits::Full { data, shape } => {
+                let (num_tokens, vocab) = token_layout(shape)?;
+                let expected = checked_mul(num_tokens, vocab, "Full")?;
+                if data.len() != expected {
+                    return Err(DistillError::LogitCache(format!(
+                        "Full logits length mismatch: expected {expected} ({num_tokens} * {vocab}), got {}",
+                        data.len()
+                    )));
+                }
+                Ok(())
+            }
             CompressedLogits::TopK {
                 values,
                 indices,
                 num_tokens,
                 k,
             } => {
-                let expected = num_tokens * k;
+                if *k == 0 {
+                    return Err(DistillError::LogitCache("TopK k must be > 0".to_string()));
+                }
+                let expected = checked_mul(*num_tokens, *k, "TopK")?;
                 if values.len() != expected {
                     return Err(DistillError::LogitCache(format!(
                         "TopK values length mismatch: expected {} (num_tokens={} * k={}), got {}",
@@ -730,14 +769,24 @@ impl CompressedLogits {
                 k,
                 shape,
             } => {
-                let (num_tokens, _) = token_layout(shape)?;
-                let expected = num_tokens * k;
+                let (num_tokens, vocab) = token_layout(shape)?;
+                if *k == 0 || *k > vocab {
+                    return Err(DistillError::LogitCache(format!(
+                        "TopKSparse k={k} out of range 1..={vocab}"
+                    )));
+                }
+                let expected = checked_mul(num_tokens, *k, "TopKSparse")?;
                 if values.len() != expected || indices.len() != expected {
                     return Err(DistillError::LogitCache(format!(
                         "TopKSparse payload mismatch: expected {expected} values and indices \
                          (num_tokens={num_tokens} * k={k}), got {} and {}",
                         values.len(),
                         indices.len(),
+                    )));
+                }
+                if indices.iter().any(|&i| i < 0 || i as usize >= vocab) {
+                    return Err(DistillError::LogitCache(format!(
+                        "TopKSparse indices outside vocabulary 0..{vocab}"
                     )));
                 }
                 Ok(())
@@ -748,7 +797,7 @@ impl CompressedLogits {
                 shape,
             } => {
                 let (num_tokens, token_size) = token_layout(shape)?;
-                let expected_quant = num_tokens * token_size;
+                let expected_quant = checked_mul(num_tokens, token_size, "Int8PerToken")?;
                 if quant.len() != expected_quant {
                     return Err(DistillError::LogitCache(format!(
                         "Int8PerToken quant length mismatch: expected {} (num_tokens={} * token_size={}), got {}",
@@ -758,7 +807,7 @@ impl CompressedLogits {
                         quant.len(),
                     )));
                 }
-                let expected_meta = num_tokens * 2;
+                let expected_meta = checked_mul(num_tokens, 2, "Int8PerToken meta")?;
                 if per_token_meta.len() != expected_meta {
                     return Err(DistillError::LogitCache(format!(
                         "Int8PerToken per_token_meta length mismatch: expected {} (2*num_tokens={}), got {}",
@@ -769,15 +818,51 @@ impl CompressedLogits {
                 }
                 Ok(())
             }
+            CompressedLogits::Int8 {
+                data, scale, shape, ..
+            } => {
+                let (num_tokens, token_size) = token_layout(shape)?;
+                let expected_quant = checked_mul(num_tokens, token_size, "Int8")?;
+                if scale.is_nan() {
+                    let meta_bytes = checked_mul(num_tokens, 8, "Int8 meta")?;
+                    let expected_total =
+                        expected_quant.checked_add(meta_bytes).ok_or_else(|| {
+                            DistillError::LogitCache("Int8 payload size overflow".to_string())
+                        })?;
+                    if data.len() != expected_total {
+                        return Err(DistillError::LogitCache(format!(
+                            "Int8 per-token payload length mismatch: expected {expected_total}, got {}",
+                            data.len()
+                        )));
+                    }
+                } else if data.len() != expected_quant {
+                    return Err(DistillError::LogitCache(format!(
+                        "Int8 payload length mismatch: expected {expected_quant}, got {}",
+                        data.len()
+                    )));
+                }
+                Ok(())
+            }
             CompressedLogits::Sampled {
                 probs,
                 indices,
                 slots,
+                temperature,
                 shape,
                 ..
             } => {
                 let (num_tokens, vocab) = token_layout(shape)?;
-                let expected = num_tokens * slots;
+                if *slots == 0 {
+                    return Err(DistillError::LogitCache(
+                        "Sampled slots must be > 0".to_string(),
+                    ));
+                }
+                if !temperature.is_finite() || *temperature <= 0.0 {
+                    return Err(DistillError::LogitCache(format!(
+                        "Sampled temperature must be finite and > 0, got {temperature}"
+                    )));
+                }
+                let expected = checked_mul(num_tokens, *slots, "Sampled")?;
                 if probs.len() != expected || indices.len() != expected {
                     return Err(DistillError::LogitCache(format!(
                         "Sampled payload mismatch: expected {expected} frequencies and ids \
@@ -785,6 +870,11 @@ impl CompressedLogits {
                         probs.len(),
                         indices.len(),
                     )));
+                }
+                if probs.iter().any(|&p| !p.is_finite() || p < 0.0) {
+                    return Err(DistillError::LogitCache(
+                        "Sampled probabilities must be finite and non-negative".to_string(),
+                    ));
                 }
                 if indices.iter().any(|&i| i < 0 || i as usize >= vocab) {
                     return Err(DistillError::LogitCache(format!(
@@ -799,24 +889,35 @@ impl CompressedLogits {
                 shape,
             } => {
                 let (num_tokens, token_size) = token_layout(shape)?;
-                let expected_packed = (num_tokens * token_size).div_ceil(2);
+                let total_elems = checked_mul(num_tokens, token_size, "Int4PerToken")?;
+                let expected_packed = total_elems.div_ceil(2);
                 if packed.len() != expected_packed {
                     return Err(DistillError::LogitCache(format!(
                         "Int4PerToken packed length mismatch: expected {expected_packed}, got {}",
                         packed.len(),
                     )));
                 }
-                if per_token_meta.len() != num_tokens * 2 {
+                let expected_meta = checked_mul(num_tokens, 2, "Int4PerToken meta")?;
+                if per_token_meta.len() != expected_meta {
                     return Err(DistillError::LogitCache(format!(
-                        "Int4PerToken per_token_meta length mismatch: expected {}, got {}",
-                        num_tokens * 2,
+                        "Int4PerToken per_token_meta length mismatch: expected {expected_meta}, got {}",
                         per_token_meta.len(),
                     )));
                 }
                 Ok(())
             }
-            // Full, Int8, Int4 shapes are checked during decompress; no extra validation needed.
-            _ => Ok(()),
+            CompressedLogits::Int4 { data, shape, .. } => {
+                let (num_tokens, token_size) = token_layout(shape)?;
+                let total_elems = checked_mul(num_tokens, token_size, "Int4")?;
+                let expected = total_elems.div_ceil(2);
+                if data.len() != expected {
+                    return Err(DistillError::LogitCache(format!(
+                        "Int4 payload length mismatch: expected {expected}, got {}",
+                        data.len()
+                    )));
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -853,11 +954,24 @@ fn host_logits(logits: &Array, require_finite: bool) -> Result<(Vec<f32>, Vec<i3
 /// with `levels` codes `0..=levels`. A constant row gets scale 1 and all-zero
 /// codes, so it decodes to itself.
 fn quantize_row(row: &[f32], levels: f32, mut emit: impl FnMut(u8)) -> (f32, f32) {
-    let min = row.iter().cloned().fold(f32::INFINITY, f32::min);
-    let max = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let scale = if max > min { (max - min) / levels } else { 1.0 };
+    let min = row.iter().copied().fold(f32::INFINITY, f32::min);
+    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let levels_f64 = f64::from(levels);
+    let scale_f64 = if max > min {
+        (f64::from(max) - f64::from(min)) / levels_f64
+    } else {
+        1.0
+    };
+    let scale = if scale_f64.is_finite() && scale_f64 > 0.0 {
+        scale_f64 as f32
+    } else {
+        1.0
+    };
     for &v in row {
-        emit((((v - min) / scale).round()).clamp(0.0, levels) as u8);
+        let q = ((f64::from(v) - f64::from(min)) / scale_f64)
+            .round()
+            .clamp(0.0, levels_f64) as u8;
+        emit(q);
     }
     (scale, min)
 }
@@ -1151,24 +1265,35 @@ impl LogitCompressor {
         if scale.is_nan() {
             // Per-token format: parse embedded (scale, zp) pairs from the tail.
             let (num_tokens, token_size) = token_layout(shape)?;
-            let meta_bytes = num_tokens * 2 * 4; // 2 f32s per token
+            let expected_quant = checked_mul(num_tokens, token_size, "Int8")?;
+            let meta_bytes = checked_mul(num_tokens, 8, "Int8 meta")?; // 2 f32s per token
 
-            if data.len() < meta_bytes {
-                return Err(DistillError::LogitCache(
-                    "Int8 compressed data too short to contain per-token metadata".to_string(),
-                ));
+            if data.len() != expected_quant + meta_bytes {
+                return Err(DistillError::LogitCache(format!(
+                    "Int8 per-token payload length mismatch: expected {}, got {}",
+                    expected_quant + meta_bytes,
+                    data.len()
+                )));
             }
 
-            let quant_len = data.len() - meta_bytes;
-            let quant_data = &data[..quant_len];
-            let meta_data = &data[quant_len..];
+            let quant_data = &data[..expected_quant];
+            let meta_data = &data[expected_quant..];
 
-            let mut dequantized = Vec::with_capacity(num_tokens * token_size);
+            let mut dequantized = Vec::with_capacity(expected_quant);
             for t in 0..num_tokens {
                 let meta_off = t * 8;
-                let sc = f32::from_le_bytes(meta_data[meta_off..meta_off + 4].try_into().unwrap());
-                let zp =
-                    f32::from_le_bytes(meta_data[meta_off + 4..meta_off + 8].try_into().unwrap());
+                let sc = f32::from_le_bytes([
+                    meta_data[meta_off],
+                    meta_data[meta_off + 1],
+                    meta_data[meta_off + 2],
+                    meta_data[meta_off + 3],
+                ]);
+                let zp = f32::from_le_bytes([
+                    meta_data[meta_off + 4],
+                    meta_data[meta_off + 5],
+                    meta_data[meta_off + 6],
+                    meta_data[meta_off + 7],
+                ]);
                 for &q in &quant_data[t * token_size..(t + 1) * token_size] {
                     dequantized.push((q as f32) * sc + zp);
                 }
@@ -1176,6 +1301,14 @@ impl LogitCompressor {
 
             Ok(Array::from_f32_slice(&dequantized, shape))
         } else {
+            let (num_tokens, token_size) = token_layout(shape)?;
+            let expected = checked_mul(num_tokens, token_size, "Int8")?;
+            if data.len() != expected {
+                return Err(DistillError::LogitCache(format!(
+                    "Int8 global payload length mismatch: expected {expected}, got {}",
+                    data.len()
+                )));
+            }
             // Legacy global-scale format.
             let dequantized: Vec<f32> = data
                 .iter()
@@ -1236,7 +1369,15 @@ impl LogitCompressor {
         zero_point: f32,
         shape: &[i32],
     ) -> Result<Array> {
-        let num_elements: usize = shape.iter().map(|&s| s as usize).product();
+        let (num_tokens, token_size) = token_layout(shape)?;
+        let num_elements = checked_mul(num_tokens, token_size, "Int4")?;
+        let expected_bytes = num_elements.div_ceil(2);
+        if data.len() != expected_bytes {
+            return Err(DistillError::LogitCache(format!(
+                "Int4 payload length mismatch: expected {expected_bytes}, got {}",
+                data.len()
+            )));
+        }
         let mut dequantized = Vec::with_capacity(num_elements);
 
         for &packed in data {

@@ -113,9 +113,19 @@ impl GkdLoss {
     /// off-policy KD; `λ = 1` is fully on-policy. Defaults to forward KL as
     /// the divergence.
     pub fn new(lambda: f32, sampler_temperature: f32) -> Self {
+        let lambda = if lambda.is_finite() {
+            lambda.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let sampler_temperature = if sampler_temperature.is_finite() {
+            sampler_temperature.max(1e-6)
+        } else {
+            1.0
+        };
         Self {
-            lambda: lambda.clamp(0.0, 1.0),
-            sampler_temperature: sampler_temperature.max(1e-6),
+            lambda,
+            sampler_temperature,
             inner: Box::new(KlDivergenceLoss::new()),
         }
     }

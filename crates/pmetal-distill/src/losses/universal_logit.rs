@@ -115,17 +115,24 @@ impl DistillLoss for UniversalLogitLoss {
 /// (MLX cannot differentiate a gather with respect to its indices), so it is
 /// detached and the gradient reaches `p` through the gathered values.
 fn sort_desc(p: &Array, top_k: Option<usize>) -> Array {
-    let order = p.negative().argsort(-1).stop_gradient();
-    let sorted = p.take_along_axis(&order, -1);
-    match top_k {
-        Some(k) if (k as i32) < sorted.dim(-1) => {
-            let mut stop: Vec<i32> = sorted.shape().to_vec();
-            let last = stop.len() - 1;
-            stop[last] = k as i32;
-            sorted.slice(&vec![0; stop.len()], &stop)
-        }
-        _ => sorted,
+    let vocab = p.dim(-1);
+    if let Some(k) = top_k
+        && (k as i32) < vocab
+    {
+        // O(V + k log k): argpartition top-k unsorted, then sort only the k elements.
+        let k_i32 = k as i32;
+        let neg = p.negative();
+        let part = pmetal_runtime::compat::ops::argpartition_axis(&neg, k_i32, -1).stop_gradient();
+        let mut stop: Vec<i32> = part.shape().to_vec();
+        let last = stop.len() - 1;
+        stop[last] = k_i32;
+        let top_idx = part.slice(&vec![0; stop.len()], &stop);
+        let top_vals = p.take_along_axis(&top_idx, -1);
+        let order = top_vals.negative().argsort(-1).stop_gradient();
+        return top_vals.take_along_axis(&order, -1);
     }
+    let order = p.negative().argsort(-1).stop_gradient();
+    p.take_along_axis(&order, -1)
 }
 
 /// Right-pad a tensor's last axis with zeros to length `n` (no-op when it is

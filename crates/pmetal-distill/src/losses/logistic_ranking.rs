@@ -33,9 +33,9 @@ impl LogisticRankingLoss {
         }
     }
 
-    /// Set the number of top-k teacher tokens for pairwise ranking.
+    /// Set the number of top-k teacher tokens for pairwise ranking (clamped to `>= 1`).
     pub fn with_top_k(mut self, k: i32) -> Self {
-        self.top_k = k;
+        self.top_k = k.max(1);
         self
     }
 }
@@ -55,36 +55,46 @@ impl DistillLoss for LogisticRankingLoss {
         weights: Option<&Array>,
     ) -> Result<Array> {
         let temp = Array::from_f32(temperature);
-        let k = self.top_k;
+        let (teacher_aligned, student_aligned, _) =
+            super::align_vocab_with_k(teacher_logits, student_logits, self.top_k.max(1))?;
 
-        // Teacher probabilities for ranking
-        let teacher_scaled = teacher_logits.divide(&temp);
+        let vocab = teacher_aligned.dim(-1);
+        if vocab <= 1 {
+            return Ok(Array::from_f32(0.0));
+        }
+
+        // Upcast to f32 to preserve precision on bf16/f16 logits.
+        let teacher_scaled = teacher_aligned
+            .as_dtype(Dtype::Float32.as_i32())
+            .divide(&temp);
         let teacher_probs = super::softmax(&teacher_scaled, -1)?;
+        let student_scaled = student_aligned
+            .as_dtype(Dtype::Float32.as_i32())
+            .divide(&temp);
 
-        // Top-k indices
-        let vocab = teacher_logits.dim(-1);
-        let k = k.min((vocab - 1).max(0)); // argpartition requires kth < axis size
-        let neg_teacher = teacher_probs.negative();
-        let partitioned = ops::argpartition_axis(&neg_teacher, k, -1);
-        // Slice first k along the last axis: reshape to 2D, slice, reshape back
-        let part_shape = partitioned.shape().to_vec();
-        let part_ndim = part_shape.len();
-        let part_n: i32 = part_shape[..part_ndim - 1].iter().product();
-        let part_2d = partitioned.reshape(&[part_n, vocab]);
-        let top_k_2d = part_2d.slice(&[0, 0], &[part_n, k]);
-        let mut top_k_shape: Vec<i32> = part_shape[..part_ndim - 1].to_vec();
-        top_k_shape.push(k);
-        let top_k_idx = top_k_2d.reshape(&top_k_shape);
-
-        // Gather teacher probs at top-k
-        let t_gathered = teacher_probs.take_along_axis(&top_k_idx, -1);
-
-        // Student LOGITS (not probs) at same positions — for softplus stability
-        let student_scaled = student_logits.divide(&temp);
-        let s_gathered = student_scaled.take_along_axis(&top_k_idx, -1);
+        // Select top-k teacher tokens (or keep the full vocab when k >= vocab).
+        let k = self.top_k.max(1).min(vocab);
+        let (t_gathered, s_gathered) = if k < vocab {
+            let neg_teacher = teacher_probs.negative();
+            let partitioned = ops::argpartition_axis(&neg_teacher, k, -1).stop_gradient();
+            let part_shape = partitioned.shape().to_vec();
+            let part_ndim = part_shape.len();
+            let part_n: i32 = part_shape[..part_ndim - 1].iter().product();
+            let part_2d = partitioned.reshape(&[part_n, vocab]);
+            let top_k_2d = part_2d.slice(&[0, 0], &[part_n, k]);
+            let mut top_k_shape: Vec<i32> = part_shape[..part_ndim - 1].to_vec();
+            top_k_shape.push(k);
+            let top_k_idx = top_k_2d.reshape(&top_k_shape);
+            (
+                teacher_probs.take_along_axis(&top_k_idx, -1),
+                student_scaled.take_along_axis(&top_k_idx, -1),
+            )
+        } else {
+            (teacher_probs, student_scaled)
+        };
 
         // Flatten to [N, K]
-        let shape = teacher_logits.shape();
+        let shape = teacher_aligned.shape();
         let ndim = shape.len();
         let n: i32 = shape[..ndim - 1].iter().product();
 
@@ -106,14 +116,12 @@ impl DistillLoss for LogisticRankingLoss {
             .greater(&eps_arr)
             .as_dtype(Dtype::Float32.as_i32());
 
-        // Softplus(-diff) = log(1 + exp(-diff))
-        // Numerically stable: softplus(x) = max(x, 0) + log(1 + exp(-|x|))
+        // Softplus(-diff) = log(1 + exp(-diff)) = log_add_exp(0, -diff).
+        // Uses `log_add_exp` so the derivative at tied logits (diff == 0) is
+        // exact (-0.5) rather than biased by `max`/`abs` subgradient ties.
         let neg_diff = student_diff.negative();
-        let abs_diff = ops::abs(&student_diff);
         let zero = Array::from_f32(0.0);
-        // log1p replacement: log(1 + exp(-|diff|)) = abs_diff.negative().exp().add(1.0).log()
-        let softplus = ops::maximum(&neg_diff, &zero)
-            .add(&abs_diff.negative().exp().add(&Array::from_f32(1.0)).log());
+        let softplus = super::log_add_exp(&zero, &neg_diff);
 
         // Masked mean
         let masked = softplus.multiply(&valid_mask);

@@ -70,11 +70,16 @@ impl Default for MiniLlmLoss {
 }
 
 impl MiniLlmLoss {
-    /// A loss with teacher-mixing weight `α` (clamped to `[0, 1]`),
+    /// A loss with teacher-mixing weight `α` (clamped to `[0, 1]`; non-finite defaults to `0.2`),
     /// `ε = 0.2` and length normalization.
     pub fn new(teacher_mix: f32) -> Self {
+        let teacher_mix = if teacher_mix.is_finite() {
+            teacher_mix.clamp(0.0, 1.0)
+        } else {
+            0.2
+        };
         Self {
-            teacher_mix: teacher_mix.clamp(0.0, 1.0),
+            teacher_mix,
             clip_epsilon: 0.2,
             length_normalize: true,
         }
@@ -82,7 +87,11 @@ impl MiniLlmLoss {
 
     /// Set the importance-ratio clip range `[1-ε, 1+ε]`.
     pub fn with_clip_epsilon(mut self, epsilon: f32) -> Self {
-        self.clip_epsilon = epsilon.max(0.0);
+        self.clip_epsilon = if epsilon.is_finite() {
+            epsilon.max(0.0)
+        } else {
+            0.2
+        };
         self
     }
 
@@ -135,6 +144,30 @@ impl MiniLlmLoss {
         tokens: &Array,
         mask: Option<&Array>,
     ) -> Result<MiniLlmOutput> {
+        let t_shape = teacher_logits.shape();
+        let s_shape = student_logits.shape();
+        if t_shape.len() < 2 || t_shape != s_shape {
+            return Err(crate::DistillError::ShapeMismatch {
+                teacher: t_shape.to_vec(),
+                student: s_shape.to_vec(),
+            });
+        }
+        if let Some(b) = behavior_logits
+            && b.shape() != t_shape
+        {
+            return Err(crate::DistillError::ShapeMismatch {
+                teacher: t_shape.to_vec(),
+                student: b.shape().to_vec(),
+            });
+        }
+        let expected_tok_shape = &t_shape[..t_shape.len() - 1];
+        if tokens.shape() != expected_tok_shape {
+            return Err(crate::DistillError::ShapeMismatch {
+                teacher: expected_tok_shape.to_vec(),
+                student: tokens.shape().to_vec(),
+            });
+        }
+
         let f32_ = Dtype::Float32.as_i32();
         let log_p = log_softmax_f32(&teacher_logits.stop_gradient());
         let log_q = log_softmax_f32(student_logits);
@@ -182,7 +215,14 @@ impl MiniLlmLoss {
         } else {
             log_mixture(&log_p_y, &log_q0_y, self.teacher_mix)
         };
-        let rho = log_q_y.subtract(&log_mixed_y).exp();
+        // Clamp log-ratio before exp() so extreme behavior/student divergence
+        // never overflows rho to +inf (which would yield +inf * 0 = NaN on
+        // masked or terminal tokens).
+        let log_ratio = ops::minimum(
+            &ops::maximum(&log_q_y.subtract(&log_mixed_y), &Array::from_f32(-20.0)),
+            &Array::from_f32(20.0),
+        );
+        let rho = log_ratio.exp();
         let lo = Array::from_f32(1.0 - self.clip_epsilon);
         let hi = Array::from_f32(1.0 + self.clip_epsilon);
         let clipped = ops::minimum(&ops::maximum(&rho, &lo), &hi);

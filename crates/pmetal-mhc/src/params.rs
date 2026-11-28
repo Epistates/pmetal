@@ -289,10 +289,14 @@ impl MhcGradients {
         total.sqrt() as f32
     }
 
-    /// Clip gradients by norm.
+    /// Clip gradients by L2 norm. No-op if `max_norm` is non-positive/non-finite
+    /// or the current norm is non-finite (preventing `0 * inf = NaN`).
     pub fn clip_norm(&mut self, max_norm: f32) {
+        if !max_norm.is_finite() || max_norm <= 0.0 {
+            return;
+        }
         let norm = self.norm();
-        if norm > max_norm {
+        if norm.is_finite() && norm > max_norm {
             self.scale(max_norm / norm);
         }
     }

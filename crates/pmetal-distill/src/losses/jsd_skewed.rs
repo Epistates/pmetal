@@ -43,7 +43,11 @@ impl JsdSkewedLoss {
     /// `log(1-β)` finite.
     pub fn new(alpha: f32) -> Self {
         const EPS: f32 = 1e-6;
-        let alpha = alpha.clamp(0.0, 1.0);
+        let alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
         let alpha = if alpha == 0.0 || alpha == 1.0 {
             alpha
         } else {

@@ -95,10 +95,42 @@ pub struct SinkhornResult {
 // Kernels on flat row-major `n × n` slices
 // ---------------------------------------------------------------------------
 
+/// `max` that preserves `NaN` rather than silently discarding it.
+#[inline]
+fn max_or_nan(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        f32::NAN
+    } else {
+        a.max(b)
+    }
+}
+
 /// `out = softmax_rows(z)`, with the row maximum subtracted.
 fn softmax_rows(z: &[f32], n: usize, out: &mut [f32]) {
+    if n == 0 {
+        return;
+    }
     for (zr, or) in z.chunks_exact(n).zip(out.chunks_exact_mut(n)) {
-        let max = zr.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let max = zr.iter().copied().fold(f32::NEG_INFINITY, max_or_nan);
+        if max.is_nan() {
+            or.fill(f32::NAN);
+            continue;
+        }
+        if max == f32::NEG_INFINITY {
+            // Every entry is -inf: uniform distribution on the simplex.
+            or.fill(1.0 / n as f32);
+            continue;
+        }
+        if max == f32::INFINITY {
+            let mut sum = 0.0f32;
+            for (o, &v) in or.iter_mut().zip(zr) {
+                *o = if v == f32::INFINITY { 1.0 } else { 0.0 };
+                sum += *o;
+            }
+            let inv = 1.0 / sum;
+            or.iter_mut().for_each(|o| *o *= inv);
+            continue;
+        }
         let mut sum = 0.0f32;
         for (o, &v) in or.iter_mut().zip(zr) {
             *o = (v - max).exp();
@@ -152,6 +184,9 @@ fn project(
     out: &mut [f32],
     mut trace: Option<(&mut Vec<f32>, &mut Vec<Step>)>,
 ) {
+    if n == 0 {
+        return;
+    }
     softmax_rows(z, n, out);
     if let Some((p, _)) = trace.as_mut() {
         p.clear();
@@ -184,7 +219,11 @@ fn project(
 
 /// Gradient of `project` with respect to `z`, from the trace of its forward run.
 fn project_backward(n: usize, p: &[f32], steps: &[Step], grad_out: &[f32], grad_z: &mut [f32]) {
+    if n == 0 {
+        return;
+    }
     grad_z.copy_from_slice(grad_out);
+    let mut dot = vec![0.0f32; n];
     for s in steps.iter().rev() {
         if s.rows {
             for ((g_row, y_row), &d_i) in grad_z
@@ -192,11 +231,11 @@ fn project_backward(n: usize, p: &[f32], steps: &[Step], grad_out: &[f32], grad_
                 .zip(s.y.chunks_exact(n))
                 .zip(&s.d)
             {
-                let dot: f32 = g_row.iter().zip(y_row).map(|(g, y)| g * y).sum();
-                g_row.iter_mut().for_each(|g| *g = (*g - dot) / d_i);
+                let row_dot: f32 = g_row.iter().zip(y_row).map(|(g, y)| g * y).sum();
+                g_row.iter_mut().for_each(|g| *g = (*g - row_dot) / d_i);
             }
         } else {
-            let mut dot = vec![0.0f32; n];
+            dot.fill(0.0);
             for (g_row, y_row) in grad_z.chunks_exact(n).zip(s.y.chunks_exact(n)) {
                 for ((acc, g), y) in dot.iter_mut().zip(g_row).zip(y_row) {
                     *acc += g * y;
@@ -290,6 +329,9 @@ pub fn sinkhorn_knopp_batch(h_tilde_batch: &Array3<f32>, config: &SinkhornConfig
     let z = h_tilde_batch.as_standard_layout();
     let z = z.as_slice().expect("standard layout is contiguous");
     let mut out = Array3::<f32>::zeros(h_tilde_batch.raw_dim());
+    if n == 0 {
+        return out;
+    }
     let o = out.as_slice_mut().expect("fresh array is contiguous");
     for (zb, ob) in z.chunks_exact(n * n).zip(o.chunks_exact_mut(n * n)) {
         project(zb, n, config, ob, None);
@@ -358,6 +400,9 @@ pub fn sinkhorn_knopp_backward_batch(
         g.as_slice().expect("standard layout is contiguous"),
     );
     let mut out = Array3::<f32>::zeros(h_tilde_batch.raw_dim());
+    if n == 0 {
+        return out;
+    }
     let o = out.as_slice_mut().expect("fresh array is contiguous");
     for ((zb, gb), ob) in z
         .chunks_exact(n * n)
@@ -383,12 +428,12 @@ fn compute_errors(m: &Array2<f32>) -> (f32, f32) {
         .rows()
         .into_iter()
         .map(|r| (r.sum() - 1.0).abs())
-        .fold(0.0f32, f32::max);
+        .fold(0.0f32, max_or_nan);
     let col_error = m
         .columns()
         .into_iter()
         .map(|c| (c.sum() - 1.0).abs())
-        .fold(0.0f32, f32::max);
+        .fold(0.0f32, max_or_nan);
     (row_error, col_error)
 }
 
@@ -421,7 +466,7 @@ pub fn amax_gain_forward(m: &Array2<f32>) -> f32 {
     m.rows()
         .into_iter()
         .map(|r| r.iter().map(|x| x.abs()).sum::<f32>())
-        .fold(0.0f32, f32::max)
+        .fold(0.0f32, max_or_nan)
 }
 
 /// The Amax gain magnitude of the backward gradient: the largest absolute
@@ -430,7 +475,7 @@ pub fn amax_gain_backward(m: &Array2<f32>) -> f32 {
     m.columns()
         .into_iter()
         .map(|c| c.iter().map(|x| x.abs()).sum::<f32>())
-        .fold(0.0f32, f32::max)
+        .fold(0.0f32, max_or_nan)
 }
 
 /// Compose mappings across layers: the ordered product `M_1 M_2 ... M_k`.

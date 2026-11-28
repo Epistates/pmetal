@@ -270,8 +270,8 @@ pub struct AttentionConfig {
 ///
 /// `Mse` and `Kl` compare teacher/student softmaxed attention matrices
 /// (post-softmax probabilities, shape `[batch, heads, q_len, k_len]`).
-/// `AttentionTransfer` implements the Zagoruyko & Komodakis 2017 attention-map
-/// formulation (sum-of-squares across heads → L2-normalised → MSE).
+/// `AttentionTransfer` implements attention-map distillation
+/// (sum across heads → L2-normalised → MSE).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttentionLossType {

@@ -125,7 +125,7 @@ pub enum CacheMode {
     /// Quantized cache - stores K/V in lower precision.
     /// Reduces memory by 2-8x depending on bits.
     Quantized {
-        /// Number of bits for quantization (2, 4, or 8).
+        /// Number of bits for quantization (2, 3, 4, 5, 6, or 8).
         bits: u8,
         /// Group size for quantization (default: 64).
         group_size: usize,
@@ -135,14 +135,14 @@ pub enum CacheMode {
     /// <0.4% PPL diff at q8_0, V tolerates more aggressive quantization).
     /// Recommended: K@q8, V@q4 for best quality/memory tradeoff.
     AsymmetricQuantized {
-        /// Number of bits for key quantization (2, 4, or 8).
+        /// Number of bits for key quantization (2, 3, 4, 5, 6, or 8).
         key_bits: u8,
-        /// Number of bits for value quantization (2, 4, or 8).
+        /// Number of bits for value quantization (2, 3, 4, 5, 6, or 8).
         value_bits: u8,
         /// Group size for quantization (default: 64).
         group_size: usize,
     },
-    /// TurboQuant cache - random rotation + Lloyd-Max + QJL residual keys.
+    /// TurboQuant cache - orthogonal rotation + Lloyd-Max scalar quantization.
     TurboQuant {
         /// TurboQuant K/V configuration.
         config: TurboQuantConfig,
@@ -153,7 +153,7 @@ impl CacheMode {
     /// Human-readable description of the cache mode.
     pub fn describe(&self) -> String {
         match self {
-            CacheMode::Standard => "fp16".to_string(),
+            CacheMode::Standard => "standard".to_string(),
             CacheMode::SlidingWindow { window_size } => format!("sliding-{window_size}"),
             CacheMode::Rotating { max_size, .. } => format!("rotating-{max_size}"),
             CacheMode::Quantized { bits, group_size } => format!("q{bits}_0 (group={group_size})"),
@@ -458,7 +458,8 @@ impl KVCacheConfig {
         // One affine-quantized row of `dim` channels: the packed words, plus
         // a scale and a bias per group in the model's dtype.
         let affine_row = |dim: usize, bits: u8, group_size: usize| {
-            4 * affine::packed_words(dim, bits) + 2 * scalar * dim.div_ceil(group_size)
+            let g = group_size.max(1);
+            4 * affine::packed_words(dim, bits) + 2 * scalar * dim.div_ceil(g)
         };
         let dense_row = (key_dim + value_dim) * scalar;
         let per_head = match self.mode {

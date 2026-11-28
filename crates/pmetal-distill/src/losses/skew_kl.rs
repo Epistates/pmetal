@@ -56,8 +56,13 @@ impl SkewKlLoss {
     fn new(alpha: f32, direction: Direction) -> Self {
         // α = 1 makes SKL compare the teacher with itself and SRKL the student
         // with itself: a loss that is zero for every student.
+        let alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0 - 1e-6)
+        } else {
+            0.1
+        };
         Self {
-            alpha: alpha.clamp(0.0, 1.0 - 1e-6),
+            alpha,
             direction,
             sparse_top_k: SPARSE_TOPK_DEFAULT,
         }

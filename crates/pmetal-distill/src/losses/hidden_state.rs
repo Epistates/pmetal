@@ -77,22 +77,34 @@ impl HiddenStateLoss {
         student_hidden: &Array,
         mask: Option<&Array>,
     ) -> Result<Array> {
+        let t_shape = teacher_hidden.shape();
+        let s_shape = student_hidden.shape();
+        if t_shape.is_empty()
+            || t_shape.len() != s_shape.len()
+            || t_shape[..t_shape.len() - 1] != s_shape[..s_shape.len() - 1]
+        {
+            return Err(crate::DistillError::ShapeMismatch {
+                teacher: t_shape.to_vec(),
+                student: s_shape.to_vec(),
+            });
+        }
         // Apply projection if dimensions don't match
         let student_aligned = if let Some(proj) = &self.projection {
-            // Validate the matmul shape contract before reaching MLX so the
-            // failure surfaces with a precise message instead of an opaque
-            // backend error.
-            //
-            //   student_hidden  : [..., hidden_student]
-            //   projection      : [hidden_student, hidden_teacher]
-            //   result          : [..., hidden_teacher]
-            let s_last = student_hidden.dim(-1);
-            let p_first = proj.dim(-2);
-            if s_last != p_first {
+            if proj.ndim() != 2 {
                 return Err(crate::DistillError::InvalidConfig(format!(
-                    "hidden-state projection shape mismatch: student.dim(-1) = {} but \
-                     projection.dim(-2) = {}; projection must be [hidden_student, hidden_teacher]",
-                    s_last, p_first
+                    "hidden-state projection must be 2D [hidden_student, hidden_teacher], got {:?}",
+                    proj.shape()
+                )));
+            }
+            let s_last = student_hidden.dim(-1);
+            let t_last = teacher_hidden.dim(-1);
+            let p_first = proj.dim(-2);
+            let p_last = proj.dim(-1);
+            if s_last != p_first || p_last != t_last {
+                return Err(crate::DistillError::InvalidConfig(format!(
+                    "hidden-state projection shape mismatch: student.dim(-1) = {s_last}, \
+                     projection.dim(-2) = {p_first}, projection.dim(-1) = {p_last}, \
+                     teacher.dim(-1) = {t_last}; projection must be [hidden_student, hidden_teacher]"
                 )));
             }
             student_hidden.matmul(proj)
@@ -329,14 +341,6 @@ impl LayerDistillation {
         self.global_weight
     }
 }
-
-// SAFETY: `HiddenStateLoss` is constructed once and its `projection` Array (if any)
-// is thereafter immutable. MLX arrays on Apple Silicon use an internal reference-count
-// that is thread-safe; we never mutate the array from multiple threads simultaneously.
-#[allow(unsafe_code)]
-unsafe impl Send for HiddenStateLoss {}
-#[allow(unsafe_code)]
-unsafe impl Sync for HiddenStateLoss {}
 
 impl super::DistillLoss for HiddenStateLoss {
     fn weighted_loss(

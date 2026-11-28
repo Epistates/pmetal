@@ -321,7 +321,7 @@ impl DenseLayer {
     /// that keeps everything and is attended causally.
     pub(super) fn window_mask(&self, window: Option<Window>, s: usize) -> Option<Array> {
         let w = window?;
-        if s <= 1 {
+        if s <= 1 || s > self.seen {
             return None;
         }
         // The positions are a few hundred integers; the mask itself, which

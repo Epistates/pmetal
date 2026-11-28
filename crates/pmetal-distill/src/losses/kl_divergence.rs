@@ -13,13 +13,25 @@
 
 use super::{DistillLoss, SPARSE_TOPK_DEFAULT, aligned_log_probs, reduce_per_token};
 use crate::Result;
-use pmetal_runtime::compat::Array;
+use pmetal_runtime::compat::{Array, ops};
+
+/// Default token chunk size for memory-bounded KL computation when the
+/// flattened logit tensor (`N * vocab`) exceeds [`CHUNK_ELEMENT_THRESHOLD`].
+const DEFAULT_CHUNK_TOKENS: i32 = 256;
+
+/// Element count (`N * vocab`) above which KL chunks along the token axis to
+/// avoid materialising multi-gigabyte `[B, S, V]` f32 softmax tensors.
+const CHUNK_ELEMENT_THRESHOLD: usize = 8 * 1024 * 1024;
 
 /// KL Divergence loss for knowledge distillation.
 ///
 /// Computes either forward KL (teacher || student) or reverse KL (student || teacher).
 /// Forward KL encourages the student to cover all modes of the teacher distribution.
 /// Reverse KL encourages the student to match the dominant modes.
+///
+/// For large vocabulary × sequence tensors (`N * V > 8M` elements), automatically
+/// chunks along the flattened token axis so peak f32 `log_softmax` memory stays
+/// bounded instead of allocating tens of gigabytes.
 pub struct KlDivergenceLoss {
     /// Whether to use reverse KL (student || teacher).
     reverse: bool,
@@ -29,6 +41,10 @@ pub struct KlDivergenceLoss {
     /// Only used when teacher and student have different vocabulary sizes
     /// (cross-architecture distillation).  Defaults to [`SPARSE_TOPK_DEFAULT`].
     sparse_top_k: i32,
+
+    /// Optional explicit token chunk size. When `None`, uses
+    /// [`DEFAULT_CHUNK_TOKENS`] whenever `N * V > CHUNK_ELEMENT_THRESHOLD`.
+    chunk_tokens: Option<i32>,
 }
 
 impl KlDivergenceLoss {
@@ -37,6 +53,7 @@ impl KlDivergenceLoss {
         Self {
             reverse: false,
             sparse_top_k: SPARSE_TOPK_DEFAULT,
+            chunk_tokens: None,
         }
     }
 
@@ -45,6 +62,7 @@ impl KlDivergenceLoss {
         Self {
             reverse: true,
             sparse_top_k: SPARSE_TOPK_DEFAULT,
+            chunk_tokens: None,
         }
     }
 
@@ -64,6 +82,42 @@ impl KlDivergenceLoss {
         self.sparse_top_k = k.max(1);
         self
     }
+
+    /// Force chunked KL evaluation over `chunk_tokens` tokens at a time.
+    ///
+    /// Keeps peak f32 `log_softmax` memory proportional to `chunk_tokens * vocab`
+    /// while remaining mathematically identical to full-tensor KL.
+    pub fn with_chunk_tokens(mut self, chunk_tokens: i32) -> Self {
+        self.chunk_tokens = Some(chunk_tokens.max(1));
+        self
+    }
+
+    fn kl_per_token(
+        &self,
+        teacher_logits: &Array,
+        student_logits: &Array,
+        temperature: f32,
+    ) -> Result<Array> {
+        let (teacher_log_probs, student_log_probs) = aligned_log_probs(
+            teacher_logits,
+            student_logits,
+            temperature,
+            self.sparse_top_k,
+        )?;
+        Ok(if self.reverse {
+            let log_ratio = student_log_probs.subtract(&teacher_log_probs);
+            student_log_probs
+                .exp()
+                .multiply(&log_ratio)
+                .sum_axes(&[-1], false)
+        } else {
+            let log_ratio = teacher_log_probs.subtract(&student_log_probs);
+            teacher_log_probs
+                .exp()
+                .multiply(&log_ratio)
+                .sum_axes(&[-1], false)
+        })
+    }
 }
 
 impl Default for KlDivergenceLoss {
@@ -80,28 +134,40 @@ impl DistillLoss for KlDivergenceLoss {
         temperature: f32,
         weights: Option<&Array>,
     ) -> Result<Array> {
-        // Align vocab sizes (sparse top-k over the teacher when they differ).
-        let (teacher_log_probs, student_log_probs) = aligned_log_probs(
-            teacher_logits,
-            student_logits,
-            temperature,
-            self.sparse_top_k,
-        )?;
+        let t_shape = teacher_logits.shape();
+        let ndim = t_shape.len();
+        let t_vocab = t_shape[ndim - 1];
+        let s_vocab = student_logits.dim(-1);
+        let n_tokens: i32 = t_shape[..ndim - 1].iter().product();
+        let total_elems =
+            (n_tokens.max(0) as usize).saturating_mul(t_vocab.max(s_vocab).max(0) as usize);
 
-        let kl_per_token = if self.reverse {
-            let log_ratio = student_log_probs.subtract(&teacher_log_probs);
-            student_log_probs
-                .exp()
-                .multiply(&log_ratio)
-                .sum_axes(&[-1], false)
-        } else {
-            let log_ratio = teacher_log_probs.subtract(&student_log_probs);
-            teacher_log_probs
-                .exp()
-                .multiply(&log_ratio)
-                .sum_axes(&[-1], false)
+        let chunk = self.chunk_tokens.or_else(|| {
+            (total_elems > CHUNK_ELEMENT_THRESHOLD && n_tokens > DEFAULT_CHUNK_TOKENS)
+                .then_some(DEFAULT_CHUNK_TOKENS)
+        });
+
+        let Some(chunk_size) = chunk.filter(|&c| c > 0 && n_tokens > c) else {
+            let kl_per_token = self.kl_per_token(teacher_logits, student_logits, temperature)?;
+            return reduce_per_token(&kl_per_token, weights);
         };
 
+        // Chunk along the flattened token axis [N, V] to bound peak f32
+        // log_softmax memory while preserving exact loss and autograd gradients.
+        let t_flat = teacher_logits.reshape(&[n_tokens, t_vocab]);
+        let s_flat = student_logits.reshape(&[n_tokens, s_vocab]);
+        let mut chunks: Vec<Array> = Vec::with_capacity((n_tokens / chunk_size + 1) as usize);
+        let mut start = 0i32;
+        while start < n_tokens {
+            let end = (start + chunk_size).min(n_tokens);
+            let t_chunk = t_flat.slice(&[start, 0], &[end, t_vocab]);
+            let s_chunk = s_flat.slice(&[start, 0], &[end, s_vocab]);
+            chunks.push(self.kl_per_token(&t_chunk, &s_chunk, temperature)?);
+            start = end;
+        }
+        let refs: Vec<&Array> = chunks.iter().collect();
+        let kl_flat = ops::concatenate_axis(&refs, 0);
+        let kl_per_token = kl_flat.reshape(&t_shape[..ndim - 1]);
         reduce_per_token(&kl_per_token, weights)
     }
 
@@ -469,5 +535,44 @@ mod tests {
         let loss = KlDivergenceLoss::new();
         let result = loss.compute_weighted(&teacher, &student, 1.0, Some(&bad_weights));
         assert!(result.is_err(), "expected error on weight-size mismatch");
+    }
+
+    #[test]
+    #[serial]
+    fn chunked_kl_matches_unchunked_exact() {
+        let teacher = Array::from_f32_slice(
+            &[
+                1.0, 2.0, 3.0, 0.5, 5.0, 4.0, 3.0, 2.0, 0.5, 1.5, 2.5, 3.5, 7.0, 8.0, 9.0, 6.0,
+                -1.0, 0.0, 1.0, 2.0, 2.0, -1.0, 0.5, 1.5,
+            ],
+            &[2, 3, 4],
+        );
+        let student = Array::from_f32_slice(
+            &[
+                3.0, 2.0, 1.0, 0.2, 4.0, 3.0, 5.0, 1.0, 2.0, 2.5, 1.5, 0.5, 9.0, 7.0, 8.0, 5.0,
+                0.5, 0.5, 0.5, 0.5, 1.0, 2.0, 3.0, 4.0,
+            ],
+            &[2, 3, 4],
+        );
+        let mask = Array::from_f32_slice(&[1.0_f32, 0.0, 1.0, 1.0, 1.0, 0.0], &[2, 3]);
+
+        for reverse in [false, true] {
+            let full = KlDivergenceLoss::new().with_reverse(reverse);
+            let chunked = KlDivergenceLoss::new()
+                .with_reverse(reverse)
+                .with_chunk_tokens(2);
+            let a: f32 = full
+                .compute_weighted(&teacher, &student, 2.0, Some(&mask))
+                .unwrap()
+                .item();
+            let b: f32 = chunked
+                .compute_weighted(&teacher, &student, 2.0, Some(&mask))
+                .unwrap()
+                .item();
+            assert!(
+                (a - b).abs() < 1e-5,
+                "reverse={reverse}: chunked ({b}) drifted from full ({a})"
+            );
+        }
     }
 }

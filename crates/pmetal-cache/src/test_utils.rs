@@ -239,18 +239,64 @@ impl ParityReport {
     pub fn compute(name: &str, rust: &Array, reference: &Array, tol: Tolerance) -> Self {
         let shape_rust = rust.shape().to_vec();
         let shape_ref = reference.shape().to_vec();
-        let n_compared = to_f32_vec_eval(rust)
-            .len()
-            .min(to_f32_vec_eval(reference).len());
+        // Evaluate and copy each tensor from GPU to CPU exactly once.
+        let r_vec = to_f32_vec_eval(rust);
+        let ref_vec = to_f32_vec_eval(reference);
+        let n_compared = r_vec.len().min(ref_vec.len());
+
+        let mut max_diff = 0.0f32;
+        let mut sum_diff = 0.0f64;
+        let mut dot = 0.0f64;
+        let mut norm_r = 0.0f64;
+        let mut norm_ref = 0.0f64;
+        for (&a, &b) in r_vec.iter().zip(ref_vec.iter()) {
+            let d = (a - b).abs();
+            if d.is_nan() || max_diff.is_nan() {
+                max_diff = f32::NAN;
+            } else if d > max_diff {
+                max_diff = d;
+            }
+            sum_diff += f64::from(d);
+            let af = f64::from(a);
+            let bf = f64::from(b);
+            dot += af * bf;
+            norm_r += af * af;
+            norm_ref += bf * bf;
+        }
+        let mean_abs = if n_compared == 0 {
+            0.0
+        } else {
+            (sum_diff / n_compared as f64) as f32
+        };
+        let denom = norm_r.sqrt() * norm_ref.sqrt();
+        let cosine = if n_compared == 0 {
+            0.0
+        } else if denom == 0.0 {
+            if norm_r == 0.0 && norm_ref == 0.0 {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            (dot / denom) as f32
+        };
+        let max_abs_ref = ref_vec.iter().fold(0.0f32, |acc, &v| {
+            let a = v.abs();
+            if a.is_nan() || acc.is_nan() {
+                f32::NAN
+            } else {
+                acc.max(a)
+            }
+        });
         Self {
             name: name.to_string(),
             shape_rust,
             shape_ref,
             n_compared,
-            max_abs_diff: max_abs_diff(rust, reference),
-            mean_abs_diff: mean_abs_diff(rust, reference),
-            cosine_similarity: cosine_similarity_flat(rust, reference),
-            max_abs_ref: max_abs_value(reference),
+            max_abs_diff: max_diff,
+            mean_abs_diff: mean_abs,
+            cosine_similarity: cosine,
+            max_abs_ref,
             tolerance: tol,
             per_position_max_abs: None,
             per_position_cosine: None,

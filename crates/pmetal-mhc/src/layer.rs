@@ -136,11 +136,18 @@ impl MhcLayer {
             ));
         }
         if let Some(m) = mappings {
-            if m.h_pre.shape() != [batch, n] || m.h_post.shape() != [batch, n] {
+            if m.h_pre.shape() != [batch, n] {
                 return Err(MhcError::shape(
-                    "H^pre / H^post",
+                    "H^pre",
                     format!("[{batch}, {n}]"),
                     m.h_pre.shape(),
+                ));
+            }
+            if m.h_post.shape() != [batch, n] {
+                return Err(MhcError::shape(
+                    "H^post",
+                    format!("[{batch}, {n}]"),
+                    m.h_post.shape(),
                 ));
             }
             if m.h_res.shape() != [batch, n, n] {

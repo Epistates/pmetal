@@ -213,10 +213,20 @@ impl TurboLayer {
                 "TurboQuant: a mixed-precision cache attends through dequantization",
             ));
         };
+        let prev_len = cache.len();
         cache.append(keys, values).map_err(failure)?;
         let first_token = window.map_or(0, |w| cache.len().saturating_sub(w));
-        cache
-            .compute_attention(queries, scale, first_token, None)
-            .map_err(failure)
+        match cache.compute_attention(queries, scale, first_token, None) {
+            Ok(out) => Ok(out),
+            Err(e) => {
+                // Roll back the appended token so layer length stays in lockstep
+                // with `KVCache::total_tokens`.
+                let added = cache.len().saturating_sub(prev_len);
+                if added > 0 {
+                    cache.truncate(added);
+                }
+                Err(failure(e))
+            }
+        }
     }
 }

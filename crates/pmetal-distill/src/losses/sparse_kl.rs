@@ -98,14 +98,20 @@ impl SparseKlLoss {
             teacher.vocab_size(),
             student_logits.shape(),
         )?;
-        if (temperature - teacher.temperature()).abs() > 1e-6 * temperature.abs().max(1.0) {
+        if !temperature.is_finite()
+            || temperature <= 0.0
+            || (temperature - teacher.temperature()).abs() > 1e-6 * temperature.abs().max(1.0)
+        {
             return Err(DistillError::InvalidConfig(format!(
                 "the sampled teacher was drawn at temperature {} but the loss uses {temperature}; \
                  the draws estimate the teacher at their own temperature only",
                 teacher.temperature()
             )));
         }
-        let p = teacher.probs().as_dtype(Dtype::Float32.as_i32());
+        let p = teacher
+            .probs()
+            .stop_gradient()
+            .as_dtype(Dtype::Float32.as_i32());
         // Unused slots have frequency 0: their log is clamped so 0 * log 0 is
         // exactly 0 rather than NaN.
         let log_p = ops::maximum(&p, &Array::from_f32(f32::MIN_POSITIVE)).log();

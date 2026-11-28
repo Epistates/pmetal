@@ -6,7 +6,7 @@ Manifold-Constrained Hyper-Connections (mHC) for stable deep network training.
 
 This crate implements Manifold-Constrained Hyper-Connections from [DeepSeek-AI](https://arxiv.org/abs/2512.24880), a technique that replaces a transformer's single residual stream with `n` parallel streams mixed by learned, doubly stochastic matrices. Constraining the residual mixing matrix to the doubly stochastic manifold with a Sinkhorn-Knopp projection keeps signal amplification bounded (Amax gain ~ 1) even in very deep networks (60+ layers).
 
-It is a self-contained CPU reference implementation on `ndarray`: `f32` throughout, with the long reductions (the RMSNorm's mean of squares, gradient norms) accumulated in `f64`. Forward and backward passes are written out by hand and verified against finite differences and against float64 transcriptions of the paper's equations (`tests/`). Accelerated implementations are tested against it.
+It is a self-contained CPU reference implementation on `ndarray`: `f32` throughout, with the long reductions (the RMSNorm's mean of squares, gradient norms) accumulated in `f64`. Forward and backward passes are written out by hand and verified against finite differences and against float64 transcriptions of the paper's equations (`tests/`).
 
 It depends on no other workspace crate and runs on any platform. The `pmetal` umbrella crate re-exports it behind its `mhc` feature.
 

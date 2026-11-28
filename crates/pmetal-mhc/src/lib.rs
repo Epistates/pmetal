@@ -7,8 +7,7 @@
 //! It is a self-contained CPU reference implementation on `ndarray` (`f32`, with
 //! the reductions that need it accumulated in `f64`): forward and backward
 //! passes, written out and checked against finite differences and against
-//! float64 evaluations of the paper's equations. Accelerated implementations
-//! test themselves against it.
+//! float64 evaluations of the paper's equations.
 //!
 //! # Overview
 //!

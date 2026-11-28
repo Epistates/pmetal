@@ -247,6 +247,17 @@ impl MambaCacheEntry {
         input: &Array,
         kernel_size: i32,
     ) -> Result<Array, Exception> {
+        if kernel_size < 1 {
+            return Err(Exception::custom(format!(
+                "MambaCacheEntry::update_conv_state: kernel_size must be >= 1, got {kernel_size}"
+            )));
+        }
+        if input.ndim() != 3 {
+            return Err(Exception::custom(format!(
+                "MambaCacheEntry::update_conv_state: expected 3D [batch, seq, conv_dim], got {:?}",
+                input.shape()
+            )));
+        }
         let pad_len = (kernel_size - 1) as usize;
         let shape = input.shape();
         let batch = shape[0];

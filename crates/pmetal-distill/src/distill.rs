@@ -425,7 +425,7 @@ impl Distiller {
 
     /// Get progressive schedule parameters for a given step.
     pub fn progressive_params(&self, step: usize, total_steps: usize) -> (f32, f32) {
-        let progress = (step as f32) / (total_steps.max(1) as f32);
+        let progress = ((step as f32) / (total_steps.max(1) as f32)).clamp(0.0, 1.0);
 
         // Linear decay from initial to final
         let initial_temp = self.config.loss.temperature;

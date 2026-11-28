@@ -177,7 +177,15 @@ impl FusedBatchKVCache {
 
     /// Bytes `rows` rows of `capacity` positions take for `config`'s model.
     pub fn bytes_for(config: &KVCacheConfig, rows: usize, capacity: usize) -> usize {
-        let per_position = config.clone().memory_footprint() / config.max_seq_len.max(1);
+        let scalar = match config.dtype {
+            Dtype::Float16 | Dtype::Bfloat16 => 2,
+            Dtype::Float32 => 4,
+            _ => 2,
+        };
+        let per_position = config.num_layers
+            * config.num_kv_heads
+            * (config.head_dim + config.value_head_dim)
+            * scalar;
         rows * capacity * per_position
     }
 
@@ -323,8 +331,17 @@ impl FusedBatchKVCache {
                 source.config().mode,
             )));
         }
-        self.reserve_row(batch_idx)?;
+        if batch_idx >= self.max_slots {
+            return Err(Exception::custom(format!(
+                "FusedBatchKVCache: batch_idx {} out of range (max_slots {})",
+                batch_idx, self.max_slots,
+            )));
+        }
         let heads = self.config.num_kv_heads as i32;
+        let (dk, dv) = (
+            self.config.head_dim as i32,
+            self.config.value_head_dim as i32,
+        );
         let mut layers = Vec::with_capacity(self.config.num_layers);
         for layer in 0..self.config.num_layers {
             let (k, v) = source.get(layer).ok_or_else(|| {
@@ -332,19 +349,34 @@ impl FusedBatchKVCache {
                     "FusedBatchKVCache::load_slot: layer {layer} of the source holds no tokens"
                 ))
             })?;
+            if k.ndim() != 4 || v.ndim() != 4 {
+                return Err(Exception::custom(format!(
+                    "FusedBatchKVCache::load_slot: layer {layer} holds non-4D {:?} / {:?}",
+                    k.shape(),
+                    v.shape(),
+                )));
+            }
             let have = k.dim(2);
-            if k.shape() != [1, heads, have, self.config.head_dim as i32] || v.dim(2) != have {
+            if k.shape() != [1, heads, have, dk] || v.shape() != [1, heads, have, dv] {
                 return Err(Exception::custom(format!(
                     "FusedBatchKVCache::load_slot: layer {layer} holds {:?} / {:?}, \
-                     not one row of {heads} heads",
+                     expected [1, {heads}, {have}, {dk}] / [1, {heads}, {have}, {dv}]",
                     k.shape(),
                     v.shape(),
                 )));
             }
             layers.push((k, v, have as usize));
         }
-        // Room for every layer's tokens and for the next one.
+        // Validate capacity BEFORE mutating `self.rows` or `self.capacity`.
         let longest = layers.iter().map(|&(.., n)| n).max().unwrap_or(0);
+        if longest + 1 > self.config.max_seq_len {
+            return Err(Exception::custom(format!(
+                "FusedBatchKVCache: {} positions exceed max_seq_len {}",
+                longest + 1,
+                self.config.max_seq_len,
+            )));
+        }
+        self.reserve_row(batch_idx)?;
         self.reserve_positions(longest + 1)?;
         let slot = batch_idx as i32;
         for (layer, (k, v, have)) in layers.into_iter().enumerate() {
@@ -492,12 +524,18 @@ impl FusedBatchKVCache {
         for &idx in active_indices {
             self.reserve_row(idx)?;
         }
-        // Room for the next token of every row, the ones not in this step
-        // too: they get a placeholder written at their own next position.
-        let deepest = self.offsets[layer_idx].iter().copied().max().unwrap_or(0);
-        self.reserve_positions(deepest + 1)?;
+        // Only active rows advance in this step; an inactive row sitting at
+        // `max_seq_len` must not cause `reserve_positions` to fail active slots.
+        let deepest_active = active_indices
+            .iter()
+            .map(|&idx| self.offsets[layer_idx][idx])
+            .max()
+            .unwrap_or(0);
+        self.reserve_positions(deepest_active + 1)?;
         self.fit_layer(layer_idx);
         let rows = self.rows;
+        let has_full_inactive =
+            (0..rows).any(|r| !seen[r] && self.offsets[layer_idx][r] >= self.capacity);
 
         // Where each row writes, and which of the step's tokens it writes.
         // A row that is not in the step takes the zero row appended to the
@@ -530,6 +568,22 @@ impl FusedBatchKVCache {
             let v_new = new_v.as_dtype(v_full.dtype_raw());
             k_full = k_full.slice_set(&k_new, &[slot, 0, at, 0], &[slot + 1, heads, at + 1, d_k]);
             v_full = v_full.slice_set(&v_new, &[slot, 0, at, 0], &[slot + 1, heads, at + 1, d_v]);
+        } else if has_full_inactive {
+            // An inactive slot is already at capacity (e.g. max_seq_len), so
+            // avoid scattering a placeholder past its end; update active slots
+            // directly without touching inactive rows.
+            let k_new = new_k.as_dtype(k_full.dtype_raw());
+            let v_new = new_v.as_dtype(v_full.dtype_raw());
+            for (n, &slot_idx) in active_indices.iter().enumerate() {
+                let slot = slot_idx as i32;
+                let at = positions[slot_idx];
+                let k_row = k_new.slice(&[n as i32, 0, 0, 0], &[n as i32 + 1, heads, 1, d_k]);
+                let v_row = v_new.slice(&[n as i32, 0, 0, 0], &[n as i32 + 1, heads, 1, d_v]);
+                k_full =
+                    k_full.slice_set(&k_row, &[slot, 0, at, 0], &[slot + 1, heads, at + 1, d_k]);
+                v_full =
+                    v_full.slice_set(&v_row, &[slot, 0, at, 0], &[slot + 1, heads, at + 1, d_v]);
+            }
         } else {
             let at = Array::from_i32_slice_shaped(&positions, &[rows as i32, 1, 1, 1])
                 .broadcast_to(&[rows as i32, heads, 1, 1]);

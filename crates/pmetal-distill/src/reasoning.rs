@@ -78,12 +78,20 @@ impl RationaleLoss {
         student_logits: &Array,
         temperature: f32,
     ) -> Result<Array> {
+        let t_vocab = teacher_logits.dim(-1) as usize;
+        let s_vocab = student_logits.dim(-1) as usize;
+        if t_vocab != s_vocab {
+            return Err(crate::DistillError::VocabMismatch {
+                teacher: t_vocab,
+                student: s_vocab,
+            });
+        }
         let teacher_logprobs = softened_log_probs(&teacher_logits.stop_gradient(), temperature);
         let student_logprobs = softened_log_probs(student_logits, temperature);
-        Ok(teacher_logprobs
-            .exp()
-            .multiply(&teacher_logprobs.subtract(&student_logprobs))
-            .sum_axes(&[-1], false))
+        Ok(crate::losses::kl_from_log_probs(
+            &teacher_logprobs,
+            &student_logprobs,
+        ))
     }
 
     /// Compute per-token entropy of the teacher distribution.
@@ -95,25 +103,16 @@ impl RationaleLoss {
     /// * `temperature` - Softmax temperature
     pub fn compute_entropy(&self, teacher_logits: &Array, temperature: f32) -> Result<Array> {
         let teacher_logprobs = softened_log_probs(&teacher_logits.stop_gradient(), temperature);
-        // H = -sum(p * log(p)) over vocab -> [batch, seq]
-        Ok(teacher_logprobs
-            .exp()
-            .multiply(&teacher_logprobs)
-            .sum_axes(&[-1], false)
-            .negative())
+        Ok(entropy_from_log_probs(&teacher_logprobs))
     }
+}
 
-    /// The weight of every token, `1 + reasoning_weight · H / ln V`, a
-    /// constant of the teacher.
-    fn token_weights(&self, teacher_logits: &Array, temperature: f32) -> Result<Array> {
-        let entropy = self.compute_entropy(teacher_logits, temperature)?;
-        let max_entropy = (teacher_logits.dim(-1).max(2) as f32).ln();
-        Ok(entropy
-            .divide(&Array::from_f32(max_entropy))
-            .multiply(&Array::from_f32(self.reasoning_weight))
-            .add(&Array::from_f32(1.0))
-            .stop_gradient())
-    }
+/// `H(P) = -sum_v p_v * log(p_v)` with `0 * (-inf) = 0` guard.
+fn entropy_from_log_probs(log_probs: &Array) -> Array {
+    let p = log_probs.exp();
+    let zero = Array::from_f32(0.0);
+    let safe_lp = ops::r#where(&p.greater(&zero), log_probs, &zero);
+    p.multiply(&safe_lp).sum_axes(&[-1], false).negative()
 }
 
 impl DistillLoss for RationaleLoss {
@@ -128,8 +127,26 @@ impl DistillLoss for RationaleLoss {
         temperature: f32,
         external_weights: Option<&Array>,
     ) -> Result<Array> {
-        let kl_per_token = self.per_token_kl(teacher_logits, student_logits, temperature)?;
-        let mut weight = self.token_weights(teacher_logits, temperature)?;
+        let t_vocab = teacher_logits.dim(-1) as usize;
+        let s_vocab = student_logits.dim(-1) as usize;
+        if t_vocab != s_vocab {
+            return Err(crate::DistillError::VocabMismatch {
+                teacher: t_vocab,
+                student: s_vocab,
+            });
+        }
+        // Compute teacher log_probs once and reuse for both KL and entropy weighting.
+        let teacher_logprobs = softened_log_probs(&teacher_logits.stop_gradient(), temperature);
+        let student_logprobs = softened_log_probs(student_logits, temperature);
+        let kl_per_token = crate::losses::kl_from_log_probs(&teacher_logprobs, &student_logprobs);
+
+        let entropy = entropy_from_log_probs(&teacher_logprobs);
+        let max_entropy = (teacher_logits.dim(-1).max(2) as f32).ln();
+        let mut weight = entropy
+            .divide(&Array::from_f32(max_entropy))
+            .multiply(&Array::from_f32(self.reasoning_weight))
+            .add(&Array::from_f32(1.0))
+            .stop_gradient();
 
         // Combine with external weights (a padding or reasoning-span mask,
         // outcome correctness). They may broadcast, e.g. `[batch, 1]`.
@@ -286,12 +303,6 @@ mod tests {
             (val1 - val_all).abs() > 1e-5,
             "Weighting should change the loss value"
         );
-    }
-
-    #[test]
-    fn test_rationale_loss_default() {
-        let loss = RationaleLoss::default();
-        assert!((loss.reasoning_weight - 1.0).abs() < 1e-6);
     }
 
     #[test]

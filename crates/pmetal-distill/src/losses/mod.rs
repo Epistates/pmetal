@@ -216,7 +216,14 @@ pub(crate) fn aligned_log_probs(
 /// wrong (tenfold on a permuted-row fixture).
 pub(crate) fn log_add_exp(a: &Array, b: &Array) -> Array {
     let m = ops::maximum(a, b);
-    m.add(&a.subtract(&m).exp().add(&b.subtract(&m).exp()).log())
+    let neg_inf = Array::from_f32(f32::NEG_INFINITY);
+    let m_finite = ops::r#where(&m.greater(&neg_inf), &m, &Array::from_f32(0.0));
+    m.add(
+        &a.subtract(&m_finite)
+            .exp()
+            .add(&b.subtract(&m_finite).exp())
+            .log(),
+    )
 }
 
 /// `log(w·P + (1-w)·Q)` from `log P` and `log Q`, for `0 < w < 1`.
@@ -229,11 +236,13 @@ pub(crate) fn log_mixture(log_p: &Array, log_q: &Array, weight_p: f32) -> Array 
 }
 
 /// `KL(P || Q)` per row from `log P` and `log Q`, summed over the last axis.
+///
+/// Guards `0 * (-inf) = NaN` for masked/zero-probability tokens (`log_p == -inf`).
 pub(crate) fn kl_from_log_probs(log_p: &Array, log_q: &Array) -> Array {
-    log_p
-        .exp()
-        .multiply(&log_p.subtract(log_q))
-        .sum_axes(&[-1], false)
+    let p = log_p.exp();
+    let zero = Array::from_f32(0.0);
+    let safe_diff = ops::r#where(&p.greater(&zero), &log_p.subtract(log_q), &zero);
+    p.multiply(&safe_diff).sum_axes(&[-1], false)
 }
 
 /// Reduce per-token losses to a scalar, in the autodiff graph.

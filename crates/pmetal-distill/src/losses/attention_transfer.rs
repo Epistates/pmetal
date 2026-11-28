@@ -70,7 +70,11 @@ impl AttentionTransferLoss {
     }
 
     pub fn with_eps(mut self, eps: f32) -> Self {
-        self.eps = eps.max(0.0);
+        self.eps = if eps.is_finite() {
+            eps.max(1e-12)
+        } else {
+            1e-8
+        };
         self
     }
 
@@ -94,43 +98,40 @@ impl AttentionTransferLoss {
         let t_shape = teacher_attn.shape().to_vec();
         let s_shape = student_attn.shape().to_vec();
 
-        if t_shape.len() != 4 || s_shape.len() != 4 {
-            return Err(crate::DistillError::Other(format!(
-                "attention tensors must be 4D [batch, heads, q, k]; got teacher {:?}, student {:?}",
-                t_shape, s_shape
-            )));
+        if t_shape.len() != 4
+            || s_shape.len() != 4
+            || t_shape[0] != s_shape[0]
+            || t_shape[2] != s_shape[2]
+            || t_shape[3] != s_shape[3]
+        {
+            return Err(crate::DistillError::ShapeMismatch {
+                teacher: t_shape,
+                student: s_shape,
+            });
         }
 
-        // Validate batch / q / k match.
-        if t_shape[0] != s_shape[0] || t_shape[2] != s_shape[2] || t_shape[3] != s_shape[3] {
-            return Err(crate::DistillError::Other(format!(
-                "attention batch/q/k must match: teacher {:?}, student {:?}",
-                t_shape, s_shape
-            )));
-        }
+        // Attention maps are often bf16, and their entries (a row's probabilities)
+        // are small: upcast to f32 BEFORE any head reduction. Teacher is constant.
+        let f32_ = pmetal_runtime::compat::Dtype::Float32.as_i32();
+        let teacher_f32 = teacher_attn.stop_gradient().as_dtype(f32_);
+        let student_f32 = student_attn.as_dtype(f32_);
 
-        // Reconcile head count.
+        // Reconcile head count in f32.
         let (teacher, student) = match self.head_reduction {
             AttentionHeadReduction::Exact => {
                 if t_shape[1] != s_shape[1] {
-                    return Err(crate::DistillError::Other(format!(
-                        "head count mismatch: teacher={} student={} — use MeanOverHeads to reconcile",
-                        t_shape[1], s_shape[1]
-                    )));
+                    return Err(crate::DistillError::ShapeMismatch {
+                        teacher: t_shape,
+                        student: s_shape,
+                    });
                 }
-                (teacher_attn.clone(), student_attn.clone())
+                (teacher_f32, student_f32)
             }
             AttentionHeadReduction::MeanOverHeads => (
-                teacher_attn.mean_axes(&[1], true),
-                student_attn.mean_axes(&[1], true),
+                teacher_f32.mean_axes(&[1], true),
+                student_f32.mean_axes(&[1], true),
             ),
         };
-
-        // Attention maps are often bf16, and their entries (a row's probabilities)
-        // are small: reduce in f32. The teacher is a constant.
-        let f32_ = pmetal_runtime::compat::Dtype::Float32.as_i32();
-        let teacher = teacher.stop_gradient().as_dtype(f32_);
-        let student = student.as_dtype(f32_);
 
         match self.loss_type {
             AttentionLossType::Mse => self.mse_loss(&teacher, &student),
@@ -168,13 +169,22 @@ impl AttentionTransferLoss {
         let t_sum = teacher.sum_axes(&[1], false); // [B, Q, K]
         let s_sum = student.sum_axes(&[1], false);
 
-        let eps_arr = Array::from_f32(self.eps);
+        let eps_sq = Array::from_f32(self.eps * self.eps);
 
-        let t_norm = t_sum.multiply(&t_sum).sum_axes(&[-1], true).sqrt();
-        let s_norm = s_sum.multiply(&s_sum).sum_axes(&[-1], true).sqrt();
+        // Add eps^2 inside sqrt so d/dx sqrt(x + eps^2) stays finite at x = 0.
+        let t_norm = t_sum
+            .multiply(&t_sum)
+            .sum_axes(&[-1], true)
+            .add(&eps_sq)
+            .sqrt();
+        let s_norm = s_sum
+            .multiply(&s_sum)
+            .sum_axes(&[-1], true)
+            .add(&eps_sq)
+            .sqrt();
 
-        let t_normed = t_sum.divide(&t_norm.add(&eps_arr));
-        let s_normed = s_sum.divide(&s_norm.add(&eps_arr));
+        let t_normed = t_sum.divide(&t_norm);
+        let s_normed = s_sum.divide(&s_norm);
 
         let diff = s_normed.subtract(&t_normed);
         Ok(diff.multiply(&diff).mean_all())
