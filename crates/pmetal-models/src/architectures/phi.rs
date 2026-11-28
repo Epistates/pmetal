@@ -15,24 +15,23 @@
 //! - `phi-3-medium-4k-instruct` (14B, 4K context)
 //! - `phi-3.5-mini-instruct` (3.8B, 128K context)
 //! - `phi-4` (14B, 16K context)
-use crate::decoder_layer::{
-    AttentionModule, DecoderLayer, MlpModule, NormModule, std_pre_norm_forward,
-};
-use pmetal_runtime::compat::nn::{Embedding, Linear};
-use pmetal_runtime::compat::{Array, Exception, Module, Param, nn};
-use pmetal_runtime::decode::last_token_hidden;
-use pmetal_runtime::impl_module_params;
-
-use pmetal_cache::kv_cache::KVCache;
-use pmetal_runtime::nn::{
-    AttentionMaskType, FusedAttentionConfig, fused_sdpa,
-    rope::{RopePositions, rope_embedding},
-};
-use pmetal_runtime::rope::{RopeConfig, RotaryEmbedding};
-
 use crate::architectures::utils::{Activation, resolve_activation};
-use crate::checkpointing::checkpointed_layer;
-use crate::traits::{CausalLMModel, ModelConfig};
+use crate::common::{
+    BatchedGqaAttnCfg, GqaAttnParams, PreNormDecoderLayer, RopeMode, batched_prenorm_layer,
+    build_gqa_projections, build_lm_head, create_kv_cache, forward_batched_prenorm_lm,
+    gqa_sdpa_forward, layers_have_scalar_rope, project_lm_head, resolve_causal_mask,
+    run_decoder_layers,
+};
+use crate::decoder_layer::{MlpModule, NormModule};
+use crate::{
+    impl_attention_module, impl_causal_lm_forwards, impl_causal_lm_model, impl_model_config,
+    impl_model_forwards,
+};
+use pmetal_cache::kv_cache::KVCache;
+use pmetal_runtime::compat::nn::{Embedding, Linear};
+use pmetal_runtime::compat::{Array, Exception, Param, nn};
+use pmetal_runtime::impl_module_params;
+use pmetal_runtime::rope::{RopeConfig, RotaryEmbedding};
 
 /// Phi model configuration.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -266,24 +265,14 @@ impl PhiAttention {
     pub fn new(config: &PhiConfig) -> Result<Self, Exception> {
         let head_dim = config.head_dim();
         let rotary = config.rotary()?;
-
-        let q_proj =
-            nn::LinearBuilder::new(config.hidden_size, config.num_attention_heads * head_dim)
-                .bias(config.qkv_bias)
-                .build()?;
-        let k_proj =
-            nn::LinearBuilder::new(config.hidden_size, config.num_key_value_heads * head_dim)
-                .bias(config.qkv_bias)
-                .build()?;
-        let v_proj =
-            nn::LinearBuilder::new(config.hidden_size, config.num_key_value_heads * head_dim)
-                .bias(config.qkv_bias)
-                .build()?;
-        let o_proj =
-            nn::LinearBuilder::new(config.num_attention_heads * head_dim, config.hidden_size)
-                .bias(false)
-                .build()?;
-
+        let (q_proj, k_proj, v_proj, o_proj) = build_gqa_projections(
+            config.hidden_size,
+            config.num_attention_heads,
+            config.num_key_value_heads,
+            head_dim,
+            config.qkv_bias,
+            false,
+        )?;
         let scale = 1.0 / (head_dim as f32).sqrt();
 
         Ok(Self {
@@ -313,84 +302,32 @@ impl PhiAttention {
         cache: Option<(&mut KVCache, usize)>,
         positions: Option<&Array>,
     ) -> Result<Array, Exception> {
-        let mut cache = cache;
-        let (batch, seq_len, _) = (x.dim(0), x.dim(1), x.dim(2));
-
-        // Project Q, K, V
-        let q = self.q_proj.forward(x);
-        let k = self.k_proj.forward(x);
-        let v = self.v_proj.forward(x);
-
-        // Reshape to [batch, seq, n_heads, head_dim] then transpose to
-        // [batch, n_heads, seq, head_dim] BEFORE applying RoPE. MLX's
-        // `fast::rope` treats axis -2 as the seq axis, so the transpose
-        // must happen first; otherwise partial-RoPE on `[B, S, H, rope_dim]`
-        // misreads the heads dim as seq for offset > 0 (silent off-by-head).
-        let q = q
-            .reshape(&[batch, seq_len, self.n_heads, self.head_dim])
-            .transpose_axes(&[0, 2, 1, 3]);
-        let k = k
-            .reshape(&[batch, seq_len, self.n_kv_heads, self.head_dim])
-            .transpose_axes(&[0, 2, 1, 3]);
-        let v_transposed = v
-            .reshape(&[batch, seq_len, self.n_kv_heads, self.head_dim])
-            .transpose_axes(&[0, 2, 1, 3]);
-
-        // Partial RoPE over the first `rotary.dims()` channels. LongRoPE
-        // picks its short or long table by how far this forward reaches
-        // (transformers' `max(position_ids) + 1`), and its attention factor
-        // scales the rotated channels only, as `cos * attention_scaling` does.
-        let offset = cache
-            .as_ref()
-            .map_or(0, |(c, layer)| c.rope_offset_for(*layer));
-        let rope_positions = RopePositions::resolve(positions, offset);
-        let q = rope_embedding(&q, rope_positions, &self.rotary);
-        let k_transposed = rope_embedding(&k, rope_positions, &self.rotary);
-
-        // Use fused attention (honoring `config.sliding_window` when set).
-        let attn_config = FusedAttentionConfig::new(self.n_heads, self.n_kv_heads, self.head_dim)
-            .with_scale(self.scale)
-            .with_mask_type(if mask.is_some() {
-                AttentionMaskType::None
-            } else if let Some(window) = self.sliding_window {
-                AttentionMaskType::SlidingWindow(window)
-            } else {
-                AttentionMaskType::Causal
-            });
-
-        if mask.is_none() {
-            if let Some((cache_ref, layer_idx)) = cache.as_mut() {
-                if let Some(attn_output) = (*cache_ref).try_compressed_attention(
-                    *layer_idx,
-                    &q,
-                    &k_transposed,
-                    &v_transposed,
-                    &attn_config,
-                )? {
-                    let attn_output = attn_output.transpose_axes(&[0, 2, 1, 3]);
-                    let attn_output =
-                        attn_output.reshape(&[batch, seq_len, self.n_heads * self.head_dim]);
-                    return Ok(self.o_proj.forward(&attn_output));
-                }
-            }
-        }
-
-        // Update KV cache
-        let (k, v) = if let Some((cache, layer_idx)) = cache {
-            cache.update_and_fetch(layer_idx, &k_transposed, &v_transposed)?
-        } else {
-            (k_transposed, v_transposed)
-        };
-
-        let attn_output = fused_sdpa(&q, &k, &v, &attn_config, mask)?;
-
-        // Transpose back and project
-        let attn_output = attn_output.transpose_axes(&[0, 2, 1, 3]);
-        let attn_output = attn_output.reshape(&[batch, seq_len, self.n_heads * self.head_dim]);
-
-        Ok(self.o_proj.forward(&attn_output))
+        gqa_sdpa_forward(
+            x,
+            &mut self.q_proj,
+            &mut self.k_proj,
+            &mut self.v_proj,
+            &mut self.o_proj,
+            GqaAttnParams {
+                n_heads: self.n_heads,
+                n_kv_heads: self.n_kv_heads,
+                head_dim: self.head_dim,
+                scale: self.scale,
+                rope: RopeMode::Embedding(&self.rotary),
+                sliding_window: self.sliding_window,
+                logit_softcap: None,
+                allow_compressed: true,
+                skip_compressed_in_training: false,
+                apply_windowed_mask: false,
+            },
+            mask,
+            cache,
+            positions,
+            |q, k| Ok((q, k)),
+        )
     }
 }
+impl_attention_module!(PhiAttention);
 
 /// Phi MLP with SwiGLU or GELU.
 #[derive(Debug, Clone)]
@@ -461,14 +398,7 @@ impl MlpModule for PhiMLP {
 }
 
 /// Phi decoder layer.
-#[derive(Debug, Clone)]
-pub struct PhiDecoderLayer {
-    pub self_attn: PhiAttention,
-    pub mlp: PhiMLP,
-    pub input_layernorm: PhiRMSNorm,
-    pub post_attention_layernorm: PhiRMSNorm,
-}
-impl_module_params!(PhiDecoderLayer; self_attn, mlp, input_layernorm, post_attention_layernorm);
+pub type PhiDecoderLayer = PreNormDecoderLayer<PhiAttention, PhiMLP, PhiRMSNorm>;
 
 impl PhiDecoderLayer {
     /// Create a new decoder layer.
@@ -479,58 +409,6 @@ impl PhiDecoderLayer {
             input_layernorm: PhiRMSNorm::new(config.hidden_size, config.rms_norm_eps),
             post_attention_layernorm: PhiRMSNorm::new(config.hidden_size, config.rms_norm_eps),
         })
-    }
-
-    /// Forward pass.
-    pub fn forward(&mut self, x: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
-        self.forward_with_cache(x, mask, None, None)
-    }
-
-    /// Forward pass with optional KV cache.
-    ///
-    /// Delegates to the shared pre-norm skeleton —
-    /// see `crate::decoder_layer::std_pre_norm_forward`.
-    pub fn forward_with_cache(
-        &mut self,
-        x: &Array,
-        mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        std_pre_norm_forward(
-            &mut self.input_layernorm,
-            &mut self.self_attn,
-            &mut self.post_attention_layernorm,
-            &mut self.mlp,
-            x,
-            mask,
-            cache,
-            positions,
-        )
-    }
-}
-
-impl AttentionModule for PhiAttention {
-    fn forward_with_cache(
-        &mut self,
-        x: &Array,
-        mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        PhiAttention::forward_with_cache(self, x, mask, cache, positions)
-    }
-}
-
-impl DecoderLayer for PhiDecoderLayer {
-    fn forward_with_cache(
-        &mut self,
-        x: &Array,
-        mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        PhiDecoderLayer::forward_with_cache(self, x, mask, cache, positions)
     }
 }
 
@@ -565,35 +443,7 @@ impl PhiModel {
         })
     }
 
-    /// Forward pass.
-    pub fn forward(&mut self, input_ids: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
-        self.forward_with_cache(input_ids, mask, None)
-    }
-
-    /// Forward pass with optional KV cache.
-    pub fn forward_with_cache(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        cache: Option<&mut KVCache>,
-    ) -> Result<Array, Exception> {
-        self.forward_with_capture(input_ids, mask, cache, None, None)
-    }
-
-    /// Forward pass with one rotary position per token, `[seq_len]`.
-    ///
-    /// Packed training concatenates several sequences into one row, so the
-    /// positions have to restart at each boundary instead of running through
-    /// it. The block-diagonal mask keeps the content apart; this keeps the
-    /// positions apart.
-    pub fn forward_with_positions(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        self.forward_with_capture(input_ids, mask, None, positions, None)
-    }
+    impl_model_forwards!();
 
     /// Forward pass with optional hidden-state capture for DFlash
     /// speculative decoding. Identical to `forward_with_cache` when
@@ -602,46 +452,23 @@ impl PhiModel {
         &mut self,
         input_ids: &Array,
         mask: Option<&Array>,
-        mut cache: Option<&mut KVCache>,
+        cache: Option<&mut KVCache>,
         positions: Option<&Array>,
-        mut capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
+        capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
     ) -> Result<Array, Exception> {
-        let mut hidden = self.embed_tokens.forward(input_ids);
-
-        // Create causal mask if not provided and not using cache
-        let mask_owned;
-        let mask = if mask.is_none() && cache.is_none() {
-            let seq_len = input_ids.dim(1);
-            mask_owned = create_causal_mask(seq_len)?;
-            Some(&mask_owned)
-        } else {
-            mask
-        };
-
-        // Hoisted: the loop below borrows `self.layers` mutably.
-        let grad_checkpoint = self.grad_checkpoint;
-        for (idx, layer) in self.layers.iter_mut().enumerate() {
-            let c = cache.as_deref_mut().map(|c| (c, idx));
-            // A cache means generation, which has no backward pass for the
-            // recompute to pay for.
-            hidden = if grad_checkpoint && c.is_none() {
-                checkpointed_layer(
-                    layer,
-                    &hidden,
-                    mask,
-                    positions,
-                    |layer, h, mask, positions| layer.forward_with_cache(h, mask, None, positions),
-                )?
-            } else {
-                layer.forward_with_cache(&hidden, mask, c, positions)?
-            };
-            if let Some(buf) = capture.as_deref_mut()
-                && buf.wants_hidden_for(idx)
-            {
-                buf.record_hidden(idx, hidden.clone());
-            }
-        }
-
+        let hidden = self.embed_tokens.forward(input_ids);
+        let causal_mask =
+            resolve_causal_mask(mask.is_some(), cache.is_some(), true, input_ids.dim(1))?;
+        let effective_mask = causal_mask.as_ref().or(mask);
+        let hidden = run_decoder_layers(
+            &mut self.layers,
+            hidden,
+            effective_mask,
+            cache,
+            positions,
+            self.grad_checkpoint,
+            capture,
+        )?;
         self.norm.forward(&hidden)
     }
 }
@@ -661,15 +488,11 @@ impl_module_params!(PhiForCausalLM; model, lm_head);
 impl PhiForCausalLM {
     /// Create a new Phi causal LM.
     pub fn new(config: PhiConfig) -> Result<Self, Exception> {
-        let lm_head = if config.tie_word_embeddings {
-            None
-        } else {
-            Some(
-                nn::LinearBuilder::new(config.hidden_size, config.vocab_size)
-                    .bias(false)
-                    .build()?,
-            )
-        };
+        let lm_head = build_lm_head(
+            config.hidden_size,
+            config.vocab_size,
+            config.tie_word_embeddings,
+        )?;
         let model = PhiModel::new(config)?;
         Ok(Self { model, lm_head })
     }
@@ -681,81 +504,14 @@ impl PhiForCausalLM {
     /// and would otherwise repeat the tied-head branch — the omission this
     /// method exists to prevent.
     pub fn project_logits(&mut self, hidden: &Array) -> Result<Array, Exception> {
-        match self.lm_head.as_mut() {
-            Some(head) => Ok(Module::forward(head, hidden)?),
-            None => Ok(self.model.embed_tokens.as_linear(hidden)),
-        }
+        project_lm_head(self.lm_head.as_mut(), &self.model.embed_tokens, hidden)
     }
 
-    /// Forward pass producing logits.
-    pub fn forward(&mut self, input_ids: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
-        self.forward_with_cache(input_ids, mask, None)
-    }
-
-    /// Forward pass with optional KV cache.
-    pub fn forward_with_cache(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        cache: Option<&mut KVCache>,
-    ) -> Result<Array, Exception> {
-        let hidden = self.model.forward_with_cache(input_ids, mask, cache)?;
-        self.project_logits(&hidden)
-    }
-
-    /// [`forward_with_cache`](Self::forward_with_cache) returning the last
-    /// position's logits, `[B, 1, vocab]`: the LM head runs on one hidden state
-    /// per sequence instead of every prompt token's, for a caller that samples
-    /// from the last position alone (a prefill, a decode step).
-    pub fn forward_with_cache_last(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        cache: Option<&mut KVCache>,
-    ) -> Result<Array, Exception> {
-        let hidden = self.model.forward_with_cache(input_ids, mask, cache)?;
-        self.project_logits(&last_token_hidden(&hidden))
-    }
-
-    /// Forward pass with one rotary position per token; see
-    /// `forward_with_positions` on the inner model.
-    pub fn forward_with_positions(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        let hidden = self
-            .model
-            .forward_with_positions(input_ids, mask, positions)?;
-        self.project_logits(&hidden)
-    }
-
-    /// Forward pass that records hidden states into a DFlash capture
-    /// buffer at every requested layer index.
-    pub fn forward_with_capture(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        cache: Option<&mut KVCache>,
-        capture: &mut pmetal_cache::speculative::SpecCapture,
-    ) -> Result<Array, Exception> {
-        let hidden =
-            self.model
-                .forward_with_capture(input_ids, mask, cache, None, Some(capture))?;
-        self.project_logits(&hidden)
-    }
+    impl_causal_lm_forwards!(project_logits);
 
     /// Create a KV cache for this model.
     pub fn create_cache(&self, max_seq_len: usize) -> KVCache {
-        use pmetal_cache::kv_cache::KVCacheConfig;
-        let config = &self.model.config;
-        KVCache::new(KVCacheConfig::new(
-            config.num_hidden_layers as usize,
-            max_seq_len,
-            config.num_key_value_heads as usize,
-            config.head_dim() as usize,
-        ))
+        create_kv_cache(&self.model.config, max_seq_len)
     }
 
     /// Get configuration.
@@ -766,10 +522,7 @@ impl PhiForCausalLM {
     /// Whether RoPE is a scalar base and position scale, which the fused
     /// batched decode path carries; LongRoPE is not.
     pub fn has_scalar_rope(&self) -> bool {
-        self.model
-            .layers
-            .first()
-            .is_some_and(|layer| layer.self_attn.rotary.scalar().is_some())
+        layers_have_scalar_rope(&self.model.layers, |l| &l.self_attn.rotary)
     }
 
     /// Fused batched-decode forward.
@@ -788,9 +541,6 @@ impl PhiForCausalLM {
         active_indices: &[usize],
         cache: &mut pmetal_cache::kv_cache::FusedBatchKVCache,
     ) -> Result<Array, Exception> {
-        use crate::common::{BatchedGqaAttnCfg, batched_prenorm_layer};
-        use pmetal_runtime::compat::Module;
-
         let cfg = &self.model.config;
         let attn_cfg = BatchedGqaAttnCfg::for_rotary(
             cfg.num_attention_heads,
@@ -798,93 +548,44 @@ impl PhiForCausalLM {
             cfg.head_dim(),
             &self.model.layers[0].self_attn.rotary,
         )?;
-
-        let mut hidden = Module::forward(&mut self.model.embed_tokens, input_ids)?;
-        for (layer_idx, layer) in self.model.layers.iter_mut().enumerate() {
-            hidden = batched_prenorm_layer(
-                &hidden,
-                &mut layer.input_layernorm,
-                &mut layer.self_attn.q_proj,
-                &mut layer.self_attn.k_proj,
-                &mut layer.self_attn.v_proj,
-                &mut layer.self_attn.o_proj,
-                None,
-                None,
-                &mut layer.post_attention_layernorm,
-                &mut layer.mlp,
-                &attn_cfg,
-                cache,
-                active_indices,
-                layer_idx,
-            )?;
-        }
-        let hidden = self.model.norm.forward(&hidden)?;
-        self.project_logits(&hidden)
+        forward_batched_prenorm_lm(
+            &mut self.model.embed_tokens,
+            &mut self.model.layers,
+            &mut self.model.norm,
+            self.lm_head.as_mut(),
+            input_ids,
+            active_indices,
+            cache,
+            |layer, hidden, cache, active_indices, layer_idx| {
+                batched_prenorm_layer(
+                    hidden,
+                    &mut layer.input_layernorm,
+                    &mut layer.self_attn.q_proj,
+                    &mut layer.self_attn.k_proj,
+                    &mut layer.self_attn.v_proj,
+                    &mut layer.self_attn.o_proj,
+                    None,
+                    None,
+                    &mut layer.post_attention_layernorm,
+                    &mut layer.mlp,
+                    &attn_cfg,
+                    cache,
+                    active_indices,
+                    layer_idx,
+                )
+            },
+        )
     }
 }
 
-// Trait implementations
-impl ModelConfig for PhiConfig {
-    fn model_type(&self) -> &str {
-        &self.model_type
-    }
-    fn vocab_size(&self) -> i32 {
-        self.vocab_size
-    }
-    fn hidden_size(&self) -> i32 {
-        self.hidden_size
-    }
-    fn num_hidden_layers(&self) -> i32 {
-        self.num_hidden_layers
-    }
-    fn num_attention_heads(&self) -> i32 {
-        self.num_attention_heads
-    }
-    fn num_kv_heads(&self) -> i32 {
-        self.num_key_value_heads
-    }
-    fn head_dim(&self) -> i32 {
-        self.head_dim()
-    }
-    fn intermediate_size(&self) -> i32 {
-        self.intermediate_size
-    }
-    fn max_position_embeddings(&self) -> i32 {
-        self.max_position_embeddings
-    }
-    fn norm_eps(&self) -> f32 {
-        self.rms_norm_eps
-    }
-    fn rope_theta(&self) -> f32 {
-        self.rope_theta
-    }
-    fn tie_word_embeddings(&self) -> bool {
-        self.tie_word_embeddings
-    }
-}
-
-impl CausalLMModel for PhiForCausalLM {
-    type Config = PhiConfig;
-
-    fn new(config: Self::Config) -> Result<Self, Exception> {
-        Self::new(config)
-    }
-
-    fn forward(&mut self, input_ids: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
-        Self::forward(self, input_ids, mask)
-    }
-
-    fn config(&self) -> &Self::Config {
-        Self::config(self)
-    }
-
-    fn eval(&self) -> Result<(), Exception> {
-        pmetal_runtime::compat::ModuleParametersExt::eval(self)
-    }
-}
-
-/// Re-export the shared causal mask utility.
-use super::utils::create_causal_mask;
+impl_model_config!(PhiConfig {
+    num_kv_heads: |s| s.num_key_value_heads,
+    head_dim: |s| s.head_dim(),
+    norm_eps: |s| s.rms_norm_eps,
+    rope_theta: |s| s.rope_theta,
+    tie_word_embeddings: |s| s.tie_word_embeddings,
+});
+impl_causal_lm_model!(PhiForCausalLM, PhiConfig);
 
 #[cfg(test)]
 mod tests {

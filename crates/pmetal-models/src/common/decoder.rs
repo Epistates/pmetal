@@ -1,0 +1,257 @@
+//! Shared pre-norm decoder layer struct and trunk layer-loop runner.
+//!
+//! [`PreNormDecoderLayer`] holds the exact four standard fields (`self_attn`,
+//! `mlp`, `input_layernorm`, `post_attention_layernorm`) so `ModuleParameters`
+//! and `VisitLinears` emit byte-identical checkpoint and LoRA parameter paths.
+//! [`run_decoder_layers`] centralises the cached/uncached, gradient-checkpointed,
+//! and DFlash hidden-state capture loop shared across dense transformer trunks.
+
+use crate::architectures::utils::create_causal_mask;
+use crate::checkpointing::checkpointed_layer;
+use crate::decoder_layer::{
+    AttentionModule, DecoderLayer, MlpModule, NormModule, std_pre_norm_forward,
+};
+use pmetal_cache::kv_cache::KVCache;
+use pmetal_cache::speculative::SpecCapture;
+use pmetal_runtime::compat::{
+    Array, Embedding, Exception, Linear, ModuleParamMut, ModuleParamRef, ModuleParameters,
+    ModuleParametersExt, Parameter, VisitLinears, child_path, nn,
+};
+
+/// Standard pre-norm decoder layer:
+/// `h = x + self_attn(input_layernorm(x))`, `y = h + mlp(post_attention_layernorm(h))`.
+///
+/// Re-exported as concrete type aliases (`LlamaDecoderLayer`,
+/// `Qwen2DecoderLayer`, `MistralDecoderLayer`, `PhiDecoderLayer`,
+/// `GemmaDecoderLayer`) with zero parameter-path or API changes.
+#[derive(Debug, Clone)]
+pub struct PreNormDecoderLayer<A, M, N = nn::RmsNorm> {
+    /// Self-attention layer.
+    pub self_attn: A,
+    /// MLP layer.
+    pub mlp: M,
+    /// Input layer norm.
+    pub input_layernorm: N,
+    /// Post-attention layer norm.
+    pub post_attention_layernorm: N,
+}
+
+impl<A, M, N> ModuleParameters for PreNormDecoderLayer<A, M, N>
+where
+    A: Parameter,
+    M: Parameter,
+    N: Parameter,
+{
+    fn num_parameters(&self) -> usize {
+        Parameter::count_params(&self.self_attn)
+            + Parameter::count_params(&self.mlp)
+            + Parameter::count_params(&self.input_layernorm)
+            + Parameter::count_params(&self.post_attention_layernorm)
+    }
+
+    fn parameters(&self) -> ModuleParamRef<'_> {
+        let mut out = std::collections::BTreeMap::new();
+        Parameter::collect_params(&self.self_attn, "self_attn", &mut out);
+        Parameter::collect_params(&self.mlp, "mlp", &mut out);
+        Parameter::collect_params(&self.input_layernorm, "input_layernorm", &mut out);
+        Parameter::collect_params(
+            &self.post_attention_layernorm,
+            "post_attention_layernorm",
+            &mut out,
+        );
+        out
+    }
+
+    fn trainable_parameters(&self) -> ModuleParamRef<'_> {
+        let mut out = std::collections::BTreeMap::new();
+        Parameter::collect_trainable_params(&self.self_attn, "self_attn", &mut out);
+        Parameter::collect_trainable_params(&self.mlp, "mlp", &mut out);
+        Parameter::collect_trainable_params(&self.input_layernorm, "input_layernorm", &mut out);
+        Parameter::collect_trainable_params(
+            &self.post_attention_layernorm,
+            "post_attention_layernorm",
+            &mut out,
+        );
+        out
+    }
+
+    fn parameters_mut(&mut self) -> ModuleParamMut<'_> {
+        let mut out = std::collections::BTreeMap::new();
+        Parameter::collect_params_mut(&mut self.self_attn, "self_attn", &mut out);
+        Parameter::collect_params_mut(&mut self.mlp, "mlp", &mut out);
+        Parameter::collect_params_mut(&mut self.input_layernorm, "input_layernorm", &mut out);
+        Parameter::collect_params_mut(
+            &mut self.post_attention_layernorm,
+            "post_attention_layernorm",
+            &mut out,
+        );
+        out
+    }
+}
+
+impl<A, M, N> VisitLinears for PreNormDecoderLayer<A, M, N>
+where
+    A: VisitLinears,
+    M: VisitLinears,
+    N: VisitLinears,
+{
+    fn visit_linears_mut(&mut self, prefix: &str, f: &mut dyn FnMut(&str, &mut Linear)) {
+        self.self_attn
+            .visit_linears_mut(&child_path(prefix, "self_attn"), f);
+        self.mlp.visit_linears_mut(&child_path(prefix, "mlp"), f);
+        self.input_layernorm
+            .visit_linears_mut(&child_path(prefix, "input_layernorm"), f);
+        self.post_attention_layernorm
+            .visit_linears_mut(&child_path(prefix, "post_attention_layernorm"), f);
+    }
+
+    fn visit_embeddings_mut(&mut self, prefix: &str, f: &mut dyn FnMut(&str, &mut Embedding)) {
+        self.self_attn
+            .visit_embeddings_mut(&child_path(prefix, "self_attn"), f);
+        self.mlp.visit_embeddings_mut(&child_path(prefix, "mlp"), f);
+        self.input_layernorm
+            .visit_embeddings_mut(&child_path(prefix, "input_layernorm"), f);
+        self.post_attention_layernorm
+            .visit_embeddings_mut(&child_path(prefix, "post_attention_layernorm"), f);
+    }
+
+    fn visit_experts_mut(
+        &mut self,
+        prefix: &str,
+        top_k: usize,
+        f: &mut dyn FnMut(&str, usize, &mut pmetal_runtime::nn::moe::Linear),
+    ) {
+        self.self_attn
+            .visit_experts_mut(&child_path(prefix, "self_attn"), top_k, f);
+        self.mlp
+            .visit_experts_mut(&child_path(prefix, "mlp"), top_k, f);
+        self.input_layernorm
+            .visit_experts_mut(&child_path(prefix, "input_layernorm"), top_k, f);
+        self.post_attention_layernorm.visit_experts_mut(
+            &child_path(prefix, "post_attention_layernorm"),
+            top_k,
+            f,
+        );
+    }
+}
+
+impl<A, M, N> PreNormDecoderLayer<A, M, N>
+where
+    A: AttentionModule,
+    M: MlpModule,
+    N: NormModule,
+{
+    /// Forward pass without cache.
+    pub fn forward(&mut self, x: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
+        self.forward_with_cache(x, mask, None, None)
+    }
+
+    /// Forward pass with optional KV cache and explicit rotary positions.
+    pub fn forward_with_cache(
+        &mut self,
+        x: &Array,
+        mask: Option<&Array>,
+        cache: Option<(&mut KVCache, usize)>,
+        positions: Option<&Array>,
+    ) -> Result<Array, Exception> {
+        std_pre_norm_forward(
+            &mut self.input_layernorm,
+            &mut self.self_attn,
+            &mut self.post_attention_layernorm,
+            &mut self.mlp,
+            x,
+            mask,
+            cache,
+            positions,
+        )
+    }
+}
+
+impl<A, M, N> DecoderLayer for PreNormDecoderLayer<A, M, N>
+where
+    A: AttentionModule,
+    M: MlpModule,
+    N: NormModule,
+{
+    fn forward_with_cache(
+        &mut self,
+        x: &Array,
+        mask: Option<&Array>,
+        cache: Option<(&mut KVCache, usize)>,
+        positions: Option<&Array>,
+    ) -> Result<Array, Exception> {
+        PreNormDecoderLayer::forward_with_cache(self, x, mask, cache, positions)
+    }
+}
+
+/// Build an additive causal mask when none was supplied, no KV cache is active,
+/// and the architecture requests an explicit causal mask (`allow_default_causal`).
+pub fn resolve_causal_mask(
+    has_mask: bool,
+    has_cache: bool,
+    allow_default_causal: bool,
+    seq_len: i32,
+) -> Result<Option<Array>, Exception> {
+    if !has_mask && !has_cache && allow_default_causal {
+        Ok(Some(create_causal_mask(seq_len)?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Run a slice of [`DecoderLayer`]s sequentially with optional KV caching,
+/// gradient checkpointing (when uncached), and speculative hidden-state capture.
+#[allow(clippy::too_many_arguments)]
+pub fn run_decoder_layers<L>(
+    layers: &mut [L],
+    mut hidden_states: Array,
+    mask: Option<&Array>,
+    cache: Option<&mut KVCache>,
+    positions: Option<&Array>,
+    grad_checkpoint: bool,
+    mut capture: Option<&mut SpecCapture>,
+) -> Result<Array, Exception>
+where
+    L: DecoderLayer + ModuleParameters + ModuleParametersExt + Clone + Send + 'static,
+{
+    match cache {
+        Some(cache) => {
+            for (layer_idx, layer) in layers.iter_mut().enumerate() {
+                hidden_states = layer.forward_with_cache(
+                    &hidden_states,
+                    mask,
+                    Some((cache, layer_idx)),
+                    positions,
+                )?;
+                if let Some(buf) = capture.as_deref_mut()
+                    && buf.wants_hidden_for(layer_idx)
+                {
+                    buf.record_hidden(layer_idx, hidden_states.clone());
+                }
+            }
+        }
+        None => {
+            for (layer_idx, layer) in layers.iter_mut().enumerate() {
+                hidden_states = if grad_checkpoint {
+                    checkpointed_layer(
+                        layer,
+                        &hidden_states,
+                        mask,
+                        positions,
+                        |layer, h, mask, positions| {
+                            layer.forward_with_cache(h, mask, None, positions)
+                        },
+                    )?
+                } else {
+                    layer.forward_with_cache(&hidden_states, mask, None, positions)?
+                };
+                if let Some(buf) = capture.as_deref_mut()
+                    && buf.wants_hidden_for(layer_idx)
+                {
+                    buf.record_hidden(layer_idx, hidden_states.clone());
+                }
+            }
+        }
+    }
+    Ok(hidden_states)
+}

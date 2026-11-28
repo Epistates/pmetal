@@ -5,23 +5,22 @@
 //! Key differences from Llama:
 //! - Sliding Window Attention (SWA) for efficient long-context handling
 //! - Different default configurations
-use pmetal_runtime::compat::{Array, Exception, Module, nn};
-use pmetal_runtime::decode::last_token_hidden;
-use pmetal_runtime::impl_module_params;
-
 use pmetal_cache::kv_cache::KVCache;
-use pmetal_runtime::nn::{
-    AttentionMaskType, FusedAttentionConfig, fused_sdpa,
-    rope::{RopePositions, rope_embedding},
-};
-use pmetal_runtime::rope::{RopeConfig, RotaryEmbedding};
+use pmetal_runtime::compat::{Array, Exception, Module, nn};
+use pmetal_runtime::impl_module_params;
+use pmetal_runtime::rope::RotaryEmbedding;
 use serde::{Deserialize, Serialize};
 
-use crate::checkpointing::checkpointed_layer;
-use crate::common::windowed_mask;
-use crate::decoder_layer::{AttentionModule, DecoderLayer, MlpModule, std_pre_norm_forward};
-
-use crate::traits::{CausalLMModel, ModelConfig};
+use crate::common::{
+    BatchedGqaAttnCfg, GqaAttnParams, PreNormDecoderLayer, RopeMode, SwiGluMlp,
+    batched_prenorm_layer, build_gqa_projections, build_lm_head, create_kv_cache,
+    forward_batched_prenorm_lm, gqa_sdpa_forward, layers_have_scalar_rope, project_lm_head,
+    resolve_causal_mask, run_decoder_layers, standard_rotary_embedding,
+};
+use crate::{
+    impl_attention_module, impl_causal_lm_forwards, impl_causal_lm_model, impl_model_config,
+    impl_model_forwards,
+};
 
 /// Mistral model configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,17 +113,10 @@ impl MistralConfig {
     /// The rotary embedding `rope_scaling` / `rope_parameters` describe; an
     /// unknown `rope_type` is an error naming it.
     pub fn rotary(&self) -> Result<RotaryEmbedding, Exception> {
-        crate::common::rotary_embedding(
-            &self.model_type,
-            self.get_head_dim(),
-            RopeConfig {
-                rope_scaling: self.rope_scaling.as_ref(),
-                rope_parameters: self.rope_parameters.as_ref(),
-                rope_theta: Some(self.rope_theta as f64),
-                max_position_embeddings: Some(self.max_position_embeddings as f64),
-                ..RopeConfig::default()
-            },
-            1.0,
+        standard_rotary_embedding(
+            self,
+            self.rope_scaling.as_ref(),
+            self.rope_parameters.as_ref(),
             false,
         )
     }
@@ -200,19 +192,14 @@ impl MistralAttention {
         let head_dim = config.get_head_dim();
         let scale = (head_dim as f32).sqrt().recip();
         let rotary = config.rotary()?;
-
-        let q_proj = nn::LinearBuilder::new(config.hidden_size, n_heads * head_dim)
-            .bias(false)
-            .build()?;
-        let k_proj = nn::LinearBuilder::new(config.hidden_size, n_kv_heads * head_dim)
-            .bias(false)
-            .build()?;
-        let v_proj = nn::LinearBuilder::new(config.hidden_size, n_kv_heads * head_dim)
-            .bias(false)
-            .build()?;
-        let o_proj = nn::LinearBuilder::new(n_heads * head_dim, config.hidden_size)
-            .bias(false)
-            .build()?;
+        let (q_proj, k_proj, v_proj, o_proj) = build_gqa_projections(
+            config.hidden_size,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            false,
+            false,
+        )?;
 
         Ok(Self {
             n_heads,
@@ -241,229 +228,52 @@ impl MistralAttention {
         cache: Option<(&mut KVCache, usize)>,
         positions: Option<&Array>,
     ) -> Result<Array, Exception> {
-        let shape = x.shape();
-        let batch = shape[0];
-        let seq_len = shape[1];
-        let mut cache = cache;
-
-        // Project to Q, K, V
-        let queries = Module::forward(&mut self.q_proj, x)?;
-        let keys = Module::forward(&mut self.k_proj, x)?;
-        let values = Module::forward(&mut self.v_proj, x)?;
-
-        // Reshape for multi-head attention: [B, L, heads, head_dim] -> [B, heads, L, head_dim]
-        let queries = queries
-            .reshape(&[batch, seq_len, self.n_heads, self.head_dim])
-            .transpose_axes(&[0, 2, 1, 3]);
-        let keys = keys
-            .reshape(&[batch, seq_len, self.n_kv_heads, self.head_dim])
-            .transpose_axes(&[0, 2, 1, 3]);
-        let values = values
-            .reshape(&[batch, seq_len, self.n_kv_heads, self.head_dim])
-            .transpose_axes(&[0, 2, 1, 3]);
-
-        // Apply RoPE. Explicit positions win over the cache offset: a packed
-        // batch has no cache, and a cached decode has no explicit positions.
-        let rope_positions = RopePositions::resolve(
+        gqa_sdpa_forward(
+            x,
+            &mut self.q_proj,
+            &mut self.k_proj,
+            &mut self.v_proj,
+            &mut self.o_proj,
+            GqaAttnParams {
+                n_heads: self.n_heads,
+                n_kv_heads: self.n_kv_heads,
+                head_dim: self.head_dim,
+                scale: self.scale,
+                rope: RopeMode::Embedding(&self.rotary),
+                sliding_window: self.sliding_window,
+                logit_softcap: None,
+                allow_compressed: true,
+                skip_compressed_in_training: false,
+                apply_windowed_mask: true,
+            },
+            mask,
+            cache,
             positions,
-            cache
-                .as_ref()
-                .map_or(0, |(cache_ref, layer)| cache_ref.rope_offset_for(*layer)),
-        );
-        let queries = rope_embedding(&queries, rope_positions, &self.rotary);
-        let keys = rope_embedding(&keys, rope_positions, &self.rotary);
-
-        // Determine mask type for fused attention
-        let mask_type = if mask.is_some() {
-            AttentionMaskType::None // Custom mask provided
-        } else if let Some(window) = self.sliding_window {
-            AttentionMaskType::SlidingWindow(window)
-        } else {
-            AttentionMaskType::Causal
-        };
-
-        // Use fused attention kernel - handles GQA natively
-        let attn_config = FusedAttentionConfig::new(self.n_heads, self.n_kv_heads, self.head_dim)
-            .with_scale(self.scale)
-            .with_mask_type(mask_type);
-
-        if mask.is_none() {
-            if let Some((cache_ref, layer_idx)) = cache.as_mut() {
-                if let Some(output) = (*cache_ref).try_compressed_attention(
-                    *layer_idx,
-                    &queries,
-                    &keys,
-                    &values,
-                    &attn_config,
-                )? {
-                    let output = output
-                        .transpose_axes(&[0, 2, 1, 3])
-                        .reshape(&[batch, seq_len, -1]);
-                    return Module::forward(&mut self.o_proj, &output);
-                }
-            }
-        }
-
-        // Handle KV cache update
-        let (keys, values) = if let Some((cache, layer_idx)) = cache {
-            cache.update_and_fetch(layer_idx, &keys, &values)?
-        } else {
-            (keys, values)
-        };
-
-        // A caller's mask (packed sequences' block-diagonal one) says which
-        // sequence a token belongs to, not how far back this layer reaches.
-        let windowed = windowed_mask(mask, self.sliding_window, seq_len, keys.dim(2))?;
-        let mask = windowed.as_ref().or(mask);
-
-        // Fused SDPA
-        let output = fused_sdpa(&queries, &keys, &values, &attn_config, mask)?;
-
-        // Reshape back: [B, heads, L, head_dim] -> [B, L, hidden]
-        let output = output
-            .transpose_axes(&[0, 2, 1, 3])
-            .reshape(&[batch, seq_len, -1]);
-
-        // Output projection
-        Module::forward(&mut self.o_proj, &output)
+            |q, k| Ok((q, k)),
+        )
     }
 }
+impl_attention_module!(MistralAttention);
 
 /// Mistral MLP layer (SwiGLU).
-#[derive(Debug, Clone)]
-pub struct MistralMLP {
-    /// Gate projection.
-    pub gate_proj: nn::Linear,
-    /// Up projection.
-    pub up_proj: nn::Linear,
-    /// Down projection.
-    pub down_proj: nn::Linear,
-}
-impl_module_params!(MistralMLP; gate_proj, up_proj, down_proj);
-
-impl MistralMLP {
-    /// Create a new MLP layer.
-    pub fn new(config: &MistralConfig) -> Result<Self, Exception> {
-        let gate_proj = nn::LinearBuilder::new(config.hidden_size, config.intermediate_size)
-            .bias(false)
-            .build()?;
-        let up_proj = nn::LinearBuilder::new(config.hidden_size, config.intermediate_size)
-            .bias(false)
-            .build()?;
-        let down_proj = nn::LinearBuilder::new(config.intermediate_size, config.hidden_size)
-            .bias(false)
-            .build()?;
-
-        Ok(Self {
-            gate_proj,
-            up_proj,
-            down_proj,
-        })
-    }
-
-    /// Forward pass (SwiGLU activation).
-    pub fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
-        // SwiGLU: down_proj(silu(gate_proj(x)) * up_proj(x))
-        let gate = Module::forward(&mut self.gate_proj, x)?;
-        let gate = nn::silu(&gate);
-        let up = Module::forward(&mut self.up_proj, x)?;
-        let hidden = gate.multiply(&up);
-        Module::forward(&mut self.down_proj, &hidden)
-    }
-}
-
-impl MlpModule for MistralMLP {
-    fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
-        MistralMLP::forward(self, x)
-    }
-}
+pub type MistralMLP = SwiGluMlp;
 
 /// Mistral transformer block.
-#[derive(Debug, Clone)]
-pub struct MistralDecoderLayer {
-    /// Self-attention layer.
-    pub self_attn: MistralAttention,
-    /// MLP layer.
-    pub mlp: MistralMLP,
-    /// Input layer norm.
-    pub input_layernorm: nn::RmsNorm,
-    /// Post-attention layer norm.
-    pub post_attention_layernorm: nn::RmsNorm,
-}
-impl_module_params!(MistralDecoderLayer; self_attn, mlp, input_layernorm, post_attention_layernorm);
+pub type MistralDecoderLayer = PreNormDecoderLayer<MistralAttention, MistralMLP>;
 
 impl MistralDecoderLayer {
     /// Create a new decoder layer.
     pub fn new(config: &MistralConfig) -> Result<Self, Exception> {
-        let self_attn = MistralAttention::new(config)?;
-
-        let mlp = MistralMLP::new(config)?;
-
-        let input_layernorm = nn::RmsNormBuilder::new(config.hidden_size)
-            .eps(config.rms_norm_eps)
-            .build()?;
-        let post_attention_layernorm = nn::RmsNormBuilder::new(config.hidden_size)
-            .eps(config.rms_norm_eps)
-            .build()?;
-
         Ok(Self {
-            self_attn,
-            mlp,
-            input_layernorm,
-            post_attention_layernorm,
+            self_attn: MistralAttention::new(config)?,
+            mlp: MistralMLP::new(config)?,
+            input_layernorm: nn::RmsNormBuilder::new(config.hidden_size)
+                .eps(config.rms_norm_eps)
+                .build()?,
+            post_attention_layernorm: nn::RmsNormBuilder::new(config.hidden_size)
+                .eps(config.rms_norm_eps)
+                .build()?,
         })
-    }
-
-    /// Forward pass.
-    pub fn forward(&mut self, x: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
-        self.forward_with_cache(x, mask, None, None)
-    }
-
-    /// Forward pass with optional KV cache.
-    ///
-    /// Delegates to the shared pre-norm skeleton —
-    /// see `crate::decoder_layer::std_pre_norm_forward`.
-    pub fn forward_with_cache(
-        &mut self,
-        x: &Array,
-        mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        std_pre_norm_forward(
-            &mut self.input_layernorm,
-            &mut self.self_attn,
-            &mut self.post_attention_layernorm,
-            &mut self.mlp,
-            x,
-            mask,
-            cache,
-            positions,
-        )
-    }
-}
-
-impl AttentionModule for MistralAttention {
-    fn forward_with_cache(
-        &mut self,
-        x: &Array,
-        mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        MistralAttention::forward_with_cache(self, x, mask, cache, positions)
-    }
-}
-
-impl DecoderLayer for MistralDecoderLayer {
-    fn forward_with_cache(
-        &mut self,
-        x: &Array,
-        mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        MistralDecoderLayer::forward_with_cache(self, x, mask, cache, positions)
     }
 }
 
@@ -506,35 +316,7 @@ impl MistralModel {
         })
     }
 
-    /// Forward pass through the model.
-    pub fn forward(&mut self, input_ids: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
-        self.forward_with_cache(input_ids, mask, None)
-    }
-
-    /// Forward pass with optional KV cache.
-    pub fn forward_with_cache(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        cache: Option<&mut KVCache>,
-    ) -> Result<Array, Exception> {
-        self.forward_with_capture(input_ids, mask, cache, None, None)
-    }
-
-    /// Forward pass with one rotary position per token, `[seq_len]`.
-    ///
-    /// Packed training concatenates several sequences into one row, so the
-    /// positions have to restart at each boundary instead of running through
-    /// it. The block-diagonal mask keeps the content apart; this keeps the
-    /// positions apart.
-    pub fn forward_with_positions(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        self.forward_with_capture(input_ids, mask, None, positions, None)
-    }
+    impl_model_forwards!();
 
     /// Forward pass with optional hidden-state capture for DFlash
     /// speculative decoding. When `capture` is `None` this is the same
@@ -543,53 +325,28 @@ impl MistralModel {
         &mut self,
         input_ids: &Array,
         mask: Option<&Array>,
-        mut cache: Option<&mut KVCache>,
+        cache: Option<&mut KVCache>,
         positions: Option<&Array>,
-        mut capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
+        capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
     ) -> Result<Array, Exception> {
-        // Get embeddings
-        let mut hidden_states = Module::forward(&mut self.embed_tokens, input_ids)?;
-
-        // Create causal mask if not provided and not using cache — but only
-        // when every layer wants the same one. A sliding-window config makes
-        // `MistralAttention` pick `AttentionMaskType::SlidingWindow`, and
-        // handing it a mask instead drops that to `None`, silently widening
-        // every layer to full causal. See the same note in `gemma.rs`.
-        let mask_owned;
-        let mask = if mask.is_none() && cache.is_none() && self.config.sliding_window.is_none() {
-            let seq_len = input_ids.dim(1);
-            mask_owned = create_causal_mask(seq_len)?;
-            Some(&mask_owned)
-        } else {
-            mask
-        };
-
-        // Pass through transformer layers
-        // Hoisted: the loop below borrows `self.layers` mutably.
-        let grad_checkpoint = self.grad_checkpoint;
-        for (idx, layer) in self.layers.iter_mut().enumerate() {
-            let c = cache.as_deref_mut().map(|c| (c, idx));
-            // A cache means generation, which has no backward pass for the
-            // recompute to pay for.
-            hidden_states = if grad_checkpoint && c.is_none() {
-                checkpointed_layer(
-                    layer,
-                    &hidden_states,
-                    mask,
-                    positions,
-                    |layer, h, mask, positions| layer.forward_with_cache(h, mask, None, positions),
-                )?
-            } else {
-                layer.forward_with_cache(&hidden_states, mask, c, positions)?
-            };
-            if let Some(buf) = capture.as_deref_mut()
-                && buf.wants_hidden_for(idx)
-            {
-                buf.record_hidden(idx, hidden_states.clone());
-            }
-        }
-
-        // Final norm
+        let hidden_states = Module::forward(&mut self.embed_tokens, input_ids)?;
+        // Only build a full causal mask when sliding-window attention is disabled.
+        let causal_mask = resolve_causal_mask(
+            mask.is_some(),
+            cache.is_some(),
+            self.config.sliding_window.is_none(),
+            input_ids.dim(1),
+        )?;
+        let effective_mask = causal_mask.as_ref().or(mask);
+        let hidden_states = run_decoder_layers(
+            &mut self.layers,
+            hidden_states,
+            effective_mask,
+            cache,
+            positions,
+            self.grad_checkpoint,
+            capture,
+        )?;
         Module::forward(&mut self.norm, &hidden_states)
     }
 }
@@ -607,92 +364,23 @@ impl_module_params!(MistralForCausalLM; model, lm_head);
 impl MistralForCausalLM {
     /// Create a new Mistral model with LM head.
     pub fn new(config: MistralConfig) -> Result<Self, Exception> {
-        let tie_weights = config.tie_word_embeddings;
-        let model = MistralModel::new(config.clone())?;
-
-        let lm_head = if !tie_weights {
-            let head = nn::LinearBuilder::new(config.hidden_size, config.vocab_size)
-                .bias(false)
-                .build()?;
-            Some(head)
-        } else {
-            None
-        };
-
+        let lm_head = build_lm_head(
+            config.hidden_size,
+            config.vocab_size,
+            config.tie_word_embeddings,
+        )?;
+        let model = MistralModel::new(config)?;
         Ok(Self { model, lm_head })
     }
 
-    /// Forward pass producing logits.
-    pub fn forward(&mut self, input_ids: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
-        self.forward_with_cache(input_ids, mask, None)
-    }
+    impl_causal_lm_forwards!(lm_head_forward);
 
-    /// Forward pass with optional KV cache.
-    pub fn forward_with_cache(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        cache: Option<&mut KVCache>,
-    ) -> Result<Array, Exception> {
-        let hidden_states = self.model.forward_with_cache(input_ids, mask, cache)?;
-        self.lm_head_forward(&hidden_states)
-    }
-
-    /// [`forward_with_cache`](Self::forward_with_cache) returning the last
-    /// position's logits, `[B, 1, vocab]`: the LM head runs on one hidden state
-    /// per sequence instead of every prompt token's, for a caller that samples
-    /// from the last position alone (a prefill, a decode step).
-    pub fn forward_with_cache_last(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        cache: Option<&mut KVCache>,
-    ) -> Result<Array, Exception> {
-        let hidden_states = self.model.forward_with_cache(input_ids, mask, cache)?;
-        self.lm_head_forward(&last_token_hidden(&hidden_states))
-    }
-
-    /// Forward pass with one rotary position per token; see
-    /// [`MistralModel::forward_with_positions`].
-    pub fn forward_with_positions(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        let hidden_states = self
-            .model
-            .forward_with_positions(input_ids, mask, positions)?;
-        self.lm_head_forward(&hidden_states)
-    }
-
-    /// Project hidden states to vocabulary logits, through the LM head when
-    /// the checkpoint has one and the tied embedding otherwise.
     fn lm_head_forward(&mut self, hidden_states: &Array) -> Result<Array, Exception> {
-        if let Some(ref mut lm_head) = self.lm_head {
-            Module::forward(lm_head, hidden_states)
-        } else {
-            Ok(self.model.embed_tokens.as_linear(hidden_states))
-        }
-    }
-
-    /// Forward pass that records hidden states for DFlash speculative
-    /// decoding at every layer index in `capture.requested_hidden_layers`.
-    pub fn forward_with_capture(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        cache: Option<&mut KVCache>,
-        capture: &mut pmetal_cache::speculative::SpecCapture,
-    ) -> Result<Array, Exception> {
-        let hidden_states =
-            self.model
-                .forward_with_capture(input_ids, mask, cache, None, Some(capture))?;
-        if let Some(ref mut lm_head) = self.lm_head {
-            Module::forward(lm_head, &hidden_states)
-        } else {
-            Ok(self.model.embed_tokens.as_linear(&hidden_states))
-        }
+        project_lm_head(
+            self.lm_head.as_mut(),
+            &self.model.embed_tokens,
+            hidden_states,
+        )
     }
 
     /// Fused batched-decode forward. Shape contract matches
@@ -705,53 +393,45 @@ impl MistralForCausalLM {
         active_indices: &[usize],
         cache: &mut pmetal_cache::kv_cache::FusedBatchKVCache,
     ) -> Result<Array, Exception> {
-        use crate::common::{BatchedGqaAttnCfg, batched_prenorm_layer};
-
         let cfg = &self.model.config;
-        let head_dim = cfg.get_head_dim();
         let attn_cfg = BatchedGqaAttnCfg::for_rotary(
             cfg.num_attention_heads,
             cfg.num_kv_heads(),
-            head_dim,
+            cfg.get_head_dim(),
             &self.model.layers[0].self_attn.rotary,
         )?;
-        let mut hidden = Module::forward(&mut self.model.embed_tokens, input_ids)?;
-        for (layer_idx, layer) in self.model.layers.iter_mut().enumerate() {
-            hidden = batched_prenorm_layer(
-                &hidden,
-                &mut layer.input_layernorm,
-                &mut layer.self_attn.q_proj,
-                &mut layer.self_attn.k_proj,
-                &mut layer.self_attn.v_proj,
-                &mut layer.self_attn.o_proj,
-                None,
-                None,
-                &mut layer.post_attention_layernorm,
-                &mut layer.mlp,
-                &attn_cfg,
-                cache,
-                active_indices,
-                layer_idx,
-            )?;
-        }
-        let hidden = Module::forward(&mut self.model.norm, &hidden)?;
-        if let Some(ref mut lm_head) = self.lm_head {
-            Module::forward(lm_head, &hidden)
-        } else {
-            Ok(self.model.embed_tokens.as_linear(&hidden))
-        }
+        forward_batched_prenorm_lm(
+            &mut self.model.embed_tokens,
+            &mut self.model.layers,
+            &mut self.model.norm,
+            self.lm_head.as_mut(),
+            input_ids,
+            active_indices,
+            cache,
+            |layer, hidden, cache, active_indices, layer_idx| {
+                batched_prenorm_layer(
+                    hidden,
+                    &mut layer.input_layernorm,
+                    &mut layer.self_attn.q_proj,
+                    &mut layer.self_attn.k_proj,
+                    &mut layer.self_attn.v_proj,
+                    &mut layer.self_attn.o_proj,
+                    None,
+                    None,
+                    &mut layer.post_attention_layernorm,
+                    &mut layer.mlp,
+                    &attn_cfg,
+                    cache,
+                    active_indices,
+                    layer_idx,
+                )
+            },
+        )
     }
 
     /// Create a KV cache for this model.
     pub fn create_cache(&self, max_seq_len: usize) -> KVCache {
-        use pmetal_cache::kv_cache::KVCacheConfig;
-        let config = &self.model.config;
-        KVCache::new(KVCacheConfig::new(
-            config.num_hidden_layers as usize,
-            max_seq_len,
-            config.num_kv_heads() as usize,
-            config.get_head_dim() as usize,
-        ))
+        create_kv_cache(&self.model.config, max_seq_len)
     }
 
     /// Get configuration.
@@ -762,74 +442,18 @@ impl MistralForCausalLM {
     /// Whether RoPE is a scalar base and position scale, which the fused
     /// batched decode path carries.
     pub fn has_scalar_rope(&self) -> bool {
-        self.model
-            .layers
-            .first()
-            .is_some_and(|layer| layer.self_attn.rotary.scalar().is_some())
+        layers_have_scalar_rope(&self.model.layers, |l| &l.self_attn.rotary)
     }
 }
 
-// Trait implementations
-impl ModelConfig for MistralConfig {
-    fn model_type(&self) -> &str {
-        &self.model_type
-    }
-    fn vocab_size(&self) -> i32 {
-        self.vocab_size
-    }
-    fn hidden_size(&self) -> i32 {
-        self.hidden_size
-    }
-    fn num_hidden_layers(&self) -> i32 {
-        self.num_hidden_layers
-    }
-    fn num_attention_heads(&self) -> i32 {
-        self.num_attention_heads
-    }
-    fn num_kv_heads(&self) -> i32 {
-        self.num_kv_heads()
-    }
-    fn head_dim(&self) -> i32 {
-        self.get_head_dim()
-    }
-    fn intermediate_size(&self) -> i32 {
-        self.intermediate_size
-    }
-    fn max_position_embeddings(&self) -> i32 {
-        self.max_position_embeddings
-    }
-    fn norm_eps(&self) -> f32 {
-        self.rms_norm_eps
-    }
-    fn rope_theta(&self) -> f32 {
-        self.rope_theta
-    }
-    fn tie_word_embeddings(&self) -> bool {
-        self.tie_word_embeddings
-    }
-}
-
-impl CausalLMModel for MistralForCausalLM {
-    type Config = MistralConfig;
-
-    fn new(config: Self::Config) -> Result<Self, Exception> {
-        Self::new(config)
-    }
-
-    fn forward(&mut self, input_ids: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
-        MistralForCausalLM::forward(self, input_ids, mask)
-    }
-
-    fn config(&self) -> &Self::Config {
-        Self::config(self)
-    }
-
-    fn eval(&self) -> Result<(), Exception> {
-        pmetal_runtime::compat::ModuleParametersExt::eval(self)
-    }
-}
-
-use super::utils::create_causal_mask;
+impl_model_config!(MistralConfig {
+    num_kv_heads: |s| s.num_kv_heads(),
+    head_dim: |s| s.get_head_dim(),
+    norm_eps: |s| s.rms_norm_eps,
+    rope_theta: |s| s.rope_theta,
+    tie_word_embeddings: |s| s.tie_word_embeddings,
+});
+impl_causal_lm_model!(MistralForCausalLM, MistralConfig);
 
 #[cfg(test)]
 mod tests {

@@ -6,24 +6,21 @@
 //! - GeGLU instead of SwiGLU (uses GELU instead of SiLU)
 //! - Embedding scaling by sqrt(hidden_size)
 //! - Gemma2: Attention logit softcapping, sliding window, extra normalization
-use pmetal_runtime::compat::{Array, Dtype, Exception, Module, Param, nn};
-use pmetal_runtime::decode::last_token_hidden;
-use pmetal_runtime::impl_module_params;
-
 use pmetal_cache::kv_cache::KVCache;
-use pmetal_runtime::nn::{
-    AttentionMaskType, FusedAttentionConfig, fused_sdpa,
-    rope::{RopePositions, rope_embedding},
-};
+use pmetal_runtime::compat::{Array, Dtype, Exception, Module, Param, nn};
+use pmetal_runtime::impl_module_params;
 use pmetal_runtime::rope::{RopeConfig, RotaryEmbedding};
 use serde::{Deserialize, Serialize};
 
-use crate::checkpointing::checkpointed_layer;
-use crate::common::windowed_mask;
-use crate::decoder_layer::{
-    AttentionModule, DecoderLayer, MlpModule, NormModule, std_pre_norm_forward,
+use crate::common::{
+    GqaAttnParams, PreNormDecoderLayer, RopeMode, build_gated_mlp_linears, build_gqa_projections,
+    create_kv_cache, gated_mlp_forward, gqa_sdpa_forward, resolve_causal_mask, run_decoder_layers,
 };
-use crate::traits::{CausalLMModel, ModelConfig};
+use crate::decoder_layer::{MlpModule, NormModule};
+use crate::{
+    impl_attention_module, impl_causal_lm_forwards, impl_causal_lm_model, impl_decoder_layer,
+    impl_model_config, impl_model_forwards,
+};
 
 /// Gemma model configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -456,18 +453,14 @@ impl GemmaAttention {
         // unscaled.
         let rotary = config.rotary(is_local_attention)?;
 
-        let q_proj = nn::LinearBuilder::new(config.hidden_size, n_heads * head_dim)
-            .bias(false)
-            .build()?;
-        let k_proj = nn::LinearBuilder::new(config.hidden_size, n_kv_heads * head_dim)
-            .bias(false)
-            .build()?;
-        let v_proj = nn::LinearBuilder::new(config.hidden_size, n_kv_heads * head_dim)
-            .bias(false)
-            .build()?;
-        let o_proj = nn::LinearBuilder::new(n_heads * head_dim, config.hidden_size)
-            .bias(false)
-            .build()?;
+        let (q_proj, k_proj, v_proj, o_proj) = build_gqa_projections(
+            config.hidden_size,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            false,
+            false,
+        )?;
 
         // Gemma 3's QK-norm normalizes over the head dimension, so these are
         // sized `head_dim`, not `hidden_size`.
@@ -512,115 +505,44 @@ impl GemmaAttention {
         cache: Option<(&mut KVCache, usize)>,
         positions: Option<&Array>,
     ) -> Result<Array, Exception> {
-        let shape = x.shape();
-        let batch = shape[0];
-        let seq_len = shape[1];
-        let mut cache = cache;
-
-        // Project to Q, K, V
-        let queries = Module::forward(&mut self.q_proj, x)?;
-        let keys = Module::forward(&mut self.k_proj, x)?;
-        let values = Module::forward(&mut self.v_proj, x)?;
-
-        // Reshape for multi-head attention: [B, L, heads, head_dim] -> [B, heads, L, head_dim]
-        let queries = queries
-            .reshape(&[batch, seq_len, self.n_heads, self.head_dim])
-            .transpose_axes(&[0, 2, 1, 3]);
-        let keys = keys
-            .reshape(&[batch, seq_len, self.n_kv_heads, self.head_dim])
-            .transpose_axes(&[0, 2, 1, 3]);
-        let values = values
-            .reshape(&[batch, seq_len, self.n_kv_heads, self.head_dim])
-            .transpose_axes(&[0, 2, 1, 3]);
-
-        // Gemma 3 QK-norm, after the head reshape and before RoPE — the order
-        // `modeling_gemma3.py` uses. Normalizing after RoPE would rescale the
-        // rotated pairs and lose the angle.
-        let queries = match &self.q_norm {
-            Some(norm) => norm.forward(&queries)?,
-            None => queries,
-        };
-        let keys = match &self.k_norm {
-            Some(norm) => norm.forward(&keys)?,
-            None => keys,
-        };
-
-        // Apply RoPE
-        // Explicit positions win over the cache offset: a packed batch has no
-        // cache, and a cached decode has no explicit positions.
-        let rope_positions = RopePositions::resolve(
+        let q_norm = self.q_norm.as_ref();
+        let k_norm = self.k_norm.as_ref();
+        gqa_sdpa_forward(
+            x,
+            &mut self.q_proj,
+            &mut self.k_proj,
+            &mut self.v_proj,
+            &mut self.o_proj,
+            GqaAttnParams {
+                n_heads: self.n_heads,
+                n_kv_heads: self.n_kv_heads,
+                head_dim: self.head_dim,
+                scale: self.scale,
+                rope: RopeMode::Embedding(&self.rotary),
+                sliding_window: self.sliding_window.filter(|_| self.is_local_attention),
+                logit_softcap: self.logit_softcapping,
+                allow_compressed: true,
+                skip_compressed_in_training: false,
+                apply_windowed_mask: true,
+            },
+            mask,
+            cache,
             positions,
-            cache
-                .as_ref()
-                .map_or(0, |(c, layer)| c.rope_offset_for(*layer)),
-        );
-        let queries = rope_embedding(&queries, rope_positions, &self.rotary);
-        let keys = rope_embedding(&keys, rope_positions, &self.rotary);
-
-        // Build fused attention config with optional softcapping
-        // Gemma2: even layers use sliding window, odd layers use full causal
-        let mask_type = if mask.is_some() {
-            AttentionMaskType::None // Custom mask provided
-        } else if self.is_local_attention {
-            if let Some(window) = self.sliding_window {
-                AttentionMaskType::SlidingWindow(window)
-            } else {
-                AttentionMaskType::Causal
-            }
-        } else {
-            AttentionMaskType::Causal
-        };
-        let mut attn_config =
-            FusedAttentionConfig::new(self.n_heads, self.n_kv_heads, self.head_dim)
-                .with_scale(self.scale)
-                .with_mask_type(mask_type);
-
-        // Add logit softcapping if configured (Gemma2)
-        if let Some(cap) = self.logit_softcapping {
-            attn_config = attn_config.with_logit_softcapping(cap);
-        }
-
-        if mask.is_none() {
-            if let Some((cache_ref, layer_idx)) = cache.as_mut() {
-                if let Some(output) = (*cache_ref).try_compressed_attention(
-                    *layer_idx,
-                    &queries,
-                    &keys,
-                    &values,
-                    &attn_config,
-                )? {
-                    let output = output
-                        .transpose_axes(&[0, 2, 1, 3])
-                        .reshape(&[batch, seq_len, -1]);
-                    return Module::forward(&mut self.o_proj, &output);
-                }
-            }
-        }
-
-        // Handle KV cache update
-        let (keys, values) = if let Some((cache, layer_idx)) = cache {
-            cache.update_and_fetch(layer_idx, &keys, &values)?
-        } else {
-            (keys, values)
-        };
-
-        // A caller's mask (packed sequences' block-diagonal one) says which
-        // sequence a token belongs to, not how far back a local layer reaches.
-        let window = self.sliding_window.filter(|_| self.is_local_attention);
-        let windowed = windowed_mask(mask, window, seq_len, keys.dim(2))?;
-        let mask = windowed.as_ref().or(mask);
-
-        // Fused SDPA with optional softcapping
-        let output = fused_sdpa(&queries, &keys, &values, &attn_config, mask)?;
-
-        // Reshape back: [B, heads, L, head_dim] -> [B, L, hidden]
-        let output = output
-            .transpose_axes(&[0, 2, 1, 3])
-            .reshape(&[batch, seq_len, -1]);
-
-        Module::forward(&mut self.o_proj, &output)
+            |q, k| {
+                let q = match q_norm {
+                    Some(norm) => norm.forward(&q)?,
+                    None => q,
+                };
+                let k = match k_norm {
+                    Some(norm) => norm.forward(&k)?,
+                    None => k,
+                };
+                Ok((q, k))
+            },
+        )
     }
 }
+impl_attention_module!(GemmaAttention);
 
 /// Gemma MLP layer (GeGLU).
 #[derive(Debug, Clone)]
@@ -639,15 +561,8 @@ impl_module_params!(GemmaMLP; gate_proj, up_proj, down_proj);
 impl GemmaMLP {
     /// Create a new MLP layer.
     pub fn new(config: &GemmaConfig) -> Result<Self, Exception> {
-        let gate_proj = nn::LinearBuilder::new(config.hidden_size, config.intermediate_size)
-            .bias(false)
-            .build()?;
-        let up_proj = nn::LinearBuilder::new(config.hidden_size, config.intermediate_size)
-            .bias(false)
-            .build()?;
-        let down_proj = nn::LinearBuilder::new(config.intermediate_size, config.hidden_size)
-            .bias(false)
-            .build()?;
+        let (gate_proj, up_proj, down_proj) =
+            build_gated_mlp_linears(config.hidden_size, config.intermediate_size, false)?;
 
         Ok(Self {
             gate_proj,
@@ -658,8 +573,8 @@ impl GemmaMLP {
     }
 
     /// Apply the configured activation function.
-    fn apply_activation(&self, x: &Array) -> Array {
-        match self.hidden_act.as_str() {
+    fn apply_activation(hidden_act: &str, x: &Array) -> Array {
+        match hidden_act {
             "gelu" | "gelu_pytorch_tanh" | "gelu_tanh" => gelu_tanh(x),
             "silu" | "swish" => pmetal_runtime::compat::nn::silu(x),
             "relu" => pmetal_runtime::compat::nn::relu(x),
@@ -669,11 +584,14 @@ impl GemmaMLP {
 
     /// Forward pass with configurable activation (GeGLU/SwiGLU/ReGLU).
     pub fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
-        let gate = Module::forward(&mut self.gate_proj, x)?;
-        let gate = self.apply_activation(&gate);
-        let up = Module::forward(&mut self.up_proj, x)?;
-        let hidden = gate.multiply(&up);
-        Module::forward(&mut self.down_proj, &hidden)
+        let hidden_act = &self.hidden_act;
+        gated_mlp_forward(
+            &mut self.gate_proj,
+            &mut self.up_proj,
+            &mut self.down_proj,
+            x,
+            |g| Self::apply_activation(hidden_act, g),
+        )
     }
 }
 
@@ -684,88 +602,17 @@ impl MlpModule for GemmaMLP {
 }
 
 /// Gemma decoder layer.
-#[derive(Debug, Clone)]
-pub struct GemmaDecoderLayer {
-    /// Self-attention layer.
-    pub self_attn: GemmaAttention,
-    /// MLP layer.
-    pub mlp: GemmaMLP,
-    /// Input layer norm.
-    pub input_layernorm: GemmaRmsNorm,
-    /// Post-attention layer norm.
-    pub post_attention_layernorm: GemmaRmsNorm,
-}
-impl_module_params!(GemmaDecoderLayer; self_attn, mlp, input_layernorm, post_attention_layernorm);
+pub type GemmaDecoderLayer = PreNormDecoderLayer<GemmaAttention, GemmaMLP, GemmaRmsNorm>;
 
 impl GemmaDecoderLayer {
     /// Create a new decoder layer.
     pub fn new(config: &GemmaConfig, layer_idx: usize) -> Result<Self, Exception> {
-        let self_attn = GemmaAttention::new(config, layer_idx)?;
-
-        let mlp = GemmaMLP::new(config)?;
-
-        let input_layernorm = GemmaRmsNorm::new(config.hidden_size, config.rms_norm_eps)?;
-        let post_attention_layernorm = GemmaRmsNorm::new(config.hidden_size, config.rms_norm_eps)?;
-
         Ok(Self {
-            self_attn,
-            mlp,
-            input_layernorm,
-            post_attention_layernorm,
+            self_attn: GemmaAttention::new(config, layer_idx)?,
+            mlp: GemmaMLP::new(config)?,
+            input_layernorm: GemmaRmsNorm::new(config.hidden_size, config.rms_norm_eps)?,
+            post_attention_layernorm: GemmaRmsNorm::new(config.hidden_size, config.rms_norm_eps)?,
         })
-    }
-
-    /// Forward pass.
-    pub fn forward(&mut self, x: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
-        self.forward_with_cache(x, mask, None, None)
-    }
-
-    /// Forward pass with optional KV cache.
-    ///
-    /// Delegates to the shared pre-norm skeleton —
-    /// see `crate::decoder_layer::std_pre_norm_forward`. Plugs in with
-    /// the Gemma-specific norm via `NormModule for GemmaRmsNorm`.
-    pub fn forward_with_cache(
-        &mut self,
-        x: &Array,
-        mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        std_pre_norm_forward(
-            &mut self.input_layernorm,
-            &mut self.self_attn,
-            &mut self.post_attention_layernorm,
-            &mut self.mlp,
-            x,
-            mask,
-            cache,
-            positions,
-        )
-    }
-}
-
-impl AttentionModule for GemmaAttention {
-    fn forward_with_cache(
-        &mut self,
-        x: &Array,
-        mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        GemmaAttention::forward_with_cache(self, x, mask, cache, positions)
-    }
-}
-
-impl DecoderLayer for GemmaDecoderLayer {
-    fn forward_with_cache(
-        &mut self,
-        x: &Array,
-        mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        GemmaDecoderLayer::forward_with_cache(self, x, mask, cache, positions)
     }
 }
 
@@ -846,17 +693,7 @@ impl Gemma2DecoderLayer {
     }
 }
 
-impl DecoderLayer for Gemma2DecoderLayer {
-    fn forward_with_cache(
-        &mut self,
-        x: &Array,
-        mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        Gemma2DecoderLayer::forward_with_cache(self, x, mask, cache, positions)
-    }
-}
+impl_decoder_layer!(Gemma2DecoderLayer);
 
 /// Gemma transformer layers container.
 #[derive(Debug, Clone)]
@@ -922,35 +759,7 @@ impl GemmaModel {
         })
     }
 
-    /// Forward pass.
-    pub fn forward(&mut self, input_ids: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
-        self.forward_with_cache(input_ids, mask, None)
-    }
-
-    /// Forward pass with optional KV cache.
-    pub fn forward_with_cache(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        cache: Option<&mut KVCache>,
-    ) -> Result<Array, Exception> {
-        self.forward_with_capture(input_ids, mask, cache, None, None)
-    }
-
-    /// Forward pass with one rotary position per token, `[seq_len]`.
-    ///
-    /// Packed training concatenates several sequences into one row, so the
-    /// positions have to restart at each boundary instead of running through
-    /// it. The block-diagonal mask keeps the content apart; this keeps the
-    /// positions apart.
-    pub fn forward_with_positions(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        self.forward_with_capture(input_ids, mask, None, positions, None)
-    }
+    impl_model_forwards!();
 
     /// Forward pass with optional hidden-state capture for DFlash
     /// speculative decoding. Identical to `forward_with_cache` when
@@ -960,93 +769,43 @@ impl GemmaModel {
         &mut self,
         input_ids: &Array,
         mask: Option<&Array>,
-        mut cache: Option<&mut KVCache>,
+        cache: Option<&mut KVCache>,
         positions: Option<&Array>,
-        mut capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
+        capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
     ) -> Result<Array, Exception> {
-        // Get embeddings and scale. `mul_scalar` casts the scalar to the
-        // embedding dtype first, which is load-bearing rather than tidy:
-        // `transformers` writes `embed_scale.to(self.weight.dtype)`, so on a
-        // bf16 checkpoint √1152 = 33.941 is rounded to 34.0 before it ever
-        // multiplies. Keeping f32 precision here is a 0.17% scale error that
-        // RMSNorm cannot absorb, because the residual then adds an unscaled
-        // branch to a differently-scaled one.
         let mut hidden_states = Module::forward(&mut self.embed_tokens, input_ids)?;
         hidden_states = hidden_states.mul_scalar(self.config.embedding_scale());
 
-        // Create causal mask if not provided and not using cache — but only
-        // when every layer wants the same one.
-        //
-        // Gemma 2 and Gemma 3 interleave sliding-window layers with global
-        // ones, and `GemmaAttention` falls back to `AttentionMaskType::None`
-        // whenever a mask is handed down. So a blanket causal mask silently
-        // un-windows every local layer. That is invisible until the sequence
-        // passes the window, because below it causal and sliding are the same
-        // mask: it cost Gemma 3 nothing up to token 511 and grew to a 731x
-        // divergence by token 637.
-        let mask_owned;
-        let mask = if mask.is_none() && cache.is_none() && !self.config.has_local_layers() {
-            let seq_len = input_ids.dim(1);
-            mask_owned = create_causal_mask(seq_len)?;
-            Some(&mask_owned)
-        } else {
-            mask
-        };
+        let causal_mask = resolve_causal_mask(
+            mask.is_some(),
+            cache.is_some(),
+            !self.config.has_local_layers(),
+            input_ids.dim(1),
+        )?;
+        let effective_mask = causal_mask.as_ref().or(mask);
 
-        // Pass through transformer layers — gemma1 and gemma2 keep their
-        // layer vecs in separate Option slots, so we mirror the branching
-        // here.
-        // Hoisted: the branches below borrow `self.layers` mutably.
-        let grad_checkpoint = self.grad_checkpoint;
         if let Some(ref mut layers) = self.layers.gemma1 {
-            for (idx, layer) in layers.iter_mut().enumerate() {
-                let c = cache.as_deref_mut().map(|c| (c, idx));
-                // A cache means generation, which has no backward pass for the
-                // recompute to pay for.
-                hidden_states = if grad_checkpoint && c.is_none() {
-                    checkpointed_layer(
-                        layer,
-                        &hidden_states,
-                        mask,
-                        positions,
-                        |layer, h, mask, positions| {
-                            layer.forward_with_cache(h, mask, None, positions)
-                        },
-                    )?
-                } else {
-                    layer.forward_with_cache(&hidden_states, mask, c, positions)?
-                };
-                if let Some(buf) = capture.as_deref_mut()
-                    && buf.wants_hidden_for(idx)
-                {
-                    buf.record_hidden(idx, hidden_states.clone());
-                }
-            }
+            hidden_states = run_decoder_layers(
+                layers,
+                hidden_states,
+                effective_mask,
+                cache,
+                positions,
+                self.grad_checkpoint,
+                capture,
+            )?;
         } else if let Some(ref mut layers) = self.layers.gemma2 {
-            for (idx, layer) in layers.iter_mut().enumerate() {
-                let c = cache.as_deref_mut().map(|c| (c, idx));
-                hidden_states = if grad_checkpoint && c.is_none() {
-                    checkpointed_layer(
-                        layer,
-                        &hidden_states,
-                        mask,
-                        positions,
-                        |layer, h, mask, positions| {
-                            layer.forward_with_cache(h, mask, None, positions)
-                        },
-                    )?
-                } else {
-                    layer.forward_with_cache(&hidden_states, mask, c, positions)?
-                };
-                if let Some(buf) = capture.as_deref_mut()
-                    && buf.wants_hidden_for(idx)
-                {
-                    buf.record_hidden(idx, hidden_states.clone());
-                }
-            }
+            hidden_states = run_decoder_layers(
+                layers,
+                hidden_states,
+                effective_mask,
+                cache,
+                positions,
+                self.grad_checkpoint,
+                capture,
+            )?;
         }
 
-        // Final norm
         self.norm.forward(&hidden_states)
     }
 }
@@ -1067,11 +826,6 @@ impl GemmaForCausalLM {
         Ok(Self { model })
     }
 
-    /// Forward pass producing logits.
-    pub fn forward(&mut self, input_ids: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
-        self.forward_with_cache(input_ids, mask, None)
-    }
-
     /// Apply the tied LM head, then Gemma2's final logit softcapping
     /// (`tanh(logits / cap) * cap`) when configured. No-op for Gemma v1/v3/v4.
     fn lm_head(&self, hidden_states: &Array) -> Array {
@@ -1083,71 +837,15 @@ impl GemmaForCausalLM {
         }
     }
 
-    /// Forward pass with optional KV cache.
-    pub fn forward_with_cache(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        cache: Option<&mut KVCache>,
-    ) -> Result<Array, Exception> {
-        let hidden_states = self.model.forward_with_cache(input_ids, mask, cache)?;
-        Ok(self.lm_head(&hidden_states))
+    fn lm_head_forward(&mut self, hidden_states: &Array) -> Result<Array, Exception> {
+        Ok(self.lm_head(hidden_states))
     }
 
-    /// [`forward_with_cache`](Self::forward_with_cache) returning the last
-    /// position's logits, `[B, 1, vocab]`: the tied head and its softcap run on
-    /// one hidden state per sequence instead of every prompt token's, for a
-    /// caller that samples from the last position alone (a prefill, a decode
-    /// step).
-    pub fn forward_with_cache_last(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        cache: Option<&mut KVCache>,
-    ) -> Result<Array, Exception> {
-        let hidden_states = self.model.forward_with_cache(input_ids, mask, cache)?;
-        Ok(self.lm_head(&last_token_hidden(&hidden_states)))
-    }
-
-    /// Forward pass with one rotary position per token; see
-    /// `forward_with_positions` on the inner model.
-    pub fn forward_with_positions(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        let hidden_states = self
-            .model
-            .forward_with_positions(input_ids, mask, positions)?;
-        Ok(self.lm_head(&hidden_states))
-    }
-
-    /// Forward pass that records hidden states into a DFlash capture
-    /// buffer at every tapped layer index.
-    pub fn forward_with_capture(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        cache: Option<&mut KVCache>,
-        capture: &mut pmetal_cache::speculative::SpecCapture,
-    ) -> Result<Array, Exception> {
-        let hidden_states =
-            self.model
-                .forward_with_capture(input_ids, mask, cache, None, Some(capture))?;
-        Ok(self.lm_head(&hidden_states))
-    }
+    impl_causal_lm_forwards!(lm_head_forward);
 
     /// Create a KV cache for this model.
     pub fn create_cache(&self, max_seq_len: usize) -> KVCache {
-        use pmetal_cache::kv_cache::KVCacheConfig;
-        let config = &self.model.config;
-        KVCache::new(KVCacheConfig::new(
-            config.num_hidden_layers as usize,
-            max_seq_len,
-            config.num_kv_heads() as usize,
-            config.get_head_dim() as usize,
-        ))
+        create_kv_cache(&self.model.config, max_seq_len)
     }
 
     /// Get configuration.
@@ -1278,68 +976,14 @@ impl GemmaForCausalLM {
     }
 }
 
-// Trait implementations
-impl ModelConfig for GemmaConfig {
-    fn model_type(&self) -> &str {
-        &self.model_type
-    }
-    fn vocab_size(&self) -> i32 {
-        self.vocab_size
-    }
-    fn hidden_size(&self) -> i32 {
-        self.hidden_size
-    }
-    fn num_hidden_layers(&self) -> i32 {
-        self.num_hidden_layers
-    }
-    fn num_attention_heads(&self) -> i32 {
-        self.num_attention_heads
-    }
-    fn num_kv_heads(&self) -> i32 {
-        self.num_kv_heads()
-    }
-    fn head_dim(&self) -> i32 {
-        self.get_head_dim()
-    }
-    fn intermediate_size(&self) -> i32 {
-        self.intermediate_size
-    }
-    fn max_position_embeddings(&self) -> i32 {
-        self.max_position_embeddings
-    }
-    fn norm_eps(&self) -> f32 {
-        self.rms_norm_eps
-    }
-    fn rope_theta(&self) -> f32 {
-        self.rope_theta
-    }
-    fn tie_word_embeddings(&self) -> bool {
-        true
-    }
-}
-
-impl CausalLMModel for GemmaForCausalLM {
-    type Config = GemmaConfig;
-
-    fn new(config: Self::Config) -> Result<Self, Exception> {
-        Self::new(config)
-    }
-
-    fn forward(&mut self, input_ids: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
-        Self::forward(self, input_ids, mask)
-    }
-
-    fn config(&self) -> &Self::Config {
-        Self::config(self)
-    }
-
-    fn eval(&self) -> Result<(), Exception> {
-        pmetal_runtime::compat::ModuleParametersExt::eval(self)
-    }
-}
-
-/// Re-export the shared causal mask utility.
-use super::utils::create_causal_mask;
+impl_model_config!(GemmaConfig {
+    num_kv_heads: |s| s.num_kv_heads(),
+    head_dim: |s| s.get_head_dim(),
+    norm_eps: |s| s.rms_norm_eps,
+    rope_theta: |s| s.rope_theta,
+    tie_word_embeddings: |_s| true,
+});
+impl_causal_lm_model!(GemmaForCausalLM, GemmaConfig);
 
 #[cfg(test)]
 mod tests {

@@ -9,23 +9,20 @@
 //! - **Command R**: 35B parameters
 //! - **Command R+**: 104B parameters
 //! - **Command A**: 111B parameters (2025)
+use pmetal_cache::kv_cache::KVCache;
 use pmetal_runtime::compat::{Array, Exception, Module, nn};
 use pmetal_runtime::decode::last_token_hidden;
 use pmetal_runtime::impl_module_params;
-
-use pmetal_cache::kv_cache::KVCache;
-use pmetal_runtime::nn::{
-    AttentionMaskType, FusedAttentionConfig, fused_sdpa,
-    rope::{RopePositions, rope_embedding},
-};
-use pmetal_runtime::rope::{RopeConfig, RotaryEmbedding};
-
+use pmetal_runtime::rope::RotaryEmbedding;
 use serde::{Deserialize, Serialize};
 
-use crate::checkpointing::checkpointed_layer;
-use crate::common::windowed_mask;
-use crate::decoder_layer::{AttentionModule, MlpModule};
-use crate::traits::ModelConfig;
+use crate::common::{
+    GqaAttnParams, RopeMode, build_gated_mlp_linears, build_gqa_projections, build_lm_head,
+    create_kv_cache, gated_mlp_forward, gqa_sdpa_forward, layers_have_scalar_rope, project_lm_head,
+    run_decoder_layers, standard_rotary_embedding,
+};
+use crate::decoder_layer::MlpModule;
+use crate::{impl_attention_module, impl_decoder_layer, impl_model_config};
 
 /// Cohere model configuration: Command R / R+ (`model_type = "cohere"`) and
 /// Command R7B / Command A (`"cohere2"`).
@@ -220,17 +217,10 @@ impl CohereConfig {
     /// The interleaved rotary embedding, scaling included; an unknown
     /// `rope_type` is an error naming it.
     pub fn rotary(&self) -> Result<RotaryEmbedding, Exception> {
-        crate::common::rotary_embedding(
-            "cohere",
-            self.head_dim,
-            RopeConfig {
-                rope_scaling: self.rope_scaling.as_ref(),
-                rope_parameters: self.rope_parameters.as_ref(),
-                rope_theta: Some(self.rope_theta as f64),
-                max_position_embeddings: Some(self.max_position_embeddings as f64),
-                ..RopeConfig::default()
-            },
-            1.0,
+        standard_rotary_embedding(
+            self,
+            self.rope_scaling.as_ref(),
+            self.rope_parameters.as_ref(),
             true,
         )
     }
@@ -283,44 +273,13 @@ impl Default for CohereConfig {
     }
 }
 
-impl ModelConfig for CohereConfig {
-    fn model_type(&self) -> &str {
-        &self.model_type
-    }
-    fn vocab_size(&self) -> i32 {
-        self.vocab_size
-    }
-    fn hidden_size(&self) -> i32 {
-        self.hidden_size
-    }
-    fn num_hidden_layers(&self) -> i32 {
-        self.num_hidden_layers
-    }
-    fn num_attention_heads(&self) -> i32 {
-        self.num_attention_heads
-    }
-    fn num_kv_heads(&self) -> i32 {
-        self.num_key_value_heads
-    }
-    fn head_dim(&self) -> i32 {
-        self.head_dim
-    }
-    fn intermediate_size(&self) -> i32 {
-        self.intermediate_size
-    }
-    fn max_position_embeddings(&self) -> i32 {
-        self.max_position_embeddings
-    }
-    fn norm_eps(&self) -> f32 {
-        self.layer_norm_eps
-    }
-    fn rope_theta(&self) -> f32 {
-        self.rope_theta
-    }
-    fn tie_word_embeddings(&self) -> bool {
-        self.tie_word_embeddings
-    }
-}
+impl_model_config!(CohereConfig {
+    num_kv_heads: |s| s.num_key_value_heads,
+    head_dim: |s| s.head_dim,
+    norm_eps: |s| s.layer_norm_eps,
+    rope_theta: |s| s.rope_theta,
+    tie_word_embeddings: |s| s.tie_word_embeddings,
+});
 
 // =============================================================================
 // Model Components
@@ -337,15 +296,8 @@ impl_module_params!(CohereMLP; gate_proj, up_proj, down_proj);
 
 impl CohereMLP {
     pub fn new(hidden_size: i32, intermediate_size: i32) -> Result<Self, Exception> {
-        let gate_proj = nn::LinearBuilder::new(hidden_size, intermediate_size)
-            .bias(false)
-            .build()?;
-        let up_proj = nn::LinearBuilder::new(hidden_size, intermediate_size)
-            .bias(false)
-            .build()?;
-        let down_proj = nn::LinearBuilder::new(intermediate_size, hidden_size)
-            .bias(false)
-            .build()?;
+        let (gate_proj, up_proj, down_proj) =
+            build_gated_mlp_linears(hidden_size, intermediate_size, false)?;
         Ok(Self {
             gate_proj,
             up_proj,
@@ -354,11 +306,13 @@ impl CohereMLP {
     }
 
     pub fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
-        let gate = Module::forward(&mut self.gate_proj, x)?;
-        let gate = nn::silu(&gate);
-        let up = Module::forward(&mut self.up_proj, x)?;
-        let hidden = gate.multiply(&up);
-        Module::forward(&mut self.down_proj, &hidden)
+        gated_mlp_forward(
+            &mut self.gate_proj,
+            &mut self.up_proj,
+            &mut self.down_proj,
+            x,
+            nn::silu,
+        )
     }
 }
 
@@ -429,20 +383,14 @@ impl CohereAttention {
         let n_heads = config.num_attention_heads;
         let n_kv_heads = config.num_key_value_heads;
         let head_dim = config.head_dim;
-        let hidden_size = config.hidden_size;
-
-        let q_proj = nn::LinearBuilder::new(hidden_size, n_heads * head_dim)
-            .bias(false)
-            .build()?;
-        let k_proj = nn::LinearBuilder::new(hidden_size, n_kv_heads * head_dim)
-            .bias(false)
-            .build()?;
-        let v_proj = nn::LinearBuilder::new(hidden_size, n_kv_heads * head_dim)
-            .bias(false)
-            .build()?;
-        let o_proj = nn::LinearBuilder::new(n_heads * head_dim, hidden_size)
-            .bias(false)
-            .build()?;
+        let (q_proj, k_proj, v_proj, o_proj) = build_gqa_projections(
+            config.hidden_size,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            false,
+            false,
+        )?;
         let (q_norm, k_norm) = if config.use_qk_norm {
             (
                 Some(HeadLayerNorm::new(n_heads, head_dim, config.layer_norm_eps)),
@@ -487,11 +435,6 @@ impl CohereAttention {
     }
 
     /// Forward pass with optional KV cache.
-    ///
-    /// Mirrors the Llama-style serial cached path: project → reshape (→
-    /// per-head norm) → **transpose** → `apply_rope` with axis -2 = seq →
-    /// cache write → fused SDPA. A sliding layer restricts a caller's mask to
-    /// its window.
     pub fn forward_with_cache(
         &mut self,
         x: &Array,
@@ -499,85 +442,41 @@ impl CohereAttention {
         cache: Option<(&mut KVCache, usize)>,
         positions: Option<&Array>,
     ) -> Result<Array, Exception> {
-        let batch = x.shape()[0];
-        let seq_len = x.shape()[1];
-
-        let q = Module::forward(&mut self.q_proj, x)?;
-        let k = Module::forward(&mut self.k_proj, x)?;
-        let v = Module::forward(&mut self.v_proj, x)?;
-
-        let mut q = q.reshape(&[batch, seq_len, self.n_heads, self.head_dim]);
-        let mut k = k.reshape(&[batch, seq_len, self.n_kv_heads, self.head_dim]);
-        let v = v.reshape(&[batch, seq_len, self.n_kv_heads, self.head_dim]);
-        if let (Some(q_norm), Some(k_norm)) = (&self.q_norm, &self.k_norm) {
-            q = q_norm.forward(&q);
-            k = k_norm.forward(&k);
-        }
-
-        // Transpose to [B, heads, seq, head_dim] BEFORE RoPE so axis -2 is
-        // correctly the seq axis.
-        let q = q.transpose_axes(&[0, 2, 1, 3]);
-        let k = k.transpose_axes(&[0, 2, 1, 3]);
-        let v = v.transpose_axes(&[0, 2, 1, 3]);
-
-        // Cohere uses *traditional* (interleaved) RoPE — HF `CohereRotaryEmbedding`
-        // rotates adjacent pairs, i.e. `nn.RoPE(..., traditional=True)`.
-        // The split-half (`traditional=false`) form rotates the wrong element
-        // pairs and silently corrupts every attention score.
-        let (q, k) = if self.use_rope {
-            let rope_positions = RopePositions::resolve(
-                positions,
-                cache
-                    .as_ref()
-                    .map_or(0, |(c, layer)| c.rope_offset_for(*layer)),
-            );
-            (
-                rope_embedding(&q, rope_positions, &self.rotary),
-                rope_embedding(&k, rope_positions, &self.rotary),
-            )
-        } else {
-            (q, k)
-        };
-
-        let (k, v) = if let Some((cache, layer_idx)) = cache {
-            cache.update_and_fetch(layer_idx, &k, &v)?
-        } else {
-            (k, v)
-        };
-
-        // A caller's mask (packed sequences' block-diagonal one) says which
-        // sequence a token belongs to, not how far back a sliding layer reaches.
-        let windowed = windowed_mask(mask, self.sliding_window, seq_len, k.dim(2))?;
-        let mask = windowed.as_ref().or(mask);
-
-        let mask_type = match (mask.is_some(), self.sliding_window) {
-            (true, _) => AttentionMaskType::None,
-            (false, Some(window)) => AttentionMaskType::SlidingWindow(window),
-            (false, None) => AttentionMaskType::Causal,
-        };
-        let attn_config = FusedAttentionConfig::new(self.n_heads, self.n_kv_heads, self.head_dim)
-            .with_scale(self.scale)
-            .with_mask_type(mask_type);
-        let output = fused_sdpa(&q, &k, &v, &attn_config, mask)?;
-
-        let output = output
-            .transpose_axes(&[0, 2, 1, 3])
-            .reshape(&[batch, seq_len, -1]);
-        Module::forward(&mut self.o_proj, &output)
+        let q_norm = self.q_norm.as_ref();
+        let k_norm = self.k_norm.as_ref();
+        gqa_sdpa_forward(
+            x,
+            &mut self.q_proj,
+            &mut self.k_proj,
+            &mut self.v_proj,
+            &mut self.o_proj,
+            GqaAttnParams {
+                n_heads: self.n_heads,
+                n_kv_heads: self.n_kv_heads,
+                head_dim: self.head_dim,
+                scale: self.scale,
+                rope: if self.use_rope {
+                    RopeMode::Embedding(&self.rotary)
+                } else {
+                    RopeMode::None
+                },
+                sliding_window: self.sliding_window,
+                logit_softcap: None,
+                allow_compressed: false,
+                skip_compressed_in_training: false,
+                apply_windowed_mask: true,
+            },
+            mask,
+            cache,
+            positions,
+            |q, k| match (q_norm, k_norm) {
+                (Some(qn), Some(kn)) => Ok((qn.forward(&q), kn.forward(&k))),
+                _ => Ok((q, k)),
+            },
+        )
     }
 }
-
-impl AttentionModule for CohereAttention {
-    fn forward_with_cache(
-        &mut self,
-        x: &Array,
-        mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        CohereAttention::forward_with_cache(self, x, mask, cache, positions)
-    }
-}
+impl_attention_module!(CohereAttention);
 
 impl MlpModule for CohereMLP {
     fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
@@ -646,6 +545,7 @@ impl CohereDecoderLayer {
         Ok(x.add(&attn_out).add(&ffn_out))
     }
 }
+impl_decoder_layer!(CohereDecoderLayer);
 
 /// Cohere model.
 #[derive(Debug, Clone)]
@@ -725,30 +625,19 @@ impl CohereModel {
         &mut self,
         input_ids: &Array,
         mask: Option<&Array>,
-        mut cache: Option<&mut KVCache>,
+        cache: Option<&mut KVCache>,
         positions: Option<&Array>,
     ) -> Result<Array, Exception> {
-        let mut hidden_states = Module::forward(&mut self.embed_tokens, input_ids)?;
-
-        // Hoisted: the loop below borrows `self.layers` mutably.
-        let grad_checkpoint = self.grad_checkpoint;
-        for (idx, layer) in self.layers.iter_mut().enumerate() {
-            let c = cache.as_deref_mut().map(|c| (c, idx));
-            // A cache means generation, which has no backward pass for the
-            // recompute to pay for.
-            hidden_states = if grad_checkpoint && c.is_none() {
-                checkpointed_layer(
-                    layer,
-                    &hidden_states,
-                    mask,
-                    positions,
-                    |layer, h, mask, positions| layer.forward_with_cache(h, mask, None, positions),
-                )?
-            } else {
-                layer.forward_with_cache(&hidden_states, mask, c, positions)?
-            };
-        }
-
+        let hidden_states = Module::forward(&mut self.embed_tokens, input_ids)?;
+        let hidden_states = run_decoder_layers(
+            &mut self.layers,
+            hidden_states,
+            mask,
+            cache,
+            positions,
+            self.grad_checkpoint,
+            None,
+        )?;
         Module::forward(&mut self.norm, &hidden_states)
     }
 }
@@ -771,23 +660,15 @@ impl CohereForCausalLM {
     /// Whether RoPE is a scalar base and position scale, which the fused
     /// batched decode path carries.
     pub fn has_scalar_rope(&self) -> bool {
-        self.model
-            .layers
-            .first()
-            .is_some_and(|layer| layer.self_attn.rotary.scalar().is_some())
+        layers_have_scalar_rope(&self.model.layers, |l| &l.self_attn.rotary)
     }
 
     pub fn new(config: CohereConfig) -> Result<Self, Exception> {
-        let lm_head = if config.tie_word_embeddings {
-            None
-        } else {
-            Some(
-                nn::LinearBuilder::new(config.hidden_size, config.vocab_size)
-                    .bias(false)
-                    .build()?,
-            )
-        };
-
+        let lm_head = build_lm_head(
+            config.hidden_size,
+            config.vocab_size,
+            config.tie_word_embeddings,
+        )?;
         let model = CohereModel::new(config.clone())?;
 
         Ok(Self {
@@ -799,11 +680,7 @@ impl CohereForCausalLM {
 
     /// Apply the LM head (tied or untied) and Cohere's output `logit_scale`.
     fn lm_head_forward(&mut self, h: &Array) -> Result<Array, Exception> {
-        let logits = if let Some(ref mut lm_head) = self.lm_head {
-            Module::forward(lm_head, h)?
-        } else {
-            self.model.embed_tokens.as_linear(h)
-        };
+        let logits = project_lm_head(self.lm_head.as_mut(), &self.model.embed_tokens, h)?;
         Ok(logits.mul_scalar(self.config.logit_scale))
     }
 
@@ -858,13 +735,7 @@ impl CohereForCausalLM {
 
     /// Create a fresh KV cache sized for this model.
     pub fn create_cache(&self, max_seq_len: usize) -> KVCache {
-        use pmetal_cache::kv_cache::KVCacheConfig;
-        KVCache::new(KVCacheConfig::new(
-            self.config.num_hidden_layers as usize,
-            max_seq_len,
-            self.config.num_key_value_heads as usize,
-            self.config.head_dim as usize,
-        ))
+        create_kv_cache(&self.config, max_seq_len)
     }
 
     /// Fused batched-decode forward.

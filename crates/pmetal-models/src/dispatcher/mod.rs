@@ -10,7 +10,7 @@ use crate::loader::{
     load_encoder_weights, load_generic_weights_with, load_qwen3_next_weights_with_options,
     load_weights,
 };
-use crate::traits::{CausalLMModel, ModelConfig};
+use crate::traits::ModelConfig;
 use crate::weight_format::{GgufModelConfig, WeightFormat, WeightLoader};
 use pmetal_cache::kv_cache::{
     CacheMode, FusedBatchKVCache, KVCache, KVCacheConfig, MambaCache,

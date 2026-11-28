@@ -20,23 +20,21 @@
 //! the four families that sets something this does not compute is refused by
 //! [`GraniteConfig::validate`].
 
+use pmetal_cache::kv_cache::{KVCache, MambaCache};
 use pmetal_runtime::compat::{Array, Exception, Module, ModuleParameters, ModuleParametersExt, nn};
 use pmetal_runtime::decode::last_token_hidden;
 use pmetal_runtime::impl_module_params;
-
-use pmetal_cache::kv_cache::{KVCache, MambaCache};
-use pmetal_runtime::nn::{
-    AttentionMaskType, FusedAttentionConfig, fused_sdpa,
-    rope::{RopePositions, rope},
-};
-
 use serde::{Deserialize, Serialize};
 
 use super::granite_hybrid::{GraniteMoe, GraniteSharedMlp};
 use crate::checkpointing::checkpointed_layer;
 use crate::common::mamba2::{Mamba2Config, Mamba2Mixer};
-use crate::decoder_layer::{AttentionModule, DecoderLayer, MlpModule};
-use crate::traits::ModelConfig;
+use crate::common::{
+    GqaAttnParams, RopeMode, build_gated_mlp_linears, build_gqa_projections, build_lm_head,
+    create_kv_cache, gated_mlp_forward, gqa_sdpa_forward, project_lm_head,
+};
+use crate::decoder_layer::MlpModule;
+use crate::{impl_attention_module, impl_decoder_layer, impl_model_config};
 
 /// Which Granite family a config describes, from its `model_type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -590,44 +588,13 @@ impl GraniteConfig {
     }
 }
 
-impl ModelConfig for GraniteConfig {
-    fn model_type(&self) -> &str {
-        &self.model_type
-    }
-    fn vocab_size(&self) -> i32 {
-        self.vocab_size
-    }
-    fn hidden_size(&self) -> i32 {
-        self.hidden_size
-    }
-    fn num_hidden_layers(&self) -> i32 {
-        self.num_hidden_layers
-    }
-    fn num_attention_heads(&self) -> i32 {
-        self.num_attention_heads
-    }
-    fn num_kv_heads(&self) -> i32 {
-        self.num_key_value_heads
-    }
-    fn head_dim(&self) -> i32 {
-        self.resolved_head_dim()
-    }
-    fn intermediate_size(&self) -> i32 {
-        self.intermediate_size
-    }
-    fn max_position_embeddings(&self) -> i32 {
-        self.max_position_embeddings
-    }
-    fn norm_eps(&self) -> f32 {
-        self.rms_norm_eps
-    }
-    fn rope_theta(&self) -> f32 {
-        self.resolved_rope_theta()
-    }
-    fn tie_word_embeddings(&self) -> bool {
-        self.tie_word_embeddings
-    }
-}
+impl_model_config!(GraniteConfig {
+    num_kv_heads: |s| s.num_key_value_heads,
+    head_dim: |s| s.resolved_head_dim(),
+    norm_eps: |s| s.rms_norm_eps,
+    rope_theta: |s| s.resolved_rope_theta(),
+    tie_word_embeddings: |s| s.tie_word_embeddings,
+});
 
 // =============================================================================
 // Model Components
@@ -653,21 +620,23 @@ impl GraniteMLP {
         intermediate_size: i32,
         bias: bool,
     ) -> Result<Self, Exception> {
-        let linear = |i, o| nn::LinearBuilder::new(i, o).bias(bias).build();
+        let (gate_proj, up_proj, down_proj) =
+            build_gated_mlp_linears(hidden_size, intermediate_size, bias)?;
         Ok(Self {
-            gate_proj: linear(hidden_size, intermediate_size)?,
-            up_proj: linear(hidden_size, intermediate_size)?,
-            down_proj: linear(intermediate_size, hidden_size)?,
+            gate_proj,
+            up_proj,
+            down_proj,
         })
     }
 
     pub fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
-        // SwiGLU: silu(gate) * up
-        let gate = Module::forward(&mut self.gate_proj, x)?;
-        let gate = nn::silu(&gate);
-        let up = Module::forward(&mut self.up_proj, x)?;
-        let hidden = gate.multiply(&up);
-        Module::forward(&mut self.down_proj, &hidden)
+        gated_mlp_forward(
+            &mut self.gate_proj,
+            &mut self.up_proj,
+            &mut self.down_proj,
+            x,
+            nn::silu,
+        )
     }
 }
 
@@ -695,12 +664,14 @@ impl GraniteAttention {
         let n_heads = config.num_attention_heads;
         let n_kv_heads = config.num_key_value_heads;
         let head_dim = config.resolved_head_dim();
-        let hidden_size = config.hidden_size;
-        let linear = |i, o| {
-            nn::LinearBuilder::new(i, o)
-                .bias(config.attention_bias)
-                .build()
-        };
+        let (q_proj, k_proj, v_proj, o_proj) = build_gqa_projections(
+            config.hidden_size,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            config.attention_bias,
+            config.attention_bias,
+        )?;
 
         Ok(Self {
             n_heads,
@@ -709,10 +680,10 @@ impl GraniteAttention {
             scale: config.attention_scale(),
             rope_theta: config.resolved_rope_theta(),
             use_rope: config.uses_rope(),
-            q_proj: linear(hidden_size, n_heads * head_dim)?,
-            k_proj: linear(hidden_size, n_kv_heads * head_dim)?,
-            v_proj: linear(hidden_size, n_kv_heads * head_dim)?,
-            o_proj: linear(n_heads * head_dim, hidden_size)?,
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
         })
     }
 
@@ -725,9 +696,7 @@ impl GraniteAttention {
         self.forward_with_cache(x, mask, None, None)
     }
 
-    /// Forward pass with optional KV cache: project, reshape, transpose to
-    /// `[B, heads, seq, head_dim]` *before* RoPE so axis -2 is the sequence,
-    /// rotate, write the cache, fused SDPA.
+    /// Forward pass with optional KV cache.
     pub fn forward_with_cache(
         &mut self,
         x: &Array,
@@ -735,85 +704,41 @@ impl GraniteAttention {
         cache: Option<(&mut KVCache, usize)>,
         positions: Option<&Array>,
     ) -> Result<Array, Exception> {
-        let batch = x.shape()[0];
-        let seq_len = x.shape()[1];
-
-        let q = Module::forward(&mut self.q_proj, x)?;
-        let k = Module::forward(&mut self.k_proj, x)?;
-        let v = Module::forward(&mut self.v_proj, x)?;
-
-        let q = q
-            .reshape(&[batch, seq_len, self.n_heads, self.head_dim])
-            .transpose_axes(&[0, 2, 1, 3]);
-        let k = k
-            .reshape(&[batch, seq_len, self.n_kv_heads, self.head_dim])
-            .transpose_axes(&[0, 2, 1, 3]);
-        let v = v
-            .reshape(&[batch, seq_len, self.n_kv_heads, self.head_dim])
-            .transpose_axes(&[0, 2, 1, 3]);
-
-        let (q, k) = if self.use_rope {
-            let rope_positions = RopePositions::resolve(
-                positions,
-                cache
-                    .as_ref()
-                    .map_or(0, |(c, layer)| c.rope_offset_for(*layer)),
-            );
-            (
-                rope(
-                    &q,
-                    rope_positions,
-                    self.head_dim,
-                    false,
-                    self.rope_theta,
-                    1.0,
-                )?,
-                rope(
-                    &k,
-                    rope_positions,
-                    self.head_dim,
-                    false,
-                    self.rope_theta,
-                    1.0,
-                )?,
-            )
-        } else {
-            (q, k)
-        };
-
-        let (k, v) = if let Some((cache, layer_idx)) = cache {
-            cache.update_and_fetch(layer_idx, &k, &v)?
-        } else {
-            (k, v)
-        };
-
-        let attn_config = FusedAttentionConfig::new(self.n_heads, self.n_kv_heads, self.head_dim)
-            .with_scale(self.scale)
-            .with_mask_type(if mask.is_some() {
-                AttentionMaskType::None
-            } else {
-                AttentionMaskType::Causal
-            });
-        let output = fused_sdpa(&q, &k, &v, &attn_config, mask)?;
-
-        let output = output
-            .transpose_axes(&[0, 2, 1, 3])
-            .reshape(&[batch, seq_len, -1]);
-        Module::forward(&mut self.o_proj, &output)
+        gqa_sdpa_forward(
+            x,
+            &mut self.q_proj,
+            &mut self.k_proj,
+            &mut self.v_proj,
+            &mut self.o_proj,
+            GqaAttnParams {
+                n_heads: self.n_heads,
+                n_kv_heads: self.n_kv_heads,
+                head_dim: self.head_dim,
+                scale: self.scale,
+                rope: if self.use_rope {
+                    RopeMode::Plain {
+                        dims: self.head_dim,
+                        base: self.rope_theta,
+                        scale: 1.0,
+                        traditional: false,
+                    }
+                } else {
+                    RopeMode::None
+                },
+                sliding_window: None,
+                logit_softcap: None,
+                allow_compressed: false,
+                skip_compressed_in_training: false,
+                apply_windowed_mask: false,
+            },
+            mask,
+            cache,
+            positions,
+            |q, k| Ok((q, k)),
+        )
     }
 }
-
-impl AttentionModule for GraniteAttention {
-    fn forward_with_cache(
-        &mut self,
-        x: &Array,
-        mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        GraniteAttention::forward_with_cache(self, x, mask, cache, positions)
-    }
-}
+impl_attention_module!(GraniteAttention);
 
 impl MlpModule for GraniteMLP {
     fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
@@ -1004,17 +929,7 @@ impl GraniteDecoderLayer {
     }
 }
 
-impl DecoderLayer for GraniteDecoderLayer {
-    fn forward_with_cache(
-        &mut self,
-        x: &Array,
-        mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        GraniteDecoderLayer::forward_with_cache(self, x, mask, cache, positions)
-    }
-}
+impl_decoder_layer!(GraniteDecoderLayer);
 
 /// Granite model.
 #[derive(Debug, Clone)]
@@ -1158,17 +1073,11 @@ impl_module_params!(GraniteForCausalLM; model, lm_head);
 
 impl GraniteForCausalLM {
     pub fn new(config: GraniteConfig) -> Result<Self, Exception> {
-        // Only create separate lm_head if not tied
-        let lm_head = if !config.tie_word_embeddings {
-            Some(
-                nn::LinearBuilder::new(config.hidden_size, config.vocab_size)
-                    .bias(false)
-                    .build()?,
-            )
-        } else {
-            None
-        };
-
+        let lm_head = build_lm_head(
+            config.hidden_size,
+            config.vocab_size,
+            config.tie_word_embeddings,
+        )?;
         let model = GraniteModel::new(config.clone())?;
 
         Ok(Self {
@@ -1258,13 +1167,11 @@ impl GraniteForCausalLM {
     }
 
     fn project_logits(&mut self, hidden_states: &Array) -> Result<Array, Exception> {
-        let logits = if let Some(ref mut lm_head) = self.lm_head {
-            Module::forward(lm_head, hidden_states)?
-        } else {
-            // Tied embeddings: logits = hidden @ embed.weight.T, through the
-            // table so a packed one runs the quantized matmul.
-            self.model.embed_tokens.as_linear(hidden_states)
-        };
+        let logits = project_lm_head(
+            self.lm_head.as_mut(),
+            &self.model.embed_tokens,
+            hidden_states,
+        )?;
         // `logits = logits / self.config.logits_scaling` — the line
         // `modeling_granite.py` annotates "main diff with Llama".
         Ok(logits.div_scalar(self.config.logits_scaling))
@@ -1273,13 +1180,7 @@ impl GraniteForCausalLM {
     /// Create a fresh KV cache sized for this model. Mamba layers leave their
     /// slots empty, which keeps slot indices equal to layer indices.
     pub fn create_cache(&self, max_seq_len: usize) -> KVCache {
-        use pmetal_cache::kv_cache::KVCacheConfig;
-        KVCache::new(KVCacheConfig::new(
-            self.config.num_hidden_layers as usize,
-            max_seq_len,
-            self.config.num_key_value_heads as usize,
-            self.config.resolved_head_dim() as usize,
-        ))
+        create_kv_cache(&self.config, max_seq_len)
     }
 
     /// Recurrent state for the Mamba layers, `None` for a model without any.

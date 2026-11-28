@@ -450,3 +450,44 @@ pub fn batched_prenorm_layer<N: NormModule, M: MlpModule>(
     let mlp_out = mlp.forward(&normed2)?;
     Ok(after_attn.add(&mlp_out))
 }
+
+/// Whether the first layer in `layers` uses scalar RoPE (all uniform-RoPE
+/// architectures share the same `RotaryEmbedding` across layers).
+pub fn layers_have_scalar_rope<L>(
+    layers: &[L],
+    rotary_of: impl Fn(&L) -> &pmetal_runtime::rope::RotaryEmbedding,
+) -> bool {
+    layers
+        .first()
+        .is_some_and(|l| rotary_of(l).scalar().is_some())
+}
+
+/// Run a full standard pre-norm causal LM through fused `[N_active, 1]`
+/// batched decode: `embed_tokens → layers → final_norm → lm_head / tied embed`.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_batched_prenorm_lm<L, N>(
+    embed_tokens: &mut nn::Embedding,
+    layers: &mut [L],
+    final_norm: &mut N,
+    lm_head: Option<&mut nn::Linear>,
+    input_ids: &Array,
+    active_indices: &[usize],
+    cache: &mut FusedBatchKVCache,
+    mut run_layer: impl FnMut(
+        &mut L,
+        &Array,
+        &mut FusedBatchKVCache,
+        &[usize],
+        usize,
+    ) -> Result<Array, Exception>,
+) -> Result<Array, Exception>
+where
+    N: NormModule,
+{
+    let mut hidden = Module::forward(embed_tokens, input_ids)?;
+    for (layer_idx, layer) in layers.iter_mut().enumerate() {
+        hidden = run_layer(layer, &hidden, cache, active_indices, layer_idx)?;
+    }
+    let hidden = final_norm.forward(&hidden)?;
+    crate::common::causal_lm::project_lm_head(lm_head, embed_tokens, &hidden)
+}

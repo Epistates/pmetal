@@ -137,6 +137,50 @@ pub trait DecoderLayer: std::fmt::Debug {
     }
 }
 
+/// Generate the 1-line [`AttentionModule`] impl forwarding to an inherent
+/// `$method` (defaults to `forward_with_cache`).
+#[macro_export]
+macro_rules! impl_attention_module {
+    ($ty:ty) => {
+        $crate::impl_attention_module!($ty, forward_with_cache);
+    };
+    ($ty:ty, $method:ident) => {
+        impl $crate::decoder_layer::AttentionModule for $ty {
+            fn forward_with_cache(
+                &mut self,
+                x: &pmetal_runtime::compat::Array,
+                mask: Option<&pmetal_runtime::compat::Array>,
+                cache: Option<(&mut pmetal_cache::kv_cache::KVCache, usize)>,
+                positions: Option<&pmetal_runtime::compat::Array>,
+            ) -> Result<pmetal_runtime::compat::Array, pmetal_runtime::compat::Exception> {
+                self.$method(x, mask, cache, positions)
+            }
+        }
+    };
+}
+
+/// Generate the 1-line [`DecoderLayer`] impl forwarding to an inherent
+/// `$method` (defaults to `forward_with_cache`).
+#[macro_export]
+macro_rules! impl_decoder_layer {
+    ($ty:ty) => {
+        $crate::impl_decoder_layer!($ty, forward_with_cache);
+    };
+    ($ty:ty, $method:ident) => {
+        impl $crate::decoder_layer::DecoderLayer for $ty {
+            fn forward_with_cache(
+                &mut self,
+                x: &pmetal_runtime::compat::Array,
+                mask: Option<&pmetal_runtime::compat::Array>,
+                cache: Option<(&mut pmetal_cache::kv_cache::KVCache, usize)>,
+                positions: Option<&pmetal_runtime::compat::Array>,
+            ) -> Result<pmetal_runtime::compat::Array, pmetal_runtime::compat::Exception> {
+                self.$method(x, mask, cache, positions)
+            }
+        }
+    };
+}
+
 /// The standard pre-norm + residual decoder-layer forward pass.
 ///
 /// Shape:

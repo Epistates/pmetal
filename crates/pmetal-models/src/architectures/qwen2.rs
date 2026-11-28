@@ -7,19 +7,20 @@
 //! - No RoPE scaling support
 //! - Optional sliding window attention (usually disabled)
 
-use crate::checkpointing::checkpointed_layer;
-use crate::common::windowed_mask;
-use crate::decoder_layer::{AttentionModule, DecoderLayer, MlpModule, std_pre_norm_forward};
+use crate::common::{
+    BatchedGqaAttnCfg, GqaAttnParams, PreNormDecoderLayer, RopeMode, SwiGluMlp,
+    batched_prenorm_layer, build_gqa_projections, build_lm_head, forward_batched_prenorm_lm,
+    gqa_sdpa_forward, layers_have_scalar_rope, project_lm_head, run_decoder_layers,
+    standard_rotary_embedding,
+};
 use crate::traits::ModelConfig;
+use crate::{
+    impl_attention_module, impl_causal_lm_forwards, impl_model_config, impl_model_forwards,
+};
 use pmetal_cache::kv_cache::KVCache;
 use pmetal_runtime::compat::{Array, Exception, Module, nn};
-use pmetal_runtime::decode::last_token_hidden;
 use pmetal_runtime::impl_module_params;
-use pmetal_runtime::nn::{
-    AttentionMaskType, FusedAttentionConfig, fused_sdpa,
-    rope::{RopePositions, rope_embedding},
-};
-use pmetal_runtime::rope::{RopeConfig, RotaryEmbedding};
+use pmetal_runtime::rope::RotaryEmbedding;
 use serde::{Deserialize, Serialize};
 
 /// Qwen2 model configuration.
@@ -112,60 +113,22 @@ fn default_hidden_act() -> String {
     "silu".to_string()
 }
 
-impl crate::traits::ModelConfig for Qwen2Config {
-    fn model_type(&self) -> &str {
-        &self.model_type
-    }
-    fn vocab_size(&self) -> i32 {
-        self.vocab_size
-    }
-    fn hidden_size(&self) -> i32 {
-        self.hidden_size
-    }
-    fn num_hidden_layers(&self) -> i32 {
-        self.num_hidden_layers
-    }
-    fn num_attention_heads(&self) -> i32 {
-        self.num_attention_heads
-    }
-    fn num_kv_heads(&self) -> i32 {
-        self.num_key_value_heads.unwrap_or(self.num_attention_heads)
-    }
-    fn head_dim(&self) -> i32 {
-        self.get_head_dim()
-    }
-    fn intermediate_size(&self) -> i32 {
-        self.intermediate_size
-    }
-    fn max_position_embeddings(&self) -> i32 {
-        self.max_position_embeddings
-    }
-    fn norm_eps(&self) -> f32 {
-        self.rms_norm_eps
-    }
-    fn rope_theta(&self) -> f32 {
-        self.rope_theta
-    }
-    fn tie_word_embeddings(&self) -> bool {
-        self.tie_word_embeddings
-    }
-}
+impl_model_config!(Qwen2Config {
+    num_kv_heads: |s| s.num_key_value_heads.unwrap_or(s.num_attention_heads),
+    head_dim: |s| s.get_head_dim(),
+    norm_eps: |s| s.rms_norm_eps,
+    rope_theta: |s| s.rope_theta,
+    tie_word_embeddings: |s| s.tie_word_embeddings,
+});
 
 impl Qwen2Config {
     /// The rotary embedding `rope_scaling` / `rope_parameters` describe; an
     /// unknown `rope_type` is an error naming it.
     pub fn rotary(&self) -> Result<RotaryEmbedding, Exception> {
-        crate::common::rotary_embedding(
-            &self.model_type,
-            self.get_head_dim(),
-            RopeConfig {
-                rope_scaling: self.rope_scaling.as_ref(),
-                rope_parameters: self.rope_parameters.as_ref(),
-                rope_theta: Some(self.rope_theta as f64),
-                max_position_embeddings: Some(self.max_position_embeddings as f64),
-                ..RopeConfig::default()
-            },
-            1.0,
+        standard_rotary_embedding(
+            self,
+            self.rope_scaling.as_ref(),
+            self.rope_parameters.as_ref(),
             false,
         )
     }
@@ -318,19 +281,14 @@ impl Qwen2Attention {
         let head_dim = config.get_head_dim();
         let scale = (head_dim as f32).sqrt().recip();
         let rotary = config.rotary()?;
-
-        let q_proj = nn::LinearBuilder::new(config.hidden_size, n_heads * head_dim)
-            .bias(true) // Qwen2 uses bias in attention projections
-            .build()?;
-        let k_proj = nn::LinearBuilder::new(config.hidden_size, n_kv_heads * head_dim)
-            .bias(true)
-            .build()?;
-        let v_proj = nn::LinearBuilder::new(config.hidden_size, n_kv_heads * head_dim)
-            .bias(true)
-            .build()?;
-        let o_proj = nn::LinearBuilder::new(n_heads * head_dim, config.hidden_size)
-            .bias(false) // Output projection has no bias
-            .build()?;
+        let (q_proj, k_proj, v_proj, o_proj) = build_gqa_projections(
+            config.hidden_size,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            true,
+            false,
+        )?;
 
         Ok(Self {
             n_heads,
@@ -353,19 +311,6 @@ impl Qwen2Attention {
     }
 
     /// Forward pass with optional KV cache.
-    ///
-    /// Uses MLX's optimized `scaled_dot_product_attention` with:
-    /// - Fixed head_dim=128 (Qwen2 standard)
-    /// - Native GQA support
-    /// - Optional sliding window attention
-    ///
-    /// # Arguments
-    /// * `x` - Input tensor of shape [batch, seq_len, hidden_size]
-    /// * `mask` - Optional attention mask
-    /// * `cache` - Optional (KVCache, layer_idx) tuple for cached generation
-    ///
-    /// # Returns
-    /// Output tensor of shape [batch, seq_len, hidden_size]
     pub fn forward_with_cache(
         &mut self,
         x: &Array,
@@ -373,238 +318,52 @@ impl Qwen2Attention {
         cache: Option<(&mut KVCache, usize)>,
         positions: Option<&Array>,
     ) -> Result<Array, Exception> {
-        let shape = x.shape();
-        let batch = shape[0];
-        let seq_len = shape[1];
-        let mut cache = cache;
-
-        // Project to Q, K, V
-        let queries = Module::forward(&mut self.q_proj, x)?;
-        let keys = Module::forward(&mut self.k_proj, x)?;
-        let values = Module::forward(&mut self.v_proj, x)?;
-
-        // Reshape for multi-head attention: [B, L, heads, head_dim] -> [B, heads, L, head_dim]
-        let queries = queries
-            .reshape(&[batch, seq_len, self.n_heads, self.head_dim])
-            .transpose_axes(&[0, 2, 1, 3]);
-        let keys = keys
-            .reshape(&[batch, seq_len, self.n_kv_heads, self.head_dim])
-            .transpose_axes(&[0, 2, 1, 3]);
-        let values = values
-            .reshape(&[batch, seq_len, self.n_kv_heads, self.head_dim])
-            .transpose_axes(&[0, 2, 1, 3]);
-
-        // Get RoPE offset and apply RoPE
-        // Explicit positions win over the cache offset: a packed batch has no
-        // cache, and a cached decode has no explicit positions.
-        let rope_positions = RopePositions::resolve(
+        gqa_sdpa_forward(
+            x,
+            &mut self.q_proj,
+            &mut self.k_proj,
+            &mut self.v_proj,
+            &mut self.o_proj,
+            GqaAttnParams {
+                n_heads: self.n_heads,
+                n_kv_heads: self.n_kv_heads,
+                head_dim: self.head_dim,
+                scale: self.scale,
+                rope: RopeMode::Embedding(&self.rotary),
+                sliding_window: self.sliding_window.filter(|_| self.use_sliding_window),
+                logit_softcap: None,
+                allow_compressed: true,
+                skip_compressed_in_training: false,
+                apply_windowed_mask: true,
+            },
+            mask,
+            cache,
             positions,
-            cache
-                .as_ref()
-                .map_or(0, |(c, layer)| c.rope_offset_for(*layer)),
-        );
-        let queries = rope_embedding(&queries, rope_positions, &self.rotary);
-        let keys = rope_embedding(&keys, rope_positions, &self.rotary);
-
-        // Determine mask type for fused attention
-        // Gate on use_sliding_window flag before checking sliding_window size
-        let mask_type = if mask.is_some() {
-            AttentionMaskType::None // Custom mask provided
-        } else if self.use_sliding_window {
-            if let Some(window) = self.sliding_window {
-                AttentionMaskType::SlidingWindow(window)
-            } else {
-                AttentionMaskType::Causal
-            }
-        } else {
-            AttentionMaskType::Causal
-        };
-
-        // Use fused attention kernel - handles GQA natively
-        let attn_config = FusedAttentionConfig::new(self.n_heads, self.n_kv_heads, self.head_dim)
-            .with_scale(self.scale)
-            .with_mask_type(mask_type);
-
-        if mask.is_none() {
-            if let Some((cache_ref, layer_idx)) = cache.as_mut() {
-                if let Some(output) = (*cache_ref).try_compressed_attention(
-                    *layer_idx,
-                    &queries,
-                    &keys,
-                    &values,
-                    &attn_config,
-                )? {
-                    let output = output
-                        .transpose_axes(&[0, 2, 1, 3])
-                        .reshape(&[batch, seq_len, -1]);
-                    return Module::forward(&mut self.o_proj, &output);
-                }
-            }
-        }
-
-        // Handle KV cache update - keys/values are already in [B, heads, seq, head_dim] format
-        // No transpose needed - cache uses attention format directly
-        let (keys, values) = if let Some((cache, layer_idx)) = cache {
-            cache.update_and_fetch(layer_idx, &keys, &values)?
-        } else {
-            (keys, values)
-        };
-
-        // A caller's mask (packed sequences' block-diagonal one) says which
-        // sequence a token belongs to, not how far back this layer reaches.
-        let window = self.sliding_window.filter(|_| self.use_sliding_window);
-        let windowed = windowed_mask(mask, window, seq_len, keys.dim(2))?;
-        let mask = windowed.as_ref().or(mask);
-
-        // Fused SDPA
-        let output = fused_sdpa(&queries, &keys, &values, &attn_config, mask)?;
-
-        // Reshape back: [B, heads, L, head_dim] -> [B, L, hidden]
-        let output = output
-            .transpose_axes(&[0, 2, 1, 3])
-            .reshape(&[batch, seq_len, -1]);
-
-        // Output projection
-        Module::forward(&mut self.o_proj, &output)
+            |q, k| Ok((q, k)),
+        )
     }
 }
+impl_attention_module!(Qwen2Attention);
 
 /// Qwen2 MLP layer (SwiGLU).
-#[derive(Debug, Clone)]
-pub struct Qwen2MLP {
-    /// Gate projection.
-    pub gate_proj: nn::Linear,
-    /// Up projection.
-    pub up_proj: nn::Linear,
-    /// Down projection.
-    pub down_proj: nn::Linear,
-}
-impl_module_params!(Qwen2MLP; gate_proj, up_proj, down_proj);
-
-impl Qwen2MLP {
-    /// Create a new MLP layer.
-    pub fn new(config: &Qwen2Config) -> Result<Self, Exception> {
-        // Qwen2 MLP uses no bias
-        let gate_proj = nn::LinearBuilder::new(config.hidden_size, config.intermediate_size)
-            .bias(false)
-            .build()?;
-        let up_proj = nn::LinearBuilder::new(config.hidden_size, config.intermediate_size)
-            .bias(false)
-            .build()?;
-        let down_proj = nn::LinearBuilder::new(config.intermediate_size, config.hidden_size)
-            .bias(false)
-            .build()?;
-
-        Ok(Self {
-            gate_proj,
-            up_proj,
-            down_proj,
-        })
-    }
-
-    /// Forward pass (SwiGLU activation).
-    pub fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
-        // SwiGLU: down_proj(silu(gate_proj(x)) * up_proj(x))
-        let gate = Module::forward(&mut self.gate_proj, x)?;
-        let gate = nn::silu(&gate);
-        let up = Module::forward(&mut self.up_proj, x)?;
-        let hidden = gate.multiply(&up);
-        Module::forward(&mut self.down_proj, &hidden)
-    }
-}
-
-impl MlpModule for Qwen2MLP {
-    fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
-        Qwen2MLP::forward(self, x)
-    }
-}
+pub type Qwen2MLP = SwiGluMlp;
 
 /// Qwen2 transformer block.
-#[derive(Debug, Clone)]
-pub struct Qwen2DecoderLayer {
-    /// Self-attention layer.
-    pub self_attn: Qwen2Attention,
-    /// MLP layer.
-    pub mlp: Qwen2MLP,
-    /// Input layer norm.
-    pub input_layernorm: nn::RmsNorm,
-    /// Post-attention layer norm.
-    pub post_attention_layernorm: nn::RmsNorm,
-}
-impl_module_params!(Qwen2DecoderLayer; self_attn, mlp, input_layernorm, post_attention_layernorm);
+pub type Qwen2DecoderLayer = PreNormDecoderLayer<Qwen2Attention, Qwen2MLP>;
 
 impl Qwen2DecoderLayer {
     /// Create a new decoder layer.
     pub fn new(config: &Qwen2Config, layer_idx: usize) -> Result<Self, Exception> {
-        let self_attn = Qwen2Attention::new(config, layer_idx)?;
-
-        let mlp = Qwen2MLP::new(config)?;
-
-        let input_layernorm = nn::RmsNormBuilder::new(config.hidden_size)
-            .eps(config.rms_norm_eps)
-            .build()?;
-        let post_attention_layernorm = nn::RmsNormBuilder::new(config.hidden_size)
-            .eps(config.rms_norm_eps)
-            .build()?;
-
         Ok(Self {
-            self_attn,
-            mlp,
-            input_layernorm,
-            post_attention_layernorm,
+            self_attn: Qwen2Attention::new(config, layer_idx)?,
+            mlp: Qwen2MLP::new(config)?,
+            input_layernorm: nn::RmsNormBuilder::new(config.hidden_size)
+                .eps(config.rms_norm_eps)
+                .build()?,
+            post_attention_layernorm: nn::RmsNormBuilder::new(config.hidden_size)
+                .eps(config.rms_norm_eps)
+                .build()?,
         })
-    }
-
-    /// Forward pass.
-    pub fn forward(&mut self, x: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
-        self.forward_with_cache(x, mask, None, None)
-    }
-
-    /// Forward pass with optional KV cache.
-    ///
-    /// Delegates to the shared pre-norm skeleton —
-    /// see `crate::decoder_layer::std_pre_norm_forward`.
-    pub fn forward_with_cache(
-        &mut self,
-        x: &Array,
-        mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        std_pre_norm_forward(
-            &mut self.input_layernorm,
-            &mut self.self_attn,
-            &mut self.post_attention_layernorm,
-            &mut self.mlp,
-            x,
-            mask,
-            cache,
-            positions,
-        )
-    }
-}
-
-impl AttentionModule for Qwen2Attention {
-    fn forward_with_cache(
-        &mut self,
-        x: &Array,
-        mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        Qwen2Attention::forward_with_cache(self, x, mask, cache, positions)
-    }
-}
-
-impl DecoderLayer for Qwen2DecoderLayer {
-    fn forward_with_cache(
-        &mut self,
-        x: &Array,
-        mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        Qwen2DecoderLayer::forward_with_cache(self, x, mask, cache, positions)
     }
 }
 
@@ -647,43 +406,7 @@ impl Qwen2Model {
         })
     }
 
-    /// Forward pass through the model.
-    pub fn forward(&mut self, input_ids: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
-        self.forward_with_cache(input_ids, mask, None)
-    }
-
-    /// Forward pass with optional KV cache.
-    ///
-    /// # Arguments
-    /// * `input_ids` - Input token IDs of shape [batch, seq_len]
-    /// * `mask` - Optional attention mask
-    /// * `cache` - Optional KV cache for efficient generation
-    ///
-    /// # Returns
-    /// Hidden states of shape [batch, seq_len, hidden_size]
-    pub fn forward_with_cache(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        cache: Option<&mut KVCache>,
-    ) -> Result<Array, Exception> {
-        self.forward_with_capture(input_ids, mask, cache, None, None)
-    }
-
-    /// Forward pass with one rotary position per token, `[seq_len]`.
-    ///
-    /// Packed training concatenates several sequences into one row, so the
-    /// positions have to restart at each boundary instead of running through
-    /// it. The block-diagonal mask keeps the content apart; this keeps the
-    /// positions apart.
-    pub fn forward_with_positions(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        self.forward_with_capture(input_ids, mask, None, positions, None)
-    }
+    impl_model_forwards!();
 
     /// Forward pass with optional hidden-state capture for DFlash
     /// speculative decoding. Matches `forward_with_cache` exactly when
@@ -694,55 +417,18 @@ impl Qwen2Model {
         mask: Option<&Array>,
         cache: Option<&mut KVCache>,
         positions: Option<&Array>,
-        mut capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
+        capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
     ) -> Result<Array, Exception> {
-        // Get embeddings
-        let mut hidden_states = Module::forward(&mut self.embed_tokens, input_ids)?;
-
-        // Pass through transformer layers
-        match cache {
-            Some(cache) => {
-                for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
-                    hidden_states = layer.forward_with_cache(
-                        &hidden_states,
-                        mask,
-                        Some((cache, layer_idx)),
-                        positions,
-                    )?;
-                    if let Some(buf) = capture.as_deref_mut()
-                        && buf.wants_hidden_for(layer_idx)
-                    {
-                        buf.record_hidden(layer_idx, hidden_states.clone());
-                    }
-                }
-            }
-            None => {
-                // Hoisted: the loop below borrows `self.layers` mutably.
-                let grad_checkpoint = self.grad_checkpoint;
-                for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
-                    hidden_states = if grad_checkpoint {
-                        checkpointed_layer(
-                            layer,
-                            &hidden_states,
-                            mask,
-                            positions,
-                            |layer, h, mask, positions| {
-                                layer.forward_with_cache(h, mask, None, positions)
-                            },
-                        )?
-                    } else {
-                        layer.forward_with_cache(&hidden_states, mask, None, positions)?
-                    };
-                    if let Some(buf) = capture.as_deref_mut()
-                        && buf.wants_hidden_for(layer_idx)
-                    {
-                        buf.record_hidden(layer_idx, hidden_states.clone());
-                    }
-                }
-            }
-        }
-
-        // Final norm
+        let hidden_states = Module::forward(&mut self.embed_tokens, input_ids)?;
+        let hidden_states = run_decoder_layers(
+            &mut self.layers,
+            hidden_states,
+            mask,
+            cache,
+            positions,
+            self.grad_checkpoint,
+            capture,
+        )?;
         Module::forward(&mut self.norm, &hidden_states)
     }
 }
@@ -760,100 +446,23 @@ impl_module_params!(Qwen2ForCausalLM; model, lm_head);
 impl Qwen2ForCausalLM {
     /// Create a new Qwen2 model with LM head.
     pub fn new(config: Qwen2Config) -> Result<Self, Exception> {
-        let tie_weights = config.tie_word_embeddings;
-        let model = Qwen2Model::new(config.clone())?;
-
-        let lm_head = if !tie_weights {
-            let head = nn::LinearBuilder::new(config.hidden_size, config.vocab_size)
-                .bias(false)
-                .build()?;
-            Some(head)
-        } else {
-            None
-        };
-
+        let lm_head = build_lm_head(
+            config.hidden_size,
+            config.vocab_size,
+            config.tie_word_embeddings,
+        )?;
+        let model = Qwen2Model::new(config)?;
         Ok(Self { model, lm_head })
     }
 
-    /// Forward pass producing logits.
-    pub fn forward(&mut self, input_ids: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
-        self.forward_with_cache(input_ids, mask, None)
-    }
+    impl_causal_lm_forwards!(lm_head_forward);
 
-    /// Forward pass with optional KV cache.
-    ///
-    /// # Arguments
-    /// * `input_ids` - Input token IDs of shape [batch, seq_len]
-    /// * `mask` - Optional attention mask
-    /// * `cache` - Optional KV cache
-    ///
-    /// # Returns
-    /// Logits of shape [batch, seq_len, vocab_size]
-    pub fn forward_with_cache(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        cache: Option<&mut KVCache>,
-    ) -> Result<Array, Exception> {
-        let hidden_states = self.model.forward_with_cache(input_ids, mask, cache)?;
-        self.lm_head_forward(&hidden_states)
-    }
-
-    /// [`forward_with_cache`](Self::forward_with_cache) returning the last
-    /// position's logits, `[B, 1, vocab]`: the LM head runs on one hidden state
-    /// per sequence instead of every prompt token's, for a caller that samples
-    /// from the last position alone (a prefill, a decode step).
-    pub fn forward_with_cache_last(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        cache: Option<&mut KVCache>,
-    ) -> Result<Array, Exception> {
-        let hidden_states = self.model.forward_with_cache(input_ids, mask, cache)?;
-        self.lm_head_forward(&last_token_hidden(&hidden_states))
-    }
-
-    /// Forward pass with one rotary position per token; see
-    /// [`Qwen2Model::forward_with_positions`].
-    pub fn forward_with_positions(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        let hidden_states = self
-            .model
-            .forward_with_positions(input_ids, mask, positions)?;
-        self.lm_head_forward(&hidden_states)
-    }
-
-    /// Project hidden states to vocabulary logits, through the LM head when
-    /// the checkpoint has one and the tied embedding otherwise.
     fn lm_head_forward(&mut self, hidden_states: &Array) -> Result<Array, Exception> {
-        if let Some(ref mut lm_head) = self.lm_head {
-            Module::forward(lm_head, hidden_states)
-        } else {
-            Ok(self.model.embed_tokens.as_linear(hidden_states))
-        }
-    }
-
-    /// Forward pass that records hidden states into a DFlash capture
-    /// buffer for every requested layer index.
-    pub fn forward_with_capture(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-        cache: Option<&mut KVCache>,
-        capture: &mut pmetal_cache::speculative::SpecCapture,
-    ) -> Result<Array, Exception> {
-        let hidden_states =
-            self.model
-                .forward_with_capture(input_ids, mask, cache, None, Some(capture))?;
-        if let Some(ref mut lm_head) = self.lm_head {
-            Module::forward(lm_head, &hidden_states)
-        } else {
-            Ok(self.model.embed_tokens.as_linear(&hidden_states))
-        }
+        project_lm_head(
+            self.lm_head.as_mut(),
+            &self.model.embed_tokens,
+            hidden_states,
+        )
     }
 
     /// Fused batched-decode forward (sliding-window must be disabled —
@@ -864,41 +473,40 @@ impl Qwen2ForCausalLM {
         active_indices: &[usize],
         cache: &mut pmetal_cache::kv_cache::FusedBatchKVCache,
     ) -> Result<Array, Exception> {
-        use crate::common::{BatchedGqaAttnCfg, batched_prenorm_layer};
-
         let cfg = &self.model.config;
-        let head_dim = cfg.get_head_dim();
         let attn_cfg = BatchedGqaAttnCfg::for_rotary(
             cfg.num_attention_heads,
             cfg.num_kv_heads(),
-            head_dim,
+            cfg.get_head_dim(),
             &self.model.layers[0].self_attn.rotary,
         )?;
-        let mut hidden = Module::forward(&mut self.model.embed_tokens, input_ids)?;
-        for (layer_idx, layer) in self.model.layers.iter_mut().enumerate() {
-            hidden = batched_prenorm_layer(
-                &hidden,
-                &mut layer.input_layernorm,
-                &mut layer.self_attn.q_proj,
-                &mut layer.self_attn.k_proj,
-                &mut layer.self_attn.v_proj,
-                &mut layer.self_attn.o_proj,
-                None,
-                None,
-                &mut layer.post_attention_layernorm,
-                &mut layer.mlp,
-                &attn_cfg,
-                cache,
-                active_indices,
-                layer_idx,
-            )?;
-        }
-        let hidden = Module::forward(&mut self.model.norm, &hidden)?;
-        if let Some(ref mut lm_head) = self.lm_head {
-            Module::forward(lm_head, &hidden)
-        } else {
-            Ok(self.model.embed_tokens.as_linear(&hidden))
-        }
+        forward_batched_prenorm_lm(
+            &mut self.model.embed_tokens,
+            &mut self.model.layers,
+            &mut self.model.norm,
+            self.lm_head.as_mut(),
+            input_ids,
+            active_indices,
+            cache,
+            |layer, hidden, cache, active_indices, layer_idx| {
+                batched_prenorm_layer(
+                    hidden,
+                    &mut layer.input_layernorm,
+                    &mut layer.self_attn.q_proj,
+                    &mut layer.self_attn.k_proj,
+                    &mut layer.self_attn.v_proj,
+                    &mut layer.self_attn.o_proj,
+                    None,
+                    None,
+                    &mut layer.post_attention_layernorm,
+                    &mut layer.mlp,
+                    &attn_cfg,
+                    cache,
+                    active_indices,
+                    layer_idx,
+                )
+            },
+        )
     }
 
     /// Get configuration.
@@ -909,10 +517,7 @@ impl Qwen2ForCausalLM {
     /// Whether RoPE is a scalar base and position scale, which the fused
     /// batched decode path carries.
     pub fn has_scalar_rope(&self) -> bool {
-        self.model
-            .layers
-            .first()
-            .is_some_and(|layer| layer.self_attn.rotary.scalar().is_some())
+        layers_have_scalar_rope(&self.model.layers, |l| &l.self_attn.rotary)
     }
 }
 

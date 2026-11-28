@@ -7,15 +7,23 @@
 //! hands an architecture config's RoPE keys to `pmetal_runtime::rope`, the
 //! one implementation of every scaling type.
 
+pub mod attention;
 pub mod batched_attention;
+pub mod causal_lm;
+pub mod decoder;
 pub mod local_attention;
 pub mod mamba2;
+pub mod mlp;
 pub mod rotary;
 pub mod switch_mlp;
 
+pub use attention::{GqaAttnParams, RopeMode, build_gqa_projections, gqa_sdpa_forward};
 pub use batched_attention::{
     BatchedGqaAttnCfg, batched_gqa_attn, batched_parallel_block, batched_perinorm_layer,
-    batched_prenorm_layer,
+    batched_prenorm_layer, forward_batched_prenorm_lm, layers_have_scalar_rope,
 };
+pub use causal_lm::{build_lm_head, create_kv_cache, project_lm_head};
+pub use decoder::{PreNormDecoderLayer, resolve_causal_mask, run_decoder_layers};
 pub use local_attention::{layer_is_sliding, windowed_mask};
-pub use rotary::rotary_embedding;
+pub use mlp::{SwiGluMlp, build_gated_mlp_linears, gated_mlp_forward};
+pub use rotary::{rotary_embedding, standard_rotary_embedding};
