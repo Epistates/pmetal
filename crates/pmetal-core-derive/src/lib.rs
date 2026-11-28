@@ -148,6 +148,12 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
         if !parsed.attrs.skip_argv && parsed.attrs.argv.is_some() {
             argv_items.push(emit_argv(&parsed));
             if let Some(flag) = &parsed.attrs.argv {
+                if argv_flags.contains(flag) {
+                    fail(syn::Error::new(
+                        parsed.name.span(),
+                        format!("duplicate argv flag `{flag}`"),
+                    ));
+                }
                 argv_flags.push(flag.clone());
                 match flag.as_str() {
                     "--output" => output_field = Some(parsed.name_str.clone()),
@@ -310,6 +316,13 @@ impl Bound {
         match self {
             Self::Int(i) => i as f64,
             Self::Float(f) => f,
+        }
+    }
+
+    fn is_greater_than(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) => a > b,
+            _ => self.as_f64() > other.as_f64(),
         }
     }
 
@@ -838,7 +851,7 @@ fn check_attr_consistency(field: &ParsedField) -> syn::Result<()> {
         }
     }
     if let (Some((lo, _)), Some((hi, span))) = (a.min, a.max)
-        && lo.as_f64() > hi.as_f64()
+        && lo.is_greater_than(hi)
     {
         return Err(syn::Error::new(span, "`max` is below `min`"));
     }
@@ -862,11 +875,20 @@ fn check_attr_consistency(field: &ParsedField) -> syn::Result<()> {
                 ));
             }
             "enum" => {
-                if a.enum_options.is_none() {
-                    return Err(syn::Error::new(
-                        *span,
-                        "kind = \"enum\" requires `enum_options = [...]`",
-                    ));
+                match &a.enum_options {
+                    None => {
+                        return Err(syn::Error::new(
+                            *span,
+                            "kind = \"enum\" requires `enum_options = [...]`",
+                        ));
+                    }
+                    Some(opts) if opts.is_empty() => {
+                        return Err(syn::Error::new(
+                            *span,
+                            "`enum_options` must contain at least one option",
+                        ));
+                    }
+                    Some(_) => {}
                 }
                 if !ty.is_string_like() {
                     return Err(syn::Error::new(
@@ -1097,6 +1119,20 @@ fn emit_argv(field: &ParsedField) -> TokenStream2 {
         quote! { self.#name != default.#name }
     };
 
+    // Emit `--flag=val` when `val` starts with `-` so clap never misparses a
+    // negative number or hyphen-prefixed string as another flag.
+    let push_kv = |val_expr: proc_macro2::TokenStream| {
+        quote! {
+            let __val: ::std::string::String = #val_expr;
+            if __val.starts_with('-') {
+                args.push(::std::format!("{}={}", #argv, __val));
+            } else {
+                args.push(::std::string::ToString::to_string(#argv));
+                args.push(__val);
+            }
+        }
+    };
+
     // Bool that takes `true` / `false`, so a default of true can be turned off.
     if attrs.valued.is_some() {
         return quote! {
@@ -1109,20 +1145,20 @@ fn emit_argv(field: &ParsedField) -> TokenStream2 {
 
     // Repeated flag, one occurrence per item.
     if attrs.repeat.is_some() {
+        let body = push_kv(quote! { ::std::clone::Clone::clone(item) });
         return quote! {
             for item in &self.#name {
-                args.push(::std::string::ToString::to_string(#argv));
-                args.push(::std::clone::Clone::clone(item));
+                #body
             }
         };
     }
 
     // Csv vec
     if attrs.csv.is_some() {
+        let body = push_kv(quote! { self.#name.join(",") });
         return quote! {
             if !self.#name.is_empty() {
-                args.push(::std::string::ToString::to_string(#argv));
-                args.push(self.#name.join(","));
+                #body
             }
         };
     }
@@ -1134,29 +1170,29 @@ fn emit_argv(field: &ParsedField) -> TokenStream2 {
         } else {
             quote! { ::std::string::ToString::to_string(v) }
         };
+        let body = push_kv(push_value);
         return quote! {
             if let ::std::option::Option::Some(v) = &self.#name {
-                args.push(::std::string::ToString::to_string(#argv));
-                args.push(#push_value);
+                #body
             }
         };
     }
 
     // Plain string
     if field.ty.is_string_like() {
+        let body = push_kv(quote! { ::std::clone::Clone::clone(&self.#name) });
         return quote! {
             if !self.#name.is_empty() && #differs {
-                args.push(::std::string::ToString::to_string(#argv));
-                args.push(::std::clone::Clone::clone(&self.#name));
+                #body
             }
         };
     }
 
     // Plain numeric (or any `Display` type with an explicit kind override).
+    let body = push_kv(quote! { ::std::string::ToString::to_string(&self.#name) });
     quote! {
         if #differs {
-            args.push(::std::string::ToString::to_string(#argv));
-            args.push(::std::string::ToString::to_string(&self.#name));
+            #body
         }
     }
 }
@@ -1250,7 +1286,8 @@ fn emit_validate(field: &ParsedField) -> TokenStream2 {
         && let Some(opts) = &attrs.enum_options
     {
         let opts_arr = opts.iter();
-        let value_expr = if matches!(field.ty, FieldType::OptionString) {
+        let allow_empty = matches!(field.ty, FieldType::OptionString);
+        let value_expr = if allow_empty {
             quote! { self.#name.as_deref() }
         } else {
             quote! { ::std::option::Option::Some(self.#name.as_str()) }
@@ -1260,11 +1297,22 @@ fn emit_validate(field: &ParsedField) -> TokenStream2 {
             name_str,
             quote! { ::std::format!("must be one of: {}", #opts_join) },
         );
-        checks.push(quote! {
-            const ALLOWED: &[&str] = &[#(#opts_arr),*];
-            if let ::std::option::Option::Some(v) = #value_expr {
-                if !v.is_empty() && !ALLOWED.contains(&v) {
-                    #err
+        checks.push(if allow_empty {
+            quote! {
+                const ALLOWED: &[&str] = &[#(#opts_arr),*];
+                if let ::std::option::Option::Some(v) = #value_expr {
+                    if !v.is_empty() && !ALLOWED.contains(&v) {
+                        #err
+                    }
+                }
+            }
+        } else {
+            quote! {
+                const ALLOWED: &[&str] = &[#(#opts_arr),*];
+                if let ::std::option::Option::Some(v) = #value_expr {
+                    if !ALLOWED.contains(&v) {
+                        #err
+                    }
                 }
             }
         });

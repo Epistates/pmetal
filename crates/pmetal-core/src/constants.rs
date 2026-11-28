@@ -30,13 +30,13 @@ pub fn bytes_per_param(quantization: &str) -> f64 {
         "fp32" | "f32" | "float32" => 4.0,
         "fp16" | "f16" | "bf16" | "bfloat16" | "float16" | "" => 2.0,
         "fp8" | "f8" | "e4m3" | "e5m2" => 1.05,
-        "q8_0" | "int8" | "8bit" | "mlx-8bit" | "w8a16" => 1.05,
-        "q6_k" => 0.80,
-        "q5_k_m" | "q5_k_s" | "q5_0" | "q5_1" => 0.68,
-        "q4_k_m" | "q4_k_s" | "q4_0" | "q4_1" | "4bit" | "mlx-4bit" | "nf4" | "awq" | "gptq"
-        | "w4a16" => 0.58,
-        "q3_k_m" | "q3_k_s" | "q3_k_l" => 0.48,
-        "q2_k" | "q2_k_s" | "2bit" => 0.37,
+        "q8_0" | "q8_k" | "q8k" | "int8" | "8bit" | "mlx-8bit" | "w8a16" => 1.05,
+        "q6_k" | "q6k" => 0.80,
+        "q5_k_m" | "q5_k_s" | "q5km" | "q5_0" | "q5_1" => 0.68,
+        "q4_k_m" | "q4_k_s" | "q4km" | "q4_0" | "q4_1" | "4bit" | "mlx-4bit" | "nf4" | "fp4"
+        | "awq" | "gptq" | "w4a16" => 0.58,
+        "q3_k_m" | "q3_k_s" | "q3_k_l" | "q3k" => 0.48,
+        "q2_k" | "q2_k_s" | "q2k" | "2bit" => 0.37,
         _ => 2.0, // default to fp16
     }
 }
@@ -73,7 +73,7 @@ pub fn kv_bytes_per_element(bits: Option<u8>) -> f64 {
 ///
 /// This function is deliberately string-in / string-out so the result can
 /// be passed straight into [`bytes_per_param`] for memory estimation,
-/// carried through serialised [`ModelSpec`]-shaped structures, or shown to
+/// carried through serialised model-fit structures, or shown to
 /// the user in the TUI / CLI.
 ///
 /// # Examples
@@ -86,8 +86,6 @@ pub fn kv_bytes_per_element(bits: Option<u8>) -> f64 {
 ///     "Q4_K_M",
 /// );
 /// ```
-///
-/// [`ModelSpec`]: ../../pmetal_hub/fit/struct.ModelSpec.html
 pub fn detect_quantization_from_id(model_id: &str) -> String {
     let lower = model_id.to_lowercase();
     if lower.contains("q2_k") {
@@ -100,9 +98,17 @@ pub fn detect_quantization_from_id(model_id: &str) -> String {
         "Q5_K_M".to_string()
     } else if lower.contains("q6_k") {
         "Q6_K".to_string()
-    } else if lower.contains("q8_0") || lower.contains("int8") || lower.contains("8bit") {
+    } else if lower.contains("q8_0")
+        || lower.contains("q8_k")
+        || lower.contains("int8")
+        || lower.contains("8bit")
+    {
         "Q8_0".to_string()
-    } else if lower.contains("fp8") || lower.contains("f8") {
+    } else if lower.contains("fp8")
+        || lower.contains("-f8")
+        || lower.contains("_f8")
+        || lower.contains(".f8")
+    {
         "fp8".to_string()
     } else if lower.contains("4bit") || lower.contains("mlx-4bit") || lower.contains("w4a16") {
         "mlx-4bit".to_string()

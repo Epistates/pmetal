@@ -479,16 +479,32 @@ impl<R> JobStatus<R> {
     /// only flips to `Failed` / `Cancelled` automatically; success transitions
     /// to a typed result are surface-specific).
     pub fn apply_event(&mut self, event: &JobEvent) {
+        // Terminal states are absorbing: late or buffered progress/metric/start
+        // events must never regress a finished job back to Starting/Running.
+        if matches!(
+            self,
+            Self::Completed { .. } | Self::Failed { .. } | Self::Cancelled
+        ) {
+            return;
+        }
         match event {
             JobEvent::Started { .. } => {
-                *self = Self::Starting {
-                    phase: Phase::ResolvingModel,
-                };
+                if matches!(self, Self::Idle) {
+                    *self = Self::Starting {
+                        phase: Phase::ResolvingModel,
+                    };
+                }
             }
             JobEvent::Phase { phase, .. } => {
-                *self = Self::Starting {
-                    phase: phase.clone(),
-                };
+                // Only set Starting while the job has not entered Running or a
+                // terminal state; mid-run phase updates (e.g. Evaluating,
+                // SavingCheckpoint) must not regress Running back to Starting
+                // and erase progress/metrics.
+                if matches!(self, Self::Idle | Self::Starting { .. }) {
+                    *self = Self::Starting {
+                        phase: phase.clone(),
+                    };
+                }
             }
             JobEvent::Metric { payload, .. } => match self {
                 Self::Running { last_metric, .. } => {
@@ -596,12 +612,12 @@ impl<S: JobEventSink + ?Sized> JobEventSink for Box<S> {
 /// [`JobEventSink::emit`] cannot fail, so a write that does (a full disk, a
 /// closed pipe) is kept instead of lost: [`take_error`](Self::take_error)
 /// returns the first one, for the caller to report when the job ends.
-pub struct JsonlSink<W: Write + Send + Sync> {
+pub struct JsonlSink<W: Write + Send> {
     inner: std::sync::Mutex<W>,
     first_error: std::sync::Mutex<Option<io::Error>>,
 }
 
-impl<W: Write + Send + Sync> JsonlSink<W> {
+impl<W: Write + Send> JsonlSink<W> {
     /// Wrap a writer.
     pub fn new(writer: W) -> Self {
         Self {
@@ -616,7 +632,7 @@ impl<W: Write + Send + Sync> JsonlSink<W> {
     }
 }
 
-impl<W: Write + Send + Sync> JobEventSink for JsonlSink<W> {
+impl<W: Write + Send> JobEventSink for JsonlSink<W> {
     fn emit(&self, event: JobEvent) {
         // A writer that panicked mid-event leaves a usable writer behind.
         let mut w = crate::sync::locked(&self.inner);
@@ -700,14 +716,21 @@ pub struct ParseError(#[source] serde_json::Error);
 pub struct TrainingCallbackToSink<S: JobEventSink> {
     sink: S,
     job_id: String,
+    kind: JobKind,
 }
 
 impl<S: JobEventSink> TrainingCallbackToSink<S> {
-    /// Wrap a sink with a training-callback adapter.
+    /// Wrap a sink with a training-callback adapter reporting [`JobKind::Train`].
     pub fn new(job_id: impl Into<String>, sink: S) -> Self {
+        Self::with_kind(job_id, JobKind::Train, sink)
+    }
+
+    /// Wrap a sink with an explicit [`JobKind`] (e.g. `Distill`, `Grpo`, `Pretrain`).
+    pub fn with_kind(job_id: impl Into<String>, kind: JobKind, sink: S) -> Self {
         Self {
             sink,
             job_id: job_id.into(),
+            kind,
         }
     }
 
@@ -719,14 +742,24 @@ impl<S: JobEventSink> TrainingCallbackToSink<S> {
 
 impl<S: JobEventSink> crate::TrainingCallback for TrainingCallbackToSink<S> {
     fn on_train_start(&mut self) {
-        self.sink
-            .emit(JobEvent::started(&self.job_id, JobKind::Train));
+        self.sink.emit(JobEvent::started(&self.job_id, self.kind));
     }
 
     fn on_train_end(&mut self) {
         self.sink.emit(JobEvent::Phase {
             job_id: self.job_id.clone(),
             phase: Phase::Complete,
+        });
+    }
+
+    fn on_step_end(&mut self, step: usize, loss: f64) {
+        self.sink.emit(JobEvent::Metric {
+            job_id: self.job_id.clone(),
+            payload: MetricPayload::Step(StepMetrics {
+                step,
+                loss,
+                ..StepMetrics::default()
+            }),
         });
     }
 

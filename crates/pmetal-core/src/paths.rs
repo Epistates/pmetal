@@ -26,9 +26,9 @@ pub fn output_path(path: &str, what: &str) -> Result<PathBuf> {
             "{what}: the path is empty"
         )));
     }
-    let given = Path::new(path);
+    let given = expand_home(path);
     let absolute = if given.is_absolute() {
-        given.to_path_buf()
+        given
     } else {
         std::env::current_dir()
             .map_err(|e| {
@@ -45,6 +45,12 @@ pub fn output_path(path: &str, what: &str) -> Result<PathBuf> {
             Component::CurDir => {}
             other => clean.push(other.as_os_str()),
         }
+    }
+    if clean.parent().is_none() {
+        return Err(PMetalError::InvalidArgument(format!(
+            "{what}: refusing to write to filesystem root '{}'",
+            clean.display()
+        )));
     }
     if let Some(parent) = clean.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| {
@@ -99,6 +105,50 @@ pub fn expand_home(text: &str) -> PathBuf {
         return home.join(rest);
     }
     PathBuf::from(text)
+}
+
+/// The weights file PEFT looks for.
+pub const ADAPTER_WEIGHTS: &str = "adapter_model.safetensors";
+
+/// The config file PEFT looks for.
+pub const ADAPTER_CONFIG: &str = "adapter_config.json";
+
+/// The weights file adapters were saved under before the PEFT layout.
+pub const LEGACY_ADAPTER_WEIGHTS: &str = "lora_weights.safetensors";
+
+/// The adapter weights `path` names: the file itself, or the weights file in
+/// the directory (PEFT's name first, then the older one).
+pub fn find_adapter_weights(path: impl AsRef<Path>) -> Option<PathBuf> {
+    let path = path.as_ref();
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    [ADAPTER_WEIGHTS, LEGACY_ADAPTER_WEIGHTS]
+        .iter()
+        .map(|name| path.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// The directory an adapter's config sits in, given its weights file or the
+/// directory itself.
+pub fn adapter_dir(path: impl AsRef<Path>) -> PathBuf {
+    let path = path.as_ref();
+    if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+    }
+}
+
+/// The base model an `adapter_config.json` names: PEFT's
+/// `base_model_name_or_path`, else the `base_model` earlier adapters carried.
+pub fn adapter_base_model(config: &serde_json::Value) -> Option<String> {
+    ["base_model_name_or_path", "base_model"]
+        .iter()
+        .find_map(|key| config[key].as_str().filter(|s| !s.is_empty()))
+        .map(String::from)
 }
 
 #[cfg(test)]

@@ -163,8 +163,17 @@ impl ShardIndex {
     /// synced, then renamed over `path`. A failed write removes the partial
     /// file and leaves `path` as it was.
     pub fn write(&self, path: &Path) -> Result<(), IndexError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static PARTIAL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        for shard in self.weight_map.values() {
+            if !is_safe_relative_path(shard) {
+                return Err(IndexError::ShardEscapes(shard.clone()));
+            }
+        }
+        let seq = PARTIAL_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut partial = path.as_os_str().to_owned();
-        partial.push(".partial");
+        partial.push(format!(".{}.{seq}.partial", std::process::id()));
         let partial = PathBuf::from(partial);
         let result = (|| -> std::io::Result<()> {
             let mut file = std::fs::File::create(&partial)?;

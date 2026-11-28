@@ -539,6 +539,38 @@ impl InferSpec {
                 "use either --mtp (bundled Qwen MTP) or --draft-model (Gemma 4 MTP), not both",
             ));
         }
+        if self.ane && self.backend == "standard" {
+            errs.push(FieldError::new(
+                "ane",
+                "--ane cannot be combined with --backend standard",
+            ));
+        }
+        if self.no_kv_quant
+            && (self.kv_quant.is_some()
+                || self.kv_k_bits.is_some()
+                || self.kv_v_bits.is_some()
+                || self.kv_turboquant
+                || self.kv_quant_preset.is_some())
+        {
+            errs.push(FieldError::new(
+                "no_kv_quant",
+                "--no-kv-quant cannot be combined with KV quantization options",
+            ));
+        }
+        if let Some(bits) = self.kv_quant
+            && !matches!(bits, 2 | 3 | 4 | 5 | 6 | 8)
+        {
+            errs.push(FieldError::new(
+                "kv_quant",
+                format!("unsupported KV quantization bit width {bits}; use 2, 3, 4, 5, 6, or 8"),
+            ));
+        }
+        if self.kv_turboquant_preset.is_some() && !self.kv_turboquant {
+            errs.push(FieldError::new(
+                "kv_turboquant_preset",
+                "needs --kv-turboquant",
+            ));
+        }
         if errs.is_empty() { Ok(()) } else { Err(errs) }
     }
 }
@@ -615,7 +647,7 @@ pub fn parse_messages(text: &str) -> Result<Vec<ChatMessage>, String> {
     }
     let last = &messages[messages.len() - 1];
     if !matches!(last.role.as_str(), "user" | "tool") {
-        let article = if last.role == "user" { "a" } else { "an" };
+        let article = if last.role == "assistant" { "an" } else { "a" };
         return Err(format!(
             "ends with {article} {} message; the last message must be a user's (or a tool's result) for the model to answer",
             last.role

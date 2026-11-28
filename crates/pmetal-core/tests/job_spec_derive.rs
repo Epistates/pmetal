@@ -235,8 +235,7 @@ fn argv_follows_flag_csv_option_and_skip_rules() {
             "x,y",
             "--d",
             "0.5",
-            "--e",
-            "-3",
+            "--e=-3",
             "--v",
             "false",
             "--cli-only"

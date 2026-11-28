@@ -148,6 +148,16 @@ pub struct ServeSpec {
     pub experts_dir: Option<String>,
 
     #[job(
+        label = "LoRA Adapter",
+        group = "Model",
+        argv = "--lora",
+        kind = "path",
+        help = "LoRA adapter directory or weights file to serve on top of the base model"
+    )]
+    #[serde(default)]
+    pub lora: Option<String>,
+
+    #[job(
         label = "FP8 Weights",
         group = "Quantization",
         argv = "--fp8",
@@ -346,6 +356,7 @@ impl Default for ServeSpec {
             cache_limit: default_cache_limit(),
             max_seq_len: None,
             experts_dir: None,
+            lora: None,
             fp8: false,
             kv_quant: None,
             no_kv_quant: false,
@@ -376,6 +387,7 @@ impl ServeSpec {
             &mut self.tts_model,
             &mut self.stt_model,
             &mut self.stt_aligner,
+            &mut self.lora,
         ] {
             if model.as_deref().is_some_and(|m| m.trim().is_empty()) {
                 *model = None;
@@ -416,6 +428,7 @@ impl ServeSpec {
                 ("continuous_batch", self.continuous_batch),
                 ("ane", self.ane),
                 ("experts_dir", self.experts_dir.is_some()),
+                ("lora", self.lora.is_some()),
                 ("fp8", self.fp8),
             ] {
                 if set {
@@ -446,12 +459,6 @@ impl ServeSpec {
             errs.push(FieldError::new(
                 "mtp",
                 "MTP drafts on the GPU; the ANE engine drafts with a DFlash --draft-model",
-            ));
-        }
-        if drafting && self.continuous_batch {
-            errs.push(FieldError::new(
-                "continuous_batch",
-                "speculative decoding runs one request at a time, and continuous batching serves many: use one of them",
             ));
         }
         // On the GPU the target runs on the float KV cache a rewind needs.
@@ -640,20 +647,25 @@ mod tests {
     }
 
     #[test]
-    fn a_drafter_and_continuous_batching_are_one_or_the_other() {
+    fn a_drafter_and_continuous_batching_can_coexist_adaptively() {
         for spec in [
             ServeSpec {
+                model: "m".into(),
                 mtp: true,
                 continuous_batch: true,
                 ..Default::default()
             },
             ServeSpec {
+                model: "m".into(),
                 draft_model: Some("d".into()),
                 continuous_batch: true,
                 ..Default::default()
             },
         ] {
-            assert_eq!(invalid(spec), ["continuous_batch"]);
+            assert!(
+                invalid(spec).is_empty(),
+                "expected adaptive speculation + continuous batching to validate"
+            );
         }
     }
 

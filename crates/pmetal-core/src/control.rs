@@ -8,8 +8,11 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
+
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The control file's name, in a job's output directory.
 pub const LR_CONTROL_FILE: &str = ".lr_control.json";
@@ -48,20 +51,51 @@ pub enum LrControlCommand {
 /// still unread would replace it; that is refused instead, with
 /// [`io::ErrorKind::AlreadyExists`], and the caller tries again shortly.
 pub fn write_lr_control(output_dir: &Path, command: &LrControlCommand) -> io::Result<()> {
+    match command {
+        LrControlCommand::SetLr { value } if !value.is_finite() || *value <= 0.0 => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("set_lr value must be finite and > 0, got {value}"),
+            ));
+        }
+        LrControlCommand::ReduceLr { factor } if !factor.is_finite() || *factor <= 0.0 => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("reduce_lr factor must be finite and > 0, got {factor}"),
+            ));
+        }
+        _ => {}
+    }
     let json =
         serde_json::to_vec(command).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let target = lr_control_path(output_dir);
     // Written under a name of its own, then linked into place: the link fails if
     // the target exists, which is the "is the last command still unread" check.
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
     let staging = output_dir.join(format!(
-        "{LR_CONTROL_FILE}.{}.{}.tmp",
+        "{LR_CONTROL_FILE}.{}.{}.{seq}.tmp",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos())
     ));
     std::fs::write(&staging, &json)?;
-    let linked = std::fs::hard_link(&staging, &target);
+    let linked = match std::fs::hard_link(&staging, &target) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            // Filesystems without hard links (e.g. exFAT external SSDs): check
+            // existence then atomically rename into place.
+            if target.exists() {
+                Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "a previous control command has not been consumed yet",
+                ))
+            } else {
+                std::fs::rename(&staging, &target)
+            }
+        }
+        Err(e) => Err(e),
+    };
     let _ = std::fs::remove_file(&staging);
     linked
 }

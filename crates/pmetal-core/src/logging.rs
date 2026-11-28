@@ -9,11 +9,13 @@
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+
+static LOG_INIT: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 /// Overrides the log file's path (and turns the rotation off).
 pub const LOG_FILE_ENV: &str = "PMETAL_LOG_FILE";
@@ -88,13 +90,14 @@ pub fn filter(default_filter: &str) -> EnvFilter {
 
 /// Open `path` for writing as a new file readable by its owner only.
 fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
 }
 
 /// Where `component`'s log goes, rotating the last run's out of the way.
@@ -114,41 +117,47 @@ fn log_path(component: &str) -> PathBuf {
 /// record there, or `None` when no file is being written (by choice, or
 /// because it could not be opened; standard error still works then).
 ///
-/// A second call does nothing: the first subscriber stays.
+/// A second call does nothing: the first subscriber stays and the active log
+/// file is neither rotated nor truncated.
 pub fn init(options: LogOptions<'_>) -> Option<PathBuf> {
-    let filter = filter(options.default_filter);
-    let want_stderr = options.output != LogOutput::File;
-    let (path, file) = if options.output == LogOutput::Stderr {
-        (None, None)
-    } else {
-        let path = log_path(options.component);
-        let file = open_private(&path).ok();
-        (file.is_some().then_some(path), file)
-    };
+    LOG_INIT
+        .get_or_init(|| {
+            let filter = filter(options.default_filter);
+            let want_stderr = options.output != LogOutput::File;
+            let (path, file) = if options.output == LogOutput::Stderr {
+                (None, None)
+            } else {
+                let path = log_path(options.component);
+                let file = open_private(&path).ok();
+                (file.is_some().then_some(path), file)
+            };
 
-    let colour = std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-    let stderr = want_stderr.then(|| {
-        tracing_subscriber::fmt::layer()
-            .with_writer(std::io::stderr)
-            .with_ansi(colour)
-    });
-    let file = file.map(|file| {
-        tracing_subscriber::fmt::layer()
-            .with_writer(Mutex::new(file))
-            .with_ansi(false)
-    });
-    let _ = tracing_subscriber::registry()
-        .with(filter)
-        .with(stderr)
-        .with(file)
-        .try_init();
-    path
+            let colour = std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+            let stderr = want_stderr.then(|| {
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stderr)
+                    .with_ansi(colour)
+            });
+            let file = file.map(|file| {
+                tracing_subscriber::fmt::layer()
+                    .with_writer(Mutex::new(file))
+                    .with_ansi(false)
+            });
+            let _ = tracing_subscriber::registry()
+                .with(filter)
+                .with(stderr)
+                .with(file)
+                .try_init();
+            path
+        })
+        .clone()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn a_log_file_is_readable_by_its_owner_only() {
         use std::os::unix::fs::PermissionsExt;

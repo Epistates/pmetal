@@ -189,7 +189,7 @@ pub struct LoraConfig {
     pub bias: LoraBias,
 
     /// How the adapter matrices start out. Written `init_lora_weights` in a
-    /// config file. Only [`LoraInit::Standard`] is implemented.
+    /// config file (`standard`, `pissa`, `olora`, `loftq`).
     #[serde(default)]
     pub init_lora_weights: LoraInit,
 
@@ -821,7 +821,7 @@ fn default_logging_steps() -> usize {
 }
 
 fn default_output_dir() -> String {
-    "./output".into()
+    defaults::TRAIN_OUTPUT_DIR.into()
 }
 
 #[cfg(test)]

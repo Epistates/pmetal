@@ -96,18 +96,20 @@ assert_eq!(event.job_id(), "job-1");
 
 | Module | Description |
 |--------|-------------|
-| `config` | Configuration structures for models, LoRA, training and data |
-| `scheduler` | Learning rate schedules |
-| `jobs` | The job spec for each `pmetal` subcommand |
-| `fields` | `JobFields`, `FieldDescriptor` and the form-text helpers |
-| `events` | `JobEvent`, sinks and the JSONL codec |
-| `control` | The learning-rate control file a running job polls |
-| `paths` | Absolute, lexically normalised output paths, with the parent created |
-| `constants` | Shared numeric tables, such as bytes per weight for each quantization format |
-| `traits` | `TrainingCallback`, `ConfigValidator` and shared defaults |
-| `types` | Metric and state types |
-| `error` | `PMetalError` and `Result` |
-| `secrets` | Secure string handling for credentials |
+| `jobs` | The job spec (`JobFields`) for each `pmetal` subcommand |
+| `fields` | `JobFields`, `FieldDescriptor` and form-text parsing helpers |
+| `events` | `JobEvent`, sinks (`JsonlSink`, `BroadcastSink`, `NullSink`), and JSONL codec |
+| `control` | Atomic learning-rate / checkpoint control file polled by running jobs |
+| `paths` | Home expansion, lexical path normalisation, Hub cache folder naming, and adapter discovery |
+| `constants` | Shared numeric tables (quantisation bytes per param, KV bytes per element) |
+| `defaults` | Canonical defaults shared across CLI, TUI, GUI, MCP, and trainers |
+| `adamw` | Host-side AdamW optimizer primitives |
+| `format` | Human-readable byte / duration / throughput formatting |
+| `logging` | Unified `tracing` subscriber initialisation and private owner-only log rotation |
+| `model_type` | Canonical model architecture identifiers and classification |
+| `safetensors_index` | Safe, atomic `model.safetensors.index.json` parsing and writing |
+| `sync` | Poison-safe mutex helpers |
+| *(re-exported)* | `ModelConfig`, `LoraConfig`, `TrainingConfig`, `FullTrainingConfig`, `LearningRateScheduler`, `TrainingCallback`, `TrainingInfo`, `StepMetrics`, `EvalMetrics`, `PMetalError`, `SecretString` |
 
 ## Feature flags
 

@@ -158,7 +158,10 @@ impl FullTrainingConfig {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path)
             .map_err(|e| PMetalError::Config(format!("cannot read {}: {e}", path.display())))?;
-        Self::from_yaml(&text).map_err(|e| PMetalError::Config(format!("{}: {e}", path.display())))
+        Self::from_yaml(&text).map_err(|e| match e {
+            PMetalError::Config(msg) => PMetalError::Config(format!("{}: {msg}", path.display())),
+            other => PMetalError::Config(format!("{}: {other}", path.display())),
+        })
     }
 
     /// Parse and validate config text.
@@ -274,6 +277,9 @@ fn migrate_legacy_keys(root: &mut Map<String, Value>, notes: &mut Vec<String>) -
         let training = root
             .entry("training")
             .or_insert_with(|| Value::Object(Map::new()));
+        if training.is_null() {
+            *training = Value::Object(Map::new());
+        }
         if let Value::Object(training) = training
             && !training.contains_key("max_seq_len")
         {
