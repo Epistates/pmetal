@@ -64,6 +64,26 @@
             <dt class="text-surface-500">Neural Engine</dt>
             <dd class="font-medium">{deviceInfo.has_ane ? `Yes${deviceInfo.ane_cores ? `, ${deviceInfo.ane_cores} cores` : ''}` : 'No'}</dd>
           </div>
+          <div>
+            <dt class="text-surface-500">Metal 4 / MPP</dt>
+            <dd class="font-medium">{deviceInfo.has_metal4 ? 'Enabled' : 'Metal 3'}{deviceInfo.has_nax ? ' · NAX' : ''}</dd>
+          </div>
+          <div>
+            <dt class="text-surface-500">TB5 RDMA</dt>
+            <dd class="font-medium truncate" title={deviceInfo.rdma_status}>{deviceInfo.has_rdma ? 'Ready (JACCL)' : 'TCP / Ring'}</dd>
+          </div>
+          {#if deviceInfo.recommended_working_set_bytes}
+            <div>
+              <dt class="text-surface-500">GPU working set</dt>
+              <dd class="font-medium">{formatBytes(deviceInfo.recommended_working_set_bytes)}</dd>
+            </div>
+          {/if}
+          {#if deviceInfo.gpu_family}
+            <div>
+              <dt class="text-surface-500">GPU family</dt>
+              <dd class="font-medium">{deviceInfo.gpu_family}{deviceInfo.is_ultra_fusion ? ' · UltraFusion' : ''}</dd>
+            </div>
+          {/if}
         </dl>
       </div>
     </div>

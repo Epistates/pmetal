@@ -2,6 +2,7 @@
   import { configStore, deviceStore, modelsStore } from '#lib/stores.svelte.js';
   import { errorMessage } from '#lib/api.js';
   import type { Theme } from '#lib/api.js';
+  import { formatBytes } from '#lib/utils.js';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
 
   const config = $derived(configStore.config);
@@ -217,9 +218,25 @@
         {#if device}
           <dl class="grid grid-cols-2 gap-4 text-sm">
             <div><dt class="text-surface-500">PMetal</dt><dd class="font-medium">v{device.version}</dd></div>
-            <div><dt class="text-surface-500">Chip</dt><dd class="font-medium">{device.gpu_name}</dd></div>
+            <div><dt class="text-surface-500">Chip</dt><dd class="font-medium">{device.gpu_name}{device.chip_tier ? ` (${device.chip_tier})` : ''}</dd></div>
             <div><dt class="text-surface-500">Memory</dt><dd class="font-medium">{device.total_memory_formatted} ({device.available_memory_formatted} free)</dd></div>
-            <div><dt class="text-surface-500">Neural Engine</dt><dd class="font-medium">{device.has_ane ? 'Yes' : 'No'}</dd></div>
+            <div><dt class="text-surface-500">Neural Engine</dt><dd class="font-medium">{device.has_ane ? `Yes${device.ane_cores ? ` (${device.ane_cores} cores)` : ''}` : 'No'}</dd></div>
+            <div><dt class="text-surface-500">Metal / Accelerators</dt><dd class="font-medium">{device.has_metal4 ? 'Metal 4 (MPP)' : 'Metal 3'}{device.has_nax ? ' · NAX' : ''}{device.has_dynamic_caching ? ' · Dynamic Caching' : ''}</dd></div>
+            <div><dt class="text-surface-500">Distributed / RDMA</dt><dd class="font-medium">{device.rdma_status}</dd></div>
+            {#if device.gpu_family}
+              <div><dt class="text-surface-500">GPU family</dt><dd class="font-medium">{device.gpu_family}{device.gpu_cores ? ` · ${device.gpu_cores} cores` : ''}{device.is_ultra_fusion ? ' · UltraFusion' : ''}</dd></div>
+            {/if}
+            {#if device.recommended_working_set_bytes}
+              <div><dt class="text-surface-500">GPU working set</dt><dd class="font-medium">{formatBytes(device.recommended_working_set_bytes)}{device.memory_bandwidth_gbps ? ` · ${device.memory_bandwidth_gbps.toFixed(0)} GB/s` : ''}</dd></div>
+            {/if}
+            {#if device.memory_active_bytes > 0 || device.memory_peak_bytes > 0 || device.memory_cache_bytes > 0}
+              <div class="col-span-2">
+                <dt class="text-surface-500">MLX memory (active / peak / cache)</dt>
+                <dd class="font-medium font-mono text-xs">
+                  {formatBytes(device.memory_active_bytes)} / {formatBytes(device.memory_peak_bytes)} / {formatBytes(device.memory_cache_bytes)}
+                </dd>
+              </div>
+            {/if}
           </dl>
         {:else}
           <p class="text-sm text-surface-500" role="status">{deviceStore.error ?? 'Detecting…'}</p>

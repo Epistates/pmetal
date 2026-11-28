@@ -439,7 +439,7 @@ pub fn ollama_modelfile() -> impl Kind {
             },
             Flag {
                 input: || Input::Choice {
-                    options: ["llama3", "qwen3", "gemma", "mistral", "phi3", "deep-seek"]
+                    options: ["llama3", "qwen3", "gemma", "mistral", "phi3", "deepseek"]
                         .map(String::from)
                         .to_vec(),
                 },

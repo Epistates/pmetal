@@ -369,6 +369,12 @@
           "markdownDescription": "Enables the set_hf_token command without any pre-configured scope."
         },
         {
+          "description": "Enables the set_job_lr command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-job-lr",
+          "markdownDescription": "Enables the set_job_lr command without any pre-configured scope."
+        },
+        {
           "description": "Enables the start_chat command without any pre-configured scope.",
           "type": "string",
           "const": "allow-start-chat",
@@ -583,6 +589,12 @@
           "type": "string",
           "const": "deny-set-hf-token",
           "markdownDescription": "Denies the set_hf_token command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_job_lr command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-job-lr",
+          "markdownDescription": "Denies the set_job_lr command without any pre-configured scope."
         },
         {
           "description": "Denies the start_chat command without any pre-configured scope.",

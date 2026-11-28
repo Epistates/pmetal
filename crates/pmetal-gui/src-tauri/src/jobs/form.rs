@@ -163,7 +163,10 @@ mod tests {
         };
         assert!(options.iter().any(|o| o == "slerp"));
         assert_eq!(form.fields.len(), MergeSpec::field_descriptors().len());
-        assert!(form.fields.iter().any(|f| f.required));
+        // MergeSpec's fields are conditionally required (either --config or model_a+model_b+output);
+        // verify required propagation on TrainSpec as well.
+        let train = form_of::<TrainSpec>("Training", "");
+        assert!(train.fields.iter().any(|f| f.required));
     }
 
     #[test]

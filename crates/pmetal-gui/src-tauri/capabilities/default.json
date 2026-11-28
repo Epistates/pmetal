@@ -37,6 +37,7 @@
     "allow-list-job-forms",
     "allow-start-job",
     "allow-stop-job",
+    "allow-set-job-lr",
     "allow-forget-job",
     "allow-list-jobs",
     "allow-job-output",

@@ -3,7 +3,7 @@
   import { page } from '$app/state';
   import { modelsStore } from '#lib/stores.svelte.js';
   import { startChat, stopChat, onChatToken, onChatDone, onChatError, listTrainedAdapters, getModelDefaults, errorMessage } from '#lib/api.js';
-  import type { TrainedAdapter, ChatMetrics } from '#lib/api.js';
+  import type { InferSpec, TrainedAdapter, ChatMetrics } from '#lib/api.js';
   import { renderMarkdown } from '#lib/utils.js';
   import type { UnlistenFn } from '@tauri-apps/api/event';
 
@@ -47,10 +47,28 @@
   let seed = $state<number | null>(null);
   let fp8 = $state(false);
   let noThinking = $state(false);
+  let hideThinking = $state(false);
   let reasoningEffort = $state(''); // '' = the chat template's default
   let noPreserveThinking = $state(false);
+  let detectRepetition = $state(false);
+  let samplingMode = $state<NonNullable<InferSpec['mode']>>('auto');
+  let backend = $state<NonNullable<InferSpec['backend']>>('auto');
+  let aneWeights = $state<NonNullable<InferSpec['ane_weights']>>('int8');
+  let aneMaxSeqLen = $state<number | null>(null);
+  let draftModel = $state('');
+  let mtp = $state(false);
+  let mtpModel = $state('');
+  let mtpDraftTokens = $state<number | null>(null);
   let expertsDir = $state('');
   let kvQuant = $state<string>('auto'); // 'auto' | '0' | '4' | '8' | 'tq4' | 'tq8' | 'tq2_5' | 'tq3_5'
+  let kvKBits = $state<number | null>(null);
+  let kvVBits = $state<number | null>(null);
+  let kvGroupSize = $state<number | null>(null);
+  let kvQjl = $state(false);
+  let prefillStepSize = $state<number | null>(null);
+  let imagePaths = $state('');
+  let videoPaths = $state('');
+  let chatTemplateKwargs = $state('');
   let showParams = $state(false);
   let defaultsSource = $state(''); // which model the current defaults came from
 
@@ -152,7 +170,11 @@
           (m.role === 'user' || m.role === 'assistant') &&
           m.content.trim().length > 0,
       )
-      .map((m) => ({ role: m.role, content: m.content }));
+      .map((m) => ({
+        role: m.role,
+        content: m.content,
+        reasoning_content: m.role === 'assistant' && m.thinking ? m.thinking : undefined,
+      }));
 
     messages = [
       ...messages,
@@ -227,8 +249,18 @@
           seed,
           fp8: fp8 || undefined,
           no_thinking: noThinking || undefined,
+          hide_thinking: hideThinking || undefined,
           reasoning_effort: reasoningEffort || undefined,
           no_preserve_thinking: noPreserveThinking || undefined,
+          detect_repetition: detectRepetition || undefined,
+          mode: samplingMode !== 'auto' ? samplingMode : undefined,
+          backend: backend !== 'auto' ? backend : undefined,
+          ane_weights: aneWeights !== 'int8' ? aneWeights : undefined,
+          ane_max_seq_len: aneMaxSeqLen ?? undefined,
+          draft_model: draftModel.trim() || undefined,
+          mtp: mtp || undefined,
+          mtp_model: mtpModel.trim() || undefined,
+          mtp_draft_tokens: mtpDraftTokens ?? undefined,
           experts_dir: expertsDir || undefined,
           kv_quant:
             kvQuant === 'tq4'
@@ -238,6 +270,10 @@
                 : kvQuant === 'auto' || kvQuant === '0' || kvQuant.startsWith('tq')
                   ? undefined
                   : parseInt(kvQuant),
+          kv_k_bits: kvKBits ?? undefined,
+          kv_v_bits: kvVBits ?? undefined,
+          kv_group_size: kvGroupSize ?? undefined,
+          kv_qjl: kvQjl || undefined,
           no_kv_quant: kvQuant === '0' ? true : undefined,
           kv_turboquant:
             kvQuant === 'tq4' ||
@@ -248,6 +284,14 @@
               : undefined,
           kv_turboquant_preset:
             kvQuant === 'tq2_5' ? 'q2_5' : kvQuant === 'tq3_5' ? 'q3_5' : undefined,
+          prefill_step_size: prefillStepSize ?? undefined,
+          image: imagePaths.trim()
+            ? imagePaths.split(',').map((s) => s.trim()).filter(Boolean)
+            : undefined,
+          video: videoPaths.trim()
+            ? videoPaths.split(',').map((s) => s.trim()).filter(Boolean)
+            : undefined,
+          chat_template_kwargs: chatTemplateKwargs.trim() || undefined,
         },
         history,
         mine,
@@ -463,20 +507,39 @@
             </select>
           </div>
         </div>
-        <!-- Row 3: toggles + experts dir -->
+        <!-- Row 3: backend, sampling mode, thinking & repetition -->
         <div class="grid grid-cols-2 md:grid-cols-5 gap-4 items-end">
-          <label class="flex items-center gap-2 text-sm cursor-pointer">
-            <input type="checkbox" class="rounded" bind:checked={fp8} />
-            <span class="text-surface-600 dark:text-surface-400">FP8 weights</span>
-          </label>
-          <label class="flex items-center gap-2 text-sm cursor-pointer">
-            <input type="checkbox" class="rounded" bind:checked={noThinking} />
-            <span class="text-surface-600 dark:text-surface-400">Disable thinking</span>
-          </label>
-          <label class="flex items-center gap-2 text-sm cursor-pointer" title="Keep only the current turn's thinking in the prompt (models with preserve_thinking, e.g. Qwen3.8)">
-            <input type="checkbox" class="rounded" bind:checked={noPreserveThinking} />
-            <span class="text-surface-600 dark:text-surface-400">Drop earlier thinking</span>
-          </label>
+          <div>
+            <label class="label" for="inf-backend">Backend</label>
+            <select id="inf-backend" class="input text-sm" bind:value={backend}>
+              <option value="auto">Auto</option>
+              <option value="standard">GPU (MLX/Metal)</option>
+              <option value="ane">ANE (Neural Engine)</option>
+            </select>
+          </div>
+          <div>
+            <label class="label" for="inf-ane-weights">ANE Weights</label>
+            <select id="inf-ane-weights" class="input text-sm" bind:value={aneWeights}>
+              <option value="int8">INT8 (default)</option>
+              <option value="fp16">FP16</option>
+              <option value="lut6">LUT6</option>
+              <option value="lut4">LUT4</option>
+            </select>
+          </div>
+          <div>
+            <label class="label" for="inf-ane-ctx">ANE Max Context</label>
+            <input id="inf-ane-ctx" type="number" class="input text-sm" min="128" placeholder="4096" bind:value={aneMaxSeqLen} />
+          </div>
+          <div>
+            <label class="label" for="inf-mode">Sampling Mode</label>
+            <select id="inf-mode" class="input text-sm" bind:value={samplingMode}>
+              <option value="auto">Auto</option>
+              <option value="thinking-general">Thinking General</option>
+              <option value="thinking-coding">Thinking Coding</option>
+              <option value="instruct-general">Instruct General</option>
+              <option value="instruct-reasoning">Instruct Reasoning</option>
+            </select>
+          </div>
           <div>
             <label class="label" for="inf-effort">Reasoning Effort</label>
             <select id="inf-effort" class="input text-sm" bind:value={reasoningEffort} title="For models with a reasoning_effort control: xhigh, medium, low (Qwen3.8); low, medium, high (gpt-oss)">
@@ -487,11 +550,98 @@
               <option value="xhigh">XHigh</option>
             </select>
           </div>
-          <div class="col-span-2 md:col-span-5">
-            <label class="label" for="inf-experts">Experts Dir</label>
-            <input id="inf-experts" type="text" class="input text-sm" placeholder="Path to packed experts (optional)" bind:value={expertsDir} />
-          </div>
         </div>
+        <!-- Row 4: toggles -->
+        <div class="flex flex-wrap gap-x-5 gap-y-2 text-sm">
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" class="rounded" bind:checked={fp8} />
+            <span class="text-surface-600 dark:text-surface-400">FP8 weights</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" class="rounded" bind:checked={noThinking} />
+            <span class="text-surface-600 dark:text-surface-400">Disable thinking</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" class="rounded" bind:checked={hideThinking} />
+            <span class="text-surface-600 dark:text-surface-400">Hide thinking</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer" title="Keep only the current turn's thinking in the prompt (models with preserve_thinking, e.g. Qwen3.8)">
+            <input type="checkbox" class="rounded" bind:checked={noPreserveThinking} />
+            <span class="text-surface-600 dark:text-surface-400">Drop earlier thinking</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" class="rounded" bind:checked={detectRepetition} />
+            <span class="text-surface-600 dark:text-surface-400">Detect repetition</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" class="rounded" bind:checked={kvQjl} />
+            <span class="text-surface-600 dark:text-surface-400">KV QJL</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" class="rounded" bind:checked={mtp} />
+            <span class="text-surface-600 dark:text-surface-400">Qwen MTP</span>
+          </label>
+        </div>
+        <!-- Row 5: speculative decoding, KV fine-tuning & multimodal -->
+        <details class="rounded-lg border border-surface-200 dark:border-surface-700">
+          <summary class="cursor-pointer select-none px-3 py-1.5 text-xs font-semibold text-surface-600 dark:text-surface-300">
+            Advanced (Speculative, KV K/V bits, Vision, Template Kwargs)
+          </summary>
+          <div class="p-3 space-y-3">
+            <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
+              <div>
+                <label class="label" for="inf-kv-k">KV K Bits</label>
+                <input id="inf-kv-k" type="number" class="input text-sm" min="2" max="8" placeholder="Auto" bind:value={kvKBits} />
+              </div>
+              <div>
+                <label class="label" for="inf-kv-v">KV V Bits</label>
+                <input id="inf-kv-v" type="number" class="input text-sm" min="2" max="8" placeholder="Auto" bind:value={kvVBits} />
+              </div>
+              <div>
+                <label class="label" for="inf-kv-grp">KV Group Size</label>
+                <input id="inf-kv-grp" type="number" class="input text-sm" min="16" placeholder="64" bind:value={kvGroupSize} />
+              </div>
+              <div>
+                <label class="label" for="inf-prefill">Prefill Step Size</label>
+                <input id="inf-prefill" type="number" class="input text-sm" min="1" placeholder="2048" bind:value={prefillStepSize} />
+              </div>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div>
+                <label class="label" for="inf-draft">Draft Model</label>
+                <input id="inf-draft" type="text" class="input text-sm" placeholder="HF id or path (optional)" bind:value={draftModel} />
+              </div>
+              <div>
+                <label class="label" for="inf-mtp-model">MTP Checkpoint</label>
+                <input id="inf-mtp-model" type="text" class="input text-sm" placeholder="Bundled mtp.* by default" bind:value={mtpModel} />
+              </div>
+              <div>
+                <label class="label" for="inf-mtp-tokens">MTP Draft Tokens</label>
+                <input id="inf-mtp-tokens" type="number" class="input text-sm" min="1" max="16" placeholder="3" bind:value={mtpDraftTokens} />
+              </div>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div>
+                <label class="label" for="inf-images">Image Paths (csv)</label>
+                <input id="inf-images" type="text" class="input text-sm" placeholder="/path/img1.png, /path/img2.png" bind:value={imagePaths} />
+              </div>
+              <div>
+                <label class="label" for="inf-videos">Video Frame Dirs (csv)</label>
+                <input id="inf-videos" type="text" class="input text-sm" placeholder="/path/frames_dir" bind:value={videoPaths} />
+              </div>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div>
+                <label class="label" for="inf-experts">Experts Dir</label>
+                <input id="inf-experts" type="text" class="input text-sm" placeholder="Path to packed experts (optional)" bind:value={expertsDir} />
+              </div>
+              <div>
+                <label class="label" for="inf-kwargs">Chat Template Kwargs (JSON)</label>
+                <input id="inf-kwargs" type="text" class="input text-sm" placeholder='&#123;"enable_thinking": true&#125;' bind:value={chatTemplateKwargs} />
+              </div>
+            </div>
+          </div>
+        </details>
       </div>
     {/if}
   </div>

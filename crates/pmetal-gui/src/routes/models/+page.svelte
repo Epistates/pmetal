@@ -225,9 +225,15 @@
               >
                 <span class="min-w-0">
                   <span class="block truncate text-sm font-medium">{model.id}</span>
-                  <span class="block text-xs text-surface-500">{model.size_formatted} · {model.model_type}</span>
+                  <span class="block text-xs text-surface-500">
+                    {model.size_formatted} · {model.is_adapter ? 'LoRA adapter' : model.model_type}
+                    {#if model.base_model}· base {model.base_model.split('/').pop()}{/if}
+                  </span>
                 </span>
-                <span class="badge-neutral shrink-0">{SOURCE[model.source]}</span>
+                <span class="flex items-center gap-1.5 shrink-0">
+                  {#if model.is_adapter}<span class="badge-primary">Adapter</span>{/if}
+                  <span class="badge-neutral">{SOURCE[model.source]}</span>
+                </span>
               </button>
             </li>
           {/each}
@@ -243,6 +249,8 @@
             {#if detailError}<p role="alert" class="text-red-600 dark:text-red-400">{detailError}</p>{/if}
             <dl class="grid grid-cols-2 gap-2">
               <dt class="text-surface-500">Size</dt><dd>{selected.size_formatted}</dd>
+              {#if selected.is_adapter}<dt class="text-surface-500">Kind</dt><dd>LoRA Adapter</dd>{/if}
+              {#if selected.base_model}<dt class="text-surface-500">Base model</dt><dd class="break-all">{selected.base_model}</dd>{/if}
               {#if info?.model_type}<dt class="text-surface-500">Architecture</dt><dd>{info.model_type}</dd>{/if}
               {#if info?.num_layers}<dt class="text-surface-500">Layers</dt><dd>{info.num_layers}</dd>{/if}
               {#if info?.hidden_size}<dt class="text-surface-500">Hidden size</dt><dd>{info.hidden_size}</dd>{/if}
@@ -265,9 +273,18 @@
               </p>
             {/if}
             <div class="flex flex-wrap gap-2 pt-2">
-              <a class="btn-primary btn-sm" href={`/run/train?model=${encodeURIComponent(selected.reference)}`}>Fine-tune</a>
-              <a class="btn-secondary btn-sm" href={`/inference?model=${encodeURIComponent(selected.reference)}`}>Chat</a>
-              <a class="btn-secondary btn-sm" href={`/run/serve?model=${encodeURIComponent(selected.reference)}`}>Serve</a>
+              {#if selected.is_adapter}
+                <a
+                  class="btn-primary btn-sm"
+                  href={`/run/fuse?lora=${encodeURIComponent(selected.path)}${selected.base_model ? `&model=${encodeURIComponent(selected.base_model)}` : ''}`}
+                >Fuse</a>
+              {:else}
+                <a class="btn-primary btn-sm" href={`/run/train?model=${encodeURIComponent(selected.reference)}`}>Fine-tune</a>
+                <a class="btn-secondary btn-sm" href={`/inference?model=${encodeURIComponent(selected.reference)}`}>Chat</a>
+                <a class="btn-secondary btn-sm" href={`/run/serve?model=${encodeURIComponent(selected.reference)}`}>Serve</a>
+                <a class="btn-secondary btn-sm" href={`/run/quantize?model=${encodeURIComponent(selected.reference)}`}>Quantize</a>
+                <a class="btn-secondary btn-sm" href={`/run/eval?model=${encodeURIComponent(selected.reference)}`}>Eval</a>
+              {/if}
               <button class="btn-danger btn-sm ml-auto" onclick={() => (toDelete = selected)}>Delete…</button>
             </div>
           </div>

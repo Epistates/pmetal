@@ -38,6 +38,8 @@ const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 pub struct ChatTurn {
     pub role: String,
     pub content: String,
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
 }
 
 /// What a finished generation measured.
@@ -228,11 +230,11 @@ impl Chat {
             conversation.push(ChatMessage::new("system", system));
         }
         let prompt = std::mem::take(&mut spec.prompt);
-        conversation.extend(
-            history
-                .into_iter()
-                .map(|t| ChatMessage::new(t.role, t.content)),
-        );
+        conversation.extend(history.into_iter().map(|t| {
+            let mut msg = ChatMessage::new(t.role, t.content);
+            msg.reasoning_content = t.reasoning_content;
+            msg
+        }));
         if !prompt.trim().is_empty() {
             conversation.push(ChatMessage::new("user", prompt));
         }
@@ -544,10 +546,12 @@ mod tests {
             ChatTurn {
                 role: "user".into(),
                 content: "Hi".into(),
+                reasoning_content: None,
             },
             ChatTurn {
                 role: "assistant".into(),
                 content: "Hello!".into(),
+                reasoning_content: None,
             },
         ];
         let (recorder, started) = ask(&chat, spec(), history).await;
@@ -711,6 +715,7 @@ mod tests {
             vec![ChatTurn {
                 role: "robot".into(),
                 content: "x".into(),
+                reasoning_content: None,
             }],
             "s2",
         )
@@ -731,6 +736,7 @@ mod tests {
             vec![ChatTurn {
                 role: "assistant".into(),
                 content: "x".into(),
+                reasoning_content: None,
             }],
             "s3",
         )

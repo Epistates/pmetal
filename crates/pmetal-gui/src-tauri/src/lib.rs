@@ -144,6 +144,7 @@ pub fn run() {
             list_job_forms,
             start_job,
             stop_job,
+            set_job_lr,
             forget_job,
             list_jobs,
             job_output,

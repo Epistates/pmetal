@@ -26,10 +26,28 @@ pub struct CachedModel {
     /// `text-generation`, `embedding`, `audio` or `image`.
     pub model_type: String,
     pub source: ModelSource,
+    /// True when this directory holds a LoRA adapter (`adapter_config.json`).
+    pub is_adapter: bool,
+    /// Base model recorded in `adapter_config.json` or `training_info.json`.
+    pub base_model: Option<String>,
 }
 
 impl CachedModel {
     fn of(model: &LocalModel) -> Self {
+        let adapter_cfg = model.path.join("adapter_config.json");
+        let is_adapter = adapter_cfg.is_file();
+        let base_model = if is_adapter {
+            std::fs::read_to_string(&adapter_cfg)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| {
+                    v.get("base_model_name_or_path")
+                        .and_then(|b| b.as_str())
+                        .map(str::to_string)
+                })
+        } else {
+            None
+        };
         Self {
             id: model.id.clone(),
             path: model.path.display().to_string(),
@@ -39,6 +57,8 @@ impl CachedModel {
             downloaded_at: model.modified.map(DateTime::<Utc>::from),
             model_type: infer_model_type(&model.id),
             source: model.source,
+            is_adapter,
+            base_model,
         }
     }
 }
@@ -65,7 +85,16 @@ pub fn infer_model_type(model_id: &str) -> String {
     let lower = model_id.to_lowercase();
     if lower.contains("embed") {
         "embedding"
-    } else if lower.contains("whisper") || lower.contains("wav2vec") || lower.contains("parakeet") {
+    } else if lower.contains("whisper")
+        || lower.contains("wav2vec")
+        || lower.contains("parakeet")
+        || lower.contains("tts")
+        || lower.contains("asr")
+        || lower.contains("aligner")
+        || lower.contains("bigvgan")
+        || lower.contains("vocoder")
+        || lower.contains("speech")
+    {
         "audio"
     } else if lower.contains("flux") || lower.contains("stable-diffusion") || lower.contains("sdxl")
     {

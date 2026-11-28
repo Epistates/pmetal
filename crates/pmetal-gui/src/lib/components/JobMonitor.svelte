@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import type { JobView } from '#lib/api.js';
-  import { errorMessage } from '#lib/api.js';
+  import type { JobView, LrControlCommand } from '#lib/api.js';
+  import { errorMessage, setJobLr } from '#lib/api.js';
   import { jobsStore } from '#lib/jobs.svelte.js';
   import { formatEta, formatDuration, formatMetric, getStatusBadgeClass, stateLabel } from '#lib/utils.js';
   import LossChart from './LossChart.svelte';
@@ -25,6 +25,48 @@
   let copied = $state<string | null>(null);
   let confirmStop = $state(false);
   let stopping = $state(false);
+  let lrInput = $state('');
+  let steerNotice = $state<string | null>(null);
+  let steering = $state(false);
+
+  const STEERABLE_KINDS = new Set([
+    'train',
+    'distill',
+    'grpo',
+    'rlkd',
+    'preference',
+    'embed_train',
+    'pretrain',
+  ]);
+  const canSteer = $derived(active && !!job.output && STEERABLE_KINDS.has(job.kind));
+
+  async function sendSteer(command: LrControlCommand, label: string) {
+    steering = true;
+    actionError = null;
+    steerNotice = null;
+    try {
+      await setJobLr(job.id, command);
+      steerNotice = label;
+      setTimeout(() => {
+        if (steerNotice === label) steerNotice = null;
+      }, 2500);
+    } catch (e) {
+      actionError = errorMessage(e);
+    } finally {
+      steering = false;
+    }
+  }
+
+  async function applyLr(e: Event) {
+    e.preventDefault();
+    const value = Number(lrInput.trim());
+    if (!Number.isFinite(value) || value <= 0) {
+      actionError = 'Learning rate must be a positive number (for example 1e-5).';
+      return;
+    }
+    await sendSteer({ action: 'set_lr', value }, `LR set to ${value.toExponential(2)}`);
+    lrInput = '';
+  }
 
   // Follow this job's output and steps while it is shown.
   $effect(() => {
@@ -183,13 +225,65 @@
     {/if}
 
     {#if job.serve}
-      <div class="rounded-lg bg-surface-100 p-4 text-sm dark:bg-surface-700/50">
+      <div class="rounded-lg bg-surface-100 p-4 text-sm dark:bg-surface-700/50 space-y-2">
         {#if job.serve.reachable}
           <p class="font-medium text-green-700 dark:text-green-400">Serving at {job.serve.url}</p>
-          <pre class="mt-2 overflow-x-auto text-xs"><code>curl {job.serve.url}/v1/chat/completions -H 'Content-Type: application/json' -d '{'{"messages":[{"role":"user","content":"Hello"}]}'}'</code></pre>
+          <div class="flex flex-wrap gap-1.5 text-[11px] font-mono text-surface-600 dark:text-surface-300">
+            <span class="badge-neutral">OpenAI /v1/chat/completions</span>
+            <span class="badge-neutral">Responses /v1/responses</span>
+            <span class="badge-neutral">Anthropic /v1/messages</span>
+            <span class="badge-neutral">Ollama /api/chat</span>
+            <span class="badge-neutral">Multi-LoRA /v1/adapters</span>
+            <span class="badge-neutral">Audio /v1/audio/*</span>
+            <span class="badge-neutral">Metrics /metrics</span>
+          </div>
+          <pre class="overflow-x-auto text-xs"><code>curl {job.serve.url}/v1/chat/completions -H 'Content-Type: application/json' -d '{'{"messages":[{"role":"user","content":"Hello"}]}'}'</code></pre>
         {:else if active}
           <p>Waiting for the server at {job.serve.url} to answer…</p>
         {/if}
+      </div>
+    {/if}
+
+    {#if canSteer}
+      <div class="rounded-lg border border-surface-200 p-3 dark:border-surface-700 space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="text-xs font-semibold uppercase tracking-wider text-surface-500">Live training control</span>
+          {#if steerNotice}
+            <span class="text-xs text-green-700 dark:text-green-400" role="status">{steerNotice}</span>
+          {/if}
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <form class="flex items-center gap-1.5" onsubmit={applyLr}>
+            <label for={`lr-${job.id}`} class="sr-only">New learning rate</label>
+            <input
+              id={`lr-${job.id}`}
+              type="text"
+              class="input text-xs w-28"
+              placeholder="e.g. 1e-5"
+              bind:value={lrInput}
+              disabled={steering}
+            />
+            <button type="submit" class="btn-secondary btn-sm" disabled={steering || !lrInput.trim()}>Set LR</button>
+          </form>
+          <button
+            type="button"
+            class="btn-secondary btn-sm"
+            disabled={steering}
+            onclick={() => sendSteer({ action: 'reduce_lr', factor: 0.5 }, 'LR halved (×0.5)')}
+          >LR ×0.5</button>
+          <button
+            type="button"
+            class="btn-secondary btn-sm"
+            disabled={steering}
+            onclick={() => sendSteer({ action: 'reset_lr' }, 'LR schedule restored')}
+          >Reset LR</button>
+          <button
+            type="button"
+            class="btn-secondary btn-sm"
+            disabled={steering}
+            onclick={() => sendSteer({ action: 'save_checkpoint' }, 'Checkpoint requested')}
+          >Save checkpoint</button>
+        </div>
       </div>
     {/if}
 

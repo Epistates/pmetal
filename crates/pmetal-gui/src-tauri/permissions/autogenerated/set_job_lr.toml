@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-job-lr"
+description = "Enables the set_job_lr command without any pre-configured scope."
+commands.allow = ["set_job_lr"]
+
+[[permission]]
+identifier = "deny-set-job-lr"
+description = "Denies the set_job_lr command without any pre-configured scope."
+commands.deny = ["set_job_lr"]

@@ -475,6 +475,15 @@ pub async fn stop_job(state: State<'_, AppState>, job_id: String) -> Result<()> 
 }
 
 #[tauri::command]
+pub async fn set_job_lr(
+    state: State<'_, AppState>,
+    job_id: String,
+    command: pmetal::core::LrControlCommand,
+) -> Result<()> {
+    state.jobs.steer(&job_id, &command)
+}
+
+#[tauri::command]
 pub async fn forget_job(state: State<'_, AppState>, job_id: String) -> Result<()> {
     state.jobs.forget(&job_id)
 }

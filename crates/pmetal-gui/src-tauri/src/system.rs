@@ -24,6 +24,13 @@ pub struct SystemInfo {
     pub has_ane: bool,
     pub has_nax: bool,
     pub has_metal4: bool,
+    pub gpu_family: Option<String>,
+    pub recommended_working_set_bytes: Option<u64>,
+    pub has_dynamic_caching: bool,
+    pub is_ultra_fusion: bool,
+    pub has_rdma: bool,
+    pub rdma_interfaces: Vec<String>,
+    pub rdma_status: String,
     pub memory_active_bytes: u64,
     pub memory_peak_bytes: u64,
     pub memory_cache_bytes: u64,
@@ -37,6 +44,8 @@ pub fn system_info() -> SystemInfo {
     let gb = 1024.0_f64.powi(3);
     let total_memory = (device.memory_total_gb * gb) as u64;
     let available_memory = (device.memory_available_gb * gb) as u64;
+
+    let (has_rdma, rdma_interfaces, rdma_status) = probe_local_rdma();
 
     let mut info = SystemInfo {
         version: pmetal::version::VERSION.to_string(),
@@ -55,6 +64,13 @@ pub fn system_info() -> SystemInfo {
         has_ane: is_apple_silicon,
         has_nax: false,
         has_metal4: false,
+        gpu_family: None,
+        recommended_working_set_bytes: None,
+        has_dynamic_caching: false,
+        is_ultra_fusion: false,
+        has_rdma,
+        rdma_interfaces,
+        rdma_status,
         memory_active_bytes: pmetal::runtime::inline_array::get_active_memory() as u64,
         memory_peak_bytes: pmetal::runtime::inline_array::get_peak_memory() as u64,
         memory_cache_bytes: pmetal::runtime::inline_array::get_cache_memory() as u64,
@@ -67,10 +83,74 @@ pub fn system_info() -> SystemInfo {
         info.memory_bandwidth_gbps = Some(props.memory_bandwidth_gbps);
         info.has_ane = props.ane_core_count > 0;
         info.has_nax = props.has_nax;
-        info.has_metal4 = ctx.pipeline_cache().metal4_library().is_some() || props.has_nax;
+        info.has_metal4 = ctx.supports_mpp();
+        info.gpu_family = Some(format!("{:?}", props.gpu_family));
+        info.recommended_working_set_bytes = Some(props.recommended_working_set_size);
+        info.has_dynamic_caching = props.has_dynamic_caching;
+        info.is_ultra_fusion = props.is_ultra_fusion;
         info.chip_tier = Some(format!("{:?}", props.device_tier).to_lowercase());
     }
     info
+}
+
+/// Lightweight local TB5 RDMA / JACCL capability probe that avoids linking
+/// `pmetal-distributed` (libp2p) into the desktop binary.
+fn probe_local_rdma() -> (bool, Vec<String>, String) {
+    #[cfg(target_os = "macos")]
+    {
+        let ctl_state = match std::process::Command::new("rdma_ctl")
+            .arg("status")
+            .output()
+        {
+            Ok(out) => {
+                let text = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                )
+                .to_ascii_lowercase();
+                let has_off = text
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|t| t == "off");
+                if text.contains("disabled") || text.contains("not enabled") || has_off {
+                    "disabled"
+                } else if text.contains("enabled")
+                    || text.contains("active")
+                    || (text.trim().is_empty() && out.status.success())
+                {
+                    "enabled"
+                } else {
+                    "unknown"
+                }
+            }
+            Err(_) => "unavailable",
+        };
+        let interfaces: Vec<String> = std::process::Command::new("ifconfig")
+            .arg("-l")
+            .output()
+            .ok()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .split_whitespace()
+                    .filter(|name| name.starts_with("rdma_"))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ready = ctl_state == "enabled" && !interfaces.is_empty();
+        let status = if ready {
+            format!("Ready ({})", interfaces.join(", "))
+        } else if !interfaces.is_empty() {
+            format!("{} iface(s), rdma_ctl: {ctl_state}", interfaces.len())
+        } else {
+            "Unavailable (TCP / Ring)".to_string()
+        };
+        (ready, interfaces, status)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (false, Vec::new(), "Unavailable (TCP / Ring)".to_string())
+    }
 }
 
 /// What the GPU can address and how fast, from the device's own report: never

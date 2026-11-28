@@ -71,6 +71,13 @@ export interface SystemInfo {
   has_ane: boolean;
   has_nax: boolean;
   has_metal4: boolean;
+  gpu_family: string | null;
+  recommended_working_set_bytes: number | null;
+  has_dynamic_caching: boolean;
+  is_ultra_fusion: boolean;
+  has_rdma: boolean;
+  rdma_interfaces: string[];
+  rdma_status: string;
   memory_active_bytes: number;
   memory_peak_bytes: number;
   memory_cache_bytes: number;
@@ -122,6 +129,8 @@ export interface CachedModel {
   downloaded_at: string | null;
   model_type: string;
   source: ModelSource;
+  is_adapter: boolean;
+  base_model: string | null;
 }
 
 export interface ModelInfo {
@@ -375,9 +384,18 @@ export interface StepPage {
 /** The text entered for fields of job `K`, by the spec's own field names. */
 export type JobValues<K extends JobKey> = Partial<Record<JobFields[K], string>>;
 
+export type LrControlCommand =
+  | { action: 'set_lr'; value: number }
+  | { action: 'reduce_lr'; factor: number }
+  | { action: 'reset_lr' }
+  | { action: 'save_checkpoint' }
+  | { action: 'graceful_stop' };
+
 export const listJobForms = () => invoke<FormInfo[]>('list_job_forms');
 export const listJobs = () => invoke<JobView[]>('list_jobs');
 export const stopJob = (jobId: string) => invoke<void>('stop_job', { jobId });
+export const setJobLr = (jobId: string, command: LrControlCommand) =>
+  invoke<void>('set_job_lr', { jobId, command });
 export const forgetJob = (jobId: string) => invoke<void>('forget_job', { jobId });
 export const jobOutput = (jobId: string, tail?: number, since?: number) =>
   invoke<OutputPage>('job_output', { jobId, tail: tail ?? null, since: since ?? null });
@@ -399,6 +417,7 @@ export function startJob<K extends JobKey>(kind: K, values: JobValues<K>): Promi
 export interface ChatTurn {
   role: 'user' | 'assistant' | 'system';
   content: string;
+  reasoning_content?: string | null;
 }
 
 export interface ChatMetrics {

@@ -38,8 +38,11 @@ const MAX_RUNNING: usize = 6;
 const MAX_FINISHED: usize = 100;
 /// How often changed jobs and their new output are sent to the webview.
 const FLUSH_EVERY: Duration = Duration::from_millis(200);
-/// The line a server prints once it has built its router and is about to bind.
-const SERVE_ANNOUNCEMENT: &str = "OpenAI-compatible API available at http://";
+/// The lines a server prints once it has built its router and is about to bind.
+const SERVE_ANNOUNCEMENTS: &[&str] = &[
+    "OpenAI-compatible API available at http://",
+    "PMetal server listening on http://",
+];
 /// How long a server that announced itself is waited for to answer.
 const SERVE_PROBE_FOR: Duration = Duration::from_secs(120);
 
@@ -341,6 +344,38 @@ impl JobHub {
     fn prune(&self) {
         let supervisor = &self.shared.supervisor;
         locked(&self.shared.meta).retain(|id, _| supervisor.summary(id).is_ok());
+    }
+
+    /// Send a live steering command (LR adjustment, checkpoint save, graceful
+    /// stop) to a running training job via its output directory control file.
+    pub fn steer(
+        &self,
+        id: &str,
+        command: &pmetal::core::LrControlCommand,
+    ) -> Result<(), AppError> {
+        let active = self
+            .shared
+            .supervisor
+            .summary(id)
+            .map_err(|_| AppError::new("That job is no longer in the list."))?
+            .status
+            .is_active();
+        if !active {
+            return Err(AppError::new("That job is no longer running."));
+        }
+        let output = locked(&self.shared.meta)
+            .get(id)
+            .and_then(|m| m.output.clone())
+            .ok_or_else(|| AppError::new("This job has no output folder to steer."))?;
+        pmetal::core::write_lr_control(&output, command).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                AppError::new(
+                    "The previous adjustment has not been picked up yet; try again in a moment.",
+                )
+            } else {
+                AppError::new(format!("Could not send adjustment: {e}"))
+            }
+        })
     }
 
     /// Ask a job to stop: SIGTERM to its process group, SIGKILL after a grace
@@ -706,12 +741,19 @@ pub enum StartError {
 }
 
 /// The address a server announced: `127.0.0.1:8080` from "OpenAI-compatible API
-/// available at http://127.0.0.1:8080/v1".
+/// available at http://127.0.0.1:8080/v1" or "PMetal server listening on
+/// http://127.0.0.1:8080".
 pub fn announced_address(line: &str) -> Option<String> {
-    let at = line.find(SERVE_ANNOUNCEMENT)?;
-    let rest = &line[at + SERVE_ANNOUNCEMENT.len()..];
-    let address = rest.split(['/', ' ']).next().unwrap_or("");
-    (!address.is_empty()).then(|| address.to_string())
+    for prefix in SERVE_ANNOUNCEMENTS {
+        if let Some(at) = line.find(prefix) {
+            let rest = &line[at + prefix.len()..];
+            let address = rest.split(['/', ' ']).next().unwrap_or("");
+            if !address.is_empty() {
+                return Some(address.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// The URL to reach a server at, from its output so far.
