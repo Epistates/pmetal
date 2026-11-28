@@ -87,7 +87,9 @@ def test_every_flagged_field_reaches_the_command_line(cls):
         value = different_value(info)
         setattr(spec, info.name, value)
         argv = spec.to_argv()
-        assert info.flag in argv, f"{cls.__name__}.{info.name}={value!r} did not produce {info.flag}: {argv}"
+        assert any(arg == info.flag or arg.startswith(f"{info.flag}=") for arg in argv), (
+            f"{cls.__name__}.{info.name}={value!r} did not produce {info.flag}: {argv}"
+        )
         assert argv != argv_default
 
 

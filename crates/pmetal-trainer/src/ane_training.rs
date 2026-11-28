@@ -256,8 +256,8 @@ impl AneTrainingLoop {
                 metrics.adam_ms = timings.adam_us as f64 / 1000.0;
                 metrics.total_ms = timings.total_us as f64 / 1000.0;
                 metrics.tokens = batch.len() * seq_len;
-                metrics.io_staging_ms = timings.io_write_us as f64 / 1000.0
-                    + timings.io_read_us as f64 / 1000.0;
+                metrics.io_staging_ms =
+                    timings.io_write_us as f64 / 1000.0 + timings.io_read_us as f64 / 1000.0;
                 metrics.optimizer_ms = timings.adam_us as f64 / 1000.0;
                 for cb in &mut self.callbacks {
                     cb.on_step_end_with_metrics(&metrics);

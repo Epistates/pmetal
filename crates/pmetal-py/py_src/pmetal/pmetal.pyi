@@ -552,6 +552,7 @@ class ServeOptions(TypedDict, total=False):
     cache_limit: int
     max_seq_len: int | None
     experts_dir: str | None
+    lora: str | None
     fp8: bool
     kv_quant: int | None
     no_kv_quant: bool
@@ -570,7 +571,6 @@ class ServeOptions(TypedDict, total=False):
     cb_block_size: int
     cb_max_blocks: int
     cb_exact: bool
-    lora: list[str]
 
 @final
 class ServeSpec(_Spec):
@@ -609,6 +609,8 @@ class ServeSpec(_Spec):
     """Max Seq Len. Default: the model's context window, capped by device memory. Flag: ``--max-seq-len``. From 256 to 4.1943e+06. Default: ``None``."""
     experts_dir: str | None
     """Experts Dir. Flag: ``--experts-dir``. Default: ``None``."""
+    lora: str | None
+    """LoRA Adapter. LoRA adapter directory or weights file to serve on top of the base model. Flag: ``--lora``. Default: ``None``."""
     fp8: bool
     """FP8 Weights. Flag: ``--fp8``. Default: ``False``."""
     kv_quant: int | None
@@ -645,8 +647,6 @@ class ServeSpec(_Spec):
     """CB Max Blocks. Flag: ``--cb-max-blocks``. From 0 to 1.04858e+06. Default: ``0``."""
     cb_exact: bool
     """CB Exact. Flag: ``--cb-exact``. Default: ``False``."""
-    lora: list[str]
-    """LoRA Adapters. Pre-load one or more LoRA adapters as NAME=PATH (or bare PATH). Flag: ``--lora``. Default: ``[]``."""
 
 @type_check_only
 class GrpoOptions(TypedDict, total=False):

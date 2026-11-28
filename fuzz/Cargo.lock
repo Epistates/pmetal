@@ -1638,7 +1638,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "pmetal-core"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "dirs 7.0.0",
@@ -1655,7 +1655,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-core-derive"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1674,7 +1674,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-gguf"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "byteorder",
  "half",
@@ -1689,7 +1689,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-hub"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "dirs 7.0.0",
  "futures",

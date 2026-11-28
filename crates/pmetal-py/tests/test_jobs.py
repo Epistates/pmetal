@@ -68,6 +68,8 @@ def test_the_specs_that_stream_events_are_the_trainers():
         "train-mtp",
         "train-draft",
         "train-diffusion",
+        "train-tts",
+        "train-asr",
         "embed-train",
         "pretrain",
     }
