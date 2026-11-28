@@ -204,6 +204,15 @@ pub struct QuantizedTuple {
 }
 
 impl QuantizedTuple {
+    /// Push all three backing tensors (`packed`, `scales`, `biases`) onto `out`
+    /// for batched evaluation/detachment.
+    #[inline]
+    pub fn collect_mut<'a>(&'a mut self, out: &mut Vec<&'a mut InlineArray>) {
+        out.push(&mut self.packed);
+        out.push(&mut self.scales);
+        out.push(&mut self.biases);
+    }
+
     /// Allocate or grow this packed/scales/biases trio along the time axis.
     #[allow(clippy::too_many_arguments)]
     pub fn ensure_capacity(
@@ -240,6 +249,41 @@ impl QuantizedTuple {
             biases: biases.expect("quantized tuple biases buffer allocated"),
         });
     }
+}
+
+/// Trim a `[B, H, T_alloc, D]` cache tensor along axis 2 down to `offset` valid
+/// tokens when over-allocated, then push a mutable reference into `out` for
+/// batched evaluation/detachment.
+#[inline]
+pub fn trim_to_offset_and_collect<'a>(
+    slot: &'a mut Option<InlineArray>,
+    offset: i32,
+    out: &mut Vec<&'a mut InlineArray>,
+) {
+    if let Some(arr) = slot.take() {
+        let trimmed = if offset > 0 && offset < arr.dim(2) {
+            arr.slice(&[0, 0, 0, 0], &[arr.dim(0), arr.dim(1), offset, arr.dim(3)])
+        } else {
+            arr
+        };
+        *slot = Some(trimmed);
+    }
+    if let Some(ref mut arr) = *slot {
+        out.push(arr);
+    }
+}
+
+/// Trim and collect a paired `(keys, values)` (or `(kv_latent, k_pe)`) cache
+/// buffer pair along axis 2 down to `offset` valid tokens.
+#[inline]
+pub fn trim_pair_and_collect<'a>(
+    first: &'a mut Option<InlineArray>,
+    second: &'a mut Option<InlineArray>,
+    offset: i32,
+    out: &mut Vec<&'a mut InlineArray>,
+) {
+    trim_to_offset_and_collect(first, offset, out);
+    trim_to_offset_and_collect(second, offset, out);
 }
 
 #[cfg(test)]

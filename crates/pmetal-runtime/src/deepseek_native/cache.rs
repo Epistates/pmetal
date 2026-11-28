@@ -88,27 +88,17 @@ impl NativeCache {
     pub fn eval_and_detach_states(&mut self) {
         let mut to_eval: Vec<&mut InlineArray> = Vec::new();
         for c in &mut self.mla_caches {
-            if let Some(kv) = c.kv_latent.take() {
-                let trimmed = if c.offset > 0 && c.offset < kv.dim(2) {
-                    kv.slice(&[0, 0, 0, 0], &[kv.dim(0), kv.dim(1), c.offset, kv.dim(3)])
-                } else {
-                    kv
-                };
-                c.kv_latent = Some(trimmed);
+            crate::native_common::kv_cache::trim_pair_and_collect(
+                &mut c.kv_latent,
+                &mut c.k_pe,
+                c.offset,
+                &mut to_eval,
+            );
+            if let Some(ref mut q) = c.quantized_latent {
+                q.collect_mut(&mut to_eval);
             }
-            if let Some(kp) = c.k_pe.take() {
-                let trimmed = if c.offset > 0 && c.offset < kp.dim(2) {
-                    kp.slice(&[0, 0, 0, 0], &[kp.dim(0), kp.dim(1), c.offset, kp.dim(3)])
-                } else {
-                    kp
-                };
-                c.k_pe = Some(trimmed);
-            }
-            if let Some(ref mut kv) = c.kv_latent {
-                to_eval.push(kv);
-            }
-            if let Some(ref mut kp) = c.k_pe {
-                to_eval.push(kp);
+            if let Some(ref mut q) = c.quantized_k_pe {
+                q.collect_mut(&mut to_eval);
             }
         }
         bridge::eval_and_detach_many(&mut to_eval);

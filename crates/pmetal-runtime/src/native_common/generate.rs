@@ -1,0 +1,150 @@
+//! Shared prefill, pipelined generation, benchmark trial, and LM-head helpers
+//! for the compiled native LLM engines (`qwen3_native`, `gemma4_native`,
+//! `deepseek_native`, `gpt_oss_native`, `llama4_native`).
+//!
+//! All functions use static generics (zero runtime dispatch overhead) while
+//! giving every native engine identical `max_tokens == 0` handling, async GPU
+//! pipelining, benchmark timing splits, and memory hygiene.
+
+use crate::InlineArray;
+use crate::decode::{BenchmarkTrial, DecodeMetrics, DecodeSampler, SamplingParams};
+use crate::native_weight::{EmbeddingWeight, LayerWeight};
+
+/// Apply final RMSNorm and project hidden states `[B, T, hidden]` to logits
+/// `[B, T, vocab]` using either an untied LM head or the tied embedding table.
+#[inline]
+pub fn project_lm_head(
+    hidden: &InlineArray,
+    final_norm_w: &InlineArray,
+    final_norm_eps: f32,
+    lm_head_w: Option<&LayerWeight>,
+    embed_w: &EmbeddingWeight,
+) -> InlineArray {
+    let normed = hidden.rms_norm(Some(final_norm_w), final_norm_eps);
+    match lm_head_w {
+        Some(head) => head.matmul_from(&normed),
+        None => embed_w.as_linear(&normed),
+    }
+}
+
+/// Default post-prefill cache preparation: evaluate/detach cache tensors and
+/// release temporary prefill buffers from the MLX allocator cache.
+#[inline]
+pub fn clear_after_eval_and_detach(eval_and_detach: impl FnOnce()) {
+    eval_and_detach();
+    crate::inline_array::clear_cache();
+}
+
+/// Run the full pipelined generation loop (`prime_generation` followed by
+/// `generate_from_primed_sample`), short-circuiting cleanly on `max_tokens == 0`.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_pipelined<W, C>(
+    tag: &str,
+    model_dtype: i32,
+    weights: &W,
+    cache: &mut C,
+    first_token: u32,
+    max_tokens: usize,
+    mut sampler: DecodeSampler,
+    prepare_cache: impl FnMut(&mut C),
+    mut forward_step: impl FnMut(&W, &InlineArray, &mut C) -> InlineArray,
+    on_token: impl FnMut(u32) -> bool,
+) -> (Vec<u32>, Option<DecodeMetrics>) {
+    if max_tokens == 0 {
+        return (Vec::new(), None);
+    }
+    let current_y = crate::decode::prime_generation(
+        tag,
+        model_dtype,
+        weights,
+        cache,
+        first_token,
+        &mut sampler,
+        true,
+        true,
+        prepare_cache,
+        &mut forward_step,
+    );
+    crate::decode::generate_from_primed_sample(
+        tag,
+        weights,
+        cache,
+        current_y,
+        max_tokens,
+        sampler,
+        true,
+        on_token,
+        forward_step,
+    )
+}
+
+/// Run one timed benchmark trial splitting prompt prefill (+ first-token prime)
+/// from steady-state decode generation, capturing peak GPU memory.
+#[allow(clippy::too_many_arguments)]
+pub fn run_benchmark_trial<W, C>(
+    tag: &str,
+    model_dtype: i32,
+    weights: &W,
+    mut cache: C,
+    prompt_ids: &[u32],
+    generation_tokens: usize,
+    prefill_chunk: usize,
+    prepare_cache: impl FnMut(&mut C),
+    forward_step_last: impl FnMut(&W, &InlineArray, &mut C) -> InlineArray,
+    mut forward_step: impl FnMut(&W, &InlineArray, &mut C) -> InlineArray,
+) -> BenchmarkTrial {
+    crate::inline_array::reset_peak_memory();
+
+    let prompt_tic = std::time::Instant::now();
+    let (first_tok, mut sampler) = crate::decode::prefill_first_token_chunked(
+        weights,
+        &mut cache,
+        prompt_ids,
+        SamplingParams::new(0.0),
+        prefill_chunk,
+        forward_step_last,
+    );
+    let current_y = crate::decode::prime_generation(
+        tag,
+        model_dtype,
+        weights,
+        &mut cache,
+        first_tok,
+        &mut sampler,
+        false,
+        false,
+        prepare_cache,
+        &mut forward_step,
+    );
+    let prompt_secs = prompt_tic.elapsed().as_secs_f64();
+
+    let generation_secs = if generation_tokens > 1 {
+        let generation_tic = std::time::Instant::now();
+        let (generated_tail, _) = crate::decode::generate_from_primed_sample(
+            tag,
+            weights,
+            &mut cache,
+            current_y,
+            generation_tokens - 1,
+            sampler,
+            false,
+            |_| true,
+            forward_step,
+        );
+        debug_assert_eq!(generated_tail.len(), generation_tokens - 1);
+        generation_tic.elapsed().as_secs_f64()
+    } else {
+        crate::inline_array::synchronize();
+        f64::MIN_POSITIVE
+    };
+
+    let trial = BenchmarkTrial {
+        prompt_secs,
+        generation_secs,
+        peak_memory_bytes: crate::inline_array::get_peak_memory(),
+    };
+
+    crate::inline_array::synchronize();
+    crate::inline_array::clear_cache();
+    trial
+}

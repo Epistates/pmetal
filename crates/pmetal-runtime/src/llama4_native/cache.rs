@@ -55,27 +55,17 @@ impl NativeCache {
     pub fn eval_and_detach_states(&mut self) {
         let mut to_eval: Vec<&mut InlineArray> = Vec::new();
         for c in &mut self.kv_caches {
-            if let Some(k) = c.keys.take() {
-                let trimmed = if c.offset > 0 && c.offset < k.dim(2) {
-                    k.slice(&[0, 0, 0, 0], &[k.dim(0), k.dim(1), c.offset, k.dim(3)])
-                } else {
-                    k
-                };
-                c.keys = Some(trimmed);
+            crate::native_common::kv_cache::trim_pair_and_collect(
+                &mut c.keys,
+                &mut c.values,
+                c.offset,
+                &mut to_eval,
+            );
+            if let Some(ref mut q) = c.quantized_keys {
+                q.collect_mut(&mut to_eval);
             }
-            if let Some(v) = c.values.take() {
-                let trimmed = if c.offset > 0 && c.offset < v.dim(2) {
-                    v.slice(&[0, 0, 0, 0], &[v.dim(0), v.dim(1), c.offset, v.dim(3)])
-                } else {
-                    v
-                };
-                c.values = Some(trimmed);
-            }
-            if let Some(ref mut k) = c.keys {
-                to_eval.push(k);
-            }
-            if let Some(ref mut v) = c.values {
-                to_eval.push(v);
+            if let Some(ref mut q) = c.quantized_values {
+                q.collect_mut(&mut to_eval);
             }
             if let Some(ref mut tq) = c.turboquant {
                 tq.eval_and_detach_gpu_state();

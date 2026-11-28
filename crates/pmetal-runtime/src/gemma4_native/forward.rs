@@ -396,41 +396,27 @@ pub fn generate(
     cache: &mut NativeCache,
     first_token: u32,
     max_tokens: usize,
-    mut sampler: crate::decode::DecodeSampler,
+    sampler: crate::decode::DecodeSampler,
     on_token: &mut dyn FnMut(u32) -> bool,
 ) -> (Vec<u32>, Option<crate::decode::DecodeMetrics>) {
-    if max_tokens == 0 {
-        return (Vec::new(), None);
-    }
     let model_dtype = weights.model_dtype;
     let reserve = max_tokens.min(i32::MAX as usize) as i32;
-    let current_y = crate::decode::prime_generation(
+    crate::native_common::generate::generate_pipelined(
         "NATIVE-GEMMA4",
         model_dtype,
         weights,
         cache,
         first_token,
-        &mut sampler,
-        true,
-        true,
+        max_tokens,
+        sampler,
         move |cache| {
             // Trim the prefill-allocated KV slack then grow to exactly
             // `prompt_len + max_tokens` so decode-time SDPA walks the
-            // real cache length instead of the chunk-rounded allocation. Mirrors qwen3_native's decode priming.
+            // real cache length instead of the chunk-rounded allocation.
             cache.eval_and_detach_states();
             cache.reserve_decode_inputs(reserve, model_dtype);
         },
         forward_step,
-    );
-    crate::decode::generate_from_primed_sample(
-        "NATIVE-GEMMA4",
-        weights,
-        cache,
-        current_y,
-        max_tokens,
-        sampler,
-        true,
         on_token,
-        forward_step,
     )
 }

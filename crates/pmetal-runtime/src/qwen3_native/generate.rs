@@ -1,8 +1,8 @@
 //! Prefill / prime / generate loops and benchmark trials.
 
-use crate::InlineArray;
 use crate::decode::{DecodeSampler, SamplingParams};
 use crate::inline_array as bridge;
+use crate::native_common::generate::{generate_pipelined, run_benchmark_trial};
 
 use super::cache::NativeCache;
 use super::forward::{forward_step, forward_step_last};
@@ -45,11 +45,12 @@ pub fn prefill_chunk(cache: &NativeCache) -> usize {
     }
 }
 
-// ============================================================================
-// Generation loop
-// ============================================================================
-
-fn prepare_generation_cache(cache: &mut NativeCache, reserve_decode_inputs: i32, model_dtype: i32) {
+fn prepare_generation_cache(
+    cache: &mut NativeCache,
+    reserve_decode_inputs: usize,
+    model_dtype: i32,
+) {
+    let reserve_decode_inputs = reserve_decode_inputs.min(i32::MAX as usize) as i32;
     let trace_qwen35 = crate::env_flag::env_flag!("PMETAL_TRACE_QWEN35");
     if trace_qwen35 {
         eprintln!("[QWEN35 TRACE] begin_generation_session before_eval_and_detach");
@@ -74,52 +75,6 @@ fn prepare_generation_cache(cache: &mut NativeCache, reserve_decode_inputs: i32,
     }
 }
 
-fn prime_generation_impl(
-    weights: &NativeWeights,
-    cache: &mut NativeCache,
-    first_token: u32,
-    reserve_decode_inputs: usize,
-    sampler: &mut DecodeSampler,
-    reset_peak_memory: bool,
-    log_session: bool,
-) -> InlineArray {
-    let reserve_decode_inputs = reserve_decode_inputs.min(i32::MAX as usize) as i32;
-    crate::decode::prime_generation(
-        "NATIVE",
-        weights.model_dtype,
-        weights,
-        cache,
-        first_token,
-        sampler,
-        reset_peak_memory,
-        log_session,
-        |cache| prepare_generation_cache(cache, reserve_decode_inputs, weights.model_dtype),
-        forward_step,
-    )
-}
-
-fn generate_from_primed_sample_impl(
-    weights: &NativeWeights,
-    cache: &mut NativeCache,
-    current_y: InlineArray,
-    max_tokens: usize,
-    sampler: DecodeSampler,
-    log_stats: bool,
-    on_token: impl FnMut(u32) -> bool,
-) -> (Vec<u32>, Option<crate::decode::DecodeMetrics>) {
-    crate::decode::generate_from_primed_sample(
-        "NATIVE",
-        weights,
-        cache,
-        current_y,
-        max_tokens,
-        sampler,
-        log_stats,
-        on_token,
-        forward_step,
-    )
-}
-
 /// Run one benchmark trial on the canonical Qwen native path.
 ///
 /// The timing split: prompt timing includes prefill,
@@ -131,50 +86,20 @@ pub fn benchmark_trial(
     generation_tokens: usize,
     turboquant: Option<crate::turboquant::TurboQuantConfig>,
 ) -> crate::decode::BenchmarkTrial {
-    crate::inline_array::reset_peak_memory();
-    let mut cache = NativeCache::new_with_turboquant(weights, turboquant);
-
-    let prompt_tic = std::time::Instant::now();
-    let (first_tok, mut sampler) =
-        prefill_first_token(weights, &mut cache, prompt_ids, SamplingParams::new(0.0));
-    let current_y = prime_generation_impl(
+    let cache = NativeCache::new_with_turboquant(weights, turboquant);
+    let chunk = prefill_chunk(&cache);
+    run_benchmark_trial(
+        "NATIVE",
+        weights.model_dtype,
         weights,
-        &mut cache,
-        first_tok,
-        generation_tokens.saturating_sub(1),
-        &mut sampler,
-        false,
-        false,
-    );
-    let prompt_secs = prompt_tic.elapsed().as_secs_f64();
-
-    let generation_secs = if generation_tokens > 1 {
-        let generation_tic = std::time::Instant::now();
-        let (generated_tail, _) = generate_from_primed_sample_impl(
-            weights,
-            &mut cache,
-            current_y,
-            generation_tokens - 1,
-            sampler,
-            false,
-            |_| true,
-        );
-        debug_assert_eq!(generated_tail.len(), generation_tokens - 1);
-        generation_tic.elapsed().as_secs_f64()
-    } else {
-        crate::inline_array::synchronize();
-        f64::MIN_POSITIVE
-    };
-
-    let trial = crate::decode::BenchmarkTrial {
-        prompt_secs,
-        generation_secs,
-        peak_memory_bytes: crate::inline_array::get_peak_memory(),
-    };
-
-    crate::inline_array::synchronize();
-    crate::inline_array::clear_cache();
-    trial
+        cache,
+        prompt_ids,
+        generation_tokens,
+        chunk,
+        |c| prepare_generation_cache(c, generation_tokens.saturating_sub(1), weights.model_dtype),
+        forward_step_last,
+        forward_step,
+    )
 }
 
 /// Run the full generation loop with async GPU pipelining.
@@ -190,22 +115,19 @@ pub fn generate(
     cache: &mut NativeCache,
     first_token: u32,
     max_tokens: usize,
-    mut sampler: DecodeSampler,
+    sampler: DecodeSampler,
     on_token: impl FnMut(u32) -> bool,
 ) -> (Vec<u32>, Option<crate::decode::DecodeMetrics>) {
-    if max_tokens == 0 {
-        return (Vec::new(), None);
-    }
-    let current_y = prime_generation_impl(
+    generate_pipelined(
+        "NATIVE",
+        weights.model_dtype,
         weights,
         cache,
         first_token,
         max_tokens,
-        &mut sampler,
-        true,
-        true,
-    );
-    generate_from_primed_sample_impl(
-        weights, cache, current_y, max_tokens, sampler, true, on_token,
+        sampler,
+        |c| prepare_generation_cache(c, max_tokens, weights.model_dtype),
+        forward_step,
+        on_token,
     )
 }

@@ -122,28 +122,12 @@ impl NativeCache {
             }
         }
         for c in &mut self.kv_caches {
-            if let Some(k) = c.keys.take() {
-                let trimmed = if c.offset > 0 && c.offset < k.dim(2) {
-                    k.slice(&[0, 0, 0, 0], &[k.dim(0), k.dim(1), c.offset, k.dim(3)])
-                } else {
-                    k
-                };
-                c.keys = Some(trimmed);
-            }
-            if let Some(v) = c.values.take() {
-                let trimmed = if c.offset > 0 && c.offset < v.dim(2) {
-                    v.slice(&[0, 0, 0, 0], &[v.dim(0), v.dim(1), c.offset, v.dim(3)])
-                } else {
-                    v
-                };
-                c.values = Some(trimmed);
-            }
-            if let Some(ref mut k) = c.keys {
-                to_eval.push(k);
-            }
-            if let Some(ref mut v) = c.values {
-                to_eval.push(v);
-            }
+            crate::native_common::kv_cache::trim_pair_and_collect(
+                &mut c.keys,
+                &mut c.values,
+                c.offset,
+                &mut to_eval,
+            );
             for qt in [
                 c.quantized_keys.as_mut(),
                 c.quantized_values.as_mut(),
@@ -153,9 +137,7 @@ impl NativeCache {
             .into_iter()
             .flatten()
             {
-                to_eval.push(&mut qt.packed);
-                to_eval.push(&mut qt.scales);
-                to_eval.push(&mut qt.biases);
+                qt.collect_mut(&mut to_eval);
             }
             if let Some(ref mut s) = c.qjl_signs {
                 to_eval.push(s);

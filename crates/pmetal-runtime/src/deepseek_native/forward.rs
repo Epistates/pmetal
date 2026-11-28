@@ -1,7 +1,9 @@
 //! Full-model forward step + prefill/prime/generate wrappers.
 
 use crate::InlineArray;
-use crate::inline_array;
+use crate::native_common::generate::{
+    clear_after_eval_and_detach, generate_pipelined, project_lm_head, run_benchmark_trial,
+};
 
 use super::attention::mla_forward;
 use super::cache::NativeCache;
@@ -54,11 +56,13 @@ fn decoder_trunk(
 
 /// Final norm and LM head over `hidden` (`[B, T, hidden]`).
 fn lm_head(weights: &NativeWeights, hidden: &InlineArray) -> InlineArray {
-    let normed = hidden.rms_norm(Some(&weights.final_norm_w), weights.final_norm_eps);
-    match &weights.lm_head_w {
-        Some(head) => head.matmul_from(&normed),
-        None => weights.embed_w.as_linear(&normed),
-    }
+    project_lm_head(
+        hidden,
+        &weights.final_norm_w,
+        weights.final_norm_eps,
+        weights.lm_head_w.as_ref(),
+        &weights.embed_w,
+    )
 }
 
 /// Run one forward step. `token_ids` is `[B, T]` int32. Returns `[B, T, vocab]`.
@@ -84,10 +88,6 @@ pub fn forward_step_last(
     lm_head(weights, &crate::decode::last_token_hidden(&hidden)).squeeze(1)
 }
 
-// ============================================================================
-// Generation loop
-// ============================================================================
-
 /// Run prompt prefill and return the first sampled token and the
 /// generation's sampler.
 ///
@@ -110,52 +110,7 @@ pub fn prefill_first_token(
 }
 
 fn prepare_generation_cache(cache: &mut NativeCache) {
-    cache.eval_and_detach_states();
-    inline_array::clear_cache();
-}
-
-fn prime_generation_impl(
-    weights: &NativeWeights,
-    cache: &mut NativeCache,
-    first_token: u32,
-    sampler: &mut crate::decode::DecodeSampler,
-    reset_peak_memory: bool,
-    log_session: bool,
-) -> InlineArray {
-    crate::decode::prime_generation(
-        "DEEPSEEK",
-        weights.model_dtype,
-        weights,
-        cache,
-        first_token,
-        sampler,
-        reset_peak_memory,
-        log_session,
-        prepare_generation_cache,
-        forward_step,
-    )
-}
-
-fn generate_from_primed_sample_impl(
-    weights: &NativeWeights,
-    cache: &mut NativeCache,
-    current_y: InlineArray,
-    max_tokens: usize,
-    sampler: crate::decode::DecodeSampler,
-    log_stats: bool,
-    on_token: impl FnMut(u32) -> bool,
-) -> (Vec<u32>, Option<crate::decode::DecodeMetrics>) {
-    crate::decode::generate_from_primed_sample(
-        "DEEPSEEK",
-        weights,
-        cache,
-        current_y,
-        max_tokens,
-        sampler,
-        log_stats,
-        on_token,
-        forward_step,
-    )
+    clear_after_eval_and_detach(|| cache.eval_and_detach_states());
 }
 
 /// Run one benchmark trial on the canonical DeepSeek native path.
@@ -164,47 +119,18 @@ pub fn benchmark_trial(
     prompt_ids: &[u32],
     generation_tokens: usize,
 ) -> crate::decode::BenchmarkTrial {
-    crate::inline_array::reset_peak_memory();
-    let mut cache = NativeCache::new_empty(weights);
-
-    let prompt_tic = std::time::Instant::now();
-    let (first_tok, mut sampler) = prefill_first_token(
+    run_benchmark_trial(
+        "DEEPSEEK",
+        weights.model_dtype,
         weights,
-        &mut cache,
+        NativeCache::new_empty(weights),
         prompt_ids,
-        crate::decode::SamplingParams::new(0.0),
-    );
-    let current_y =
-        prime_generation_impl(weights, &mut cache, first_tok, &mut sampler, false, false);
-    let prompt_secs = prompt_tic.elapsed().as_secs_f64();
-
-    let generation_secs = if generation_tokens > 1 {
-        let generation_tic = std::time::Instant::now();
-        let (generated_tail, _) = generate_from_primed_sample_impl(
-            weights,
-            &mut cache,
-            current_y,
-            generation_tokens - 1,
-            sampler,
-            false,
-            |_| true,
-        );
-        debug_assert_eq!(generated_tail.len(), generation_tokens - 1);
-        generation_tic.elapsed().as_secs_f64()
-    } else {
-        crate::inline_array::synchronize();
-        f64::MIN_POSITIVE
-    };
-
-    let trial = crate::decode::BenchmarkTrial {
-        prompt_secs,
-        generation_secs,
-        peak_memory_bytes: crate::inline_array::get_peak_memory(),
-    };
-
-    crate::inline_array::synchronize();
-    crate::inline_array::clear_cache();
-    trial
+        generation_tokens,
+        crate::decode::PREFILL_CHUNK,
+        prepare_generation_cache,
+        forward_step_last,
+        forward_step,
+    )
 }
 
 /// Run the full generation loop with async GPU pipelining.
@@ -219,14 +145,19 @@ pub fn generate(
     cache: &mut NativeCache,
     first_token: u32,
     max_tokens: usize,
-    mut sampler: crate::decode::DecodeSampler,
+    sampler: crate::decode::DecodeSampler,
     on_token: impl FnMut(u32) -> bool,
 ) -> (Vec<u32>, Option<crate::decode::DecodeMetrics>) {
-    if max_tokens == 0 {
-        return (Vec::new(), None);
-    }
-    let current_y = prime_generation_impl(weights, cache, first_token, &mut sampler, true, true);
-    generate_from_primed_sample_impl(
-        weights, cache, current_y, max_tokens, sampler, true, on_token,
+    generate_pipelined(
+        "DEEPSEEK",
+        weights.model_dtype,
+        weights,
+        cache,
+        first_token,
+        max_tokens,
+        sampler,
+        prepare_generation_cache,
+        forward_step,
+        on_token,
     )
 }

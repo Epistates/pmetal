@@ -60,22 +60,25 @@ impl NativeCache {
         let mut to_eval: Vec<&mut InlineArray> = Vec::new();
         for c in &mut self.kv_caches {
             if !c.is_sliding {
-                let offset = c.offset;
-                let trim = |a: InlineArray| {
-                    if offset > 0 && offset < a.dim(2) {
-                        a.slice(&[0, 0, 0, 0], &[a.dim(0), a.dim(1), offset, a.dim(3)])
-                    } else {
-                        a
-                    }
-                };
-                c.keys = c.keys.take().map(trim);
-                c.values = c.values.take().map(trim);
+                crate::native_common::kv_cache::trim_pair_and_collect(
+                    &mut c.keys,
+                    &mut c.values,
+                    c.offset,
+                    &mut to_eval,
+                );
+            } else {
+                if let Some(ref mut k) = c.keys {
+                    to_eval.push(k);
+                }
+                if let Some(ref mut v) = c.values {
+                    to_eval.push(v);
+                }
             }
-            if let Some(ref mut k) = c.keys {
-                to_eval.push(k);
+            if let Some(ref mut q) = c.quantized_keys {
+                q.collect_mut(&mut to_eval);
             }
-            if let Some(ref mut v) = c.values {
-                to_eval.push(v);
+            if let Some(ref mut q) = c.quantized_values {
+                q.collect_mut(&mut to_eval);
             }
         }
         bridge::eval_and_detach_many(&mut to_eval);
