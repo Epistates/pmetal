@@ -13,7 +13,9 @@ use futures::Stream;
 use futures::future::join_all;
 use futures::stream::StreamExt;
 
-use crate::assemble::{Assembler, ChoiceDone, ChoiceEvent, Failure, Piece, run_choice};
+use crate::assemble::{
+    Assembler, AssemblerConfig, ChoiceDone, ChoiceEvent, Failure, Piece, run_choice,
+};
 use crate::engine::{InferenceEngine, PreparedPrompt, SamplingParams, TokenLogprobEntry};
 use crate::error::{ServeError, ServeResult};
 use crate::request::{ResolvedStops, SamplingRequest, sampling_params};
@@ -31,9 +33,9 @@ pub(crate) struct Prepared {
 
 /// Render `messages` (with the tools of `plan`) into a prompt, compile the
 /// grammar the request demands (a forced tool call or a `response_format`),
-/// and settle the sampling parameters against the context that is left. The
-/// three chat-shaped endpoints (chat completions, messages, responses) share
-/// this.
+/// attach any resolved LoRA `adapter`, and settle the sampling parameters
+/// against the context that is left. All four chat-shaped endpoints share this.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare(
     engine: &InferenceEngine,
     messages: &[ChatMessage],
@@ -42,6 +44,7 @@ pub(crate) async fn prepare(
     sampling: &SamplingRequest<'_>,
     stops: &ResolvedStops,
     response_format: Option<&ResponseFormat>,
+    adapter: Option<String>,
 ) -> ServeResult<Prepared> {
     let prompt = engine
         .prepare_chat(messages, plan.prompt.as_deref(), kwargs)
@@ -51,29 +54,56 @@ pub(crate) async fn prepare(
         chat_constraint(engine, response_format, plan, &prompt.input_ids, thinking).await?;
     let mut params = sampling_params(engine, sampling, stops, thinking, prompt.input_ids.len())?;
     params.constraint = constraint;
+    params.adapter = adapter;
     engine.validate_sampling_params(&params)?;
     Ok(Prepared { prompt, params })
 }
 
-/// Start `n` generations of `prompt` on `engine`; stream `i` is read through
-/// `assemblers(i)`. Seeds step by one per choice, so a seeded request is
-/// repeatable and its choices differ.
+/// Prepare a raw-token completion request (no chat template or grammar): settle
+/// sampling parameters, attach any LoRA `adapter`, validate, and wrap `ids`.
+pub(crate) fn prepare_raw(
+    engine: &InferenceEngine,
+    ids: Vec<u32>,
+    sampling: &SamplingRequest<'_>,
+    stops: &ResolvedStops,
+    adapter: Option<String>,
+) -> ServeResult<Prepared> {
+    let mut params = sampling_params(engine, sampling, stops, false, ids.len())?;
+    params.adapter = adapter;
+    engine.validate_sampling_params(&params)?;
+    Ok(Prepared {
+        prompt: PreparedPrompt::from_tokens(ids),
+        params,
+    })
+}
+
+/// Start `n` generations of `prompt` on `engine`, each read through an
+/// [`Assembler`] configured from `params.stop_sequences` and `plan`. Seeds
+/// step by one per choice, so a seeded request is repeatable and its choices
+/// differ.
 pub(crate) fn start_choices(
     state: &Arc<AppState>,
     engine: &InferenceEngine,
     prompt: &PreparedPrompt,
     params: &SamplingParams,
+    plan: Option<&ToolPlan>,
     n: usize,
-    mut assembler: impl FnMut(usize) -> Assembler,
 ) -> Vec<impl Stream<Item = ChoiceEvent> + Send + 'static> {
     let deadline = state.deadline();
     (0..n)
         .map(|i| {
-            let mut params = params.clone();
-            params.seed = params.seed.map(|seed| seed.wrapping_add(i as u64));
-            let rx = stream_tokens(engine, prompt, params);
+            let mut choice_params = params.clone();
+            choice_params.seed = choice_params.seed.map(|seed| seed.wrapping_add(i as u64));
+            let rx = stream_tokens(engine, prompt, choice_params);
             let metrics = Arc::clone(state);
-            run_choice(rx, assembler(i), deadline).inspect(move |event| {
+            let assembler = Assembler::new(AssemblerConfig {
+                tokenizer: engine.tokenizer_arc(),
+                prompt: prompt.input_ids.clone(),
+                stops: params.stop_sequences.clone(),
+                tools: plan.and_then(|p| p.parse.clone()),
+                single_tool_call: plan.is_some_and(|p| p.single_call),
+            });
+            run_choice(rx, assembler, deadline).inspect(move |event| {
                 if let ChoiceEvent::Done(ChoiceDone {
                     metrics: Some(m), ..
                 }) = event
@@ -83,6 +113,19 @@ pub(crate) fn start_choices(
             })
         })
         .collect()
+}
+
+/// Start a single choice generation (convenience wrapper over [`start_choices`]).
+pub(crate) fn start_choice(
+    state: &Arc<AppState>,
+    engine: &InferenceEngine,
+    prompt: &PreparedPrompt,
+    params: &SamplingParams,
+    plan: Option<&ToolPlan>,
+) -> impl Stream<Item = ChoiceEvent> + Send + 'static {
+    start_choices(state, engine, prompt, params, plan, 1)
+        .pop()
+        .expect("requested 1 choice")
 }
 
 /// A finished reply.
@@ -126,6 +169,25 @@ impl From<Failure> for ServeError {
             Failure::Engine(message) => ServeError::Internal(message),
         }
     }
+}
+
+/// Drain a single choice stream, feeding every [`Piece`] to `on_piece` and
+/// returning the terminal [`ChoiceDone`].
+pub(crate) async fn drain_choice(
+    events: impl Stream<Item = ChoiceEvent>,
+    mut on_piece: impl FnMut(Piece),
+) -> Result<ChoiceDone, ServeError> {
+    futures::pin_mut!(events);
+    let mut done = None;
+    while let Some(event) = events.next().await {
+        match event {
+            ChoiceEvent::Piece(piece) => on_piece(piece),
+            ChoiceEvent::PromptLogprobs(_) => {}
+            ChoiceEvent::Done(d) => done = Some(d),
+            ChoiceEvent::Failed(failure) => return Err(failure.into()),
+        }
+    }
+    done.ok_or_else(|| ServeError::Internal("generation ended without a result".into()))
 }
 
 /// Drain one choice's events into its reply.

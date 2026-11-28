@@ -26,7 +26,7 @@ use pmetal_data::chat_templates::{FunctionDefinition, ToolDefinition};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::assemble::{Assembler, AssemblerConfig, ChoiceDone, ChoiceEvent, Failure, Piece};
+use crate::assemble::{ChoiceDone, ChoiceEvent, Failure, Piece};
 use crate::error::ServeError;
 use crate::extract::ApiJson;
 use crate::generate;
@@ -678,8 +678,7 @@ pub async fn responses(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<ResponsesRequest>,
 ) -> Result<Response, ServeError> {
-    let engine = Arc::clone(state.llm()?);
-    let resolved = state.resolve_model(&req.model, &engine)?;
+    let (engine, resolved) = state.resolve_llm(&req.model)?;
     reject_unsupported(&req.other, UNSUPPORTED)?;
     if req.include.as_ref().is_some_and(|i| !i.is_empty()) {
         return Err(ServeError::unsupported(
@@ -701,7 +700,7 @@ pub async fn responses(
             effort,
         );
     }
-    let mut prepared = generate::prepare(
+    let prepared = generate::prepare(
         &engine,
         &messages,
         &plan,
@@ -716,9 +715,9 @@ pub async fn responses(
         },
         &ResolvedStops::default(),
         format.as_ref(),
+        resolved.adapter,
     )
     .await?;
-    prepared.params.adapter = resolved.adapter;
     let prompt_tokens = prepared.prompt.input_ids.len();
 
     let echo = Echo {
@@ -734,24 +733,13 @@ pub async fn responses(
         reasoning_effort: req.reasoning.as_ref().and_then(|r| r.effort.clone()),
     };
     let mut builder = ResponseBuilder::new(echo);
-    let make_assembler = |_: usize| {
-        Assembler::new(AssemblerConfig {
-            tokenizer: engine.tokenizer_arc(),
-            prompt: prepared.prompt.input_ids.clone(),
-            stops: Vec::new(),
-            tools: plan.parse.clone(),
-            single_tool_call: plan.single_call,
-        })
-    };
-    let mut choices = generate::start_choices(
+    let choice = generate::start_choice(
         &state,
         &engine,
         &prepared.prompt,
         &prepared.params,
-        1,
-        make_assembler,
+        Some(&plan),
     );
-    let choice = choices.pop().expect("one choice");
 
     if stream {
         let opening: Vec<Event> = builder.start().into_iter().map(sse_event).collect();
@@ -769,26 +757,11 @@ pub async fn responses(
         return Ok(sse_response(body));
     }
 
-    let mut pieces = Vec::new();
-    let mut done = None;
-    {
-        use futures::StreamExt as _;
-        futures::pin_mut!(choice);
-        while let Some(event) = choice.next().await {
-            match event {
-                ChoiceEvent::Piece(piece) => pieces.push(piece),
-                ChoiceEvent::PromptLogprobs(_) => {}
-                ChoiceEvent::Done(d) => done = Some(d),
-                ChoiceEvent::Failed(failure) => return Err(failure.into()),
-            }
-        }
-    }
-    let done =
-        done.ok_or_else(|| ServeError::Internal("generation ended without a result".into()))?;
     let _ = builder.start();
-    for piece in pieces {
+    let done = generate::drain_choice(choice, |piece| {
         let _ = builder.piece(piece);
-    }
+    })
+    .await?;
     let events = builder.finish(&done, prompt_tokens);
     let response = events
         .into_iter()

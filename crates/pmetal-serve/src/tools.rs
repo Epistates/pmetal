@@ -660,15 +660,7 @@ fn parse_harmony(body: &str) -> Option<Vec<ParsedCall>> {
     if name.is_empty() {
         return None;
     }
-    let value: Value = if args.trim().is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_str(args.trim()).ok()?
-    };
-    Some(vec![ParsedCall {
-        name: name.to_owned(),
-        arguments: arguments_text(value)?,
-    }])
+    call_with_arguments(name, args).map(|call| vec![call])
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -699,29 +691,45 @@ fn parse_gemma4_call(body: &str) -> Option<ParsedCall> {
     })
 }
 
-fn find_gemma4_matching_brace(input: &str) -> Option<usize> {
+/// Scan `input` outside `GEMMA_QUOTE` strings, tracking `{`/`}` (and `[`/`]`
+/// when `track_brackets` is true) nesting depth and invoking `on_top_level` for
+/// every byte observed at `depth == 0`. Returns the index at which
+/// `on_top_level` returned `true`, if any.
+fn scan_gemma4_top_level(
+    input: &str,
+    track_brackets: bool,
+    mut on_top_level: impl FnMut(usize, u8) -> bool,
+) -> Option<usize> {
     let mut idx = 0usize;
     let mut depth = 0i32;
     let mut in_string = false;
+    let bytes = input.as_bytes();
     while idx < input.len() {
-        let rest = &input[idx..];
-        if rest.starts_with(GEMMA_QUOTE) {
+        if input[idx..].starts_with(GEMMA_QUOTE) {
             in_string = !in_string;
             idx += GEMMA_QUOTE.len();
             continue;
         }
-        let byte = input.as_bytes()[idx];
         if !in_string {
+            let byte = bytes[idx];
+            if depth == 0 && on_top_level(idx, byte) {
+                return Some(idx);
+            }
             match byte {
                 b'{' => depth += 1,
-                b'}' if depth == 0 => return Some(idx),
                 b'}' => depth -= 1,
+                b'[' if track_brackets => depth += 1,
+                b']' if track_brackets => depth -= 1,
                 _ => {}
             }
         }
         idx += 1;
     }
     None
+}
+
+fn find_gemma4_matching_brace(input: &str) -> Option<usize> {
+    scan_gemma4_top_level(input, false, |_, b| b == b'}')
 }
 
 fn parse_gemma4_arguments(input: &str) -> Value {
@@ -785,57 +793,19 @@ fn parse_gemma4_value(input: &str) -> Value {
 fn split_gemma4_top_level(input: &str, delimiter: u8) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0usize;
-    let mut depth = 0i32;
-    let mut in_string = false;
-    let mut idx = 0usize;
-    while idx < input.len() {
-        let rest = &input[idx..];
-        if rest.starts_with(GEMMA_QUOTE) {
-            in_string = !in_string;
-            idx += GEMMA_QUOTE.len();
-            continue;
+    scan_gemma4_top_level(input, true, |idx, b| {
+        if b == delimiter {
+            parts.push(&input[start..idx]);
+            start = idx + 1;
         }
-        let byte = input.as_bytes()[idx];
-        if !in_string {
-            match byte {
-                b'{' | b'[' => depth += 1,
-                b'}' | b']' => depth -= 1,
-                b if b == delimiter && depth == 0 => {
-                    parts.push(&input[start..idx]);
-                    start = idx + 1;
-                }
-                _ => {}
-            }
-        }
-        idx += 1;
-    }
+        false
+    });
     parts.push(&input[start..]);
     parts
 }
 
 fn find_gemma4_top_level(input: &str, needle: u8) -> Option<usize> {
-    let mut depth = 0i32;
-    let mut in_string = false;
-    let mut idx = 0usize;
-    while idx < input.len() {
-        let rest = &input[idx..];
-        if rest.starts_with(GEMMA_QUOTE) {
-            in_string = !in_string;
-            idx += GEMMA_QUOTE.len();
-            continue;
-        }
-        let byte = input.as_bytes()[idx];
-        if !in_string {
-            match byte {
-                b'{' | b'[' => depth += 1,
-                b'}' | b']' => depth -= 1,
-                b if b == needle && depth == 0 => return Some(idx),
-                _ => {}
-            }
-        }
-        idx += 1;
-    }
-    None
+    scan_gemma4_top_level(input, true, |_, b| b == needle)
 }
 
 #[cfg(test)]

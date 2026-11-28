@@ -14,12 +14,12 @@
 //! - `POST /api/chat`     — chat completion (NDJSON streaming or single JSON)
 //! - `POST /api/generate` — raw text completion (NDJSON streaming or single JSON)
 
-use crate::assemble::{Assembler, AssemblerConfig, ChoiceEvent, Piece};
-use crate::engine::PreparedPrompt;
+use crate::assemble::{ChoiceEvent, Piece};
+use crate::engine::RequestMetrics;
 use crate::error::ServeError;
 use crate::extract::ApiJson;
 use crate::generate;
-use crate::request::{SamplingRequest, resolve_stop_sequences, sampling_params};
+use crate::request::{SamplingRequest, resolve_stop_sequences};
 use crate::routes::AppState;
 use crate::tools::{ParsedCall, ToolChoice, ToolPlan};
 use crate::types::ChatMessage;
@@ -69,6 +69,23 @@ impl OllamaOptions {
         match self.num_predict {
             Some(n) if n > 0 => Some(n as usize),
             _ => None,
+        }
+    }
+
+    fn to_sampling_request(&self) -> SamplingRequest<'static> {
+        SamplingRequest {
+            temperature: self.temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
+            max_tokens: self.max_tokens(),
+            repetition_penalty: self.repeat_penalty,
+            frequency_penalty: self.frequency_penalty,
+            presence_penalty: self.presence_penalty,
+            seed: self.seed,
+            logit_bias: None,
+            logprobs_top_n: None,
+            prompt_logprobs_top_n: None,
         }
     }
 }
@@ -161,12 +178,53 @@ fn map_done_reason(reason: &str) -> &'static str {
     }
 }
 
-fn resolve_requested_model(
-    state: &AppState,
-    requested: &str,
-) -> Result<crate::adapters::ResolvedModel, ServeError> {
-    let engine = state.llm()?;
-    state.resolve_model(requested, engine)
+struct OllamaDone<'a> {
+    model: &'a str,
+    prompt_tokens: usize,
+    started: Instant,
+    finish_reason: &'a str,
+    completion_tokens: usize,
+    metrics: Option<&'a RequestMetrics>,
+}
+
+fn ollama_done_body(
+    done: OllamaDone<'_>,
+    payload_key: &str,
+    payload_val: Value,
+    thinking: Option<&str>,
+) -> Value {
+    let total_ns = done.started.elapsed().as_nanos() as u64;
+    let eval_ns = done
+        .metrics
+        .map(|m| ((m.total_latency_ms - m.first_token_latency_ms).max(0.0) * 1e6) as u64)
+        .unwrap_or(total_ns);
+    let mut body = json!({
+        "model": done.model,
+        "created_at": Utc::now().to_rfc3339(),
+        "done": true,
+        "done_reason": map_done_reason(done.finish_reason),
+        "total_duration": total_ns,
+        "load_duration": 0u64,
+        "prompt_eval_count": done.prompt_tokens,
+        "prompt_eval_duration": total_ns.saturating_sub(eval_ns),
+        "eval_count": done.completion_tokens,
+        "eval_duration": eval_ns,
+    });
+    body[payload_key] = payload_val;
+    if let Some(t) = thinking.filter(|s| !s.is_empty()) {
+        body["thinking"] = json!(t);
+    }
+    body
+}
+
+fn ndjson_response(
+    stream: impl futures::Stream<Item = Result<String, std::io::Error>> + Send + 'static,
+) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .body(Body::from_stream(stream))
+        .expect("valid ndjson response")
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -242,8 +300,7 @@ pub async fn show(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<OllamaShowRequest>,
 ) -> Result<impl IntoResponse, ServeError> {
-    let resolved = resolve_requested_model(&state, &req.model)?;
-    let engine = state.llm()?;
+    let (engine, resolved) = state.resolve_llm(&req.model)?;
     Ok(Json(json!({
         "modelfile": format!("FROM {}", resolved.model_id),
         "parameters": "",
@@ -270,9 +327,8 @@ pub async fn chat(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<OllamaChatRequest>,
 ) -> Result<Response, ServeError> {
-    let resolved = resolve_requested_model(&state, &req.model)?;
+    let (engine, resolved) = state.resolve_llm(&req.model)?;
     let served_model = resolved.model_id;
-    let engine = Arc::clone(state.llm()?);
     let permit = state.try_acquire_request_permit()?;
 
     if req.messages.is_empty() {
@@ -308,61 +364,32 @@ pub async fn chat(
 
     let opts = req.options.unwrap_or_default();
     let stops = resolve_stop_sequences(opts.stop.as_deref(), None, &engine)?;
-    let sampling = SamplingRequest {
-        temperature: opts.temperature,
-        top_p: opts.top_p,
-        top_k: opts.top_k,
-        min_p: opts.min_p,
-        max_tokens: opts.max_tokens(),
-        repetition_penalty: opts.repeat_penalty,
-        frequency_penalty: opts.frequency_penalty,
-        presence_penalty: opts.presence_penalty,
-        seed: opts.seed,
-        logit_bias: None,
-        logprobs_top_n: None,
-        prompt_logprobs_top_n: None,
-    };
+    let sampling = opts.to_sampling_request();
 
-    let mut prepared = generate::prepare(
-        &engine, &messages, &tool_plan, &kwargs, &sampling, &stops, None,
+    let prepared = generate::prepare(
+        &engine,
+        &messages,
+        &tool_plan,
+        &kwargs,
+        &sampling,
+        &stops,
+        None,
+        resolved.adapter,
     )
     .await?;
-    prepared.params.adapter = resolved.adapter;
     let prompt_tokens = prepared.prompt.input_ids.len();
-    let prompt_ids = prepared.prompt.input_ids.clone();
-    let stop_seqs = stops.sequences.clone();
-
-    let mut streams = generate::start_choices(
+    let event_stream = generate::start_choice(
         &state,
         &engine,
         &prepared.prompt,
         &prepared.params,
-        1,
-        |_| {
-            Assembler::new(AssemblerConfig {
-                tokenizer: engine.tokenizer_arc(),
-                prompt: prompt_ids.clone(),
-                stops: stop_seqs.clone(),
-                tools: tool_plan.parse.clone(),
-                single_tool_call: tool_plan.single_call,
-            })
-        },
+        Some(&tool_plan),
     );
-    let event_stream = streams.pop().expect("requested 1 choice");
     let started = Instant::now();
 
     if !req.stream {
         let collected = generate::collect(event_stream).await?;
         drop(permit);
-        let total_ns = started.elapsed().as_nanos() as u64;
-        let eval_ns = collected
-            .done
-            .as_ref()
-            .and_then(|d| d.metrics.as_ref())
-            .map(|m| ((m.total_latency_ms - m.first_token_latency_ms).max(0.0) * 1e6) as u64)
-            .unwrap_or(total_ns);
-        let prompt_eval_ns = total_ns.saturating_sub(eval_ns);
-
         let mut message = json!({
             "role": "assistant",
             "content": collected.content,
@@ -373,30 +400,30 @@ pub async fn chat(
         if !collected.tool_calls.is_empty() {
             message["tool_calls"] = json!(format_tool_calls(&collected.tool_calls));
         }
-        return Ok(Json(json!({
-            "model": served_model,
-            "created_at": Utc::now().to_rfc3339(),
-            "message": message,
-            "done": true,
-            "done_reason": map_done_reason(collected.finish_reason()),
-            "total_duration": total_ns,
-            "load_duration": 0u64,
-            "prompt_eval_count": prompt_tokens,
-            "prompt_eval_duration": prompt_eval_ns,
-            "eval_count": collected.completion_tokens(),
-            "eval_duration": eval_ns,
-        }))
-        .into_response());
+        let body = ollama_done_body(
+            OllamaDone {
+                model: &served_model,
+                prompt_tokens,
+                started,
+                finish_reason: collected.finish_reason(),
+                completion_tokens: collected.completion_tokens(),
+                metrics: collected.done.as_ref().and_then(|d| d.metrics.as_ref()),
+            },
+            "message",
+            message,
+            None,
+        );
+        return Ok(Json(body).into_response());
     }
 
-    // Streaming NDJSON response (`application/x-ndjson`).
-    let ndjson_stream =
-        async_stream_ndjson_chat(served_model, prompt_tokens, started, permit, event_stream);
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/x-ndjson")
-        .body(Body::from_stream(ndjson_stream))
-        .expect("valid ndjson response"))
+    Ok(ndjson_response(async_stream_ndjson(
+        OllamaStreamMode::Chat,
+        served_model,
+        prompt_tokens,
+        started,
+        permit,
+        event_stream,
+    )))
 }
 
 /// `POST /api/generate` & `POST /ollama/api/generate`
@@ -404,9 +431,8 @@ pub async fn generate_text(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<OllamaGenerateRequest>,
 ) -> Result<Response, ServeError> {
-    let resolved = resolve_requested_model(&state, &req.model)?;
+    let (engine, resolved) = state.resolve_llm(&req.model)?;
     let served_model = resolved.model_id;
-    let engine = Arc::clone(state.llm()?);
     let permit = state.try_acquire_request_permit()?;
 
     if req.prompt.is_empty() {
@@ -415,32 +441,11 @@ pub async fn generate_text(
 
     let opts = req.options.unwrap_or_default();
     let stops = resolve_stop_sequences(opts.stop.as_deref(), None, &engine)?;
-    let sampling = SamplingRequest {
-        temperature: opts.temperature,
-        top_p: opts.top_p,
-        top_k: opts.top_k,
-        min_p: opts.min_p,
-        max_tokens: opts.max_tokens(),
-        repetition_penalty: opts.repeat_penalty,
-        frequency_penalty: opts.frequency_penalty,
-        presence_penalty: opts.presence_penalty,
-        seed: opts.seed,
-        logit_bias: None,
-        logprobs_top_n: None,
-        prompt_logprobs_top_n: None,
-    };
+    let sampling = opts.to_sampling_request();
 
-    let (mut prepared, prompt_ids) = if req.raw {
+    let prepared = if req.raw {
         let ids = engine.tokenize(&req.prompt)?;
-        let params = sampling_params(&engine, &sampling, &stops, false, ids.len())?;
-        engine.validate_sampling_params(&params)?;
-        (
-            generate::Prepared {
-                prompt: PreparedPrompt::from_tokens(ids.clone()),
-                params,
-            },
-            ids,
-        )
+        generate::prepare_raw(&engine, ids, &sampling, &stops, resolved.adapter)?
     } else {
         let mut msgs = Vec::new();
         if let Some(sys) = req.system.as_deref()
@@ -450,7 +455,7 @@ pub async fn generate_text(
         }
         msgs.push(ChatMessage::text("user", req.prompt.clone()));
         let plan = ToolPlan::none();
-        let prep = generate::prepare(
+        generate::prepare(
             &engine,
             &msgs,
             &plan,
@@ -458,71 +463,49 @@ pub async fn generate_text(
             &sampling,
             &stops,
             None,
+            resolved.adapter,
         )
-        .await?;
-        let ids = prep.prompt.input_ids.clone();
-        (prep, ids)
+        .await?
     };
-    prepared.params.adapter = resolved.adapter;
 
-    let prompt_tokens = prompt_ids.len();
-    let stop_seqs = stops.sequences.clone();
-    let mut streams = generate::start_choices(
-        &state,
-        &engine,
-        &prepared.prompt,
-        &prepared.params,
-        1,
-        |_| {
-            Assembler::new(AssemblerConfig {
-                tokenizer: engine.tokenizer_arc(),
-                prompt: prompt_ids.clone(),
-                stops: stop_seqs.clone(),
-                tools: None,
-                single_tool_call: false,
-            })
-        },
-    );
-    let event_stream = streams.pop().expect("requested 1 choice");
+    let prompt_tokens = prepared.prompt.input_ids.len();
+    let event_stream =
+        generate::start_choice(&state, &engine, &prepared.prompt, &prepared.params, None);
     let started = Instant::now();
 
     if !req.stream {
         let collected = generate::collect(event_stream).await?;
         drop(permit);
-        let total_ns = started.elapsed().as_nanos() as u64;
-        let eval_ns = collected
-            .done
-            .as_ref()
-            .and_then(|d| d.metrics.as_ref())
-            .map(|m| ((m.total_latency_ms - m.first_token_latency_ms).max(0.0) * 1e6) as u64)
-            .unwrap_or(total_ns);
-        let prompt_eval_ns = total_ns.saturating_sub(eval_ns);
-        let mut body = json!({
-            "model": served_model,
-            "created_at": Utc::now().to_rfc3339(),
-            "response": collected.content,
-            "done": true,
-            "done_reason": map_done_reason(collected.finish_reason()),
-            "total_duration": total_ns,
-            "load_duration": 0u64,
-            "prompt_eval_count": prompt_tokens,
-            "prompt_eval_duration": prompt_eval_ns,
-            "eval_count": collected.completion_tokens(),
-            "eval_duration": eval_ns,
-        });
-        if !collected.reasoning.is_empty() {
-            body["thinking"] = json!(collected.reasoning);
-        }
+        let body = ollama_done_body(
+            OllamaDone {
+                model: &served_model,
+                prompt_tokens,
+                started,
+                finish_reason: collected.finish_reason(),
+                completion_tokens: collected.completion_tokens(),
+                metrics: collected.done.as_ref().and_then(|d| d.metrics.as_ref()),
+            },
+            "response",
+            json!(collected.content),
+            Some(&collected.reasoning),
+        );
         return Ok(Json(body).into_response());
     }
 
-    let ndjson_stream =
-        async_stream_ndjson_generate(served_model, prompt_tokens, started, permit, event_stream);
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/x-ndjson")
-        .body(Body::from_stream(ndjson_stream))
-        .expect("valid ndjson response"))
+    Ok(ndjson_response(async_stream_ndjson(
+        OllamaStreamMode::Generate,
+        served_model,
+        prompt_tokens,
+        started,
+        permit,
+        event_stream,
+    )))
+}
+
+#[derive(Clone, Copy)]
+enum OllamaStreamMode {
+    Chat,
+    Generate,
 }
 
 fn ndjson_line(value: &Value) -> Result<String, std::io::Error> {
@@ -532,7 +515,8 @@ fn ndjson_line(value: &Value) -> Result<String, std::io::Error> {
     Ok(line)
 }
 
-fn async_stream_ndjson_chat(
+fn async_stream_ndjson(
+    mode: OllamaStreamMode,
     model: String,
     prompt_tokens: usize,
     started: Instant,
@@ -549,163 +533,92 @@ fn async_stream_ndjson_chat(
     );
     futures::stream::unfold(
         state,
-        |(mut events, model, prompt_tokens, started, permit, done)| async move {
+        move |(mut events, model, prompt_tokens, started, permit, done)| async move {
             if done {
                 return None;
             }
             while let Some(ev) = events.next().await {
-                let line = match ev {
-                    ChoiceEvent::Piece(Piece::Reasoning(thinking)) => ndjson_line(&json!({
-                        "model": model,
-                        "created_at": Utc::now().to_rfc3339(),
-                        "message": { "role": "assistant", "content": "", "thinking": thinking },
-                        "done": false,
-                    })),
-                    ChoiceEvent::Piece(Piece::Content { text, .. }) => ndjson_line(&json!({
-                        "model": model,
-                        "created_at": Utc::now().to_rfc3339(),
-                        "message": { "role": "assistant", "content": text },
-                        "done": false,
-                    })),
-                    ChoiceEvent::Piece(Piece::ToolCall(call)) => ndjson_line(&json!({
-                        "model": model,
-                        "created_at": Utc::now().to_rfc3339(),
-                        "message": {
-                            "role": "assistant",
-                            "content": "",
-                            "tool_calls": format_tool_calls(&[call]),
-                        },
-                        "done": false,
-                    })),
-                    ChoiceEvent::PromptLogprobs(_) => continue,
-                    ChoiceEvent::Done(fin) => {
-                        drop(permit);
-                        let total_ns = started.elapsed().as_nanos() as u64;
-                        let eval_ns = fin
-                            .metrics
-                            .as_ref()
-                            .map(|m| {
-                                ((m.total_latency_ms - m.first_token_latency_ms).max(0.0) * 1e6)
-                                    as u64
-                            })
-                            .unwrap_or(total_ns);
-                        let line = ndjson_line(&json!({
+                let line = match (mode, ev) {
+                    (OllamaStreamMode::Chat, ChoiceEvent::Piece(Piece::Reasoning(thinking))) => {
+                        ndjson_line(&json!({
                             "model": model,
                             "created_at": Utc::now().to_rfc3339(),
-                            "message": { "role": "assistant", "content": "" },
-                            "done": true,
-                            "done_reason": map_done_reason(fin.finish.reason),
-                            "total_duration": total_ns,
-                            "load_duration": 0u64,
-                            "prompt_eval_count": prompt_tokens,
-                            "prompt_eval_duration": total_ns.saturating_sub(eval_ns),
-                            "eval_count": fin.finish.completion_tokens,
-                            "eval_duration": eval_ns,
-                        }));
-                        return Some((line, (events, model, prompt_tokens, started, None, true)));
+                            "message": { "role": "assistant", "content": "", "thinking": thinking },
+                            "done": false,
+                        }))
                     }
-                    ChoiceEvent::Failed(fail) => {
-                        drop(permit);
-                        let msg = match &fail {
-                            crate::assemble::Failure::Timeout(secs) => {
-                                format!("request timed out after {secs} seconds")
-                            }
-                            crate::assemble::Failure::Engine(detail) => {
-                                tracing::error!("Ollama chat stream generation failed: {detail}");
-                                "internal generation error".to_owned()
-                            }
-                        };
-                        let line = ndjson_line(&json!({
+                    (OllamaStreamMode::Chat, ChoiceEvent::Piece(Piece::Content { text, .. })) => {
+                        ndjson_line(&json!({
                             "model": model,
                             "created_at": Utc::now().to_rfc3339(),
-                            "error": msg,
-                            "done": true,
-                            "done_reason": "error",
-                        }));
-                        return Some((line, (events, model, prompt_tokens, started, None, true)));
+                            "message": { "role": "assistant", "content": text },
+                            "done": false,
+                        }))
                     }
-                };
-                return Some((line, (events, model, prompt_tokens, started, permit, false)));
-            }
-            drop(permit);
-            None
-        },
-    )
-}
-
-fn async_stream_ndjson_generate(
-    model: String,
-    prompt_tokens: usize,
-    started: Instant,
-    permit: tokio::sync::OwnedSemaphorePermit,
-    events: impl futures::Stream<Item = ChoiceEvent> + Send + 'static,
-) -> impl futures::Stream<Item = Result<String, std::io::Error>> + Send + 'static {
-    let state = (
-        Box::pin(events),
-        model,
-        prompt_tokens,
-        started,
-        Some(permit),
-        false,
-    );
-    futures::stream::unfold(
-        state,
-        |(mut events, model, prompt_tokens, started, permit, done)| async move {
-            if done {
-                return None;
-            }
-            while let Some(ev) = events.next().await {
-                let line = match ev {
-                    ChoiceEvent::Piece(Piece::Reasoning(thinking)) => ndjson_line(&json!({
+                    (OllamaStreamMode::Chat, ChoiceEvent::Piece(Piece::ToolCall(call))) => {
+                        ndjson_line(&json!({
+                            "model": model,
+                            "created_at": Utc::now().to_rfc3339(),
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": format_tool_calls(&[call]),
+                            },
+                            "done": false,
+                        }))
+                    }
+                    (
+                        OllamaStreamMode::Generate,
+                        ChoiceEvent::Piece(Piece::Reasoning(thinking)),
+                    ) => ndjson_line(&json!({
                         "model": model,
                         "created_at": Utc::now().to_rfc3339(),
                         "response": "",
                         "thinking": thinking,
                         "done": false,
                     })),
-                    ChoiceEvent::Piece(Piece::Content { text, .. }) => ndjson_line(&json!({
+                    (
+                        OllamaStreamMode::Generate,
+                        ChoiceEvent::Piece(Piece::Content { text, .. }),
+                    ) => ndjson_line(&json!({
                         "model": model,
                         "created_at": Utc::now().to_rfc3339(),
                         "response": text,
                         "done": false,
                     })),
-                    ChoiceEvent::Piece(Piece::ToolCall(_)) | ChoiceEvent::PromptLogprobs(_) => {
-                        continue;
-                    }
-                    ChoiceEvent::Done(fin) => {
+                    (OllamaStreamMode::Generate, ChoiceEvent::Piece(Piece::ToolCall(_)))
+                    | (_, ChoiceEvent::PromptLogprobs(_)) => continue,
+                    (mode, ChoiceEvent::Done(fin)) => {
                         drop(permit);
-                        let total_ns = started.elapsed().as_nanos() as u64;
-                        let eval_ns = fin
-                            .metrics
-                            .as_ref()
-                            .map(|m| {
-                                ((m.total_latency_ms - m.first_token_latency_ms).max(0.0) * 1e6)
-                                    as u64
-                            })
-                            .unwrap_or(total_ns);
-                        let line = ndjson_line(&json!({
-                            "model": model,
-                            "created_at": Utc::now().to_rfc3339(),
-                            "response": "",
-                            "done": true,
-                            "done_reason": map_done_reason(fin.finish.reason),
-                            "total_duration": total_ns,
-                            "load_duration": 0u64,
-                            "prompt_eval_count": prompt_tokens,
-                            "prompt_eval_duration": total_ns.saturating_sub(eval_ns),
-                            "eval_count": fin.finish.completion_tokens,
-                            "eval_duration": eval_ns,
-                        }));
+                        let (payload_key, payload_val) = match mode {
+                            OllamaStreamMode::Chat => {
+                                ("message", json!({ "role": "assistant", "content": "" }))
+                            }
+                            OllamaStreamMode::Generate => ("response", json!("")),
+                        };
+                        let line = ndjson_line(&ollama_done_body(
+                            OllamaDone {
+                                model: &model,
+                                prompt_tokens,
+                                started,
+                                finish_reason: fin.finish.reason,
+                                completion_tokens: fin.finish.completion_tokens,
+                                metrics: fin.metrics.as_ref(),
+                            },
+                            payload_key,
+                            payload_val,
+                            None,
+                        ));
                         return Some((line, (events, model, prompt_tokens, started, None, true)));
                     }
-                    ChoiceEvent::Failed(fail) => {
+                    (_, ChoiceEvent::Failed(fail)) => {
                         drop(permit);
                         let msg = match &fail {
                             crate::assemble::Failure::Timeout(secs) => {
                                 format!("request timed out after {secs} seconds")
                             }
                             crate::assemble::Failure::Engine(detail) => {
-                                tracing::error!("Ollama chat stream generation failed: {detail}");
+                                tracing::error!("Ollama stream generation failed: {detail}");
                                 "internal generation error".to_owned()
                             }
                         };

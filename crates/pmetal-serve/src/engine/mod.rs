@@ -4,6 +4,7 @@ use crate::continuous_pump::ContinuousPump;
 use crate::error::{ServeError, ServeResult};
 use crate::types::ChatMessage;
 use pmetal_cache::kv_cache::{KVCache, KVCacheConfig, MambaCache};
+use pmetal_cache::prefix_cache::PrefixCache;
 use pmetal_data::chat_templates::{ChatTemplate, ChatTemplateType, detect_chat_template};
 use pmetal_data::image_processing::{
     MllamaImageProcessor, MllamaImageProcessorConfig, mllama_cross_attention_mask,
@@ -412,6 +413,37 @@ struct EngineState {
     speculator: Option<Speculator>,
     /// Hot-swappable LoRA weight deltas and bit-exact base weight snapshots.
     adapters: crate::adapters::AdapterRuntime,
+}
+
+impl EngineState {
+    fn has_continuous_work(&self, include_pending: bool) -> bool {
+        self.continuous
+            .as_ref()
+            .and_then(|pump| pump.lock().ok())
+            .is_some_and(|pump| {
+                pump.active_slots() > 0 || (include_pending && pump.pending_depth() > 0)
+            })
+    }
+
+    fn sync_active_adapter(&self, mirror: &Mutex<Option<String>>) {
+        if let Ok(mut guard) = mirror.lock() {
+            *guard = self.adapters.active_name().map(str::to_owned);
+        }
+    }
+
+    fn activate_adapter(
+        &mut self,
+        requested: Option<&str>,
+        prefix_cache: &Arc<Mutex<PrefixCache>>,
+        mirror: &Mutex<Option<String>>,
+        include_pending: bool,
+    ) -> ServeResult<()> {
+        let has_active = self.has_continuous_work(include_pending);
+        self.adapters
+            .activate(requested, &mut self.model, prefix_cache, has_active)?;
+        self.sync_active_adapter(mirror);
+        Ok(())
+    }
 }
 
 /// How the engine drafts, once speculative decoding is enabled.
@@ -1084,20 +1116,14 @@ impl InferenceEngine {
         let active_mirror = Arc::clone(&self.active_adapter);
         self.model
             .call(move |state| {
-                let has_active_slots = state
-                    .continuous
-                    .as_ref()
-                    .and_then(|pump| pump.lock().ok())
-                    .is_some_and(|pump| pump.active_slots() > 0 || pump.pending_depth() > 0);
+                let has_active_slots = state.has_continuous_work(true);
                 state.adapters.unload_adapter(
                     &name,
                     &mut state.model,
                     &prefix_cache,
                     has_active_slots,
                 )?;
-                if let Ok(mut guard) = active_mirror.lock() {
-                    *guard = state.adapters.active_name().map(str::to_owned);
-                }
+                state.sync_active_adapter(&active_mirror);
                 Ok(())
             })
             .map_err(|_| ServeError::ModelNotLoaded)?
@@ -1257,24 +1283,12 @@ impl InferenceEngine {
                     Self::stream_on_model(state, &ctx, request, &tx);
                     return;
                 }
-                if state.adapters.active_name().is_some() {
-                    let has_active = state
-                        .continuous
-                        .as_ref()
-                        .and_then(|pump| pump.lock().ok())
-                        .is_some_and(|pump| pump.active_slots() > 0 || pump.pending_depth() > 0);
-                    if let Err(err) = state.adapters.activate(
-                        None,
-                        &mut state.model,
-                        &ctx.prefix_cache,
-                        has_active,
-                    ) {
-                        let _ = send_bounded(&tx, TokenEvent::Error(err.to_string()));
-                        return;
-                    }
-                    if let Ok(mut guard) = ctx.active_adapter.lock() {
-                        *guard = state.adapters.active_name().map(str::to_owned);
-                    }
+                if state.adapters.active_name().is_some()
+                    && let Err(err) =
+                        state.activate_adapter(None, &ctx.prefix_cache, &ctx.active_adapter, true)
+                {
+                    let _ = send_bounded(&tx, TokenEvent::Error(err.to_string()));
+                    return;
                 }
                 let enqueued = match state.continuous.as_ref().map(|pump| pump.lock()) {
                     Some(Ok(mut pump)) => pump.enqueue_with_sender(
@@ -1367,30 +1381,27 @@ impl InferenceEngine {
         self.enable_continuous_batching(batcher_config, cache_config)
     }
 
+    fn with_continuous_pump<R>(&self, default: R, f: impl FnOnce(&ContinuousPump) -> R) -> R {
+        let pump = match self.continuous.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => return default,
+        };
+        match pump.as_ref().map(|pump| pump.lock()) {
+            Some(Ok(pump)) => f(&pump),
+            _ => default,
+        }
+    }
+
     /// Inspect pump depth: `(active_slots, pending_depth)`. Returns
     /// `(0, 0)` when continuous batching is not enabled.
     pub fn continuous_batching_depth(&self) -> (usize, usize) {
-        let pump = match self.continuous.lock() {
-            Ok(guard) => guard.clone(),
-            Err(_) => return (0, 0),
-        };
-        match pump.as_ref().map(|pump| pump.lock()) {
-            Some(Ok(pump)) => (pump.active_slots(), pump.pending_depth()),
-            _ => (0, 0),
-        }
+        self.with_continuous_pump((0, 0), |pump| (pump.active_slots(), pump.pending_depth()))
     }
 
     /// Configured maximum number of concurrent continuous-batching slots, or
     /// `0` when continuous batching is disabled.
     pub fn continuous_batching_capacity(&self) -> usize {
-        let pump = match self.continuous.lock() {
-            Ok(guard) => guard.clone(),
-            Err(_) => return 0,
-        };
-        match pump.as_ref().map(|pump| pump.lock()) {
-            Some(Ok(pump)) => pump.max_slots(),
-            _ => 0,
-        }
+        self.with_continuous_pump(0, ContinuousPump::max_slots)
     }
 
     /// Model ID for API responses.
@@ -2489,20 +2500,12 @@ impl InferenceEngine {
         if request.input_ids.is_empty() {
             return Err(ServeError::BadRequest("the prompt is empty".into()));
         }
-        let has_active_slots = state
-            .continuous
-            .as_ref()
-            .and_then(|pump| pump.lock().ok())
-            .is_some_and(|pump| pump.active_slots() > 0 || pump.pending_depth() > 0);
-        state.adapters.activate(
+        state.activate_adapter(
             request.adapter.as_deref(),
-            &mut state.model,
             &ctx.prefix_cache,
-            has_active_slots,
+            &ctx.active_adapter,
+            true,
         )?;
-        if let Ok(mut guard) = ctx.active_adapter.lock() {
-            *guard = state.adapters.active_name().map(str::to_owned);
-        }
         let start = Instant::now();
         let media = match request.media.as_deref() {
             Some(media) => Some(Self::media_forward(
@@ -2859,20 +2862,12 @@ impl InferenceEngine {
         self.model
             .submit(move |state| {
                 let mut embed = || -> ServeResult<Vec<Vec<f32>>> {
-                    let has_active_slots = state
-                        .continuous
-                        .as_ref()
-                        .and_then(|pump| pump.lock().ok())
-                        .is_some_and(|pump| pump.active_slots() > 0);
-                    state.adapters.activate(
+                    state.activate_adapter(
                         adapter.as_deref(),
-                        &mut state.model,
                         &prefix_cache,
-                        has_active_slots,
+                        &active_mirror,
+                        false,
                     )?;
-                    if let Ok(mut guard) = active_mirror.lock() {
-                        *guard = state.adapters.active_name().map(str::to_owned);
-                    }
                     let encoder = state.model.takes_padding_mask();
                     let seq_max = tokenized.iter().map(Vec::len).max().unwrap_or(0).max(1);
                     // Padded [batch, seq_max] token ids and mask.
@@ -2965,20 +2960,7 @@ impl InferenceEngine {
                     Vec<pmetal_distributed::KvLayerChunk>,
                     u64,
                 )> {
-                    let has_active_slots = state
-                        .continuous
-                        .as_ref()
-                        .and_then(|pump| pump.lock().ok())
-                        .is_some_and(|pump| pump.active_slots() > 0 || pump.pending_depth() > 0);
-                    state.adapters.activate(
-                        None,
-                        &mut state.model,
-                        &prefix_cache,
-                        has_active_slots,
-                    )?;
-                    if let Ok(mut guard) = active_mirror.lock() {
-                        *guard = state.adapters.active_name().map(str::to_owned);
-                    }
+                    state.activate_adapter(None, &prefix_cache, &active_mirror, true)?;
                     let started = Instant::now();
                     let mut cache = state.model.create_cache(max_seq);
                     let mut mamba = state.model.create_mamba_cache();

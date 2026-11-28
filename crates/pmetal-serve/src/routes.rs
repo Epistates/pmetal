@@ -1,6 +1,6 @@
 //! HTTP route handlers for the OpenAI-compatible API.
 
-use crate::assemble::{Assembler, AssemblerConfig, ChoiceEvent, Failure, Piece};
+use crate::assemble::{ChoiceEvent, Failure, Piece};
 use crate::engine::{InferenceEngine, PreparedPrompt, RequestMetrics, SamplingParams, TokenEvent};
 use crate::error::ServeError;
 use crate::extract::ApiJson;
@@ -8,7 +8,6 @@ use crate::generate::{self, Collected};
 use crate::models::ModelSlot;
 use crate::request::{
     MAX_STOP_SEQUENCES, SamplingRequest, check_choices, reject_unsupported, resolve_stop_sequences,
-    sampling_params,
 };
 use crate::speech::SpeechEngine;
 use crate::structured::{Constraint, ConstraintSpec, ToolSchema, tool_call_grammar};
@@ -212,16 +211,40 @@ impl AppState {
             .get()
     }
 
-    /// The text-to-speech model a request names: `404` when the server serves
-    /// none or another, `503` while it loads.
-    pub fn speech_model(&self, requested: &str) -> Result<&Arc<SpeechEngine>, ServeError> {
-        let slot = self.speech.as_ref().ok_or_else(|| {
-            ServeError::NotServed("This server serves no text-to-speech model.".into())
-        })?;
+    /// Resolve the requested model name against the served LLM and any
+    /// registered LoRA adapters, returning a cloned engine handle and the
+    /// resolved model metadata.
+    pub(crate) fn resolve_llm(
+        &self,
+        requested: &str,
+    ) -> Result<(Arc<InferenceEngine>, crate::adapters::ResolvedModel), ServeError> {
+        let engine = Arc::clone(self.llm()?);
+        let resolved = self.resolve_model(requested, &engine)?;
+        Ok((engine, resolved))
+    }
+
+    fn resolve_slot<'a, T>(
+        slot: &'a Option<ModelSlot<T>>,
+        requested: &str,
+        not_served_msg: &str,
+    ) -> Result<&'a Arc<T>, ServeError> {
+        let slot = slot
+            .as_ref()
+            .ok_or_else(|| ServeError::NotServed(not_served_msg.to_owned()))?;
         if requested != slot.id() {
             return Err(ServeError::ModelNotFound(requested.to_owned()));
         }
         slot.get()
+    }
+
+    /// The text-to-speech model a request names: `404` when the server serves
+    /// none or another, `503` while it loads.
+    pub fn speech_model(&self, requested: &str) -> Result<&Arc<SpeechEngine>, ServeError> {
+        Self::resolve_slot(
+            &self.speech,
+            requested,
+            "This server serves no text-to-speech model.",
+        )
     }
 
     /// The speech-to-text model a request names: `404` when the server serves
@@ -230,13 +253,11 @@ impl AppState {
         &self,
         requested: &str,
     ) -> Result<&Arc<crate::transcription::TranscriptionEngine>, ServeError> {
-        let slot = self.transcription.as_ref().ok_or_else(|| {
-            ServeError::NotServed("This server serves no speech-to-text model.".into())
-        })?;
-        if requested != slot.id() {
-            return Err(ServeError::ModelNotFound(requested.to_owned()));
-        }
-        slot.get()
+        Self::resolve_slot(
+            &self.transcription,
+            requested,
+            "This server serves no speech-to-text model.",
+        )
     }
 
     pub(crate) fn try_acquire_request_permit(
@@ -863,12 +884,60 @@ fn normalize_messages(messages: &[ChatMessage]) -> Result<Vec<ChatMessage>, Serv
 /// to the client individually as it is produced — no batching or buffering
 /// beyond what UTF-8 and stop sequences need. Wire format follows the OpenAI
 /// streaming protocol.
+/// Validate OpenAI `stream` + `stream_options` and return `(stream, include_usage)`.
+fn parse_stream_options(
+    stream: Option<bool>,
+    stream_options: Option<&StreamOptions>,
+) -> Result<(bool, bool), ServeError> {
+    let stream = stream.unwrap_or(false);
+    if stream_options.is_some() && !stream {
+        return Err(ServeError::invalid(
+            "stream_options",
+            "`stream_options` can only be set when `stream` is true",
+        ));
+    }
+    let include_usage = stream_options
+        .and_then(|o| o.include_usage)
+        .unwrap_or(false);
+    Ok((stream, include_usage))
+}
+
+/// Emit OpenAI streaming closing frames: optional trailing usage chunk plus
+/// `[DONE]`, omitted when the stream ended in failure.
+fn openai_closing_frames(
+    totals: &StreamTotals,
+    prompt_tokens: usize,
+    include_usage: bool,
+    include_reasoning: bool,
+    make_usage_event: impl FnOnce(Option<Value>) -> Event,
+) -> Vec<Event> {
+    if totals.failed {
+        // No usage and no [DONE] after an error: the stream ended abnormally.
+        return Vec::new();
+    }
+    let mut frames = Vec::new();
+    if include_usage {
+        let reasoning = if include_reasoning {
+            totals.reasoning_tokens
+        } else {
+            0
+        };
+        let usage = generate::usage_of(
+            prompt_tokens,
+            totals.cached_tokens,
+            [(totals.completion_tokens, reasoning)],
+        );
+        frames.push(make_usage_event(serde_json::to_value(usage).ok()));
+    }
+    frames.push(Event::default().data("[DONE]"));
+    frames
+}
+
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<ChatCompletionRequest>,
 ) -> Result<Response, ServeError> {
-    let engine = Arc::clone(state.llm()?);
-    let resolved = state.resolve_model(&req.model, &engine)?;
+    let (engine, resolved) = state.resolve_llm(&req.model)?;
     reject_unsupported(&req.other, CHAT_UNSUPPORTED)?;
     if let Some(modalities) = req.other.get("modalities") {
         if modalities != &json!(["text"]) {
@@ -889,18 +958,7 @@ pub async fn chat_completions(
         ));
     }
     let n = check_choices(req.n, state.max_choices)?;
-    let stream = req.stream.unwrap_or(false);
-    if req.stream_options.is_some() && !stream {
-        return Err(ServeError::invalid(
-            "stream_options",
-            "`stream_options` can only be set when `stream` is true",
-        ));
-    }
-    let include_usage = req
-        .stream_options
-        .as_ref()
-        .and_then(|o| o.include_usage)
-        .unwrap_or(false);
+    let (stream, include_usage) = parse_stream_options(req.stream, req.stream_options.as_ref())?;
     let logprobs_top_n = match (req.logprobs.unwrap_or(false), req.top_logprobs) {
         (true, top) => Some(top.unwrap_or(0) as usize),
         (false, Some(_)) => {
@@ -920,7 +978,7 @@ pub async fn chat_completions(
     // sampling is settled against the context that is left.
     let template_kwargs = req.template_kwargs();
     let stops = resolve_stop_sequences(req.stop.as_deref(), Some(MAX_STOP_SEQUENCES), &engine)?;
-    let generate::Prepared { prompt, mut params } = generate::prepare(
+    let generate::Prepared { prompt, params } = generate::prepare(
         &engine,
         &messages,
         &tool_plan,
@@ -941,9 +999,9 @@ pub async fn chat_completions(
         },
         &stops,
         req.response_format.as_ref(),
+        resolved.adapter,
     )
     .await?;
-    params.adapter = resolved.adapter;
     let prompt_tokens = prompt.input_ids.len();
 
     let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
@@ -951,16 +1009,7 @@ pub async fn chat_completions(
     // Use request-time timestamp per OpenAI spec — not model creation time.
     let created = Utc::now().timestamp();
 
-    let make_assembler = |_: usize| {
-        Assembler::new(AssemblerConfig {
-            tokenizer: engine.tokenizer_arc(),
-            prompt: prompt.input_ids.clone(),
-            stops: stops.sequences.clone(),
-            tools: tool_plan.parse.clone(),
-            single_tool_call: tool_plan.single_call,
-        })
-    };
-    let choices = generate::start_choices(&state, &engine, &prompt, &params, n, make_assembler);
+    let choices = generate::start_choices(&state, &engine, &prompt, &params, Some(&tool_plan), n);
     let wants_logprobs = logprobs_top_n.is_some();
 
     if stream {
@@ -1071,28 +1120,9 @@ pub async fn chat_completions(
         let closing = {
             let chunk = chunk.clone();
             move |totals: &StreamTotals| -> Vec<Event> {
-                if totals.failed {
-                    // No usage and no [DONE] after an error: the stream ended
-                    // abnormally.
-                    return Vec::new();
-                }
-                let mut frames = Vec::new();
-                if include_usage {
-                    let usage = generate::usage_of(
-                        prompt_tokens,
-                        totals.cached_tokens,
-                        [(totals.completion_tokens, totals.reasoning_tokens)],
-                    );
-                    frames.push(chunk(
-                        usize::MAX,
-                        ChatDelta::default(),
-                        None,
-                        None,
-                        serde_json::to_value(usage).ok(),
-                    ));
-                }
-                frames.push(Event::default().data("[DONE]"));
-                frames
+                openai_closing_frames(totals, prompt_tokens, include_usage, true, |usage| {
+                    chunk(usize::MAX, ChatDelta::default(), None, None, usage)
+                })
             }
         };
         let body = merged_sse(permit, opening, choices, convert, closing);
@@ -1220,8 +1250,7 @@ pub async fn completions(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<CompletionRequest>,
 ) -> Result<Response, ServeError> {
-    let engine = Arc::clone(state.llm()?);
-    let resolved = state.resolve_model(&req.model, &engine)?;
+    let (engine, resolved) = state.resolve_llm(&req.model)?;
     reject_unsupported(&req.other, COMPLETION_UNSUPPORTED)?;
     if req.suffix.is_some() {
         return Err(ServeError::unsupported(
@@ -1239,18 +1268,7 @@ pub async fn completions(
             "ranking candidates is not implemented; leave it at 1",
         ));
     }
-    let stream = req.stream.unwrap_or(false);
-    if req.stream_options.is_some() && !stream {
-        return Err(ServeError::invalid(
-            "stream_options",
-            "`stream_options` can only be set when `stream` is true",
-        ));
-    }
-    let include_usage = req
-        .stream_options
-        .as_ref()
-        .and_then(|o| o.include_usage)
-        .unwrap_or(false);
+    let (stream, include_usage) = parse_stream_options(req.stream, req.stream_options.as_ref())?;
     let echo = req.echo.unwrap_or(false);
     if req.logprobs.is_some_and(|n| n > 5) {
         return Err(ServeError::invalid_with_code(
@@ -1287,47 +1305,36 @@ pub async fn completions(
     let mut echoes = Vec::new();
     let mut prompt_ids: Vec<Arc<Vec<u32>>> = Vec::new();
     let mut prompt_tokens = 0usize;
+    let sampling = SamplingRequest {
+        temperature: req.temperature,
+        top_p: req.top_p,
+        top_k: req.top_k,
+        min_p: req.min_p,
+        max_tokens: req.max_tokens,
+        repetition_penalty: req.repetition_penalty,
+        frequency_penalty: req.frequency_penalty,
+        presence_penalty: req.presence_penalty,
+        seed: req.seed,
+        logit_bias: req.logit_bias.as_ref(),
+        logprobs_top_n,
+        prompt_logprobs_top_n,
+    };
     for (ids, text) in &prompts {
-        let mut params = sampling_params(
+        let prepared = generate::prepare_raw(
             &engine,
-            &SamplingRequest {
-                temperature: req.temperature,
-                top_p: req.top_p,
-                top_k: req.top_k,
-                min_p: req.min_p,
-                max_tokens: req.max_tokens,
-                repetition_penalty: req.repetition_penalty,
-                frequency_penalty: req.frequency_penalty,
-                presence_penalty: req.presence_penalty,
-                seed: req.seed,
-                logit_bias: req.logit_bias.as_ref(),
-                logprobs_top_n,
-                prompt_logprobs_top_n,
-            },
+            ids.clone(),
+            &sampling,
             &stops,
-            false,
-            ids.len(),
+            resolved.adapter.clone(),
         )?;
-        params.adapter = resolved.adapter.clone();
-        engine.validate_sampling_params(&params)?;
         prompt_tokens += ids.len();
-        let prepared = PreparedPrompt::from_tokens(ids.clone());
-        let make_assembler = |_: usize| {
-            Assembler::new(AssemblerConfig {
-                tokenizer: engine.tokenizer_arc(),
-                prompt: ids.clone(),
-                stops: stops.sequences.clone(),
-                tools: None,
-                single_tool_call: false,
-            })
-        };
         streams.extend(generate::start_choices(
             &state,
             &engine,
-            &prepared,
-            &params,
+            &prepared.prompt,
+            &prepared.params,
+            None,
             n,
-            make_assembler,
         ));
         echoes.extend(std::iter::repeat_n(text.clone(), n));
         prompt_ids.extend(std::iter::repeat_n(Arc::new(ids.clone()), n));
@@ -1429,26 +1436,9 @@ pub async fn completions(
         let closing = {
             let frame = frame.clone();
             move |totals: &StreamTotals| -> Vec<Event> {
-                if totals.failed {
-                    return Vec::new();
-                }
-                let mut frames = Vec::new();
-                if include_usage {
-                    let usage = generate::usage_of(
-                        prompt_tokens,
-                        totals.cached_tokens,
-                        [(totals.completion_tokens, 0)],
-                    );
-                    frames.push(frame(
-                        usize::MAX,
-                        String::new(),
-                        None,
-                        None,
-                        serde_json::to_value(usage).ok(),
-                    ));
-                }
-                frames.push(Event::default().data("[DONE]"));
-                frames
+                openai_closing_frames(totals, prompt_tokens, include_usage, false, |usage| {
+                    frame(usize::MAX, String::new(), None, None, usage)
+                })
             }
         };
         return Ok(sse_response(merged_sse(
@@ -1618,8 +1608,7 @@ pub async fn embeddings(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<EmbeddingsRequest>,
 ) -> Result<Json<EmbeddingsResponse>, ServeError> {
-    let engine = Arc::clone(state.llm()?);
-    let resolved = state.resolve_model(&req.model, &engine)?;
+    let (engine, resolved) = state.resolve_llm(&req.model)?;
     let base64 = match req.encoding_format.as_deref() {
         None | Some("float") => false,
         Some("base64") => true,

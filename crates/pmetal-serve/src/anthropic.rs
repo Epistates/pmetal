@@ -13,7 +13,7 @@
 //! tools (web search, code execution), documents, MCP connectors and batches
 //! are out of scope and refused by name.
 
-use crate::assemble::{Assembler, AssemblerConfig, ChoiceEvent, Failure, Piece};
+use crate::assemble::{ChoiceEvent, Failure, Piece};
 use crate::engine::InferenceEngine;
 use crate::error::ServeError;
 use crate::extract::ApiJson;
@@ -570,8 +570,7 @@ pub async fn count_tokens(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<CountTokensRequest>,
 ) -> Result<Json<CountTokensResponse>, ServeError> {
-    let engine = Arc::clone(state.llm()?);
-    let _resolved = state.resolve_model(&req.model, &engine)?;
+    let (engine, _resolved) = state.resolve_llm(&req.model)?;
     let plan = plan_tools(req.tools.as_deref(), req.tool_choice.as_ref(), &engine)?;
     let messages = conversation(req.system.as_ref(), &req.messages)?;
     // Media preprocessing (base64 image decoding/resizing) is expensive; gate
@@ -597,8 +596,7 @@ pub async fn messages(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<MessagesRequest>,
 ) -> Result<Response, ServeError> {
-    let engine = Arc::clone(state.llm()?);
-    let resolved = state.resolve_model(&req.model, &engine)?;
+    let (engine, resolved) = state.resolve_llm(&req.model)?;
     // An empty list of connectors connects nothing.
     let mut requested = req.other.clone();
     requested.retain(|_, value| value.as_array().is_none_or(|list| !list.is_empty()));
@@ -621,7 +619,7 @@ pub async fn messages(
         Some(MAX_ANTHROPIC_STOP_SEQUENCES),
         &engine,
     )?;
-    let generate::Prepared { prompt, mut params } = generate::prepare(
+    let generate::Prepared { prompt, params } = generate::prepare(
         &engine,
         &messages,
         &tool_plan,
@@ -635,24 +633,14 @@ pub async fn messages(
         },
         &stops,
         None,
+        resolved.adapter,
     )
     .await?;
-    params.adapter = resolved.adapter;
     let prompt_tokens = prompt.input_ids.len();
 
     let request_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
     let model_id = resolved.model_id;
-    let make_assembler = |_: usize| {
-        Assembler::new(AssemblerConfig {
-            tokenizer: engine.tokenizer_arc(),
-            prompt: prompt.input_ids.clone(),
-            stops: stops.sequences.clone(),
-            tools: tool_plan.parse.clone(),
-            single_tool_call: tool_plan.single_call,
-        })
-    };
-    let mut choices = generate::start_choices(&state, &engine, &prompt, &params, 1, make_assembler);
-    let choice = choices.pop().expect("one choice");
+    let choice = generate::start_choice(&state, &engine, &prompt, &params, Some(&tool_plan));
 
     if req.stream.unwrap_or(false) {
         let start = MessageEvent::MessageStart {
