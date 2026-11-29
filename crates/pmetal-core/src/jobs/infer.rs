@@ -256,6 +256,17 @@ pub struct InferSpec {
     pub json: bool,
 
     #[job(
+        label = "First-Step Top Logits",
+        group = "Output",
+        argv = "--top-logits",
+        min = 1,
+        max = 1000,
+        help = "Include the first generation step's top-k token IDs and raw logit values in --json output"
+    )]
+    #[serde(default)]
+    pub top_logits: Option<usize>,
+
+    #[job(
         label = "Qwen MTP",
         group = "Speculative decoding",
         argv = "--mtp",
@@ -512,6 +523,7 @@ impl Default for InferSpec {
             video: Vec::new(),
             video_fps: None,
             json: false,
+            top_logits: None,
             mtp: false,
             mtp_model: None,
             mtp_draft_tokens: default_mtp_draft_tokens(),
@@ -566,6 +578,15 @@ impl InferSpec {
         }
         if self.video_fps.is_some() && self.video.is_empty() {
             errs.push(FieldError::new("video_fps", "needs at least one --video"));
+        }
+        if self.top_logits.is_some() && !self.json {
+            errs.push(FieldError::new("top_logits", "needs --json"));
+        }
+        if self.top_logits.is_some() && self.benchmark {
+            errs.push(FieldError::new(
+                "top_logits",
+                "--top-logits cannot be combined with --benchmark",
+            ));
         }
         if self.mtp_model.is_some() && !self.mtp {
             errs.push(FieldError::new("mtp_model", "needs --mtp"));
@@ -841,5 +862,46 @@ mod tests {
             };
             assert!(spec.normalize().is_err(), "{backend} was accepted");
         }
+    }
+
+    #[test]
+    fn top_logits_requires_json_and_rejects_benchmark() {
+        let mut without_json = InferSpec {
+            model: "m".into(),
+            prompt: "hi".into(),
+            top_logits: Some(10),
+            ..Default::default()
+        };
+        let errors = without_json.normalize().unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.field == "top_logits" && e.message.contains("--json")),
+            "{errors:?}"
+        );
+
+        let mut with_bench = InferSpec {
+            model: "m".into(),
+            json: true,
+            benchmark: true,
+            top_logits: Some(10),
+            ..Default::default()
+        };
+        let errors = with_bench.normalize().unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.field == "top_logits" && e.message.contains("--benchmark")),
+            "{errors:?}"
+        );
+
+        let mut valid = InferSpec {
+            model: "m".into(),
+            prompt: "hi".into(),
+            json: true,
+            top_logits: Some(10),
+            ..Default::default()
+        };
+        assert!(valid.normalize().is_ok());
     }
 }

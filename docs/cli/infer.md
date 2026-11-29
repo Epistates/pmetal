@@ -46,7 +46,8 @@ pmetal infer \
 | `--no-preserve-thinking` | `false` | Keep only the current turn's thinking in the prompt, for chat templates with a `preserve_thinking` control |
 | `--chat-template-kwargs` | none | Extra chat template keyword arguments as a JSON object; `--no-thinking`, `--reasoning-effort` and `--no-preserve-thinking` win over the same keys |
 | `--tools` | none | JSON file of tool definitions (OpenAI format) |
-| `--json` | `false` | Print one JSON object on stdout instead of streaming the text: `model`, `text`, `prompt_tokens`, `generated_tokens`, `stopped_by` (`eos`, `length`, `interrupted` or `repetition`: see [Statistics](#statistics)), `seconds`, `time_to_first_token_seconds`, `model_load_seconds`, `decode_tokens_per_second` and `speculative_acceptance` (see [Statistics](#statistics)). The banner and statistics go to stderr |
+| `--json` | `false` | Print one JSON object on stdout instead of streaming the text: `model`, `text`, `prompt_tokens`, `generated_tokens`, `stopped_by` (`eos`, `length`, `interrupted` or `repetition`: see [Statistics](#statistics)), `seconds`, `time_to_first_token_seconds`, `model_load_seconds`, `decode_tokens_per_second` and `speculative_acceptance` (see [Statistics](#statistics)), plus `first_step_logits` when `--top-logits` is set. The banner and statistics go to stderr |
+| `--top-logits` | none | With `--json`, include the first generation step's top-`k` raw `(token_id, token, logit)` entries (1–1000, sorted descending, before penalties or temperature) as `first_step_logits` |
 | `--fp8` | `false` | FP8 weights (about 2x memory reduction) |
 | `--experts-dir` | none | Packed expert directory for SSD-offloaded MoE inference (see [`pmetal pack-experts`](/cli/pack-experts/)) |
 | `--backend` | `auto` | Generation path: `auto` (the GPU, or the ANE with `--ane`), `standard` (the GPU, whatever `--ane` says) or `ane` (Apple Neural Engine) |

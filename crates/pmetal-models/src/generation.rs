@@ -510,6 +510,10 @@ pub struct GenerationOutput {
     /// The native engines and the ANE load inside the call; a model loaded
     /// beforehand, as the shared model is, takes none here.
     pub load_time: Duration,
+    /// Top-`k` `(token_id, logit)` pairs from the first generation step's raw
+    /// logits (before penalties, logit bias, or temperature), populated when
+    /// requested (e.g., `pmetal infer --json --top-logits K`).
+    pub first_step_logits: Option<Vec<(u32, f32)>>,
 }
 
 /// Why a generation ended. Reasons may be added.
@@ -591,6 +595,7 @@ impl GenerationOutput {
             decode_metrics,
             speculative_metrics: None,
             load_time: Duration::ZERO,
+            first_step_logits: None,
         }
     }
 }
@@ -613,6 +618,7 @@ impl GenerationOutput {
 #[cfg(feature = "ane")]
 pub struct HostLogitsSampler {
     sampler: DecodeSampler,
+    captured_first: bool,
 }
 
 #[cfg(feature = "ane")]
@@ -621,6 +627,7 @@ impl HostLogitsSampler {
     pub fn new(config: &GenerationConfig, prompt: &[u32]) -> Self {
         Self {
             sampler: config.sampler(prompt),
+            captured_first: false,
         }
     }
 }
@@ -629,6 +636,10 @@ impl HostLogitsSampler {
 impl pmetal_metal::ane::lm::TokenSampler for HostLogitsSampler {
     fn sample(&mut self, logits: &[f32]) -> pmetal_metal::error::Result<u32> {
         use pmetal_metal::error::MetalError;
+        if !self.captured_first {
+            self.captured_first = true;
+            pmetal_runtime::decode::record_first_step_logits_host(logits);
+        }
         if self.sampler.is_plain_argmax() {
             return pmetal_metal::ane::lm::Greedy.sample(logits);
         }
@@ -1096,6 +1107,7 @@ fn build_cached_generation_output(
         decode_metrics: None,
         speculative_metrics: None,
         load_time: Duration::ZERO,
+        first_step_logits: None,
     }
 }
 
@@ -1168,12 +1180,14 @@ where
         input_ids: input_ids.to_vec(),
         opts,
         sampling: gen_config.clone(),
+        first_step_top_logits: pmetal_runtime::decode::active_first_step_logits_top_k(),
     };
     let mut cancelled = false;
     let crate::ane_worker::AneOutput {
         tokens: generated,
         stats,
         load_time,
+        first_step_logits,
     } = crate::ane_worker::generate(request, |token| {
         cancelled = !on_token(token);
         !cancelled
@@ -1193,6 +1207,7 @@ where
     token_ids.extend(&generated[..generated.len() - usize::from(saw_stop_token)]);
     Ok(GenerationOutput {
         load_time,
+        first_step_logits,
         ..build_cached_generation_output(
             prompt_len,
             token_ids,

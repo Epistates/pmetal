@@ -144,6 +144,11 @@ pub struct InferArgs {
     #[arg(long = "json")]
     pub json: bool,
 
+    /// Include the first generation step's top-k token IDs and raw logit values
+    /// in --json output (requires --json).
+    #[arg(long = "top-logits")]
+    pub top_logits: Option<usize>,
+
     /// Enable bundled Qwen3Next/Qwen3.6 MTP speculative decoding.
     #[arg(long = "mtp")]
     pub mtp: bool,
@@ -288,6 +293,7 @@ impl From<InferArgs> for InferSpec {
             video: a.video,
             video_fps: a.video_fps,
             json: a.json,
+            top_logits: a.top_logits,
             max_tokens: a.max_tokens,
             temperature: a.temperature,
             top_k: a.top_k,

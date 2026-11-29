@@ -902,6 +902,7 @@ fn infer_spec_round_trips_every_field() {
         video: vec!["frames".into()],
         video_fps: Some(2.5),
         json: true,
+        top_logits: Some(10),
         max_tokens: Some(64),
         temperature: Some(0.7),
         top_k: Some(40),

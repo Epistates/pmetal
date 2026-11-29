@@ -365,6 +365,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
         image: ref images,
         video: ref videos,
         json,
+        top_logits,
         max_tokens,
         seed,
         hide_thinking,
@@ -687,93 +688,117 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     // rate is measured over.
     let mut last_token_at: Option<std::time::Instant> = None;
 
-    let output = {
-        // ANE branch: separate engine with its own weight loading and KV cache
-        #[cfg(feature = "ane")]
-        let ane_output: Option<GenerationOutput> = if ane {
-            // --ane is an instruction: a model the ANE cannot run, or a run
-            // that fails, is an error. Falling back to the GPU would answer
-            // slower than asked, hide a broken ANE path, and (after a
-            // failure part-way) print the reply twice.
-            let config_json: serde_json::Value =
-                std::fs::read_to_string(model_path.join("config.json"))
-                    .map_err(|e| anyhow::anyhow!("--ane: can't read config.json: {e}"))
-                    .and_then(|text| {
-                        serde_json::from_str(&text)
-                            .map_err(|e| anyhow::anyhow!("--ane: config.json does not parse: {e}"))
-                    })?;
-            pmetal_models::is_ane_inference_compatible(&config_json).map_err(|reason| {
-                anyhow::anyhow!("--ane: the ANE cannot run this model: {reason}")
-            })?;
-            let get = |key: &str| config_json.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
-            let est_params =
-                12 * get("hidden_size") * get("hidden_size") * get("num_hidden_layers")
-                    + get("hidden_size") * get("vocab_size");
-            if est_params < 2_000_000_000 {
-                tracing::warn!(
-                    "models under ~2B parameters decode faster on the GPU than on the ANE; \
+    let (output, captured_first_logits) = pmetal_runtime::decode::capture_first_step_logits(
+        top_logits.unwrap_or(0),
+        || {
+            // ANE branch: separate engine with its own weight loading and KV cache
+            #[cfg(feature = "ane")]
+            let ane_output: Option<GenerationOutput> = if ane {
+                // --ane is an instruction: a model the ANE cannot run, or a run
+                // that fails, is an error. Falling back to the GPU would answer
+                // slower than asked, hide a broken ANE path, and (after a
+                // failure part-way) print the reply twice.
+                let config_json: serde_json::Value =
+                    std::fs::read_to_string(model_path.join("config.json"))
+                        .map_err(|e| anyhow::anyhow!("--ane: can't read config.json: {e}"))
+                        .and_then(|text| {
+                            serde_json::from_str(&text).map_err(|e| {
+                                anyhow::anyhow!("--ane: config.json does not parse: {e}")
+                            })
+                        })?;
+                pmetal_models::is_ane_inference_compatible(&config_json).map_err(|reason| {
+                    anyhow::anyhow!("--ane: the ANE cannot run this model: {reason}")
+                })?;
+                let get = |key: &str| config_json.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+                let est_params =
+                    12 * get("hidden_size") * get("hidden_size") * get("num_hidden_layers")
+                        + get("hidden_size") * get("vocab_size");
+                if est_params < 2_000_000_000 {
+                    tracing::warn!(
+                        "models under ~2B parameters decode faster on the GPU than on the ANE; \
                      running on the ANE as asked"
-                );
-            }
-            tracing::info!("Generating on the ANE");
-            let tokenizer = &runner.tokenizer;
-            let show_thinking = use_chat && !hide_thinking && !no_thinking;
-            let mut formatter =
-                pmetal_data::stream_format::StreamFormatter::new(tokenizer, show_thinking);
-            formatter.prime(&input_ids);
-            let ane_weight_format = match ane_weights.as_str() {
-                "fp16" => pmetal_metal::ane::extend::WeightFormat::Fp16,
-                "int8" => pmetal_metal::ane::extend::WeightFormat::Int8,
-                "lut6" => pmetal_metal::ane::extend::WeightFormat::Lut6,
-                "lut4" => pmetal_metal::ane::extend::WeightFormat::Lut4,
-                other => anyhow::bail!(
-                    "--ane-weights: unknown format '{other}'; expected fp16, int8, lut6, or lut4"
-                ),
+                    );
+                }
+                tracing::info!("Generating on the ANE");
+                let tokenizer = &runner.tokenizer;
+                let show_thinking = use_chat && !hide_thinking && !no_thinking;
+                let mut formatter =
+                    pmetal_data::stream_format::StreamFormatter::new(tokenizer, show_thinking);
+                formatter.prime(&input_ids);
+                let ane_weight_format = match ane_weights.as_str() {
+                    "fp16" => pmetal_metal::ane::extend::WeightFormat::Fp16,
+                    "int8" => pmetal_metal::ane::extend::WeightFormat::Int8,
+                    "lut6" => pmetal_metal::ane::extend::WeightFormat::Lut6,
+                    "lut4" => pmetal_metal::ane::extend::WeightFormat::Lut4,
+                    other => anyhow::bail!(
+                        "--ane-weights: unknown format '{other}'; expected fp16, int8, lut6, or lut4"
+                    ),
+                };
+                let output = pmetal_models::generate_cached_ane_streaming_with_weights(
+                    &model_path,
+                    draft_path.as_deref().filter(|_| dflash_draft),
+                    &input_ids,
+                    &gen_config,
+                    ane_max_seq_len,
+                    ane_weight_format,
+                    |token_id| {
+                        let now = std::time::Instant::now();
+                        first_token_at.get_or_insert(now);
+                        if gen_config.stop_tokens.contains(&token_id) {
+                            return true;
+                        }
+                        last_token_at = Some(now);
+                        let delta = formatter.push_token(tokenizer, token_id);
+                        emit(&delta);
+                        !interrupted.load(std::sync::atomic::Ordering::Relaxed)
+                    },
+                )
+                .map_err(|e| anyhow::anyhow!("ANE inference failed: {e}"))?;
+                Some(output)
+            } else {
+                None
             };
-            let output = pmetal_models::generate_cached_ane_streaming_with_weights(
-                &model_path,
-                draft_path.as_deref().filter(|_| dflash_draft),
-                &input_ids,
-                &gen_config,
-                ane_max_seq_len,
-                ane_weight_format,
-                |token_id| {
+            #[cfg(not(feature = "ane"))]
+            let ane_output: Option<GenerationOutput> = None;
+
+            if let Some(output) = ane_output {
+                Ok::<GenerationOutput, anyhow::Error>(output)
+            } else {
+                let tokenizer = &runner.tokenizer;
+                let show_thinking = use_chat && !hide_thinking && !no_thinking;
+                let mut formatter =
+                    pmetal_data::stream_format::StreamFormatter::new(tokenizer, show_thinking);
+                formatter.prime(&input_ids);
+                Ok(runner.state.generate_streaming(|token_id| {
                     let now = std::time::Instant::now();
                     first_token_at.get_or_insert(now);
-                    if gen_config.stop_tokens.contains(&token_id) {
-                        return true;
-                    }
                     last_token_at = Some(now);
                     let delta = formatter.push_token(tokenizer, token_id);
                     emit(&delta);
                     !interrupted.load(std::sync::atomic::Ordering::Relaxed)
-                },
-            )
-            .map_err(|e| anyhow::anyhow!("ANE inference failed: {e}"))?;
-            Some(output)
-        } else {
-            None
-        };
-        #[cfg(not(feature = "ane"))]
-        let ane_output: Option<GenerationOutput> = None;
-
-        if let Some(output) = ane_output {
-            output
-        } else {
-            let tokenizer = &runner.tokenizer;
-            let show_thinking = use_chat && !hide_thinking && !no_thinking;
-            let mut formatter =
-                pmetal_data::stream_format::StreamFormatter::new(tokenizer, show_thinking);
-            formatter.prime(&input_ids);
-            runner.state.generate_streaming(|token_id| {
-                let now = std::time::Instant::now();
-                first_token_at.get_or_insert(now);
-                last_token_at = Some(now);
-                let delta = formatter.push_token(tokenizer, token_id);
-                emit(&delta);
-                !interrupted.load(std::sync::atomic::Ordering::Relaxed)
-            })?
-        }
+                })?)
+            }
+        },
+    );
+    let mut output = output?;
+    let first_step_logits: Option<Vec<FirstStepLogit>> = if top_logits.is_some() {
+        let pairs = output
+            .first_step_logits
+            .take()
+            .or(captured_first_logits)
+            .unwrap_or_default();
+        Some(
+            pairs
+                .into_iter()
+                .map(|(token_id, logit)| FirstStepLogit {
+                    token_id,
+                    token: runner.tokenizer.decode(&[token_id]).unwrap_or_default(),
+                    logit,
+                })
+                .collect(),
+        )
+    } else {
+        None
     };
     let times = RunTimes::measure(
         runner.load_time(),
@@ -853,6 +878,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
                 .speculative_metrics
                 .as_ref()
                 .map(|m| f64::from(m.acceptance_rate())),
+            first_step_logits: first_step_logits.as_deref(),
         });
         println!("{}", serde_json::to_string_pretty(&report)?);
     }
@@ -948,6 +974,14 @@ fn decode_line(
     Some(line)
 }
 
+/// One entry in `--json --top-logits`'s `first_step_logits` array.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+struct FirstStepLogit {
+    token_id: u32,
+    token: String,
+    logit: f32,
+}
+
 /// What a finished generation reports in `--json`.
 struct InferenceFacts<'a> {
     model: &'a str,
@@ -959,13 +993,14 @@ struct InferenceFacts<'a> {
     times: &'a RunTimes,
     decode_tokens_per_second: Option<f64>,
     speculative_acceptance: Option<f64>,
+    first_step_logits: Option<&'a [FirstStepLogit]>,
 }
 
 /// The `--json` object: `seconds` is the time from the first token to the
 /// last, `time_to_first_token_seconds` the time to the first token and
 /// `model_load_seconds` the model's load, which neither includes.
 fn inference_report(facts: &InferenceFacts<'_>) -> serde_json::Value {
-    serde_json::json!({
+    let mut report = serde_json::json!({
         "model": facts.model,
         "text": facts.text,
         "prompt_tokens": facts.prompt_tokens,
@@ -976,7 +1011,11 @@ fn inference_report(facts: &InferenceFacts<'_>) -> serde_json::Value {
         "model_load_seconds": facts.times.model_load.as_secs_f64(),
         "decode_tokens_per_second": facts.decode_tokens_per_second,
         "speculative_acceptance": facts.speculative_acceptance,
-    })
+    });
+    if let Some(logits) = facts.first_step_logits {
+        report["first_step_logits"] = serde_json::json!(logits);
+    }
+    report
 }
 
 // NOTE: run_inference_with_lora has been removed — LoRA loading is now handled
@@ -1006,6 +1045,7 @@ mod tests {
             times: &times,
             decode_tokens_per_second: Some(42.0),
             speculative_acceptance: None,
+            first_step_logits: None,
         };
         let report = inference_report(&facts);
         assert_eq!(report["text"], "hello");
@@ -1014,6 +1054,27 @@ mod tests {
         assert_eq!(report["time_to_first_token_seconds"], 1.0);
         assert_eq!(report["model_load_seconds"], 20.25);
         assert!(report["speculative_acceptance"].is_null());
+        assert!(report.get("first_step_logits").is_none());
+
+        let top = [
+            FirstStepLogit {
+                token_id: 791,
+                token: "The".to_string(),
+                logit: 14.25,
+            },
+            FirstStepLogit {
+                token_id: 42,
+                token: "A".to_string(),
+                logit: 12.5,
+            },
+        ];
+        facts.first_step_logits = Some(&top);
+        let with_logits = inference_report(&facts);
+        assert_eq!(with_logits["first_step_logits"][0]["token_id"], 791);
+        assert_eq!(with_logits["first_step_logits"][0]["token"], "The");
+        assert_eq!(with_logits["first_step_logits"][0]["logit"], 14.25);
+        assert_eq!(with_logits["first_step_logits"][1]["token_id"], 42);
+        facts.first_step_logits = None;
         for (reason, name) in [
             (StopReason::Length, "length"),
             (StopReason::Interrupted, "interrupted"),

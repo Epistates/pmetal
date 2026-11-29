@@ -298,6 +298,7 @@ impl Emitter<'_> {
             decode_metrics: None,
             speculative_metrics: metrics,
             load_time: std::time::Duration::ZERO,
+            first_step_logits: None,
         }
     }
 }

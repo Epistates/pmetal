@@ -63,6 +63,9 @@ pub(crate) struct AneRequest {
     /// How each token is sampled: a [`HostLogitsSampler`] built from it on
     /// the ANE thread, where its GPU arrays stay.
     pub sampling: GenerationConfig,
+    /// When `Some(k)`, capture the top-`k` raw `(token_id, logit)` pairs of
+    /// the first generation step.
+    pub first_step_top_logits: Option<usize>,
 }
 
 /// What one request on the ANE produced.
@@ -73,6 +76,8 @@ pub(crate) struct AneOutput {
     /// Time spent loading the model for the request: compiling it for the
     /// ANE, and its drafter; next to nothing when it was loaded already.
     pub load_time: Duration,
+    /// Captured first-step top-k raw logits, if requested.
+    pub first_step_logits: Option<Vec<(u32, f32)>>,
 }
 
 enum Event {
@@ -159,17 +164,24 @@ fn run(
         None => &mut lookup,
     };
     let mut sampler = HostLogitsSampler::new(&request.sampling, &request.input_ids);
-    let (tokens, stats) = engine.lm.generate(
-        &request.input_ids,
-        &request.opts,
-        &mut sampler,
-        drafter,
-        on_token,
-    )?;
+    let (generated, first_step_logits) = pmetal_runtime::decode::capture_first_step_logits(
+        request.first_step_top_logits.unwrap_or(0),
+        || {
+            engine.lm.generate(
+                &request.input_ids,
+                &request.opts,
+                &mut sampler,
+                drafter,
+                on_token,
+            )
+        },
+    );
+    let (tokens, stats) = generated?;
     Ok(AneOutput {
         tokens,
         stats,
         load_time,
+        first_step_logits,
     })
 }
 

@@ -413,6 +413,7 @@ class InferOptions(TypedDict, total=False):
     video: list[str]
     video_fps: float | None
     json: bool
+    top_logits: int | None
     mtp: bool
     mtp_model: str | None
     mtp_draft_tokens: int
@@ -507,6 +508,8 @@ class InferSpec(_Spec):
     """Video FPS. Frame rate the video frames were extracted at (24 when not given). Flag: ``--video-fps``. From 0.001 to 1000. Default: ``None``."""
     json: bool
     """JSON Output. Print one JSON object (the text, token counts, timing, why it stopped) on stdout instead of streaming the text; the banner and statistics go to stderr. Flag: ``--json``. Default: ``False``."""
+    top_logits: int | None
+    """First-Step Top Logits. Include the first generation step's top-k token IDs and raw logit values in --json output. Flag: ``--top-logits``. From 1 to 1000. Default: ``None``."""
     mtp: bool
     """Qwen MTP. Bundled Qwen3Next/Qwen3.6 multi-token-prediction speculative decoding. Flag: ``--mtp``. Default: ``False``."""
     mtp_model: str | None
@@ -3019,6 +3022,7 @@ class InferCallOptions(TypedDict, total=False):
     chat_template_kwargs: str | None
     mode: Literal['auto', 'thinking-general', 'thinking-coding', 'instruct-general', 'instruct-reasoning']
     draft_model: str | None
+    top_logits: int | None
     mtp: bool
     mtp_model: str | None
     mtp_draft_tokens: int

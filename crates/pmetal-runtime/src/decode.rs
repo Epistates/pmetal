@@ -132,6 +132,154 @@ pub fn greedy_token(logits: &InlineArray) -> u32 {
     logits.argmax(-1).item::<u32>()
 }
 
+/// Top-`k` `(token_id, logit)` pairs from `[1, vocab]` or `[vocab]` logits,
+/// sorted descending by logit value (ties broken by ascending token id).
+///
+/// Upcasts to float32 before gathering on the device so only `k` pairs cross
+/// back to the host. Returns an empty vec when `k == 0` or the vocabulary is
+/// empty.
+pub fn top_k_logits(logits: &InlineArray, k: usize) -> Vec<(u32, f32)> {
+    let vocab = logits.shape().last().copied().unwrap_or(0).max(0) as usize;
+    let k = k.min(vocab);
+    if k == 0 {
+        return Vec::new();
+    }
+    let row = logits.reshape(&[1, vocab as i32]);
+    let f32_dtype = crate::compat::Dtype::Float32.as_i32();
+    let row_f32 = if row.dtype_raw() == f32_dtype {
+        row
+    } else {
+        row.as_dtype(f32_dtype)
+    };
+    let kth = (vocab - k) as i32;
+    let ids = row_f32
+        .argpartition(kth, -1)
+        .slice(&[0, kth], &[1, vocab as i32]);
+    let values = row_f32.take_along_axis(&ids, -1);
+    ids.eval();
+    values.eval();
+    let mut pairs: Vec<(u32, f32)> = ids
+        .as_slice::<u32>()
+        .iter()
+        .copied()
+        .zip(values.as_slice::<f32>().iter().copied())
+        .collect();
+    pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    pairs
+}
+
+/// Top-`k` `(token_id, logit)` pairs from host-resident float32 logits,
+/// sorted descending by logit value (ties broken by ascending token id).
+pub fn top_k_logits_host(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
+    let k = k.min(logits.len());
+    if k == 0 {
+        return Vec::new();
+    }
+    let cmp = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    let mut pairs: Vec<(u32, f32)> = logits
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (i as u32, v))
+        .collect();
+    if k < pairs.len() {
+        pairs.select_nth_unstable_by(k, cmp);
+        pairs.truncate(k);
+    }
+    pairs.sort_by(cmp);
+    pairs
+}
+
+struct FirstStepLogitsCapture {
+    top_k: usize,
+    captured: Option<Vec<(u32, f32)>>,
+}
+
+thread_local! {
+    static FIRST_STEP_LOGITS: std::cell::RefCell<Option<FirstStepLogitsCapture>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` while capturing the top-`top_k` raw `(token_id, logit)` pairs from
+/// the first generation step sampled on this thread (before penalties,
+/// logit bias, or temperature).
+///
+/// When `top_k == 0`, runs `f` with no capture overhead and returns `None`.
+pub fn capture_first_step_logits<R>(
+    top_k: usize,
+    f: impl FnOnce() -> R,
+) -> (R, Option<Vec<(u32, f32)>>) {
+    if top_k == 0 {
+        return (f(), None);
+    }
+    struct Guard(Option<FirstStepLogitsCapture>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FIRST_STEP_LOGITS.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let prev = FIRST_STEP_LOGITS.with(|slot| {
+        slot.borrow_mut().replace(FirstStepLogitsCapture {
+            top_k,
+            captured: None,
+        })
+    });
+    let mut guard = Guard(prev);
+    let result = f();
+    let captured = FIRST_STEP_LOGITS.with(|slot| {
+        let prev = guard.0.take();
+        let current = std::mem::replace(&mut *slot.borrow_mut(), prev);
+        current.and_then(|c| c.captured)
+    });
+    std::mem::forget(guard);
+    (result, captured)
+}
+
+/// If a [`capture_first_step_logits`] scope is active on this thread, return
+/// its requested `top_k` so worker-thread engines (such as ANE) can mirror it.
+pub fn active_first_step_logits_top_k() -> Option<usize> {
+    FIRST_STEP_LOGITS.with(|slot| slot.borrow().as_ref().map(|c| c.top_k))
+}
+
+/// Record host-resident first-step logits into an active
+/// [`capture_first_step_logits`] scope, if one is active and not yet filled.
+pub fn record_first_step_logits_host(logits: &[f32]) {
+    let top_k = FIRST_STEP_LOGITS.with(|slot| {
+        let borrow = slot.borrow();
+        let cap = borrow.as_ref()?;
+        cap.captured.is_none().then_some(cap.top_k)
+    });
+    if let Some(k) = top_k {
+        let pairs = top_k_logits_host(logits, k);
+        FIRST_STEP_LOGITS.with(|slot| {
+            if let Some(cap) = slot.borrow_mut().as_mut()
+                && cap.captured.is_none()
+            {
+                cap.captured = Some(pairs);
+            }
+        });
+    }
+}
+
+fn maybe_capture_first_step_logits(logits_2d: &InlineArray) {
+    let top_k = FIRST_STEP_LOGITS.with(|slot| {
+        let borrow = slot.borrow();
+        let cap = borrow.as_ref()?;
+        cap.captured.is_none().then_some(cap.top_k)
+    });
+    if let Some(k) = top_k {
+        let pairs = top_k_logits(logits_2d, k);
+        FIRST_STEP_LOGITS.with(|slot| {
+            if let Some(cap) = slot.borrow_mut().as_mut()
+                && cap.captured.is_none()
+            {
+                cap.captured = Some(pairs);
+            }
+        });
+    }
+}
+
 /// Create an f32 scalar cast to a specific MLX dtype.
 ///
 /// Any scalar introduced into a decode graph must match the surrounding tensor
@@ -590,6 +738,9 @@ impl DecodeSampler {
     pub fn sample(&mut self, logits_2d: &InlineArray) -> InlineArray {
         let draw = self.draws;
         self.draws += 1;
+        if draw == 0 {
+            maybe_capture_first_step_logits(logits_2d);
+        }
         let token = if self.penalties.is_none() && self.processors.is_empty() {
             sample_token(logits_2d, &self.params, draw)
         } else {
@@ -632,6 +783,10 @@ impl DecodeSampler {
         }
         let first = self.draws;
         self.draws += rows as u64;
+        if first == 0 && rows > 0 {
+            let row0 = logits.slice(&[0, 0], &[1, logits.dim(1)]);
+            maybe_capture_first_step_logits(&row0);
+        }
         let mut constrained = logits.clone();
         for processor in &mut self.processors {
             constrained = processor.process(&constrained);
@@ -2300,5 +2455,48 @@ mod tests {
         }
         let row = InlineArray::from_f32_slice(&logits, &[1, 4]);
         assert_eq!(greedy.sample(&row).item_u32(), 1);
+    }
+
+    #[test]
+    fn top_k_logits_matches_host_and_breaks_ties_by_token_id() {
+        let raw = [1.5f32, 4.0, -2.0, 4.0, 3.25, 0.0];
+        let arr = InlineArray::from_f32_slice(&raw, &[1, raw.len() as i32]);
+        let device = top_k_logits(&arr, 4);
+        let host = top_k_logits_host(&raw, 4);
+        assert_eq!(device, vec![(1, 4.0), (3, 4.0), (4, 3.25), (0, 1.5)]);
+        assert_eq!(host, device);
+        // k larger than vocab is clamped cleanly.
+        assert_eq!(top_k_logits(&arr, 99).len(), raw.len());
+        assert_eq!(top_k_logits_host(&raw, 99).len(), raw.len());
+        assert!(top_k_logits(&arr, 0).is_empty());
+        assert!(top_k_logits_host(&raw, 0).is_empty());
+        crate::check_unobserved_error().expect("no bridge op failed");
+    }
+
+    #[test]
+    fn capture_first_step_logits_captures_raw_step_zero_before_penalties() {
+        let step0 = [10.0f32, 2.0, 5.0, -1.0];
+        let step1 = [0.0f32, 20.0, 1.0, 3.0];
+        // Token 0 is in prompt with a strong repetition penalty so greedy picks
+        // token 2, while the captured first-step logits must still report the
+        // raw unpenalized values from step 0 (not step 1).
+        let params = SamplingParams {
+            repetition_penalty: 5.0,
+            ..SamplingParams::new(0.0)
+        };
+        let (tokens, captured) = capture_first_step_logits(3, || {
+            let mut sampler = DecodeSampler::new(params, &[0]);
+            let t0 = sampler
+                .sample(&InlineArray::from_f32_slice(&step0, &[1, 4]))
+                .item_u32();
+            let t1 = sampler
+                .sample(&InlineArray::from_f32_slice(&step1, &[1, 4]))
+                .item_u32();
+            (t0, t1)
+        });
+        assert_eq!(tokens, (2, 1));
+        assert_eq!(captured, Some(vec![(0, 10.0), (2, 5.0), (1, 2.0)]));
+        assert!(active_first_step_logits_top_k().is_none());
+        crate::check_unobserved_error().expect("no bridge op failed");
     }
 }

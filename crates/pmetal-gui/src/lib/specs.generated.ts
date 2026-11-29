@@ -89,6 +89,7 @@ export interface InferSpec {
   temperature?: number | null;
   tools?: string | null;
   top_k?: number | null;
+  top_logits?: number | null;
   top_p?: number | null;
   video?: string[];
   video_fps?: number | null;
