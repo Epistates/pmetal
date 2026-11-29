@@ -326,16 +326,18 @@ def test_a_stop_reaches_the_processes_the_job_started(fake_cli, tmp_path):
 
 def test_ctrl_c_while_waiting_stops_the_job_and_raises(fake_cli):
     cli = fake_cli(SLOW)
-    timer = threading.Timer(0.5, lambda: os.kill(os.getpid(), signal.SIGINT))
+    job = pmetal.start(SPEC, cli=cli, stop_grace=2.0)
+    # Wait until the child has started and installed its SIGTERM handler.
+    next(iter(job))
+    timer = threading.Timer(0.2, lambda: os.kill(os.getpid(), signal.SIGINT))
     started = time.perf_counter()
-    job = pmetal.start(SPEC, cli=cli)
     timer.start()
     try:
         with pytest.raises(KeyboardInterrupt):
             job.wait()
     finally:
         timer.cancel()
-    assert job.status == "stopped" and time.perf_counter() - started < 30
+    assert job.status == "stopped" and time.perf_counter() - started < 15
 
 
 def test_credentials_are_hidden_in_the_output_and_the_command(fake_cli):
