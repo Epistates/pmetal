@@ -478,9 +478,26 @@ mod tests {
         cache
             .load_metal4_library(ctx.device(), crate::context::METAL4_LIBRARY_BYTES)
             .expect("Metal 4 metallib should load on macOS 26.2+");
-        let pipeline = cache
-            .get_or_create_metal4_pipeline(ctx.device(), "dw_gemm_accum_metal4", &HashMap::new())
-            .expect("dw_gemm_accum_metal4 pipeline should compile");
+        let pipeline = match cache.get_or_create_metal4_pipeline(
+            ctx.device(),
+            "dw_gemm_accum_metal4",
+            &HashMap::new(),
+        ) {
+            Ok(p) => p,
+            Err(e) if !ctx.supports_mpp() => {
+                // Virtualized / non-NAX Metal drivers (such as GitHub Actions
+                // macOS runners) may reject `mpp::tensor_ops::matmul2d`
+                // cooperative_tensor lowering; `DwGemm::new` already guards
+                // Metal 4 selection behind `ctx.supports_mpp()` and falls back
+                // to the Metal 3 kernel.
+                eprintln!(
+                    "Skipping dw_gemm_accum_metal4 on non-MPP device ({}): {e}",
+                    ctx.properties().name
+                );
+                return;
+            }
+            Err(e) => panic!("dw_gemm_accum_metal4 pipeline should compile on MPP device: {e}"),
+        };
 
         // Verify execution on both aligned and non-aligned shapes with alpha/beta.
         for &(m, n, k, alpha, beta) in &[

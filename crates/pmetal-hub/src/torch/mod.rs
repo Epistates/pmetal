@@ -122,7 +122,7 @@ impl TorchArchive {
                 return Err(bad(path, "the checkpoint is big-endian"));
             }
         }
-        let root = pickle::load(pickle_bytes).map_err(|e| bad(path, e))?;
+        let doc = pickle::load(pickle_bytes).map_err(|e| bad(path, e))?;
 
         let mut entries = Vec::new();
         // Bound total tensor bytes per group relative to archive size to stop
@@ -132,8 +132,8 @@ impl TorchArchive {
         let max_group_bytes = (map.len() as u64).saturating_mul(4).max(64 * 1024 * 1024);
         let mut collect = |group: Option<&str>, dict: &Obj| -> Result<()> {
             let mut group_bytes = 0u64;
-            for (name, value) in dict.dict_items().unwrap_or_default() {
-                let (Some(name), Obj::Tensor(t)) = (name.as_str(), &value) else {
+            for (name, value) in doc.dict_items(dict).unwrap_or_default() {
+                let (Some(name), Obj::Tensor(t)) = (name.as_str(), value) else {
                     // Non-tensor entries (`_metadata`, step counters) are not weights.
                     continue;
                 };
@@ -204,10 +204,10 @@ impl TorchArchive {
 
         // Tensors at the top level, and in each nested dict (a trainer's
         // checkpoint wraps `{"generator": {...}, "mpd": {...}}`).
-        collect(None, &root)?;
-        for (key, value) in root.dict_items().unwrap_or_default() {
-            if let (Some(key), Obj::Dict(_)) = (key.as_str(), &value) {
-                collect(Some(key), &value)?;
+        collect(None, doc.root())?;
+        for (key, value) in doc.dict_items(doc.root()).unwrap_or_default() {
+            if let (Some(key), Obj::Dict(_)) = (key.as_str(), value) {
+                collect(Some(key), value)?;
             }
         }
         if entries.is_empty() {

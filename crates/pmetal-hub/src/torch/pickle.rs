@@ -8,9 +8,12 @@
 //! path from file bytes to calling anything.
 
 use pmetal_core::{PMetalError, Result};
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+
+/// Maximum total elements stored across all tuples, lists, and dicts in one
+/// pickle document, bounding memory against hostile `DUP`/`MEMO` amplification.
+const MAX_CONTAINER_ITEMS: usize = 8_000_000;
 
 /// Element type of a tensor storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,15 +115,120 @@ pub(crate) struct TensorRef {
     pub(crate) stride: Vec<usize>,
 }
 
+/// A loaded pickle object graph backed by flat arenas.
+///
+/// Storing tuples, lists, and dicts by arena index instead of `Rc<RefCell<_>>`
+/// makes reference-cycle leaks (e.g. `EMPTY_DICT` + `DUP` + `SETITEM`), stack
+/// overflow on `Drop`, and `RefCell` borrow conflicts impossible by construction.
+#[derive(Debug)]
+pub(crate) struct PickleDoc {
+    root: Obj,
+    #[allow(dead_code)] // Retained so arena indices stay valid while the doc lives.
+    tuples: Vec<Vec<Obj>>,
+    #[allow(dead_code)] // Retained so arena indices stay valid while the doc lives.
+    lists: Vec<Vec<Obj>>,
+    dicts: Vec<Vec<(Obj, Obj)>>,
+}
+
+impl PickleDoc {
+    /// The root value popped by `STOP`.
+    pub(crate) fn root(&self) -> &Obj {
+        &self.root
+    }
+
+    /// The `(key, value)` pairs, if `obj` is a dict.
+    pub(crate) fn dict_items(&self, obj: &Obj) -> Option<&[(Obj, Obj)]> {
+        match obj {
+            Obj::Dict(id) => self.dicts.get(*id).map(Vec::as_slice),
+            _ => None,
+        }
+    }
+}
+
+/// Arena storing container bodies during unpickling.
+#[derive(Default)]
+struct Arena {
+    tuples: Vec<Vec<Obj>>,
+    lists: Vec<Vec<Obj>>,
+    dicts: Vec<Vec<(Obj, Obj)>>,
+    total_items: usize,
+}
+
+impl Arena {
+    fn reserve_items(&mut self, count: usize) -> Result<()> {
+        self.total_items = self
+            .total_items
+            .checked_add(count)
+            .filter(|&n| n <= MAX_CONTAINER_ITEMS)
+            .ok_or_else(|| bad("pickle container item limit exceeded"))?;
+        Ok(())
+    }
+
+    fn new_tuple(&mut self, items: Vec<Obj>) -> Result<Obj> {
+        self.reserve_items(items.len())?;
+        let id = self.tuples.len();
+        self.tuples.push(items);
+        Ok(Obj::Tuple(id))
+    }
+
+    fn new_list(&mut self, items: Vec<Obj>) -> Result<Obj> {
+        self.reserve_items(items.len())?;
+        let id = self.lists.len();
+        self.lists.push(items);
+        Ok(Obj::List(id))
+    }
+
+    fn new_dict(&mut self, pairs: Vec<(Obj, Obj)>) -> Result<Obj> {
+        self.reserve_items(pairs.len().saturating_mul(2))?;
+        let id = self.dicts.len();
+        self.dicts.push(pairs);
+        Ok(Obj::Dict(id))
+    }
+
+    fn tuple_slice(&self, obj: &Obj) -> Option<&[Obj]> {
+        match obj {
+            Obj::Tuple(id) => self.tuples.get(*id).map(Vec::as_slice),
+            _ => None,
+        }
+    }
+
+    fn dict_set(&mut self, dict: &Obj, items: Vec<Obj>) -> Result<()> {
+        let Obj::Dict(id) = *dict else {
+            return Err(bad("SETITEM(S) on a non-dict"));
+        };
+        if items.len() % 2 != 0 {
+            return Err(bad(
+                "SETITEMS/DICT expects an even number of key/value items",
+            ));
+        }
+        self.reserve_items(items.len())?;
+        let d = &mut self.dicts[id];
+        let mut iter = items.into_iter();
+        while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
+            d.push((k, v));
+        }
+        Ok(())
+    }
+
+    fn list_append(&mut self, list: &Obj, items: Vec<Obj>) -> Result<()> {
+        let Obj::List(id) = *list else {
+            return Err(bad("APPEND(S) on a non-list"));
+        };
+        self.reserve_items(items.len())?;
+        self.lists[id].extend(items);
+        Ok(())
+    }
+}
+
 /// A value on the unpickler's stack.
 #[derive(Debug, Clone)]
 pub(crate) enum Obj {
     None,
     Int(i64),
     Str(Rc<str>),
-    Tuple(Rc<Vec<Obj>>),
-    List(Rc<RefCell<Vec<Obj>>>),
-    Dict(Rc<RefCell<Vec<(Obj, Obj)>>>),
+    Tuple(usize),
+    List(usize),
+    Dict(usize),
     Global(Rc<str>, Rc<str>),
     Storage(StorageRef),
     Tensor(TensorRef),
@@ -129,52 +237,11 @@ pub(crate) enum Obj {
     Mark,
 }
 
-impl Drop for Obj {
-    fn drop(&mut self) {
-        // Iteratively drain deeply nested containers so a hostile pickle with
-        // thousands of nested TUPLE1/LIST/DICT layers cannot overflow the stack.
-        let mut work = Vec::new();
-        let drain_into = |obj: &mut Obj, work: &mut Vec<Obj>| match obj {
-            Obj::Tuple(rc) => {
-                if let Some(items) = Rc::get_mut(rc) {
-                    work.append(items);
-                }
-            }
-            Obj::List(rc) => {
-                if let Some(cell) = Rc::get_mut(rc) {
-                    work.append(cell.get_mut());
-                }
-            }
-            Obj::Dict(rc) => {
-                if let Some(cell) = Rc::get_mut(rc) {
-                    for (k, v) in cell.get_mut().drain(..) {
-                        work.push(k);
-                        work.push(v);
-                    }
-                }
-            }
-            _ => {}
-        };
-        drain_into(self, &mut work);
-        while let Some(mut item) = work.pop() {
-            drain_into(&mut item, &mut work);
-        }
-    }
-}
-
 impl Obj {
     /// The string, if this is one.
     pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Obj::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    /// The `(key, value)` pairs, if this is a dict.
-    pub(crate) fn dict_items(&self) -> Option<Vec<(Obj, Obj)>> {
-        match self {
-            Obj::Dict(d) => Some(d.borrow().clone()),
             _ => None,
         }
     }
@@ -241,8 +308,9 @@ impl<'a> Reader<'a> {
 }
 
 /// Unpickle `data` into an object tree (tensors stay references).
-pub(crate) fn load(data: &[u8]) -> Result<Obj> {
+pub(crate) fn load(data: &[u8]) -> Result<PickleDoc> {
     let mut r = Reader { data, pos: 0 };
+    let mut arena = Arena::default();
     let mut stack: Vec<Obj> = Vec::new();
     let mut memo: HashMap<u32, Obj> = HashMap::new();
     let mut next_memo = 0u32;
@@ -259,31 +327,6 @@ pub(crate) fn load(data: &[u8]) -> Result<Obj> {
         stack.pop();
         Ok(items)
     }
-    fn tuple(items: Vec<Obj>) -> Obj {
-        Obj::Tuple(Rc::new(items))
-    }
-    fn dict_set(dict: &Obj, items: Vec<Obj>) -> Result<()> {
-        let Obj::Dict(d) = dict else {
-            return Err(bad("SETITEM(S) on a non-dict"));
-        };
-        if items.len() % 2 != 0 {
-            return Err(bad(
-                "SETITEMS/DICT expects an even number of key/value items",
-            ));
-        }
-        let mut d = d.borrow_mut();
-        for kv in items.as_chunks::<2>().0 {
-            d.push((kv[0].clone(), kv[1].clone()));
-        }
-        Ok(())
-    }
-    fn list_append(list: &Obj, items: Vec<Obj>) -> Result<()> {
-        let Obj::List(l) = list else {
-            return Err(bad("APPEND(S) on a non-list"));
-        };
-        l.borrow_mut().extend(items);
-        Ok(())
-    }
 
     loop {
         let op = r.u8()?;
@@ -294,7 +337,15 @@ pub(crate) fn load(data: &[u8]) -> Result<Obj> {
             0x95 => {
                 r.u64()?; // FRAME
             }
-            b'.' => return pop(&mut stack),
+            b'.' => {
+                let root = pop(&mut stack)?;
+                return Ok(PickleDoc {
+                    root,
+                    tuples: arena.tuples,
+                    lists: arena.lists,
+                    dicts: arena.dicts,
+                });
+            }
             b'(' => stack.push(Obj::Mark),
             b'N' => stack.push(Obj::None),
             // Booleans and floats only appear in optimizer state, which is not read.
@@ -351,58 +402,72 @@ pub(crate) fn load(data: &[u8]) -> Result<Obj> {
                 r.take(n)?;
                 stack.push(Obj::Opaque);
             }
-            b')' => stack.push(tuple(Vec::new())),
+            b')' => {
+                let t = arena.new_tuple(Vec::new())?;
+                stack.push(t);
+            }
             0x85 => {
                 let a = pop(&mut stack)?;
-                stack.push(tuple(vec![a]));
+                let t = arena.new_tuple(vec![a])?;
+                stack.push(t);
             }
             0x86 => {
                 let b = pop(&mut stack)?;
                 let a = pop(&mut stack)?;
-                stack.push(tuple(vec![a, b]));
+                let t = arena.new_tuple(vec![a, b])?;
+                stack.push(t);
             }
             0x87 => {
                 let c = pop(&mut stack)?;
                 let b = pop(&mut stack)?;
                 let a = pop(&mut stack)?;
-                stack.push(tuple(vec![a, b, c]));
+                let t = arena.new_tuple(vec![a, b, c])?;
+                stack.push(t);
             }
             b't' => {
                 let items = pop_mark(&mut stack)?;
-                stack.push(tuple(items));
+                let t = arena.new_tuple(items)?;
+                stack.push(t);
             }
-            b']' => stack.push(Obj::List(Rc::new(RefCell::new(Vec::new())))),
+            b']' => {
+                let l = arena.new_list(Vec::new())?;
+                stack.push(l);
+            }
             b'l' => {
                 let items = pop_mark(&mut stack)?;
-                stack.push(Obj::List(Rc::new(RefCell::new(items))));
+                let l = arena.new_list(items)?;
+                stack.push(l);
             }
             b'a' => {
                 let item = pop(&mut stack)?;
                 let list = stack.last().ok_or_else(|| bad("stack underflow"))?;
-                list_append(list, vec![item])?;
+                arena.list_append(list, vec![item])?;
             }
             b'e' => {
                 let items = pop_mark(&mut stack)?;
                 let list = stack.last().ok_or_else(|| bad("stack underflow"))?;
-                list_append(list, items)?;
+                arena.list_append(list, items)?;
             }
-            b'}' => stack.push(Obj::Dict(Rc::new(RefCell::new(Vec::new())))),
+            b'}' => {
+                let d = arena.new_dict(Vec::new())?;
+                stack.push(d);
+            }
             b'd' => {
                 let items = pop_mark(&mut stack)?;
-                let dict = Obj::Dict(Rc::new(RefCell::new(Vec::new())));
-                dict_set(&dict, items)?;
+                let dict = arena.new_dict(Vec::new())?;
+                arena.dict_set(&dict, items)?;
                 stack.push(dict);
             }
             b's' => {
                 let v = pop(&mut stack)?;
                 let k = pop(&mut stack)?;
                 let dict = stack.last().ok_or_else(|| bad("stack underflow"))?;
-                dict_set(dict, vec![k, v])?;
+                arena.dict_set(dict, vec![k, v])?;
             }
             b'u' => {
                 let items = pop_mark(&mut stack)?;
                 let dict = stack.last().ok_or_else(|| bad("stack underflow"))?;
-                dict_set(dict, items)?;
+                arena.dict_set(dict, items)?;
             }
             b'q' => {
                 let k = u32::from(r.u8()?);
@@ -442,12 +507,12 @@ pub(crate) fn load(data: &[u8]) -> Result<Obj> {
             }
             b'Q' => {
                 let pid = pop(&mut stack)?;
-                stack.push(persistent_load(&pid)?);
+                stack.push(persistent_load(&arena, &pid)?);
             }
             b'R' => {
                 let args = pop(&mut stack)?;
                 let callable = pop(&mut stack)?;
-                stack.push(reduce(&callable, &args)?);
+                stack.push(reduce(&mut arena, &callable, &args)?);
             }
             0x81 => {
                 pop(&mut stack)?; // args
@@ -473,11 +538,11 @@ pub(crate) fn load(data: &[u8]) -> Result<Obj> {
 }
 
 /// `('storage', <class>, key, location, numel)` -> a storage reference.
-fn persistent_load(pid: &Obj) -> Result<Obj> {
-    let Obj::Tuple(items) = pid else {
+fn persistent_load(arena: &Arena, pid: &Obj) -> Result<Obj> {
+    let Some(items) = arena.tuple_slice(pid) else {
         return Err(bad("persistent id is not a tuple"));
     };
-    match items.as_slice() {
+    match items {
         [tag, class, key, _location, ..] if tag.as_str() == Some("storage") => {
             let class_name = match class {
                 Obj::Global(_, name) => name.to_string(),
@@ -496,8 +561,8 @@ fn persistent_load(pid: &Obj) -> Result<Obj> {
     }
 }
 
-fn usize_tuple(o: &Obj) -> Result<Vec<usize>> {
-    let Obj::Tuple(items) = o else {
+fn usize_tuple(arena: &Arena, o: &Obj) -> Result<Vec<usize>> {
+    let Some(items) = arena.tuple_slice(o) else {
         return Err(bad("expected a tuple of integers"));
     };
     items
@@ -510,51 +575,53 @@ fn usize_tuple(o: &Obj) -> Result<Vec<usize>> {
 }
 
 /// The allow-listed calls: everything else is refused.
-fn reduce(callable: &Obj, args: &Obj) -> Result<Obj> {
+fn reduce(arena: &mut Arena, callable: &Obj, args: &Obj) -> Result<Obj> {
     let Obj::Global(module, name) = callable else {
         return Err(bad("call of a non-global"));
     };
-    let Obj::Tuple(argv) = args else {
+    let Obj::Tuple(argv_id) = *args else {
         return Err(bad("call arguments are not a tuple"));
     };
     match (&**module, &**name) {
         ("collections", "OrderedDict") => {
-            let dict = Obj::Dict(Rc::new(RefCell::new(Vec::new())));
-            if let Some(Obj::List(items)) = argv.first() {
-                if let Obj::Dict(d) = &dict {
-                    for pair in items.borrow().iter() {
-                        if let Obj::Tuple(kv) = pair {
-                            if let [k, v] = kv.as_slice() {
-                                d.borrow_mut().push((k.clone(), v.clone()));
-                            }
+            let mut pairs = Vec::new();
+            if let Some(Obj::List(list_id)) = arena.tuples[argv_id].first().cloned() {
+                for pair in &arena.lists[list_id] {
+                    if let Obj::Tuple(kv_id) = *pair {
+                        if let [k, v] = arena.tuples[kv_id].as_slice() {
+                            pairs.push((k.clone(), v.clone()));
                         }
                     }
                 }
             }
-            Ok(dict)
+            arena.new_dict(pairs)
         }
         ("torch._utils", "_rebuild_tensor_v2" | "_rebuild_tensor") => {
+            let argv = &arena.tuples[argv_id];
             let [Obj::Storage(storage), Obj::Int(offset), size, stride, ..] = argv.as_slice()
             else {
                 return Err(bad("malformed tensor rebuild call"));
             };
-            let shape = usize_tuple(size)?;
-            let stride = usize_tuple(stride)?;
+            let storage = storage.clone();
+            let offset = usize::try_from(*offset).map_err(|_| bad("negative storage offset"))?;
+            let shape = usize_tuple(arena, size)?;
+            let stride = usize_tuple(arena, stride)?;
             if shape.len() != stride.len() {
                 return Err(bad("tensor shape and stride differ in rank"));
             }
             Ok(Obj::Tensor(TensorRef {
-                storage: storage.clone(),
-                offset: usize::try_from(*offset).map_err(|_| bad("negative storage offset"))?,
+                storage,
+                offset,
                 shape,
                 stride,
             }))
         }
-        ("torch._utils", "_rebuild_parameter" | "_rebuild_parameter_with_state") => argv
+        ("torch._utils", "_rebuild_parameter" | "_rebuild_parameter_with_state") => arena.tuples
+            [argv_id]
             .first()
             .cloned()
             .ok_or_else(|| bad("parameter rebuild without data")),
-        ("torch", "Size") => argv
+        ("torch", "Size") => arena.tuples[argv_id]
             .first()
             .cloned()
             .ok_or_else(|| bad("torch.Size without data")),
@@ -606,10 +673,27 @@ mod tests {
     fn a_plain_dict_of_strings_loads() {
         // {"a": "b"}: EMPTY_DICT, SHORT_BINUNICODE a, SHORT_BINUNICODE b, SETITEM, STOP
         let p = [0x80, 2, b'}', 0x8c, 1, b'a', 0x8c, 1, b'b', b's', b'.'];
-        let items = load(&p).unwrap().dict_items().unwrap();
+        let doc = load(&p).unwrap();
+        let items = doc.dict_items(doc.root()).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].0.as_str(), Some("a"));
         assert_eq!(items[0].1.as_str(), Some("b"));
+    }
+
+    #[test]
+    fn self_referential_containers_do_not_leak_or_panic() {
+        // Fuzz reproducer: EMPTY_DICT + DUP + DUP + SETITEM inserts the dict
+        // into itself, which previously created an Rc<RefCell<_>> leak cycle.
+        let fuzz_input = b"}22222222222sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss)22)Q";
+        assert!(load(fuzz_input).is_err());
+
+        // Validly terminated self-referential dict and list must also drop cleanly.
+        let self_dict = b"}22s.";
+        let doc = load(self_dict).unwrap();
+        assert_eq!(doc.dict_items(doc.root()).unwrap().len(), 1);
+
+        let self_list = b"]2a.";
+        assert!(load(self_list).is_ok());
     }
 
     #[test]

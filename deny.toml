@@ -20,6 +20,7 @@ ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained, not vulnerable. It is a build-time proc macro reached only through tokenizers; the fix has to come from that crate." },
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable. pmetal-core, pmetal-supervisor, pmetal-trainer, pmetal-serve and the GUI use it for timestamps, and it is also reached through arrow and parquet, hf-hub (the xet crates) and turbomcp (with schemars); it stays until those crates move off it." },
     { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained (it wraps chrono), not vulnerable. It is reached only through hf-hub (xet-runtime); the fix has to come from that crate." },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 (reached through snow 0.10.0 and libp2p-noise; 5.x is already updated to 5.1.0): AVX-512 backend bug on nightly x86_64 only. pmetal targets aarch64-apple-darwin on stable Rust, and snow only uses x25519 which is unaffected." },
 ]
 
 [licenses]
