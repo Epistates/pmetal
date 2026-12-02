@@ -111,6 +111,11 @@ pub use preference::{
     PreferenceResult, PreferenceStepMetrics, PreferenceTrainer,
 };
 pub use rlkd::{RlkdConfig, RlkdStepStats, RlkdTrainer};
+pub use rollout::{
+    EnvStep, MultiTurnConfig, MultiTurnTrajectory, RolloutConfig, RolloutEnvironment,
+    parse_kv_cache_mode, sample_completions, sample_multiturn_trajectories,
+    sample_multiturn_with_forward,
+};
 pub use scheduler::*;
 pub use sft::*;
 pub use streamed_lora::{

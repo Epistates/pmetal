@@ -128,6 +128,7 @@ pub async fn run_grpo_job(
         ref reward_model_template,
         async_rewards,
         grpo_kv_bits: kv_cache_bits,
+        ref grpo_kv_mode,
         ref prompt_column,
         ref response_column,
         ref log_metrics,
@@ -244,6 +245,7 @@ pub async fn run_grpo_job(
     grpo_config.reward_model_chat_template = reward_model_template.clone();
     grpo_config.async_rewards = async_rewards;
     grpo_config.kv_cache_bits = kv_cache_bits;
+    grpo_config.kv_cache_mode = grpo_kv_mode.clone();
     grpo_config.seed = Some(seed);
     grpo_config.temperature = temperature;
     grpo_config.top_p = top_p;

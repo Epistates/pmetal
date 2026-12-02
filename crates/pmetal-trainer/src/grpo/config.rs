@@ -164,8 +164,12 @@ pub struct GrpoConfig {
     /// (valid values: 2, 4, 8).  A group size of 64 is used, which is
     /// compatible with all standard head dimensions.
     ///
-    /// `None` (default) uses the standard fp16 cache.
+    /// `None` (default) uses the standard fp16 cache. Superseded by
+    /// [`kv_cache_mode`](Self::kv_cache_mode) when set.
     pub kv_cache_bits: Option<u8>,
+    /// Rollout KV cache mode name (`fp16`, `q8`, `q4`, `q2`, `tq4`, `tq3.5`,
+    /// `tq2.5`, `tq2`). Takes precedence over `kv_cache_bits` when `Some`.
+    pub kv_cache_mode: Option<String>,
     /// Rollout RNG seed for reproducible generation. Each rollout draws from
     /// a stream derived from it and the rollout's index, so no two rollouts
     /// repeat each other's randomness.
@@ -211,6 +215,7 @@ impl Default for GrpoConfig {
             reward_model_chat_template: None,
             async_rewards: false,
             kv_cache_bits: None,
+            kv_cache_mode: None,
             seed: None,
             dapo_dynamic_sampling: false,
             dapo_dynamic_sampling_min_accuracy: 0.01,
@@ -350,6 +355,11 @@ impl GrpoConfig {
                 matches!(bits, 2 | 4 | 8),
                 format!("kv_cache_bits must be 2, 4 or 8, got {bits}"),
             );
+        }
+        if let Some(ref mode) = self.kv_cache_mode
+            && let Err(msg) = crate::rollout::parse_kv_cache_mode(mode, 128)
+        {
+            check(false, format!("kv_cache_mode: {msg}"));
         }
         check(
             self.dapo_min_group_size >= 1,

@@ -180,6 +180,10 @@ pub struct GrpoArgs {
     #[arg(long = "grpo-kv-bits")]
     pub grpo_kv_bits: Option<u8>,
 
+    /// Rollout KV cache mode (fp16, q8, q4, q2, tq4, tq3.5, tq2.5, tq2; overrides --grpo-kv-bits).
+    #[arg(long = "grpo-kv-mode", value_parser = ["fp16", "q8", "q4", "q2", "tq4", "tq3.5", "tq2.5", "tq2"])]
+    pub grpo_kv_mode: Option<String>,
+
     /// Write per-step metrics as JSONL to this file (a relative path is relative to --output).
     #[arg(long = "log-metrics")]
     pub log_metrics: Option<String>,
@@ -262,6 +266,7 @@ impl From<GrpoArgs> for GrpoSpec {
             reward_json_weight: a.reward_json_weight,
             async_rewards: a.async_rewards,
             grpo_kv_bits: a.grpo_kv_bits,
+            grpo_kv_mode: a.grpo_kv_mode,
             prompt_column: a.prompt_column,
             response_column: a.response_column,
             log_metrics: a.log_metrics,

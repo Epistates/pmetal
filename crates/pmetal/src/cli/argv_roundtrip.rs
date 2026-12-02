@@ -782,6 +782,7 @@ fn grpo_and_rlkd_specs_round_trip_every_field() {
         prompt_column: Some("q".into()),
         response_column: Some("a".into()),
         grpo_kv_bits: Some(4),
+        grpo_kv_mode: Some("tq2.5".into()),
         log_metrics: Some("m.jsonl".into()),
         resume: true,
         temperature: 0.8,

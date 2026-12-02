@@ -136,6 +136,13 @@ pub struct CompletionGroup {
     pub rewards: Vec<f64>,
     /// Whether each completion ended at the length limit rather than a stop token.
     pub stopped_by_length: Vec<bool>,
+    /// Optional per-completion token loss masks (for multi-turn agentic/tool
+    /// RLVR where environment observation tokens must be masked out).
+    ///
+    /// When `Some`, `completion_masks[i]` has the same length as
+    /// `completion_ids[i]`: `true` trains on that token (assistant output),
+    /// `false` masks its label to `-100` (environment/tool observation).
+    pub completion_masks: Option<Vec<Vec<bool>>>,
     /// Optional preprocessed pixel values for VLM training.
     ///
     /// When VLM mode is active this holds the images loaded from the corresponding
@@ -153,15 +160,59 @@ impl CompletionGroup {
             completion_ids: Vec::with_capacity(num_generations),
             rewards: Vec::with_capacity(num_generations),
             stopped_by_length: Vec::with_capacity(num_generations),
+            completion_masks: None,
             pixel_values: None,
         }
     }
 
     /// Add a completion with its reward.
     pub fn add_completion(&mut self, ids: Vec<u32>, reward: f64, stopped_by_length: bool) {
+        if let Some(masks) = self.completion_masks.as_mut() {
+            masks.push(vec![true; ids.len()]);
+        }
         self.completion_ids.push(ids);
         self.rewards.push(reward);
         self.stopped_by_length.push(stopped_by_length);
+    }
+
+    /// Add a completion with an explicit per-token loss mask (`true` for
+    /// trainable assistant tokens, `false` for environment observations).
+    pub fn add_masked_completion(
+        &mut self,
+        ids: Vec<u32>,
+        loss_mask: Vec<bool>,
+        reward: f64,
+        stopped_by_length: bool,
+    ) {
+        debug_assert_eq!(ids.len(), loss_mask.len());
+        let masks = self.completion_masks.get_or_insert_with(|| {
+            self.completion_ids
+                .iter()
+                .map(|c| vec![true; c.len()])
+                .collect()
+        });
+        masks.push(loss_mask);
+        self.completion_ids.push(ids);
+        self.rewards.push(reward);
+        self.stopped_by_length.push(stopped_by_length);
+    }
+
+    /// Build a [`CompletionGroup`] from multi-turn RLVR trajectories sharing
+    /// `prompt_ids`, preserving each trajectory's observation loss mask.
+    pub fn from_multiturn_trajectories(
+        prompt_ids: Vec<u32>,
+        trajectories: Vec<crate::rollout::MultiTurnTrajectory>,
+    ) -> Self {
+        let mut group = Self::new(prompt_ids, trajectories.len());
+        for t in trajectories {
+            group.add_masked_completion(
+                t.completion_ids,
+                t.loss_mask,
+                t.reward,
+                t.stopped_by_length,
+            );
+        }
+        group
     }
 }
 
@@ -817,12 +868,41 @@ impl GrpoTrainer {
         let mut input_ids_vec = Vec::with_capacity(n_completions * max_len);
         let mut labels_vec = Vec::with_capacity(n_completions * max_len);
 
-        for (p, c) in all_prompts.iter().zip(all_completions.iter()) {
+        // Flatten optional per-completion observation masks alongside the groups.
+        let all_masks: Vec<Option<&[bool]>> = groups
+            .iter()
+            .flat_map(|g| {
+                let n = g.completion_ids.len();
+                (0..n).map(move |i| {
+                    g.completion_masks
+                        .as_ref()
+                        .and_then(|ms| ms.get(i))
+                        .map(Vec::as_slice)
+                })
+            })
+            .collect();
+
+        for ((p, c), token_mask) in all_prompts
+            .iter()
+            .zip(all_completions.iter())
+            .zip(all_masks.iter())
+        {
             let mut ids = p.clone();
             ids.extend(c);
 
             let mut labels = vec![-100i32; p.len()];
-            labels.extend(c.iter().map(|&id| id as i32));
+            match token_mask {
+                Some(mask_slice) => {
+                    labels.extend(c.iter().enumerate().map(|(idx, &id)| {
+                        if mask_slice.get(idx).copied().unwrap_or(true) {
+                            id as i32
+                        } else {
+                            -100
+                        }
+                    }));
+                }
+                None => labels.extend(c.iter().map(|&id| id as i32)),
+            }
 
             let pad_len = max_len - ids.len();
             ids.extend(vec![0; pad_len]);
@@ -1051,6 +1131,16 @@ impl GrpoTrainer {
             .seed
             .map(|seed| pmetal_runtime::decode::draw_bits(seed, self.rollouts));
         self.rollouts += 1;
+        let kv_cache_mode = match self.config.kv_cache_mode.as_deref() {
+            Some(spec) => {
+                let head_dim = model
+                    .create_cache(1)
+                    .map(|c| c.config().head_dim)
+                    .unwrap_or(128);
+                crate::rollout::parse_kv_cache_mode(spec, head_dim).map_err(GrpoError::Config)?
+            }
+            None => None,
+        };
         crate::rollout::sample_completions(
             model,
             prompt_tokens,
@@ -1065,6 +1155,7 @@ impl GrpoTrainer {
                 seed,
                 max_len: self.config.max_prompt_length + self.config.max_completion_length,
                 kv_cache_bits: self.config.kv_cache_bits,
+                kv_cache_mode,
             },
         )
         .map_err(|e| GrpoError::Generation(e.to_string()))
@@ -2151,5 +2242,83 @@ mod tests {
         }
         let (before, after) = learn_the_target_set(one_token_config(), 5, Box::new(Constant));
         assert!((after - before).abs() < 1e-6, "{before} -> {after}");
+    }
+
+    #[test]
+    #[serial]
+    fn multiturn_observation_mask_zeroes_gradient_on_masked_tokens() {
+        let mut model = small_policy();
+        let config = GrpoConfig {
+            num_generations: 2,
+            beta: 0.0,
+            ..Default::default()
+        };
+        let mut trainer = GrpoTrainer::new(config, TrainingConfig::default()).unwrap();
+        let mut optimizer = pmetal_runtime::compat::optimizers::AdamWBuilder::new(1e-3)
+            .weight_decay(0.0)
+            .build()
+            .unwrap();
+
+        // Snapshot initial trainable weights.
+        let before: Vec<f32> = {
+            let flat =
+                pmetal_runtime::compat::module::ModuleParametersExt::flatten_trainable_params(
+                    &model,
+                );
+            let first = flat.values().next().unwrap().clone();
+            first.eval();
+            first.as_slice::<f32>().to_vec()
+        };
+
+        // Two trajectories with different rewards (non-zero advantages!),
+        // where EVERY token is an environment observation (`loss_mask = false`).
+        // Policy gradients must be identically zero.
+        let trajs = vec![
+            crate::rollout::MultiTurnTrajectory {
+                prompt_ids: vec![1, 2],
+                completion_ids: vec![3, 4, 5],
+                loss_mask: vec![false, false, false],
+                reward: 1.0,
+                turns: 1,
+                stopped_by_length: false,
+            },
+            crate::rollout::MultiTurnTrajectory {
+                prompt_ids: vec![1, 2],
+                completion_ids: vec![6, 7, 8],
+                loss_mask: vec![false, false, false],
+                reward: 0.0,
+                turns: 1,
+                stopped_by_length: false,
+            },
+        ];
+        let group = CompletionGroup::from_multiturn_trajectories(vec![1, 2], trajs);
+        let stats = trainer
+            .train_step::<_, pmetal_models::DynamicModel, _>(
+                &mut model,
+                None,
+                &[group],
+                &mut optimizer,
+                &mut |_, _| {},
+            )
+            .unwrap();
+        assert!(
+            stats.loss.abs() < 1e-6,
+            "masked loss should be 0, got {}",
+            stats.loss
+        );
+
+        let after: Vec<f32> = {
+            let flat =
+                pmetal_runtime::compat::module::ModuleParametersExt::flatten_trainable_params(
+                    &model,
+                );
+            let first = flat.values().next().unwrap().clone();
+            first.eval();
+            first.as_slice::<f32>().to_vec()
+        };
+        assert_eq!(
+            before, after,
+            "masked observation tokens must not update weights"
+        );
     }
 }

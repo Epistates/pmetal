@@ -763,6 +763,7 @@ class GrpoOptions(TypedDict, total=False):
     prompt_column: str | None
     response_column: str | None
     grpo_kv_bits: int | None
+    grpo_kv_mode: Literal['fp16', 'q8', 'q4', 'q2', 'tq4', 'tq3.5', 'tq2.5', 'tq2'] | None
     log_metrics: str | None
     resume: bool
     temperature: float
@@ -861,6 +862,8 @@ class GrpoSpec(_Spec):
     """Response Column. Flag: ``--response-column``. Default: ``None``."""
     grpo_kv_bits: int | None
     """GRPO KV Bits. Flag: ``--grpo-kv-bits``. From 0 to 255. Default: ``None``."""
+    grpo_kv_mode: Literal['fp16', 'q8', 'q4', 'q2', 'tq4', 'tq3.5', 'tq2.5', 'tq2'] | None
+    """GRPO KV Mode. Rollout KV cache mode (e.g. tq4, tq3.5, tq2.5 for TurboQuant; takes precedence over --grpo-kv-bits). Flag: ``--grpo-kv-mode``. One of: ``fp16``, ``q8``, ``q4``, ``q2``, ``tq4``, ``tq3.5``, ``tq2.5``, ``tq2``. Default: ``None``."""
     log_metrics: str | None
     """Log Metrics Path. Flag: ``--log-metrics``. Default: ``None``."""
     resume: bool
@@ -2487,6 +2490,7 @@ class GrpoCallOptions(TypedDict, total=False):
     prompt_column: str | None
     response_column: str | None
     grpo_kv_bits: int | None
+    grpo_kv_mode: Literal['fp16', 'q8', 'q4', 'q2', 'tq4', 'tq3.5', 'tq2.5', 'tq2'] | None
     log_metrics: str | None
     resume: bool
     temperature: float

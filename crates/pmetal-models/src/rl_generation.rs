@@ -179,8 +179,7 @@ impl BatchedRlGenerator {
     /// * `prompt_tokens` - Tokenized prompt
     ///
     /// # Errors
-    /// On an empty prompt or no completions, when the model fails, and when
-    /// the cache cannot repeat into a batch (TurboQuant).
+    /// On an empty prompt or no completions, or when the model fails.
     pub fn generate<F>(
         &mut self,
         mut forward_fn: F,
@@ -226,6 +225,23 @@ impl BatchedRlGenerator {
             prefix_cache.insert(prompt_tokens, &prefilled);
         }
 
+        // TurboQuant's rotated compressed blocks have no batched layout
+        // (`repeat_batch` is unsupported), so prefill once and fork the
+        // compressed KV prefix per completion. This unlocks 2.5–4 bit
+        // TurboQuant KV compression for long-context GRPO rollouts.
+        if matches!(
+            self.kv_config.mode,
+            pmetal_cache::kv_cache::CacheMode::TurboQuant { .. }
+        ) {
+            return self.generate_forked(
+                forward_fn,
+                prompt_tokens,
+                &prefilled,
+                &last_logits,
+                &generation,
+            );
+        }
+
         // Every completion continues from its own row of the prefilled
         // cache and draws its first token from the same logits.
         let mut cache = prefilled.repeat_batch(batch)?;
@@ -266,6 +282,77 @@ impl BatchedRlGenerator {
         }
 
         let num_generated: Vec<usize> = sequences.iter().map(|s| s.len() - prompt_len).collect();
+        let stopped_by_length = stopped_by_token.iter().map(|&stopped| !stopped).collect();
+        Ok(BatchedGenerationOutput {
+            token_ids: sequences,
+            num_generated,
+            stopped_by_token,
+            stopped_by_length,
+        })
+    }
+
+    /// Decode `num_generations` completions by cheaply forking `prefilled`
+    /// once per completion (used when the cache mode cannot `repeat_batch`,
+    /// such as TurboQuant).
+    fn generate_forked<F>(
+        &self,
+        mut forward_fn: F,
+        prompt_tokens: &[u32],
+        prefilled: &KVCache,
+        last_logits: &Array,
+        generation: &GenerationConfig,
+    ) -> RlGenResult<BatchedGenerationOutput>
+    where
+        F: FnMut(&Array, &mut KVCache) -> RlGenResult<Array>,
+    {
+        let batch = self.config.num_generations;
+        let prompt_len = prompt_tokens.len();
+        let max_new = self.config.max_new_tokens;
+
+        let mut sequences = Vec::with_capacity(batch);
+        let mut stopped_by_token = Vec::with_capacity(batch);
+        let mut num_generated = Vec::with_capacity(batch);
+
+        for row in 0..batch {
+            let mut seq = prompt_tokens.to_vec();
+            let mut stopped = false;
+
+            if max_new > 0 {
+                let mut cache = prefilled.fork();
+                let mut params = generation.sampling_params();
+                if let Some(base_seed) = params.seed {
+                    // Derive a distinct stream per completion in the group.
+                    params.seed = Some(
+                        base_seed.wrapping_add((row as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                    );
+                }
+                let mut sampler = DecodeSampler::new(params, prompt_tokens);
+                let mut token_arr = sampler.sample(last_logits);
+
+                for step in 0..max_new {
+                    token_arr.eval();
+                    pmetal_runtime::check_unobserved_error()
+                        .map_err(|e| Exception::custom(format!("rollout sampling: {e}")))?;
+                    let token = token_arr.as_slice::<u32>()[0];
+                    seq.push(token);
+                    if generation.is_stop_token(token) {
+                        stopped = true;
+                        break;
+                    }
+                    if step + 1 == max_new {
+                        break;
+                    }
+                    let input = Array::from_slice(&[token as i32], &[1, 1]);
+                    let logits = forward_fn(&input, &mut cache)?;
+                    token_arr = sampler.sample(&ops::select_axis(&logits, 0, 1));
+                }
+            }
+
+            num_generated.push(seq.len() - prompt_len);
+            stopped_by_token.push(stopped);
+            sequences.push(seq);
+        }
+
         let stopped_by_length = stopped_by_token.iter().map(|&stopped| !stopped).collect();
         Ok(BatchedGenerationOutput {
             token_ids: sequences,
@@ -485,5 +572,50 @@ mod tests {
         let out = zero.generate(counting_model, &[1, 2]).unwrap();
         assert_eq!(out.token_ids, vec![vec![1, 2], vec![1, 2]]);
         assert_eq!(out.num_generated, vec![0, 0]);
+    }
+
+    #[test]
+    fn turboquant_rollouts_prefill_once_and_fork_per_completion() {
+        use pmetal_cache::kv_cache::{CacheMode, TurboQuantConfig};
+
+        for mode in [
+            CacheMode::TurboQuant {
+                config: TurboQuantConfig::uniform(4, 4),
+            },
+            CacheMode::TurboQuant {
+                config: TurboQuantConfig::preset_q2_5(64),
+            },
+        ] {
+            let kv_config = create_test_kv_config().with_mode(mode);
+            let config = BatchedRlConfig::new(3)
+                .with_max_new_tokens(5)
+                .with_temperature(0.0)
+                .with_stop_tokens(vec![7])
+                .with_seed(42);
+            let mut generator = BatchedRlGenerator::new(config, kv_config);
+
+            let prefill_calls = std::cell::RefCell::new(0usize);
+            let run = |input: &Array, cache: &mut KVCache| {
+                if input.dim(1) > 1 {
+                    *prefill_calls.borrow_mut() += 1;
+                }
+                counting_model(input, cache)
+            };
+
+            let out = generator.generate(&run, &[2, 3, 4]).unwrap();
+            pmetal_runtime::check_unobserved_error().unwrap();
+            assert_eq!(
+                *prefill_calls.borrow(),
+                1,
+                "prompt should be prefilled once even when forking TurboQuant cache"
+            );
+            assert_eq!(out.token_ids.len(), 3);
+            for (i, seq) in out.token_ids.iter().enumerate() {
+                assert_eq!(seq, &vec![2, 3, 4, 5, 6, 7]);
+                assert_eq!(out.num_generated[i], 3);
+                assert!(out.stopped_by_token[i]);
+                assert!(!out.stopped_by_length[i]);
+            }
+        }
     }
 }

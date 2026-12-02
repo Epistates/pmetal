@@ -363,6 +363,17 @@ pub struct GrpoSpec {
     pub grpo_kv_bits: Option<u8>,
 
     #[job(
+        label = "GRPO KV Mode",
+        group = "Quantization",
+        argv = "--grpo-kv-mode",
+        kind = "enum",
+        enum_options = ["fp16", "q8", "q4", "q2", "tq4", "tq3.5", "tq2.5", "tq2"],
+        help = "Rollout KV cache mode (e.g. tq4, tq3.5, tq2.5 for TurboQuant; takes precedence over --grpo-kv-bits)"
+    )]
+    #[serde(default)]
+    pub grpo_kv_mode: Option<String>,
+
+    #[job(
         label = "Log Metrics Path",
         group = "Output",
         argv = "--log-metrics",
@@ -537,6 +548,7 @@ impl Default for GrpoSpec {
             prompt_column: None,
             response_column: None,
             grpo_kv_bits: None,
+            grpo_kv_mode: None,
             log_metrics: None,
             resume: false,
             temperature: default_temperature(),

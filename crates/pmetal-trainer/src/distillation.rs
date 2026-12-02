@@ -447,6 +447,7 @@ impl DistillationTrainer {
                     seed: Some(pmetal_runtime::decode::draw_bits(seed, self.batches_seen)),
                     max_len: prompt.len() + policy.max_new_tokens,
                     kv_cache_bits: None,
+                    kv_cache_mode: None,
                 },
             )
             .map_err(SftError::Mlx)?;
