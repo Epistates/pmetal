@@ -4,7 +4,7 @@
 
 #![cfg(feature = "mlx-collectives")]
 
-mod common;
+use crate::common;
 
 use pmetal_distributed::mlx_dist::{DistributedGroup, ops};
 use pmetal_runtime::compat::Array;

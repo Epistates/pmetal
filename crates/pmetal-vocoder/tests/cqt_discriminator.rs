@@ -1,6 +1,6 @@
 //! The multi-scale sub-band CQT discriminator against the reference.
 
-mod common;
+use crate::common;
 
 use common::{Fixture, assert_close, assert_close_slice, assert_runtime_ok, to_vec};
 use pmetal_runtime::compat::{Array, nn};

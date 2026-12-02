@@ -16,7 +16,7 @@
 //! pins to `transformers`; the oracle for packing is the same weights
 //! dequantized to dense, which computes the same function.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

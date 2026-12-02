@@ -5,7 +5,7 @@
 
 #![cfg(feature = "tensor-parallel")]
 
-mod common;
+use crate::common;
 
 use pmetal_distributed::mlx_dist::DistributedGroup;
 use pmetal_distributed::tensor_parallel::{

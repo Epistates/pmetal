@@ -16,7 +16,7 @@
 //! fixture is also run as a plain Cohere model to show the fixture can tell
 //! the two apart.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 

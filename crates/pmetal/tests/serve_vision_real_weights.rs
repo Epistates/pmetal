@@ -29,7 +29,7 @@
 
 #![cfg(feature = "serve")]
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 

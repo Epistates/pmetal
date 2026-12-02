@@ -1,7 +1,7 @@
 //! The fused anti-aliased activation kernel against the op-based path and the
 //! reference.
 
-mod common;
+use crate::common;
 
 use common::{Fixture, assert_close, assert_runtime_ok, max_abs_diff, to_vec};
 use pmetal_runtime::compat::{Array, Dtype, random};

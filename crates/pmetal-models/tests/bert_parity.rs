@@ -8,7 +8,7 @@
 //! position is compared, padding included: padded rows still attend to their
 //! real keys, so their states are as well defined as any.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 

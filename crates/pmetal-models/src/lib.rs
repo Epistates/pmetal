@@ -19,11 +19,6 @@
 //! Checkpoints load through [`loader`], which fails unless the checkpoint and the
 //! model account for each other.
 //!
-//! ## Diffusion
-//!
-//! - Flux (1-dev, 1-schnell) via [`pipelines::FluxPipeline`], with the CLIP and
-//!   T5 text encoders and the VAE it loads
-//!
 //! ## Beyond the architectures
 //!
 //! - Generation ([`generation`]): greedy and sampled decoding, cached and
@@ -77,12 +72,10 @@ pub mod native {
     pub use pmetal_runtime::native::*;
 }
 pub mod ollama;
-pub mod pipelines;
 pub mod pooling;
 pub mod qwen3_next_mtp;
 pub mod resolve;
 pub mod rl_generation;
-pub mod sampling;
 pub mod shard;
 pub mod speculative;
 pub mod speculator;

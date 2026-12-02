@@ -15,7 +15,7 @@
 //!
 //! Any of these regressing flips the argmax and blows the logits tolerance.
 
-mod common;
+use crate::common;
 
 use common::{fixture_path, load_shard, ref_tensor};
 

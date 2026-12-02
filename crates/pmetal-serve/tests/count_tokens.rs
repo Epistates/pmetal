@@ -1,7 +1,7 @@
 //! `POST /v1/messages/count_tokens`: the count is the prompt `/v1/messages`
 //! would run, and the request is refused where `/v1/messages` refuses it.
 
-mod support;
+use crate::support;
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};

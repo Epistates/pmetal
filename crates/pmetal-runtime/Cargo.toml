@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "pmetal-runtime"
 version.workspace = true
 edition.workspace = true
@@ -77,8 +78,8 @@ name = "native_qwen35"
 required-features = ["native-models"]
 
 [[test]]
-name = "moe_prefill_bench"
-required-features = ["native-models"]
+name = "integration"
+path = "tests/integration.rs"
 
 [package.metadata.docs.rs]
 # Apple Silicon only: document the platform the crate runs on.

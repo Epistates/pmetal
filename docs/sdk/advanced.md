@@ -25,7 +25,6 @@ PMetal is a Rust workspace of 22 crates, plus the desktop app (`pmetal-gui`, its
 | `pmetal-distill` | Knowledge distillation (losses, offline caches, TAID) |
 | `pmetal-merge` | Model merging (18 strategies) and LoRA fusing |
 | `pmetal-gguf` | GGUF reader, writer, imatrix, and KL-calibrated quantization |
-| `pmetal-mhc` | Manifold-Constrained Hyper-Connections |
 | `pmetal-distributed` | Distributed training, TB5 RDMA/JACCL, leader election, shard planning, disaggregated KV |
 | `pmetal-vocoder` | BigVGAN neural vocoder & Qwen3-TTS 12 Hz causal speech codec |
 | `pmetal-speech` | Qwen3-TTS, Qwen3-ASR, Qwen3-ForcedAligner, and speech fine-tuning |

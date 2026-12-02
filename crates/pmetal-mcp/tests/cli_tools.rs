@@ -1,6 +1,6 @@
 //! The dataset and Ollama tools: the command lines they build.
 
-mod common;
+use crate::common;
 
 use common::Harness;
 use pmetal_mcp::cli_tools::CLI_TOOLS;

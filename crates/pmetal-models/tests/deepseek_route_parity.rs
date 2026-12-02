@@ -11,7 +11,7 @@
 //! the shared-path model both run, applied to the fixture's gate logits; its
 //! output is scattered into the same dense form.
 
-mod common;
+use crate::common;
 
 use common::{fixture_path, load_shard, ref_tensor};
 

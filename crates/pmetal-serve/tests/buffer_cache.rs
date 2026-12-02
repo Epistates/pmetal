@@ -6,7 +6,7 @@
 //! bounds it (256 MB by default), and the bridge bounds it when no limit is
 //! set. This is its own test binary, so the limits it sets reach nothing else.
 
-mod support;
+use crate::support;
 
 use axum::http::StatusCode;
 use pmetal_runtime::inline_array::{clear_cache, get_active_memory, get_cache_memory};

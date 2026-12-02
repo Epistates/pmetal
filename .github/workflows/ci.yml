@@ -102,7 +102,6 @@ jobs:
           cargo clippy --workspace --all-targets --profile ci -- -D warnings
           cargo clippy --workspace --all-targets --all-features --profile ci -- -D warnings
           cargo clippy -p pmetal --all-targets --no-default-features --features cli --profile ci -- -D warnings
-          cargo clippy -p pmetal-trainer --all-targets --profile ci -- -D warnings
 
       # Broken or private intra-doc links and stray HTML in doc comments.
       - name: Docs

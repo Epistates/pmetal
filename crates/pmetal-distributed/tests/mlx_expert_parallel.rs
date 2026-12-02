@@ -5,7 +5,7 @@
 
 #![cfg(feature = "expert-parallel")]
 
-mod common;
+use crate::common;
 
 use pmetal_distributed::expert_parallel::{
     CapacityConfig, DropPolicy, ExpertDispatcher, ExpertPlacement, apply_capacity,

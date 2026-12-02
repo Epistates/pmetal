@@ -1,7 +1,7 @@
 //! The server as a client sees it: JSON-RPC requests through the real request
 //! handling, answers checked against what the MCP specification requires.
 
-mod common;
+use crate::common;
 
 use common::{Harness, train_args};
 use serde_json::{Value, json};

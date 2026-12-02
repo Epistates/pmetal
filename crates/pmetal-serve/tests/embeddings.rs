@@ -4,7 +4,7 @@
 //! pooling the model was trained with, the tokenizer's special tokens, and
 //! batching that does not change a vector.
 
-mod support;
+use crate::support;
 
 use axum::http::StatusCode;
 use base64::Engine as _;

@@ -1,6 +1,6 @@
 //! Convolution layers and AMP blocks against the reference.
 
-mod common;
+use crate::common;
 
 use common::{Fixture, assert_close, assert_runtime_ok, max_abs_diff, to_vec};
 use pmetal_runtime::compat::{Array, ModuleParameters};

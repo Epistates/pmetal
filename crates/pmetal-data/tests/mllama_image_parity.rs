@@ -20,7 +20,7 @@
 //! One subtlety the padding assertions depend on: the reference pads **before**
 //! it normalises, so padded pixels leave the processor at `-mean/std`, not zero.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 

@@ -18,7 +18,6 @@ members = [
     "crates/pmetal-merge",
     "crates/pmetal-distill",
     "crates/pmetal-distributed",
-    "crates/pmetal-mhc",
     "crates/pmetal-serve",
     "crates/pmetal-mcp",
     "crates/pmetal-supervisor",
@@ -53,7 +52,6 @@ pmetal-vocoder = { path = "crates/pmetal-vocoder", version = "0.8.0" }
 pmetal-speech = { path = "crates/pmetal-speech", version = "0.8.0" }
 pmetal-merge = { path = "crates/pmetal-merge", version = "0.8.0" }
 pmetal-distill = { path = "crates/pmetal-distill", version = "0.8.0" }
-pmetal-mhc = { path = "crates/pmetal-mhc", version = "0.8.0" }
 pmetal-distributed = { path = "crates/pmetal-distributed", version = "0.8.0" }
 pmetal-serve = { path = "crates/pmetal-serve", version = "0.8.0" }
 pmetal-mcp = { path = "crates/pmetal-mcp", version = "0.8.0" }
@@ -180,7 +178,6 @@ rayon = "1"
 # Floors at or past RUSTSEC-2026-0097 (rand) and RUSTSEC-2026-0186 (memmap2),
 # so a library consumer can't resolve below them.
 rand = "0.10.4"
-rand_distr = "0.6"
 byteorder = "1.5"
 indicatif = "0.18"
 dirs = "7"

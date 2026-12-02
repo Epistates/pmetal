@@ -8,8 +8,7 @@
 //! 152k vocabulary is 600 MB of them.
 
 // Only the Gemma 4 synthetic config of the shared parity scaffolding.
-#[path = "common/gemma4.rs"]
-mod gemma4_config;
+use crate::common::gemma4 as gemma4_config;
 
 use pmetal_models::DynamicModel;
 use pmetal_models::architectures::cohere::{CohereConfig, CohereForCausalLM};

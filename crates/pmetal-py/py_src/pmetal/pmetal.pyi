@@ -2734,7 +2734,6 @@ class ModelArchitecture:
     GptOss: ClassVar[ModelArchitecture]
     Gemma4: ClassVar[ModelArchitecture]
     Bert: ClassVar[ModelArchitecture]
-    Flux: ClassVar[ModelArchitecture]
     DiffusionGemma: ClassVar[ModelArchitecture]
     Mllama: ClassVar[ModelArchitecture]
     Qwen4Exp: ClassVar[ModelArchitecture]

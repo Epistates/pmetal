@@ -10,7 +10,7 @@
 //! `speech_tokenizer/` directory and `QWEN3_TTS_CODEC_REF` the reference's
 //! output for it (see the test). Run it with `--ignored`.
 
-mod common;
+use crate::common;
 
 use common::{Fixture, assert_runtime_ok, max_abs_diff, to_vec};
 use pmetal_runtime::compat::{Array, ops};

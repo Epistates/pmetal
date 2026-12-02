@@ -101,14 +101,6 @@ A `.gguf` file (or a directory whose weights are GGUF) loads for `pmetal infer`,
 
 For Gemma the file's conventions are undone on load: the norm weights of Gemma 1 to 3, which a GGUF stores with the 1 that their norm adds already applied, the tensor names of the four-norm block (Gemma 2 to 4), the sliding window, the local and global rope bases and the soft caps. A Gemma 4 file also states which layers slide, the key/value heads of each layer, the two head widths and the share of a full-attention head that rotates (the `rope_freqs` tensor); a full-attention layer with no `attn_v` takes its values from its keys. The dense Gemma 4 text models load; the E2B and E4B models (per-layer input embeddings), the mixture-of-experts models and a head of the file's own are refused by name.
 
-## Diffusion Models
-
-| Family | Variants | Status |
-|--------|----------|--------|
-| Flux | 1-dev, 1-schnell | Pipeline over tokenized prompts (checked against `diffusers`); no tokenizer or CLI command yet |
-
-`pipelines::FluxPipeline` loads a `diffusers`-layout FLUX.1 directory (transformer, CLIP-L and T5-XXL text encoders, VAE, scheduler) from `pmetal-models`, strictly.
-
 ## See Also
 
 - [Speech Models](/models/speech/): Qwen3-TTS and Qwen3-ASR, and their parity with the reference

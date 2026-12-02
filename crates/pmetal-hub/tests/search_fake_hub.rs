@@ -1,7 +1,7 @@
 //! Search, model metadata, GGUF variant listing and model cards against a fake
 //! Hub on loopback.
 
-mod support;
+use crate::support;
 
 use pmetal_core::SecretString;
 use pmetal_hub::{

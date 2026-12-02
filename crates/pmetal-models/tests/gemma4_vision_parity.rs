@@ -14,7 +14,7 @@
 //! RoPE + GQA attention, the gelu-tanh SwiGLU MLP, and the position-based
 //! average pooler with `√hidden` scaling.
 
-mod common;
+use crate::common;
 
 use common::{fixture_path, load_shard, ref_tensor};
 use pmetal_cache::test_utils::{ParityReport, Tolerance, print_report_table};

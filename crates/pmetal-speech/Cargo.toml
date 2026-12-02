@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "pmetal-speech"
 description = "Text to speech and speech to text on Apple Silicon: Qwen3-TTS streamed, Qwen3-ASR with word timings"
 version.workspace = true
@@ -44,6 +45,10 @@ safetensors = { workspace = true }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [package.metadata.docs.rs]
 # Apple Silicon only: document the platform the crate runs on.

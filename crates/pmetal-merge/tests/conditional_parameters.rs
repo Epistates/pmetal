@@ -1,7 +1,7 @@
 //! Filter-conditional parameters (`weight: [{value, filter}, ...]`) must be
 //! resolved against the name of the tensor being merged, in every method.
 
-mod common;
+use crate::common;
 
 use common::{assert_close, read_tensor, write_model};
 use pmetal_merge::{MergeConfig, MergeMethodConfig, ModelConfig, run_merge};

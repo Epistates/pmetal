@@ -6,7 +6,7 @@
 //! `PMETAL_PEFT_ORACLE`, which a script builds with `transformers` and `peft`
 //! (see `oracle_agrees_with_peft`).
 
-mod common;
+use crate::common;
 
 use pmetal_runtime::compat::FlattenedModuleParam;
 use std::collections::{BTreeSet, HashMap};

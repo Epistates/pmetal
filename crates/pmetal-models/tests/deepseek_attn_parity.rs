@@ -12,7 +12,7 @@
 //! config: DeepSeek rotates the RoPE head-dims *interleaved*, not split-half.
 //! YARN is covered by `deepseek_yarn_parity.rs`.
 
-mod common;
+use crate::common;
 
 use common::{fixture_path, load_shard, ref_tensor};
 

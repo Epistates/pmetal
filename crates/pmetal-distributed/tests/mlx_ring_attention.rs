@@ -6,7 +6,7 @@
 
 #![cfg(feature = "context-parallel")]
 
-mod common;
+use crate::common;
 
 use pmetal_distributed::context_parallel::{
     CPMode, RingAttentionConfig, SequenceLayout, gather_sequence, ring_attention_forward,

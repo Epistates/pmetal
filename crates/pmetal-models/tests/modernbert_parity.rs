@@ -6,7 +6,7 @@
 //! (no biases anywhere) and one with every optional bias on. Each runs a batch
 //! of a full, a right-padded and a left-padded row.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 

@@ -2,7 +2,7 @@
 //! output items, the streaming events and their order, `incomplete`, function
 //! tools, `text.format`, and what is refused.
 
-mod support;
+use crate::support;
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};

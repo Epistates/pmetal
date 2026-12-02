@@ -9,7 +9,7 @@
 //! model from its own weights and hold the packed model to the same bytes
 //! unpacked to dense.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 

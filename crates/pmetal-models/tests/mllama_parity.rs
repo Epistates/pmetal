@@ -22,7 +22,7 @@
 //! of the four tile slots are padding, and the last text row may attend to no
 //! tile at all (`full_text_row_masked_out_mask`).
 
-mod common;
+use crate::common;
 
 use common::{fixture_path, load_shard, ref_tensor};
 use pmetal_cache::test_utils::{ParityReport, Tolerance, print_report_table};

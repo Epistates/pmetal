@@ -8,7 +8,7 @@
 //! Needs the model (~600 MB): set `PMETAL_MODERNBERT_DIR` to an
 //! `answerdotai/ModernBERT-base` snapshot. Skipped, loudly, without it.
 
-mod common;
+use crate::common;
 
 use common::{fixture_path, load_shard, ref_tensor};
 use pmetal_cache::test_utils::{ParityReport, Tolerance, print_report_table};

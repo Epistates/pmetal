@@ -17,7 +17,7 @@
 //! and seeded non-zero per-head sinks so a missing sink term or a wrong RoPE
 //! rotation shifts the argmax.
 
-mod common;
+use crate::common;
 
 use common::{fixture_path, load_shard, ref_tensor};
 

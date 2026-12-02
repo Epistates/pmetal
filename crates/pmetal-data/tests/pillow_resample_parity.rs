@@ -18,7 +18,7 @@
 //! loosen: the implementation reproduces Pillow's fixed-point arithmetic, so a
 //! single differing byte means a real divergence, not accumulated float error.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 

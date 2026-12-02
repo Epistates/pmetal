@@ -19,7 +19,7 @@
 //! which layers are NoPE. The whole-model test (`llama4_text_parity`) covers
 //! the cached decode.
 
-mod common;
+use crate::common;
 
 use common::{fixture_path, load_shard, ref_tensor};
 

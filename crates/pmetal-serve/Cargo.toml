@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "pmetal-serve"
 description = "OpenAI- and Anthropic-compatible inference server for PMetal"
 version.workspace = true
@@ -65,6 +66,10 @@ harness = false
 # claim a `!Send` model is safe to share.
 [lints]
 workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [package.metadata.docs.rs]
 # Apple Silicon only: document the platform the crate runs on.

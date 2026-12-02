@@ -7,7 +7,7 @@
 //! tokens makes them noise over a chosen alphabet, so text can be compared
 //! exactly.
 
-mod support;
+use crate::support;
 
 use axum::http::StatusCode;
 use pmetal_serve::ServeConfig;

@@ -10,7 +10,7 @@
 //! 2.0; replaying from the block's start for the convolution state, or one
 //! token short, by as much.
 
-mod common;
+use crate::common;
 
 use common::{fixture_path, load_shard, ref_tensor};
 use pmetal_cache::speculative::SpecCapture;

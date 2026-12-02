@@ -3,8 +3,7 @@
 //! model, chosen with `PMETAL_DISABLE_NATIVE_BRIDGE` as a person comparing the
 //! two would. Each run starts the real binary.
 
-#[path = "../tiny_model/mod.rs"]
-mod tiny_model;
+use crate::tiny_model;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};

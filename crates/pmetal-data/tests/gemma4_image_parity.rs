@@ -22,7 +22,7 @@
 //! padding) shows up there with the resampler provably out of the picture.
 //! Cases 1-3 add downscale, upscale, and the degenerate-axis fallback.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 

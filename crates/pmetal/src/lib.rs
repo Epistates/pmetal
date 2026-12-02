@@ -36,7 +36,6 @@
 //! | `speech` | `pmetal-speech` | yes | Qwen3-TTS, Qwen3-ASR, forced aligner, speech fine-tuning |
 //! | `distributed` | `pmetal-distributed` | yes | Distributed training, TB5 RDMA/JACCL, cluster planning |
 //! | `native-only` | `pmetal-runtime` | no | Minimal bridge-native inference without `cache` or `models` |
-//! | `mhc` | `pmetal-mhc` | no | Manifold-Constrained Hyper-Connections |
 //! | `serve` | `pmetal-serve` | no | OpenAI, Anthropic, Ollama & Audio HTTP server |
 //! | `mcp` | `pmetal-mcp` | no | Model Context Protocol server (via `turbomcp`) |
 //! | `japanese-word-timings` | `pmetal-speech` | no | Embeds UniDic dictionary (~190 MB) for Japanese word timings |
@@ -108,9 +107,6 @@ pub use pmetal_hub as hub;
 #[cfg(feature = "distributed")]
 pub use pmetal_distributed as distributed;
 
-#[cfg(feature = "mhc")]
-pub use pmetal_mhc as mhc;
-
 #[cfg(feature = "runtime")]
 pub use pmetal_runtime as runtime;
 
@@ -174,9 +170,6 @@ pub mod prelude {
 
     #[cfg(feature = "distributed")]
     pub use pmetal_distributed::prelude::*;
-
-    #[cfg(feature = "mhc")]
-    pub use pmetal_mhc::prelude::*;
 
     // Trainer types
     #[cfg(feature = "trainer")]

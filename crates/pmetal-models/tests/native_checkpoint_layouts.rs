@@ -16,7 +16,7 @@
 //!   bits and group size 64 through the model's `quant_predicate`. Against the
 //!   same checkpoint with every packed weight dequantized to dense.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::path::Path;

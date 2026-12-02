@@ -3,7 +3,7 @@
 //! parses, always validates and always names an offered tool can only be the
 //! grammar's doing.
 
-mod support;
+use crate::support;
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};

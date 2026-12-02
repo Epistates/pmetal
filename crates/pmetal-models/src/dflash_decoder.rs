@@ -1249,8 +1249,8 @@ impl DFlashTarget for DynamicModel {
             // Mllama's decoder interleaves cross-attention layers whose KV
             // comes from images, so a text-only draft model cannot mirror it.
             Self::Mllama(_) => Err(dflash_architecture_unsupported("Mllama")),
-            Self::Flux(_) | Self::Bert(_) | Self::DiffusionGemma(_) => Err(Exception::custom(
-                "DFlashTarget: Flux / BERT / DiffusionGemma are not causal LMs and cannot serve as DFlash targets",
+            Self::Bert(_) | Self::DiffusionGemma(_) => Err(Exception::custom(
+                "DFlashTarget: BERT / DiffusionGemma are not causal LMs and cannot serve as DFlash targets",
             )),
         }
     }
@@ -1327,8 +1327,8 @@ impl DFlashTarget for DynamicModel {
             Self::NemotronH(_) => Err(dflash_architecture_unsupported("NemotronH")),
             Self::Qwen4Exp(_) => Err(dflash_architecture_unsupported("Qwen4Exp")),
             Self::Mllama(_) => Err(dflash_architecture_unsupported("Mllama")),
-            Self::Flux(_) | Self::Bert(_) | Self::DiffusionGemma(_) => Err(Exception::custom(
-                "DFlashTarget: Flux / BERT / DiffusionGemma are not causal LMs",
+            Self::Bert(_) | Self::DiffusionGemma(_) => Err(Exception::custom(
+                "DFlashTarget: BERT / DiffusionGemma are not causal LMs",
             )),
         }
     }

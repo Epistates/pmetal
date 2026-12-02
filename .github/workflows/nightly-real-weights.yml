@@ -4,9 +4,8 @@ permissions:
   contents: read
 
 on:
-  schedule:
-    # 07:00 UTC daily on dedicated self-hosted Apple Silicon hardware
-    - cron: '0 7 * * *'
+  # Run manually once a self-hosted Apple Silicon runner is attached
+  # (avoids daily 24h queue timeouts when no self-hosted runner is online).
   workflow_dispatch:
     inputs:
       checkpoint_root:
@@ -49,18 +48,18 @@ jobs:
           PMETAL_DECODE_MODEL: ${{ env.PMETAL_DECODE_MODEL || format('{0}/qwen3-0.6b', env.CHECKPOINT_ROOT) }}
         run: |
           set -o pipefail
-          cargo test --release -p pmetal-serve --test real_model_api -- --ignored --test-threads=1 --nocapture | tee real_model_api.log
-          cargo test --release -p pmetal-serve --test batching_real_weights -- --ignored --test-threads=1 --nocapture \
+          cargo test --release -p pmetal-serve --test integration real_model_api:: -- --ignored --test-threads=1 --nocapture | tee real_model_api.log
+          cargo test --release -p pmetal-serve --test integration batching_real_weights:: -- --ignored --test-threads=1 --nocapture \
             per_slot_decode_is_bit_identical_to_the_single_request_path \
             a_lone_request_in_a_fused_pump_matches_the_single_request_path \
             prefix_hits_continue_as_a_cold_prefill_does \
             memory_returns_to_the_models_when_requests_finish_or_hang_up | tee batching.log
-          cargo test --release -p pmetal-models --test decode_throughput -- --ignored --test-threads=1 --nocapture | tee decode_tps.log
+          cargo test --release -p pmetal-models --test integration decode_throughput:: -- --ignored --test-threads=1 --nocapture | tee decode_tps.log
 
       - name: Gemma Real-Checkpoint Parity
         if: ${{ env.PMETAL_GEMMA_REAL_DIR != '' && env.PMETAL_GEMMA_REAL_REF != '' }}
         run: |
-          cargo test --release -p pmetal-models --test gemma_real_checkpoint -- --ignored --test-threads=1 --nocapture
+          cargo test --release -p pmetal-models --test integration gemma_real_checkpoint:: -- --ignored --test-threads=1 --nocapture
 
       - name: Publish Step Summary
         if: always()

@@ -13,7 +13,7 @@
 //! plain global-causal forward; window geometry is covered by the Gemma 4
 //! fixture.
 
-mod common;
+use crate::common;
 
 use common::{fixture_path, load_shard, ref_tensor};
 

@@ -103,7 +103,6 @@ rest come in transitively.
 | `native-only` | `pmetal-runtime` | no | Bridge-only build, without `pmetal-cache` or `pmetal-models` |
 | `vocoder` | `pmetal-vocoder` | yes | BigVGAN neural vocoder (`pmetal vocode`) |
 | `speech` | `pmetal-speech` | yes | Qwen3-TTS & Qwen3-ASR synthesis, transcription, forced alignment, and fine-tuning |
-| `mhc` | `pmetal-mhc` | no | Manifold-Constrained Hyper-Connections |
 | `serve` | `pmetal-serve` | no | OpenAI-, Anthropic-, and Ollama-compatible inference server (`pmetal serve`) |
 | `mcp` | `pmetal-mcp` | no | MCP server over stdio (`pmetal mcp`) |
 | `full` | sub-crates | no | Every sub-crate feature (not `cli`, `serve` or `mcp`) |

@@ -291,7 +291,6 @@ impl Speculator {
             | DynamicModel::NemotronH(_)
             | DynamicModel::Qwen4Exp(_)
             | DynamicModel::Mllama(_)
-            | DynamicModel::Flux(_)
             | DynamicModel::Bert(_)
             | DynamicModel::DiffusionGemma(_) => Err(mismatch(
                 "DFlash drafts for Qwen, Llama, Mistral, Gemma, Phi, DeepSeek and GPT-OSS targets",

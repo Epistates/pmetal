@@ -15,7 +15,7 @@
 //! axes), an upscale, an image already at the target size, RGBA and gray
 //! inputs (`do_convert_rgb`), and a bilinear resample.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 

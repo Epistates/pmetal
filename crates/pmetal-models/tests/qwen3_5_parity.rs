@@ -33,7 +33,7 @@
 //! each step compared to the reference's row for that position. The sequence
 //! is 70 tokens, past the reference's 64-token chunk boundary.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::path::Path;

@@ -1,7 +1,7 @@
 //! `chat` and `decide` against a server on this machine, and the commands that
 //! run to completion.
 
-mod common;
+use crate::common;
 
 use std::time::{Duration, Instant};
 

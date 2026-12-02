@@ -2,7 +2,7 @@
 //! every parameter reaches a spec field, every spec field has a parameter, and
 //! every default is the spec's.
 
-mod common;
+use crate::common;
 
 use common::scratch_dir;
 use pmetal_mcp::policy::PathPolicy;

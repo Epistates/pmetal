@@ -2,7 +2,7 @@
 //! unless run with `--ignored`, needs network access, and downloads into the
 //! directory named by `PMETAL_TEST_HUB_CACHE` (a few megabytes).
 
-mod support;
+use crate::support;
 
 use std::path::PathBuf;
 

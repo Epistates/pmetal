@@ -10,7 +10,7 @@
 //! computes something no other framework does, and the checkpoint it saves
 //! carries tensors the architecture does not have.
 
-mod common;
+use crate::common;
 
 use common::cases;
 use pmetal_models::dispatcher::DynamicModel;

@@ -7,8 +7,7 @@
 //! run is training, sends SIGTERM and checks the exit status and the artifact.
 
 mod fixtures;
-#[path = "../tiny_model/mod.rs"]
-mod tiny_model;
+use crate::tiny_model;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

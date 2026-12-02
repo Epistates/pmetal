@@ -8,7 +8,7 @@
 //! on fixed inputs (seed 42); this test diffs the Rust implementations
 //! against those references.
 
-mod common;
+use crate::common;
 
 use common::{fixture_path, load_shard, ref_tensor};
 

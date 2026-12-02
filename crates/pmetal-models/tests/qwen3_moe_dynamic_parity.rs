@@ -17,7 +17,7 @@
 //! Profiles: `qwen3_moe` (top-k weights renormalised) and
 //! `qwen3_moe_unnormalized` (`norm_topk_prob` false, layer 1 a dense MLP).
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 

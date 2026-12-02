@@ -131,7 +131,6 @@ fn environment() -> Environment {
         ("lora", cfg!(feature = "lora")),
         ("trainer", cfg!(feature = "trainer")),
         ("merge", cfg!(feature = "merge")),
-        ("mhc", cfg!(feature = "mhc")),
         ("vocoder", cfg!(feature = "vocoder")),
         ("speech", cfg!(feature = "speech")),
         ("serve", cfg!(feature = "serve")),

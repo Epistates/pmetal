@@ -3,7 +3,7 @@
 //! Anthropic's (`{"type": "error", "error": {"type", "message"}}`) on
 //! `/v1/messages`, and the status each failure deserves.
 
-mod support;
+use crate::support;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};

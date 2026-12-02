@@ -20,7 +20,7 @@
 //!   the GDN and PLE conv states, the n-gram token context and the indexer's
 //!   block cache to the reference.
 
-mod common;
+use crate::common;
 
 use common::{fixture_path, load_shard, ref_tensor};
 

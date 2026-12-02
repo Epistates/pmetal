@@ -30,7 +30,7 @@
 //! tokens against a 40-token sequence, so the prefill crosses a chunk boundary
 //! and the decode carries conv and SSM state across calls.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::path::Path;

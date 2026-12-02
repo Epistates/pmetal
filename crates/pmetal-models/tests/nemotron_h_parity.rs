@@ -20,7 +20,7 @@
 //! prefill cut into pieces that carry the conv and SSM state across calls, and
 //! on the last position alone.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::path::Path;

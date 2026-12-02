@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "pmetal-data"
 description = "Datasets, tokenizers, chat templates and image preprocessing for PMetal"
 version.workspace = true
@@ -47,6 +48,10 @@ pmetal-cache = { workspace = true, features = ["test-utils"] }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [package.metadata.docs.rs]
 # Apple Silicon only: document the platform the crate runs on.

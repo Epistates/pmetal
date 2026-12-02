@@ -16,7 +16,7 @@
 //! * `v2_group_limited_greedy`: the top-k among the groups whose best expert
 //!   scores highest.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 

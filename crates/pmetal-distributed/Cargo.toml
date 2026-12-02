@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "pmetal-distributed"
 version.workspace = true
 edition.workspace = true
@@ -90,6 +91,10 @@ tempfile = { workspace = true }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [package.metadata.docs.rs]
 # Apple Silicon only: document the platform the crate runs on.

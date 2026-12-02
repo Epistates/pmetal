@@ -2,7 +2,7 @@
 //! (`<name>.weight_scale_inv`, one scale per 128x128 block) merge as the
 //! dequantized weights, and the scale tensors do not leak into the output.
 
-mod common;
+use crate::common;
 
 use common::{assert_close, read_tensor};
 use pmetal_merge::{

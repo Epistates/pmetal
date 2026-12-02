@@ -7,7 +7,7 @@
 //! check, run over these in `adapter_gradients.rs` and `base_parity.rs`; here
 //! is what is particular to experts.
 
-mod common;
+use crate::common;
 
 use common::{cases, input_ids};
 use pmetal_cache::test_utils::max_abs_diff;

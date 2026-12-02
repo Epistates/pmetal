@@ -5,7 +5,7 @@
 
 #![allow(unsafe_code)] // `std::env::set_var` (edition 2024), set once before any client exists.
 
-mod support;
+use crate::support;
 
 use std::path::Path;
 use std::sync::OnceLock;

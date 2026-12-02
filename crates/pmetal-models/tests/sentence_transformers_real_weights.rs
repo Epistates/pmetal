@@ -10,7 +10,7 @@
 //! Needs the model (~90 MB): set `PMETAL_MINILM_DIR` to an
 //! `all-MiniLM-L6-v2` snapshot. Skipped, loudly, without it.
 
-mod common;
+use crate::common;
 
 use common::{fixture_path, load_shard, ref_tensor};
 use pmetal_cache::test_utils::{ParityReport, Tolerance, print_report_table};

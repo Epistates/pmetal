@@ -240,7 +240,6 @@ pub enum ModelArchitecture {
     Qwen3Next,
     GptOss,
     Gemma4,
-    Flux,
     /// BERT / RoBERTa / DistilBERT encoder-only model.
     Bert,
     /// DiffusionGemma block-autoregressive discrete-diffusion encoder–decoder LM.
@@ -271,7 +270,6 @@ impl std::fmt::Display for ModelArchitecture {
             Self::Qwen3Next => write!(f, "Qwen 3.5 / 3.6"),
             Self::GptOss => write!(f, "GPT-OSS"),
             Self::Gemma4 => write!(f, "Gemma 4"),
-            Self::Flux => write!(f, "Flux"),
             Self::Bert => write!(f, "BERT"),
             Self::DiffusionGemma => write!(f, "DiffusionGemma"),
             Self::Mllama => write!(f, "Llama 3.2 Vision (Mllama)"),
@@ -307,7 +305,7 @@ impl ModelArchitecture {
     pub fn keeps_quantized_packed(self) -> bool {
         !matches!(
             self,
-            Self::Flux | Self::Bert | Self::DiffusionGemma | Self::Mllama | Self::Qwen4Exp
+            Self::Bert | Self::DiffusionGemma | Self::Mllama | Self::Qwen4Exp
         )
     }
 
@@ -334,7 +332,6 @@ impl ModelArchitecture {
             Self::Qwen3Next => "Qwen3Next",
             Self::GptOss => "GptOss",
             Self::Gemma4 => "Gemma4",
-            Self::Flux => "Flux",
             Self::Bert => "Bert",
             Self::DiffusionGemma => "DiffusionGemma",
             Self::Mllama => "Mllama",
@@ -415,9 +412,6 @@ impl ModelArchitecture {
                 let parsed = Qwen4ExpConfig::from_json(&nested)?;
                 serde_json::to_value(&parsed).map_err(|e| Exception::custom(e.to_string()))
             }
-            Self::Flux => Err(Exception::custom(
-                "Flux is a diffusion pipeline, not a causal LM; its config is parsed by FluxPipeline.",
-            )),
         }
     }
 
@@ -435,7 +429,7 @@ impl ModelArchitecture {
     }
 }
 
-/// Dispatch an expression uniformly across all 21 `DynamicModel` variants,
+/// Dispatch an expression uniformly across all 20 `DynamicModel` variants,
 /// binding the inner model to `$m`.
 macro_rules! dispatch_all {
     ($self:expr, |$m:ident| $body:expr) => {
@@ -456,7 +450,6 @@ macro_rules! dispatch_all {
             Self::Qwen3Next($m) => $body,
             Self::GptOss($m) => $body,
             Self::Gemma4($m) => $body,
-            Self::Flux($m) => $body,
             Self::Bert($m) => $body,
             Self::DiffusionGemma($m) => $body,
             Self::Mllama($m) => $body,
@@ -509,7 +502,6 @@ macro_rules! dispatch_architecture {
             Self::Qwen3Next(_) => ModelArchitecture::Qwen3Next,
             Self::GptOss(_) => ModelArchitecture::GptOss,
             Self::Gemma4(_) => ModelArchitecture::Gemma4,
-            Self::Flux(_) => ModelArchitecture::Flux,
             Self::Bert(_) => ModelArchitecture::Bert,
             Self::DiffusionGemma(_) => ModelArchitecture::DiffusionGemma,
             Self::Mllama(_) => ModelArchitecture::Mllama,
@@ -768,7 +760,6 @@ pub enum DynamicModel {
     Qwen3Next(Qwen3NextForCausalLM),
     GptOss(GptOssForCausalLM),
     Gemma4(Gemma4ForCausalLM),
-    Flux(FluxDiT),
     Bert(EncoderModel),
     DiffusionGemma(DiffusionGemmaForBlockDiffusion),
     Mllama(MllamaForConditionalGeneration),
@@ -904,9 +895,6 @@ impl DynamicModel {
                 let config = Qwen4ExpConfig::from_json(&unwrap_text_config(config_content)?)?;
                 Ok(Self::Qwen4Exp(Qwen4ExpForCausalLM::new(config)?))
             }
-            ModelArchitecture::Flux => Err(Exception::custom(
-                "Flux models are diffusion pipelines, not causal language models. Build them via pmetal_models::pipelines::FluxPipeline instead of DynamicModel::from_config.",
-            )),
         }
     }
 
@@ -1227,9 +1215,6 @@ impl DynamicModel {
                 eval_module_parameters_batched(&model)?;
                 Ok(Self::Qwen4Exp(model))
             }
-            ModelArchitecture::Flux => Err(Exception::custom(
-                "Flux models are diffusion pipelines, not causal language models. Load them via pmetal_models::pipelines::FluxPipeline instead of DynamicModel::load.",
-            )),
             ModelArchitecture::GptOss => {
                 let config: GptOssConfig = json5::from_str(&config_content)
                     .map_err(|e| Exception::custom(e.to_string()))?;
@@ -1618,9 +1603,6 @@ impl DynamicModel {
             // Text-only: this signature carries no images, so the cross-attention
             // layers are skipped. Image conditioning goes through `as_mllama_mut()`.
             Self::Mllama(m) => m.forward_with_cache(input_ids, mask, None),
-            Self::Flux(_) => Err(Exception::custom(
-                "Flux is not a CausalLM and does not support standard forward(input_ids, mask)",
-            )),
             // BERT encoder: forward returns hidden states [batch, seq, hidden], not logits.
             Self::Bert(m) => EncoderModel::forward(m, input_ids, mask),
             // DiffusionGemma is a block-autoregressive discrete-diffusion model.
@@ -1660,7 +1642,7 @@ impl DynamicModel {
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Qwen3Next, Gemma, Gemma4,
                 Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, NemotronH, GptOss, Mllama
             ] => |m| m.forward_with_positions(input_ids, mask, positions);
-            // Flux / BERT / DiffusionGemma / Qwen4Exp are not packed-position causal LMs.
+            // BERT / DiffusionGemma / Qwen4Exp are not packed-position causal LMs.
             other => Err(Exception::custom(format!(
                 "forward_with_positions is not implemented for {other:?}; \
                  check supports_packed_positions() before calling"
@@ -1787,11 +1769,7 @@ impl DynamicModel {
     /// `pub model: *Model` field routes through that inner trunk. BERT's
     /// canonical `forward` already returns hidden states so it's a
     /// pass-through (its `mask` is a padding mask, see
-    /// [`takes_padding_mask`](Self::takes_padding_mask)). Architectures not listed here (Flux, Qwen3MoE, hybrid
-    /// attn+mamba variants, etc.) return a typed error — each has a
-    /// non-trivial trunk exit point (MoE routing, image conditioning,
-    /// dual-cache hybrid state) that the caller needs to opt into
-    /// explicitly rather than silently pool over.
+    /// [`takes_padding_mask`](Self::takes_padding_mask)).
     pub fn forward_hidden(
         &mut self,
         input_ids: &Array,
@@ -1810,13 +1788,6 @@ impl DynamicModel {
             Self::DiffusionGemma(m) => m.encode_hidden(input_ids),
             // Text-only trunk, as for `forward`.
             Self::Mllama(m) => m.forward_hidden(input_ids, mask),
-            other => Err(Exception::custom(format!(
-                "forward_hidden not implemented for {:?} — supported archs: \
-                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mistral, Gemma, \
-                 Gemma4, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, \
-                 NemotronH, Qwen3Next, BERT, DiffusionGemma, Mllama",
-                other
-            ))),
         )
     }
 
@@ -1883,7 +1854,6 @@ impl DynamicModel {
             Self::NemotronH(_)
             | Self::Qwen3Next(_)
             | Self::Qwen4Exp(_)
-            | Self::Flux(_)
             | Self::Bert(_)
             | Self::DiffusionGemma(_) => Ok(last_token_hidden(
                 &self.forward_with_cache(input_ids, mask, cache)?,
@@ -1908,9 +1878,6 @@ impl DynamicModel {
                 "Hybrid architecture requires both KV and Mamba caches. \
                  Use DynamicModel::forward_with_hybrid_cache with both \
                  create_cache() and create_mamba_cache().",
-            )),
-            Self::Flux(_) => Err(Exception::custom(
-                "Flux is not a CausalLM and does not support forward_with_cache.",
             )),
             // BERT is encoder-only (no autoregressive cache) — delegate to standard forward.
             Self::Bert(m) => EncoderModel::forward(m, input_ids, mask),
@@ -2000,7 +1967,7 @@ impl DynamicModel {
             ] => |m| Some(&mut m.model.embed_tokens);
             Self::NemotronH(m) => Some(&mut m.backbone.embeddings),
             Self::Mllama(m) => Some(&mut m.language_model.embed_tokens),
-            Self::Bert(_) | Self::DiffusionGemma(_) | Self::Flux(_) => None,
+            Self::Bert(_) | Self::DiffusionGemma(_) => None,
         )
     }
 
@@ -2015,8 +1982,7 @@ impl DynamicModel {
             Self::Gemma(_)
             | Self::Gemma4(_)
             | Self::Bert(_)
-            | Self::DiffusionGemma(_)
-            | Self::Flux(_) => None,
+            | Self::DiffusionGemma(_) => None,
         )
     }
 
@@ -2060,7 +2026,7 @@ impl DynamicModel {
             // `cap · tanh(logits / cap)`.
             Self::Gemma(m) => (1.0, m.model.config.final_logit_softcapping),
             Self::Gemma4(m) => (1.0, m.config.final_logit_softcapping),
-            Self::Bert(_) | Self::DiffusionGemma(_) | Self::Flux(_) => return None,
+            Self::Bert(_) | Self::DiffusionGemma(_) => return None,
             _ => (1.0, None),
         };
         let (weight, bias) = match self.lm_head_layer() {
@@ -2108,20 +2074,7 @@ impl DynamicModel {
     }
 
     pub fn quantize_fp8(&mut self) -> Result<(), Exception> {
-        dispatch_groups!(self;
-            // Traverse the flattened parameter map and quantize every `.weight`
-            // linear tensor generically (3D MoE experts and embeddings stay untouched).
-            [
-                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Gemma, Mistral, Phi, Phi4,
-                DeepSeek, Cohere, Granite, NemotronH, Qwen3Next, Qwen4Exp,
-                GptOss, Gemma4, Bert, DiffusionGemma, Mllama
-            ] => |m| crate::fp8_utils::quantize_model_linears(m);
-            Self::Flux(_) => Err(Exception::custom(
-                "Flux FP8 quantization is not exposed through DynamicModel. \
-                 Load the diffusion pipeline via pmetal_models::pipelines::FluxPipeline \
-                 and quantize its components explicitly.",
-            )),
-        )
+        dispatch_all!(self, |m| crate::fp8_utils::quantize_model_linears(m))
     }
 
     /// The dtype the model computes in: that of its floating-point parameters.
@@ -2191,7 +2144,7 @@ impl DynamicModel {
                 m.config().num_key_value_heads as usize,
                 m.config().head_dim as usize,
             )),
-            Self::Flux(_) | Self::Bert(_) | Self::DiffusionGemma(_) => {
+            Self::Bert(_) | Self::DiffusionGemma(_) => {
                 KVCache::new(KVCacheConfig::new(0, 0, 0, 0))
             }
             // Sized for the text decoder; cross-attention layers hold unused slots
@@ -2459,7 +2412,6 @@ impl DynamicModel {
                 => |m| m.config.vocab_size;
             Self::Llama(m) => m.model.config.vocab_size,
             Self::GptOss(m) => m.config().vocab_size,
-            Self::Flux(_) => 0,
             Self::Bert(m) => m.vocab_size() as i32,
             Self::DiffusionGemma(m) => m.vocab_size,
             Self::Mllama(m) => m.config.text_config.llama.vocab_size,
@@ -2474,7 +2426,6 @@ impl DynamicModel {
                 => |m| m.config.hidden_size;
             Self::Llama(m) => m.model.config.hidden_size,
             Self::GptOss(m) => m.config().hidden_size,
-            Self::Flux(m) => m.config().hidden_size() as i32,
             Self::Bert(m) => m.hidden_size() as i32,
             Self::DiffusionGemma(m) => m.encoder.config.hidden_size,
             Self::Mllama(m) => m.config.text_config.llama.hidden_size,

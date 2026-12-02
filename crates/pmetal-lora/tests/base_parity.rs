@@ -27,7 +27,7 @@
 //! Step 1 is what keeps this architecture-agnostic: no per-architecture weight
 //! generator, and a checkpoint that is correct by construction.
 
-mod common;
+use crate::common;
 
 use pmetal_runtime::compat::FlattenedModuleParam;
 use std::path::Path;

@@ -36,17 +36,6 @@ These are the `ModelArchitecture` variants. Each is detected from `config.json` 
 | `NemotronH` | `nemotron_h` | Nemotron-H (hybrid Mamba and attention) |
 | `GptOss` | `gpt_oss` | GPT-OSS 20B, 120B (MoE) |
 | `Bert` | `bert`, `roberta`, `xlm-roberta`, `camembert`, `distilbert`, `modernbert` | BERT, RoBERTa, XLM-RoBERTa, CamemBERT, DistilBERT, ModernBERT (encoders; hidden states for pooling) |
-| `Flux` | `flux` | Flux.1 (diffusion): detected, but built with `pipelines::FluxPipeline` rather than `DynamicModel` |
-
-### Pipeline Components (Not Dispatched)
-
-These are loaded by the Flux pipeline rather than by `DynamicModel`:
-
-| Module | Family | Notes |
-|--------|--------|-------|
-| `clip` | CLIP | Text encoder |
-| `t5` | T5 | Text encoder |
-| `vae` | VAE (`AutoencoderKL`) | Image encoder and latent decoder |
 
 ## Features
 
@@ -57,7 +46,7 @@ These are loaded by the Flux pipeline rather than by `DynamicModel`:
 - **Decision models**: Clef and Clef-flash answer typed questions about a state in one forward pass (`decision`)
 - **SSD-offloaded experts**: routed experts of a sparse layer read from packed per-layer files, for MoE models larger than memory
 - **ModelThread**: one thread that owns a model and its arrays, for callers (a server) that must not touch them from several threads
-- **Diffusion**: DiffusionGemma sampling, and the Flux pipeline with CLIP, T5 and VAE
+- **Diffusion**: DiffusionGemma block-autoregressive discrete-diffusion sampling
 - **Vision**: Llama 3.2 Vision, Gemma 4 and Qwen 3.5 vision towers
 - **Ollama Modelfile** generation and parsing, for exporting a trained model
 

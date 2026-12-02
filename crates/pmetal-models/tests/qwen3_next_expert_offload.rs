@@ -21,7 +21,7 @@
 // `set_var` is `unsafe`; the tests that set the slab size run one at a time.
 #![allow(unsafe_code)]
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::path::Path;

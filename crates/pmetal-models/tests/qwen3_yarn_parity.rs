@@ -17,7 +17,7 @@
 //! without it; the decode is what checks the cache rotates new keys at their
 //! absolute positions with the same table.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::path::Path;

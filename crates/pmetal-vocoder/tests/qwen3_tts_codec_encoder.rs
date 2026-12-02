@@ -7,7 +7,7 @@
 //! and the reference's codes for them: 84 frames of 12 samples, the last one
 //! padded.
 
-mod common;
+use crate::common;
 
 use common::{Fixture, assert_runtime_ok};
 use pmetal_vocoder::codec::{CodecEncoderConfig, Qwen3TtsCodecEncoder};

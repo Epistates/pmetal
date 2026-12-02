@@ -6,7 +6,7 @@
 //! committed (and the ones that must never be), their bytes, the commit
 //! message, and the token on every request.
 
-mod support;
+use crate::support;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};

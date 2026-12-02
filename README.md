@@ -252,8 +252,6 @@ Quantized checkpoints load packed: MLX-quantized (affine, mxfp4, nvfp4, mxfp8), 
 
 **Speech**: Qwen3-TTS (CustomVoice, VoiceDesign and Base, with voice cloning) speaks on `/v1/audio/speech`, and Qwen3-ASR with the Qwen3-ForcedAligner transcribes on `/v1/audio/transcriptions`, with word timings. See [`docs/models/speech.md`](docs/models/speech.md).
 
-**Diffusion**: `pipelines::FluxPipeline` loads a `diffusers`-layout FLUX.1 directory (1-dev, 1-schnell) from `pmetal-models`; it has no tokenizer or CLI command yet.
-
 **Fine-tuning**: LoRA and QLoRA (`--quantization nf4|fp4|int8`) apply to every architecture the dispatcher loads, with sequence packing, gradient checkpointing and the fused optimizer. The LM head, MoE routers and routed experts stay as loaded; LoRA adapts the routed experts of Qwen3-MoE, DeepSeek and Nemotron-H one adapter per expert. Adapters are written in the PEFT layout. DiffusionGemma trains through `train-diffusion`.
 
 **Speculative decoding** (exact: every drafted token is verified, so output quality does not change):
@@ -394,7 +392,6 @@ crates/
 ├── pmetal-distill      # Knowledge distillation (losses, offline caches, TAID)
 ├── pmetal-merge        # Model merging and LoRA fusing
 ├── pmetal-gguf         # GGUF reader, writer and quantization
-├── pmetal-mhc          # Manifold-Constrained Hyper-Connections
 ├── pmetal-distributed  # Ring all-reduce, mDNS discovery, authenticated transport
 ├── pmetal-vocoder      # BigVGAN neural vocoder & Qwen3-TTS 12 Hz codec
 ├── pmetal-speech       # Qwen3-TTS, Qwen3-ASR, Qwen3-ForcedAligner, speech fine-tuning

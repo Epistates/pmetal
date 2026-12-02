@@ -147,9 +147,6 @@ const MODEL_TYPES: &[(&str, ModelArchitecture)] = &[
     ("nemotron_h", ModelArchitecture::NemotronH),
     ("nemotronh", ModelArchitecture::NemotronH),
     ("nemotron-h", ModelArchitecture::NemotronH),
-    ("flux", ModelArchitecture::Flux),
-    ("flux-1", ModelArchitecture::Flux),
-    ("flux.1", ModelArchitecture::Flux),
     // The encoders `EncoderModel` computes: the BERT family and ModernBERT.
     // ALBERT and DeBERTa are different architectures and are declined.
     ("bert", ModelArchitecture::Bert),
@@ -224,8 +221,6 @@ const CLASSES: &[(&str, ModelArchitecture)] = &[
     ("granitemoehybridforcausallm", ModelArchitecture::Granite),
     ("gptossforcausallm", ModelArchitecture::GptOss),
     ("nemotronhforcausallm", ModelArchitecture::NemotronH),
-    ("fluxtransformer2dmodel", ModelArchitecture::Flux),
-    ("fluxpipeline", ModelArchitecture::Flux),
 ];
 
 /// The encoder class names: a family prefix and a task head, which the Hub
@@ -262,7 +257,7 @@ fn is_encoder_class(lower: &str) -> bool {
 
 impl ModelArchitecture {
     /// Every architecture the dispatcher routes to.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 20] = [
         Self::Llama,
         Self::Llama4,
         Self::Qwen2,
@@ -279,7 +274,6 @@ impl ModelArchitecture {
         Self::Qwen3Next,
         Self::GptOss,
         Self::Gemma4,
-        Self::Flux,
         Self::Bert,
         Self::DiffusionGemma,
         Self::Mllama,
@@ -430,7 +424,6 @@ mod tests {
                 | ModelArchitecture::Qwen3Next
                 | ModelArchitecture::GptOss
                 | ModelArchitecture::Gemma4
-                | ModelArchitecture::Flux
                 | ModelArchitecture::Bert
                 | ModelArchitecture::DiffusionGemma
                 | ModelArchitecture::Mllama

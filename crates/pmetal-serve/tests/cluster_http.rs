@@ -4,7 +4,7 @@
 
 #![cfg(feature = "distributed")]
 
-mod support;
+use crate::support;
 
 use axum::http::StatusCode;
 use pmetal_distributed::{

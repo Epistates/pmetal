@@ -12,7 +12,7 @@
 //! steps, and the same weights are run with the window turned off to show the
 //! fixture can tell a window from none.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 

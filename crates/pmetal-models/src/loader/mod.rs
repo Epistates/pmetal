@@ -10,7 +10,7 @@
 //!    `audit`: fail unless every tensor was consumed (or exempted for a stated
 //!    reason) and every parameter was filled.
 //!
-//! `families` and `diffusion` hold the loaders for the architectures whose
+//! `families` holds the loaders for the architectures whose
 //! checkpoint layout needs more than a name match.
 
 use pmetal_runtime::compat::Array;
@@ -21,7 +21,6 @@ use std::path::Path;
 mod assign;
 mod audit;
 mod checkpoint;
-mod diffusion;
 mod encoder;
 pub mod experts;
 mod families;
@@ -30,7 +29,6 @@ mod quant;
 pub use assign::{assign_weights, load_generic_weights, load_generic_weights_with};
 pub use audit::{Exemption, LoadPolicy, NEVER_PARAMETERS, ParamSnapshot};
 pub use checkpoint::load_safetensors_file;
-pub use diffusion::*;
 pub use encoder::*;
 pub use families::*;
 /// The shard index of a checkpoint (`model.safetensors.index.json`).

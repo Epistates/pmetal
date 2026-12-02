@@ -4,7 +4,7 @@
 
 #![cfg(feature = "mlx-collectives")]
 
-mod common;
+use crate::common;
 
 use pmetal_distributed::collective::chunk_range;
 use pmetal_distributed::compression::{CompressionStrategy, GradientCompressor};

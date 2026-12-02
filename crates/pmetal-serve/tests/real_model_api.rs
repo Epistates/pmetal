@@ -19,7 +19,7 @@
 //! * what a grammar costs per token against the same reply unconstrained
 //!   (printed, not asserted: it depends on the machine).
 
-mod support;
+use crate::support;
 
 use std::path::PathBuf;
 use std::time::Instant;

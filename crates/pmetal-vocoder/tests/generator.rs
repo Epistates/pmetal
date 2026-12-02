@@ -1,6 +1,6 @@
 //! The BigVGAN generator against reference outputs, plus streaming.
 
-mod common;
+use crate::common;
 
 use common::{
     Fixture, assert_close, assert_close_slice, assert_runtime_ok, count_params, max_abs_diff,

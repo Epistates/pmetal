@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "pmetal-trainer"
 description = "Training loops, trainers and optimizers for PMetal: SFT, LoRA, preference, GRPO, distillation, pretraining"
 version.workspace = true
@@ -62,6 +63,10 @@ tempfile = { workspace = true }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [package.metadata.docs.rs]
 # Apple Silicon only: document the platform the crate runs on.

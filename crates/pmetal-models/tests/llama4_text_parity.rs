@@ -14,7 +14,7 @@
 //! position and the NoPE layer scales queries by it, not by their index in
 //! the call.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::path::Path;

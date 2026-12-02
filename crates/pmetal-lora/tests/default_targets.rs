@@ -6,7 +6,7 @@
 //! exact, on every architecture, and every surface inherits it from
 //! `LoraConfig::default()`.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 

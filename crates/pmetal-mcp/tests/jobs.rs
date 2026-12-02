@@ -1,7 +1,7 @@
 //! Jobs: starting, following, steering, stopping and cleaning up after real
 //! child processes (a script stands in for `pmetal`).
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

@@ -1,6 +1,6 @@
 //! `GET /metrics`: the Prometheus and OpenMetrics exposition.
 
-mod support;
+use crate::support;
 
 use axum::http::StatusCode;
 use pmetal_serve::ServeConfig;

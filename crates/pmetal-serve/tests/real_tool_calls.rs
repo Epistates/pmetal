@@ -15,7 +15,7 @@
 //! * streamed, the call's deltas add up to the same call;
 //! * the tool's result goes back and the model answers in text.
 
-mod support;
+use crate::support;
 
 use std::path::PathBuf;
 

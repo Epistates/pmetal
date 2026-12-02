@@ -8,7 +8,7 @@
 //! e2m1 bytes, an e4m3 scale per 16 values, a per-expert `weight_scale_2`),
 //! run packed and run unpacked to dense from the same bytes.
 
-mod common;
+use crate::common;
 
 use common::{fixture_path, load_shard, ref_tensor};
 use pmetal_cache::test_utils::{ParityReport, Tolerance, argmax_last_axis};

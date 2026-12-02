@@ -12,7 +12,7 @@
 //! and the sliding/full dual attention geometry (reused from the
 //! parity-verified Gemma 4 blocks).
 
-mod common;
+use crate::common;
 
 use common::{fixture_path, load_shard, ref_tensor};
 

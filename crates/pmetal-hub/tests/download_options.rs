@@ -1,7 +1,7 @@
 //! Model downloads with explicit options against a fake Hub of the test's own:
 //! revisions, the cache, offline mode, credentials, failures, progress.
 
-mod support;
+use crate::support;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};

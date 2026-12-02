@@ -1,7 +1,7 @@
 //! A client that leaves ends its generation: the model thread is free for the
 //! next request at once, not after the abandoned reply has run to its end.
 
-mod support;
+use crate::support;
 
 use std::time::{Duration, Instant};
 

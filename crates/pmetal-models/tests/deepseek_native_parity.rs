@@ -20,7 +20,7 @@
 //! on prefill chunks that start past position 0 (a causal mask with an
 //! offset).
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 

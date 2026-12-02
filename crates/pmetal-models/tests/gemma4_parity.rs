@@ -21,7 +21,7 @@
 //!
 //! Both profiles use the same helper functions from `pmetal_cache::test_utils`.
 
-mod common;
+use crate::common;
 
 use common::gemma4::{
     moe_synthetic_config_json, shared_synthetic_config_json, synthetic_config_json,

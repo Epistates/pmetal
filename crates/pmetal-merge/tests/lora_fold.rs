@@ -3,7 +3,7 @@
 //! magnitude renormalisation, both adapter layouts, and loud failure when the
 //! adapter does not fit the base.
 
-mod common;
+use crate::common;
 
 use common::{assert_close, write_file};
 use pmetal_merge::{AccurateMergeConfig, streaming_lora_merge};

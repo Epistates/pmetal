@@ -13,7 +13,7 @@
 //! and decodes a few greedy steps with its caches; after every step the
 //! uncached forward over the same prefix has to agree.
 
-mod common;
+use crate::common;
 
 use pmetal_runtime::compat::FlattenedModuleParam;
 

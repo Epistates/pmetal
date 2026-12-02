@@ -15,7 +15,7 @@
 //! central finite difference of the loss itself. A cut anywhere between an
 //! adapter and the loss shows up as a mismatch on that adapter.
 
-mod common;
+use crate::common;
 
 use pmetal_runtime::compat::FlattenedModuleParam;
 use std::rc::Rc;

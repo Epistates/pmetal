@@ -16,7 +16,7 @@
 //! incidentally satisfied. Together they cover the YARN inverse-frequency
 //! computation, the embedding mscale, and the `mscale²` scale adjustment.
 
-mod common;
+use crate::common;
 
 use common::{fixture_path, load_shard, ref_tensor};
 

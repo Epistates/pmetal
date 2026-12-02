@@ -2,7 +2,7 @@
 //! the single-request path gives, stop sequences and logprobs included, and a
 //! request with a grammar (which the pump does not run) is still constrained.
 
-mod support;
+use crate::support;
 
 use axum::http::StatusCode;
 use pmetal_serve::{BatcherConfig, ServeConfig};

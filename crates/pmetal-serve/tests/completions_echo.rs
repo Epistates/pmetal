@@ -4,7 +4,7 @@
 //! The oracle is the model itself, run over the prompt in one uncached
 //! forward and reduced with a log-softmax on the host.
 
-mod support;
+use crate::support;
 
 use axum::http::StatusCode;
 use pmetal_runtime::compat::Array;

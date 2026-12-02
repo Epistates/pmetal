@@ -118,7 +118,6 @@ crates/
 ├── pmetal-distill/     # Knowledge distillation (incl. TAID)
 ├── pmetal-merge/       # Model merging and LoRA fusing
 ├── pmetal-gguf/        # GGUF reader, writer and quantization
-├── pmetal-mhc/         # Manifold-Constrained Hyper-Connections
 ├── pmetal-distributed/ # Distributed training (mDNS, ring all-reduce)
 ├── pmetal-vocoder/     # BigVGAN neural vocoder & Qwen3-TTS 12 Hz codec
 ├── pmetal-speech/      # Qwen3-TTS, Qwen3-ASR, Qwen3-ForcedAligner, speech fine-tuning

@@ -2,7 +2,7 @@
 //! streaming event order, `stop_reason` and `stop_sequence`, errors, and the
 //! request forms (system blocks, tool use and results).
 
-mod support;
+use crate::support;
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};

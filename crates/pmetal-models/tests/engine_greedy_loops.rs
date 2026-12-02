@@ -12,7 +12,7 @@
 //! rounding of each other, the rule `engine_ab_real_weights` applies to real
 //! checkpoints.
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 

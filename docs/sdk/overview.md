@@ -53,7 +53,6 @@ Layer 1 (Tensor Runtime & Caching):
   pmetal-runtime (MLX bridge, autodiff, native engines, custom Metal kernels)
   ├── pmetal-cache (KV caches, TurboQuant, prefix cache, speculative state)
   ├── pmetal-data  (tokenizers, chat templates, datasets, image/video preprocessing)
-  ├── pmetal-mhc   (Manifold-Constrained Hyper-Connections)
   └── pmetal-vocoder (BigVGAN vocoder, Qwen3-TTS 12 Hz codec, AudioToolbox decoding)
 
 Layer 2 (Models, Adaptation & Engines):

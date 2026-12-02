@@ -11,7 +11,7 @@
 //! parameters a cut is most likely to hide against a finite difference of the
 //! loss.
 
-mod common;
+use crate::common;
 
 use pmetal_runtime::compat::FlattenedModuleParam;
 use std::collections::BTreeMap;

@@ -2,7 +2,7 @@
 //! layer-sliced frankenmerges, vocabulary mismatches, base-model handling and
 //! the output layout.
 
-mod common;
+use crate::common;
 
 use common::{assert_close, read_config, read_tensor, write_model_with_config};
 use pmetal_merge::{MergeConfig, MergeError, VocabMismatch, run_merge, run_merge_sliced};

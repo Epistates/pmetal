@@ -1,7 +1,7 @@
 //! The CQT building blocks (FIR design, resampler, transform) against
 //! torchaudio and nnAudio.
 
-mod common;
+use crate::common;
 
 use common::{Fixture, assert_close, assert_close_slice, assert_runtime_ok, to_vec};
 use pmetal_runtime::compat::{Array, Dtype};

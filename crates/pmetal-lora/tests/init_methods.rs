@@ -7,7 +7,7 @@
 //! training lowers the loss, and a LoftQ start beats a plain QLoRA start on the
 //! quantization error it exists to remove.
 
-mod common;
+use crate::common;
 
 use common::{cases, input_ids};
 use pmetal_cache::test_utils::max_abs_diff;

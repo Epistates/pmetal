@@ -16,7 +16,7 @@
 //! the per-op path), and on a decode whose second prefill chunk starts past
 //! the window, so the ring has wrapped and the band mask is not plain causal.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::path::Path;

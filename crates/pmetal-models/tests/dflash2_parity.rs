@@ -13,7 +13,7 @@
 //! The checkpoint loads through the production loader, which is strict, so a
 //! tensor it misnames or leaves unfilled fails here too.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 

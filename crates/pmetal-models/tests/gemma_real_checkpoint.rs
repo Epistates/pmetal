@@ -15,7 +15,7 @@
 //! `argmax` `[T]`) are both set. The reference is a bf16 forward, so the
 //! bounds are bf16 bounds, measured on the first run and stated below.
 
-mod common;
+use crate::common;
 
 use std::path::PathBuf;
 

@@ -6,7 +6,7 @@
 //! the merged forward agrees with the adapted one to bf16 resolution, and
 //! training keeps the adapters f32 and finite.
 
-mod common;
+use crate::common;
 
 use common::{cases, config_int, input_ids};
 use pmetal_cache::test_utils::max_abs_diff;

@@ -16,7 +16,7 @@
 //! prefills part of the prompt and feeds the rest one token at a time, and on
 //! the prompt prefilled in passes of several sizes.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::path::Path;

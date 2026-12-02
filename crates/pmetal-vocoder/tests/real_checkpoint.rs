@@ -6,7 +6,7 @@
 //! `bigvgan_generator.pt` plus `ref.safetensors` (the reference's mel and
 //! waveform for a fixed signal). Run them with `--ignored`.
 
-mod common;
+use crate::common;
 
 use common::{Fixture, assert_runtime_ok, max_abs_diff, to_vec};
 use pmetal_runtime::compat::{Array, Dtype};

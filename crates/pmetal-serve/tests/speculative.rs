@@ -9,7 +9,7 @@
 //! draft model with random weights, so most of its drafts are wrong and every
 //! round exercises the rewind.
 
-mod support;
+use crate::support;
 
 use axum::Router;
 use axum::http::StatusCode;

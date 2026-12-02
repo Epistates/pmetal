@@ -2,7 +2,7 @@
 //! inference server stays on this machine, and model references are Hub IDs or
 //! checked paths.
 
-mod common;
+use crate::common;
 
 use common::{Harness, train_args};
 use serde_json::json;

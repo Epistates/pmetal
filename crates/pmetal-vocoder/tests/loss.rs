@@ -1,6 +1,6 @@
 //! GAN and mel losses against the reference training code.
 
-mod common;
+use crate::common;
 
 use common::{Fixture, assert_close_slice, assert_runtime_ok, to_vec};
 use pmetal_runtime::compat::{Array, Dtype, nn};

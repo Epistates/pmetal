@@ -1,7 +1,7 @@
 //! MPD / MRD / MBD against the reference: logits, feature maps, losses and
 //! the gradient that reaches the generator.
 
-mod common;
+use crate::common;
 
 use common::{Fixture, assert_close, assert_close_slice, assert_runtime_ok, count_params, to_vec};
 use pmetal_runtime::compat::{Array, Dtype, nn};

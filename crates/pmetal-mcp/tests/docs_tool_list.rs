@@ -1,6 +1,6 @@
 //! The MCP docs list exactly the tools the server defines.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 

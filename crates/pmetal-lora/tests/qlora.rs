@@ -6,7 +6,7 @@
 //! directly would multiply by packed `uint32` words, and would ignore an
 //! adapter too. These tests hold each architecture to that.
 
-mod common;
+use crate::common;
 
 use common::{cases, config_int, input_ids};
 use pmetal_cache::test_utils::{ParityReport, Tolerance, max_abs_diff, print_report_table};

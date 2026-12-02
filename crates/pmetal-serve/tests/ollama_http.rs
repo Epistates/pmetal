@@ -1,7 +1,7 @@
 //! End-to-end HTTP integration tests for Ollama API compatibility (`/api/*`
 //! and `/ollama/api/*`).
 
-mod support;
+use crate::support;
 
 use axum::http::StatusCode;
 use pmetal_serve::ServeConfig;

@@ -9,7 +9,7 @@
 //! mismatch is purely decoder logic — self-conditioning, the bidirectional
 //! `[encoder_kv | canvas]` attention, and the shared 7-norm MoE layer.
 
-mod common;
+use crate::common;
 
 use common::{fixture_path, load_shard, ref_tensor};
 

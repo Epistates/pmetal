@@ -8,7 +8,7 @@
 //! quantized matmul and matches a finite difference, training lowers the
 //! loss, and folding the adapters in dequantizes the layer and agrees.
 
-mod common;
+use crate::common;
 
 use pmetal_runtime::compat::FlattenedModuleParam;
 use std::collections::HashMap;

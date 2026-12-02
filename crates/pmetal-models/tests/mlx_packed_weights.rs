@@ -9,7 +9,7 @@
 //! logits agree to float rounding, and every checkpoint tensor was consumed
 //! (the loader fails otherwise).
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 

@@ -1,7 +1,7 @@
 //! End-to-end HTTP tests for multi-LoRA adapter registration, validation,
 //! data-plane weight fusion, bit-exact base restoration, and removal.
 
-mod support;
+use crate::support;
 
 use axum::http::StatusCode;
 use pmetal_runtime::InlineArray;

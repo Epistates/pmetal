@@ -21,7 +21,7 @@
 //! Pixel values are compared exactly: the arithmetic is the reference's, op for
 //! op, so any difference at all is a real divergence.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 

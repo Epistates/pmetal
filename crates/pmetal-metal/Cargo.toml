@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "pmetal-metal"
 description = "Metal GPU kernels and Apple Neural Engine programming for PMetal"
 version.workspace = true
@@ -69,16 +70,12 @@ name = "vs_runtime"
 harness = false
 
 [[test]]
-name = "ane_extend"
-required-features = ["ane"]
-
-[[test]]
 name = "ane_lm"
 required-features = ["ane"]
 
 [[test]]
-name = "ane_training_e2e"
-required-features = ["ane"]
+name = "integration"
+path = "tests/integration.rs"
 
 [package.metadata.docs.rs]
 # Apple Silicon only: document the platform the crate runs on.
