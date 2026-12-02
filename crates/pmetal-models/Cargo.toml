@@ -31,6 +31,7 @@ serde = { workspace = true }
 # then prints as different digits (see `decision::encode`).
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 thiserror = { workspace = true }
+anyhow = { workspace = true }
 tracing = { workspace = true }
 safetensors = { workspace = true }
 json5 = { workspace = true }

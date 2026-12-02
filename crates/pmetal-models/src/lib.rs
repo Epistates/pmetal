@@ -72,6 +72,7 @@ pub mod native {
     pub use pmetal_runtime::native::*;
 }
 pub mod ollama;
+pub mod pack_experts;
 pub mod pooling;
 pub mod qwen3_next_mtp;
 pub mod resolve;

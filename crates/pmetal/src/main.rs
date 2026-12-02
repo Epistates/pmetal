@@ -2,7 +2,6 @@
 
 pub mod cli;
 mod commands;
-mod pack_experts;
 #[cfg(feature = "dashboard")]
 mod tui;
 
@@ -310,7 +309,7 @@ async fn tokio_main(
                 output,
                 bits,
             } = args;
-            pack_experts::pack_experts(Path::new(&model), Path::new(&output), bits)
+            pmetal_models::pack_experts::pack_experts(Path::new(&model), Path::new(&output), bits)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
 

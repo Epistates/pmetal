@@ -20,8 +20,8 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use crate::expert_layout::{ExpertComponent, ExpertPackLayout, PackedBits};
 use anyhow::{Context, Result, bail};
-use pmetal_models::expert_layout::{ExpertComponent, ExpertPackLayout, PackedBits};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ExpertTensorLayout {
@@ -1293,7 +1293,7 @@ mod tests {
         .unwrap();
 
         // Build synthetic tensor buffers matching the ExpertRecord layout.
-        use pmetal_models::expert_layout::ExpertRecord;
+        use crate::expert_layout::ExpertRecord;
         let record = ExpertRecord::compute(hidden, inter, gs, PackedBits::Four);
 
         let mut tensors: HashMap<String, (Vec<usize>, safetensors::Dtype, Vec<u8>)> =
