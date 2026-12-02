@@ -307,6 +307,16 @@ pub trait TrainableModel: ModuleParameters {
         false
     }
 
+    /// Toggle Quantization-Aware Training (QAT) fake quantization on or off
+    /// across all attached layers, returning the number of layers updated.
+    ///
+    /// Used by delayed QAT schedules to warm up in full precision and enable
+    /// STE fake quantization for the final recovery phase.
+    fn set_qat_enabled(&mut self, enabled: bool) -> usize {
+        let _ = enabled;
+        0
+    }
+
     /// Forward pass returning hidden states BEFORE the lm_head projection.
     ///
     /// Used by Cut Cross-Entropy (CCE) to avoid materializing the full [batch, seq,

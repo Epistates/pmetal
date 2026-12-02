@@ -48,6 +48,21 @@ impl std::fmt::Debug for DynamicLoraModel {
 }
 
 impl DynamicLoraModel {
+    /// Attach a Quantization-Aware Training (QAT) fake-quantization scheme to
+    /// every eligible projection of the underlying model.
+    pub fn attach_qat(
+        &mut self,
+        config: &crate::QatConfig,
+        start_enabled: bool,
+    ) -> crate::QatReport {
+        self.inner.attach_qat(config, start_enabled)
+    }
+
+    /// Detach QAT state from every projection of the underlying model.
+    pub fn detach_qat(&mut self) -> usize {
+        self.inner.detach_qat()
+    }
+
     /// Load a checkpoint and attach adapters.
     ///
     /// Architecture detection, config quirks (Gemma's version flags, the
@@ -452,6 +467,10 @@ impl TrainableModel for DynamicLoraModel {
 
     fn set_neftune_alpha(&mut self, alpha: Option<f32>) -> bool {
         TrainableModel::set_neftune_alpha(&mut self.inner, alpha)
+    }
+
+    fn set_qat_enabled(&mut self, enabled: bool) -> usize {
+        TrainableModel::set_qat_enabled(&mut self.inner, enabled)
     }
 }
 

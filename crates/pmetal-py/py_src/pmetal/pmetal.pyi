@@ -209,6 +209,8 @@ class TrainOptions(TypedDict, total=False):
     quantization: Literal['none', 'nf4', 'fp4', 'int8'] | None
     quant_block_size: int
     double_quant: bool
+    qat: Literal['int4', 'int4-sym', 'int8', 'nf4', 'nf4-dq', 'nvfp4', 'mxfp4'] | None
+    qat_delay: float
     text_column: str | None
     text_columns: str | None
     column_separator: str | None
@@ -337,6 +339,10 @@ class TrainSpec(_Spec):
     """Quant Block Size. Flag: ``--quant-block-size``. From 1 to 4096. Default: ``64``."""
     double_quant: bool
     """Double Quant. Flag: ``--double-quant``. Default: ``False``."""
+    qat: Literal['int4', 'int4-sym', 'int8', 'nf4', 'nf4-dq', 'nvfp4', 'mxfp4'] | None
+    """QAT Scheme. Quantization-Aware Training target scheme (STE fake quantization during forward/backward). Flag: ``--qat``. One of: ``int4``, ``int4-sym``, ``int8``, ``nf4``, ``nf4-dq``, ``nvfp4``, ``mxfp4``. Default: ``None``."""
+    qat_delay: float
+    """QAT Delay. Fraction of steps to warm up before enabling QAT fake quantization (e.g. 0.8 for final 20% recovery). Flag: ``--qat-delay``. From 0 to 0.95. Default: ``0.0``."""
     text_column: str | None
     """Text Column. Flag: ``--text-column``. Default: ``None``."""
     text_columns: str | None
@@ -2414,6 +2420,8 @@ class TrainCallOptions(TypedDict, total=False):
     quantization: Literal['none', 'nf4', 'fp4', 'int8'] | None
     quant_block_size: int
     double_quant: bool
+    qat: Literal['int4', 'int4-sym', 'int8', 'nf4', 'nf4-dq', 'nvfp4', 'mxfp4'] | None
+    qat_delay: float
     text_column: str | None
     text_columns: str | None
     column_separator: str | None

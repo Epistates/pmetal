@@ -435,6 +435,7 @@ mod tests {
                 bias: Param::new(None),
                 adapter: None,
                 quant: None,
+                qat: None,
             };
             let before = layer.weight.value.clone();
             layer.attach_lora(4, 8.0, false).unwrap();
@@ -467,6 +468,7 @@ mod tests {
             bias: Param::new(None),
             adapter: None,
             quant: None,
+            qat: None,
         };
         layer.attach_lora(4, 8.0, false).unwrap();
         let err = initialise(&mut layer, LoraInit::Loftq, None).unwrap_err();

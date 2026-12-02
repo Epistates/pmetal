@@ -111,6 +111,14 @@ pub struct TrainArgs {
     #[arg(long = "double-quant")]
     pub double_quant: bool,
 
+    /// Quantization-Aware Training (QAT) target scheme (STE fake quantization during training)
+    #[arg(long = "qat", value_enum)]
+    pub qat: Option<QatMethod>,
+
+    /// Fraction of steps to warm up before enabling QAT fake quantization (0.0..=0.95, e.g. 0.8)
+    #[arg(long = "qat-delay", default_value_t = 0.0)]
+    pub qat_delay: f64,
+
     /// Disable sequence packing
     #[arg(long = "no-sequence-packing")]
     pub no_sequence_packing: bool,
@@ -304,6 +312,8 @@ impl From<TrainArgs> for TrainSpec {
             quantization: a.quantization.map(value_enum_string),
             quant_block_size: a.quant_block_size,
             double_quant: a.double_quant,
+            qat: a.qat.map(value_enum_string),
+            qat_delay: a.qat_delay,
             text_column: a.columns.text_column,
             text_columns: DatasetColumnArgs::text_columns_csv(a.columns.text_columns),
             column_separator: a.columns.column_separator,
@@ -342,4 +352,25 @@ pub enum QuantizationMethod {
     Fp4,
     /// 8-bit affine integers
     Int8,
+}
+
+/// Quantization-Aware Training (QAT) target scheme.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum QatMethod {
+    /// 4-bit MLX affine group quantization
+    Int4,
+    /// 4-bit symmetric [-8, 7] group quantization (GGUF Q4_0/Q4_K & TorchAO QAT target)
+    #[value(name = "int4-sym")]
+    Int4Sym,
+    /// 8-bit MLX affine group quantization
+    Int8,
+    /// 4-bit NormalFloat (NF4)
+    Nf4,
+    /// 4-bit NormalFloat with 8-bit double quantization
+    #[value(name = "nf4-dq")]
+    Nf4Dq,
+    /// NVIDIA FP4 (E2M1 + E4M3 block-16 + FP32 tensor scale)
+    Nvfp4,
+    /// OCP Microscaling FP4 (E2M1 + E8M0 block-32)
+    Mxfp4,
 }

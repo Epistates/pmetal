@@ -2,12 +2,13 @@
 
 use super::{
     Array, Exception, LoraAdapter, ModuleParamMut, ModuleParamRef, ModuleParameters, NestedValue,
-    Param, Parameter, ops, random,
+    Param, Parameter, QatState, QuantScheme, ops, random,
 };
 use crate::QuantizedMode;
 use crate::native_weight::QuantParams;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub(super) fn fp8_weight_for_compute(weight: &Array) -> Array {
     if weight.dtype() == super::Dtype::Uint8 {
@@ -186,6 +187,13 @@ pub struct Linear {
     /// weight, which is QLoRA: the base stays packed and frozen, the adapter
     /// trains.
     pub quant: Option<LinearQuant>,
+    /// Optional Quantization-Aware Training (QAT) fake-quantization hook.
+    ///
+    /// When `Some(qat)` and `qat.enabled`, [`forward`](Self::forward) and
+    /// [`effective_weight`](Self::effective_weight) simulate the target format's
+    /// quantization grid via Straight-Through Estimation (`fake_quant_ste`) so
+    /// weights and LoRA adapters compensate for quantization error before export.
+    pub qat: Option<QatState>,
 }
 
 impl Linear {
@@ -269,6 +277,30 @@ impl Linear {
         }
     }
 
+    /// Attach a Quantization-Aware Training (QAT) fake-quantization scheme to
+    /// this layer. Set `enabled = false` to arm delayed QAT and activate it
+    /// later via [`set_qat_enabled`](Self::set_qat_enabled).
+    pub fn attach_qat(&mut self, scheme: Arc<dyn QuantScheme>, enabled: bool) {
+        self.qat = Some(QatState::new(scheme, enabled));
+    }
+
+    /// Toggle an attached QAT scheme on or off without detaching it.
+    pub fn set_qat_enabled(&mut self, enabled: bool) {
+        if let Some(qat) = self.qat.as_mut() {
+            qat.enabled = enabled;
+        }
+    }
+
+    /// Detach any QAT state from this layer.
+    pub fn detach_qat(&mut self) -> Option<QatState> {
+        self.qat.take()
+    }
+
+    /// Whether QAT fake-quantization is currently active on this layer.
+    pub fn is_qat_active(&self) -> bool {
+        self.qat.as_ref().is_some_and(|q| q.enabled)
+    }
+
     pub fn new(in_dims: i32, out_dims: i32, with_bias: bool) -> Result<Self, super::Exception> {
         let scale = f32::sqrt(1.0 / in_dims as f32);
         let weight =
@@ -288,6 +320,7 @@ impl Linear {
             bias: Param::new(bias),
             adapter: None,
             quant: None,
+            qat: None,
         })
     }
 
@@ -299,6 +332,15 @@ impl Linear {
     pub fn forward(&self, x: &Array) -> Array {
         crate::activation_stats::observe_matmul(&self.weight.value, x);
         let bias = self.bias.value.as_ref();
+        if let Some(qat) = self.qat.as_ref().filter(|q| q.enabled) {
+            let base = self.dense_weight();
+            let eff = match self.adapter.as_deref() {
+                Some(adapter) if adapter.enabled && !adapter.merged => adapter.merged_weight(&base),
+                _ => base,
+            };
+            let w_q = qat.scheme.fake_quant_ste(&eff);
+            return linear_forward_array(x, &w_q, bias);
+        }
         let quant = match &self.quant {
             Some(quant) if quant.codebook.is_none() => quant,
             // A codebook has no fused kernel: unpack, then multiply dense.
@@ -521,7 +563,10 @@ impl Linear {
     /// something other than `x·Wᵀ + b` has one place to be declared.
     pub fn plain_weight(&self) -> Option<&Array> {
         let adapted = self.adapter.as_ref().is_some_and(|a| !a.merged);
-        let plain = !adapted && self.quant.is_none() && !self.weight.value.is_tracer();
+        let plain = !adapted
+            && self.quant.is_none()
+            && !self.is_qat_active()
+            && !self.weight.value.is_tracer();
         plain.then_some(&self.weight.value)
     }
 
@@ -535,15 +580,19 @@ impl Linear {
     /// dropout, which acts on the input and no single weight reproduces.
     pub fn effective_weight(&self) -> Option<Array> {
         let dense = self.dense_weight();
-        match self.adapter.as_deref() {
+        let eff = match self.adapter.as_deref() {
             Some(adapter) if adapter.enabled && !adapter.merged => {
-                if adapter.training && adapter.dropout > 0.0 {
-                    None
-                } else {
-                    Some(adapter.merged_weight(&dense))
+                if adapter.training && adapter.dropout > 0.0 && !self.is_qat_active() {
+                    return None;
                 }
+                adapter.merged_weight(&dense)
             }
-            _ => Some(dense),
+            _ => dense,
+        };
+        if let Some(qat) = self.qat.as_ref().filter(|q| q.enabled) {
+            Some(qat.scheme.fake_quant_ste(&eff))
+        } else {
+            Some(eff)
         }
     }
 

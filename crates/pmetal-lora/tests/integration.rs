@@ -21,4 +21,5 @@ mod modelopt_qlora;
 mod neftune;
 mod packed_positions;
 mod peft_interop;
+mod qat;
 mod qlora;

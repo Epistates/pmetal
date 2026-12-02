@@ -85,6 +85,17 @@ impl Default for QLoraOrchConfig {
     }
 }
 
+/// Quantization-Aware Training (QAT) configuration for the orchestrator.
+#[derive(Debug, Clone)]
+pub struct QatOrchConfig {
+    /// Target scheme name (`int4`, `int4-sym`, `int8`, `nf4`, `nf4-dq`, `nvfp4`, `mxfp4`).
+    pub scheme: String,
+    /// Block group size for group-quantized schemes (32, 64, or 128).
+    pub group_size: i32,
+    /// Warmup fraction in `[0.0, 0.95]` before enabling STE fake quantization.
+    pub delay_fraction: f32,
+}
+
 /// Dispatch / optimization flags.
 #[derive(Debug, Clone)]
 pub struct DispatchConfig {
@@ -141,6 +152,8 @@ pub struct TrainingJobConfig {
     pub lora: LoraConfig,
     /// Optional QLoRA quantization.
     pub qlora: Option<QLoraOrchConfig>,
+    /// Optional Quantization-Aware Training (FakeQuant + STE).
+    pub qat: Option<QatOrchConfig>,
     /// Train every weight of the model instead of LoRA adapters: a
     /// full-parameter fine-tune, which saves a whole model (see
     /// [`crate::full_finetune`]).
@@ -176,6 +189,7 @@ impl Default for TrainingJobConfig {
             output_dir: "./output".to_string(),
             lora: LoraConfig::default(),
             qlora: None,
+            qat: None,
             full: None,
             training: TrainingConfig::default(),
             columns: None,
@@ -230,6 +244,11 @@ impl TrainingJobConfig {
             block_size: spec.quant_block_size,
             double_quant: spec.double_quant,
         });
+        let qat = spec.qat.as_ref().map(|scheme| QatOrchConfig {
+            scheme: scheme.clone(),
+            group_size: spec.quant_block_size as i32,
+            delay_fraction: spec.qat_delay as f32,
+        });
         #[cfg(not(feature = "distributed"))]
         if spec.distributed_auto || spec.distributed_peers.is_some() {
             return Err("this build has no distributed training support".to_string());
@@ -241,6 +260,7 @@ impl TrainingJobConfig {
             output_dir: spec.output_dir.clone(),
             lora: spec.lora_config(),
             qlora,
+            qat,
             full: spec.full_finetune.then_some(FullFineTuneConfig {
                 freeze_embeddings: spec.freeze_embeddings,
                 skip_memory_check: spec.no_memory_check,
@@ -342,6 +362,7 @@ fn build_training_loop_config(
             .map(|v| v as f32),
         loraplus_lr_ratio: full_config.lora.loraplus_lr_ratio,
         use_cut_cross_entropy: dispatch.cut_cross_entropy,
+        qat_delay_fraction: None,
         #[cfg(feature = "distributed")]
         distributed: dispatch.distributed.clone(),
     }
@@ -1183,6 +1204,28 @@ fn run_lora_path(
         // The model has already handled the capability check above. Do not let
         // the TrainingLoop re-apply or re-log this setting.
         training_loop_config.gradient_checkpointing = false;
+    }
+
+    if let Some(ref qat) = config.qat {
+        let qat_cfg =
+            pmetal_lora::QatConfig::from_name(&qat.scheme, qat.group_size, qat.delay_fraction)?;
+        let start_enabled = qat.delay_fraction <= 0.0;
+        let report = model.attach_qat(&qat_cfg, start_enabled);
+        tracing::info!(
+            "QAT: attached {} ({:.2} bpw) to {} projections ({} skipped, {})",
+            report.scheme_name,
+            report.bits_per_weight,
+            report.attached_layers,
+            report.skipped_layers,
+            if start_enabled {
+                "active from step 0".to_string()
+            } else {
+                format!("delayed until {:.0}% of steps", qat.delay_fraction * 100.0)
+            }
+        );
+        if !start_enabled {
+            training_loop_config.qat_delay_fraction = Some(qat.delay_fraction);
+        }
     }
 
     let mut training_loop = TrainingLoop::new(training_loop_config)?;

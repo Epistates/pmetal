@@ -120,6 +120,24 @@ impl TrainingLoop {
         self.reset_log_interval();
         run.model.set_training(true);
 
+        let qat_activate_at = self
+            .config
+            .qat_delay_fraction
+            .map(|frac| ((total_micro_batches as f64) * f64::from(frac)).floor() as usize);
+        let mut qat_activated = false;
+        if let Some(activate_at) = qat_activate_at {
+            if self.step >= activate_at {
+                let layers = run.model.set_qat_enabled(true);
+                qat_activated = true;
+                tracing::info!(
+                    "Delayed QAT active on resume at micro-step {}/{}: enabled STE fake quantization on {} layers",
+                    self.step,
+                    total_micro_batches,
+                    layers,
+                );
+            }
+        }
+
         #[cfg(feature = "distributed")]
         if let Some(ref dist) = self.distributed {
             tracing::info!(
@@ -153,6 +171,18 @@ impl TrainingLoop {
             }
 
             while let Some(micro) = run.source.next()? {
+                if let Some(activate_at) = qat_activate_at {
+                    if !qat_activated && self.step >= activate_at {
+                        let layers = run.model.set_qat_enabled(true);
+                        qat_activated = true;
+                        tracing::info!(
+                            "Delayed QAT activated at micro-step {}/{}: enabled STE fake quantization on {} layers",
+                            self.step,
+                            total_micro_batches,
+                            layers,
+                        );
+                    }
+                }
                 run.optimizer.set_learning_rate(self.get_learning_rate());
                 let outcome = self.micro_step(run.model, micro.view(), &mut run.optimizer)?;
                 if outcome.updated

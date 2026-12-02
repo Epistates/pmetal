@@ -461,6 +461,29 @@ pub struct TrainSpec {
     #[serde(default)]
     pub double_quant: bool,
 
+    #[job(
+        label = "QAT Scheme",
+        group = "LoRA",
+        argv = "--qat",
+        kind = "enum",
+        enum_options = ["int4", "int4-sym", "int8", "nf4", "nf4-dq", "nvfp4", "mxfp4"],
+        help = "Quantization-Aware Training target scheme (STE fake quantization during forward/backward)"
+    )]
+    #[serde(default)]
+    pub qat: Option<String>,
+
+    #[job(
+        label = "QAT Delay",
+        group = "LoRA",
+        argv = "--qat-delay",
+        min = 0.0,
+        max = 0.95,
+        default_float = 0.0,
+        help = "Fraction of steps to warm up before enabling QAT fake quantization (e.g. 0.8 for final 20% recovery)"
+    )]
+    #[serde(default)]
+    pub qat_delay: f64,
+
     // -- Dataset columns ------------------------------------------------------
     #[job(label = "Text Column", group = "Data", argv = "--text-column")]
     #[serde(default)]
@@ -696,6 +719,8 @@ impl Default for TrainSpec {
             quantization: None,
             quant_block_size: default_quant_block_size(),
             double_quant: false,
+            qat: None,
+            qat_delay: 0.0,
             text_column: None,
             text_columns: None,
             column_separator: None,

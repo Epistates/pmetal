@@ -113,6 +113,11 @@ pub struct TrainingLoopConfig {
     /// heuristic overshoots (e.g., a single outlier sample inflates the bucket).
     pub pack_max_seq_len: Option<usize>,
 
+    /// Delayed Quantization-Aware Training activation fraction in `(0.0, 0.95]`.
+    /// When set, QAT starts disabled during warmup and is activated on the
+    /// model via [`TrainableModel::set_qat_enabled`] once `step >= total * frac`.
+    pub qat_delay_fraction: Option<f32>,
+
     /// Distributed training configuration.
     /// When set, gradients are synchronized across multiple nodes after each
     /// accumulation cycle, enabling data-parallel training over a home cluster.
@@ -135,6 +140,7 @@ impl Default for TrainingLoopConfig {
             loraplus_lr_ratio: None,
             use_cut_cross_entropy: false,
             pack_max_seq_len: None,
+            qat_delay_fraction: None,
             #[cfg(feature = "distributed")]
             distributed: None,
         }

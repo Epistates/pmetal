@@ -98,6 +98,8 @@ fn busy_train_spec() -> TrainSpec {
         quantization: Some("nf4".into()),
         quant_block_size: 128,
         double_quant: true,
+        qat: Some("int4-sym".into()),
+        qat_delay: 0.8,
         text_column: Some("body".into()),
         text_columns: Some("a,b".into()),
         column_separator: Some("\n---\n".into()),

@@ -24,6 +24,7 @@ pub mod lora;
 pub mod nn;
 pub mod ops;
 pub mod optimizers;
+pub mod quant_scheme;
 
 // ── Array ────────────────────────────────────────────────────────────────────
 
@@ -33,6 +34,10 @@ pub use crate::InlineArray as Array;
 pub use checkpoint::{checkpointed, checkpointed_owned};
 pub use layers::{Embedding, Linear, LinearQuant};
 pub use lora::LoraAdapter;
+pub use quant_scheme::{
+    AffineQuantScheme, CodebookQuantScheme, Int4SymmetricScheme, Mxfp4QuantScheme, NF4_CODEBOOK,
+    Nf4QuantScheme, Nvfp4QuantScheme, QatState, QuantScheme, builtin_quant_scheme,
+};
 
 // ── Dtype ────────────────────────────────────────────────────────────────────
 

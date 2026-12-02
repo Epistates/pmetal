@@ -90,6 +90,7 @@ impl SwiGluMlp {
             bias: Param::new(None),
             adapter: None,
             quant: None,
+            qat: None,
         };
         Self {
             gate_proj: placeholder(),

@@ -29,12 +29,20 @@ mod dynamic;
 mod init;
 mod lora;
 pub mod peft;
+pub mod qat;
 mod qlora;
 mod trainable;
 
 pub use adapted::{AdaptedModel, FullFineTune};
 pub use dynamic::*;
 pub use lora::*;
+pub use pmetal_runtime::compat::{
+    AffineQuantScheme, CodebookQuantScheme, Int4SymmetricScheme, Mxfp4QuantScheme, Nf4QuantScheme,
+    Nvfp4QuantScheme, QatState, QuantScheme, builtin_quant_scheme,
+};
+pub use qat::{
+    QatConfig, QatReport, attach_qat_to_model, detach_qat_from_model, set_model_qat_enabled,
+};
 pub use qlora::*;
 pub use trainable::*;
 

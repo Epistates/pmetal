@@ -38,24 +38,7 @@ use pmetal_runtime::native_weight::QuantParams;
 use super::LoraError;
 
 /// NF4's sixteen values, from Dettmers et al. (2023), appendix E.
-pub const NF4_CODEBOOK: [f32; 16] = [
-    -1.0,
-    -0.696_192_8,
-    -0.525_073_05,
-    -0.394_917_5,
-    -0.284_441_38,
-    -0.184_773_43,
-    -0.091_050_036,
-    0.0,
-    0.079_580_3,
-    0.160_930_2,
-    0.246_112_3,
-    0.337_915_24,
-    0.440_709_83,
-    0.562_617,
-    0.722_956_84,
-    1.0,
-];
+pub use pmetal_runtime::compat::NF4_CODEBOOK;
 
 /// How a QLoRA base weight is stored. See the module docs for the
 /// measurements behind each.
@@ -138,6 +121,7 @@ impl QLoraConfig {
             bias: Param::new(None),
             adapter: None,
             quant: None,
+            qat: None,
         };
         self.pack(&mut layer)?;
         let unpacked = layer.dense_weight();

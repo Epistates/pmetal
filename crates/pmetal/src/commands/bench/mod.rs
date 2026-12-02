@@ -2306,6 +2306,7 @@ async fn benchmark_real_training(
             output_dir: bench_dir.join("output").display().to_string(),
             lora,
             qlora: None,
+            qat: None,
             full: None,
             training: TrainingConfig {
                 batch_size,

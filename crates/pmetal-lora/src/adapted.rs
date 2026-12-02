@@ -107,6 +107,21 @@ impl AdaptedModel {
         self.model
     }
 
+    /// Attach a Quantization-Aware Training (QAT) fake-quantization scheme to
+    /// every eligible projection of the underlying model.
+    pub fn attach_qat(
+        &mut self,
+        config: &crate::QatConfig,
+        start_enabled: bool,
+    ) -> crate::QatReport {
+        crate::attach_qat_to_model(&mut self.model, config, start_enabled)
+    }
+
+    /// Detach QAT state from every projection of the underlying model.
+    pub fn detach_qat(&mut self) -> usize {
+        crate::detach_qat_from_model(&mut self.model)
+    }
+
     /// Pack the base for QLoRA and attach adapters: the whole of QLoRA, in the
     /// order its initialisation needs.
     ///
@@ -1015,6 +1030,10 @@ impl crate::TrainableModel for AdaptedModel {
 
     fn set_neftune_alpha(&mut self, alpha: Option<f32>) -> bool {
         self.model.set_neftune_alpha(alpha)
+    }
+
+    fn set_qat_enabled(&mut self, enabled: bool) -> usize {
+        crate::set_model_qat_enabled(&mut self.model, enabled)
     }
 
     /// Forward with NEFTune noise on the embedding output.
