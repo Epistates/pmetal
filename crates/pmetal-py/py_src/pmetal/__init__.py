@@ -33,6 +33,13 @@ from ._jobs import (
     run as run,
     start as start,
 )
+from .fast import (
+    FastLanguageModel as FastLanguageModel,
+    GRPOConfig as GRPOConfig,
+    GRPOTrainer as GRPOTrainer,
+    SFTConfig as SFTConfig,
+    SFTTrainer as SFTTrainer,
+)
 from .pmetal import (
     INFER_COMMAND_LINE_ONLY as INFER_COMMAND_LINE_ONLY,
     UNWINDS_ON_PANIC as UNWINDS_ON_PANIC,

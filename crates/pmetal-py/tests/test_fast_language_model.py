@@ -1,0 +1,126 @@
+"""Unit tests for the Unsloth / TRL-compatible ``FastLanguageModel`` facade."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+import pmetal
+from pmetal import FastLanguageModel, GRPOConfig, GRPOTrainer, SFTConfig, SFTTrainer
+
+
+def test_fast_language_model_qlora_and_peft_to_train_spec() -> None:
+    model, tok = FastLanguageModel.from_pretrained(
+        "Qwen/Qwen3-0.6B",
+        max_seq_length=1024,
+        load_in_4bit=True,
+        load_tokenizer=False,
+    )
+    assert tok is None
+    assert model.quantization == "nf4"
+
+    model = FastLanguageModel.get_peft_model(
+        model,
+        r=32,
+        lora_alpha=64,
+        lora_dropout=0.05,
+        use_rslora=True,
+        use_dora=False,
+        target_modules=["q_proj", "v_proj"],
+        use_gradient_checkpointing="unsloth",
+        random_state=123,
+    )
+    trainer = SFTTrainer(
+        model=model,
+        train_dataset="train.jsonl",
+        eval_dataset="eval.jsonl",
+        args=SFTConfig(
+            output_dir="./out/sft",
+            num_train_epochs=2,
+            per_device_train_batch_size=2,
+            gradient_accumulation_steps=4,
+            learning_rate=1e-4,
+            optimizer="adamw_8bit",
+            seed=123,
+        ),
+    )
+    spec = trainer.to_spec()
+    assert spec.model == "Qwen/Qwen3-0.6B"
+    assert spec.dataset == "train.jsonl"
+    assert spec.eval_dataset == "eval.jsonl"
+    assert spec.max_seq_len == 1024
+    assert spec.quantization == "nf4"
+    assert spec.lora_r == 32
+    assert spec.lora_alpha == 64.0
+    assert spec.rslora is True
+    assert spec.dora is False
+    assert spec.lora_targets == ["q_proj", "v_proj"]
+    assert spec.no_gradient_checkpointing is False
+    assert spec.epochs == 2
+    assert spec.batch_size == 2
+    assert spec.gradient_accumulation_steps == 4
+    assert spec.optimizer == "adamw_8bit"
+    assert spec.seed == 123
+
+
+def test_fast_language_model_grpo_trainer_spec() -> None:
+    model, _ = FastLanguageModel.from_pretrained(
+        "Qwen/Qwen3-0.6B",
+        max_seq_length=512,
+        load_tokenizer=False,
+    )
+    model = FastLanguageModel.get_peft_model(model, r=8, lora_alpha=16)
+
+    grpo_trainer = GRPOTrainer(
+        model=model,
+        train_dataset="prompts.jsonl",
+        args=GRPOConfig(
+            output_dir="./out/grpo",
+            num_generations=4,
+            max_completion_length=256,
+            beta=0.02,
+            dapo=True,
+            temperature=0.8,
+        ),
+    )
+    spec = grpo_trainer.to_spec()
+    assert spec.model == "Qwen/Qwen3-0.6B"
+    assert spec.dataset == "prompts.jsonl"
+    assert spec.num_generations == 4
+    assert spec.max_completion_length == 256
+    assert spec.beta == pytest.approx(0.02)
+    assert spec.dapo is True
+    assert spec.lora_r == 8
+
+
+def test_save_pretrained_and_gguf_export(tmp_path: Path) -> None:
+    model, _ = FastLanguageModel.from_pretrained(
+        "Qwen/Qwen3-0.6B",
+        load_tokenizer=False,
+    )
+    with pytest.raises(ValueError, match="no trained adapter"):
+        model.save_pretrained(tmp_path / "exported")
+
+    # Simulate a completed training output directory with adapter + manifest.
+    train_out = tmp_path / "run_out"
+    train_out.mkdir()
+    adapter = train_out / "lora_weights.safetensors"
+    adapter.write_bytes(b"weights")
+    (train_out / "run_manifest.json").write_text('{"schema_version":1}\n', encoding="utf-8")
+    model.adapter_path = str(adapter)
+
+    saved = model.save_pretrained(tmp_path / "copied")
+    assert (saved / "lora_weights.safetensors").read_bytes() == b"weights"
+    assert (saved / "run_manifest.json").is_file()
+
+    # Verify save_pretrained_gguf resolves Unsloth alias -> QuantizeSpec.
+    with mock.patch("pmetal.fast.run") as mock_run:
+        mock_run.return_value = mock.sentinel.job_result
+        res = model.save_pretrained_gguf(tmp_path / "out.gguf", quantization_method="fast_quantized")
+        assert res is mock.sentinel.job_result
+        (spec,) = mock_run.call_args.args
+        assert isinstance(spec, pmetal.QuantizeSpec)
+        assert spec.method == "q4_k_m"
+        assert spec.lora == str(adapter)
