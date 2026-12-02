@@ -151,6 +151,18 @@ fn codebook_dense(
         None => absmax.clone(),
     }
     .as_dtype(dtype.as_i32());
+    let table = codebook.values.as_dtype(dtype.as_i32());
+
+    // Single-dispatch fused Metal kernel: avoids 6 MLX ops and 4 full [out, in]
+    // transient buffers on both NF4 inference and frozen-base QLoRA training.
+    if crate::codebook_kernel::can_use(packed, &absmax, &table, group_size, dtype)
+        && let Ok(dense) =
+            crate::codebook_kernel::dequantize_4bit(packed, &absmax, &table, group_size, dtype)
+    {
+        return dense;
+    }
+
+    // Op-based fallback when inputs are traced by autograd or dtype is exotic.
     // Unit scales and zero biases dequantize each code to its own value,
     // exactly: the codes are 0..15, which bf16 holds exactly.
     let code_groups = inp / CODE_GROUP;
@@ -161,9 +173,7 @@ fn codebook_dense(
         CODE_GROUP,
         4,
     );
-    codebook
-        .values
-        .as_dtype(dtype.as_i32())
+    table
         .take_axis(&codes.as_dtype(super::Dtype::Uint32.as_i32()), 0)
         .reshape(&[out, groups, group_size])
         .multiply(&absmax.expand_dims(-1))

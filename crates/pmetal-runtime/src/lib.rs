@@ -57,6 +57,7 @@ pub mod distributed;
 pub mod logits_processor;
 
 mod adamw_kernel;
+mod codebook_kernel;
 pub mod optimizer;
 pub use optimizer::{AdamW, ParamClass, ParamSet};
 
