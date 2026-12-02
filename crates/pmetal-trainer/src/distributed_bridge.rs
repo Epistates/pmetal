@@ -6,7 +6,10 @@
 use pmetal_runtime::compat::{Array, Dtype, Exception, module::FlattenedModuleParam};
 use std::sync::Arc;
 
-use pmetal_distributed::{CompressionStrategy, DistributedContext, GradientCompressor, ReduceOp};
+use pmetal_distributed::{
+    CompressionStrategy, DiLoCo, DistributedContext, GradientCompressor, ReduceOp,
+};
+pub use pmetal_distributed::{DiLoCoConfig, diloco::SyncStats};
 
 use crate::{Result, SftError};
 
@@ -322,6 +325,199 @@ impl DistributedGradientSync {
     }
 }
 
+/// DiLoCo low-communication synchronization bridge for multi-Mac clusters.
+///
+/// Instead of all-reducing gradients on every step, each Mac runs `H` local
+/// optimizer steps (`config.sync_every`), then exchanges averaged
+/// pseudo-gradients (`Δ_i = θ_global - θ_local`) with an outer Nesterov
+/// momentum update and reloads the new global weights back into the model's
+/// `FlattenedModuleParam` (preserving every parameter's shape and dtype).
+pub struct DiLoCoSync {
+    ctx: Arc<DistributedContext>,
+    config: DiLoCoConfig,
+    diloco: Option<DiLoCo>,
+    compressor: Option<GradientCompressor>,
+    /// Deterministic sorted parameter layout: `(name, shape, numel, original_dtype)`.
+    layout: Vec<(String, Vec<i32>, usize, Dtype)>,
+    buffer: Vec<f32>,
+}
+
+impl DiLoCoSync {
+    /// Create a new DiLoCo bridge over `ctx`.
+    ///
+    /// Compression settings from `dist_config` (TopK, FP16, Random + error
+    /// feedback) apply directly to the pseudo-gradient exchange.
+    pub fn new(
+        ctx: Arc<DistributedContext>,
+        diloco_config: DiLoCoConfig,
+        dist_config: &pmetal_core::DistributedTrainingConfig,
+    ) -> Self {
+        let strategy = map_compression(dist_config.compression, dist_config.topk_ratio);
+        let compressor = if matches!(strategy, CompressionStrategy::None) {
+            None
+        } else {
+            Some(GradientCompressor::with_seed(
+                strategy,
+                dist_config.error_feedback,
+                ctx.rank() as u64,
+            ))
+        };
+
+        Self {
+            ctx,
+            config: diloco_config,
+            diloco: None,
+            compressor,
+            layout: Vec::new(),
+            buffer: Vec::new(),
+        }
+    }
+
+    /// Rank of this node.
+    pub fn rank(&self) -> usize {
+        self.ctx.rank()
+    }
+
+    /// Total worker count.
+    pub fn world_size(&self) -> usize {
+        self.ctx.world_size()
+    }
+
+    /// Inner steps `H` between outer synchronizations.
+    pub fn sync_every(&self) -> usize {
+        self.config.sync_every
+    }
+
+    /// Completed DiLoCo synchronization rounds.
+    pub fn rounds(&self) -> u64 {
+        self.diloco.as_ref().map_or(0, DiLoCo::rounds)
+    }
+
+    fn ensure_initialized(&mut self, params: &FlattenedModuleParam) -> Result<()> {
+        if self.diloco.is_some() {
+            return Ok(());
+        }
+        let mut keys: Vec<String> = params.keys().map(|k| k.to_string()).collect();
+        keys.sort();
+        self.layout.clear();
+        let mut total = 0usize;
+        for k in keys {
+            let arr = &params[k.as_str()];
+            let shape = arr.shape().to_vec();
+            let numel = arr.size();
+            let dtype = arr.dtype();
+            total += numel;
+            self.layout.push((k, shape, numel, dtype));
+        }
+        self.buffer.resize(total, 0.0);
+        self.flatten_into_buffer(params)?;
+        let diloco = DiLoCo::new(&self.buffer, self.config)
+            .map_err(|e| SftError::Mlx(Exception::custom(format!("DiLoCo init failed: {e}"))))?;
+        self.diloco = Some(diloco);
+        Ok(())
+    }
+
+    fn flatten_into_buffer(&mut self, params: &FlattenedModuleParam) -> Result<()> {
+        let mut offset = 0usize;
+        for (name, _shape, numel, _dtype) in &self.layout {
+            let arr = params.get(name.as_str()).ok_or_else(|| {
+                SftError::Mlx(Exception::custom(format!(
+                    "DiLoCo: missing parameter '{name}'"
+                )))
+            })?;
+            let f32_arr = if arr.dtype() != Dtype::Float32 {
+                arr.as_dtype(Dtype::Float32.as_i32())
+            } else {
+                arr.clone()
+            };
+            f32_arr
+                .try_eval()
+                .map_err(|e| SftError::Mlx(Exception::custom(e.to_string())))?;
+            let slice = f32_arr.as_slice::<f32>();
+            if slice.len() != *numel {
+                return Err(SftError::Mlx(Exception::custom(format!(
+                    "DiLoCo: parameter '{name}' changed size ({} -> {})",
+                    numel,
+                    slice.len()
+                ))));
+            }
+            self.buffer[offset..offset + numel].copy_from_slice(slice);
+            offset += numel;
+        }
+        Ok(())
+    }
+
+    fn scatter_from_buffer(&self, params: &mut FlattenedModuleParam) -> Result<()> {
+        let mut offset = 0usize;
+        for (name, shape, numel, orig_dtype) in &self.layout {
+            let slice = &self.buffer[offset..offset + numel];
+            let mut arr = Array::from_f32_slice(slice, shape);
+            if *orig_dtype != Dtype::Float32 {
+                arr = arr.as_dtype(orig_dtype.as_i32());
+            }
+            let key: std::rc::Rc<str> = std::rc::Rc::from(name.as_str());
+            params.insert(key, arr);
+            offset += numel;
+        }
+        Ok(())
+    }
+
+    /// Broadcast rank 0's initial parameters to every worker so all Macs start
+    /// the first DiLoCo round from identical weights.
+    pub async fn synchronize_initial(&mut self, params: &mut FlattenedModuleParam) -> Result<()> {
+        self.ensure_initialized(params)?;
+        self.flatten_into_buffer(params)?;
+        let diloco = self.diloco.as_mut().expect("initialized");
+        diloco
+            .synchronize_initial(self.ctx.backend(), &mut self.buffer)
+            .await
+            .map_err(|e| {
+                SftError::Mlx(Exception::custom(format!(
+                    "DiLoCo initial broadcast failed: {e}"
+                )))
+            })?;
+        self.scatter_from_buffer(params)?;
+        Ok(())
+    }
+
+    /// Record one completed local inner optimizer step; on every `H`-th step,
+    /// synchronize pseudo-gradients across workers, run the outer Nesterov
+    /// step, and write the updated global parameters back into `params`.
+    ///
+    /// Returns `Ok(None)` on inner steps `< H` (zero network communication).
+    pub async fn step_and_maybe_sync(
+        &mut self,
+        params: &mut FlattenedModuleParam,
+    ) -> Result<Option<SyncStats>> {
+        self.ensure_initialized(params)?;
+        let due = self.diloco.as_mut().expect("initialized").step_done();
+        if !due {
+            return Ok(None);
+        }
+        self.flatten_into_buffer(params)?;
+        let diloco = self.diloco.as_mut().expect("initialized");
+        let stats = diloco
+            .sync(
+                self.ctx.backend(),
+                &mut self.buffer,
+                self.compressor.as_mut(),
+            )
+            .await
+            .map_err(|e| SftError::Mlx(Exception::custom(format!("DiLoCo sync failed: {e}"))))?;
+        self.scatter_from_buffer(params)?;
+        Ok(Some(stats))
+    }
+
+    /// Synchronous wrapper around [`step_and_maybe_sync`](Self::step_and_maybe_sync)
+    /// for calling directly inside synchronous training loops.
+    pub fn step_and_maybe_sync_blocking(
+        &mut self,
+        params: &mut FlattenedModuleParam,
+    ) -> Result<Option<SyncStats>> {
+        block_on(self.step_and_maybe_sync(params))
+    }
+}
+
 /// Create a `DistributedContext` from a `DistributedTrainingConfig`.
 ///
 /// Returns `None` if no distributed config is provided or if world_size would be 1.
@@ -398,7 +594,58 @@ pub async fn create_distributed_context(
 
 #[cfg(test)]
 mod tests {
-    use super::block_on;
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+
+    /// Minimal in-memory 1-rank backend so DiLoCoSync tests need no TCP sockets.
+    struct SingleRankBackend;
+
+    impl pmetal_distributed::DistributedBackend for SingleRankBackend {
+        fn rank(&self) -> usize {
+            0
+        }
+
+        fn world_size(&self) -> usize {
+            1
+        }
+
+        fn all_reduce_f32<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _data: &'life1 mut [f32],
+            _op: ReduceOp,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn broadcast<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _buffer: &'life1 mut [u8],
+            _root: usize,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn barrier<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
 
     /// Training code that runs on a runtime's own worker (as the orchestrator's
     /// does, being an `async fn` that never yields) can still wait on a future.
@@ -425,5 +672,83 @@ mod tests {
         // And so can a plain thread inside the runtime's context.
         let _inside = runtime.enter();
         assert_eq!(block_on(async { 1 + 1 }), 2);
+    }
+
+    #[test]
+    fn diloco_sync_skips_inner_steps_and_applies_outer_nesterov_step_preserving_dtypes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let ctx = Arc::new(DistributedContext::new(Box::new(SingleRankBackend)));
+        let diloco_cfg = DiLoCoConfig {
+            sync_every: 3,
+            outer_lr: 0.5,
+            outer_momentum: 0.9,
+            nesterov: true,
+        };
+        let dist_cfg = pmetal_core::DistributedTrainingConfig::default();
+        let mut sync = DiLoCoSync::new(ctx, diloco_cfg, &dist_cfg);
+
+        let mut params = FlattenedModuleParam::new();
+        params.insert(
+            std::rc::Rc::from("a.weight"),
+            Array::from_f32_slice(&[2.0, 4.0], &[2]),
+        );
+        params.insert(
+            std::rc::Rc::from("b.weight"),
+            Array::from_f32_slice(&[1.0, -1.0], &[1, 2]).as_dtype(Dtype::Bfloat16.as_i32()),
+        );
+
+        runtime.block_on(async {
+            sync.synchronize_initial(&mut params).await.unwrap();
+            assert_eq!(sync.rounds(), 0);
+
+            // Simulate 2 inner steps: must NOT sync yet.
+            params.insert(
+                std::rc::Rc::from("a.weight"),
+                Array::from_f32_slice(&[1.0, 3.0], &[2]),
+            );
+            assert!(
+                sync.step_and_maybe_sync(&mut params)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                sync.step_and_maybe_sync(&mut params)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(sync.rounds(), 0);
+
+            // Step 3 hits H=3 -> triggers outer Nesterov sync.
+            // Global a = [2, 4], local a = [1, 3] => pseudo-grad d = [1, 1].
+            // v = 0.9*0 + 1 = 1; update = d + 0.9*v = 1.9; new global = g - 0.5*1.9 = [1.05, 3.05].
+            let stats = sync
+                .step_and_maybe_sync(&mut params)
+                .await
+                .unwrap()
+                .expect("sync due on step 3");
+            assert_eq!(stats.round, 1);
+            assert_eq!(sync.rounds(), 1);
+            assert!(stats.pseudo_gradient_norm > 1.0);
+
+            let a = &params["a.weight"];
+            a.eval();
+            assert_eq!(a.dtype(), Dtype::Float32);
+            assert_eq!(a.shape(), &[2]);
+            let a_vals = a.as_slice::<f32>();
+            assert!((a_vals[0] - 1.05).abs() < 1e-5, "got {:?}", a_vals);
+            assert!((a_vals[1] - 3.05).abs() < 1e-5, "got {:?}", a_vals);
+
+            // b.weight was untouched (d = 0) and must preserve its Bfloat16 dtype & [1, 2] shape.
+            let b = &params["b.weight"];
+            b.eval();
+            assert_eq!(b.dtype(), Dtype::Bfloat16);
+            assert_eq!(b.shape(), &[1, 2]);
+        });
     }
 }

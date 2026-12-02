@@ -63,6 +63,7 @@ pub mod pretrain;
 pub mod reward_model;
 pub mod rlkd;
 pub mod rollout;
+pub mod run_manifest;
 pub mod scheduler;
 pub mod sft;
 pub mod step_check;
@@ -76,7 +77,9 @@ pub mod distributed_bridge;
 #[cfg(feature = "ane")]
 pub mod ane_training;
 #[cfg(feature = "distributed")]
-pub use distributed_bridge::{DistributedGradientSync, create_distributed_context};
+pub use distributed_bridge::{
+    DiLoCoConfig, DiLoCoSync, DistributedGradientSync, SyncStats, create_distributed_context,
+};
 
 #[cfg(feature = "ane")]
 pub use ane_training::{AneTrainingLoop, AneTrainingLoopConfig};
@@ -115,6 +118,10 @@ pub use rollout::{
     EnvStep, MultiTurnConfig, MultiTurnTrajectory, RolloutConfig, RolloutEnvironment,
     parse_kv_cache_mode, sample_completions, sample_multiturn_trajectories,
     sample_multiturn_with_forward,
+};
+pub use run_manifest::{
+    DatasetManifest, HardwareManifest, HyperparametersManifest, MANIFEST_SCHEMA_VERSION,
+    ModelManifest, RUN_MANIFEST_FILENAME, ResultsManifest, RunManifest,
 };
 pub use scheduler::*;
 pub use sft::*;

@@ -19,7 +19,7 @@ default = ["ane", "hub"]
 tensorboard = []
 ane = ["pmetal-metal/ane", "pmetal-core/ane"]
 hub = ["dep:pmetal-hub"]
-distributed = ["dep:pmetal-distributed"]
+distributed = ["dep:pmetal-distributed", "pmetal-distributed/diloco"]
 
 [dependencies]
 pmetal-core = { workspace = true }
@@ -48,6 +48,7 @@ tracing = { workspace = true }
 indicatif = { workspace = true }
 tokio = { workspace = true }
 chrono = { workspace = true }
+sha2 = { workspace = true }
 anyhow = { workspace = true }
 image = { workspace = true }
 

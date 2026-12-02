@@ -803,23 +803,28 @@ pub async fn run_training(
         }
     }
 
+    let run_start = std::time::Instant::now();
+    let train_samples = train_dataset.len();
+
     // Load evaluation dataset if provided (supports local paths & HF dataset IDs)
-    let eval_dataset = if let Some(ref eval_path) = config.eval_dataset {
-        tracing::info!("Loading evaluation dataset: {}", eval_path);
-        let resolved_eval = resolve_dataset_path(eval_path).await?;
-        let ds = TrainingDataset::from_jsonl_tokenized(
-            &resolved_eval,
-            &tokenizer,
-            DatasetFormat::Auto,
-            full_config.training.max_seq_len,
-            Some(&chat_template),
-            config.columns.as_ref(),
-        )?;
-        tracing::info!("Evaluation dataset loaded: {} samples", ds.len());
-        Some(ds)
-    } else {
-        None
-    };
+    let (eval_dataset, eval_path_resolved, eval_samples) =
+        if let Some(ref eval_path) = config.eval_dataset {
+            tracing::info!("Loading evaluation dataset: {}", eval_path);
+            let resolved_eval = resolve_dataset_path(eval_path).await?;
+            let ds = TrainingDataset::from_jsonl_tokenized(
+                &resolved_eval,
+                &tokenizer,
+                DatasetFormat::Auto,
+                full_config.training.max_seq_len,
+                Some(&chat_template),
+                config.columns.as_ref(),
+            )?;
+            let count = ds.len();
+            tracing::info!("Evaluation dataset loaded: {} samples", count);
+            (Some(ds), Some(resolved_eval), Some(count))
+        } else {
+            (None, None, None)
+        };
 
     // -----------------------------------------------------------------------
     // Phase 7: ANE full-parameter training (if requested and compatible)
@@ -857,6 +862,54 @@ pub async fn run_training(
                     Ok(result) => {
                         // ANE training succeeded — save and return
                         emit_phase(phase_cb, TrainingPhase::SavingWeights);
+
+                        let elapsed_secs = run_start.elapsed().as_secs_f64().max(1e-6);
+                        let manifest = crate::run_manifest::RunManifest {
+                            schema_version: crate::run_manifest::MANIFEST_SCHEMA_VERSION,
+                            pmetal_version: env!("CARGO_PKG_VERSION").to_string(),
+                            timestamp_utc: chrono::Utc::now().to_rfc3339(),
+                            hardware: crate::run_manifest::HardwareManifest::detect(),
+                            model: crate::run_manifest::build_model_manifest(
+                                &full_config.model.model_id,
+                                &model_path,
+                                "ane",
+                                None,
+                                None,
+                            ),
+                            dataset: crate::run_manifest::build_dataset_manifest(
+                                &dataset_path_resolved,
+                                train_samples,
+                                eval_path_resolved.as_deref(),
+                                eval_samples,
+                            ),
+                            hyperparameters: crate::run_manifest::HyperparametersManifest {
+                                batch_size: full_config.training.batch_size,
+                                gradient_accumulation_steps: full_config
+                                    .training
+                                    .gradient_accumulation_steps,
+                                max_seq_len: full_config.training.max_seq_len,
+                                learning_rate: full_config.training.learning_rate,
+                                num_epochs: full_config.training.num_epochs,
+                                optimizer: format!("{:?}", full_config.training.optimizer)
+                                    .to_lowercase(),
+                                lora_r: None,
+                                lora_alpha: None,
+                                gradient_checkpointing: config.dispatch.gradient_checkpointing,
+                                cut_cross_entropy: config.dispatch.cut_cross_entropy,
+                                auto_fit: config.dispatch.auto_fit,
+                                seed: config.seed,
+                            },
+                            results: crate::run_manifest::ResultsManifest {
+                                total_steps: result.total_steps,
+                                total_tokens: result.total_tokens,
+                                final_loss: result.final_loss,
+                                elapsed_secs,
+                                tokens_per_sec: result.total_tokens as f64 / elapsed_secs,
+                                peak_memory_bytes: None,
+                                weights_path: result.lora_weights_path.display().to_string(),
+                            },
+                        };
+                        manifest.write_or_warn(Path::new(&output_dir));
 
                         tracing::info!(
                             loss = format!("{:.4}", result.final_loss),
@@ -1105,6 +1158,67 @@ pub async fn run_training(
     } else {
         PathBuf::from(&output_dir).join(pmetal_lora::peft::ADAPTER_WEIGHTS)
     };
+
+    // Write atomic enterprise run ledger (`run_manifest.json`).
+    {
+        let elapsed_secs = run_start.elapsed().as_secs_f64().max(1e-6);
+        let peak_mem = pmetal_runtime::inline_array::get_peak_memory();
+        let method = if config.full.is_some() {
+            "full"
+        } else if config.qlora.is_some() {
+            "qlora"
+        } else {
+            "lora"
+        };
+        let quantization = config
+            .qlora
+            .as_ref()
+            .filter(|q| !matches!(q.scheme, QuantizationScheme::None))
+            .map(|q| format!("{:?}", q.scheme).to_lowercase());
+        let manifest = crate::run_manifest::RunManifest {
+            schema_version: crate::run_manifest::MANIFEST_SCHEMA_VERSION,
+            pmetal_version: env!("CARGO_PKG_VERSION").to_string(),
+            timestamp_utc: chrono::Utc::now().to_rfc3339(),
+            hardware: crate::run_manifest::HardwareManifest::detect(),
+            model: crate::run_manifest::build_model_manifest(
+                &full_config.model.model_id,
+                &model_path,
+                method,
+                quantization,
+                config.qat.as_ref().map(|q| q.scheme.clone()),
+            ),
+            dataset: crate::run_manifest::build_dataset_manifest(
+                &dataset_path_resolved,
+                train_samples,
+                eval_path_resolved.as_deref(),
+                eval_samples,
+            ),
+            hyperparameters: crate::run_manifest::HyperparametersManifest {
+                batch_size: full_config.training.batch_size,
+                gradient_accumulation_steps: full_config.training.gradient_accumulation_steps,
+                max_seq_len: full_config.training.max_seq_len,
+                learning_rate: full_config.training.learning_rate,
+                num_epochs: full_config.training.num_epochs,
+                optimizer: format!("{:?}", full_config.training.optimizer).to_lowercase(),
+                lora_r: config.full.is_none().then_some(config.lora.r),
+                lora_alpha: config.full.is_none().then_some(config.lora.alpha),
+                gradient_checkpointing: config.dispatch.gradient_checkpointing,
+                cut_cross_entropy: config.dispatch.cut_cross_entropy,
+                auto_fit: config.dispatch.auto_fit,
+                seed: config.seed,
+            },
+            results: crate::run_manifest::ResultsManifest {
+                total_steps: final_step,
+                total_tokens,
+                final_loss,
+                elapsed_secs,
+                tokens_per_sec: total_tokens as f64 / elapsed_secs,
+                peak_memory_bytes: (peak_mem > 0).then_some(peak_mem),
+                weights_path: lora_weights_path.display().to_string(),
+            },
+        };
+        manifest.write_or_warn(Path::new(&output_dir));
+    }
 
     emit_phase(phase_cb, TrainingPhase::Complete);
 

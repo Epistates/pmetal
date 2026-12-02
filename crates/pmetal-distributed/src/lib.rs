@@ -378,6 +378,12 @@ impl DistributedContext {
         self.backend.world_size()
     }
 
+    /// Borrow the underlying [`DistributedBackend`] (for protocols like
+    /// [`DiLoCo`] that operate directly on the backend trait).
+    pub fn backend(&self) -> &dyn DistributedBackend {
+        self.backend.as_ref()
+    }
+
     /// Perform an all-reduce operation on a buffer of little-endian `f32`
     /// bytes.
     ///
