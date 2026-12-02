@@ -8,8 +8,14 @@ use std::sync::Arc;
 
 use pmetal_distributed::{
     CompressionStrategy, DiLoCo, DistributedContext, GradientCompressor, ReduceOp,
+    zero::{ShardedAdamW, ZeroLayout, ZeroOptimizer},
 };
-pub use pmetal_distributed::{DiLoCoConfig, diloco::SyncStats};
+pub use pmetal_distributed::{
+    DiLoCoConfig,
+    context_parallel::{CPMode, RingAttentionConfig, SequenceLayout},
+    diloco::SyncStats,
+    zero::{ZeROStage, ZeroStepStats},
+};
 
 use crate::{Result, SftError};
 
@@ -518,6 +524,346 @@ impl DiLoCoSync {
     }
 }
 
+/// ZeRO-1 / ZeRO-2 sharded AdamW optimizer bridge for multi-Mac clusters.
+///
+/// Wraps [`pmetal_distributed::zero::ZeroOptimizer`] around [`ShardedAdamW`],
+/// sharding optimizer moments (`m`, `v`) across all `N` ranks (Stage 1) and
+/// releasing non-owned gradient slices after reduce-scatter (Stage 2).
+pub struct ZeroShardedSync {
+    ctx: Arc<DistributedContext>,
+    stage: ZeROStage,
+    lr: f32,
+    weight_decay: f32,
+    max_grad_norm: Option<f32>,
+    optimizer: Option<ZeroOptimizer<ShardedAdamW>>,
+    layout: Vec<(String, Vec<i32>, usize, Dtype)>,
+    params_buf: Vec<f32>,
+    grads_buf: Vec<f32>,
+}
+
+impl ZeroShardedSync {
+    /// Create a ZeRO sharded AdamW bridge over `ctx`.
+    pub fn new(
+        ctx: Arc<DistributedContext>,
+        stage: ZeROStage,
+        lr: f32,
+        weight_decay: f32,
+        max_grad_norm: Option<f32>,
+    ) -> Self {
+        Self {
+            ctx,
+            stage,
+            lr,
+            weight_decay,
+            max_grad_norm,
+            optimizer: None,
+            layout: Vec::new(),
+            params_buf: Vec::new(),
+            grads_buf: Vec::new(),
+        }
+    }
+
+    /// Rank of this node.
+    pub fn rank(&self) -> usize {
+        self.ctx.rank()
+    }
+
+    /// Total number of nodes.
+    pub fn world_size(&self) -> usize {
+        self.ctx.world_size()
+    }
+
+    /// Active ZeRO stage (`Stage1` or `Stage2`).
+    pub fn stage(&self) -> ZeROStage {
+        self.stage
+    }
+
+    /// Update the scheduled learning rate applied on the next step.
+    pub fn set_learning_rate(&mut self, lr: f32) {
+        self.lr = lr;
+        if let Some(opt) = self.optimizer.as_mut() {
+            opt.optimizer_mut().lr = lr;
+        }
+    }
+
+    /// Optimizer state memory held on this rank in bytes (`0` before first step).
+    pub fn state_bytes(&self) -> usize {
+        self.optimizer
+            .as_ref()
+            .map_or(0, ZeroOptimizer::state_bytes)
+    }
+
+    fn ensure_initialized(&mut self, params: &FlattenedModuleParam) -> Result<()> {
+        if self.optimizer.is_some() {
+            return Ok(());
+        }
+        let mut keys: Vec<String> = params.keys().map(|k| k.to_string()).collect();
+        keys.sort();
+        self.layout.clear();
+        let mut total = 0usize;
+        for k in keys {
+            let arr = &params[k.as_str()];
+            let shape = arr.shape().to_vec();
+            let numel = arr.size();
+            let dtype = arr.dtype();
+            total += numel;
+            self.layout.push((k, shape, numel, dtype));
+        }
+        let param_entries: Vec<(String, usize)> = self
+            .layout
+            .iter()
+            .map(|(name, _, numel, _)| (name.clone(), *numel))
+            .collect();
+        let zero_layout = ZeroLayout::new(&param_entries, self.ctx.rank(), self.ctx.world_size())
+            .map_err(|e| {
+            SftError::Mlx(Exception::custom(format!("ZeRO layout init failed: {e}")))
+        })?;
+        let mut shard_opt = ShardedAdamW::new(zero_layout.shard_range().len(), self.lr);
+        shard_opt.weight_decay = self.weight_decay;
+        let mut opt = ZeroOptimizer::new(zero_layout, shard_opt, self.stage);
+        if let Some(max_norm) = self.max_grad_norm.filter(|&n| n > 0.0) {
+            opt = opt.with_max_grad_norm(max_norm);
+        }
+        self.params_buf.resize(total, 0.0);
+        self.grads_buf.resize(total, 0.0);
+        self.optimizer = Some(opt);
+        Ok(())
+    }
+
+    fn flatten_map(
+        layout: &[(String, Vec<i32>, usize, Dtype)],
+        map: &FlattenedModuleParam,
+        buf: &mut [f32],
+        allow_missing_as_zero: bool,
+    ) -> Result<()> {
+        let mut offset = 0usize;
+        for (name, _shape, numel, _dtype) in layout {
+            match map.get(name.as_str()) {
+                Some(arr) => {
+                    let f32_arr = if arr.dtype() != Dtype::Float32 {
+                        arr.as_dtype(Dtype::Float32.as_i32())
+                    } else {
+                        arr.clone()
+                    };
+                    f32_arr
+                        .try_eval()
+                        .map_err(|e| SftError::Mlx(Exception::custom(e.to_string())))?;
+                    let slice = f32_arr.as_slice::<f32>();
+                    if slice.len() != *numel {
+                        return Err(SftError::Mlx(Exception::custom(format!(
+                            "ZeRO: parameter '{name}' size mismatch ({} vs {})",
+                            numel,
+                            slice.len()
+                        ))));
+                    }
+                    buf[offset..offset + numel].copy_from_slice(slice);
+                }
+                None if allow_missing_as_zero => {
+                    buf[offset..offset + numel].fill(0.0);
+                }
+                None => {
+                    return Err(SftError::Mlx(Exception::custom(format!(
+                        "ZeRO: missing parameter '{name}'"
+                    ))));
+                }
+            }
+            offset += numel;
+        }
+        Ok(())
+    }
+
+    fn scatter_params(&self, params: &mut FlattenedModuleParam) {
+        let mut offset = 0usize;
+        for (name, shape, numel, orig_dtype) in &self.layout {
+            let slice = &self.params_buf[offset..offset + numel];
+            let mut arr = Array::from_f32_slice(slice, shape);
+            if *orig_dtype != Dtype::Float32 {
+                arr = arr.as_dtype(orig_dtype.as_i32());
+            }
+            params.insert(std::rc::Rc::from(name.as_str()), arr);
+            offset += numel;
+        }
+    }
+
+    /// Execute one ZeRO sharded AdamW step: reduce-scatter gradients, clip
+    /// globally, update this rank's shard, all-gather updated parameters back
+    /// into `params` (preserving original tensor shapes & dtypes).
+    pub async fn step(
+        &mut self,
+        params: &mut FlattenedModuleParam,
+        grads: &FlattenedModuleParam,
+    ) -> Result<ZeroStepStats> {
+        self.ensure_initialized(params)?;
+        let total = self.params_buf.len();
+        // Stage 2 clears `grads_buf` inside `ZeroOptimizer::step`, so restore capacity/len.
+        self.grads_buf.resize(total, 0.0);
+        Self::flatten_map(&self.layout, params, &mut self.params_buf, false)?;
+        Self::flatten_map(&self.layout, grads, &mut self.grads_buf, true)?;
+
+        let opt = self.optimizer.as_mut().expect("initialized");
+        opt.optimizer_mut().lr = self.lr;
+        let stats = opt
+            .step(
+                self.ctx.backend(),
+                &mut self.params_buf,
+                &mut self.grads_buf,
+            )
+            .await
+            .map_err(|e| SftError::Mlx(Exception::custom(format!("ZeRO step failed: {e}"))))?;
+
+        self.scatter_params(params);
+        Ok(stats)
+    }
+
+    /// Synchronous wrapper around [`step`](Self::step) for calling inside
+    /// synchronous training loops.
+    pub fn step_blocking(
+        &mut self,
+        params: &mut FlattenedModuleParam,
+        grads: &FlattenedModuleParam,
+    ) -> Result<ZeroStepStats> {
+        block_on(self.step(params, grads))
+    }
+}
+
+/// Bridge to [`pmetal_distributed::context_parallel::ring_attention`] for
+/// multi-Mac long-context prefill and evaluation across MLX distributed groups.
+pub struct RingAttentionBridge {
+    group: pmetal_distributed::mlx_dist::DistributedGroup,
+    mode: CPMode,
+    layout: SequenceLayout,
+}
+
+impl RingAttentionBridge {
+    /// Construct a ring-attention bridge over an explicit MLX distributed group.
+    pub fn new(
+        group: pmetal_distributed::mlx_dist::DistributedGroup,
+        mode: CPMode,
+        layout: SequenceLayout,
+    ) -> Self {
+        Self {
+            group,
+            mode,
+            layout,
+        }
+    }
+
+    /// Join the ambient MLX distributed group (`mlx.launch` / JACCL / ring), or
+    /// return `Ok(None)` when running on a single Mac.
+    pub fn from_mlx_group(mode: CPMode, layout: SequenceLayout) -> Result<Option<Self>> {
+        if !pmetal_runtime::distributed::is_available() {
+            return Ok(None);
+        }
+        let Some(group) = pmetal_distributed::mlx_dist::DistributedGroup::init(false) else {
+            return Ok(None);
+        };
+        if group.size() <= 1 {
+            return Ok(None);
+        }
+        Ok(Some(Self::new(group, mode, layout)))
+    }
+
+    /// Rank in the context-parallel ring.
+    pub fn rank(&self) -> usize {
+        self.group.rank() as usize
+    }
+
+    /// Number of nodes in the context-parallel ring.
+    pub fn world_size(&self) -> usize {
+        self.group.size() as usize
+    }
+
+    /// Split a full sequence tensor along `seq_axis` into this rank's local
+    /// slice following the configured [`SequenceLayout`].
+    pub fn split_sequence(&self, tensor: &Array, seq_axis: usize) -> Result<Array> {
+        pmetal_distributed::context_parallel::split_sequence_with_layout(
+            tensor,
+            seq_axis,
+            self.layout,
+            self.rank(),
+            self.world_size(),
+        )
+        .map_err(SftError::Mlx)
+    }
+
+    /// Gather all ranks' local sequence outputs back into the full sequence
+    /// order along `seq_axis`.
+    pub fn gather_sequence(
+        &self,
+        local: &Array,
+        total_len: usize,
+        seq_axis: usize,
+    ) -> Result<Array> {
+        pmetal_distributed::context_parallel::gather_sequence(
+            local,
+            seq_axis,
+            self.layout,
+            total_len,
+            &self.group,
+        )
+        .map_err(SftError::Mlx)
+    }
+
+    /// Compute exact ring attention over this rank's local `(query, key, value)`
+    /// slices (`[B, H, S_local, D]` and `[B, Hkv, S_local, D]`).
+    pub fn forward(
+        &self,
+        query: &Array,
+        key: &Array,
+        value: &Array,
+        scale: f32,
+        causal: bool,
+        total_len: usize,
+    ) -> Result<Array> {
+        let cfg = RingAttentionConfig {
+            scale,
+            causal,
+            mode: self.mode,
+            layout: self.layout,
+            total_len,
+        };
+        pmetal_distributed::context_parallel::ring_attention_forward(
+            query,
+            key,
+            value,
+            &cfg,
+            &self.group,
+        )
+        .map_err(SftError::Mlx)
+    }
+}
+
+/// Active multi-Mac distributed training strategy attached to [`crate::TrainingLoop`].
+pub enum DistributedMode {
+    /// Standard Data-Parallel: all-reduce gradients on every optimizer step.
+    Ddp(DistributedGradientSync),
+    /// DiLoCo: run `H` local inner steps, then average pseudo-gradients with
+    /// Nesterov outer momentum.
+    DiLoCo(DiLoCoSync),
+    /// ZeRO-1 / ZeRO-2: shard AdamW state (and gradients under Stage 2) across ranks.
+    Zero(ZeroShardedSync),
+}
+
+impl DistributedMode {
+    /// Rank of this node.
+    pub fn rank(&self) -> usize {
+        match self {
+            Self::Ddp(s) => s.rank(),
+            Self::DiLoCo(s) => s.rank(),
+            Self::Zero(s) => s.rank(),
+        }
+    }
+
+    /// Total number of nodes.
+    pub fn world_size(&self) -> usize {
+        match self {
+            Self::Ddp(s) => s.world_size(),
+            Self::DiLoCo(s) => s.world_size(),
+            Self::Zero(s) => s.world_size(),
+        }
+    }
+}
+
 /// Create a `DistributedContext` from a `DistributedTrainingConfig`.
 ///
 /// Returns `None` if no distributed config is provided or if world_size would be 1.
@@ -645,6 +991,47 @@ mod tests {
         {
             Box::pin(async { Ok(()) })
         }
+
+        fn reduce_scatter_f32<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            data: &'life1 mut [f32],
+            _op: ReduceOp,
+        ) -> Pin<
+            Box<dyn Future<Output = anyhow::Result<std::ops::Range<usize>>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let len = data.len();
+            Box::pin(async move { Ok(0..len) })
+        }
+
+        fn all_gather_f32_in_place<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _data: &'life1 mut [f32],
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn all_gather_bytes<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            local: &'life1 [u8],
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<Vec<u8>>>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let owned = local.to_vec();
+            Box::pin(async move { Ok(vec![owned]) })
+        }
     }
 
     /// Training code that runs on a runtime's own worker (as the orchestrator's
@@ -750,5 +1137,93 @@ mod tests {
             assert_eq!(b.dtype(), Dtype::Bfloat16);
             assert_eq!(b.shape(), &[1, 2]);
         });
+    }
+
+    #[test]
+    fn zero_sharded_sync_updates_params_clips_grads_and_preserves_dtypes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        for stage in [ZeROStage::Stage1, ZeROStage::Stage2] {
+            let ctx = Arc::new(DistributedContext::new(Box::new(SingleRankBackend)));
+            let mut zero = ZeroShardedSync::new(ctx, stage, 0.1, 0.0, Some(1.0));
+
+            let mut params = FlattenedModuleParam::new();
+            params.insert(
+                std::rc::Rc::from("w1"),
+                Array::from_f32_slice(&[2.0, -2.0], &[2]),
+            );
+            params.insert(
+                std::rc::Rc::from("w2"),
+                Array::from_f32_slice(&[1.0, 1.0], &[1, 2]).as_dtype(Dtype::Bfloat16.as_i32()),
+            );
+
+            let mut grads = FlattenedModuleParam::new();
+            grads.insert(
+                std::rc::Rc::from("w1"),
+                Array::from_f32_slice(&[3.0, 4.0], &[2]),
+            );
+            grads.insert(
+                std::rc::Rc::from("w2"),
+                Array::from_f32_slice(&[0.0, 0.0], &[1, 2]).as_dtype(Dtype::Bfloat16.as_i32()),
+            );
+
+            runtime.block_on(async {
+                let stats = zero.step(&mut params, &grads).await.unwrap();
+                // Global norm of [3, 4, 0, 0] is 5.0 -> clipped to 1.0 (scale ~= 0.2).
+                assert!(
+                    (stats.grad_norm - 5.0).abs() < 1e-4,
+                    "norm={}",
+                    stats.grad_norm
+                );
+                assert!(
+                    (stats.clip_scale - 0.2).abs() < 1e-3,
+                    "scale={}",
+                    stats.clip_scale
+                );
+                assert_eq!(zero.state_bytes(), 4 * 2 * std::mem::size_of::<f32>());
+
+                let w1 = &params["w1"];
+                w1.eval();
+                assert_eq!(w1.dtype(), Dtype::Float32);
+                let vals = w1.as_slice::<f32>();
+                // AdamW step 1 with lr=0.1, positive grads -> both weights decrease by ~0.1.
+                assert!((vals[0] - 1.9).abs() < 1e-3, "w1={vals:?}");
+                assert!((vals[1] - (-2.1)).abs() < 1e-3, "w1={vals:?}");
+
+                let w2 = &params["w2"];
+                w2.eval();
+                assert_eq!(w2.dtype(), Dtype::Bfloat16);
+                assert_eq!(w2.shape(), &[1, 2]);
+
+                // Dynamic LR schedule update + second step (tests Stage2 buffer re-sizing too).
+                zero.set_learning_rate(0.05);
+                let stats2 = zero.step(&mut params, &grads).await.unwrap();
+                assert!((stats2.grad_norm - 5.0).abs() < 1e-4);
+            });
+        }
+    }
+
+    #[test]
+    fn ring_attention_bridge_matches_exact_attention_on_single_rank() {
+        let group = pmetal_distributed::mlx_dist::DistributedGroup::init(false).unwrap();
+        let bridge = RingAttentionBridge::new(group, CPMode::PassKV, SequenceLayout::Contiguous);
+        assert_eq!(bridge.rank(), 0);
+        assert_eq!(bridge.world_size(), 1);
+
+        let q = Array::from_f32_slice(&[1.0, 0.0, 0.0, 1.0], &[1, 1, 2, 2]);
+        let k = Array::from_f32_slice(&[1.0, 0.0, 0.0, 1.0], &[1, 1, 2, 2]);
+        let v = Array::from_f32_slice(&[10.0, 20.0, 30.0, 40.0], &[1, 1, 2, 2]);
+        let scale = 1.0 / (2.0_f32).sqrt();
+
+        let out = bridge.forward(&q, &k, &v, scale, true, 2).unwrap();
+        out.eval();
+        assert_eq!(out.shape(), &[1, 1, 2, 2]);
+        let vals = out.as_slice::<f32>();
+        // Causal query 0 only sees key 0 -> exact value [10.0, 20.0].
+        assert!((vals[0] - 10.0).abs() < 1e-4, "out={vals:?}");
+        assert!((vals[1] - 20.0).abs() < 1e-4, "out={vals:?}");
     }
 }

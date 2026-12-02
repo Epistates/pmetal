@@ -120,6 +120,8 @@ fn busy_train_spec() -> TrainSpec {
         gradient_port: 53000,
         topk_ratio: 0.05,
         no_error_feedback: true,
+        diloco_sync_every: Some(100),
+        zero_stage: 2,
         config_path: Some("train.yaml".into()),
         resume: true,
         log_metrics: Some("metrics.jsonl".into()),

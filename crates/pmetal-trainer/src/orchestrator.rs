@@ -29,7 +29,7 @@ use crate::{
 };
 
 #[cfg(feature = "distributed")]
-type DistributedSyncOption = Option<crate::distributed_bridge::DistributedGradientSync>;
+type DistributedSyncOption = Option<crate::distributed_bridge::DistributedMode>;
 #[cfg(not(feature = "distributed"))]
 type DistributedSyncOption = Option<()>;
 
@@ -45,8 +45,8 @@ fn take_distributed_sync(_: &mut DistributedSyncOption) -> DistributedSyncOption
 
 #[cfg(feature = "distributed")]
 fn attach_distributed_sync(training_loop: &mut TrainingLoop, sync: DistributedSyncOption) {
-    if let Some(sync) = sync {
-        training_loop.set_distributed(sync);
+    if let Some(mode) = sync {
+        training_loop.set_distributed_mode(mode);
     }
 }
 
@@ -1011,6 +1011,9 @@ pub async fn run_training(
     let mut distributed_sync: DistributedSyncOption = if let Some(ref distributed_config) =
         config.dispatch.distributed
     {
+        distributed_config
+            .validate()
+            .map_err(|e| anyhow::anyhow!("Invalid distributed config: {e}"))?;
         let ctx = crate::distributed_bridge::create_distributed_context(distributed_config)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to initialize distributed training: {e}"))?;
@@ -1019,8 +1022,46 @@ pub async fn run_training(
             ctx.rank(),
             ctx.world_size()
         );
-        let sync = crate::distributed_bridge::DistributedGradientSync::new(ctx, distributed_config);
-        Some(sync)
+        let mode = if let Some(sync_every) = distributed_config.diloco_sync_every {
+            tracing::info!(
+                sync_every,
+                outer_lr = distributed_config.diloco_outer_lr,
+                outer_momentum = distributed_config.diloco_outer_momentum,
+                "Using DiLoCo low-communication synchronization"
+            );
+            let diloco_cfg = crate::distributed_bridge::DiLoCoConfig {
+                sync_every,
+                outer_lr: distributed_config.diloco_outer_lr,
+                outer_momentum: distributed_config.diloco_outer_momentum,
+                nesterov: true,
+            };
+            crate::distributed_bridge::DistributedMode::DiLoCo(
+                crate::distributed_bridge::DiLoCoSync::new(ctx, diloco_cfg, distributed_config),
+            )
+        } else if distributed_config.zero_stage > 0 {
+            let stage = if distributed_config.zero_stage >= 2 {
+                crate::distributed_bridge::ZeROStage::Stage2
+            } else {
+                crate::distributed_bridge::ZeROStage::Stage1
+            };
+            tracing::info!(?stage, "Using ZeRO sharded AdamW optimizer");
+            let max_grad_norm = (full_config.training.max_grad_norm > 0.0)
+                .then_some(full_config.training.max_grad_norm as f32);
+            crate::distributed_bridge::DistributedMode::Zero(
+                crate::distributed_bridge::ZeroShardedSync::new(
+                    ctx,
+                    stage,
+                    full_config.training.learning_rate as f32,
+                    full_config.training.weight_decay as f32,
+                    max_grad_norm,
+                ),
+            )
+        } else {
+            crate::distributed_bridge::DistributedMode::Ddp(
+                crate::distributed_bridge::DistributedGradientSync::new(ctx, distributed_config),
+            )
+        };
+        Some(mode)
     } else {
         // A process MLX launched into a distributed group trains data-parallel
         // over MLX's collectives, with no peers to name.
@@ -1035,7 +1076,7 @@ pub async fn run_training(
                 sync.world_size()
             );
         }
-        sync
+        sync.map(crate::distributed_bridge::DistributedMode::Ddp)
     };
 
     #[cfg(not(feature = "distributed"))]

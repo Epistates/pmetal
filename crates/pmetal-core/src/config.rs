@@ -727,6 +727,25 @@ pub struct DistributedTrainingConfig {
     /// Enable error feedback for lossy compression (accumulates residuals).
     #[serde(default = "default_true")]
     pub error_feedback: bool,
+
+    /// DiLoCo local inner steps `H` between outer pseudo-gradient syncs.
+    /// When `Some(h)`, workers train independently for `h` optimizer steps
+    /// before averaging pseudo-gradients with Nesterov outer momentum.
+    #[serde(default)]
+    pub diloco_sync_every: Option<usize>,
+
+    /// DiLoCo outer learning rate (paper default: 0.7).
+    #[serde(default = "default_diloco_outer_lr")]
+    pub diloco_outer_lr: f32,
+
+    /// DiLoCo outer Nesterov momentum (paper default: 0.9).
+    #[serde(default = "default_diloco_outer_momentum")]
+    pub diloco_outer_momentum: f32,
+
+    /// ZeRO sharding stage (`0` = standard DDP, `1` = sharded optimizer state,
+    /// `2` = sharded optimizer state + reduce-scattered gradients).
+    #[serde(default)]
+    pub zero_stage: u8,
 }
 
 impl Default for DistributedTrainingConfig {
@@ -738,8 +757,20 @@ impl Default for DistributedTrainingConfig {
             compression: DistributedCompression::None,
             topk_ratio: default_topk_ratio(),
             error_feedback: true,
+            diloco_sync_every: None,
+            diloco_outer_lr: default_diloco_outer_lr(),
+            diloco_outer_momentum: default_diloco_outer_momentum(),
+            zero_stage: 0,
         }
     }
+}
+
+fn default_diloco_outer_lr() -> f32 {
+    0.7
+}
+
+fn default_diloco_outer_momentum() -> f32 {
+    0.9
 }
 
 fn default_gradient_port() -> u16 {

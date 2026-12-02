@@ -78,7 +78,9 @@ pub mod distributed_bridge;
 pub mod ane_training;
 #[cfg(feature = "distributed")]
 pub use distributed_bridge::{
-    DiLoCoConfig, DiLoCoSync, DistributedGradientSync, SyncStats, create_distributed_context,
+    CPMode, DiLoCoConfig, DiLoCoSync, DistributedGradientSync, DistributedMode,
+    RingAttentionBridge, SequenceLayout, SyncStats, ZeROStage, ZeroShardedSync, ZeroStepStats,
+    create_distributed_context,
 };
 
 #[cfg(feature = "ane")]

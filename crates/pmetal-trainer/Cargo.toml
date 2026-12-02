@@ -19,7 +19,12 @@ default = ["ane", "hub"]
 tensorboard = []
 ane = ["pmetal-metal/ane", "pmetal-core/ane"]
 hub = ["dep:pmetal-hub"]
-distributed = ["dep:pmetal-distributed", "pmetal-distributed/diloco"]
+distributed = [
+    "dep:pmetal-distributed",
+    "pmetal-distributed/diloco",
+    "pmetal-distributed/zero",
+    "pmetal-distributed/context-parallel",
+]
 
 [dependencies]
 pmetal-core = { workspace = true }

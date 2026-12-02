@@ -661,6 +661,29 @@ pub struct TrainSpec {
     #[serde(default)]
     pub no_error_feedback: bool,
 
+    #[job(
+        label = "DiLoCo Sync Every",
+        group = "Distributed",
+        argv = "--diloco-sync-every",
+        min = 1,
+        max = 100000,
+        help = "Run this many local optimizer steps before averaging pseudo-gradients across Macs with DiLoCo outer Nesterov momentum"
+    )]
+    #[serde(default)]
+    pub diloco_sync_every: Option<usize>,
+
+    #[job(
+        label = "ZeRO Stage",
+        group = "Distributed",
+        argv = "--zero-stage",
+        min = 0,
+        max = 2,
+        default_int = 0,
+        help = "Distributed memory sharding stage (0 = DDP, 1 = sharded optimizer state, 2 = sharded optimizer state + gradients)"
+    )]
+    #[serde(default)]
+    pub zero_stage: u8,
+
     // -- CLI-only -------------------------------------------------------------
     /// YAML config file to load defaults from.
     #[job(skip_descriptor, argv = "--config")]
@@ -752,6 +775,8 @@ impl Default for TrainSpec {
             gradient_port: default_gradient_port(),
             topk_ratio: default_topk_ratio(),
             no_error_feedback: false,
+            diloco_sync_every: None,
+            zero_stage: 0,
             config_path: None,
             resume: false,
             log_metrics: None,
@@ -910,6 +935,9 @@ impl TrainSpec {
             compression,
             topk_ratio: self.topk_ratio,
             error_feedback: !self.no_error_feedback,
+            diloco_sync_every: self.diloco_sync_every,
+            zero_stage: self.zero_stage,
+            ..DistributedTrainingConfig::default()
         }))
     }
 }

@@ -231,6 +231,8 @@ class TrainOptions(TypedDict, total=False):
     gradient_port: int
     topk_ratio: float
     no_error_feedback: bool
+    diloco_sync_every: int | None
+    zero_stage: int
     config_path: str | None
     resume: bool
     log_metrics: str | None
@@ -384,6 +386,10 @@ class TrainSpec(_Spec):
     """Top-K Ratio. Fraction of gradient elements kept per step under topk compression. Flag: ``--topk-ratio``. From 0.0001 to 1. Default: ``0.01``."""
     no_error_feedback: bool
     """Disable Error Feedback. Disable residual error feedback accumulation for lossy gradient compression. Flag: ``--no-error-feedback``. Default: ``False``."""
+    diloco_sync_every: int | None
+    """DiLoCo Sync Every. Run this many local optimizer steps before averaging pseudo-gradients across Macs with DiLoCo outer Nesterov momentum. Flag: ``--diloco-sync-every``. From 1 to 100000. Default: ``None``."""
+    zero_stage: int
+    """ZeRO Stage. Distributed memory sharding stage (0 = DDP, 1 = sharded optimizer state, 2 = sharded optimizer state + gradients). Flag: ``--zero-stage``. From 0 to 2. Default: ``0``."""
     config_path: str | None
     """config_path. Default: ``None``."""
     resume: bool
@@ -2448,6 +2454,8 @@ class TrainCallOptions(TypedDict, total=False):
     gradient_port: int
     topk_ratio: float
     no_error_feedback: bool
+    diloco_sync_every: int | None
+    zero_stage: int
     config_path: str | None
     resume: bool
     log_metrics: str | None

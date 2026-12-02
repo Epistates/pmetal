@@ -278,6 +278,21 @@ impl ConfigValidator for DistributedTrainingConfig {
         if self.peers.iter().any(|peer| peer.trim().is_empty()) {
             p.add("distributed.peers", "contains an empty address");
         }
+        if self.zero_stage > 2 {
+            p.add(
+                "distributed.zero_stage",
+                format!("must be 0, 1, or 2, got {}", self.zero_stage),
+            );
+        }
+        if self.diloco_sync_every == Some(0) {
+            p.add("distributed.diloco_sync_every", "must be at least 1");
+        }
+        if self.zero_stage > 0 && self.diloco_sync_every.is_some() {
+            p.add(
+                "distributed.zero_stage",
+                "cannot combine ZeRO sharding with DiLoCo local-step synchronization",
+            );
+        }
         p.finish("distributed config")
     }
 }

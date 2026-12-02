@@ -161,6 +161,12 @@ impl<O: ShardOptimizer> ZeroOptimizer<O> {
         self.optimizer.state_bytes()
     }
 
+    /// Borrow the underlying shard optimizer mutably (e.g. to update the
+    /// learning rate each step from a scheduler).
+    pub fn optimizer_mut(&mut self) -> &mut O {
+        &mut self.optimizer
+    }
+
     /// One optimizer step.
     ///
     /// `params` is the whole flat parameter vector, identical on every rank;

@@ -269,6 +269,14 @@ pub struct TrainArgs {
     /// Disable residual error feedback accumulation for lossy gradient compression.
     #[arg(long = "no-error-feedback")]
     pub no_error_feedback: bool,
+
+    /// DiLoCo local inner steps H between outer pseudo-gradient synchronizations.
+    #[arg(long = "diloco-sync-every")]
+    pub diloco_sync_every: Option<usize>,
+
+    /// ZeRO sharding stage (0 = DDP, 1 = sharded optimizer state, 2 = sharded state + gradients).
+    #[arg(long = "zero-stage", default_value_t = 0)]
+    pub zero_stage: u8,
 }
 
 impl From<TrainArgs> for TrainSpec {
@@ -339,6 +347,8 @@ impl From<TrainArgs> for TrainSpec {
             gradient_port: a.gradient_port,
             topk_ratio: a.topk_ratio,
             no_error_feedback: a.no_error_feedback,
+            diloco_sync_every: a.diloco_sync_every,
+            zero_stage: a.zero_stage,
             config_path: a.config,
             resume: a.resume,
             log_metrics: a.log_metrics,

@@ -269,10 +269,16 @@ pub struct TrainingLoop {
     /// When set, each in-memory snapshot is also persisted to this directory
     /// as `best_snapshot.safetensors` so it survives process interruptions.
     pub(crate) snapshot_persist_dir: Option<std::path::PathBuf>,
-    /// Distributed gradient synchronization bridge.
+    /// Distributed gradient synchronization bridge (DDP).
     /// When present, gradients are all-reduced across nodes after each accumulation cycle.
     #[cfg(feature = "distributed")]
     pub(crate) distributed: Option<crate::distributed_bridge::DistributedGradientSync>,
+    /// DiLoCo low-communication outer synchronization bridge (`H` local inner steps).
+    #[cfg(feature = "distributed")]
+    pub(crate) diloco: Option<crate::distributed_bridge::DiLoCoSync>,
+    /// ZeRO-1 / ZeRO-2 sharded optimizer bridge.
+    #[cfg(feature = "distributed")]
+    pub(crate) zero: Option<crate::distributed_bridge::ZeroShardedSync>,
     /// Optimizer steps the LR schedule spans, set by [`Self::plan_schedule`]
     /// when a run starts.
     pub(crate) schedule_total_steps: Option<usize>,
@@ -315,6 +321,10 @@ impl TrainingLoop {
             snapshot_persist_dir: None,
             #[cfg(feature = "distributed")]
             distributed: None,
+            #[cfg(feature = "distributed")]
+            diloco: None,
+            #[cfg(feature = "distributed")]
+            zero: None,
             schedule_total_steps: None,
             micro_steps_per_update: 1,
             cce_unavailable_reported: std::cell::Cell::new(false),
@@ -471,6 +481,38 @@ impl TrainingLoop {
         self.config.dataloader.rank = sync.rank();
         self.config.dataloader.world_size = sync.world_size();
         self.distributed = Some(sync);
+        self.diloco = None;
+        self.zero = None;
+    }
+
+    /// Set a DiLoCo low-communication synchronization bridge for multi-node training.
+    #[cfg(feature = "distributed")]
+    pub fn set_diloco(&mut self, sync: crate::distributed_bridge::DiLoCoSync) {
+        self.config.dataloader.rank = sync.rank();
+        self.config.dataloader.world_size = sync.world_size();
+        self.diloco = Some(sync);
+        self.distributed = None;
+        self.zero = None;
+    }
+
+    /// Set a ZeRO-1 / ZeRO-2 sharded optimizer bridge for multi-node training.
+    #[cfg(feature = "distributed")]
+    pub fn set_zero(&mut self, sync: crate::distributed_bridge::ZeroShardedSync) {
+        self.config.dataloader.rank = sync.rank();
+        self.config.dataloader.world_size = sync.world_size();
+        self.zero = Some(sync);
+        self.distributed = None;
+        self.diloco = None;
+    }
+
+    /// Attach any [`crate::distributed_bridge::DistributedMode`] (DDP, DiLoCo, or ZeRO).
+    #[cfg(feature = "distributed")]
+    pub fn set_distributed_mode(&mut self, mode: crate::distributed_bridge::DistributedMode) {
+        match mode {
+            crate::distributed_bridge::DistributedMode::Ddp(s) => self.set_distributed(s),
+            crate::distributed_bridge::DistributedMode::DiLoCo(s) => self.set_diloco(s),
+            crate::distributed_bridge::DistributedMode::Zero(s) => self.set_zero(s),
+        }
     }
 
     /// Agree on a step's loss across nodes, so every node feeds the adaptive

@@ -411,6 +411,23 @@ impl TrainingLoop {
         };
         let mut grads = finished.grads;
 
+        // ZeRO-1 / ZeRO-2: reduce-scatter gradients, globally clip, update this
+        // rank's sharded AdamW slice, and all-gather updated parameters back into `model`.
+        #[cfg(feature = "distributed")]
+        {
+            let lr = self.get_learning_rate();
+            if let Some(ref mut zero) = self.zero {
+                let (loss, _) =
+                    eval_and_check_step(self.step + 1, &finished.loss, None, std::iter::empty())?;
+                let mut params = model.flatten_trainable_params();
+                zero.set_learning_rate(lr);
+                let stats = zero.step_blocking(&mut params, &grads)?;
+                model.set_lora_parameters(&params);
+                materialize_step(model, optimizer)?;
+                return Ok((loss, Some(stats.grad_norm as f32)));
+            }
+        }
+
         // Data parallelism: all-reduce gradients FIRST, then clip the global
         // averaged gradient so every rank clips identically without bias.
         #[cfg(feature = "distributed")]
@@ -440,6 +457,23 @@ impl TrainingLoop {
 
         // Materialize the parameters the optimizer changed and its state.
         materialize_step(model, optimizer)?;
+
+        // DiLoCo: after H local inner optimizer steps, exchange averaged
+        // pseudo-gradients with outer Nesterov momentum and reload global weights.
+        #[cfg(feature = "distributed")]
+        if let Some(ref mut diloco) = self.diloco {
+            let mut params = model.flatten_trainable_params();
+            if let Some(stats) = diloco.step_and_maybe_sync_blocking(&mut params)? {
+                tracing::info!(
+                    round = stats.round,
+                    pseudo_grad_norm = format!("{:.4}", stats.pseudo_gradient_norm),
+                    bytes_sent = stats.bytes_sent,
+                    "DiLoCo outer synchronization complete"
+                );
+                model.set_lora_parameters(&params);
+                materialize_step(model, optimizer)?;
+            }
+        }
 
         Ok((loss, norm))
     }
