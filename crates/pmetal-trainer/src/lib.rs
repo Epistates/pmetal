@@ -57,6 +57,7 @@ pub mod logprob_utils;
 pub mod mtp_training;
 pub mod optimizer;
 pub mod param_groups;
+pub mod planner;
 pub mod preference;
 pub mod pretrain;
 pub mod reward_model;

@@ -227,6 +227,11 @@ pub struct TrainArgs {
     #[arg(long = "cut-cross-entropy")]
     pub cut_cross_entropy: bool,
 
+    /// Auto-select QLoRA/BF16, batch size, grad accum, CCE, and checkpointing
+    /// for this Mac's unified memory.
+    #[arg(long = "auto")]
+    pub auto_fit: bool,
+
     /// Disable automatic adaptive LR.
     #[arg(long = "no-adaptive-lr")]
     pub no_adaptive_lr: bool,
@@ -321,6 +326,7 @@ impl From<TrainArgs> for TrainSpec {
             response_column: a.columns.response_column,
             no_sequence_packing: a.no_sequence_packing,
             cut_cross_entropy: a.cut_cross_entropy,
+            auto_fit: a.auto_fit,
             no_adaptive_lr: a.no_adaptive_lr,
             ane: a.ane,
             full_finetune: a.full_finetune.full,

@@ -531,6 +531,17 @@ pub struct TrainSpec {
     pub cut_cross_entropy: bool,
 
     #[job(
+        label = "Auto-Fit Hardware",
+        group = "Compute",
+        argv = "--auto",
+        flag,
+        default_bool = false,
+        help = "Auto-select QLoRA/BF16, batch size, grad accum, CCE, and checkpointing for this Mac's unified memory"
+    )]
+    #[serde(default)]
+    pub auto_fit: bool,
+
+    #[job(
         label = "Disable Adaptive LR",
         group = "Optimization",
         argv = "--no-adaptive-lr",
@@ -728,6 +739,7 @@ impl Default for TrainSpec {
             response_column: None,
             no_sequence_packing: false,
             cut_cross_entropy: false,
+            auto_fit: false,
             no_adaptive_lr: false,
             ane: false,
             full_finetune: false,

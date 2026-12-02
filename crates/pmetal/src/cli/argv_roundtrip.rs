@@ -107,6 +107,7 @@ fn busy_train_spec() -> TrainSpec {
         response_column: Some("r".into()),
         no_sequence_packing: true,
         cut_cross_entropy: true,
+        auto_fit: true,
         no_adaptive_lr: true,
         ane: true,
         full_finetune: true,

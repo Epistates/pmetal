@@ -2331,6 +2331,7 @@ async fn benchmark_real_training(
                 gradient_checkpointing: true,
                 gradient_checkpointing_layers: 4,
                 cut_cross_entropy: true,
+                auto_fit: false,
                 ane: false,
                 loss_scale: 1.0,
                 no_adaptive_lr: true,

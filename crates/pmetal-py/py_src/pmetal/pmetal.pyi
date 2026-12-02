@@ -218,6 +218,7 @@ class TrainOptions(TypedDict, total=False):
     response_column: str | None
     no_sequence_packing: bool
     cut_cross_entropy: bool
+    auto_fit: bool
     no_adaptive_lr: bool
     ane: bool
     full_finetune: bool
@@ -357,6 +358,8 @@ class TrainSpec(_Spec):
     """Disable Sequence Packing. Flag: ``--no-sequence-packing``. Default: ``False``."""
     cut_cross_entropy: bool
     """Cut Cross-Entropy. Flag: ``--cut-cross-entropy``. Default: ``False``."""
+    auto_fit: bool
+    """Auto-Fit Hardware. Auto-select QLoRA/BF16, batch size, grad accum, CCE, and checkpointing for this Mac's unified memory. Flag: ``--auto``. Default: ``False``."""
     no_adaptive_lr: bool
     """Disable Adaptive LR. Flag: ``--no-adaptive-lr``. Default: ``False``."""
     ane: bool
@@ -2429,6 +2432,7 @@ class TrainCallOptions(TypedDict, total=False):
     response_column: str | None
     no_sequence_packing: bool
     cut_cross_entropy: bool
+    auto_fit: bool
     no_adaptive_lr: bool
     ane: bool
     full_finetune: bool

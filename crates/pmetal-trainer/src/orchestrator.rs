@@ -109,6 +109,9 @@ pub struct DispatchConfig {
     pub gradient_checkpointing: bool,
     pub gradient_checkpointing_layers: usize,
     pub cut_cross_entropy: bool,
+    /// Auto-select precision/QLoRA, batch size, grad accum, CCE, and
+    /// checkpointing for the active Apple Silicon hardware (`--auto`).
+    pub auto_fit: bool,
     pub ane: bool,
     /// Loss scaling factor for ANE training. Multiplies dlogits before backward
     /// to prevent fp32 gradient underflow at >350M params. Default: 1.0.
@@ -128,6 +131,7 @@ impl Default for DispatchConfig {
             gradient_checkpointing: true,
             gradient_checkpointing_layers: 4,
             cut_cross_entropy: false,
+            auto_fit: false,
             ane: false,
             loss_scale: 1.0,
             no_adaptive_lr: false,
@@ -278,6 +282,7 @@ impl TrainingJobConfig {
                 pack_max_seq_len: spec.pack_max_seq_len,
                 gradient_checkpointing: !spec.no_gradient_checkpointing,
                 cut_cross_entropy: spec.cut_cross_entropy,
+                auto_fit: spec.auto_fit,
                 ane: spec.ane,
                 loss_scale: spec.loss_scale,
                 no_adaptive_lr: spec.no_adaptive_lr,
@@ -635,6 +640,61 @@ pub async fn run_training(
                 "--full fine-tunes a safetensors checkpoint and saves one; a GGUF file is \
                  quantized. Point at the safetensors checkpoint."
             );
+        }
+    }
+
+    if config.dispatch.auto_fit {
+        if let Some(hw) = crate::planner::HardwareProfile::detect() {
+            if let Ok(model_profile) = crate::planner::ModelProfile::from_model_dir(&model_path) {
+                let goal = crate::planner::PlanGoal {
+                    max_seq_len: (full_config.training.max_seq_len > 0)
+                        .then_some(full_config.training.max_seq_len),
+                    full_finetune: config.full.is_some(),
+                    target_effective_tokens: None,
+                };
+                let plan = crate::planner::plan_training(&hw, &model_profile, &goal);
+                tracing::info!(
+                    "Auto-fit planner ({}): mode={:?}, batch={}, grad_accum={}, seq_len={}, cce={}, ckpt={}, packing={}, est_peak={:.1} GiB / {:.1} GiB budget",
+                    plan.device_name,
+                    plan.mode,
+                    plan.batch_size,
+                    plan.gradient_accumulation_steps,
+                    plan.max_seq_len,
+                    plan.cut_cross_entropy,
+                    plan.gradient_checkpointing,
+                    plan.sequence_packing,
+                    plan.estimated_peak_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    plan.safe_budget_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                );
+                for reason in &plan.reasons {
+                    tracing::info!("  auto-fit: {reason}");
+                }
+                if config.qlora.is_none() && config.full.is_none() {
+                    if let Some(qname) = plan.mode.quantization_name() {
+                        if let Ok(scheme) = qname.parse::<QuantizationScheme>() {
+                            config.qlora = Some(QLoraOrchConfig {
+                                scheme,
+                                block_size: 64,
+                                double_quant: plan.mode.double_quant(),
+                            });
+                        }
+                    }
+                }
+                full_config.training.batch_size = plan.batch_size;
+                full_config.training.gradient_accumulation_steps = plan.gradient_accumulation_steps;
+                full_config.training.max_seq_len = plan.max_seq_len;
+                full_config.training.learning_rate = plan.learning_rate;
+                full_config.training.optimizer = plan.optimizer;
+                full_config.lora.r = plan.lora_r;
+                full_config.lora.alpha = plan.lora_alpha;
+                full_config.lora.loraplus_lr_ratio = plan.loraplus_lr_ratio;
+                config.lora.r = plan.lora_r;
+                config.lora.alpha = plan.lora_alpha;
+                config.lora.loraplus_lr_ratio = plan.loraplus_lr_ratio;
+                config.dispatch.cut_cross_entropy = plan.cut_cross_entropy;
+                config.dispatch.gradient_checkpointing = plan.gradient_checkpointing;
+                config.dispatch.sequence_packing = plan.sequence_packing;
+            }
         }
     }
 
