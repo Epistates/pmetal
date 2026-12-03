@@ -345,7 +345,7 @@ mod tests {
                 elapsed_secs: 45.2,
                 tokens_per_sec: 3624.8,
                 peak_memory_bytes: Some(12_345_678_900),
-                weights_path: "lora_weights.safetensors".into(),
+                weights_path: "adapter_model.safetensors".into(),
             },
         };
 

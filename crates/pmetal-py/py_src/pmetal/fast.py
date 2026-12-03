@@ -77,6 +77,16 @@ def _resolve_quantization(
     return None
 
 
+def _resolve_adapter_path(output_dir: str | Path) -> str:
+    """Resolve the saved PEFT adapter weights path inside ``output_dir``."""
+    out = Path(output_dir)
+    peft = out / "adapter_model.safetensors"
+    legacy = out / "lora_weights.safetensors"
+    if peft.is_file() or not legacy.is_file():
+        return str(peft)
+    return str(legacy)
+
+
 def _resolve_gradient_checkpointing(value: bool | str) -> bool:
     if isinstance(value, str):
         return value.strip().lower() not in ("", "false", "0", "none", "off")
@@ -266,7 +276,7 @@ class FastLanguageModel:
             for cb in callbacks:
                 trainer.add_callback(cb)
         result = trainer.train()
-        self.adapter_path = str(Path(spec.output_dir) / "lora_weights.safetensors")
+        self.adapter_path = _resolve_adapter_path(spec.output_dir)
         self._loaded_model = None
         return result
 
@@ -282,7 +292,7 @@ class FastLanguageModel:
         """Run GRPO / DAPO / GSPO reasoning reinforcement learning in-process."""
         spec = self.to_grpo_spec(dataset, **overrides)
         result = GrpoTrainer(spec, reward_funcs, reward_weights, callbacks).train()
-        self.adapter_path = str(Path(spec.output_dir) / "lora_weights.safetensors")
+        self.adapter_path = _resolve_adapter_path(spec.output_dir)
         self._loaded_model = None
         return result
 

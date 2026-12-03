@@ -103,16 +103,16 @@ def test_save_pretrained_and_gguf_export(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="no trained adapter"):
         model.save_pretrained(tmp_path / "exported")
 
-    # Simulate a completed training output directory with adapter + manifest.
+    # Simulate a completed training output directory with PEFT adapter + manifest.
     train_out = tmp_path / "run_out"
     train_out.mkdir()
-    adapter = train_out / "lora_weights.safetensors"
+    adapter = train_out / "adapter_model.safetensors"
     adapter.write_bytes(b"weights")
     (train_out / "run_manifest.json").write_text('{"schema_version":1}\n', encoding="utf-8")
     model.adapter_path = str(adapter)
 
     saved = model.save_pretrained(tmp_path / "copied")
-    assert (saved / "lora_weights.safetensors").read_bytes() == b"weights"
+    assert (saved / "adapter_model.safetensors").read_bytes() == b"weights"
     assert (saved / "run_manifest.json").is_file()
 
     # Verify save_pretrained_gguf resolves Unsloth alias -> QuantizeSpec.

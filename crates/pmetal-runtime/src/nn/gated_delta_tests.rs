@@ -1008,3 +1008,59 @@ fn chunked_training_step_against_sequential() {
         }
     }
 }
+
+/// Regression test for correlated / repeated long Qwen 3.5 sequences where the
+/// lower-triangular WY matrix approaches `I + tril(1, -1)`. Neumann repeated
+/// squaring overflows `f32` to `NaN` at `C = 64` and `C = 128` (`C choose C/2`
+/// intermediate growth), whereas forward substitution returns the exact O(1)
+/// first-difference inverse (`1` on diagonal, `-1` on first subdiagonal, `0`
+/// elsewhere) with zero overflow and exact VJP.
+#[test]
+#[serial]
+fn unit_lower_inverse_handles_correlated_chunk_64_and_128_without_overflow() {
+    for c in [64_i32, 128] {
+        // M = lower-triangular matrix of all 1s (prefix-sum matrix).
+        let m = Array::tri(c, c, 0, Dtype::Float32.as_i32()).reshape(&[1, 1, c, c]);
+        let inv = super::unit_lower_inverse(&m);
+        inv.eval();
+        let vals = vec_of(&inv);
+        assert!(
+            vals.iter().all(|v| v.is_finite()),
+            "C={c}: inverse contained non-finite values"
+        );
+        let c_u = c as usize;
+        for i in 0..c_u {
+            for j in 0..c_u {
+                let expected = if i == j {
+                    1.0f64
+                } else if i == j + 1 {
+                    -1.0f64
+                } else {
+                    0.0f64
+                };
+                let got = vals[i * c_u + j];
+                assert!(
+                    (got - expected).abs() < 1e-6,
+                    "C={c} inv[{i},{j}]: got={got}, expected={expected}"
+                );
+            }
+        }
+
+        // Verify analytical VJP through unit_lower_inverse stays finite and exact.
+        let (loss, grads) = crate::inline_array::value_and_grad(
+            |args: &[Array]| {
+                let y = super::unit_lower_inverse(&args[0]);
+                y.square().sum_all()
+            },
+            std::slice::from_ref(&m),
+            &[],
+        );
+        loss.eval();
+        grads[0].eval();
+        assert!(loss.item_f32().is_finite(), "C={c}: VJP loss non-finite");
+        assert!(
+            vec_of(&grads[0]).iter().all(|v| v.is_finite()),
+            "C={c}: VJP grad contained non-finite values"
+        );
+    }
+}

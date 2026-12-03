@@ -367,10 +367,13 @@ impl TrainingLoop {
         self.step += 1;
         self.total_tokens += tokens;
         self.tokens_since_log += tokens;
+        // Adaptive EMA: tracks early convergence without a 100-step lag while
+        // still smoothing late-run noise (floor alpha = 0.05 ≈ 20-step window).
+        let ema_alpha = (1.0 / self.step as f64).max(0.05);
         self.running_loss = if self.step == 1 {
             f64::from(loss)
         } else {
-            0.99 * self.running_loss + 0.01 * f64::from(loss)
+            (1.0 - ema_alpha) * self.running_loss + ema_alpha * f64::from(loss)
         };
 
         Ok(StepOutcome {
@@ -585,8 +588,9 @@ impl TrainingLoop {
             let interval = self.take_log_interval_metrics(now);
 
             tracing::info!(
-                "Step {}: loss={:.4}, lr={:.2e}, tokens/s={:.0}{}",
+                "Step {}: loss={:.4} (ema={:.4}), lr={:.2e}, tokens/s={:.0}{}",
                 stats.step,
+                stats.loss,
                 self.running_loss,
                 stats.learning_rate,
                 interval.tok_sec,
@@ -602,7 +606,7 @@ impl TrainingLoop {
                 step_metrics.epoch = self.epoch;
                 step_metrics.total_epochs = self.config.training.num_epochs;
                 step_metrics.total_steps = total_micro_batches;
-                step_metrics.loss = self.running_loss;
+                step_metrics.loss = f64::from(stats.loss);
                 step_metrics.lr = stats.learning_rate as f64;
                 step_metrics.tok_sec = interval.tok_sec;
                 step_metrics.total_ms = interval.total_ms / interval.steps as f64;
