@@ -5,9 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from unittest import mock
 
-import pytest
-
 import pmetal
+import pytest
 from pmetal import FastLanguageModel, GRPOConfig, GRPOTrainer, SFTConfig, SFTTrainer
 
 
@@ -43,7 +42,10 @@ def test_fast_language_model_qlora_and_peft_to_train_spec() -> None:
             gradient_accumulation_steps=4,
             learning_rate=1e-4,
             optimizer="adamw_8bit",
-            seed=123,
+            auto_fit=True,
+            qat="nvfp4",
+            qat_delay=0.25,
+            diloco_sync_every=50,
         ),
     )
     spec = trainer.to_spec()
@@ -62,6 +64,11 @@ def test_fast_language_model_qlora_and_peft_to_train_spec() -> None:
     assert spec.batch_size == 2
     assert spec.gradient_accumulation_steps == 4
     assert spec.optimizer == "adamw_8bit"
+    assert spec.auto_fit is True
+    assert spec.qat == "nvfp4"
+    assert spec.qat_delay == pytest.approx(0.25)
+    assert spec.diloco_sync_every == 50
+    # SFTConfig(seed=None) must preserve get_peft_model(..., random_state=123).
     assert spec.seed == 123
 
 
@@ -102,6 +109,10 @@ def test_save_pretrained_and_gguf_export(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="no trained adapter"):
         model.save_pretrained(tmp_path / "exported")
+
+    model.adapter_path = str(tmp_path / "does_not_exist.safetensors")
+    with pytest.raises(FileNotFoundError):
+        model.save_pretrained(tmp_path / "missing")
 
     # Simulate a completed training output directory with PEFT adapter + manifest.
     train_out = tmp_path / "run_out"

@@ -85,7 +85,7 @@ const TEMPLATES: &[&str] = &[
     "chatml", "llama3", "llama2", "mistral", "qwen", "phi", "gemma", "raw", "auto",
 ];
 
-const OLLAMA_TEMPLATES: &[&str] = &["llama3", "qwen3", "gemma", "mistral", "phi3", "deep-seek"];
+const OLLAMA_TEMPLATES: &[&str] = &["llama3", "qwen3", "gemma", "mistral", "phi3", "deepseek"];
 
 pub const CLI_TOOLS: &[CliTool] = &[
     CliTool {

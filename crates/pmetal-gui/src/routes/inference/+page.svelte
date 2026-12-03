@@ -35,12 +35,12 @@
     return `${model} + ${adapterShort}`;
   });
 
-  // Generation params (auto-filled from model's generation_config.json)
-  let temperature = $state(0.7);
-  let topK = $state(50);
-  let topP = $state(0.9);
+  // Generation param overrides (null = let model / --mode preset decide)
+  let temperature = $state<number | null>(null);
+  let topK = $state<number | null>(null);
+  let topP = $state<number | null>(null);
   let maxTokens = $state(DEFAULT_MAX_TOKENS);
-  let repetitionPenalty = $state(1.1);
+  let repetitionPenalty = $state<number | null>(null);
   let minP = $state<number | null>(null);
   let frequencyPenalty = $state<number | null>(null);
   let presencePenalty = $state<number | null>(null);
@@ -72,17 +72,19 @@
   let showParams = $state(false);
   let defaultsSource = $state(''); // which model the current defaults came from
 
-  /** Load model defaults when model selection changes. */
+  /** Reset sampling overrides and apply new model's defaults when model selection changes. */
   $effect(() => {
     const model = selectedModel;
     if (!model || model === defaultsSource) return;
     defaultsSource = model;
+    temperature = null;
+    topK = null;
+    topP = null;
+    repetitionPenalty = null;
+    maxTokens = DEFAULT_MAX_TOKENS;
     getModelDefaults(model).then((d) => {
-      if (d.temperature != null) temperature = d.temperature;
-      if (d.top_k != null) topK = d.top_k;
-      if (d.top_p != null) topP = d.top_p;
+      if (defaultsSource !== model) return;
       if (d.max_new_tokens != null) maxTokens = normalizeMaxTokensValue(d.max_new_tokens);
-      if (d.repetition_penalty != null) repetitionPenalty = d.repetition_penalty;
     }).catch(() => {});
   });
 
@@ -238,12 +240,12 @@
           lora: loraPath || undefined,
           prompt,
           system: systemMessage || undefined,
-          temperature,
-          top_k: topK,
-          top_p: topP,
+          temperature: temperature ?? undefined,
+          top_k: topK ?? undefined,
+          top_p: topP ?? undefined,
           min_p: minP,
           max_tokens: normalizeMaxTokensValue(maxTokens),
-          repetition_penalty: repetitionPenalty,
+          repetition_penalty: repetitionPenalty ?? undefined,
           frequency_penalty: frequencyPenalty,
           presence_penalty: presencePenalty,
           seed,

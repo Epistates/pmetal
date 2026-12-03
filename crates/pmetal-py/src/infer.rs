@@ -36,7 +36,9 @@ pub(crate) const COMMAND_LINE_ONLY: &[&str] = &[
     "backend",
     "tools",
     "ane",
+    "ane_weights",
     "ane_max_seq_len",
+    "top_logits",
     "benchmark",
     "benchmark_iters",
     "benchmark_prompt_tokens",
@@ -82,6 +84,8 @@ pub(crate) const MAPPED: &[&str] = &[
     "kv_quant_preset",
     "no_kv_quant",
     "kv_qjl",
+    "prefill_step_size",
+    "stop_token",
     "detect_repetition",
 ];
 

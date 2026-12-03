@@ -144,7 +144,6 @@ const SAMPLING_MODES: &[&str] = &[
     "auto",
     "thinking-general",
     "thinking-coding",
-    "thinking-reasoning",
     "instruct-general",
     "instruct-reasoning",
 ];

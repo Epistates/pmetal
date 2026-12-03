@@ -34,9 +34,6 @@
     'distill',
     'grpo',
     'rlkd',
-    'preference',
-    'embed_train',
-    'pretrain',
   ]);
   const canSteer = $derived(active && !!job.output && STEERABLE_KINDS.has(job.kind));
 

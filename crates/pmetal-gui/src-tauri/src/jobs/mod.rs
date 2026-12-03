@@ -363,10 +363,20 @@ impl JobHub {
         if !active {
             return Err(AppError::new("That job is no longer running."));
         }
-        let output = locked(&self.shared.meta)
-            .get(id)
-            .and_then(|m| m.output.clone())
-            .ok_or_else(|| AppError::new("This job has no output folder to steer."))?;
+        let (kind, output) = {
+            let guard = locked(&self.shared.meta);
+            let meta = guard
+                .get(id)
+                .ok_or_else(|| AppError::new("That job is no longer in the list."))?;
+            (meta.kind.clone(), meta.output.clone())
+        };
+        if !matches!(kind.as_str(), "train" | "distill" | "grpo" | "rlkd") {
+            return Err(AppError::new(format!(
+                "`{kind}` jobs do not support live learning-rate steering."
+            )));
+        }
+        let output =
+            output.ok_or_else(|| AppError::new("This job has no output folder to steer."))?;
         pmetal::core::write_lr_control(&output, command).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 AppError::new(
@@ -391,7 +401,7 @@ impl JobHub {
     /// Remove a finished job and its output from the list.
     pub fn forget(&self, id: &str) -> Result<(), AppError> {
         self.shared.supervisor.forget(id).map_err(|e| match e {
-            SupervisorError::NotRunning => {
+            SupervisorError::StillRunning => {
                 AppError::new("Stop the job before removing it from the list.")
             }
             other => AppError::new(other.to_string()),

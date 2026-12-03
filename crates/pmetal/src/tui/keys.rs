@@ -134,16 +134,13 @@ pub fn tab_bindings(tab: Tab) -> &'static [Binding] {
         Tab::Device => NONE,
         Tab::Models => MODELS,
         Tab::Datasets => DATASETS,
-        Tab::Training
-        | Tab::Pretrain
-        | Tab::Distillation
-        | Tab::Grpo
-        | Tab::Rlkd
-        | Tab::Preference
-        | Tab::EmbedTrain => TRAINING,
+        Tab::Training | Tab::Distillation | Tab::Grpo | Tab::Rlkd => TRAINING,
         Tab::Inference => INFERENCE,
         Tab::Jobs => JOBS,
-        Tab::Tokenize
+        Tab::Pretrain
+        | Tab::Preference
+        | Tab::EmbedTrain
+        | Tab::Tokenize
         | Tab::TrainMtp
         | Tab::TrainDraft
         | Tab::TrainDiffusion

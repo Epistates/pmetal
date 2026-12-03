@@ -24,6 +24,7 @@ specs and native Apple Silicon engines::
 
 from __future__ import annotations
 
+import contextlib
 import shutil
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -176,10 +177,26 @@ class FastLanguageModel:
         tokenizer: Tokenizer | None = None
         if load_tokenizer:
             model_path = Path(model_name)
+            if not model_path.is_dir():
+                from .pmetal import PMetalError, download_model
+
+                with contextlib.suppress(PMetalError, OSError):
+                    cached = download_model(model_name, offline=True)
+                    model_path = Path(cached)
             if model_path.is_dir():
                 tokenizer = Tokenizer.from_model_dir(str(model_path))
                 handle._tokenizer = tokenizer
         return handle, tokenizer
+
+    @property
+    def tokenizer(self) -> Tokenizer | None:
+        """Tokenizer loaded alongside this handle, if available locally."""
+        return self._tokenizer
+
+    @property
+    def inference_mode(self) -> bool:
+        """Whether :meth:`for_inference` has been called on this handle."""
+        return self._inference_mode
 
     @classmethod
     def get_peft_model(
@@ -320,18 +337,19 @@ class FastLanguageModel:
 
     def save_pretrained(self, save_directory: str | Path) -> Path:
         """Copy trained adapter weights (and adjacent config/manifest) to ``save_directory``."""
-        dst = Path(save_directory)
-        dst.mkdir(parents=True, exist_ok=True)
         if self.adapter_path is None:
             raise ValueError("no trained adapter to save — call train() or grpo() first")
         src = Path(self.adapter_path)
-        if src.is_file():
-            shutil.copy2(src, dst / src.name)
-            parent = src.parent
-            for sidecar in ("adapter_config.json", "run_manifest.json"):
-                side_path = parent / sidecar
-                if side_path.is_file():
-                    shutil.copy2(side_path, dst / sidecar)
+        if not src.is_file():
+            raise FileNotFoundError(f"trained adapter weights not found at {src}")
+        dst = Path(save_directory)
+        dst.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst / src.name)
+        parent = src.parent
+        for sidecar in ("adapter_config.json", "run_manifest.json"):
+            side_path = parent / sidecar
+            if side_path.is_file():
+                shutil.copy2(side_path, dst / sidecar)
         return dst
 
     def save_pretrained_merged(self, save_directory: str | Path) -> JobResult:
@@ -377,10 +395,17 @@ class SFTConfig:
     lr_scheduler_type: str = "cosine"
     optimizer: str = "adamw"
     weight_decay: float = 0.01
-    seed: int = 42
+    seed: int | None = None
     auto_fit: bool = False
     qat: str | None = None
     qat_delay: float = 0.0
+    warmup_steps: int | None = None
+    logging_steps: int | None = None
+    save_steps: int | None = None
+    diloco_sync_every: int | None = None
+    zero_stage: int = 0
+    distributed_auto: bool = False
+    distributed_peers: list[str] | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_train_overrides(self) -> dict[str, Any]:
@@ -393,8 +418,9 @@ class SFTConfig:
             "lr_schedule": self.lr_scheduler_type,
             "optimizer": self.optimizer,
             "weight_decay": self.weight_decay,
-            "seed": self.seed,
         }
+        if self.seed is not None:
+            overrides["seed"] = self.seed
         if self.auto_fit:
             overrides["auto_fit"] = True
         if self.max_steps is not None:
@@ -404,6 +430,20 @@ class SFTConfig:
         if self.qat is not None:
             overrides["qat"] = self.qat
             overrides["qat_delay"] = self.qat_delay
+        if self.warmup_steps is not None:
+            overrides["warmup_steps"] = self.warmup_steps
+        if self.logging_steps is not None:
+            overrides["logging_steps"] = self.logging_steps
+        if self.save_steps is not None:
+            overrides["save_steps"] = self.save_steps
+        if self.diloco_sync_every is not None:
+            overrides["diloco_sync_every"] = self.diloco_sync_every
+        if self.zero_stage > 0:
+            overrides["zero_stage"] = self.zero_stage
+        if self.distributed_auto:
+            overrides["distributed_auto"] = True
+        if self.distributed_peers is not None:
+            overrides["distributed_peers"] = list(self.distributed_peers)
         overrides.update(self.extra)
         return overrides
 
@@ -454,7 +494,7 @@ class GRPOConfig:
     dapo: bool = False
     loss_type: str = "dapo"
     grpo_kv_mode: str | None = None
-    seed: int = 42
+    seed: int | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_grpo_overrides(self) -> dict[str, Any]:
@@ -468,8 +508,9 @@ class GRPOConfig:
             "temperature": self.temperature,
             "dapo": self.dapo,
             "loss_type": self.loss_type,
-            "seed": self.seed,
         }
+        if self.seed is not None:
+            overrides["seed"] = self.seed
         if self.max_prompt_length is not None:
             overrides["max_seq_len"] = self.max_prompt_length
         if self.grpo_kv_mode is not None:

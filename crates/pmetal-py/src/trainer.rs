@@ -38,16 +38,23 @@ pub struct PyTrainResult {
     /// The trained weights: the LoRA adapter, or for full-parameter Neural Engine training the model's own weights.
     #[pyo3(get)]
     weights_path: String,
+    /// Path to `run_manifest.json` in `output_dir`, when written by the training run.
+    #[pyo3(get)]
+    manifest_path: Option<String>,
 }
 
 impl From<TrainingResult> for PyTrainResult {
     fn from(r: TrainingResult) -> Self {
+        let manifest = r.output_dir.join("run_manifest.json");
         Self {
             final_loss: r.final_loss,
             total_steps: r.total_steps,
             total_tokens: r.total_tokens,
             output_dir: r.output_dir.to_string_lossy().into_owned(),
             weights_path: r.lora_weights_path.to_string_lossy().into_owned(),
+            manifest_path: manifest
+                .is_file()
+                .then(|| manifest.to_string_lossy().into_owned()),
         }
     }
 }

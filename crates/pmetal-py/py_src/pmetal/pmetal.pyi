@@ -3045,7 +3045,6 @@ class InferCallOptions(TypedDict, total=False):
     chat_template_kwargs: str | None
     mode: Literal['auto', 'thinking-general', 'thinking-coding', 'instruct-general', 'instruct-reasoning']
     draft_model: str | None
-    top_logits: int | None
     mtp: bool
     mtp_model: str | None
     mtp_draft_tokens: int
@@ -3061,7 +3060,6 @@ class InferCallOptions(TypedDict, total=False):
     no_kv_quant: bool
     kv_qjl: bool
     detect_repetition: bool
-    ane_weights: Literal['fp16', 'int8', 'lut6', 'lut4']
     prefill_step_size: int
     stop_token: list[str]
 

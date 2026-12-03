@@ -606,6 +606,7 @@ fn inspect_dir(root: &Path) -> McpResult<Value> {
         real.starts_with(&canonical_root).then_some(real)
     };
     let adapter_config = safe_child("adapter_config.json").and_then(|p| read_json_small(&p));
+    let run_manifest = safe_child("run_manifest.json").and_then(|p| read_json_small(&p));
     let last_metrics = safe_child("metrics.jsonl").and_then(|p| last_jsonl_record(&p));
     let has = |name: &str| safe_child(name).is_some();
     Ok(json!({
@@ -615,6 +616,7 @@ fn inspect_dir(root: &Path) -> McpResult<Value> {
         "has_adapter": has("adapter_config.json") || has("adapter_model.safetensors") || has("lora_weights.safetensors"),
         "has_model_config": has("config.json"),
         "adapter_config": adapter_config,
+        "run_manifest": run_manifest,
         "last_metrics": last_metrics,
     }))
 }
@@ -812,6 +814,10 @@ struct ChatArgs {
     /// Most tokens to generate (the server's default when left out).
     #[schemars(range(min = 1))]
     max_tokens: Option<u32>,
+    /// Reasoning effort level for thinking models (e.g. "low", "medium", "high", "xhigh").
+    reasoning_effort: Option<String>,
+    /// Extra chat template kwargs (e.g. {"enable_thinking": false, "preserve_thinking": true}).
+    chat_template_kwargs: Option<serde_json::Map<String, Value>>,
 }
 
 async fn chat(_core: &Core, args: Value, ctx: &RequestContext) -> McpResult<ToolResult> {
@@ -828,6 +834,12 @@ async fn chat(_core: &Core, args: Value, ctx: &RequestContext) -> McpResult<Tool
     if let Some(m) = args.max_tokens {
         body["max_tokens"] = json!(m);
     }
+    if let Some(effort) = &args.reasoning_effort {
+        body["reasoning_effort"] = json!(effort);
+    }
+    if let Some(kwargs) = &args.chat_template_kwargs {
+        body["chat_template_kwargs"] = Value::Object(kwargs.clone());
+    }
     let reply = serve_client::post_json(
         args.port.unwrap_or(8080),
         "/v1/chat/completions",
@@ -841,11 +853,15 @@ async fn chat(_core: &Core, args: Value, ctx: &RequestContext) -> McpResult<Tool
     let content = choice
         .and_then(|c| c.pointer("/message/content"))
         .and_then(Value::as_str);
+    let reasoning_content = choice
+        .and_then(|c| c.pointer("/message/reasoning_content"))
+        .and_then(Value::as_str);
     let Some(content) = content else {
         return structured(&json!({ "response": result }));
     };
     let details = json!({
         "content": content,
+        "reasoning_content": reasoning_content,
         "finish_reason": choice.and_then(|c| c.get("finish_reason")),
         "model": result.get("model"),
         "usage": result.get("usage"),
