@@ -13,8 +13,7 @@
 //!   softmax, cross-entropy and GEMM) and [`neon_convert`] (bulk
 //!   f16 and f32 conversion)
 //! - **Device management and buffers**: a thread-safe [`MetalContext`] with a
-//!   pipeline cache, type-safe [`MetalBuffer`]s over unified memory, and
-//!   zero-copy [views](view) of memory the runtime owns
+//!   pipeline cache and type-safe [`MetalBuffer`]s over unified memory
 //!
 //! Dense attention, RoPE, SwiGLU, LoRA and GEMM are deliberately absent: the
 //! runtime runs them in its lazy graph, with autodiff, faster than the

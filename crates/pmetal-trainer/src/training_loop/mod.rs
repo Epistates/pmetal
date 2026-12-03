@@ -518,15 +518,11 @@ impl TrainingLoop {
     /// Rank and world size of whichever distributed mode (DDP, ZeRO, or DiLoCo) is active.
     #[cfg(feature = "distributed")]
     pub(crate) fn distributed_rank_world(&self) -> Option<(usize, usize)> {
-        if let Some(ref dist) = self.distributed {
-            Some((dist.rank(), dist.world_size()))
-        } else if let Some(ref zero) = self.zero {
-            Some((zero.rank(), zero.world_size()))
-        } else if let Some(ref diloco) = self.diloco {
-            Some((diloco.rank(), diloco.world_size()))
-        } else {
-            None
-        }
+        self.distributed
+            .as_ref()
+            .map(|d| (d.rank(), d.world_size()))
+            .or_else(|| self.zero.as_ref().map(|z| (z.rank(), z.world_size())))
+            .or_else(|| self.diloco.as_ref().map(|d| (d.rank(), d.world_size())))
     }
 
     /// Barrier across all nodes for whichever distributed mode is active.
