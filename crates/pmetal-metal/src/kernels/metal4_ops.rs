@@ -60,13 +60,27 @@ struct FlashDecodeParams {
     scale: f32,
 }
 
-/// Pre-compiled Metal 4.0 compute pipelines for core transformer inference ops.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LoraGemmParams {
+    m: u32,
+    n: u32,
+    k: u32,
+    alpha: f32,
+    beta: f32,
+}
+
+/// Pre-compiled Metal 4.0 compute pipelines for core transformer inference and
+/// LoRA backward training ops.
 pub struct Metal4Ops {
     rmsnorm_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     swiglu_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     q4_0_gemv_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     q8_0_gemv_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     flash_decode_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    lora_gemm_nn_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    lora_gemm_nt_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    lora_gemm_tn_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
 }
 
 impl Metal4Ops {
@@ -104,12 +118,21 @@ impl Metal4Ops {
                 "flash_attention_decode_metal4",
                 &empty,
             )?;
+            let lora_gemm_nn_pso =
+                cache.get_or_create_metal4_pipeline(ctx.device(), "lora_gemm_nn_metal4", &empty)?;
+            let lora_gemm_nt_pso =
+                cache.get_or_create_metal4_pipeline(ctx.device(), "lora_gemm_nt_metal4", &empty)?;
+            let lora_gemm_tn_pso =
+                cache.get_or_create_metal4_pipeline(ctx.device(), "lora_gemm_tn_metal4", &empty)?;
             Ok(Self {
                 rmsnorm_pso,
                 swiglu_pso,
                 q4_0_gemv_pso,
                 q8_0_gemv_pso,
                 flash_decode_pso,
+                lora_gemm_nn_pso,
+                lora_gemm_nt_pso,
+                lora_gemm_tn_pso,
             })
         }
     }
@@ -413,6 +436,158 @@ impl Metal4Ops {
         batch.add_dispatch();
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
+    fn queue_lora_gemm(
+        &self,
+        pso: &ProtocolObject<dyn MTLComputePipelineState>,
+        batch: &mut BatchedCommandBuffer,
+        a: &MetalBuffer<f32>,
+        b: &MetalBuffer<f32>,
+        c: &MetalBuffer<f32>,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        if m == 0 || n == 0 || k == 0 {
+            return Err(MetalError::InvalidConfig(
+                "lora_gemm requires non-zero M, N, K".into(),
+            ));
+        }
+        let params = LoraGemmParams {
+            m: m as u32,
+            n: n as u32,
+            k: k as u32,
+            alpha,
+            beta,
+        };
+        let encoder = batch.encoder_mut()?;
+        encoder.setComputePipelineState(pso);
+        unsafe {
+            encoder.setBuffer_offset_atIndex(Some(a.metal_buffer()), 0, 0);
+            encoder.setBuffer_offset_atIndex(Some(b.metal_buffer()), 0, 1);
+            encoder.setBuffer_offset_atIndex(Some(c.metal_buffer()), 0, 2);
+            encoder.setBytes_length_atIndex(
+                NonNull::from(&params).cast(),
+                std::mem::size_of::<LoraGemmParams>(),
+                3,
+            );
+        }
+        let grid_x = n.div_ceil(64);
+        let grid_y = m.div_ceil(64);
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: grid_x,
+                height: grid_y,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+        Ok(())
+    }
+
+    /// Encode the complete Metal 4 / MPP NAX LoRA adapter backward pass into a
+    /// single [`BatchedCommandBuffer`] (zero host synchronization between ops):
+    ///
+    /// 1. `h  = x @ a^T`              (`[n_tokens, rank]`)
+    /// 2. `dh = scale * dy @ b`       (`[n_tokens, rank]`)
+    /// 3. `db = scale * dy^T @ h + accum_beta * db`  (`[d_out, rank]`)
+    /// 4. `da = dh^T @ x + accum_beta * da`          (`[rank, d_in]`)
+    ///
+    /// Set `accum_beta = 0.0` to overwrite `da`/`db`, or `1.0` to accumulate
+    /// across gradient-accumulation micro-batches directly on GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_lora_backward(
+        &self,
+        batch: &mut BatchedCommandBuffer,
+        x: &MetalBuffer<f32>,
+        dy: &MetalBuffer<f32>,
+        a: &MetalBuffer<f32>,
+        b: &MetalBuffer<f32>,
+        h_scratch: &MetalBuffer<f32>,
+        dh_scratch: &MetalBuffer<f32>,
+        da_out: &MetalBuffer<f32>,
+        db_out: &MetalBuffer<f32>,
+        n_tokens: usize,
+        d_in: usize,
+        d_out: usize,
+        rank: usize,
+        scale: f32,
+        accum_beta: f32,
+    ) -> Result<()> {
+        if x.len() < n_tokens * d_in
+            || dy.len() < n_tokens * d_out
+            || a.len() < rank * d_in
+            || b.len() < d_out * rank
+            || h_scratch.len() < n_tokens * rank
+            || dh_scratch.len() < n_tokens * rank
+            || da_out.len() < rank * d_in
+            || db_out.len() < d_out * rank
+        {
+            return Err(MetalError::BufferSizeMismatch {
+                expected: n_tokens * rank,
+                actual: h_scratch.len().min(dh_scratch.len()),
+            });
+        }
+        // 1. H[N, R] = X[N, D_in] @ A[R, D_in]^T
+        self.queue_lora_gemm(
+            &self.lora_gemm_nt_pso,
+            batch,
+            x,
+            a,
+            h_scratch,
+            n_tokens,
+            rank,
+            d_in,
+            1.0,
+            0.0,
+        )?;
+        // 2. dH[N, R] = scale * dY[N, D_out] @ B[D_out, R]
+        self.queue_lora_gemm(
+            &self.lora_gemm_nn_pso,
+            batch,
+            dy,
+            b,
+            dh_scratch,
+            n_tokens,
+            rank,
+            d_out,
+            scale,
+            0.0,
+        )?;
+        // 3. dB[D_out, R] = scale * dY[N, D_out]^T @ H[N, R] + accum_beta * dB
+        self.queue_lora_gemm(
+            &self.lora_gemm_tn_pso,
+            batch,
+            dy,
+            h_scratch,
+            db_out,
+            d_out,
+            rank,
+            n_tokens,
+            scale,
+            accum_beta,
+        )?;
+        // 4. dA[R, D_in] = dH[N, R]^T @ X[N, D_in] + accum_beta * dA
+        self.queue_lora_gemm(
+            &self.lora_gemm_tn_pso,
+            batch,
+            dh_scratch,
+            x,
+            da_out,
+            rank,
+            d_in,
+            n_tokens,
+            1.0,
+            accum_beta,
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(all(test, has_metal4))]
@@ -673,5 +848,134 @@ mod tests {
             / cols as f32)
             .sqrt();
         assert!((rms - 1.0).abs() < 1e-3, "expected unit RMS, got {rms}");
+    }
+
+    #[test]
+    fn metal4_lora_backward_matches_cpu_reference() {
+        let ctx = Arc::new(MetalContext::new().expect("MetalContext creation failed"));
+        let ops = Metal4Ops::new(&ctx).expect("Metal 4 ops should compile");
+
+        // Deliberately non-tile-aligned dimensions to stress partial 64x64 MPP tiles.
+        let n_tokens = 19usize;
+        let d_in = 77usize;
+        let d_out = 53usize;
+        let rank = 16usize;
+        let scale = 2.0f32;
+
+        let x: Vec<f32> = (0..n_tokens * d_in)
+            .map(|i| ((i * 17 + 5) % 97) as f32 * 0.02 - 0.9)
+            .collect();
+        let dy: Vec<f32> = (0..n_tokens * d_out)
+            .map(|i| ((i * 23 + 11) % 89) as f32 * 0.02 - 0.8)
+            .collect();
+        let a: Vec<f32> = (0..rank * d_in)
+            .map(|i| ((i * 13 + 7) % 83) as f32 * 0.015 - 0.5)
+            .collect();
+        let b: Vec<f32> = (0..d_out * rank)
+            .map(|i| ((i * 29 + 3) % 79) as f32 * 0.015 - 0.5)
+            .collect();
+
+        // Exact CPU reference:
+        // H[N, R] = X @ A^T
+        let mut h_ref = vec![0.0f32; n_tokens * rank];
+        for n in 0..n_tokens {
+            for r in 0..rank {
+                let mut acc = 0.0f32;
+                for k in 0..d_in {
+                    acc += x[n * d_in + k] * a[r * d_in + k];
+                }
+                h_ref[n * rank + r] = acc;
+            }
+        }
+        // dH[N, R] = scale * dY @ B
+        let mut dh_ref = vec![0.0f32; n_tokens * rank];
+        for n in 0..n_tokens {
+            for r in 0..rank {
+                let mut acc = 0.0f32;
+                for o in 0..d_out {
+                    acc += dy[n * d_out + o] * b[o * rank + r];
+                }
+                dh_ref[n * rank + r] = scale * acc;
+            }
+        }
+        // dB[D_out, R] = scale * dY^T @ H
+        let mut db_ref = vec![0.0f32; d_out * rank];
+        for o in 0..d_out {
+            for r in 0..rank {
+                let mut acc = 0.0f32;
+                for n in 0..n_tokens {
+                    acc += dy[n * d_out + o] * h_ref[n * rank + r];
+                }
+                db_ref[o * rank + r] = scale * acc;
+            }
+        }
+        // dA[R, D_in] = dH^T @ X
+        let mut da_ref = vec![0.0f32; rank * d_in];
+        for r in 0..rank {
+            for k in 0..d_in {
+                let mut acc = 0.0f32;
+                for n in 0..n_tokens {
+                    acc += dh_ref[n * rank + r] * x[n * d_in + k];
+                }
+                da_ref[r * d_in + k] = acc;
+            }
+        }
+
+        let x_buf = MetalBuffer::from_slice(&ctx, &x, BufferUsage::Shared).unwrap();
+        let dy_buf = MetalBuffer::from_slice(&ctx, &dy, BufferUsage::Shared).unwrap();
+        let a_buf = MetalBuffer::from_slice(&ctx, &a, BufferUsage::Shared).unwrap();
+        let b_buf = MetalBuffer::from_slice(&ctx, &b, BufferUsage::Shared).unwrap();
+        let h_buf = MetalBuffer::<f32>::zeros(&ctx, n_tokens * rank, BufferUsage::Shared).unwrap();
+        let dh_buf = MetalBuffer::<f32>::zeros(&ctx, n_tokens * rank, BufferUsage::Shared).unwrap();
+        let da_buf = MetalBuffer::<f32>::zeros(&ctx, rank * d_in, BufferUsage::Shared).unwrap();
+        let db_buf = MetalBuffer::<f32>::zeros(&ctx, d_out * rank, BufferUsage::Shared).unwrap();
+
+        // Pass 1: overwrite (accum_beta = 0.0)
+        {
+            let mut batch = BatchedCommandBuffer::new(Arc::clone(&ctx)).unwrap();
+            ops.queue_lora_backward(
+                &mut batch, &x_buf, &dy_buf, &a_buf, &b_buf, &h_buf, &dh_buf, &da_buf, &db_buf,
+                n_tokens, d_in, d_out, rank, scale, 0.0,
+            )
+            .unwrap();
+            batch.execute().unwrap();
+        }
+        for (i, (&got, &want)) in da_buf.as_slice().iter().zip(&da_ref).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-3,
+                "dA mismatch at {i}: got={got}, want={want}"
+            );
+        }
+        for (i, (&got, &want)) in db_buf.as_slice().iter().zip(&db_ref).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-3,
+                "dB mismatch at {i}: got={got}, want={want}"
+            );
+        }
+
+        // Pass 2: gradient accumulation (accum_beta = 1.0) -> exactly 2x!
+        {
+            let mut batch = BatchedCommandBuffer::new(Arc::clone(&ctx)).unwrap();
+            ops.queue_lora_backward(
+                &mut batch, &x_buf, &dy_buf, &a_buf, &b_buf, &h_buf, &dh_buf, &da_buf, &db_buf,
+                n_tokens, d_in, d_out, rank, scale, 1.0,
+            )
+            .unwrap();
+            batch.execute().unwrap();
+        }
+        for (i, (&got, &want)) in da_buf.as_slice().iter().zip(&da_ref).enumerate() {
+            assert!(
+                (got - 2.0 * want).abs() < 2e-3,
+                "accumulated dA mismatch at {i}: got={got}, want={}",
+                2.0 * want
+            );
+        }
+        for (i, (&got, &want)) in db_buf.as_slice().iter().zip(&db_ref).enumerate() {
+            assert!(
+                (got - 2.0 * want).abs() < 2e-3,
+                "accumulated dB mismatch at {i}: got={got}, want={}",
+                2.0 * want
+            );
+        }
     }
 }

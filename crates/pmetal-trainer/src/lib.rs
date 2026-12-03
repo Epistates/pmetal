@@ -128,8 +128,8 @@ pub use run_manifest::{
 pub use scheduler::*;
 pub use sft::*;
 pub use streamed_lora::{
-    BoundaryCheckpointStore, StreamedLoraConfig, StreamedLoraMemoryEstimate,
-    streamed_lora_linear_vjp,
+    BoundaryCheckpointStore, StreamedLayerSource, StreamedLoraConfig, StreamedLoraMemoryEstimate,
+    StreamedLoraTrainer, StreamedStepStats, streamed_lora_linear_vjp,
 };
 pub use training_loop::*;
 

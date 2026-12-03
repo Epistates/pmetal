@@ -21,8 +21,10 @@
 //! checkpoints**, allowing 27B–125B+ models to fine-tune in 2–6 GB of GPU
 //! memory on Apple Silicon.
 
-use pmetal_runtime::compat::{Array, Exception};
+use pmetal_runtime::compat::{Array, Exception, FlattenedModuleParam};
+use pmetal_runtime::inline_array::value_and_grad;
 use serde::{Deserialize, Serialize};
+use std::rc::Rc;
 
 /// Configuration for memory budgeting and execution of layer-streamed LoRA.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,6 +209,206 @@ pub fn streamed_lora_linear_vjp(
     (dx, d_a, d_b)
 }
 
+/// Source of frozen base decoder layers streamed on demand from safetensors
+/// shards (or NVMe / mmap / custom storage) for [`StreamedLoraTrainer`].
+pub trait StreamedLayerSource {
+    /// Frozen base weights for a single decoder layer. Dropped immediately
+    /// after that layer's forward or backward pass finishes.
+    type FrozenLayer;
+
+    /// Total number of decoder layers `L`.
+    fn num_layers(&self) -> usize;
+
+    /// Stream frozen base weights for `layer_idx` into unified memory.
+    fn load_layer(&mut self, layer_idx: usize) -> Result<Self::FrozenLayer, Exception>;
+
+    /// Optional hint to begin prefetching `layer_idx` into the OS page cache
+    /// while the current layer executes on GPU.
+    fn prefetch_layer(&mut self, _layer_idx: usize) {}
+
+    /// Execute decoder layer `layer_idx` given its frozen base weights, its
+    /// resident LoRA adapter parameter map, and the layer input `hidden`.
+    ///
+    /// Must be pure in `(hidden, adapters)` so MLX autograd can compute exact
+    /// layer-local VJPs during the reverse backward sweep.
+    fn forward_layer(
+        frozen: &Self::FrozenLayer,
+        adapters: &FlattenedModuleParam,
+        hidden: &Array,
+    ) -> Result<Array, Exception>;
+}
+
+/// Statistics returned by a single [`StreamedLoraTrainer::step`] execution.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StreamedStepStats {
+    /// Scalar training loss for this step.
+    pub loss: f32,
+    /// Number of decoder layers streamed in forward + backward.
+    pub layers_streamed: usize,
+    /// Peak boundary checkpoints held simultaneously (equals `num_layers`).
+    pub peak_boundary_checkpoints: usize,
+}
+
+/// End-to-end multi-layer decoder LoRA trainer that streams frozen base layers
+/// one at a time while keeping only LoRA adapters and boundary checkpoints
+/// resident in unified memory.
+///
+/// Works with **any** nonlinear transformer / MoE / hybrid decoder block
+/// implementing [`StreamedLayerSource`]: during the reverse backward sweep
+/// (`L-1..0`), each layer is streamed back from NVMe / page cache, recomputed
+/// locally from its saved boundary hidden state `h_i`, differentiated via MLX
+/// reverse-mode VJP (`d(<f_i(h_i, A_i, B_i), dh_{i+1}>)`), and dropped before
+/// moving to layer `i - 1`.
+pub struct StreamedLoraTrainer<S: StreamedLayerSource> {
+    source: S,
+    adapters: Vec<FlattenedModuleParam>,
+}
+
+impl<S: StreamedLayerSource> StreamedLoraTrainer<S> {
+    /// Create a streamed LoRA trainer with one resident adapter parameter map
+    /// per decoder layer (`adapters.len() == source.num_layers()`).
+    pub fn new(source: S, adapters: Vec<FlattenedModuleParam>) -> Result<Self, Exception> {
+        if adapters.len() != source.num_layers() {
+            return Err(Exception::custom(format!(
+                "StreamedLoraTrainer: expected {} adapter maps, got {}",
+                source.num_layers(),
+                adapters.len()
+            )));
+        }
+        Ok(Self { source, adapters })
+    }
+
+    /// Borrow the resident LoRA adapter parameter maps (one per layer).
+    pub fn adapters(&self) -> &[FlattenedModuleParam] {
+        &self.adapters
+    }
+
+    /// Mutably borrow the resident LoRA adapter parameter maps.
+    pub fn adapters_mut(&mut self) -> &mut [FlattenedModuleParam] {
+        &mut self.adapters
+    }
+
+    /// Borrow the underlying layer source.
+    pub fn source(&self) -> &S {
+        &self.source
+    }
+
+    /// Execute one complete streamed forward + loss + reverse backward +
+    /// per-layer optimizer step:
+    ///
+    /// 1. Forward sweep `0..L`: checkpoint `h_i`, stream frozen layer `i`,
+    ///    compute `h_{i+1}`, drop frozen layer `i`.
+    /// 2. Top loss + upstream gradient `(loss, d_h_L)` from `loss_fn(&h_L)`.
+    /// 3. Reverse backward sweep `L-1..0`: pop `h_i`, stream frozen layer `i`,
+    ///    compute exact `(d_h_i, adapter_grads_i)` via layer-local VJP, drop
+    ///    frozen layer `i`, and call `optimizer_step(i, &mut adapters[i], grads_i)`.
+    pub fn step<L, O>(
+        &mut self,
+        input_hidden: &Array,
+        mut loss_fn: L,
+        mut optimizer_step: O,
+    ) -> Result<StreamedStepStats, Exception>
+    where
+        L: FnMut(&Array) -> Array,
+        O: FnMut(usize, &mut FlattenedModuleParam, FlattenedModuleParam) -> Result<(), Exception>,
+    {
+        let num_layers = self.source.num_layers();
+        let mut store = BoundaryCheckpointStore::with_layers(num_layers);
+
+        // 1. Streamed forward sweep (0..L): at most one frozen layer resident.
+        let mut hidden = input_hidden.clone();
+        for layer_idx in 0..num_layers {
+            if layer_idx + 1 < num_layers {
+                self.source.prefetch_layer(layer_idx + 1);
+            }
+            store.save(layer_idx, &hidden)?;
+            let frozen = self.source.load_layer(layer_idx)?;
+            let next_hidden = S::forward_layer(&frozen, &self.adapters[layer_idx], &hidden)?;
+            // Materialize boundary output so frozen layer can be dropped immediately.
+            let detached = pmetal_runtime::compat::ops::stop_gradient(&next_hidden);
+            detached.eval();
+            drop(frozen);
+            hidden = detached;
+        }
+        let peak_boundary_checkpoints = store.resident_count();
+
+        // 2. Compute scalar loss and top-of-stack hidden gradient `d_h_L`.
+        let (loss_arr, top_grads) =
+            value_and_grad(|args: &[Array]| loss_fn(&args[0]), &[hidden], &[]);
+        loss_arr.eval();
+        let mut upstream_grad = top_grads
+            .into_iter()
+            .next()
+            .ok_or_else(|| Exception::custom("streamed loss_fn returned no hidden gradient"))?;
+        upstream_grad.eval();
+        let loss = loss_arr.item_f32();
+
+        // 3. Streamed reverse backward sweep (L-1..0): exact layer-local VJP.
+        for layer_idx in (0..num_layers).rev() {
+            if layer_idx > 0 {
+                self.source.prefetch_layer(layer_idx - 1);
+            }
+            let h_in = store.take(layer_idx)?;
+            let frozen = self.source.load_layer(layer_idx)?;
+
+            // Stable key ordering so flat arg slices match adapter keys 1:1.
+            let mut keys: Vec<Rc<str>> = self.adapters[layer_idx].keys().cloned().collect();
+            keys.sort();
+
+            let mut diff_args: Vec<Array> = Vec::with_capacity(1 + keys.len());
+            diff_args.push(h_in);
+            for k in &keys {
+                diff_args.push(self.adapters[layer_idx][k].clone());
+            }
+
+            let keys_ref = &keys;
+            let frozen_ref = &frozen;
+            let (vjp_scalar, grads) = value_and_grad(
+                |args: &[Array]| {
+                    let h = &args[0];
+                    let mut local_adapters = FlattenedModuleParam::new();
+                    for (idx, key) in keys_ref.iter().enumerate() {
+                        local_adapters.insert(key.clone(), args[1 + idx].clone());
+                    }
+                    let dy = &args[1 + keys_ref.len()];
+                    let out = S::forward_layer(frozen_ref, &local_adapters, h)
+                        .expect("streamed layer forward inside VJP");
+                    // Scalar inner product <out, dy> differentiates to exact VJP:
+                    // d<out, dy>/d(h, adapters) = (J_h^T dy, J_adapters^T dy).
+                    out.multiply(dy).sum_all()
+                },
+                &diff_args,
+                std::slice::from_ref(&upstream_grad),
+            );
+            // Evaluate all layer gradients before dropping the frozen layer slab!
+            vjp_scalar.eval();
+            for g in &grads {
+                g.eval();
+            }
+            drop(frozen);
+
+            let mut grad_iter = grads.into_iter();
+            upstream_grad = grad_iter
+                .next()
+                .ok_or_else(|| Exception::custom("missing hidden VJP gradient"))?;
+
+            let mut adapter_grads = FlattenedModuleParam::new();
+            for (key, g) in keys.into_iter().zip(grad_iter) {
+                adapter_grads.insert(key, g);
+            }
+
+            optimizer_step(layer_idx, &mut self.adapters[layer_idx], adapter_grads)?;
+        }
+
+        debug_assert_eq!(store.resident_count(), 0);
+        Ok(StreamedStepStats {
+            loss,
+            layers_streamed: num_layers,
+            peak_boundary_checkpoints,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,5 +521,210 @@ mod tests {
         check_grad(&mut db0, &b0, 1);
         check_grad(&mut da1, &a1, 2);
         check_grad(&mut db1, &b1, 3);
+    }
+
+    #[test]
+    fn streamed_lora_trainer_4layer_nonlinear_decoder_matches_resident_autograd_with_peak_1_slab() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct TrackedLayer {
+            w: Array,
+            active: Arc<AtomicUsize>,
+        }
+        impl Drop for TrackedLayer {
+            fn drop(&mut self) {
+                self.active.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        struct MockDecoderSource {
+            weights: Vec<Array>,
+            active: Arc<AtomicUsize>,
+            peak_active: Arc<AtomicUsize>,
+            prefetches: usize,
+        }
+
+        impl StreamedLayerSource for MockDecoderSource {
+            type FrozenLayer = TrackedLayer;
+
+            fn num_layers(&self) -> usize {
+                self.weights.len()
+            }
+
+            fn load_layer(&mut self, layer_idx: usize) -> Result<Self::FrozenLayer, Exception> {
+                let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak_active.fetch_max(now, Ordering::SeqCst);
+                Ok(TrackedLayer {
+                    w: self.weights[layer_idx].clone(),
+                    active: Arc::clone(&self.active),
+                })
+            }
+
+            fn prefetch_layer(&mut self, _layer_idx: usize) {
+                self.prefetches += 1;
+            }
+
+            fn forward_layer(
+                frozen: &Self::FrozenLayer,
+                adapters: &FlattenedModuleParam,
+                hidden: &Array,
+            ) -> Result<Array, Exception> {
+                // Nonlinear residual decoder block: h + silu(h @ W^T + 2.0 * (h @ A^T) @ B^T)
+                let a = &adapters["lora_a"];
+                let b = &adapters["lora_b"];
+                let proj = hidden.matmul(&frozen.w.t()).add(
+                    &hidden
+                        .matmul(&a.t())
+                        .matmul(&b.t())
+                        .multiply(&Array::from_f32(2.0)),
+                );
+                let act = pmetal_runtime::compat::nn::silu(&proj);
+                Ok(hidden.add(&act))
+            }
+        }
+
+        let num_layers = 4usize;
+        let dim = 4i32;
+        let rank = 2i32;
+
+        let weights: Vec<Array> = (0..num_layers)
+            .map(|l| {
+                let vals: Vec<f32> = (0..(dim * dim) as usize)
+                    .map(|i| (((l * 19 + i * 7 + 3) % 23) as f32 - 11.0) * 0.04)
+                    .collect();
+                Array::from_f32_slice(&vals, &[dim, dim])
+            })
+            .collect();
+
+        let make_adapters = || -> Vec<FlattenedModuleParam> {
+            (0..num_layers)
+                .map(|l| {
+                    let a_vals: Vec<f32> = (0..(rank * dim) as usize)
+                        .map(|i| (((l * 13 + i * 5 + 1) % 17) as f32 - 8.0) * 0.05)
+                        .collect();
+                    let b_vals: Vec<f32> = (0..(dim * rank) as usize)
+                        .map(|i| (((l * 11 + i * 3 + 2) % 19) as f32 - 9.0) * 0.05)
+                        .collect();
+                    let mut m = FlattenedModuleParam::new();
+                    m.insert(
+                        Rc::from("lora_a"),
+                        Array::from_f32_slice(&a_vals, &[rank, dim]),
+                    );
+                    m.insert(
+                        Rc::from("lora_b"),
+                        Array::from_f32_slice(&b_vals, &[dim, rank]),
+                    );
+                    m
+                })
+                .collect()
+        };
+
+        let x = Array::from_f32_slice(&[0.4, -0.7, 0.2, 0.9, -0.3, 0.5, -0.6, 0.1], &[1, 2, dim]);
+        let target =
+            Array::from_f32_slice(&[1.0, 0.0, -0.5, 0.5, 0.2, -0.8, 0.4, 0.3], &[1, 2, dim]);
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak_active = Arc::new(AtomicUsize::new(0));
+        let source = MockDecoderSource {
+            weights: weights.clone(),
+            active: Arc::clone(&active),
+            peak_active: Arc::clone(&peak_active),
+            prefetches: 0,
+        };
+        let init_adapters = make_adapters();
+        let mut trainer = StreamedLoraTrainer::new(source, init_adapters.clone()).unwrap();
+
+        // Capture exact streamed gradients on step 1 without mutating adapters yet.
+        let mut streamed_grads: Vec<Option<FlattenedModuleParam>> = vec![None; num_layers];
+        let stats = trainer
+            .step(
+                &x,
+                |h| h.subtract(&target).square().mean(None),
+                |layer_idx, _params, grads| {
+                    streamed_grads[layer_idx] = Some(grads);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        assert_eq!(stats.layers_streamed, num_layers);
+        assert_eq!(stats.peak_boundary_checkpoints, num_layers);
+        assert_eq!(
+            peak_active.load(Ordering::SeqCst),
+            1,
+            "at most 1 frozen layer slab may be resident at any point!"
+        );
+        assert_eq!(active.load(Ordering::SeqCst), 0, "all frozen slabs dropped");
+        assert_eq!(trainer.source().prefetches, 2 * (num_layers - 1));
+
+        // Reference: full-resident standard MLX autodiff across all 4 layers at once.
+        let mut flat_init = Vec::with_capacity(num_layers * 2);
+        for m in &init_adapters {
+            flat_init.push(m["lora_a"].clone());
+            flat_init.push(m["lora_b"].clone());
+        }
+        let (ref_loss, ref_grads) = value_and_grad(
+            |args: &[Array]| {
+                let mut h = x.clone();
+                for l in 0..num_layers {
+                    let a = &args[2 * l];
+                    let b = &args[2 * l + 1];
+                    let proj = h.matmul(&weights[l].t()).add(
+                        &h.matmul(&a.t())
+                            .matmul(&b.t())
+                            .multiply(&Array::from_f32(2.0)),
+                    );
+                    h = h.add(&pmetal_runtime::compat::nn::silu(&proj));
+                }
+                h.subtract(&target).square().mean(None)
+            },
+            &flat_init,
+            &[],
+        );
+        ref_loss.eval();
+        assert!((stats.loss - ref_loss.item_f32()).abs() < 1e-5);
+
+        for l in 0..num_layers {
+            let sg = streamed_grads[l].as_ref().unwrap();
+            for (k_idx, key) in ["lora_a", "lora_b"].iter().enumerate() {
+                let got = &sg[*key];
+                let want = &ref_grads[2 * l + k_idx];
+                let diff = got.subtract(want).abs().max(None);
+                diff.eval();
+                assert!(
+                    diff.item_f32() < 1e-5,
+                    "layer {l} {key} grad mismatch: max_diff={}",
+                    diff.item_f32()
+                );
+            }
+        }
+
+        // Now run 5 streamed SGD steps and confirm loss strictly decreases!
+        let mut losses = Vec::new();
+        for _ in 0..5 {
+            let st = trainer
+                .step(
+                    &x,
+                    |h| h.subtract(&target).square().mean(None),
+                    |_layer_idx, params, grads| {
+                        let lr = Array::from_f32(0.1);
+                        for (k, g) in grads {
+                            let updated = params[&k].subtract(&g.multiply(&lr));
+                            updated.eval();
+                            params.insert(k, updated);
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            losses.push(st.loss);
+        }
+        assert!(
+            losses.last().unwrap() < losses.first().unwrap(),
+            "expected loss to decrease across streamed SGD steps: {losses:?}"
+        );
     }
 }
