@@ -322,27 +322,87 @@ impl KvStreamWriter {
     }
 }
 
+/// Constant-time equality check for shared authentication tokens.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Optional authentication token frame sent before `PrefillJobRequest` when
+/// `auth_token` is configured on both server and client.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AuthHandshake {
+    token: String,
+}
+
 /// Async prefill-side TCP server accepting [`PrefillJobRequest`]s from decode
 /// workers and streaming layer KV caches back with `TCP_NODELAY`.
 pub struct DisaggregatedPrefillServer {
     listener: TcpListener,
     local_addr: SocketAddr,
+    auth_token: Option<Arc<String>>,
 }
 
 impl DisaggregatedPrefillServer {
     /// Bind on `addr` (pass port `0` for an OS-assigned ephemeral port).
+    ///
+    /// If `PMETAL_CLUSTER_SECRET` is set in the environment, incoming requests
+    /// are authenticated against it automatically. Binding to a non-loopback
+    /// address without a shared secret logs a security warning.
     pub async fn bind(addr: SocketAddr) -> DistributedResult<Self> {
+        let env_secret = std::env::var("PMETAL_CLUSTER_SECRET")
+            .ok()
+            .filter(|s| !s.is_empty());
+        Self::bind_with_auth(addr, env_secret).await
+    }
+
+    /// Bind on `addr` with an explicit optional shared-secret authentication token.
+    pub async fn bind_with_auth(
+        addr: SocketAddr,
+        auth_token: Option<String>,
+    ) -> DistributedResult<Self> {
+        if !addr.ip().is_loopback() && auth_token.is_none() {
+            tracing::warn!(
+                %addr,
+                "DisaggregatedPrefillServer binding non-loopback address without auth token; \
+                 set PMETAL_CLUSTER_SECRET or use bind_with_auth() to authenticate KV streams"
+            );
+        }
         let listener = TcpListener::bind(addr).await?;
         let local_addr = listener.local_addr()?;
         Ok(Self {
             listener,
             local_addr,
+            auth_token: auth_token.map(Arc::new),
         })
     }
 
     /// Socket address this prefill server is listening on.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    async fn verify_auth(stream: &mut TcpStream, expected: Option<&str>) -> DistributedResult<()> {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        let Some(handshake): Option<AuthHandshake> = read_framed(stream).await? else {
+            return Err(DistributedError::Protocol(
+                "disaggregated prefill connection closed before auth handshake".into(),
+            ));
+        };
+        if !ct_eq(handshake.token.as_bytes(), expected.as_bytes()) {
+            return Err(DistributedError::Protocol(
+                "disaggregated prefill authentication failed".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Accept and handle a single prefill request (useful in tests or
@@ -354,6 +414,7 @@ impl DisaggregatedPrefillServer {
     {
         let (mut stream, _peer) = self.listener.accept().await?;
         let _ = stream.set_nodelay(true);
+        Self::verify_auth(&mut stream, self.auth_token.as_deref().map(String::as_str)).await?;
         let Some(req): Option<PrefillJobRequest> = read_framed(&mut stream).await? else {
             return Ok(());
         };
@@ -371,6 +432,7 @@ impl DisaggregatedPrefillServer {
         let limiter = Arc::new(tokio::sync::Semaphore::new(
             MAX_CONCURRENT_PREFILL_CONNECTIONS,
         ));
+        let auth_token = self.auth_token;
         loop {
             let permit =
                 limiter.clone().acquire_owned().await.map_err(|_| {
@@ -379,8 +441,15 @@ impl DisaggregatedPrefillServer {
             let (mut stream, _peer) = self.listener.accept().await?;
             let _ = stream.set_nodelay(true);
             let h = Arc::clone(&handler);
+            let expected = auth_token.clone();
             tokio::spawn(async move {
                 let _permit = permit;
+                if let Err(e) =
+                    Self::verify_auth(&mut stream, expected.as_deref().map(String::as_str)).await
+                {
+                    tracing::warn!("disaggregated prefill rejected unauthorized peer: {e}");
+                    return;
+                }
                 match read_framed::<_, PrefillJobRequest>(&mut stream).await {
                     Ok(Some(req)) => {
                         let writer = KvStreamWriter { stream };
@@ -417,12 +486,35 @@ pub struct DisaggregatedDecodeClient;
 
 impl DisaggregatedDecodeClient {
     /// Connect to `prefill_addr`, send `request`, and read the [`KvStreamHeader`].
+    ///
+    /// Uses `PMETAL_CLUSTER_SECRET` if set in the environment.
     pub async fn request_prefill(
         prefill_addr: SocketAddr,
         request: &PrefillJobRequest,
     ) -> DistributedResult<DisaggregatedKvStream> {
+        let env_secret = std::env::var("PMETAL_CLUSTER_SECRET")
+            .ok()
+            .filter(|s| !s.is_empty());
+        Self::request_prefill_with_auth(prefill_addr, request, env_secret.as_deref()).await
+    }
+
+    /// Connect to `prefill_addr` with an explicit optional shared-secret token.
+    pub async fn request_prefill_with_auth(
+        prefill_addr: SocketAddr,
+        request: &PrefillJobRequest,
+        auth_token: Option<&str>,
+    ) -> DistributedResult<DisaggregatedKvStream> {
         let mut stream = TcpStream::connect(prefill_addr).await?;
         let _ = stream.set_nodelay(true);
+        if let Some(token) = auth_token {
+            write_framed(
+                &mut stream,
+                &AuthHandshake {
+                    token: token.to_string(),
+                },
+            )
+            .await?;
+        }
         write_framed(&mut stream, request).await?;
         let header = read_framed::<_, KvStreamHeader>(&mut stream)
             .await?

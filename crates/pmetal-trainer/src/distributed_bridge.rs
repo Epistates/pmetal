@@ -331,6 +331,29 @@ impl DistributedGradientSync {
     }
 }
 
+/// Reduce a scalar loss across all nodes on a `DistributedContext` (mean).
+pub async fn sync_loss_ctx(ctx: &DistributedContext, loss: f32) -> Result<f32> {
+    let mut value = [loss];
+    ctx.all_reduce_f32(&mut value, ReduceOp::Mean)
+        .await
+        .map_err(|e| {
+            SftError::Mlx(Exception::custom(format!(
+                "distributed loss sync failed: {e}"
+            )))
+        })?;
+    Ok(value[0])
+}
+
+/// Barrier across all nodes on a `DistributedContext`.
+pub async fn barrier_ctx(ctx: &DistributedContext) -> Result<()> {
+    ctx.barrier().await.map_err(|e| {
+        SftError::Mlx(Exception::custom(format!(
+            "distributed barrier failed: {e}"
+        )))
+    })?;
+    Ok(())
+}
+
 /// DiLoCo low-communication synchronization bridge for multi-Mac clusters.
 ///
 /// Instead of all-reducing gradients on every step, each Mac runs `H` local
@@ -514,6 +537,11 @@ impl DiLoCoSync {
         Ok(Some(stats))
     }
 
+    /// Underlying distributed context for barriers and loss synchronization.
+    pub fn context(&self) -> &DistributedContext {
+        &self.ctx
+    }
+
     /// Synchronous wrapper around [`step_and_maybe_sync`](Self::step_and_maybe_sync)
     /// for calling directly inside synchronous training loops.
     pub fn step_and_maybe_sync_blocking(
@@ -571,6 +599,11 @@ impl ZeroShardedSync {
     /// Total number of nodes.
     pub fn world_size(&self) -> usize {
         self.ctx.world_size()
+    }
+
+    /// Underlying distributed context for barriers and loss synchronization.
+    pub fn context(&self) -> &DistributedContext {
+        &self.ctx
     }
 
     /// Active ZeRO stage (`Stage1` or `Stage2`).

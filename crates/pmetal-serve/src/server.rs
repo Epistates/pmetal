@@ -547,7 +547,13 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
                     .await?;
             Some(handle)
         }
-        _ => None,
+        crate::cluster::DisaggregatedServeRole::Decode { .. } => {
+            anyhow::bail!(
+                "--disaggregated-role decode is not yet wired into the decode engine; \
+                 run without --disaggregated-role or use --disaggregated-role prefill"
+            );
+        }
+        crate::cluster::DisaggregatedServeRole::Standalone => None,
     };
     let max_adapters = config.max_adapters;
     let startup_adapters = config.startup_adapters.clone();

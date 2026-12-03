@@ -342,12 +342,30 @@ impl Linear {
         let bias = self.bias.value.as_ref();
         if let Some(qat) = self.qat.as_ref().filter(|q| q.enabled) {
             let base = self.dense_weight();
-            let eff = match self.adapter.as_deref() {
-                Some(adapter) if adapter.enabled && !adapter.merged => adapter.merged_weight(&base),
-                _ => base,
-            };
-            let w_q = qat.scheme.fake_quant_ste(&eff);
-            return linear_forward_array(x, &w_q, bias);
+            match self.adapter.as_deref() {
+                Some(adapter)
+                    if adapter.enabled
+                        && !adapter.merged
+                        && adapter.training
+                        && adapter.dropout > 0.0 =>
+                {
+                    // Preserve LoRA input dropout during QAT by applying STE
+                    // fake-quantization to the base projection and running the
+                    // dropout-enabled low-rank branch on `x`.
+                    let w_q = qat.scheme.fake_quant_ste(&base);
+                    let y = linear_forward_array(x, &w_q, None);
+                    return adapter.apply_to_product(x, y, &|| w_q.clone(), bias);
+                }
+                Some(adapter) if adapter.enabled && !adapter.merged => {
+                    let eff = adapter.merged_weight(&base);
+                    let w_q = qat.scheme.fake_quant_ste(&eff);
+                    return linear_forward_array(x, &w_q, bias);
+                }
+                _ => {
+                    let w_q = qat.scheme.fake_quant_ste(&base);
+                    return linear_forward_array(x, &w_q, bias);
+                }
+            }
         }
         let quant = match &self.quant {
             Some(quant) if quant.codebook.is_none() => quant,

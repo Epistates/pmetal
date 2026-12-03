@@ -138,6 +138,7 @@ pub fn attach_qat_to_model(
     let group_size = config.scheme.group_size();
     let mut attached = 0usize;
     let mut skipped = 0usize;
+    let mut packed_attached = 0usize;
 
     model.visit_linears_mut("", &mut |path, linear| {
         if should_skip_for_qat(
@@ -150,9 +151,33 @@ pub fn attach_qat_to_model(
             skipped += 1;
             return;
         }
+        if linear.quant.is_some() {
+            packed_attached += 1;
+        }
         linear.attach_qat(Arc::clone(&config.scheme), start_enabled);
         attached += 1;
     });
+
+    if packed_attached > 0 {
+        tracing::warn!(
+            packed_attached,
+            "QAT attached to packed/QLoRA projections: when QAT STE is active, each forward step \
+             dequantizes the base weight for fake-quantization. Enable gradient checkpointing on \
+             large models to keep peak memory bounded."
+        );
+    }
+
+    let mut expert_blocks = 0usize;
+    model.visit_experts_mut("", 0, &mut |_path, _idx, _experts| {
+        expert_blocks += 1;
+    });
+    if expert_blocks > 0 {
+        tracing::warn!(
+            expert_blocks,
+            "QAT attached to dense/attention projections only; stacked MoE expert blocks ({expert_blocks}) \
+             are not yet fake-quantized in STE mode."
+        );
+    }
 
     QatReport {
         scheme_name: config.scheme.name().to_string(),

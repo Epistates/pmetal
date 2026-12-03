@@ -139,13 +139,13 @@ impl TrainingLoop {
         }
 
         #[cfg(feature = "distributed")]
-        if let Some(ref dist) = self.distributed {
+        if let Some((rank, world_size)) = self.distributed_rank_world() {
             tracing::info!(
                 "Distributed training: rank={}/{}, waiting at start barrier...",
-                dist.rank(),
-                dist.world_size()
+                rank,
+                world_size
             );
-            crate::distributed_bridge::block_on(dist.barrier())?;
+            self.distributed_barrier()?;
         }
 
         let first_epoch = self.epoch;
@@ -155,9 +155,7 @@ impl TrainingLoop {
 
             #[cfg(feature = "distributed")]
             if epoch > first_epoch {
-                if let Some(ref dist) = self.distributed {
-                    crate::distributed_bridge::block_on(dist.barrier())?;
-                }
+                self.distributed_barrier()?;
             }
 
             // A loader's order is a function of its seed, so each epoch needs
@@ -399,7 +397,7 @@ impl TrainingLoop {
     {
         let max_norm = self.config.training.max_grad_norm as f32;
         #[cfg(feature = "distributed")]
-        let defer_clip = self.distributed.is_some();
+        let defer_clip = self.distributed.is_some() || self.zero.is_some();
         #[cfg(not(feature = "distributed"))]
         let defer_clip = false;
 

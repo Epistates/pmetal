@@ -678,22 +678,62 @@ pub async fn run_training(
                                 double_quant: plan.mode.double_quant(),
                             });
                         }
+                    } else if matches!(plan.mode, crate::planner::PlannedMode::StreamedLora) {
+                        tracing::warn!(
+                            "Auto-fit planner recommended StreamedLora (estimated peak exceeds safe UMA budget), \
+                             falling back to NF4 double-quant QLoRA + gradient checkpointing"
+                        );
+                        config.qlora = Some(QLoraOrchConfig {
+                            scheme: QuantizationScheme::Nf4,
+                            block_size: 64,
+                            double_quant: true,
+                        });
                     }
                 }
-                full_config.training.batch_size = plan.batch_size;
-                full_config.training.gradient_accumulation_steps = plan.gradient_accumulation_steps;
-                full_config.training.max_seq_len = plan.max_seq_len;
-                full_config.training.learning_rate = plan.learning_rate;
-                full_config.training.optimizer = plan.optimizer;
-                full_config.lora.r = plan.lora_r;
-                full_config.lora.alpha = plan.lora_alpha;
-                full_config.lora.loraplus_lr_ratio = plan.loraplus_lr_ratio;
-                config.lora.r = plan.lora_r;
-                config.lora.alpha = plan.lora_alpha;
-                config.lora.loraplus_lr_ratio = plan.loraplus_lr_ratio;
-                config.dispatch.cut_cross_entropy = plan.cut_cross_entropy;
-                config.dispatch.gradient_checkpointing = plan.gradient_checkpointing;
-                config.dispatch.sequence_packing = plan.sequence_packing;
+                // Respect explicit CLI flags when `--auto` is paired with overrides
+                // (e.g. `pmetal train --auto --learning-rate 1e-4 --lora-r 32`).
+                // Surfaces that build specs via `Explicit::All` still get full planner defaults.
+                let allow_auto = |flag: &str| match &config.explicit {
+                    Explicit::All => true,
+                    Explicit::Only(flags) => !flags.contains(flag),
+                };
+                if allow_auto("--batch-size") {
+                    full_config.training.batch_size = plan.batch_size;
+                }
+                if allow_auto("--gradient-accumulation-steps") {
+                    full_config.training.gradient_accumulation_steps =
+                        plan.gradient_accumulation_steps;
+                }
+                if allow_auto("--max-seq-len") {
+                    full_config.training.max_seq_len = plan.max_seq_len;
+                }
+                if allow_auto("--learning-rate") {
+                    full_config.training.learning_rate = plan.learning_rate;
+                }
+                if allow_auto("--optimizer") {
+                    full_config.training.optimizer = plan.optimizer;
+                }
+                if allow_auto("--lora-r") {
+                    full_config.lora.r = plan.lora_r;
+                    config.lora.r = plan.lora_r;
+                }
+                if allow_auto("--lora-alpha") {
+                    full_config.lora.alpha = plan.lora_alpha;
+                    config.lora.alpha = plan.lora_alpha;
+                }
+                if allow_auto("--loraplus-lr-ratio") {
+                    full_config.lora.loraplus_lr_ratio = plan.loraplus_lr_ratio;
+                    config.lora.loraplus_lr_ratio = plan.loraplus_lr_ratio;
+                }
+                if allow_auto("--cut-cross-entropy") {
+                    config.dispatch.cut_cross_entropy = plan.cut_cross_entropy;
+                }
+                if allow_auto("--no-gradient-checkpointing") {
+                    config.dispatch.gradient_checkpointing = plan.gradient_checkpointing;
+                }
+                if allow_auto("--no-sequence-packing") {
+                    config.dispatch.sequence_packing = plan.sequence_packing;
+                }
             }
         }
     }
@@ -701,9 +741,11 @@ pub async fn run_training(
     // Auto-detect max_seq_len if requested (0)
     if full_config.training.max_seq_len == 0 {
         if let Some(ref cfg) = model_config_json {
-            // Try common field names across architectures
-            let model_max = cfg
+            let text_cfg = cfg.get("text_config").unwrap_or(cfg);
+            // Try common field names across architectures (including nested VLM `text_config`)
+            let model_max = text_cfg
                 .get("max_position_embeddings")
+                .or_else(|| cfg.get("max_position_embeddings"))
                 .and_then(|v| v.as_u64())
                 .unwrap_or(8192) as usize;
             full_config.training.max_seq_len = model_max.min(8192);
@@ -722,13 +764,20 @@ pub async fn run_training(
     }
 
     if let Some(ref cfg) = model_config_json {
-        let hidden = cfg.get("hidden_size").and_then(|v| v.as_i64()).unwrap_or(0);
-        let layers = cfg
-            .get("num_hidden_layers")
+        let text_cfg = cfg.get("text_config").unwrap_or(cfg);
+        let hidden = text_cfg
+            .get("hidden_size")
+            .or_else(|| cfg.get("hidden_size"))
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        let heads = cfg
+        let layers = text_cfg
+            .get("num_hidden_layers")
+            .or_else(|| cfg.get("num_hidden_layers"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let heads = text_cfg
             .get("num_attention_heads")
+            .or_else(|| cfg.get("num_attention_heads"))
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
         tracing::info!(
@@ -863,53 +912,31 @@ pub async fn run_training(
                         // ANE training succeeded — save and return
                         emit_phase(phase_cb, TrainingPhase::SavingWeights);
 
-                        let elapsed_secs = run_start.elapsed().as_secs_f64().max(1e-6);
-                        let manifest = crate::run_manifest::RunManifest {
-                            schema_version: crate::run_manifest::MANIFEST_SCHEMA_VERSION,
-                            pmetal_version: env!("CARGO_PKG_VERSION").to_string(),
-                            timestamp_utc: chrono::Utc::now().to_rfc3339(),
-                            hardware: crate::run_manifest::HardwareManifest::detect(),
-                            model: crate::run_manifest::build_model_manifest(
-                                &full_config.model.model_id,
-                                &model_path,
-                                "ane",
-                                None,
-                                None,
-                            ),
-                            dataset: crate::run_manifest::build_dataset_manifest(
-                                &dataset_path_resolved,
-                                train_samples,
-                                eval_path_resolved.as_deref(),
-                                eval_samples,
-                            ),
-                            hyperparameters: crate::run_manifest::HyperparametersManifest {
-                                batch_size: full_config.training.batch_size,
-                                gradient_accumulation_steps: full_config
-                                    .training
-                                    .gradient_accumulation_steps,
-                                max_seq_len: full_config.training.max_seq_len,
-                                learning_rate: full_config.training.learning_rate,
-                                num_epochs: full_config.training.num_epochs,
-                                optimizer: format!("{:?}", full_config.training.optimizer)
-                                    .to_lowercase(),
-                                lora_r: None,
-                                lora_alpha: None,
-                                gradient_checkpointing: config.dispatch.gradient_checkpointing,
-                                cut_cross_entropy: config.dispatch.cut_cross_entropy,
-                                auto_fit: config.dispatch.auto_fit,
-                                seed: config.seed,
-                            },
-                            results: crate::run_manifest::ResultsManifest {
-                                total_steps: result.total_steps,
-                                total_tokens: result.total_tokens,
-                                final_loss: result.final_loss,
-                                elapsed_secs,
-                                tokens_per_sec: result.total_tokens as f64 / elapsed_secs,
-                                peak_memory_bytes: None,
-                                weights_path: result.lora_weights_path.display().to_string(),
-                            },
-                        };
-                        manifest.write_or_warn(Path::new(&output_dir));
+                        write_run_manifest(RunManifestInput {
+                            output_dir: Path::new(&output_dir),
+                            model_id: &full_config.model.model_id,
+                            model_path: &model_path,
+                            method: "ane",
+                            quantization: None,
+                            qat_scheme: None,
+                            train_path: &dataset_path_resolved,
+                            train_samples,
+                            eval_path: eval_path_resolved.as_deref(),
+                            eval_samples,
+                            full_config: &full_config,
+                            lora_r: None,
+                            lora_alpha: None,
+                            gradient_checkpointing: config.dispatch.gradient_checkpointing,
+                            cut_cross_entropy: config.dispatch.cut_cross_entropy,
+                            auto_fit: config.dispatch.auto_fit,
+                            seed: config.seed,
+                            total_steps: result.total_steps,
+                            total_tokens: result.total_tokens,
+                            final_loss: result.final_loss,
+                            elapsed_secs: run_start.elapsed().as_secs_f64().max(1e-6),
+                            peak_memory_bytes: None,
+                            weights_path: &result.lora_weights_path,
+                        });
 
                         tracing::info!(
                             loss = format!("{:.4}", result.final_loss),
@@ -1143,7 +1170,8 @@ pub async fn run_training(
     pmetal_runtime::inline_array::clear_cache();
     pmetal_runtime::memory::log_memory_stats();
 
-    let (final_loss, final_step, total_tokens) = training_outcome?;
+    let (final_loss, final_step, total_tokens, effective_grad_ckpt, train_elapsed_secs) =
+        training_outcome?;
 
     // -----------------------------------------------------------------------
     // Phase 10: Finalize
@@ -1202,7 +1230,7 @@ pub async fn run_training(
 
     // Write atomic enterprise run ledger (`run_manifest.json`).
     {
-        let elapsed_secs = run_start.elapsed().as_secs_f64().max(1e-6);
+        let _ = &run_start;
         let peak_mem = pmetal_runtime::inline_array::get_peak_memory();
         let method = if config.full.is_some() {
             "full"
@@ -1216,49 +1244,31 @@ pub async fn run_training(
             .as_ref()
             .filter(|q| !matches!(q.scheme, QuantizationScheme::None))
             .map(|q| format!("{:?}", q.scheme).to_lowercase());
-        let manifest = crate::run_manifest::RunManifest {
-            schema_version: crate::run_manifest::MANIFEST_SCHEMA_VERSION,
-            pmetal_version: env!("CARGO_PKG_VERSION").to_string(),
-            timestamp_utc: chrono::Utc::now().to_rfc3339(),
-            hardware: crate::run_manifest::HardwareManifest::detect(),
-            model: crate::run_manifest::build_model_manifest(
-                &full_config.model.model_id,
-                &model_path,
-                method,
-                quantization,
-                config.qat.as_ref().map(|q| q.scheme.clone()),
-            ),
-            dataset: crate::run_manifest::build_dataset_manifest(
-                &dataset_path_resolved,
-                train_samples,
-                eval_path_resolved.as_deref(),
-                eval_samples,
-            ),
-            hyperparameters: crate::run_manifest::HyperparametersManifest {
-                batch_size: full_config.training.batch_size,
-                gradient_accumulation_steps: full_config.training.gradient_accumulation_steps,
-                max_seq_len: full_config.training.max_seq_len,
-                learning_rate: full_config.training.learning_rate,
-                num_epochs: full_config.training.num_epochs,
-                optimizer: format!("{:?}", full_config.training.optimizer).to_lowercase(),
-                lora_r: config.full.is_none().then_some(config.lora.r),
-                lora_alpha: config.full.is_none().then_some(config.lora.alpha),
-                gradient_checkpointing: config.dispatch.gradient_checkpointing,
-                cut_cross_entropy: config.dispatch.cut_cross_entropy,
-                auto_fit: config.dispatch.auto_fit,
-                seed: config.seed,
-            },
-            results: crate::run_manifest::ResultsManifest {
-                total_steps: final_step,
-                total_tokens,
-                final_loss,
-                elapsed_secs,
-                tokens_per_sec: total_tokens as f64 / elapsed_secs,
-                peak_memory_bytes: (peak_mem > 0).then_some(peak_mem),
-                weights_path: lora_weights_path.display().to_string(),
-            },
-        };
-        manifest.write_or_warn(Path::new(&output_dir));
+        write_run_manifest(RunManifestInput {
+            output_dir: Path::new(&output_dir),
+            model_id: &full_config.model.model_id,
+            model_path: &model_path,
+            method,
+            quantization,
+            qat_scheme: config.qat.as_ref().map(|q| q.scheme.clone()),
+            train_path: &dataset_path_resolved,
+            train_samples,
+            eval_path: eval_path_resolved.as_deref(),
+            eval_samples,
+            full_config: &full_config,
+            lora_r: config.full.is_none().then_some(config.lora.r),
+            lora_alpha: config.full.is_none().then_some(config.lora.alpha),
+            gradient_checkpointing: effective_grad_ckpt,
+            cut_cross_entropy: config.dispatch.cut_cross_entropy,
+            auto_fit: config.dispatch.auto_fit,
+            seed: config.seed,
+            total_steps: final_step,
+            total_tokens,
+            final_loss,
+            elapsed_secs: train_elapsed_secs.max(1e-6),
+            peak_memory_bytes: (peak_mem > 0).then_some(peak_mem),
+            weights_path: &lora_weights_path,
+        });
     }
 
     emit_phase(phase_cb, TrainingPhase::Complete);
@@ -1293,6 +1303,78 @@ fn qlora_config(config: &TrainingJobConfig) -> Option<QLoraConfig> {
     })
 }
 
+struct RunManifestInput<'a> {
+    output_dir: &'a Path,
+    model_id: &'a str,
+    model_path: &'a Path,
+    method: &'a str,
+    quantization: Option<String>,
+    qat_scheme: Option<String>,
+    train_path: &'a Path,
+    train_samples: usize,
+    eval_path: Option<&'a Path>,
+    eval_samples: Option<usize>,
+    full_config: &'a FullTrainingConfig,
+    lora_r: Option<usize>,
+    lora_alpha: Option<f32>,
+    gradient_checkpointing: bool,
+    cut_cross_entropy: bool,
+    auto_fit: bool,
+    seed: u64,
+    total_steps: usize,
+    total_tokens: usize,
+    final_loss: f64,
+    elapsed_secs: f64,
+    peak_memory_bytes: Option<usize>,
+    weights_path: &'a Path,
+}
+
+fn write_run_manifest(input: RunManifestInput<'_>) {
+    let manifest = crate::run_manifest::RunManifest {
+        schema_version: crate::run_manifest::MANIFEST_SCHEMA_VERSION,
+        pmetal_version: env!("CARGO_PKG_VERSION").to_string(),
+        timestamp_utc: chrono::Utc::now().to_rfc3339(),
+        hardware: crate::run_manifest::HardwareManifest::detect(),
+        model: crate::run_manifest::build_model_manifest(
+            input.model_id,
+            input.model_path,
+            input.method,
+            input.quantization,
+            input.qat_scheme,
+        ),
+        dataset: crate::run_manifest::build_dataset_manifest(
+            input.train_path,
+            input.train_samples,
+            input.eval_path,
+            input.eval_samples,
+        ),
+        hyperparameters: crate::run_manifest::HyperparametersManifest {
+            batch_size: input.full_config.training.batch_size,
+            gradient_accumulation_steps: input.full_config.training.gradient_accumulation_steps,
+            max_seq_len: input.full_config.training.max_seq_len,
+            learning_rate: input.full_config.training.learning_rate,
+            num_epochs: input.full_config.training.num_epochs,
+            optimizer: format!("{:?}", input.full_config.training.optimizer).to_lowercase(),
+            lora_r: input.lora_r,
+            lora_alpha: input.lora_alpha,
+            gradient_checkpointing: input.gradient_checkpointing,
+            cut_cross_entropy: input.cut_cross_entropy,
+            auto_fit: input.auto_fit,
+            seed: input.seed,
+        },
+        results: crate::run_manifest::ResultsManifest {
+            total_steps: input.total_steps,
+            total_tokens: input.total_tokens,
+            final_loss: input.final_loss,
+            elapsed_secs: input.elapsed_secs,
+            tokens_per_sec: input.total_tokens as f64 / input.elapsed_secs,
+            peak_memory_bytes: input.peak_memory_bytes,
+            weights_path: input.weights_path.display().to_string(),
+        },
+    };
+    manifest.write_or_warn(input.output_dir);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_lora_path(
     config: &TrainingJobConfig,
@@ -1308,7 +1390,7 @@ fn run_lora_path(
     phase_cb: Option<&dyn PhaseCallback>,
     has_metrics_cb: bool,
     distributed_sync: DistributedSyncOption,
-) -> anyhow::Result<(f64, usize, usize)> {
+) -> anyhow::Result<(f64, usize, usize, bool, f64)> {
     let full = config.full.as_ref();
     tracing::info!(
         "Initializing {} model with auto-detected architecture...",
@@ -1403,23 +1485,28 @@ fn run_lora_path(
     );
     pmetal_runtime::memory::log_memory_stats();
 
-    if config.dispatch.gradient_checkpointing {
-        if model.supports_gradient_checkpointing() {
+    let effective_grad_ckpt = if config.dispatch.gradient_checkpointing {
+        let enabled = if model.supports_gradient_checkpointing() {
             model.enable_gradient_checkpointing(config.dispatch.gradient_checkpointing_layers);
             tracing::info!(
                 "Gradient checkpointing enabled ({} layers per block)",
                 config.dispatch.gradient_checkpointing_layers
             );
+            true
         } else {
             tracing::warn!(
                 "Gradient checkpointing requested but not supported by {} architecture.",
                 model.architecture_name()
             );
-        }
+            false
+        };
         // The model has already handled the capability check above. Do not let
         // the TrainingLoop re-apply or re-log this setting.
         training_loop_config.gradient_checkpointing = false;
-    }
+        enabled
+    } else {
+        false
+    };
 
     if let Some(ref qat) = config.qat {
         let qat_cfg =
@@ -1489,12 +1576,14 @@ fn run_lora_path(
         cb.on_train_start();
     }
 
+    let train_start = std::time::Instant::now();
     training_loop.run(
         &mut model,
         train_dataset,
         eval_dataset,
         Some(checkpoint_manager),
     )?;
+    let train_elapsed_secs = train_start.elapsed().as_secs_f64();
 
     match &save_plan {
         Some(plan) => {
@@ -1529,6 +1618,8 @@ fn run_lora_path(
         training_loop.current_loss(),
         training_loop.current_step(),
         training_loop.total_tokens(),
+        effective_grad_ckpt,
+        train_elapsed_secs,
     ))
 }
 

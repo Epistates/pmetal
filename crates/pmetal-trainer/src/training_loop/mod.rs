@@ -515,15 +515,58 @@ impl TrainingLoop {
         }
     }
 
+    /// Rank and world size of whichever distributed mode (DDP, ZeRO, or DiLoCo) is active.
+    #[cfg(feature = "distributed")]
+    pub(crate) fn distributed_rank_world(&self) -> Option<(usize, usize)> {
+        if let Some(ref dist) = self.distributed {
+            Some((dist.rank(), dist.world_size()))
+        } else if let Some(ref zero) = self.zero {
+            Some((zero.rank(), zero.world_size()))
+        } else if let Some(ref diloco) = self.diloco {
+            Some((diloco.rank(), diloco.world_size()))
+        } else {
+            None
+        }
+    }
+
+    /// Barrier across all nodes for whichever distributed mode is active.
+    #[cfg(feature = "distributed")]
+    pub(crate) fn distributed_barrier(&self) -> Result<()> {
+        if let Some(ref dist) = self.distributed {
+            crate::distributed_bridge::block_on(dist.barrier())
+        } else if let Some(ref zero) = self.zero {
+            crate::distributed_bridge::block_on(crate::distributed_bridge::barrier_ctx(
+                zero.context(),
+            ))
+        } else if let Some(ref diloco) = self.diloco {
+            crate::distributed_bridge::block_on(crate::distributed_bridge::barrier_ctx(
+                diloco.context(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Agree on a step's loss across nodes, so every node feeds the adaptive
     /// LR controller the same value. Only `loss` changes: `train_step` has
     /// already folded the local loss into the running average.
     #[cfg(feature = "distributed")]
     pub(crate) fn sync_step_loss(&self, stats: StepStats) -> Result<StepStats> {
-        let Some(dist) = &self.distributed else {
+        let loss = if let Some(ref dist) = self.distributed {
+            crate::distributed_bridge::block_on(dist.sync_loss(stats.loss))?
+        } else if let Some(ref zero) = self.zero {
+            crate::distributed_bridge::block_on(crate::distributed_bridge::sync_loss_ctx(
+                zero.context(),
+                stats.loss,
+            ))?
+        } else if let Some(ref diloco) = self.diloco {
+            crate::distributed_bridge::block_on(crate::distributed_bridge::sync_loss_ctx(
+                diloco.context(),
+                stats.loss,
+            ))?
+        } else {
             return Ok(stats);
         };
-        let loss = crate::distributed_bridge::block_on(dist.sync_loss(stats.loss))?;
         Ok(StepStats { loss, ..stats })
     }
 

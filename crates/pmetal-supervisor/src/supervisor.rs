@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -76,6 +76,9 @@ pub enum Error {
     /// The job has already ended.
     #[error("job is not running")]
     NotRunning,
+    /// The job is still active and cannot be forgotten yet.
+    #[error("job is still running")]
+    StillRunning,
     /// The job has no output location.
     #[error("`{0}` jobs have no output directory")]
     NoOutput(String),
@@ -331,9 +334,20 @@ impl Job {
 
 struct Inner {
     jobs: Mutex<HashMap<JobId, Arc<Job>>>,
+    /// Slots reserved by in-flight `spawn()` calls while performing FS I/O and
+    /// `cmd.spawn()` outside the `jobs` lock.
+    pending_spawns: AtomicUsize,
     binary: PathBuf,
     limits: Limits,
     events: broadcast::Sender<Event>,
+}
+
+struct SpawnSlotGuard<'a>(&'a AtomicUsize);
+
+impl Drop for SpawnSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Drop for Inner {
@@ -372,6 +386,7 @@ impl Supervisor {
         Self {
             inner: Arc::new(Inner {
                 jobs: Mutex::new(HashMap::new()),
+                pending_spawns: AtomicUsize::new(0),
                 binary: binary.into(),
                 limits,
                 events,
@@ -454,16 +469,21 @@ impl Supervisor {
         #[cfg(unix)]
         cmd.process_group(0);
 
-        // The slot is counted and taken under one lock, so two starts cannot
-        // both see room for one more.
-        let mut guard = locked(&self.inner.jobs);
-        let running = guard.values().filter(|j| j.status().is_active()).count();
-        if running >= self.inner.limits.max_running {
-            return Err(Error::TooManyRunning {
-                running,
-                limit: self.inner.limits.max_running,
-            });
-        }
+        // Reserve a slot under the lock so two concurrent spawns cannot both
+        // pass the cap, then drop the lock before blocking FS I/O and fork/exec.
+        let _slot = {
+            let guard = locked(&self.inner.jobs);
+            let running = guard.values().filter(|j| j.status().is_active()).count()
+                + self.inner.pending_spawns.load(Ordering::Acquire);
+            if running >= self.inner.limits.max_running {
+                return Err(Error::TooManyRunning {
+                    running,
+                    limit: self.inner.limits.max_running,
+                });
+            }
+            self.inner.pending_spawns.fetch_add(1, Ordering::AcqRel);
+            SpawnSlotGuard(&self.inner.pending_spawns)
+        };
 
         // Start both files empty so a rerun into the same directory is not
         // read as this run's steps.
@@ -510,9 +530,12 @@ impl Supervisor {
             reaped: AtomicBool::new(false),
             events: self.inner.events.clone(),
         });
-        guard.insert(id.clone(), job.clone());
-        self.prune(&mut guard);
-        drop(guard);
+        {
+            let mut guard = locked(&self.inner.jobs);
+            guard.insert(id.clone(), job.clone());
+            self.prune(&mut guard);
+        }
+        drop(_slot);
 
         job.emit(EventKind::Started);
         let stdout = child.stdout.take();
@@ -613,7 +636,7 @@ impl Supervisor {
         let mut jobs = locked(&self.inner.jobs);
         match jobs.get(id) {
             None => Err(Error::NotFound(id.to_string())),
-            Some(job) if job.status().is_active() => Err(Error::NotRunning),
+            Some(job) if job.status().is_active() => Err(Error::StillRunning),
             Some(_) => {
                 jobs.remove(id);
                 Ok(())
