@@ -420,6 +420,7 @@ pub async fn run_grpo_job(
 
     // A run a stop request ended has trained part of the way; the policy is
     // saved below like a finished one.
+    let train_start = std::time::Instant::now();
     let outcome = if async_rewards {
         // Pipelined path: reward scoring runs in a background thread so the GPU
         // training step can overlap with the next sample's reward computation.
@@ -450,6 +451,7 @@ pub async fn run_grpo_job(
         Err(e) => return Err(anyhow::anyhow!("GRPO training error: {e}")),
     };
 
+    let train_elapsed_secs = train_start.elapsed().as_secs_f64().max(1e-6);
     // Ensure ScheduleFreeAdamW exports its averaged evaluation weights before saving.
     optimizer.eval_weights(&mut model);
     crate::orchestrator::save_adapter(
@@ -458,6 +460,56 @@ pub async fn run_grpo_job(
         &lora_config,
         Some(model_id),
     )?;
+
+    // Write atomic enterprise run manifest (`run_manifest.json`).
+    {
+        let out_dir = PathBuf::from(output_dir);
+        let weights_path = out_dir.join(pmetal_lora::peft::ADAPTER_WEIGHTS);
+        let peak_mem = pmetal_runtime::inline_array::get_peak_memory();
+        let manifest = crate::run_manifest::RunManifest {
+            schema_version: crate::run_manifest::MANIFEST_SCHEMA_VERSION,
+            pmetal_version: env!("CARGO_PKG_VERSION").to_string(),
+            timestamp_utc: chrono::Utc::now().to_rfc3339(),
+            hardware: crate::run_manifest::HardwareManifest::detect(),
+            model: crate::run_manifest::build_model_manifest(
+                model_id,
+                &model_path,
+                "grpo",
+                None,
+                None,
+            ),
+            dataset: crate::run_manifest::build_dataset_manifest(
+                std::path::Path::new(dataset_path),
+                prompts.len(),
+                None,
+                None,
+            ),
+            hyperparameters: crate::run_manifest::HyperparametersManifest {
+                batch_size: num_generations,
+                gradient_accumulation_steps: 1,
+                max_seq_len,
+                learning_rate,
+                num_epochs: epochs,
+                optimizer: format!("{:?}", trainer.training_config.optimizer).to_lowercase(),
+                lora_r: Some(lora_r),
+                lora_alpha: Some(lora_alpha),
+                gradient_checkpointing: false,
+                cut_cross_entropy: false,
+                auto_fit: false,
+                seed,
+            },
+            results: crate::run_manifest::ResultsManifest {
+                total_steps: trainer.step,
+                total_tokens: 0,
+                final_loss: trainer.last_loss.unwrap_or(0.0),
+                elapsed_secs: train_elapsed_secs,
+                tokens_per_sec: 0.0,
+                peak_memory_bytes: (peak_mem > 0).then_some(peak_mem),
+                weights_path: weights_path.display().to_string(),
+            },
+        };
+        manifest.write_or_warn(&out_dir);
+    }
 
     tracing::info!(
         output = output_dir,

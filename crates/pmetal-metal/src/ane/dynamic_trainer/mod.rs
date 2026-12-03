@@ -1758,12 +1758,10 @@ impl DynamicAneTrainer {
             s,
         )?;
 
-        // 3. SiLU derivative on CPU
-        // Copy dsilu_raw out so we can mutably borrow scratch for dh1/dh3
+        // 3. SiLU derivative on CPU (zero-copy disjoint scratch borrows)
         let acts = &self.layer_acts[l];
-        let dsilu_data: Vec<f32> = scratch.get(ids.dsilu_raw).to_vec();
         {
-            let dh1 = scratch.get_mut(ids.dh1);
+            let (dsilu_data, dh1) = scratch.get_and_mut(ids.dsilu_raw, ids.dh1);
             for i in 0..(h * s) {
                 let h1_val = acts.h1[i];
                 let sig = 1.0 / (1.0 + (-h1_val).exp());
@@ -1772,7 +1770,7 @@ impl DynamicAneTrainer {
             }
         }
         {
-            let dh3 = scratch.get_mut(ids.dh3);
+            let (dsilu_data, dh3) = scratch.get_and_mut(ids.dsilu_raw, ids.dh3);
             for i in 0..(h * s) {
                 let h1_val = acts.h1[i];
                 let sig = 1.0 / (1.0 + (-h1_val).exp());
@@ -1822,19 +1820,20 @@ impl DynamicAneTrainer {
         io.ffn_bwd_w13t_out
             .read_f32(scratch.get_mut(ids.dx_ffn), 0, d, s);
 
-        // 5. FFN RMSNorm backward (CPU)
-        // Copy dx_ffn out since rmsnorm_backward needs immutable ref while writing dx_ffn_norm
-        let dx_ffn_copy: Vec<f32> = scratch.get(ids.dx_ffn).to_vec();
-        accelerate::rmsnorm_backward(
-            scratch.get_mut(ids.dx_ffn_norm),
-            &mut self.layer_grads[l].rms_ffn,
-            &dx_ffn_copy,
-            &self.layer_acts[l].x2,
-            &self.layer_weights[l].rms_ffn,
-            d,
-            s,
-            eps,
-        );
+        // 5. FFN RMSNorm backward (CPU, zero-copy disjoint scratch borrow)
+        {
+            let (dx_ffn, dx_ffn_norm) = scratch.get_and_mut(ids.dx_ffn, ids.dx_ffn_norm);
+            accelerate::rmsnorm_backward(
+                dx_ffn_norm,
+                &mut self.layer_grads[l].rms_ffn,
+                dx_ffn,
+                &self.layer_acts[l].x2,
+                &self.layer_weights[l].rms_ffn,
+                d,
+                s,
+                eps,
+            );
+        }
         // The residual around the FFN passes dx straight through, so the
         // gradient at x2 (the attention block's output) is dx plus the FFN
         // branch's. Without it neither the attention backward nor the layer
@@ -2132,66 +2131,46 @@ impl DynamicAneTrainer {
             s,
         )?;
 
-        // 8. QKV backward projections (dxq, dxk, dxv)
-        // Copy inputs out to avoid borrow conflicts (scratch.get + scratch.get_mut)
-        let dq_copy: Vec<f32> = scratch.get(ids.dq).to_vec();
-        Self::run_projection(
-            kernels,
-            io,
-            qd,
-            d,
-            s,
-            &dq_copy,
-            &self.layer_weights[l].wq,
-            scratch.get_mut(ids.dxq),
-        )?;
-        let dk_copy: Vec<f32> = scratch.get(ids.dk).to_vec();
-        Self::run_projection(
-            kernels,
-            io,
-            kvd,
-            d,
-            s,
-            &dk_copy,
-            &self.layer_weights[l].wk,
-            scratch.get_mut(ids.dxk),
-        )?;
-        let dv_copy: Vec<f32> = scratch.get(ids.dv).to_vec();
-        Self::run_projection(
-            kernels,
-            io,
-            kvd,
-            d,
-            s,
-            &dv_copy,
-            &self.layer_weights[l].wv,
-            scratch.get_mut(ids.dxv),
-        )?;
-
-        // Combine dxq + dxk + dxv
+        // 8. QKV backward projections (dxq, dxk, dxv — zero-copy disjoint scratch borrows)
         {
-            let dxq_copy: Vec<f32> = scratch.get(ids.dxq).to_vec();
-            let dxk_copy: Vec<f32> = scratch.get(ids.dxk).to_vec();
-            accelerate::vadd(&dxq_copy, &dxk_copy, scratch.get_mut(ids.dx_attn));
+            let (dq, dxq) = scratch.get_and_mut(ids.dq, ids.dxq);
+            Self::run_projection(kernels, io, qd, d, s, dq, &self.layer_weights[l].wq, dxq)?;
         }
         {
-            let dx_attn_copy: Vec<f32> = scratch.get(ids.dx_attn).to_vec();
-            let dxv_copy: Vec<f32> = scratch.get(ids.dxv).to_vec();
-            accelerate::vadd(&dx_attn_copy, &dxv_copy, scratch.get_mut(ids.dx_attn));
+            let (dk, dxk) = scratch.get_and_mut(ids.dk, ids.dxk);
+            Self::run_projection(kernels, io, kvd, d, s, dk, &self.layer_weights[l].wk, dxk)?;
+        }
+        {
+            let (dv, dxv) = scratch.get_and_mut(ids.dv, ids.dxv);
+            Self::run_projection(kernels, io, kvd, d, s, dv, &self.layer_weights[l].wv, dxv)?;
         }
 
-        // 9. Attention RMSNorm backward
-        let dx_attn_copy2: Vec<f32> = scratch.get(ids.dx_attn).to_vec();
-        accelerate::rmsnorm_backward(
-            scratch.get_mut(ids.dx_attn_norm),
-            &mut self.layer_grads[l].rms_att,
-            &dx_attn_copy2,
-            &self.layer_acts[l].layer_in,
-            &self.layer_weights[l].rms_att,
-            d,
-            s,
-            eps,
-        );
+        // Combine dxq + dxk + dxv directly into dx_attn with zero allocations
+        {
+            let (dxq, dxk, dx_attn) = scratch.get2_and_mut(ids.dxq, ids.dxk, ids.dx_attn);
+            accelerate::vadd(dxq, dxk, dx_attn);
+        }
+        {
+            let (dxv, dx_attn) = scratch.get_and_mut(ids.dxv, ids.dx_attn);
+            for (dst, &src) in dx_attn.iter_mut().zip(dxv.iter()) {
+                *dst += src;
+            }
+        }
+
+        // 9. Attention RMSNorm backward (zero-copy disjoint scratch borrow)
+        {
+            let (dx_attn, dx_attn_norm) = scratch.get_and_mut(ids.dx_attn, ids.dx_attn_norm);
+            accelerate::rmsnorm_backward(
+                dx_attn_norm,
+                &mut self.layer_grads[l].rms_att,
+                dx_attn,
+                &self.layer_acts[l].layer_in,
+                &self.layer_weights[l].rms_att,
+                d,
+                s,
+                eps,
+            );
+        }
 
         // Final dx (residual)
         accelerate::vadd(

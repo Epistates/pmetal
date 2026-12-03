@@ -62,6 +62,54 @@ impl BackwardScratch {
         &self.storage[offset..offset + len]
     }
 
+    /// Borrow one scratch region immutably and a distinct region mutably with
+    /// zero heap allocation (panics if `read == write`).
+    #[inline]
+    pub fn get_and_mut(&mut self, read: ScratchId, write: ScratchId) -> (&[f32], &mut [f32]) {
+        assert_ne!(
+            read.0, write.0,
+            "scratch read/write regions must be distinct"
+        );
+        let (r_off, r_len) = self.regions[read.0 as usize];
+        let (w_off, w_len) = self.regions[write.0 as usize];
+        if r_off < w_off {
+            let (left, right) = self.storage.split_at_mut(w_off);
+            (&left[r_off..r_off + r_len], &mut right[..w_len])
+        } else {
+            let (left, right) = self.storage.split_at_mut(r_off);
+            (&right[..r_len], &mut left[w_off..w_off + w_len])
+        }
+    }
+
+    /// Borrow two distinct scratch regions immutably and a third distinct
+    /// region mutably with zero heap allocation.
+    #[inline]
+    pub fn get2_and_mut(
+        &mut self,
+        r1: ScratchId,
+        r2: ScratchId,
+        write: ScratchId,
+    ) -> (&[f32], &[f32], &mut [f32]) {
+        assert_ne!(r1.0, write.0, "scratch r1/write regions must be distinct");
+        assert_ne!(r2.0, write.0, "scratch r2/write regions must be distinct");
+        let (r1_off, r1_len) = self.regions[r1.0 as usize];
+        let (r2_off, r2_len) = self.regions[r2.0 as usize];
+        let (w_off, w_len) = self.regions[write.0 as usize];
+        let w_end = w_off + w_len;
+        // Partition storage into `[..w_off]`, `[w_off..w_end]`, `[w_end..]`.
+        let (before_w, from_w) = self.storage.split_at_mut(w_off);
+        let (w_slice, after_w) = from_w.split_at_mut(w_len);
+        let pick = |off: usize, len: usize| -> &[f32] {
+            if off < w_off {
+                &before_w[off..off + len]
+            } else {
+                let rel = off - w_end;
+                &after_w[rel..rel + len]
+            }
+        };
+        (pick(r1_off, r1_len), pick(r2_off, r2_len), w_slice)
+    }
+
     /// Total allocated bytes.
     pub fn size_bytes(&self) -> usize {
         self.storage.len() * std::mem::size_of::<f32>()

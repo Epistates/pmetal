@@ -380,6 +380,9 @@ pub struct GrpoTrainer {
     last_checkpoint_step: usize,
     /// Optimizer steps the LR schedule spans, set by [`Self::plan_schedule`].
     schedule_total_steps: Option<usize>,
+    /// Cached model KV head dimension so TurboQuant/quantized KV rollouts
+    /// don't allocate a throwaway `KVCache` on every step.
+    cached_head_dim: Option<usize>,
 }
 
 impl GrpoTrainer {
@@ -405,6 +408,7 @@ impl GrpoTrainer {
             last_loss: None,
             last_checkpoint_step: 0,
             schedule_total_steps: None,
+            cached_head_dim: None,
         })
     }
 
@@ -1133,10 +1137,17 @@ impl GrpoTrainer {
         self.rollouts += 1;
         let kv_cache_mode = match self.config.kv_cache_mode.as_deref() {
             Some(spec) => {
-                let head_dim = model
-                    .create_cache(1)
-                    .map(|c| c.config().head_dim)
-                    .unwrap_or(128);
+                let head_dim = match self.cached_head_dim {
+                    Some(d) => d,
+                    None => {
+                        let d = model
+                            .create_cache(1)
+                            .map(|c| c.config().head_dim)
+                            .unwrap_or(128);
+                        self.cached_head_dim = Some(d);
+                        d
+                    }
+                };
                 crate::rollout::parse_kv_cache_mode(spec, head_dim).map_err(GrpoError::Config)?
             }
             None => None,
@@ -1159,6 +1170,87 @@ impl GrpoTrainer {
             },
         )
         .map_err(|e| GrpoError::Generation(e.to_string()))
+    }
+
+    /// Sample a multi-turn agentic RLVR [`CompletionGroup`] against `env`
+    /// using [`crate::rollout::sample_multiturn_trajectories`], preserving
+    /// observation-token loss masking (`completion_masks`) ready for
+    /// [`Self::train_step`].
+    pub fn sample_multiturn_group<M, E>(
+        &mut self,
+        model: &mut M,
+        prompt_tokens: &[u32],
+        tokenizer: &pmetal_data::Tokenizer,
+        env: &mut E,
+        max_turns: usize,
+        max_tokens_per_turn: usize,
+    ) -> GrpoResult<CompletionGroup>
+    where
+        M: TrainableModel,
+        E: crate::rollout::RolloutEnvironment,
+    {
+        let stop_tokens = if self.config.stop_tokens.is_empty() {
+            tokenizer.eos_token_id().into_iter().collect()
+        } else {
+            self.config.stop_tokens.clone()
+        };
+        let seed = self
+            .config
+            .seed
+            .map(|seed| pmetal_runtime::decode::draw_bits(seed, self.rollouts));
+        self.rollouts += 1;
+        let kv_cache_mode = match self.config.kv_cache_mode.as_deref() {
+            Some(spec) => {
+                let head_dim = match self.cached_head_dim {
+                    Some(d) => d,
+                    None => {
+                        let d = model
+                            .create_cache(1)
+                            .map(|c| c.config().head_dim)
+                            .unwrap_or(128);
+                        self.cached_head_dim = Some(d);
+                        d
+                    }
+                };
+                crate::rollout::parse_kv_cache_mode(spec, head_dim).map_err(GrpoError::Config)?
+            }
+            None => None,
+        };
+        let cfg = crate::rollout::MultiTurnConfig {
+            rollout: crate::rollout::RolloutConfig {
+                num_generations: self.config.num_generations,
+                max_new_tokens: self.config.max_completion_length,
+                temperature: self.config.temperature as f32,
+                top_p: self.config.top_p as f32,
+                top_k: self.config.top_k,
+                min_p: self.config.min_p as f32,
+                stop_tokens,
+                seed,
+                max_len: self.config.max_prompt_length + self.config.max_completion_length,
+                kv_cache_bits: self.config.kv_cache_bits,
+                kv_cache_mode,
+            },
+            max_turns,
+            max_tokens_per_turn,
+        };
+        let trajectories =
+            crate::rollout::sample_multiturn_trajectories(model, prompt_tokens, env, &cfg)
+                .map_err(|e| GrpoError::Generation(e.to_string()))?;
+        let completion_ids = trajectories
+            .iter()
+            .map(|t| t.completion_ids.clone())
+            .collect();
+        let rewards = trajectories.iter().map(|t| t.reward).collect();
+        let stopped_by_length = trajectories.iter().map(|t| t.stopped_by_length).collect();
+        let masks = trajectories.iter().map(|t| t.loss_mask.clone()).collect();
+        Ok(CompletionGroup {
+            prompt_ids: prompt_tokens.to_vec(),
+            completion_ids,
+            rewards,
+            stopped_by_length,
+            completion_masks: Some(masks),
+            pixel_values: None,
+        })
     }
 
     /// Run the full GRPO training loop: every prompt in turn, for the

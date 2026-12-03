@@ -109,9 +109,13 @@ pub struct AnthropicToolChoice {
 /// The `thinking` field of a messages request.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ThinkingConfig {
-    /// `"enabled"` or `"disabled"`.
+    /// `"enabled"`, `"adaptive"`, or `"disabled"`.
     #[serde(rename = "type")]
     pub kind: String,
+    /// Optional thinking token budget (accepted for API parity with Anthropic
+    /// Messages requests; validated to be positive when provided).
+    #[serde(default)]
+    pub budget_tokens: Option<usize>,
 }
 
 /// Anthropic `/v1/messages` request body.
@@ -149,15 +153,24 @@ pub struct MessagesRequest {
 /// The chat template kwargs a `thinking` field asks for.
 fn thinking_kwargs(thinking: Option<&ThinkingConfig>) -> Result<ChatTemplateKwargs, ServeError> {
     let mut kwargs = ChatTemplateKwargs::new();
-    match thinking.map(|t| t.kind.as_str()) {
-        None => {}
-        Some("enabled") => kwargs.set(ChatTemplateKwargs::ENABLE_THINKING, true),
-        Some("disabled") => kwargs.set(ChatTemplateKwargs::ENABLE_THINKING, false),
-        Some(other) => {
+    if let Some(t) = thinking {
+        if let Some(0) = t.budget_tokens {
             return Err(ServeError::invalid(
-                "thinking.type",
-                format!("thinking.type must be \"enabled\" or \"disabled\", not {other:?}"),
+                "thinking.budget_tokens",
+                "thinking.budget_tokens must be at least 1",
             ));
+        }
+        match t.kind.as_str() {
+            "enabled" | "adaptive" => kwargs.set(ChatTemplateKwargs::ENABLE_THINKING, true),
+            "disabled" => kwargs.set(ChatTemplateKwargs::ENABLE_THINKING, false),
+            other => {
+                return Err(ServeError::invalid(
+                    "thinking.type",
+                    format!(
+                        "thinking.type must be \"enabled\", \"adaptive\", or \"disabled\", not {other:?}"
+                    ),
+                ));
+            }
         }
     }
     Ok(kwargs)
