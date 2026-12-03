@@ -65,33 +65,41 @@ pub const GPU_DW_MIN_DIM: usize = 256;
 /// on M5+ GPUs when built with Metal 4 support, and the Metal 3 simdgroup-matrix
 /// kernel (`dw_gemm_accum`) otherwise.
 pub struct DwGemm {
-    ctx: Arc<MetalContext>,
+    pipeline: objc2::rc::Retained<
+        objc2::runtime::ProtocolObject<dyn objc2_metal::MTLComputePipelineState>,
+    >,
     use_metal4: bool,
 }
 
 impl DwGemm {
-    /// Create a new dispatcher, eagerly compiling the active pipeline.
+    /// Create a new dispatcher, eagerly compiling and caching the active pipeline.
     pub fn new(ctx: Arc<MetalContext>) -> Result<Self> {
-        // Eagerly compile to catch shader errors at init, not first dispatch.
-        let use_metal4 = if ctx.supports_mpp() {
+        // Eagerly compile and hold the PSO directly so `queue_gemm_accum`
+        // dispatches with zero mutex locks or HashMap allocations.
+        let (pipeline, use_metal4) = if ctx.supports_mpp() {
             let mut cache = ctx.pipeline_cache_mut();
             match cache.get_or_create_metal4_pipeline(
                 ctx.device(),
                 "dw_gemm_accum_metal4",
                 &HashMap::new(),
             ) {
-                Ok(_) => true,
-                Err(_) => {
-                    cache.get_or_create_pipeline(ctx.device(), "dw_gemm_accum", None)?;
-                    false
-                }
+                Ok(pso) => (pso, true),
+                Err(_) => (
+                    cache.get_or_create_pipeline(ctx.device(), "dw_gemm_accum", None)?,
+                    false,
+                ),
             }
         } else {
             let mut cache = ctx.pipeline_cache_mut();
-            cache.get_or_create_pipeline(ctx.device(), "dw_gemm_accum", None)?;
-            false
+            (
+                cache.get_or_create_pipeline(ctx.device(), "dw_gemm_accum", None)?,
+                false,
+            )
         };
-        Ok(Self { ctx, use_metal4 })
+        Ok(Self {
+            pipeline,
+            use_metal4,
+        })
     }
 
     /// Whether this dispatcher uses the Metal 4 / MPP NAX kernel.
@@ -159,21 +167,8 @@ impl DwGemm {
             return Ok(());
         }
 
-        let pipeline = {
-            let mut cache = self.ctx.pipeline_cache_mut();
-            if self.use_metal4 {
-                cache.get_or_create_metal4_pipeline(
-                    self.ctx.device(),
-                    "dw_gemm_accum_metal4",
-                    &HashMap::new(),
-                )?
-            } else {
-                cache.get_or_create_pipeline(self.ctx.device(), "dw_gemm_accum", None)?
-            }
-        };
-
         let encoder = batch.encoder_mut()?;
-        encoder.setComputePipelineState(&pipeline);
+        encoder.setComputePipelineState(&self.pipeline);
 
         let params = DwGemmParams {
             m: m as u32,

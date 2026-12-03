@@ -225,12 +225,13 @@ impl PhiRMSNorm {
 }
 
 impl PhiRMSNorm {
-    /// Forward pass for RMS LayerNorm.
+    /// Forward pass for RMS LayerNorm (fused Metal `fast::rms_norm`).
     pub fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
-        let variance = x.square().mean_axis(-1, true);
-        let eps = Array::from_f32(self.eps);
-        let x_normed = x.divide(&variance.add(&eps).sqrt());
-        Ok(x_normed.multiply(&self.weight))
+        Ok(pmetal_runtime::compat::fast::rms_norm(
+            x,
+            self.weight.as_ref(),
+            self.eps,
+        ))
     }
 }
 

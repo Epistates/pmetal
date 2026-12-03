@@ -102,24 +102,49 @@ impl HubOptions {
     /// The HTTP client every request goes through. Without timeouts a stalled
     /// connection would hang a download forever; this one gives up on a
     /// connection that goes silent, however large the file.
+    ///
+    /// Reuses a process-wide pooled `reqwest::Client` when using the default
+    /// stall timeout and user agent so sequential metadata/search calls keep
+    /// TCP/TLS/HTTP2 connections warm.
     pub(crate) fn http_client(&self) -> Result<reqwest::Client> {
-        let mut agent = format!("pmetal/{}", env!("CARGO_PKG_VERSION"));
-        if let Ok(origin) = std::env::var("HF_HUB_USER_AGENT_ORIGIN") {
-            agent.push_str("; ");
-            agent.push_str(&origin);
+        let env_origin = std::env::var("HF_HUB_USER_AGENT_ORIGIN").ok();
+        if self.stall_timeout.is_none() && env_origin.is_none() {
+            static DEFAULT_CLIENT: std::sync::OnceLock<reqwest::Client> =
+                std::sync::OnceLock::new();
+            if let Some(client) = DEFAULT_CLIENT.get() {
+                return Ok(client.clone());
+            }
+            let client = build_http_client(None, DEFAULT_STALL_TIMEOUT)?;
+            let _ = DEFAULT_CLIENT.set(client.clone());
+            return Ok(client);
         }
-        reqwest::Client::builder()
-            .user_agent(agent)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(self.stall_timeout.unwrap_or(DEFAULT_STALL_TIMEOUT))
-            .build()
-            .map_err(|e| PMetalError::Hub(format!("could not create the HTTP client: {e}")))
+        build_http_client(
+            env_origin.as_deref(),
+            self.stall_timeout.unwrap_or(DEFAULT_STALL_TIMEOUT),
+        )
     }
 
     /// Retries for this connection.
     pub(crate) fn retries(&self) -> usize {
         self.max_retries.unwrap_or(DEFAULT_RETRIES)
     }
+}
+
+fn build_http_client(
+    origin: Option<&str>,
+    stall_timeout: std::time::Duration,
+) -> Result<reqwest::Client> {
+    let mut agent = format!("pmetal/{}", env!("CARGO_PKG_VERSION"));
+    if let Some(origin) = origin {
+        agent.push_str("; ");
+        agent.push_str(origin);
+    }
+    reqwest::Client::builder()
+        .user_agent(agent)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(stall_timeout)
+        .build()
+        .map_err(|e| PMetalError::Hub(format!("could not create the HTTP client: {e}")))
 }
 
 /// Whether an `HF_HUB_OFFLINE` value turns offline mode on (the Hub tools'

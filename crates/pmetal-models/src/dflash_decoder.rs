@@ -1402,7 +1402,7 @@ impl DFlashTarget for DynamicModel {
     }
 
     fn target_needs_mamba_cache(&self) -> bool {
-        matches!(self, Self::Qwen3Next(_) | Self::NemotronH(_))
+        self.create_mamba_cache().is_some()
     }
 
     fn make_kv_cache(&self, max_seq_len: usize) -> KVCache {

@@ -511,6 +511,34 @@ fn resolve_target_param_key(module: &str, params: &BTreeMap<String, &mut Array>)
     None
 }
 
+/// Compact low-rank LoRA factor pair stored per target weight key.
+///
+/// Storing `(lora_a: [r, in], lora_b: [out, r])` instead of eager dense
+/// `[out, in]` products cuts idle multi-LoRA memory by ~50–100× (e.g. ~115 MB
+/// vs ~50 GB per adapter on a 27B model), materializing `scale * (B @ A)`
+/// transiently only for the single adapter being activated.
+struct LowRankDelta {
+    lora_a: Array,
+    lora_b: Array,
+    scale: f32,
+    target_dtype: i32,
+}
+
+impl LowRankDelta {
+    fn materialize(&self) -> Array {
+        let b_f32 = self
+            .lora_b
+            .as_dtype(pmetal_runtime::compat::Dtype::Float32.as_i32());
+        let a_f32 = self
+            .lora_a
+            .as_dtype(pmetal_runtime::compat::Dtype::Float32.as_i32());
+        b_f32
+            .matmul(&a_f32)
+            .multiply(&Array::from_f32(self.scale))
+            .as_dtype(self.target_dtype)
+    }
+}
+
 /// Single-owner data-plane runtime for hot-swappable LoRA adapters on the
 /// model thread.
 pub(crate) struct AdapterRuntime {
@@ -519,8 +547,8 @@ pub(crate) struct AdapterRuntime {
     /// Bit-exact snapshots of original base weights for any parameter key ever
     /// modified by an adapter.
     base_snapshots: HashMap<String, Array>,
-    /// Loaded adapters: adapter name -> `(base_param_key -> precomputed delta)`.
-    loaded: HashMap<String, HashMap<String, Array>>,
+    /// Loaded adapters: adapter name -> `(base_param_key -> compact low-rank factors)`.
+    loaded: HashMap<String, HashMap<String, LowRankDelta>>,
     /// Configured capacity cap for simultaneously loaded adapters.
     max_loaded: usize,
 }
@@ -620,7 +648,7 @@ impl AdapterRuntime {
         }
 
         let params = model.flatten_params_mut();
-        let mut deltas: HashMap<String, Array> = HashMap::new();
+        let mut deltas: HashMap<String, LowRankDelta> = HashMap::new();
         let mut inferred_rank: Option<usize> = cfg.rank;
         let mut unmatched: Vec<String> = Vec::new();
 
@@ -657,32 +685,36 @@ impl AdapterRuntime {
                     ),
                 ));
             }
-            if inferred_rank.is_none() {
-                inferred_rank = Some(r);
-            }
-            let scale = cfg.scale(r)?;
-            let b_f32 = lora_b.as_dtype(pmetal_runtime::compat::Dtype::Float32.as_i32());
-            let a_f32 = lora_a.as_dtype(pmetal_runtime::compat::Dtype::Float32.as_i32());
-            let delta = b_f32
-                .matmul(&a_f32)
-                .multiply(&Array::from_f32(scale))
-                .as_dtype(base_weight.dtype_raw());
-            if delta.shape() != base_weight.shape() {
+            let expected_shape = [lora_b.dim(0), lora_a.dim(1)];
+            if expected_shape.as_slice() != base_weight.shape() {
                 return Err(ServeError::invalid(
                     "path",
                     format!(
                         "LoRA delta shape {:?} for '{param_key}' does not match base weight shape {:?}",
-                        delta.shape(),
+                        expected_shape,
                         base_weight.shape()
                     ),
                 ));
             }
-            delta.try_eval().map_err(|e| {
-                ServeError::Internal(format!(
-                    "failed to materialize LoRA delta '{param_key}': {e}"
-                ))
+            if inferred_rank.is_none() {
+                inferred_rank = Some(r);
+            }
+            let scale = cfg.scale(r)?;
+            lora_a.try_eval().map_err(|e| {
+                ServeError::Internal(format!("failed to load LoRA A '{param_key}': {e}"))
             })?;
-            deltas.insert(param_key, delta);
+            lora_b.try_eval().map_err(|e| {
+                ServeError::Internal(format!("failed to load LoRA B '{param_key}': {e}"))
+            })?;
+            deltas.insert(
+                param_key,
+                LowRankDelta {
+                    lora_a,
+                    lora_b,
+                    scale,
+                    target_dtype: base_weight.dtype_raw(),
+                },
+            );
         }
 
         if deltas.is_empty() {
@@ -771,7 +803,8 @@ impl AdapterRuntime {
                     let snap = (**weight_slot).clone();
                     (snap.clone(), Some(snap))
                 };
-                let merged = base.add(delta);
+                let delta = delta.materialize();
+                let merged = base.add(&delta);
                 staged.push((key.clone(), merged, new_snapshot));
             }
             for (_, merged, _) in &staged {

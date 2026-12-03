@@ -2116,15 +2116,17 @@ fn ngram_row_source(
     layer: usize,
     out_dtype: Dtype,
 ) -> Result<DiskNgramRows, LoadError> {
-    let base = format!("model.language_model.layers.{layer}{NGRAM_PREFIX}ngram_embedding");
-    let alt_base = format!("model.layers.{layer}{NGRAM_PREFIX}ngram_embedding");
+    let candidates = [
+        format!("model.language_model.layers.{layer}{NGRAM_PREFIX}ngram_embedding"),
+        format!("language_model.model.layers.{layer}{NGRAM_PREFIX}ngram_embedding"),
+        format!("model.layers.{layer}{NGRAM_PREFIX}ngram_embedding"),
+    ];
     let has = |files: &CheckpointFiles, k: &str| files.key_to_file.contains_key(k);
-    let base =
-        if has(files, &format!("{base}.shard_0.weight")) || has(files, &format!("{base}.weight")) {
-            base
-        } else {
-            alt_base
-        };
+    let base = candidates
+        .iter()
+        .find(|b| has(files, &format!("{b}.shard_0.weight")) || has(files, &format!("{b}.weight")))
+        .cloned()
+        .unwrap_or_else(|| candidates[2].clone());
     let mut keys: Vec<String> = if has(files, &format!("{base}.weight")) {
         vec![format!("{base}.weight")]
     } else {
@@ -2388,6 +2390,7 @@ fn verify_hash_buffers(
     for (name, want) in expected {
         let key = [
             format!("model.language_model.layers.{layer}{NGRAM_PREFIX}{name}"),
+            format!("language_model.model.layers.{layer}{NGRAM_PREFIX}{name}"),
             format!("model.layers.{layer}{NGRAM_PREFIX}{name}"),
         ]
         .into_iter()

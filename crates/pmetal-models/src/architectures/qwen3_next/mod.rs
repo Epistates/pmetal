@@ -605,7 +605,7 @@ impl<'a> Probe<'a> {
 ///
 /// The gate activation is the config's `output_gate_type`: SiLU (`"swish"`)
 /// for Qwen 3.5 / 3.6 / 3.8, sigmoid for Qwen4-Exp.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen3NextRMSNormGated {
     pub weight: Param<Array>,
     pub eps: f32,
@@ -653,7 +653,7 @@ impl Qwen3NextRMSNormGated {
 // Qwen3Next MLP (SwiGLU)
 // ============================================================================
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen3NextMLP {
     pub gate_proj: nn::Linear,
     pub up_proj: nn::Linear,
@@ -691,7 +691,7 @@ impl Qwen3NextMLP {
 // Qwen3Next Attention (Full attention with gated output + partial RoPE)
 // ============================================================================
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen3NextAttention {
     pub q_proj: nn::Linear,
     pub k_proj: nn::Linear,
@@ -894,7 +894,7 @@ impl Qwen3NextAttention {
 
 /// The four input projections (`qkv`, `z`, `b`, `a`) as one `[total, hidden]`
 /// matrix, for a decode step, which multiplies by all four at once.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct FusedInputProjection {
     weight: Array,
     /// The ids of the four weights it was built from, so that a weight
@@ -902,7 +902,7 @@ struct FusedInputProjection {
     built_from: [usize; 4],
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen3NextGatedDeltaNet {
     pub conv1d: nn::Conv1d,
     pub in_proj_qkv: nn::Linear,
@@ -1304,7 +1304,7 @@ pub(crate) fn attach_expert_offload(
     Ok(())
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen3NextSparseMoeBlock {
     pub gate: nn::Linear,
     pub switch_mlp_gate_proj: Param<Array>,
@@ -1702,7 +1702,7 @@ fn routed_expert_module(base: &str) -> Option<(usize, usize, usize)> {
 // Feed-forward enum (Dense MLP or MoE)
 // ============================================================================
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[expect(
     clippy::large_enum_variant,
     reason = "one per layer, never moved; boxing would add an indirection to every forward"
@@ -1792,7 +1792,7 @@ impl Qwen3NextFeedForward {
 /// Hybrid decoder layer: uses `linear_attn` (GDN) OR `self_attn` (full attention)
 /// based on layer index. Option fields produce correct HF weight key names
 /// (e.g. `model.layers.0.linear_attn.in_proj_qkv.weight`).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Qwen3NextDecoderLayer {
     pub is_linear: bool,
     pub linear_attn: Option<Qwen3NextGatedDeltaNet>,
@@ -2030,6 +2030,7 @@ pub struct Qwen3NextModel {
     pub layers: Vec<Qwen3NextDecoderLayer>,
     pub norm: nn::RmsNorm,
     pub full_attention_interval: i32,
+    pub grad_checkpoint: bool,
 }
 impl_module_params!(Qwen3NextModel; embed_tokens, layers, norm);
 
@@ -2057,6 +2058,7 @@ impl Qwen3NextModel {
             layers,
             norm,
             full_attention_interval: config.full_attention_interval,
+            grad_checkpoint: false,
         })
     }
 
@@ -2187,7 +2189,23 @@ impl Qwen3NextModel {
         // a `[1, 1, T, T]` attention mask would be read as a `[B, T]` validity
         // mask and zero the wrong positions, and there is no left padding in
         // this cache.
+        let use_checkpoint = self.grad_checkpoint
+            && kv_cache.is_none()
+            && mamba_cache.is_none()
+            && capture.is_none()
+            && profile.is_none();
         for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
+            let layer_mask = if layer.is_linear { None } else { mask };
+            if use_checkpoint {
+                hidden = crate::checkpointing::checkpointed_layer(
+                    layer,
+                    &hidden,
+                    layer_mask,
+                    positions,
+                    |layer, h, mask, positions| layer.forward(h, mask, None, positions, None),
+                )?;
+                continue;
+            }
             let kv = if !layer.is_linear {
                 kv_cache.as_deref_mut().map(|c| (c, layer_idx))
             } else {
@@ -2200,7 +2218,6 @@ impl Qwen3NextModel {
             } else {
                 None
             };
-            let layer_mask = if layer.is_linear { None } else { mask };
 
             hidden = match profile.as_deref_mut() {
                 Some(profile) => {

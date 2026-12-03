@@ -1933,11 +1933,11 @@ impl DynamicModel {
     fn grad_checkpoint_flag_mut(&mut self) -> Option<&mut bool> {
         dispatch_groups!(self;
             [
-                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Gemma, Mistral,
+                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Qwen3Next, Gemma, Mistral,
                 Phi, Phi4, DeepSeek, Cohere, Granite, GptOss
             ] => |m| Some(&mut m.model.grad_checkpoint);
             Self::NemotronH(m) => Some(&mut m.backbone.grad_checkpoint),
-            // Gemma 4, Qwen3-Next and Mllama have cross-layer/recurrent state
+            // Gemma 4 (cross-layer KV sharing) and Mllama have cross-layer state
             // that cannot be replayed by stateless layer checkpointing.
             _ => None,
         )
@@ -1946,7 +1946,7 @@ impl DynamicModel {
     fn grad_checkpoint_flag(&self) -> Option<bool> {
         dispatch_groups!(self;
             [
-                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Gemma, Mistral,
+                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Qwen3Next, Gemma, Mistral,
                 Phi, Phi4, DeepSeek, Cohere, Granite, GptOss
             ] => |m| Some(m.model.grad_checkpoint);
             Self::NemotronH(m) => Some(m.backbone.grad_checkpoint),
