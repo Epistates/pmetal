@@ -493,7 +493,7 @@ impl Vision {
             Err(_) => return Self::Unsupported("it has no config.json".into()),
         };
         let model_type = config["model_type"].as_str().unwrap_or("unknown");
-        if model_type == "qwen3_5" {
+        if pmetal_models::architectures::qwen3_5_vision::is_qwen3_5_vision_model_type(model_type) {
             let vision = Qwen3_5MultimodalConfig::from_config_value(&config).and_then(|config| {
                 let processor = QwenVlProcessor::from_model_dir(model_path)
                     .map_err(|e| pmetal_runtime::compat::Exception::custom(e.to_string()))?;

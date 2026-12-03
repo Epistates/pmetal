@@ -409,18 +409,33 @@ fn unit_lower_inv_kernel() -> &'static crate::MetalKernel {
             if (j >= C || mat_idx >= n_mats) {
                 return;
             }
-            uint base = mat_idx * C * C;
+            ulong base = ulong(mat_idx) * ulong(C) * ulong(C);
             for (uint i = 0; i < j; ++i) {
-                out[base + i * C + j] = 0.0f;
+                out[base + ulong(i) * ulong(C) + ulong(j)] = 0.0f;
             }
-            out[base + j * C + j] = 1.0f;
-            for (uint i = j + 1; i < C; ++i) {
-                float acc = 0.0f;
-                uint row_base = base + i * C;
-                for (uint k = j; k < i; ++k) {
-                    acc = fma(m[row_base + k], out[base + k * C + j], acc);
+            out[base + ulong(j) * ulong(C) + ulong(j)] = 1.0f;
+            if (C <= 128) {
+                float col[128];
+                col[j] = 1.0f;
+                for (uint i = j + 1; i < C; ++i) {
+                    float acc = 0.0f;
+                    ulong row_base = base + ulong(i) * ulong(C);
+                    for (uint k = j; k < i; ++k) {
+                        acc = fma(m[row_base + ulong(k)], col[k], acc);
+                    }
+                    float val = -acc;
+                    col[i] = val;
+                    out[row_base + ulong(j)] = val;
                 }
-                out[base + i * C + j] = -acc;
+            } else {
+                for (uint i = j + 1; i < C; ++i) {
+                    float acc = 0.0f;
+                    ulong row_base = base + ulong(i) * ulong(C);
+                    for (uint k = j; k < i; ++k) {
+                        acc = fma(m[row_base + ulong(k)], out[base + ulong(k) * ulong(C) + ulong(j)], acc);
+                    }
+                    out[row_base + ulong(j)] = -acc;
+                }
             }
         "#;
         crate::MetalKernel::new("pmetal_unit_lower_inv_f32", &["m"], &["out"], SOURCE, "")

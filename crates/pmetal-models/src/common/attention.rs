@@ -186,13 +186,21 @@ where
         }
     }
 
-    let (keys, values) = if let Some((cache, layer_idx)) = cache {
-        cache.update_and_fetch(layer_idx, &keys, &values)?
+    let (keys, values, cache_mask) = if let Some((cache, layer_idx)) = cache {
+        let (k, v) = cache.update_and_fetch(layer_idx, &keys, &values)?;
+        let wmask = if mask.is_none() {
+            cache.window_mask(layer_idx, seq_len as usize)
+        } else {
+            None
+        };
+        (k, v, wmask)
     } else {
-        (keys, values)
+        (keys, values, None)
     };
 
-    let windowed = if params.apply_windowed_mask {
+    let windowed = if let Some(wmask) = cache_mask {
+        Some(wmask)
+    } else if params.apply_windowed_mask {
         windowed_mask(mask, params.sliding_window, seq_len, keys.dim(2))?
     } else {
         None

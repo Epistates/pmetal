@@ -9,7 +9,7 @@ pub mod audio;
 pub mod features;
 pub mod qwen3_asr;
 
-pub use audio::{clip_from_bytes, to_model_rate};
+pub use audio::{MAX_LOCAL_CLIP_SECONDS, clip_from_bytes, to_model_rate};
 pub use features::LogMel;
 pub use qwen3_asr::{
     Qwen3Asr, Qwen3ForcedAligner, StreamOptions, TranscribeOptions, TranscriptData,

@@ -14,7 +14,7 @@
 //! `korean-word-timings` features.
 
 use pmetal_speech::Qwen3ForcedAligner;
-use pmetal_speech::stt::clip_from_bytes;
+use pmetal_speech::stt::{MAX_LOCAL_CLIP_SECONDS, clip_from_bytes};
 use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut aligner = Qwen3ForcedAligner::from_dir(&PathBuf::from(dir))?;
     for (file, language, text) in clips {
-        let audio = clip_from_bytes(&std::fs::read(&file)?, f64::INFINITY)?;
+        let audio = clip_from_bytes(&std::fs::read(&file)?, MAX_LOCAL_CLIP_SECONDS)?;
         let words = aligner.align(&audio, &text, Some(&language))?;
         let words: Vec<_> = words
             .iter()

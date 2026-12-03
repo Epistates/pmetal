@@ -91,7 +91,6 @@ pub trait Updatable {
 /// of these.
 pub struct AdamW {
     inner: crate::optimizer::AdamW,
-    pub state: State<(Array, Array)>,
 }
 
 impl std::fmt::Debug for AdamW {
@@ -108,7 +107,6 @@ impl AdamW {
     fn from_inner(inner: crate::optimizer::AdamW) -> Self {
         Self {
             inner: inner.with_classifier(crate::optimizer::decay_only_classifier),
-            state: HashMap::new(),
         }
     }
 
@@ -147,28 +145,26 @@ impl AdamW {
 
     /// Restore optimizer state from a checkpoint.
     ///
-    /// Sets the step counter and populates both the public `state` map and
-    /// the inner per-parameter `AdamState` entries so that the next
-    /// `update()` call picks up where training left off.
+    /// Sets the step counter and populates the per-parameter `AdamState`
+    /// entries so that the next `update()` call picks up where training left off.
     pub fn restore_state(&mut self, step_count: u64, state: State<(Array, Array)>) {
         self.inner.set_step_count(step_count);
-        for (key, (m, v)) in &state {
-            self.inner.states.insert(
-                key.to_string(),
-                crate::optimizer::AdamState::new(m.clone(), v.clone()),
-            );
+        self.inner.states.clear();
+        for (key, (m, v)) in state {
+            self.inner
+                .states
+                .insert(key.to_string(), crate::optimizer::AdamState::new(m, v));
         }
-        self.state = state;
     }
 }
 
 impl Optimizer for AdamW {
-    type State = State<(Array, Array)>;
+    type State = BTreeMap<String, crate::optimizer::AdamState>;
     fn state(&self) -> &Self::State {
-        &self.state
+        &self.inner.states
     }
     fn state_mut(&mut self) -> &mut Self::State {
-        &mut self.state
+        &mut self.inner.states
     }
     fn update_single(
         &mut self,
@@ -177,12 +173,6 @@ impl Optimizer for AdamW {
         parameter: &mut Array,
     ) -> Result<(), Exception> {
         self.inner.step_single(key.as_ref(), gradient, parameter);
-        // Sync the inner optimizer's moment state into the public state
-        // map so that Updatable, checkpointing, and test assertions see it.
-        if let Some(inner_state) = self.inner.states.get(key.as_ref()) {
-            self.state
-                .insert(key.clone(), (inner_state.m.clone(), inner_state.v.clone()));
-        }
         Ok(())
     }
     fn update<M: ModuleParameters>(
@@ -230,10 +220,6 @@ impl StatefulOptimizer for AdamW {
             );
         }
         self.inner.set_step_count(step);
-        self.state = restored
-            .iter()
-            .map(|(k, s)| (Rc::from(k.as_str()), (s.m.clone(), s.v.clone())))
-            .collect();
         self.inner.states = restored;
         Ok(())
     }
@@ -241,28 +227,33 @@ impl StatefulOptimizer for AdamW {
 
 impl Updatable for AdamW {
     fn updatable_states_len(&self) -> usize {
-        self.updatable_states().len()
+        self.inner
+            .states
+            .values()
+            .map(|s| 2 + usize::from(s.master.value().is_some()))
+            .sum()
     }
     fn updatable_states(&self) -> Vec<&Array> {
-        // The moments in `state` are the inner optimizer's own; half-precision
-        // parameters' f32 master copies live only there.
-        self.state
-            .values()
-            .flat_map(|(m, v)| [m, v])
-            .chain(self.inner.states.values().filter_map(|s| s.master.value()))
-            .collect()
+        let mut out = Vec::with_capacity(self.updatable_states_len());
+        for s in self.inner.states.values() {
+            out.push(&s.m);
+            out.push(&s.v);
+            if let Some(master) = s.master.value() {
+                out.push(master);
+            }
+        }
+        out
     }
     fn updatable_states_mut(&mut self) -> Vec<&mut Array> {
-        self.state
-            .values_mut()
-            .flat_map(|(m, v)| [m, v])
-            .chain(
-                self.inner
-                    .states
-                    .values_mut()
-                    .filter_map(|s| s.master.value_mut()),
-            )
-            .collect()
+        let mut out = Vec::with_capacity(self.updatable_states_len());
+        for s in self.inner.states.values_mut() {
+            out.push(&mut s.m);
+            out.push(&mut s.v);
+            if let Some(master) = s.master.value_mut() {
+                out.push(master);
+            }
+        }
+        out
     }
 }
 

@@ -14,8 +14,9 @@ pub(crate) async fn run_transcribe(spec: TranscribeSpec) -> anyhow::Result<()> {
     };
     let bytes = std::fs::read(&spec.input)
         .with_context(|| format!("--input: could not read '{}'", spec.input))?;
-    let audio = pmetal_speech::stt::clip_from_bytes(&bytes, f64::INFINITY)
-        .with_context(|| format!("--input: '{}' is not a recording this reads", spec.input))?;
+    let audio =
+        pmetal_speech::stt::clip_from_bytes(&bytes, pmetal_speech::stt::MAX_LOCAL_CLIP_SECONDS)
+            .with_context(|| format!("--input: '{}' is not a recording this reads", spec.input))?;
 
     let mut asr = Qwen3Asr::from_dir(&dir)
         .with_context(|| format!("could not load the transcription model '{}'", spec.model))?;

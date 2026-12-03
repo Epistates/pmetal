@@ -1,5 +1,3 @@
-#![allow(unsafe_code)]
-
 //! The model-building API the rest of the workspace programs against: arrays,
 //! modules, parameters, layers and ops, all backed by [`InlineArray`](crate::InlineArray).
 //!
@@ -994,36 +992,6 @@ pub mod module {
 /// Stop-gradient passthrough — severs the autograd tape.
 pub fn stop_gradient(a: &Array) -> Result<Array, Exception> {
     Ok(a.stop_gradient())
-}
-
-// Lifetime re-borrow helpers — these are safe because the sub-map lifetime
-// is bounded by `self: 'a` and we never alias mutable references.
-#[allow(clippy::needless_lifetimes)]
-unsafe fn clone_nested_ref_lifetime<'a>(v: NestedValue<&Array>) -> NestedValue<&'a Array> {
-    match v {
-        NestedValue::Value(r) => NestedValue::Value(unsafe { &*(r as *const Array) }),
-        NestedValue::Map(m) => {
-            let mut out = std::collections::BTreeMap::new();
-            for (k, child) in m {
-                out.insert(k, unsafe { clone_nested_ref_lifetime(child) });
-            }
-            NestedValue::Map(out)
-        }
-    }
-}
-
-#[allow(clippy::needless_lifetimes)]
-unsafe fn clone_nested_mut_lifetime<'a>(v: NestedValue<&mut Array>) -> NestedValue<&'a mut Array> {
-    match v {
-        NestedValue::Value(r) => NestedValue::Value(unsafe { &mut *(r as *mut Array) }),
-        NestedValue::Map(m) => {
-            let mut out = std::collections::BTreeMap::new();
-            for (k, child) in m {
-                out.insert(k, unsafe { clone_nested_mut_lifetime(child) });
-            }
-            NestedValue::Map(out)
-        }
-    }
 }
 
 // Re-export layers into nn for source compatibility with `use ... nn`

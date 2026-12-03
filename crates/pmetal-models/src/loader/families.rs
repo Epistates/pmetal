@@ -94,7 +94,11 @@ pub fn load_qwen3_next_weights_with_options(
         if !options.skip_routed_experts {
             for layer in 0..config.num_hidden_layers.max(0) as usize {
                 for projection in ["gate_proj", "up_proj", "down_proj"] {
-                    paths.push(format!("model.layers.{layer}.mlp.switch_mlp.{projection}"));
+                    for prefix in ["model.", "language_model.model.", "model.language_model."] {
+                        paths.push(format!(
+                            "{prefix}layers.{layer}.mlp.switch_mlp.{projection}"
+                        ));
+                    }
                 }
             }
         }
@@ -110,12 +114,24 @@ pub fn load_qwen3_next_weights_with_options(
     // unless the caller asked for everything unpacked: a 27B NVFP4 release is
     // 15 GB on its kernels and 54 GB as dense bf16. They come out first, with
     // the experts' tensors left where they are for `take_packed_experts`.
-    let mut packed_linears = if options.skip_routed_experts || options.unpack_quantized_experts {
+    // Note: `skip_routed_experts` only skips routed experts (e.g. expert
+    // offload), never dense projections.
+    let mut packed_linears = if options.unpack_quantized_experts {
         super::PackedLinears::default()
     } else {
         take_packed_linears(&mut weights)?
     };
     packed_linears.absorb(&mut mlx_packed);
+    // `sanitize_weights` renames the checkpoint's keys (stripping VLM wrapper
+    // prefixes like `language_model.model.` / `model.language_model.`); rename
+    // packed modules BEFORE extracting `switch_mlp` routed experts so VLM MoE
+    // checkpoints match canonical `model.layers.{layer}.mlp.switch_mlp.{proj}`.
+    packed_linears.rename(|module| {
+        let key = pmetal_runtime::qwen3_native::family::canonical_checkpoint_key(&format!(
+            "{module}.weight"
+        ));
+        key.strip_suffix(".weight").unwrap_or(&key).to_string()
+    });
     let mut packed = if options.skip_routed_experts || options.unpack_quantized_experts {
         HashMap::new()
     } else {
@@ -146,14 +162,6 @@ pub fn load_qwen3_next_weights_with_options(
     }
     dequantize_sidecar_weights(&mut weights)?;
     weights.retain(|key, _| keep(key));
-    // `sanitize_weights` renames the checkpoint's keys (the vision-language
-    // wrapper's prefix); the packed modules are named the same way.
-    packed_linears.rename(|module| {
-        let key = pmetal_runtime::qwen3_native::family::canonical_checkpoint_key(&format!(
-            "{module}.weight"
-        ));
-        key.strip_suffix(".weight").unwrap_or(&key).to_string()
-    });
     let packed_modules: Vec<String> = packed_linears.modules().map(str::to_owned).collect();
     sanitize_weights(
         &mut weights,

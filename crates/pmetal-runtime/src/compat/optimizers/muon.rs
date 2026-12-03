@@ -680,7 +680,11 @@ mod tests {
             opt.update_single(&key, &g, &mut p).expect("update");
             assert_eq!(p.dtype(), Dtype::Bfloat16, "{name} keeps its dtype");
             assert_eq!(opt.muon().state.contains_key(&key), muon, "{name}");
-            assert_eq!(opt.adamw().state.contains_key(&key), !muon, "{name}");
+            assert_eq!(
+                opt.adamw().state().contains_key(key.as_ref()),
+                !muon,
+                "{name}"
+            );
         }
         crate::check_unobserved_error().expect("no bridge error");
         opt.set_lr(0.01);

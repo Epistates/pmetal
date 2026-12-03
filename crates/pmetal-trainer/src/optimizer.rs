@@ -174,11 +174,11 @@ impl TrainOptimizer {
     /// Number of parameters this optimizer holds state for.
     pub fn num_params(&self) -> usize {
         match self {
-            Self::AdamW(o) => o.state.len(),
+            Self::AdamW(o) => o.state().len(),
             Self::Sgd(o) => o.state.len(),
             Self::Lion(o) => o.state.len(),
             Self::Adafactor(o) => o.state.len(),
-            Self::Muon(o) => o.muon().state.len() + o.adamw().state.len(),
+            Self::Muon(o) => o.muon().state.len() + o.adamw().state().len(),
             Self::ScheduleFree(o) => o.num_params(),
             Self::AdamW8bit(o) => o.num_params(),
         }

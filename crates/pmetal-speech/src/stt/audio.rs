@@ -21,6 +21,10 @@ pub fn to_model_rate(samples: &[f32], rate: u32) -> Result<Vec<f32>> {
         .to_vec())
 }
 
+/// Generous finite upper bound (24 hours) for local file transcription where
+/// the caller trusts the file on disk rather than enforcing an API quota.
+pub const MAX_LOCAL_CLIP_SECONDS: f64 = 86_400.0;
+
 /// A recording in any format macOS reads (WAV, AIFF, CAF, FLAC, MP3, AAC
 /// or ALAC in M4A; any rate, any number of channels) as the recognizer
 /// reads it: its channels averaged, at 16 kHz. A recording longer than

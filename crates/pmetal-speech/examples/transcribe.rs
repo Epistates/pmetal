@@ -295,6 +295,6 @@ fn median(v: &mut [f64]) -> f64 {
 fn read_clip(path: &str) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
     Ok(pmetal_speech::stt::clip_from_bytes(
         &std::fs::read(path)?,
-        f64::INFINITY,
+        pmetal_speech::stt::MAX_LOCAL_CLIP_SECONDS,
     )?)
 }

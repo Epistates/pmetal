@@ -287,6 +287,26 @@ impl ConfigValidator for DistributedTrainingConfig {
         if self.diloco_sync_every == Some(0) {
             p.add("distributed.diloco_sync_every", "must be at least 1");
         }
+        if self.diloco_sync_every.is_some() {
+            if !(self.diloco_outer_lr.is_finite() && self.diloco_outer_lr > 0.0) {
+                p.add(
+                    "distributed.diloco_outer_lr",
+                    format!("must be finite and > 0, got {}", self.diloco_outer_lr),
+                );
+            }
+            if !(self.diloco_outer_momentum.is_finite()
+                && self.diloco_outer_momentum >= 0.0
+                && self.diloco_outer_momentum < 1.0)
+            {
+                p.add(
+                    "distributed.diloco_outer_momentum",
+                    format!(
+                        "must be finite and in [0, 1), got {}",
+                        self.diloco_outer_momentum
+                    ),
+                );
+            }
+        }
         if self.zero_stage > 0 && self.diloco_sync_every.is_some() {
             p.add(
                 "distributed.zero_stage",

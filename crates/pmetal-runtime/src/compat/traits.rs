@@ -1,5 +1,3 @@
-#![allow(unsafe_code)]
-
 use super::{
     Array, Buffer, Exception, FlattenedModuleParam, ModuleParamMut, ModuleParamRef,
     ModuleParameters, NestedValue, Param,
@@ -209,16 +207,7 @@ where
         if sub.is_empty() {
             return;
         }
-        // Promote sub-tree as a NestedValue::Map
-        let mut sub_map: std::collections::BTreeMap<std::rc::Rc<str>, NestedValue<&'a Array>> =
-            std::collections::BTreeMap::new();
-        for (k, v) in sub {
-            // Re-borrow with 'a lifetime: copy value references into sub_map
-            // Safety: sub-struct lifetime >= 'a because self: 'a
-            // We clone the NestedValue which just copies the &Array pointer.
-            sub_map.insert(k, unsafe { super::clone_nested_ref_lifetime(v) });
-        }
-        out.insert(std::rc::Rc::from(key), NestedValue::Map(sub_map));
+        out.insert(std::rc::Rc::from(key), NestedValue::Map(sub));
     }
 
     fn collect_trainable_params<'a>(&'a self, key: &str, out: &mut ModuleParamRef<'a>) {
@@ -226,12 +215,7 @@ where
         if sub.is_empty() {
             return;
         }
-        let mut sub_map: std::collections::BTreeMap<std::rc::Rc<str>, NestedValue<&'a Array>> =
-            std::collections::BTreeMap::new();
-        for (k, v) in sub {
-            sub_map.insert(k, unsafe { super::clone_nested_ref_lifetime(v) });
-        }
-        out.insert(std::rc::Rc::from(key), NestedValue::Map(sub_map));
+        out.insert(std::rc::Rc::from(key), NestedValue::Map(sub));
     }
 
     fn collect_params_mut<'a>(&'a mut self, key: &str, out: &mut ModuleParamMut<'a>) {
@@ -239,12 +223,7 @@ where
         if sub.is_empty() {
             return;
         }
-        let mut sub_map: std::collections::BTreeMap<std::rc::Rc<str>, NestedValue<&'a mut Array>> =
-            std::collections::BTreeMap::new();
-        for (k, v) in sub {
-            sub_map.insert(k, unsafe { super::clone_nested_mut_lifetime(v) });
-        }
-        out.insert(std::rc::Rc::from(key), NestedValue::Map(sub_map));
+        out.insert(std::rc::Rc::from(key), NestedValue::Map(sub));
     }
 
     fn count_params(&self) -> usize {

@@ -1,5 +1,3 @@
-#![allow(unsafe_code)]
-
 use super::{
     Array, Exception, LoraAdapter, ModuleParamMut, ModuleParamRef, ModuleParameters, NestedValue,
     Param, Parameter, QatState, QuantScheme, ops, random,
@@ -1351,10 +1349,9 @@ impl<T: ModuleParameters> ModuleParameters for Vec<T> {
     fn parameters(&self) -> ModuleParamRef<'_> {
         let mut out = BTreeMap::new();
         for (i, m) in self.iter().enumerate() {
-            let sub = m.parameters();
-            for (k, v) in sub {
+            for (k, v) in m.parameters() {
                 let full: Rc<str> = format!("{i}.{k}").into();
-                out.insert(full, unsafe { super::clone_nested_ref_lifetime(v) });
+                out.insert(full, v);
             }
         }
         out
@@ -1363,10 +1360,9 @@ impl<T: ModuleParameters> ModuleParameters for Vec<T> {
     fn parameters_mut(&mut self) -> ModuleParamMut<'_> {
         let mut out = BTreeMap::new();
         for (i, m) in self.iter_mut().enumerate() {
-            let sub = m.parameters_mut();
-            for (k, v) in sub {
+            for (k, v) in m.parameters_mut() {
                 let full: Rc<str> = format!("{i}.{k}").into();
-                out.insert(full, unsafe { super::clone_nested_mut_lifetime(v) });
+                out.insert(full, v);
             }
         }
         out
@@ -1380,7 +1376,7 @@ impl<T: ModuleParameters> ModuleParameters for Vec<T> {
         for (i, m) in self.iter().enumerate() {
             for (k, v) in m.trainable_parameters() {
                 let full: Rc<str> = format!("{i}.{k}").into();
-                out.insert(full, unsafe { super::clone_nested_ref_lifetime(v) });
+                out.insert(full, v);
             }
         }
         out

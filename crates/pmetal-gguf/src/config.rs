@@ -323,7 +323,7 @@ impl GgufArchConfig {
             "architectures",
             json!([map_architecture_class(&self.architecture)]),
         );
-        let optional: [(&str, Option<Value>); 19] = [
+        let optional: [(&str, Option<Value>); 27] = [
             ("_name_or_path", self.name.as_ref().map(|v| json!(v))),
             ("hidden_size", self.hidden_size.map(|v| json!(v))),
             (
@@ -349,6 +349,14 @@ impl GgufArchConfig {
             ("vocab_size", self.vocab_size.map(|v| json!(v))),
             ("rope_theta", self.rope_theta.map(|v| json!(v))),
             ("head_dim", self.head_dim.map(|v| json!(v))),
+            (
+                "rope_dimension_count",
+                self.rope_dimension_count.map(|v| json!(v)),
+            ),
+            (
+                "original_context_length",
+                self.original_context_length.map(|v| json!(v)),
+            ),
             ("rms_norm_eps", self.rms_norm_eps.map(|v| json!(v))),
             ("sliding_window", self.sliding_window.map(|v| json!(v))),
             (
@@ -362,6 +370,29 @@ impl GgufArchConfig {
             (
                 "final_logit_softcapping",
                 self.final_logit_softcapping.map(|v| json!(v)),
+            ),
+            ("head_dim_swa", self.head_dim_swa.map(|v| json!(v))),
+            (
+                "num_key_value_heads_per_layer",
+                self.num_key_value_heads_per_layer
+                    .as_ref()
+                    .map(|v| json!(v)),
+            ),
+            (
+                "intermediate_size_per_layer",
+                self.intermediate_size_per_layer.as_ref().map(|v| json!(v)),
+            ),
+            (
+                "sliding_window_pattern",
+                self.sliding_window_pattern.as_ref().map(|v| json!(v)),
+            ),
+            (
+                "hidden_size_per_layer_input",
+                self.embedding_length_per_layer_input.map(|v| json!(v)),
+            ),
+            (
+                "num_kv_shared_layers",
+                self.shared_kv_layers.map(|v| json!(v)),
             ),
             ("num_local_experts", self.num_experts.map(|v| json!(v))),
             (
@@ -560,14 +591,24 @@ pub fn write_config_from_gguf(
 fn map_architecture_class(arch: &str) -> String {
     match arch {
         "llama" => "LlamaForCausalLM".to_string(),
+        "llama4" => "Llama4ForCausalLM".to_string(),
         "mistral" => "MistralForCausalLM".to_string(),
-        "gemma" | "gemma2" | "gemma3" => "GemmaForCausalLM".to_string(),
+        "gemma" => "GemmaForCausalLM".to_string(),
+        "gemma2" => "Gemma2ForCausalLM".to_string(),
+        "gemma3" => "Gemma3ForCausalLM".to_string(),
         "gemma4" => "Gemma4ForCausalLM".to_string(),
-        "qwen" | "qwen2" | "qwen3" => "Qwen2ForCausalLM".to_string(),
+        "qwen" | "qwen2" => "Qwen2ForCausalLM".to_string(),
+        "qwen2moe" => "Qwen2MoeForCausalLM".to_string(),
+        "qwen3" => "Qwen3ForCausalLM".to_string(),
+        "qwen3moe" => "Qwen3MoeForCausalLM".to_string(),
+        "qwen35" | "qwen3_5" | "qwen3next" | "qwen3_next" => "Qwen3NextForCausalLM".to_string(),
         "phi" | "phi2" | "phi3" => "PhiForCausalLM".to_string(),
         "gpt2" => "GPT2LMHeadModel".to_string(),
+        "gptoss" | "gpt_oss" => "GptOssForCausalLM".to_string(),
         "falcon" => "FalconForCausalLM".to_string(),
         "mamba" => "MambaForCausalLM".to_string(),
+        "nemotron_h" | "nemotronh" => "NemotronHForCausalLM".to_string(),
+        "granite" | "granitemoe" => "GraniteForCausalLM".to_string(),
         "cohere" | "command-r" => "CohereForCausalLM".to_string(),
         "deepseek" | "deepseek2" => "DeepseekV2ForCausalLM".to_string(),
         other => {

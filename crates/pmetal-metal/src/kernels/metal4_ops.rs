@@ -27,6 +27,7 @@ use crate::buffer::MetalBuffer;
 use crate::context::MetalContext;
 use crate::error::{MetalError, Result};
 use crate::kernels::batched_command_buffer::BatchedCommandBuffer;
+use crate::msl_layout::msl_layout;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -35,12 +36,14 @@ struct RmsNormParams {
     cols: u32,
     eps: f32,
 }
+msl_layout!(RmsNormParams, size = 12, { rows: 0, cols: 4, eps: 8 });
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SwiGluParams {
     count: u32,
 }
+msl_layout!(SwiGluParams, size = 4, { count: 0 });
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -49,6 +52,7 @@ struct QuantGemvParams {
     in_cols: u32,
     blocks_per_row: u32,
 }
+msl_layout!(QuantGemvParams, size = 12, { out_rows: 0, in_cols: 4, blocks_per_row: 8 });
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -59,6 +63,7 @@ struct FlashDecodeParams {
     head_dim: u32,
     scale: f32,
 }
+msl_layout!(FlashDecodeParams, size = 20, { num_q_heads: 0, num_kv_heads: 4, seq_len: 8, head_dim: 12, scale: 16 });
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -69,6 +74,7 @@ struct LoraGemmParams {
     alpha: f32,
     beta: f32,
 }
+msl_layout!(LoraGemmParams, size = 20, { m: 0, n: 4, k: 8, alpha: 12, beta: 16 });
 
 /// Pre-compiled Metal 4.0 compute pipelines for core transformer inference and
 /// LoRA backward training ops.
@@ -78,14 +84,18 @@ pub struct Metal4Ops {
     q4_0_gemv_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     q8_0_gemv_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     flash_decode_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    lora_gemm_nn_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    lora_gemm_nt_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    lora_gemm_tn_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    lora_gemm_nn_pso: Option<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
+    lora_gemm_nt_pso: Option<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
+    lora_gemm_tn_pso: Option<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
 }
 
 impl Metal4Ops {
     /// Compile and cache all Metal 4.0 inference pipelines from the embedded
     /// Metal 4 metallib on `ctx`.
+    ///
+    /// MPP cooperative-tensor LoRA backward pipelines are only compiled when
+    /// `ctx.supports_mpp()` is true so pre-M5 GPUs can still use non-MPP
+    /// Metal 4 pipelines without PSO creation failure.
     ///
     /// Returns [`MetalError::PipelineCreation`] if the binary was built without
     /// Metal 4 shaders (`cfg(has_metal4)`) or the device cannot load them.
@@ -118,12 +128,18 @@ impl Metal4Ops {
                 "flash_attention_decode_metal4",
                 &empty,
             )?;
-            let lora_gemm_nn_pso =
-                cache.get_or_create_metal4_pipeline(ctx.device(), "lora_gemm_nn_metal4", &empty)?;
-            let lora_gemm_nt_pso =
-                cache.get_or_create_metal4_pipeline(ctx.device(), "lora_gemm_nt_metal4", &empty)?;
-            let lora_gemm_tn_pso =
-                cache.get_or_create_metal4_pipeline(ctx.device(), "lora_gemm_tn_metal4", &empty)?;
+            // MPP cooperative-tensor pipelines may fail PSO creation on older
+            // pre-Metal-4 GPUs; keep them optional so the rest of Metal4Ops
+            // still initializes cleanly.
+            let lora_gemm_nn_pso = cache
+                .get_or_create_metal4_pipeline(ctx.device(), "lora_gemm_nn_metal4", &empty)
+                .ok();
+            let lora_gemm_nt_pso = cache
+                .get_or_create_metal4_pipeline(ctx.device(), "lora_gemm_nt_metal4", &empty)
+                .ok();
+            let lora_gemm_tn_pso = cache
+                .get_or_create_metal4_pipeline(ctx.device(), "lora_gemm_tn_metal4", &empty)
+                .ok();
             Ok(Self {
                 rmsnorm_pso,
                 swiglu_pso,
@@ -488,6 +504,7 @@ impl Metal4Ops {
                 depth: 1,
             },
         );
+        batch.add_dispatch();
         Ok(())
     }
 
@@ -520,71 +537,46 @@ impl Metal4Ops {
         scale: f32,
         accum_beta: f32,
     ) -> Result<()> {
-        if x.len() < n_tokens * d_in
-            || dy.len() < n_tokens * d_out
-            || a.len() < rank * d_in
-            || b.len() < d_out * rank
-            || h_scratch.len() < n_tokens * rank
-            || dh_scratch.len() < n_tokens * rank
-            || da_out.len() < rank * d_in
-            || db_out.len() < d_out * rank
-        {
-            return Err(MetalError::BufferSizeMismatch {
-                expected: n_tokens * rank,
-                actual: h_scratch.len().min(dh_scratch.len()),
-            });
-        }
+        let (Some(nn_pso), Some(nt_pso), Some(tn_pso)) = (
+            self.lora_gemm_nn_pso.as_deref(),
+            self.lora_gemm_nt_pso.as_deref(),
+            self.lora_gemm_tn_pso.as_deref(),
+        ) else {
+            return Err(MetalError::PipelineCreation(
+                "MPP LoRA backward pipelines require a device with Metal Performance Primitives support"
+                    .into(),
+            ));
+        };
+        let check = |actual: usize, expected: usize| -> Result<()> {
+            if actual < expected {
+                Err(MetalError::BufferSizeMismatch { expected, actual })
+            } else {
+                Ok(())
+            }
+        };
+        check(x.len(), n_tokens * d_in)?;
+        check(dy.len(), n_tokens * d_out)?;
+        check(a.len(), rank * d_in)?;
+        check(b.len(), d_out * rank)?;
+        check(h_scratch.len(), n_tokens * rank)?;
+        check(dh_scratch.len(), n_tokens * rank)?;
+        check(da_out.len(), rank * d_in)?;
+        check(db_out.len(), d_out * rank)?;
         // 1. H[N, R] = X[N, D_in] @ A[R, D_in]^T
         self.queue_lora_gemm(
-            &self.lora_gemm_nt_pso,
-            batch,
-            x,
-            a,
-            h_scratch,
-            n_tokens,
-            rank,
-            d_in,
-            1.0,
-            0.0,
+            nt_pso, batch, x, a, h_scratch, n_tokens, rank, d_in, 1.0, 0.0,
         )?;
         // 2. dH[N, R] = scale * dY[N, D_out] @ B[D_out, R]
         self.queue_lora_gemm(
-            &self.lora_gemm_nn_pso,
-            batch,
-            dy,
-            b,
-            dh_scratch,
-            n_tokens,
-            rank,
-            d_out,
-            scale,
-            0.0,
+            nn_pso, batch, dy, b, dh_scratch, n_tokens, rank, d_out, scale, 0.0,
         )?;
         // 3. dB[D_out, R] = scale * dY[N, D_out]^T @ H[N, R] + accum_beta * dB
         self.queue_lora_gemm(
-            &self.lora_gemm_tn_pso,
-            batch,
-            dy,
-            h_scratch,
-            db_out,
-            d_out,
-            rank,
-            n_tokens,
-            scale,
-            accum_beta,
+            tn_pso, batch, dy, h_scratch, db_out, d_out, rank, n_tokens, scale, accum_beta,
         )?;
         // 4. dA[R, D_in] = dH[N, R]^T @ X[N, D_in] + accum_beta * dA
         self.queue_lora_gemm(
-            &self.lora_gemm_tn_pso,
-            batch,
-            dh_scratch,
-            x,
-            da_out,
-            rank,
-            d_in,
-            n_tokens,
-            1.0,
-            accum_beta,
+            tn_pso, batch, dh_scratch, x, da_out, rank, d_in, n_tokens, 1.0, accum_beta,
         )?;
         Ok(())
     }
@@ -938,6 +930,7 @@ mod tests {
                 n_tokens, d_in, d_out, rank, scale, 0.0,
             )
             .unwrap();
+            assert_eq!(batch.dispatch_count(), 4);
             batch.execute().unwrap();
         }
         for (i, (&got, &want)) in da_buf.as_slice().iter().zip(&da_ref).enumerate() {

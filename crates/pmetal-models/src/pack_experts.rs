@@ -243,11 +243,8 @@ impl ExpertTensorLayout {
             );
         }
 
-        let data =
-            fs::read(&single).with_context(|| format!("Failed to read {}", single.display()))?;
-        let tensors = safetensors::SafeTensors::deserialize(&data)
-            .map_err(|e| anyhow::anyhow!("safetensors parse error: {e}"))?;
-        Self::detect_from_names(tensors.names())
+        let reader = ShardReader::open(&single)?;
+        Self::detect_from_names(reader.tensors.keys().map(String::as_str))
     }
 
     fn detect_from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<Self> {
@@ -435,22 +432,16 @@ pub fn pack_experts(model_dir: &Path, output_dir: &Path, bits: Option<u8>) -> Re
         moe_layers.clone(),
     );
 
-    eprintln!("Expert pack layout:");
-    eprintln!("  Model:           {}", layout.model_name);
-    eprintln!("  MoE layers:      {} / {}", moe_layers.len(), num_layers);
-    eprintln!("  Experts/layer:   {}", num_experts);
-    eprintln!("  Group size:      {}", group_size);
-    eprintln!(
-        "  Bits:            {}",
-        if bits == PackedBits::Four { 4 } else { 2 }
-    );
-    eprintln!(
-        "  Expert size:     {:.2} MB",
-        layout.expert_size as f64 / 1e6
-    );
-    eprintln!(
-        "  Total/layer:     {:.2} GB",
-        (layout.expert_size * num_experts) as f64 / 1e9
+    tracing::info!(
+        model = %layout.model_name,
+        moe_layers = moe_layers.len(),
+        num_layers,
+        num_experts,
+        group_size,
+        bits = if bits == PackedBits::Four { 4 } else { 2 },
+        expert_mb = layout.expert_size as f64 / 1e6,
+        layer_gb = (layout.expert_size * num_experts) as f64 / 1e9,
+        "Expert pack layout"
     );
 
     fs::create_dir_all(output_dir).context("Failed to create output directory")?;
@@ -484,8 +475,11 @@ pub fn pack_experts(model_dir: &Path, output_dir: &Path, bits: Option<u8>) -> Re
              repack from full-precision weights first"
         );
     }
-    eprintln!("  Pre-quantized:   {}", is_prequantized);
-    eprintln!("  Tensor layout:   {}", tensor_layout.describe());
+    tracing::info!(
+        prequantized = is_prequantized,
+        tensor_layout = tensor_layout.describe(),
+        "Detected expert source format"
+    );
 
     // ── 4. Shard byte cache keyed by shard filename ───────────────────────────
     //
@@ -550,11 +544,11 @@ pub fn pack_experts(model_dir: &Path, output_dir: &Path, bits: Option<u8>) -> Re
     let total = moe_layers.len();
 
     for (progress, &layer_idx) in moe_layers.iter().enumerate() {
-        eprint!(
-            "\r  Packing layer {}/{} (layer_idx={})...",
-            progress + 1,
+        tracing::info!(
+            progress = progress + 1,
             total,
-            layer_idx
+            layer_idx,
+            "Packing expert layer"
         );
 
         // Create and pre-allocate the layer file.
@@ -640,16 +634,13 @@ pub fn pack_experts(model_dir: &Path, output_dir: &Path, bits: Option<u8>) -> Re
             .with_context(|| format!("Flush failed for {}", layer_path.display()))?;
     }
 
-    eprintln!(
-        "\r  Packed {} layers.                                      ",
-        total
-    );
+    tracing::info!(total, "Packed all MoE layers");
 
     // ── 6. Save layout.json ───────────────────────────────────────────────────
     layout
         .save(output_dir)
         .context("Failed to save layout.json")?;
-    eprintln!("  Layout written → {}/layout.json", output_dir.display());
+    tracing::info!(path = %output_dir.join("layout.json").display(), "Wrote expert pack layout");
 
     // ── 7. Verification pass ──────────────────────────────────────────────────
     verify_output(&layout, output_dir)?;
@@ -968,20 +959,14 @@ fn detect_prequantized(shard_map: &HashMap<String, String>, model_dir: &Path) ->
         return Ok(found);
     }
 
-    // Single-file fallback: peek tensor names.
+    // Single-file fallback: peek tensor names from header only (no full-file read).
     let single = model_dir.join("model.safetensors");
     if single.exists() {
-        let data = fs::read(&single).context("Failed to read model.safetensors")?;
-        let tensors = safetensors::SafeTensors::deserialize(&data)
-            .map_err(|e| anyhow::anyhow!("safetensors parse error: {e}"))?;
-        let names = tensors.names();
-        let mut found = false;
-        for n in names {
-            if n.contains(".experts.") && n.ends_with(".scales") {
-                found = true;
-                break;
-            }
-        }
+        let reader = ShardReader::open(&single)?;
+        let found = reader
+            .tensors
+            .keys()
+            .any(|n| n.contains(".experts.") && n.ends_with(".scales"));
         return Ok(found);
     }
 
@@ -1000,7 +985,7 @@ fn detect_prequantized(shard_map: &HashMap<String, String>, model_dir: &Path) ->
 ///    are not all zero (guards against silent write failures).
 /// 3. `layout.json` roundtrips through JSON without data loss.
 fn verify_output(layout: &ExpertPackLayout, output_dir: &Path) -> Result<()> {
-    eprint!("  Verifying output...");
+    tracing::debug!(output_dir = %output_dir.display(), "Verifying packed experts");
 
     let expected_layer_bytes = (layout.expert_size * layout.num_experts) as u64;
 
@@ -1060,7 +1045,7 @@ fn verify_output(layout: &ExpertPackLayout, output_dir: &Path) -> Result<()> {
         }
     }
 
-    eprintln!(" OK");
+    tracing::debug!("Packed expert verification succeeded");
 
     // Roundtrip layout.json.
     let reloaded = ExpertPackLayout::load(output_dir).context("Failed to reload layout.json")?;

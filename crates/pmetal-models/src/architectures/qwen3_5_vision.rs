@@ -296,7 +296,15 @@ impl Qwen3_5MultimodalConfig {
     }
 }
 
-/// Whether a checkpoint directory is a Qwen3.5-family model with a vision
+/// Whether a `model_type` belongs to the Qwen 3.5 / 3.6 / 3.8 vision-language family.
+pub fn is_qwen3_5_vision_model_type(model_type: &str) -> bool {
+    matches!(
+        model_type,
+        "qwen3_5" | "qwen3_5_moe" | "qwen3_6" | "qwen3_6_moe" | "qwen4_exp"
+    )
+}
+
+/// Whether a checkpoint directory is a Qwen3.5/3.6/3.8-family model with a vision
 /// tower.
 pub fn has_vision_tower(dir: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(dir.join("config.json")) else {
@@ -305,7 +313,10 @@ pub fn has_vision_tower(dir: &Path) -> bool {
     let Ok(value) = json5::from_str::<serde_json::Value>(&text) else {
         return false;
     };
-    value.get("model_type").and_then(|v| v.as_str()) == Some("qwen3_5")
+    value
+        .get("model_type")
+        .and_then(|v| v.as_str())
+        .is_some_and(is_qwen3_5_vision_model_type)
         && Qwen3_5MultimodalConfig::from_config_value(&value).is_ok()
 }
 

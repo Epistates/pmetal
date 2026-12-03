@@ -279,7 +279,7 @@ impl AdamW8bit {
 
     /// Number of tensors the optimizer holds state for.
     pub fn num_params(&self) -> usize {
-        self.quantized.len() + self.small.state.len()
+        self.quantized.len() + self.small.state().len()
     }
 
     fn step_quantized(

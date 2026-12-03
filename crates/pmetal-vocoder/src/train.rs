@@ -390,9 +390,9 @@ impl GanTrainer {
         self.discriminator.mpd.save_state("mpd", &mut entries);
         self.discriminator.spectral.save_state("mrd", &mut entries);
         for (tag, optimizer) in [("optim_g", &self.opt_g), ("optim_d", &self.opt_d)] {
-            for (key, (m, v)) in &optimizer.state {
-                entries.push((format!("{tag}.m.{key}"), m.clone()));
-                entries.push((format!("{tag}.v.{key}"), v.clone()));
+            for (key, s) in optimizer.state() {
+                entries.push((format!("{tag}.m.{key}"), s.m.clone()));
+                entries.push((format!("{tag}.v.{key}"), s.v.clone()));
             }
             entries.push((format!("{tag}.step"), counter_array(optimizer.step_count())));
         }
