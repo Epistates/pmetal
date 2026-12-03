@@ -1,9 +1,4 @@
 //! Streaming shard reader for pretraining-scale data.
-// memmap2::Mmap::map is inherently unsafe (external file can be modified while
-// mapped). This is an accepted trade-off for mmap-based I/O; all other code in
-// this file is safe. The workspace `unsafe_code = "deny"` lint is overridden
-// here.
-#![allow(unsafe_code)]
 //!
 //! # Shard format
 //!
@@ -185,6 +180,7 @@ impl ShardCursor {
         }
     }
 
+    #[allow(unsafe_code)]
     fn ensure_mapped(&mut self) -> Result<(), StreamError> {
         if self.mmap.is_some() {
             return Ok(());

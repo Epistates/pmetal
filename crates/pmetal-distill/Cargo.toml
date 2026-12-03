@@ -15,7 +15,6 @@ categories = ["science", "algorithms"]
 
 [dependencies]
 pmetal-runtime = { workspace = true }
-safetensors = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde-saphyr = { workspace = true }
@@ -26,6 +25,7 @@ bitcode = { workspace = true }
 [dev-dependencies]
 # Fail every test at the runtime op that throws (pmetal-runtime `strict-errors`).
 pmetal-runtime = { workspace = true, features = ["strict-errors"] }
+safetensors = { workspace = true }
 tempfile = { workspace = true }
 serial_test = { workspace = true }
 

@@ -5,10 +5,11 @@
 //! - the librosa-compatible mel filterbank
 //! - the BigVGAN mel front end ([`MelFrontEnd`])
 //! - windowed-sinc sample-rate conversion ([`Resampler`])
-//! - the constant-Q transform ([`Cqt`])
+//! - the constant-Q transform (when the `train` feature is enabled)
 //! - RIFF/WAVE reading and writing ([`read_wav`], [`write_wav_pcm16`]), and
 //!   reading the other formats macOS decodes ([`read_audio`])
 
+#[cfg(feature = "train")]
 mod cqt;
 mod decode;
 mod mel;
@@ -17,6 +18,7 @@ mod resample;
 mod stft;
 mod wav;
 
+#[cfg(feature = "train")]
 pub use cqt::*;
 pub use decode::*;
 pub use mel::*;

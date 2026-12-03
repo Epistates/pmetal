@@ -973,18 +973,6 @@ pub mod module {
         FlattenedModuleParam, Module, ModuleParamMut, ModuleParamRef, ModuleParameters,
         ModuleParametersExt, NestedValue, Param,
     };
-
-    pub fn update_parameters<M: ModuleParameters>(
-        model: &mut M,
-        updates: impl Iterator<Item = (std::rc::Rc<str>, super::Array)>,
-    ) {
-        let mut pm = model.parameters_mut();
-        for (key, val) in updates {
-            if let Some(super::NestedValue::Value(arr)) = pm.get_mut(&key) {
-                **arr = val;
-            }
-        }
-    }
 }
 
 // ── extra free functions ──────────────────────────────────────────────────────
@@ -992,19 +980,4 @@ pub mod module {
 /// Stop-gradient passthrough — severs the autograd tape.
 pub fn stop_gradient(a: &Array) -> Result<Array, Exception> {
     Ok(a.stop_gradient())
-}
-
-// Re-export layers into nn for source compatibility with `use ... nn`
-pub mod nn_layers {
-    pub use super::layers::*;
-}
-
-// ── `array!` macro ────────────────────────────────────────────────────────────
-
-/// `array!` macro: create a scalar Array from a literal (f32 cast).
-#[macro_export]
-macro_rules! array {
-    ($val:expr) => {
-        $crate::compat::Array::from_f32($val as f32)
-    };
 }

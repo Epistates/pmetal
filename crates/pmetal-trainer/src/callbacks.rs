@@ -4,7 +4,6 @@
 //!
 //! - [`ProgressCallback`] - Progress bar for training visualization
 //! - [`LoggingCallback`] - Basic logging with tracing
-//! - [`CheckpointCallback`] - Checkpoint event logging
 //! - [`MetricsJsonCallback`] - JSONL metrics file (Wandb-compatible import)
 //! - [`TensorBoardCallback`] - TensorBoard event files
 //!
@@ -84,40 +83,6 @@ impl TrainingCallback for LoggingCallback {
             perplexity = metrics.perplexity,
             "Epoch complete"
         );
-    }
-}
-
-/// Checkpoint callback for saving training state.
-///
-/// **Note**: This callback provides logging only. Actual checkpoint saving
-/// is handled by `CheckpointManager` in the training loop. This callback
-/// can be used to add custom behavior around checkpoint events.
-pub struct CheckpointCallback {
-    save_every: usize,
-    output_dir: String,
-}
-
-impl CheckpointCallback {
-    /// Create a new checkpoint callback.
-    ///
-    /// This callback logs checkpoint events. Actual checkpoint persistence
-    /// is managed by the training loop's `CheckpointManager`.
-    pub fn new(save_every: usize, output_dir: &str) -> Self {
-        Self {
-            save_every: save_every.max(1),
-            output_dir: output_dir.to_string(),
-        }
-    }
-}
-
-impl TrainingCallback for CheckpointCallback {
-    fn on_step_end(&mut self, step: usize, _loss: f64) {
-        if step % self.save_every == 0 && step > 0 {
-            let path = format!("{}/checkpoint-{}", self.output_dir, step);
-            tracing::info!(path = path, "Checkpoint milestone reached");
-            // Note: Actual checkpoint saving is handled by CheckpointManager
-            // in the training loop. This callback is for logging/custom hooks.
-        }
     }
 }
 

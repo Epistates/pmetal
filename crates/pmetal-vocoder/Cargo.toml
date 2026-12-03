@@ -13,6 +13,11 @@ readme = "README.md"
 keywords = ["vocoder", "bigvgan", "text-to-speech", "audio", "apple-silicon"]
 categories = ["multimedia::audio", "science"]
 
+[features]
+default = []
+# Adversarial GAN training (MPD/MRD/MBD/CQT discriminators, CQT transform, GAN loss & trainer).
+train = []
+
 [dependencies]
 pmetal-runtime = { workspace = true }
 pmetal-hub = { workspace = true }

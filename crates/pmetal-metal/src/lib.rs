@@ -52,13 +52,11 @@ pub mod kernels;
 pub(crate) mod msl_layout;
 pub mod neon_convert;
 pub mod pipeline;
-pub mod view;
 
 pub use buffer::{AsMetalBuffer, BufferUsage, MetalBuffer};
 pub use context::MetalContext;
 pub use error::{MetalError, Result};
 pub use pipeline::{FunctionConstant, PipelineCache};
-pub use view::{MetalBufferView, MetalBufferViewF16, MetalBufferViewF32, metal_buffer_from_ptr};
 
 /// Prelude for convenient imports.
 pub mod prelude {

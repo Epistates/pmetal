@@ -36,11 +36,6 @@ tracing = { workspace = true }
 safetensors = { workspace = true }
 json5 = { workspace = true }
 
-# Metal dependencies (macOS only)
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2 = { workspace = true }
-objc2-metal = { workspace = true }
-
 [dev-dependencies]
 # PyTorch checkpoint builders for the loader's tests.
 pmetal-hub = { workspace = true, features = ["testing"] }

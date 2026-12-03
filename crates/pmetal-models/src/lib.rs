@@ -77,7 +77,6 @@ pub mod pooling;
 pub mod qwen3_next_mtp;
 pub mod resolve;
 pub mod rl_generation;
-pub mod shard;
 pub mod speculative;
 pub mod speculator;
 pub mod traits;

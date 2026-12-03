@@ -595,43 +595,6 @@ pub mod keys {
     pub const TOKENIZER_HF_JSON: &str = "tokenizer.huggingface.json";
 }
 
-/// Standard tensor names for transformer models.
-pub mod tensors {
-    /// Token embedding layer
-    pub const TOKEN_EMBD: &str = "token_embd.weight";
-    /// Position embedding layer
-    pub const POS_EMBD: &str = "pos_embd.weight";
-    /// Output normalization layer
-    pub const OUTPUT_NORM: &str = "output_norm.weight";
-    /// Output layer (LM head)
-    pub const OUTPUT: &str = "output.weight";
-
-    /// Format block tensor name.
-    pub fn block_tensor(block: usize, name: &str) -> String {
-        format!("blk.{}.{}", block, name)
-    }
-
-    // Block tensor suffixes
-    /// Attention normalization
-    pub const ATTN_NORM: &str = "attn_norm.weight";
-    /// Attention Q projection
-    pub const ATTN_Q: &str = "attn_q.weight";
-    /// Attention K projection
-    pub const ATTN_K: &str = "attn_k.weight";
-    /// Attention V projection
-    pub const ATTN_V: &str = "attn_v.weight";
-    /// Attention output projection
-    pub const ATTN_OUTPUT: &str = "attn_output.weight";
-    /// FFN normalization
-    pub const FFN_NORM: &str = "ffn_norm.weight";
-    /// FFN up projection
-    pub const FFN_UP: &str = "ffn_up.weight";
-    /// FFN gate projection
-    pub const FFN_GATE: &str = "ffn_gate.weight";
-    /// FFN down projection
-    pub const FFN_DOWN: &str = "ffn_down.weight";
-}
-
 /// File type enumeration for quantized models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]

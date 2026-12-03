@@ -32,7 +32,6 @@ minijinja-contrib = { workspace = true }
 # Llama 3 `strftime_now` shim with real strftime directives.
 jiff = { workspace = true }
 memmap2 = { workspace = true }
-rand = { workspace = true }
 rayon = { workspace = true }
 image = { workspace = true }
 base64 = { workspace = true }

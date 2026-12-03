@@ -165,12 +165,18 @@ impl EmbeddingDataset {
 
     /// Shuffle in-place using a deterministic seed.
     pub fn shuffle(&mut self, seed: u64) {
-        use rand::SeedableRng;
-        use rand::seq::SliceRandom;
-        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+        let order = crate::dataloader::shuffled_indices(self.len(), seed);
         match self {
-            Self::Pairs(p) => p.shuffle(&mut rng),
-            Self::Triplets(t) => t.shuffle(&mut rng),
+            Self::Pairs(p) => {
+                let orig = std::mem::take(p);
+                let mut slots: Vec<Option<_>> = orig.into_iter().map(Some).collect();
+                *p = order.into_iter().filter_map(|i| slots[i].take()).collect();
+            }
+            Self::Triplets(t) => {
+                let orig = std::mem::take(t);
+                let mut slots: Vec<Option<_>> = orig.into_iter().map(Some).collect();
+                *t = order.into_iter().filter_map(|i| slots[i].take()).collect();
+            }
         }
     }
 }

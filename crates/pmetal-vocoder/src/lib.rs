@@ -11,7 +11,7 @@
 //! - Transposed convolutions for upsampling (256x for 24 kHz)
 //! - Anti-aliased Multi-Periodicity (AMP) blocks with Snake activations
 //! - Multi-period, multi-resolution, multi-band and constant-Q discriminators
-//!   for adversarial training ([`discriminator`], [`loss`], [`train`])
+//!   for adversarial training (enabled via the `train` feature)
 //!
 //! Inference runs the activations as one fused GPU kernel after
 //! [`BigVGAN::prepare_for_inference`]; [`StreamingSynthesizer`] synthesises
@@ -41,11 +41,14 @@ pub mod audio;
 pub mod checkpoint;
 pub mod codec;
 pub mod config;
+#[cfg(feature = "train")]
 pub mod discriminator;
 pub mod error;
 pub mod generator;
+#[cfg(feature = "train")]
 pub mod loss;
 pub mod nn;
+#[cfg(feature = "train")]
 pub mod train;
 
 pub use config::*;
@@ -55,6 +58,6 @@ pub use generator::{BigVGAN, StreamingSynthesizer};
 /// Compiles the code blocks in `README.md` as doctests, so the crate's front
 /// page cannot drift away from its API. `cfg(doctest)` keeps the item out of
 /// the rendered docs and out of every normal build.
-#[cfg(doctest)]
+#[cfg(all(doctest, feature = "train"))]
 #[doc = include_str!("../README.md")]
 pub struct ReadmeDoctests;
