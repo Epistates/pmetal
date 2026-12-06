@@ -27,19 +27,60 @@
 //! truncation by default), so the ratios describe the samples.
 
 mod config;
+mod external_env;
 mod job;
 mod loss;
 mod prompts;
 mod rewards;
+mod subprocess;
 mod teacher;
 
 pub(crate) use teacher::TeacherTerm;
 
 pub use config::*;
+pub use external_env::{ExternalEnvConfig, ExternalRolloutEnvironment};
 pub use job::{GrpoJobOptions, GrpoJobResult, rewards_from_spec, run_grpo_job};
 pub use loss::{GrpoLoss, group_advantages, grpo_loss};
 pub use prompts::{GrpoPrompt, PromptColumns, load_prompts, load_prompts_with};
 pub use rewards::*;
+
+/// Reference model interface for GRPO KL penalties.
+///
+/// Concrete models that expose an LM head and hidden-state forward pass
+/// (`DynamicModel`, `AdaptedModel`, `DynamicLoraModel`) compute reference
+/// log-probabilities via CutCrossEntropy without materializing full
+/// `[B, S, V]` logits, while custom `Module<Array>` implementations fall back
+/// seamlessly through the default implementation.
+pub trait ReferenceLogpsModel:
+    ModuleParameters + Module<Array, Error = Exception, Output = Array>
+{
+    /// Compute next-token shifted per-token log-probabilities (`[B, S - 1]`)
+    /// without materializing `[B, S, V]` logits when supported, or `Ok(None)`
+    /// to fall back to `Module::forward`.
+    fn shifted_per_token_logps_cce(
+        &mut self,
+        _input_ids: &Array,
+        _labels: &Array,
+        _temperature: Option<f32>,
+    ) -> std::result::Result<Option<(Array, Array)>, Exception> {
+        Ok(None)
+    }
+}
+
+impl ReferenceLogpsModel for pmetal_models::DynamicModel {
+    fn shifted_per_token_logps_cce(
+        &mut self,
+        input_ids: &Array,
+        labels: &Array,
+        temperature: Option<f32>,
+    ) -> std::result::Result<Option<(Array, Array)>, Exception> {
+        let Some(head) = self.lm_head() else {
+            return Ok(None);
+        };
+        let hidden = self.forward_hidden(input_ids, None)?;
+        head.shifted_per_token_logps(&hidden, labels, temperature)
+    }
+}
 
 use pmetal_core::{ConfigValidator, TrainingConfig};
 use pmetal_lora::TrainableModel;
@@ -641,6 +682,25 @@ impl GrpoTrainer {
         )?)
     }
 
+    /// Compute per-token log probabilities directly from hidden states and
+    /// the LM head via CutCrossEntropy when possible, avoiding `[B, S, V]`
+    /// logit materialization.
+    fn compute_policy_logps_cce<M: TrainableModel>(
+        model: &mut M,
+        input_ids: &Array,
+        labels: &Array,
+        temperature: Option<f32>,
+    ) -> std::result::Result<Option<(Array, Array)>, Exception> {
+        let Some(head) = model.lm_head() else {
+            return Ok(None);
+        };
+        let Some(hidden_res) = model.forward_hidden(input_ids, None) else {
+            return Ok(None);
+        };
+        let hidden = hidden_res.map_err(|e| Exception::custom(e.to_string()))?;
+        head.shifted_per_token_logps(&hidden, labels, temperature)
+    }
+
     /// Compute advantages using group-relative normalization
     /// ([`group_advantages`], whitened as the config says).
     pub fn compute_advantages(&self, rewards: &[f64], num_prompts: usize) -> GrpoResult<Vec<f64>> {
@@ -755,7 +815,7 @@ impl GrpoTrainer {
     ) -> GrpoResult<GrpoIterationStats>
     where
         M: TrainableModel,
-        R: ModuleParameters + Module<Array, Error = Exception, Output = Array>,
+        R: ReferenceLogpsModel,
         O: Optimizer + pmetal_runtime::compat::optimizers::Updatable,
     {
         self.train_step_inner(policy_model, ref_model, groups, optimizer, set_lr, None)
@@ -774,7 +834,7 @@ impl GrpoTrainer {
     ) -> GrpoResult<GrpoIterationStats>
     where
         M: TrainableModel,
-        R: ModuleParameters + Module<Array, Error = Exception, Output = Array>,
+        R: ReferenceLogpsModel,
         O: Optimizer + pmetal_runtime::compat::optimizers::Updatable,
     {
         self.train_step_inner(
@@ -805,7 +865,7 @@ impl GrpoTrainer {
     ) -> GrpoResult<()>
     where
         M: TrainableModel,
-        R: ModuleParameters + Module<Array, Error = Exception, Output = Array>,
+        R: ReferenceLogpsModel,
         O: Optimizer + pmetal_runtime::compat::optimizers::Updatable,
         F: FnMut(&mut O, f32),
     {
@@ -832,7 +892,7 @@ impl GrpoTrainer {
     ) -> GrpoResult<GrpoIterationStats>
     where
         M: TrainableModel,
-        R: ModuleParameters + Module<Array, Error = Exception, Output = Array>,
+        R: ReferenceLogpsModel,
         O: Optimizer + pmetal_runtime::compat::optimizers::Updatable,
     {
         let start_time = Instant::now();
@@ -953,24 +1013,51 @@ impl GrpoTrainer {
         // model at zero extra VRAM cost.
         let ref_per_token_logps = match ref_model {
             Some(ref_m) if self.config.beta > 0.0 => {
-                let ref_logits = ref_m.forward(input_ids.clone())?;
-                let (ref_logps, _) =
-                    self.compute_per_token_logps(&ref_logits, &labels, temperature)?;
+                let ref_logps =
+                    match ref_m.shifted_per_token_logps_cce(&input_ids, &labels, temperature)? {
+                        Some((logps, _)) => logps,
+                        None => {
+                            let ref_logits = ref_m.forward(input_ids.clone())?;
+                            let (logps, _) =
+                                self.compute_per_token_logps(&ref_logits, &labels, temperature)?;
+                            logps
+                        }
+                    };
                 ref_logps.eval();
                 Some(ref_logps)
             }
             None if use_adapter_bypass_ref => {
                 policy_model.set_adapters_enabled(false);
-                let ref_logits_res = if let Some(ref pv) = pixel_values {
-                    policy_model.forward_with_images(&input_ids, None, Some(pv))
+                let ref_res = if pixel_values.is_none() {
+                    match Self::compute_policy_logps_cce(
+                        policy_model,
+                        &input_ids,
+                        &labels,
+                        temperature,
+                    ) {
+                        Ok(Some((ref_logps, _))) => Ok(ref_logps),
+                        Ok(None) => policy_model
+                            .forward(&input_ids, None)
+                            .map_err(|e| Exception::custom(e.to_string()))
+                            .and_then(|logits| {
+                                self.compute_per_token_logps(&logits, &labels, temperature)
+                                    .map(|(lp, _)| lp)
+                                    .map_err(|e| Exception::custom(e.to_string()))
+                            }),
+                        Err(e) => Err(e),
+                    }
                 } else {
-                    policy_model.forward(&input_ids, None)
+                    policy_model
+                        .forward_with_images(&input_ids, None, pixel_values.as_ref())
+                        .map_err(|e| Exception::custom(e.to_string()))
+                        .and_then(|logits| {
+                            self.compute_per_token_logps(&logits, &labels, temperature)
+                                .map(|(lp, _)| lp)
+                                .map_err(|e| Exception::custom(e.to_string()))
+                        })
                 };
                 policy_model.set_adapters_enabled(true);
-                let ref_logits =
-                    ref_logits_res.map_err(|e| GrpoError::Mlx(Exception::custom(e.to_string())))?;
-                let (ref_logps, _) =
-                    self.compute_per_token_logps(&ref_logits, &labels, temperature)?;
+                let ref_logps = ref_res.map_err(GrpoError::Mlx)?;
                 ref_logps.eval();
                 Some(ref_logps)
             }
@@ -1017,12 +1104,31 @@ impl GrpoTrainer {
                 |model: &mut M,
                  (input_ids, labels, adv_array, mask): (&Array, &Array, &Array, &Array)|
                  -> std::result::Result<Array, Exception> {
-                    let logits = model
-                        .forward_with_images(input_ids, None, pixel_values_ref)
-                        .map_err(|e| Exception::custom(e.to_string()))?;
-                    let (per_token_logps, _) = self
-                        .compute_per_token_logps(&logits, labels, temperature)
-                        .map_err(|e| Exception::custom(e.to_string()))?;
+                    let (per_token_logps, logits_for_teacher) = if pixel_values_ref.is_none()
+                        && teacher_logits_ref.is_none()
+                    {
+                        match Self::compute_policy_logps_cce(model, input_ids, labels, temperature)?
+                        {
+                            Some((logps, _)) => (logps, None),
+                            None => {
+                                let logits = model
+                                    .forward_with_images(input_ids, None, pixel_values_ref)
+                                    .map_err(|e| Exception::custom(e.to_string()))?;
+                                let (logps, _) = self
+                                    .compute_per_token_logps(&logits, labels, temperature)
+                                    .map_err(|e| Exception::custom(e.to_string()))?;
+                                (logps, Some(logits))
+                            }
+                        }
+                    } else {
+                        let logits = model
+                            .forward_with_images(input_ids, None, pixel_values_ref)
+                            .map_err(|e| Exception::custom(e.to_string()))?;
+                        let (logps, _) = self
+                            .compute_per_token_logps(&logits, labels, temperature)
+                            .map_err(|e| Exception::custom(e.to_string()))?;
+                        (logps, Some(logits))
+                    };
                     let detached = per_token_logps.stop_gradient();
                     let parts = self.compute_grpo_loss(
                         &per_token_logps,
@@ -1032,17 +1138,18 @@ impl GrpoTrainer {
                         mask,
                     );
                     // (1 − α) · RL + α · distillation, over the completion tokens.
-                    let (total, distill) = match (&blend, teacher_logits_ref) {
-                        (Some((alpha, term)), Some(teacher_logits)) => {
-                            let distill = term.distillation(teacher_logits, &logits, mask)?;
-                            let total = parts
-                                .total
-                                .multiply(&Array::from_f32(1.0 - alpha))
-                                .add(&distill.multiply(&Array::from_f32(*alpha)));
-                            (total, Some(distill))
-                        }
-                        _ => (parts.total.clone(), None),
-                    };
+                    let (total, distill) =
+                        match (&blend, teacher_logits_ref, logits_for_teacher.as_ref()) {
+                            (Some((alpha, term)), Some(teacher_logits), Some(logits)) => {
+                                let distill = term.distillation(teacher_logits, logits, mask)?;
+                                let total = parts
+                                    .total
+                                    .multiply(&Array::from_f32(1.0 - alpha))
+                                    .add(&distill.multiply(&Array::from_f32(*alpha)));
+                                (total, Some(distill))
+                            }
+                            _ => (parts.total.clone(), None),
+                        };
                     *stash.borrow_mut() = Some((parts, detached, distill));
                     Ok(total)
                 };
@@ -1271,7 +1378,7 @@ impl GrpoTrainer {
     ) -> GrpoResult<()>
     where
         M: TrainableModel,
-        R: ModuleParameters + Module<Array, Error = Exception, Output = Array>,
+        R: ReferenceLogpsModel,
         O: Optimizer + pmetal_runtime::compat::optimizers::Updatable,
         F: FnMut(&mut O, f32),
     {
@@ -1286,6 +1393,96 @@ impl GrpoTrainer {
             optimizer,
             set_optimizer_lr,
         )
+    }
+
+    /// Run an agentic multi-turn RLVR GRPO training loop against `env`.
+    ///
+    /// Samples [`CompletionGroup`]s with observation-token loss masks via
+    /// [`sample_multiturn_group`](Self::sample_multiturn_group) and runs the
+    /// same adaptive-LR, checkpointing, logging, and callback lifecycle as
+    /// [`run`](Self::run).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public API: the models, data, environment, turn limits and optimizer"
+    )]
+    pub fn run_multiturn<M, R, E, O, F>(
+        &mut self,
+        policy_model: &mut M,
+        mut ref_model: Option<&mut R>,
+        tokenizer: &pmetal_data::Tokenizer,
+        prompts: &[GrpoPrompt],
+        env: &mut E,
+        max_turns: usize,
+        max_tokens_per_turn: usize,
+        optimizer: &mut O,
+        mut set_optimizer_lr: F,
+    ) -> GrpoResult<()>
+    where
+        M: TrainableModel,
+        R: ReferenceLogpsModel,
+        E: crate::rollout::RolloutEnvironment,
+        O: Optimizer + pmetal_runtime::compat::optimizers::Updatable,
+        F: FnMut(&mut O, f32),
+    {
+        if prompts.is_empty() {
+            return Err(GrpoError::Config("no prompts to train on".into()));
+        }
+        let n_epochs = self.training_config.num_epochs;
+        let total_steps = self.plan_schedule(prompts.len());
+
+        for cb in &mut self.callbacks {
+            cb.on_train_start();
+        }
+
+        let mut flow = Flow::Continue;
+        let outcome = (|| -> GrpoResult<()> {
+            'epochs: for epoch in 0..n_epochs {
+                self.epoch = epoch;
+                info!("Epoch {}/{}", epoch + 1, n_epochs);
+
+                for prompt in prompts {
+                    let started = Instant::now();
+                    let group = self.sample_multiturn_group(
+                        policy_model,
+                        &prompt.input_ids,
+                        tokenizer,
+                        env,
+                        max_turns,
+                        max_tokens_per_turn,
+                    )?;
+                    flow = self.learn_group(
+                        group,
+                        started,
+                        policy_model,
+                        ref_model.as_deref_mut(),
+                        optimizer,
+                        &mut set_optimizer_lr,
+                        None,
+                        total_steps,
+                    )?;
+                    if flow != Flow::Continue {
+                        break 'epochs;
+                    }
+                    if self.reached_max_steps() {
+                        info!("Reached max_steps={} optimizer steps, stopping", self.step);
+                        return Ok(());
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        for cb in &mut self.callbacks {
+            cb.on_train_end();
+        }
+        outcome?;
+        match flow {
+            Flow::Cancelled => Err(GrpoError::Cancelled),
+            Flow::EarlyStop => Ok(()),
+            Flow::Continue => {
+                self.maybe_save_checkpoint(policy_model, self.last_loss.unwrap_or(0.0), true)
+            }
+        }
     }
 
     /// Run GRPO training with pipelined (asynchronous) reward scoring.
@@ -1323,7 +1520,7 @@ impl GrpoTrainer {
     ) -> GrpoResult<()>
     where
         M: TrainableModel,
-        R: ModuleParameters + Module<Array, Error = Exception, Output = Array>,
+        R: ReferenceLogpsModel,
         O: Optimizer + pmetal_runtime::compat::optimizers::Updatable,
         F: FnMut(&mut O, f32),
     {
@@ -1363,7 +1560,7 @@ impl GrpoTrainer {
     ) -> GrpoResult<()>
     where
         M: TrainableModel,
-        R: ModuleParameters + Module<Array, Error = Exception, Output = Array>,
+        R: ReferenceLogpsModel,
         O: Optimizer + pmetal_runtime::compat::optimizers::Updatable,
         F: FnMut(&mut O, f32),
     {
@@ -1511,8 +1708,8 @@ impl GrpoTrainer {
         }
     }
 
-    /// Learn from a scored batch: the optimizer steps, then the adaptive-LR
-    /// action, a checkpoint, the log line and the callbacks.
+    /// Learn from a scored batch: build a [`CompletionGroup`] and delegate to
+    /// [`learn_group`](Self::learn_group).
     #[expect(
         clippy::too_many_arguments,
         reason = "the batch, the models and the optimizer of one step"
@@ -1530,7 +1727,7 @@ impl GrpoTrainer {
     ) -> GrpoResult<Flow>
     where
         M: TrainableModel,
-        R: ModuleParameters + Module<Array, Error = Exception, Output = Array>,
+        R: ReferenceLogpsModel,
         O: Optimizer + pmetal_runtime::compat::optimizers::Updatable,
     {
         let mut group = CompletionGroup::new(batch.prompt_ids, self.config.num_generations);
@@ -1538,6 +1735,41 @@ impl GrpoTrainer {
             group.add_completion(ids, reward, by_length);
         }
         group.pixel_values = batch.pixel_values;
+        self.learn_group(
+            group,
+            batch.started,
+            policy_model,
+            ref_model,
+            optimizer,
+            set_optimizer_lr,
+            teacher,
+            total_steps,
+        )
+    }
+
+    /// Train one step from a [`CompletionGroup`] and run the adaptive-LR,
+    /// checkpointing, logging, and callback lifecycle shared by single-turn
+    /// and multi-turn GRPO loops.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the group, the models and the optimizer of one step"
+    )]
+    fn learn_group<M, R, O>(
+        &mut self,
+        mut group: CompletionGroup,
+        started: Instant,
+        policy_model: &mut M,
+        ref_model: Option<&mut R>,
+        optimizer: &mut O,
+        set_optimizer_lr: &mut impl FnMut(&mut O, f32),
+        teacher: Option<&mut TeacherTerm<'_>>,
+        total_steps: usize,
+    ) -> GrpoResult<Flow>
+    where
+        M: TrainableModel,
+        R: ReferenceLogpsModel,
+        O: Optimizer + pmetal_runtime::compat::optimizers::Updatable,
+    {
         if !self.prepare_group_for_loss(&mut group) {
             return Ok(Flow::Continue);
         }
@@ -1583,7 +1815,7 @@ impl GrpoTrainer {
 
         self.maybe_save_checkpoint(policy_model, stats.loss as f64, false)?;
 
-        let step_ms = batch.started.elapsed().as_secs_f64() * 1000.0;
+        let step_ms = started.elapsed().as_secs_f64() * 1000.0;
         let lr = self.get_learning_rate();
         if (self.learned - 1) % 10 == 0 {
             info!(
@@ -1623,7 +1855,7 @@ impl GrpoTrainer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use pmetal_runtime::compat::Array;
     use serial_test::serial;
@@ -2018,7 +2250,7 @@ mod tests {
     // 7. num_iterations on a model
     // ---------------------------------------------------------------------------
 
-    fn small_policy() -> pmetal_lora::AdaptedModel {
+    pub(super) fn small_policy() -> pmetal_lora::AdaptedModel {
         use pmetal_models::architectures::llama::LlamaConfig;
         let config = LlamaConfig {
             vocab_size: 64,
@@ -2412,5 +2644,247 @@ mod tests {
             before, after,
             "masked observation tokens must not update weights"
         );
+    }
+
+    #[test]
+    #[serial]
+    fn cce_grpo_logps_match_full_logits_and_train_adapter() {
+        let mut model = small_policy();
+        let input_ids = Array::from_slice(&[1i32, 2, 3, 4, 5, 2, 4, 6, 8, 9], &[2, 5]);
+        let labels = Array::from_slice(&[-100i32, -100, 3, 4, 5, -100, -100, 6, 8, -100], &[2, 5]);
+
+        let trainer = make_trainer(GrpoConfig {
+            temperature: 0.7,
+            ..GrpoConfig::default()
+        });
+        let logits = model.forward(&input_ids, None).unwrap();
+        let (want_lp, want_mask) = trainer
+            .compute_per_token_logps(&logits, &labels, Some(0.7))
+            .unwrap();
+        let (got_lp, got_mask) =
+            GrpoTrainer::compute_policy_logps_cce(&mut model, &input_ids, &labels, Some(0.7))
+                .unwrap()
+                .expect("small_policy exposes lm_head and forward_hidden");
+
+        want_lp.eval();
+        want_mask.eval();
+        got_lp.eval();
+        got_mask.eval();
+
+        let diff = want_lp.subtract(&got_lp).abs().max(None).item_f32();
+        let mask_diff = want_mask.subtract(&got_mask).abs().max(None).item_f32();
+        assert!(diff <= 1e-4, "CCE vs full logps max_diff={diff}");
+        assert!(mask_diff <= 1e-6, "CCE mask diff={mask_diff}");
+
+        // End-to-end GRPO update via CCE path updates adapter weights.
+        let mut opt_trainer = make_trainer(GrpoConfig {
+            num_generations: 2,
+            beta: 0.1,
+            temperature: 0.7,
+            ..GrpoConfig::default()
+        });
+        let mut optimizer = pmetal_runtime::compat::optimizers::AdamWBuilder::new(1e-2)
+            .weight_decay(0.0)
+            .build()
+            .unwrap();
+        let before: Vec<f32> = {
+            let flat =
+                pmetal_runtime::compat::module::ModuleParametersExt::flatten_trainable_params(
+                    &model,
+                );
+            flat.values()
+                .flat_map(|w| {
+                    w.eval();
+                    w.as_slice::<f32>().to_vec()
+                })
+                .collect()
+        };
+        let group = CompletionGroup {
+            prompt_ids: vec![1, 2],
+            completion_ids: vec![vec![3, 4, 5], vec![6, 7, 8]],
+            rewards: vec![1.0, 0.0],
+            stopped_by_length: vec![false, false],
+            completion_masks: None,
+            pixel_values: None,
+        };
+        let stats = opt_trainer
+            .train_step::<_, pmetal_models::DynamicModel, _>(
+                &mut model,
+                None,
+                &[group],
+                &mut optimizer,
+                &mut |_, _| {},
+            )
+            .unwrap();
+        assert!(stats.loss.is_finite());
+        let after: Vec<f32> = {
+            let flat =
+                pmetal_runtime::compat::module::ModuleParametersExt::flatten_trainable_params(
+                    &model,
+                );
+            flat.values()
+                .flat_map(|w| {
+                    w.eval();
+                    w.as_slice::<f32>().to_vec()
+                })
+                .collect()
+        };
+        assert_ne!(before, after, "CCE GRPO step must update adapter weights");
+    }
+
+    #[test]
+    #[serial]
+    fn run_multiturn_trains_policy_with_mock_environment() {
+        struct MockToolEnv {
+            traj_idx: usize,
+            turn_calls: usize,
+        }
+
+        impl crate::rollout::RolloutEnvironment for MockToolEnv {
+            fn reset(&mut self, trajectory_index: usize) -> std::result::Result<(), Exception> {
+                self.traj_idx = trajectory_index;
+                Ok(())
+            }
+
+            fn step(
+                &mut self,
+                turn: usize,
+                _assistant_tokens: &[u32],
+            ) -> std::result::Result<crate::rollout::EnvStep, Exception> {
+                self.turn_calls += 1;
+                if turn == 0 {
+                    Ok(crate::rollout::EnvStep::Continue {
+                        observation_tokens: vec![10, 11],
+                    })
+                } else {
+                    let reward = if self.traj_idx.is_multiple_of(2) {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    Ok(crate::rollout::EnvStep::Done { reward })
+                }
+            }
+        }
+
+        pmetal_runtime::compat::random::seed(19);
+        let mut model = small_policy();
+        let tokenizer = word_tokenizer();
+        let prompts = vec![GrpoPrompt::new(vec![1u32, 2, 3])];
+
+        let grpo_config = GrpoConfig {
+            num_generations: 2,
+            max_prompt_length: 8,
+            max_completion_length: 16,
+            beta: 0.05,
+            temperature: 0.7,
+            ..GrpoConfig::default()
+        };
+        let training_config = pmetal_core::TrainingConfig {
+            learning_rate: 1e-2,
+            num_epochs: 1,
+            warmup_steps: 0,
+            lr_scheduler: pmetal_core::LrSchedulerType::Constant,
+            weight_decay: 0.0,
+            ..Default::default()
+        };
+        let mut trainer = GrpoTrainer::new(grpo_config, training_config).unwrap();
+        let mut optimizer = crate::TrainOptimizer::from_config(&trainer.training_config);
+
+        let before: Vec<f32> = {
+            let flat =
+                pmetal_runtime::compat::module::ModuleParametersExt::flatten_trainable_params(
+                    &model,
+                );
+            flat.values()
+                .flat_map(|w| {
+                    w.eval();
+                    w.as_slice::<f32>().to_vec()
+                })
+                .collect()
+        };
+
+        let mut env = MockToolEnv {
+            traj_idx: 0,
+            turn_calls: 0,
+        };
+        trainer
+            .run_multiturn(
+                &mut model,
+                None::<&mut pmetal_models::DynamicModel>,
+                &tokenizer,
+                &prompts,
+                &mut env,
+                2,
+                2,
+                &mut optimizer,
+                |opt: &mut crate::TrainOptimizer, lr| opt.set_lr(lr),
+            )
+            .unwrap();
+
+        assert_eq!(trainer.step, 1);
+        assert_eq!(env.turn_calls, 4);
+
+        let after: Vec<f32> = {
+            let flat =
+                pmetal_runtime::compat::module::ModuleParametersExt::flatten_trainable_params(
+                    &model,
+                );
+            flat.values()
+                .flat_map(|w| {
+                    w.eval();
+                    w.as_slice::<f32>().to_vec()
+                })
+                .collect()
+        };
+        assert_ne!(before, after, "run_multiturn must update trainable weights");
+    }
+
+    #[test]
+    #[serial]
+    fn ref_model_uses_cce_logps_and_trains_policy() {
+        pmetal_runtime::compat::random::seed(41);
+        let mut policy = small_policy();
+        let ref_cfg = pmetal_models::architectures::llama::LlamaConfig {
+            vocab_size: 64,
+            hidden_size: 32,
+            intermediate_size: 64,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            num_key_value_heads: Some(2),
+            max_position_embeddings: 128,
+            ..Default::default()
+        };
+        let mut ref_model =
+            pmetal_models::DynamicModel::from_config(&serde_json::to_string(&ref_cfg).unwrap())
+                .unwrap();
+        let mut trainer = make_trainer(GrpoConfig {
+            num_generations: 2,
+            beta: 0.1,
+            temperature: 0.7,
+            ..GrpoConfig::default()
+        });
+        let mut optimizer = crate::TrainOptimizer::from_config(&trainer.training_config);
+
+        let group = CompletionGroup {
+            prompt_ids: vec![1, 2],
+            completion_ids: vec![vec![3, 4, 5], vec![6, 7, 8]],
+            rewards: vec![1.0, 0.0],
+            stopped_by_length: vec![false, false],
+            completion_masks: None,
+            pixel_values: None,
+        };
+        let stats = trainer
+            .train_step(
+                &mut policy,
+                Some(&mut ref_model),
+                &[group],
+                &mut optimizer,
+                &mut |_, _| {},
+            )
+            .unwrap();
+        assert!(stats.loss.is_finite());
+        assert!(stats.kl.is_finite());
+        assert_eq!(trainer.step, 1);
     }
 }

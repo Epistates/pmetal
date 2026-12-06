@@ -15,9 +15,9 @@ use pmetal_lora::{DynamicLoraModel, TrainableModel};
 use pmetal_models::DynamicModel;
 
 use super::{
-    AccuracyReward, CombinedReward, ExternalCommandReward, ExternalRewardConfig, GrpoConfig,
-    GrpoError, GrpoResult, GrpoTrainer, ImportanceSampling, JsonReward, PromptColumns, RegexReward,
-    RewardFunction,
+    AccuracyReward, CombinedReward, ExternalCommandReward, ExternalEnvConfig, ExternalRewardConfig,
+    ExternalRolloutEnvironment, GrpoConfig, GrpoError, GrpoResult, GrpoTrainer, ImportanceSampling,
+    JsonReward, PromptColumns, RegexReward, RewardFunction,
 };
 
 /// What a surface adds to a GRPO run.
@@ -142,6 +142,9 @@ pub async fn run_grpo_job(
         weight_decay,
         max_grad_norm,
         gradient_accumulation_steps,
+        reward_timeout,
+        env_cmd: ref env_command,
+        env_max_turns,
         ..
     } = spec;
     let optimizer: pmetal_core::OptimizerType =
@@ -325,11 +328,11 @@ pub async fn run_grpo_job(
 
     // A group of completions that all score alike has no advantage to learn
     // from, so a run with nothing to score by would train on nothing.
-    if rewards.is_empty() {
+    if rewards.is_empty() && env_command.is_none() {
         anyhow::bail!(
             "GRPO needs a reward: pass --reasoning-rewards, give the dataset an `answer` column \
              (every row) to reward correct answers, or configure --reward-cmd, --reward-regex, \
-             --reward-json or --reward-model"
+             --reward-json, --reward-model, or --env-cmd"
         );
     }
 
@@ -421,7 +424,28 @@ pub async fn run_grpo_job(
     // A run a stop request ended has trained part of the way; the policy is
     // saved below like a finished one.
     let train_start = std::time::Instant::now();
-    let outcome = if async_rewards {
+    let outcome = if let Some(cmd) = env_command {
+        let env_cfg = ExternalEnvConfig::from_command_line(cmd)?
+            .with_timeout(Duration::from_secs(reward_timeout));
+        let mut env = ExternalRolloutEnvironment::spawn(env_cfg, &tokenizer)?;
+        let max_turns = env_max_turns.max(1);
+        tracing::info!(
+            max_turns,
+            max_completion_length,
+            "Multi-turn GRPO external environment active"
+        );
+        trainer.run_multiturn(
+            &mut model,
+            ref_model.as_mut(),
+            &tokenizer,
+            &prompts,
+            &mut env,
+            max_turns,
+            max_completion_length,
+            &mut optimizer,
+            |opt, lr| opt.set_lr(lr),
+        )
+    } else if async_rewards {
         // Pipelined path: reward scoring runs in a background thread so the GPU
         // training step can overlap with the next sample's reward computation.
         tracing::info!("Async rewards enabled: reward scoring will pipeline with GPU training");

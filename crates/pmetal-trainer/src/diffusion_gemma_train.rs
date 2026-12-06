@@ -258,7 +258,7 @@ pub fn quantize_diffusion_gemma_base(
     let (bits, group) = match qlora.scheme {
         QLoraScheme::Int8 => (8, qlora.group_size),
         QLoraScheme::Nf4 => (4, qlora.group_size),
-        QLoraScheme::Fp4 => (4, 64),
+        QLoraScheme::Fp4 | QLoraScheme::Mxfp4 => (4, 64),
     };
     model
         .as_diffusion_gemma_mut()

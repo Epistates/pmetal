@@ -29,25 +29,13 @@
 //! standard input ends, which is the polite way the trainer tells it the run is
 //! over.
 
-use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use serde_json::{Map, Value};
 
+use super::super::subprocess::{JsonSubprocess, quote};
 use super::{GrpoError, GrpoResult, RewardBatch, RewardFunction};
-
-/// Lines of the command's standard error kept for an error message.
-const STDERR_TAIL_LINES: usize = 20;
-/// Characters of a bad answer quoted in an error message.
-const QUOTE_CHARS: usize = 200;
-/// The keys the request itself uses; a dataset column of the same name is not sent.
-const RESERVED_KEYS: [&str; 2] = ["prompts", "completions"];
 
 /// How to run an external reward.
 #[derive(Debug, Clone)]
@@ -103,21 +91,10 @@ impl ExternalRewardConfig {
 pub struct ExternalCommandReward {
     name: String,
     timeout: Duration,
-    process: Mutex<Process>,
+    process: Mutex<JsonSubprocess>,
 }
 
-/// The running command and the threads that carry its pipes.
-struct Process {
-    child: Child,
-    /// Lines for the command's stdin; `None` once it has been closed.
-    requests: Option<mpsc::Sender<Vec<u8>>>,
-    /// Lines from its stdout; disconnected when it closes the pipe.
-    responses: mpsc::Receiver<String>,
-    stderr: Arc<Mutex<VecDeque<String>>>,
-    shutdown_grace: Duration,
-    /// Why the command can no longer be used, once it has failed.
-    failed: Option<String>,
-}
+const RESERVED_KEYS: [&str; 2] = ["prompts", "completions"];
 
 impl ExternalCommandReward {
     /// Start the command. It runs as the leader of a process group of its own
@@ -128,82 +105,11 @@ impl ExternalCommandReward {
     ///
     /// [`GrpoError::Config`] if the command is empty or cannot be started.
     pub fn spawn(config: ExternalRewardConfig) -> GrpoResult<Self> {
-        let Some((program, args)) = config.command.split_first() else {
-            return Err(GrpoError::Config("the reward command is empty".into()));
-        };
-        let name = std::path::Path::new(program)
-            .file_name()
-            .map_or_else(|| program.clone(), |n| n.to_string_lossy().into_owned());
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .map_err(|e| {
-                GrpoError::Config(format!("cannot start the reward command `{program}`: {e}"))
-            })?;
-        let (Some(stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
-            return Err(GrpoError::Config(format!(
-                "the reward command `{program}` has no standard streams"
-            )));
-        };
-
-        // The pipes are carried by threads so that a command that neither
-        // reads nor writes cannot block the trainer past the timeout.
-        let (request_tx, request_rx) = mpsc::channel::<Vec<u8>>();
-        thread::Builder::new()
-            .name(format!("reward-{name}-stdin"))
-            .spawn(move || {
-                let mut stdin = stdin;
-                while let Ok(line) = request_rx.recv() {
-                    if stdin.write_all(&line).and_then(|()| stdin.flush()).is_err() {
-                        break; // The command is gone; the reader reports it.
-                    }
-                }
-            })?;
-        let (response_tx, response_rx) = mpsc::channel::<String>();
-        thread::Builder::new()
-            .name(format!("reward-{name}-stdout"))
-            .spawn(move || {
-                for line in BufReader::new(stdout).lines() {
-                    let Ok(line) = line else { break };
-                    if response_tx.send(line).is_err() {
-                        break;
-                    }
-                }
-            })?;
-        let tail = Arc::new(Mutex::new(VecDeque::new()));
-        let logged = Arc::clone(&tail);
-        let log_name = name.clone();
-        thread::Builder::new()
-            .name(format!("reward-{name}-stderr"))
-            .spawn(move || {
-                for line in BufReader::new(stderr).lines() {
-                    let Ok(line) = line else { break };
-                    eprintln!("[reward {log_name}] {line}");
-                    let mut tail = logged.lock().unwrap_or_else(PoisonError::into_inner);
-                    if tail.len() == STDERR_TAIL_LINES {
-                        tail.pop_front();
-                    }
-                    tail.push_back(line);
-                }
-            })?;
-
+        let process = JsonSubprocess::spawn("reward", &config.command, config.shutdown_grace)?;
         Ok(Self {
-            name,
+            name: process.name.clone(),
             timeout: config.timeout,
-            process: Mutex::new(Process {
-                child,
-                requests: Some(request_tx),
-                responses: response_rx,
-                stderr: tail,
-                shutdown_grace: config.shutdown_grace,
-                failed: None,
-            }),
+            process: Mutex::new(process),
         })
     }
 
@@ -234,69 +140,6 @@ impl ExternalCommandReward {
         line.push(b'\n');
         Ok(line)
     }
-
-    fn fail(&self, process: &mut Process, why: String) -> GrpoError {
-        let tail = process.stderr_tail();
-        let message = if tail.is_empty() {
-            why
-        } else {
-            format!("{why}; its last output on stderr:\n{tail}")
-        };
-        process.kill();
-        process.failed = Some(message.clone());
-        GrpoError::Reward(message)
-    }
-}
-
-impl Process {
-    fn stderr_tail(&self) -> String {
-        // A moment for the reader thread to take what the command wrote last.
-        thread::sleep(Duration::from_millis(50));
-        let tail = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
-        tail.iter().cloned().collect::<Vec<_>>().join("\n")
-    }
-
-    /// End the command and everything it started.
-    fn kill(&mut self) {
-        self.requests = None;
-        pmetal_supervisor::kill_group(self.child.id());
-        let _ = self.child.wait();
-    }
-
-    /// How the command ended, once it has (it closed its output): its exit
-    /// status, or a note that it is still running.
-    fn exit_status(&mut self) -> String {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(status)) => return format!("exited with {status}"),
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-                _ => return "closed its output".into(),
-            }
-        }
-    }
-}
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        // End of input is the polite stop; the group is killed after the
-        // grace, and always, so a helper the command started cannot outlive it.
-        self.requests = None;
-        let deadline = Instant::now() + self.shutdown_grace;
-        while Instant::now() < deadline && matches!(self.child.try_wait(), Ok(None)) {
-            thread::sleep(Duration::from_millis(10));
-        }
-        pmetal_supervisor::kill_group(self.child.id());
-        let _ = self.child.wait();
-    }
-}
-
-fn quote(text: &str) -> String {
-    let mut quoted: String = text.chars().take(QUOTE_CHARS).collect();
-    if text.chars().count() > QUOTE_CHARS {
-        quoted.push_str("...");
-    }
-    quoted
 }
 
 /// The rewards in a command's answer line.
@@ -375,38 +218,10 @@ impl RewardFunction for ExternalCommandReward {
         batch.validate()?;
         let line = Self::request_line(batch)?;
         let mut process = self.process.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(failed) = &process.failed {
-            return Err(GrpoError::Reward(failed.clone()));
-        }
-        let sent = process
-            .requests
-            .as_ref()
-            .is_some_and(|requests| requests.send(line).is_ok());
-        if !sent {
-            let status = process.exit_status();
-            return Err(self.fail(
-                &mut process,
-                format!("the reward command `{}` {status}", self.name),
-            ));
-        }
-        match process.responses.recv_timeout(self.timeout) {
-            Ok(line) => parse_answer(&self.name, &line, batch.completions.len()),
-            Err(RecvTimeoutError::Timeout) => {
-                let why = format!(
-                    "the reward command `{}` did not answer within {:?} (killed)",
-                    self.name, self.timeout
-                );
-                Err(self.fail(&mut process, why))
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                let status = process.exit_status();
-                let why = format!(
-                    "the reward command `{}` {status} before it answered",
-                    self.name
-                );
-                Err(self.fail(&mut process, why))
-            }
-        }
+        let response = process
+            .exchange(line, self.timeout, "reward")
+            .map_err(GrpoError::Reward)?;
+        parse_answer(&self.name, &response, batch.completions.len())
     }
 
     fn name(&self) -> &str {
@@ -419,6 +234,10 @@ mod tests {
     use super::*;
     use crate::grpo::{CombinedReward, DatasetRow};
     use serde_json::json;
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Instant;
 
     const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_reward.py");
 

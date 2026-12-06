@@ -405,6 +405,7 @@ fn test_qlora_loss_decreases_for_every_scheme() {
     for scheme in [
         pmetal_lora::QLoraScheme::Nf4,
         pmetal_lora::QLoraScheme::Fp4,
+        pmetal_lora::QLoraScheme::Mxfp4,
         pmetal_lora::QLoraScheme::Int8,
     ] {
         let (mut model, _) = small_qlora_model(scheme);

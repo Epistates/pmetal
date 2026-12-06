@@ -64,6 +64,7 @@ pub enum QuantizationScheme {
     None,
     Nf4,
     Fp4,
+    Mxfp4,
     Int8,
 }
 
@@ -216,9 +217,10 @@ impl std::str::FromStr for QuantizationScheme {
             "none" => Ok(Self::None),
             "nf4" => Ok(Self::Nf4),
             "fp4" => Ok(Self::Fp4),
+            "mxfp4" => Ok(Self::Mxfp4),
             "int8" => Ok(Self::Int8),
             other => Err(format!(
-                "unknown quantization '{other}'; valid: none, nf4, fp4, int8"
+                "unknown quantization '{other}'; valid: none, nf4, fp4, mxfp4, int8"
             )),
         }
     }
@@ -1294,6 +1296,7 @@ fn qlora_config(config: &TrainingJobConfig) -> Option<QLoraConfig> {
         QuantizationScheme::None => return None,
         QuantizationScheme::Nf4 => QLoraScheme::Nf4,
         QuantizationScheme::Fp4 => QLoraScheme::Fp4,
+        QuantizationScheme::Mxfp4 => QLoraScheme::Mxfp4,
         QuantizationScheme::Int8 => QLoraScheme::Int8,
     };
     Some(QLoraConfig {
@@ -1422,6 +1425,14 @@ fn run_lora_path(
             if qlora.scheme == QLoraScheme::Fp4 && qlora.group_size != 64 {
                 tracing::warn!(
                     "--quant-block-size {} is ignored for fp4: NVFP4's block is 16",
+                    qlora.group_size
+                );
+            } else if qlora.scheme == QLoraScheme::Mxfp4
+                && qlora.group_size != 64
+                && qlora.group_size != 32
+            {
+                tracing::warn!(
+                    "--quant-block-size {} is ignored for mxfp4: MXFP4's block is 32",
                     qlora.group_size
                 );
             }

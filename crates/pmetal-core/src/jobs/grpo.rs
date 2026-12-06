@@ -507,6 +507,27 @@ pub struct GrpoSpec {
     )]
     #[serde(default = "default_grad_accum")]
     pub gradient_accumulation_steps: usize,
+
+    #[job(
+        label = "Environment Command",
+        group = "Environment",
+        argv = "--env-cmd",
+        help = "External multi-turn rollout environment command (newline-delimited JSON reset/step protocol over stdin/stdout)"
+    )]
+    #[serde(default)]
+    pub env_cmd: Option<String>,
+
+    #[job(
+        label = "Environment Max Turns",
+        group = "Environment",
+        argv = "--env-max-turns",
+        min = 1,
+        max = 64,
+        default_int = 4,
+        help = "Maximum turns per trajectory when --env-cmd is set"
+    )]
+    #[serde(default = "default_env_max_turns")]
+    pub env_max_turns: usize,
 }
 
 impl Default for GrpoSpec {
@@ -561,6 +582,8 @@ impl Default for GrpoSpec {
             weight_decay: default_weight_decay(),
             max_grad_norm: default_max_grad_norm(),
             gradient_accumulation_steps: default_grad_accum(),
+            env_cmd: None,
+            env_max_turns: default_env_max_turns(),
         }
     }
 }
@@ -573,6 +596,13 @@ impl GrpoSpec {
         }
         if self.reward_cmd.iter().any(|cmd| cmd.trim().is_empty()) {
             errs.push(FieldError::new("reward_cmd", "a command is empty"));
+        }
+        if self
+            .env_cmd
+            .as_deref()
+            .is_some_and(|cmd| cmd.trim().is_empty())
+        {
+            errs.push(FieldError::new("env_cmd", "a command is empty"));
         }
         if errs.is_empty() { Ok(()) } else { Err(errs) }
     }
@@ -669,6 +699,9 @@ fn default_max_grad_norm() -> f64 {
 }
 fn default_grad_accum() -> usize {
     1
+}
+fn default_env_max_turns() -> usize {
+    4
 }
 
 #[cfg(test)]

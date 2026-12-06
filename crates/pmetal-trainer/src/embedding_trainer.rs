@@ -268,8 +268,13 @@ pub fn encode_text(tokenizer: &Tokenizer, text: &str, max_len: usize) -> Embeddi
     let fail = |e: pmetal_core::PMetalError| {
         EmbeddingTrainerError::Tokenizer(format!("Failed to tokenize {text:?}: {e}"))
     };
-    let plain = tokenizer.encode(text).map_err(fail)?;
     let framed = tokenizer.encode_with_special_tokens(text).map_err(fail)?;
+    if framed.len() <= max_len {
+        return Ok(framed.into_iter().map(|id| id as i32).collect());
+    }
+    // Truncation path: encode without special tokens so prefix/suffix framing
+    // stays intact around the truncated body.
+    let plain = tokenizer.encode(text).map_err(fail)?;
     // The post-processor adds a fixed prefix and suffix around the text's own
     // tokens; find where those sit.
     let start = if plain.is_empty() {
