@@ -67,7 +67,7 @@ pmetal-lib = { package = "pmetal", path = "crates/pmetal", version = "0.8.0", de
 # repeat these strings verbatim.
 
 # Async runtime
-tokio = { version = "1.54", features = ["full"] }
+tokio = "1.54"
 tokio-util = "0.7"
 futures = "0.3.34"
 async-trait = "0.1"
@@ -84,8 +84,8 @@ llguidance = "1.9"
 tower = { version = "0.5", features = ["util"] }
 
 # MCP server (pmetal-mcp)
-turbomcp = "3.7.1"
-turbomcp-types = "3.7.1"
+turbomcp = "3.7.2"
+turbomcp-types = "3.7.2"
 schemars = { version = "1.2", features = ["derive"] }
 
 # Peer discovery and networking (pmetal-distributed)
@@ -159,9 +159,9 @@ bitcode = { version = "0.6", features = ["serde"] }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSData", "NSError", "NSProcessInfo", "NSString"] }
 objc2-metal = { version = "0.3", features = [
-    "MTLDevice", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder",
+    "MTLAllocation", "MTLDevice", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder",
     "MTLComputeCommandEncoder", "MTLComputePipeline", "MTLLibrary",
-    "MTLBuffer", "MTLResource", "MTLBlitCommandEncoder",
+    "MTLBuffer", "MTLResidencySet", "MTLResource", "MTLBlitCommandEncoder",
 ] }
 # Decoding compressed audio (FLAC, MP3, AAC/ALAC) with macOS's AudioToolbox (pmetal-vocoder)
 objc2-audio-toolbox = { version = "0.3", default-features = false, features = [
@@ -201,10 +201,10 @@ uuid = "1.29"
 # Splits a user's command line into arguments without a shell (pmetal-trainer rewards)
 shlex = "2.0"
 # JSON Schema validation (pmetal-trainer's schema reward); no HTTP: a schema never fetches
-jsonschema = { version = "0.63", default-features = false }
+jsonschema = { version = "0.64", default-features = false }
 # Japanese and Korean word splitting for the forced aligner (pmetal-speech's
 # `japanese-word-timings` and `korean-word-timings`, which embed a dictionary)
-lindera = { version = "7.1", default-features = false }
+lindera = { version = "7.3", default-features = false }
 
 # Proc-macro authoring (pmetal-core-derive)
 proc-macro2 = "1.0"
@@ -212,7 +212,7 @@ quote = "1.0"
 syn = "3.0"
 
 # Native build helpers
-cc = "1.12"
+cc = "1.13"
 cmake = "0.1"
 
 # Python bindings
@@ -222,7 +222,6 @@ pyo3-build-config = "0.30"
 # Testing
 criterion = "0.8"
 tempfile = "3"
-proptest = "1.12"
 serial_test = "4.0"
 trybuild = "1.0"
 

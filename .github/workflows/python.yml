@@ -94,7 +94,7 @@ jobs:
           key: ${{ steps.mlx.outputs.key }}
           restore-keys: ${{ steps.mlx.outputs.prefix }}
 
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: just
 
@@ -107,7 +107,7 @@ jobs:
         run: env -u PIP_UPLOADED_PRIOR_TO python -m pip install --upgrade "pip>=26.1"
 
       - name: Install maturin
-        run: pip install "maturin>=1.15,<2.0"
+        run: pip install "maturin>=1.16,<2.0"
 
       # MLX linked statically, the `pmetal` command line and the metallib built
       # with that MLX inside the package, and the unwinding `wheel` profile
@@ -219,7 +219,7 @@ jobs:
           key: ${{ steps.mlx.outputs.key }}
           restore-keys: ${{ steps.mlx.outputs.prefix }}
 
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: just
 
@@ -232,7 +232,7 @@ jobs:
         run: env -u PIP_UPLOADED_PRIOR_TO python -m pip install --upgrade "pip>=26.1"
 
       - name: Install maturin
-        run: pip install "maturin>=1.15,<2.0"
+        run: pip install "maturin>=1.16,<2.0"
 
       - name: Build the wheel
         run: just build-wheel python

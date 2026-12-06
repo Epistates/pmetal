@@ -175,7 +175,7 @@ _python-stub mode:
     set -euo pipefail
     venv=$PWD/target/py-stub-venv
     [ -x $venv/bin/python ] || uv venv -q -p 3.12 $venv
-    [ -x $venv/bin/maturin ] || uv pip install -q -p $venv/bin/python "maturin>=1.15,<2.0"
+    [ -x $venv/bin/maturin ] || uv pip install -q -p $venv/bin/python "maturin>=1.16,<2.0"
     cd crates/pmetal-py
     VIRTUAL_ENV=$venv $venv/bin/maturin develop -q --profile dev
     $venv/bin/python stub.py {{mode}}
@@ -341,7 +341,7 @@ doc:
 
 # Show dependency tree
 deps:
-    cargo tree --workspace-only
+    cargo tree --workspace
 
 # License, advisory, ban and source policy from deny.toml (CI: deny job).
 # The GUI is a separate workspace, so it gets its own run against the same file.

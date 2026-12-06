@@ -32,8 +32,7 @@ objc2-core-audio-types = { workspace = true }
 [dev-dependencies]
 # Fail every test at the runtime op that throws (pmetal-runtime `strict-errors`).
 pmetal-runtime = { workspace = true, features = ["strict-errors"] }
-criterion = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
 tempfile = { workspace = true }
 
 [lints]

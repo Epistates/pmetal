@@ -25,7 +25,7 @@ pmetal-data = { workspace = true }
 pmetal-trainer = { workspace = true }
 pmetal-supervisor = { workspace = true }
 anyhow = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

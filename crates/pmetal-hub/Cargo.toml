@@ -20,7 +20,7 @@ hf-hub = { workspace = true }
 futures = { workspace = true }
 memmap2 = { workspace = true }
 sha2 = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt", "time"] }
 tracing = { workspace = true }
 dirs = { workspace = true }
 walkdir = { workspace = true }
@@ -39,6 +39,7 @@ testing = []
 # No version, so publishing drops it instead of resolving the crate against
 # itself on the registry.
 pmetal-hub = { path = ".", features = ["testing"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util"] }
 base64 = { workspace = true }
 safetensors = { workspace = true }
 tempfile = { workspace = true }

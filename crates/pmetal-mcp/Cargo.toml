@@ -32,7 +32,7 @@ turbomcp-types = { workspace = true }
 schemars = { workspace = true }
 
 # Async runtime
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "signal", "sync", "time"] }
 
 # Serialization
 serde = { workspace = true }
@@ -49,6 +49,7 @@ uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 # The cancellation token a transport hands a request, to cancel one in a test
+tokio = { workspace = true, features = ["net", "io-util"] }
 tokio-util = { workspace = true }
 # Scratch directories that clean up after themselves
 tempfile = { workspace = true }

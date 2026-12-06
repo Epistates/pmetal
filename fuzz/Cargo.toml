@@ -16,9 +16,6 @@ libfuzzer-sys = "0.4"
 pmetal-gguf = { path = "../crates/pmetal-gguf" }
 pmetal-hub = { path = "../crates/pmetal-hub" }
 
-[target.'cfg(fuzzing)'.dependencies]
-arbitrary = { version = "1.5", features = ["derive"] }
-
 [[bin]]
 name = "gguf_reader"
 path = "fuzz_targets/gguf_reader.rs"
