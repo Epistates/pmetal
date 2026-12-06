@@ -141,6 +141,8 @@ struct Snapshot {
     batching_max_slots: usize,
     prefix_entries: usize,
     prefix_bytes: usize,
+    prefix_disk_entries: usize,
+    prefix_disk_bytes: usize,
     prefix_hits: u64,
     prefix_misses: u64,
     memory_active: usize,
@@ -157,6 +159,8 @@ impl Snapshot {
         let batching_max_slots = engine.map_or(0, InferenceEngine::continuous_batching_capacity);
         let (prefix_entries, prefix_bytes, prefix_hits, prefix_misses, _) =
             engine.map_or((0, 0, 0, 0, 0.0), InferenceEngine::prefix_cache_stats);
+        let (prefix_disk_entries, prefix_disk_bytes) =
+            engine.map_or((0, 0), InferenceEngine::prefix_cache_disk_stats);
         Self {
             running: permits_in_use,
             queued: engine.map_or(0, InferenceEngine::queue_depth),
@@ -166,6 +170,8 @@ impl Snapshot {
             batching_max_slots,
             prefix_entries,
             prefix_bytes,
+            prefix_disk_entries,
+            prefix_disk_bytes,
             prefix_hits,
             prefix_misses,
             memory_active: pmetal_runtime::inline_array::get_active_memory(),
@@ -196,6 +202,8 @@ pub struct Telemetry {
     batching_max_slots: Gauge,
     prefix_entries: Gauge,
     prefix_bytes: Gauge,
+    prefix_disk_entries: Gauge,
+    prefix_disk_bytes: Gauge,
     prefix_hits: Counter,
     prefix_misses: Counter,
     memory_active: Gauge,
@@ -223,7 +231,8 @@ impl Telemetry {
         let gauge = Gauge::default;
         let (running, queued, capacity) = (gauge(), gauge(), gauge());
         let (batching_slots, batching_queued, batching_max_slots) = (gauge(), gauge(), gauge());
-        let (prefix_entries, prefix_bytes) = (gauge(), gauge());
+        let (prefix_entries, prefix_bytes, prefix_disk_entries, prefix_disk_bytes) =
+            (gauge(), gauge(), gauge(), gauge());
         let (prefix_hits, prefix_misses) = (Counter::default(), Counter::default());
         let (memory_active, memory_peak, memory_cache) = (gauge(), gauge(), gauge());
 
@@ -318,6 +327,16 @@ impl Telemetry {
             prefix_bytes.clone(),
         );
         registry.register(
+            "pmetal_prefix_cache_disk_entries",
+            "Prompt prefixes held in the SSD prefix cache tier",
+            prefix_disk_entries.clone(),
+        );
+        registry.register(
+            "pmetal_prefix_cache_disk_bytes",
+            "Bytes the SSD prefix cache tier holds",
+            prefix_disk_bytes.clone(),
+        );
+        registry.register(
             "pmetal_prefix_cache_hits",
             "Prompts that found a cached prefix",
             prefix_hits.clone(),
@@ -386,6 +405,8 @@ impl Telemetry {
             batching_max_slots,
             prefix_entries,
             prefix_bytes,
+            prefix_disk_entries,
+            prefix_disk_bytes,
             prefix_hits,
             prefix_misses,
             memory_active,
@@ -469,6 +490,8 @@ impl Telemetry {
         gauge(&self.batching_max_slots, s.batching_max_slots);
         gauge(&self.prefix_entries, s.prefix_entries);
         gauge(&self.prefix_bytes, s.prefix_bytes);
+        gauge(&self.prefix_disk_entries, s.prefix_disk_entries);
+        gauge(&self.prefix_disk_bytes, s.prefix_disk_bytes);
         gauge(&self.memory_active, s.memory_active);
         gauge(&self.memory_peak, s.memory_peak);
         gauge(&self.memory_cache, s.memory_cache);

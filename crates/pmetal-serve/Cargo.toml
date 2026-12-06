@@ -14,25 +14,27 @@ keywords = ["llm", "inference", "openai", "server", "apple-silicon"]
 categories = ["web-programming::http-server", "science"]
 
 [features]
-default = ["distributed"]
+default = ["distributed", "speech"]
 # Cluster RDMA probing, placement previews, version-mismatch diagnostics, and
 # disaggregated prefill/decode KV streaming.
 distributed = ["dep:pmetal-distributed"]
+# Audio endpoints (`/v1/audio/speech`, `/v1/audio/transcriptions`) via Qwen3-TTS/ASR.
+speech = ["dep:pmetal-speech", "dep:pmetal-vocoder"]
 # Word timings for Japanese and Korean (pmetal-speech's features of the same
 # names, which embed a dictionary each).
-japanese-word-timings = ["pmetal-speech/japanese-word-timings"]
-korean-word-timings = ["pmetal-speech/korean-word-timings"]
+japanese-word-timings = ["speech", "pmetal-speech/japanese-word-timings"]
+korean-word-timings = ["speech", "pmetal-speech/korean-word-timings"]
 
 [dependencies]
 pmetal-models = { workspace = true }
 pmetal-data = { workspace = true }
 pmetal-cache = { workspace = true }
 pmetal-runtime = { workspace = true }
-pmetal-speech = { workspace = true }
-pmetal-vocoder = { workspace = true }
+pmetal-speech = { workspace = true, optional = true }
+pmetal-vocoder = { workspace = true, optional = true }
 pmetal-distributed = { workspace = true, optional = true }
 tokenizers = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "signal", "sync", "time", "macros"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_path_to_error = { workspace = true }
@@ -53,6 +55,7 @@ sha2 = { workspace = true }
 [dev-dependencies]
 # Fail every test at the bridge op that throws (pmetal-runtime `strict-errors`).
 pmetal-runtime = { workspace = true, features = ["strict-errors"] }
+tokio = { workspace = true, features = ["io-util"] }
 criterion = { workspace = true }
 tempfile = { workspace = true }
 tower = { workspace = true }

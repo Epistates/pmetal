@@ -381,6 +381,13 @@ async fn media_prompts_decode_like_an_uncached_recompute() {
     let streamed = collect(engine.generate_streaming_prompt(&prompt, greedy_logprobs())).await;
     assert_reply_matches("image, streaming", (&streamed.0, &streamed.1), &want);
 
+    let (entries, _, hits, misses, _) = engine.prefix_cache_stats();
+    assert_eq!(
+        (entries, hits, misses),
+        (0, 0, 0),
+        "media prompts never touch the prefix cache"
+    );
+
     // The same prompt ids sent as text alone are a different prompt: nothing
     // about the image may come from a cache.
     let (_, text_only) = generate(
@@ -388,6 +395,8 @@ async fn media_prompts_decode_like_an_uncached_recompute() {
         &PreparedPrompt::from_tokens(prompt.input_ids.clone()),
     )
     .await;
+    let (after_text_entries, _, after_text_hits, after_text_misses, _) =
+        engine.prefix_cache_stats();
     assert!(
         (text_only[0] - got.1[0]).abs() > 1e-3,
         "the image's features must reach the model"
@@ -455,8 +464,8 @@ async fn media_prompts_decode_like_an_uncached_recompute() {
     let (entries, _, hits, misses, _) = engine.prefix_cache_stats();
     assert_eq!(
         (entries, hits, misses),
-        (0, 0, 0),
-        "media prompts never touch the prefix cache"
+        (after_text_entries, after_text_hits, after_text_misses),
+        "subsequent media prompts never touch or hit the prefix cache"
     );
 }
 

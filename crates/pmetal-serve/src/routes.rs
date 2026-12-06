@@ -9,6 +9,7 @@ use crate::models::ModelSlot;
 use crate::request::{
     MAX_STOP_SEQUENCES, SamplingRequest, check_choices, reject_unsupported, resolve_stop_sequences,
 };
+#[cfg(feature = "speech")]
 use crate::speech::SpeechEngine;
 use crate::structured::{Constraint, ConstraintSpec, ToolSchema, tool_call_grammar};
 use crate::tools::{ParsedCall, ToolChoice as ToolSelection, ToolFormat, ToolPlan};
@@ -176,11 +177,11 @@ impl ServingMetrics {
 pub struct AppState {
     /// The language model, if the server serves one; see [`AppState::llm`].
     pub llm: Option<ModelSlot<InferenceEngine>>,
-    /// The text-to-speech model, if the server serves one; see
-    /// [`AppState::speech_model`].
+    /// The text-to-speech model, if the server serves one.
+    #[cfg(feature = "speech")]
     pub speech: Option<ModelSlot<SpeechEngine>>,
-    /// The speech-to-text model, if the server serves one; see
-    /// [`AppState::transcription_model`].
+    /// The speech-to-text model, if the server serves one.
+    #[cfg(feature = "speech")]
     pub transcription: Option<ModelSlot<crate::transcription::TranscriptionEngine>>,
     /// Registered LoRA adapters advertised alongside the base model.
     pub adapters: crate::adapters::AdapterRegistry,
@@ -224,6 +225,7 @@ impl AppState {
         Ok((engine, resolved))
     }
 
+    #[cfg(feature = "speech")]
     fn resolve_slot<'a, T>(
         slot: &'a Option<ModelSlot<T>>,
         requested: &str,
@@ -240,6 +242,7 @@ impl AppState {
 
     /// The text-to-speech model a request names: `404` when the server serves
     /// none or another, `503` while it loads.
+    #[cfg(feature = "speech")]
     pub fn speech_model(&self, requested: &str) -> Result<&Arc<SpeechEngine>, ServeError> {
         Self::resolve_slot(
             &self.speech,
@@ -250,6 +253,7 @@ impl AppState {
 
     /// The speech-to-text model a request names: `404` when the server serves
     /// none or another, `503` while it loads.
+    #[cfg(feature = "speech")]
     pub fn transcription_model(
         &self,
         requested: &str,
@@ -329,9 +333,11 @@ fn ready_models(state: &AppState) -> Vec<ModelInfo> {
             models.push(model_info(&adapter.name, adapter.created));
         }
     }
+    #[cfg(feature = "speech")]
     if let Some(Ok(engine)) = state.speech.as_ref().map(ModelSlot::get) {
         models.push(model_info(engine.model_id(), engine.created_at()));
     }
+    #[cfg(feature = "speech")]
     if let Some(Ok(engine)) = state.transcription.as_ref().map(ModelSlot::get) {
         models.push(model_info(engine.model_id(), engine.created_at()));
     }
@@ -443,6 +449,8 @@ pub async fn serving_metrics(State(state): State<Arc<AppState>>) -> impl IntoRes
         let max_slots = engine.map_or(0, |e| e.continuous_batching_capacity());
         let (prefix_entries, prefix_bytes, prefix_hits, prefix_misses, prefix_hit_rate) =
             engine.map_or((0, 0, 0, 0, 0.0), |e| e.prefix_cache_stats());
+        let (prefix_disk_entries, prefix_disk_bytes) =
+            engine.map_or((0, 0), |e| e.prefix_cache_disk_stats());
         obj.insert(
             "continuous_batching".to_string(),
             json!({
@@ -457,6 +465,8 @@ pub async fn serving_metrics(State(state): State<Arc<AppState>>) -> impl IntoRes
             json!({
                 "entries": prefix_entries,
                 "bytes": prefix_bytes,
+                "disk_entries": prefix_disk_entries,
+                "disk_bytes": prefix_disk_bytes,
                 "hits": prefix_hits,
                 "misses": prefix_misses,
                 "hit_rate": prefix_hit_rate,

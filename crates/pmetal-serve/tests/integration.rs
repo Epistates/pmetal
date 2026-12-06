@@ -25,6 +25,8 @@ mod real_model_api;
 mod real_tool_calls;
 mod responses_api;
 mod speculative;
+#[cfg(feature = "speech")]
 mod speech_route;
 mod structured_output;
+#[cfg(feature = "speech")]
 mod transcription_route;

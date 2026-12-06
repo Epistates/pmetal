@@ -212,6 +212,14 @@ impl ContinuousEngineState {
         self.recurrent.is_some()
     }
 
+    /// Number of layers in each slot's recurrent state, or `None` when not hybrid.
+    pub fn recurrent_num_layers(&self) -> Option<usize> {
+        self.recurrent
+            .as_ref()
+            .and_then(|v| v.first())
+            .map(MambaCache::num_layers)
+    }
+
     /// Decode the slots that have finished prefilling together, as one fused
     /// forward over a shared [`FusedBatchKVCache`] (see the module docs).
     ///
@@ -612,7 +620,7 @@ pub fn drive_fused_decode_step<F: SlotForward>(
 
 /// Extract the last-position logits from a `[B, S, V]` tensor as a
 /// `[B, V]` slice.
-fn extract_last_logits(logits: &Array) -> Result<Array, Exception> {
+pub(crate) fn extract_last_logits(logits: &Array) -> Result<Array, Exception> {
     let shape = logits.shape();
     if shape.len() < 2 {
         return Err(Exception::custom(format!(

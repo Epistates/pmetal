@@ -823,7 +823,12 @@ impl AdapterRuntime {
                 }
             }
             if let Ok(mut guard) = prefix_cache.lock() {
-                guard.clear();
+                let cur = guard.model_namespace().to_owned();
+                let base = cur
+                    .split_once("|dyn=")
+                    .map_or(cur.as_str(), |(b, _)| b)
+                    .to_owned();
+                guard.set_model_namespace(format!("{base}|dyn={target_name}"));
             }
             self.active = Some(target_name.to_owned());
         }
@@ -850,7 +855,12 @@ impl AdapterRuntime {
             }
         }
         if let Ok(mut guard) = prefix_cache.lock() {
-            guard.clear();
+            let cur = guard.model_namespace().to_owned();
+            let base = cur
+                .split_once("|dyn=")
+                .map_or(cur.as_str(), |(b, _)| b)
+                .to_owned();
+            guard.set_model_namespace(base);
         }
         Ok(())
     }

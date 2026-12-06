@@ -78,7 +78,22 @@ pub struct ServedModels {
     /// The language model (chat, completions, messages, embeddings).
     pub llm: Option<ModelSlot<crate::engine::InferenceEngine>>,
     /// The text-to-speech model (`/v1/audio/speech`).
+    #[cfg(feature = "speech")]
     pub speech: Option<ModelSlot<crate::speech::SpeechEngine>>,
     /// The speech-to-text model (`/v1/audio/transcriptions`).
+    #[cfg(feature = "speech")]
     pub transcription: Option<ModelSlot<crate::transcription::TranscriptionEngine>>,
+}
+
+impl ServedModels {
+    /// A server holding only a language model slot.
+    pub fn with_llm(llm: ModelSlot<crate::engine::InferenceEngine>) -> Self {
+        Self {
+            llm: Some(llm),
+            #[cfg(feature = "speech")]
+            speech: None,
+            #[cfg(feature = "speech")]
+            transcription: None,
+        }
+    }
 }

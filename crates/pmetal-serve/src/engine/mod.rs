@@ -25,6 +25,7 @@ use pmetal_models::{GenerationOutput, generate_cached_ane_streaming, is_ane_infe
 use pmetal_runtime::compat::{Array, Dtype, ModuleParameters as _};
 use pmetal_runtime::decode::DecodeSampler;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -393,14 +394,52 @@ pub struct InferenceEngine {
     /// Its entries are only touched on the model thread.
     prefix_cache: Arc<Mutex<pmetal_cache::prefix_cache::PrefixCache>>,
     /// The continuous-batching pump while it is enabled (`None` by
-    /// default). The model thread drives it; this handle is for
-    /// [`continuous_batching_depth`](Self::continuous_batching_depth).
+    /// default). The model thread drives it.
     continuous: Mutex<Option<Arc<Mutex<ContinuousPump>>>>,
+    /// Lock-free mirror of continuous-batching `(active_slots, pending_depth, max_slots)`
+    /// updated on enqueue, tick, enable, and disable so HTTP callers never block on `pump`.
+    continuous_depth: Arc<ContinuousDepthCounters>,
     /// How the engine drafts, when it does.
     speculation: Mutex<Option<SpeculationInfo>>,
     /// Mirror of the currently active LoRA adapter on the model thread (`None`
     /// = unmodified base model weights), readable without blocking the thread.
     active_adapter: Arc<Mutex<Option<String>>>,
+}
+
+/// Lock-free continuous-batching depth & capacity counters.
+#[derive(Default)]
+struct ContinuousDepthCounters {
+    active: AtomicUsize,
+    pending: AtomicUsize,
+    capacity: AtomicUsize,
+}
+
+impl ContinuousDepthCounters {
+    fn update(&self, active: usize, pending: usize) {
+        self.active.store(active, Ordering::Relaxed);
+        self.pending.store(pending, Ordering::Relaxed);
+    }
+
+    fn set_capacity(&self, capacity: usize) {
+        self.capacity.store(capacity, Ordering::Relaxed);
+    }
+
+    fn clear(&self) {
+        self.active.store(0, Ordering::Relaxed);
+        self.pending.store(0, Ordering::Relaxed);
+        self.capacity.store(0, Ordering::Relaxed);
+    }
+
+    fn depth(&self) -> (usize, usize) {
+        (
+            self.active.load(Ordering::Relaxed),
+            self.pending.load(Ordering::Relaxed),
+        )
+    }
+
+    fn capacity(&self) -> usize {
+        self.capacity.load(Ordering::Relaxed)
+    }
 }
 
 /// What lives on the model thread.
@@ -409,6 +448,8 @@ struct EngineState {
     /// The continuous-batching pump, while enabled. The thread runs one of its
     /// steps whenever no request is queued.
     continuous: Option<Arc<Mutex<ContinuousPump>>>,
+    /// Lock-free depth mirror shared with [`InferenceEngine`].
+    continuous_depth: Arc<ContinuousDepthCounters>,
     /// A Qwen 3.5-family vision tower, loaded by the first request with
     /// media and kept.
     qwen_vision: Option<Qwen3_5Vision>,
@@ -695,7 +736,7 @@ impl EmbeddingDefaults {
 /// Push an event into a per-client channel without letting a stalled TCP
 /// reader deadlock the shared `ModelThread` (Slowloris DoS).
 fn send_bounded(tx: &tokio::sync::mpsc::Sender<TokenEvent>, mut ev: TokenEvent) -> bool {
-    const STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+    const STALL_LIMIT: std::time::Duration = std::time::Duration::from_millis(250);
     let deadline = std::time::Instant::now() + STALL_LIMIT;
     loop {
         match tx.try_send(ev) {
@@ -704,7 +745,7 @@ fn send_bounded(tx: &tokio::sync::mpsc::Sender<TokenEvent>, mut ev: TokenEvent) 
             Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
                 if std::time::Instant::now() >= deadline {
                     tracing::warn!(
-                        "Cancelling stalled streaming client (write backpressure exceeded 5s)"
+                        "Cancelling stalled streaming client (write backpressure exceeded 250ms)"
                     );
                     return false;
                 }
@@ -745,7 +786,11 @@ fn continuous_step(state: &mut EngineState) -> Background {
     let mut forward = ModelForward {
         model: &mut state.model,
     };
-    match pump.tick(&mut forward) {
+    let result = pump.tick(&mut forward);
+    state
+        .continuous_depth
+        .update(pump.active_slots(), pump.pending_depth());
+    match result {
         Ok(Tick::Ran) => Background::Busy,
         Ok(Tick::Idle) => Background::Idle,
         // A failed step already failed its requests; anything else left
@@ -928,15 +973,39 @@ impl InferenceEngine {
             Err(_) => PreferredGenerationBackend::Gpu,
         };
 
+        let continuous_depth = Arc::new(ContinuousDepthCounters::default());
+        let continuous_depth_thread = Arc::clone(&continuous_depth);
+
         let model = ModelThread::spawn_with_background(
             "pmetal-model",
             move || {
-                load().map(|model| EngineState {
-                    model,
-                    continuous: None,
-                    qwen_vision: None,
-                    speculator: None,
-                    adapters: crate::adapters::AdapterRuntime::new(),
+                load().and_then(|mut model| {
+                    if let Ok(group) = pmetal_runtime::distributed::Group::init(false)
+                        && group.size() > 1
+                    {
+                        let world_size = group.size();
+                        match model.shard_for_tensor_parallel(Arc::new(group)) {
+                            Ok(true) => tracing::info!(
+                                world_size,
+                                "Inference engine sharded model across JACCL tensor-parallel ranks"
+                            ),
+                            Ok(false) => tracing::warn!(
+                                world_size,
+                                "Distributed group active, but tensor parallelism is not supported for this architecture; running replicated"
+                            ),
+                            Err(e) => return Err(anyhow::anyhow!(
+                                "tensor-parallel model sharding failed: {e}"
+                            )),
+                        }
+                    }
+                    Ok(EngineState {
+                        model,
+                        continuous: None,
+                        continuous_depth: continuous_depth_thread,
+                        qwen_vision: None,
+                        speculator: None,
+                        adapters: crate::adapters::AdapterRuntime::new(),
+                    })
                 })
             },
             continuous_step,
@@ -959,6 +1028,11 @@ impl InferenceEngine {
             "Selected serving generation backend"
         );
 
+        let canonical_ns = model_path
+            .canonicalize()
+            .unwrap_or_else(|_| model_path.to_path_buf())
+            .display()
+            .to_string();
         Ok(Self {
             model,
             tokenizer: Arc::new(tokenizer),
@@ -979,11 +1053,15 @@ impl InferenceEngine {
             stop_token_ids,
             created_at: chrono::Utc::now().timestamp(),
             cache_request: CacheModeRequest::default(),
-            prefix_cache: Arc::new(Mutex::new(pmetal_cache::prefix_cache::PrefixCache::new(
-                DEFAULT_PREFIX_CACHE_ENTRIES,
-                DEFAULT_PREFIX_CACHE_BYTES,
-            ))),
+            prefix_cache: Arc::new(Mutex::new(
+                pmetal_cache::prefix_cache::PrefixCache::new(
+                    DEFAULT_PREFIX_CACHE_ENTRIES,
+                    DEFAULT_PREFIX_CACHE_BYTES,
+                )
+                .with_model_namespace(format!("{canonical_ns}|fp8=false")),
+            )),
             continuous: Mutex::new(None),
+            continuous_depth,
             speculation: Mutex::new(None),
             active_adapter: Arc::new(Mutex::new(None)),
         })
@@ -1002,16 +1080,49 @@ impl InferenceEngine {
     /// cache would crowd the device, then 8-bit.
     pub fn with_cache_request(mut self, request: CacheModeRequest) -> Self {
         self.cache_request = request;
+        if let Ok(mut pc) = self.prefix_cache.lock() {
+            let base = pc
+                .model_namespace()
+                .split_once("|fp8=")
+                .map_or_else(|| pc.model_namespace().to_owned(), |(b, _)| b.to_owned());
+            pc.set_model_namespace(format!("{base}|fp8={}", request.fp8));
+        }
         self
     }
 
+    /// Stamp a prefix-cache namespace suffix (e.g. startup LoRA adapter path) so
+    /// prefix entries are strictly isolated across adapters and model configurations.
+    pub fn set_prefix_cache_lora_namespace(&self, lora_path: Option<&Path>) {
+        if let Ok(mut pc) = self.prefix_cache.lock() {
+            let cur = pc.model_namespace().to_owned();
+            let base = cur
+                .split_once("|lora=")
+                .map_or(cur.as_str(), |(b, _)| b)
+                .to_owned();
+            let next = match lora_path {
+                Some(p) => {
+                    let canon = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+                    format!("{base}|lora={}", canon.display())
+                }
+                None => base,
+            };
+            pc.set_model_namespace(next);
+        }
+    }
+
     /// Override the default prefix-cache budgets. `max_entries = 0`
-    /// disables the cache; `max_bytes = 0` leaves the byte axis
-    /// unbounded.
+    /// disables RAM entries; `max_bytes = 0` leaves the byte axis unbounded.
     pub fn set_prefix_cache_limits(&self, max_entries: usize, max_bytes: usize) {
         if let Ok(mut pc) = self.prefix_cache.lock() {
-            *pc = pmetal_cache::prefix_cache::PrefixCache::new(max_entries, max_bytes);
+            pc.set_limits(max_entries, max_bytes);
         }
+    }
+
+    /// Attach an SSD-backed spillover & persistence tier to the prefix cache.
+    pub fn enable_prefix_cache_disk(&self, dir: PathBuf, max_bytes: usize) -> ServeResult<()> {
+        let mut pc = self.prefix_cache.lock().map_err(|_| ServeError::Busy)?;
+        pc.enable_disk_tier(dir, max_bytes)
+            .map_err(|e| ServeError::Internal(format!("prefix cache disk tier: {e}")))
     }
 
     /// Requests waiting for the model: queued behind the one it is running,
@@ -1025,6 +1136,14 @@ impl InferenceEngine {
         match self.prefix_cache.lock() {
             Ok(pc) => (pc.len(), pc.bytes(), pc.hits(), pc.misses(), pc.hit_rate()),
             Err(_) => (0, 0, 0, 0, 0.0),
+        }
+    }
+
+    /// Snapshot of SSD prefix-cache tier stats: `(disk_entries, disk_bytes)`.
+    pub fn prefix_cache_disk_stats(&self) -> (usize, usize) {
+        match self.prefix_cache.lock() {
+            Ok(pc) => (pc.disk_len(), pc.disk_bytes()),
+            Err(_) => (0, 0),
         }
     }
 
@@ -1209,8 +1328,11 @@ impl InferenceEngine {
                         tracing::info!("continuous batching decodes one request at a time: {e}");
                     }
                 }
+                let max_slots = pump.max_slots();
                 let pump = Arc::new(Mutex::new(pump));
                 state.continuous = Some(Arc::clone(&pump));
+                state.continuous_depth.set_capacity(max_slots);
+                state.continuous_depth.update(0, 0);
                 pump
             })
             .map_err(|_| ServeError::ModelNotLoaded)?;
@@ -1223,7 +1345,11 @@ impl InferenceEngine {
     pub fn disable_continuous_batching(&self) {
         if let Ok(mut guard) = self.continuous.lock() {
             if guard.take().is_some() {
-                let _ = self.model.submit(|state| state.continuous = None);
+                self.continuous_depth.clear();
+                let _ = self.model.submit(|state| {
+                    state.continuous = None;
+                    state.continuous_depth.clear();
+                });
             }
         }
     }
@@ -1305,13 +1431,19 @@ impl InferenceEngine {
                     return;
                 }
                 let enqueued = match state.continuous.as_ref().map(|pump| pump.lock()) {
-                    Some(Ok(mut pump)) => pump.enqueue_with_sender(
-                        request.input_ids.clone(),
-                        slot_params,
-                        request.gen_config.clone(),
-                        request.constraint.clone(),
-                        tx.clone(),
-                    ),
+                    Some(Ok(mut pump)) => {
+                        let res = pump.enqueue_with_sender(
+                            request.input_ids.clone(),
+                            slot_params,
+                            request.gen_config.clone(),
+                            request.constraint.clone(),
+                            tx.clone(),
+                        );
+                        state
+                            .continuous_depth
+                            .update(pump.active_slots(), pump.pending_depth());
+                        res
+                    }
                     Some(Err(_)) => {
                         let _ = tx.try_send(TokenEvent::Error(
                             "continuous-batching pump poisoned".into(),
@@ -1395,27 +1527,16 @@ impl InferenceEngine {
         self.enable_continuous_batching(batcher_config, cache_config)
     }
 
-    fn with_continuous_pump<R>(&self, default: R, f: impl FnOnce(&ContinuousPump) -> R) -> R {
-        let pump = match self.continuous.lock() {
-            Ok(guard) => guard.clone(),
-            Err(_) => return default,
-        };
-        match pump.as_ref().map(|pump| pump.lock()) {
-            Some(Ok(pump)) => f(&pump),
-            _ => default,
-        }
-    }
-
     /// Inspect pump depth: `(active_slots, pending_depth)`. Returns
     /// `(0, 0)` when continuous batching is not enabled.
     pub fn continuous_batching_depth(&self) -> (usize, usize) {
-        self.with_continuous_pump((0, 0), |pump| (pump.active_slots(), pump.pending_depth()))
+        self.continuous_depth.depth()
     }
 
     /// Configured maximum number of concurrent continuous-batching slots, or
     /// `0` when continuous batching is disabled.
     pub fn continuous_batching_capacity(&self) -> usize {
-        self.with_continuous_pump(0, ContinuousPump::max_slots)
+        self.continuous_depth.capacity()
     }
 
     /// Model ID for API responses.
@@ -1992,23 +2113,6 @@ impl InferenceEngine {
         });
     }
 
-    /// Extract the last-position logits from a model output tensor.
-    ///
-    /// Model outputs have shape `[1, seq_len, vocab_size]` (after prefill) or
-    /// `[1, 1, vocab_size]` (after decode steps). We extract the last position
-    /// and flatten to an array of shape `[1, vocab_size]` suitable for
-    /// `DecodeSampler::sample`.
-    fn extract_last_logits(logits: &Array) -> ServeResult<Array> {
-        // Shape: [batch=1, seq_len, vocab_size]
-        let last_idx = logits.dim(1) - 1;
-        let vocab_size = logits.dim(2);
-        // take_axis with a 1-element index array extracts position last_idx
-        // along axis 1 → [1, 1, vocab_size].  reshape drops the position axis.
-        let idx = Array::from_slice(&[last_idx], &[1]);
-        let last = logits.take_axis(&idx, 1);
-        Ok(last.reshape(&[1, vocab_size]))
-    }
-
     /// Encode a prompt's media on the model thread: run the vision tower
     /// (loading it on first use) and build what the prefill feeds the model.
     fn media_forward(
@@ -2240,6 +2344,37 @@ impl InferenceEngine {
     /// its repetition / frequency / presence penalties still see
     /// `token(N)`: the request's `DecodePenalties` take every sampled
     /// token in on the GPU, so no step's history lags the host.
+    /// Compute sorted token boundaries in `(prefix_hit_len..total_len]` at
+    /// which a hybrid model snapshots its recurrent state for prefix reuse.
+    fn hybrid_prefill_boundaries(
+        prefix_hit_len: usize,
+        total_len: usize,
+        max_seq_len: usize,
+    ) -> Vec<usize> {
+        let mut boundaries = Vec::new();
+        let interval = (max_seq_len / 16).max(4096);
+        let first_periodic = (prefix_hit_len / interval + 1) * interval;
+        let mut pos = first_periodic;
+        while pos < total_len {
+            boundaries.push(pos);
+            pos = pos.saturating_add(interval);
+        }
+        let tail = total_len.saturating_sub(256);
+        if total_len > 512 && tail > prefix_hit_len {
+            boundaries.push(tail);
+        }
+        let retry = total_len.saturating_sub(1);
+        if total_len >= 2 && retry > prefix_hit_len {
+            boundaries.push(retry);
+        }
+        if total_len > prefix_hit_len {
+            boundaries.push(total_len);
+        }
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        boundaries
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_async_decode<E>(
         model: &mut DynamicModel,
@@ -2295,41 +2430,55 @@ impl InferenceEngine {
         }
         let prefix_cache =
             prefix_cache.filter(|_| media.is_none() && prompt_logprobs_top_n.is_none());
-        let prefix_hit_len: usize =
-            if let (Some(pc), true) = (prefix_cache.as_ref(), mamba_cache.is_none()) {
-                let mut guard = match pc.lock() {
-                    Ok(g) => g,
-                    Err(_) => return Err(ServeError::Busy),
-                };
-                match guard.find_longest_prefix(input_ids, cache.config()) {
-                    Ok(Some(hit)) => {
-                        // Replace the freshly-allocated cache with the
-                        // restored one from the snapshot.
+        let prefix_cache_enabled = prefix_cache
+            .as_ref()
+            .is_some_and(|pc| pc.lock().is_ok_and(|g| g.is_enabled()));
+        let is_hybrid = mamba_cache.is_some();
+        let expected_mamba_layers = mamba_cache.as_ref().map(|mc| mc.num_layers());
+        let mut preserved_marks: Vec<(usize, pmetal_cache::kv_cache::MambaCache)> = Vec::new();
+        let prefix_hit_len: usize = if prefix_cache_enabled && let Some(pc) = prefix_cache.as_ref()
+        {
+            let mut guard = match pc.lock() {
+                Ok(g) => g,
+                Err(_) => return Err(ServeError::Busy),
+            };
+            match guard.find_longest_prefix_for(input_ids, cache.config(), expected_mamba_layers) {
+                Ok(Some(hit)) => {
+                    if is_hybrid && hit.restored_state.is_none() {
+                        0
+                    } else {
+                        // Replace the freshly-allocated caches with the restored snapshot.
                         *cache = hit.restored_cache;
+                        if let Some(state) = hit.restored_state {
+                            *mamba_cache = Some(state);
+                        }
+                        preserved_marks = hit.preserved_marks;
                         tracing::debug!(
                             target: "pmetal_serve::prefix_cache",
-                            "prefix cache hit: {}/{} tokens restored",
+                            "prefix cache hit: {}/{} tokens restored (hybrid={})",
                             hit.prefix_len,
-                            input_ids.len()
+                            input_ids.len(),
+                            is_hybrid
                         );
                         hit.prefix_len
                     }
-                    Ok(None) => 0,
-                    Err(e) => {
-                        // Dynamic KV cache policy can switch CacheMode (e.g.
-                        // Standard -> Quantized) as prompt length crosses a
-                        // memory threshold; treat a mode mismatch as a cache
-                        // miss rather than failing the request with 500.
-                        tracing::debug!(
-                            target: "pmetal_serve::prefix_cache",
-                            "prefix cache miss due to cache mode shift: {e}"
-                        );
-                        0
-                    }
                 }
-            } else {
-                0
-            };
+                Ok(None) => 0,
+                Err(e) => {
+                    // Dynamic KV cache policy can switch CacheMode (e.g.
+                    // Standard -> Quantized) as prompt length crosses a
+                    // memory threshold; treat a mode mismatch as a cache
+                    // miss rather than failing the request with 500.
+                    tracing::debug!(
+                        target: "pmetal_serve::prefix_cache",
+                        "prefix cache miss due to cache mode shift: {e}"
+                    );
+                    0
+                }
+            }
+        } else {
+            0
+        };
 
         let prefill_slice: &[u32] = &input_ids[prefix_hit_len..];
 
@@ -2338,13 +2487,54 @@ impl InferenceEngine {
         // `run_cached_prefill_chunks_at` calls `forward` once per chunk, on
         // the generation stream this decode holds. Chunks shrink as the
         // cache deepens (counting a restored prefix), so none runs past the
-        // GPU watchdog near the end of a long context. The final chunk's
-        // logits are returned lazily so we can fold them into the async
-        // decode pipeline without a host sync.
-        //
-        // A prompt with media prefills in one forward from its merged
-        // embeddings, as `pmetal infer --image` does.
+        // GPU watchdog near the end of a long context. For hybrid models with
+        // prefix caching active, we pause at periodic/tail/retry boundaries to
+        // snapshot `MambaCache` marks so later diverged or retried requests
+        // still reuse most of the prefill.
+        let mut hybrid_marks: Vec<(usize, pmetal_cache::kv_cache::MambaCache)> = preserved_marks;
         let prefill_logits = match (media, prompt_logprobs_top_n) {
+            (None, None) if is_hybrid && prefix_cache_enabled && !prefill_slice.is_empty() => {
+                let boundaries = Self::hybrid_prefill_boundaries(
+                    prefix_hit_len,
+                    input_ids.len(),
+                    cache.config().max_seq_len,
+                );
+                let mut cursor = prefix_hit_len;
+                let mut final_logits = None;
+                for (b_idx, &boundary) in boundaries.iter().enumerate() {
+                    let seg = &input_ids[cursor..boundary];
+                    let logits =
+                        run_cached_prefill_chunks_at(seg, cursor, prefill_step_size, |chunk| {
+                            model.forward_with_hybrid_cache_last(
+                                chunk,
+                                None,
+                                Some(cache),
+                                mamba_cache.as_mut(),
+                            )
+                        });
+                    match logits {
+                        Ok(l) => {
+                            let is_last = b_idx + 1 == boundaries.len();
+                            if !is_last {
+                                l.eval();
+                                cache.eval();
+                                if let Some(mc) = mamba_cache.as_ref() {
+                                    mc.eval();
+                                    hybrid_marks.push((boundary, mc.clone()));
+                                }
+                                pmetal_runtime::inline_array::clear_cache();
+                            } else {
+                                final_logits = Some(l);
+                            }
+                        }
+                        Err(e) => {
+                            return Err(ServeError::Model(e));
+                        }
+                    }
+                    cursor = boundary;
+                }
+                Ok(final_logits.expect("at least one boundary for non-empty prefill"))
+            }
             (None, None) => run_cached_prefill_chunks_at(
                 prefill_slice,
                 prefix_hit_len,
@@ -2380,21 +2570,23 @@ impl InferenceEngine {
         .map_err(ServeError::Model)?;
 
         // === Cache the full-prompt KV state for future hits ===
-        //
-        // Only insert when we actually did work (prefill_slice non-empty)
-        // and the KV cache reflects the full prompt length. Hybrid
-        // models skip caching for the same reason they skip lookup.
-        if let (Some(pc), true, true) = (
-            prefix_cache.as_ref(),
-            mamba_cache.is_none(),
-            !prefill_slice.is_empty(),
-        ) {
-            if let Ok(mut guard) = pc.lock() {
+        if prefix_cache_enabled
+            && !prefill_slice.is_empty()
+            && let Some(pc) = prefix_cache.as_ref()
+            && let Ok(mut guard) = pc.lock()
+        {
+            prefill_logits.eval();
+            cache.eval();
+            if let Some(mc) = mamba_cache.as_ref() {
+                mc.eval();
+                hybrid_marks.push((input_ids.len(), mc.clone()));
+                guard.insert_with_marks(input_ids, cache, hybrid_marks);
+            } else {
                 guard.insert(input_ids, cache);
             }
         }
 
-        let first_logits = Self::extract_last_logits(&prefill_logits)?;
+        let first_logits = crate::continuous_driver::extract_last_logits(&prefill_logits)?;
         let mut decode_error: Option<ServeError> = None;
 
         // === Decode loop with 1-step look-ahead ===
@@ -2415,10 +2607,10 @@ impl InferenceEngine {
                             decode_error = Some(e);
                             pmetal_runtime::compat::Exception::custom(message)
                         })?;
-                Self::extract_last_logits(&next_full).map_err(|e| {
-                    let message = e.to_string();
-                    decode_error = Some(e);
-                    pmetal_runtime::compat::Exception::custom(message)
+                crate::continuous_driver::extract_last_logits(&next_full).inspect_err(|e| {
+                    decode_error = Some(ServeError::Model(
+                        pmetal_runtime::compat::Exception::custom(e.to_string()),
+                    ));
                 })
             },
             |token, logits| {
@@ -2614,12 +2806,21 @@ impl InferenceEngine {
         let mut cancelled = false;
         let tokenizer = ctx.tokenizer.as_ref();
 
+        let base_cache = model.create_cache(ctx.max_seq_len);
+        let selection = select_cache_mode_for_model(
+            base_cache.config(),
+            &ctx.model_path,
+            model.num_parameters(),
+            ctx.cache_request,
+        );
         let run = speculator
-            .generate(
+            .generate_with_options(
                 model,
                 &request.input_ids,
                 &request.gen_config,
                 sampler,
+                selection.mode,
+                Some(&*ctx.prefix_cache),
                 |token| {
                     if first_token_time_ms.is_none() {
                         first_token_time_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
@@ -2662,7 +2863,7 @@ impl InferenceEngine {
                     drafted_tokens: run.drafted_tokens,
                     accepted_tokens: run.accepted_tokens,
                 }),
-                cached_prompt_tokens: 0,
+                cached_prompt_tokens: run.cached_prompt_tokens,
                 finish_reason,
                 first_token_time_ms,
                 completion_tokens: generated.len(),
@@ -3112,10 +3313,9 @@ impl InferenceEngine {
         prompt: &PreparedPrompt,
         params: SamplingParams,
     ) -> tokio::sync::mpsc::Receiver<TokenEvent> {
-        // Channel capacity: keep a small buffer so the generation thread is
-        // never stalled waiting for the HTTP layer to consume events, but
-        // don't allocate an unbounded queue.
-        let (tx, rx) = tokio::sync::mpsc::channel::<TokenEvent>(64);
+        // Channel capacity: buffer enough events so normal streaming never
+        // stalls the generation thread waiting for HTTP consumption.
+        let (tx, rx) = tokio::sync::mpsc::channel::<TokenEvent>(256);
 
         // Validate before dispatching — send error through channel if invalid.
         if let Err(e) = Self::validate_params(&params, self.max_seq_len) {

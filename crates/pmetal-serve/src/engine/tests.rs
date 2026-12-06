@@ -649,3 +649,51 @@ fn detect_stop_sequence_suffix_prefers_longest_match() {
 
     assert_eq!(stripped, Some(2));
 }
+
+#[test]
+fn hybrid_prefill_boundaries_include_periodic_tail_retry_and_final_marks() {
+    // Short prompts (<= 512): retry mark (len - 1) and final mark (len).
+    assert_eq!(
+        InferenceEngine::hybrid_prefill_boundaries(0, 1, 8192),
+        vec![1]
+    );
+    assert_eq!(
+        InferenceEngine::hybrid_prefill_boundaries(0, 10, 8192),
+        vec![9, 10]
+    );
+    assert_eq!(
+        InferenceEngine::hybrid_prefill_boundaries(9, 10, 8192),
+        vec![10]
+    );
+    assert_eq!(
+        InferenceEngine::hybrid_prefill_boundaries(0, 300, 8192),
+        vec![299, 300]
+    );
+
+    // Medium prompt (> 512 and < 4096): tail mark (len - 256), retry mark (len - 1), final (len).
+    assert_eq!(
+        InferenceEngine::hybrid_prefill_boundaries(0, 600, 8192),
+        vec![344, 599, 600]
+    );
+    assert_eq!(
+        InferenceEngine::hybrid_prefill_boundaries(344, 600, 8192),
+        vec![599, 600]
+    );
+
+    // Long prompt: periodic stride `(max_seq_len / 16).max(4096)` + tail + retry + final.
+    let bounds = InferenceEngine::hybrid_prefill_boundaries(0, 9000, 65_536);
+    assert_eq!(bounds, vec![4096, 8192, 8744, 8999, 9000]);
+    assert!(bounds.windows(2).all(|w| w[0] < w[1]));
+
+    // Resuming from a cached periodic mark excludes already-cached boundaries.
+    assert_eq!(
+        InferenceEngine::hybrid_prefill_boundaries(4096, 9000, 65_536),
+        vec![8192, 8744, 8999, 9000]
+    );
+
+    // Exact alignment with tail mark deduplicates cleanly.
+    assert_eq!(
+        InferenceEngine::hybrid_prefill_boundaries(0, 4352, 8192),
+        vec![4096, 4351, 4352]
+    );
+}

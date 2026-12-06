@@ -286,6 +286,7 @@ impl Constraint {
             think_open: self.inner.think_open.clone(),
             vocab: self.inner.vocab,
             eos: self.inner.eos.clone(),
+            mask_buf: Vec::new(),
             error: None,
         })
     }
@@ -299,6 +300,7 @@ struct GrammarProcessor {
     think_open: Vec<u32>,
     vocab: usize,
     eos: Vec<u32>,
+    mask_buf: Vec<f32>,
     /// The grammar failed mid-generation (a limit was hit): from then on only
     /// the end-of-sequence tokens are allowed, so the reply ends here.
     error: Option<String>,
@@ -348,13 +350,20 @@ impl LogitsProcessor for GrammarProcessor {
             return logits;
         };
         let width = logits.dim(-1).max(0) as usize;
-        let mut row = vec![f32::NEG_INFINITY; width];
+        if self.mask_buf.len() != width {
+            self.mask_buf.resize(width, f32::NEG_INFINITY);
+        } else {
+            self.mask_buf.fill(f32::NEG_INFINITY);
+        }
         mask.iter_set_entries(|token| {
-            if let Some(slot) = row.get_mut(token) {
+            if let Some(slot) = self.mask_buf.get_mut(token) {
                 *slot = 0.0;
             }
         });
-        logits.add(&InlineArray::from_f32_slice(&row, &[1, width as i32]))
+        logits.add(&InlineArray::from_f32_slice(
+            &self.mask_buf,
+            &[1, width as i32],
+        ))
     }
 
     fn accept(&mut self, token: u32) {
@@ -394,6 +403,7 @@ impl LogitsProcessor for GrammarProcessor {
             think_open: self.think_open.clone(),
             vocab: self.vocab,
             eos: self.eos.clone(),
+            mask_buf: Vec::new(),
             error: self.error.clone(),
         })
     }

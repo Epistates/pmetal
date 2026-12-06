@@ -97,13 +97,7 @@ pub fn build_router(engine: InferenceEngine, max_concurrent: usize) -> Router {
 /// Build the axum router with all routes, under `config`.
 pub fn build_router_with(engine: InferenceEngine, config: &ServeConfig) -> Router {
     let llm = ModelSlot::ready(engine.model_id().to_owned(), engine);
-    build_router_for(
-        ServedModels {
-            llm: Some(llm),
-            ..ServedModels::default()
-        },
-        config,
-    )
+    build_router_for(ServedModels::with_llm(llm), config)
 }
 
 /// Build the axum router for the models in `models`, under `config`. A slot
@@ -117,18 +111,18 @@ fn build_router_for_with_state(
     config: &ServeConfig,
 ) -> (Router, Arc<AppState>) {
     let permits = config.max_concurrent.max(1);
-    let label = models
-        .llm
-        .as_ref()
-        .map(ModelSlot::id)
+    let label = models.llm.as_ref().map(ModelSlot::id);
+    #[cfg(feature = "speech")]
+    let label = label
         .or_else(|| models.speech.as_ref().map(ModelSlot::id))
-        .or_else(|| models.transcription.as_ref().map(ModelSlot::id))
-        .unwrap_or("none")
-        .to_owned();
+        .or_else(|| models.transcription.as_ref().map(ModelSlot::id));
+    let label = label.unwrap_or("none").to_owned();
     let state = Arc::new(AppState {
         telemetry: crate::telemetry::Telemetry::new(&label),
         llm: models.llm,
+        #[cfg(feature = "speech")]
         speech: models.speech,
+        #[cfg(feature = "speech")]
         transcription: models.transcription,
         adapters: crate::adapters::AdapterRegistry::with_max_loaded(config.max_adapters),
         adapter_ops: tokio::sync::Mutex::new(()),
@@ -171,17 +165,20 @@ fn build_router_for_with_state(
             axum::routing::post(crate::responses::responses),
         )
         .route(
+            "/v1/systemone",
+            axum::routing::post(crate::decision::not_a_decision_model),
+        );
+    #[cfg(feature = "speech")]
+    let router = router
+        .route(
             "/v1/audio/speech",
             axum::routing::post(crate::speech::speech),
         )
         .route(
             "/v1/audio/transcriptions",
             axum::routing::post(crate::transcription::transcriptions),
-        )
-        .route(
-            "/v1/systemone",
-            axum::routing::post(crate::decision::not_a_decision_model),
-        )
+        );
+    let router = router
         // Native Ollama API compatibility (both `/api/*` for Ollama clients
         // and `/ollama/api/*` for OpenWebUI / exo-compatible clients).
         .route("/api/version", axum::routing::get(crate::ollama::version))
@@ -443,13 +440,7 @@ pub async fn run_server(engine: InferenceEngine, config: ServeConfig) -> anyhow:
     }
 
     let llm = ModelSlot::ready(engine.model_id().to_owned(), engine);
-    let (router, state) = build_router_for_with_state(
-        ServedModels {
-            llm: Some(llm.clone()),
-            ..ServedModels::default()
-        },
-        &config,
-    );
+    let (router, state) = build_router_for_with_state(ServedModels::with_llm(llm.clone()), &config);
     if let Ok(eng) = llm.get() {
         configure_engine_adapters(eng, &state, config.max_adapters, &config.startup_adapters)?;
     }
@@ -506,8 +497,10 @@ pub struct ModelLoads {
     /// The language model.
     pub llm: Option<ModelLoad<InferenceEngine>>,
     /// The text-to-speech model.
+    #[cfg(feature = "speech")]
     pub speech: Option<ModelLoad<crate::speech::SpeechEngine>>,
     /// The speech-to-text model.
+    #[cfg(feature = "speech")]
     pub transcription: Option<ModelLoad<crate::transcription::TranscriptionEngine>>,
 }
 
@@ -517,10 +510,12 @@ pub struct ModelLoads {
 /// model that fails to load stops the server, which returns that error.
 pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyhow::Result<()> {
     let llm = loads.llm.as_ref().map(|l| ModelSlot::loading(l.id.clone()));
+    #[cfg(feature = "speech")]
     let speech = loads
         .speech
         .as_ref()
         .map(|l| ModelSlot::loading(l.id.clone()));
+    #[cfg(feature = "speech")]
     let transcription = loads
         .transcription
         .as_ref()
@@ -528,7 +523,9 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
     let (router, state) = build_router_for_with_state(
         ServedModels {
             llm: llm.clone(),
+            #[cfg(feature = "speech")]
             speech: speech.clone(),
+            #[cfg(feature = "speech")]
             transcription: transcription.clone(),
         },
         &config,
@@ -569,13 +566,17 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
         }
     });
     load_into(llm_load, llm, "language model", failed.clone());
-    load_into(loads.speech, speech, "speech model", failed.clone());
-    load_into(
-        loads.transcription,
-        transcription,
-        "speech-to-text model",
-        failed,
-    );
+    #[cfg(feature = "speech")]
+    {
+        load_into(loads.speech, speech, "speech model", failed.clone());
+        load_into(
+            loads.transcription,
+            transcription,
+            "speech-to-text model",
+            failed.clone(),
+        );
+    }
+    drop(failed);
 
     let failure = Arc::new(std::sync::Mutex::new(None));
     let stop = {

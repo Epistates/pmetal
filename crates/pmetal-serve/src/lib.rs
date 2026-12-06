@@ -49,12 +49,14 @@ pub mod request;
 pub mod responses;
 pub mod routes;
 pub mod server;
+#[cfg(feature = "speech")]
 pub mod speech;
 pub(crate) mod sse;
 pub mod stop;
 pub mod structured;
 pub mod telemetry;
 pub mod tools;
+#[cfg(feature = "speech")]
 pub mod transcription;
 pub mod types;
 pub mod vocab;
@@ -80,7 +82,9 @@ pub use engine::{
 pub use models::{ModelSlot, ServedModels};
 pub use routes::ServingMetrics;
 pub use server::ServeConfig;
+#[cfg(feature = "speech")]
 pub use speech::{DESIGNED_VOICE, Qwen3Voices, SpeechEngine, SpokenLine, Synthesizer};
+#[cfg(feature = "speech")]
 pub use transcription::{Qwen3Transcriber, Transcriber, TranscriptionEngine};
 
 /// Compiles the code blocks in `README.md` as doctests, so the crate's front

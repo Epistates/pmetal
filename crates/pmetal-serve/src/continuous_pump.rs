@@ -274,9 +274,14 @@ impl ContinuousPump {
         let mut state_seed = None;
         let mut prefix_hit_len = 0usize;
         let hybrid = self.state.has_recurrent_state();
+        let expected_mamba_layers = self.state.recurrent_num_layers();
         if let Some(prefix_cache) = self.prefix_cache.as_ref() {
             match prefix_cache.lock() {
-                Ok(mut guard) => match guard.find_longest_prefix(&prompt, &self.cache_config) {
+                Ok(mut guard) => match guard.find_longest_prefix_for(
+                    &prompt,
+                    &self.cache_config,
+                    expected_mamba_layers,
+                ) {
                     // An entry of the other kind (with recurrent state for a
                     // model without, or the reverse) is not this model's.
                     Ok(Some(hit)) if hit.restored_state.is_some() != hybrid => {}
@@ -600,6 +605,10 @@ impl ContinuousPump {
         };
         match prefix_cache.lock() {
             Ok(mut guard) => {
+                cache.eval();
+                if let Some(mc) = state.as_ref() {
+                    mc.eval();
+                }
                 guard.insert_with_state(&tokens, cache, state.as_ref());
                 if prefix_hit_len > 0 {
                     tracing::debug!(
