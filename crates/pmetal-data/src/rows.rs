@@ -22,7 +22,11 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
+use arrow::array::{Array as ArrowArray, AsArray};
+use arrow::datatypes::{
+    DataType, Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
+    UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+};
 use arrow::record_batch::RecordBatch;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -518,21 +522,186 @@ fn is_json_representable(data_type: &DataType) -> bool {
     }
 }
 
-/// Append the rows of `batch` to `out`, through Arrow's JSON writer (nulls are
-/// left out, so a missing value is a missing key).
-fn push_batch_rows(batch: &RecordBatch, location: &str, out: &mut VecDeque<Row>) -> Result<()> {
-    let mut buf = Vec::new();
-    {
-        let mut writer = arrow::json::LineDelimitedWriter::new(&mut buf);
-        writer
-            .write(batch)
-            .and_then(|()| writer.finish())
-            .map_err(|e| invalid_data(format!("{location}: cannot convert to JSON: {e}")))?;
+/// Convert a single cell `(col, row)` of an Arrow array directly into a
+/// `serde_json::Value` without serializing the batch through `arrow::json`.
+/// Returns `Ok(None)` for SQL/Arrow NULLs (and non-finite floats or raw binary).
+fn arrow_value_at(col: &dyn ArrowArray, row: usize, location: &str) -> Result<Option<Value>> {
+    if col.is_null(row) {
+        return Ok(None);
     }
-    for line in buf.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-        let value: Value = serde_json::from_slice(line)
-            .map_err(|e| invalid_data(format!("{location}: invalid row: {e}")))?;
-        out.push_back(to_row(value, location)?);
+    let val = match col.data_type() {
+        DataType::Null => return Ok(None),
+        DataType::Boolean => Value::Bool(col.as_boolean().value(row)),
+        DataType::Int8 => Value::Number(col.as_primitive::<Int8Type>().value(row).into()),
+        DataType::Int16 => Value::Number(col.as_primitive::<Int16Type>().value(row).into()),
+        DataType::Int32 => Value::Number(col.as_primitive::<Int32Type>().value(row).into()),
+        DataType::Int64 => Value::Number(col.as_primitive::<Int64Type>().value(row).into()),
+        DataType::UInt8 => Value::Number(col.as_primitive::<UInt8Type>().value(row).into()),
+        DataType::UInt16 => Value::Number(col.as_primitive::<UInt16Type>().value(row).into()),
+        DataType::UInt32 => Value::Number(col.as_primitive::<UInt32Type>().value(row).into()),
+        DataType::UInt64 => Value::Number(col.as_primitive::<UInt64Type>().value(row).into()),
+        DataType::Float16 => {
+            let f = f64::from(col.as_primitive::<Float16Type>().value(row).to_f32());
+            match serde_json::Number::from_f64(f) {
+                Some(n) => Value::Number(n),
+                None => return Ok(None),
+            }
+        }
+        DataType::Float32 => {
+            let f = f64::from(col.as_primitive::<Float32Type>().value(row));
+            match serde_json::Number::from_f64(f) {
+                Some(n) => Value::Number(n),
+                None => return Ok(None),
+            }
+        }
+        DataType::Float64 => {
+            let f = col.as_primitive::<Float64Type>().value(row);
+            match serde_json::Number::from_f64(f) {
+                Some(n) => Value::Number(n),
+                None => return Ok(None),
+            }
+        }
+        DataType::Utf8 => Value::String(col.as_string::<i32>().value(row).to_owned()),
+        DataType::LargeUtf8 => Value::String(col.as_string::<i64>().value(row).to_owned()),
+        DataType::Utf8View => Value::String(col.as_string_view().value(row).to_owned()),
+        DataType::Binary
+        | DataType::LargeBinary
+        | DataType::FixedSizeBinary(_)
+        | DataType::BinaryView => return Ok(None),
+        DataType::List(_) => arrow_list_value(col.as_list::<i32>().value(row).as_ref(), location)?,
+        DataType::LargeList(_) => {
+            arrow_list_value(col.as_list::<i64>().value(row).as_ref(), location)?
+        }
+        DataType::FixedSizeList(_, _) => {
+            arrow_list_value(col.as_fixed_size_list().value(row).as_ref(), location)?
+        }
+        DataType::ListView(_) => {
+            arrow_list_value(col.as_list_view::<i32>().value(row).as_ref(), location)?
+        }
+        DataType::LargeListView(_) => {
+            arrow_list_value(col.as_list_view::<i64>().value(row).as_ref(), location)?
+        }
+        DataType::Struct(_) => {
+            let s = col.as_struct();
+            let mut map = Row::with_capacity(s.num_columns());
+            for (field, subcol) in s.fields().iter().zip(s.columns()) {
+                if let Some(v) = arrow_value_at(subcol.as_ref(), row, location)? {
+                    map.insert(field.name().clone(), v);
+                }
+            }
+            Value::Object(map)
+        }
+        DataType::Map(_, _) => {
+            let m = col.as_map();
+            let entries = m.value(row);
+            let keys = entries.column(0);
+            let vals = entries.column(1);
+            let mut map = Row::with_capacity(entries.len());
+            for i in 0..entries.len() {
+                if keys.is_null(i) {
+                    continue;
+                }
+                let key = match arrow_value_at(keys.as_ref(), i, location)? {
+                    Some(Value::String(s)) => s,
+                    Some(other) => other.to_string(),
+                    None => continue,
+                };
+                let val = arrow_value_at(vals.as_ref(), i, location)?.unwrap_or(Value::Null);
+                map.insert(key, val);
+            }
+            Value::Object(map)
+        }
+        DataType::Dictionary(key_type, _) => {
+            let dict_val = match key_type.as_ref() {
+                DataType::Int8 => {
+                    let d = col.as_dictionary::<Int8Type>();
+                    let idx = usize::try_from(d.keys().value(row)).map_err(|_| {
+                        invalid_data(format!("{location}: negative dictionary index"))
+                    })?;
+                    arrow_value_at(d.values().as_ref(), idx, location)?
+                }
+                DataType::Int16 => {
+                    let d = col.as_dictionary::<Int16Type>();
+                    let idx = usize::try_from(d.keys().value(row)).map_err(|_| {
+                        invalid_data(format!("{location}: negative dictionary index"))
+                    })?;
+                    arrow_value_at(d.values().as_ref(), idx, location)?
+                }
+                DataType::Int32 => {
+                    let d = col.as_dictionary::<Int32Type>();
+                    let idx = usize::try_from(d.keys().value(row)).map_err(|_| {
+                        invalid_data(format!("{location}: negative dictionary index"))
+                    })?;
+                    arrow_value_at(d.values().as_ref(), idx, location)?
+                }
+                DataType::Int64 => {
+                    let d = col.as_dictionary::<Int64Type>();
+                    let idx = usize::try_from(d.keys().value(row)).map_err(|_| {
+                        invalid_data(format!("{location}: negative dictionary index"))
+                    })?;
+                    arrow_value_at(d.values().as_ref(), idx, location)?
+                }
+                DataType::UInt8 => {
+                    let d = col.as_dictionary::<UInt8Type>();
+                    let idx = d.keys().value(row) as usize;
+                    arrow_value_at(d.values().as_ref(), idx, location)?
+                }
+                DataType::UInt16 => {
+                    let d = col.as_dictionary::<UInt16Type>();
+                    let idx = d.keys().value(row) as usize;
+                    arrow_value_at(d.values().as_ref(), idx, location)?
+                }
+                DataType::UInt32 => {
+                    let d = col.as_dictionary::<UInt32Type>();
+                    let idx = d.keys().value(row) as usize;
+                    arrow_value_at(d.values().as_ref(), idx, location)?
+                }
+                DataType::UInt64 => {
+                    let d = col.as_dictionary::<UInt64Type>();
+                    let idx = d.keys().value(row) as usize;
+                    arrow_value_at(d.values().as_ref(), idx, location)?
+                }
+                other => {
+                    return Err(invalid_data(format!(
+                        "{location}: unsupported dictionary key type {other:?}"
+                    )));
+                }
+            };
+            return Ok(dict_val);
+        }
+        _ => {
+            let s = arrow::util::display::array_value_to_string(col, row)
+                .map_err(|e| invalid_data(format!("{location}: {e}")))?;
+            Value::String(s)
+        }
+    };
+    Ok(Some(val))
+}
+
+fn arrow_list_value(child: &dyn ArrowArray, location: &str) -> Result<Value> {
+    let mut items = Vec::with_capacity(child.len());
+    for i in 0..child.len() {
+        items.push(arrow_value_at(child, i, location)?.unwrap_or(Value::Null));
+    }
+    Ok(Value::Array(items))
+}
+
+/// Append the rows of `batch` directly from typed Arrow columns into `out`
+/// (nulls are left out, so a missing value is a missing key).
+fn push_batch_rows(batch: &RecordBatch, location: &str, out: &mut VecDeque<Row>) -> Result<()> {
+    let schema = batch.schema();
+    let num_cols = batch.num_columns();
+    let cols = batch.columns();
+    let fields = schema.fields();
+
+    for row_idx in 0..batch.num_rows() {
+        let mut map = Row::with_capacity(num_cols);
+        for (field, col) in fields.iter().zip(cols.iter()) {
+            if let Some(v) = arrow_value_at(col.as_ref(), row_idx, location)? {
+                map.insert(field.name().clone(), v);
+            }
+        }
+        out.push_back(map);
     }
     Ok(())
 }
@@ -965,5 +1134,100 @@ mod tests {
         write(dir.path(), ".hidden/train.jsonl", "{}");
         write(dir.path(), "state.json", "{}");
         assert!(resolve_files(dir.path()).is_err());
+    }
+
+    #[test]
+    fn direct_arrow_batch_conversion_handles_scalars_lists_structs_dicts_and_nulls() {
+        use arrow::array::{
+            ArrayRef, BooleanArray, DictionaryArray, Float64Array, Int64Array, ListBuilder,
+            StringArray, StringBuilder, StructBuilder,
+        };
+        use arrow::datatypes::{Field, Fields, Schema};
+
+        let msg_fields = Fields::from(vec![
+            Field::new("role", DataType::Utf8, false),
+            Field::new("content", DataType::Utf8, true),
+        ]);
+        let mut msg_list = ListBuilder::new(StructBuilder::from_fields(msg_fields.clone(), 2));
+        {
+            let sb = msg_list.values();
+            sb.field_builder::<StringBuilder>(0)
+                .unwrap()
+                .append_value("user");
+            sb.field_builder::<StringBuilder>(1)
+                .unwrap()
+                .append_value("hello");
+            sb.append(true);
+            sb.field_builder::<StringBuilder>(0)
+                .unwrap()
+                .append_value("assistant");
+            sb.field_builder::<StringBuilder>(1).unwrap().append_null();
+            sb.append(true);
+            msg_list.append(true);
+
+            // Second row: null list
+            msg_list.append(false);
+        }
+
+        let dict_vals = StringArray::from(vec!["alpha", "beta"]);
+        let dict_keys = arrow::array::Int32Array::from(vec![Some(1), Some(0)]);
+        let dict_col = DictionaryArray::try_new(dict_keys, Arc::new(dict_vals)).unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("text", DataType::Utf8, true),
+            Field::new("count", DataType::Int64, true),
+            Field::new("score", DataType::Float64, true),
+            Field::new("ok", DataType::Boolean, true),
+            Field::new(
+                "messages",
+                DataType::List(Arc::new(Field::new(
+                    "item",
+                    DataType::Struct(msg_fields),
+                    true,
+                ))),
+                true,
+            ),
+            Field::new(
+                "tag",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                false,
+            ),
+        ]));
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec![Some("hi"), None])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![Some(42), None])) as ArrayRef,
+                Arc::new(Float64Array::from(vec![Some(1.5), Some(f64::NAN)])) as ArrayRef,
+                Arc::new(BooleanArray::from(vec![Some(true), Some(false)])) as ArrayRef,
+                Arc::new(msg_list.finish()) as ArrayRef,
+                Arc::new(dict_col) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        let mut out = VecDeque::new();
+        push_batch_rows(&batch, "test.arrow", &mut out).unwrap();
+        assert_eq!(out.len(), 2);
+
+        let r0 = &out[0];
+        assert_eq!(r0["text"], json!("hi"));
+        assert_eq!(r0["count"], json!(42));
+        assert_eq!(r0["score"], json!(1.5));
+        assert_eq!(r0["ok"], json!(true));
+        assert_eq!(r0["tag"], json!("beta"));
+        assert_eq!(
+            r0["messages"],
+            json!([{"role": "user", "content": "hello"}, {"role": "assistant"}])
+        );
+
+        let r1 = &out[1];
+        assert!(!r1.contains_key("text"));
+        assert!(!r1.contains_key("count"));
+        assert!(!r1.contains_key("score")); // NaN maps to omitted
+        assert!(!r1.contains_key("messages"));
+        assert_eq!(r1["ok"], json!(false));
+        assert_eq!(r1["tag"], json!("alpha"));
     }
 }

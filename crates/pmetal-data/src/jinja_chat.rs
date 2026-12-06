@@ -41,8 +41,9 @@
 use minijinja::value::{Kwargs, Serde, ValueKind};
 use minijinja::{Environment, Error, ErrorKind, Value};
 use serde::Serialize;
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::Arc;
 
 /// Context names `apply_chat_template` binds itself. A template kwarg of the
 /// same name is a `TypeError` there ("got multiple values for keyword
@@ -129,27 +130,30 @@ pub struct JinjaRenderOptions {
 /// The name a chat template is registered under in its environment.
 const TEMPLATE_NAME: &str = "chat_template";
 
-/// The environments built so far, by template source. Compiling a template
-/// costs far more than rendering one conversation with it, and a dataset
-/// renders the same template for every row.
-static ENVIRONMENTS: LazyLock<Mutex<HashMap<Arc<str>, Arc<Environment<'static>>>>> =
-    LazyLock::new(Mutex::default);
+thread_local! {
+    /// The environments built so far, by template source, cached per thread so
+    /// Rayon dataset workers never contend on a global lock.
+    static ENVIRONMENTS: RefCell<HashMap<Arc<str>, Arc<Environment<'static>>>> =
+        RefCell::new(HashMap::new());
+}
 
-/// Most distinct templates kept compiled; a process that renders more starts
-/// over rather than growing.
+/// Most distinct templates kept compiled per thread; a thread that renders
+/// more starts over rather than growing.
 const MAX_CACHED_TEMPLATES: usize = 32;
 
-/// The environment holding `jinja_src`, compiled once and shared.
+/// The environment holding `jinja_src`, compiled once per thread and shared.
 fn environment_for(jinja_src: &str) -> Result<Arc<Environment<'static>>, String> {
-    let mut cache = ENVIRONMENTS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(env) = cache.get(jinja_src) {
-        return Ok(Arc::clone(env));
+    if let Some(env) = ENVIRONMENTS.with(|cache| cache.borrow().get(jinja_src).map(Arc::clone)) {
+        return Ok(env);
     }
     let env = Arc::new(build_environment(jinja_src)?);
-    if cache.len() >= MAX_CACHED_TEMPLATES {
-        cache.clear();
-    }
-    cache.insert(Arc::from(jinja_src), Arc::clone(&env));
+    ENVIRONMENTS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= MAX_CACHED_TEMPLATES {
+            cache.clear();
+        }
+        cache.insert(Arc::from(jinja_src), Arc::clone(&env));
+    });
     Ok(env)
 }
 
