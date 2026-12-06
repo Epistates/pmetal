@@ -1,0 +1,40 @@
+[package]
+autotests = false
+name = "pmetal-image"
+description = "Image super-resolution and latent diffusion pipelines on Apple Silicon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://epistates.github.io/pmetal/pmetal_image/"
+homepage.workspace = true
+keywords = ["image", "super-resolution", "diffusion", "kandinsky", "mlx"]
+categories = ["multimedia::images", "science"]
+exclude = ["tests/"]
+
+[dependencies]
+pmetal-runtime = { workspace = true }
+image = { workspace = true }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# Fail every test at the runtime op that throws (pmetal-runtime `strict-errors`).
+pmetal-runtime = { workspace = true, features = ["strict-errors"] }
+safetensors = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "real_weights"
+path = "tests/real_weights.rs"
+
+[package.metadata.docs.rs]
+# Apple Silicon only: document the platform the crate runs on.
+targets = ["aarch64-apple-darwin"]

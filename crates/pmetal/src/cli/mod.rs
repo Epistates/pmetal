@@ -173,6 +173,8 @@ pub mod train_mtp;
 pub mod train_tts;
 #[cfg(feature = "speech")]
 pub mod transcribe;
+#[cfg(feature = "image")]
+pub mod upscale;
 #[cfg(feature = "vocoder")]
 pub mod vocode;
 
@@ -547,6 +549,10 @@ pub enum Commands {
     /// Transcribe a recording with a Qwen3-ASR model, optionally timing each word
     #[cfg(feature = "speech")]
     Transcribe(crate::cli::transcribe::TranscribeArgs),
+
+    /// Super-resolve or enhance an image with Kandinsky ImageSR 2.0
+    #[cfg(feature = "image")]
+    Upscale(crate::cli::upscale::UpscaleArgs),
 
     /// Fine-tune a Qwen3-TTS Base model on one speaker into a CustomVoice model
     #[command(name = "train-tts")]

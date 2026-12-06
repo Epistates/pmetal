@@ -21,7 +21,7 @@ required-features = ["cli"]
 # `pmetal cluster` subcommand and the trainer's `--distributed-auto` flag.
 # Library consumers who don't want libp2p in their dependency tree can
 # opt out via `pmetal = { version = "x", default-features = false, features = [...] }`.
-default = ["cli", "dashboard", "trainer", "lora", "merge", "vocoder", "speech", "ane", "distributed"]
+default = ["cli", "dashboard", "trainer", "lora", "merge", "vocoder", "speech", "image", "ane", "distributed"]
 
 # Foundation crates (no MLX dependency)
 core = ["dep:pmetal-core"]
@@ -44,6 +44,8 @@ merge = ["dep:pmetal-merge", "core", "runtime"]
 vocoder = ["dep:pmetal-vocoder", "core", "runtime"]
 # Text to speech and speech to text (`pmetal speak`, `pmetal transcribe`)
 speech = ["dep:pmetal-speech", "vocoder", "models", "hub"]
+# Image super-resolution (`pmetal upscale`)
+image = ["dep:pmetal-image", "core", "runtime", "hub"]
 
 # ANE: Apple Neural Engine direct programming
 ane = ["metal", "pmetal-metal/ane", "pmetal-core/ane", "pmetal-trainer?/ane", "pmetal-models?/ane"]
@@ -52,7 +54,7 @@ ane = ["metal", "pmetal-metal/ane", "pmetal-core/ane", "pmetal-trainer?/ane", "p
 full = [
     "core", "gguf", "metal", "hub", "distributed",
     "runtime", "cache", "models", "lora", "data", "trainer",
-    "distill", "merge", "vocoder", "speech", "ane",
+    "distill", "merge", "vocoder", "speech", "image", "ane",
 ]
 
 # CLI: adds the pmetal binary + all CLI-specific dependencies
@@ -97,6 +99,7 @@ pmetal-merge = { workspace = true, optional = true }
 pmetal-vocoder = { workspace = true, optional = true }
 pmetal-serve = { workspace = true, optional = true }
 pmetal-speech = { workspace = true, optional = true }
+pmetal-image = { workspace = true, optional = true }
 pmetal-mcp = { workspace = true, optional = true }
 pmetal-supervisor = { workspace = true, optional = true }
 

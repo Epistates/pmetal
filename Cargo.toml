@@ -15,6 +15,7 @@ members = [
     "crates/pmetal-gguf",
     "crates/pmetal-vocoder",
     "crates/pmetal-speech",
+    "crates/pmetal-image",
     "crates/pmetal-merge",
     "crates/pmetal-distill",
     "crates/pmetal-distributed",
@@ -50,6 +51,7 @@ pmetal-hub = { path = "crates/pmetal-hub", version = "0.8.0" }
 pmetal-gguf = { path = "crates/pmetal-gguf", version = "0.8.0" }
 pmetal-vocoder = { path = "crates/pmetal-vocoder", version = "0.8.0" }
 pmetal-speech = { path = "crates/pmetal-speech", version = "0.8.0" }
+pmetal-image = { path = "crates/pmetal-image", version = "0.8.0" }
 pmetal-merge = { path = "crates/pmetal-merge", version = "0.8.0" }
 pmetal-distill = { path = "crates/pmetal-distill", version = "0.8.0" }
 pmetal-distributed = { path = "crates/pmetal-distributed", version = "0.8.0" }

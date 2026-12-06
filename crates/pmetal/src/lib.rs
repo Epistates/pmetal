@@ -34,6 +34,7 @@
 //! | `merge` | `pmetal-merge` | yes | Model merging & LoRA fusing |
 //! | `vocoder` | `pmetal-vocoder` | yes | BigVGAN neural vocoder & Qwen3-TTS codec |
 //! | `speech` | `pmetal-speech` | yes | Qwen3-TTS, Qwen3-ASR, forced aligner, speech fine-tuning |
+//! | `image` | `pmetal-image` | yes | Kandinsky ImageSR 2.0 super-resolution & 2D VAE |
 //! | `distributed` | `pmetal-distributed` | yes | Distributed training, TB5 RDMA/JACCL, cluster planning |
 //! | `native-only` | `pmetal-runtime` | no | Minimal bridge-native inference without `cache` or `models` |
 //! | `serve` | `pmetal-serve` | no | OpenAI, Anthropic, Ollama & Audio HTTP server |
@@ -133,6 +134,9 @@ pub use pmetal_vocoder as vocoder;
 
 #[cfg(feature = "speech")]
 pub use pmetal_speech as speech;
+
+#[cfg(feature = "image")]
+pub use pmetal_image as image;
 
 #[cfg(feature = "serve")]
 pub use pmetal_serve as serve;

@@ -1,0 +1,1104 @@
+//! Kandinsky ImageSR 2.0 3D Diffusion Transformer (`KandinskyImageSRBakedTransformer3DModel`).
+//!
+//! Supports both the baked-modulation release (`Kandinsky-ImageSR-2.0`) and the Diffusers
+//! bundle (`Kandinsky-ImageSR-2.0-Diffusers`), auto-detecting `visual_modulation_table`
+//! vs. unbaked `visual_modulation.out_layer` directly from loaded tensors.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use pmetal_runtime::QuantizedMode;
+use pmetal_runtime::compat::nn::Linear;
+use pmetal_runtime::compat::{Array, Dtype, nn, ops};
+use pmetal_runtime::native_weight::QuantParams;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ImageError, Result};
+use crate::weights::{
+    cast_if_needed, ensure_all_consumed, expect_shape, load_component_tensors, take_opt_tensor,
+    take_tensor,
+};
+
+const DIT_LAYER_NORM_EPS: f32 = 1e-5;
+const DIT_ROPE_MAX_PERIOD: f32 = 10000.0;
+const QUANT_GROUP_SIZE: i32 = 64;
+
+fn default_in_visual_dim() -> usize {
+    16
+}
+fn default_out_visual_dim() -> usize {
+    16
+}
+fn default_time_dim() -> usize {
+    512
+}
+fn default_patch_size() -> [usize; 3] {
+    [1, 2, 2]
+}
+fn default_model_dim() -> usize {
+    2560
+}
+fn default_ff_dim() -> usize {
+    10240
+}
+fn default_num_visual_blocks() -> usize {
+    50
+}
+fn default_axes_dims() -> [usize; 3] {
+    [32, 48, 48]
+}
+fn default_attention_type() -> String {
+    "regular".to_string()
+}
+
+/// Optional weight quantization applied to transformer block projections on load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuantizationMode {
+    /// Keep BF16 transformer weights unquantized.
+    #[default]
+    None,
+    /// MLX affine 8-bit quantization (group size 64) on the 50 transformer blocks.
+    Q8,
+    /// MLX affine 4-bit quantization (group size 64) on the 50 transformer blocks.
+    Q4,
+}
+
+impl std::str::FromStr for QuantizationMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "none" | "bf16" | "off" => Ok(Self::None),
+            "q8" | "int8" | "8bit" => Ok(Self::Q8),
+            "q4" | "int4" | "4bit" => Ok(Self::Q4),
+            other => Err(format!(
+                "unsupported quantization mode '{other}' (expected none, q8, or q4)"
+            )),
+        }
+    }
+}
+
+/// Configuration for [`KandinskyImageSrTransformer`], matching `transformer/config.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KandinskySrTransformerConfig {
+    /// Visual latent input channel count (`16`).
+    #[serde(default = "default_in_visual_dim")]
+    pub in_visual_dim: usize,
+    /// Visual latent output channel count (`16`).
+    #[serde(default = "default_out_visual_dim")]
+    pub out_visual_dim: usize,
+    /// Timestep embedding dimension (`512`).
+    #[serde(default = "default_time_dim")]
+    pub time_dim: usize,
+    /// 3D patch size `(T, H, W)` (`[1, 2, 2]`).
+    #[serde(default = "default_patch_size")]
+    pub patch_size: [usize; 3],
+    /// Transformer hidden dimension (`2560`).
+    #[serde(default = "default_model_dim")]
+    pub model_dim: usize,
+    /// Feed-forward intermediate dimension (`10240`).
+    #[serde(default = "default_ff_dim")]
+    pub ff_dim: usize,
+    /// Number of visual DiT blocks (`50`).
+    #[serde(default = "default_num_visual_blocks")]
+    pub num_visual_blocks: usize,
+    /// 3D RoPE head dimension partition `(T, H, W)` (`[32, 48, 48]`).
+    #[serde(default = "default_axes_dims")]
+    pub axes_dims: [usize; 3],
+    /// Whether an additional visual condition + mask concatenation is expected (`false`).
+    #[serde(default)]
+    pub visual_cond: bool,
+    /// Attention kernel mode (`"regular"`).
+    #[serde(default = "default_attention_type")]
+    pub attention_type: String,
+    /// Discrete timesteps stored in `time_embed_table` / `xattn_bias_table`.
+    #[serde(default)]
+    pub baked_timesteps: Vec<f32>,
+    /// Expected spatial latent side (`128` for 1024px tiles), if constrained.
+    #[serde(default)]
+    pub baked_latent_size: Option<usize>,
+    /// Whether `visual_modulation_table` replaced per-block modulation MLPs.
+    /// When `None`, auto-detected from tensor keys.
+    #[serde(default)]
+    pub baked_visual_modulation: Option<bool>,
+}
+
+impl KandinskySrTransformerConfig {
+    /// Attention head dimension (`sum(axes_dims)`).
+    pub fn head_dim(&self) -> usize {
+        self.axes_dims.iter().sum()
+    }
+
+    /// Number of attention heads (`model_dim / head_dim`).
+    pub fn num_heads(&self) -> usize {
+        self.model_dim / self.head_dim()
+    }
+
+    /// Embedded input channels before patching (`2 * in_visual_dim + 1` if `visual_cond`, else `in_visual_dim`).
+    pub fn visual_embed_dim(&self) -> usize {
+        if self.visual_cond {
+            2 * self.in_visual_dim + 1
+        } else {
+            self.in_visual_dim
+        }
+    }
+
+    /// Validate configuration invariants.
+    pub fn validate(&self) -> Result<()> {
+        if self.attention_type != "regular" {
+            return Err(ImageError::InvalidConfig(format!(
+                "unsupported transformer attention_type '{}' (expected 'regular')",
+                self.attention_type
+            )));
+        }
+        if self.baked_timesteps.is_empty() {
+            return Err(ImageError::InvalidConfig(
+                "transformer baked_timesteps must not be empty".to_string(),
+            ));
+        }
+        for &d in &self.axes_dims {
+            if d == 0 || d % 2 != 0 {
+                return Err(ImageError::InvalidConfig(format!(
+                    "RoPE axes_dims must be positive even integers, got {:?}",
+                    self.axes_dims
+                )));
+            }
+        }
+        let head_dim = self.head_dim();
+        if head_dim == 0 || self.model_dim % head_dim != 0 {
+            return Err(ImageError::InvalidConfig(format!(
+                "model_dim {} must be divisible by head_dim {head_dim}",
+                self.model_dim
+            )));
+        }
+        for &p in &self.patch_size {
+            if p == 0 {
+                return Err(ImageError::InvalidConfig(format!(
+                    "patch_size entries must be positive, got {:?}",
+                    self.patch_size
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn load_linear(
+    tensors: &mut HashMap<String, Array>,
+    prefix: &str,
+    out_features: usize,
+    in_features: usize,
+    with_bias: bool,
+    dtype: Dtype,
+) -> Result<Linear> {
+    let w_key = format!("{prefix}.weight");
+    let w = take_tensor(tensors, &w_key)?;
+    expect_shape(&w, &[out_features as i32, in_features as i32], &w_key)?;
+    let weight = cast_if_needed(w, dtype);
+
+    let b_key = format!("{prefix}.bias");
+    let bias = if with_bias {
+        let b = take_tensor(tensors, &b_key)?;
+        expect_shape(&b, &[out_features as i32], &b_key)?;
+        Some(cast_if_needed(b, dtype))
+    } else if let Some(b) = take_opt_tensor(tensors, &b_key) {
+        expect_shape(&b, &[out_features as i32], &b_key)?;
+        Some(cast_if_needed(b, dtype))
+    } else {
+        None
+    };
+    Ok(Linear::from_weight(weight, bias))
+}
+
+fn maybe_quantize_linear(linear: &mut Linear, quant: QuantizationMode) -> Result<()> {
+    let bits = match quant {
+        QuantizationMode::None => return Ok(()),
+        QuantizationMode::Q8 => 8,
+        QuantizationMode::Q4 => 4,
+    };
+    linear.quantize(QuantParams {
+        bits,
+        group_size: QUANT_GROUP_SIZE,
+        mode: QuantizedMode::Affine,
+    })?;
+    Ok(())
+}
+
+/// Precomputed `(cos, sin)` tables for 3D axial RoPE shaped `[1, 1, N, head_dim / 2]` in F32.
+#[derive(Debug)]
+struct RopeCosSin {
+    cos: Array,
+    sin: Array,
+}
+
+fn axis_freqs(dim: usize) -> Vec<f32> {
+    let half = dim / 2;
+    let log_max = DIT_ROPE_MAX_PERIOD.ln();
+    (0..half)
+        .map(|k| (-log_max * (k as f32) / (half as f32)).exp())
+        .collect()
+}
+
+fn compute_rope_3d(
+    axes_dims: [usize; 3],
+    t_len: usize,
+    h_len: usize,
+    w_len: usize,
+    scale_factor: [f32; 3],
+) -> RopeCosSin {
+    let d_t = axes_dims[0] / 2;
+    let d_h = axes_dims[1] / 2;
+    let d_w = axes_dims[2] / 2;
+    let total_half = d_t + d_h + d_w;
+    let n = t_len * h_len * w_len;
+
+    let freqs_t = axis_freqs(axes_dims[0]);
+    let freqs_h = axis_freqs(axes_dims[1]);
+    let freqs_w = axis_freqs(axes_dims[2]);
+
+    let mut cos_buf = Vec::with_capacity(n * total_half);
+    let mut sin_buf = Vec::with_capacity(n * total_half);
+
+    for t in 0..t_len {
+        let tf = t as f32 / scale_factor[0];
+        for h in 0..h_len {
+            let hf = h as f32 / scale_factor[1];
+            for w in 0..w_len {
+                let wf = w as f32 / scale_factor[2];
+                for &f in &freqs_t {
+                    let a = tf * f;
+                    cos_buf.push(a.cos());
+                    sin_buf.push(a.sin());
+                }
+                for &f in &freqs_h {
+                    let a = hf * f;
+                    cos_buf.push(a.cos());
+                    sin_buf.push(a.sin());
+                }
+                for &f in &freqs_w {
+                    let a = wf * f;
+                    cos_buf.push(a.cos());
+                    sin_buf.push(a.sin());
+                }
+            }
+        }
+    }
+
+    let cos = Array::from_f32_slice(&cos_buf, &[1, 1, n as i32, total_half as i32]);
+    let sin = Array::from_f32_slice(&sin_buf, &[1, 1, n as i32, total_half as i32]);
+    RopeCosSin { cos, sin }
+}
+
+/// Apply interleaved 2x2 rotary embedding in F32, then cast back to `x.dtype()`.
+fn apply_rotary_3d(x: &Array, rope: &RopeCosSin) -> Array {
+    let shape = x.shape();
+    let batch = shape[0];
+    let num_heads = shape[1];
+    let seq_len = shape[2];
+    let head_dim = shape[3];
+    let half_dim = head_dim / 2;
+    let orig_dtype = x.dtype_raw();
+
+    let x_pair = x
+        .as_dtype(Dtype::Float32.as_i32())
+        .reshape(&[batch, num_heads, seq_len, half_dim, 2]);
+    let parts = ops::split(&x_pair, 2, -1);
+    let x_even = parts[0].squeeze(-1);
+    let x_odd = parts[1].squeeze(-1);
+
+    let y_even = x_even
+        .multiply(&rope.cos)
+        .subtract(&x_odd.multiply(&rope.sin));
+    let y_odd = x_even.multiply(&rope.sin).add(&x_odd.multiply(&rope.cos));
+
+    ops::stack_axis(&[y_even, y_odd], -1)
+        .reshape(&[batch, num_heads, seq_len, head_dim])
+        .as_dtype(orig_dtype)
+}
+
+#[derive(Debug)]
+enum BlockModulation {
+    BakedTable(Array),
+    Mlp(Box<Linear>),
+}
+
+#[derive(Debug)]
+struct Kandinsky5Attention {
+    num_heads: i32,
+    head_dim: i32,
+    to_query: Linear,
+    to_key: Linear,
+    to_value: Linear,
+    query_norm_weight: Array,
+    key_norm_weight: Array,
+    out_layer: Linear,
+}
+
+impl Kandinsky5Attention {
+    fn load(
+        tensors: &mut HashMap<String, Array>,
+        prefix: &str,
+        model_dim: usize,
+        head_dim: usize,
+        compute_dtype: Dtype,
+        quant: QuantizationMode,
+    ) -> Result<Self> {
+        let mut to_query = load_linear(
+            tensors,
+            &format!("{prefix}.to_query"),
+            model_dim,
+            model_dim,
+            true,
+            compute_dtype,
+        )?;
+        let mut to_key = load_linear(
+            tensors,
+            &format!("{prefix}.to_key"),
+            model_dim,
+            model_dim,
+            true,
+            compute_dtype,
+        )?;
+        let mut to_value = load_linear(
+            tensors,
+            &format!("{prefix}.to_value"),
+            model_dim,
+            model_dim,
+            true,
+            compute_dtype,
+        )?;
+        let mut out_layer = load_linear(
+            tensors,
+            &format!("{prefix}.out_layer"),
+            model_dim,
+            model_dim,
+            true,
+            compute_dtype,
+        )?;
+
+        maybe_quantize_linear(&mut to_query, quant)?;
+        maybe_quantize_linear(&mut to_key, quant)?;
+        maybe_quantize_linear(&mut to_value, quant)?;
+        maybe_quantize_linear(&mut out_layer, quant)?;
+
+        let qn_key = format!("{prefix}.query_norm.weight");
+        let kn_key = format!("{prefix}.key_norm.weight");
+        let qn = take_tensor(tensors, &qn_key)?;
+        let kn = take_tensor(tensors, &kn_key)?;
+        expect_shape(&qn, &[head_dim as i32], &qn_key)?;
+        expect_shape(&kn, &[head_dim as i32], &kn_key)?;
+
+        Ok(Self {
+            num_heads: (model_dim / head_dim) as i32,
+            head_dim: head_dim as i32,
+            to_query,
+            to_key,
+            to_value,
+            query_norm_weight: cast_if_needed(qn, Dtype::Float32),
+            key_norm_weight: cast_if_needed(kn, Dtype::Float32),
+            out_layer,
+        })
+    }
+
+    fn forward(&self, x: &Array, rope: &RopeCosSin) -> Array {
+        let shape = x.shape();
+        let batch = shape[0];
+        let seq_len = shape[1];
+        let model_dim = shape[2];
+        let out_dtype = x.dtype_raw();
+
+        let q = self
+            .to_query
+            .forward(x)
+            .reshape(&[batch, seq_len, self.num_heads, self.head_dim]);
+        let k = self
+            .to_key
+            .forward(x)
+            .reshape(&[batch, seq_len, self.num_heads, self.head_dim]);
+        let v = self
+            .to_value
+            .forward(x)
+            .reshape(&[batch, seq_len, self.num_heads, self.head_dim]);
+
+        // PyTorch nn.RMSNorm defaults eps to torch.finfo(x.dtype).eps == f32::EPSILON when x is fp32.
+        let q = q
+            .as_dtype(Dtype::Float32.as_i32())
+            .rms_norm(Some(&self.query_norm_weight), f32::EPSILON)
+            .as_dtype(out_dtype)
+            .transpose_axes(&[0, 2, 1, 3]);
+        let k = k
+            .as_dtype(Dtype::Float32.as_i32())
+            .rms_norm(Some(&self.key_norm_weight), f32::EPSILON)
+            .as_dtype(out_dtype)
+            .transpose_axes(&[0, 2, 1, 3]);
+        let v = v.transpose_axes(&[0, 2, 1, 3]);
+
+        let q = apply_rotary_3d(&q, rope);
+        let k = apply_rotary_3d(&k, rope);
+
+        let scale = (self.head_dim as f32).powf(-0.5);
+        let attn = q
+            .sdpa(&k, &v, scale, "")
+            .transpose_axes(&[0, 2, 1, 3])
+            .reshape(&[batch, seq_len, model_dim]);
+        self.out_layer.forward(&attn)
+    }
+}
+
+#[derive(Debug)]
+struct Kandinsky5FeedForward {
+    in_layer: Linear,
+    out_layer: Linear,
+}
+
+impl Kandinsky5FeedForward {
+    fn load(
+        tensors: &mut HashMap<String, Array>,
+        prefix: &str,
+        model_dim: usize,
+        ff_dim: usize,
+        compute_dtype: Dtype,
+        quant: QuantizationMode,
+    ) -> Result<Self> {
+        let mut in_layer = load_linear(
+            tensors,
+            &format!("{prefix}.in_layer"),
+            ff_dim,
+            model_dim,
+            false,
+            compute_dtype,
+        )?;
+        let mut out_layer = load_linear(
+            tensors,
+            &format!("{prefix}.out_layer"),
+            model_dim,
+            ff_dim,
+            false,
+            compute_dtype,
+        )?;
+        maybe_quantize_linear(&mut in_layer, quant)?;
+        maybe_quantize_linear(&mut out_layer, quant)?;
+        Ok(Self {
+            in_layer,
+            out_layer,
+        })
+    }
+
+    fn forward(&self, x: &Array) -> Array {
+        self.out_layer
+            .forward(&nn::gelu_erf(&self.in_layer.forward(x)))
+    }
+}
+
+#[derive(Debug)]
+struct KandinskyImageSrBlock {
+    modulation: BlockModulation,
+    self_attention: Kandinsky5Attention,
+    feed_forward: Kandinsky5FeedForward,
+    xattn_bias_table: Array,
+    model_dim: i32,
+}
+
+impl KandinskyImageSrBlock {
+    #[allow(clippy::too_many_arguments)]
+    fn load(
+        tensors: &mut HashMap<String, Array>,
+        prefix: &str,
+        model_dim: usize,
+        time_dim: usize,
+        ff_dim: usize,
+        head_dim: usize,
+        num_timesteps: usize,
+        baked_visual_modulation: bool,
+        compute_dtype: Dtype,
+        quant: QuantizationMode,
+    ) -> Result<Self> {
+        let modulation = if baked_visual_modulation {
+            let key = format!("{prefix}.visual_modulation_table");
+            let table = take_tensor(tensors, &key)?;
+            expect_shape(
+                &table,
+                &[num_timesteps as i32, (6 * model_dim) as i32],
+                &key,
+            )?;
+            BlockModulation::BakedTable(cast_if_needed(table, compute_dtype))
+        } else {
+            let linear = load_linear(
+                tensors,
+                &format!("{prefix}.visual_modulation.out_layer"),
+                9 * model_dim,
+                time_dim,
+                true,
+                Dtype::Float32,
+            )?;
+            BlockModulation::Mlp(Box::new(linear))
+        };
+
+        let self_attention = Kandinsky5Attention::load(
+            tensors,
+            &format!("{prefix}.self_attention"),
+            model_dim,
+            head_dim,
+            compute_dtype,
+            quant,
+        )?;
+        let feed_forward = Kandinsky5FeedForward::load(
+            tensors,
+            &format!("{prefix}.feed_forward"),
+            model_dim,
+            ff_dim,
+            compute_dtype,
+            quant,
+        )?;
+
+        let bias_key = format!("{prefix}.xattn_bias_table");
+        let bias = take_tensor(tensors, &bias_key)?;
+        expect_shape(&bias, &[num_timesteps as i32, model_dim as i32], &bias_key)?;
+
+        Ok(Self {
+            modulation,
+            self_attention,
+            feed_forward,
+            xattn_bias_table: cast_if_needed(bias, Dtype::Float32),
+            model_dim: model_dim as i32,
+        })
+    }
+
+    fn forward(
+        &self,
+        visual_embed: &Array,
+        time_embed_f32: &Array,
+        rope: &RopeCosSin,
+        t_idx: usize,
+    ) -> Array {
+        let idx = t_idx as i32;
+        let compute_dtype = visual_embed.dtype_raw();
+
+        let (self_attn_params, ff_params) = match &self.modulation {
+            BlockModulation::BakedTable(table) => {
+                let row = table
+                    .slice(&[idx, 0], &[idx + 1, 6 * self.model_dim])
+                    .expand_dims(1);
+                let parts = ops::split(&row, 2, -1);
+                (parts[0].clone(), parts[1].clone())
+            }
+            BlockModulation::Mlp(linear) => {
+                let mod_out = linear.forward(&nn::silu(time_embed_f32)).expand_dims(1);
+                let parts = ops::split(&mod_out, 3, -1);
+                (parts[0].clone(), parts[2].clone())
+            }
+        };
+
+        // Self-attention branch
+        let sa = ops::split(&self_attn_params, 3, -1);
+        let shift = sa[0].as_dtype(Dtype::Float32.as_i32());
+        let scale = sa[1].as_dtype(Dtype::Float32.as_i32());
+        let gate = sa[2].as_dtype(Dtype::Float32.as_i32());
+
+        let ve_f32 = visual_embed.as_dtype(Dtype::Float32.as_i32());
+        let normed = ve_f32.layer_norm(None, None, DIT_LAYER_NORM_EPS);
+        let attn_in = normed
+            .multiply(&scale.add(&Array::from_f32(1.0)))
+            .add(&shift)
+            .as_dtype(compute_dtype);
+        let attn_out = self
+            .self_attention
+            .forward(&attn_in, rope)
+            .as_dtype(Dtype::Float32.as_i32());
+
+        let xattn_bias = self
+            .xattn_bias_table
+            .slice(&[idx, 0], &[idx + 1, self.model_dim])
+            .expand_dims(1);
+        let post_attn_f32 = ve_f32.add(&gate.multiply(&attn_out)).add(&xattn_bias);
+
+        // Feed-forward branch
+        let ff = ops::split(&ff_params, 3, -1);
+        let ff_shift = ff[0].as_dtype(Dtype::Float32.as_i32());
+        let ff_scale = ff[1].as_dtype(Dtype::Float32.as_i32());
+        let ff_gate = ff[2].as_dtype(Dtype::Float32.as_i32());
+
+        let ff_normed = post_attn_f32.layer_norm(None, None, DIT_LAYER_NORM_EPS);
+        let ff_in = ff_normed
+            .multiply(&ff_scale.add(&Array::from_f32(1.0)))
+            .add(&ff_shift)
+            .as_dtype(compute_dtype);
+        let ff_out = self
+            .feed_forward
+            .forward(&ff_in)
+            .as_dtype(Dtype::Float32.as_i32());
+        post_attn_f32
+            .add(&ff_gate.multiply(&ff_out))
+            .as_dtype(compute_dtype)
+    }
+}
+
+/// Kandinsky 5 ImageSR 3D Diffusion Transformer with baked zero-text conditioning.
+#[derive(Debug)]
+pub struct KandinskyImageSrTransformer {
+    config: KandinskySrTransformerConfig,
+    compute_dtype: Dtype,
+    time_embed_table: Array,
+    visual_in: Linear,
+    blocks: Vec<KandinskyImageSrBlock>,
+    out_mod: Linear,
+    out_proj: Linear,
+}
+
+impl KandinskyImageSrTransformer {
+    /// Load from a `transformer/` directory (`config.json` + `.safetensors`).
+    pub fn from_dir(transformer_dir: &Path, dtype: Dtype, quant: QuantizationMode) -> Result<Self> {
+        let cfg_path = transformer_dir.join("config.json");
+        let cfg: KandinskySrTransformerConfig =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path)?)?;
+        let tensors = load_component_tensors(transformer_dir)?;
+        Self::from_weights(cfg, tensors, dtype, quant)
+    }
+
+    /// Construct from parsed configuration and loaded tensor map.
+    pub fn from_weights(
+        config: KandinskySrTransformerConfig,
+        mut tensors: HashMap<String, Array>,
+        dtype: Dtype,
+        quant: QuantizationMode,
+    ) -> Result<Self> {
+        config.validate()?;
+
+        let baked_visual_modulation = config.baked_visual_modulation.unwrap_or_else(|| {
+            tensors.contains_key("visual_transformer_blocks.0.visual_modulation_table")
+        });
+
+        let num_t = config.baked_timesteps.len();
+        let time_embed_table = take_tensor(&mut tensors, "time_embed_table")?;
+        expect_shape(
+            &time_embed_table,
+            &[num_t as i32, config.time_dim as i32],
+            "time_embed_table",
+        )?;
+        let time_embed_table = cast_if_needed(time_embed_table, Dtype::Float32);
+
+        let patch_prod: usize = config.patch_size.iter().product();
+        let visual_in = load_linear(
+            &mut tensors,
+            "visual_embeddings.in_layer",
+            config.model_dim,
+            patch_prod * config.visual_embed_dim(),
+            true,
+            dtype,
+        )?;
+
+        let head_dim = config.head_dim();
+        let mut blocks = Vec::with_capacity(config.num_visual_blocks);
+        for i in 0..config.num_visual_blocks {
+            blocks.push(KandinskyImageSrBlock::load(
+                &mut tensors,
+                &format!("visual_transformer_blocks.{i}"),
+                config.model_dim,
+                config.time_dim,
+                config.ff_dim,
+                head_dim,
+                num_t,
+                baked_visual_modulation,
+                dtype,
+                quant,
+            )?);
+        }
+
+        let out_mod = load_linear(
+            &mut tensors,
+            "out_layer.modulation.out_layer",
+            2 * config.model_dim,
+            config.time_dim,
+            true,
+            Dtype::Float32,
+        )?;
+        let out_proj = load_linear(
+            &mut tensors,
+            "out_layer.out_layer",
+            patch_prod * config.out_visual_dim,
+            config.model_dim,
+            true,
+            dtype,
+        )?;
+
+        ensure_all_consumed(&tensors, "KandinskyImageSrTransformer")?;
+
+        Ok(Self {
+            config,
+            compute_dtype: dtype,
+            time_embed_table,
+            visual_in,
+            blocks,
+            out_mod,
+            out_proj,
+        })
+    }
+
+    /// Return the transformer configuration.
+    pub fn config(&self) -> &KandinskySrTransformerConfig {
+        &self.config
+    }
+
+    /// Return the compute dtype used by the transformer trunk.
+    pub fn dtype(&self) -> Dtype {
+        self.compute_dtype
+    }
+
+    /// Resolve a `timestep` in `(0, 1)` to its baked table index.
+    pub fn timestep_index(&self, timestep: f32) -> Result<usize> {
+        let mut best_idx = 0usize;
+        let mut best_dist = f32::INFINITY;
+        for (i, &t) in self.config.baked_timesteps.iter().enumerate() {
+            let d = (t - timestep).abs();
+            if d < best_dist {
+                best_dist = d;
+                best_idx = i;
+            }
+        }
+        if best_dist > 1e-6 {
+            return Err(ImageError::InvalidInput(format!(
+                "timestep {timestep} is not baked; available values: {:?}",
+                self.config.baked_timesteps
+            )));
+        }
+        Ok(best_idx)
+    }
+
+    /// Run a forward pass on `hidden_states` shaped `[B, T, H, W, C_in]` (currently `B = 1`).
+    pub fn forward(
+        &self,
+        hidden_states: &Array,
+        timestep: f32,
+        scale_factor: [f32; 3],
+    ) -> Result<Array> {
+        let shape = hidden_states.shape();
+        if shape.len() != 5 {
+            return Err(ImageError::InvalidInput(format!(
+                "transformer expected 5D [B, T, H, W, C] input, got {:?}",
+                shape
+            )));
+        }
+        let batch = shape[0];
+        if batch != 1 {
+            return Err(ImageError::InvalidInput(format!(
+                "baked transformer requires batch size 1 per call, got {batch}"
+            )));
+        }
+        let dur = shape[1] as usize;
+        let height = shape[2] as usize;
+        let width = shape[3] as usize;
+        let channels = shape[4] as usize;
+
+        if channels != self.config.visual_embed_dim() {
+            return Err(ImageError::InvalidInput(format!(
+                "transformer expected {} visual channels, got {channels}",
+                self.config.visual_embed_dim()
+            )));
+        }
+        if let Some(baked_lat) = self.config.baked_latent_size {
+            if height != baked_lat || width != baked_lat {
+                return Err(ImageError::InvalidInput(format!(
+                    "transformer expects {baked_lat}x{baked_lat} latents, got {height}x{width}"
+                )));
+            }
+        }
+        let [pt, ph, pw] = self.config.patch_size;
+        if dur % pt != 0 || height % ph != 0 || width % pw != 0 {
+            return Err(ImageError::InvalidInput(format!(
+                "input spatial dims ({dur}, {height}, {width}) must be divisible by patch_size {:?}",
+                self.config.patch_size
+            )));
+        }
+
+        let t_idx = self.timestep_index(timestep)?;
+        let idx = t_idx as i32;
+        let time_embed_f32 = self
+            .time_embed_table
+            .slice(&[idx, 0], &[idx + 1, self.config.time_dim as i32]);
+
+        let t_p = dur / pt;
+        let h_p = height / ph;
+        let w_p = width / pw;
+        let patch_flat = (pt * ph * pw * channels) as i32;
+        let num_tokens = (t_p * h_p * w_p) as i32;
+
+        // Patchify [B, T/pt, pt, H/ph, ph, W/pw, pw, C] -> [B, T/pt, H/ph, W/pw, pt*ph*pw*C]
+        let x = cast_if_needed(hidden_states.clone(), self.compute_dtype);
+        let patched = x
+            .reshape(&[
+                batch,
+                t_p as i32,
+                pt as i32,
+                h_p as i32,
+                ph as i32,
+                w_p as i32,
+                pw as i32,
+                channels as i32,
+            ])
+            .transpose_axes(&[0, 1, 3, 5, 2, 4, 6, 7])
+            .reshape(&[batch, num_tokens, patch_flat]);
+
+        let mut visual_embed = self.visual_in.forward(&patched);
+        let rope = compute_rope_3d(self.config.axes_dims, t_p, h_p, w_p, scale_factor);
+
+        for block in &self.blocks {
+            visual_embed = block.forward(&visual_embed, &time_embed_f32, &rope, t_idx);
+        }
+
+        // Out layer modulation & projection
+        let out_mod = self
+            .out_mod
+            .forward(&nn::silu(&time_embed_f32))
+            .expand_dims(1);
+        let parts = ops::split(&out_mod, 2, -1);
+        let out_shift = parts[0].clone();
+        let out_scale = parts[1].clone();
+
+        let ve_normed = visual_embed.as_dtype(Dtype::Float32.as_i32()).layer_norm(
+            None,
+            None,
+            DIT_LAYER_NORM_EPS,
+        );
+        let out_in = ve_normed
+            .multiply(&out_scale.add(&Array::from_f32(1.0)))
+            .add(&out_shift)
+            .as_dtype(self.compute_dtype.as_i32());
+
+        let projected = self.out_proj.forward(&out_in);
+
+        // Kandinsky5OutLayer unpatchify puts out_visual_dim BEFORE (pt, ph, pw).
+        let unpatched = projected
+            .reshape(&[
+                batch,
+                t_p as i32,
+                h_p as i32,
+                w_p as i32,
+                self.config.out_visual_dim as i32,
+                pt as i32,
+                ph as i32,
+                pw as i32,
+            ])
+            .transpose_axes(&[0, 1, 5, 2, 6, 3, 7, 4])
+            .reshape(&[
+                batch,
+                dur as i32,
+                height as i32,
+                width as i32,
+                self.config.out_visual_dim as i32,
+            ]);
+
+        Ok(unpatched)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    fn tiny_config(baked_visual_modulation: Option<bool>) -> KandinskySrTransformerConfig {
+        KandinskySrTransformerConfig {
+            in_visual_dim: 2,
+            out_visual_dim: 2,
+            time_dim: 8,
+            patch_size: [1, 2, 2],
+            model_dim: 64,
+            ff_dim: 128,
+            num_visual_blocks: 2,
+            axes_dims: [4, 6, 6],
+            visual_cond: false,
+            attention_type: "regular".to_string(),
+            baked_timesteps: vec![0.1, 0.2],
+            baked_latent_size: Some(4),
+            baked_visual_modulation,
+        }
+    }
+
+    pub(crate) fn synthetic_tiny_transformer_weights(
+        cfg: &KandinskySrTransformerConfig,
+        include_baked_table: bool,
+    ) -> HashMap<String, Array> {
+        let mut map = HashMap::new();
+        let num_t = cfg.baked_timesteps.len() as i32;
+        let td = cfg.time_dim as i32;
+        let md = cfg.model_dim as i32;
+        let ff = cfg.ff_dim as i32;
+        let hd = cfg.head_dim() as i32;
+        let patch_prod: i32 = cfg.patch_size.iter().product::<usize>() as i32;
+        let in_dim = patch_prod * cfg.visual_embed_dim() as i32;
+        let out_dim = patch_prod * cfg.out_visual_dim as i32;
+
+        map.insert(
+            "time_embed_table".to_string(),
+            Array::zeros_f32(&[num_t, td]),
+        );
+        map.insert(
+            "visual_embeddings.in_layer.weight".to_string(),
+            Array::zeros_f32(&[md, in_dim]),
+        );
+        map.insert(
+            "visual_embeddings.in_layer.bias".to_string(),
+            Array::zeros_f32(&[md]),
+        );
+
+        for i in 0..cfg.num_visual_blocks {
+            let p = format!("visual_transformer_blocks.{i}");
+            if include_baked_table {
+                map.insert(
+                    format!("{p}.visual_modulation_table"),
+                    Array::zeros_f32(&[num_t, 6 * md]),
+                );
+            } else {
+                map.insert(
+                    format!("{p}.visual_modulation.out_layer.weight"),
+                    Array::zeros_f32(&[9 * md, td]),
+                );
+                map.insert(
+                    format!("{p}.visual_modulation.out_layer.bias"),
+                    Array::zeros_f32(&[9 * md]),
+                );
+            }
+            for proj in ["to_query", "to_key", "to_value", "out_layer"] {
+                map.insert(
+                    format!("{p}.self_attention.{proj}.weight"),
+                    Array::zeros_f32(&[md, md]),
+                );
+                map.insert(
+                    format!("{p}.self_attention.{proj}.bias"),
+                    Array::zeros_f32(&[md]),
+                );
+            }
+            map.insert(
+                format!("{p}.self_attention.query_norm.weight"),
+                Array::ones_f32(&[hd]),
+            );
+            map.insert(
+                format!("{p}.self_attention.key_norm.weight"),
+                Array::ones_f32(&[hd]),
+            );
+            map.insert(
+                format!("{p}.feed_forward.in_layer.weight"),
+                Array::zeros_f32(&[ff, md]),
+            );
+            map.insert(
+                format!("{p}.feed_forward.out_layer.weight"),
+                Array::zeros_f32(&[md, ff]),
+            );
+            map.insert(
+                format!("{p}.xattn_bias_table"),
+                Array::zeros_f32(&[num_t, md]),
+            );
+        }
+
+        map.insert(
+            "out_layer.modulation.out_layer.weight".to_string(),
+            Array::zeros_f32(&[2 * md, td]),
+        );
+        map.insert(
+            "out_layer.modulation.out_layer.bias".to_string(),
+            Array::zeros_f32(&[2 * md]),
+        );
+        map.insert(
+            "out_layer.out_layer.weight".to_string(),
+            Array::zeros_f32(&[out_dim, md]),
+        );
+        map.insert(
+            "out_layer.out_layer.bias".to_string(),
+            Array::zeros_f32(&[out_dim]),
+        );
+        map
+    }
+
+    #[test]
+    fn forward_baked_and_unbaked_and_quantized() {
+        for (baked_cfg, has_table) in [(Some(true), true), (None, true), (Some(false), false)] {
+            for quant in [
+                QuantizationMode::None,
+                QuantizationMode::Q8,
+                QuantizationMode::Q4,
+            ] {
+                let cfg = tiny_config(baked_cfg);
+                let weights = synthetic_tiny_transformer_weights(&cfg, has_table);
+                let dit =
+                    KandinskyImageSrTransformer::from_weights(cfg, weights, Dtype::Bfloat16, quant)
+                        .unwrap();
+
+                let x = Array::from_f32_slice(&[0.1f32; 4 * 4 * 2], &[1, 1, 4, 4, 2]);
+                let out = dit.forward(&x, 0.2, [1.0, 1.0, 1.0]).unwrap();
+                out.eval();
+                assert_eq!(out.shape(), &[1, 1, 4, 4, 2]);
+                assert!(
+                    out.as_dtype(Dtype::Float32.as_i32())
+                        .as_slice::<f32>()
+                        .iter()
+                        .all(|v| v.is_finite())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_unavailable_timestep_and_bad_latent_size() {
+        let cfg = tiny_config(Some(true));
+        let weights = synthetic_tiny_transformer_weights(&cfg, true);
+        let dit = KandinskyImageSrTransformer::from_weights(
+            cfg,
+            weights,
+            Dtype::Float32,
+            QuantizationMode::None,
+        )
+        .unwrap();
+
+        let x = Array::zeros_f32(&[1, 1, 4, 4, 2]);
+        let err = dit.forward(&x, 0.15, [1.0, 1.0, 1.0]).unwrap_err();
+        assert!(matches!(err, ImageError::InvalidInput(_)));
+
+        let bad_x = Array::zeros_f32(&[1, 1, 6, 6, 2]);
+        let err = dit.forward(&bad_x, 0.1, [1.0, 1.0, 1.0]).unwrap_err();
+        assert!(matches!(err, ImageError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn unpatchify_preserves_patch_grid_mapping() {
+        // Verify patchify + identity out_proj preserves channel-first unpatchify order.
+        let cfg = KandinskySrTransformerConfig {
+            in_visual_dim: 2,
+            out_visual_dim: 2,
+            time_dim: 4,
+            patch_size: [1, 2, 2],
+            model_dim: 8,
+            ff_dim: 16,
+            num_visual_blocks: 0,
+            axes_dims: [2, 2, 4],
+            visual_cond: false,
+            attention_type: "regular".to_string(),
+            baked_timesteps: vec![0.1],
+            baked_latent_size: Some(2),
+            baked_visual_modulation: Some(true),
+        };
+        let mut weights = synthetic_tiny_transformer_weights(&cfg, true);
+        // Set out_layer.out_layer.bias to distinct values matching PyTorch's
+        // (out_visual_dim=2, pt=1, ph=2, pw=2) layout:
+        // index = c*4 + h*2 + w
+        weights.insert(
+            "out_layer.out_layer.bias".to_string(),
+            Array::from_f32_slice(&[0.0, 1.0, 2.0, 3.0, 10.0, 11.0, 12.0, 13.0], &[8]),
+        );
+        let dit = KandinskyImageSrTransformer::from_weights(
+            cfg,
+            weights,
+            Dtype::Float32,
+            QuantizationMode::None,
+        )
+        .unwrap();
+        let x = Array::zeros_f32(&[1, 1, 2, 2, 2]);
+        let out = dit.forward(&x, 0.1, [1.0, 1.0, 1.0]).unwrap();
+        out.eval();
+        let got = out.as_slice::<f32>();
+        // [B=1, T=1, H=2, W=2, C=2]:
+        // (h=0, w=0) -> (c0=0, c1=10)
+        // (h=0, w=1) -> (c0=1, c1=11)
+        // (h=1, w=0) -> (c0=2, c1=12)
+        // (h=1, w=1) -> (c0=3, c1=13)
+        assert_eq!(got, &[0.0, 10.0, 1.0, 11.0, 2.0, 12.0, 3.0, 13.0]);
+    }
+}

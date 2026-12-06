@@ -557,6 +557,11 @@ async fn tokio_main(
             commands::transcribe::run_transcribe(spec).await?;
         }
 
+        #[cfg(feature = "image")]
+        Commands::Upscale(args) => {
+            commands::upscale::run_upscale(args).await?;
+        }
+
         #[cfg(feature = "lora")]
         Commands::Fuse(args) => {
             use pmetal_core::jobs::FuseSpec;

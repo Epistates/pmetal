@@ -5613,6 +5613,7 @@ dependencies = [
  "pmetal-distributed",
  "pmetal-gguf",
  "pmetal-hub",
+ "pmetal-image",
  "pmetal-lora",
  "pmetal-mcp",
  "pmetal-merge",
@@ -5645,7 +5646,9 @@ dependencies = [
 name = "pmetal-cache"
 version = "0.8.0"
 dependencies = [
+ "libc",
  "pmetal-runtime",
+ "safetensors",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -5789,6 +5792,21 @@ dependencies = [
  "tokio",
  "tracing",
  "walkdir",
+]
+
+[[package]]
+name = "pmetal-image"
+version = "0.8.0"
+dependencies = [
+ "image",
+ "pmetal-runtime",
+ "rayon",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

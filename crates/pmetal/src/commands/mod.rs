@@ -65,6 +65,8 @@ pub(crate) mod train_mtp;
 pub(crate) mod train_tts;
 #[cfg(feature = "speech")]
 pub(crate) mod transcribe;
+#[cfg(feature = "image")]
+pub(crate) mod upscale;
 pub(crate) mod verify;
 #[cfg(feature = "vocoder")]
 pub(crate) mod vocode;
