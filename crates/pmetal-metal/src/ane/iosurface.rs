@@ -27,10 +27,12 @@ mod ffi {
         pub fn IOSurfaceLock(surface: *mut c_void, options: u32, seed: *mut u32) -> i32;
         pub fn IOSurfaceUnlock(surface: *mut c_void, options: u32, seed: *mut u32) -> i32;
         pub fn IOSurfaceGetBaseAddress(surface: *mut c_void) -> *mut c_void;
+        pub fn IOSurfaceGetAllocSize(surface: *mut c_void) -> usize;
         pub fn IOSurfaceGetBytesPerRow(surface: *mut c_void) -> usize;
         pub fn IOSurfaceGetHeight(surface: *mut c_void) -> usize;
 
         // CoreFoundation
+        pub fn CFRetain(cf: *const c_void) -> *const c_void;
         pub fn CFRelease(cf: *const c_void);
     }
 }
@@ -55,6 +57,25 @@ pub struct IoSurface {
 // access is serialized through `self.access` (`RwLock`) + RAII `IOSurfaceLock`.
 unsafe impl Send for IoSurface {}
 unsafe impl Sync for IoSurface {}
+
+/// Retained `IOSurfaceRef` backing kept alive until a zero-copy `MTLBuffer` is dropped.
+struct IoSurfaceBacking {
+    surface: *mut c_void,
+}
+
+// SAFETY: `IOSurface` is kernel reference-counted shared memory (`CFRetain` / `CFRelease` are thread-safe).
+unsafe impl Send for IoSurfaceBacking {}
+unsafe impl Sync for IoSurfaceBacking {}
+
+impl Drop for IoSurfaceBacking {
+    fn drop(&mut self) {
+        if !self.surface.is_null() {
+            unsafe {
+                ffi::CFRelease(self.surface as *const c_void);
+            }
+        }
+    }
+}
 
 /// RAII guard for `IOSurfaceLock` / `IOSurfaceUnlock` so panics can never leak
 /// a kernel lock, checking `IOReturn == 0` and non-null base pointer.
@@ -123,10 +144,37 @@ impl IoSurface {
     ///
     /// Uses a flat 1D layout: width=bytes, height=1, bytesPerElement=1, pixelFormat=0.
     pub fn new(size_bytes: usize) -> Result<Self> {
-        let surface = unsafe { create_surface(size_bytes) };
+        let surface = unsafe { create_surface(size_bytes, size_bytes) };
         if surface.is_null() {
             return Err(MetalError::IoSurfaceCreation {
                 size: size_bytes,
+                reason: "IOSurfaceCreate returned NULL".into(),
+            });
+        }
+        Ok(Self {
+            surface,
+            size_bytes,
+            access: std::sync::RwLock::new(()),
+        })
+    }
+
+    /// Create an IOSurface holding at least `size_bytes` logical bytes whose
+    /// kernel allocation is rounded up to a multiple of [`APPLE_PAGE_SIZE`](crate::buffer::APPLE_PAGE_SIZE),
+    /// so even sub-16 KiB tensors can wrap into [`as_metal_buffer_no_copy`](Self::as_metal_buffer_no_copy).
+    pub fn new_page_aligned(size_bytes: usize) -> Result<Self> {
+        let page = crate::buffer::APPLE_PAGE_SIZE;
+        let alloc_bytes = size_bytes
+            .max(1)
+            .div_ceil(page)
+            .checked_mul(page)
+            .ok_or_else(|| MetalError::IoSurfaceCreation {
+                size: usize::MAX,
+                reason: "page-aligned IOSurface byte size overflow".into(),
+            })?;
+        let surface = unsafe { create_surface(size_bytes, alloc_bytes) };
+        if surface.is_null() {
+            return Err(MetalError::IoSurfaceCreation {
+                size: alloc_bytes,
                 reason: "IOSurfaceCreate returned NULL".into(),
             });
         }
@@ -172,6 +220,74 @@ impl IoSurface {
     /// Size of this surface in bytes.
     pub fn size_bytes(&self) -> usize {
         self.size_bytes
+    }
+
+    /// Wrap this IOSurface's unified-memory backing as a zero-copy
+    /// [`MetalBuffer`](crate::buffer::MetalBuffer) (`newBufferWithBytesNoCopy`).
+    ///
+    /// The returned buffer retains the underlying `IOSurfaceRef` independently
+    /// of `self` via `CFRetain` and releases it only after the `MTLBuffer`
+    /// drops. `buf.len()` spans the full page-aligned `IOSurface` allocation
+    /// (`IOSurfaceGetAllocSize / size_of::<T>()`), while logical tensor elements
+    /// occupy the first `self.size_bytes() / size_of::<T>()` entries.
+    ///
+    /// Callers must synchronize any in-flight GPU command buffers before reading
+    /// or writing through `IoSurface` CPU accessors.
+    pub fn as_metal_buffer_no_copy<T: Copy + zerocopy::FromBytes + zerocopy::IntoBytes>(
+        &self,
+        ctx: &crate::context::MetalContext,
+        read_only: bool,
+    ) -> Result<crate::buffer::MetalBuffer<T>> {
+        let elem_size = std::mem::size_of::<T>();
+        if elem_size == 0 {
+            return Err(MetalError::InvalidConfig(
+                "as_metal_buffer_no_copy does not support zero-sized types".to_string(),
+            ));
+        }
+        let alloc_size = unsafe { ffi::IOSurfaceGetAllocSize(self.surface) };
+        if alloc_size == 0 || alloc_size < self.size_bytes {
+            return Err(MetalError::InvalidConfig(format!(
+                "IOSurfaceGetAllocSize ({alloc_size}) is smaller than declared surface size ({})",
+                self.size_bytes
+            )));
+        }
+        if !alloc_size.is_multiple_of(crate::buffer::APPLE_PAGE_SIZE) {
+            return Err(MetalError::InvalidConfig(format!(
+                "IOSurface allocation size {alloc_size} is not a multiple of {}-byte page size",
+                crate::buffer::APPLE_PAGE_SIZE
+            )));
+        }
+        if !alloc_size.is_multiple_of(elem_size) {
+            return Err(MetalError::InvalidConfig(format!(
+                "IOSurface allocation size {alloc_size} is not a multiple of element size {elem_size}"
+            )));
+        }
+        let len = alloc_size / elem_size;
+        let lock_opts = if read_only {
+            ffi::K_IO_SURFACE_LOCK_READ_ONLY
+        } else {
+            0
+        };
+        let raw_ptr = {
+            let _guard = self.access.read().unwrap_or_else(|e| e.into_inner());
+            let lock_guard = unsafe { SurfaceLockGuard::lock_raw(self.surface, lock_opts, true) };
+            lock_guard.base
+        };
+        let ptr = std::ptr::NonNull::new(raw_ptr.cast::<T>()).ok_or_else(|| {
+            MetalError::InvalidConfig("IOSurfaceGetBaseAddress returned null".to_string())
+        })?;
+        let retained = unsafe { ffi::CFRetain(self.surface as *const c_void) };
+        if retained.is_null() {
+            return Err(MetalError::InvalidConfig(
+                "CFRetain on IOSurface returned null".to_string(),
+            ));
+        }
+        let backing = std::sync::Arc::new(IoSurfaceBacking {
+            surface: self.surface,
+        });
+        // SAFETY: `ptr` points to the page-aligned IOSurface allocation of
+        // `alloc_size` bytes kept alive by `backing` until `MTLBuffer` drops.
+        unsafe { crate::buffer::MetalBuffer::from_ptr_no_copy(ctx, ptr, len, backing, read_only) }
     }
 
     /// The declared size of a raw surface (bytes per row × height), which is
@@ -656,7 +772,7 @@ impl Drop for IoSurface {
 }
 
 /// Create an IOSurface with flat 1D layout via CoreFoundation dictionary.
-unsafe fn create_surface(size_bytes: usize) -> *mut c_void {
+unsafe fn create_surface(size_bytes: usize, alloc_bytes: usize) -> *mut c_void {
     use objc2_foundation::{NSDictionary, NSNumber, NSString};
 
     // The IOSurface property keys, as strings.
@@ -673,7 +789,7 @@ unsafe fn create_surface(size_bytes: usize) -> *mut c_void {
         NSNumber::new_usize(1),
         NSNumber::new_usize(1),
         NSNumber::new_usize(size_bytes),
-        NSNumber::new_usize(size_bytes),
+        NSNumber::new_usize(alloc_bytes),
         NSNumber::new_usize(0),
     ];
     // Owned, and released here once IOSurfaceCreate has copied what it
@@ -825,5 +941,57 @@ mod tests {
                 "Mismatch at {i}: orig={orig}, read={read}"
             );
         }
+    }
+
+    #[test]
+    fn test_iosurface_zero_copy_metal_buffer_interop() {
+        let ctx = crate::context::MetalContext::global().expect("MetalContext initialization");
+        let channels = 8;
+        let spatial = 512; // 8 * 512 * 4 = 16384 bytes = 1 Apple Silicon page
+        let surface = IoSurface::for_tensor_f32(channels, spatial).unwrap();
+
+        let data: Vec<f32> = (0..channels * spatial)
+            .map(|i| (i as f32) * 0.25 - 3.0)
+            .collect();
+        surface.write_f32_at(0, &data, channels, spatial);
+
+        let mut buf = surface
+            .as_metal_buffer_no_copy::<f32>(&ctx, false)
+            .expect("zero-copy MTLBuffer from IOSurface");
+        assert!(buf.len() >= channels * spatial);
+
+        // Pointer identity proves zero-copy unified memory sharing
+        let surface_ptr = surface.with_fp16(|s| s.as_ptr().cast::<f32>());
+        assert_eq!(buf.as_slice().as_ptr(), surface_ptr);
+        assert_eq!(&buf.as_slice()[..channels * spatial], &data[..]);
+
+        // Mutate through MetalBuffer and verify visibility via IoSurface::read_f32
+        buf.as_mut_slice()[7] = 1234.5;
+        buf.as_mut_slice()[channels * spatial - 1] = -9876.25;
+        let mut roundtrip = vec![0.0f32; channels * spatial];
+        surface.read_f32(&mut roundtrip, 0, channels, spatial);
+        assert_eq!(roundtrip[7], 1234.5);
+        assert_eq!(roundtrip[channels * spatial - 1], -9876.25);
+
+        // Drop IoSurface while MetalBuffer remains alive (CFRetain guarantees backing outlives surface)
+        drop(surface);
+        assert_eq!(buf.as_slice()[7], 1234.5);
+        assert_eq!(buf.as_slice()[channels * spatial - 1], -9876.25);
+        drop(buf);
+    }
+
+    #[test]
+    fn test_iosurface_sub_page_aligned_zero_copy_metal_buffer() {
+        let ctx = crate::context::MetalContext::global().expect("MetalContext initialization");
+        let surface = IoSurface::new_page_aligned(128).unwrap();
+        assert_eq!(surface.size_bytes(), 128);
+        let data: Vec<f32> = (0..32).map(|i| i as f32 * 0.5).collect();
+        surface.write_f32_at(0, &data, 4, 8);
+
+        let buf = surface.as_metal_buffer_no_copy::<f32>(&ctx, true).unwrap();
+        assert!(buf.len() >= crate::buffer::APPLE_PAGE_SIZE / 4);
+        let surface_ptr = surface.with_fp16(|s| s.as_ptr().cast::<f32>());
+        assert_eq!(buf.as_slice().as_ptr(), surface_ptr);
+        assert_eq!(&buf.as_slice()[..32], &data[..]);
     }
 }

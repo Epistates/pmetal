@@ -2607,9 +2607,7 @@ impl DynamicAneTrainer {
         self.embed_weights[..v * d].copy_from_slice(&weights[offset..offset + v * d]);
         offset += v * d;
 
-        for l in 0..nl {
-            let lw = &mut self.layer_weights[l];
-
+        for lw in self.layer_weights.iter_mut().take(nl) {
             lw.rms_att.copy_from_slice(&weights[offset..offset + d]);
             offset += d;
             lw.wq.copy_from_slice(&weights[offset..offset + qd * d]);

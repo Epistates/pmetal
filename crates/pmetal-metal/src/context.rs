@@ -15,9 +15,10 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
 use objc2_metal::{
-    MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
-    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily, MTLLibrary,
-    MTLResourceOptions, MTLSize,
+    MTLAllocation, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
+    MTLGPUFamily, MTLLibrary, MTLResidencySet, MTLResidencySetDescriptor, MTLResourceOptions,
+    MTLSize,
 };
 use pmetal_core::sync::{read_locked, write_locked};
 use serde::{Deserialize, Serialize};
@@ -25,7 +26,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::thread::JoinHandle;
+use std::time::Duration;
 use tracing::{debug, info};
 
 use crate::chip;
@@ -46,6 +49,194 @@ const METAL_LIBRARY_BYTES: &[u8] =
 pub(crate) const METAL4_LIBRARY_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/pmetal_kernels_metal4.metallib"));
 
+struct SendResidencySet(Retained<ProtocolObject<dyn MTLResidencySet>>);
+
+// SAFETY: `MTLResidencySet` operations are serialized through the outer `Mutex`
+// in `ResidencyGuard`.
+unsafe impl Send for SendResidencySet {}
+
+/// Keeps registered large Metal buffers pinned in GPU memory via `MTLResidencySet`
+/// (macOS 15+, Metal 3+ devices) and periodically renews residency once per second
+/// while allocations are active so macOS does not swap weights or KV buffers out.
+pub(crate) struct ResidencyGuard {
+    set: Arc<Mutex<Option<SendResidencySet>>>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    max_resident_bytes: u64,
+}
+
+impl ResidencyGuard {
+    fn disabled() -> Self {
+        Self {
+            set: Arc::new(Mutex::new(None)),
+            stop: Arc::new((Mutex::new(true), Condvar::new())),
+            thread: Mutex::new(None),
+            max_resident_bytes: 0,
+        }
+    }
+
+    fn new(
+        device: &ProtocolObject<dyn MTLDevice>,
+        command_queue: &ProtocolObject<dyn MTLCommandQueue>,
+    ) -> Self {
+        if !os_at_least(15, 0) || !device.supportsFamily(MTLGPUFamily::Metal3) {
+            return Self::disabled();
+        }
+        let desc = MTLResidencySetDescriptor::new();
+        // SAFETY: `desc` is a freshly allocated descriptor and `64` is a small initial capacity hint.
+        unsafe {
+            desc.setInitialCapacity(64);
+        }
+        let max_resident_bytes = device.recommendedMaxWorkingSetSize() / 2;
+        match device.newResidencySetWithDescriptor_error(&desc) {
+            Ok(set) => {
+                objc2::rc::autoreleasepool(|_| {
+                    set.commit();
+                    command_queue.addResidencySet(&set);
+                });
+                let shared_set = Arc::new(Mutex::new(Some(SendResidencySet(set))));
+                let stop = Arc::new((Mutex::new(false), Condvar::new()));
+                let thread_set = Arc::clone(&shared_set);
+                let thread_stop = Arc::clone(&stop);
+                let handle = std::thread::Builder::new()
+                    .name("pmetal-metal-residency".to_string())
+                    .spawn(move || {
+                        let (lock, cvar) = &*thread_stop;
+                        loop {
+                            {
+                                let stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                if *stopped {
+                                    break;
+                                }
+                                let (guard, _) = cvar
+                                    .wait_timeout(stopped, Duration::from_secs(1))
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if *guard {
+                                    break;
+                                }
+                            }
+                            let set_guard = thread_set.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(ref s) = *set_guard {
+                                objc2::rc::autoreleasepool(|_| {
+                                    if s.0.allocatedSize() > 0 {
+                                        s.0.requestResidency();
+                                    }
+                                });
+                            }
+                        }
+                    })
+                    .ok();
+                Self {
+                    set: shared_set,
+                    stop,
+                    thread: Mutex::new(handle),
+                    max_resident_bytes,
+                }
+            }
+            Err(err) => {
+                debug!("MTLResidencySet unavailable: {err}");
+                Self::disabled()
+            }
+        }
+    }
+
+    fn detach_from_queue(&self, command_queue: &ProtocolObject<dyn MTLCommandQueue>) {
+        let guard = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref s) = *guard {
+            objc2::rc::autoreleasepool(|_| {
+                command_queue.removeResidencySet(&s.0);
+            });
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.set.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    fn allocated_size(&self) -> u64 {
+        let guard = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .map(|s| objc2::rc::autoreleasepool(|_| s.0.allocatedSize()))
+            .unwrap_or(0)
+    }
+
+    fn register(&self, buffer: &ProtocolObject<dyn MTLBuffer>) -> bool {
+        let guard = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref s) = *guard else {
+            return false;
+        };
+        let buf_len = buffer.length() as u64;
+        objc2::rc::autoreleasepool(|_| {
+            let current = s.0.allocatedSize();
+            if self.max_resident_bytes > 0
+                && current.saturating_add(buf_len) > self.max_resident_bytes
+            {
+                return false;
+            }
+            let was_empty = current == 0;
+            let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(buffer);
+            s.0.addAllocation(alloc);
+            s.0.commit();
+            if was_empty {
+                s.0.requestResidency();
+            }
+            true
+        })
+    }
+
+    fn unregister(&self, buffer: &ProtocolObject<dyn MTLBuffer>) {
+        let guard = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref s) = *guard {
+            objc2::rc::autoreleasepool(|_| {
+                let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(buffer);
+                s.0.removeAllocation(alloc);
+                s.0.commit();
+            });
+        }
+    }
+}
+
+impl Drop for ResidencyGuard {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.stop;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+        let mut guard = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref s) = *guard {
+            objc2::rc::autoreleasepool(|_| {
+                s.0.endResidency();
+                s.0.removeAllAllocations();
+                s.0.commit();
+            });
+            *guard = None;
+        }
+    }
+}
+
+/// Drop guard keeping a buffer registered in its originating context's
+/// `MTLResidencySet` until all cloned/reinterpreted handles are released.
+pub(crate) struct ResidencyTicket {
+    guard: Arc<ResidencyGuard>,
+    buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+}
+
+// SAFETY: `ResidencyGuard` and `MTLBuffer` cleanup in `Drop` are serialized.
+unsafe impl Send for ResidencyTicket {}
+unsafe impl Sync for ResidencyTicket {}
+
+impl Drop for ResidencyTicket {
+    fn drop(&mut self) {
+        self.guard.unregister(&self.buffer);
+    }
+}
+
 /// Metal execution context.
 ///
 /// Provides access to the Metal device, command queue, and pipeline cache.
@@ -62,6 +253,9 @@ pub struct MetalContext {
 
     /// Device properties.
     properties: DeviceProperties,
+
+    /// Keep-resident guard for active GPU buffers.
+    residency: Arc<ResidencyGuard>,
 }
 
 /// Apple GPU family classification.
@@ -243,14 +437,19 @@ fn gpu_family_of(device: &ProtocolObject<dyn MTLDevice>) -> AppleGPUFamily {
     .map_or(AppleGPUFamily::Unknown, |(_, ours)| ours)
 }
 
+/// Whether the OS is at least macOS `major.minor`.
+fn os_at_least(major: isize, minor: isize) -> bool {
+    NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion {
+        majorVersion: major,
+        minorVersion: minor,
+        patchVersion: 0,
+    })
+}
+
 /// Whether the OS is macOS 26.2 or later, where the Metal 4 tensor operations
 /// the neural accelerators run are supported.
 fn os_at_least_26_2() -> bool {
-    NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion {
-        majorVersion: 26,
-        minorVersion: 2,
-        patchVersion: 0,
-    })
+    os_at_least(26, 2)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -661,12 +860,14 @@ impl MetalContext {
         );
 
         let pipeline_cache = RwLock::new(cache);
+        let residency = Arc::new(ResidencyGuard::new(&device, &command_queue));
 
         Ok(Self {
             device,
             command_queue,
             pipeline_cache,
             properties,
+            residency,
         })
     }
 
@@ -674,14 +875,6 @@ impl MetalContext {
     #[inline]
     pub fn device(&self) -> &ProtocolObject<dyn MTLDevice> {
         &self.device
-    }
-
-    /// Build the Metal 4.0 / MPP fused compute pipeline bundle on this context.
-    ///
-    /// Fails cleanly with [`MetalError::InvalidConfig`] on GPUs or toolchains
-    /// without Metal 4 shader support.
-    pub fn metal4_ops(self: &Arc<Self>) -> Result<crate::kernels::Metal4Ops> {
-        crate::kernels::Metal4Ops::new(self)
     }
 
     /// Get a reference to the command queue.
@@ -746,6 +939,51 @@ impl MetalContext {
         // Use about 25% of recommended working set for a single operation
         let available = self.properties.recommended_working_set_size / 4;
         (available as usize / bytes_per_element).max(1)
+    }
+
+    /// Whether an `MTLResidencySet` keep-resident guard is active on this context.
+    #[inline]
+    pub fn residency_set_active(&self) -> bool {
+        self.residency.is_active()
+    }
+
+    /// Bytes currently committed to the context's `MTLResidencySet`.
+    #[inline]
+    pub fn resident_allocated_bytes(&self) -> u64 {
+        self.residency.allocated_size()
+    }
+
+    /// Register a Metal buffer with the keep-resident set (no-op when unsupported).
+    #[inline]
+    pub fn register_resident_buffer(&self, buffer: &ProtocolObject<dyn MTLBuffer>) {
+        let _ = self.residency.register(buffer);
+    }
+
+    /// Remove a Metal buffer from the keep-resident set.
+    #[inline]
+    pub fn unregister_resident_buffer(&self, buffer: &ProtocolObject<dyn MTLBuffer>) {
+        self.residency.unregister(buffer);
+    }
+
+    /// Register `buffer` and return an RAII drop ticket that unregisters it
+    /// when the last reference drops.
+    pub(crate) fn track_resident_buffer(
+        &self,
+        buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    ) -> Option<Arc<ResidencyTicket>> {
+        if !self.residency.register(&buffer) {
+            return None;
+        }
+        Some(Arc::new(ResidencyTicket {
+            guard: Arc::clone(&self.residency),
+            buffer,
+        }))
+    }
+}
+
+impl Drop for MetalContext {
+    fn drop(&mut self) {
+        self.residency.detach_from_queue(&self.command_queue);
     }
 }
 
@@ -1084,5 +1322,26 @@ mod tests {
             ctx.properties().memory_bandwidth_source,
             MemoryBandwidthSource::MeasuredGpuCopy | MemoryBandwidthSource::SpecTableFallback
         ));
+    }
+
+    #[test]
+    fn residency_set_pins_large_buffers_and_unregisters_on_drop() {
+        use crate::buffer::{BufferUsage, MetalBuffer};
+
+        let ctx = MetalContext::new().unwrap();
+        if !ctx.residency_set_active() {
+            return;
+        }
+        assert_eq!(ctx.resident_allocated_bytes(), 0);
+
+        let buf = MetalBuffer::<f32>::new(&ctx, 512 * 1024, BufferUsage::Shared).unwrap();
+        assert!(ctx.resident_allocated_bytes() >= 2 * 1024 * 1024);
+
+        let cloned = buf.clone();
+        drop(buf);
+        assert!(ctx.resident_allocated_bytes() >= 2 * 1024 * 1024);
+
+        drop(cloned);
+        assert_eq!(ctx.resident_allocated_bytes(), 0);
     }
 }
