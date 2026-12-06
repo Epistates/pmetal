@@ -215,20 +215,23 @@ fn check_architecture(name: &str, config_json: &str) -> Vec<String> {
             loss
         };
         let mut central = |h: f32| (nudged(h) - nudged(-h)) / (2.0 * h);
-        let steps = [central(H), central(H / 2.0), central(H / 4.0)];
+        let steps = [
+            central(H),
+            central(H / 2.0),
+            central(H / 4.0),
+            central(H / 8.0),
+        ];
         model.set_lora_parameters(&base);
         // Richardson over each pair of steps cancels the central difference's
         // `h²` error. A step that crosses a kink in the loss (an MoE router
         // changing its top-k) spoils the pairs it is in, while a missing
         // gradient term shows at every step, so the gradient is wrong only
-        // when both pairs disagree with it. Report the closer one.
-        let fd = [
-            (4.0 * steps[1] - steps[0]) / 3.0,
-            (4.0 * steps[2] - steps[1]) / 3.0,
-        ]
-        .into_iter()
-        .min_by(|a, b| (a - norm).abs().total_cmp(&(b - norm).abs()))
-        .unwrap();
+        // when every pair disagrees with it. Report the closer one.
+        let fd = steps
+            .windows(2)
+            .map(|w| (4.0 * w[1] - w[0]) / 3.0)
+            .min_by(|a, b| (a - norm).abs().total_cmp(&(b - norm).abs()))
+            .unwrap();
         if (fd - norm).abs() > 2e-2 * norm + rounding {
             problems.push(format!(
                 "{name}: {key} autograd |g| {norm} vs finite difference along g {fd}"

@@ -47,8 +47,55 @@ pub use slerp::SlerpMerge;
 pub use task_arithmetic::TaskArithmeticMerge;
 pub use ties::TiesMerge;
 
-use crate::{MergeParameters, Result};
+use crate::consensus::combine_task_vectors;
+use crate::{MergeError, MergeParameters, Result};
 use pmetal_runtime::compat::Array;
+
+/// Shared task-vector merge pipeline for delta-based strategies (TIES, DARE,
+/// DELLA, Breadcrumbs): validates inputs, computes `tensor - base`, applies a
+/// per-model sparsifier, combines via weighted sum or TIES consensus, scales
+/// by `lambda`, and adds back `base`.
+pub(crate) fn merge_task_vectors_with<F>(
+    method_name: &str,
+    tensors: &[Array],
+    base_tensor: Option<&Array>,
+    params: &[MergeParameters],
+    global_params: &MergeParameters,
+    elect_sign: bool,
+    mut sparsify: F,
+) -> Result<Array>
+where
+    F: FnMut(usize, &Array, &MergeParameters) -> Result<Array>,
+{
+    if tensors.is_empty() {
+        return Err(MergeError::NotEnoughModels {
+            expected: 1,
+            actual: 0,
+        });
+    }
+    let base = base_tensor.ok_or_else(|| MergeError::BaseModelRequired {
+        method: method_name.to_string(),
+    })?;
+    if params.len() != tensors.len() {
+        return Err(MergeError::InvalidConfig(format!(
+            "{} tensors but {} per-model parameter sets",
+            tensors.len(),
+            params.len()
+        )));
+    }
+
+    let mut sparse = Vec::with_capacity(tensors.len());
+    let mut weights = Vec::with_capacity(tensors.len());
+    for (slot, (tensor, per_model)) in tensors.iter().zip(params).enumerate() {
+        let effective = global_params.merge_with(per_model);
+        let task_vector = tensor.subtract(base);
+        sparse.push(sparsify(slot, &task_vector, &effective)?);
+        weights.push(effective.weight());
+    }
+
+    let combined = combine_task_vectors(&sparse, &weights, elect_sign, global_params.normalize())?;
+    Ok(base.add(&combined.multiply(&Array::from_f32(global_params.lambda()))))
+}
 
 /// Trait for merge method implementations.
 pub trait MergeMethod: Send + Sync {

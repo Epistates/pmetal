@@ -1,5 +1,6 @@
-use pmetal_runtime::compat::{Array, Dtype};
+use pmetal_runtime::compat::Array;
 
+use crate::consensus::combine_task_vectors;
 use crate::{MergeMethod, MergeParameters, Result, error::MergeError};
 
 /// Task Arithmetic Merging.
@@ -66,48 +67,20 @@ impl MergeMethod for TaskArithmeticMerge {
             global_params.weight()
         };
 
-        // Helper to get lambda (scaling factor)
-        // Priority: global lambda -> 1.0
         let lambda = global_params.lambda();
 
         // The paper sums the task vectors; `normalize: true` asks for their
         // weighted mean instead (off unless set, unlike the sparsifying methods).
         let weights: Vec<f32> = (0..tensors.len()).map(get_weight).collect();
-        let divisor = if global_params.normalize == Some(true) {
-            let total: f32 = weights.iter().sum();
-            if total.abs() < 1e-12 {
-                return Err(MergeError::InvalidConfig(
-                    "Cannot normalize weights: they sum to zero".to_string(),
-                ));
-            }
-            total
-        } else {
-            1.0
-        };
+        let task_vectors: Vec<Array> = tensors.iter().map(|t| t.subtract(base)).collect();
+        let combined = combine_task_vectors(
+            &task_vectors,
+            &weights,
+            false,
+            global_params.normalize == Some(true),
+        )?;
 
-        // Accumulate weighted task vectors
-        let mut accumulated_task_vector = Array::zeros(base.shape(), Dtype::Float32.as_i32());
-
-        for (model_tensor, weight) in tensors.iter().zip(weights.iter().map(|w| w / divisor)) {
-            // Task vector = Model - Base
-            let task_vector = model_tensor.subtract(base);
-
-            // Weighted task vector
-            let weight_arr = Array::from_f32(weight);
-            let weighted_task = task_vector.multiply(&weight_arr);
-
-            // Accumulate
-            accumulated_task_vector = accumulated_task_vector.add(&weighted_task);
-        }
-
-        // Apply global scaling factor (lambda)
-        let lambda_arr = Array::from_f32(lambda);
-        let final_delta = accumulated_task_vector.multiply(&lambda_arr);
-
-        // Add back to base
-        let merged = base.add(&final_delta);
-
-        Ok(merged)
+        Ok(base.add(&combined.multiply(&Array::from_f32(lambda))))
     }
 }
 

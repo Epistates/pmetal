@@ -25,7 +25,6 @@ tracing = { workspace = true }
 [dev-dependencies]
 # Fail every test at the bridge op that throws (pmetal-runtime `strict-errors`).
 pmetal-runtime = { workspace = true, features = ["strict-errors"] }
-criterion = { workspace = true, features = ["html_reports"] }
 tempfile = { workspace = true }
 # Pull in pmetal-cache's `test-utils` feature so `base_parity` can reach the
 # shared comparison helpers (`ParityReport`, `Tolerance`, …). The feature is

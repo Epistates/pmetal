@@ -21,7 +21,12 @@ use pmetal_runtime::compat::{Dtype, VisitLinears, random};
 /// accumulation order.
 const TOLERANCE: Tolerance = Tolerance::new(2e-3, 2e-3);
 
-const SCHEMES: [QLoraScheme; 3] = [QLoraScheme::Nf4, QLoraScheme::Fp4, QLoraScheme::Int8];
+const SCHEMES: [QLoraScheme; 4] = [
+    QLoraScheme::Nf4,
+    QLoraScheme::Fp4,
+    QLoraScheme::Mxfp4,
+    QLoraScheme::Int8,
+];
 
 fn config(scheme: QLoraScheme) -> QLoraConfig {
     QLoraConfig {

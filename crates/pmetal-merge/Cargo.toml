@@ -28,13 +28,14 @@ pmetal-hub = { workspace = true }
 half = { workspace = true }
 memmap2 = { workspace = true }
 ndarray = { workspace = true }
+rayon = { workspace = true }
 regex = { workspace = true }
 
 [dev-dependencies]
 # Fail every test at the runtime op that throws (pmetal-runtime `strict-errors`).
 pmetal-runtime = { workspace = true, features = ["strict-errors"] }
 tempfile = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros"] }
 criterion = { workspace = true }
 
 [[bench]]

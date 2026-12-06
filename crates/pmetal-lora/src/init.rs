@@ -250,7 +250,6 @@ pub(crate) fn initialise(
 mod tests {
     use super::*;
     use crate::{QLoraConfig, QLoraScheme};
-    use pmetal_runtime::compat::Param;
 
     /// `‖a − b‖_F / ‖b‖_F`.
     fn relative_error(a: &Array, b: &Array) -> f32 {
@@ -430,13 +429,7 @@ mod tests {
         random::seed(8);
         let w = random::normal(&[32, 64], Dtype::Float32).mul_scalar(0.1);
         for init in [LoraInit::Pissa, LoraInit::Olora] {
-            let mut layer = Linear {
-                weight: Param::new(w.as_dtype(Dtype::Bfloat16.as_i32())),
-                bias: Param::new(None),
-                adapter: None,
-                quant: None,
-                qat: None,
-            };
+            let mut layer = Linear::from_weight(w.as_dtype(Dtype::Bfloat16.as_i32()), None);
             let before = layer.weight.value.clone();
             layer.attach_lora(4, 8.0, false).unwrap();
             initialise(&mut layer, init, None).unwrap();
@@ -463,13 +456,7 @@ mod tests {
     fn an_initialisation_that_cannot_run_says_why() {
         random::seed(9);
         let w = random::normal(&[32, 64], Dtype::Float32);
-        let mut layer = Linear {
-            weight: Param::new(w),
-            bias: Param::new(None),
-            adapter: None,
-            quant: None,
-            qat: None,
-        };
+        let mut layer = Linear::from_weight(w, None);
         layer.attach_lora(4, 8.0, false).unwrap();
         let err = initialise(&mut layer, LoraInit::Loftq, None).unwrap_err();
         assert!(err.to_string().contains("quantizer"), "{err}");

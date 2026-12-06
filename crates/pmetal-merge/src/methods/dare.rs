@@ -25,9 +25,8 @@
 //! - When magnitude-based pruning removes important small-magnitude weights
 
 use super::MergeMethod;
-use crate::consensus::combine_task_vectors;
 use crate::seed::mask_seed;
-use crate::{MergeError, MergeParameters, Result, sparsify_dare};
+use crate::{MergeParameters, Result, sparsify_dare};
 use pmetal_runtime::compat::Array;
 
 /// DARE merge implementation.
@@ -81,47 +80,24 @@ impl DareMerge {
         params: &[MergeParameters],
         global_params: &MergeParameters,
     ) -> Result<Array> {
-        let base = base_tensor.ok_or_else(|| MergeError::BaseModelRequired {
-            method: self.name().to_string(),
-        })?;
-        if tensors.is_empty() {
-            return Err(MergeError::NotEnoughModels {
-                expected: 1,
-                actual: 0,
-            });
-        }
-        if params.len() != tensors.len() {
-            return Err(MergeError::InvalidConfig(format!(
-                "{} tensors but {} per-model parameter sets",
-                tensors.len(),
-                params.len()
-            )));
-        }
-
         let rescale = global_params.rescale();
         let seed = self.seed.unwrap_or_else(|| global_params.seed());
-
-        let mut sparse = Vec::with_capacity(tensors.len());
-        let mut weights = Vec::with_capacity(tensors.len());
-        for (slot, (tensor, per_model)) in tensors.iter().zip(params).enumerate() {
-            let effective = global_params.merge_with(per_model);
-            let task_vector = tensor.subtract(base);
-            sparse.push(sparsify_dare(
-                &task_vector,
-                effective.density(),
-                mask_seed(seed, name, slot),
-                rescale,
-            )?);
-            weights.push(effective.weight());
-        }
-
-        let combined = combine_task_vectors(
-            &sparse,
-            &weights,
+        super::merge_task_vectors_with(
+            self.name(),
+            tensors,
+            base_tensor,
+            params,
+            global_params,
             self.use_ties_consensus,
-            global_params.normalize(),
-        )?;
-        Ok(base.add(&combined.multiply(&Array::from_f32(global_params.lambda()))))
+            |slot, task_vector, effective| {
+                sparsify_dare(
+                    task_vector,
+                    effective.density(),
+                    mask_seed(seed, name, slot),
+                    rescale,
+                )
+            },
+        )
     }
 }
 

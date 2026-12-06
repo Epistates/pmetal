@@ -39,19 +39,21 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
 use crate::{Result, TensorLoader};
+use pmetal_runtime::compat::{Array, Dtype, ops};
 use regex::Regex;
 
-/// The unit-length flattened fingerprint of an expert tensor. An unreadable
-/// tensor is an error: an empty fingerprint would align experts by noise.
-fn fingerprint(mut tensor: pmetal_runtime::compat::Array, name: &str) -> Result<Vec<f32>> {
-    let n: usize = tensor.shape().iter().map(|&s| s as usize).product();
-    let values = tensor.to_f32_vec(n);
-    pmetal_runtime::check_unobserved_error()?;
-    let mut values = values.ok_or_else(|| {
-        crate::MergeError::ModelLoad(format!("expert tensor {name}: failed to read {n} values"))
-    })?;
-    l2_normalize(&mut values);
-    Ok(values)
+/// Flatten and L2-normalize an expert tensor on the GPU as `[D]` f32.
+fn fingerprint_row(tensor: Array) -> Array {
+    let flat = tensor.as_dtype(Dtype::Float32.as_i32()).reshape(&[-1]);
+    let norm = flat.multiply(&flat).sum_all().sqrt();
+    let valid = norm.greater(&Array::from_f32(1e-12));
+    let safe_norm = valid.where_cond(&norm, &Array::from_f32(1.0));
+    valid.where_cond(&flat.divide(&safe_norm), &flat)
+}
+
+/// Stack `rows` of shape `[D]` into `[N, D]` on the GPU.
+fn stack_fingerprints(rows: &[Array]) -> Array {
+    ops::stack_axis(rows, 0)
 }
 
 /// Compiled regex matching `…experts.{idx}.…` segments.
@@ -109,12 +111,7 @@ fn parse_layer_expert(name: &str) -> Option<(usize, usize)> {
 /// / Llama 4 / Mistral 8x7B convention), then `w1.weight` (GPT-OSS),
 /// then `up_proj.weight`. Returns `None` if no candidate matches in the
 /// given loader.
-fn find_fingerprint_name<L: TensorLoader + ?Sized>(
-    loader: &L,
-    layer: usize,
-    expert: usize,
-    available: &[String],
-) -> Option<String> {
+fn find_fingerprint_name(layer: usize, expert: usize, available: &[String]) -> Option<String> {
     let candidates = [
         format!(".layers.{}.", layer),
         // also handle Llama4-style `.feed_forward.experts.{}.`
@@ -129,8 +126,6 @@ fn find_fingerprint_name<L: TensorLoader + ?Sized>(
         for suffix in &suffixes {
             for n in available {
                 if n.contains(prefix) && n.ends_with(suffix.as_str()) {
-                    // double-check it's available
-                    let _ = loader.tensor_names();
                     return Some(n.clone());
                 }
             }
@@ -267,49 +262,67 @@ pub fn align_experts(loaders: &[&dyn TensorLoader]) -> Result<MoeAlignment> {
         v.sort();
     }
 
-    // For each layer, compute base fingerprints once.
-    let mut base_fingerprints: HashMap<usize, Vec<Vec<f32>>> = HashMap::new();
+    // For each layer, compute base fingerprints once as a `[N, D]` GPU matrix.
+    let mut base_fingerprints: HashMap<usize, Array> = HashMap::new();
     for (&layer, experts) in &by_layer {
-        let mut fps = Vec::with_capacity(experts.len());
+        let mut rows = Vec::with_capacity(experts.len());
         for &e in experts {
-            let fp_name = find_fingerprint_name(loaders[0], layer, e, &base_names);
+            let fp_name = find_fingerprint_name(layer, e, &base_names);
             let fp_name = match fp_name {
                 Some(n) => n,
                 None => return Ok(alignment), // give up cleanly — treat all as identity
             };
-            fps.push(fingerprint(loaders[0].load_tensor(&fp_name)?, &fp_name)?);
+            rows.push(fingerprint_row(loaders[0].load_tensor(&fp_name)?));
         }
-        base_fingerprints.insert(layer, fps);
+        let mat = stack_fingerprints(&rows);
+        mat.eval();
+        pmetal_runtime::check_unobserved_error()?;
+        base_fingerprints.insert(layer, mat);
     }
 
     // For each non-base model, compute fingerprints and solve Hungarian.
     for (m_idx, loader) in loaders.iter().enumerate().skip(1) {
         let names = loader.tensor_names();
         for (&layer, experts) in &by_layer {
-            let base_fps = base_fingerprints.get(&layer).unwrap();
+            let base_mat = base_fingerprints.get(&layer).unwrap();
             let n = experts.len();
-            let mut model_fps: Vec<Vec<f32>> = Vec::with_capacity(n);
+            if n == 0 {
+                continue;
+            }
+            let mut rows = Vec::with_capacity(n);
             let mut had_all = true;
             for &e in experts {
-                let fp_name = match find_fingerprint_name(*loader, layer, e, &names) {
+                let fp_name = match find_fingerprint_name(layer, e, &names) {
                     Some(s) => s,
                     None => {
                         had_all = false;
                         break;
                     }
                 };
-                model_fps.push(fingerprint(loader.load_tensor(&fp_name)?, &fp_name)?);
+                rows.push(fingerprint_row(loader.load_tensor(&fp_name)?));
             }
             if !had_all {
                 // Layer can't be aligned — leave identity.
                 continue;
             }
+            let cand_mat = stack_fingerprints(&rows);
+            if base_mat.dim(1) != cand_mat.dim(1) {
+                // Incompatible expert dimensions — leave identity.
+                continue;
+            }
 
-            // Cost matrix: -cosine_sim (Hungarian minimizes).
+            // Cost matrix: -cosine_sim via one `[N, D] @ [D, N]` GPU matmul.
+            let mut sim = base_mat.matmul(&cand_mat.transpose_axes(&[1, 0]));
+            let flat_sim = sim.to_f32_vec(n * n).ok_or_else(|| {
+                crate::MergeError::ModelLoad(format!(
+                    "layer {layer}: failed to read {n}x{n} expert similarity matrix"
+                ))
+            })?;
+            pmetal_runtime::check_unobserved_error()?;
             let mut cost = vec![vec![0.0_f32; n]; n];
             for i in 0..n {
                 for j in 0..n {
-                    cost[i][j] = -dot(&base_fps[i], &model_fps[j]);
+                    cost[i][j] = -flat_sim[i * n + j];
                 }
             }
             let assignment = hungarian(&cost);
@@ -327,29 +340,6 @@ pub fn align_experts(loaders: &[&dyn TensorLoader]) -> Result<MoeAlignment> {
     }
 
     Ok(alignment)
-}
-
-fn l2_normalize(v: &mut [f32]) {
-    let mut s = 0.0_f64;
-    for &x in v.iter() {
-        s += (x as f64) * (x as f64);
-    }
-    let n = s.sqrt() as f32;
-    if n > 1e-12 {
-        let inv = 1.0_f32 / n;
-        for x in v.iter_mut() {
-            *x *= inv;
-        }
-    }
-}
-
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let n = a.len().min(b.len());
-    let mut s = 0.0_f32;
-    for i in 0..n {
-        s += a[i] * b[i];
-    }
-    s
 }
 
 /// Hungarian algorithm (textbook O(N³)) for square cost matrix

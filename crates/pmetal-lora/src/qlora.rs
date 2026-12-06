@@ -32,7 +32,7 @@
 
 use pmetal_models::DynamicModel;
 use pmetal_runtime::QuantizedMode;
-use pmetal_runtime::compat::{Array, Linear, ModuleParameters, Param, VisitLinears};
+use pmetal_runtime::compat::{Array, Linear, ModuleParameters, VisitLinears};
 use pmetal_runtime::native_weight::QuantParams;
 
 use super::LoraError;
@@ -50,6 +50,8 @@ pub enum QLoraScheme {
     Nf4,
     /// NVFP4: E2M1 values, an E4M3 scale per 16, an FP32 scale per tensor.
     Fp4,
+    /// OCP MXFP4: E2M1 values with an E8M0 scale per 32 weights (4.25 bits/weight, fused MLX kernel).
+    Mxfp4,
     /// 8-bit affine over groups of `group_size`.
     Int8,
 }
@@ -59,6 +61,7 @@ impl std::fmt::Display for QLoraScheme {
         f.write_str(match self {
             Self::Nf4 => "nf4",
             Self::Fp4 => "fp4",
+            Self::Mxfp4 => "mxfp4",
             Self::Int8 => "int8",
         })
     }
@@ -90,7 +93,9 @@ impl Default for QLoraConfig {
 impl QLoraConfig {
     /// An error naming what is wrong with the config, or `Ok`.
     pub fn validate(&self) -> Result<(), LoraError> {
-        if self.scheme != QLoraScheme::Fp4 && ![32, 64, 128].contains(&self.group_size) {
+        if !matches!(self.scheme, QLoraScheme::Fp4 | QLoraScheme::Mxfp4)
+            && ![32, 64, 128].contains(&self.group_size)
+        {
             return Err(LoraError::InvalidState(format!(
                 "{} takes a group size of 32, 64 or 128, not {}",
                 self.scheme, self.group_size
@@ -109,6 +114,7 @@ impl QLoraConfig {
     fn group(&self) -> i32 {
         match self.scheme {
             QLoraScheme::Fp4 => 16,
+            QLoraScheme::Mxfp4 => 32,
             _ => self.group_size,
         }
     }
@@ -116,13 +122,7 @@ impl QLoraConfig {
     /// What a dense weight becomes once the base is packed this way: pack,
     /// then unpack, in the weight's own dtype. LoftQ fits its adapter to this.
     pub(crate) fn round_trip(&self, dense: &Array) -> Result<Array, LoraError> {
-        let mut layer = Linear {
-            weight: Param::new(dense.clone()),
-            bias: Param::new(None),
-            adapter: None,
-            quant: None,
-            qat: None,
-        };
+        let mut layer = Linear::from_weight(dense.clone(), None);
         self.pack(&mut layer)?;
         let unpacked = layer.dense_weight();
         unpacked.clone().eval();
@@ -149,6 +149,11 @@ impl QLoraConfig {
                 group_size: 16,
                 bits: 4,
                 mode: QuantizedMode::Nvfp4,
+            }),
+            QLoraScheme::Mxfp4 => linear.quantize(QuantParams {
+                group_size: 32,
+                bits: 4,
+                mode: QuantizedMode::Mxfp4,
             }),
             QLoraScheme::Int8 => linear.quantize(QuantParams {
                 group_size: self.group_size,
@@ -306,6 +311,7 @@ mod tests {
         for (scheme, bits_per_weight) in [
             (QLoraScheme::Nf4, 4.25),
             (QLoraScheme::Fp4, 4.5),
+            (QLoraScheme::Mxfp4, 4.25),
             (QLoraScheme::Int8, 9.0),
         ] {
             let mut model = vec![layer(512)];
@@ -429,6 +435,7 @@ mod tests {
         for (scheme, bound) in [
             (QLoraScheme::Nf4, 0.12),
             (QLoraScheme::Fp4, 0.12),
+            (QLoraScheme::Mxfp4, 0.20),
             (QLoraScheme::Int8, 0.01),
         ] {
             let mut model = vec![layer(512)];

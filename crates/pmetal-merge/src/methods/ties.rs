@@ -31,6 +31,7 @@ impl TiesMerge {
     }
 
     /// Compute task vector (delta from base).
+    #[cfg(test)]
     fn task_vector(tensor: &Array, base: &Array) -> Result<Array> {
         Ok(tensor.subtract(base))
     }
@@ -113,40 +114,23 @@ impl MergeMethod for TiesMerge {
         params: &[MergeParameters],
         global_params: &MergeParameters,
     ) -> Result<Array> {
-        let base = base_tensor.ok_or_else(|| MergeError::BaseModelRequired {
-            method: "TIES".to_string(),
-        })?;
-
-        // Compute task vectors
-        let task_vectors: Vec<Array> = tensors
-            .iter()
-            .map(|t| Self::task_vector(t, base))
-            .collect::<Result<Vec<_>>>()?;
-
-        // Get parameters for each model
-        let densities: Vec<f32> = params
-            .iter()
-            .map(|p| global_params.merge_with(p).density())
-            .collect();
-
-        let weights: Vec<f32> = params
-            .iter()
-            .map(|p| global_params.merge_with(p).weight())
-            .collect();
-
-        let lambda = global_params.lambda();
-
-        // Merge task vectors
-        let merged_delta = Self::merge_task_vectors(
-            &task_vectors,
-            &densities,
-            &weights,
-            lambda,
-            global_params.normalize(),
-        )?;
-
-        // Add back to base
-        Ok(base.add(&merged_delta))
+        super::merge_task_vectors_with(
+            "TIES",
+            tensors,
+            base_tensor,
+            params,
+            global_params,
+            true,
+            |slot, task_vector, effective| {
+                let d = effective.density();
+                if !(0.0..=1.0).contains(&d) {
+                    return Err(MergeError::InvalidConfig(format!(
+                        "density[{slot}] = {d} is out of valid range [0.0, 1.0]"
+                    )));
+                }
+                sparsify_by_magnitude(task_vector, d)
+            },
+        )
     }
 }
 

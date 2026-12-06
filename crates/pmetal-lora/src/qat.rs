@@ -158,24 +158,27 @@ pub fn attach_qat_to_model(
         attached += 1;
     });
 
+    model.visit_experts_mut("", 0, &mut |_path, _top_k, experts| {
+        if let Some((_, _, in_features)) = experts.stack_shape()
+            && in_features > 0
+            && in_features % group_size == 0
+        {
+            if experts.quant.is_some() {
+                packed_attached += 1;
+            }
+            experts.attach_qat(Arc::clone(&config.scheme), start_enabled);
+            attached += 1;
+        } else {
+            skipped += 1;
+        }
+    });
+
     if packed_attached > 0 {
         tracing::warn!(
             packed_attached,
             "QAT attached to packed/QLoRA projections: when QAT STE is active, each forward step \
              dequantizes the base weight for fake-quantization. Enable gradient checkpointing on \
              large models to keep peak memory bounded."
-        );
-    }
-
-    let mut expert_blocks = 0usize;
-    model.visit_experts_mut("", 0, &mut |_path, _idx, _experts| {
-        expert_blocks += 1;
-    });
-    if expert_blocks > 0 {
-        tracing::warn!(
-            expert_blocks,
-            "QAT attached to dense/attention projections only; stacked MoE expert blocks ({expert_blocks}) \
-             are not yet fake-quantized in STE mode."
         );
     }
 
@@ -198,6 +201,12 @@ pub fn set_model_qat_enabled(model: &mut DynamicModel, enabled: bool) -> usize {
             count += 1;
         }
     });
+    model.visit_experts_mut("", 0, &mut |_path, _top_k, experts| {
+        if experts.qat.is_some() {
+            experts.set_qat_enabled(enabled);
+            count += 1;
+        }
+    });
     count
 }
 
@@ -207,6 +216,11 @@ pub fn detach_qat_from_model(model: &mut DynamicModel) -> usize {
     let mut count = 0usize;
     model.visit_linears_mut("", &mut |_path, linear| {
         if linear.detach_qat().is_some() {
+            count += 1;
+        }
+    });
+    model.visit_experts_mut("", 0, &mut |_path, _top_k, experts| {
+        if experts.detach_qat().is_some() {
             count += 1;
         }
     });

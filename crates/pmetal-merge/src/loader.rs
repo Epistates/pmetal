@@ -10,11 +10,13 @@
 
 use pmetal_hub::safetensors_index::{INDEX_FILE, IndexError, ShardIndex};
 use pmetal_runtime::compat::Array;
+use rayon::prelude::*;
 use safetensors::Dtype;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tracing::{debug, info};
 
 use crate::mapped::MappedFile;
@@ -60,6 +62,33 @@ pub(crate) fn decode_f32(bytes: &[u8], dtype: Dtype, name: &str) -> Result<Vec<f
             "tensor {name}: {} bytes is not a whole number of {dtype:?} elements",
             bytes.len()
         )));
+    }
+    // Parallelize large tensor decodes across CPU cores while avoiding rayon
+    // task overhead on small biases/norms.
+    const PAR_THRESHOLD: usize = 65_536;
+    let num_elems = bytes.len() / width;
+    if num_elems >= PAR_THRESHOLD {
+        return Ok(match dtype {
+            Dtype::F32 => bytes
+                .par_chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+            Dtype::F16 => bytes
+                .par_chunks_exact(2)
+                .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+                .collect(),
+            Dtype::BF16 => bytes
+                .par_chunks_exact(2)
+                .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
+                .collect(),
+            Dtype::F64 => bytes
+                .par_chunks_exact(8)
+                .map(|c| {
+                    f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32
+                })
+                .collect(),
+            _ => unreachable!("dtype checked above"),
+        });
     }
     Ok(match dtype {
         Dtype::F32 => bytes
@@ -601,6 +630,46 @@ fn dtype_tag(dtype: Dtype) -> &'static str {
 /// Pack `src` as little-endian bytes of `dtype`. Returns the bytes and the
 /// number of finite values that overflowed to infinity in the target type.
 fn pack_f32_to_dtype(src: &[f32], dtype: Dtype) -> (Vec<u8>, usize) {
+    const PAR_THRESHOLD: usize = 65_536;
+    if src.len() >= PAR_THRESHOLD {
+        match dtype {
+            Dtype::F16 => {
+                let overflowed = AtomicUsize::new(0);
+                let mut bytes = vec![0u8; src.len() * 2];
+                bytes
+                    .par_chunks_exact_mut(2)
+                    .zip(src.par_iter())
+                    .for_each(|(dst, &f)| {
+                        let h = half::f16::from_f32(f);
+                        if h.is_infinite() && f.is_finite() {
+                            overflowed.fetch_add(1, Ordering::Relaxed);
+                        }
+                        dst.copy_from_slice(&h.to_le_bytes());
+                    });
+                return (bytes, overflowed.load(Ordering::Relaxed));
+            }
+            Dtype::BF16 => {
+                let mut bytes = vec![0u8; src.len() * 2];
+                bytes
+                    .par_chunks_exact_mut(2)
+                    .zip(src.par_iter())
+                    .for_each(|(dst, &f)| {
+                        dst.copy_from_slice(&half::bf16::from_f32(f).to_le_bytes());
+                    });
+                return (bytes, 0);
+            }
+            _ => {
+                let mut bytes = vec![0u8; src.len() * 4];
+                bytes
+                    .par_chunks_exact_mut(4)
+                    .zip(src.par_iter())
+                    .for_each(|(dst, &f)| {
+                        dst.copy_from_slice(&f.to_le_bytes());
+                    });
+                return (bytes, 0);
+            }
+        }
+    }
     match dtype {
         Dtype::F16 => {
             let mut overflowed = 0;
