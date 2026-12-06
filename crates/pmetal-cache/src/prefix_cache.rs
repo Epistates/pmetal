@@ -194,12 +194,50 @@ impl PrefixCache {
         Ok(())
     }
 
+    /// Attach an SSD-backed spillover & persistence tier under `dir` using a
+    /// bounded background utility-QoS writer thread.
+    pub fn enable_disk_tier_async(
+        &mut self,
+        dir: PathBuf,
+        max_bytes: usize,
+        max_inflight: usize,
+    ) -> std::io::Result<()> {
+        let tier = PrefixDiskTier::open_async(dir, max_bytes, max_inflight)?;
+        self.disk = Some(tier);
+        Ok(())
+    }
+
+    /// Wait for any queued background SSD prefix spills to finish and become searchable.
+    pub fn flush_disk_tier(&mut self) {
+        if let Some(disk) = &mut self.disk {
+            disk.flush();
+        }
+    }
+
+    /// Number of background SSD prefix spills currently queued or in flight.
+    pub fn pending_disk_writes(&self) -> usize {
+        self.disk.as_ref().map_or(0, PrefixDiskTier::pending_writes)
+    }
+
+    /// Number of background SSD prefix spills dropped due to queue saturation.
+    pub fn dropped_disk_writes(&self) -> u64 {
+        self.disk.as_ref().map_or(0, PrefixDiskTier::dropped_writes)
+    }
+
     /// Bytes currently held by the SSD disk tier, or `0` if disabled.
+    ///
+    /// When using [`enable_disk_tier_async`](Self::enable_disk_tier_async),
+    /// call [`flush_disk_tier`](Self::flush_disk_tier) first if you need
+    /// in-flight spills reflected immediately.
     pub fn disk_bytes(&self) -> usize {
         self.disk.as_ref().map_or(0, PrefixDiskTier::bytes)
     }
 
     /// Number of entries currently stored in the SSD disk tier.
+    ///
+    /// When using [`enable_disk_tier_async`](Self::enable_disk_tier_async),
+    /// call [`flush_disk_tier`](Self::flush_disk_tier) first if you need
+    /// in-flight spills reflected immediately.
     pub fn disk_len(&self) -> usize {
         self.disk.as_ref().map_or(0, PrefixDiskTier::len)
     }
@@ -318,6 +356,9 @@ impl PrefixCache {
         kv_config: &KVCacheConfig,
         expected_mamba_layers: Option<Option<usize>>,
     ) -> Result<Option<PrefixHit>, Exception> {
+        if let Some(disk) = &mut self.disk {
+            disk.reap_completed();
+        }
         if incoming.len() < 2 || (self.entries.is_empty() && self.disk_len() == 0) {
             self.misses = self.misses.saturating_add(1);
             return Ok(None);
@@ -1366,5 +1407,211 @@ mod tests {
                 .is_none()
         );
         assert_eq!(pc.disk_len(), 0);
+    }
+
+    #[test]
+    fn async_disk_tier_spills_flushes_reloads_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config();
+        let make = |fill: f32, seq_len: usize| {
+            let mut c = KVCache::new(cfg.clone());
+            let k = Array::from_slice(&vec![fill; 4 * seq_len * 64], &[1, 4, seq_len as i32, 64]);
+            let v = Array::from_slice(
+                &vec![fill * 2.0; 4 * seq_len * 64],
+                &[1, 4, seq_len as i32, 64],
+            );
+            c.update_and_fetch(0, &k, &v).unwrap();
+            c.update_and_fetch(1, &k, &v).unwrap();
+            c
+        };
+        let state_at = |marker: f32| {
+            let mut s = MambaCache::new(2);
+            s.get_mut(0)
+                .unwrap()
+                .set_ssm_state(Array::from_slice(&[marker; 4], &[1, 1, 2, 2]));
+            s
+        };
+
+        {
+            let mut pc = PrefixCache::new(1, 0);
+            pc.enable_disk_tier_async(
+                dir.path().to_path_buf(),
+                0,
+                crate::DEFAULT_MAX_INFLIGHT_WRITES,
+            )
+            .unwrap();
+
+            let p1: Vec<u32> = (10..26).collect();
+            pc.insert_with_marks(
+                &p1,
+                &make(3.5, 16),
+                vec![(8, state_at(8.0)), (16, state_at(16.0))],
+            );
+            let p2: Vec<u32> = (100..116).collect();
+            pc.insert(&p2, &make(7.0, 16));
+
+            pc.flush_disk_tier();
+            assert_eq!(pc.pending_disk_writes(), 0);
+            assert_eq!(pc.dropped_disk_writes(), 0);
+            assert_eq!(pc.len(), 1);
+            assert_eq!(pc.disk_len(), 1);
+            assert!(pc.disk_bytes() > 0);
+
+            let mut query: Vec<u32> = (10..22).collect();
+            query.extend([999, 998]);
+            let hit = pc
+                .find_longest_prefix(&query, &cfg)
+                .unwrap()
+                .expect("async disk tier hit");
+            assert_eq!(hit.prefix_len, 8);
+            assert_eq!(hit.restored_cache.total_tokens(), 8);
+            let s8 = crate::test_utils::to_f32_vec_eval(
+                hit.restored_state
+                    .unwrap()
+                    .get(0)
+                    .unwrap()
+                    .get_ssm_state()
+                    .unwrap(),
+            );
+            assert_eq!(s8, vec![8.0; 4]);
+            let (k0, _v0) = hit.restored_cache.get(0).unwrap();
+            assert_eq!(crate::test_utils::to_f32_vec_eval(&k0)[0], 3.5);
+        }
+
+        // Cold restart against the same directory reloads both spilled entries cleanly.
+        {
+            let mut pc = PrefixCache::new(4, 0);
+            pc.enable_disk_tier_async(dir.path().to_path_buf(), 0, 2)
+                .unwrap();
+            assert_eq!(pc.disk_len(), 2);
+            let mut full_q: Vec<u32> = (10..26).collect();
+            full_q.push(999);
+            let hit = pc
+                .find_longest_prefix(&full_q, &cfg)
+                .unwrap()
+                .expect("hit after async cold restart");
+            assert_eq!(hit.prefix_len, 16);
+        }
+    }
+
+    #[test]
+    fn async_disk_tier_enforces_backpressure_and_drop_drains_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config();
+        let make = |fill: f32, seq_len: usize| {
+            let mut c = KVCache::new(cfg.clone());
+            let k = Array::from_slice(&vec![fill; 4 * seq_len * 64], &[1, 4, seq_len as i32, 64]);
+            let v = Array::from_slice(&vec![fill; 4 * seq_len * 64], &[1, 4, seq_len as i32, 64]);
+            c.update_and_fetch(0, &k, &v).unwrap();
+            c.update_and_fetch(1, &k, &v).unwrap();
+            c
+        };
+
+        {
+            let mut pc = PrefixCache::new(1, 0);
+            pc.enable_disk_tier_async(dir.path().to_path_buf(), 0, 1)
+                .unwrap();
+            for base in 0..16u32 {
+                let prompt: Vec<u32> = (base * 100..base * 100 + 16).collect();
+                pc.insert(&prompt, &make(base as f32 + 1.0, 16));
+            }
+            // Drop immediately without explicit flush; worker must drain cleanly.
+        }
+
+        // No leftover temp artifacts on disk after Drop.
+        for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".tmp."),
+                "unexpected leftover temp file after async drop: {name}"
+            );
+        }
+
+        // Reopening synchronously succeeds with all completed entries valid.
+        let mut pc = PrefixCache::new(4, 0);
+        pc.enable_disk_tier(dir.path().to_path_buf(), 0).unwrap();
+        assert!(pc.disk_len() >= 1);
+    }
+
+    #[test]
+    fn async_disk_tier_replacement_preserves_new_files_and_lru_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config();
+        let make = |fill: f32, seq_len: usize| {
+            let mut c = KVCache::new(cfg.clone());
+            let k = Array::from_slice(&vec![fill; 4 * seq_len * 64], &[1, 4, seq_len as i32, 64]);
+            let v = Array::from_slice(
+                &vec![fill * 2.0; 4 * seq_len * 64],
+                &[1, 4, seq_len as i32, 64],
+            );
+            c.update_and_fetch(0, &k, &v).unwrap();
+            c.update_and_fetch(1, &k, &v).unwrap();
+            c
+        };
+        let state_at = |marker: f32| {
+            let mut s = MambaCache::new(2);
+            s.get_mut(0)
+                .unwrap()
+                .set_ssm_state(Array::from_slice(&[marker; 4], &[1, 1, 2, 2]));
+            s
+        };
+
+        let p1: Vec<u32> = (10..26).collect();
+        let p2: Vec<u32> = (100..116).collect();
+        let p3: Vec<u32> = (200..216).collect();
+
+        {
+            let mut pc = PrefixCache::new(1, 0);
+            pc.enable_disk_tier_async(dir.path().to_path_buf(), 0, 8)
+                .unwrap();
+            // Spill p1 with 1 mark, then p2, then replace p1 with richer marks and spill again.
+            pc.insert_with_marks(&p1, &make(1.0, 16), vec![(8, state_at(8.0))]);
+            pc.insert(&p2, &make(2.0, 16));
+            pc.flush_disk_tier();
+            assert_eq!(pc.disk_len(), 1);
+
+            pc.insert_with_marks(
+                &p1,
+                &make(1.0, 16),
+                vec![(8, state_at(8.0)), (12, state_at(12.0))],
+            );
+            pc.insert(&p3, &make(3.0, 16));
+            pc.flush_disk_tier();
+
+            assert_eq!(pc.disk_len(), 2);
+        }
+
+        // Sidecars on disk must record monotonically increasing non-zero `last_used` values,
+        // and the richer `p1` shard + sidecar must both be present.
+        let mut last_used_values = Vec::new();
+        let mut max_shard_bytes = 0usize;
+        for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                let raw = std::fs::read_to_string(&path).unwrap();
+                let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                let lu = v["last_used"].as_u64().unwrap();
+                assert!(lu > 0, "expected non-zero last_used in {}", path.display());
+                last_used_values.push(lu);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("safetensors") {
+                max_shard_bytes = max_shard_bytes.max(path.metadata().unwrap().len() as usize);
+            }
+        }
+        assert_eq!(last_used_values.len(), 2);
+        last_used_values.sort_unstable();
+        assert!(last_used_values[0] < last_used_values[1]);
+
+        // Reopen with budget for 1 entry -> cold LRU order evicts oldest (`p2`) and preserves newest (`p1`).
+        let mut pc = PrefixCache::new(1, 0);
+        pc.enable_disk_tier(dir.path().to_path_buf(), max_shard_bytes)
+            .unwrap();
+        assert_eq!(pc.disk_len(), 1);
+        let mut q1 = (10..24).collect::<Vec<u32>>();
+        q1.push(999);
+        let hit1 = pc
+            .find_longest_prefix(&q1, &cfg)
+            .unwrap()
+            .expect("richer p1 must survive replacement and cold LRU eviction");
+        assert_eq!(hit1.prefix_len, 12);
     }
 }

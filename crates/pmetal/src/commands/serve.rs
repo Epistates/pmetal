@@ -441,7 +441,11 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
             let max_disk_bytes = prefix_cache_disk_mb
                 .unwrap_or(8192)
                 .saturating_mul(1024 * 1024);
-            engine.enable_prefix_cache_disk(std::path::PathBuf::from(disk_dir), max_disk_bytes)?;
+            engine.enable_prefix_cache_disk_async(
+                std::path::PathBuf::from(disk_dir),
+                max_disk_bytes,
+                pmetal_cache::DEFAULT_MAX_INFLIGHT_WRITES,
+            )?;
         }
         let engine = match draft_path.filter(|_| ane_enabled) {
             Some(path) => engine.with_ane_drafter(path),

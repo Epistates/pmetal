@@ -14,10 +14,14 @@ categories = ["science", "caching"]
 
 [dependencies]
 pmetal-runtime = { workspace = true }
+safetensors = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tracing = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = { workspace = true }
 
 [dev-dependencies]
 # Fail every test at the runtime op that throws (pmetal-runtime `strict-errors`).

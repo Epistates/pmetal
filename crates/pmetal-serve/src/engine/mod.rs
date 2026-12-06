@@ -1125,6 +1125,26 @@ impl InferenceEngine {
             .map_err(|e| ServeError::Internal(format!("prefix cache disk tier: {e}")))
     }
 
+    /// Attach an SSD-backed spillover & persistence tier using a bounded
+    /// background utility-QoS writer thread.
+    pub fn enable_prefix_cache_disk_async(
+        &self,
+        dir: PathBuf,
+        max_bytes: usize,
+        max_inflight: usize,
+    ) -> ServeResult<()> {
+        let mut pc = self.prefix_cache.lock().map_err(|_| ServeError::Busy)?;
+        pc.enable_disk_tier_async(dir, max_bytes, max_inflight)
+            .map_err(|e| ServeError::Internal(format!("prefix cache disk tier: {e}")))
+    }
+
+    /// Wait for any queued background SSD prefix spills to finish.
+    pub fn flush_prefix_cache_disk(&self) {
+        if let Ok(mut pc) = self.prefix_cache.lock() {
+            pc.flush_disk_tier();
+        }
+    }
+
     /// Requests waiting for the model: queued behind the one it is running,
     /// and, under continuous batching, waiting for a slot.
     pub fn queue_depth(&self) -> usize {

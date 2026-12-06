@@ -51,6 +51,133 @@ struct ReadTask {
     result_tx: mpsc::Sender<(usize, std::io::Result<()>)>,
 }
 
+/// A positional read descriptor for [`ExpertIoPool::submit_scatter_reads`].
+#[derive(Debug, Clone)]
+pub struct IoReadRequest {
+    /// Source file handle.
+    pub file: Arc<File>,
+    /// Byte offset inside `file`.
+    pub offset: u64,
+    /// Destination memory address (must stay valid and unaliased until finished).
+    pub dst_addr: usize,
+    /// Number of bytes to read.
+    pub size: usize,
+}
+
+/// Handle to an asynchronous batch of `pread` operations submitted to [`ExpertIoPool`].
+///
+/// Dropping an unfinished handle blocks until every submitted worker read has
+/// completed so caller memory is never freed or reused while a worker thread
+/// is still writing into it.
+pub struct IoBatchHandle {
+    result_rx: mpsc::Receiver<(usize, std::io::Result<()>)>,
+    submitted: usize,
+    received: usize,
+    first_error: Option<std::io::Error>,
+    finished: bool,
+}
+
+impl std::fmt::Debug for IoBatchHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IoBatchHandle")
+            .field("submitted", &self.submitted)
+            .field("received", &self.received)
+            .field("finished", &self.finished)
+            .finish()
+    }
+}
+
+impl IoBatchHandle {
+    /// Total number of read requests in this batch.
+    pub fn len(&self) -> usize {
+        self.submitted
+    }
+
+    /// Returns `true` if this batch contains no requests.
+    pub fn is_empty(&self) -> bool {
+        self.submitted == 0
+    }
+
+    fn record_result(&mut self, index: usize, result: std::io::Result<()>) {
+        self.received += 1;
+        if let Err(e) = result
+            && self.first_error.is_none()
+        {
+            self.first_error = Some(std::io::Error::new(
+                e.kind(),
+                format!("pread failed for task {index}: {e}"),
+            ));
+        }
+    }
+
+    /// Non-blocking check for batch completion.
+    ///
+    /// Drains any completions already posted by worker threads. Returns
+    /// `Some(result)` once every submitted read has finished, or `None` if
+    /// reads are still in flight.
+    pub fn try_poll(&mut self) -> Option<std::io::Result<()>> {
+        if self.finished {
+            return Some(self.first_error.take().map_or(Ok(()), Err));
+        }
+        while self.received < self.submitted {
+            match self.result_rx.try_recv() {
+                Ok((index, result)) => self.record_result(index, result),
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if self.first_error.is_none() {
+                        self.first_error = Some(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "IO pool result channel closed",
+                        ));
+                    }
+                    self.received = self.submitted;
+                    break;
+                }
+            }
+        }
+        if self.received >= self.submitted {
+            self.finished = true;
+            Some(self.first_error.take().map_or(Ok(()), Err))
+        } else {
+            None
+        }
+    }
+
+    /// Block until every read in the batch has finished and return the outcome.
+    pub fn finish(mut self) -> std::io::Result<()> {
+        self.drain_remaining();
+        self.finished = true;
+        self.first_error.take().map_or(Ok(()), Err)
+    }
+
+    fn drain_remaining(&mut self) {
+        while self.received < self.submitted {
+            match self.result_rx.recv() {
+                Ok((index, result)) => self.record_result(index, result),
+                Err(_) => {
+                    if self.first_error.is_none() {
+                        self.first_error = Some(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "IO pool result channel closed",
+                        ));
+                    }
+                    self.received = self.submitted;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for IoBatchHandle {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.drain_remaining();
+            self.finished = true;
+        }
+    }
+}
+
 /// Persistent thread pool for parallel pread() operations.
 ///
 /// Workers are spawned once at construction and live until `Drop`.
@@ -145,6 +272,112 @@ impl ExpertIoPool {
         ))
     }
 
+    /// Submit an asynchronous batch of scatter `pread` requests across arbitrary
+    /// files, offsets, and sizes, returning an [`IoBatchHandle`] immediately.
+    ///
+    /// # Safety
+    /// Every request's `dst_addr` must point to a unique writable region of at
+    /// least `size` bytes that stays alive, and is not read or overwritten,
+    /// until [`IoBatchHandle::finish`] (or [`IoBatchHandle::try_poll`] returning
+    /// `Some`) or dropping the handle completes.
+    #[allow(unsafe_code)]
+    pub unsafe fn submit_scatter_reads(
+        &self,
+        requests: &[IoReadRequest],
+    ) -> std::io::Result<IoBatchHandle> {
+        let (result_tx, result_rx) = mpsc::channel();
+        if requests.is_empty() {
+            return Ok(IoBatchHandle {
+                result_rx,
+                submitted: 0,
+                received: 0,
+                first_error: None,
+                finished: true,
+            });
+        }
+
+        let mut submitted = 0usize;
+        let mut send_error: Option<std::io::Error> = None;
+        for (index, req) in requests.iter().enumerate() {
+            if self
+                .task_tx
+                .send(ReadTask {
+                    file: req.file.clone(),
+                    offset: req.offset,
+                    size: req.size,
+                    dst_addr: req.dst_addr,
+                    index,
+                    result_tx: result_tx.clone(),
+                })
+                .is_err()
+            {
+                send_error = Some(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "IO pool shut down",
+                ));
+                break;
+            }
+            submitted += 1;
+        }
+        drop(result_tx);
+
+        let mut handle = IoBatchHandle {
+            result_rx,
+            submitted,
+            received: 0,
+            first_error: send_error,
+            finished: false,
+        };
+        if handle.first_error.is_some() {
+            // Drain any already-accepted tasks before returning the error so
+            // caller buffers are never left exposed to background writes.
+            handle.drain_remaining();
+            return Err(handle
+                .first_error
+                .take()
+                .expect("checked send_error is Some"));
+        }
+        Ok(handle)
+    }
+
+    /// Submit a batch of equal-sized reads from one `file` asynchronously and
+    /// return an [`IoBatchHandle`] immediately.
+    ///
+    /// # Safety
+    /// Same requirements as [`parallel_read_into_addrs`](Self::parallel_read_into_addrs),
+    /// extended until [`IoBatchHandle::finish`] (or drop) completes.
+    #[allow(unsafe_code)]
+    pub unsafe fn submit_read_into_addrs(
+        &self,
+        file: &Arc<File>,
+        offsets: &[u64],
+        dst_addrs: &[usize],
+        size: usize,
+    ) -> std::io::Result<IoBatchHandle> {
+        if offsets.len() != dst_addrs.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "offsets.len()={} != dst_addrs.len()={}",
+                    offsets.len(),
+                    dst_addrs.len()
+                ),
+            ));
+        }
+        let requests: Vec<IoReadRequest> = offsets
+            .iter()
+            .zip(dst_addrs)
+            .map(|(&offset, &dst_addr)| IoReadRequest {
+                file: file.clone(),
+                offset,
+                dst_addr,
+                size,
+            })
+            .collect();
+        // SAFETY: caller guarantees disjoint, live writable regions of `size` bytes.
+        unsafe { self.submit_scatter_reads(&requests) }
+    }
+
     /// Read `size` bytes at each of `offsets` of `file` into the regions at
     /// `dst_addrs`, in parallel, and return once every read has finished.
     ///
@@ -174,64 +407,9 @@ impl ExpertIoPool {
             return Self::do_pread_into(file, offsets[0], size, dst_addrs[0]);
         }
 
-        let (result_tx, result_rx) = mpsc::channel();
-        let mut sent = 0usize;
-        let mut send_error: Option<std::io::Error> = None;
-        for (index, (&offset, &dst_addr)) in offsets.iter().zip(dst_addrs).enumerate() {
-            if self
-                .task_tx
-                .send(ReadTask {
-                    file: file.clone(),
-                    offset,
-                    size,
-                    dst_addr,
-                    index,
-                    result_tx: result_tx.clone(),
-                })
-                .is_err()
-            {
-                send_error = Some(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "IO pool shut down",
-                ));
-                break;
-            }
-            sent += 1;
-        }
-        drop(result_tx);
-
-        // Every task already submitted MUST finish before this returns, even on
-        // partial send failure or worker error: a worker still writing into the
-        // caller's memory after an early return would be a use-after-free.
-        let mut first_error = send_error;
-        let mut received = 0usize;
-        while received < sent {
-            match result_rx.recv() {
-                Ok((index, result)) => {
-                    received += 1;
-                    if let Err(e) = result
-                        && first_error.is_none()
-                    {
-                        first_error = Some(std::io::Error::new(
-                            e.kind(),
-                            format!("pread failed for task {index}: {e}"),
-                        ));
-                    }
-                }
-                Err(_) => {
-                    // All senders (including every worker that picked up a task)
-                    // have been dropped, so no worker can still write to `dst_addrs`.
-                    if first_error.is_none() {
-                        first_error = Some(std::io::Error::new(
-                            std::io::ErrorKind::BrokenPipe,
-                            "IO pool result channel closed",
-                        ));
-                    }
-                    break;
-                }
-            }
-        }
-        first_error.map_or(Ok(()), Err)
+        // SAFETY: caller guarantees disjoint, live writable regions of `size` bytes.
+        let handle = unsafe { self.submit_read_into_addrs(file, offsets, dst_addrs, size) }?;
+        handle.finish()
     }
 
     /// [`parallel_read_into_addrs`](Self::parallel_read_into_addrs) over
@@ -390,6 +568,49 @@ impl ExpertOffloadContext {
         })
     }
 
+    /// Submit asynchronous reads for `expert_indices` of `layer_idx` into `dst`.
+    ///
+    /// # Safety
+    /// `dst` must remain writable for `expert_indices.len() * expert_size` bytes
+    /// and untouched by the caller until the returned [`IoBatchHandle`] finishes
+    /// or is dropped.
+    #[allow(unsafe_code)]
+    pub unsafe fn submit_experts_into(
+        &self,
+        layer_idx: usize,
+        expert_indices: &[usize],
+        dst: *mut u8,
+    ) -> std::io::Result<IoBatchHandle> {
+        let file = self.file_manager.file_for_layer(layer_idx).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Layer {} has no MoE expert file", layer_idx),
+            )
+        })?;
+
+        let expert_size = self.file_manager.expert_size();
+        let mut requests = Vec::with_capacity(expert_indices.len());
+        for (slot, &expert_idx) in expert_indices.iter().enumerate() {
+            if expert_idx >= self.layout.num_experts {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "expert {expert_idx} out of range for {} experts",
+                        self.layout.num_experts
+                    ),
+                ));
+            }
+            requests.push(IoReadRequest {
+                file: file.clone(),
+                offset: self.file_manager.expert_offset(expert_idx),
+                dst_addr: dst as usize + slot * expert_size,
+                size: expert_size,
+            });
+        }
+        // SAFETY: the caller vouches for `dst`; the slots are disjoint.
+        unsafe { self.io_pool.submit_scatter_reads(&requests) }
+    }
+
     /// Read the records of `expert_indices` of `layer_idx` into the memory at
     /// `dst`, expert `i` at `dst + i * expert_size`, in parallel.
     ///
@@ -403,17 +624,14 @@ impl ExpertOffloadContext {
         expert_indices: &[usize],
         dst: *mut u8,
     ) -> std::io::Result<()> {
-        let file = self.file_manager.file_for_layer(layer_idx).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("Layer {} has no MoE expert file", layer_idx),
-            )
-        })?;
-
-        let expert_size = self.file_manager.expert_size();
-        let mut offsets = Vec::with_capacity(expert_indices.len());
-        let mut dst_addrs = Vec::with_capacity(expert_indices.len());
-        for (slot, &expert_idx) in expert_indices.iter().enumerate() {
+        if expert_indices.len() == 1 {
+            let file = self.file_manager.file_for_layer(layer_idx).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("Layer {} has no MoE expert file", layer_idx),
+                )
+            })?;
+            let expert_idx = expert_indices[0];
             if expert_idx >= self.layout.num_experts {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -423,14 +641,16 @@ impl ExpertOffloadContext {
                     ),
                 ));
             }
-            offsets.push(self.file_manager.expert_offset(expert_idx));
-            dst_addrs.push(dst as usize + slot * expert_size);
+            let expert_size = self.file_manager.expert_size();
+            let offset = self.file_manager.expert_offset(expert_idx);
+            // SAFETY: `dst` covers `expert_size` writable bytes.
+            return unsafe {
+                self.io_pool
+                    .parallel_read_into_addrs(file, &[offset], &[dst as usize], expert_size)
+            };
         }
         // SAFETY: the caller vouches for `dst`; the slots are disjoint.
-        unsafe {
-            self.io_pool
-                .parallel_read_into_addrs(file, &offsets, &dst_addrs, expert_size)
-        }
+        unsafe { self.submit_experts_into(layer_idx, expert_indices, dst) }?.finish()
     }
 }
 
@@ -529,5 +749,89 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
         assert_eq!(a, vec![9u8; 128]);
         assert_eq!(c, vec![9u8; 128]);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn split_submit_and_finish_overlaps_reads_and_supports_try_poll() {
+        let data: Vec<u8> = (0..1024).map(|i| (i % 199) as u8).collect();
+        let (_dir, file) = file_with(&[&data]);
+        let pool = ExpertIoPool::with_threads(2);
+
+        let mut buf_a = vec![0u8; 256];
+        let mut buf_b = vec![0u8; 256];
+        // SAFETY: both buffers stay live and untouched until `handle.finish()` completes.
+        let mut handle = unsafe {
+            pool.submit_read_into_addrs(
+                &file,
+                &[512, 0],
+                &[buf_a.as_mut_ptr() as usize, buf_b.as_mut_ptr() as usize],
+                256,
+            )
+        }
+        .unwrap();
+        assert_eq!(handle.len(), 2);
+        assert!(!handle.is_empty());
+
+        // Non-blocking poll is safe to invoke repeatedly before finish().
+        if let Some(res) = handle.try_poll() {
+            res.unwrap();
+        } else {
+            handle.finish().unwrap();
+        }
+        assert_eq!(buf_a, &data[512..768]);
+        assert_eq!(buf_b, &data[..256]);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn submit_scatter_reads_spans_multiple_files_and_sizes() {
+        let (_dir1, file1) = file_with(&[&[11u8; 300]]);
+        let (_dir2, file2) = file_with(&[&[22u8; 500]]);
+        let pool = ExpertIoPool::with_threads(2);
+
+        let mut dst1 = vec![0u8; 128];
+        let mut dst2 = vec![0u8; 256];
+        let requests = vec![
+            IoReadRequest {
+                file: file1,
+                offset: 64,
+                dst_addr: dst1.as_mut_ptr() as usize,
+                size: 128,
+            },
+            IoReadRequest {
+                file: file2,
+                offset: 100,
+                dst_addr: dst2.as_mut_ptr() as usize,
+                size: 256,
+            },
+        ];
+        // SAFETY: `dst1` and `dst2` remain alive until `finish()` returns.
+        let handle = unsafe { pool.submit_scatter_reads(&requests) }.unwrap();
+        handle.finish().unwrap();
+        assert_eq!(dst1, vec![11u8; 128]);
+        assert_eq!(dst2, vec![22u8; 256]);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn dropping_unfinished_handle_drains_workers_before_returning() {
+        let (_dir, file) = file_with(&[&[7u8; 1024]]);
+        let pool = ExpertIoPool::with_threads(2);
+        let mut dst = vec![0u8; 512];
+        {
+            // SAFETY: `dst` outlives the inner scope where the handle is dropped.
+            let _handle = unsafe {
+                pool.submit_read_into_addrs(
+                    &file,
+                    &[0, 512],
+                    &[dst.as_mut_ptr() as usize, dst[256..].as_mut_ptr() as usize],
+                    256,
+                )
+            }
+            .unwrap();
+        }
+        // By the time `_handle` finishes dropping, all worker writes have landed.
+        assert_eq!(dst, vec![7u8; 512]);
     }
 }

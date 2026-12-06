@@ -164,4 +164,107 @@ impl InlineArray {
     pub fn item<T: RuntimeScalar>(&self) -> T {
         T::extract(self)
     }
+
+    // ── Raw byte extraction ──────────────────────────────────────────────
+
+    /// Evaluate (and materialize row-contiguous storage if strided) and return
+    /// a copy of the array's raw element bytes.
+    pub fn to_raw_bytes(&self) -> crate::error::RuntimeResult<Vec<u8>> {
+        let nbytes = self.nbytes();
+        let mut out = vec![0u8; nbytes];
+        self.copy_raw_bytes_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// Evaluate (and materialize row-contiguous storage if strided) and copy
+    /// the array's raw element bytes into `dst`.
+    ///
+    /// Returns an error if `dst.len() != self.nbytes()`.
+    pub fn copy_raw_bytes_into(&self, dst: &mut [u8]) -> crate::error::RuntimeResult<()> {
+        let nbytes = self.nbytes();
+        if dst.len() != nbytes {
+            return Err(crate::error::RuntimeError::CxxException(format!(
+                "copy_raw_bytes_into: destination len {} != array nbytes {}",
+                dst.len(),
+                nbytes
+            )));
+        }
+        if nbytes == 0 {
+            return Ok(());
+        }
+        let ptr = self.try_data_ptr()?;
+        if ptr.is_null() {
+            return Err(crate::error::RuntimeError::CxxException(
+                "copy_raw_bytes_into: null data pointer for non-empty array".to_string(),
+            ));
+        }
+        // SAFETY: `try_data_ptr` evaluated the array and materialized
+        // row-contiguous storage covering `nbytes` bytes while `self` lives.
+        let src = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), nbytes) };
+        dst.copy_from_slice(src);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compat::Dtype;
+
+    #[test]
+    fn raw_bytes_roundtrip_dtypes_and_views() {
+        // f32
+        let f32_vals = [1.0f32, -2.5, 3.25, 4.5];
+        let arr_f32 = InlineArray::from_slice(&f32_vals, &[2, 2]);
+        let bytes_f32 = arr_f32.to_raw_bytes().unwrap();
+        let expected_f32: Vec<u8> = f32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(bytes_f32, expected_f32);
+
+        // f16 and bf16
+        let arr_f16 = arr_f32.as_dtype(Dtype::Float16.as_i32());
+        let bytes_f16 = arr_f16.to_raw_bytes().unwrap();
+        assert_eq!(bytes_f16.len(), 4 * 2);
+
+        let arr_bf16 = arr_f32.as_dtype(Dtype::Bfloat16.as_i32());
+        let bytes_bf16 = arr_bf16.to_raw_bytes().unwrap();
+        assert_eq!(bytes_bf16.len(), 4 * 2);
+
+        // u32
+        let u32_vals = [10u32, 20, 30, 40];
+        let arr_u32 = InlineArray::from_slice(&u32_vals, &[4]);
+        let bytes_u32 = arr_u32.to_raw_bytes().unwrap();
+        let expected_u32: Vec<u8> = u32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(bytes_u32, expected_u32);
+
+        // Transposed non-contiguous view materializes row-major bytes
+        let transposed = arr_f32.transpose_axes(&[1, 0]);
+        let bytes_t = transposed.to_raw_bytes().unwrap();
+        let expected_t: Vec<u8> = [1.0f32, 3.25, -2.5, 4.5]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(bytes_t, expected_t);
+    }
+
+    #[test]
+    fn raw_bytes_handles_empty_and_mismatched_dst() {
+        let empty = InlineArray::zeros(&[0, 4], Dtype::Float32.as_i32());
+        assert!(empty.to_raw_bytes().unwrap().is_empty());
+        empty.copy_raw_bytes_into(&mut []).unwrap();
+
+        let non_empty = InlineArray::from_slice(&[1u32, 2, 3], &[3]);
+        let mut wrong = [0u8; 4];
+        assert!(non_empty.copy_raw_bytes_into(&mut wrong).is_err());
+
+        let mut right = [0u8; 12];
+        non_empty.copy_raw_bytes_into(&mut right).unwrap();
+        assert_eq!(
+            right,
+            [1u32, 2, 3]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+                .as_slice()
+        );
+    }
 }

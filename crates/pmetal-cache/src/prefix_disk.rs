@@ -8,13 +8,20 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
-use pmetal_runtime::compat::Array;
+use pmetal_runtime::compat::{Array, Dtype};
 use pmetal_runtime::inline_array::try_load_safetensors_shard;
+use safetensors::tensor::{Dtype as SafeDtype, TensorView, serialize_to_file};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::kv_cache::{CacheMode, ExportedLayerMeta, KVCache, KVCacheConfig, MambaCache};
+
+/// Default bounded queue depth for background SSD prefix-cache spills.
+pub const DEFAULT_MAX_INFLIGHT_WRITES: usize = 4;
 
 /// Serializable mirror of [`CacheMode`] for disk sidecar compatibility checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -423,6 +430,309 @@ pub(crate) struct LoadedDiskEntry {
     pub(crate) usable_len: usize,
 }
 
+struct OwnedTensorBlob {
+    name: String,
+    dtype: SafeDtype,
+    shape: Vec<usize>,
+    bytes: Vec<u8>,
+}
+
+struct WriteJob {
+    dir: PathBuf,
+    digest: String,
+    tokens: Vec<u32>,
+    kv_fp: KvConfigFingerprint,
+    total_tokens: usize,
+    token_count_layer: Option<usize>,
+    layer_metas: Vec<ExportedLayerMeta>,
+    mamba_num_layers: usize,
+    mark_positions: Vec<usize>,
+    mark_slots: Vec<Vec<(usize, bool, bool)>>,
+    max_bytes: usize,
+    last_used: u64,
+    blobs: Vec<OwnedTensorBlob>,
+}
+
+enum WriteOutcome {
+    Stored {
+        digest: String,
+        sidecar: Box<DiskSidecar>,
+        weights_path: PathBuf,
+        sidecar_path: PathBuf,
+    },
+    Skipped {
+        digest: String,
+    },
+}
+
+struct AsyncDiskWriter {
+    job_tx: Option<mpsc::SyncSender<WriteJob>>,
+    outcome_rx: mpsc::Receiver<WriteOutcome>,
+    worker: Option<JoinHandle<()>>,
+    inflight_state: Arc<(Mutex<usize>, Condvar)>,
+    pending_digests: HashSet<String>,
+    dropped_writes: u64,
+}
+
+impl std::fmt::Debug for AsyncDiskWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AsyncDiskWriter")
+            .field("pending", &self.pending_count())
+            .field("dropped_writes", &self.dropped_writes)
+            .finish_non_exhaustive()
+    }
+}
+
+fn dtype_to_safetensors(dtype: Dtype) -> Option<SafeDtype> {
+    match dtype {
+        Dtype::Float32 => Some(SafeDtype::F32),
+        Dtype::Float16 => Some(SafeDtype::F16),
+        Dtype::Bfloat16 => Some(SafeDtype::BF16),
+        Dtype::Uint8 => Some(SafeDtype::U8),
+        Dtype::Int8 => Some(SafeDtype::I8),
+        Dtype::Uint16 => Some(SafeDtype::U16),
+        Dtype::Int16 => Some(SafeDtype::I16),
+        Dtype::Uint32 => Some(SafeDtype::U32),
+        Dtype::Int32 => Some(SafeDtype::I32),
+        Dtype::Uint64 => Some(SafeDtype::U64),
+        Dtype::Int64 => Some(SafeDtype::I64),
+        Dtype::Bool => Some(SafeDtype::BOOL),
+        Dtype::Complex64 | _ => None,
+    }
+}
+
+fn snapshot_tensors(tensors: Vec<(String, Array)>) -> Option<Vec<OwnedTensorBlob>> {
+    let mut blobs = Vec::with_capacity(tensors.len());
+    for (name, arr) in tensors {
+        let dtype = dtype_to_safetensors(arr.dtype())?;
+        let shape: Vec<usize> = arr.shape().iter().map(|&d| d.max(0) as usize).collect();
+        let bytes = match arr.to_raw_bytes() {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(
+                    target: "pmetal_cache::prefix_disk",
+                    tensor = %name,
+                    error = %e,
+                    "failed snapshotting tensor bytes for disk spill"
+                );
+                return None;
+            }
+        };
+        blobs.push(OwnedTensorBlob {
+            name,
+            dtype,
+            shape,
+            bytes,
+        });
+    }
+    Some(blobs)
+}
+
+fn execute_write_job(job: WriteJob) -> WriteOutcome {
+    let tmp_weights = job.dir.join(format!("{}.tmp.safetensors", job.digest));
+    let final_weights = job.dir.join(format!("{}.safetensors", job.digest));
+    let tmp_sidecar = job.dir.join(format!("{}.tmp.json", job.digest));
+    let final_sidecar = job.dir.join(format!("{}.json", job.digest));
+
+    let views: Vec<(&str, TensorView<'_>)> = match job
+        .blobs
+        .iter()
+        .map(|b| {
+            TensorView::new(b.dtype, b.shape.clone(), &b.bytes).map(|view| (b.name.as_str(), view))
+        })
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(
+                target: "pmetal_cache::prefix_disk",
+                digest = %job.digest,
+                error = %e,
+                "failed building safetensors tensor views"
+            );
+            return WriteOutcome::Skipped { digest: job.digest };
+        }
+    };
+
+    if let Err(e) = serialize_to_file(views, None, &tmp_weights) {
+        tracing::warn!(
+            target: "pmetal_cache::prefix_disk",
+            path = %tmp_weights.display(),
+            error = %e,
+            "failed writing async prefix cache safetensors shard"
+        );
+        let _ = fs::remove_file(&tmp_weights);
+        return WriteOutcome::Skipped { digest: job.digest };
+    }
+    if let Err(e) = fs::rename(&tmp_weights, &final_weights) {
+        tracing::warn!(
+            target: "pmetal_cache::prefix_disk",
+            path = %final_weights.display(),
+            error = %e,
+            "failed renaming async prefix cache shard"
+        );
+        let _ = fs::remove_file(&tmp_weights);
+        return WriteOutcome::Skipped { digest: job.digest };
+    }
+
+    let disk_bytes = fs::metadata(&final_weights).map_or(0, |m| m.len() as usize);
+    if job.max_bytes > 0 && disk_bytes > job.max_bytes {
+        let _ = fs::remove_file(&final_weights);
+        return WriteOutcome::Skipped { digest: job.digest };
+    }
+
+    let sidecar = DiskSidecar {
+        version: SIDECAR_VERSION,
+        digest: job.digest.clone(),
+        tokens: job.tokens,
+        kv_config: job.kv_fp,
+        total_tokens: job.total_tokens,
+        token_count_layer: job.token_count_layer,
+        layer_metas: job.layer_metas,
+        mamba_num_layers: job.mamba_num_layers,
+        mark_positions: job.mark_positions,
+        mark_slots: job.mark_slots,
+        bytes: disk_bytes,
+        last_used: job.last_used,
+    };
+
+    let json_bytes = match serde_json::to_vec(&sidecar) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(
+                target: "pmetal_cache::prefix_disk",
+                error = %e,
+                "failed serializing async prefix cache sidecar"
+            );
+            let _ = fs::remove_file(&final_weights);
+            return WriteOutcome::Skipped { digest: job.digest };
+        }
+    };
+    if let Err(e) = fs::write(&tmp_sidecar, &json_bytes) {
+        tracing::warn!(
+            target: "pmetal_cache::prefix_disk",
+            path = %tmp_sidecar.display(),
+            error = %e,
+            "failed writing async prefix sidecar"
+        );
+        let _ = fs::remove_file(&tmp_sidecar);
+        let _ = fs::remove_file(&final_weights);
+        return WriteOutcome::Skipped { digest: job.digest };
+    }
+    if let Err(e) = fs::rename(&tmp_sidecar, &final_sidecar) {
+        tracing::warn!(
+            target: "pmetal_cache::prefix_disk",
+            path = %final_sidecar.display(),
+            error = %e,
+            "failed renaming async prefix sidecar"
+        );
+        let _ = fs::remove_file(&tmp_sidecar);
+        let _ = fs::remove_file(&final_weights);
+        return WriteOutcome::Skipped { digest: job.digest };
+    }
+
+    WriteOutcome::Stored {
+        digest: job.digest,
+        sidecar: Box::new(sidecar),
+        weights_path: final_weights,
+        sidecar_path: final_sidecar,
+    }
+}
+
+impl AsyncDiskWriter {
+    fn spawn(max_inflight: usize) -> std::io::Result<Self> {
+        let (job_tx, job_rx) = mpsc::sync_channel::<WriteJob>(max_inflight.max(1));
+        let (outcome_tx, outcome_rx) = mpsc::channel::<WriteOutcome>();
+        let inflight_state = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let inflight_worker = Arc::clone(&inflight_state);
+
+        let worker = std::thread::Builder::new()
+            .name("prefix-disk-writer".to_owned())
+            .spawn(move || {
+                #[cfg(target_os = "macos")]
+                {
+                    // SAFETY: Setting QoS on the current background worker thread
+                    // has no memory safety preconditions and isolates SSD spills
+                    // from latency-critical decode/read paths.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        libc::pthread_set_qos_class_self_np(
+                            libc::qos_class_t::QOS_CLASS_UTILITY,
+                            0,
+                        );
+                    }
+                }
+                while let Ok(job) = job_rx.recv() {
+                    let outcome = execute_write_job(job);
+                    let _ = outcome_tx.send(outcome);
+                    let (lock, cvar) = &*inflight_worker;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = guard.saturating_sub(1);
+                    cvar.notify_all();
+                }
+            })?;
+
+        Ok(Self {
+            job_tx: Some(job_tx),
+            outcome_rx,
+            worker: Some(worker),
+            inflight_state,
+            pending_digests: HashSet::new(),
+            dropped_writes: 0,
+        })
+    }
+
+    fn pending_count(&self) -> usize {
+        let (lock, _) = &*self.inflight_state;
+        *lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn try_submit(&mut self, job: WriteJob) {
+        let Some(tx) = &self.job_tx else {
+            return;
+        };
+        let digest = job.digest.clone();
+        {
+            let (lock, _) = &*self.inflight_state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *guard += 1;
+        }
+        match tx.try_send(job) {
+            Ok(()) => {
+                self.pending_digests.insert(digest);
+            }
+            Err(mpsc::TrySendError::Full(_)) | Err(mpsc::TrySendError::Disconnected(_)) => {
+                let (lock, cvar) = &*self.inflight_state;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = guard.saturating_sub(1);
+                cvar.notify_all();
+                self.dropped_writes = self.dropped_writes.saturating_add(1);
+                tracing::debug!(
+                    target: "pmetal_cache::prefix_disk",
+                    digest = %digest,
+                    dropped_writes = self.dropped_writes,
+                    "prefix disk spill queue full; dropping write to protect decode latency"
+                );
+            }
+        }
+    }
+
+    fn wait_idle(&self) {
+        let (lock, cvar) = &*self.inflight_state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard > 0 {
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.job_tx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// Persistent SSD-backed tier for evicted prefix-cache entries.
 #[derive(Debug)]
 pub struct PrefixDiskTier {
@@ -435,6 +745,16 @@ pub struct PrefixDiskTier {
     digest_to_id: HashMap<String, u64>,
     radix: RadixNode,
     lru: BTreeSet<(u64, u64)>,
+    async_writer: Option<AsyncDiskWriter>,
+}
+
+impl Drop for PrefixDiskTier {
+    fn drop(&mut self) {
+        if let Some(writer) = &mut self.async_writer {
+            writer.shutdown();
+        }
+        self.reap_completed();
+    }
 }
 
 impl PrefixDiskTier {
@@ -452,10 +772,96 @@ impl PrefixDiskTier {
             digest_to_id: HashMap::new(),
             radix: RadixNode::default(),
             lru: BTreeSet::new(),
+            async_writer: None,
         };
         tier.scan_existing();
         tier.evict_to_budget();
         Ok(tier)
+    }
+
+    /// Open or initialize an SSD prefix-cache directory with a bounded
+    /// background utility-QoS writer thread.
+    pub fn open_async(
+        dir: PathBuf,
+        max_bytes: usize,
+        max_inflight: usize,
+    ) -> std::io::Result<Self> {
+        let mut tier = Self::open(dir, max_bytes)?;
+        tier.async_writer = Some(AsyncDiskWriter::spawn(max_inflight)?);
+        Ok(tier)
+    }
+
+    /// Number of background spills currently queued or being written.
+    pub fn pending_writes(&self) -> usize {
+        self.async_writer
+            .as_ref()
+            .map_or(0, AsyncDiskWriter::pending_count)
+    }
+
+    /// Total number of background spills dropped because the bounded queue was full.
+    pub fn dropped_writes(&self) -> u64 {
+        self.async_writer.as_ref().map_or(0, |w| w.dropped_writes)
+    }
+
+    /// Drain completed background writes into the disk index.
+    pub(crate) fn reap_completed(&mut self) {
+        let mut outcomes = Vec::new();
+        if let Some(writer) = &mut self.async_writer {
+            while let Ok(outcome) = writer.outcome_rx.try_recv() {
+                match &outcome {
+                    WriteOutcome::Stored { digest, .. } | WriteOutcome::Skipped { digest } => {
+                        writer.pending_digests.remove(digest);
+                    }
+                }
+                outcomes.push(outcome);
+            }
+        }
+        for outcome in outcomes {
+            if let WriteOutcome::Stored {
+                digest,
+                mut sidecar,
+                weights_path,
+                sidecar_path,
+            } = outcome
+            {
+                if let Some(&old_id) = self.digest_to_id.get(&digest) {
+                    // The worker has already atomically renamed the new shard and sidecar onto
+                    // the digest paths, so keep those files and only retire the stale index row.
+                    self.remove_entry_from_index(old_id, false);
+                }
+                if self.max_bytes > 0 && sidecar.bytes > self.max_bytes {
+                    let _ = fs::remove_file(&weights_path);
+                    let _ = fs::remove_file(&sidecar_path);
+                    continue;
+                }
+                let last_used = sidecar.last_used.max(1);
+                self.clock = self.clock.max(last_used);
+                sidecar.last_used = last_used;
+                let id = self.alloc_id();
+                self.current_bytes = self.current_bytes.saturating_add(sidecar.bytes);
+                self.digest_to_id.insert(digest, id);
+                self.lru.insert((last_used, id));
+                let eligible = is_prefix_eligible(&sidecar.tokens, &sidecar.mark_positions);
+                self.radix.insert(&sidecar.tokens, id, eligible);
+                self.entries.insert(
+                    id,
+                    DiskEntry {
+                        sidecar: *sidecar,
+                        weights_path,
+                        sidecar_path,
+                    },
+                );
+            }
+        }
+        self.evict_to_budget();
+    }
+
+    /// Wait for all queued background spills to finish and register them.
+    pub fn flush(&mut self) {
+        if let Some(writer) = &self.async_writer {
+            writer.wait_idle();
+        }
+        self.reap_completed();
     }
 
     /// Directory where prefix shards live on disk.
@@ -598,14 +1004,20 @@ impl PrefixDiskTier {
     }
 
     pub(crate) fn remove_entry(&mut self, id: u64) {
+        self.remove_entry_from_index(id, true);
+    }
+
+    fn remove_entry_from_index(&mut self, id: u64, delete_files: bool) {
         if let Some(old) = self.entries.remove(&id) {
             self.lru.remove(&(old.sidecar.last_used, id));
             self.digest_to_id.remove(&old.sidecar.digest);
             self.current_bytes = self.current_bytes.saturating_sub(old.sidecar.bytes);
             let eligible = is_prefix_eligible(&old.sidecar.tokens, &old.sidecar.mark_positions);
             self.radix.remove(&old.sidecar.tokens, id, eligible);
-            let _ = fs::remove_file(&old.weights_path);
-            let _ = fs::remove_file(&old.sidecar_path);
+            if delete_files {
+                let _ = fs::remove_file(&old.weights_path);
+                let _ = fs::remove_file(&old.sidecar_path);
+            }
         }
     }
 
@@ -623,6 +1035,7 @@ impl PrefixDiskTier {
 
     /// Remove every entry and its files from disk.
     pub fn clear(&mut self) {
+        self.flush();
         let ids: Vec<u64> = self.entries.keys().copied().collect();
         for id in ids {
             self.remove_entry(id);
@@ -661,6 +1074,8 @@ impl PrefixDiskTier {
         if tokens.is_empty() {
             return;
         }
+        self.reap_completed();
+
         let mamba_layers_opt = recurrent_marks.first().map(|(_, m)| m.num_layers());
         let kv_fp = KvConfigFingerprint::from_config_with(
             cache.config(),
@@ -668,6 +1083,13 @@ impl PrefixDiskTier {
             mamba_layers_opt,
         );
         let digest = Self::entry_digest(tokens, &kv_fp);
+        if self
+            .async_writer
+            .as_ref()
+            .is_some_and(|w| w.pending_digests.contains(&digest))
+        {
+            return;
+        }
         if let Some(&existing_id) = self.digest_to_id.get(&digest) {
             let new_positions: Vec<usize> = recurrent_marks.iter().map(|(p, _)| *p).collect();
             let is_richer = self.entries.get(&existing_id).is_some_and(|e| {
@@ -676,7 +1098,9 @@ impl PrefixDiskTier {
                         && new_positions != e.sidecar.mark_positions)
             });
             if is_richer {
-                self.remove_entry(existing_id);
+                if self.async_writer.is_none() {
+                    self.remove_entry(existing_id);
+                }
             } else {
                 self.touch(existing_id);
                 return;
@@ -701,6 +1125,36 @@ impl PrefixDiskTier {
             all_tensors.extend(mamba.export_tensors(&format!("m{pos}")));
         }
         if all_tensors.is_empty() {
+            return;
+        }
+
+        if self.async_writer.is_some() {
+            let Some(blobs) = snapshot_tensors(all_tensors) else {
+                return;
+            };
+            let estimated_bytes: usize = blobs.iter().map(|b| b.bytes.len()).sum();
+            if self.max_bytes > 0 && estimated_bytes > self.max_bytes {
+                return;
+            }
+            let last_used = self.tick();
+            let job = WriteJob {
+                dir: self.dir.clone(),
+                digest,
+                tokens: tokens.to_vec(),
+                kv_fp,
+                total_tokens: exported.total_tokens,
+                token_count_layer: exported.token_count_layer,
+                layer_metas: exported.layers,
+                mamba_num_layers,
+                mark_positions,
+                mark_slots,
+                max_bytes: self.max_bytes,
+                last_used,
+                blobs,
+            };
+            if let Some(writer) = &mut self.async_writer {
+                writer.try_submit(job);
+            }
             return;
         }
 
