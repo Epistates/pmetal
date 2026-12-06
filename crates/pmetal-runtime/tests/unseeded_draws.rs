@@ -88,7 +88,7 @@ fn a_test_draws_the_same_numbers_in_every_process() {
             .env(WORKER, "1")
             .args([
                 "--exact",
-                "an_unseeded_test_prints_its_draws",
+                "unseeded_draws::an_unseeded_test_prints_its_draws",
                 "--nocapture",
             ])
             .output()

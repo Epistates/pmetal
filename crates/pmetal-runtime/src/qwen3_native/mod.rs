@@ -39,13 +39,14 @@ pub use cache::{
     GdnCache, KvLayerCache, MixedBitConfig, NativeCache, QuantCacheConfig, QuantizedTuple,
 };
 pub use forward::{
-    compact_tree_cache, embed_tokens, forward_embeddings_hidden, forward_embeddings_last,
-    forward_step, forward_step_hidden, forward_step_hidden_recording, forward_step_last,
-    forward_step_tree_verify, forward_step_with_capture, lm_head, rollback_cache,
+    compact_tree_cache, compact_tree_cache_with_gdn, embed_tokens, forward_embeddings_hidden,
+    forward_embeddings_last, forward_step, forward_step_hidden, forward_step_hidden_recording,
+    forward_step_last, forward_step_tree_verify, forward_step_with_capture, lm_head,
+    rollback_cache,
 };
 pub use generate::{benchmark_trial, generate, prefill_chunk, prefill_first_token};
 pub use load::load_model;
-pub use speculative::{GdnReplay, rewind_verify};
+pub use speculative::{GdnReplay, GdnTreeReplay, commit_tree_gdn, rewind_verify};
 pub use weights::{
     EmbeddingWeight, LayerWeight, NativeWeights, apply_kv_preconditioning,
     apply_outlier_permutation, apply_qjl_matrix,
@@ -975,5 +976,525 @@ mod tests {
 
         assert_eq!(cache.kv_caches[0].keys.as_ref().unwrap().dim(2), 17);
         assert_eq!(cache.kv_caches[0].values.as_ref().unwrap().dim(2), 17);
+    }
+
+    fn quant_layer_weight(
+        rows: i32,
+        cols: i32,
+        group_size: i32,
+        bits: i32,
+        mode: crate::QuantizedMode,
+        dtype: Dtype,
+    ) -> super::LayerWeight {
+        let w = crate::compat::random::normal(&[rows, cols], dtype);
+        let (packed, scales, biases) = match mode {
+            crate::QuantizedMode::Affine => {
+                let (p, s, b) = w.quantize_weights(group_size, bits);
+                (p, s, Some(b))
+            }
+            _ => {
+                let (p, s) = w.quantize_weights_mode(group_size, bits, mode);
+                (p, s, None)
+            }
+        };
+        super::LayerWeight::new(
+            packed,
+            Some(scales),
+            biases,
+            crate::native_weight::QuantParams {
+                group_size,
+                bits,
+                mode,
+            },
+        )
+    }
+
+    #[test]
+    fn compiled_quantized_attn_matches_eager_across_affine_and_mxfp4() {
+        let dtype = Dtype::Bfloat16;
+        let dt = dtype.as_i32();
+        let n_heads = 2i32;
+        let n_kv = 1i32;
+        let head_dim = 64i32;
+        let hidden = n_heads * head_dim; // 128
+
+        for &(mode, group_size, gated) in &[
+            (crate::QuantizedMode::Affine, 64, false),
+            (crate::QuantizedMode::Affine, 64, true),
+            (crate::QuantizedMode::Mxfp4, 32, true),
+        ] {
+            crate::compat::random::seed(11 + group_size as u64 + u64::from(gated));
+            let q_rows = if gated { hidden * 2 } else { hidden };
+            let q_w = quant_layer_weight(q_rows, hidden, group_size, 4, mode, dtype);
+            let k_w = quant_layer_weight(n_kv * head_dim, hidden, group_size, 4, mode, dtype);
+            let v_w = quant_layer_weight(n_kv * head_dim, hidden, group_size, 4, mode, dtype);
+            let o_w = quant_layer_weight(hidden, hidden, group_size, 4, mode, dtype);
+            let q_nw = InlineArray::ones(&[head_dim], dt);
+            let k_nw = InlineArray::ones(&[head_dim], dt);
+            let normed = crate::compat::random::normal(&[1, 1, hidden], dtype);
+            let kv_offset = 5i32;
+            let rope_offset = 5i32;
+            let cache_len = 16i32;
+            let cache_k = crate::compat::random::normal(&[1, n_kv, cache_len, head_dim], dtype);
+            let cache_v = crate::compat::random::normal(&[1, n_kv, cache_len, head_dim], dtype);
+            let scale = (head_dim as f32).sqrt().recip();
+            let rope = crate::rope::RopeKernel {
+                base: 10_000.0,
+                scale: 1.0,
+                periods: None,
+                gain: None,
+            };
+
+            let (comp_out, comp_k, comp_v) = InlineArray::compiled_attn_layer_weight_fixed(
+                &normed,
+                &q_w,
+                &k_w,
+                &v_w,
+                &o_w,
+                &q_nw,
+                &k_nw,
+                &cache_k,
+                &cache_v,
+                kv_offset,
+                rope_offset,
+                n_heads,
+                n_kv,
+                head_dim,
+                scale,
+                head_dim,
+                rope,
+                1e-6,
+                1e-6,
+                gated,
+            );
+
+            // Eager per-op reference using the same LayerWeight projections.
+            let qp = q_w.matmul_from(&normed);
+            let (qs, gate) = if gated {
+                let mut parts = qp
+                    .reshape(&[1, 1, n_heads, head_dim * 2])
+                    .split(&[head_dim], -1);
+                let g = parts.pop().unwrap().reshape(&[1, 1, hidden]);
+                (parts.pop().unwrap(), Some(g))
+            } else {
+                (qp.reshape(&[1, 1, n_heads, head_dim]), None)
+            };
+            let ks = k_w.matmul_from(&normed).reshape(&[1, 1, n_kv, head_dim]);
+            let vs = v_w.matmul_from(&normed).reshape(&[1, 1, n_kv, head_dim]);
+            let qs = qs
+                .rms_norm(Some(&q_nw), 1e-6)
+                .transpose_axes(&[0, 2, 1, 3])
+                .rope(head_dim, false, rope.base, rope.scale, rope_offset);
+            let ks = ks
+                .rms_norm(Some(&k_nw), 1e-6)
+                .transpose_axes(&[0, 2, 1, 3])
+                .rope(head_dim, false, rope.base, rope.scale, rope_offset);
+            let vs = vs.transpose_axes(&[0, 2, 1, 3]);
+            let upd_k = cache_k.slice_set(
+                &ks,
+                &[0, 0, kv_offset, 0],
+                &[1, n_kv, kv_offset + 1, head_dim],
+            );
+            let upd_v = cache_v.slice_set(
+                &vs,
+                &[0, 0, kv_offset, 0],
+                &[1, n_kv, kv_offset + 1, head_dim],
+            );
+            let k_view = upd_k.slice(&[0, 0, 0, 0], &[1, n_kv, kv_offset + 1, head_dim]);
+            let v_view = upd_v.slice(&[0, 0, 0, 0], &[1, n_kv, kv_offset + 1, head_dim]);
+            let attn = qs
+                .sdpa(&k_view, &v_view, scale, "")
+                .transpose_axes(&[0, 2, 1, 3])
+                .reshape(&[1, 1, hidden]);
+            let attn = match gate {
+                Some(g) => attn.multiply(&g.sigmoid()),
+                None => attn,
+            };
+            let eager_out = o_w.matmul_from(&attn);
+
+            comp_out.eval();
+            comp_k.eval();
+            comp_v.eval();
+            eager_out.eval();
+            let diff = comp_out
+                .as_dtype(Dtype::Float32)
+                .subtract(&eager_out.as_dtype(Dtype::Float32))
+                .abs()
+                .max(None);
+            diff.eval();
+            assert!(
+                diff.item_f32() <= 1e-3,
+                "mode={mode:?} group_size={group_size} gated={gated}: diff={}",
+                diff.item_f32()
+            );
+        }
+    }
+
+    #[test]
+    fn compiled_mixed_quantized_gdn_matches_eager_replay_path() {
+        crate::compat::random::seed(77);
+        let dtype = Dtype::Bfloat16;
+        let dt = dtype.as_i32();
+        let (nv, nk, dk, dv, ck) = (2i32, 1i32, 64i32, 32i32, 4i32);
+        let kd = nk * dk;
+        let cd = kd * 2 + nv * dv; // 128 + 64 = 192
+        let hidden = 128i32;
+
+        // Mixed checkpoint layout: qkv/z/out are 4-bit Affine, while b/a stay Dense.
+        let lw = super::weights::LayerWeights {
+            is_linear: true,
+            input_ln_w: InlineArray::ones(&[hidden], dt),
+            input_ln_eps: 1e-6,
+            post_ln_w: InlineArray::ones(&[hidden], dt),
+            post_ln_eps: 1e-6,
+            mlp_gate_w: None,
+            mlp_up_w: None,
+            mlp_down_w: None,
+            moe_router_w: None,
+            moe_gate_w: None,
+            moe_up_w: None,
+            moe_down_w: None,
+            shared_gate_w: None,
+            shared_up_w: None,
+            shared_down_w: None,
+            shared_expert_gate_w: None,
+            moe_top_k: 0,
+            moe_norm_topk_prob: false,
+            is_moe_layer: false,
+            attn_q_w: None,
+            attn_k_w: None,
+            attn_v_w: None,
+            attn_o_w: None,
+            attn_q_norm_w: None,
+            attn_q_norm_eps: 1e-6,
+            attn_k_norm_w: None,
+            attn_k_norm_eps: 1e-6,
+            attn_n_heads: 0,
+            attn_n_kv_heads: 0,
+            attn_head_dim: 0,
+            attn_scale: 1.0,
+            attn_rope_dims: 0,
+            attn_rope_base: 10_000.0,
+            attn_rope_scale: 1.0,
+            attn_scaled_rope: None,
+            attn_gated: false,
+            gdn_qkv_w: Some(quant_layer_weight(
+                cd,
+                hidden,
+                64,
+                4,
+                crate::QuantizedMode::Affine,
+                dtype,
+            )),
+            gdn_z_w: Some(quant_layer_weight(
+                nv * dv,
+                hidden,
+                64,
+                4,
+                crate::QuantizedMode::Affine,
+                dtype,
+            )),
+            gdn_b_w: Some(super::LayerWeight::new(
+                crate::compat::random::normal(&[nv, hidden], dtype),
+                None,
+                None,
+                crate::native_weight::QuantParams::defaults_for(crate::QuantizedMode::Affine),
+            )),
+            gdn_a_w: Some(super::LayerWeight::new(
+                crate::compat::random::normal(&[nv, hidden], dtype),
+                None,
+                None,
+                crate::native_weight::QuantParams::defaults_for(crate::QuantizedMode::Affine),
+            )),
+            gdn_conv_w: Some(crate::compat::random::normal(&[cd, ck, 1], dtype)),
+            gdn_q_nw: Some(InlineArray::ones(&[dk], dt)),
+            gdn_k_nw: Some(InlineArray::ones(&[dk], dt)),
+            gdn_a_log: Some(InlineArray::zeros(&[nv], dt)),
+            gdn_dt_bias: Some(InlineArray::zeros(&[nv], dt)),
+            gdn_norm_w: Some(InlineArray::ones(&[dv], dt)),
+            gdn_norm_eps: 1e-6,
+            gdn_out_w: Some(quant_layer_weight(
+                hidden,
+                nv * dv,
+                64,
+                4,
+                crate::QuantizedMode::Affine,
+                dtype,
+            )),
+            gdn_nv: nv,
+            gdn_nk: nk,
+            gdn_dk: dk,
+            gdn_dv: dv,
+            gdn_kd: kd,
+            gdn_cd: cd,
+            gdn_ck: ck,
+            gdn_gate: super::family::GdnGateActivation::Silu,
+        };
+
+        let normed = crate::compat::random::normal(&[1, 1, hidden], dtype);
+        let init_conv = crate::compat::random::normal(&[1, ck - 1, cd], dtype);
+        let init_ssm = crate::compat::random::normal(&[1, nv, dv, dk], Dtype::Float32);
+
+        let mut c_compiled = super::GdnCache {
+            conv_state: Some(init_conv.clone()),
+            ssm_state: Some(init_ssm.clone()),
+        };
+        let out_compiled =
+            super::mlp_moe::gdn_forward_recording(&lw, &normed, &mut c_compiled, dt, None);
+
+        let mut c_eager = super::GdnCache {
+            conv_state: Some(init_conv),
+            ssm_state: Some(init_ssm),
+        };
+        let mut replays = Vec::new();
+        let out_eager = super::mlp_moe::gdn_forward_recording(
+            &lw,
+            &normed,
+            &mut c_eager,
+            dt,
+            Some(&mut replays),
+        );
+
+        out_compiled.eval();
+        out_eager.eval();
+        let diff = out_compiled
+            .as_dtype(Dtype::Float32)
+            .subtract(&out_eager.as_dtype(Dtype::Float32))
+            .abs()
+            .max(None);
+        diff.eval();
+        assert!(
+            diff.item_f32() <= 1e-3,
+            "compiled quantized GDN diff={}",
+            diff.item_f32()
+        );
+    }
+
+    fn quant_expert_stack(
+        experts: i32,
+        rows: i32,
+        cols: i32,
+        group_size: i32,
+        bits: i32,
+        mode: crate::QuantizedMode,
+        dtype: Dtype,
+    ) -> super::LayerWeight {
+        let mut ws = Vec::with_capacity(experts as usize);
+        let mut ss = Vec::with_capacity(experts as usize);
+        let mut bs = Vec::with_capacity(experts as usize);
+        for _ in 0..experts {
+            let w = crate::compat::random::normal(&[rows, cols], dtype);
+            match mode {
+                crate::QuantizedMode::Affine => {
+                    let (p, s, b) = w.quantize_weights(group_size, bits);
+                    ws.push(p);
+                    ss.push(s);
+                    bs.push(b);
+                }
+                _ => {
+                    let (p, s) = w.quantize_weights_mode(group_size, bits, mode);
+                    ws.push(p);
+                    ss.push(s);
+                }
+            }
+        }
+        super::LayerWeight::new(
+            crate::compat::ops::stack(&ws),
+            Some(crate::compat::ops::stack(&ss)),
+            (!bs.is_empty()).then(|| crate::compat::ops::stack(&bs)),
+            crate::native_weight::QuantParams {
+                group_size,
+                bits,
+                mode,
+            },
+        )
+    }
+
+    #[test]
+    fn compiled_quantized_moe_and_dense_mlp_match_eager() {
+        let dtype = Dtype::Bfloat16;
+        let hidden = 64i32;
+        let inter = 128i32;
+        let routed_hidden = 64i32;
+        let experts = 4i32;
+        let top_k = 2i32;
+
+        for &(mode, group_size, with_shared) in &[
+            (crate::QuantizedMode::Affine, 64, true),
+            (crate::QuantizedMode::Affine, 64, false),
+            (crate::QuantizedMode::Mxfp4, 32, true),
+        ] {
+            crate::compat::random::seed(53 + group_size as u64 + u64::from(with_shared));
+            let router_w = quant_layer_weight(experts, hidden, group_size, 4, mode, dtype);
+            let moe_gate_w =
+                quant_expert_stack(experts, routed_hidden, hidden, group_size, 4, mode, dtype);
+            let moe_up_w =
+                quant_expert_stack(experts, routed_hidden, hidden, group_size, 4, mode, dtype);
+            let moe_down_w =
+                quant_expert_stack(experts, hidden, routed_hidden, group_size, 4, mode, dtype);
+            let shared_gate = with_shared
+                .then(|| quant_layer_weight(routed_hidden, hidden, group_size, 4, mode, dtype));
+            let shared_up = with_shared
+                .then(|| quant_layer_weight(routed_hidden, hidden, group_size, 4, mode, dtype));
+            let shared_down = with_shared
+                .then(|| quant_layer_weight(hidden, routed_hidden, group_size, 4, mode, dtype));
+            let shared_exp_gate = with_shared.then(|| {
+                super::LayerWeight::new(
+                    crate::compat::random::normal(&[1, hidden], dtype),
+                    None,
+                    None,
+                    crate::native_weight::QuantParams::defaults_for(mode),
+                )
+            });
+
+            let x = crate::compat::random::normal(&[1, 1, hidden], dtype);
+            let shared_tuple = match (&shared_gate, &shared_up, &shared_down, &shared_exp_gate) {
+                (Some(g), Some(u), Some(d), Some(s)) => Some((g, u, d, s)),
+                _ => None,
+            };
+            let comp_moe = InlineArray::compiled_moe_layer_weight_fixed(
+                &x,
+                &router_w,
+                &moe_gate_w,
+                &moe_up_w,
+                &moe_down_w,
+                shared_tuple,
+                top_k,
+                true,
+            );
+
+            // Eager reference using LayerWeight::matmul_from + gather_mm_from.
+            let x_flat = x.reshape(&[1, hidden]);
+            let (inds, scores) = crate::native_moe::route_top_k(
+                &router_w.matmul_from(&x_flat),
+                top_k,
+                true,
+                dtype.as_i32(),
+            );
+            let mut eager_moe = crate::native_moe::switch_glu(
+                &x_flat,
+                &moe_gate_w,
+                &moe_up_w,
+                &moe_down_w,
+                &inds,
+                &scores,
+                InlineArray::fused_swiglu,
+            );
+            if let (Some(g), Some(u), Some(d), Some(s)) =
+                (&shared_gate, &shared_up, &shared_down, &shared_exp_gate)
+            {
+                let sh_act =
+                    InlineArray::fused_swiglu(&g.matmul_from(&x_flat), &u.matmul_from(&x_flat));
+                let sh_out = d.matmul_from(&sh_act);
+                let sh_scale = s.matmul_from(&x_flat).sigmoid();
+                eager_moe = eager_moe.add(&sh_out.multiply(&sh_scale));
+            }
+            let eager_moe = eager_moe.reshape(&[1, 1, hidden]);
+            comp_moe.eval();
+            eager_moe.eval();
+            let moe_diff = comp_moe
+                .as_dtype(Dtype::Float32)
+                .subtract(&eager_moe.as_dtype(Dtype::Float32))
+                .abs()
+                .max(None)
+                .item_f32();
+            assert!(
+                moe_diff <= 1e-3,
+                "mode={mode:?} with_shared={with_shared}: compiled quantized MoE diff={moe_diff}"
+            );
+
+            // Dense quantized MLP parity
+            let gate_w = quant_layer_weight(inter, hidden, group_size, 4, mode, dtype);
+            let up_w = quant_layer_weight(inter, hidden, group_size, 4, mode, dtype);
+            let down_w = quant_layer_weight(hidden, inter, group_size, 4, mode, dtype);
+            let comp_mlp =
+                InlineArray::compiled_dense_mlp_weight_fixed(&x, &gate_w, &up_w, &down_w);
+            let eager_mlp = down_w.matmul_from(&InlineArray::fused_swiglu(
+                &gate_w.matmul_from(&x),
+                &up_w.matmul_from(&x),
+            ));
+            comp_mlp.eval();
+            eager_mlp.eval();
+            let mlp_diff = comp_mlp
+                .as_dtype(Dtype::Float32)
+                .subtract(&eager_mlp.as_dtype(Dtype::Float32))
+                .abs()
+                .max(None)
+                .item_f32();
+            assert!(
+                mlp_diff <= 1e-3,
+                "mode={mode:?}: compiled quantized dense MLP diff={mlp_diff}"
+            );
+
+            // Multi-token compiled MoE & dense MLP parity (T=4 speculative verify / batched decode)
+            let x4 = crate::compat::random::normal(&[1, 4, hidden], dtype);
+            let comp_moe4 = InlineArray::compiled_moe_layer_weight_fixed(
+                &x4,
+                &router_w,
+                &moe_gate_w,
+                &moe_up_w,
+                &moe_down_w,
+                shared_tuple,
+                top_k,
+                true,
+            );
+            let x4_flat = x4.reshape(&[4, hidden]);
+            let (inds4, scores4) = crate::native_moe::route_top_k(
+                &router_w.matmul_from(&x4_flat),
+                top_k,
+                true,
+                dtype.as_i32(),
+            );
+            let mut eager_moe4 = crate::native_moe::switch_glu(
+                &x4_flat,
+                &moe_gate_w,
+                &moe_up_w,
+                &moe_down_w,
+                &inds4,
+                &scores4,
+                InlineArray::fused_swiglu,
+            );
+            if let (Some(g), Some(u), Some(d), Some(s)) =
+                (&shared_gate, &shared_up, &shared_down, &shared_exp_gate)
+            {
+                let sh_act =
+                    InlineArray::fused_swiglu(&g.matmul_from(&x4_flat), &u.matmul_from(&x4_flat));
+                let sh_out = d.matmul_from(&sh_act);
+                let sh_scale = s.matmul_from(&x4_flat).sigmoid();
+                eager_moe4 = eager_moe4.add(&sh_out.multiply(&sh_scale));
+            }
+            let eager_moe4 = eager_moe4.reshape(&[1, 4, hidden]);
+            comp_moe4.eval();
+            eager_moe4.eval();
+            let moe4_diff = comp_moe4
+                .as_dtype(Dtype::Float32)
+                .subtract(&eager_moe4.as_dtype(Dtype::Float32))
+                .abs()
+                .max(None)
+                .item_f32();
+            assert!(
+                moe4_diff <= 2e-3,
+                "mode={mode:?} with_shared={with_shared}: T=4 compiled quantized MoE diff={moe4_diff}"
+            );
+
+            let comp_mlp4 =
+                InlineArray::compiled_dense_mlp_weight_fixed(&x4, &gate_w, &up_w, &down_w);
+            let eager_mlp4 = down_w.matmul_from(&InlineArray::fused_swiglu(
+                &gate_w.matmul_from(&x4),
+                &up_w.matmul_from(&x4),
+            ));
+            comp_mlp4.eval();
+            eager_mlp4.eval();
+            let mlp4_diff = comp_mlp4
+                .as_dtype(Dtype::Float32)
+                .subtract(&eager_mlp4.as_dtype(Dtype::Float32))
+                .abs()
+                .max(None)
+                .item_f32();
+            assert!(
+                mlp4_diff <= 2e-3,
+                "mode={mode:?}: T=4 compiled quantized dense MLP diff={mlp4_diff}"
+            );
+        }
     }
 }

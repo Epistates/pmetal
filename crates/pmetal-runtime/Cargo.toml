@@ -81,6 +81,14 @@ required-features = ["native-models"]
 name = "integration"
 path = "tests/integration.rs"
 
+[[test]]
+name = "buffer_cache_limit_env"
+path = "tests/buffer_cache_limit_env.rs"
+
+[[test]]
+name = "checkpoint_memory"
+path = "tests/checkpoint_memory.rs"
+
 [package.metadata.docs.rs]
 # Apple Silicon only: document the platform the crate runs on.
 targets = ["aarch64-apple-darwin"]

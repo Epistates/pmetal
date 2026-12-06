@@ -922,6 +922,12 @@ fn gated_delta_dispatch(
     mask: Option<&Array>,
     chunk_size_override: Option<i32>,
 ) -> Result<(Array, Array), Exception> {
+    // Note: `gdn_metal_step` consistently outperforms `gdn_chunk_prefill` by ~5-7x
+    // across T ∈ {64, 256, 1024, 4096} (e.g. 0.313 ms vs 2.119 ms at T=64;
+    // 3.604 ms vs 19.188 ms at T=4096 on Apple Silicon), so inference dispatch
+    // prefers `try_gdn_metal_kernel` directly while `gdn_chunk_kernel::gdn_chunk_prefill`
+    // remains available for callers/experiments that invoke it explicitly.
+    //
     // `try_gdn_metal_kernel` declines anything autograd is tracing.
     if let Some(result) = try_gdn_metal_kernel(q, k, v, g, beta, state, mask)? {
         return Ok(result);

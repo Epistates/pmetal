@@ -161,6 +161,41 @@ pub fn evaluate_tensor_quality(
     group_size: i32,
     bits_candidates: &[i32],
 ) -> Vec<(i32, f64)> {
+    evaluate_tensor_quality_weighted(weight, None, group_size, bits_candidates)
+}
+
+/// Validate a 1-D calibration importance slice (`len == expected_len`,
+/// all values finite and `>= 0.0`, finite positive sum) and return its mean.
+fn validate_importance_slice(values: &[f32], expected_len: i32) -> Option<f64> {
+    if expected_len <= 0 || values.len() != expected_len as usize {
+        return None;
+    }
+    let mut sum = 0.0f64;
+    for &v in values {
+        if !v.is_finite() || v < 0.0 {
+            return None;
+        }
+        sum += f64::from(v);
+    }
+    if !sum.is_finite() || sum <= 0.0 {
+        return None;
+    }
+    Some(sum / values.len() as f64)
+}
+
+/// Evaluate reconstruction quality for a weight tensor `[..., in_features]`
+/// weighted by an optional 1-D calibration importance vector `[in_features]`
+/// (such as activation squared norms `E[x^2]` from an imatrix pass).
+///
+/// When `importance` is `None` or invalid (wrong rank/length, non-finite,
+/// negative, or all-zero), falls back to uniform unweighted
+/// `NRMSE + (1 - cosine_similarity)` matching [`evaluate_tensor_quality`].
+pub fn evaluate_tensor_quality_weighted(
+    weight: &InlineArray,
+    importance: Option<&InlineArray>,
+    group_size: i32,
+    bits_candidates: &[i32],
+) -> Vec<(i32, f64)> {
     assert!(
         !bits_candidates.is_empty(),
         "bits_candidates must not be empty"
@@ -170,11 +205,43 @@ pub fn evaluate_tensor_quality(
         "evaluate_tensor_quality requires a matrix (ndim >= 2)"
     );
 
-    // Force the original tensor to be materialised in f32 for metric math.
     weight.eval();
     let orig_f32 = weight.as_dtype(crate::compat::Dtype::Float32.as_i32());
-    // Flatten to 1-D so NRMSE and cosine work over the full parameter vector.
-    let flat_orig = orig_f32.flatten(0, -1);
+
+    // Validate and build flattened sqrt(importance) matching `orig_f32` when provided.
+    let expected_len = orig_f32.dim(-1);
+    let sqrt_imp_flat = importance.and_then(|imp| {
+        if imp.ndim() != 1 || imp.dim(0) != expected_len {
+            tracing::warn!(
+                imp_ndim = imp.ndim(),
+                imp_len = if imp.ndim() >= 1 { imp.dim(0) } else { 0 },
+                expected_len,
+                "ignoring malformed calibration importance vector (rank/length mismatch); falling back to unweighted evaluation"
+            );
+            return None;
+        }
+        let mut imp_f32 = imp.as_dtype(crate::compat::Dtype::Float32.as_i32());
+        imp_f32.eval();
+        let values = imp_f32.to_f32_vec(expected_len as usize)?;
+        if validate_importance_slice(&values, expected_len).is_none() {
+            tracing::warn!(
+                "ignoring invalid calibration importance vector (non-finite, negative, or all-zero); falling back to unweighted evaluation"
+            );
+            return None;
+        }
+        let non_neg = crate::compat::ops::maximum(&imp_f32, &InlineArray::from_f32(0.0));
+        let sw = non_neg.sqrt();
+        let bcast = crate::compat::ops::broadcast_to(&sw, orig_f32.shape());
+        let flat = bcast.flatten(0, -1);
+        flat.eval();
+        Some(flat)
+    });
+
+    let flat_orig_raw = orig_f32.flatten(0, -1);
+    let flat_orig = match sqrt_imp_flat.as_ref() {
+        Some(sw) => flat_orig_raw.multiply(sw),
+        None => flat_orig_raw,
+    };
     flat_orig.eval();
 
     let mut results: Vec<(i32, f64)> = Vec::with_capacity(bits_candidates.len());
@@ -183,11 +250,13 @@ pub fn evaluate_tensor_quality(
         let (packed, scales, biases) = weight.quantize_weights(group_size, bits);
         let recon = packed.dequantize(&scales, &biases, group_size, bits);
         let recon_f32 = recon.as_dtype(crate::compat::Dtype::Float32.as_i32());
-        let flat_recon = recon_f32.flatten(0, -1);
+        let flat_recon_raw = recon_f32.flatten(0, -1);
+        let flat_recon = match sqrt_imp_flat.as_ref() {
+            Some(sw) => flat_recon_raw.multiply(sw),
+            None => flat_recon_raw,
+        };
 
-        flat_orig.eval();
         flat_recon.eval();
-
         let score = quality_score(&flat_orig, &flat_recon);
         results.push((bits, score));
     }
@@ -263,6 +332,59 @@ pub fn allocate_bits_for_bpw(
     target_bpw: f32,
     critical_tensors: &[&str],
 ) -> Vec<TensorQuant> {
+    allocate_bits_impl(
+        tensor_scores,
+        target_bpw,
+        critical_tensors,
+        |_, _, scores, step| scores[step].1,
+    )
+}
+
+/// Calibrated bit-width allocator that prioritizes upgrades by marginal
+/// calibration-weighted quality improvement per added parameter bit:
+///
+/// `utility = (score[s] - score[s + 1]) * importance_scale[name] / ((bits[s + 1] - bits[s]) * param_count)`.
+///
+/// This upgrades sensitive/high-importance layers with small parameter overhead
+/// (e.g. attention projections or sensitive MLP matrices) before spending bits
+/// on large, insensitive tensors.
+pub fn allocate_bits_for_bpw_calibrated(
+    tensor_scores: &TensorScores,
+    importance_scale: &std::collections::HashMap<String, f64>,
+    target_bpw: f32,
+    critical_tensors: &[&str],
+) -> Vec<TensorQuant> {
+    allocate_bits_impl(
+        tensor_scores,
+        target_bpw,
+        critical_tensors,
+        |name, param_count, scores, step| {
+            let cur = scores[step];
+            let nxt = scores[step + 1];
+            let delta_score = (cur.1 - nxt.1).max(0.0);
+            let delta_bits = (nxt.0 - cur.0).max(1) as f64;
+            let raw_imp = importance_scale.get(name).copied().unwrap_or(1.0);
+            let imp = if raw_imp.is_finite() && raw_imp >= 0.0 {
+                raw_imp
+            } else {
+                1.0
+            };
+            let cost = delta_bits * (param_count.max(1) as f64);
+            let utility = (delta_score * imp) / cost;
+            if utility.is_finite() { utility } else { 0.0 }
+        },
+    )
+}
+
+fn allocate_bits_impl<F>(
+    tensor_scores: &TensorScores,
+    target_bpw: f32,
+    critical_tensors: &[&str],
+    priority: F,
+) -> Vec<TensorQuant>
+where
+    F: Fn(&str, usize, &[(i32, f64)], usize) -> f64,
+{
     if tensor_scores.is_empty() {
         return Vec::new();
     }
@@ -297,8 +419,7 @@ pub fn allocate_bits_for_bpw(
             break;
         }
 
-        // Find the non-critical, upgradeable tensor with the worst quality
-        // score at its current assignment.
+        // Find the non-critical, upgradeable tensor with the highest upgrade priority.
         let candidate = tensor_scores
             .iter()
             .enumerate()
@@ -316,17 +437,14 @@ pub fn allocate_bits_for_bpw(
                 // Skip tensors already at the highest candidate.
                 bits_step[*i] + 1 < scores.len()
             })
-            .map(|(i, (_, param_count, scores))| {
-                let current_score = scores[bits_step[i]].1;
-                (i, current_score, *param_count)
+            .map(|(i, (name, param_count, scores))| {
+                let p = priority(name, *param_count, scores, bits_step[i]);
+                (i, p, *param_count)
             })
             .max_by(|(_, score_a, count_a), (_, score_b, count_b)| {
-                // Primary sort: highest (worst) quality score first.
-                // Tie-break: largest tensor first.
                 score_a
-                    .partial_cmp(score_b)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| count_a.cmp(count_b))
+                    .total_cmp(score_b)
+                    .then_with(|| count_b.cmp(count_a))
             });
 
         match candidate {
@@ -419,7 +537,7 @@ pub fn quantize_and_save_mlx(
     weights: &HashMap<String, InlineArray>,
     assignments: &[TensorQuant],
     output_dir: &Path,
-    _group_size: i32,
+    group_size: i32,
 ) -> RuntimeResult<()> {
     std::fs::create_dir_all(output_dir).map_err(|e| {
         RuntimeError::Weights(format!(
@@ -439,12 +557,24 @@ pub fn quantize_and_save_mlx(
             ))
         })?;
 
+        let effective_gs = if group_size > 0 {
+            group_size
+        } else {
+            assignment.group_size
+        };
+        if assignment.bits != BITS_PASSTHROUGH && effective_gs <= 0 {
+            return Err(RuntimeError::Config(format!(
+                "invalid group_size {effective_gs} for quantized tensor '{}'",
+                assignment.name
+            )));
+        }
+
         let byte_estimate = if assignment.bits == BITS_PASSTHROUGH {
             array.size() as u64 * dtype_element_bytes(array.dtype_raw())
         } else {
             let n = array.size() as u64;
             let packed_bytes = (n * assignment.bits as u64).div_ceil(8);
-            let n_groups = n.div_ceil(assignment.group_size as u64);
+            let n_groups = n.div_ceil(effective_gs as u64);
             // scales + biases: f16 each, one per group.
             let sb_bytes = n_groups * 2 * 2;
             packed_bytes + sb_bytes
@@ -488,9 +618,13 @@ pub fn quantize_and_save_mlx(
                 shard_key_indices.push((assignment.name.clone(), own_idx));
                 weight_map.insert(assignment.name.clone(), shard_filename.clone());
             } else {
-                let (packed, scales, biases) = rec
-                    .array
-                    .quantize_weights(assignment.group_size, assignment.bits);
+                let effective_gs = if group_size > 0 {
+                    group_size
+                } else {
+                    assignment.group_size
+                };
+                let (packed, scales, biases) =
+                    rec.array.quantize_weights(effective_gs, assignment.bits);
                 // Force evaluation before passing to save.
                 packed.eval();
                 scales.eval();
@@ -715,12 +849,45 @@ pub fn quantize_model(
     bits_candidates: &[i32],
     extra_critical: &[&str],
 ) -> RuntimeResult<Vec<TensorQuant>> {
+    quantize_model_calibrated(
+        weights,
+        source_config_path,
+        output_dir,
+        target_bpw,
+        group_size,
+        bits_candidates,
+        extra_critical,
+        None,
+    )
+}
+
+/// Run the end-to-end sensitivity-analysis quantization pipeline, optionally
+/// weighting reconstruction error and bit-upgrade priority by per-tensor
+/// calibration importance vectors keyed by HF weight name (`[in_features]`).
+#[allow(clippy::too_many_arguments)]
+pub fn quantize_model_calibrated(
+    weights: &HashMap<String, InlineArray>,
+    source_config_path: &Path,
+    output_dir: &Path,
+    target_bpw: f32,
+    group_size: i32,
+    bits_candidates: &[i32],
+    extra_critical: &[&str],
+    importance_map: Option<&HashMap<String, Vec<f32>>>,
+) -> RuntimeResult<Vec<TensorQuant>> {
+    if group_size <= 0 {
+        return Err(RuntimeError::Config(format!(
+            "group_size must be positive, got {group_size}"
+        )));
+    }
+
     // Sort deterministically so output is reproducible.
     let mut sorted_names: Vec<&String> = weights.keys().collect();
     sorted_names.sort();
 
     // Phase 1: evaluate quality for each quantizable weight.
     let mut tensor_scores: TensorScores = Vec::with_capacity(weights.len());
+    let mut raw_means: Vec<(String, f64)> = Vec::new();
 
     for name in &sorted_names {
         let weight = &weights[*name];
@@ -742,6 +909,12 @@ pub fn quantize_model(
             // Critical: fixed to highest candidate, skip slow evaluation.
             let high_bits = bits_candidates.iter().max().copied().unwrap_or(8);
             vec![(high_bits, 0.0)]
+        } else if let Some(imp_vec) = importance_map.and_then(|m| m.get(name.as_str()))
+            && let Some(mean) = validate_importance_slice(imp_vec, last_dim)
+        {
+            raw_means.push(((*name).clone(), mean));
+            let imp_arr = InlineArray::from_slice(imp_vec, &[imp_vec.len() as i32]);
+            evaluate_tensor_quality_weighted(weight, Some(&imp_arr), group_size, bits_candidates)
         } else {
             evaluate_tensor_quality(weight, group_size, bits_candidates)
         };
@@ -749,8 +922,30 @@ pub fn quantize_model(
         tensor_scores.push(((*name).clone(), param_count, scores));
     }
 
-    // Phase 2: allocate bits.
-    let mut assignments = allocate_bits_for_bpw(&tensor_scores, target_bpw, extra_critical);
+    // Phase 2: allocate bits (calibrated by normalized mean importance when present).
+    let mut importance_scale: HashMap<String, f64> = HashMap::new();
+    if !raw_means.is_empty() {
+        let avg_mean = raw_means.iter().map(|(_, m)| *m).sum::<f64>() / raw_means.len() as f64;
+        let denom = if avg_mean > 0.0 && avg_mean.is_finite() {
+            avg_mean
+        } else {
+            1.0
+        };
+        for (name, mean) in raw_means {
+            importance_scale.insert(name, mean / denom);
+        }
+    }
+
+    let mut assignments = if importance_scale.is_empty() {
+        allocate_bits_for_bpw(&tensor_scores, target_bpw, extra_critical)
+    } else {
+        allocate_bits_for_bpw_calibrated(
+            &tensor_scores,
+            &importance_scale,
+            target_bpw,
+            extra_critical,
+        )
+    };
     for assignment in &mut assignments {
         assignment.group_size = group_size;
     }
@@ -1143,5 +1338,206 @@ mod tests {
         let shards = partition_into_shards(empty, SHARD_SIZE_BYTES);
         assert_eq!(shards.len(), 1);
         assert!(shards[0].is_empty());
+    }
+
+    #[test]
+    fn weighted_quality_emphasizes_high_importance_columns() {
+        // Weight matrix [8, 64] where column 0 spans varied intermediate values
+        // while remaining columns span a clean normal range.
+        let (rows, cols) = (8usize, 64usize);
+        let mut w_data = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                w_data[r * cols + c] = if c == 0 {
+                    (r as f32) * 3.17 - 11.3
+                } else {
+                    ((r * cols + c) as f32 * 0.21).sin() * 0.5
+                };
+            }
+        }
+        let w = InlineArray::from_slice(&w_data, &[rows as i32, cols as i32]);
+
+        let mut imp_col0 = vec![0.01f32; cols];
+        imp_col0[0] = 100.0;
+        let imp_col0 = InlineArray::from_slice(&imp_col0, &[cols as i32]);
+
+        let mut imp_tail = vec![100.0f32; cols];
+        imp_tail[0] = 0.0;
+        let imp_tail = InlineArray::from_slice(&imp_tail, &[cols as i32]);
+
+        let s_col0 = evaluate_tensor_quality_weighted(&w, Some(&imp_col0), 64, &[4, 8]);
+        let s_tail = evaluate_tensor_quality_weighted(&w, Some(&imp_tail), 64, &[4, 8]);
+        let s_plain = evaluate_tensor_quality(&w, 64, &[4, 8]);
+        assert!(!s_plain.is_empty());
+        assert_eq!(s_col0.len(), 2);
+        // Column 0's wide range stretches the group's affine scale, so weighting
+        // small tail columns penalizes their relative error much more heavily.
+        assert!(
+            s_tail[0].1 > s_col0[0].1 * 10.0,
+            "expected tail-weighted NRMSE >> col0-weighted NRMSE: s_col0={s_col0:?}, s_tail={s_tail:?}"
+        );
+        assert!(s_col0[1].1 < s_col0[0].1);
+        assert!(s_tail[1].1 < s_tail[0].1);
+    }
+
+    #[test]
+    fn calibrated_allocator_upgrades_high_importance_tensor_first() {
+        let scores: TensorScores = vec![
+            (
+                "model.layers.0.self_attn.q_proj.weight".into(),
+                1000,
+                vec![(4, 0.10), (8, 0.01)],
+            ),
+            (
+                "model.layers.0.mlp.gate_proj.weight".into(),
+                1000,
+                vec![(4, 0.10), (8, 0.01)],
+            ),
+        ];
+        let mut imp = std::collections::HashMap::new();
+        imp.insert("model.layers.0.self_attn.q_proj.weight".to_string(), 10.0);
+        imp.insert("model.layers.0.mlp.gate_proj.weight".to_string(), 0.5);
+
+        let plan = allocate_bits_for_bpw_calibrated(&scores, &imp, 6.0, &[]);
+        let q = plan.iter().find(|t| t.name.contains("q_proj")).unwrap();
+        let g = plan.iter().find(|t| t.name.contains("gate_proj")).unwrap();
+        assert_eq!(q.bits, 8);
+        assert_eq!(g.bits, 4);
+    }
+
+    #[test]
+    fn weighted_quality_falls_back_cleanly_on_malformed_or_degenerate_importance() {
+        let w_data: Vec<f32> = (0..8 * 64)
+            .map(|i| ((i as f32) * 0.13).sin() * 0.75)
+            .collect();
+        let w = InlineArray::from_slice(&w_data, &[8, 64]);
+        let baseline = evaluate_tensor_quality(&w, 64, &[4, 8]);
+
+        let wrong_len = InlineArray::from_slice(&[1.0f32; 32], &[32]);
+        assert_eq!(
+            evaluate_tensor_quality_weighted(&w, Some(&wrong_len), 64, &[4, 8]),
+            baseline
+        );
+
+        let all_zero = InlineArray::from_slice(&[0.0f32; 64], &[64]);
+        assert_eq!(
+            evaluate_tensor_quality_weighted(&w, Some(&all_zero), 64, &[4, 8]),
+            baseline
+        );
+
+        let mut with_nan = vec![1.0f32; 64];
+        with_nan[5] = f32::NAN;
+        let with_nan = InlineArray::from_slice(&with_nan, &[64]);
+        assert_eq!(
+            evaluate_tensor_quality_weighted(&w, Some(&with_nan), 64, &[4, 8]),
+            baseline
+        );
+
+        let mut with_neg = vec![1.0f32; 64];
+        with_neg[5] = -0.25;
+        let with_neg = InlineArray::from_slice(&with_neg, &[64]);
+        assert_eq!(
+            evaluate_tensor_quality_weighted(&w, Some(&with_neg), 64, &[4, 8]),
+            baseline
+        );
+    }
+
+    #[test]
+    fn calibrated_allocator_sanitizes_bad_scale_and_prefers_smaller_tie() {
+        let scores: TensorScores = vec![
+            (
+                "model.layers.0.mlp.big.weight".into(),
+                2048,
+                vec![(4, 0.20), (8, 0.0)],
+            ),
+            (
+                "model.layers.0.mlp.small.weight".into(),
+                512,
+                vec![(4, 0.20), (8, 0.0)],
+            ),
+        ];
+        // Match raw score deltas proportionally to param count so exact utility ties.
+        let mut imp = HashMap::new();
+        imp.insert("model.layers.0.mlp.big.weight".to_string(), 4.0);
+        imp.insert("model.layers.0.mlp.small.weight".to_string(), 1.0);
+        let plan = allocate_bits_for_bpw_calibrated(&scores, &imp, 4.5, &[]);
+        let small = plan
+            .iter()
+            .find(|t| t.name.ends_with("small.weight"))
+            .unwrap();
+        let big = plan
+            .iter()
+            .find(|t| t.name.ends_with("big.weight"))
+            .unwrap();
+        assert_eq!(small.bits, 8, "tie must upgrade smaller tensor first");
+        assert_eq!(big.bits, 4);
+
+        // Non-finite importance falls back to 1.0 instead of poisoning max_by.
+        let mut bad_imp = HashMap::new();
+        bad_imp.insert("model.layers.0.mlp.big.weight".to_string(), f64::NAN);
+        bad_imp.insert("model.layers.0.mlp.small.weight".to_string(), 1.0);
+        let bad_plan = allocate_bits_for_bpw_calibrated(&scores, &bad_imp, 4.5, &[]);
+        assert_eq!(bad_plan.len(), 2);
+    }
+
+    #[test]
+    fn quantize_model_calibrated_honors_group_size_and_importance_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_cfg = dir.path().join("src_config.json");
+        std::fs::write(&src_cfg, r#"{"model_type":"qwen3"}"#).unwrap();
+
+        let w_data: Vec<f32> = (0..16 * 64)
+            .map(|i| ((i as f32) * 0.17).cos() * 0.5)
+            .collect();
+        let mut weights = HashMap::new();
+        weights.insert(
+            "model.layers.0.self_attn.q_proj.weight".to_string(),
+            InlineArray::from_slice(&w_data, &[16, 64]),
+        );
+        weights.insert(
+            "model.layers.0.mlp.gate_proj.weight".to_string(),
+            InlineArray::from_slice(&w_data, &[16, 64]),
+        );
+
+        let mut importance_map = HashMap::new();
+        importance_map.insert(
+            "model.layers.0.self_attn.q_proj.weight".to_string(),
+            vec![100.0f32; 64],
+        );
+        importance_map.insert(
+            "model.layers.0.mlp.gate_proj.weight".to_string(),
+            vec![1.0f32; 64],
+        );
+
+        let out_dir = dir.path().join("out_mlx");
+        let assignments = quantize_model_calibrated(
+            &weights,
+            &src_cfg,
+            &out_dir,
+            6.0,
+            32,
+            &[4, 8],
+            &[],
+            Some(&importance_map),
+        )
+        .unwrap();
+
+        let q = assignments
+            .iter()
+            .find(|a| a.name.contains("q_proj"))
+            .unwrap();
+        let g = assignments
+            .iter()
+            .find(|a| a.name.contains("gate_proj"))
+            .unwrap();
+        assert_eq!(q.group_size, 32);
+        assert_eq!(q.bits, 8);
+        assert_eq!(g.bits, 4);
+
+        let cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(out_dir.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(cfg["quantization"]["group_size"], 32);
+        assert!(out_dir.join("model.safetensors.index.json").exists());
     }
 }

@@ -6,9 +6,7 @@
 mod adamw_bench;
 mod autograd_callbacks;
 mod buffer_cache_limit;
-mod buffer_cache_limit_env;
 mod checked_chain;
-mod checkpoint_memory;
 mod compat_bce;
 mod compat_dtype_flow;
 mod compat_ops_semantics;

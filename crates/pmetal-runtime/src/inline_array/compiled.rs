@@ -177,6 +177,228 @@ impl InlineArray {
         }
     }
 
+    /// Compiled fixed-shape GDN decode layer accepting either dense or packed
+    /// [`LayerWeight`] projections (fast direct pointer path when all dense,
+    /// quantized qweight path otherwise).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compiled_gdn_layer_weight_fixed(
+        normed: &Self,
+        qkv_w: &LayerWeight,
+        z_w: &LayerWeight,
+        b_w: &LayerWeight,
+        a_w: &LayerWeight,
+        conv_w: &Self,
+        q_nw: &Self,
+        k_nw: &Self,
+        a_log: &Self,
+        dt_bias: &Self,
+        norm_w: &Self,
+        out_w: &LayerWeight,
+        conv_state: &Self,
+        ssm_state: &Self,
+        nv: i32,
+        nk: i32,
+        dk: i32,
+        dv: i32,
+        cd: i32,
+        ck: i32,
+        kd: i32,
+        norm_eps: f32,
+        qk_eps: f32,
+        sigmoid_gate: bool,
+    ) -> (Self, Self, Self) {
+        if let (
+            LayerWeight::Dense(qkv_d),
+            LayerWeight::Dense(z_d),
+            LayerWeight::Dense(b_d),
+            LayerWeight::Dense(a_d),
+            LayerWeight::Dense(out_d),
+        ) = (qkv_w, z_w, b_w, a_w, out_w)
+        {
+            return Self::compiled_gdn_layer_fixed(
+                normed,
+                qkv_d,
+                z_d,
+                b_d,
+                a_d,
+                conv_w,
+                q_nw,
+                k_nw,
+                a_log,
+                dt_bias,
+                norm_w,
+                out_d,
+                conv_state,
+                ssm_state,
+                nv,
+                nk,
+                dk,
+                dv,
+                cd,
+                ck,
+                kd,
+                norm_eps,
+                qk_eps,
+                sigmoid_gate,
+            );
+        }
+        let mut out = MaybeUninit::<RawBuf>::uninit();
+        let mut conv = MaybeUninit::<RawBuf>::uninit();
+        let mut ssm = MaybeUninit::<RawBuf>::uninit();
+        let qkv_raw = qkv_w.as_raw();
+        let z_raw = z_w.as_raw();
+        let b_raw = b_w.as_raw();
+        let a_raw = a_w.as_raw();
+        let out_raw = out_w.as_raw();
+        unsafe {
+            mlx_inline_compiled_gdn_layer_qweight_fixed(
+                out.as_mut_ptr(),
+                conv.as_mut_ptr(),
+                ssm.as_mut_ptr(),
+                &normed.raw,
+                &qkv_raw,
+                &z_raw,
+                &b_raw,
+                &a_raw,
+                &conv_w.raw,
+                &q_nw.raw,
+                &k_nw.raw,
+                &a_log.raw,
+                &dt_bias.raw,
+                &norm_w.raw,
+                &out_raw,
+                &conv_state.raw,
+                &ssm_state.raw,
+                nv,
+                nk,
+                dk,
+                dv,
+                cd,
+                ck,
+                kd,
+                norm_eps,
+                qk_eps,
+                sigmoid_gate,
+            );
+            (
+                Self {
+                    raw: out.assume_init(),
+                },
+                Self {
+                    raw: conv.assume_init(),
+                },
+                Self {
+                    raw: ssm.assume_init(),
+                },
+            )
+        }
+    }
+
+    /// Compiled fixed-shape attention decode layer accepting either dense or
+    /// packed [`LayerWeight`] projections.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compiled_attn_layer_weight_fixed(
+        normed: &Self,
+        q_w: &LayerWeight,
+        k_w: &LayerWeight,
+        v_w: &LayerWeight,
+        o_w: &LayerWeight,
+        q_nw: &Self,
+        k_nw: &Self,
+        cache_keys_in: &Self,
+        cache_vals_in: &Self,
+        kv_offset: i32,
+        rope_offset: i32,
+        n_heads: i32,
+        n_kv: i32,
+        head_dim: i32,
+        scale: f32,
+        rope_dims: i32,
+        rope: crate::rope::RopeKernel<'_>,
+        q_norm_eps: f32,
+        k_norm_eps: f32,
+        gated: bool,
+    ) -> (Self, Self, Self) {
+        if let (
+            LayerWeight::Dense(q_d),
+            LayerWeight::Dense(k_d),
+            LayerWeight::Dense(v_d),
+            LayerWeight::Dense(o_d),
+        ) = (q_w, k_w, v_w, o_w)
+        {
+            return Self::compiled_attn_layer_fixed(
+                normed,
+                q_d,
+                k_d,
+                v_d,
+                o_d,
+                q_nw,
+                k_nw,
+                cache_keys_in,
+                cache_vals_in,
+                kv_offset,
+                rope_offset,
+                n_heads,
+                n_kv,
+                head_dim,
+                scale,
+                rope_dims,
+                rope,
+                q_norm_eps,
+                k_norm_eps,
+                gated,
+            );
+        }
+        let mut out = MaybeUninit::<RawBuf>::uninit();
+        let mut cache_keys = MaybeUninit::<RawBuf>::uninit();
+        let mut cache_vals = MaybeUninit::<RawBuf>::uninit();
+        let q_raw = q_w.as_raw();
+        let k_raw = k_w.as_raw();
+        let v_raw = v_w.as_raw();
+        let o_raw = o_w.as_raw();
+        unsafe {
+            mlx_inline_compiled_attn_layer_qweight_fixed(
+                out.as_mut_ptr(),
+                cache_keys.as_mut_ptr(),
+                cache_vals.as_mut_ptr(),
+                &normed.raw,
+                &q_raw,
+                &k_raw,
+                &v_raw,
+                &o_raw,
+                &q_nw.raw,
+                &k_nw.raw,
+                &cache_keys_in.raw,
+                &cache_vals_in.raw,
+                kv_offset,
+                rope_offset,
+                n_heads,
+                n_kv,
+                head_dim,
+                scale,
+                rope_dims,
+                rope.base,
+                rope.scale,
+                raw_or_null(rope.periods),
+                raw_or_null(rope.gain),
+                q_norm_eps,
+                k_norm_eps,
+                gated,
+            );
+            (
+                Self {
+                    raw: out.assume_init(),
+                },
+                Self {
+                    raw: cache_keys.assume_init(),
+                },
+                Self {
+                    raw: cache_vals.assume_init(),
+                },
+            )
+        }
+    }
+
     /// Fixed-shape compiled GPT-OSS attention decode layer.
     ///
     /// Mirrors [`Self::compiled_attn_layer_fixed`] but tuned for GPT-OSS:
@@ -378,6 +600,111 @@ impl InlineArray {
                 &shared_expert_gate_w.raw,
                 top_k,
                 norm_topk_prob,
+            );
+            Self {
+                raw: out.assume_init(),
+            }
+        }
+    }
+
+    /// Fixed-shape compiled quantized/mixed MoE decode block (shapeless=false).
+    ///
+    /// Supports Affine, MXFP4, NVFP4, MXFP8, and Dense weights, with or
+    /// without a shared expert (`shared_weights: Option<(&LayerWeight, ...)>`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compiled_moe_layer_weight_fixed(
+        x: &Self,
+        router_w: &LayerWeight,
+        moe_gate_w: &LayerWeight,
+        moe_up_w: &LayerWeight,
+        moe_down_w: &LayerWeight,
+        shared: Option<(&LayerWeight, &LayerWeight, &LayerWeight, &LayerWeight)>,
+        top_k: i32,
+        norm_topk_prob: bool,
+    ) -> Self {
+        if let (
+            LayerWeight::Dense(router_d),
+            LayerWeight::Dense(mg_d),
+            LayerWeight::Dense(mu_d),
+            LayerWeight::Dense(md_d),
+            Some((
+                LayerWeight::Dense(sg_d),
+                LayerWeight::Dense(su_d),
+                LayerWeight::Dense(sd_d),
+                LayerWeight::Dense(seg_d),
+            )),
+        ) = (router_w, moe_gate_w, moe_up_w, moe_down_w, shared)
+        {
+            return Self::compiled_moe_layer_fixed(
+                x,
+                router_d,
+                mg_d,
+                mu_d,
+                md_d,
+                sg_d,
+                su_d,
+                sd_d,
+                seg_d,
+                top_k,
+                norm_topk_prob,
+            );
+        }
+
+        let mut out = std::mem::MaybeUninit::<RawBuf>::uninit();
+        let r_raw = router_w.as_raw();
+        let mg_raw = moe_gate_w.as_raw();
+        let mu_raw = moe_up_w.as_raw();
+        let md_raw = moe_down_w.as_raw();
+        let sh_raw = shared.map(|(g, u, d, s)| (g.as_raw(), u.as_raw(), d.as_raw(), s.as_raw()));
+        let (sg_ptr, su_ptr, sd_ptr, sexp_ptr) = match &sh_raw {
+            Some((g, u, d, s)) => (g as *const _, u as *const _, d as *const _, s as *const _),
+            None => (
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+            ),
+        };
+        unsafe {
+            mlx_inline_compiled_moe_layer_qweight_fixed(
+                out.as_mut_ptr(),
+                &x.raw,
+                &r_raw,
+                &mg_raw,
+                &mu_raw,
+                &md_raw,
+                sg_ptr,
+                su_ptr,
+                sd_ptr,
+                sexp_ptr,
+                top_k,
+                norm_topk_prob,
+            );
+            Self {
+                raw: out.assume_init(),
+            }
+        }
+    }
+
+    /// Fixed-shape compiled dense SwiGLU MLP block (`s=1`) supporting dense
+    /// and quantized projections.
+    pub fn compiled_dense_mlp_weight_fixed(
+        mlp_in: &Self,
+        gate_w: &LayerWeight,
+        up_w: &LayerWeight,
+        down_w: &LayerWeight,
+    ) -> Self {
+        let mut out = std::mem::MaybeUninit::<RawBuf>::uninit();
+        let g_raw = gate_w.as_raw();
+        let u_raw = up_w.as_raw();
+        let d_raw = down_w.as_raw();
+        unsafe {
+            mlx_inline_compiled_dense_mlp_qweight_fixed(
+                out.as_mut_ptr(),
+                &mlp_in.raw,
+                &g_raw,
+                &u_raw,
+                &d_raw,
             );
             Self {
                 raw: out.assume_init(),

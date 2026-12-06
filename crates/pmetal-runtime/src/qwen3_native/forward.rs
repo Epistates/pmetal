@@ -6,9 +6,9 @@ use crate::InlineArray;
 
 use super::attention::{TreeVerifyInputs, attn_forward, attn_forward_with_tree_ctx};
 use super::cache::NativeCache;
-use super::mlp_moe::{dense_mlp_forward, gdn_forward, gdn_forward_recording, moe_forward};
+use super::mlp_moe::{dense_mlp_forward, gdn_forward_recording, gdn_forward_tree, moe_forward};
 use super::mrope::MropeTables;
-use super::speculative::GdnReplay;
+use super::speculative::{GdnReplay, GdnTreeReplay, commit_tree_gdn};
 use super::weights::NativeWeights;
 
 fn assert_tree_verify_plain_kv(cache: &NativeCache, op: &str) {
@@ -349,23 +349,39 @@ pub fn forward_step_with_capture(
 /// Only the plain-bf16 KV cache path is wired today. TurboQuant and
 /// affine-quantized KV modes are rejected because their append/compact/
 /// rollback semantics do not yet preserve the tree attention context.
+#[allow(clippy::too_many_arguments)]
 pub fn forward_step_tree_verify(
     weights: &NativeWeights,
     token_ids: &InlineArray,
     cache: &mut NativeCache,
     position_ids: &InlineArray,
     attention_mask: &InlineArray,
+    parents: &[i32],
     tap_layers: &[usize],
     captured: &mut Vec<InlineArray>,
+    mut gdn_tree_replays: Option<&mut Vec<GdnTreeReplay>>,
 ) -> InlineArray {
-    assert!(
-        cache.gdn_caches.is_empty(),
-        "Qwen tree verify does not support hybrid linear-attention (GDN) layers: tree branches would corrupt recurrent GDN state"
-    );
     assert_tree_verify_plain_kv(cache, "Qwen tree verify");
     captured.clear();
+    if let Some(replays) = gdn_tree_replays.as_deref_mut() {
+        replays.clear();
+    }
     let b = token_ids.dim(0);
     let s = token_ids.dim(1);
+    let parents_arr = (!cache.gdn_caches.is_empty()).then(|| {
+        assert_eq!(
+            parents.len(),
+            s as usize,
+            "Qwen tree verify: expected {} parent entries, got {}",
+            s,
+            parents.len()
+        );
+        assert!(
+            gdn_tree_replays.is_some(),
+            "Qwen tree verify: hybrid GDN models require `gdn_tree_replays` to commit accepted state"
+        );
+        InlineArray::from_i32_slice(parents)
+    });
     let dtype = weights.model_dtype;
     // Compile_tree builds `position_ids` as [1, S] for consistency
     // with `token_ids`. Squeeze the batch axis to 1D — MLX's rope
@@ -390,10 +406,16 @@ pub fn forward_step_tree_verify(
     for (layer_idx, lw) in weights.layers.iter().enumerate() {
         let normed = hidden.rms_norm(Some(&lw.input_ln_w), lw.input_ln_eps);
         let r = if lw.is_linear {
-            // Linear-attn layers in Qwen3.5 do not yet support tree
-            // verify; they process the sequence recurrently with no
-            // meaningful "mask" analogue. Fall back to scalar offset.
-            let result = gdn_forward(lw, &normed, b, s, &mut cache.gdn_caches[gdn_slot], dtype);
+            let result = gdn_forward_tree(
+                lw,
+                &normed,
+                &mut cache.gdn_caches[gdn_slot],
+                dtype,
+                parents_arr
+                    .as_ref()
+                    .expect("GDN layer present implies initialized parents_arr"),
+                gdn_tree_replays.as_deref_mut(),
+            );
             gdn_slot += 1;
             result
         } else {
@@ -451,6 +473,31 @@ pub fn forward_step_tree_verify(
 /// Matches DDTree's `compact_dynamic_cache` but operates on the
 /// native `KvLayerCache` buffers directly: we use `take_axis` for the
 /// row gather and `slice_set` to write the compacted rows back.
+/// Compact both KV and GDN target caches after a tree-verify round, keeping
+/// only the accepted branch (`accepted_indices`) and discarding rejected siblings.
+pub fn compact_tree_cache_with_gdn(
+    cache: &mut NativeCache,
+    past_length: i32,
+    tree_length: i32,
+    accepted_indices: &[usize],
+    gdn_tree_replays: Option<&[GdnTreeReplay]>,
+) -> crate::RuntimeResult<()> {
+    if accepted_indices.is_empty() {
+        return Ok(());
+    }
+    if let Some(replays) = gdn_tree_replays {
+        commit_tree_gdn(cache, replays, accepted_indices)?;
+    } else if !cache.gdn_caches.is_empty() {
+        return Err(crate::RuntimeError::Config(
+            "compact_tree_cache_with_gdn: GDN layers require `gdn_tree_replays`".to_string(),
+        ));
+    }
+    compact_tree_cache_kv(cache, past_length, tree_length, accepted_indices);
+    Ok(())
+}
+
+/// Compact the target KV cache after a tree-verify round (pure-attention models;
+/// for hybrid GDN models use [`compact_tree_cache_with_gdn`]).
 pub fn compact_tree_cache(
     cache: &mut NativeCache,
     past_length: i32,
@@ -462,8 +509,17 @@ pub fn compact_tree_cache(
     }
     assert!(
         cache.gdn_caches.is_empty(),
-        "Qwen tree cache compaction does not support hybrid linear-attention (GDN) layers"
+        "compact_tree_cache called on hybrid GDN cache without `gdn_tree_replays`; use `compact_tree_cache_with_gdn`"
     );
+    compact_tree_cache_kv(cache, past_length, tree_length, accepted_indices);
+}
+
+fn compact_tree_cache_kv(
+    cache: &mut NativeCache,
+    past_length: i32,
+    tree_length: i32,
+    accepted_indices: &[usize],
+) {
     assert_tree_verify_plain_kv(cache, "Qwen tree cache compaction");
     let keep_len = accepted_indices.len() as i32;
     let kept_indices: Vec<i32> = accepted_indices

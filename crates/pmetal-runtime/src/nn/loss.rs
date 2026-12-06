@@ -246,6 +246,139 @@ impl CutCrossEntropy {
         Ok(self.mean(&stats, &targets, weight.dim(0)))
     }
 
+    /// Per-token log-probabilities (`[tokens]` f32) and valid-token mask
+    /// (`[tokens]` f32, `0.0` at `ignore_index`) computed without
+    /// materializing the `[tokens, vocab]` logit matrix.
+    ///
+    /// * `hidden` - `[tokens, hidden]`
+    /// * `weight` - the head, `[vocab, hidden]`
+    /// * `targets` - `[tokens]`
+    /// * `bias` - `[vocab]`, when the head has one
+    pub fn per_token_logps(
+        &self,
+        hidden: &Array,
+        weight: &Array,
+        targets: &Array,
+        bias: Option<&Array>,
+    ) -> Result<(Array, Array), Exception> {
+        self.check_shapes(hidden, weight)?;
+        let targets = Self::labels(targets);
+        let stats = self.row_stats(hidden, weight, &targets, bias)?;
+        let (nll, valid) = CrossEntropy::new()
+            .with_ignore_index(self.config.ignore_index)
+            .per_token_from_row_stats(&stats, &targets, weight.dim(0));
+        Ok((nll.negative(), valid))
+    }
+
+    /// Each token's `logsumexp` over the vocabulary (`[tokens]` f32) and the
+    /// temperature-scaled student logits gathered at `indices` (`[tokens, k]`
+    /// f32), computed a vocabulary chunk at a time without materializing
+    /// `[tokens, vocab]`.
+    ///
+    /// Both `lse` and the gathered logits divide by `temperature` after any
+    /// logit scaling and softcap, so temperature softening matches
+    /// `softcap(logit_scale * (h W^T + b)) / temperature`.
+    pub fn chunked_lse_and_gathered_logits(
+        &self,
+        hidden: &Array,
+        weight: &Array,
+        bias: Option<&Array>,
+        indices: &Array,
+        temperature: f32,
+    ) -> Result<(Array, Array), Exception> {
+        self.check_shapes(hidden, weight)?;
+        if indices.ndim() != 2 || indices.dim(0) != hidden.dim(0) {
+            return Err(Exception::custom(format!(
+                "cut cross-entropy sparse gather: hidden {:?} and indices {:?} shape mismatch",
+                hidden.shape(),
+                indices.shape()
+            )));
+        }
+        if !temperature.is_finite() || temperature <= 0.0 {
+            return Err(Exception::custom(format!(
+                "cut cross-entropy sparse gather: temperature must be positive and finite, got {temperature}"
+            )));
+        }
+
+        let transform = Transform {
+            scale: self.config.logit_scale,
+            softcap: self.config.softcap,
+        };
+        let vocab = weight.dim(0);
+        let chunk = self.config.vocab_chunk_size.clamp(1, i32::MAX as usize) as i32;
+        let bounds: Vec<i32> = (1..)
+            .map(|i| i * chunk)
+            .take_while(|&b| b < vocab)
+            .collect();
+        let split = |a: &Array| -> Vec<Array> {
+            if bounds.is_empty() {
+                vec![a.clone()]
+            } else {
+                a.split(&bounds, 0)
+            }
+        };
+        let weights = split(weight);
+        let biases = bias.map(split);
+
+        let n = hidden.dim(0);
+        let k = indices.dim(1);
+        let indices_i32 = Self::labels(indices);
+        let f32_ = Dtype::Float32.as_i32();
+        let inv_temp = if (temperature - 1.0).abs() > 1e-8 {
+            Some(1.0 / temperature)
+        } else {
+            None
+        };
+
+        let mut lse = Array::from_f32(f32::NEG_INFINITY).broadcast_to(&[n]);
+        let mut gathered = ops::zeros(&[n, k], Dtype::Float32);
+        let mut h = hidden.clone();
+        let mut start = 0;
+
+        for (i, w) in weights.into_iter().enumerate() {
+            let len = w.dim(0);
+            let local = indices_i32.subtract(&Array::from_i32(start));
+            let inside = local
+                .greater_equal(&Array::from_i32(0))
+                .logical_and(&local.less(&Array::from_i32(len)))
+                .as_dtype(f32_);
+            let local_clamped = local
+                .maximum(&Array::from_i32(0))
+                .minimum(&Array::from_i32(len - 1));
+            start += len;
+
+            let mut inputs = vec![h, w, lse, gathered];
+            if let Some(biases) = &biases {
+                inputs.push(biases[i].clone());
+            }
+            let out = checkpoint_apply(&inputs, move |a| {
+                let mut z = a[0].matmul(&a[1].t());
+                if let Some(b) = a.get(4) {
+                    z = z.add(&b.as_dtype(z.dtype().as_i32()));
+                }
+                let mut z = transform.apply(z);
+                if let Some(inv_t) = inv_temp {
+                    z = z.multiply(&Array::from_f32(inv_t));
+                }
+                let picked = z.take_along_axis(&local_clamped, -1);
+                let lse = a[2].logaddexp(&z.logsumexp(-1, false));
+                let h = a[0].add(
+                    &lse.expand_dims(-1)
+                        .multiply(&Array::from_f32(0.0))
+                        .as_dtype(a[0].dtype().as_i32()),
+                );
+                vec![lse, a[3].add(&picked.multiply(&inside)), h]
+            });
+            crate::check_unobserved_error().map_err(|e| {
+                Exception::custom(format!("cut cross-entropy sparse chunk {i}: {e}"))
+            })?;
+            [lse, gathered, h] = out.try_into().map_err(|_| {
+                Exception::custom("cut cross-entropy sparse: a chunk returned the wrong outputs")
+            })?;
+        }
+        Ok((lse, gathered))
+    }
+
     /// [`forward`](Self::forward) by the chunked fallback, whatever the
     /// device: for comparing the two.
     pub fn forward_chunked(
@@ -1231,6 +1364,120 @@ mod tests {
             )
         });
         let problems = compare("second derivative", &got, &want, 1e-4);
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    #[test]
+    fn per_token_logps_matches_full_logits_values_and_gradients() {
+        let case = ragged_case(Dtype::Float32);
+        let config = CutCrossEntropyConfig::new()
+            .with_vocab_chunk_size(64)
+            .with_logit_scale(0.8);
+        let cce = CutCrossEntropy::new(config.clone());
+
+        let (got_logps, got_valid) = cce
+            .per_token_logps(&case.hidden, &case.weight, &case.targets, Some(&case.bias))
+            .unwrap();
+        let (want_nll, want_valid) = dense_loss(&config).per_token(
+            &full_logits(&config, &case.hidden, &case.weight, Some(&case.bias)),
+            &case.targets,
+        );
+        let want_logps = want_nll.negative();
+        assert!(
+            max_abs(&got_logps.subtract(&want_logps)) < 1e-4,
+            "per_token_logps value mismatch"
+        );
+        assert!(
+            max_abs(&got_valid.subtract(&want_valid)) == 0.0,
+            "per_token_logps valid mask mismatch"
+        );
+
+        let weights = random::normal(&[case.targets.dim(0)], Dtype::Float32);
+        let got = with_grads(
+            |h, w, b| {
+                let (lp, _) = cce.per_token_logps(h, w, &case.targets, b).unwrap();
+                lp.multiply(&weights).sum_all()
+            },
+            &case.hidden,
+            &case.weight,
+            Some(&case.bias),
+        );
+        let want = with_grads(
+            |h, w, b| {
+                let (nll, _) =
+                    dense_loss(&config).per_token(&full_logits(&config, h, w, b), &case.targets);
+                nll.negative().multiply(&weights).sum_all()
+            },
+            &case.hidden,
+            &case.weight,
+            Some(&case.bias),
+        );
+        let problems = compare("per_token_logps", &got, &want, 2e-4);
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    #[test]
+    fn chunked_lse_and_gathered_logits_matches_full_logits_and_gradients() {
+        let case = ragged_case(Dtype::Float32);
+        let vocab = case.weight.dim(0);
+        let n = case.hidden.dim(0);
+        let k = 5;
+        let idx_vals: Vec<i32> = (0..(n * k)).map(|i| (i * 17 + 3) % vocab).collect();
+        let indices = Array::from_slice(&idx_vals, &[n, k]);
+        let weights = random::normal(&[n, k], Dtype::Float32);
+        let temperature = 2.0_f32;
+        let config = CutCrossEntropyConfig::new()
+            .with_vocab_chunk_size(32)
+            .with_logit_scale(0.8)
+            .with_softcap(30.0);
+        let cce = CutCrossEntropy::new(config.clone());
+
+        let (got_lse, got_gathered) = cce
+            .chunked_lse_and_gathered_logits(
+                &case.hidden,
+                &case.weight,
+                Some(&case.bias),
+                &indices,
+                temperature,
+            )
+            .unwrap();
+        let ref_z = full_logits(&config, &case.hidden, &case.weight, Some(&case.bias))
+            .multiply(&Array::from_f32(1.0 / temperature));
+        let want_lse = ref_z.logsumexp(-1, false);
+        let want_gathered = ref_z.take_along_axis(&indices, -1);
+        assert!(
+            max_abs(&got_lse.subtract(&want_lse)) < 1e-4,
+            "lse value mismatch"
+        );
+        assert!(
+            max_abs(&got_gathered.subtract(&want_gathered)) < 1e-4,
+            "gathered logits value mismatch"
+        );
+
+        let got = with_grads(
+            |h, w, b| {
+                let (lse, gathered) = cce
+                    .chunked_lse_and_gathered_logits(h, w, b, &indices, temperature)
+                    .unwrap();
+                let log_q = gathered.subtract(&lse.expand_dims(-1));
+                log_q.multiply(&weights).sum_all()
+            },
+            &case.hidden,
+            &case.weight,
+            Some(&case.bias),
+        );
+        let want = with_grads(
+            |h, w, b| {
+                let z = full_logits(&config, h, w, b).multiply(&Array::from_f32(1.0 / temperature));
+                let lse = z.logsumexp(-1, true);
+                let gathered = z.take_along_axis(&indices, -1);
+                gathered.subtract(&lse).multiply(&weights).sum_all()
+            },
+            &case.hidden,
+            &case.weight,
+            Some(&case.bias),
+        );
+        let problems = compare("chunked_lse_and_gathered_logits", &got, &want, 2e-4);
         assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 }

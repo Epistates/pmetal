@@ -164,6 +164,49 @@ pub fn fused_sdpa(
     config: &FusedAttentionConfig,
     custom_mask: Option<&Array>,
 ) -> Result<Array, Exception> {
+    if custom_mask.is_none()
+        && let Some(cap) = config.logit_softcapping
+    {
+        let q_len = queries.dim(2);
+        if q_len == 1
+            && let Some(window) = match config.mask_type {
+                AttentionMaskType::None | AttentionMaskType::Causal => Some(None),
+                AttentionMaskType::SlidingWindow(w) if w > 0 => Some(Some(w)),
+                _ => None,
+            }
+            && crate::softcap_sdpa_kernel::can_use(queries, keys, values, cap)
+        {
+            return crate::softcap_sdpa_kernel::sdpa_softcap_decode(
+                queries,
+                keys,
+                values,
+                config.scale,
+                cap,
+                window,
+            );
+        }
+        if q_len > 1
+            && let Some((causal, window)) = match config.mask_type {
+                AttentionMaskType::None => Some((false, None)),
+                AttentionMaskType::Causal => Some((true, None)),
+                AttentionMaskType::SlidingWindow(w) if w > 0 => Some((true, Some(w))),
+                _ => None,
+            }
+            && crate::softcap_sdpa_kernel::can_use_prefill(
+                queries, keys, values, cap, causal, window,
+            )
+        {
+            return crate::softcap_sdpa_kernel::sdpa_softcap_prefill(
+                queries,
+                keys,
+                values,
+                config.scale,
+                cap,
+                causal,
+                window,
+            );
+        }
+    }
     if let (None, AttentionMaskType::SlidingWindow(window)) = (custom_mask, config.mask_type)
         && window > 0
         && queries.dim(2) == keys.dim(2)

@@ -532,6 +532,18 @@ static inline void push_qproj(std::vector<array>& ins, const mlx_inline_qweight*
     ins.push_back(w->tensor_scale != nullptr ? as_arr(w->tensor_scale) : qproj_dummy());
 }
 
+// Append either an active projection's slots or four scalar placeholders when null.
+static inline void push_qproj_opt(std::vector<array>& ins, const mlx_inline_qweight* w) {
+    if (w == nullptr) {
+        ins.push_back(qproj_dummy());
+        ins.push_back(qproj_dummy());
+        ins.push_back(qproj_dummy());
+        ins.push_back(qproj_dummy());
+        return;
+    }
+    push_qproj(ins, w);
+}
+
 // How many input slots one projection occupies.
 static constexpr std::size_t QPROJ_SLOTS = 4;
 
@@ -564,6 +576,43 @@ static inline array qproj_matmul(
     auto dtype = y.dtype();
     return mlx::core::astype(
         mlx::core::multiply(mlx::core::astype(y, mlx::core::float32), tensor_scale),
+        dtype);
+}
+
+// Stacked-expert gather-matmul (`[E, ...]`), dense or packed. Mirrors
+// `native_weight::LayerWeight::gather_mm_from`.
+static inline array qproj_gather_mm(
+    const array& x,
+    const array& weight,
+    const array& scales,
+    const array& biases,
+    const array& tensor_scale,
+    const array& rhs_indices,
+    const QProjSig& sig
+) {
+    if (sig.quantized == 0) {
+        return mlx::core::gather_mm(x, weight, std::nullopt, rhs_indices, false);
+    }
+    auto y = mlx::core::gather_qmm(
+        x, weight, scales,
+        sig.has_biases ? std::optional<array>(biases) : std::nullopt,
+        std::nullopt,
+        std::optional<array>(rhs_indices),
+        /* transpose */ true, sig.group_size, sig.bits,
+        quant_mode_from_int(sig.mode),
+        /* global_scale */ std::nullopt,
+        /* sorted_indices */ false);
+    if (!sig.has_tensor_scale) {
+        return y;
+    }
+    auto dtype = y.dtype();
+    array s = tensor_scale.ndim() > 0
+        ? mlx::core::expand_dims(
+            mlx::core::expand_dims(mlx::core::take(tensor_scale, rhs_indices, 0), -1),
+            -1)
+        : tensor_scale;
+    return mlx::core::astype(
+        mlx::core::multiply(mlx::core::astype(y, mlx::core::float32), s),
         dtype);
 }
 

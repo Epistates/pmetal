@@ -54,6 +54,57 @@ const SOURCE: &str = r#"
     }
 "#;
 
+const GEMV_SOURCE: &str = r#"
+    uint tid = thread_position_in_threadgroup.x;
+    uint row = thread_position_in_grid.y;
+    uint batch_row = thread_position_in_grid.z;
+    uint rows = uint(packed_shape[0]);
+    uint words_per_row = uint(packed_shape[1]);
+    uint m_rows = uint(x_shape[0]);
+    if (tid >= 32u || row >= rows || batch_row >= m_rows) {
+        return;
+    }
+
+    uint inp = words_per_row * 8u;
+    uint groups_per_row = uint(absmax_shape[1]);
+    uint x_base = batch_row * inp;
+    uint w_base = row * words_per_row;
+    uint s_base = row * groups_per_row;
+
+    float acc = 0.0f;
+    if ((GROUP_SIZE & 7) == 0) {
+        for (uint word_col = tid; word_col < words_per_row; word_col += 32u) {
+            uint32_t word = packed[w_base + word_col];
+            uint base_col = word_col * 8u;
+            float scale = static_cast<float>(absmax[s_base + (base_col / uint(GROUP_SIZE))]);
+            #pragma unroll
+            for (uint j = 0; j < 8u; ++j) {
+                uint code = (word >> (4u * j)) & 0xFu;
+                float w_val = static_cast<float>(table[code]) * scale;
+                float x_val = static_cast<float>(x[x_base + base_col + j]);
+                acc = fma(w_val, x_val, acc);
+            }
+        }
+    } else {
+        for (uint word_col = tid; word_col < words_per_row; word_col += 32u) {
+            uint32_t word = packed[w_base + word_col];
+            uint base_col = word_col * 8u;
+            #pragma unroll
+            for (uint j = 0; j < 8u; ++j) {
+                uint code = (word >> (4u * j)) & 0xFu;
+                float scale = static_cast<float>(absmax[s_base + ((base_col + j) / uint(GROUP_SIZE))]);
+                float w_val = static_cast<float>(table[code]) * scale;
+                float x_val = static_cast<float>(x[x_base + base_col + j]);
+                acc = fma(w_val, x_val, acc);
+            }
+        }
+    }
+    acc = simd_sum(acc);
+    if (thread_index_in_simdgroup == 0) {
+        out[batch_row * rows + row] = static_cast<T>(acc);
+    }
+"#;
+
 fn kernel() -> &'static MetalKernel {
     static KERNEL: OnceLock<MetalKernel> = OnceLock::new();
     KERNEL.get_or_init(|| {
@@ -65,6 +116,20 @@ fn kernel() -> &'static MetalKernel {
             HEADER,
         )
         .expect("the fused codebook dequant kernel's source has no NUL byte")
+    })
+}
+
+fn gemv_kernel() -> &'static MetalKernel {
+    static KERNEL: OnceLock<MetalKernel> = OnceLock::new();
+    KERNEL.get_or_init(|| {
+        MetalKernel::new(
+            "pmetal_codebook_gemv_4bit",
+            &["x", "packed", "absmax", "table"],
+            &["out"],
+            GEMV_SOURCE,
+            HEADER,
+        )
+        .expect("the fused codebook GEMV kernel's source has no NUL byte")
     })
 }
 
@@ -141,6 +206,78 @@ pub(crate) fn dequantize_4bit(
     Ok(outputs.pop().expect("one output"))
 }
 
+/// Returns `true` when the fused register-dequant GEMV kernel can compute
+/// `x @ dequant(packed, absmax, table)^T` directly without materializing
+/// `[out, in]` in DRAM (decode / tiny-batch M <= 8).
+pub(crate) fn can_use_gemv(
+    x: &InlineArray,
+    packed: &InlineArray,
+    absmax: &InlineArray,
+    table: &InlineArray,
+    group_size: i32,
+    dtype: Dtype,
+) -> bool {
+    if x.is_tracer() || x.dtype() != dtype || x.ndim() < 1 {
+        return false;
+    }
+    if !can_use(packed, absmax, table, group_size, dtype) {
+        return false;
+    }
+    let inp = packed.dim(1) * 8;
+    if x.dim(x.ndim() - 1) != inp {
+        return false;
+    }
+    let total = x.size();
+    if total == 0 || (inp as usize) == 0 {
+        return false;
+    }
+    let m = total / (inp as usize);
+    (1..=8).contains(&m)
+}
+
+/// Fused 4-bit codebook register-dequantizing GEMV: computes `x @ W^T` in one
+/// Metal dispatch for tiny batches (`M <= 8`), unpacking 4-bit weights in
+/// registers without allocating `[out, in]` in DRAM.
+pub(crate) fn gemv_4bit(
+    x: &InlineArray,
+    packed: &InlineArray,
+    absmax: &InlineArray,
+    table: &InlineArray,
+    group_size: i32,
+    dtype: Dtype,
+) -> RuntimeResult<InlineArray> {
+    let rows = packed.dim(0);
+    let inp = packed.dim(1) * 8;
+    let lead_shape = &x.shape()[..x.ndim() as usize - 1];
+    let m = (x.size() / inp as usize) as i32;
+    let x_2d = if x.ndim() == 2 {
+        x.clone()
+    } else {
+        x.reshape(&[m, inp])
+    };
+    let flat_out_shape = [m, rows];
+    let grid_y = ((rows + 3) / 4) * 4;
+
+    let mut outputs = gemv_kernel().call(
+        &[&x_2d, packed, absmax, table],
+        &[(&flat_out_shape[..], dtype)],
+        [32, grid_y, m],
+        [32, 4, 1],
+        &[
+            ("T", TemplateArg::Dtype(dtype)),
+            ("GROUP_SIZE", TemplateArg::Int(group_size)),
+        ],
+    )?;
+    let flat = outputs.pop().expect("one output");
+    if x.ndim() == 2 {
+        Ok(flat)
+    } else {
+        let mut out_shape = lead_shape.to_vec();
+        out_shape.push(rows);
+        Ok(flat.reshape(&out_shape))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,13 +335,7 @@ mod tests {
             for &group_size in &[32_i32, 64, 128] {
                 let w = Array::from_f32_slice(&weights_f32, &[out_rows, inp_cols])
                     .as_dtype(dtype.as_i32());
-                let mut linear = Linear {
-                    weight: crate::compat::Param::new(w),
-                    bias: crate::compat::Param::new(None),
-                    adapter: None,
-                    quant: None,
-                    qat: None,
-                };
+                let mut linear = Linear::from_weight(w, None);
                 linear
                     .quantize_codebook(&NF4_CODEBOOK, group_size, false)
                     .expect("quantize_codebook");
@@ -253,13 +384,7 @@ mod tests {
             .collect();
         let w = Array::from_f32_slice(&weights_f32, &[out_rows, inp_cols])
             .as_dtype(Dtype::Bfloat16.as_i32());
-        let mut linear = Linear {
-            weight: crate::compat::Param::new(w),
-            bias: crate::compat::Param::new(None),
-            adapter: None,
-            quant: None,
-            qat: None,
-        };
+        let mut linear = Linear::from_weight(w, None);
         linear
             .quantize_codebook(&custom_lut, 64, true)
             .expect("double quant codebook");
@@ -297,13 +422,7 @@ mod tests {
         let w = Array::from_f32_slice(&weights_f32, &[out_rows, inp_cols])
             .as_dtype(Dtype::Float32.as_i32());
 
-        let mut qlora = Linear {
-            weight: crate::compat::Param::new(w),
-            bias: crate::compat::Param::new(None),
-            adapter: None,
-            quant: None,
-            qat: None,
-        };
+        let mut qlora = Linear::from_weight(w, None);
         qlora
             .quantize_codebook(&NF4_CODEBOOK, 64, false)
             .expect("quantize nf4");
@@ -316,6 +435,7 @@ mod tests {
             adapter: qlora.adapter.clone(),
             quant: None,
             qat: None,
+            tp: None,
         };
 
         let x = Array::from_f32_slice(
@@ -372,5 +492,96 @@ mod tests {
         // Ensure ModuleParameters sees only trainable LoRA params (base stays frozen).
         assert_eq!(qlora.flatten_trainable_params().len(), 2);
         assert!(qlora.trainable_parameters().contains_key("lora_a"));
+    }
+
+    #[test]
+    fn fused_codebook_gemv_matches_dequant_matmul_across_batches_dtypes_and_double_quant() {
+        let out_rows = 41_i32;
+        let inp_cols = 512_i32;
+        let weights_f32: Vec<f32> = (0..(out_rows * inp_cols) as usize)
+            .map(|i| ((i as f32 * 0.113).sin()) * 0.7)
+            .collect();
+
+        for &(dtype, tol) in &[
+            (Dtype::Float32, 1e-4f32),
+            (Dtype::Float16, 2e-2f32),
+            (Dtype::Bfloat16, 4e-2f32),
+        ] {
+            for &group_size in &[32_i32, 64, 128] {
+                let w = Array::from_f32_slice(&weights_f32, &[out_rows, inp_cols])
+                    .as_dtype(dtype.as_i32());
+                let mut linear = Linear::from_weight(w, None);
+                linear
+                    .quantize_codebook(&NF4_CODEBOOK, group_size, group_size == 64)
+                    .expect("quantize nf4");
+
+                let dense_w = linear.dense_weight();
+                for &m in &[1_i32, 2, 4, 8] {
+                    let x_data: Vec<f32> = (0..(m * inp_cols) as usize)
+                        .map(|i| ((i as f32 * 0.17).cos()) * 0.5)
+                        .collect();
+                    let x =
+                        Array::from_f32_slice(&x_data, &[1, m, inp_cols]).as_dtype(dtype.as_i32());
+                    let got = linear.forward(&x).expect("gemv forward");
+                    let expected = x.matmul(&dense_w.transpose_axes(&[1, 0]));
+                    got.eval();
+                    expected.eval();
+                    let diff = max_abs_diff(&got, &expected);
+                    assert!(
+                        diff <= tol,
+                        "dtype={dtype:?} group_size={group_size} m={m}: max_abs_diff={diff} > {tol}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fused_codebook_gemv_works_with_lora_and_bias_and_autograd() {
+        let out_rows = 33_i32;
+        let inp_cols = 128_i32;
+        let weights_f32: Vec<f32> = (0..(out_rows * inp_cols) as usize)
+            .map(|i| ((i as f32 * 0.09).sin()) * 0.6)
+            .collect();
+        let w = Array::from_f32_slice(&weights_f32, &[out_rows, inp_cols])
+            .as_dtype(Dtype::Float32.as_i32());
+        let bias = Array::from_f32_slice(
+            &(0..out_rows)
+                .map(|i| (i as f32 - 16.0) * 0.01)
+                .collect::<Vec<_>>(),
+            &[out_rows],
+        );
+
+        let mut qlora = Linear::from_weight(w, Some(bias.clone()));
+        qlora
+            .quantize_codebook(&NF4_CODEBOOK, 64, false)
+            .expect("quantize nf4");
+        qlora.attach_lora(4, 8.0, false).expect("attach lora");
+        if let Some(ad) = qlora.adapter.as_deref_mut() {
+            ad.b = Array::ones_f32(&[out_rows, 4]).multiply(&Array::from_f32(0.05));
+        }
+
+        let dense_twin = Linear {
+            weight: crate::compat::Param::new(qlora.dense_weight()),
+            bias: crate::compat::Param::new(Some(bias)),
+            adapter: qlora.adapter.clone(),
+            quant: None,
+            qat: None,
+            tp: None,
+        };
+
+        let x = Array::from_f32_slice(
+            &(0..(2 * 3 * inp_cols) as usize)
+                .map(|i| ((i as f32 * 0.13).cos()) * 0.4)
+                .collect::<Vec<_>>(),
+            &[2, 3, inp_cols],
+        );
+
+        let y_q = qlora.forward(&x).expect("qlora forward");
+        let y_d = dense_twin.forward(&x).expect("dense forward");
+        y_q.eval();
+        y_d.eval();
+        let diff = max_abs_diff(&y_q, &y_d);
+        assert!(diff <= 1e-4, "lora+bias gemv max_abs_diff={diff}");
     }
 }

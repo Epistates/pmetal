@@ -9,10 +9,11 @@
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::compat::{
     Array, Dtype, Exception, LinearQuant, ModuleParamMut, ModuleParamRef, ModuleParameters,
-    NestedValue, ops, random,
+    NestedValue, QatState, QuantScheme, ops, random,
 };
 use crate::impl_module_params;
 use crate::native_weight::LayerWeight;
@@ -141,6 +142,8 @@ pub struct Linear {
     /// to, a quarter of the bytes at 4 bits. An adapter on it is QLoRA on the
     /// experts.
     pub quant: Option<Box<LinearQuant>>,
+    /// Optional Quantization-Aware Training (QAT) fake-quantization hook.
+    pub qat: Option<QatState>,
 }
 
 impl Linear {
@@ -150,6 +153,7 @@ impl Linear {
             weight: ops::zeros(&[out_features, in_features], Dtype::Float32),
             adapter: None,
             quant: None,
+            qat: None,
         }
     }
 
@@ -159,6 +163,7 @@ impl Linear {
             weight,
             adapter: None,
             quant: None,
+            qat: None,
         }
     }
 
@@ -239,6 +244,29 @@ impl Linear {
         if let Some(adapter) = self.adapter.as_mut() {
             adapter.enabled = enabled;
         }
+    }
+
+    /// Attach a Quantization-Aware Training (QAT) fake-quantization scheme to
+    /// this stacked projection.
+    pub fn attach_qat(&mut self, scheme: Arc<dyn QuantScheme>, enabled: bool) {
+        self.qat = Some(QatState::new(scheme, enabled));
+    }
+
+    /// Toggle an attached QAT scheme on or off without detaching it.
+    pub fn set_qat_enabled(&mut self, enabled: bool) {
+        if let Some(qat) = self.qat.as_mut() {
+            qat.enabled = enabled;
+        }
+    }
+
+    /// Detach any QAT state from this projection.
+    pub fn detach_qat(&mut self) -> Option<QatState> {
+        self.qat.take()
+    }
+
+    /// Whether QAT fake-quantization is currently active on this projection.
+    pub fn is_qat_active(&self) -> bool {
+        self.qat.as_ref().is_some_and(|q| q.enabled)
     }
 
     /// Fold the adapter into the weight, keeping it attached (reversible with

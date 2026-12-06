@@ -6,7 +6,7 @@ use crate::InlineArray;
 
 use super::cache::{KvLayerCache, QuantizedTuple};
 use super::mrope::MropeTables;
-use super::weights::{LayerWeight, LayerWeights};
+use super::weights::LayerWeights;
 
 // ============================================================================
 // Mixed-bit quantization helpers
@@ -182,37 +182,34 @@ pub(super) fn attn_forward_with_tree_ctx(
         && cache.quant_config.is_none()
         && let Some(rope_kernel) = rope_kernel
     {
-        if let (
-            Some(LayerWeight::Dense(q_w)),
-            Some(LayerWeight::Dense(k_w)),
-            Some(LayerWeight::Dense(v_w)),
-            Some(LayerWeight::Dense(o_w)),
-        ) = (&lw.attn_q_w, &lw.attn_k_w, &lw.attn_v_w, &lw.attn_o_w)
+        if let (Some(q_w), Some(k_w), Some(v_w), Some(o_w)) =
+            (&lw.attn_q_w, &lw.attn_k_w, &lw.attn_v_w, &lw.attn_o_w)
         {
             let cache_keys = cache.keys.take().unwrap();
             let cache_vals = cache.values.take().unwrap();
-            let (output, new_cache_keys, new_cache_vals) = InlineArray::compiled_attn_layer_fixed(
-                normed,
-                q_w,
-                k_w,
-                v_w,
-                o_w,
-                lw.attn_q_norm_w.as_ref().unwrap(),
-                lw.attn_k_norm_w.as_ref().unwrap(),
-                &cache_keys,
-                &cache_vals,
-                prev,
-                rope_offset,
-                n_heads,
-                n_kv_heads,
-                head_dim,
-                scale,
-                lw.attn_rope_dims,
-                rope_kernel,
-                lw.attn_q_norm_eps,
-                lw.attn_k_norm_eps,
-                lw.attn_gated,
-            );
+            let (output, new_cache_keys, new_cache_vals) =
+                InlineArray::compiled_attn_layer_weight_fixed(
+                    normed,
+                    q_w,
+                    k_w,
+                    v_w,
+                    o_w,
+                    lw.attn_q_norm_w.as_ref().unwrap(),
+                    lw.attn_k_norm_w.as_ref().unwrap(),
+                    &cache_keys,
+                    &cache_vals,
+                    prev,
+                    rope_offset,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    scale,
+                    lw.attn_rope_dims,
+                    rope_kernel,
+                    lw.attn_q_norm_eps,
+                    lw.attn_k_norm_eps,
+                    lw.attn_gated,
+                );
             cache.keys = Some(new_cache_keys);
             cache.values = Some(new_cache_vals);
             cache.offset = next;

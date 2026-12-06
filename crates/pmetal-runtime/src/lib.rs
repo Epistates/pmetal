@@ -58,7 +58,12 @@ pub mod logits_processor;
 
 mod adamw_kernel;
 mod codebook_kernel;
+pub mod gdn_chunk_kernel;
+pub(crate) mod gdn_tree_kernel;
+pub mod hadamard;
 pub mod optimizer;
+pub mod qsa_kernel;
+pub(crate) mod softcap_sdpa_kernel;
 pub use optimizer::{AdamW, ParamClass, ParamSet};
 
 pub mod memory;

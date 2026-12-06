@@ -89,6 +89,76 @@ void mlx_inline_compiled_attn_layer_fixed(
     float k_norm_eps,
     bool gated);
 
+// Quantized/mixed projection variants of the GDN and attention decode blocks.
+// Accept `mlx_inline_qweight` so 4-bit/8-bit Affine, MXFP4, NVFP4, MXFP8, and
+// mixed Dense+Quantized layers hit the compiled fixed-shape decode tape on s=1.
+void mlx_inline_compiled_gdn_layer_qweight_fixed(
+    mlx_inline_array* dst_out,
+    mlx_inline_array* dst_conv_state,
+    mlx_inline_array* dst_ssm_state,
+    const mlx_inline_array* normed,
+    const mlx_inline_qweight* qkv_w, const mlx_inline_qweight* z_w,
+    const mlx_inline_qweight* b_w,   const mlx_inline_qweight* a_w,
+    const mlx_inline_array* conv_w,
+    const mlx_inline_array* q_nw, const mlx_inline_array* k_nw,
+    const mlx_inline_array* a_log, const mlx_inline_array* dt_bias,
+    const mlx_inline_array* norm_w, const mlx_inline_qweight* out_w,
+    const mlx_inline_array* conv_state_in, const mlx_inline_array* ssm_state_in,
+    int nv, int nk, int dk, int dv, int cd, int ck, int kd, float norm_eps,
+    float qk_eps, bool sigmoid_gate);
+
+void mlx_inline_compiled_attn_layer_qweight_fixed(
+    mlx_inline_array* dst_out,
+    mlx_inline_array* dst_cache_keys,
+    mlx_inline_array* dst_cache_vals,
+    const mlx_inline_array* normed,
+    const mlx_inline_qweight* q_w,
+    const mlx_inline_qweight* k_w,
+    const mlx_inline_qweight* v_w,
+    const mlx_inline_qweight* o_w,
+    const mlx_inline_array* q_nw,
+    const mlx_inline_array* k_nw,
+    const mlx_inline_array* cache_keys_in,
+    const mlx_inline_array* cache_vals_in,
+    int kv_offset,
+    int rope_offset,
+    int n_heads,
+    int n_kv,
+    int head_dim,
+    float scale,
+    int rope_dims,
+    float rope_base,
+    float rope_scale,
+    const mlx_inline_array* rope_freqs,    // null: rotate from (base, scale)
+    const mlx_inline_array* rope_gain,     // null: attention factor 1
+    float q_norm_eps,
+    float k_norm_eps,
+    bool gated);
+
+// Quantized/mixed compiled SwiGLU MoE decode layer (shared expert optional:
+// pass all four shared_* pointers as non-null or all as null).
+void mlx_inline_compiled_moe_layer_qweight_fixed(
+    mlx_inline_array* dst_out,
+    const mlx_inline_array* x,
+    const mlx_inline_qweight* router_w,
+    const mlx_inline_qweight* moe_gate_w,
+    const mlx_inline_qweight* moe_up_w,
+    const mlx_inline_qweight* moe_down_w,
+    const mlx_inline_qweight* shared_gate_w,
+    const mlx_inline_qweight* shared_up_w,
+    const mlx_inline_qweight* shared_down_w,
+    const mlx_inline_qweight* shared_expert_gate_w,
+    int top_k,
+    bool norm_topk_prob);
+
+// Quantized/mixed compiled dense SwiGLU MLP block for s=1 decode.
+void mlx_inline_compiled_dense_mlp_qweight_fixed(
+    mlx_inline_array* dst_out,
+    const mlx_inline_array* mlp_in,
+    const mlx_inline_qweight* gate_w,
+    const mlx_inline_qweight* up_w,
+    const mlx_inline_qweight* down_w);
+
 // Fixed-shape compiled Gemma 4 decoder layer halves. Each side is a
 // `make_compiled_fixed` lambda keyed by the layer's per-shape signature
 // (batch, seq_len, cache_len, n_heads, n_kv, head_dim, k_eq_v, sliding).

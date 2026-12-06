@@ -267,6 +267,65 @@ bridge_extern! {
         gated: bool,
     );
 
+    pub(super) fn mlx_inline_compiled_gdn_layer_qweight_fixed(
+        dst_out: *mut RawBuf,
+        dst_conv: *mut RawBuf,
+        dst_ssm: *mut RawBuf,
+        normed: *const RawBuf,
+        qkv_w: *const QWeightRaw<'_>,
+        z_w: *const QWeightRaw<'_>,
+        b_w: *const QWeightRaw<'_>,
+        a_w: *const QWeightRaw<'_>,
+        conv_w: *const RawBuf,
+        q_nw: *const RawBuf,
+        k_nw: *const RawBuf,
+        a_log: *const RawBuf,
+        dt_bias: *const RawBuf,
+        norm_w: *const RawBuf,
+        out_w: *const QWeightRaw<'_>,
+        conv_state: *const RawBuf,
+        ssm_state: *const RawBuf,
+        nv: i32,
+        nk: i32,
+        dk: i32,
+        dv: i32,
+        cd: i32,
+        ck: i32,
+        kd: i32,
+        norm_eps: f32,
+        qk_eps: f32,
+        sigmoid_gate: bool,
+    );
+
+    pub(super) fn mlx_inline_compiled_attn_layer_qweight_fixed(
+        dst_out: *mut RawBuf,
+        dst_cache_keys: *mut RawBuf,
+        dst_cache_vals: *mut RawBuf,
+        normed: *const RawBuf,
+        q_w: *const QWeightRaw<'_>,
+        k_w: *const QWeightRaw<'_>,
+        v_w: *const QWeightRaw<'_>,
+        o_w: *const QWeightRaw<'_>,
+        q_nw: *const RawBuf,
+        k_nw: *const RawBuf,
+        cache_keys_in: *const RawBuf,
+        cache_vals_in: *const RawBuf,
+        kv_offset: i32,
+        rope_offset: i32,
+        n_heads: i32,
+        n_kv: i32,
+        head_dim: i32,
+        scale: f32,
+        rope_dims: i32,
+        rope_base: f32,
+        rope_scale: f32,
+        rope_freqs: *const RawBuf,
+        rope_gain: *const RawBuf,
+        q_norm_eps: f32,
+        k_norm_eps: f32,
+        gated: bool,
+    );
+
     pub(super) fn mlx_inline_compiled_moe_layer_fixed(
         dst_out: *mut RawBuf,
         x: *const RawBuf,
@@ -280,6 +339,29 @@ bridge_extern! {
         shared_expert_gate_w: *const RawBuf,
         top_k: i32,
         norm_topk_prob: bool,
+    );
+
+    pub(super) fn mlx_inline_compiled_moe_layer_qweight_fixed(
+        dst_out: *mut RawBuf,
+        x: *const RawBuf,
+        router_w: *const QWeightRaw<'_>,
+        moe_gate_w: *const QWeightRaw<'_>,
+        moe_up_w: *const QWeightRaw<'_>,
+        moe_down_w: *const QWeightRaw<'_>,
+        shared_gate_w: *const QWeightRaw<'_>,
+        shared_up_w: *const QWeightRaw<'_>,
+        shared_down_w: *const QWeightRaw<'_>,
+        shared_expert_gate_w: *const QWeightRaw<'_>,
+        top_k: i32,
+        norm_topk_prob: bool,
+    );
+
+    pub(super) fn mlx_inline_compiled_dense_mlp_qweight_fixed(
+        dst_out: *mut RawBuf,
+        mlp_in: *const RawBuf,
+        gate_w: *const QWeightRaw<'_>,
+        up_w: *const QWeightRaw<'_>,
+        down_w: *const QWeightRaw<'_>,
     );
 
     pub(super) fn mlx_inline_compiled_gptoss_attn_layer_fixed(

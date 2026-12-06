@@ -129,6 +129,27 @@ fn codebook_pack(
     Ok((packed, absmax.reshape(&[out, groups])))
 }
 
+/// Prepare `(absmax, table)` in `dtype` for codebook dequantization or fused GEMV.
+fn unpack_codebook_tables(
+    scales: &Array,
+    codebook: &Codebook,
+    out: i32,
+    inp: i32,
+    group_size: i32,
+    dtype: super::Dtype,
+) -> (Array, Array) {
+    let groups = inp / group_size;
+    let absmax = match &codebook.absmax_packing {
+        Some((abs_scales, abs_biases)) => scales
+            .dequantize(abs_scales, abs_biases, ABSMAX_GROUP, 8)
+            .reshape(&[out, groups]),
+        None => scales.clone(),
+    }
+    .as_dtype(dtype.as_i32());
+    let table = codebook.values.as_dtype(dtype.as_i32());
+    (absmax, table)
+}
+
 /// Unpack a codebook weight to dense `[out, in]` in `dtype`.
 fn codebook_dense(
     packed: &Array,
@@ -142,14 +163,7 @@ fn codebook_dense(
     // Everything at the layer's own width: a dense f32 copy per layer is
     // twice the transient memory, and the table's values lose nothing that
     // four bits had kept.
-    let absmax = match &codebook.absmax_packing {
-        Some((scales, biases)) => absmax
-            .dequantize(scales, biases, ABSMAX_GROUP, 8)
-            .reshape(&[out, groups]),
-        None => absmax.clone(),
-    }
-    .as_dtype(dtype.as_i32());
-    let table = codebook.values.as_dtype(dtype.as_i32());
+    let (absmax, table) = unpack_codebook_tables(absmax, codebook, out, inp, group_size, dtype);
 
     // Single-dispatch fused Metal kernel: avoids 6 MLX ops and 4 full [out, in]
     // transient buffers on both NF4 inference and frozen-base QLoRA training.
@@ -178,6 +192,17 @@ fn codebook_dense(
         .reshape(&[out, inp])
 }
 
+/// Tensor-parallel sharding strategy attached to a [`Linear`] layer.
+#[derive(Debug, Clone)]
+pub enum TpShard {
+    /// Column-parallel (`[out/N, in]`): inserts `sum_gradients` on input so backward
+    /// reduces input gradients across all tensor-parallel ranks.
+    Column(Arc<crate::distributed::Group>),
+    /// Row-parallel (`[out, in/N]`): runs `all_sum` on partial outputs across all
+    /// tensor-parallel ranks before adding any local bias once.
+    Row(Arc<crate::distributed::Group>),
+}
+
 /// Affine linear layer: `y = x @ W^T + b`, optionally low-rank adapted.
 ///
 /// `adapter` is the seam that makes every architecture in the workspace
@@ -202,6 +227,8 @@ pub struct Linear {
     /// quantization grid via Straight-Through Estimation (`fake_quant_ste`) so
     /// weights and LoRA adapters compensate for quantization error before export.
     pub qat: Option<QatState>,
+    /// Optional tensor-parallel sharding mode across an MLX distributed group.
+    pub tp: Option<TpShard>,
 }
 
 impl Linear {
@@ -329,7 +356,25 @@ impl Linear {
             adapter: None,
             quant: None,
             qat: None,
+            tp: None,
         })
+    }
+
+    /// Construct a plain dense [`Linear`] from pre-built weight and optional bias arrays.
+    pub fn from_weight(weight: Array, bias: Option<Array>) -> Self {
+        Self {
+            weight: Param::new(weight),
+            bias: Param::new(bias),
+            adapter: None,
+            quant: None,
+            qat: None,
+            tp: None,
+        }
+    }
+
+    /// Minimal 1x1 placeholder layer for weight-loader construction.
+    pub fn placeholder() -> Self {
+        Self::from_weight(Array::zeros_f32(&[1, 1]), None)
     }
 
     /// Infallible constructor variant for internal use.
@@ -338,8 +383,29 @@ impl Linear {
     }
 
     pub fn forward(&self, x: &Array) -> Array {
+        let x = match &self.tp {
+            Some(TpShard::Column(group)) => crate::distributed::sum_gradients(x, Some(group))
+                .expect("Linear TP column sum_gradients"),
+            _ => x.clone(),
+        };
+        let bias = match &self.tp {
+            Some(TpShard::Row(_)) => None,
+            _ => self.bias.value.as_ref(),
+        };
+        let y = self.forward_local(&x, bias);
+        if let Some(TpShard::Row(group)) = &self.tp {
+            let y = crate::distributed::all_sum(&y, Some(group)).expect("Linear TP row all_sum");
+            match self.bias.value.as_ref() {
+                Some(b) => y.add(b),
+                None => y,
+            }
+        } else {
+            y
+        }
+    }
+
+    fn forward_local(&self, x: &Array, bias: Option<&Array>) -> Array {
         crate::activation_stats::observe_matmul(&self.weight.value, x);
-        let bias = self.bias.value.as_ref();
         if let Some(qat) = self.qat.as_ref().filter(|q| q.enabled) {
             let base = self.dense_weight();
             match self.adapter.as_deref() {
@@ -369,8 +435,52 @@ impl Linear {
         }
         let quant = match &self.quant {
             Some(quant) if quant.codebook.is_none() => quant,
-            // A codebook has no fused kernel: unpack, then multiply dense.
-            Some(_) => {
+            // Codebook weights use fused register-dequant GEMV for small
+            // non-traced batches (`M <= 8`) and fall back to dense unpacking
+            // for prefill or autograd traces.
+            Some(quant) => {
+                if let Some(codebook) = &quant.codebook {
+                    let out = self.weight.value.dim(0);
+                    let inp = self.weight.value.dim(1) * 8;
+                    let (absmax, table) = unpack_codebook_tables(
+                        &quant.scales,
+                        codebook,
+                        out,
+                        inp,
+                        quant.params.group_size,
+                        quant.dtype,
+                    );
+                    let x_t = if x.dtype() == quant.dtype {
+                        x.clone()
+                    } else {
+                        x.as_dtype(quant.dtype.as_i32())
+                    };
+                    if crate::codebook_kernel::can_use_gemv(
+                        &x_t,
+                        &self.weight.value,
+                        &absmax,
+                        &table,
+                        quant.params.group_size,
+                        quant.dtype,
+                    ) && let Ok(y) = crate::codebook_kernel::gemv_4bit(
+                        &x_t,
+                        &self.weight.value,
+                        &absmax,
+                        &table,
+                        quant.params.group_size,
+                        quant.dtype,
+                    ) {
+                        return match self.adapter.as_deref() {
+                            None => match bias {
+                                Some(b) => y.add(b),
+                                None => y,
+                            },
+                            Some(adapter) => {
+                                adapter.apply_to_product(&x_t, y, &|| self.dense_weight(), bias)
+                            }
+                        };
+                    }
+                }
                 let weight = self.dense_weight();
                 return match self.adapter.as_deref() {
                     None => linear_forward_array(x, &weight, bias),
@@ -416,7 +526,7 @@ impl Linear {
     pub fn shape(&self) -> (i32, i32) {
         let s = self.weight.value.shape();
         match &self.quant {
-            Some(quant) => (s[0], s[1] * 32 / quant.params.bits),
+            Some(quant) => (s[0], (s[1] * 32) / quant.params.bits),
             None => (s[0], s[1]),
         }
     }
@@ -592,6 +702,7 @@ impl Linear {
         let plain = !adapted
             && self.quant.is_none()
             && !self.is_qat_active()
+            && self.tp.is_none()
             && !self.weight.value.is_tracer();
         plain.then_some(&self.weight.value)
     }
@@ -603,8 +714,13 @@ impl Linear {
     /// cross-entropy over an LM head for one. Folding is exact, gradients
     /// included: `x·(W + s·B·A)ᵀ` is the same function of `A` and `B` as the
     /// adapter's own two small matmuls. `None` while the adapter applies
-    /// dropout, which acts on the input and no single weight reproduces.
+    /// dropout, which acts on the input and no single weight reproduces, or
+    /// while the layer is tensor-parallel sharded (whose forward carries rank
+    /// collectives).
     pub fn effective_weight(&self) -> Option<Array> {
+        if self.tp.is_some() {
+            return None;
+        }
         let dense = self.dense_weight();
         let eff = match self.adapter.as_deref() {
             Some(adapter) if adapter.enabled && !adapter.merged => {
@@ -620,6 +736,166 @@ impl Linear {
         } else {
             Some(eff)
         }
+    }
+
+    /// Validate read-only whether column-parallel sharding succeeds for `rank` of `world_size`.
+    pub fn validate_shard_column(&self, rank: i32, world_size: i32) -> Result<(), Exception> {
+        if self.adapter.is_some() {
+            return Err(Exception::custom(
+                "Linear::shard_column: cannot shard a layer with an attached adapter",
+            ));
+        }
+        if self.tp.is_some() {
+            return Err(Exception::custom(
+                "Linear::shard_column: layer is already tensor-parallel sharded",
+            ));
+        }
+        if world_size <= 0 || rank < 0 || rank >= world_size {
+            return Err(Exception::custom(format!(
+                "Linear::shard_column: invalid rank {rank} for world_size {world_size}"
+            )));
+        }
+        let (out_dim, _) = self.shape();
+        if out_dim % world_size != 0 {
+            return Err(Exception::custom(format!(
+                "Linear::shard_column: out_features={out_dim} is not divisible by world_size={world_size}"
+            )));
+        }
+        if let Some(quant) = &self.quant
+            && quant
+                .codebook
+                .as_ref()
+                .is_some_and(|c| c.absmax_packing.is_some())
+        {
+            return Err(Exception::custom(
+                "Linear::shard_column: double-quantized codebook sharding is not supported",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Slice weight/bias/quant metadata for rank `rank` of `world_size` along
+    /// the output axis (`AllToSharded` / column-parallel), without attaching
+    /// communication collectives.
+    pub fn shard_column_slice(&mut self, rank: i32, world_size: i32) -> Result<(), Exception> {
+        self.validate_shard_column(rank, world_size)?;
+        if world_size == 1 {
+            return Ok(());
+        }
+        let (out_dim, _) = self.shape();
+        let chunk_out = out_dim / world_size;
+        let start = rank * chunk_out;
+        let end = start + chunk_out;
+
+        if let Some(quant) = &mut self.quant {
+            let w_cols = self.weight.value.dim(1);
+            self.weight.value = self.weight.value.slice(&[start, 0], &[end, w_cols]);
+            let s_cols = quant.scales.dim(1);
+            quant.scales = quant.scales.slice(&[start, 0], &[end, s_cols]);
+            if let Some(biases) = quant.biases.as_mut() {
+                let b_cols = biases.dim(1);
+                *biases = biases.slice(&[start, 0], &[end, b_cols]);
+            }
+        } else {
+            let in_dim = self.weight.value.dim(1);
+            self.weight.value = self.weight.value.slice(&[start, 0], &[end, in_dim]);
+        }
+        if let Some(bias) = self.bias.value.as_mut() {
+            *bias = bias.slice(&[start], &[end]);
+        }
+        Ok(())
+    }
+
+    /// Validate read-only whether row-parallel sharding succeeds for `rank` of `world_size`.
+    pub fn validate_shard_row(&self, rank: i32, world_size: i32) -> Result<(), Exception> {
+        if self.adapter.is_some() {
+            return Err(Exception::custom(
+                "Linear::shard_row: cannot shard a layer with an attached adapter",
+            ));
+        }
+        if self.tp.is_some() {
+            return Err(Exception::custom(
+                "Linear::shard_row: layer is already tensor-parallel sharded",
+            ));
+        }
+        if world_size <= 0 || rank < 0 || rank >= world_size {
+            return Err(Exception::custom(format!(
+                "Linear::shard_row: invalid rank {rank} for world_size {world_size}"
+            )));
+        }
+        let (_, in_dim) = self.shape();
+        if in_dim % world_size != 0 {
+            return Err(Exception::custom(format!(
+                "Linear::shard_row: in_features={in_dim} is not divisible by world_size={world_size}"
+            )));
+        }
+        let chunk_in = in_dim / world_size;
+        if let Some(quant) = &self.quant {
+            if quant
+                .codebook
+                .as_ref()
+                .is_some_and(|c| c.absmax_packing.is_some())
+            {
+                return Err(Exception::custom(
+                    "Linear::shard_row: double-quantized codebook sharding is not supported",
+                ));
+            }
+            let bits = quant.params.bits;
+            let group_size = quant.params.group_size;
+            if chunk_in % group_size != 0 || (chunk_in * bits) % 32 != 0 {
+                return Err(Exception::custom(format!(
+                    "Linear::shard_row: sharded in_features={chunk_in} must align to group_size={group_size} and 32-bit packing (bits={bits})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Slice weight/quant metadata for rank `rank` of `world_size` along the
+    /// input axis (`ShardedToAll` / row-parallel), without attaching
+    /// communication collectives.
+    pub fn shard_row_slice(&mut self, rank: i32, world_size: i32) -> Result<(), Exception> {
+        self.validate_shard_row(rank, world_size)?;
+        if world_size == 1 {
+            return Ok(());
+        }
+        let (out_dim, in_dim) = self.shape();
+        let chunk_in = in_dim / world_size;
+
+        if let Some(quant) = &mut self.quant {
+            let bits = quant.params.bits;
+            let group_size = quant.params.group_size;
+            let w_start = ((i64::from(rank) * i64::from(chunk_in) * i64::from(bits)) / 32) as i32;
+            let w_end = ((i64::from(rank + 1) * i64::from(chunk_in) * i64::from(bits)) / 32) as i32;
+            let s_start = (rank * chunk_in) / group_size;
+            let s_end = s_start + chunk_in / group_size;
+            self.weight.value = self.weight.value.slice(&[0, w_start], &[out_dim, w_end]);
+            quant.scales = quant.scales.slice(&[0, s_start], &[out_dim, s_end]);
+            if let Some(biases) = quant.biases.as_mut() {
+                *biases = biases.slice(&[0, s_start], &[out_dim, s_end]);
+            }
+        } else {
+            let start = rank * chunk_in;
+            let end = start + chunk_in;
+            self.weight.value = self.weight.value.slice(&[0, start], &[out_dim, end]);
+        }
+        Ok(())
+    }
+
+    /// Shard this layer column-parallel (`AllToSharded`) across `group` and
+    /// register `sum_gradients` backward synchronization on forward calls.
+    pub fn shard_column(&mut self, group: Arc<crate::distributed::Group>) -> Result<(), Exception> {
+        self.shard_column_slice(group.rank(), group.size())?;
+        self.tp = Some(TpShard::Column(group));
+        Ok(())
+    }
+
+    /// Shard this layer row-parallel (`ShardedToAll`) across `group` and
+    /// register `all_sum` output reduction across ranks before bias addition.
+    pub fn shard_row(&mut self, group: Arc<crate::distributed::Group>) -> Result<(), Exception> {
+        self.shard_row_slice(group.rank(), group.size())?;
+        self.tp = Some(TpShard::Row(group));
+        Ok(())
     }
 
     /// Undo [`quantize`](Self::quantize), leaving the unpacked weight (with
@@ -1700,6 +1976,112 @@ mod tests {
         for (i, (w, g)) in want.iter().zip(&got).enumerate() {
             assert!((w - *g as f64).abs() < 1e-4, "element {i}: {g} vs {w}");
         }
+    }
+
+    #[test]
+    fn tp_shard_column_and_row_match_dense_and_quantized() {
+        random::seed(71);
+        let group = Arc::new(
+            crate::distributed::Group::init(false)
+                .expect("single-rank distributed group initializes"),
+        );
+        let x = random::normal(&[2, 128], Dtype::Float32);
+
+        // 1. Dense + quantized 2-rank simulated Column + Row parity (MLP pattern).
+        let w1 = Linear::new(128, 256, true).unwrap();
+        let w2 = Linear::new(256, 128, true).unwrap();
+        let ref_out = w2.forward(&w1.forward(&x));
+        ref_out.eval();
+
+        for quantize in [false, true] {
+            let mut full_w1 = w1.clone();
+            let mut full_w2 = w2.clone();
+            if quantize {
+                full_w1
+                    .quantize(QuantParams::defaults_for(QuantizedMode::Affine))
+                    .unwrap();
+                full_w2
+                    .quantize(QuantParams::defaults_for(QuantizedMode::Affine))
+                    .unwrap();
+            }
+            let q_ref = full_w2.forward(&full_w1.forward(&x));
+            q_ref.eval();
+
+            let mut w1_r0 = full_w1.clone();
+            let mut w1_r1 = full_w1.clone();
+            w1_r0.shard_column_slice(0, 2).unwrap();
+            w1_r1.shard_column_slice(1, 2).unwrap();
+
+            let mut w2_r0 = full_w2.clone();
+            let mut w2_r1 = full_w2.clone();
+            w2_r0.shard_row_slice(0, 2).unwrap();
+            w2_r1.shard_row_slice(1, 2).unwrap();
+
+            let h0 = w1_r0.forward(&x);
+            let h1 = w1_r1.forward(&x);
+            // Row-parallel outputs partial matmuls (bias only added once after all_sum).
+            let p0 = w2_r0.forward_local(&h0, None);
+            let p1 = w2_r1.forward_local(&h1, None);
+            let mut combined = p0.add(&p1);
+            if let Some(b) = w2_r0.bias.value.as_ref() {
+                combined = combined.add(b);
+            }
+            combined.eval();
+
+            let diff = combined.subtract(&q_ref).abs().max(None).item_f32();
+            assert!(
+                diff <= 1e-4,
+                "quantize={quantize} 2-rank TP parity max diff={diff}"
+            );
+
+            // Single-rank Group::init(false) attachment preserves exact output and disables weight shortcuts.
+            let mut s1 = full_w1.clone();
+            let mut s2 = full_w2.clone();
+            s1.shard_column(Arc::clone(&group)).unwrap();
+            s2.shard_row(Arc::clone(&group)).unwrap();
+            assert!(s1.plain_weight().is_none());
+            assert!(s1.effective_weight().is_none());
+            assert!(s2.plain_weight().is_none());
+            assert!(s2.effective_weight().is_none());
+            let g_out = s2.forward(&s1.forward(&x));
+            g_out.eval();
+            let g_diff = g_out.subtract(&q_ref).abs().max(None).item_f32();
+            assert!(g_diff <= 1e-5, "single-rank Group TP diff={g_diff}");
+        }
+
+        // 2. Non-power-of-two 3-bit packing row/column sharding parity across 2 ranks.
+        let params_3bit = QuantParams {
+            group_size: 64,
+            bits: 3,
+            mode: QuantizedMode::Affine,
+        };
+        let mut q3_w1 = w1.clone();
+        let mut q3_w2 = w2.clone();
+        q3_w1.quantize(params_3bit).unwrap();
+        q3_w2.quantize(params_3bit).unwrap();
+        assert_eq!(q3_w2.shape(), (128, 256));
+        let q3_ref = q3_w2.forward(&q3_w1.forward(&x));
+        q3_ref.eval();
+
+        let mut w1_r0 = q3_w1.clone();
+        let mut w1_r1 = q3_w1;
+        w1_r0.shard_column_slice(0, 2).unwrap();
+        w1_r1.shard_column_slice(1, 2).unwrap();
+        let mut w2_r0 = q3_w2.clone();
+        let mut w2_r1 = q3_w2;
+        w2_r0.shard_row_slice(0, 2).unwrap();
+        w2_r1.shard_row_slice(1, 2).unwrap();
+        let h0 = w1_r0.forward(&x);
+        let h1 = w1_r1.forward(&x);
+        let p0 = w2_r0.forward_local(&h0, None);
+        let p1 = w2_r1.forward_local(&h1, None);
+        let mut combined = p0.add(&p1);
+        if let Some(b) = w2_r0.bias.value.as_ref() {
+            combined = combined.add(b);
+        }
+        combined.eval();
+        let q3_diff = combined.subtract(&q3_ref).abs().max(None).item_f32();
+        assert!(q3_diff <= 1e-4, "3-bit 2-rank TP parity diff={q3_diff}");
     }
 
     /// A half-precision activation stays half precision through the layer,

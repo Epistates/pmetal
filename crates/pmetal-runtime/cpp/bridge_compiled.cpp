@@ -413,6 +413,296 @@ void mlx_inline_compiled_attn_layer_fixed(
     }
 }
 
+void mlx_inline_compiled_gdn_layer_qweight_fixed(
+    mlx_inline_array* dst_out,
+    mlx_inline_array* dst_conv_state,
+    mlx_inline_array* dst_ssm_state,
+    const mlx_inline_array* normed,
+    const mlx_inline_qweight* qkv_w, const mlx_inline_qweight* z_w,
+    const mlx_inline_qweight* b_w,   const mlx_inline_qweight* a_w,
+    const mlx_inline_array* conv_w,
+    const mlx_inline_array* q_nw, const mlx_inline_array* k_nw,
+    const mlx_inline_array* a_log, const mlx_inline_array* dt_bias,
+    const mlx_inline_array* norm_w, const mlx_inline_qweight* out_w,
+    const mlx_inline_array* conv_state_in, const mlx_inline_array* ssm_state_in,
+    int nv, int nk, int dk, int dv, int cd, int ck, int kd, float norm_eps,
+    float qk_eps, bool sigmoid_gate
+) {
+    struct Key {
+        int nv, nk, dk, dv, cd, ck, kd;
+        float norm_eps, qk_eps;
+        bool sigmoid_gate;
+        QProjSig qkv_sig, z_sig, b_sig, a_sig, out_sig;
+        bool operator==(const Key&) const = default;
+    };
+    static CompiledTraceCache<Key> cache;
+    try {
+        if (nk <= 0 || nv <= 0 || (nv % nk) != 0 || dk <= 0 || dv <= 0 || (dk % 32) != 0 || dk > 256) {
+            throw std::invalid_argument(
+                "invalid compiled GDN geometry: require nk,nv,dk,dv > 0, nv % nk == 0, dk % 32 == 0, and dk <= 256");
+        }
+        CompileCacheLock cache_lock;
+        const QProjSig qkv_sig = qproj_sig(qkv_w);
+        const QProjSig z_sig = qproj_sig(z_w);
+        const QProjSig b_sig = qproj_sig(b_w);
+        const QProjSig a_sig = qproj_sig(a_w);
+        const QProjSig out_sig = qproj_sig(out_w);
+        const Key key{nv, nk, dk, dv, cd, ck, kd, norm_eps, qk_eps, sigmoid_gate,
+                      qkv_sig, z_sig, b_sig, a_sig, out_sig};
+        auto& compiled = cache.get_or_compile(key, [key](const std::vector<array>& ins) -> std::vector<array> {
+            const int NV = key.nv, NK = key.nk, DK = key.dk, DV = key.dv;
+            const int CD = key.cd, CK = key.ck, KD = key.kd;
+            const float EPS = key.norm_eps, QK_EPS = key.qk_eps;
+            const bool SIGMOID_GATE = key.sigmoid_gate;
+
+            std::size_t idx = 0;
+            const array& normed = ins[idx++];
+            const array& qkv_wt = ins[idx++]; const array& qkv_sc = ins[idx++]; const array& qkv_bi = ins[idx++]; const array& qkv_ts = ins[idx++];
+            const array& z_wt = ins[idx++];   const array& z_sc = ins[idx++];   const array& z_bi = ins[idx++];   const array& z_ts = ins[idx++];
+            const array& b_wt = ins[idx++];   const array& b_sc = ins[idx++];   const array& b_bi = ins[idx++];   const array& b_ts = ins[idx++];
+            const array& a_wt = ins[idx++];   const array& a_sc = ins[idx++];   const array& a_bi = ins[idx++];   const array& a_ts = ins[idx++];
+            const array& conv_w = ins[idx++];
+            const array& q_nw = ins[idx++];
+            const array& k_nw = ins[idx++];
+            const array& a_log_arr = ins[idx++];
+            const array& dt_bias_arr = ins[idx++];
+            const array& norm_w_arr = ins[idx++];
+            const array& out_wt = ins[idx++]; const array& out_sc = ins[idx++]; const array& out_bi = ins[idx++]; const array& out_ts = ins[idx++];
+            const array& conv_state = ins[idx++];
+            const array& ssm_state = ins[idx++];
+            int B = normed.shape(0); int S = normed.shape(1);
+
+            auto qkv = qproj_matmul(normed, qkv_wt, qkv_sc, qkv_bi, qkv_ts, key.qkv_sig);
+            auto z = reshape(qproj_matmul(normed, z_wt, z_sc, z_bi, z_ts, key.z_sig), {B, S, NV, DV});
+            auto b_val = qproj_matmul(normed, b_wt, b_sc, b_bi, b_ts, key.b_sig);
+            auto a_val = qproj_matmul(normed, a_wt, a_sc, a_bi, a_ts, key.a_sig);
+
+            auto conv_in = concatenate({conv_state, qkv}, 1);
+            auto new_conv = slice(conv_in, {0, 1, 0}, {B, CK, CD});
+            auto conv_out = mlx::core::conv1d(conv_in, conv_w, 1, 0, 1, CD);
+            auto conv_act = multiply(conv_out, sigmoid(conv_out));
+
+            auto conv_parts = split(conv_act, Shape{KD, KD * 2}, -1);
+            auto q = fast::rms_norm(reshape(conv_parts[0], {B, S, NK, DK}), q_nw, QK_EPS);
+            auto k = fast::rms_norm(reshape(conv_parts[1], {B, S, NK, DK}), k_nw, QK_EPS);
+            auto v = reshape(conv_parts[2], {B, S, NV, DV});
+
+            auto g = exp(negative(multiply(exp(astype(a_log_arr, float32)),
+                         logaddexp(array(0.0f), astype(add(a_val, dt_bias_arr), float32)))));
+            auto beta = sigmoid(b_val);
+
+            auto& kernel = get_gdn_kernel();
+            auto kout = kernel(
+                {q, k, v, g, beta, ssm_state, array(S)},
+                {{B, S, NV, DV}, ssm_state.shape()},
+                {q.dtype(), ssm_state.dtype()},
+                {32, DV, B * NV}, {32, 4, 1},
+                {{"InT", q.dtype()}, {"StT", ssm_state.dtype()},
+                 {"Dk", DK}, {"Dv", DV}, {"Hk", NK}, {"Hv", NV}},
+                std::nullopt, false, {});
+
+            auto out_n = fast::rms_norm(kout[0], norm_w_arr, EPS);
+            auto z32 = astype(z, float32);
+            auto g32 = SIGMOID_GATE ? sigmoid(z32) : multiply(z32, sigmoid(z32));
+            auto gated_out = reshape(
+                astype(multiply(g32, astype(out_n, float32)), q.dtype()),
+                {B, S, NV * DV});
+            auto output = qproj_matmul(gated_out, out_wt, out_sc, out_bi, out_ts, key.out_sig);
+            return {output, new_conv, kout[1]};
+        });
+
+        std::vector<array> ins;
+        ins.reserve(10 + 5 * QPROJ_SLOTS);
+        ins.push_back(as_arr(normed));
+        push_qproj(ins, qkv_w);
+        push_qproj(ins, z_w);
+        push_qproj(ins, b_w);
+        push_qproj(ins, a_w);
+        ins.push_back(as_arr(conv_w));
+        ins.push_back(as_arr(q_nw));
+        ins.push_back(as_arr(k_nw));
+        ins.push_back(as_arr(a_log));
+        ins.push_back(as_arr(dt_bias));
+        ins.push_back(as_arr(norm_w));
+        push_qproj(ins, out_w);
+        ins.push_back(as_arr(conv_state_in));
+        ins.push_back(as_arr(ssm_state_in));
+
+        auto result = compiled(ins);
+        new (dst_out->buf) array(std::move(result[0]));
+        new (dst_conv_state->buf) array(std::move(result[1]));
+        new (dst_ssm_state->buf) array(std::move(result[2]));
+        pmetal_runtime_clear_error_internal();
+    } catch (const std::exception& e) {
+        pmetal_runtime_set_last_error("compiled_gdn_layer_qweight_fixed", e.what());
+        bridge_placeholders(dst_out, dst_conv_state, dst_ssm_state);
+    } catch (...) {
+        pmetal_runtime_set_last_error("compiled_gdn_layer_qweight_fixed", "unknown C++ exception");
+        bridge_placeholders(dst_out, dst_conv_state, dst_ssm_state);
+    }
+}
+
+void mlx_inline_compiled_attn_layer_qweight_fixed(
+    mlx_inline_array* dst_out,
+    mlx_inline_array* dst_cache_keys,
+    mlx_inline_array* dst_cache_vals,
+    const mlx_inline_array* normed,
+    const mlx_inline_qweight* q_w,
+    const mlx_inline_qweight* k_w,
+    const mlx_inline_qweight* v_w,
+    const mlx_inline_qweight* o_w,
+    const mlx_inline_array* q_nw,
+    const mlx_inline_array* k_nw,
+    const mlx_inline_array* cache_keys_in,
+    const mlx_inline_array* cache_vals_in,
+    int kv_offset,
+    int rope_offset,
+    int n_heads,
+    int n_kv,
+    int head_dim,
+    float scale,
+    int rope_dims,
+    float rope_base,
+    float rope_scale,
+    const mlx_inline_array* rope_freqs,
+    const mlx_inline_array* rope_gain,
+    float q_norm_eps,
+    float k_norm_eps,
+    bool gated
+) {
+    struct Key {
+        int batch, cache_len, n_heads, n_kv, head_dim, rope_dims;
+        int gated, has_freqs, has_gain;
+        float scale, rope_base, rope_scale, q_norm_eps, k_norm_eps;
+        QProjSig q_sig, k_sig, v_sig, o_sig;
+        bool operator==(const Key&) const = default;
+    };
+    static CompiledTraceCache<Key> cache;
+
+    try {
+        CompileCacheLock cache_lock;
+        int batch = as_arr(normed).shape(0);
+        int cache_len = as_arr(cache_keys_in).shape(2);
+        int has_freqs = rope_freqs != nullptr ? 1 : 0;
+        int has_gain = rope_gain != nullptr ? 1 : 0;
+        QProjSig q_sig = qproj_sig(q_w);
+        QProjSig k_sig = qproj_sig(k_w);
+        QProjSig v_sig = qproj_sig(v_w);
+        QProjSig o_sig = qproj_sig(o_w);
+
+        const Key key{batch, cache_len, n_heads, n_kv, head_dim, rope_dims,
+                      static_cast<int>(gated), has_freqs, has_gain,
+                      scale, rope_base, rope_scale, q_norm_eps, k_norm_eps,
+                      q_sig, k_sig, v_sig, o_sig};
+        auto& compiled = cache.get_or_compile(
+            key,
+            [NH = n_heads, NKV = n_kv, HD = head_dim, RD = rope_dims, L = cache_len,
+             GATED = gated, SCALE = scale, RBASE = rope_base, RSCALE = rope_scale,
+             QEPS = q_norm_eps, KEPS = k_norm_eps,
+             HAS_FREQS = (has_freqs == 1), HAS_GAIN = (has_gain == 1),
+             QS = q_sig, KS = k_sig, VS = v_sig, OS = o_sig]
+            (const std::vector<array>& ins) -> std::vector<array> {
+                using namespace mlx::core;
+
+                std::size_t idx = 0;
+                const array& normed = ins[idx++];
+                const array& q_wt = ins[idx++]; const array& q_sc = ins[idx++]; const array& q_bi = ins[idx++]; const array& q_ts = ins[idx++];
+                const array& k_wt = ins[idx++]; const array& k_sc = ins[idx++]; const array& k_bi = ins[idx++]; const array& k_ts = ins[idx++];
+                const array& v_wt = ins[idx++]; const array& v_sc = ins[idx++]; const array& v_bi = ins[idx++]; const array& v_ts = ins[idx++];
+                const array& o_wt = ins[idx++]; const array& o_sc = ins[idx++]; const array& o_bi = ins[idx++]; const array& o_ts = ins[idx++];
+                const array& q_nw = ins[idx++];
+                const array& k_nw = ins[idx++];
+                const array& cache_keys = ins[idx++];
+                const array& cache_vals = ins[idx++];
+                const array& kv_offset_arr = ins[idx++];
+                const array& rope_offset_arr = ins[idx++];
+                const array& rope_freqs_arr = ins[idx++];
+                const array& rope_gain_arr = ins[idx++];
+
+                int B = normed.shape(0);
+                int S = normed.shape(1);
+
+                auto q_proj = qproj_matmul(normed, q_wt, q_sc, q_bi, q_ts, QS);
+                array queries(0.0f);
+                array gate(0.0f);
+                if (GATED) {
+                    auto qg = reshape(q_proj, {B, S, NH, HD * 2});
+                    auto qg_parts = split(qg, Shape{HD}, -1);
+                    queries = qg_parts[0];
+                    gate = reshape(qg_parts[1], {B, S, NH * HD});
+                } else {
+                    queries = reshape(q_proj, {B, S, NH, HD});
+                }
+
+                auto new_k = qproj_matmul(normed, k_wt, k_sc, k_bi, k_ts, KS);
+                auto new_v = qproj_matmul(normed, v_wt, v_sc, v_bi, v_ts, VS);
+
+                queries = fast::rms_norm(queries, q_nw, QEPS);
+                auto keys = fast::rms_norm(reshape(new_k, {B, S, NKV, HD}), k_nw, KEPS);
+                auto values = reshape(new_v, {B, S, NKV, HD});
+
+                queries = transpose(queries, {0, 2, 1, 3});
+                keys = transpose(keys, {0, 2, 1, 3});
+                values = transpose(values, {0, 2, 1, 3});
+
+                queries = compiled_rope(queries, RD, false, RBASE, RSCALE,
+                                        rope_offset_arr, HAS_FREQS, rope_freqs_arr,
+                                        HAS_GAIN, rope_gain_arr);
+                keys = compiled_rope(keys, RD, false, RBASE, RSCALE,
+                                     rope_offset_arr, HAS_FREQS, rope_freqs_arr,
+                                     HAS_GAIN, rope_gain_arr);
+
+                auto kv_indices = broadcast_to(
+                    reshape(kv_offset_arr, {1, 1, 1, 1}),
+                    {B, NKV, S, HD});
+                auto updated_keys = put_along_axis(cache_keys, kv_indices, keys, 2);
+                auto updated_vals = put_along_axis(cache_vals, kv_indices, values, 2);
+
+                auto next_offset = add(kv_offset_arr, array(S));
+                auto positions = reshape(arange(L, int32), {1, 1, 1, L});
+                auto valid_mask = less(positions, reshape(next_offset, {1, 1, 1, 1}));
+
+                auto output = fast::scaled_dot_product_attention(
+                    queries, updated_keys, updated_vals, SCALE, /*window_size=*/-1, "", valid_mask);
+                output = transpose(output, {0, 2, 1, 3});
+                output = reshape(output, {B, S, NH * HD});
+                if (GATED) {
+                    output = multiply(output, sigmoid(gate));
+                }
+                auto result = qproj_matmul(output, o_wt, o_sc, o_bi, o_ts, OS);
+                return {result, updated_keys, updated_vals};
+            });
+
+        std::vector<array> ins;
+        ins.reserve(9 + 4 * QPROJ_SLOTS);
+        ins.push_back(as_arr(normed));
+        push_qproj(ins, q_w);
+        push_qproj(ins, k_w);
+        push_qproj(ins, v_w);
+        push_qproj(ins, o_w);
+        ins.push_back(as_arr(q_nw));
+        ins.push_back(as_arr(k_nw));
+        ins.push_back(as_arr(cache_keys_in));
+        ins.push_back(as_arr(cache_vals_in));
+        ins.push_back(array(kv_offset));
+        ins.push_back(array(rope_offset));
+        ins.push_back(optional_input(rope_freqs));
+        ins.push_back(optional_input(rope_gain));
+
+        auto result = compiled(ins);
+        new (dst_out->buf) array(std::move(result[0]));
+        new (dst_cache_keys->buf) array(std::move(result[1]));
+        new (dst_cache_vals->buf) array(std::move(result[2]));
+        pmetal_runtime_clear_error_internal();
+    } catch (const std::exception& e) {
+        pmetal_runtime_set_last_error("compiled_attn_layer_qweight_fixed", e.what());
+        bridge_placeholders(dst_out, dst_cache_keys, dst_cache_vals);
+    } catch (...) {
+        pmetal_runtime_set_last_error("compiled_attn_layer_qweight_fixed", "unknown C++ exception");
+        bridge_placeholders(dst_out, dst_cache_keys, dst_cache_vals);
+    }
+}
+
 // ----------------------------------------------------------------------------
 // GPT-OSS fused [T=1] decode attention layer (full attention only).
 //
@@ -884,6 +1174,209 @@ void mlx_inline_compiled_moe_layer_fixed(
         bridge_placeholder(dst_out);
     } catch (...) {
         pmetal_runtime_set_last_error("compiled_moe_layer_fixed", "unknown C++ exception");
+        bridge_placeholder(dst_out);
+    }
+}
+
+void mlx_inline_compiled_moe_layer_qweight_fixed(
+    mlx_inline_array* dst_out,
+    const mlx_inline_array* x,
+    const mlx_inline_qweight* router_w,
+    const mlx_inline_qweight* moe_gate_w,
+    const mlx_inline_qweight* moe_up_w,
+    const mlx_inline_qweight* moe_down_w,
+    const mlx_inline_qweight* shared_gate_w,
+    const mlx_inline_qweight* shared_up_w,
+    const mlx_inline_qweight* shared_down_w,
+    const mlx_inline_qweight* shared_expert_gate_w,
+    int top_k,
+    bool norm_topk_prob
+) {
+    struct Key {
+        int batch, seq_len, hidden, num_experts, routed_hidden, shared_hidden, top_k, dtype;
+        int norm_topk_prob, has_shared;
+        QProjSig router, moe_gate, moe_up, moe_down;
+        QProjSig sh_gate, sh_up, sh_down, sh_exp_gate;
+        bool operator==(const Key&) const = default;
+    };
+    static CompiledTraceCache<Key> cache;
+
+    try {
+        CompileCacheLock cache_lock;
+        int batch = as_arr(x).shape(0);
+        int seq_len = as_arr(x).shape(1);
+        int hidden = as_arr(x).shape(2);
+        int num_experts = qproj_out_dim(router_w);
+        const array& mgw = as_arr(moe_gate_w->weight);
+        int routed_hidden = moe_gate_w->scales != nullptr ? mgw.shape(1) : mgw.shape(2);
+        bool has_shared = shared_gate_w != nullptr
+            && shared_up_w != nullptr
+            && shared_down_w != nullptr
+            && shared_expert_gate_w != nullptr;
+        int shared_hidden = has_shared ? qproj_out_dim(shared_gate_w) : 0;
+        int dtype = static_cast<int>(as_arr(x).dtype().val());
+
+        if (top_k <= 0 || top_k > num_experts) {
+            throw std::invalid_argument(
+                "compiled_moe_layer_qweight_fixed: require 0 < top_k <= num_experts");
+        }
+
+        const QProjSig s_router = qproj_sig(router_w);
+        const QProjSig s_mgate = qproj_sig(moe_gate_w);
+        const QProjSig s_mup = qproj_sig(moe_up_w);
+        const QProjSig s_mdown = qproj_sig(moe_down_w);
+        const QProjSig s_sgate = qproj_sig(shared_gate_w);
+        const QProjSig s_sup = qproj_sig(shared_up_w);
+        const QProjSig s_sdown = qproj_sig(shared_down_w);
+        const QProjSig s_sexp = qproj_sig(shared_expert_gate_w);
+
+        const Key key{
+            batch, seq_len, hidden, num_experts, routed_hidden, shared_hidden, top_k, dtype,
+            static_cast<int>(norm_topk_prob), static_cast<int>(has_shared),
+            s_router, s_mgate, s_mup, s_mdown, s_sgate, s_sup, s_sdown, s_sexp,
+        };
+
+        auto& compiled = cache.get_or_compile(
+            key,
+            [TOPK = top_k, NORM_TOPK = norm_topk_prob, HAS_SHARED = has_shared,
+             NE = num_experts, s_router, s_mgate, s_mup, s_mdown,
+             s_sgate, s_sup, s_sdown, s_sexp](const std::vector<array>& ins) -> std::vector<array> {
+                using namespace mlx::core;
+
+                auto& x = ins[0];
+                std::size_t off = 1;
+                auto p = [&](std::size_t k) -> const array& { return ins[off + k]; };
+
+                int B = x.shape(0);
+                int S = x.shape(1);
+                int H = x.shape(2);
+
+                auto x_flat = reshape(x, {B * S, H});
+                auto router_logits = qproj_matmul(
+                    x_flat, p(0), p(1), p(2), p(3), s_router);
+                auto gates = softmax(astype(router_logits, float32), -1, /*precise=*/true);
+                auto all_inds = argpartition(gates, -TOPK, -1);
+                auto inds = slice(all_inds, {0, NE - TOPK}, {B * S, NE});
+                auto scores = take_along_axis(gates, inds, -1);
+                if (NORM_TOPK) {
+                    scores = divide(scores, maximum(sum(scores, {-1}, true), array(1e-8f)));
+                }
+                scores = astype(scores, x.dtype());
+
+                auto switch_in = expand_dims(expand_dims(x_flat, 1), 2);
+                auto x_gate_exp = qproj_gather_mm(
+                    switch_in, p(4), p(5), p(6), p(7), inds, s_mgate);
+                auto x_up_exp = qproj_gather_mm(
+                    switch_in, p(8), p(9), p(10), p(11), inds, s_mup);
+                auto x_act = multiply(multiply(x_gate_exp, sigmoid(x_gate_exp)), x_up_exp);
+                auto y_exp = squeeze(
+                    qproj_gather_mm(x_act, p(12), p(13), p(14), p(15), inds, s_mdown), 2);
+                auto scores_exp = reshape(scores, {B * S, TOPK, 1});
+                auto y_out = sum(multiply(y_exp, scores_exp), {-2}, false);
+
+                if (HAS_SHARED) {
+                    auto sh_gate = qproj_matmul(
+                        x_flat, p(16), p(17), p(18), p(19), s_sgate);
+                    auto sh_up = qproj_matmul(
+                        x_flat, p(20), p(21), p(22), p(23), s_sup);
+                    auto sh_act = multiply(multiply(sh_gate, sigmoid(sh_gate)), sh_up);
+                    auto sh_out = qproj_matmul(
+                        sh_act, p(24), p(25), p(26), p(27), s_sdown);
+                    auto sh_scale = sigmoid(qproj_matmul(
+                        x_flat, p(28), p(29), p(30), p(31), s_sexp));
+                    auto y_shared = multiply(sh_out, sh_scale);
+                    y_out = add(y_out, y_shared);
+                }
+
+                return {reshape(y_out, {B, S, H})};
+            });
+
+        std::vector<array> ins;
+        ins.reserve(1 + 8 * QPROJ_SLOTS);
+        ins.push_back(as_arr(x));
+        push_qproj(ins, router_w);
+        push_qproj(ins, moe_gate_w);
+        push_qproj(ins, moe_up_w);
+        push_qproj(ins, moe_down_w);
+        if (has_shared) {
+            push_qproj(ins, shared_gate_w);
+            push_qproj(ins, shared_up_w);
+            push_qproj(ins, shared_down_w);
+            push_qproj(ins, shared_expert_gate_w);
+        } else {
+            for (int i = 0; i < 4; ++i) {
+                push_qproj_opt(ins, nullptr);
+            }
+        }
+
+        auto result = compiled(ins);
+        new (dst_out->buf) array(std::move(result[0]));
+        pmetal_runtime_clear_error_internal();
+    } catch (const std::exception& e) {
+        pmetal_runtime_set_last_error("compiled_moe_layer_qweight_fixed", e.what());
+        bridge_placeholder(dst_out);
+    } catch (...) {
+        pmetal_runtime_set_last_error("compiled_moe_layer_qweight_fixed", "unknown C++ exception");
+        bridge_placeholder(dst_out);
+    }
+}
+
+void mlx_inline_compiled_dense_mlp_qweight_fixed(
+    mlx_inline_array* dst_out,
+    const mlx_inline_array* mlp_in,
+    const mlx_inline_qweight* gate_w,
+    const mlx_inline_qweight* up_w,
+    const mlx_inline_qweight* down_w
+) {
+    struct Key {
+        int batch, seq_len, hidden, inter, dtype;
+        QProjSig gate, up, down;
+        bool operator==(const Key&) const = default;
+    };
+    static CompiledTraceCache<Key> cache;
+
+    try {
+        CompileCacheLock cache_lock;
+        int batch = as_arr(mlp_in).shape(0);
+        int seq_len = as_arr(mlp_in).shape(1);
+        int hidden = as_arr(mlp_in).shape(2);
+        int inter = qproj_out_dim(gate_w);
+        int dtype = static_cast<int>(as_arr(mlp_in).dtype().val());
+
+        const QProjSig s_gate = qproj_sig(gate_w);
+        const QProjSig s_up = qproj_sig(up_w);
+        const QProjSig s_down = qproj_sig(down_w);
+
+        const Key key{batch, seq_len, hidden, inter, dtype, s_gate, s_up, s_down};
+        auto& compiled = cache.get_or_compile(
+            key,
+            [s_gate, s_up, s_down](const std::vector<array>& ins) -> std::vector<array> {
+                using namespace mlx::core;
+
+                auto& x = ins[0];
+                auto p = [&](std::size_t k) -> const array& { return ins[1 + k]; };
+
+                auto gate = qproj_matmul(x, p(0), p(1), p(2), p(3), s_gate);
+                auto up = qproj_matmul(x, p(4), p(5), p(6), p(7), s_up);
+                auto act = multiply(multiply(gate, sigmoid(gate)), up);
+                return {qproj_matmul(act, p(8), p(9), p(10), p(11), s_down)};
+            });
+
+        std::vector<array> ins;
+        ins.reserve(1 + 3 * QPROJ_SLOTS);
+        ins.push_back(as_arr(mlp_in));
+        push_qproj(ins, gate_w);
+        push_qproj(ins, up_w);
+        push_qproj(ins, down_w);
+
+        auto result = compiled(ins);
+        new (dst_out->buf) array(std::move(result[0]));
+        pmetal_runtime_clear_error_internal();
+    } catch (const std::exception& e) {
+        pmetal_runtime_set_last_error("compiled_dense_mlp_qweight_fixed", e.what());
+        bridge_placeholder(dst_out);
+    } catch (...) {
+        pmetal_runtime_set_last_error("compiled_dense_mlp_qweight_fixed", "unknown C++ exception");
         bridge_placeholder(dst_out);
     }
 }

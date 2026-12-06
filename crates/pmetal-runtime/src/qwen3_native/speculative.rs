@@ -91,3 +91,76 @@ pub fn rewind_verify(
     }
     Ok(())
 }
+
+/// One GDN layer's inputs over a topological tree-verify pass, sufficient
+/// to commit ONLY the accepted path after the target walks the tree.
+#[derive(Clone)]
+pub struct GdnTreeReplay {
+    /// `[1, N, Hk, Dk]`, normed.
+    pub keys: InlineArray,
+    /// `[1, N, Hv, Dv]`.
+    pub values: InlineArray,
+    /// Decay, `[1, N, Hv]`.
+    pub g: InlineArray,
+    /// `[1, N, Hv]`.
+    pub beta: InlineArray,
+    /// Pre-tree recurrent state, `[1, Hv, Dv, Dk]`.
+    pub initial_state: InlineArray,
+    /// Pre-tree convolution state, `[1, conv_kernel - 1, conv_dim]`.
+    pub conv_state_in: InlineArray,
+    /// Unconvolved QKV projections for all tree nodes, `[1, N, conv_dim]`.
+    pub qkv_in: InlineArray,
+    pub conv_kernel: i32,
+}
+
+/// Commit the accepted tree branch into every GDN layer's recurrent and
+/// convolution state after a tree-verify pass left them at pre-tree values.
+pub fn commit_tree_gdn(
+    cache: &mut NativeCache,
+    replays: &[GdnTreeReplay],
+    accepted_indices: &[usize],
+) -> RuntimeResult<()> {
+    if accepted_indices.is_empty() || cache.gdn_caches.is_empty() {
+        return Ok(());
+    }
+    if replays.len() != cache.gdn_caches.len() {
+        return Err(RuntimeError::Config(format!(
+            "commit_tree_gdn: {} GDN replays for {} GDN layers",
+            replays.len(),
+            cache.gdn_caches.len()
+        )));
+    }
+    let acc_len = accepted_indices.len() as i32;
+    let idx_i32: Vec<i32> = accepted_indices.iter().map(|&i| i as i32).collect();
+    let idx_arr = InlineArray::from_i32_slice(&idx_i32);
+
+    for (layer, replay) in cache.gdn_caches.iter_mut().zip(replays) {
+        let k_acc = replay.keys.take_axis(&idx_arr, 1);
+        let v_acc = replay.values.take_axis(&idx_arr, 1);
+        let g_acc = replay.g.take_axis(&idx_arr, 1);
+        let beta_acc = replay.beta.take_axis(&idx_arr, 1);
+
+        layer.ssm_state = Some(
+            crate::nn::gated_delta_state_advance(
+                &replay.initial_state,
+                &k_acc,
+                &v_acc,
+                &g_acc,
+                &beta_acc,
+            )
+            .map_err(|e| RuntimeError::Config(format!("commit_tree_gdn: {e}")))?,
+        );
+
+        if replay.conv_kernel > 1 {
+            let b = replay.qkv_in.dim(0);
+            let cd = replay.qkv_in.dim(2);
+            let qkv_acc = replay.qkv_in.take_axis(&idx_arr, 1);
+            let conv_seq = replay.conv_state_in.concatenate_2(&qkv_acc, 1);
+            layer.conv_state =
+                Some(conv_seq.slice(&[0, acc_len, 0], &[b, acc_len + replay.conv_kernel - 1, cd]));
+        } else {
+            layer.conv_state = Some(replay.conv_state_in.clone());
+        }
+    }
+    Ok(())
+}
