@@ -293,6 +293,9 @@ pub struct CompiledTree {
     /// `[1, 1, N, past_length + N]` additive mask, same dtype as the
     /// target's hidden state.
     pub attention_mask: Array,
+    /// Topological parent indices (`parents[0] == -1`, `0 <= parents[i] < i`),
+    /// length `N = current_length`.
+    pub parents: Vec<i32>,
     /// Length N = 1 + node_count.
     pub current_length: usize,
 }
@@ -339,11 +342,11 @@ pub fn compile_tree(
     let total_k = past_length as usize + current_length;
     let mut mask_vec: Vec<f32> = vec![0.0; current_length * total_k];
     let neg_inf = f32::NEG_INFINITY;
-    for i in 0..current_length {
-        for j in 0..current_length {
-            if !tree.visibility[i][j] {
-                let idx = i * total_k + past_length as usize + j;
-                mask_vec[idx] = neg_inf;
+    for (i, vis_row) in tree.visibility.iter().enumerate().take(current_length) {
+        let row_base = i * total_k + past_length as usize;
+        for (j, &visible) in vis_row.iter().enumerate().take(current_length) {
+            if !visible {
+                mask_vec[row_base + j] = neg_inf;
             }
         }
     }
@@ -354,6 +357,7 @@ pub fn compile_tree(
         verify_input_ids,
         verify_position_ids,
         attention_mask,
+        parents: tree.parents.clone(),
         current_length,
     }
 }

@@ -216,9 +216,9 @@ fn models() -> Models {
         let mut sparse = 0;
         for (layer, packed) in qwen.model.layers.iter_mut().zip(&packed) {
             if let Qwen3NextFeedForward::MoE(block) = &mut layer.mlp {
-                *block.switch_mlp_gate_proj = packed.gate.clone();
-                *block.switch_mlp_up_proj = packed.up.clone();
-                *block.switch_mlp_down_proj = packed.down.clone();
+                block.switch_mlp.gate_proj.weight = packed.gate.clone();
+                block.switch_mlp.up_proj.weight = packed.up.clone();
+                block.switch_mlp.down_proj.weight = packed.down.clone();
                 sparse += 1;
             }
         }

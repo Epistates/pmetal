@@ -174,11 +174,12 @@ where
     )?;
     let mut seed = last_token_hidden(&hidden);
     out.emit(pending, &mut on_token);
+    let mut adaptive_budget = crate::speculative::AdaptiveDraftBudget::new(budget, 0.4);
 
     while !out.stopped {
         let remaining = gen_config.max_new_tokens - out.num_generated;
         // A round emits at most one token past its drafts.
-        let max_draft = budget.min(remaining - 1);
+        let max_draft = adaptive_budget.next_depth(remaining.saturating_sub(1));
         let position = out.token_ids.len() - 1;
 
         let mut drafts = Vec::with_capacity(max_draft);
@@ -222,22 +223,32 @@ where
         if !drafts.is_empty() {
             metrics.record_verify_step(drafts.len(), accepted);
         }
+        adaptive_budget.observe(drafts.len(), accepted);
 
+        let mut emitted_drafts = 0usize;
         for &draft in &drafts[..accepted] {
             if out.stopped {
                 break;
             }
+            let prev_len = out.num_generated;
             out.emit(draft, &mut on_token);
-            metrics.emitted_draft_tokens += 1;
+            if out.num_generated > prev_len {
+                emitted_drafts += 1;
+                metrics.emitted_draft_tokens += 1;
+            }
         }
+        let _ = emitted_drafts;
         if out.stopped {
             break;
         }
+        let prev_len = out.num_generated;
         out.emit(next, &mut on_token);
-        if accepted == drafts.len() {
-            metrics.bonus_tokens += usize::from(!drafts.is_empty());
-        } else {
-            metrics.correction_tokens += 1;
+        if out.num_generated > prev_len && !drafts.is_empty() {
+            if accepted == drafts.len() {
+                metrics.bonus_tokens += 1;
+            } else {
+                metrics.correction_tokens += 1;
+            }
         }
         if out.stopped {
             break;

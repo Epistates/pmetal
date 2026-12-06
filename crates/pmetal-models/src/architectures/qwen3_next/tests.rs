@@ -457,9 +457,9 @@ fn a_sequence_through_a_sparse_block_is_its_tokens_through_it() {
     let mut moe = Qwen3NextSparseMoeBlock::new(&config).unwrap();
     let randn = |shape: &[i32]| pmetal_runtime::compat::random::normal(shape, Dtype::Float32);
     *moe.gate.weight = randn(&[8, 32]);
-    *moe.switch_mlp_gate_proj = randn(&[8, 16, 32]);
-    *moe.switch_mlp_up_proj = randn(&[8, 16, 32]);
-    *moe.switch_mlp_down_proj = randn(&[8, 32, 16]);
+    moe.switch_mlp.gate_proj.weight = randn(&[8, 16, 32]);
+    moe.switch_mlp.up_proj.weight = randn(&[8, 16, 32]);
+    moe.switch_mlp.down_proj.weight = randn(&[8, 32, 16]);
     *moe.shared_expert.gate_proj.weight = randn(&[32, 32]);
     *moe.shared_expert.up_proj.weight = randn(&[32, 32]);
     *moe.shared_expert.down_proj.weight = randn(&[32, 32]);
@@ -490,11 +490,11 @@ fn a_sequence_through_a_sparse_block_is_its_tokens_through_it() {
     );
 
     // Gradient of sum(output) with respect to the gate expert stack.
-    let stack = moe.switch_mlp_gate_proj.as_ref().clone();
+    let stack = moe.switch_mlp.gate_proj.weight.as_ref().clone();
     let mut grad_of = |input: &Array| {
         let (_, grads) = pmetal_runtime::compat::nn::value_and_grad_explicit(
             |arrays: &[Array]| {
-                *moe.switch_mlp_gate_proj = arrays[0].clone();
+                moe.switch_mlp.gate_proj.weight = arrays[0].clone();
                 moe.forward(&arrays[1]).unwrap().sum(None)
             },
             &[stack.clone(), input.clone()],
@@ -977,13 +977,13 @@ fn test_sanitize_weights_stacks_fused_qwen35_moe_experts() {
     sanitize_weights(&mut weights, &config, Qwen3NextSanitizeOptions::default()).unwrap();
 
     let gate = weights
-        .get("model.layers.0.mlp.switch_mlp_gate_proj")
+        .get("model.layers.0.mlp.switch_mlp.gate_proj.weight")
         .unwrap();
     let up = weights
-        .get("model.layers.0.mlp.switch_mlp_up_proj")
+        .get("model.layers.0.mlp.switch_mlp.up_proj.weight")
         .unwrap();
     let down = weights
-        .get("model.layers.0.mlp.switch_mlp_down_proj")
+        .get("model.layers.0.mlp.switch_mlp.down_proj.weight")
         .unwrap();
     assert_eq!(gate.shape(), &[2, 4, 8]);
     assert_eq!(up.shape(), &[2, 4, 8]);
@@ -1043,4 +1043,83 @@ fn test_placeholder_sparse_moe_block_requires_offload_before_forward() {
     );
     let err = block.forward(&x).unwrap_err().to_string();
     assert!(err.contains("enable expert offloading"));
+}
+
+#[test]
+#[serial]
+fn qwen3_next_moe_exposes_experts_for_lora_and_qat_gradients() {
+    use pmetal_runtime::compat::{ModuleParametersExt, VisitLinears, builtin_quant_scheme};
+
+    let config = Qwen3NextConfig {
+        num_hidden_layers: 1,
+        num_experts: 4,
+        num_experts_per_tok: 2,
+        moe_intermediate_size: 32,
+        norm_topk_prob: true,
+        ..tiny_config()
+    };
+    let mut model = Qwen3NextForCausalLM::new(config).unwrap();
+
+    let mut expert_paths = Vec::new();
+    let scheme = builtin_quant_scheme("mxfp4", 32).expect("mxfp4 scheme");
+    model.visit_experts_mut("", 1, &mut |path, top_k, expert| {
+        expert_paths.push((path.to_string(), top_k));
+        expert
+            .attach_lora(4, 8.0, false)
+            .expect("attach expert lora");
+        expert.attach_qat(scheme.clone(), true);
+        let ad = expert.adapter.as_mut().unwrap();
+        let b_shape = ad.b.shape().to_vec();
+        ad.b = Array::ones_f32(&b_shape).multiply(&Array::from_f32(0.02));
+    });
+
+    assert_eq!(expert_paths.len(), 3);
+    assert!(
+        expert_paths
+            .iter()
+            .any(|(p, k)| p.ends_with(".switch_mlp.gate_proj") && *k == 2)
+    );
+
+    let trainable: Vec<(String, Array)> = model
+        .flatten_trainable_params()
+        .into_iter()
+        .filter(|(k, _)| k.contains(".switch_mlp.") && k.contains(".lora_"))
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect();
+    assert_eq!(
+        trainable.len(),
+        6,
+        "3 expert projections * (lora_a, lora_b)"
+    );
+
+    let input_ids = Array::from_slice(&[1i32, 2, 3, 4], &[1, 4]);
+    let names: Vec<String> = trainable.iter().map(|(k, _)| k.clone()).collect();
+    let init_vals: Vec<Array> = trainable.iter().map(|(_, v)| v.clone()).collect();
+    let (loss, grads) = pmetal_runtime::compat::nn::value_and_grad_explicit(
+        |arrays: &[Array]| {
+            let mut params = model.flatten_params_mut();
+            for (name, arr) in names.iter().zip(arrays.iter()) {
+                if let Some(slot) = params.get_mut(name.as_str()) {
+                    **slot = arr.clone();
+                }
+            }
+            drop(params);
+            let logits = model.forward(&arrays[names.len()], None).unwrap();
+            logits.square().mean(None)
+        },
+        &init_vals,
+        &[input_ids],
+    )
+    .unwrap();
+    loss.eval();
+    assert!(loss.item::<f32>().is_finite());
+
+    let any_nonzero = grads.iter().any(|g| {
+        g.eval();
+        g.abs().sum(None).item::<f32>() > 1e-6
+    });
+    assert!(
+        any_nonzero,
+        "expected non-zero QAT+LoRA gradients in Qwen3Next SwitchMlp"
+    );
 }

@@ -193,14 +193,12 @@ fn tree_verification_decodes_what_greedy_decoding_does() {
 /// path sees: the logits the tree forward gives at a node (tree attention
 /// mask, the node's own rope position, siblings hidden) are those of running
 /// the prompt, the root and the node's ancestors straight through.
-#[test]
-#[serial]
-fn a_tree_forward_gives_each_node_the_logits_of_its_own_path() {
+fn check_tree_forward_matches_straight_path(prefix: &str, tol: f32) {
     use pmetal_cache::speculative::SpecCapture;
     use pmetal_models::ddtree::{build_tree, compile_tree};
     use pmetal_runtime::compat::Array;
 
-    let dir = checkpoint("qwen3_yarn");
+    let dir = checkpoint(prefix);
     let mut target = NativeQwen3Target::load(dir.path()).expect("native target loads");
 
     // A draft distribution over three positions, wide enough that the tree
@@ -236,6 +234,8 @@ fn a_tree_forward_gives_each_node_the_logits_of_its_own_path() {
             &compiled.verify_input_ids,
             &compiled.verify_position_ids,
             &compiled.attention_mask,
+            &compiled.parents,
+            Some(&mut kv),
             &mut capture,
         )
         .expect("tree verify");
@@ -274,10 +274,22 @@ fn a_tree_forward_gives_each_node_the_logits_of_its_own_path() {
         let diff = pmetal_cache::test_utils::max_abs_diff(&got, &want);
         drain("straight");
         assert!(
-            diff < 1e-4,
-            "node {node} differs from its straight path by {diff:.3e}"
+            diff < tol,
+            "{prefix} node {node} differs from its straight path by {diff:.3e} (tol={tol:.1e})"
         );
     }
+}
+
+#[test]
+#[serial]
+fn a_tree_forward_gives_each_node_the_logits_of_its_own_path() {
+    check_tree_forward_matches_straight_path("qwen3_yarn", 1e-4);
+}
+
+#[test]
+#[serial]
+fn hybrid_gdn_tree_verify_matches_straight_path_for_every_node() {
+    check_tree_forward_matches_straight_path("qwen3_5_swish", 1e-3);
 }
 
 fn array_row(tokens: &[u32]) -> pmetal_runtime::compat::Array {
@@ -288,14 +300,12 @@ fn array_row(tokens: &[u32]) -> pmetal_runtime::compat::Array {
 /// After a tree round the cache keeps the accepted path and nothing else:
 /// the next token's logits are those of the prompt, the root and the path run
 /// straight through.
-#[test]
-#[serial]
-fn a_compacted_tree_cache_continues_like_the_straight_path() {
+fn check_compacted_tree_continues_like_straight_path(prefix: &str, tol: f32) {
     use pmetal_cache::speculative::SpecCapture;
     use pmetal_models::ddtree::{build_tree, compile_tree};
     use pmetal_runtime::compat::Array;
 
-    let dir = checkpoint("qwen3_yarn");
+    let dir = checkpoint(prefix);
     let mut target = NativeQwen3Target::load(dir.path()).expect("native target loads");
     let rows: Vec<f32> = (0..3 * 80)
         .map(|i| match (i / 80, i % 80) {
@@ -335,10 +345,14 @@ fn a_compacted_tree_cache_continues_like_the_straight_path() {
             &compiled.verify_input_ids,
             &compiled.verify_position_ids,
             &compiled.attention_mask,
+            &compiled.parents,
+            Some(&mut kv),
             &mut capture,
         )
         .expect("tree verify");
-    target.compact_tree_cache(past, compiled.current_length, &accepted);
+    target
+        .compact_tree_cache(Some(&mut kv), past, compiled.current_length, &accepted)
+        .expect("compact tree cache");
     let next = 33u32;
     let continued = target
         .forward_with_capture(&array_row(&[next]), None, Some(&mut kv), None, &mut capture)
@@ -367,7 +381,34 @@ fn a_compacted_tree_cache_continues_like_the_straight_path() {
     let diff = pmetal_cache::test_utils::max_abs_diff(&continued, &want);
     drain("straight");
     assert!(
-        diff < 1e-4,
-        "the compacted cache continues {diff:.3e} off the straight path"
+        diff < tol,
+        "{prefix} compacted cache continues {diff:.3e} off the straight path (tol={tol:.1e})"
     );
+}
+
+#[test]
+#[serial]
+fn a_compacted_tree_cache_continues_like_the_straight_path() {
+    check_compacted_tree_continues_like_straight_path("qwen3_yarn", 1e-4);
+}
+
+#[test]
+#[serial]
+fn hybrid_gdn_compacted_tree_cache_continues_like_the_straight_path() {
+    check_compacted_tree_continues_like_straight_path("qwen3_5_swish", 1e-3);
+}
+
+#[test]
+#[serial]
+fn hybrid_gdn_tree_verification_decodes_what_greedy_decoding_does() {
+    let dir = checkpoint("qwen3_5_swish");
+    let target = NativeQwen3Target::load(dir.path()).expect("native target loads");
+    assert!(target.supports_tree_verify());
+    let mut decoder = DFlashDecoder::new(target, random_draft(64, 80, 5));
+    let config = DFlashConfig::new(GenerationConfig::greedy(NEW_TOKENS));
+    let plain = decoder.generate_plain(&PROMPT, &config).expect("plain");
+    let tree = decoder.generate_ddtree(&PROMPT, &config, 8).expect("tree");
+    drain("hybrid gdn tree decode");
+    assert_eq!(tree.tokens, plain.tokens);
+    assert!(tree.metrics.total_drafted > 0);
 }

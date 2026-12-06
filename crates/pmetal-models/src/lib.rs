@@ -73,6 +73,7 @@ pub mod native {
 }
 pub mod ollama;
 pub mod pack_experts;
+pub mod pld;
 pub mod pooling;
 pub mod qwen3_next_mtp;
 pub mod resolve;
@@ -91,13 +92,14 @@ pub use layer_stream::{
     StreamedLayerWeights, TensorSliceSpec,
 };
 pub use loader::*;
+pub use pld::{PldConfig, PromptLookupDrafter, generate_pld_streaming_with};
 pub use qwen3_next_mtp::*;
 pub use resolve::UnsupportedModel;
 pub use rl_generation::{
     BatchedGenerationOutput, BatchedRlConfig, BatchedRlGenerator, generate_rl_completions,
 };
 pub use speculative::{
-    SpeculativeDecodeMetrics, SpeculativeDraws, correction_log_probs,
+    AdaptiveDraftBudget, SpeculativeDecodeMetrics, SpeculativeDraws, correction_log_probs,
     token_probability_from_log_probs,
 };
 pub use traits::{CausalLMModel, ModelConfig};

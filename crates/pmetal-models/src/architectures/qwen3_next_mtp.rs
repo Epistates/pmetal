@@ -296,11 +296,11 @@ fn stack_mtp_expert_weights(
             let inter = config.moe_intermediate_size;
             let gate = ops::slice_axis(&gate_up, 1, 0, inter);
             let up = ops::slice_axis(&gate_up, 1, inter, inter * 2);
-            weights.insert(format!("{prefix}.switch_mlp_gate_proj"), gate);
-            weights.insert(format!("{prefix}.switch_mlp_up_proj"), up);
+            weights.insert(format!("{prefix}.switch_mlp.gate_proj.weight"), gate);
+            weights.insert(format!("{prefix}.switch_mlp.up_proj.weight"), up);
         }
         if let Some(down) = weights.remove(&fused_down) {
-            weights.insert(format!("{prefix}.switch_mlp_down_proj"), down);
+            weights.insert(format!("{prefix}.switch_mlp.down_proj.weight"), down);
         }
 
         for name in ["gate_proj", "up_proj", "down_proj"] {
@@ -314,9 +314,9 @@ fn stack_mtp_expert_weights(
             if !expert_weights.is_empty() {
                 let stacked = ops::stack_axis(&expert_weights, 0);
                 let dest = match name {
-                    "gate_proj" => format!("{prefix}.switch_mlp_gate_proj"),
-                    "up_proj" => format!("{prefix}.switch_mlp_up_proj"),
-                    "down_proj" => format!("{prefix}.switch_mlp_down_proj"),
+                    "gate_proj" => format!("{prefix}.switch_mlp.gate_proj.weight"),
+                    "up_proj" => format!("{prefix}.switch_mlp.up_proj.weight"),
+                    "down_proj" => format!("{prefix}.switch_mlp.down_proj.weight"),
                     _ => unreachable!(),
                 };
                 weights.insert(dest, stacked);

@@ -25,8 +25,10 @@
 //! would use.
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 
-use pmetal_cache::kv_cache::KVCache;
+use pmetal_cache::kv_cache::{CacheMode, KVCache};
+use pmetal_cache::prefix_cache::PrefixCache;
 use pmetal_runtime::compat::Exception;
 use pmetal_runtime::decode::DecodeSampler;
 
@@ -34,7 +36,7 @@ use crate::architectures::{
     Gemma4AssistantForCausalLM, Qwen3NextMtpForCausalLM, load_gemma4_assistant_from_dir,
     load_qwen3_next_mtp_from_dir,
 };
-use crate::dflash_decoder::{DFlashConfig, DFlashDecoder};
+use crate::dflash_decoder::{DFlashConfig, DFlashDecoder, DFlashTarget};
 use crate::dflash_drafter::is_dflash_draft;
 use crate::dflash_drafts::{DFlashDraft, DFlashDraftQuant, load_dflash_draft};
 use crate::dispatcher::DynamicModel;
@@ -43,6 +45,7 @@ use crate::gemma4_mtp::{
 };
 use crate::generation::{GenerationConfig, StopReason};
 use crate::mtp::generate_mtp_streaming_with;
+use crate::pld::{PldConfig, generate_pld_streaming_with_prefill_hook};
 use crate::qwen3_next_mtp::{
     Qwen3NextMtpDrafter, Qwen3NextMtpVerifier, validate_qwen3_next_mtp_pair,
 };
@@ -65,7 +68,11 @@ pub enum SpeculatorSpec {
     Draft {
         path: PathBuf,
         tokens: Option<usize>,
+        /// Optional DDTree verification node budget for DFlash tree decoding.
+        tree_budget: Option<usize>,
     },
+    /// Zero-config Prompt Lookup Decoding (n-gram matching over prompt + output).
+    PromptLookup { max_draft_tokens: usize },
 }
 
 /// What a speculative generation did.
@@ -80,6 +87,8 @@ pub struct SpeculativeRun {
     pub drafted_tokens: usize,
     /// Proposed tokens the target accepted.
     pub accepted_tokens: usize,
+    /// Prompt tokens restored from prefix cache before drafting began.
+    pub cached_prompt_tokens: usize,
 }
 
 impl SpeculativeRun {
@@ -108,7 +117,10 @@ enum Drafter {
     DFlash {
         draft: Option<Box<DFlashDraft>>,
         block: Option<usize>,
+        tree_budget: Option<usize>,
     },
+    /// Zero-config host-side n-gram prompt lookup drafter.
+    PromptLookup(PldConfig),
 }
 
 /// A drafter loaded for one target model. See the module docs.
@@ -159,15 +171,38 @@ impl Speculator {
                     draft_tokens: (*draft_tokens).max(1),
                 }
             }
-            SpeculatorSpec::Draft { path, tokens } => {
+            SpeculatorSpec::Draft {
+                path,
+                tokens,
+                tree_budget,
+            } => {
                 if is_dflash_draft(path) {
                     let draft = load_dflash_draft(path, DFlashDraftQuant::None)?;
                     Self::check_dflash_pair(target, &draft)?;
+                    if tree_budget.is_some_and(|b| b > 0) {
+                        if draft.is_dflash2() {
+                            return Err(Exception::custom(
+                                "--draft-tree-budget is not supported with DFlash-2 draft models",
+                            ));
+                        }
+                        if !target.supports_tree_verify() {
+                            return Err(Exception::custom(format!(
+                                "--draft-tree-budget is not supported for target architecture {:?}",
+                                target.architecture()
+                            )));
+                        }
+                    }
                     Drafter::DFlash {
                         draft: Some(Box::new(draft)),
                         block: *tokens,
+                        tree_budget: *tree_budget,
                     }
                 } else {
+                    if tree_budget.is_some_and(|b| b > 0) {
+                        return Err(Exception::custom(
+                            "--draft-tree-budget is only supported with DFlash-1 draft models, not Gemma 4 assistants",
+                        ));
+                    }
                     let DynamicModel::Gemma4(model) = target else {
                         return Err(mismatch(
                             "a draft model is a DFlash draft or a Gemma 4 assistant; \
@@ -189,6 +224,10 @@ impl Speculator {
                     }
                 }
             }
+            SpeculatorSpec::PromptLookup { max_draft_tokens } => Drafter::PromptLookup(PldConfig {
+                max_draft_tokens: (*max_draft_tokens).max(1),
+                ..PldConfig::default()
+            }),
         };
         Ok(Self {
             drafter,
@@ -261,9 +300,21 @@ impl Speculator {
             drafter: Drafter::DFlash {
                 draft: Some(Box::new(draft)),
                 block,
+                tree_budget: None,
             },
             max_seq_len,
         })
+    }
+
+    /// A zero-config Prompt Lookup Decoding speculator.
+    pub fn from_prompt_lookup(max_draft_tokens: usize, max_seq_len: usize) -> Self {
+        Self {
+            drafter: Drafter::PromptLookup(PldConfig {
+                max_draft_tokens: max_draft_tokens.max(1),
+                ..PldConfig::default()
+            }),
+            max_seq_len,
+        }
     }
 
     fn check_dflash_pair(target: &DynamicModel, draft: &DFlashDraft) -> Result<(), Exception> {
@@ -300,12 +351,13 @@ impl Speculator {
         }
     }
 
-    /// What drafts: `"qwen-mtp"`, `"gemma4-assistant"` or `"dflash"`.
+    /// What drafts: `"qwen-mtp"`, `"gemma4-assistant"`, `"dflash"` or `"prompt-lookup"`.
     pub fn kind(&self) -> &'static str {
         match self.drafter {
             Drafter::QwenMtp { .. } => "qwen-mtp",
             Drafter::Gemma4 { .. } => "gemma4-assistant",
             Drafter::DFlash { .. } => "dflash",
+            Drafter::PromptLookup(_) => "prompt-lookup",
         }
     }
 
@@ -315,9 +367,10 @@ impl Speculator {
         match &self.drafter {
             Drafter::QwenMtp { draft_tokens, .. } => *draft_tokens,
             Drafter::Gemma4 { config, .. } => config.num_assistant_tokens,
-            Drafter::DFlash { draft, block } => block
+            Drafter::DFlash { draft, block, .. } => block
                 .or_else(|| draft.as_ref().map(|draft| draft.block_size()))
                 .unwrap_or(0),
+            Drafter::PromptLookup(cfg) => cfg.max_draft_tokens,
         }
     }
 
@@ -336,6 +389,31 @@ impl Speculator {
         input_ids: &[u32],
         gen_config: &GenerationConfig,
         sampler: DecodeSampler,
+        on_token: impl FnMut(u32) -> bool,
+    ) -> Result<SpeculativeRun, Exception> {
+        self.generate_with_options(
+            target,
+            input_ids,
+            gen_config,
+            sampler,
+            CacheMode::Standard,
+            None,
+            on_token,
+        )
+    }
+
+    /// [`Self::generate`] with an explicit target [`CacheMode`] (including
+    /// quantized and TurboQuant KV caches) and an optional [`PrefixCache`] to
+    /// skip redundant prefill when supported by the drafter.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_options(
+        &mut self,
+        target: &mut DynamicModel,
+        input_ids: &[u32],
+        gen_config: &GenerationConfig,
+        sampler: DecodeSampler,
+        cache_mode: CacheMode,
+        prefix_cache: Option<&Mutex<PrefixCache>>,
         mut on_token: impl FnMut(u32) -> bool,
     ) -> Result<SpeculativeRun, Exception> {
         let max_seq_len = self.max_seq_len;
@@ -345,7 +423,7 @@ impl Speculator {
                 cache,
                 draft_tokens,
             } => {
-                let mut kv = target.create_cache(max_seq_len);
+                let mut kv = target.create_cache_with_mode(max_seq_len, cache_mode);
                 let mut mamba = target.create_mamba_cache().ok_or_else(|| {
                     Exception::custom("Qwen MTP needs the target's GDN state; it has none")
                 })?;
@@ -366,7 +444,7 @@ impl Speculator {
                 Ok(Self::mtp_run(&out))
             }
             Drafter::Gemma4 { assistant, config } => {
-                let mut kv = target.create_cache(max_seq_len);
+                let mut kv = target.create_cache_with_mode(max_seq_len, cache_mode);
                 let DynamicModel::Gemma4(model) = target else {
                     return Err(mismatch("this speculator drafts for Gemma 4", target));
                 };
@@ -383,16 +461,25 @@ impl Speculator {
                 )?;
                 Ok(Self::mtp_run(&out))
             }
-            Drafter::DFlash { draft, block } => {
+            Drafter::DFlash {
+                draft,
+                block,
+                tree_budget,
+            } => {
                 let lent = draft
                     .take()
                     .ok_or_else(|| Exception::custom("the DFlash draft is lent out"))?;
                 let mut decoder = DFlashDecoder::new(&mut *target, *lent);
                 let config = DFlashConfig {
                     speculative_tokens: *block,
+                    cache_mode,
                     ..DFlashConfig::new(gen_config.clone())
                 };
-                let result = decoder.generate_with(input_ids, &config, sampler, &mut on_token);
+                let result = if let Some(budget) = (*tree_budget).filter(|&b| b > 0) {
+                    decoder.generate_ddtree_with(input_ids, &config, budget, sampler, &mut on_token)
+                } else {
+                    decoder.generate_with(input_ids, &config, sampler, &mut on_token)
+                };
                 // The draft goes back whatever the decode did.
                 *draft = Some(Box::new(decoder.into_draft()));
                 let out = result?;
@@ -401,7 +488,63 @@ impl Speculator {
                     stopped_by_token: out.stopped_by_token,
                     drafted_tokens: out.metrics.total_drafted,
                     accepted_tokens: out.metrics.total_accepted,
+                    cached_prompt_tokens: 0,
                 })
+            }
+            Drafter::PromptLookup(pld_cfg) => {
+                let mut kv = target.create_cache_with_mode(max_seq_len, cache_mode);
+                let mut mamba = target.create_mamba_cache();
+                let is_hybrid = mamba.is_some();
+                let expected_mamba_layers = mamba.as_ref().map(|m| m.num_layers());
+                let mut cached_prompt_tokens = 0usize;
+                let mut prefix_hit_ok = false;
+                if let Some(pc_lock) = prefix_cache
+                    && input_ids.len() > 1
+                    && let Ok(mut pc) = pc_lock.lock()
+                    && pc.is_enabled()
+                    && let Ok(Some(hit)) =
+                        pc.find_longest_prefix_for(input_ids, kv.config(), expected_mamba_layers)
+                    && !(is_hybrid && hit.restored_state.is_none())
+                {
+                    cached_prompt_tokens = hit.prefix_len;
+                    kv = hit.restored_cache;
+                    if let Some(state) = hit.restored_state {
+                        mamba = Some(state);
+                    }
+                    prefix_hit_ok = true;
+                }
+                let _ = prefix_hit_ok;
+                let mut save_after_prefill = |prefill_kv: &KVCache,
+                                              prefill_mamba: Option<
+                    &pmetal_cache::kv_cache::MambaCache,
+                >| {
+                    if let Some(pc_lock) = prefix_cache
+                        && input_ids.len() > cached_prompt_tokens
+                        && let Ok(mut pc) = pc_lock.lock()
+                        && pc.is_enabled()
+                    {
+                        prefill_kv.eval();
+                        if let Some(mc) = prefill_mamba {
+                            mc.eval();
+                        }
+                        pc.insert_with_state(input_ids, prefill_kv, prefill_mamba);
+                    }
+                };
+                let out = generate_pld_streaming_with_prefill_hook(
+                    target,
+                    &mut kv,
+                    mamba.as_mut(),
+                    input_ids,
+                    cached_prompt_tokens,
+                    gen_config,
+                    sampler,
+                    pld_cfg,
+                    prefix_cache.is_some().then_some(&mut save_after_prefill),
+                    &mut on_token,
+                )?;
+                let mut run = Self::mtp_run(&out);
+                run.cached_prompt_tokens = cached_prompt_tokens;
+                Ok(run)
             }
         }
     }
@@ -413,6 +556,7 @@ impl Speculator {
             stopped_by_token: out.stop_reason == StopReason::StopToken,
             drafted_tokens: metrics.drafted_tokens,
             accepted_tokens: metrics.accepted_draft_tokens,
+            cached_prompt_tokens: 0,
         }
     }
 }

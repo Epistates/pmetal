@@ -17,7 +17,10 @@ pub mod mlp;
 pub mod rotary;
 pub mod switch_mlp;
 
-pub use attention::{GqaAttnParams, RopeMode, build_gqa_projections, gqa_sdpa_forward};
+pub use attention::{
+    GqaAttnParams, RopeMode, build_gqa_projections, gqa_sdpa_forward, shard_gqa_projections,
+    validate_gqa_projections,
+};
 pub use batched_attention::{
     BatchedGqaAttnCfg, batched_gqa_attn, batched_parallel_block, batched_perinorm_layer,
     batched_prenorm_layer, forward_batched_prenorm_lm, layers_have_scalar_rope,

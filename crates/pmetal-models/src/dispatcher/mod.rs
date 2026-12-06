@@ -20,7 +20,10 @@ use pmetal_runtime::compat::{
     Array, Dtype, Exception, Module, ModuleParameters, ModuleParametersExt, VisitLinears, nn, ops,
 };
 use pmetal_runtime::decode::last_token_hidden;
+use pmetal_runtime::distributed::Group;
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 
 const PARAM_EVAL_BATCH_SIZE: usize = 128;
 
@@ -38,6 +41,28 @@ pub struct DynamicModelLoadOptions {
     /// ([`ModelArchitecture::keeps_quantized_packed`]); those unpack, and log
     /// that they did.
     pub keep_quantized: bool,
+}
+
+fn is_quantized_gguf_linear(proj_path: &str, quantized_tensors: &HashSet<String>) -> bool {
+    if quantized_tensors.contains(&format!("{proj_path}.weight")) {
+        return true;
+    }
+    if let Some(prefix) = proj_path
+        .strip_suffix(".q_proj")
+        .or_else(|| proj_path.strip_suffix(".k_proj"))
+        .or_else(|| proj_path.strip_suffix(".v_proj"))
+        && quantized_tensors.contains(&format!("{prefix}.qkv_proj.weight"))
+    {
+        return true;
+    }
+    if let Some(prefix) = proj_path
+        .strip_suffix(".gate_proj")
+        .or_else(|| proj_path.strip_suffix(".up_proj"))
+        && quantized_tensors.contains(&format!("{prefix}.gate_up_proj.weight"))
+    {
+        return true;
+    }
+    false
 }
 
 fn eval_module_parameters_batched(module: &impl ModuleParametersExt) -> Result<(), Exception> {
@@ -734,6 +759,131 @@ impl LmHead {
             config = config.with_softcap(cap);
         }
         CutCrossEntropy::new(config).forward(&flat, &self.weight, targets, self.bias.as_ref())
+    }
+
+    /// Next-token-shifted per-token log-probabilities (`[B, S - 1]` f32) and
+    /// valid mask (`[B, S - 1]` f32) computed chunkwise via CutCrossEntropy
+    /// without materializing `[B, S - 1, vocab]` logits.
+    ///
+    /// Returns `Ok(None)` when `temperature` cannot be folded into pre-softcap
+    /// logit scaling (i.e. `softcap.is_some()` with `temperature != 1.0`) or
+    /// when `S <= 1`, signaling callers to fall back to the full-logits path.
+    pub fn shifted_per_token_logps(
+        &self,
+        hidden: &Array,
+        labels: &Array,
+        temperature: Option<f32>,
+    ) -> Result<Option<(Array, Array)>, Exception> {
+        use pmetal_runtime::nn::loss::{CutCrossEntropy, CutCrossEntropyConfig};
+
+        if hidden.ndim() != 3 || labels.ndim() != 2 {
+            return Err(Exception::custom(format!(
+                "shifted_per_token_logps expects hidden [B, S, H] and labels [B, S], got {:?} and {:?}",
+                hidden.shape(),
+                labels.shape()
+            )));
+        }
+        let batch = hidden.dim(0);
+        let seq_len = hidden.dim(1);
+        let width = hidden.dim(2);
+        if seq_len <= 1 || labels.dim(0) != batch || labels.dim(1) != seq_len {
+            return Ok(None);
+        }
+
+        let effective_scale = match temperature {
+            Some(t) if (t - 1.0).abs() > 1e-8 && t > 0.0 => {
+                if self.softcap.is_some() {
+                    return Ok(None);
+                }
+                self.logit_scale / t
+            }
+            _ => self.logit_scale,
+        };
+
+        let pred_hidden = hidden
+            .slice(&[0, 0, 0], &[batch, seq_len - 1, width])
+            .reshape(&[-1, width]);
+        let target_labels = labels.slice(&[0, 1], &[batch, seq_len]).reshape(&[-1]);
+
+        let mut config = CutCrossEntropyConfig::new()
+            .with_ignore_index(-100)
+            .with_logit_scale(effective_scale);
+        if let Some(cap) = self.softcap {
+            config = config.with_softcap(cap);
+        }
+
+        let (logps, valid) = CutCrossEntropy::new(config).per_token_logps(
+            &pred_hidden,
+            &self.weight,
+            &target_labels,
+            self.bias.as_ref(),
+        )?;
+        Ok(Some((
+            logps.reshape(&[batch, seq_len - 1]),
+            valid.reshape(&[batch, seq_len - 1]),
+        )))
+    }
+
+    /// Next-token-shifted student log-probabilities (`[B, S - 1, K]` f32)
+    /// gathered at `indices` (`[B, S, K]` or `[B, S - 1, K]`), computed a
+    /// vocabulary chunk at a time via
+    /// [`pmetal_runtime::nn::loss::CutCrossEntropy::chunked_lse_and_gathered_logits`] without
+    /// materializing `[B, S - 1, vocab]` logits.
+    ///
+    /// Returns `Ok(None)` when `S <= 1`.
+    pub fn shifted_sparse_logps(
+        &self,
+        hidden: &Array,
+        indices: &Array,
+        temperature: f32,
+    ) -> Result<Option<Array>, Exception> {
+        use pmetal_runtime::nn::loss::{CutCrossEntropy, CutCrossEntropyConfig};
+
+        if hidden.ndim() != 3 || indices.ndim() != 3 {
+            return Err(Exception::custom(format!(
+                "shifted_sparse_logps expects hidden [B, S, H] and indices [B, S|S-1, K], got {:?} and {:?}",
+                hidden.shape(),
+                indices.shape()
+            )));
+        }
+        let batch = hidden.dim(0);
+        let seq_len = hidden.dim(1);
+        let width = hidden.dim(2);
+        let k = indices.dim(2);
+        if seq_len <= 1 || indices.dim(0) != batch {
+            return Ok(None);
+        }
+        let idx_seq = indices.dim(1);
+        let pred_indices = if idx_seq == seq_len {
+            indices.slice(&[0, 0, 0], &[batch, seq_len - 1, k])
+        } else if idx_seq == seq_len - 1 {
+            indices.clone()
+        } else {
+            return Err(Exception::custom(format!(
+                "shifted_sparse_logps: indices seq dim {idx_seq} incompatible with hidden seq dim {seq_len}"
+            )));
+        };
+
+        let pred_hidden = hidden
+            .slice(&[0, 0, 0], &[batch, seq_len - 1, width])
+            .reshape(&[-1, width]);
+        let flat_indices = pred_indices.reshape(&[-1, k]);
+
+        let mut config = CutCrossEntropyConfig::new().with_logit_scale(self.logit_scale);
+        if let Some(cap) = self.softcap {
+            config = config.with_softcap(cap);
+        }
+        let (lse, gathered) = CutCrossEntropy::new(config).chunked_lse_and_gathered_logits(
+            &pred_hidden,
+            &self.weight,
+            self.bias.as_ref(),
+            &flat_indices,
+            temperature,
+        )?;
+        let logps = gathered
+            .subtract(&lse.expand_dims(-1))
+            .reshape(&[batch, seq_len - 1, k]);
+        Ok(Some(logps))
     }
 }
 
@@ -1440,7 +1590,7 @@ impl DynamicModel {
     /// verify their config and weight wiring against.
     pub fn load_gguf(
         path: impl AsRef<Path>,
-        _options: DynamicModelLoadOptions,
+        options: DynamicModelLoadOptions,
     ) -> Result<Self, Exception> {
         let path = path.as_ref();
         let gguf_config = GgufModelConfig::from_path(path)
@@ -1448,8 +1598,8 @@ impl DynamicModel {
         let arch = ModelArchitecture::resolve(&gguf_config.architecture, &[])
             .map_err(|e| Exception::custom(format!("GGUF architecture: {e}")))?;
 
-        let mut weights =
-            WeightLoader::load_gguf(path).map_err(|e| Exception::custom(format!("GGUF: {e}")))?;
+        let (mut weights, quantized_tensors) = WeightLoader::load_gguf_with_quantized_set(path)
+            .map_err(|e| Exception::custom(format!("GGUF: {e}")))?;
 
         // A GGUF with no `output.weight` ties its head to the embedding; one
         // with it has an untied head, which the model has to hold. The configs
@@ -1471,7 +1621,7 @@ impl DynamicModel {
                 .map_err(|e| Exception::custom(format!("GGUF: {e}")))?;
         }
 
-        match arch {
+        let mut model = match arch {
             ModelArchitecture::Llama => {
                 let mut config = gguf_config.to_llama_config();
                 config.tie_word_embeddings = tied;
@@ -1484,7 +1634,7 @@ impl DynamicModel {
                 let mut model = LlamaForCausalLM::new(config)?;
                 assign_weights(&mut model, weights, &policy)
                     .map_err(|e| Exception::custom(e.to_string()))?;
-                Ok(Self::Llama(model))
+                Self::Llama(model)
             }
             ModelArchitecture::Qwen2 => {
                 let mut config = gguf_config.to_qwen2_config();
@@ -1492,7 +1642,7 @@ impl DynamicModel {
                 let mut model = Qwen2ForCausalLM::new(config)?;
                 assign_weights(&mut model, weights, &policy)
                     .map_err(|e| Exception::custom(e.to_string()))?;
-                Ok(Self::Qwen2(model))
+                Self::Qwen2(model)
             }
             ModelArchitecture::Qwen3 => {
                 let mut config = gguf_config.to_qwen3_config();
@@ -1500,7 +1650,7 @@ impl DynamicModel {
                 let mut model = Qwen3ForCausalLM::new_for_loading(config)?;
                 assign_weights(&mut model, weights, &policy)
                     .map_err(|e| Exception::custom(e.to_string()))?;
-                Ok(Self::Qwen3(model))
+                Self::Qwen3(model)
             }
             ModelArchitecture::Mistral => {
                 let mut config = gguf_config.to_mistral_config();
@@ -1508,7 +1658,7 @@ impl DynamicModel {
                 let mut model = MistralForCausalLM::new(config)?;
                 assign_weights(&mut model, weights, &policy)
                     .map_err(|e| Exception::custom(e.to_string()))?;
-                Ok(Self::Mistral(model))
+                Self::Mistral(model)
             }
             ModelArchitecture::Phi | ModelArchitecture::Phi4 => {
                 // LongRoPE's two factor tables ride beside the weights.
@@ -1536,11 +1686,11 @@ impl DynamicModel {
                 let mut model = PhiForCausalLM::new(config)?;
                 assign_weights(&mut model, weights, &policy)
                     .map_err(|e| Exception::custom(e.to_string()))?;
-                Ok(if arch == ModelArchitecture::Phi4 {
+                if arch == ModelArchitecture::Phi4 {
                     Self::Phi4(model)
                 } else {
                     Self::Phi(model)
-                })
+                }
             }
             ModelArchitecture::Gemma => {
                 // Gemma's head is its embedding. A file that carries a head of
@@ -1567,7 +1717,7 @@ impl DynamicModel {
                 crate::loader::load_gemma_weights(&mut model, &weights)
                     .map_err(|e| Exception::custom(e.to_string()))?;
                 eval_module_parameters_batched(&model)?;
-                Ok(Self::Gemma(model))
+                Self::Gemma(model)
             }
             ModelArchitecture::Gemma4 => {
                 if weights.contains_key("lm_head.weight") {
@@ -1582,16 +1732,59 @@ impl DynamicModel {
                 crate::architectures::gemma4::load_gemma4_weights(&mut model, &weights)
                     .map_err(|e| Exception::custom(e.to_string()))?;
                 eval_module_parameters_batched(&model)?;
-                Ok(Self::Gemma4(model))
+                Self::Gemma4(model)
             }
-            other => Err(Exception::custom(format!(
-                "GGUF architecture {:?} ({other}) cannot be loaded from a GGUF file. \
-                 GGUF loading covers the dense Llama, Qwen2, Qwen3, Mistral, Gemma (1 to 4) \
-                 and Phi-3 / Phi-4 decoders; load the {other} checkpoint from its \
-                 safetensors weights.",
-                gguf_config.architecture
-            ))),
+            other => {
+                return Err(Exception::custom(format!(
+                    "GGUF architecture {:?} ({other}) cannot be loaded from a GGUF file. \
+                     GGUF loading covers the dense Llama, Qwen2, Qwen3, Mistral, Gemma (1 to 4) \
+                     and Phi-3 / Phi-4 decoders; load the {other} checkpoint from its \
+                     safetensors weights.",
+                    gguf_config.architecture
+                )));
+            }
+        };
+
+        if options.keep_quantized && !quantized_tensors.is_empty() {
+            let output_path = model.output_projection_path();
+            let mut pack_err: Option<Exception> = None;
+            model.visit_linears_mut("", &mut |proj_path, linear| {
+                if pack_err.is_some()
+                    || linear.quant.is_some()
+                    || output_path.as_deref() == Some(proj_path)
+                    || linear.shape().1 % 64 != 0
+                    || !is_quantized_gguf_linear(proj_path, &quantized_tensors)
+                {
+                    return;
+                }
+                let params = pmetal_runtime::native_weight::QuantParams {
+                    group_size: 64,
+                    bits: 8,
+                    mode: pmetal_runtime::QuantizedMode::Affine,
+                };
+                match linear.quantize(params) {
+                    Ok(()) => {
+                        let arrays: Vec<&Array> = linear
+                            .parameters()
+                            .into_values()
+                            .filter_map(|v| match v {
+                                pmetal_runtime::compat::NestedValue::Value(a) => Some(a),
+                                _ => None,
+                            })
+                            .collect();
+                        if let Err(e) = pmetal_runtime::compat::transforms::eval(arrays) {
+                            pack_err = Some(e);
+                        }
+                    }
+                    Err(e) => pack_err = Some(e),
+                }
+            });
+            if let Some(err) = pack_err {
+                return Err(err);
+            }
         }
+
+        Ok(model)
     }
 
     pub fn forward(&mut self, input_ids: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
@@ -1701,6 +1894,30 @@ impl DynamicModel {
     /// [`forward_with_cross_states`]: Self::forward_with_cross_states
     pub fn supports_cross_attention(&self) -> bool {
         matches!(self, Self::Mllama(_))
+    }
+
+    /// Shard supported architectures (`Llama`, `Qwen3`, dense `Gemma4`) across
+    /// Megatron-style tensor-parallel `group`.
+    ///
+    /// Returns `Ok(true)` when the model was sharded, `Ok(false)` when this
+    /// architecture has no TP sharding pass yet, or `Err` on invalid head/dim
+    /// divisibility or unsupported MoE layers.
+    pub fn shard_for_tensor_parallel(&mut self, group: Arc<Group>) -> Result<bool, Exception> {
+        match self {
+            Self::Llama(m) => {
+                m.shard_for_tensor_parallel(group)?;
+                Ok(true)
+            }
+            Self::Qwen3(m) => {
+                m.shard_for_tensor_parallel(group)?;
+                Ok(true)
+            }
+            Self::Gemma4(m) => {
+                m.shard_for_tensor_parallel(group)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// Whether [`forward_with_positions`] actually applies the positions for

@@ -244,6 +244,7 @@ fn a_drafter_for_another_family_is_refused_at_load() {
         &SpeculatorSpec::Draft {
             path: dir.path().to_path_buf(),
             tokens: None,
+            tree_budget: None,
         },
         64,
     ) else {

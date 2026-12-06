@@ -4,8 +4,8 @@
 //! GGUF side: tensor-name mapping, dequantization and the model config GGUF
 //! carries in its metadata.
 
-use pmetal_runtime::compat::Array;
-use std::collections::HashMap;
+use pmetal_runtime::compat::{Array, Dtype};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Error type for weight loading.
@@ -202,13 +202,15 @@ pub struct WeightLoader;
 impl WeightLoader {
     /// Load weights from GGUF format.
     ///
-    /// Dequantizes all tensors to F32 and maps tensor names to HuggingFace format.
+    /// Load a GGUF checkpoint into HuggingFace-named tensors, preserving native
+    /// precision (`F32`/`F16`/`BF16`) and converting quantized 2D weights to
+    /// `BF16` instead of keeping everything as `F32`.
     ///
-    /// The tensors come out as the Hugging Face checkpoint of the same model
-    /// holds them, so the conventions the GGUF architecture writes differently
-    /// are undone here: Gemma's tensor names for Gemma 2 and 3 and its norm
-    /// weights, which a GGUF stores with the 1 the model adds already applied.
-    pub fn load_gguf(path: impl AsRef<Path>) -> Result<HashMap<String, Array>, WeightFormatError> {
+    /// Returns `(weights, quantized_tensor_names)` where `quantized_tensor_names`
+    /// records the 2D quantized weights eligible for packed inference.
+    pub fn load_gguf_with_quantized_set(
+        path: impl AsRef<Path>,
+    ) -> Result<(HashMap<String, Array>, HashSet<String>), WeightFormatError> {
         let path = path.as_ref();
 
         let gguf_path = resolve_gguf_path(path)?;
@@ -220,6 +222,7 @@ impl WeightLoader {
         let gemma = GemmaGguf::of(model.architecture());
 
         let mut weights = HashMap::new();
+        let mut quantized_tensors = HashSet::new();
 
         // Load and dequantize each tensor, in on-disk order
         let tensor_names: Vec<String> = model
@@ -269,12 +272,42 @@ impl WeightLoader {
                 }
             }
 
-            // Create MLX array
-            let array = Array::from_slice(&floats, &shape);
+            // Preserve native float precision and downcast quantized 2D weights
+            // to BF16 (evaluated eagerly so temporary F32 arrays free immediately).
+            let array = match tensor_info.dtype {
+                pmetal_gguf::GgmlType::F32 => Array::from_slice(&floats, &shape),
+                pmetal_gguf::GgmlType::F16 => {
+                    let arr = Array::from_slice(&floats, &shape).as_dtype(Dtype::Float16.as_i32());
+                    arr.eval();
+                    arr
+                }
+                pmetal_gguf::GgmlType::Bf16 => {
+                    let arr = Array::from_slice(&floats, &shape).as_dtype(Dtype::Bfloat16.as_i32());
+                    arr.eval();
+                    arr
+                }
+                _ if shape.len() == 2 => {
+                    let arr = Array::from_slice(&floats, &shape).as_dtype(Dtype::Bfloat16.as_i32());
+                    arr.eval();
+                    quantized_tensors.insert(hf_name.clone());
+                    arr
+                }
+                _ => Array::from_slice(&floats, &shape),
+            };
             weights.insert(hf_name, array);
         }
 
-        Ok(weights)
+        Ok((weights, quantized_tensors))
+    }
+
+    /// Load a GGUF checkpoint and map tensor names to HuggingFace format.
+    ///
+    /// The tensors come out as the Hugging Face checkpoint of the same model
+    /// holds them, so the conventions the GGUF architecture writes differently
+    /// are undone here: Gemma's tensor names for Gemma 2 and 3 and its norm
+    /// weights, which a GGUF stores with the 1 the model adds already applied.
+    pub fn load_gguf(path: impl AsRef<Path>) -> Result<HashMap<String, Array>, WeightFormatError> {
+        Self::load_gguf_with_quantized_set(path).map(|(weights, _)| weights)
     }
 
     /// Map GGUF tensor name to HuggingFace format.

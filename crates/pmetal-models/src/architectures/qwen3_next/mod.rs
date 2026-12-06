@@ -784,6 +784,68 @@ impl Qwen3NextAttention {
         self.run(x, mask, cache, positions, &mut Probe::timing(layer_profile))
     }
 
+    /// Gated sparse attention for QSA layers using gathered block indices.
+    pub fn forward_sparse_qsa(
+        &mut self,
+        x: &Array,
+        block_indices: &Array,
+        block_size: i32,
+        query_offset: i32,
+        mut cache: Option<(&mut KVCache, usize)>,
+    ) -> Result<Array, Exception> {
+        let (b, l) = (x.dim(0), x.dim(1));
+        let width = self.n_heads * self.head_dim;
+        let (queries, keys, values, gate) = self.prepare_qkv(x);
+        let offset = cache
+            .as_ref()
+            .map_or(0, |(c, layer)| c.rope_offset_for(*layer));
+        let (queries, keys) = self.rotate(&queries, &keys, None, offset)?;
+        let (keys, values) = match cache.as_mut() {
+            Some((kv, layer)) => kv.update_and_fetch(*layer, &keys, &values)?,
+            None => (keys, values),
+        };
+        let attended = pmetal_runtime::qsa_kernel::qsa_sparse_sdpa(
+            &queries,
+            &keys,
+            &values,
+            block_indices,
+            self.scale,
+            block_size,
+            query_offset,
+            true,
+        )?;
+        let attended = attended
+            .transpose_axes(&[0, 2, 1, 3])
+            .reshape(&[b, l, width]);
+        Ok(self.o_proj.forward(&attended.multiply(&nn::sigmoid(&gate))))
+    }
+
+    fn prepare_qkv(&mut self, x: &Array) -> (Array, Array, Array, Array) {
+        let (b, l) = (x.dim(0), x.dim(1));
+        let width = self.n_heads * self.head_dim;
+        let q_gate = self
+            .q_proj
+            .forward(x)
+            .reshape(&[b, l, self.n_heads, self.head_dim * 2]);
+        let queries = slice_last_to(&q_gate, self.head_dim);
+        let gate = slice_last_from(&q_gate, self.head_dim).reshape(&[b, l, width]);
+        let keys = self.k_proj.forward(x);
+        let values = self.v_proj.forward(x);
+
+        let queries = self.q_norm.forward(&queries);
+        let keys = self
+            .k_norm
+            .forward(&keys.reshape(&[b, l, self.n_kv_heads, self.head_dim]));
+        let values = values.reshape(&[b, l, self.n_kv_heads, self.head_dim]);
+
+        (
+            queries.transpose_axes(&[0, 2, 1, 3]),
+            keys.transpose_axes(&[0, 2, 1, 3]),
+            values.transpose_axes(&[0, 2, 1, 3]),
+            gate,
+        )
+    }
+
     fn run(
         &mut self,
         x: &Array,
@@ -796,30 +858,8 @@ impl Qwen3NextAttention {
         let width = self.n_heads * self.head_dim;
 
         // The query projection holds the queries and the output gate, per head.
-        let (queries, keys, values, gate) = probe.section("attn_prepare_qkv", || {
-            let q_gate = self
-                .q_proj
-                .forward(x)
-                .reshape(&[b, l, self.n_heads, self.head_dim * 2]);
-            let queries = slice_last_to(&q_gate, self.head_dim);
-            let gate = slice_last_from(&q_gate, self.head_dim).reshape(&[b, l, width]);
-            let keys = self.k_proj.forward(x);
-            let values = self.v_proj.forward(x);
-
-            let queries = self.q_norm.forward(&queries);
-            let keys = self
-                .k_norm
-                .forward(&keys.reshape(&[b, l, self.n_kv_heads, self.head_dim]));
-            let values = values.reshape(&[b, l, self.n_kv_heads, self.head_dim]);
-
-            // To [B, heads, L, head_dim].
-            Ok((
-                queries.transpose_axes(&[0, 2, 1, 3]),
-                keys.transpose_axes(&[0, 2, 1, 3]),
-                values.transpose_axes(&[0, 2, 1, 3]),
-                gate,
-            ))
-        })?;
+        let (queries, keys, values, gate) =
+            probe.section("attn_prepare_qkv", || Ok(self.prepare_qkv(x)))?;
 
         let offset = cache
             .as_ref()
@@ -1290,9 +1330,9 @@ pub(crate) fn attach_expert_offload(
         block.layer_idx = *layer_idx;
         block.offloaded = Some(experts.clone());
         // The experts come from the files from here on: free the stacks.
-        *block.switch_mlp_gate_proj = Array::zeros_f32(&[1]);
-        *block.switch_mlp_up_proj = Array::zeros_f32(&[1]);
-        *block.switch_mlp_down_proj = Array::zeros_f32(&[1]);
+        block.switch_mlp.gate_proj.weight = Array::zeros_f32(&[1]);
+        block.switch_mlp.up_proj.weight = Array::zeros_f32(&[1]);
+        block.switch_mlp.down_proj.weight = Array::zeros_f32(&[1]);
         block.routed_experts_loaded = false;
     }
 
@@ -1307,9 +1347,7 @@ pub(crate) fn attach_expert_offload(
 #[derive(Debug, Clone)]
 pub struct Qwen3NextSparseMoeBlock {
     pub gate: nn::Linear,
-    pub switch_mlp_gate_proj: Param<Array>,
-    pub switch_mlp_up_proj: Param<Array>,
-    pub switch_mlp_down_proj: Param<Array>,
+    pub switch_mlp: crate::common::switch_mlp::SwitchMlp,
     pub shared_expert: Qwen3NextMLP,
     pub shared_expert_gate: nn::Linear,
     pub num_experts: i32,
@@ -1327,11 +1365,11 @@ pub struct Qwen3NextSparseMoeBlock {
     pub shared_combined_in_proj_weight: Option<Array>,
     /// Weight pointer signature used to invalidate the shared projection cache.
     pub shared_combined_in_proj_signature: Option<Vec<usize>>,
-    /// Routed experts kept packed. When set, forward runs them on MLX's
-    /// quantized gather kernels and the `switch_mlp_*` arrays are placeholders.
+    /// Routed experts kept packed on ModelOpt NVFP4 (per-expert tensor scales).
+    /// Standard / MLX-packed / LoRA / QAT routed experts live in `switch_mlp`.
     pub packed_experts: Option<PackedRoutedExperts>,
 }
-impl_module_params!(Qwen3NextSparseMoeBlock; gate, switch_mlp_gate_proj, switch_mlp_up_proj, switch_mlp_down_proj, shared_expert, shared_expert_gate);
+impl_module_params!(Qwen3NextSparseMoeBlock; gate, switch_mlp, shared_expert, shared_expert_gate);
 
 /// A MoE layer's routed experts on MLX's packed kernels, each projection
 /// stacked `[E, out, in]` (an NVIDIA ModelOpt NVFP4 checkpoint keeps its
@@ -1360,9 +1398,9 @@ impl Qwen3NextSparseMoeBlock {
     /// stacked arrays, which become placeholders so nothing ever materializes
     /// them.
     pub fn use_packed_experts(&mut self, experts: PackedRoutedExperts) {
-        *self.switch_mlp_gate_proj = Array::zeros_f32(&[1]);
-        *self.switch_mlp_up_proj = Array::zeros_f32(&[1]);
-        *self.switch_mlp_down_proj = Array::zeros_f32(&[1]);
+        self.switch_mlp.gate_proj.weight = Array::zeros_f32(&[1]);
+        self.switch_mlp.up_proj.weight = Array::zeros_f32(&[1]);
+        self.switch_mlp.down_proj.weight = Array::zeros_f32(&[1]);
         self.packed_experts = Some(experts);
         self.routed_experts_loaded = true;
     }
@@ -1378,27 +1416,23 @@ impl Qwen3NextSparseMoeBlock {
         let dim = config.hidden_size;
         let intermediate_size = config.moe_intermediate_size;
         let num_experts = config.num_experts;
+        let top_k = config.num_experts_per_tok as usize;
 
         let gate = nn::LinearBuilder::new(dim, num_experts)
             .bias(false)
             .build()?;
 
-        // SwitchGLU stacked weights: [num_experts, intermediate_size, dim] etc.
         let routed_experts_loaded = routed_expert_mode == Qwen3NextRoutedExpertMode::Resident;
-        let gate_proj = if routed_experts_loaded {
-            Array::zeros_f32(&[num_experts, intermediate_size, dim])
+        let switch_mlp = if routed_experts_loaded {
+            crate::common::switch_mlp::SwitchMlp::new(num_experts, dim, intermediate_size, top_k)
         } else {
-            Array::zeros_f32(&[1])
-        };
-        let up_proj = if routed_experts_loaded {
-            Array::zeros_f32(&[num_experts, intermediate_size, dim])
-        } else {
-            Array::zeros_f32(&[1])
-        };
-        let down_proj = if routed_experts_loaded {
-            Array::zeros_f32(&[num_experts, dim, intermediate_size])
-        } else {
-            Array::zeros_f32(&[1])
+            use pmetal_runtime::nn::moe::Linear as MoeLinear;
+            crate::common::switch_mlp::SwitchMlp {
+                gate_proj: MoeLinear::stacked(Array::zeros_f32(&[1])),
+                up_proj: MoeLinear::stacked(Array::zeros_f32(&[1])),
+                down_proj: MoeLinear::stacked(Array::zeros_f32(&[1])),
+                top_k,
+            }
         };
 
         let shared_expert = Qwen3NextMLP::new(dim, config.shared_expert_intermediate_size)?;
@@ -1407,9 +1441,7 @@ impl Qwen3NextSparseMoeBlock {
 
         Ok(Self {
             gate,
-            switch_mlp_gate_proj: Param::new(gate_proj),
-            switch_mlp_up_proj: Param::new(up_proj),
-            switch_mlp_down_proj: Param::new(down_proj),
+            switch_mlp,
             shared_expert,
             shared_expert_gate,
             num_experts,
@@ -1562,7 +1594,7 @@ impl Qwen3NextSparseMoeBlock {
         x: &Array,
         layer_profile: Option<&mut Qwen3NextLayerProfile>,
     ) -> Result<Array, Exception> {
-        let experts = if let Some(offloaded) = self.offloaded.clone() {
+        if let Some(offloaded) = self.offloaded.clone() {
             let layer_idx = self.layer_idx;
             return self.combine(x, |x_flat, indices, weights| {
                 let (routed, timings) = offloaded.routed(layer_idx, x_flat, indices, weights)?;
@@ -1574,41 +1606,36 @@ impl Qwen3NextSparseMoeBlock {
                 }
                 Ok(routed)
             });
-        } else if let Some(packed) = &self.packed_experts {
-            packed.clone()
-        } else if self.routed_experts_loaded {
-            self.resident_experts()?
-        } else {
+        }
+        if let Some(packed) = &self.packed_experts {
+            let packed = packed.clone();
+            return self.combine(x, |x_flat, indices, weights| {
+                Ok(pmetal_runtime::native_moe::switch_glu(
+                    x_flat,
+                    &packed.gate,
+                    &packed.up,
+                    &packed.down,
+                    indices,
+                    weights,
+                    |gate, up| nn::silu(gate).multiply(up),
+                ))
+            });
+        }
+        if !self.routed_experts_loaded {
             return Err(Exception::custom(
                 "routed expert weights are not resident; enable expert offloading with --experts-dir",
             ));
-        };
-        self.combine(x, |x_flat, indices, weights| {
-            Ok(pmetal_runtime::native_moe::switch_glu(
-                x_flat,
-                &experts.gate,
-                &experts.up,
-                &experts.down,
-                indices,
-                weights,
-                |gate, up| nn::silu(gate).multiply(up),
-            ))
-        })
-    }
+        }
+        let shape = x.shape();
+        let batch_seq: i32 = shape[..shape.len() - 1].iter().product();
+        let hidden = shape[shape.len() - 1];
+        let x_flat = x.reshape(&[batch_seq, hidden]);
 
-    /// The resident stacks `[E, out, in]` as the dense weights the gather
-    /// kernels take, `[E, in, out]` (views: the transpose copies nothing).
-    fn resident_experts(&self) -> Result<PackedRoutedExperts, Exception> {
-        let dense = |stack: &Array| -> Result<LayerWeight, Exception> {
-            Ok(LayerWeight::Dense(
-                dequantize_fp8_weight_for_compute(stack)?.swap_axes(-1, -2),
-            ))
-        };
-        Ok(PackedRoutedExperts {
-            gate: dense(self.switch_mlp_gate_proj.as_ref())?,
-            up: dense(self.switch_mlp_up_proj.as_ref())?,
-            down: dense(self.switch_mlp_down_proj.as_ref())?,
-        })
+        let (indices, weights) = self.route(&x_flat)?;
+        let routed = self.switch_mlp.forward(&x_flat, &indices, &weights)?;
+        let (shared_y, shared_gate_logit) = self.forward_shared_expert_and_gate(&x_flat)?;
+        let shared = nn::sigmoid(&shared_gate_logit).multiply(&shared_y);
+        Ok(routed.add(&shared).reshape(shape))
     }
 }
 
@@ -1717,6 +1744,18 @@ impl VisitLinears for Qwen3NextFeedForward {
         match self {
             Self::Dense(mlp) => mlp.visit_linears_mut(prefix, f),
             Self::MoE(moe) => moe.visit_linears_mut(prefix, f),
+        }
+    }
+
+    fn visit_experts_mut(
+        &mut self,
+        prefix: &str,
+        top_k: usize,
+        f: &mut dyn FnMut(&str, usize, &mut pmetal_runtime::nn::moe::Linear),
+    ) {
+        match self {
+            Self::Dense(mlp) => mlp.visit_experts_mut(prefix, top_k, f),
+            Self::MoE(moe) => moe.visit_experts_mut(prefix, top_k, f),
         }
     }
 }
@@ -2573,11 +2612,11 @@ pub fn sanitize_weights(
                 let inter = config.moe_intermediate_size;
                 let gate = slice_axis(&gate_up, 1, 0, inter);
                 let up = slice_axis(&gate_up, 1, inter, inter * 2);
-                weights.insert(format!("{prefix}.switch_mlp_gate_proj"), gate);
-                weights.insert(format!("{prefix}.switch_mlp_up_proj"), up);
+                weights.insert(format!("{prefix}.switch_mlp.gate_proj.weight"), gate);
+                weights.insert(format!("{prefix}.switch_mlp.up_proj.weight"), up);
             }
             if let Some(down) = weights.remove(&down_key) {
-                weights.insert(format!("{prefix}.switch_mlp_down_proj"), down);
+                weights.insert(format!("{prefix}.switch_mlp.down_proj.weight"), down);
             }
         }
     } else if needs_split_stacking {
@@ -2596,9 +2635,9 @@ pub fn sanitize_weights(
                 if !expert_weights.is_empty() {
                     let stacked = ops::stack_axis(&expert_weights, 0);
                     let dest = match *n {
-                        "gate_proj" => format!("{prefix}.switch_mlp_gate_proj"),
-                        "up_proj" => format!("{prefix}.switch_mlp_up_proj"),
-                        "down_proj" => format!("{prefix}.switch_mlp_down_proj"),
+                        "gate_proj" => format!("{prefix}.switch_mlp.gate_proj.weight"),
+                        "up_proj" => format!("{prefix}.switch_mlp.up_proj.weight"),
+                        "down_proj" => format!("{prefix}.switch_mlp.down_proj.weight"),
                         _ => unreachable!(),
                     };
                     weights.insert(dest, stacked);
@@ -2607,31 +2646,16 @@ pub fn sanitize_weights(
         }
     }
 
-    // An MLX conversion stores the experts already stacked, one tensor per
-    // projection: `mlp.switch_mlp.gate_proj.weight` and its two siblings.
-    let mlx_stacked: Vec<String> = weights
-        .keys()
-        .filter(|k| {
-            k.contains(".mlp.switch_mlp.")
+    // An MLX conversion already stores the experts stacked under
+    // `mlp.switch_mlp.{gate,up,down}_proj.weight`, which matches SwitchMlp's
+    // parameter names directly; only remove them when skipping routed experts.
+    if options.skip_routed_experts {
+        weights.retain(|k, _| {
+            !(k.contains(".mlp.switch_mlp.")
                 && ["gate_proj", "up_proj", "down_proj"]
                     .iter()
-                    .any(|p| k.ends_with(&format!(".switch_mlp.{p}.weight")))
-        })
-        .cloned()
-        .collect();
-    for key in mlx_stacked {
-        let Some(stacked) = weights.remove(&key) else {
-            continue;
-        };
-        if options.skip_routed_experts {
-            continue;
-        }
-        if let Some((layer, projection)) = key
-            .strip_suffix(".weight")
-            .and_then(|k| k.rsplit_once(".switch_mlp."))
-        {
-            weights.insert(format!("{layer}.switch_mlp_{projection}"), stacked);
-        }
+                    .any(|p| k.ends_with(&format!(".switch_mlp.{p}.weight"))))
+        });
     }
 
     // Remove MTP (multi-token prediction) weights

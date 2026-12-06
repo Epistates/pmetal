@@ -9,8 +9,10 @@
 
 use crate::decoder_layer::MlpModule;
 use crate::traits::ModelConfig;
-use pmetal_runtime::compat::{Array, Exception, Module, Param, nn};
+use pmetal_runtime::compat::{Array, Exception, Module, nn};
+use pmetal_runtime::distributed::Group;
 use pmetal_runtime::impl_module_params;
+use std::sync::Arc;
 
 /// Construct `(gate_proj, up_proj, down_proj)` linear projections for a gated MLP.
 pub fn build_gated_mlp_linears(
@@ -85,13 +87,7 @@ impl SwiGluMlp {
 
     /// Construct with 1-element placeholder weights to be replaced by a loader.
     pub fn new_for_loading() -> Self {
-        let placeholder = || nn::Linear {
-            weight: Param::new(Array::zeros_f32(&[1, 1])),
-            bias: Param::new(None),
-            adapter: None,
-            quant: None,
-            qat: None,
-        };
+        let placeholder = || nn::Linear::placeholder();
         Self {
             gate_proj: placeholder(),
             up_proj: placeholder(),
@@ -108,6 +104,27 @@ impl SwiGluMlp {
             x,
             nn::silu,
         )
+    }
+
+    /// Validate read-only that `gate_proj`, `up_proj`, and `down_proj` can shard cleanly.
+    pub fn validate_shard_for_tensor_parallel(
+        &self,
+        rank: i32,
+        world_size: i32,
+    ) -> Result<(), Exception> {
+        self.gate_proj.validate_shard_column(rank, world_size)?;
+        self.up_proj.validate_shard_column(rank, world_size)?;
+        self.down_proj.validate_shard_row(rank, world_size)?;
+        Ok(())
+    }
+
+    /// Shard `gate_proj` and `up_proj` column-wise and `down_proj` row-wise
+    /// across tensor-parallel `group` (Megatron-style all-reduce on `down_proj`).
+    pub fn shard_for_tensor_parallel(&mut self, group: Arc<Group>) -> Result<(), Exception> {
+        self.gate_proj.shard_column(group.clone())?;
+        self.up_proj.shard_column(group.clone())?;
+        self.down_proj.shard_row(group)?;
+        Ok(())
     }
 }
 

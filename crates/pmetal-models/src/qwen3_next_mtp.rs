@@ -236,7 +236,14 @@ impl MtpTarget for Qwen3NextMtpVerifier<'_> {
     fn keep(&mut self, kept: usize) -> Result<(), Exception> {
         let rejected = self.verified.saturating_sub(kept);
         if rejected > 0 {
-            self.cache.rollback(rejected);
+            let has_attention_layers = (0..self.model.config.num_hidden_layers.max(0))
+                .any(|i| !self.model.config.is_linear_layer(i as usize));
+            let removed = self.cache.rollback(rejected);
+            if has_attention_layers && removed != rejected {
+                return Err(Exception::custom(format!(
+                    "Qwen3Next MTP rollback expected {rejected} tokens, got {removed}"
+                )));
+            }
             let per_layer: Vec<Option<GdnVerifyInputs>> = (0..self.mamba.num_layers())
                 .map(|layer| self.capture.gdn_inputs.remove(&layer))
                 .collect();

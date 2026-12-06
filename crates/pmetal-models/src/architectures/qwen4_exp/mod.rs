@@ -794,6 +794,22 @@ impl Qwen4ExpIndexer {
         offset: i32,
         state: Option<&mut MambaCacheEntry>,
     ) -> Result<Option<Array>, Exception> {
+        match self.select_dispatch(x, offset, state, false)? {
+            IndexerSelection::DenseCausal => Ok(None),
+            IndexerSelection::DenseMask(mask) => Ok(Some(mask)),
+            IndexerSelection::SparseBlocks { .. } => {
+                unreachable!("select_dispatch(..., false) never returns SparseBlocks")
+            }
+        }
+    }
+
+    fn select_dispatch(
+        &self,
+        x: &Array,
+        offset: i32,
+        state: Option<&mut MambaCacheEntry>,
+        prefer_sparse: bool,
+    ) -> Result<IndexerSelection, Exception> {
         let b = x.dim(0);
         let l = x.dim(1);
         let IndexerGeometry {
@@ -843,7 +859,7 @@ impl Qwen4ExpIndexer {
         let nb = total / c;
         let keep_blocks = self.geometry.block_topk();
         if nb <= keep_blocks {
-            return Ok(None);
+            return Ok(IndexerSelection::DenseCausal);
         }
         let blocks = blocks.expect("complete blocks exist past the budget");
 
@@ -871,12 +887,38 @@ impl Qwen4ExpIndexer {
         let positions: Vec<i32> = (0..l).map(|i| offset + i).collect();
         let visible: Vec<i32> = positions.iter().map(|p| (p + 1) / c).collect();
         let tail_start: Vec<i32> = visible.iter().map(|v| v * c).collect();
-        let visible = Array::from_i32_slice_shaped(&visible, &[l, 1]);
+        let visible_arr = Array::from_i32_slice_shaped(&visible, &[l, 1]);
         let block_ids = Array::from_i32_slice_shaped(&(0..nb).collect::<Vec<_>>(), &[1, nb]);
-        let valid = block_ids.less(&visible);
+        let valid = block_ids.less(&visible_arr);
 
         let neg_inf = Array::scalar_with_dtype(f32::NEG_INFINITY, Dtype::Float32.as_i32());
         let masked = ops::r#where(&valid, &scores, &neg_inf);
+
+        if prefer_sparse && !masked.is_tracer() {
+            let top = pmetal_runtime::qsa_kernel::qsa_radix_select(&masked, keep_blocks)?;
+            // Queries with `visible < keep_blocks` receive `-inf` tie indices
+            // >= `visible` from radix select, which would collide with `tail_blocks`.
+            // Mask any index >= `visible` to `-1` so tail blocks are never double-counted.
+            let visible_3d = ops::broadcast_to(
+                &Array::from_i32_slice_shaped(&visible, &[1, l, 1]),
+                &[b, l, keep_blocks],
+            );
+            let neg_one = Array::scalar_with_dtype(-1.0, Dtype::Int32.as_i32());
+            let top = ops::r#where(&top.less(&visible_3d), &top, &neg_one);
+            let tail_blocks = Array::from_i32_slice_shaped(&visible, &[1, l, 1]);
+            let tail_blocks = ops::broadcast_to(&tail_blocks, &[b, l, 1]);
+            let block_indices = ops::concatenate_axis(&[&top, &tail_blocks], -1).reshape(&[
+                b,
+                1,
+                l,
+                keep_blocks + 1,
+            ]);
+            return Ok(IndexerSelection::SparseBlocks {
+                block_indices,
+                block_size: c,
+            });
+        }
+
         // The `keep_blocks` best blocks; with fewer valid ones the extras are
         // invalid and dropped below.
         let order = ops::argpartition_axis(&masked.negative(), keep_blocks - 1, -1);
@@ -900,10 +942,19 @@ impl Qwen4ExpIndexer {
         let causal = token_ids.less_equal(&Array::from_i32_slice_shaped(&positions, &[l, 1]));
         let keep = ops::logical_and(&ops::logical_or(&tokens, &in_tail), &causal);
         let zero = Array::scalar_with_dtype(0.0, Dtype::Float32.as_i32());
-        Ok(Some(
+        Ok(IndexerSelection::DenseMask(
             ops::r#where(&keep, &zero, &neg_inf).reshape(&[b, 1, l, total]),
         ))
     }
+}
+
+enum IndexerSelection {
+    DenseCausal,
+    DenseMask(Array),
+    SparseBlocks {
+        block_indices: Array,
+        block_size: i32,
+    },
 }
 
 /// Gated attention (`qwen3_next`'s) with its QSA indexer.
@@ -1082,8 +1133,10 @@ impl NgramHash {
         for t in ctx..history.len() {
             for order in 2..=self.ngram_size {
                 let mut mixed = shifted(t, 0).wrapping_mul(self.multipliers[0]);
-                for position in 1..order {
-                    mixed ^= shifted(t, position).wrapping_mul(self.multipliers[position]);
+                for (position, &multiplier) in
+                    self.multipliers.iter().enumerate().take(order).skip(1)
+                {
+                    mixed ^= shifted(t, position).wrapping_mul(multiplier);
                 }
                 let first_head = (order - 2) * self.heads_per_ngram;
                 for head in first_head..first_head + self.heads_per_ngram {
@@ -1538,13 +1591,36 @@ impl Qwen4ExpDecoderLayer {
             let offset = kv_cache
                 .as_deref()
                 .map_or(0, |c| c.rope_offset_for(layer_idx));
+            let is_standard_cache = kv_cache.as_deref().is_some_and(|c| {
+                matches!(c.config().mode, pmetal_cache::kv_cache::CacheMode::Standard)
+            });
             let index_state = match kv_cache {
                 Some(_) => mamba_cache.and_then(|c| c.get_mut(layer_idx)),
                 None => None,
             };
-            let mask = attention.indexer.select(&mixed, offset, index_state)?;
+            let selection = attention.indexer.select_dispatch(
+                &mixed,
+                offset,
+                index_state,
+                is_standard_cache && !mixed.is_tracer(),
+            )?;
             let kv = kv_cache.map(|c| (c, layer_idx));
-            attention.attn.forward(&mixed, mask.as_ref(), kv, None)?
+            match selection {
+                IndexerSelection::DenseCausal => attention.attn.forward(&mixed, None, kv, None)?,
+                IndexerSelection::DenseMask(mask) => {
+                    attention.attn.forward(&mixed, Some(&mask), kv, None)?
+                }
+                IndexerSelection::SparseBlocks {
+                    block_indices,
+                    block_size,
+                } => attention.attn.forward_sparse_qsa(
+                    &mixed,
+                    &block_indices,
+                    block_size,
+                    offset,
+                    kv,
+                )?,
+            }
         };
         let inject = inject.expect("decoder hyper-connections inject");
         h = self.attn_hyper_connection.inject(&h, &out, &inject);
@@ -2251,7 +2327,7 @@ pub fn assign_qwen4_exp_tensors(
     }
     let packed_prefixes: Vec<String> = packed
         .keys()
-        .map(|l| format!("model.layers.{l}.mlp.switch_mlp_"))
+        .map(|l| format!("model.layers.{l}.mlp.switch_mlp."))
         .collect();
 
     let mut params = model.flatten_params_mut();
@@ -2286,7 +2362,7 @@ pub fn assign_qwen4_exp_tensors(
         .iter()
         .filter(|k| !loaded.contains(*k))
         .filter(|k| !k.contains(".ngram_embedding."))
-        .filter(|k| !(skip_routed_experts && k.contains(".mlp.switch_mlp_")))
+        .filter(|k| !(skip_routed_experts && k.contains(".mlp.switch_mlp.")))
         .filter(|k| !packed_prefixes.iter().any(|p| k.starts_with(p.as_str())))
         .collect();
     if !missing.is_empty() {

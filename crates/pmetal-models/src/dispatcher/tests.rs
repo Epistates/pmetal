@@ -317,3 +317,154 @@ fn qwen35_placeholder_model_requires_expert_offloading() {
     );
     assert!(model.requires_expert_offloading());
 }
+
+fn tp_test_gemma4_config(moe: bool) -> Gemma4Config {
+    Gemma4Config {
+        model_type: "gemma4_text".to_string(),
+        vocab_size: 128,
+        hidden_size: 64,
+        intermediate_size: 128,
+        num_hidden_layers: 2,
+        num_attention_heads: 2,
+        num_key_value_heads: 2,
+        head_dim: 32,
+        global_head_dim: Some(32),
+        num_global_key_value_heads: Some(2),
+        max_position_embeddings: 256,
+        rms_norm_eps: 1e-6,
+        attention_k_eq_v: true,
+        tie_word_embeddings: true,
+        sliding_window: 8,
+        final_logit_softcapping: Some(30.0),
+        layer_types: vec![
+            "sliding_attention".to_string(),
+            "full_attention".to_string(),
+        ],
+        rope_parameters: None,
+        _raw_rope_parameters: None,
+        hidden_size_per_layer_input: None,
+        vocab_size_per_layer_input: None,
+        hidden_activation: Some("gelu_pytorch_tanh".to_string()),
+        num_kv_shared_layers: None,
+        use_double_wide_mlp: Some(false),
+        enable_moe_block: Some(moe),
+        num_experts: moe.then_some(4),
+        top_k_experts: moe.then_some(2),
+        moe_intermediate_size: moe.then_some(64),
+    }
+}
+
+fn quantize_linears_4bit(model: &mut DynamicModel) {
+    use pmetal_runtime::native_weight::QuantParams;
+    let output_path = model.output_projection_path();
+    let params = QuantParams {
+        group_size: 32,
+        bits: 4,
+        mode: pmetal_runtime::QuantizedMode::Affine,
+    };
+    model.visit_linears_mut("", &mut |proj_path, linear| {
+        if output_path.as_deref() != Some(proj_path) {
+            linear.quantize(params).expect("4-bit quantize");
+        }
+    });
+}
+
+fn assert_tp_single_rank_parity(
+    mut model: DynamicModel,
+    expected_kv_heads: usize,
+    quantized: bool,
+) {
+    use pmetal_runtime::compat::{ModuleParametersExt, random};
+
+    random::seed(42);
+    for (_, p) in model.flatten_params_mut() {
+        *p = random::uniform_range(-0.2, 0.2, p.shape(), Dtype::Float32);
+    }
+    if quantized {
+        quantize_linears_4bit(&mut model);
+    }
+
+    let input_ids = Array::from_slice(&[1_i32, 5, 9, 13], &[1, 4]);
+    let mut logits_before = model.forward(&input_ids, None).unwrap();
+    logits_before.eval();
+    let len = logits_before.size();
+    let before = logits_before.to_f32_vec(len).unwrap();
+
+    let group = Arc::new(Group::init(false).unwrap());
+    assert!(model.shard_for_tensor_parallel(group).unwrap());
+    assert_eq!(
+        model.create_cache(32).config().num_kv_heads,
+        expected_kv_heads
+    );
+
+    let mut logits_after = model.forward(&input_ids, None).unwrap();
+    logits_after.eval();
+    let after = logits_after.to_f32_vec(len).unwrap();
+
+    let max_diff = before
+        .iter()
+        .zip(&after)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_diff < 1e-5,
+        "quantized={quantized}: TP single-rank max_diff {max_diff} >= 1e-5"
+    );
+}
+
+#[test]
+#[serial]
+fn shard_for_tensor_parallel_preserves_dense_and_quantized_logits_and_cache_heads() {
+    for quantized in [false, true] {
+        let llama = DynamicModel::Llama(
+            LlamaForCausalLM::new(LlamaConfig {
+                vocab_size: 128,
+                hidden_size: 64,
+                intermediate_size: 128,
+                num_hidden_layers: 2,
+                num_attention_heads: 2,
+                num_key_value_heads: Some(2),
+                head_dim: Some(32),
+                max_position_embeddings: 256,
+                rms_norm_eps: 1e-5,
+                rope_theta: 10000.0,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        assert_tp_single_rank_parity(llama, 2, quantized);
+
+        let qwen3 = DynamicModel::Qwen3(
+            Qwen3ForCausalLM::new(Qwen3Config {
+                vocab_size: 128,
+                hidden_size: 64,
+                intermediate_size: 128,
+                num_hidden_layers: 2,
+                num_attention_heads: 2,
+                num_key_value_heads: Some(2),
+                head_dim: 32,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        assert_tp_single_rank_parity(qwen3, 2, quantized);
+
+        let gemma4 =
+            DynamicModel::Gemma4(Gemma4ForCausalLM::new(tp_test_gemma4_config(false)).unwrap());
+        assert_tp_single_rank_parity(gemma4, 2, quantized);
+    }
+
+    let group = Arc::new(Group::init(false).unwrap());
+    let mut gemma4_moe =
+        DynamicModel::Gemma4(Gemma4ForCausalLM::new(tp_test_gemma4_config(true)).unwrap());
+    assert!(gemma4_moe.shard_for_tensor_parallel(group.clone()).is_err());
+
+    let mut unsupported = DynamicModel::Qwen3Next(
+        Qwen3NextForCausalLM::new_with_routed_expert_mode(
+            tiny_qwen35_moe_text_config(),
+            Qwen3NextRoutedExpertMode::Placeholder,
+        )
+        .unwrap(),
+    );
+    assert!(!unsupported.shard_for_tensor_parallel(group).unwrap());
+}

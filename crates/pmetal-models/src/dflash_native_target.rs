@@ -22,7 +22,7 @@ use std::path::Path;
 use pmetal_cache::kv_cache::{KVCache, MambaCache};
 use pmetal_cache::speculative::SpecCapture;
 use pmetal_runtime::compat::{Array, Exception};
-use pmetal_runtime::qwen3_native::{self, GdnReplay, NativeCache, NativeWeights};
+use pmetal_runtime::qwen3_native::{self, GdnReplay, GdnTreeReplay, NativeCache, NativeWeights};
 
 use crate::dflash_decoder::DFlashTarget;
 
@@ -37,6 +37,8 @@ pub struct NativeQwen3Target {
     cache: NativeCache,
     /// The last verify's GDN recurrence inputs, one per GDN layer.
     gdn_replays: Vec<GdnReplay>,
+    /// The last tree-verify's GDN recurrence inputs, one per GDN layer.
+    gdn_tree_replays: Vec<GdnTreeReplay>,
     /// Tokens in the last verify.
     verified: i32,
     hidden_size: i32,
@@ -74,6 +76,7 @@ impl NativeQwen3Target {
             weights,
             cache,
             gdn_replays: Vec::new(),
+            gdn_tree_replays: Vec::new(),
             verified: 0,
             hidden_size,
             num_layers,
@@ -147,6 +150,7 @@ impl DFlashTarget for NativeQwen3Target {
         capture: &mut SpecCapture,
     ) -> Result<Array, Exception> {
         self.gdn_replays.clear();
+        self.gdn_tree_replays.clear();
         self.verified = 0;
         self.forward_tapped(input_ids, capture, false, false)
     }
@@ -159,6 +163,7 @@ impl DFlashTarget for NativeQwen3Target {
         capture: &mut SpecCapture,
     ) -> Result<Array, Exception> {
         self.gdn_replays.clear();
+        self.gdn_tree_replays.clear();
         self.verified = 0;
         self.forward_tapped(input_ids, capture, false, true)
     }
@@ -186,6 +191,7 @@ impl DFlashTarget for NativeQwen3Target {
     fn reset_state(&mut self) {
         self.cache = NativeCache::new_empty(&self.weights);
         self.gdn_replays.clear();
+        self.gdn_tree_replays.clear();
         self.verified = 0;
     }
 
@@ -226,10 +232,10 @@ impl DFlashTarget for NativeQwen3Target {
         self.weights.model_dtype
     }
 
-    /// Tree verify ranks siblings by attention masking, which a GDN layer,
-    /// reading the tree as one sequence, can't honour.
+    /// Hybrid GDN + attention models are supported via single-pass tree-conv1d
+    /// + SRAM tree-GDN kernels with post-accept path state commit.
     fn supports_tree_verify(&self) -> bool {
-        !self.has_gdn()
+        true
     }
 
     fn forward_tree_verify(
@@ -237,18 +243,23 @@ impl DFlashTarget for NativeQwen3Target {
         input_ids: &Array,
         position_ids: &Array,
         attention_mask: &Array,
+        parents: &[i32],
+        _kv_cache: Option<&mut KVCache>,
         capture: &mut SpecCapture,
     ) -> Result<Array, Exception> {
         let tap_layers: Vec<usize> = capture.requested_hidden_layers.clone();
         let mut captured: Vec<Array> = Vec::with_capacity(tap_layers.len());
+        let has_gdn = self.has_gdn();
         let logits = qwen3_native::forward_step_tree_verify(
             &self.weights,
             input_ids,
             &mut self.cache,
             position_ids,
             attention_mask,
+            parents,
             &tap_layers,
             &mut captured,
+            has_gdn.then_some(&mut self.gdn_tree_replays),
         );
         if captured.len() != tap_layers.len() {
             return Err(Exception::custom(format!(
@@ -267,15 +278,21 @@ impl DFlashTarget for NativeQwen3Target {
 
     fn compact_tree_cache(
         &mut self,
+        _kv_cache: Option<&mut KVCache>,
         past_length: usize,
         tree_length: usize,
         accepted_indices: &[usize],
-    ) {
-        qwen3_native::compact_tree_cache(
+    ) -> Result<(), Exception> {
+        let replays = self.has_gdn().then_some(self.gdn_tree_replays.as_slice());
+        qwen3_native::compact_tree_cache_with_gdn(
             &mut self.cache,
             past_length as i32,
             tree_length as i32,
             accepted_indices,
-        );
+            replays,
+        )
+        .map_err(|e| Exception::custom(format!("NativeQwen3Target: {e}")))?;
+        self.gdn_tree_replays.clear();
+        Ok(())
     }
 }

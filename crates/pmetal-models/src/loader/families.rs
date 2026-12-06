@@ -15,8 +15,8 @@ use super::{
 use crate::architectures::gemma::GemmaForCausalLM;
 use crate::architectures::phi::PhiConfig;
 use crate::architectures::qwen3_next::{
-    PackedRoutedExperts, Qwen3NextConfig, Qwen3NextFeedForward, Qwen3NextForCausalLM,
-    Qwen3NextSanitizeOptions, sanitize_weights, take_packed_experts,
+    Qwen3NextConfig, Qwen3NextFeedForward, Qwen3NextForCausalLM, Qwen3NextSanitizeOptions,
+    sanitize_weights, take_packed_experts,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -54,9 +54,9 @@ fn should_keep_qwen3_next_raw_weight(key: &str, options: Qwen3NextLoadOptions) -
 }
 
 fn is_qwen3_next_routed_expert_param_key(key: &str) -> bool {
-    key.ends_with(".mlp.switch_mlp_gate_proj")
-        || key.ends_with(".mlp.switch_mlp_up_proj")
-        || key.ends_with(".mlp.switch_mlp_down_proj")
+    key.ends_with(".mlp.switch_mlp.gate_proj.weight")
+        || key.ends_with(".mlp.switch_mlp.up_proj.weight")
+        || key.ends_with(".mlp.switch_mlp.down_proj.weight")
 }
 
 fn is_qwen3_next_allowed_missing_param(key: &str, options: Qwen3NextLoadOptions) -> bool {
@@ -91,10 +91,12 @@ pub fn load_qwen3_next_weights_with_options(
     // conversion stores them stacked, `mlp.switch_mlp.{gate,up,down}_proj`.
     let mut mlx_packed = if options.keep_quantized {
         let mut paths = packable_paths(model);
-        if !options.skip_routed_experts {
+        if options.skip_routed_experts {
+            paths.retain(|p| !p.contains(".mlp.switch_mlp."));
+        } else {
             for layer in 0..config.num_hidden_layers.max(0) as usize {
                 for projection in ["gate_proj", "up_proj", "down_proj"] {
-                    for prefix in ["model.", "language_model.model.", "model.language_model."] {
+                    for prefix in ["language_model.model.", "model.language_model."] {
                         paths.push(format!(
                             "{prefix}layers.{layer}.mlp.switch_mlp.{projection}"
                         ));
@@ -124,42 +126,19 @@ pub fn load_qwen3_next_weights_with_options(
     packed_linears.absorb(&mut mlx_packed);
     // `sanitize_weights` renames the checkpoint's keys (stripping VLM wrapper
     // prefixes like `language_model.model.` / `model.language_model.`); rename
-    // packed modules BEFORE extracting `switch_mlp` routed experts so VLM MoE
-    // checkpoints match canonical `model.layers.{layer}.mlp.switch_mlp.{proj}`.
+    // packed modules BEFORE installing onto SwitchMlp so VLM MoE checkpoints
+    // match canonical `model.layers.{layer}.mlp.switch_mlp.{proj}`.
     packed_linears.rename(|module| {
         let key = pmetal_runtime::qwen3_native::family::canonical_checkpoint_key(&format!(
             "{module}.weight"
         ));
         key.strip_suffix(".weight").unwrap_or(&key).to_string()
     });
-    let mut packed = if options.skip_routed_experts || options.unpack_quantized_experts {
+    let packed = if options.skip_routed_experts || options.unpack_quantized_experts {
         HashMap::new()
     } else {
         take_packed_experts(&mut weights, config.num_experts.max(0) as usize)?
     };
-    // The stacked experts of an MLX conversion, onto the same packed kernels.
-    for layer in 0..config.num_hidden_layers.max(0) as usize {
-        let path = |projection: &str| format!("model.layers.{layer}.mlp.switch_mlp.{projection}");
-        let taken = ["gate_proj", "up_proj", "down_proj"].map(|p| packed_linears.take(&path(p)));
-        match taken {
-            [Some(gate), Some(up), Some(down)] => {
-                packed.insert(
-                    layer,
-                    PackedRoutedExperts {
-                        gate: gate.into_layer_weight(),
-                        up: up.into_layer_weight(),
-                        down: down.into_layer_weight(),
-                    },
-                );
-            }
-            [None, None, None] => {}
-            _ => {
-                return Err(LoadError::SafeTensors(format!(
-                    "layer {layer} keeps only some of its routed experts' projections packed"
-                )));
-            }
-        }
-    }
     dequantize_sidecar_weights(&mut weights)?;
     weights.retain(|key, _| keep(key));
     let packed_modules: Vec<String> = packed_linears.modules().map(str::to_owned).collect();
@@ -188,7 +167,7 @@ pub fn load_qwen3_next_weights_with_options(
     }
     let packed_prefixes: Vec<String> = packed
         .keys()
-        .map(|l| format!("model.layers.{l}.mlp.switch_mlp_"))
+        .map(|l| format!("model.layers.{l}.mlp.switch_mlp."))
         .collect();
 
     // Apply sanitized weights to model parameters
@@ -670,7 +649,7 @@ mod tests {
         };
 
         assert!(is_qwen3_next_allowed_missing_param(
-            "model.layers.0.mlp.switch_mlp_gate_proj",
+            "model.layers.0.mlp.switch_mlp.gate_proj.weight",
             options
         ));
         assert!(!is_qwen3_next_allowed_missing_param(
@@ -678,7 +657,7 @@ mod tests {
             options
         ));
         assert!(!is_qwen3_next_allowed_missing_param(
-            "model.layers.0.mlp.switch_mlp_gate_proj",
+            "model.layers.0.mlp.switch_mlp.gate_proj.weight",
             Qwen3NextLoadOptions::default()
         ));
     }

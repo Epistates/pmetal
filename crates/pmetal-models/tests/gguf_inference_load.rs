@@ -582,3 +582,141 @@ fn a_gguf_with_no_vocabulary_is_refused_not_defaulted() {
     let err = pmetal_models::GgufModelConfig::from_gguf(&content).expect_err("no vocabulary");
     assert!(err.to_string().contains("vocab_size"), "{err}");
 }
+
+#[test]
+fn quantized_gguf_loads_packed_when_keep_quantized_is_true() {
+    use pmetal_gguf::GgmlType;
+    use pmetal_gguf::quantize::quantize_tensor;
+    use pmetal_models::dispatcher::DynamicModelLoadOptions;
+    use pmetal_runtime::compat::{ModuleParametersExt, VisitLinears};
+
+    const Q_HIDDEN: u64 = 64;
+    const Q_HEADS: u64 = 4;
+    const Q_KV_HEADS: u64 = 2;
+    const Q_HEAD_DIM: u64 = Q_HIDDEN / Q_HEADS;
+    const Q_INTER: u64 = 128;
+
+    let mut b = GgufBuilder::with_model("llama", "q8-llama-test");
+    b.add_u32("llama.embedding_length", Q_HIDDEN as u32)
+        .add_u32("llama.block_count", 1)
+        .add_u32("llama.attention.head_count", Q_HEADS as u32)
+        .add_u32("llama.attention.head_count_kv", Q_KV_HEADS as u32)
+        .add_u32("llama.feed_forward_length", Q_INTER as u32)
+        .add_u32("llama.attention.head_dim", Q_HEAD_DIM as u32)
+        .add_u32("llama.context_length", 128)
+        .add_f32("llama.attention.layer_norm_rms_epsilon", 1e-5)
+        .add_f32("llama.rope.freq_base", 10000.0)
+        .add_string_array(
+            "tokenizer.ggml.tokens",
+            (0..VOCAB).map(|i| format!("<t{i}>")).collect(),
+        );
+
+    b.add_f32_tensor(
+        "token_embd.weight",
+        vec![VOCAB, Q_HIDDEN],
+        ramp(VOCAB, Q_HIDDEN, 1.0),
+    );
+    b.add_f32_tensor(
+        "output_norm.weight",
+        vec![Q_HIDDEN],
+        vec![1.0; Q_HIDDEN as usize],
+    );
+    b.add_f32_tensor(
+        "output.weight",
+        vec![VOCAB, Q_HIDDEN],
+        ramp(VOCAB, Q_HIDDEN, 1.0),
+    );
+
+    let add_q8 = |b: &mut GgufBuilder, name: &str, rows: u64, cols: u64| {
+        let data = ramp(rows, cols, 0.5);
+        let q = quantize_tensor(&data, GgmlType::Q8_0, cols as usize, None).expect("quantize q8_0");
+        b.add_raw_tensor(name, vec![rows, cols], GgmlType::Q8_0, q);
+    };
+    b.add_f32_tensor(
+        "blk.0.attn_norm.weight",
+        vec![Q_HIDDEN],
+        vec![1.0; Q_HIDDEN as usize],
+    );
+    add_q8(&mut b, "blk.0.attn_q.weight", Q_HIDDEN, Q_HIDDEN);
+    add_q8(
+        &mut b,
+        "blk.0.attn_k.weight",
+        Q_KV_HEADS * Q_HEAD_DIM,
+        Q_HIDDEN,
+    );
+    add_q8(
+        &mut b,
+        "blk.0.attn_v.weight",
+        Q_KV_HEADS * Q_HEAD_DIM,
+        Q_HIDDEN,
+    );
+    add_q8(&mut b, "blk.0.attn_output.weight", Q_HIDDEN, Q_HIDDEN);
+    b.add_f32_tensor(
+        "blk.0.ffn_norm.weight",
+        vec![Q_HIDDEN],
+        vec![1.0; Q_HIDDEN as usize],
+    );
+    add_q8(&mut b, "blk.0.ffn_gate.weight", Q_INTER, Q_HIDDEN);
+    add_q8(&mut b, "blk.0.ffn_up.weight", Q_INTER, Q_HIDDEN);
+    add_q8(&mut b, "blk.0.ffn_down.weight", Q_HIDDEN, Q_INTER);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("q8.gguf");
+    std::fs::write(&path, b.build_to_bytes().expect("build q8 gguf")).expect("write");
+
+    let mut packed = DynamicModel::load_gguf(
+        &path,
+        DynamicModelLoadOptions {
+            keep_quantized: true,
+            ..Default::default()
+        },
+    )
+    .expect("load packed gguf");
+    let mut dense = DynamicModel::load_gguf(
+        &path,
+        DynamicModelLoadOptions {
+            keep_quantized: false,
+            ..Default::default()
+        },
+    )
+    .expect("load unpacked gguf");
+
+    let mut packed_linears = 0usize;
+    packed.visit_linears_mut("", &mut |_, linear| {
+        if linear.quant.is_some() {
+            packed_linears += 1;
+        }
+    });
+    assert_eq!(
+        packed_linears, 7,
+        "all 7 layer projections should be packed"
+    );
+
+    let total_bytes =
+        |m: &DynamicModel| -> usize { m.flatten_params().values().map(|a| a.nbytes()).sum() };
+    assert!(
+        total_bytes(&packed) < total_bytes(&dense),
+        "packed GGUF ({} B) should use less memory than BF16 dense ({} B)",
+        total_bytes(&packed),
+        total_bytes(&dense),
+    );
+
+    let ids = Array::from_slice(&[1i32, 2, 3, 4], &[1, 4]);
+    let mut out_packed = packed
+        .forward(&ids, None)
+        .expect("packed forward")
+        .as_dtype(Dtype::Float32.as_i32());
+    let mut out_dense = dense
+        .forward(&ids, None)
+        .expect("dense forward")
+        .as_dtype(Dtype::Float32.as_i32());
+    let n = out_packed.size();
+    let p = out_packed.to_f32_vec(n).unwrap();
+    let d = out_dense.to_f32_vec(n).unwrap();
+    assert!(p.iter().all(|v| v.is_finite()));
+    let max_diff = p
+        .iter()
+        .zip(&d)
+        .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+    assert!(max_diff < 5e-2, "packed vs dense diff {max_diff}");
+}

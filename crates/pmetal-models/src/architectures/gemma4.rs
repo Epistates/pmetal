@@ -45,10 +45,13 @@
 //! at taps of transformers' `Gemma4ForCausalLM` on that checkpoint (the
 //! layout is described in the test).
 
+use crate::common::{shard_gqa_projections, validate_gqa_projections};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use pmetal_runtime::compat::{Array, Exception, Param, nn, ops};
 use pmetal_runtime::decode::last_token_hidden;
+use pmetal_runtime::distributed::Group;
 use pmetal_runtime::impl_module_params;
 use serde::{Deserialize, Serialize};
 
@@ -626,6 +629,27 @@ impl Gemma4Mlp {
         let gate = self.gate_proj.forward(x);
         let up = self.up_proj.forward(x);
         Ok(self.down_proj.forward(&geglu(&gate, &up)))
+    }
+
+    /// Validate read-only that `gate_proj`, `up_proj`, and `down_proj` can shard cleanly.
+    pub fn validate_shard_for_tensor_parallel(
+        &self,
+        rank: i32,
+        world_size: i32,
+    ) -> Result<(), Exception> {
+        self.gate_proj.validate_shard_column(rank, world_size)?;
+        self.up_proj.validate_shard_column(rank, world_size)?;
+        self.down_proj.validate_shard_row(rank, world_size)?;
+        Ok(())
+    }
+
+    /// Shard `gate_proj` and `up_proj` column-wise and `down_proj` row-wise
+    /// across tensor-parallel `group` (Megatron-style all-reduce on `down_proj`).
+    pub fn shard_for_tensor_parallel(&mut self, group: Arc<Group>) -> Result<(), Exception> {
+        self.gate_proj.shard_column(group.clone())?;
+        self.up_proj.shard_column(group.clone())?;
+        self.down_proj.shard_row(group)?;
+        Ok(())
     }
 }
 
@@ -1772,6 +1796,65 @@ impl Gemma4ForCausalLM {
                 .forward_with_capture(input_ids, mask, cache, None, Some(capture))?;
         let logits = self.model.embed_tokens.as_linear(&hidden);
         Ok((hidden, self.logit_softcap(&logits)))
+    }
+
+    /// Shard dense attention and MLP projections for Megatron-style tensor
+    /// parallelism. Rejects MoE layers cleanly before mutating any weights.
+    pub fn shard_for_tensor_parallel(&mut self, group: Arc<Group>) -> Result<(), Exception> {
+        let rank = group.rank();
+        let raw_world = group.size();
+        let world_size = raw_world.max(1);
+        if self.config.num_attention_heads % world_size != 0
+            || self.config.num_key_value_heads % world_size != 0
+            || self
+                .config
+                .num_global_key_value_heads
+                .is_some_and(|g| g % world_size != 0)
+        {
+            return Err(Exception::custom(format!(
+                "Gemma4ForCausalLM: config head counts not divisible by TP world size {world_size}"
+            )));
+        }
+        for (idx, layer) in self.model.layers.iter().enumerate() {
+            if layer.moe.is_some() {
+                return Err(Exception::custom(format!(
+                    "Gemma4ForCausalLM: tensor parallelism is not supported for MoE layer {idx}"
+                )));
+            }
+            validate_gqa_projections(
+                rank,
+                raw_world,
+                &layer.self_attn.q_proj,
+                &layer.self_attn.k_proj,
+                layer.self_attn.v_proj.as_ref(),
+                &layer.self_attn.o_proj,
+                layer.self_attn.n_heads,
+                layer.self_attn.n_kv_heads,
+            )?;
+            layer
+                .mlp
+                .validate_shard_for_tensor_parallel(rank, raw_world)?;
+        }
+        for layer in &mut self.model.layers {
+            shard_gqa_projections(
+                group.clone(),
+                &mut layer.self_attn.q_proj,
+                &mut layer.self_attn.k_proj,
+                layer.self_attn.v_proj.as_mut(),
+                &mut layer.self_attn.o_proj,
+                &mut layer.self_attn.n_heads,
+                &mut layer.self_attn.n_kv_heads,
+            )?;
+            layer.mlp.shard_for_tensor_parallel(group.clone())?;
+        }
+        for cfg in [&mut self.config, &mut self.model.config] {
+            cfg.num_attention_heads /= world_size;
+            cfg.num_key_value_heads /= world_size;
+            if let Some(ref mut g) = cfg.num_global_key_value_heads {
+                *g /= world_size;
+            }
+        }
+        Ok(())
     }
 }
 

@@ -192,6 +192,104 @@ pub fn token_probability_from_log_probs(log_probs: &Array, token: u32) -> Result
     Ok(log_prob.item::<f32>().exp())
 }
 
+/// Cost-model EMA controller that chooses how many draft tokens `d` to propose
+/// on each speculative round, inspired by Mote's adaptive draft depth.
+///
+/// For each position `i in 0..max_draft`, maintains an exponential moving average
+/// `comes[i]` of the probability that position `i` is accepted (initialized
+/// optimistically to `1.0`). At each step, selects `d <= cap` maximizing the
+/// expected tokens-per-unit-cost ratio:
+///
+/// `(1.0 + sum_{i < d} comes[i]) / (1.0 + d * draft_cost)`
+///
+/// When drafting would not beat plain 1-token verification (`rate <= 1.0`), it
+/// returns `0` until the periodic exploration interval (`runs % probe_interval == 0`)
+/// probes full depth to re-adapt when output becomes predictable again.
+#[derive(Debug, Clone)]
+pub struct AdaptiveDraftBudget {
+    max_draft: usize,
+    draft_cost: f32,
+    alpha: f32,
+    probe_interval: usize,
+    comes: Vec<f32>,
+    runs: usize,
+}
+
+impl AdaptiveDraftBudget {
+    /// Create a controller with upper draft depth `max_draft` and relative
+    /// per-draft-token cost `draft_cost` (compared to `1.0` for one target
+    /// verify step; e.g. `0.4` for MTP/lightweight heads, `0.05` for lookup).
+    pub fn new(max_draft: usize, draft_cost: f32) -> Self {
+        Self {
+            max_draft,
+            draft_cost: draft_cost.max(0.0),
+            alpha: 0.2,
+            probe_interval: 16,
+            comes: vec![1.0; max_draft],
+            runs: 0,
+        }
+    }
+
+    /// Choose the draft depth for this round, bounded by `cap`.
+    pub fn next_depth(&self, cap: usize) -> usize {
+        let limit = self.max_draft.min(cap);
+        if limit == 0 {
+            return 0;
+        }
+        if self.runs > 0 && self.runs.is_multiple_of(self.probe_interval) {
+            return limit;
+        }
+
+        let mut best_d = 0usize;
+        let mut best_rate = 1.0f32;
+        let mut expected_bonus = 0.0f32;
+        for (idx, &p) in self.comes.iter().take(limit).enumerate() {
+            let d = idx + 1;
+            expected_bonus += p;
+            let cost = 1.0 + (d as f32) * self.draft_cost;
+            let rate = (1.0 + expected_bonus) / cost;
+            if rate > best_rate {
+                best_rate = rate;
+                best_d = d;
+            }
+        }
+        best_d
+    }
+
+    /// Record the outcome of one verify round where `proposed` draft tokens
+    /// were verified and `accepted` prefix tokens were accepted.
+    pub fn observe(&mut self, proposed: usize, accepted: usize) {
+        if self.max_draft == 0 {
+            self.runs = self.runs.saturating_add(1);
+            return;
+        }
+        if proposed > 0 {
+            let capped_proposed = proposed.min(self.max_draft);
+            // If verification stopped before exhausting `proposed`, decay the
+            // remaining suffix as well and enforce prefix monotonicity so later
+            // depths never hold higher expected acceptance than earlier depths.
+            let decay_end = if accepted < proposed {
+                self.max_draft
+            } else {
+                capped_proposed
+            };
+            for i in 0..decay_end {
+                let hit = if i < accepted { 1.0 } else { 0.0 };
+                self.comes[i] = (1.0 - self.alpha) * self.comes[i] + self.alpha * hit;
+            }
+            for i in 1..self.max_draft {
+                self.comes[i] = self.comes[i].min(self.comes[i - 1]);
+            }
+        }
+        self.runs = self.runs.saturating_add(1);
+    }
+
+    /// Number of verify rounds observed so far.
+    pub fn runs(&self) -> usize {
+        self.runs
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,5 +350,47 @@ mod tests {
         let p = token_probability_from_log_probs(&log_probs, 1).unwrap();
         assert!((p - 0.75).abs() < 1e-6);
         assert!(token_probability_from_log_probs(&log_probs, 2).is_err());
+    }
+
+    #[test]
+    fn adaptive_draft_budget_tracks_acceptance_and_probes_periodically() {
+        let mut budget = AdaptiveDraftBudget::new(4, 0.4);
+        assert_eq!(budget.next_depth(4), 4);
+        assert_eq!(budget.next_depth(2), 2);
+        assert_eq!(budget.next_depth(0), 0);
+
+        // Sustained 100% acceptance keeps depth at max_draft.
+        for _ in 0..8 {
+            budget.observe(4, 4);
+        }
+        assert_eq!(budget.next_depth(4), 4);
+
+        // Sustained 0% acceptance shrinks depth down to 0 (skip useless drafting).
+        for _ in 0..12 {
+            let d = budget.next_depth(4);
+            if d > 0 {
+                budget.observe(d, 0);
+            } else {
+                budget.observe(0, 0);
+            }
+        }
+        assert!(budget.next_depth(4) <= 1);
+
+        // Advance until probe_interval (16) and confirm exploration probes max_draft.
+        while budget.runs() % 16 != 0 {
+            budget.observe(0, 0);
+        }
+        assert_eq!(budget.next_depth(4), 4);
+        assert_eq!(budget.next_depth(3), 3);
+
+        // Zero-acceptance rounds enforce monotonicity and decay tail depths.
+        let mut mono = AdaptiveDraftBudget::new(6, 0.4);
+        for _ in 0..10 {
+            mono.observe(1, 0);
+        }
+        assert_eq!(mono.next_depth(6), 0);
+        for pair in mono.comes.windows(2) {
+            assert!(pair[0] >= pair[1], "non-monotonic comes: {:?}", mono.comes);
+        }
     }
 }

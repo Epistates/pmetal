@@ -604,17 +604,20 @@ fn check_qwen3_5(name: &str, config: &str, weights: &str, sparse: bool) {
     let (mut packed, mut dense, quantized) =
         load_both(&config, qwen3_5_in_mlx_layout(weights), qwen3_5_quantizes);
 
-    let (experts, rest): (Vec<_>, Vec<_>) =
-        quantized.iter().partition(|m| m.contains(".switch_mlp."));
-    let want: BTreeSet<String> = rest.iter().map(|m| qwen3_5_model_path(m)).collect();
+    let experts_count = quantized
+        .iter()
+        .filter(|m| m.contains(".switch_mlp."))
+        .count();
+    let want: BTreeSet<String> = quantized.iter().map(|m| qwen3_5_model_path(m)).collect();
     assert_eq!(
         packed_modules(&mut packed),
         want,
-        "{name}: projections and tables"
+        "{name}: projections, tables, and stacked experts"
     );
     assert!(packed_modules(&mut dense).is_empty(), "{name}");
 
-    // The routed experts of every sparse layer run from packed words, and a
+    // The routed experts of every sparse layer run from packed words (via
+    // SwitchMlp's `MoeLinear` quant or ModelOpt `packed_experts`), and a
     // dense load leaves none.
     let packed_layers = |model: &DynamicModel| -> usize {
         let DynamicModel::Qwen3Next(model) = model else {
@@ -629,13 +632,14 @@ fn check_qwen3_5(name: &str, config: &str, weights: &str, sparse: bool) {
                     &layer.mlp,
                     pmetal_models::architectures::qwen3_next::Qwen3NextFeedForward::MoE(block)
                         if block.packed_experts.is_some()
+                            || block.switch_mlp.gate_proj.quant.is_some()
                 )
             })
             .count()
     };
     if sparse {
-        assert!(!experts.is_empty(), "{name}: no experts were quantized");
-        assert_eq!(packed_layers(&packed), experts.len() / 3, "{name}");
+        assert!(experts_count > 0, "{name}: no experts were quantized");
+        assert_eq!(packed_layers(&packed), experts_count / 3, "{name}");
     }
     assert_eq!(packed_layers(&dense), 0, "{name}");
 

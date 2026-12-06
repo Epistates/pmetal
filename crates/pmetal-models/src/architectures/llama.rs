@@ -4,15 +4,18 @@
 
 use pmetal_cache::kv_cache::KVCache;
 use pmetal_runtime::compat::{Array, Exception, Module, nn};
+use pmetal_runtime::distributed::Group;
 use pmetal_runtime::impl_module_params;
 use pmetal_runtime::rope::RotaryEmbedding;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 use crate::common::{
     BatchedGqaAttnCfg, GqaAttnParams, PreNormDecoderLayer, RopeMode, SwiGluMlp,
     batched_prenorm_layer, build_gqa_projections, build_lm_head, create_kv_cache,
     forward_batched_prenorm_lm, gqa_sdpa_forward, layers_have_scalar_rope, project_lm_head,
-    resolve_causal_mask, run_decoder_layers, standard_rotary_embedding,
+    resolve_causal_mask, run_decoder_layers, shard_gqa_projections, standard_rotary_embedding,
+    validate_gqa_projections,
 };
 use crate::{
     impl_attention_module, impl_causal_lm_forwards, impl_causal_lm_model, impl_model_config,
@@ -416,6 +419,50 @@ impl LlamaForCausalLM {
     /// Get configuration.
     pub fn config(&self) -> &LlamaConfig {
         &self.model.config
+    }
+
+    /// Shard attention and MLP projections for Megatron-style tensor parallelism.
+    pub fn shard_for_tensor_parallel(&mut self, group: Arc<Group>) -> Result<(), Exception> {
+        let rank = group.rank();
+        let raw_world = group.size();
+        let world_size = raw_world.max(1);
+        let n_heads = self.model.config.num_attention_heads;
+        let n_kv_heads = self.model.config.num_kv_heads();
+        if n_heads % world_size != 0 || n_kv_heads % world_size != 0 {
+            return Err(Exception::custom(format!(
+                "LlamaForCausalLM: tensor-parallel world size {world_size} must divide num_attention_heads ({n_heads}) and num_kv_heads ({n_kv_heads})"
+            )));
+        }
+        for layer in &self.model.layers {
+            validate_gqa_projections(
+                rank,
+                raw_world,
+                &layer.self_attn.q_proj,
+                &layer.self_attn.k_proj,
+                Some(&layer.self_attn.v_proj),
+                &layer.self_attn.o_proj,
+                layer.self_attn.n_heads,
+                layer.self_attn.n_kv_heads,
+            )?;
+            layer
+                .mlp
+                .validate_shard_for_tensor_parallel(rank, raw_world)?;
+        }
+        for layer in &mut self.model.layers {
+            shard_gqa_projections(
+                group.clone(),
+                &mut layer.self_attn.q_proj,
+                &mut layer.self_attn.k_proj,
+                Some(&mut layer.self_attn.v_proj),
+                &mut layer.self_attn.o_proj,
+                &mut layer.self_attn.n_heads,
+                &mut layer.self_attn.n_kv_heads,
+            )?;
+            layer.mlp.shard_for_tensor_parallel(group.clone())?;
+        }
+        self.model.config.num_attention_heads /= world_size;
+        self.model.config.num_key_value_heads = Some(n_kv_heads / world_size);
+        Ok(())
     }
 
     /// Whether RoPE is a scalar base and position scale (plain or linear),

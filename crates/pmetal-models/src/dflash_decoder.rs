@@ -157,6 +157,18 @@ pub trait DFlashTarget {
         KVCache::new(config)
     }
 
+    /// Construct a fresh KV cache with a requested
+    /// [`pmetal_cache::kv_cache::CacheMode`]. Defaults to
+    /// [`Self::make_kv_cache`]; [`DynamicModel`] overrides it so quantized /
+    /// TurboQuant caches are honored during speculative decode.
+    fn make_kv_cache_with_mode(
+        &self,
+        max_seq_len: usize,
+        _mode: pmetal_cache::kv_cache::CacheMode,
+    ) -> KVCache {
+        self.make_kv_cache(max_seq_len)
+    }
+
     /// Construct a fresh Mamba cache for hybrid architectures, or `None`
     /// for pure-attention targets. Default: `None`.
     fn make_mamba_cache(&self) -> Option<MambaCache> {
@@ -212,6 +224,8 @@ pub trait DFlashTarget {
         _input_ids: &Array,
         _position_ids: &Array,
         _attention_mask: &Array,
+        _parents: &[i32],
+        _kv_cache: Option<&mut KVCache>,
         _capture: &mut SpecCapture,
     ) -> Result<Array, Exception> {
         Err(Exception::custom(
@@ -222,15 +236,20 @@ pub trait DFlashTarget {
     /// Compact the target's KV cache after a tree-verify round: the
     /// `tree_length` rows at `[past_length..past_length+tree_length]`
     /// are reduced to `accepted_indices.len()` rows (in the same
-    /// order). Default: no-op. Only the native-engine target
-    /// implements this today.
+    /// order).
     fn compact_tree_cache(
         &mut self,
-        _past_length: usize,
-        _tree_length: usize,
-        _accepted_indices: &[usize],
-    ) {
-        // default: no-op
+        kv_cache: Option<&mut KVCache>,
+        past_length: usize,
+        tree_length: usize,
+        accepted_indices: &[usize],
+    ) -> Result<(), Exception> {
+        let Some(cache) = kv_cache else {
+            return Err(Exception::custom(
+                "DFlashTarget::compact_tree_cache requires an active KVCache",
+            ));
+        };
+        cache.compact_tree_suffix(past_length, tree_length, accepted_indices)
     }
 }
 
@@ -305,6 +324,14 @@ impl<T: DFlashTarget + ?Sized> DFlashTarget for &mut T {
         (**self).make_kv_cache(max_seq_len)
     }
 
+    fn make_kv_cache_with_mode(
+        &self,
+        max_seq_len: usize,
+        mode: pmetal_cache::kv_cache::CacheMode,
+    ) -> KVCache {
+        (**self).make_kv_cache_with_mode(max_seq_len, mode)
+    }
+
     fn make_mamba_cache(&self) -> Option<MambaCache> {
         (**self).make_mamba_cache()
     }
@@ -326,18 +353,28 @@ impl<T: DFlashTarget + ?Sized> DFlashTarget for &mut T {
         input_ids: &Array,
         position_ids: &Array,
         attention_mask: &Array,
+        parents: &[i32],
+        kv_cache: Option<&mut KVCache>,
         capture: &mut SpecCapture,
     ) -> Result<Array, Exception> {
-        (**self).forward_tree_verify(input_ids, position_ids, attention_mask, capture)
+        (**self).forward_tree_verify(
+            input_ids,
+            position_ids,
+            attention_mask,
+            parents,
+            kv_cache,
+            capture,
+        )
     }
 
     fn compact_tree_cache(
         &mut self,
+        kv_cache: Option<&mut KVCache>,
         past_length: usize,
         tree_length: usize,
         accepted_indices: &[usize],
-    ) {
-        (**self).compact_tree_cache(past_length, tree_length, accepted_indices);
+    ) -> Result<(), Exception> {
+        (**self).compact_tree_cache(kv_cache, past_length, tree_length, accepted_indices)
     }
 }
 
@@ -359,6 +396,8 @@ pub struct DFlashConfig {
     /// shrinks its tree while the draft keeps winning. It never grows past
     /// the budget it is given.
     pub adaptive_tree_budget: bool,
+    /// KV cache mode for target attention caches (e.g., `Standard`, `Quantized`, `TurboQuant`).
+    pub cache_mode: pmetal_cache::kv_cache::CacheMode,
     /// Set from another thread to end the generation after the step in
     /// flight: the output holds the tokens decided so far. How a caller
     /// stops a long run (Ctrl-C in the Python bindings).
@@ -372,6 +411,7 @@ impl DFlashConfig {
             generation,
             speculative_tokens: None,
             adaptive_tree_budget: true,
+            cache_mode: pmetal_cache::kv_cache::CacheMode::Standard,
             cancel: None,
         }
     }
@@ -587,7 +627,9 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
         }
         let total_max = prompt.len() + config.generation.max_new_tokens;
         self.target.reset_state();
-        let mut kv_cache = self.target.make_kv_cache(total_max + headroom);
+        let mut kv_cache = self
+            .target
+            .make_kv_cache_with_mode(total_max + headroom, config.cache_mode);
 
         // Defensive sanity check: rolling back across a sliding-window
         // eviction boundary would silently produce wrong outputs because
@@ -918,33 +960,57 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
         config: &DFlashConfig,
         tree_budget: usize,
     ) -> Result<DFlashOutput, Exception> {
-        let greedy = config.generation.sampler(prompt).is_plain_argmax();
+        let sampler = config.generation.sampler(prompt);
+        self.generate_ddtree_with(prompt, config, tree_budget, sampler, &mut |_| true)
+    }
+
+    /// Streaming variant of [`Self::generate_ddtree`] taking a caller-built
+    /// [`DecodeSampler`] (e.g. with structured grammar processors) and calling
+    /// `on_token` for every emitted token as each tree round commits.
+    pub fn generate_ddtree_with(
+        &mut self,
+        prompt: &[u32],
+        config: &DFlashConfig,
+        tree_budget: usize,
+        sampler: DecodeSampler,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<DFlashOutput, Exception> {
         if !self.target.supports_tree_verify()
             || tree_budget == 0
             || self.draft.is_dflash2()
-            || !greedy
+            || !sampler.is_plain_argmax()
         {
-            return self.generate(prompt, config);
+            return self.generate_with(prompt, config, sampler, on_token);
         }
         let block_size = self.block_size(config);
         // Tree horizon = `block_size - 1` (the root eats one slot, the
         // other positions are drafted). Matches DDTree upstream.
         let draft_horizon = block_size.saturating_sub(1);
         if draft_horizon == 0 {
-            return self.generate(prompt, config);
+            return self.generate_with(prompt, config, sampler, on_token);
         }
         let tree_budget = tree_budget.max(1);
         let max_tree_nodes = 1 + tree_budget; // +1 for the root
 
+        let tree_config;
+        let active_config = if matches!(
+            config.cache_mode,
+            pmetal_cache::kv_cache::CacheMode::Standard
+        ) {
+            config
+        } else {
+            tree_config = DFlashConfig {
+                cache_mode: pmetal_cache::kv_cache::CacheMode::Standard,
+                ..config.clone()
+            };
+            &tree_config
+        };
+
         // Every round writes `max_tree_nodes` tokens and keeps at most
         // `max_tree_nodes - 1` (tree_budget) after compaction, so the cache
         // needs room for `prompt + max_new_tokens + max_tree_nodes` at peak.
-        let mut run = self.begin(
-            prompt,
-            config,
-            max_tree_nodes,
-            config.generation.sampler(prompt),
-        )?;
+        let mut run = self.begin(prompt, active_config, max_tree_nodes, sampler)?;
+        run.deliver(on_token);
         let mut past_length = prompt.len(); // cache length after prefill
 
         // ── Adaptive tree budget state ────────────────────────────────
@@ -1007,6 +1073,8 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
                 &compiled.verify_input_ids,
                 &compiled.verify_position_ids,
                 &compiled.attention_mask,
+                &compiled.parents,
+                Some(&mut run.kv_cache),
                 &mut run.capture,
             )?;
             let verifier_tokens = argmax_last_axis(&verify_logits)?;
@@ -1063,10 +1131,15 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
             emitted.push(bonus_token as u32);
             run.sampler.commit(&emitted);
             run.emit(&emitted, &config.generation);
+            run.deliver(on_token);
 
             // ── Compact the cache to keep only accepted positions ──
-            self.target
-                .compact_tree_cache(past_length, tree_length, &accepted_indices);
+            self.target.compact_tree_cache(
+                Some(&mut run.kv_cache),
+                past_length,
+                tree_length,
+                &accepted_indices,
+            )?;
             past_length += accepted_count;
 
             // ── Next round's target_hidden = selected rows ─────────
@@ -1184,6 +1257,57 @@ impl DFlashTarget for Qwen3ForCausalLM {
 
     fn target_head_dim(&self) -> i32 {
         self.config.get_head_dim()
+    }
+
+    fn make_kv_cache_with_mode(
+        &self,
+        max_seq_len: usize,
+        mode: pmetal_cache::kv_cache::CacheMode,
+    ) -> KVCache {
+        let mut cfg = KVCacheConfig::new(
+            self.target_num_layers(),
+            max_seq_len,
+            self.target_num_kv_heads() as usize,
+            self.target_head_dim() as usize,
+        )
+        .with_mode(mode);
+        let dt = self.model.embed_tokens.weight.as_ref().dtype();
+        if matches!(dt, Dtype::Float32 | Dtype::Float16 | Dtype::Bfloat16) {
+            cfg = cfg.with_dtype(dt);
+        }
+        KVCache::new(cfg)
+    }
+
+    fn supports_tree_verify(&self) -> bool {
+        !self.config.use_sliding_window
+    }
+
+    fn tree_mask_dtype(&self) -> i32 {
+        let dt = self.model.embed_tokens.weight.as_ref().dtype();
+        match dt {
+            Dtype::Float32 | Dtype::Float16 | Dtype::Bfloat16 => dt.as_i32(),
+            _ => Dtype::Bfloat16.as_i32(),
+        }
+    }
+
+    fn forward_tree_verify(
+        &mut self,
+        input_ids: &Array,
+        position_ids: &Array,
+        attention_mask: &Array,
+        _parents: &[i32],
+        kv_cache: Option<&mut KVCache>,
+        capture: &mut SpecCapture,
+    ) -> Result<Array, Exception> {
+        let pos_1d = position_ids.reshape(&[-1]);
+        let hidden = self.model.forward_with_capture(
+            input_ids,
+            Some(attention_mask),
+            kv_cache,
+            Some(&pos_1d),
+            Some(capture),
+        )?;
+        self.lm_head_project(&hidden)
     }
 }
 
@@ -1409,8 +1533,102 @@ impl DFlashTarget for DynamicModel {
         DynamicModel::create_cache(self, max_seq_len)
     }
 
+    fn make_kv_cache_with_mode(
+        &self,
+        max_seq_len: usize,
+        mode: pmetal_cache::kv_cache::CacheMode,
+    ) -> KVCache {
+        DynamicModel::create_cache_with_mode(self, max_seq_len, mode)
+    }
+
     fn make_mamba_cache(&self) -> Option<MambaCache> {
         DynamicModel::create_mamba_cache(self)
+    }
+
+    fn supports_tree_verify(&self) -> bool {
+        match self {
+            Self::Qwen3(m) => !m.config.use_sliding_window,
+            Self::Qwen2(m) => !m.config().use_sliding_window,
+            Self::Qwen3MoE(_) => true,
+            Self::Mistral(m) => m.config().sliding_window.is_none(),
+            Self::Llama(_) | Self::DeepSeek(_) | Self::Phi(_) | Self::Phi4(_) => true,
+            _ => false,
+        }
+    }
+
+    fn tree_mask_dtype(&self) -> i32 {
+        self.compute_dtype().as_i32()
+    }
+
+    fn forward_tree_verify(
+        &mut self,
+        input_ids: &Array,
+        position_ids: &Array,
+        attention_mask: &Array,
+        _parents: &[i32],
+        kv_cache: Option<&mut KVCache>,
+        capture: &mut SpecCapture,
+    ) -> Result<Array, Exception> {
+        if !self.supports_tree_verify() {
+            return Err(Exception::custom(format!(
+                "DFlashTarget: tree verify is not supported for target architecture {:?}",
+                self.architecture()
+            )));
+        }
+        let pos_1d = position_ids.reshape(&[-1]);
+        let hidden = match self {
+            Self::Qwen3(m) => m.model.forward_with_capture(
+                input_ids,
+                Some(attention_mask),
+                kv_cache,
+                Some(&pos_1d),
+                Some(capture),
+            )?,
+            Self::Llama(m) => m.model.forward_with_capture(
+                input_ids,
+                Some(attention_mask),
+                kv_cache,
+                Some(&pos_1d),
+                Some(capture),
+            )?,
+            Self::Qwen2(m) => m.model.forward_with_capture(
+                input_ids,
+                Some(attention_mask),
+                kv_cache,
+                Some(&pos_1d),
+                Some(capture),
+            )?,
+            Self::Mistral(m) => m.model.forward_with_capture(
+                input_ids,
+                Some(attention_mask),
+                kv_cache,
+                Some(&pos_1d),
+                Some(capture),
+            )?,
+            Self::Qwen3MoE(m) => m.model.forward_with_capture(
+                input_ids,
+                Some(attention_mask),
+                kv_cache,
+                Some(&pos_1d),
+                Some(capture),
+            )?,
+            Self::DeepSeek(m) => m.model.forward_with_capture(
+                input_ids,
+                Some(attention_mask),
+                kv_cache,
+                Some(&pos_1d),
+                Some(capture),
+            )?,
+            Self::Phi(m) | Self::Phi4(m) => m.model.forward_with_capture(
+                input_ids,
+                Some(attention_mask),
+                kv_cache,
+                Some(&pos_1d),
+                Some(capture),
+            )?,
+            _ => unreachable!("guarded by supports_tree_verify"),
+        };
+        self.lm_head_project(&hidden)
     }
 }
 
@@ -1473,6 +1691,25 @@ impl DFlashTarget for Qwen3NextForCausalLM {
 
     fn make_mamba_cache(&self) -> Option<MambaCache> {
         Some(MambaCache::new(self.config.num_hidden_layers as usize))
+    }
+
+    fn make_kv_cache_with_mode(
+        &self,
+        max_seq_len: usize,
+        mode: pmetal_cache::kv_cache::CacheMode,
+    ) -> KVCache {
+        let mut cfg = KVCacheConfig::new(
+            self.target_num_layers(),
+            max_seq_len,
+            self.target_num_kv_heads() as usize,
+            self.target_head_dim() as usize,
+        )
+        .with_mode(mode);
+        let dt = self.model.embed_tokens.weight.as_ref().dtype();
+        if matches!(dt, Dtype::Float32 | Dtype::Float16 | Dtype::Bfloat16) {
+            cfg = cfg.with_dtype(dt);
+        }
+        KVCache::new(cfg)
     }
 }
 
@@ -1781,6 +2018,31 @@ mod tests {
                 .metrics
                 .num_generated,
             64
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn dynamic_model_qwen3_ddtree_runs_tree_verify_and_matches_greedy() {
+        let qwen = tiny_target();
+        let draft = tiny_draft(4);
+        let prompt = [1u32, 2, 3, 4];
+        let mut target = DynamicModel::Qwen3(qwen);
+        assert!(target.supports_tree_verify());
+
+        let gen_cfg = GenerationConfig::greedy(12);
+        let mut decoder = DFlashDecoder::new(&mut target, draft);
+        let plain = decoder
+            .generate_plain(&prompt, &config(gen_cfg.clone()))
+            .unwrap();
+        let tree = decoder
+            .generate_ddtree(&prompt, &config(gen_cfg), 8)
+            .unwrap();
+        assert_eq!(tree.tokens, plain.tokens);
+        assert_eq!(tree.metrics.num_generated, 12);
+        assert!(
+            tree.metrics.total_drafted > 0,
+            "tree verify must propose draft tree nodes instead of bypassing ddtree"
         );
     }
 }

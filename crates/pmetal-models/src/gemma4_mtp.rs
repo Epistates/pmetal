@@ -198,7 +198,12 @@ impl MtpTarget for Gemma4MtpVerifier<'_> {
     fn keep(&mut self, kept: usize) -> Result<(), Exception> {
         let rejected = self.verified.saturating_sub(kept);
         if rejected > 0 {
-            self.cache.rollback(rejected);
+            let removed = self.cache.rollback(rejected);
+            if removed != rejected {
+                return Err(Exception::custom(format!(
+                    "Gemma4 MTP rollback expected {rejected} tokens, got {removed}"
+                )));
+            }
         }
         Ok(())
     }

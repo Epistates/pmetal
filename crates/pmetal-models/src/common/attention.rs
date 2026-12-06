@@ -8,11 +8,13 @@
 use crate::common::local_attention::windowed_mask;
 use pmetal_cache::kv_cache::KVCache;
 use pmetal_runtime::compat::{Array, Exception, Module, nn};
+use pmetal_runtime::distributed::Group;
 use pmetal_runtime::nn::{
     AttentionMaskType, FusedAttentionConfig, RopePositions, fused_sdpa, is_training, rope,
     rope_embedding,
 };
 use pmetal_runtime::rope::RotaryEmbedding;
+use std::sync::Arc;
 
 /// Construct `(q_proj, k_proj, v_proj, o_proj)` linear projections for a GQA
 /// attention layer.
@@ -212,4 +214,61 @@ where
         .transpose_axes(&[0, 2, 1, 3])
         .reshape(&[batch, seq_len, -1]);
     Module::forward(o_proj, &output)
+}
+
+/// Validate read-only whether a GQA/MHA attention block can shard cleanly.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_gqa_projections(
+    rank: i32,
+    world_size: i32,
+    q_proj: &nn::Linear,
+    k_proj: &nn::Linear,
+    v_proj: Option<&nn::Linear>,
+    o_proj: &nn::Linear,
+    n_heads: i32,
+    n_kv_heads: i32,
+) -> Result<(), Exception> {
+    let world = world_size.max(1);
+    if n_heads % world != 0 || n_kv_heads % world != 0 {
+        return Err(Exception::custom(format!(
+            "tensor-parallel world size {world} must divide n_heads ({n_heads}) and n_kv_heads ({n_kv_heads})"
+        )));
+    }
+    q_proj.validate_shard_column(rank, world_size)?;
+    k_proj.validate_shard_column(rank, world_size)?;
+    if let Some(v) = v_proj {
+        v.validate_shard_column(rank, world_size)?;
+    }
+    o_proj.validate_shard_row(rank, world_size)?;
+    Ok(())
+}
+
+/// Shard a GQA/MHA attention block for Megatron-style tensor parallelism:
+/// `q_proj`, `k_proj`, and optional `v_proj` column-wise, `o_proj` row-wise
+/// (with an all-reduce), dividing `n_heads` and `n_kv_heads` by `group.size()`.
+pub fn shard_gqa_projections(
+    group: Arc<Group>,
+    q_proj: &mut nn::Linear,
+    k_proj: &mut nn::Linear,
+    v_proj: Option<&mut nn::Linear>,
+    o_proj: &mut nn::Linear,
+    n_heads: &mut i32,
+    n_kv_heads: &mut i32,
+) -> Result<(), Exception> {
+    let world_size = group.size().max(1);
+    if *n_heads % world_size != 0 || *n_kv_heads % world_size != 0 {
+        return Err(Exception::custom(format!(
+            "tensor-parallel world size {world_size} must divide n_heads ({}) and n_kv_heads ({})",
+            *n_heads, *n_kv_heads
+        )));
+    }
+    q_proj.shard_column(group.clone())?;
+    k_proj.shard_column(group.clone())?;
+    if let Some(v) = v_proj {
+        v.shard_column(group.clone())?;
+    }
+    o_proj.shard_row(group)?;
+    *n_heads /= world_size;
+    *n_kv_heads /= world_size;
+    Ok(())
 }

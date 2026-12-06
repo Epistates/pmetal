@@ -21,7 +21,7 @@ use pmetal_runtime::compat::{
 };
 use pmetal_runtime::native_moe::{self, ExpertAdapters};
 use pmetal_runtime::native_weight::LayerWeight;
-use pmetal_runtime::nn::moe::Linear as MoeLinear;
+use pmetal_runtime::nn::moe::{ExpertLora, Linear as MoeLinear};
 
 use crate::fp8_utils::dequantize_fp8_weight_for_compute;
 
@@ -38,14 +38,44 @@ fn init_stack(experts: i32, in_features: i32, out_features: i32) -> MoeLinear {
     ))
 }
 
-/// The projection as the gather matmuls take it: dense, `[experts, in, out]`,
-/// or the packed words as stored for the quantized gather.
-fn gather_weight(linear: &MoeLinear) -> Result<LayerWeight, Exception> {
-    if let Some(packed) = linear.packed_weight() {
-        return Ok(packed);
+/// The projection as the gather matmuls take it: dense `[experts, in, out]`
+/// (with optional STE fake-quantization during active QAT), or the packed
+/// words as stored for quantized gather. When QAT is active and an unmerged
+/// adapter is attached, its delta is folded before STE fake-quantization so
+/// gradients flow through the adapter without applying it twice.
+fn gather_weight_and_adapter(
+    linear: &MoeLinear,
+) -> Result<(LayerWeight, Option<&ExpertLora>), Exception> {
+    if let Some(qat) = linear.qat.as_ref().filter(|q| q.enabled) {
+        let base = if linear.quant.is_some() {
+            linear.dense_weight()
+        } else {
+            dequantize_fp8_weight_for_compute(&linear.weight)?
+        };
+        let eff = if let Some(adapter) = linear.adapter.as_ref().filter(|a| a.enabled && !a.merged)
+        {
+            let dtype = base.dtype_raw();
+            base.add(&adapter.delta().as_dtype(dtype))
+        } else {
+            base
+        };
+        let w_q_t = if eff.ndim() == 3 {
+            let [e, o, i] = [eff.dim(0), eff.dim(1), eff.dim(2)];
+            qat.scheme
+                .fake_quant_ste(&eff.reshape(&[e * o, i]))
+                .reshape(&[e, o, i])
+                .swap_axes(-1, -2)
+        } else {
+            qat.scheme.fake_quant_ste(&eff).swap_axes(-1, -2)
+        };
+        return Ok((LayerWeight::Dense(w_q_t), None));
     }
-    Ok(LayerWeight::Dense(
-        dequantize_fp8_weight_for_compute(&linear.weight)?.swap_axes(-1, -2),
+    if let Some(packed) = linear.packed_weight() {
+        return Ok((packed, linear.adapter.as_ref()));
+    }
+    Ok((
+        LayerWeight::Dense(dequantize_fp8_weight_for_compute(&linear.weight)?.swap_axes(-1, -2)),
+        linear.adapter.as_ref(),
     ))
 }
 
@@ -180,10 +210,13 @@ impl SwitchMlp {
         inds: &Array,
         scores: &Array,
     ) -> Result<Array, Exception> {
+        let (gate_w, gate_lora) = gather_weight_and_adapter(&self.gate_proj)?;
+        let (up_w, up_lora) = gather_weight_and_adapter(&self.up_proj)?;
+        let (down_w, down_lora) = gather_weight_and_adapter(&self.down_proj)?;
         let adapters = ExpertAdapters {
-            gate: self.gate_proj.adapter.as_ref(),
-            up: self.up_proj.adapter.as_ref(),
-            down: self.down_proj.adapter.as_ref(),
+            gate: gate_lora,
+            up: up_lora,
+            down: down_lora,
         };
         // Calibration: gate and up read the layer's input; down reads what
         // each (token, expert) pair's activation made.
@@ -191,9 +224,9 @@ impl SwitchMlp {
         observe_experts_per_token(&self.up_proj.weight, x_flat, inds);
         Ok(native_moe::switch_glu_adapted(
             x_flat,
-            &gather_weight(&self.gate_proj)?,
-            &gather_weight(&self.up_proj)?,
-            &gather_weight(&self.down_proj)?,
+            &gate_w,
+            &up_w,
+            &down_w,
             adapters,
             inds,
             scores,
@@ -280,16 +313,18 @@ impl PlainSwitchMlp {
         scores: &Array,
         activation: impl Fn(&Array) -> Array,
     ) -> Result<Array, Exception> {
+        let (fc1_w, fc1_lora) = gather_weight_and_adapter(&self.fc1)?;
+        let (fc2_w, fc2_lora) = gather_weight_and_adapter(&self.fc2)?;
         let adapters = ExpertAdapters {
-            gate: self.fc1.adapter.as_ref(),
+            gate: fc1_lora,
             up: None,
-            down: self.fc2.adapter.as_ref(),
+            down: fc2_lora,
         };
         observe_experts_per_token(&self.fc1.weight, x_flat, inds);
         Ok(native_moe::switch_mlp_adapted(
             x_flat,
-            &gather_weight(&self.fc1)?,
-            &gather_weight(&self.fc2)?,
+            &fc1_w,
+            &fc2_w,
             adapters,
             inds,
             scores,
@@ -419,5 +454,58 @@ mod calibration_tests {
     #[test]
     fn routed_experts_are_measured_when_the_pairs_are_grouped() {
         check(40, |t| [(t % 3) as i32, (t % 3) as i32 + 1]);
+    }
+
+    #[test]
+    fn switch_mlp_qat_flows_ste_gradients_into_expert_lora() {
+        use pmetal_runtime::compat::{Int4SymmetricScheme, nn, random};
+        use std::sync::Arc;
+
+        random::seed(11);
+        let mut mlp = SwitchMlp::new(4, 32, 64, 2);
+        mlp.gate_proj.attach_lora(4, 8.0, false).expect("gate lora");
+        mlp.up_proj.attach_lora(4, 8.0, false).expect("up lora");
+        mlp.down_proj.attach_lora(4, 8.0, false).expect("down lora");
+
+        let x = random::normal(&[3, 32], Dtype::Float32);
+        let inds = Array::from_slice(&[0i32, 2, 1, 3, 0, 1], &[3, 2]);
+        let scores = Array::from_f32_slice(&[0.6f32, 0.4, 0.5, 0.5, 0.7, 0.3], &[3, 2]);
+
+        let baseline = mlp.forward(&x, &inds, &scores).expect("baseline");
+        baseline.eval();
+
+        let scheme: Arc<dyn pmetal_runtime::compat::QuantScheme> =
+            Arc::new(Int4SymmetricScheme { group_size: 32 });
+        mlp.gate_proj.attach_qat(Arc::clone(&scheme), true);
+        mlp.up_proj.attach_qat(Arc::clone(&scheme), true);
+        mlp.down_proj.attach_qat(scheme, true);
+
+        let qat_out = mlp.forward(&x, &inds, &scores).expect("qat forward");
+        qat_out.eval();
+        let diff = qat_out.subtract(&baseline).abs().max(None).item_f32();
+        assert!(diff > 1e-5, "QAT must perturb SwitchMlp output: {diff}");
+
+        let mut vg = nn::value_and_grad(
+            |m: &mut SwitchMlp, (inp, idxs, w): (&Array, &Array, &Array)| {
+                let y = m.forward(inp, idxs, w)?;
+                Ok(y.square().mean(None))
+            },
+        );
+        let (loss, grads) =
+            vg(&mut mlp, (&x, &inds, &scores)).expect("SwitchMlp QAT value_and_grad");
+        loss.eval();
+        assert!(loss.item_f32().is_finite());
+
+        let mut nonzero_b = 0usize;
+        for (name, g) in &grads {
+            g.eval();
+            let norm = g.square().sum(None).item_f32().sqrt();
+            assert!(norm.is_finite(), "non-finite grad on {name}");
+            if name.ends_with(".lora_b") && norm > 1e-6 {
+                nonzero_b += 1;
+            }
+        }
+        pmetal_runtime::check_unobserved_error().unwrap();
+        assert_eq!(nonzero_b, 3, "all 3 ExpertLora lora_b should receive grads");
     }
 }

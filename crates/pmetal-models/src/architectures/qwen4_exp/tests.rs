@@ -342,3 +342,91 @@ fn checkpoint_keys_classify_by_role() {
         Skipped(_)
     ));
 }
+
+#[test]
+fn qsa_sparse_dispatch_matches_dense_when_visible_lt_keep_blocks() {
+    use pmetal_runtime::compat::{Array, Dtype, fast};
+
+    // Exercises early queries where `visible < keep_blocks` alongside later
+    // queries where `visible >= keep_blocks` (`nb = 8 > keep_blocks = 3`).
+    let mut config = released_config();
+    config.hidden_size = 64;
+    config.num_attention_heads = 2;
+    config.num_key_value_heads = 1;
+    config.head_dim = 64;
+    config.indexer_n_heads = Some(2);
+    config.indexer_kv_heads = Some(1);
+    config.indexer_head_dim = Some(32);
+    config.indexer_compress_ratio = Some(8);
+    config.indexer_budget = Some(24); // keep_blocks = 24 / 8 = 3
+
+    let indexer = Qwen4ExpIndexer::new(&config).unwrap();
+    let (b, l, d, hq, hkv) = (1i32, 64i32, 64i32, 2i32, 1i32);
+    let x_data: Vec<f32> = (0..(b * l * 64) as usize)
+        .map(|i| ((i as f32 * 0.17).sin()) * 0.4)
+        .collect();
+    let x = Array::from_slice(&x_data, &[b, l, 64]);
+
+    let q_data: Vec<f32> = (0..(b * hq * l * d) as usize)
+        .map(|i| ((i as f32 * 0.13).cos()) * 0.35)
+        .collect();
+    let k_data: Vec<f32> = (0..(b * hkv * l * d) as usize)
+        .map(|i| ((i as f32 * 0.11).sin()) * 0.35)
+        .collect();
+    let v_data: Vec<f32> = (0..(b * hkv * l * d) as usize)
+        .map(|i| ((i as f32 * 0.19).cos()) * 0.35)
+        .collect();
+    let q = Array::from_slice(&q_data, &[b, hq, l, d]);
+    let k = Array::from_slice(&k_data, &[b, hkv, l, d]);
+    let v = Array::from_slice(&v_data, &[b, hkv, l, d]);
+    let scale = (d as f32).powf(-0.5);
+
+    let dense_mask = indexer
+        .select(&x, 0, None)
+        .unwrap()
+        .expect("nb = 8 > keep_blocks = 3 must emit dense mask");
+    let dense_out = fast::scaled_dot_product_attention_masked(&q, &k, &v, scale, Some(&dense_mask));
+
+    let selection = indexer.select_dispatch(&x, 0, None, true).unwrap();
+    let IndexerSelection::SparseBlocks {
+        block_indices,
+        block_size,
+    } = selection
+    else {
+        panic!("expected SparseBlocks selection");
+    };
+    let sparse_out = pmetal_runtime::qsa_kernel::qsa_sparse_sdpa(
+        &q,
+        &k,
+        &v,
+        &block_indices,
+        scale,
+        block_size,
+        0,
+        true,
+    )
+    .unwrap();
+
+    let max_err = sparse_out
+        .subtract(&dense_out)
+        .abs()
+        .max_axis(0, false)
+        .max_axis(0, false)
+        .max_axis(0, false)
+        .max_axis(0, false);
+    max_err.eval();
+    assert!(
+        max_err.item::<f32>() < 1e-4,
+        "QSA sparse vs dense parity failed (visible < keep_blocks tail double-counting check): max_err={} (dtype {:?})",
+        max_err.item::<f32>(),
+        Dtype::Float32
+    );
+
+    // Explicitly check early query (position 0, visible = 0): tail block = 0 and all
+    // selected slots in `top` must be -1 (never 0 twice!).
+    let row0 = block_indices
+        .slice(&[0, 0, 0, 0], &[1, 1, 1, 4])
+        .reshape(&[4]);
+    row0.eval();
+    assert_eq!(row0.as_slice::<i32>(), &[-1, -1, -1, 0]);
+}
