@@ -227,6 +227,15 @@ pub struct GrpoArgs {
     /// Gradient accumulation steps.
     #[arg(long = "gradient-accumulation-steps", default_value_t = 1)]
     pub gradient_accumulation_steps: usize,
+
+    /// Optional external multi-turn rollout environment command (newline-delimited
+    /// JSON reset/step protocol over stdin/stdout).
+    #[arg(long = "env-cmd")]
+    pub env_cmd: Option<String>,
+
+    /// Maximum turns per trajectory when `--env-cmd` is set.
+    #[arg(long = "env-max-turns", default_value_t = 4)]
+    pub env_max_turns: usize,
 }
 
 impl From<GrpoArgs> for GrpoSpec {
@@ -281,6 +290,8 @@ impl From<GrpoArgs> for GrpoSpec {
             weight_decay: a.weight_decay,
             max_grad_norm: a.max_grad_norm,
             gradient_accumulation_steps: a.gradient_accumulation_steps,
+            env_cmd: a.env_cmd,
+            env_max_turns: a.env_max_turns,
         }
     }
 }

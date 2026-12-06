@@ -130,29 +130,39 @@ fn serve_host_check(fields: &serde_json::Map<String, Value>) -> Result<(), Strin
     }
 }
 
-/// External reward commands execute arbitrary processes on the host. Refuse
-/// them over MCP unless `PMETAL_MCP_ALLOW_REWARD_CMD=1` is explicitly set.
+/// External reward and environment commands execute arbitrary processes on the host.
+/// Refuse them over MCP unless `PMETAL_MCP_ALLOW_REWARD_CMD=1` is explicitly set.
 fn grpo_reward_cmd_check(fields: &serde_json::Map<String, Value>) -> Result<(), String> {
-    let has_cmd = match fields.get("reward_cmd") {
-        None | Some(Value::Null) => false,
-        Some(Value::Array(items)) => items
-            .iter()
-            .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())),
-        Some(Value::String(s)) => !s.trim().is_empty(),
-        Some(_) => true,
+    let is_set = |key: &str| -> bool {
+        match fields.get(key) {
+            None | Some(Value::Null) => false,
+            Some(Value::Array(items)) => items
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())),
+            Some(Value::String(s)) => !s.trim().is_empty(),
+            Some(_) => true,
+        }
     };
-    if !has_cmd {
+    let mut blocked = Vec::new();
+    if is_set("reward_cmd") {
+        blocked.push("reward_cmd");
+    }
+    if is_set("env_cmd") {
+        blocked.push("env_cmd");
+    }
+    if blocked.is_empty() {
         return Ok(());
     }
     let allowed = std::env::var("PMETAL_MCP_ALLOW_REWARD_CMD").is_ok_and(|v| v == "1");
     if allowed {
         Ok(())
     } else {
-        Err(
-            "reward_cmd executes external host commands and is disabled over MCP by default. \
-             Remove reward_cmd or set PMETAL_MCP_ALLOW_REWARD_CMD=1 in the server's environment"
-                .into(),
-        )
+        Err(format!(
+            "{} executes external host commands and is disabled over MCP by default. \
+             Remove {} or set PMETAL_MCP_ALLOW_REWARD_CMD=1 in the server's environment",
+            blocked.join(" / "),
+            blocked.join(" / ")
+        ))
     }
 }
 
@@ -276,7 +286,7 @@ pub fn spec_tool_list() -> Vec<Box<dyn SpecTool>> {
             ServeSpec, "start_serve",
             "Start an OpenAI- and Anthropic-compatible inference server as a background job (pmetal serve). Returns a job ID; talk to it with chat. Binds to 127.0.0.1 by default.",
             JOB, Hints::CREATE,
-            docs: &[], paths: &["lora", "draft_model", "mtp_model", "experts_dir", "tts_model", "stt_model", "stt_aligner", "tts_voice"], check: Some(serve_host_check)
+            docs: &[], paths: &["lora", "adapter", "draft_model", "mtp_model", "experts_dir", "tts_model", "stt_model", "stt_aligner", "tts_voice"], check: Some(serve_host_check)
         ),
         // Run to completion.
         spec_tool!(
@@ -561,7 +571,29 @@ mod security_tests {
         fields.insert("reward_cmd".into(), serde_json::json!(["sh -c 'id'"]));
         assert!(grpo_reward_cmd_check(&fields).is_err());
 
+        let mut env_fields = serde_json::Map::new();
+        env_fields.insert("env_cmd".into(), serde_json::json!(["python3 env.py"]));
+        assert!(grpo_reward_cmd_check(&env_fields).is_err());
+
         let empty = serde_json::Map::new();
         assert!(grpo_reward_cmd_check(&empty).is_ok());
+    }
+
+    #[test]
+    fn serve_adapter_path_policy_enforced_on_named_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy =
+            crate::PathPolicy::new(dir.path().to_path_buf(), vec![dir.path().to_path_buf()]);
+        let tools = spec_tool_list();
+        let serve_tool = tools.iter().find(|t| t.name() == "start_serve").unwrap();
+        let args = serde_json::json!({
+            "model": "qwen3",
+            "adapter": ["bad=/etc/passwd"]
+        });
+        let err = serve_tool.prepare(args, &policy).unwrap_err();
+        assert!(
+            err.to_string().contains("adapter"),
+            "unexpected error for disallowed adapter path: {err}"
+        );
     }
 }

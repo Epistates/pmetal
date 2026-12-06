@@ -210,12 +210,16 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         ref kv_turboquant_preset,
         prefix_cache_entries,
         prefix_cache_mb,
+        ref prefix_cache_disk,
+        prefix_cache_disk_mb,
         ane: ane_enabled,
         ane_max_seq_len,
         ref draft_model,
         mtp,
         ref mtp_model,
         draft_tokens,
+        pld,
+        draft_tree_budget,
         continuous_batch,
         cb_max_slots,
         cb_max_queue_depth,
@@ -230,6 +234,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
     let kv_turboquant_preset = kv_turboquant_preset.clone();
     let draft_model = draft_model.clone();
     let mtp_model = mtp_model.clone();
+    let prefix_cache_disk = prefix_cache_disk.clone();
     #[cfg(not(feature = "ane"))]
     if ane_enabled {
         anyhow::bail!("--ane needs the 'ane' feature: cargo build --features ane");
@@ -293,6 +298,10 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
             checkpoint,
             draft_tokens: draft_tokens.unwrap_or(3),
         })
+    } else if pld {
+        Some(SpeculatorSpec::PromptLookup {
+            max_draft_tokens: draft_tokens.unwrap_or(6),
+        })
     } else {
         draft_path
             .clone()
@@ -300,8 +309,12 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
             .map(|path| SpeculatorSpec::Draft {
                 path,
                 tokens: draft_tokens,
+                tree_budget: draft_tree_budget,
             })
     };
+    if ane_enabled && draft_tree_budget.is_some() {
+        anyhow::bail!("--draft-tree-budget is not supported with --ane");
+    }
 
     let kv_turboquant_preset = kv_turboquant_preset
         .as_deref()
@@ -341,6 +354,8 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
     // The model loads on the engine's own thread, where every request will
     // run: arrays it leaves unevaluated can't be evaluated anywhere else.
     tracing::info!("Loading model from {:?}...", model_path);
+    #[cfg(feature = "lora")]
+    let lora_namespace_path = lora_adapter.as_ref().map(|(p, _)| p.clone());
     let load_path = model_path.clone();
     let load = move || -> anyhow::Result<DynamicModel> {
         let mut model = DynamicModel::load_with_options(
@@ -411,12 +426,22 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         // Each request's cache is chosen on the model thread by the policy
         // `pmetal infer` uses, from the model's own cache layout.
         let engine = engine.with_cache_request(cache_mode_request);
+        #[cfg(feature = "lora")]
+        if let Some(ref lora_path) = lora_namespace_path {
+            engine.set_prefix_cache_lora_namespace(Some(lora_path));
+        }
         if prefix_cache_entries.is_some() || prefix_cache_mb.is_some() {
             let max_entries = prefix_cache_entries.unwrap_or(64);
             let max_bytes = prefix_cache_mb
                 .map(|mb| mb.saturating_mul(1024 * 1024))
                 .unwrap_or(2 * 1024 * 1024 * 1024);
             engine.set_prefix_cache_limits(max_entries, max_bytes);
+        }
+        if let Some(ref disk_dir) = prefix_cache_disk {
+            let max_disk_bytes = prefix_cache_disk_mb
+                .unwrap_or(8192)
+                .saturating_mul(1024 * 1024);
+            engine.enable_prefix_cache_disk(std::path::PathBuf::from(disk_dir), max_disk_bytes)?;
         }
         let engine = match draft_path.filter(|_| ane_enabled) {
             Some(path) => engine.with_ane_drafter(path),

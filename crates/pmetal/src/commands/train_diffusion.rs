@@ -69,6 +69,7 @@ pub(crate) async fn run_train_diffusion(args: TrainDiffusionSpec, ctx: RunContex
         QuantizationScheme::None => None,
         QuantizationScheme::Nf4 => Some(QLoraScheme::Nf4),
         QuantizationScheme::Fp4 => Some(QLoraScheme::Fp4),
+        QuantizationScheme::Mxfp4 => Some(QLoraScheme::Mxfp4),
         QuantizationScheme::Int8 => Some(QLoraScheme::Int8),
     };
     if let Some(scheme) = scheme {

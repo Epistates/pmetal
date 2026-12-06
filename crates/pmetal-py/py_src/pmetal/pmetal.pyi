@@ -611,6 +611,8 @@ class ServeOptions(TypedDict, total=False):
     mtp: bool
     mtp_model: str | None
     draft_tokens: int | None
+    pld: bool
+    draft_tree_budget: int | None
     continuous_batch: bool
     cb_max_slots: int
     cb_max_queue_depth: int
@@ -622,6 +624,8 @@ class ServeOptions(TypedDict, total=False):
     max_choices: int
     prefix_cache_entries: int | None
     prefix_cache_mb: int | None
+    prefix_cache_disk: str | None
+    prefix_cache_disk_mb: int | None
     pd_role: Literal['standalone', 'prefill', 'decode']
     prefill_bind: str | None
     prefill_peer: str | None
@@ -697,7 +701,11 @@ class ServeSpec(_Spec):
     mtp_model: str | None
     """MTP Checkpoint. Qwen MTP checkpoint directory; defaults to the mtp.* weights bundled in the model. Flag: ``--mtp-model``. Default: ``None``."""
     draft_tokens: int | None
-    """Draft Tokens. Tokens a draft round proposes (default: 3 for MTP, the assistant's own setting, the DFlash block size). Flag: ``--draft-tokens``. From 1 to 32. Default: ``None``."""
+    """Draft Tokens. Tokens a draft round proposes (default: 3 for MTP, 6 for PLD, the assistant's own setting, the DFlash block size). Flag: ``--draft-tokens``. From 1 to 32. Default: ``None``."""
+    pld: bool
+    """Prompt Lookup. Enable zero-config Prompt Lookup Decoding (n-gram matching over prompt and generated tokens). Flag: ``--pld``. Default: ``False``."""
+    draft_tree_budget: int | None
+    """Draft Tree Budget. Adaptive verification tree node budget for DFlash --draft-model (e.g. 12). Flag: ``--draft-tree-budget``. From 1 to 64. Default: ``None``."""
     continuous_batch: bool
     """Continuous Batch. Flag: ``--continuous-batch``. Default: ``False``."""
     cb_max_slots: int
@@ -720,6 +728,10 @@ class ServeSpec(_Spec):
     """Prefix Cache Entries. Maximum cached prompt prefixes (0 disables prefix caching). Flag: ``--prefix-cache-entries``. From 0 to 100000. Default: ``None``."""
     prefix_cache_mb: int | None
     """Prefix Cache (MB). Maximum GPU memory budget for cached prompt prefixes in MB. Flag: ``--prefix-cache-mb``. From 0 to 1.04858e+06. Default: ``None``."""
+    prefix_cache_disk: str | None
+    """Prefix Cache Disk Dir. Directory for persistent SSD spillover and warm restarts of KV/recurrent prefix caches. Flag: ``--prefix-cache-disk``. Default: ``None``."""
+    prefix_cache_disk_mb: int | None
+    """Prefix Cache Disk (MB). Maximum SSD disk budget in MiB for persisted prefix caches (default: 8192). Flag: ``--prefix-cache-disk-mb``. From 1 to 1.04858e+07. Default: ``None``."""
     pd_role: Literal['standalone', 'prefill', 'decode']
     """Disaggregated Role. Disaggregated prefill/decode role for multi-Mac clusters. Flag: ``--pd-role``. One of: ``standalone``, ``prefill``, ``decode``. Default: ``'standalone'``."""
     prefill_bind: str | None
@@ -782,6 +794,8 @@ class GrpoOptions(TypedDict, total=False):
     weight_decay: float
     max_grad_norm: float
     gradient_accumulation_steps: int
+    env_cmd: str | None
+    env_max_turns: int
 
 @final
 class GrpoSpec(_Spec):
@@ -894,6 +908,10 @@ class GrpoSpec(_Spec):
     """Max Grad Norm. Flag: ``--max-grad-norm``. From 0 to 1000. Default: ``1.0``."""
     gradient_accumulation_steps: int
     """Gradient Accumulation. Flag: ``--gradient-accumulation-steps``. From 1 to 1024. Default: ``1``."""
+    env_cmd: str | None
+    """Environment Command. External multi-turn rollout environment command (newline-delimited JSON reset/step protocol over stdin/stdout). Flag: ``--env-cmd``. Default: ``None``."""
+    env_max_turns: int
+    """Environment Max Turns. Maximum turns per trajectory when --env-cmd is set. Flag: ``--env-max-turns``. From 1 to 64. Default: ``4``."""
 
 @type_check_only
 class PreferenceOptions(TypedDict, total=False):
@@ -1022,7 +1040,7 @@ class DistillOptions(TypedDict, total=False):
     offline_generate: bool
     offline_compression: Literal['top_k', 'none', 'int8', 'int4', 'sampled']
     offline_top_k: int
-    loss_type: Literal['kl_divergence', 'reverse_kl', 'jensen_shannon', 'soft_cross_entropy', 'mse_loss', 'jsd_skewed', 'skew_kl', 'skew_reverse_kl', 'universal_logit']
+    loss_type: Literal['kl_divergence', 'reverse_kl', 'jensen_shannon', 'soft_cross_entropy', 'mse_loss', 'jsd_skewed', 'skew_kl', 'skew_reverse_kl', 'universal_logit', 'taid']
     skew_alpha: float | None
     universal_logit_top_k: int | None
     temperature: float
@@ -1090,8 +1108,8 @@ class DistillSpec(_Spec):
     """Offline Compression. Flag: ``--offline-compression``. One of: ``top_k``, ``none``, ``int8``, ``int4``, ``sampled``. Default: ``'top_k'``."""
     offline_top_k: int
     """Offline Top-k. Flag: ``--offline-top-k``. From 1 to 65536. Default: ``128``."""
-    loss_type: Literal['kl_divergence', 'reverse_kl', 'jensen_shannon', 'soft_cross_entropy', 'mse_loss', 'jsd_skewed', 'skew_kl', 'skew_reverse_kl', 'universal_logit']
-    """Loss Type. jsd_skewed and skew_kl take --skew-alpha, universal_logit (different tokenizers) --universal-logit-top-k; for GKD, pair --on-policy with jsd_skewed. Flag: ``--loss-type``. One of: ``kl_divergence``, ``reverse_kl``, ``jensen_shannon``, ``soft_cross_entropy``, ``mse_loss``, ``jsd_skewed``, ``skew_kl``, ``skew_reverse_kl``, ``universal_logit``. Default: ``'kl_divergence'``."""
+    loss_type: Literal['kl_divergence', 'reverse_kl', 'jensen_shannon', 'soft_cross_entropy', 'mse_loss', 'jsd_skewed', 'skew_kl', 'skew_reverse_kl', 'universal_logit', 'taid']
+    """Loss Type. jsd_skewed and skew_kl take --skew-alpha, universal_logit (different tokenizers) --universal-logit-top-k; for GKD, pair --on-policy with jsd_skewed. Flag: ``--loss-type``. One of: ``kl_divergence``, ``reverse_kl``, ``jensen_shannon``, ``soft_cross_entropy``, ``mse_loss``, ``jsd_skewed``, ``skew_kl``, ``skew_reverse_kl``, ``universal_logit``, ``taid``. Default: ``'kl_divergence'``."""
     skew_alpha: float | None
     """Skew Alpha. Mixing weight of jsd_skewed (default 0.5, the symmetric JSD) and of skew_kl / skew_reverse_kl (default 0.1). Flag: ``--skew-alpha``. From 0 to 1. Default: ``None``."""
     universal_logit_top_k: int | None
@@ -2511,6 +2529,8 @@ class GrpoCallOptions(TypedDict, total=False):
     weight_decay: float
     max_grad_norm: float
     gradient_accumulation_steps: int
+    env_cmd: str | None
+    env_max_turns: int
 
 
 # --------------------------------------------------------------------------

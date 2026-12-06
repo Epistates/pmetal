@@ -144,30 +144,6 @@ fn expert_stack_layout(
 pub(crate) async fn run_quantize(spec: pmetal_core::jobs::QuantizeSpec) -> anyhow::Result<()> {
     use clap::ValueEnum;
 
-    if spec.format == "mlx" {
-        // The MLX path takes no adapter: fuse it first with `pmetal fuse`.
-        anyhow::ensure!(
-            spec.lora.is_none(),
-            "--lora is not supported with --format mlx; fuse the adapter first with `pmetal fuse`, \
-             then quantize the fused model"
-        );
-        anyhow::ensure!(
-            spec.imatrix.is_none() && spec.calibration_dataset.is_none(),
-            "--imatrix and --calibration-dataset weight the GGUF quantizers and have no effect \
-             on --format mlx output"
-        );
-        return run_quantization_mlx(
-            &spec.model,
-            &spec.output,
-            spec.bits,
-            spec.group_size,
-            spec.target_bpw,
-        )
-        .await;
-    }
-
-    let method = crate::cli::quantize::QuantizeMethod::from_str(&spec.method, true)
-        .map_err(|e| anyhow::anyhow!("--method: {e}"))?;
     let importance = if let Some(dataset) = spec.calibration_dataset.as_deref() {
         ImportanceSource::Measure {
             dataset,
@@ -179,6 +155,27 @@ pub(crate) async fn run_quantize(spec: pmetal_core::jobs::QuantizeSpec) -> anyho
     } else {
         ImportanceSource::None
     };
+
+    if spec.format == "mlx" {
+        // The MLX path takes no adapter: fuse it first with `pmetal fuse`.
+        anyhow::ensure!(
+            spec.lora.is_none(),
+            "--lora is not supported with --format mlx; fuse the adapter first with `pmetal fuse`, \
+             then quantize the fused model"
+        );
+        return run_quantization_mlx(
+            &spec.model,
+            &spec.output,
+            importance,
+            spec.bits,
+            spec.group_size,
+            spec.target_bpw,
+        )
+        .await;
+    }
+
+    let method = crate::cli::quantize::QuantizeMethod::from_str(&spec.method, true)
+        .map_err(|e| anyhow::anyhow!("--method: {e}"))?;
     let dynamic_opts = DynamicOptions {
         importance_percentile: spec.importance_percentile,
         attention_high_precision: spec.attention_high_precision,
@@ -277,6 +274,46 @@ pub(crate) enum ImportanceSource<'a> {
     },
 }
 
+/// Resolve an optional importance matrix by loading from disk or measuring on calibration data.
+async fn resolve_importance_matrix(
+    resolved_model_path: &Path,
+    model_path: &str,
+    importance: ImportanceSource<'_>,
+) -> anyhow::Result<Option<pmetal_gguf::imatrix::IMatrix>> {
+    use pmetal_gguf::imatrix::IMatrix;
+
+    match importance {
+        ImportanceSource::None => Ok(None),
+        ImportanceSource::File(path) => {
+            tracing::info!("Loading IMatrix from {}", path);
+            Ok(Some(IMatrix::load(Path::new(path))?))
+        }
+        ImportanceSource::Measure {
+            dataset,
+            ctx_size,
+            chunks,
+        } => {
+            println!("Measuring the importance matrix...");
+            let run = crate::commands::imatrix::measure_imatrix(
+                resolved_model_path,
+                model_path,
+                dataset,
+                ctx_size,
+                (chunks > 0).then_some(chunks),
+                pmetal_core::jobs::ImatrixSpec::default().batch_size,
+            )
+            .await?;
+            println!(
+                "Measured {} matrices over {} chunks ({} tokens)\n",
+                run.imatrix.len(),
+                run.chunks,
+                run.tokens
+            );
+            Ok(Some(run.imatrix))
+        }
+    }
+}
+
 /// Run model quantization.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_quantization(
@@ -294,7 +331,6 @@ pub(crate) async fn run_quantization(
         dynamic::{
             CalibrationMap, DynamicQuantizationConfig, DynamicQuantizer, KlCalibrationConfig,
         },
-        imatrix::IMatrix,
         quantize::{fit_to_row_length, quantize_tensor},
     };
 
@@ -337,36 +373,7 @@ pub(crate) async fn run_quantization(
 
     // 1. The importance matrix: read, or measured on the model being quantized
     // (which is loaded for that and dropped before any weight is quantized).
-    let imatrix = match importance {
-        ImportanceSource::None => None,
-        ImportanceSource::File(path) => {
-            tracing::info!("Loading IMatrix from {}", path);
-            Some(IMatrix::load(Path::new(path))?)
-        }
-        ImportanceSource::Measure {
-            dataset,
-            ctx_size,
-            chunks,
-        } => {
-            println!("Measuring the importance matrix...");
-            let run = crate::commands::imatrix::measure_imatrix(
-                &resolved_model_path,
-                model_path,
-                dataset,
-                ctx_size,
-                (chunks > 0).then_some(chunks),
-                pmetal_core::jobs::ImatrixSpec::default().batch_size,
-            )
-            .await?;
-            println!(
-                "Measured {} matrices over {} chunks ({} tokens)\n",
-                run.imatrix.len(),
-                run.chunks,
-                run.tokens
-            );
-            Some(run.imatrix)
-        }
-    };
+    let imatrix = resolve_importance_matrix(&resolved_model_path, model_path, importance).await?;
 
     // 2. Initialize quantizer
     let has_imatrix = imatrix.is_some();
@@ -718,6 +725,7 @@ fn clamp_to_f16(values: &mut [f32], name: &str) {
 pub(crate) async fn run_quantization_mlx(
     model_path: &str,
     output_path: &str,
+    importance: ImportanceSource<'_>,
     default_bits: i32,
     group_size: i32,
     target_bpw: Option<f32>,
@@ -731,6 +739,13 @@ pub(crate) async fn run_quantization_mlx(
     println!("Output:     {}", output_path);
     println!("Bits:       {}", default_bits);
     println!("Group size: {}", group_size);
+    match importance {
+        ImportanceSource::None => {}
+        ImportanceSource::File(path) => println!("IMatrix:    {path}"),
+        ImportanceSource::Measure { dataset, .. } => {
+            println!("IMatrix:    measured on {dataset}");
+        }
+    }
     if let Some(bpw) = target_bpw {
         println!("Target BPW: {:.2}", bpw);
     }
@@ -741,13 +756,46 @@ pub(crate) async fn run_quantization_mlx(
     let resolved_model_path: std::path::PathBuf =
         pmetal_hub::resolve_model_path(model_path, None, None).await?;
 
-    // 2. Load all weights as InlineArray (stays on GPU, avoids f32 copy).
+    // 2. Resolve or measure optional importance matrix before loading weights.
+    let imatrix = resolve_importance_matrix(&resolved_model_path, model_path, importance).await?;
+
+    // 3. Load all weights as InlineArray (stays on GPU, avoids f32 copy).
     println!("Loading weights...");
     let weights = pmetal_models::loader::load_weights(&resolved_model_path)
         .map_err(|e| anyhow::anyhow!("Failed to load weights: {}", e))?;
     println!("Loaded {} tensors", weights.len());
 
-    // 3. Run the full pipeline: evaluate quality → allocate bits → quantize → save.
+    // Map optional imatrix vectors to HF tensor names.
+    let importance_map = if let Some(im) = imatrix.as_ref() {
+        let mut map = std::collections::HashMap::new();
+        for name in weights.keys() {
+            let imp = im
+                .importance(name)
+                .or_else(|| name.strip_suffix(".weight").and_then(|m| im.importance(m)))
+                .or_else(|| {
+                    let gguf_name =
+                        pmetal_models::weight_format::WeightLoader::hf_to_gguf_name(name);
+                    im.importance(&gguf_name)
+                });
+            if let Some(vec) = imp {
+                map.insert(name.clone(), vec);
+            }
+        }
+        anyhow::ensure!(
+            !map.is_empty(),
+            "importance matrix matched 0 tensors in model (checked HF, module, and GGUF names)"
+        );
+        println!(
+            "Matched calibration importance weights for {}/{} tensors",
+            map.len(),
+            weights.len()
+        );
+        Some(map)
+    } else {
+        None
+    };
+
+    // 4. Run the full pipeline: evaluate quality → allocate bits → quantize → save.
     let output_dir = std::path::PathBuf::from(output_path);
     let effective_bpw = target_bpw.unwrap_or(default_bits as f32);
     let source_config = resolved_model_path.join("config.json");
@@ -757,7 +805,7 @@ pub(crate) async fn run_quantization_mlx(
         effective_bpw
     );
 
-    let assignments = mlx_quant::quantize_model(
+    let assignments = mlx_quant::quantize_model_calibrated(
         &weights,
         &source_config,
         &output_dir,
@@ -765,6 +813,7 @@ pub(crate) async fn run_quantization_mlx(
         group_size,
         mlx_quant::DEFAULT_BITS_CANDIDATES,
         &[], // no extra critical tensor patterns
+        importance_map.as_ref(),
     )
     .map_err(|e| anyhow::anyhow!("Quantization failed: {}", e))?;
 
@@ -1283,22 +1332,75 @@ mod tests {
         assert!(!dir.path().join("out.gguf").exists());
     }
 
-    /// An importance matrix weights the GGUF quantizers; MLX output has none to
-    /// weight, and a flag that does nothing is refused.
+    /// An importance matrix weights MLX quantization too: `--imatrix` loaded
+    /// from GGUF tensor names maps onto HF weights and upgrades sensitive layers.
     #[tokio::test]
-    async fn mlx_output_refuses_an_importance_matrix() {
-        for (imatrix, calibration) in [(Some("im.gguf"), None), (None, Some("data.txt"))] {
-            let spec = pmetal_core::jobs::QuantizeSpec {
-                model: "m".into(),
-                output: "o".into(),
-                format: "mlx".into(),
-                imatrix: imatrix.map(Into::into),
-                calibration_dataset: calibration.map(Into::into),
-                ..Default::default()
-            };
-            let error = run_quantize(spec).await.unwrap_err().to_string();
-            assert!(error.contains("--format mlx"), "{error}");
-        }
+    async fn mlx_output_calibrates_with_an_importance_matrix() {
+        let dir = tempfile::tempdir().unwrap();
+        let model_dir = dir.path().join("model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        write_tiny_model(&model_dir, false);
+
+        let entries = vec![
+            ("blk.0.attn_q.weight", vec![1000.0f32; 64], vec![256.0]),
+            ("blk.0.attn_k.weight", vec![1.0f32; 64], vec![256.0]),
+            ("blk.0.attn_v.weight", vec![1.0f32; 64], vec![256.0]),
+            ("blk.0.attn_output.weight", vec![1.0f32; 64], vec![256.0]),
+            ("blk.0.ffn_gate.weight", vec![1.0f32; 64], vec![256.0]),
+            ("blk.0.ffn_up.weight", vec![1.0f32; 64], vec![256.0]),
+            ("blk.0.ffn_down.weight", vec![1.0f32; 128], vec![256.0]),
+        ];
+        let matrix = dir.path().join("imatrix.gguf");
+        write_imatrix(&matrix, &entries);
+
+        let out_dir = dir.path().join("out_mlx");
+        let spec = pmetal_core::jobs::QuantizeSpec {
+            model: model_dir.to_string_lossy().into_owned(),
+            output: out_dir.to_string_lossy().into_owned(),
+            format: "mlx".into(),
+            bits: 4,
+            group_size: 64,
+            target_bpw: Some(5.0),
+            imatrix: Some(matrix.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        run_quantize(spec).await.unwrap();
+
+        let cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(out_dir.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(cfg["quantization"]["group_size"], 64);
+        assert!(out_dir.join("model.safetensors.index.json").exists());
+        let q_bits = cfg["quantization"]["model.layers.0.self_attn.q_proj"]["bits"]
+            .as_i64()
+            .unwrap_or_else(|| cfg["quantization"]["bits"].as_i64().unwrap());
+        assert!(
+            q_bits > 4,
+            "high-importance q_proj should be upgraded above 4-bit, got config: {}",
+            cfg["quantization"]
+        );
+
+        // An imatrix with no matching tensors fails cleanly rather than silently ignoring calibration.
+        let empty_matrix = dir.path().join("empty_imatrix.gguf");
+        write_imatrix(
+            &empty_matrix,
+            &[("unmatched.tensor", vec![1.0; 64], vec![1.0])],
+        );
+        let bad_spec = pmetal_core::jobs::QuantizeSpec {
+            model: model_dir.to_string_lossy().into_owned(),
+            output: dir
+                .path()
+                .join("out_mlx_fail")
+                .to_string_lossy()
+                .into_owned(),
+            format: "mlx".into(),
+            bits: 4,
+            group_size: 64,
+            imatrix: Some(empty_matrix.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let err = run_quantize(bad_spec).await.unwrap_err().to_string();
+        assert!(err.contains("matched 0 tensors"), "{err}");
     }
 
     /// What a `llama` file holds that the checkpoint does not publish as it is:

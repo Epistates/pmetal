@@ -132,10 +132,19 @@ pub struct ServeArgs {
     #[arg(long = "mtp-model")]
     pub mtp_model: Option<String>,
 
-    /// Tokens a draft round proposes (default: 3 for MTP, the assistant's own
-    /// setting, the DFlash block size).
+    /// Tokens a draft round proposes (default: 3 for MTP, 6 for PLD, the
+    /// assistant's own setting, the DFlash block size).
     #[arg(long = "draft-tokens")]
     pub draft_tokens: Option<usize>,
+
+    /// Enable zero-config Prompt Lookup Decoding (n-gram matching over prompt
+    /// and generated tokens).
+    #[arg(long = "pld")]
+    pub pld: bool,
+
+    /// Adaptive verification tree node budget for DFlash --draft-model.
+    #[arg(long = "draft-tree-budget")]
+    pub draft_tree_budget: Option<usize>,
 
     /// Enable continuous batching.
     #[arg(long = "continuous-batch")]
@@ -203,6 +212,15 @@ pub struct ServeArgs {
     #[arg(long = "prefix-cache-mb")]
     pub prefix_cache_mb: Option<usize>,
 
+    /// Directory for persistent SSD spillover and warm restarts of KV/recurrent
+    /// prefix caches.
+    #[arg(long = "prefix-cache-disk")]
+    pub prefix_cache_disk: Option<String>,
+
+    /// Maximum SSD disk budget in MiB for persisted prefix caches (default: 8192).
+    #[arg(long = "prefix-cache-disk-mb")]
+    pub prefix_cache_disk_mb: Option<usize>,
+
     /// Disaggregated prefill/decode role for multi-Mac serving.
     #[arg(long = "pd-role", default_value = "standalone", value_parser = ["standalone", "prefill", "decode"])]
     pub pd_role: String,
@@ -251,6 +269,8 @@ impl ServeArgs {
             mtp: self.mtp,
             mtp_model: self.mtp_model,
             draft_tokens: self.draft_tokens,
+            pld: self.pld,
+            draft_tree_budget: self.draft_tree_budget,
             continuous_batch: self.continuous_batch,
             cb_max_slots: self.cb_max_slots,
             cb_max_queue_depth: self.cb_max_queue_depth,
@@ -266,6 +286,8 @@ impl ServeArgs {
             max_choices: self.max_choices,
             prefix_cache_entries: self.prefix_cache_entries,
             prefix_cache_mb: self.prefix_cache_mb,
+            prefix_cache_disk: self.prefix_cache_disk,
+            prefix_cache_disk_mb: self.prefix_cache_disk_mb,
             pd_role: self.pd_role,
             prefill_bind: self.prefill_bind,
             prefill_peer: self.prefill_peer,

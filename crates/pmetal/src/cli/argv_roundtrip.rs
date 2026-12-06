@@ -797,6 +797,8 @@ fn grpo_and_rlkd_specs_round_trip_every_field() {
         weight_decay: 0.02,
         max_grad_norm: 0.5,
         gradient_accumulation_steps: 2,
+        env_cmd: Some("python3 env.py".into()),
+        env_max_turns: 6,
     };
     round_trips(
         "grpo",
@@ -1452,6 +1454,8 @@ fn serve_spec_round_trips_every_field_but_the_keys() {
         mtp: true,
         mtp_model: Some("head".into()),
         draft_tokens: Some(5),
+        pld: true,
+        draft_tree_budget: Some(12),
         continuous_batch: true,
         cb_max_slots: 4,
         cb_max_queue_depth: 16,
@@ -1467,6 +1471,8 @@ fn serve_spec_round_trips_every_field_but_the_keys() {
         max_choices: 4,
         prefix_cache_entries: Some(32),
         prefix_cache_mb: Some(1024),
+        prefix_cache_disk: Some("/tmp/prefix-cache".into()),
+        prefix_cache_disk_mb: Some(8192),
         pd_role: "prefill".into(),
         prefill_bind: Some("127.0.0.1:9100".into()),
         prefill_peer: None,

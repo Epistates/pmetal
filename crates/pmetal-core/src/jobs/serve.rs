@@ -303,10 +303,32 @@ pub struct ServeSpec {
         argv = "--draft-tokens",
         min = 1,
         max = 32,
-        help = "Tokens a draft round proposes (default: 3 for MTP, the assistant's own setting, the DFlash block size)"
+        help = "Tokens a draft round proposes (default: 3 for MTP, 6 for PLD, the assistant's own setting, the DFlash block size)"
     )]
     #[serde(default)]
     pub draft_tokens: Option<usize>,
+
+    #[job(
+        label = "Prompt Lookup",
+        group = "Speculative decoding",
+        argv = "--pld",
+        flag,
+        default_bool = false,
+        help = "Enable zero-config Prompt Lookup Decoding (n-gram matching over prompt and generated tokens)"
+    )]
+    #[serde(default)]
+    pub pld: bool,
+
+    #[job(
+        label = "Draft Tree Budget",
+        group = "Speculative decoding",
+        argv = "--draft-tree-budget",
+        min = 1,
+        max = 64,
+        help = "Adaptive verification tree node budget for DFlash --draft-model (e.g. 12)"
+    )]
+    #[serde(default)]
+    pub draft_tree_budget: Option<usize>,
 
     #[job(
         label = "Continuous Batch",
@@ -428,6 +450,27 @@ pub struct ServeSpec {
     pub prefix_cache_mb: Option<usize>,
 
     #[job(
+        label = "Prefix Cache Disk Dir",
+        group = "Server",
+        argv = "--prefix-cache-disk",
+        kind = "path",
+        help = "Directory for persistent SSD spillover and warm restarts of KV/recurrent prefix caches"
+    )]
+    #[serde(default)]
+    pub prefix_cache_disk: Option<String>,
+
+    #[job(
+        label = "Prefix Cache Disk (MB)",
+        group = "Server",
+        argv = "--prefix-cache-disk-mb",
+        min = 1,
+        max = 10_485_760,
+        help = "Maximum SSD disk budget in MiB for persisted prefix caches (default: 8192)"
+    )]
+    #[serde(default)]
+    pub prefix_cache_disk_mb: Option<usize>,
+
+    #[job(
         label = "Disaggregated Role",
         group = "Cluster",
         argv = "--pd-role",
@@ -502,6 +545,8 @@ impl Default for ServeSpec {
             mtp: false,
             mtp_model: None,
             draft_tokens: None,
+            pld: false,
+            draft_tree_budget: None,
             continuous_batch: false,
             cb_max_slots: default_cb_slots(),
             cb_max_queue_depth: default_cb_queue(),
@@ -513,6 +558,8 @@ impl Default for ServeSpec {
             max_choices: default_max_choices(),
             prefix_cache_entries: None,
             prefix_cache_mb: None,
+            prefix_cache_disk: None,
+            prefix_cache_disk_mb: None,
             pd_role: default_pd_role(),
             prefill_bind: None,
             prefill_peer: None,
@@ -530,6 +577,12 @@ impl ServeSpec {
             &mut self.stt_model,
             &mut self.stt_aligner,
             &mut self.lora,
+            &mut self.draft_model,
+            &mut self.mtp_model,
+            &mut self.experts_dir,
+            &mut self.prefix_cache_disk,
+            &mut self.prefill_bind,
+            &mut self.prefill_peer,
         ] {
             if model.as_deref().is_some_and(|m| m.trim().is_empty()) {
                 *model = None;
@@ -567,11 +620,20 @@ impl ServeSpec {
             for (field, set) in [
                 ("draft_model", self.draft_model.is_some()),
                 ("mtp", self.mtp),
+                ("mtp_model", self.mtp_model.is_some()),
+                ("pld", self.pld),
+                ("draft_tokens", self.draft_tokens.is_some()),
+                ("draft_tree_budget", self.draft_tree_budget.is_some()),
                 ("continuous_batch", self.continuous_batch),
                 ("ane", self.ane),
                 ("experts_dir", self.experts_dir.is_some()),
                 ("lora", self.lora.is_some()),
+                ("adapter", !self.adapter.is_empty()),
                 ("fp8", self.fp8),
+                ("prefix_cache_entries", self.prefix_cache_entries.is_some()),
+                ("prefix_cache_mb", self.prefix_cache_mb.is_some()),
+                ("prefix_cache_disk", self.prefix_cache_disk.is_some()),
+                ("prefix_cache_disk_mb", self.prefix_cache_disk_mb.is_some()),
             ] {
                 if set {
                     errs.push(FieldError::new(
@@ -581,12 +643,21 @@ impl ServeSpec {
                 }
             }
         }
-        let drafting = self.mtp || self.draft_model.is_some();
-        if self.mtp && self.draft_model.is_some() {
-            errs.push(FieldError::new(
-                "draft_model",
-                "use either --mtp (a Qwen model's own head) or --draft-model, not both",
-            ));
+        let drafting = self.mtp || self.draft_model.is_some() || self.pld;
+        let active_drafters =
+            usize::from(self.mtp) + usize::from(self.draft_model.is_some()) + usize::from(self.pld);
+        if active_drafters > 1 {
+            if self.draft_model.is_some() {
+                errs.push(FieldError::new(
+                    "draft_model",
+                    "use one drafter at a time: --mtp, --draft-model, or --pld",
+                ));
+            } else {
+                errs.push(FieldError::new(
+                    "pld",
+                    "use either --mtp or --pld, not both",
+                ));
+            }
         }
         if self.mtp_model.is_some() && !self.mtp {
             errs.push(FieldError::new("mtp_model", "needs --mtp"));
@@ -594,7 +665,19 @@ impl ServeSpec {
         if self.draft_tokens.is_some() && !drafting {
             errs.push(FieldError::new(
                 "draft_tokens",
-                "needs --mtp or --draft-model",
+                "needs --mtp, --draft-model, or --pld",
+            ));
+        }
+        if self.draft_tree_budget.is_some() && self.draft_model.is_none() {
+            errs.push(FieldError::new(
+                "draft_tree_budget",
+                "needs a DFlash --draft-model",
+            ));
+        }
+        if self.prefix_cache_disk_mb.is_some() && self.prefix_cache_disk.is_none() {
+            errs.push(FieldError::new(
+                "prefix_cache_disk_mb",
+                "needs --prefix-cache-disk",
             ));
         }
         if self.mtp && self.ane {
@@ -603,14 +686,11 @@ impl ServeSpec {
                 "MTP drafts on the GPU; the ANE engine drafts with a DFlash --draft-model",
             ));
         }
-        // On the GPU the target runs on the float KV cache a rewind needs.
-        if drafting && !self.ane {
-            if self.kv_quant.is_some_and(|bits| bits != 0) || self.kv_turboquant {
-                errs.push(FieldError::new(
-                    "kv_quant",
-                    "speculative decoding runs the model on a float KV cache; drop --kv-quant and --kv-turboquant, or drop the drafter",
-                ));
-            }
+        if self.pld && self.ane {
+            errs.push(FieldError::new(
+                "pld",
+                "prompt lookup runs on the GPU; the ANE engine drafts with a DFlash --draft-model",
+            ));
         }
         if let Some(bad) = self.adapter.iter().find(|a| {
             a.split_once('=')
@@ -861,30 +941,64 @@ mod tests {
     }
 
     #[test]
-    fn a_drafter_needs_the_float_kv_cache() {
+    fn a_drafter_supports_quantized_and_turboquant_kv_caches() {
         for spec in [
             ServeSpec {
+                model: "m".into(),
                 mtp: true,
                 kv_quant: Some(4),
                 ..Default::default()
             },
             ServeSpec {
+                model: "m".into(),
+                pld: true,
+                kv_quant: Some(8),
+                ..Default::default()
+            },
+            ServeSpec {
+                model: "m".into(),
                 draft_model: Some("d".into()),
                 kv_turboquant: true,
                 ..Default::default()
             },
-        ] {
-            assert_eq!(invalid(spec), ["kv_quant"]);
-        }
-        // Float is what it asks for anyway.
-        assert!(
-            invalid(ServeSpec {
+            ServeSpec {
+                model: "m".into(),
                 mtp: true,
                 kv_quant: Some(0),
                 no_kv_quant: true,
                 ..Default::default()
-            })
-            .is_empty()
+            },
+        ] {
+            assert!(invalid(spec.clone()).is_empty(), "{spec:?}");
+        }
+    }
+
+    #[test]
+    fn pld_tree_budget_and_disk_tier_validation() {
+        assert_eq!(
+            invalid(ServeSpec {
+                model: "m".into(),
+                pld: true,
+                mtp: true,
+                ..Default::default()
+            }),
+            ["pld"]
+        );
+        assert_eq!(
+            invalid(ServeSpec {
+                model: "m".into(),
+                draft_tree_budget: Some(12),
+                ..Default::default()
+            }),
+            ["draft_tree_budget"]
+        );
+        assert_eq!(
+            invalid(ServeSpec {
+                model: "m".into(),
+                prefix_cache_disk_mb: Some(1024),
+                ..Default::default()
+            }),
+            ["prefix_cache_disk_mb"]
         );
     }
 
@@ -892,5 +1006,33 @@ mod tests {
     fn subcommand_and_kind() {
         assert_eq!(ServeSpec::subcommand(), "serve");
         assert_eq!(ServeSpec::job_kind(), crate::JobKind::Serve);
+    }
+
+    #[test]
+    fn normalize_collapses_blank_optional_strings_and_rejects_speech_only_llm_flags() {
+        let mut s = ServeSpec {
+            tts_model: Some("qwen3-tts".into()),
+            draft_model: Some("   ".into()),
+            mtp_model: Some("".into()),
+            experts_dir: Some("  \t ".into()),
+            ..Default::default()
+        };
+        assert!(s.normalize().is_ok());
+        assert!(s.draft_model.is_none());
+        assert!(s.mtp_model.is_none());
+        assert!(s.experts_dir.is_none());
+
+        let mut speech_with_llm = ServeSpec {
+            tts_model: Some("qwen3-tts".into()),
+            adapter: vec!["a=/tmp/a".into()],
+            prefix_cache_disk: Some("/tmp/disk".into()),
+            ..Default::default()
+        };
+        let err = speech_with_llm
+            .normalize()
+            .expect_err("speech-only serve must reject LLM flags");
+        let errs: Vec<&str> = err.iter().map(|e| e.field.as_str()).collect();
+        assert!(errs.contains(&"adapter"));
+        assert!(errs.contains(&"prefix_cache_disk"));
     }
 }
