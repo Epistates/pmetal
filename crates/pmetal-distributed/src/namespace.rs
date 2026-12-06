@@ -148,11 +148,6 @@ impl NetworkNamespace {
         result == 0
     }
 
-    /// Create a gossipsub topic for this namespace.
-    pub fn gossipsub_topic(&self, suffix: &str) -> String {
-        format!("{}/{}", self.namespace_str, suffix)
-    }
-
     /// Create the protocol ID for libp2p.
     pub fn protocol_id(&self) -> String {
         format!("/{}", self.namespace_str.replace('/', "-"))
@@ -404,14 +399,6 @@ mod tests {
 
         assert!(ns.verify_psk(&valid_psk));
         assert!(!ns.verify_psk(&invalid_psk));
-    }
-
-    #[test]
-    fn test_gossipsub_topic() {
-        let ns = NetworkNamespace::new("pmetal/0.1.0", Some("test"));
-        let topic = ns.gossipsub_topic("gradients");
-
-        assert_eq!(topic, "pmetal/0.1.0/test/gradients");
     }
 
     #[test]

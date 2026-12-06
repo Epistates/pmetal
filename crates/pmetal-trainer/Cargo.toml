@@ -23,7 +23,6 @@ distributed = [
     "dep:pmetal-distributed",
     "pmetal-distributed/diloco",
     "pmetal-distributed/zero",
-    "pmetal-distributed/context-parallel",
 ]
 
 [dependencies]
@@ -51,7 +50,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 indicatif = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
 chrono = { workspace = true }
 sha2 = { workspace = true }
 anyhow = { workspace = true }

@@ -23,8 +23,8 @@ use crate::secret::ClusterSecret;
 use anyhow::Result;
 use futures::StreamExt;
 use libp2p::{
-    Multiaddr, PeerId, Swarm, SwarmBuilder, gossipsub, identify, mdns, noise, ping,
-    swarm::NetworkBehaviour, swarm::SwarmEvent, tcp, yamux,
+    Multiaddr, PeerId, Swarm, SwarmBuilder, identify, mdns, noise, ping, swarm::SwarmEvent, tcp,
+    yamux,
 };
 use pmetal_core::sync::{read_locked, write_locked};
 use std::collections::HashMap;
@@ -61,22 +61,27 @@ pub enum DiscoveryEvent {
     },
     /// A peer connection was lost.
     PeerDisconnected { peer_id: PeerId },
-    /// Received a message from a peer.
-    Message { peer_id: PeerId, data: Vec<u8> },
 }
 
-/// Combined network behaviour for discovery and communication.
-#[derive(NetworkBehaviour)]
-pub struct PMetalBehaviour {
-    /// mDNS for local peer discovery.
-    mdns: mdns::tokio::Behaviour,
-    /// Gossipsub for pub/sub messaging.
-    gossipsub: gossipsub::Behaviour,
-    /// Identify protocol for peer information exchange.
-    identify: identify::Behaviour,
-    /// Ping for connection health monitoring.
-    ping: ping::Behaviour,
+// `libp2p::swarm::NetworkBehaviour` derive generates code referencing uninhabited
+// handler types (`void::Void`) that Rust 1.100 flags at module scope.
+#[allow(unreachable_code)]
+mod behaviour {
+    use libp2p::{identify, mdns, ping, swarm::NetworkBehaviour};
+
+    /// Combined network behaviour for discovery and communication.
+    #[derive(NetworkBehaviour)]
+    pub struct PMetalBehaviour {
+        /// mDNS for local peer discovery.
+        pub(super) mdns: mdns::tokio::Behaviour,
+        /// Identify protocol for peer information exchange.
+        pub(super) identify: identify::Behaviour,
+        /// Ping for connection health monitoring.
+        pub(super) ping: ping::Behaviour,
+    }
 }
+
+pub use behaviour::{PMetalBehaviour, PMetalBehaviourEvent};
 
 /// Discovered peer information.
 #[derive(Debug, Clone)]
@@ -147,7 +152,7 @@ impl DiscoveryState {
 pub struct DiscoveryService {
     /// Our node identity.
     identity: NodeIdentity,
-    /// Namespace used for libp2p identify and gossipsub isolation.
+    /// Namespace used for libp2p identify isolation.
     namespace: NetworkNamespace,
     /// Shared discovery state.
     state: Arc<RwLock<DiscoveryState>>,
@@ -219,10 +224,6 @@ impl DiscoveryService {
             self.identity.peer_id()
         );
 
-        // Subscribe to the gradient sync topic
-        let topic = gossipsub::IdentTopic::new(self.namespace.gossipsub_topic("gradients"));
-        swarm.behaviour_mut().gossipsub.subscribe(&topic)?;
-
         // Connections whose identify message has not yet proved membership.
         let mut unattested: HashMap<PeerId, Option<SocketAddr>> = HashMap::new();
 
@@ -231,9 +232,6 @@ impl DiscoveryService {
             match swarm.select_next_some().await {
                 SwarmEvent::Behaviour(PMetalBehaviourEvent::Mdns(event)) => {
                     self.handle_mdns_event(&mut swarm, event).await;
-                }
-                SwarmEvent::Behaviour(PMetalBehaviourEvent::Gossipsub(event)) => {
-                    self.handle_gossipsub_event(event).await;
                 }
                 SwarmEvent::Behaviour(PMetalBehaviourEvent::Identify(event)) => {
                     self.handle_identify_event(&mut swarm, event, &mut unattested)
@@ -303,19 +301,6 @@ impl DiscoveryService {
             enable_ipv6: false, // IPv6 mDNS can be problematic
         };
 
-        // Create gossipsub behaviour
-        let gossipsub_config = gossipsub::ConfigBuilder::default()
-            .heartbeat_interval(Duration::from_secs(1))
-            .validation_mode(gossipsub::ValidationMode::Strict)
-            .build()
-            .map_err(|e| DistributedError::Config(format!("Gossipsub config error: {}", e)))?;
-
-        let gossipsub = gossipsub::Behaviour::new(
-            gossipsub::MessageAuthenticity::Signed(self.identity.keypair().clone()),
-            gossipsub_config,
-        )
-        .map_err(|e| DistributedError::Config(format!("Gossipsub error: {}", e)))?;
-
         // Create identify behaviour
         let identify = identify::Behaviour::new(
             identify::Config::new(
@@ -345,7 +330,6 @@ impl DiscoveryService {
 
                     Ok(PMetalBehaviour {
                         mdns,
-                        gossipsub,
                         identify,
                         ping,
                     })
@@ -414,29 +398,6 @@ impl DiscoveryService {
                         .await;
                 }
             }
-        }
-    }
-
-    /// Handle gossipsub events.
-    async fn handle_gossipsub_event(&self, event: gossipsub::Event) {
-        if let gossipsub::Event::Message {
-            propagation_source,
-            message,
-            ..
-        } = event
-        {
-            debug!(
-                "Received gossipsub message from {} on topic {}",
-                propagation_source, message.topic
-            );
-
-            let _ = self
-                .event_tx
-                .send(DiscoveryEvent::Message {
-                    peer_id: propagation_source,
-                    data: message.data,
-                })
-                .await;
         }
     }
 

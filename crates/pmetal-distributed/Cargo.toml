@@ -19,23 +19,17 @@ default = []
 mlx-collectives = ["dep:pmetal-runtime"]
 # Weight sharding, distributed linear layers
 tensor-parallel = ["mlx-collectives"]
-# MoE expert dispatch across nodes
-expert-parallel = ["mlx-collectives"]
-# Ring attention, KV cache sharding
-context-parallel = ["mlx-collectives"]
 # ZeRO optimizer state/gradient sharding (pure Rust, no MLX dep)
 zero = []
-# 1F1B and zero-bubble pipeline training schedules (pure Rust)
-pipeline-training = []
 # DiLoCo low-communication training: one synchronisation per H inner steps
 diloco = []
-# Enable all distributed capabilities
-full = ["mlx-collectives", "tensor-parallel", "expert-parallel", "context-parallel", "zero", "pipeline-training", "diloco"]
+# Feature-gated modules (enable all via `full`)
+full = ["mlx-collectives", "tensor-parallel", "zero", "diloco"]
 
 [dependencies]
 # Use workspace versions for consistency
 pmetal-core = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 bitcode = { workspace = true }
@@ -55,7 +49,6 @@ libp2p = { workspace = true, features = [
     "noise",
     "yamux",
     "mdns",
-    "gossipsub",
     "identify",
     "ping",
     "macros",

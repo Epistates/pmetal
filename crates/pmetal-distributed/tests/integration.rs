@@ -8,8 +8,6 @@ mod common;
 mod compression_semantics;
 mod mlx_backend;
 mod mlx_collectives;
-mod mlx_expert_parallel;
-mod mlx_ring_attention;
 mod mlx_tensor_parallel;
 mod pipeline_harness_smoke;
 mod ring_integration;

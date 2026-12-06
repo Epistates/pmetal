@@ -312,9 +312,6 @@ fn apply_discovery_event(
         DiscoveryEvent::PeerExpired { peer_id } => {
             debug!("Peer expired: {}", peer_id);
         }
-        DiscoveryEvent::Message { peer_id, data } => {
-            debug!("Message from {}: {} bytes", peer_id, data.len());
-        }
     }
 }
 

@@ -8,7 +8,7 @@ This crate runs the same model across 2-8 Macs joined by Thunderbolt or
 Ethernet: ring collectives (all-reduce, reduce-scatter, all-gather, broadcast)
 over authenticated, encrypted links; zero-configuration discovery; gradient
 compression with error feedback; ZeRO-style optimizer sharding; DiLoCo
-low-communication training; pipeline, tensor, expert and context parallelism;
+low-communication training; pipeline and tensor parallelism;
 and a local UltraFusion planner that wires same-process stage links over
 in-memory channels instead of TCP.
 
@@ -200,11 +200,8 @@ and the planners are always built. `full` turns on every flag below.
 |---------|--------------|
 | `zero` | ZeRO stage 1/2: optimizer state and update sharded across ranks (`ZeroOptimizer`) |
 | `diloco` | DiLoCo: one synchronisation per H inner steps (`DiLoCo`) |
-| `pipeline-training` | 1F1B and zero-bubble schedules, and a simulator that checks them |
 | `mlx-collectives` | MLX's collectives (ring, JACCL over Thunderbolt RDMA) as a backend (`MlxDistributedBackend`); pulls in `pmetal-runtime` |
 | `tensor-parallel` | Weight sharding and column/row-parallel linear layers |
-| `context-parallel` | Ring attention (pass-KV, pass-Q; causal; zig-zag layout) |
-| `expert-parallel` | Mixture-of-experts dispatch (all-to-all) and capacity control |
 
 The MLX-based features run as separate processes joined by MLX's own
 environment (`MLX_RANK`, `MLX_HOSTFILE`, ...); the TCP ring does not need it.

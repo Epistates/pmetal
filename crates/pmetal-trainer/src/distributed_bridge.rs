@@ -12,7 +12,6 @@ use pmetal_distributed::{
 };
 pub use pmetal_distributed::{
     DiLoCoConfig,
-    context_parallel::{CPMode, RingAttentionConfig, SequenceLayout},
     diloco::SyncStats,
     zero::{ZeROStage, ZeroStepStats},
 };
@@ -759,113 +758,6 @@ impl ZeroShardedSync {
     }
 }
 
-/// Bridge to [`pmetal_distributed::context_parallel::ring_attention`] for
-/// multi-Mac long-context prefill and evaluation across MLX distributed groups.
-pub struct RingAttentionBridge {
-    group: pmetal_distributed::mlx_dist::DistributedGroup,
-    mode: CPMode,
-    layout: SequenceLayout,
-}
-
-impl RingAttentionBridge {
-    /// Construct a ring-attention bridge over an explicit MLX distributed group.
-    pub fn new(
-        group: pmetal_distributed::mlx_dist::DistributedGroup,
-        mode: CPMode,
-        layout: SequenceLayout,
-    ) -> Self {
-        Self {
-            group,
-            mode,
-            layout,
-        }
-    }
-
-    /// Join the ambient MLX distributed group (`mlx.launch` / JACCL / ring), or
-    /// return `Ok(None)` when running on a single Mac.
-    pub fn from_mlx_group(mode: CPMode, layout: SequenceLayout) -> Result<Option<Self>> {
-        if !pmetal_runtime::distributed::is_available() {
-            return Ok(None);
-        }
-        let Some(group) = pmetal_distributed::mlx_dist::DistributedGroup::init(false) else {
-            return Ok(None);
-        };
-        if group.size() <= 1 {
-            return Ok(None);
-        }
-        Ok(Some(Self::new(group, mode, layout)))
-    }
-
-    /// Rank in the context-parallel ring.
-    pub fn rank(&self) -> usize {
-        self.group.rank() as usize
-    }
-
-    /// Number of nodes in the context-parallel ring.
-    pub fn world_size(&self) -> usize {
-        self.group.size() as usize
-    }
-
-    /// Split a full sequence tensor along `seq_axis` into this rank's local
-    /// slice following the configured [`SequenceLayout`].
-    pub fn split_sequence(&self, tensor: &Array, seq_axis: usize) -> Result<Array> {
-        pmetal_distributed::context_parallel::split_sequence_with_layout(
-            tensor,
-            seq_axis,
-            self.layout,
-            self.rank(),
-            self.world_size(),
-        )
-        .map_err(SftError::Mlx)
-    }
-
-    /// Gather all ranks' local sequence outputs back into the full sequence
-    /// order along `seq_axis`.
-    pub fn gather_sequence(
-        &self,
-        local: &Array,
-        total_len: usize,
-        seq_axis: usize,
-    ) -> Result<Array> {
-        pmetal_distributed::context_parallel::gather_sequence(
-            local,
-            seq_axis,
-            self.layout,
-            total_len,
-            &self.group,
-        )
-        .map_err(SftError::Mlx)
-    }
-
-    /// Compute exact ring attention over this rank's local `(query, key, value)`
-    /// slices (`[B, H, S_local, D]` and `[B, Hkv, S_local, D]`).
-    pub fn forward(
-        &self,
-        query: &Array,
-        key: &Array,
-        value: &Array,
-        scale: f32,
-        causal: bool,
-        total_len: usize,
-    ) -> Result<Array> {
-        let cfg = RingAttentionConfig {
-            scale,
-            causal,
-            mode: self.mode,
-            layout: self.layout,
-            total_len,
-        };
-        pmetal_distributed::context_parallel::ring_attention_forward(
-            query,
-            key,
-            value,
-            &cfg,
-            &self.group,
-        )
-        .map_err(SftError::Mlx)
-    }
-}
-
 /// Active multi-Mac distributed training strategy attached to [`crate::TrainingLoop`].
 pub enum DistributedMode {
     /// Standard Data-Parallel: all-reduce gradients on every optimizer step.
@@ -1237,26 +1129,5 @@ mod tests {
                 assert!((stats2.grad_norm - 5.0).abs() < 1e-4);
             });
         }
-    }
-
-    #[test]
-    fn ring_attention_bridge_matches_exact_attention_on_single_rank() {
-        let group = pmetal_distributed::mlx_dist::DistributedGroup::init(false).unwrap();
-        let bridge = RingAttentionBridge::new(group, CPMode::PassKV, SequenceLayout::Contiguous);
-        assert_eq!(bridge.rank(), 0);
-        assert_eq!(bridge.world_size(), 1);
-
-        let q = Array::from_f32_slice(&[1.0, 0.0, 0.0, 1.0], &[1, 1, 2, 2]);
-        let k = Array::from_f32_slice(&[1.0, 0.0, 0.0, 1.0], &[1, 1, 2, 2]);
-        let v = Array::from_f32_slice(&[10.0, 20.0, 30.0, 40.0], &[1, 1, 2, 2]);
-        let scale = 1.0 / (2.0_f32).sqrt();
-
-        let out = bridge.forward(&q, &k, &v, scale, true, 2).unwrap();
-        out.eval();
-        assert_eq!(out.shape(), &[1, 1, 2, 2]);
-        let vals = out.as_slice::<f32>();
-        // Causal query 0 only sees key 0 -> exact value [10.0, 20.0].
-        assert!((vals[0] - 10.0).abs() < 1e-4, "out={vals:?}");
-        assert!((vals[1] - 20.0).abs() < 1e-4, "out={vals:?}");
     }
 }

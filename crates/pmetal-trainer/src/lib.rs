@@ -64,7 +64,6 @@ pub mod reward_model;
 pub mod rlkd;
 pub mod rollout;
 pub mod run_manifest;
-pub mod scheduler;
 pub mod sft;
 pub mod step_check;
 pub mod streamed_lora;
@@ -78,9 +77,8 @@ pub mod distributed_bridge;
 pub mod ane_training;
 #[cfg(feature = "distributed")]
 pub use distributed_bridge::{
-    CPMode, DiLoCoConfig, DiLoCoSync, DistributedGradientSync, DistributedMode,
-    RingAttentionBridge, SequenceLayout, SyncStats, ZeROStage, ZeroShardedSync, ZeroStepStats,
-    create_distributed_context,
+    DiLoCoConfig, DiLoCoSync, DistributedGradientSync, DistributedMode, SyncStats, ZeROStage,
+    ZeroShardedSync, ZeroStepStats, create_distributed_context,
 };
 
 #[cfg(feature = "ane")]
@@ -111,6 +109,7 @@ pub use optimizer::{
     TrainOptimizer,
 };
 pub use param_groups::*;
+pub use pmetal_core::LearningRateScheduler;
 pub use preference::{
     KtoConfig, KtoSample, KtoTrainer, PreferenceError, PreferenceLoss, PreferencePair,
     PreferenceResult, PreferenceStepMetrics, PreferenceTrainer,
@@ -125,7 +124,6 @@ pub use run_manifest::{
     DatasetManifest, HardwareManifest, HyperparametersManifest, MANIFEST_SCHEMA_VERSION,
     ModelManifest, RUN_MANIFEST_FILENAME, ResultsManifest, RunManifest,
 };
-pub use scheduler::*;
 pub use sft::*;
 pub use streamed_lora::{
     BoundaryCheckpointStore, StreamedLayerSource, StreamedLoraConfig, StreamedLoraMemoryEstimate,

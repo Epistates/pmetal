@@ -11,8 +11,7 @@
 //! The transfers are started asynchronously: [`start`] returns at once so the
 //! caller can compute while the data moves, and [`Exchange::finish`] waits.
 //! The ring backend only connects neighbours, so only the next and previous
-//! rank can be reached; `crate::expert_parallel` builds its all-to-all on
-//! top of this.
+//! rank can be reached; higher-level ring collectives build on top of this.
 
 use super::group::DistributedGroup;
 use super::ops;

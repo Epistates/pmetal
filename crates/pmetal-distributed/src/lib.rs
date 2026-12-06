@@ -20,10 +20,7 @@
 //!
 //! - **`mlx-collectives`**: MLX distributed C API wrappers (JACCL/RDMA over Thunderbolt 5)
 //! - **`tensor-parallel`**: Weight sharding, distributed linear layers (AllToSharded/ShardedToAll)
-//! - **`expert-parallel`**: MoE expert dispatch across nodes (all-to-all communication)
-//! - **`context-parallel`**: Ring attention, KV cache sharding for long-context inference
 //! - **`zero`**: ZeRO optimizer state/gradient sharding for memory-efficient training
-//! - **`pipeline-training`**: 1F1B and zero-bubble pipeline training schedules
 //! - **`diloco`**: DiLoCo low-communication training (one sync per H steps)
 //!
 //! # Quick Start (Auto-Discovery)
@@ -124,8 +121,8 @@ pub mod metrics;
 pub mod namespace;
 
 // Canonical expert-ID ↔ rank mapping (pure Rust, no MLX dependency).
-// Shared by tensor_parallel weight sharding, expert_parallel placement,
-// and ZeRO MoE partitioning to enforce a single invariant.
+// Shared by tensor_parallel weight sharding and ZeRO MoE partitioning
+// to enforce a single invariant.
 pub mod expert_shard;
 
 // Pipeline & cluster leapfrog modules
@@ -150,21 +147,9 @@ pub mod mlx_dist;
 #[cfg(feature = "tensor-parallel")]
 pub mod tensor_parallel;
 
-/// Expert parallelism: MoE expert dispatch across nodes.
-#[cfg(feature = "expert-parallel")]
-pub mod expert_parallel;
-
-/// Context parallelism: ring attention and KV cache sharding.
-#[cfg(feature = "context-parallel")]
-pub mod context_parallel;
-
 /// ZeRO optimizer state/gradient sharding (pure Rust, no MLX dependency).
 #[cfg(feature = "zero")]
 pub mod zero;
-
-/// Pipeline training schedules: 1F1B and zero-bubble (pure Rust).
-#[cfg(feature = "pipeline-training")]
-pub mod pipeline_training;
 
 /// DiLoCo: low-communication training with an outer optimizer (pure Rust).
 #[cfg(feature = "diloco")]
@@ -237,17 +222,8 @@ pub use mlx_dist::{DistributedGroup, MlxDistributedBackend};
 #[cfg(feature = "tensor-parallel")]
 pub use tensor_parallel::{ShardingDirective, ShardingPlan, shard_weight};
 
-#[cfg(feature = "expert-parallel")]
-pub use expert_parallel::{CapacityConfig, ExpertDispatcher, ExpertPlacement};
-
-#[cfg(feature = "context-parallel")]
-pub use context_parallel::{CPMode, ring_attention_forward};
-
 #[cfg(feature = "zero")]
 pub use zero::{ShardOptimizer, ShardedAdamW, ZeROStage, ZeroLayout, ZeroOptimizer};
-
-#[cfg(feature = "pipeline-training")]
-pub use pipeline_training::{MicroBatchAction, ZBAction, schedule_1f1b, schedule_zero_bubble};
 
 #[cfg(feature = "diloco")]
 pub use diloco::{DiLoCo, DiLoCoConfig};
@@ -553,17 +529,8 @@ pub mod prelude {
     #[cfg(feature = "tensor-parallel")]
     pub use crate::tensor_parallel::{ShardingDirective, ShardingPlan};
 
-    #[cfg(feature = "expert-parallel")]
-    pub use crate::expert_parallel::{ExpertDispatcher, ExpertPlacement};
-
-    #[cfg(feature = "context-parallel")]
-    pub use crate::context_parallel::CPMode;
-
     #[cfg(feature = "zero")]
     pub use crate::zero::{ZeROStage, ZeroLayout, ZeroOptimizer};
-
-    #[cfg(feature = "pipeline-training")]
-    pub use crate::pipeline_training::{MicroBatchAction, ZBAction};
 }
 
 /// Compiles the code blocks in `README.md` as doctests, so the crate's front
