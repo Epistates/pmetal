@@ -279,6 +279,113 @@ const SPARSE_SDPA_SOURCE: &str = r#"
     }
 "#;
 
+const PAGED_SPARSE_SDPA_SOURCE: &str = r#"
+    constexpr int ELEMS = (D + 31) / 32;
+    uint lane = thread_position_in_threadgroup.x;
+    uint q_idx = threadgroup_position_in_grid.x;
+    uint hq = threadgroup_position_in_grid.y;
+    uint b = threadgroup_position_in_grid.z;
+    uint B = uint(q_shape[0]);
+    uint Hq = uint(q_shape[1]);
+    uint Q = uint(q_shape[2]);
+    int NumPages = k_pages_shape[0];
+    uint Hkv = uint(k_pages_shape[1]);
+    uint Hb = uint(physical_slots_shape[1]);
+    int TopK = physical_slots_shape[3];
+    if (q_idx >= Q || hq >= Hq || b >= B) {
+        return;
+    }
+
+    int BlockSize = params[0];
+    int QueryOffset = params[1];
+    int TotalSeqLen = params[2];
+    int IsCausal = params[3];
+
+    uint hkv = hq / (Hq / Hkv);
+    uint hb = (Hb == 1u) ? 0u : hq;
+
+    int64_t q_row_base = int64_t(b) * q_strides[0]
+        + int64_t(hq) * q_strides[1]
+        + int64_t(q_idx) * q_strides[2];
+    int64_t q_d_stride = q_strides[3];
+    int64_t kp_page_stride = k_pages_strides[0];
+    int64_t kp_head_base = int64_t(hkv) * k_pages_strides[1];
+    int64_t kp_t_stride = k_pages_strides[2];
+    int64_t kp_d_stride = k_pages_strides[3];
+    int64_t vp_page_stride = v_pages_strides[0];
+    int64_t vp_head_base = int64_t(hkv) * v_pages_strides[1];
+    int64_t vp_t_stride = v_pages_strides[2];
+    int64_t vp_d_stride = v_pages_strides[3];
+    int64_t phys_row_base = int64_t(b) * physical_slots_strides[0]
+        + int64_t(hb) * physical_slots_strides[1]
+        + int64_t(q_idx) * physical_slots_strides[2];
+    int64_t phys_k_stride = physical_slots_strides[3];
+    int64_t log_row_base = int64_t(b) * logical_blocks_strides[0]
+        + int64_t(hb) * logical_blocks_strides[1]
+        + int64_t(q_idx) * logical_blocks_strides[2];
+    int64_t log_k_stride = logical_blocks_strides[3];
+
+    float attn_scale = scale[0];
+    float q_reg[ELEMS];
+    float acc_reg[ELEMS];
+    for (int e = 0; e < ELEMS; ++e) {
+        int d = int(lane) + e * 32;
+        q_reg[e] = (d < D) ? static_cast<float>(q[q_row_base + int64_t(d) * q_d_stride]) : 0.0f;
+        acc_reg[e] = 0.0f;
+    }
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    int causal_lim = (IsCausal != 0) ? min(TotalSeqLen, QueryOffset + int(q_idx) + 1) : TotalSeqLen;
+
+    for (int ki = 0; ki < TopK; ++ki) {
+        int slot = physical_slots[phys_row_base + int64_t(ki) * phys_k_stride];
+        int blk = logical_blocks[log_row_base + int64_t(ki) * log_k_stride];
+        if (slot < 0 || slot >= NumPages || blk < 0) {
+            continue;
+        }
+        int t_start = blk * BlockSize;
+        if (t_start >= causal_lim) {
+            continue;
+        }
+        int valid_len = min(BlockSize, causal_lim - t_start);
+        int64_t k_page_base = int64_t(slot) * kp_page_stride + kp_head_base;
+        int64_t v_page_base = int64_t(slot) * vp_page_stride + vp_head_base;
+        for (int dt = 0; dt < valid_len; ++dt) {
+            int64_t k_row = k_page_base + int64_t(dt) * kp_t_stride;
+            int64_t v_row = v_page_base + int64_t(dt) * vp_t_stride;
+            float dot = 0.0f;
+            for (int e = 0; e < ELEMS; ++e) {
+                int d = int(lane) + e * 32;
+                if (d < D) {
+                    dot += q_reg[e] * static_cast<float>(k_pages[k_row + int64_t(d) * kp_d_stride]);
+                }
+            }
+            dot = simd_sum(dot) * attn_scale;
+
+            float m_new = max(m, dot);
+            float alpha = (m == -INFINITY) ? 0.0f : exp(m - m_new);
+            float p = (dot == -INFINITY || m_new == -INFINITY) ? 0.0f : exp(dot - m_new);
+            l = l * alpha + p;
+            for (int e = 0; e < ELEMS; ++e) {
+                int d = int(lane) + e * 32;
+                float vv = (d < D) ? static_cast<float>(v_pages[v_row + int64_t(d) * vp_d_stride]) : 0.0f;
+                acc_reg[e] = acc_reg[e] * alpha + p * vv;
+            }
+            m = m_new;
+        }
+    }
+
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    ulong out_row_base = ((ulong(b) * ulong(Hq) + ulong(hq)) * ulong(Q) + ulong(q_idx)) * ulong(D);
+    for (int e = 0; e < ELEMS; ++e) {
+        int d = int(lane) + e * 32;
+        if (d < D) {
+            out[out_row_base + ulong(d)] = static_cast<T>(acc_reg[e] * inv_l);
+        }
+    }
+"#;
+
 fn radix_select_kernel() -> &'static MetalKernel {
     static KERNEL: OnceLock<MetalKernel> = OnceLock::new();
     KERNEL.get_or_init(|| {
@@ -304,6 +411,29 @@ fn sparse_sdpa_kernel() -> &'static MetalKernel {
             SDPA_HEADER,
         )
         .expect("pmetal_qsa_sparse_sdpa kernel source has no NUL byte")
+        .allow_strided_inputs()
+    })
+}
+
+fn paged_sparse_sdpa_kernel() -> &'static MetalKernel {
+    static KERNEL: OnceLock<MetalKernel> = OnceLock::new();
+    KERNEL.get_or_init(|| {
+        MetalKernel::new(
+            "pmetal_qsa_paged_sparse_sdpa",
+            &[
+                "q",
+                "k_pages",
+                "v_pages",
+                "physical_slots",
+                "logical_blocks",
+                "scale",
+                "params",
+            ],
+            &["out"],
+            PAGED_SPARSE_SDPA_SOURCE,
+            SDPA_HEADER,
+        )
+        .expect("pmetal_qsa_paged_sparse_sdpa kernel source has no NUL byte")
         .allow_strided_inputs()
     })
 }
@@ -476,6 +606,150 @@ pub fn qsa_sparse_sdpa(
     outputs
         .pop()
         .ok_or_else(|| RuntimeError::CxxException("qsa_sparse_sdpa missing output".to_string()))
+}
+
+/// Paged block-sparse gathered SDPA over non-contiguous KV pages.
+///
+/// * `q`: `[B, Hq, Q, D]`
+/// * `k_pages`, `v_pages`: `[NumPages, Hkv, BlockSize, D]`
+/// * `physical_slots`: `[B, Hb, Q, TopK]` i32 page index (`< 0` skipped)
+/// * `logical_blocks`: `[B, Hb, Q, TopK]` i32 logical block index (for causal masking)
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_paged_sparse_sdpa(
+    q: &InlineArray,
+    k_pages: &InlineArray,
+    v_pages: &InlineArray,
+    physical_slots: &InlineArray,
+    logical_blocks: &InlineArray,
+    scale: f32,
+    block_size: i32,
+    query_offset: i32,
+    total_seq_len: i32,
+    is_causal: bool,
+) -> RuntimeResult<InlineArray> {
+    if q.ndim() != 4
+        || k_pages.ndim() != 4
+        || v_pages.ndim() != 4
+        || physical_slots.ndim() != 4
+        || logical_blocks.ndim() != 4
+    {
+        return Err(RuntimeError::CxxException(
+            "qsa_paged_sparse_sdpa expects 4D q, k_pages, v_pages, physical_slots, and logical_blocks"
+                .to_string(),
+        ));
+    }
+    let b = q.dim(0);
+    let hq = q.dim(1);
+    let q_len = q.dim(2);
+    let d = q.dim(3);
+    let num_pages = k_pages.dim(0);
+    let hkv = k_pages.dim(1);
+    let page_block_size = k_pages.dim(2);
+    let hb = physical_slots.dim(1);
+    let top_k = physical_slots.dim(3);
+
+    if !matches!(q.dtype(), Dtype::Float32 | Dtype::Float16 | Dtype::Bfloat16) {
+        return Err(RuntimeError::CxxException(format!(
+            "qsa_paged_sparse_sdpa requires floating-point q, got {:?}",
+            q.dtype()
+        )));
+    }
+    if v_pages.shape() != k_pages.shape() {
+        return Err(RuntimeError::CxxException(
+            "qsa_paged_sparse_sdpa k_pages and v_pages shapes must match".to_string(),
+        ));
+    }
+    if page_block_size != block_size || k_pages.dim(3) != d {
+        return Err(RuntimeError::CxxException(format!(
+            "qsa_paged_sparse_sdpa page shape [{num_pages}, {hkv}, {page_block_size}, {}] does not match block_size={block_size}, D={d}",
+            k_pages.dim(3)
+        )));
+    }
+    if physical_slots.shape() != logical_blocks.shape() {
+        return Err(RuntimeError::CxxException(
+            "qsa_paged_sparse_sdpa physical_slots and logical_blocks shapes must match".to_string(),
+        ));
+    }
+    if physical_slots.dim(0) != b || physical_slots.dim(2) != q_len {
+        return Err(RuntimeError::CxxException(
+            "qsa_paged_sparse_sdpa index batch/query dims must match q".to_string(),
+        ));
+    }
+    if d <= 0 || block_size <= 0 || top_k <= 0 {
+        return Err(RuntimeError::CxxException(format!(
+            "qsa_paged_sparse_sdpa requires D ({d}) > 0, block_size ({block_size}) > 0, top_k ({top_k}) > 0"
+        )));
+    }
+    if hkv <= 0 || hq % hkv != 0 {
+        return Err(RuntimeError::CxxException(format!(
+            "qsa_paged_sparse_sdpa requires Hq ({hq}) divisible by Hkv ({hkv})"
+        )));
+    }
+    if hb != 1 && hb != hq {
+        return Err(RuntimeError::CxxException(format!(
+            "qsa_paged_sparse_sdpa requires index heads ({hb}) == 1 or Hq ({hq})"
+        )));
+    }
+
+    let out_dtype = q.dtype();
+    if b == 0 || q_len == 0 || num_pages == 0 || total_seq_len <= 0 {
+        return Ok(InlineArray::zeros(&[b, hq, q_len, d], out_dtype.as_i32()));
+    }
+    let grid_x = q_len.checked_mul(32).ok_or_else(|| {
+        RuntimeError::CxxException("qsa_paged_sparse_sdpa grid dimension overflow".to_string())
+    })?;
+    let k_pages = if k_pages.dtype() == out_dtype {
+        k_pages.clone()
+    } else {
+        k_pages.as_dtype(out_dtype.as_i32())
+    };
+    let v_pages = if v_pages.dtype() == out_dtype {
+        v_pages.clone()
+    } else {
+        v_pages.as_dtype(out_dtype.as_i32())
+    };
+    let physical_slots = if physical_slots.dtype() == Dtype::Int32 {
+        physical_slots.clone()
+    } else {
+        physical_slots.as_dtype(Dtype::Int32.as_i32())
+    };
+    let logical_blocks = if logical_blocks.dtype() == Dtype::Int32 {
+        logical_blocks.clone()
+    } else {
+        logical_blocks.as_dtype(Dtype::Int32.as_i32())
+    };
+    let scale_arr = InlineArray::from_slice(&[scale], &[1]);
+    let params = InlineArray::from_i32_slice_shaped(
+        &[
+            block_size,
+            query_offset,
+            total_seq_len,
+            i32::from(is_causal),
+        ],
+        &[4],
+    );
+
+    let mut outputs = paged_sparse_sdpa_kernel().call(
+        &[
+            q,
+            &k_pages,
+            &v_pages,
+            &physical_slots,
+            &logical_blocks,
+            &scale_arr,
+            &params,
+        ],
+        &[(&[b, hq, q_len, d], out_dtype)],
+        [grid_x, hq, b],
+        [32, 1, 1],
+        &[
+            ("T", TemplateArg::Dtype(out_dtype)),
+            ("D", TemplateArg::Int(d)),
+        ],
+    )?;
+    outputs.pop().ok_or_else(|| {
+        RuntimeError::CxxException("qsa_paged_sparse_sdpa missing output".to_string())
+    })
 }
 
 #[cfg(test)]
@@ -695,5 +969,125 @@ mod tests {
         let has_nan = row1.abs().sum_all();
         has_nan.eval();
         assert_eq!(has_nan.item::<f32>(), 0.0);
+    }
+
+    #[test]
+    fn qsa_paged_sparse_sdpa_matches_contiguous_qsa_sparse_sdpa() {
+        let (b, hq, hkv, block_size, total_seq_len, d) = (1i32, 4i32, 2i32, 8i32, 37i32, 64i32);
+        let num_blocks = (total_seq_len + block_size - 1) / block_size; // 5 blocks (block 4 has 5 tokens)
+        let padded_len = num_blocks * block_size;
+        let k_data: Vec<f32> = (0..(b * hkv * total_seq_len * d) as usize)
+            .map(|i| ((i as f32 * 0.17).sin()) * 0.5)
+            .collect();
+        let v_data: Vec<f32> = (0..(b * hkv * total_seq_len * d) as usize)
+            .map(|i| ((i as f32 * 0.11).cos()) * 0.5)
+            .collect();
+
+        // Pack into padded [num_blocks, Hkv, block_size, D] and scramble block order.
+        let mut k_padded = vec![0.0f32; (hkv * padded_len * d) as usize];
+        let mut v_padded = vec![0.0f32; (hkv * padded_len * d) as usize];
+        for h in 0..hkv as usize {
+            for t in 0..total_seq_len as usize {
+                let src_off = (h * total_seq_len as usize + t) * d as usize;
+                let blk = t / block_size as usize;
+                let dt = t % block_size as usize;
+                let dst_off = ((blk * hkv as usize + h) * block_size as usize + dt) * d as usize;
+                k_padded[dst_off..dst_off + d as usize]
+                    .copy_from_slice(&k_data[src_off..src_off + d as usize]);
+                v_padded[dst_off..dst_off + d as usize]
+                    .copy_from_slice(&v_data[src_off..src_off + d as usize]);
+            }
+        }
+        let perm = [3usize, 0, 4, 1, 2]; // logical block -> physical page slot
+        let mut slot_of_logical = [0i32; 5];
+        let mut k_pages_vec = vec![0.0f32; (num_blocks * hkv * block_size * d) as usize];
+        let mut v_pages_vec = vec![0.0f32; (num_blocks * hkv * block_size * d) as usize];
+        let page_elems = (hkv * block_size * d) as usize;
+        for (phys, &logical) in perm.iter().enumerate() {
+            slot_of_logical[logical] = phys as i32;
+            k_pages_vec[phys * page_elems..(phys + 1) * page_elems]
+                .copy_from_slice(&k_padded[logical * page_elems..(logical + 1) * page_elems]);
+            v_pages_vec[phys * page_elems..(phys + 1) * page_elems]
+                .copy_from_slice(&v_padded[logical * page_elems..(logical + 1) * page_elems]);
+        }
+
+        let scale = (d as f32).powf(-0.5);
+        for (q_len, query_offset, log_vec) in [
+            // Prefill across 4 tokens sitting at positions 33..37 (partial block 4).
+            (4i32, 33i32, vec![0, 2, 4, 1, 3, 4, 0, -1, 4, 2, 3, 4]),
+            // Single-token decode at position 36.
+            (1i32, 36i32, vec![1, 3, 4]),
+        ] {
+            let phys_vec: Vec<i32> = log_vec
+                .iter()
+                .map(|&lb| {
+                    if lb < 0 {
+                        -1
+                    } else {
+                        slot_of_logical[lb as usize]
+                    }
+                })
+                .collect();
+            let q_data: Vec<f32> = (0..(b * hq * q_len * d) as usize)
+                .map(|i| ((i as f32 * 0.13).cos()) * 0.5)
+                .collect();
+
+            for (dtype, tol) in [(Dtype::Float32, 1e-4f32), (Dtype::Float16, 5e-3f32)] {
+                let q =
+                    InlineArray::from_slice(&q_data, &[b, hq, q_len, d]).as_dtype(dtype.as_i32());
+                let k = InlineArray::from_slice(&k_data, &[b, hkv, total_seq_len, d])
+                    .as_dtype(dtype.as_i32());
+                let v = InlineArray::from_slice(&v_data, &[b, hkv, total_seq_len, d])
+                    .as_dtype(dtype.as_i32());
+                let k_pages =
+                    InlineArray::from_slice(&k_pages_vec, &[num_blocks, hkv, block_size, d])
+                        .as_dtype(dtype.as_i32());
+                let v_pages =
+                    InlineArray::from_slice(&v_pages_vec, &[num_blocks, hkv, block_size, d])
+                        .as_dtype(dtype.as_i32());
+                let logical_arr = InlineArray::from_slice(&log_vec, &[b, 1, q_len, 3]);
+                let physical_arr = InlineArray::from_slice(&phys_vec, &[b, 1, q_len, 3]);
+
+                let ref_out = qsa_sparse_sdpa(
+                    &q,
+                    &k,
+                    &v,
+                    &logical_arr,
+                    scale,
+                    block_size,
+                    query_offset,
+                    true,
+                )
+                .unwrap();
+                let paged_out = qsa_paged_sparse_sdpa(
+                    &q,
+                    &k_pages,
+                    &v_pages,
+                    &physical_arr,
+                    &logical_arr,
+                    scale,
+                    block_size,
+                    query_offset,
+                    total_seq_len,
+                    true,
+                )
+                .unwrap();
+
+                let diff = paged_out
+                    .as_dtype(Dtype::Float32.as_i32())
+                    .subtract(&ref_out.as_dtype(Dtype::Float32.as_i32()))
+                    .abs()
+                    .max_axis(0, false)
+                    .max_axis(0, false)
+                    .max_axis(0, false)
+                    .max_axis(0, false);
+                diff.eval();
+                let max_err = diff.item::<f32>();
+                assert!(
+                    max_err < tol,
+                    "paged vs contiguous mismatch for {dtype:?} (q_len={q_len}): max_err={max_err}"
+                );
+            }
+        }
     }
 }

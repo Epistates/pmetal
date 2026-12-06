@@ -820,6 +820,101 @@ impl Qwen3NextAttention {
         Ok(self.o_proj.forward(&attended.multiply(&nn::sigmoid(&gate))))
     }
 
+    /// Gated sparse attention for QSA layers backed by a 16 KiB paged SSD offload store.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_sparse_qsa_paged(
+        &mut self,
+        x: &Array,
+        block_indices: Option<&Array>,
+        block_size: i32,
+        history_id: u64,
+        layer_idx: u32,
+        store: &mut pmetal_cache::SparseKvOffloadStore,
+    ) -> Result<Array, Exception> {
+        let (b, l) = (x.dim(0), x.dim(1));
+        if b != 1 {
+            return Err(Exception::custom(format!(
+                "forward_sparse_qsa_paged expects batch size 1, got {b}"
+            )));
+        }
+        if block_size <= 0 || store.geometry().block_tokens != block_size as usize {
+            return Err(Exception::custom(format!(
+                "forward_sparse_qsa_paged block_size ({block_size}) must match store block_tokens ({})",
+                store.geometry().block_tokens
+            )));
+        }
+        let width = self.n_heads * self.head_dim;
+        let offset = store.seq_len(history_id, layer_idx) as i32;
+        let (queries, keys, values, gate) = self.prepare_qkv(x);
+        let (queries, keys) = self.rotate(&queries, &keys, None, offset)?;
+        let total_seq_len = store.append_tokens(history_id, layer_idx, &keys, &values)? as i32;
+
+        let logical_blocks = match block_indices {
+            Some(bi) => {
+                if bi.dtype() == Dtype::Int32 {
+                    bi.clone()
+                } else {
+                    bi.as_dtype(Dtype::Int32.as_i32())
+                }
+            }
+            None => {
+                let total_blocks = ((total_seq_len + block_size - 1) / block_size).max(1);
+                let mut logical_vec = Vec::with_capacity((l * total_blocks) as usize);
+                for qi in 0..l {
+                    let vis_blocks = (offset + qi + 1 + block_size - 1) / block_size;
+                    for blk in 0..total_blocks {
+                        logical_vec.push(if blk < vis_blocks { blk } else { -1 });
+                    }
+                }
+                Array::from_i32_slice_shaped(&logical_vec, &[b, 1, l, total_blocks])
+            }
+        };
+
+        let logical_flat = logical_blocks.add(&Array::from_i32(0)).reshape(&[-1]);
+        logical_flat.eval();
+        let logical_slice = logical_flat.as_slice::<i32>();
+        let mut requested_ids = Vec::with_capacity(logical_slice.len());
+        for &lb in logical_slice {
+            if lb >= 0 {
+                requested_ids.push(lb as u32);
+            }
+        }
+        if requested_ids.is_empty() {
+            let zeros = Array::zeros(&[b, l, width], x.dtype().as_i32());
+            return Ok(self.o_proj.forward(&zeros));
+        }
+
+        let gathered = store.gather_blocks(history_id, layer_idx, &requested_ids)?;
+        let physical_vec: Vec<i32> = logical_slice
+            .iter()
+            .map(|&lb| {
+                if lb < 0 {
+                    -1
+                } else {
+                    gathered.page_map.get(&(lb as u32)).copied().unwrap_or(-1)
+                }
+            })
+            .collect();
+        let physical_slots = Array::from_i32_slice_shaped(&physical_vec, logical_blocks.shape());
+
+        let attended = pmetal_runtime::qsa_kernel::qsa_paged_sparse_sdpa(
+            &queries,
+            &gathered.k_pages,
+            &gathered.v_pages,
+            &physical_slots,
+            &logical_blocks,
+            self.scale,
+            block_size,
+            offset,
+            gathered.total_seq_len as i32,
+            true,
+        )?;
+        let attended = attended
+            .transpose_axes(&[0, 2, 1, 3])
+            .reshape(&[b, l, width]);
+        Ok(self.o_proj.forward(&attended.multiply(&nn::sigmoid(&gate))))
+    }
+
     fn prepare_qkv(&mut self, x: &Array) -> (Array, Array, Array, Array) {
         let (b, l) = (x.dim(0), x.dim(1));
         let width = self.n_heads * self.head_dim;

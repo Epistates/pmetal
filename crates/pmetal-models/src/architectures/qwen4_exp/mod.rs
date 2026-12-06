@@ -1545,7 +1545,17 @@ impl Qwen4ExpDecoderLayer {
             ple_index,
         })
     }
+}
 
+enum Qwen4AttentionBackend<'a> {
+    Cache(Option<&'a mut KVCache>),
+    SparseOffload {
+        store: &'a mut pmetal_cache::SparseKvOffloadStore,
+        history_id: u64,
+    },
+}
+
+impl Qwen4ExpDecoderLayer {
     /// The layer's output streams.
     #[allow(clippy::too_many_arguments)]
     fn forward(
@@ -1553,6 +1563,26 @@ impl Qwen4ExpDecoderLayer {
         streams: &Array,
         tokens: &[Vec<i64>],
         kv_cache: Option<&mut KVCache>,
+        mamba_cache: Option<&mut MambaCache>,
+        layer_idx: usize,
+        layout: Qwen4ExpCacheLayout,
+    ) -> Result<Array, Exception> {
+        self.forward_with_backend(
+            streams,
+            tokens,
+            Qwen4AttentionBackend::Cache(kv_cache),
+            mamba_cache,
+            layer_idx,
+            layout,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_backend(
+        &mut self,
+        streams: &Array,
+        tokens: &[Vec<i64>],
+        backend: Qwen4AttentionBackend<'_>,
         mut mamba_cache: Option<&mut MambaCache>,
         layer_idx: usize,
         layout: Qwen4ExpCacheLayout,
@@ -1588,38 +1618,81 @@ impl Qwen4ExpDecoderLayer {
                 .self_attn
                 .as_mut()
                 .expect("attention layers carry self_attn");
-            let offset = kv_cache
-                .as_deref()
-                .map_or(0, |c| c.rope_offset_for(layer_idx));
-            let is_standard_cache = kv_cache.as_deref().is_some_and(|c| {
-                matches!(c.config().mode, pmetal_cache::kv_cache::CacheMode::Standard)
-            });
-            let index_state = match kv_cache {
-                Some(_) => mamba_cache.and_then(|c| c.get_mut(layer_idx)),
-                None => None,
-            };
-            let selection = attention.indexer.select_dispatch(
-                &mixed,
-                offset,
-                index_state,
-                is_standard_cache && !mixed.is_tracer(),
-            )?;
-            let kv = kv_cache.map(|c| (c, layer_idx));
-            match selection {
-                IndexerSelection::DenseCausal => attention.attn.forward(&mixed, None, kv, None)?,
-                IndexerSelection::DenseMask(mask) => {
-                    attention.attn.forward(&mixed, Some(&mask), kv, None)?
+            match backend {
+                Qwen4AttentionBackend::Cache(kv_cache) => {
+                    let offset = kv_cache
+                        .as_deref()
+                        .map_or(0, |c| c.rope_offset_for(layer_idx));
+                    let is_standard_cache = kv_cache.as_deref().is_some_and(|c| {
+                        matches!(c.config().mode, pmetal_cache::kv_cache::CacheMode::Standard)
+                    });
+                    let index_state = match kv_cache {
+                        Some(_) => mamba_cache.and_then(|c| c.get_mut(layer_idx)),
+                        None => None,
+                    };
+                    let selection = attention.indexer.select_dispatch(
+                        &mixed,
+                        offset,
+                        index_state,
+                        is_standard_cache && !mixed.is_tracer(),
+                    )?;
+                    let kv = kv_cache.map(|c| (c, layer_idx));
+                    match selection {
+                        IndexerSelection::DenseCausal => {
+                            attention.attn.forward(&mixed, None, kv, None)?
+                        }
+                        IndexerSelection::DenseMask(mask) => {
+                            attention.attn.forward(&mixed, Some(&mask), kv, None)?
+                        }
+                        IndexerSelection::SparseBlocks {
+                            block_indices,
+                            block_size,
+                        } => attention.attn.forward_sparse_qsa(
+                            &mixed,
+                            &block_indices,
+                            block_size,
+                            offset,
+                            kv,
+                        )?,
+                    }
                 }
-                IndexerSelection::SparseBlocks {
-                    block_indices,
-                    block_size,
-                } => attention.attn.forward_sparse_qsa(
-                    &mixed,
-                    &block_indices,
-                    block_size,
-                    offset,
-                    kv,
-                )?,
+                Qwen4AttentionBackend::SparseOffload { store, history_id } => {
+                    let offset = store.seq_len(history_id, layer_idx as u32) as i32;
+                    let index_state = mamba_cache.and_then(|c| c.get_mut(layer_idx));
+                    let selection = attention.indexer.select_dispatch(
+                        &mixed,
+                        offset,
+                        index_state,
+                        !mixed.is_tracer(),
+                    )?;
+                    let block_size = attention.indexer.geometry.compress_ratio;
+                    match selection {
+                        IndexerSelection::DenseCausal => attention.attn.forward_sparse_qsa_paged(
+                            &mixed,
+                            None,
+                            block_size,
+                            history_id,
+                            layer_idx as u32,
+                            store,
+                        )?,
+                        IndexerSelection::SparseBlocks {
+                            block_indices,
+                            block_size,
+                        } => attention.attn.forward_sparse_qsa_paged(
+                            &mixed,
+                            Some(&block_indices),
+                            block_size,
+                            history_id,
+                            layer_idx as u32,
+                            store,
+                        )?,
+                        IndexerSelection::DenseMask(_) => {
+                            return Err(Exception::custom(
+                                "forward_with_sparse_offload does not accept dense masks on traced inputs",
+                            ));
+                        }
+                    }
+                }
             }
         };
         let inject = inject.expect("decoder hyper-connections inject");
@@ -1709,6 +1782,78 @@ impl Qwen4ExpModel {
         Ok(self.hyper_connection_mixer.mix(&last).0)
     }
 
+    /// Run a forward pass with attention KV offloaded to a 16 KiB paged SSD
+    /// store backed by the global exact-LRU block pool.
+    pub fn forward_with_sparse_offload(
+        &mut self,
+        input_ids: &Array,
+        mamba_cache: &mut MambaCache,
+        store: &mut pmetal_cache::SparseKvOffloadStore,
+        history_id: u64,
+    ) -> Result<Array, Exception> {
+        let streams =
+            self.forward_streams_sparse_offload(input_ids, mamba_cache, store, history_id)?;
+        Ok(self.hyper_connection_mixer.mix(&streams).0)
+    }
+
+    /// [`forward_with_sparse_offload`](Self::forward_with_sparse_offload) returning
+    /// only the last token's hidden state `[B, 1, H]`.
+    pub fn forward_with_sparse_offload_last(
+        &mut self,
+        input_ids: &Array,
+        mamba_cache: &mut MambaCache,
+        store: &mut pmetal_cache::SparseKvOffloadStore,
+        history_id: u64,
+    ) -> Result<Array, Exception> {
+        let streams =
+            self.forward_streams_sparse_offload(input_ids, mamba_cache, store, history_id)?;
+        let last = pmetal_runtime::decode::last_token_hidden(&streams);
+        Ok(self.hyper_connection_mixer.mix(&last).0)
+    }
+
+    fn validate_mamba_cache(&self, mamba_cache: Option<&MambaCache>) -> Result<(), Exception> {
+        if let Some(cache) = mamba_cache
+            && cache.num_layers() < self.layout.entries()
+        {
+            return Err(Exception::custom(format!(
+                "qwen4_exp needs a Mamba cache of {} entries (create it with \
+                 create_mamba_cache), got {}",
+                self.layout.entries(),
+                cache.num_layers()
+            )));
+        }
+        Ok(())
+    }
+
+    fn forward_streams_sparse_offload(
+        &mut self,
+        input_ids: &Array,
+        mamba_cache: &mut MambaCache,
+        store: &mut pmetal_cache::SparseKvOffloadStore,
+        history_id: u64,
+    ) -> Result<Array, Exception> {
+        self.validate_mamba_cache(Some(mamba_cache))?;
+        let tokens = if self.layers.iter().any(|l| l.ple.is_some()) {
+            token_rows(input_ids)
+        } else {
+            Vec::new()
+        };
+        let embedded = self.embed_tokens.forward(input_ids);
+        let mut h = embedded.tile(&[1, 1, self.hc_count]);
+        let layout = self.layout;
+        for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
+            h = layer.forward_with_backend(
+                &h,
+                &tokens,
+                Qwen4AttentionBackend::SparseOffload { store, history_id },
+                Some(mamba_cache),
+                layer_idx,
+                layout,
+            )?;
+        }
+        Ok(h)
+    }
+
     /// The streams `[B, L, hc·H]` after the last decoder layer, before the
     /// final mix.
     fn forward_streams(
@@ -1731,16 +1876,7 @@ impl Qwen4ExpModel {
                  Mamba cache for GDN, PLE and indexer state",
             ));
         }
-        if let Some(cache) = mamba_cache.as_deref() {
-            if cache.num_layers() < self.layout.entries() {
-                return Err(Exception::custom(format!(
-                    "qwen4_exp needs a Mamba cache of {} entries (create it with \
-                     create_mamba_cache), got {}",
-                    self.layout.entries(),
-                    cache.num_layers()
-                )));
-            }
-        }
+        self.validate_mamba_cache(mamba_cache.as_deref())?;
 
         let tokens = if self.layers.iter().any(|l| l.ple.is_some()) {
             token_rows(input_ids)
@@ -1883,6 +2019,59 @@ impl Qwen4ExpForCausalLM {
             .model
             .forward_with_cache(input_ids, mask, kv_cache, mamba_cache)?;
         Ok(self.lm_head_forward(&h))
+    }
+
+    /// [`forward_with_cache`](Self::forward_with_cache) using a 16 KiB paged
+    /// SSD KV offload store backed by the global exact-LRU pool.
+    pub fn forward_with_sparse_offload(
+        &mut self,
+        input_ids: &Array,
+        mamba_cache: &mut MambaCache,
+        store: &mut pmetal_cache::SparseKvOffloadStore,
+        history_id: u64,
+    ) -> Result<Array, Exception> {
+        let h =
+            self.model
+                .forward_with_sparse_offload(input_ids, mamba_cache, store, history_id)?;
+        Ok(self.lm_head_forward(&h))
+    }
+
+    /// [`forward_with_sparse_offload`](Self::forward_with_sparse_offload) returning
+    /// only the last position's logits `[B, 1, vocab]`.
+    pub fn forward_with_sparse_offload_last(
+        &mut self,
+        input_ids: &Array,
+        mamba_cache: &mut MambaCache,
+        store: &mut pmetal_cache::SparseKvOffloadStore,
+        history_id: u64,
+    ) -> Result<Array, Exception> {
+        let h = self.model.forward_with_sparse_offload_last(
+            input_ids,
+            mamba_cache,
+            store,
+            history_id,
+        )?;
+        Ok(self.lm_head_forward(&h))
+    }
+
+    /// Create a 16 KiB page-aligned SSD KV offload store sized to this
+    /// model's QSA block geometry.
+    pub fn create_sparse_kv_store(
+        &self,
+        dir: PathBuf,
+        capacity_slots: usize,
+        dtype: Dtype,
+    ) -> Result<pmetal_cache::SparseKvOffloadStore, Exception> {
+        let indexer = self.config.indexer()?;
+        let geometry = pmetal_cache::SparseKvGeometry {
+            num_kv_heads: self.config.num_key_value_heads as usize,
+            block_tokens: indexer.compress_ratio as usize,
+            head_dim: self.config.head_dim as usize,
+            value_head_dim: self.config.head_dim as usize,
+            dtype,
+        };
+        pmetal_cache::SparseKvOffloadStore::open(dir, geometry, capacity_slots)
+            .map_err(|e| Exception::custom(format!("open sparse KV offload store: {e}")))
     }
 
     /// [`forward_with_cache`](Self::forward_with_cache) returning the last

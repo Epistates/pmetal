@@ -430,3 +430,96 @@ fn qsa_sparse_dispatch_matches_dense_when_visible_lt_keep_blocks() {
     row0.eval();
     assert_eq!(row0.as_slice::<i32>(), &[-1, -1, -1, 0]);
 }
+
+#[test]
+fn qwen4_exp_sparse_ssd_offload_matches_full_ram_kv_cache() {
+    let mut config = released_config();
+    config.vocab_size = 128;
+    config.hidden_size = 64;
+    config.num_hidden_layers = 4;
+    config.full_attention_interval = 2; // layers 1 and 3 are indexed attention
+    config.layer_types = Some(vec![
+        "linear_attention".to_string(),
+        "indexed_attention".to_string(),
+        "linear_attention".to_string(),
+        "indexed_attention".to_string(),
+    ]);
+    config.num_attention_heads = 2;
+    config.num_key_value_heads = 1;
+    config.head_dim = 64;
+    config.linear_conv_kernel_dim = 2;
+    config.linear_key_head_dim = 16;
+    config.linear_value_head_dim = 16;
+    config.linear_num_key_heads = 2;
+    config.linear_num_value_heads = 2;
+    config.num_experts = 4;
+    config.num_experts_per_tok = 2;
+    config.moe_intermediate_size = 32;
+    config.shared_expert_intermediate_size = 32;
+    config.hc_count = 2;
+    config.hc_lowrank = 16;
+    config.ple_layer_ids = Vec::new();
+    config.ple_embed_dim = None;
+    config.indexer_n_heads = Some(2);
+    config.indexer_kv_heads = Some(1);
+    config.indexer_head_dim = Some(32);
+    config.indexer_compress_ratio = Some(8);
+    config.indexer_budget = Some(24); // keep_blocks = 3
+    config.tie_word_embeddings = true;
+
+    let mut model = Qwen4ExpForCausalLM::new(config).unwrap();
+
+    // Baseline: full-RAM standard KVCache.
+    let mut ram_kv = model.create_cache(128);
+    let mut ram_mamba = model.create_mamba_cache();
+
+    // Offloaded: 16 KiB paged SSD store with tiny 4-slot global pool across both attention layers.
+    let dir = tempfile::tempdir().unwrap();
+    let mut ssd_store = model
+        .create_sparse_kv_store(dir.path().to_path_buf(), 4, Dtype::Float32)
+        .unwrap();
+    let mut ssd_mamba = model.create_mamba_cache();
+    let history_id = 42u64;
+
+    // Prefill 40 tokens in two chunks (24 + 16), crossing the sparse QSA threshold (nb=5 > 3),
+    // then run 4 autoregressive decode steps.
+    let chunks: &[&[i32]] = &[
+        &(1..=24).collect::<Vec<_>>(),
+        &(25..=40).collect::<Vec<_>>(),
+        &[41],
+        &[42],
+        &[43],
+        &[44],
+    ];
+
+    for (step, &chunk) in chunks.iter().enumerate() {
+        let ids = Array::from_slice(chunk, &[1, chunk.len() as i32]);
+        let ram_logits = model
+            .forward_with_cache(&ids, None, Some(&mut ram_kv), Some(&mut ram_mamba))
+            .unwrap();
+        let ssd_logits = model
+            .forward_with_sparse_offload(&ids, &mut ssd_mamba, &mut ssd_store, history_id)
+            .unwrap();
+
+        let max_err = ssd_logits
+            .subtract(&ram_logits)
+            .abs()
+            .max_axis(0, false)
+            .max_axis(0, false)
+            .max_axis(0, false);
+        max_err.eval();
+        let err = max_err.item::<f32>();
+        assert!(
+            err < 1e-4,
+            "step {step} SSD offload logits diverged from full RAM KVCache: max_err={err}"
+        );
+    }
+
+    let stats = ssd_store.stats();
+    assert!(stats.ssd_writes > 0, "expected blocks spilled to SSD");
+    assert!(stats.pool.evictions > 0, "expected global LRU evictions");
+    assert!(
+        stats.ssd_reads > 0,
+        "expected cold blocks reloaded from SSD"
+    );
+}
