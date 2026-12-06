@@ -2,12 +2,12 @@
 //!
 //! This module provides various loss functions used in knowledge distillation:
 //! - KL Divergence (forward and reverse), Jensen-Shannon and its generalization
-//!   `JSD(β)`, DistiLLM's skew KL, soft cross-entropy, total variation
+//!   `JSD(β)`, DistiLLM's skew KL, soft cross-entropy
 //! - Universal Logit Distillation, for teachers and students with different tokenizers
-//! - MiniLLM (policy gradient on student samples) and GKD (on-policy)
+//! - GKD (on-policy)
 //! - [`SparseKlLoss`], forward KL against a top-k teacher from an offline cache
-//! - MSE on logits, ranking losses
-//! - Hidden state and attention alignment losses
+//! - MSE on logits
+//! - Hidden state alignment losses
 //!
 //! A [`DistillLoss`] takes logits `[.., vocab]` and per-token weights; the
 //! teacher is a constant (its gradient is stopped before the loss runs), the
@@ -31,38 +31,28 @@
 //! let result = loss.compute(&teacher_logits, &student_logits, 2.0)?;
 //! ```
 
-mod attention_transfer;
 mod gkd;
 pub mod hidden_state;
-mod hinge_ranking;
 mod jensen_shannon;
 mod jsd_skewed;
 mod kl_divergence;
-mod logistic_ranking;
-mod minillm;
 mod mse;
 mod sampled_token_kl;
 mod skew_kl;
 mod soft_cross_entropy;
 mod sparse_kl;
-mod tvd;
 mod universal_logit;
 
-pub use attention_transfer::AttentionTransferLoss;
 pub use gkd::{GkdLoss, GreedySampler, OnPolicySampler, TemperatureSampler};
 pub use hidden_state::HiddenStateLoss;
-pub use hinge_ranking::HingeRankingLoss;
 pub use jensen_shannon::JensenShannonLoss;
 pub use jsd_skewed::JsdSkewedLoss;
 pub use kl_divergence::KlDivergenceLoss;
-pub use logistic_ranking::LogisticRankingLoss;
-pub use minillm::{MiniLlmLoss, MiniLlmOutput};
 pub use mse::MseLoss;
 pub use sampled_token_kl::{SampledTokenKl, SampledTokenKlOutput, SampledTokenKlTarget};
 pub use skew_kl::SkewKlLoss;
 pub use soft_cross_entropy::SoftCrossEntropyLoss;
 pub use sparse_kl::SparseKlLoss;
-pub use tvd::TvdLoss;
 pub use universal_logit::UniversalLogitLoss;
 
 use crate::Result;
@@ -267,90 +257,6 @@ pub(crate) fn reduce_per_token(per_token: &Array, weights: Option<&Array>) -> Re
         .as_dtype(Dtype::Float32.as_i32());
     let safe_weight = ops::maximum(&w.sum_all(), &Array::from_f32(1e-8));
     Ok(per_token.multiply(&w).sum_all().divide(&safe_weight))
-}
-
-/// Shared pairwise top-k ranking kernel used by [`HingeRankingLoss`] and
-/// [`LogisticRankingLoss`].
-///
-/// Aligns vocabularies, selects the top-`top_k` teacher tokens per position via
-/// `O(V)` `argpartition`, constructs `[N, K, K]` teacher probability margins
-/// (`t_i - t_j`) and student pairwise differences (`s_i - s_j`, over student
-/// probabilities when `student_probs` is `true` or temperature-scaled logits
-/// when `false`), applies `pair_loss(teacher_margin, student_diff)`, averages
-/// over valid pairs (`teacher_margin > eps`), and reduces across tokens.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn pairwise_ranking_loss(
-    teacher_logits: &Array,
-    student_logits: &Array,
-    temperature: f32,
-    top_k: i32,
-    eps: f32,
-    student_as_probs: bool,
-    weights: Option<&Array>,
-    pair_loss: impl FnOnce(&Array, &Array) -> Array,
-) -> Result<Array> {
-    let temp = Array::from_f32(temperature);
-    let (teacher_aligned, student_aligned, _) =
-        align_vocab_with_k(teacher_logits, student_logits, top_k.max(1))?;
-
-    let vocab = teacher_aligned.dim(-1);
-    if vocab <= 1 {
-        return Ok(Array::from_f32(0.0));
-    }
-
-    let f32_dtype = Dtype::Float32.as_i32();
-    let teacher_scaled = teacher_aligned.as_dtype(f32_dtype).divide(&temp);
-    let teacher_probs = softmax(&teacher_scaled, -1)?;
-    let student_scaled = student_aligned.as_dtype(f32_dtype).divide(&temp);
-    let student_values = if student_as_probs {
-        softmax(&student_scaled, -1)?
-    } else {
-        student_scaled
-    };
-
-    let k = top_k.max(1).min(vocab);
-    let (t_gathered, s_gathered) = if k < vocab {
-        let neg_teacher = teacher_probs.negative();
-        let partitioned = ops::argpartition_axis(&neg_teacher, k, -1).stop_gradient();
-        let part_shape = partitioned.shape().to_vec();
-        let part_ndim = part_shape.len();
-        let part_n: i32 = part_shape[..part_ndim - 1].iter().product();
-        let top_k_2d = partitioned
-            .reshape(&[part_n, vocab])
-            .slice(&[0, 0], &[part_n, k]);
-        let mut top_k_shape: Vec<i32> = part_shape[..part_ndim - 1].to_vec();
-        top_k_shape.push(k);
-        let top_k_idx = top_k_2d.reshape(&top_k_shape);
-        (
-            teacher_probs.take_along_axis(&top_k_idx, -1),
-            student_values.take_along_axis(&top_k_idx, -1),
-        )
-    } else {
-        (teacher_probs, student_values)
-    };
-
-    let shape = teacher_aligned.shape();
-    let n: i32 = shape[..shape.len() - 1].iter().product();
-    let t_flat = t_gathered.reshape(&[n, k]);
-    let s_flat = s_gathered.reshape(&[n, k]);
-
-    let teacher_margin = t_flat
-        .reshape(&[n, k, 1])
-        .subtract(&t_flat.reshape(&[n, 1, k]));
-    let student_diff = s_flat
-        .reshape(&[n, k, 1])
-        .subtract(&s_flat.reshape(&[n, 1, k]));
-
-    let valid_mask = teacher_margin
-        .greater(&Array::from_f32(eps))
-        .as_dtype(f32_dtype);
-
-    let per_pair = pair_loss(&teacher_margin, &student_diff);
-    let pair_sum = per_pair.multiply(&valid_mask).sum_axes(&[-1, -2], false);
-    let pair_count = valid_mask.sum_axes(&[-1, -2], false);
-    let per_token = pair_sum.divide(&ops::maximum(&pair_count, &Array::from_f32(1.0)));
-
-    reduce_per_token(&per_token, weights)
 }
 
 /// Align teacher and student logits when their vocab sizes differ.

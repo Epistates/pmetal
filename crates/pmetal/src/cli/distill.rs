@@ -52,7 +52,8 @@ pub struct DistillArgs {
 
     /// Loss: forward or reverse KL, Jensen-Shannon, soft cross-entropy, MSE on
     /// the logits, the skewed JSD (with --on-policy it is GKD) or skew KL of
-    /// DistiLLM, or universal_logit for a teacher with another tokenizer
+    /// DistiLLM, universal_logit for a teacher with another tokenizer, or taid
+    /// for temporally adaptive interpolated distillation.
     #[arg(long = "loss-type", value_enum, default_value_t = LossTypeArg::KlDivergence)]
     pub loss_type: LossTypeArg,
 
@@ -218,6 +219,8 @@ pub enum LossTypeArg {
     SkewReverseKl,
     /// Universal logit distillation, for a teacher with another tokenizer
     UniversalLogit,
+    /// Temporally Adaptive Interpolated Distillation (Shing et al., ICLR 2025)
+    Taid,
 }
 
 impl From<DistillArgs> for DistillSpec {

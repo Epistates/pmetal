@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use pmetal_distill::losses::{
     DistillLoss, JensenShannonLoss, JsdSkewedLoss, KlDivergenceLoss, SoftCrossEntropyLoss,
-    SparseKlLoss, TvdLoss,
+    SparseKlLoss,
 };
 use pmetal_distill::{CompressedLogits, CompressionMethod, LogitCompressor, SparseLogits};
 use pmetal_runtime::compat::nn::value_and_grad_explicit;
@@ -164,7 +164,6 @@ fn main() {
             SoftCrossEntropyLoss::new(),
             &teacher,
         ),
-        Case::dense("TVD, dense teacher", TvdLoss::new(), &teacher),
         Case::new("forward KL, top-128 sparse teacher", move |student| {
             SparseKlLoss::new()
                 .compute(&sparse, student, TEMPERATURE, None)

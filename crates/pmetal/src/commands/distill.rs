@@ -65,9 +65,19 @@ fn loss_from_spec(spec: &DistillSpec) -> anyhow::Result<(pmetal_distill::LossTyp
             },
             false,
         ),
+        "taid" => (
+            LossType::Taid {
+                t_start: 0.2,
+                t_end: 1.0,
+                alpha: 5e-4,
+                beta: 0.99,
+            },
+            false,
+        ),
         other => anyhow::bail!(
             "unknown loss type '{other}'; valid: kl_divergence, reverse_kl, jensen_shannon, \
-             soft_cross_entropy, mse_loss, jsd_skewed, skew_kl, skew_reverse_kl, universal_logit"
+             soft_cross_entropy, mse_loss, jsd_skewed, skew_kl, skew_reverse_kl, \
+             universal_logit, taid"
         ),
     })
 }
@@ -641,9 +651,12 @@ mod tests {
             "jensen_shannon",
             "soft_cross_entropy",
             "mse_loss",
+            "taid",
         ] {
             loss_from_spec(&spec(plain)).unwrap();
         }
+        let (taid_kind, reverse) = loss_from_spec(&spec("taid")).unwrap();
+        assert!(matches!(taid_kind, LossType::Taid { .. }) && !reverse);
     }
 
     #[test]

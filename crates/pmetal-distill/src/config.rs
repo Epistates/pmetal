@@ -93,10 +93,6 @@ pub struct LossConfig {
     /// Hidden state distillation configuration.
     #[serde(default)]
     pub hidden_state: Option<HiddenStateConfig>,
-
-    /// Attention transfer configuration.
-    #[serde(default)]
-    pub attention: Option<AttentionConfig>,
 }
 
 impl Default for LossConfig {
@@ -112,7 +108,6 @@ impl Default for LossConfig {
             start_marker: None,
             end_marker: None,
             hidden_state: None,
-            attention: None,
         }
     }
 }
@@ -190,6 +185,24 @@ pub enum LossType {
         #[serde(default = "default_gkd_sampler_temp")]
         sampler_temperature: f32,
     },
+
+    /// Temporally Adaptive Interpolated Distillation (Shing et al., ICLR 2025).
+    /// Trains against an intermediate logit-space target `(1 - t) · sg(z_S) + t · z_T`
+    /// where `t` advances with momentum over relative objective reduction.
+    Taid {
+        /// Starting interpolation factor `t_start ∈ (0, 1]`.
+        #[serde(default = "default_taid_t_start")]
+        t_start: f64,
+        /// Target interpolation factor at end of training (`t_end ∈ [t_start, 1]`).
+        #[serde(default = "default_taid_t_end")]
+        t_end: f64,
+        /// Adaptive step size `α >= 0`.
+        #[serde(default = "default_taid_alpha")]
+        alpha: f64,
+        /// Improvement momentum `β ∈ [0, 1)`.
+        #[serde(default = "default_taid_beta")]
+        beta: f64,
+    },
 }
 
 fn default_jsd_skewed_alpha() -> f32 {
@@ -203,6 +216,18 @@ fn default_gkd_lambda() -> f32 {
 }
 fn default_gkd_sampler_temp() -> f32 {
     1.0
+}
+fn default_taid_t_start() -> f64 {
+    0.2
+}
+fn default_taid_t_end() -> f64 {
+    1.0
+}
+fn default_taid_alpha() -> f64 {
+    5e-4
+}
+fn default_taid_beta() -> f64 {
+    0.99
 }
 
 /// Hidden state distillation configuration.
@@ -243,66 +268,6 @@ pub enum HiddenStateLossType {
 
     /// L1 loss.
     L1,
-}
-
-/// Attention transfer configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AttentionConfig {
-    /// Layer mapping for attention transfer.
-    #[serde(default)]
-    pub layer_mapping: Vec<(usize, usize)>,
-
-    /// Loss type for attention maps.
-    #[serde(default)]
-    pub loss_type: AttentionLossType,
-
-    /// Weight for attention loss.
-    #[serde(default = "default_attention_weight")]
-    pub weight: f32,
-
-    /// Head-reduction strategy when teacher/student have different head counts
-    /// or when normalising per-head maps before comparison.
-    #[serde(default)]
-    pub head_reduction: AttentionHeadReduction,
-}
-
-/// Attention transfer loss variants.
-///
-/// `Mse` and `Kl` compare teacher/student softmaxed attention matrices
-/// (post-softmax probabilities, shape `[batch, heads, q_len, k_len]`).
-/// `AttentionTransfer` implements attention-map distillation
-/// (sum across heads → L2-normalised → MSE).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AttentionLossType {
-    /// Mean Squared Error between attention probability matrices.
-    #[default]
-    Mse,
-
-    /// Forward KL divergence between per-row attention distributions.
-    /// Treats each query row as a distribution over keys.
-    Kl,
-
-    /// Zagoruyko & Komodakis attention-map distillation:
-    /// sum across heads, L2-normalise per (batch, query), MSE.
-    AttentionTransfer,
-}
-
-/// How to handle mismatched head counts between teacher and student.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AttentionHeadReduction {
-    /// Require identical head counts (fail otherwise). Default.
-    #[default]
-    Exact,
-
-    /// Average attention maps across the head axis before comparison.
-    /// Works for any teacher/student head count combination.
-    MeanOverHeads,
-}
-
-fn default_attention_weight() -> f32 {
-    0.01
 }
 
 /// Offline distillation configuration.
@@ -484,6 +449,22 @@ impl DistillConfig {
             }
         }
 
+        if let LossType::Taid {
+            t_start,
+            t_end,
+            alpha,
+            beta,
+        } = self.loss.loss_type
+        {
+            crate::TaidConfig::new()
+                .with_t_start(t_start)
+                .with_t_end(t_end)
+                .with_alpha(alpha)
+                .with_beta(beta)
+                .validate()
+                .map_err(|e| crate::DistillError::InvalidConfig(e.to_string()))?;
+        }
+
         Ok(())
     }
 }
@@ -530,6 +511,11 @@ loss:
             ("{ universal_logit: { top_k: 64 } }", "universal_logit"),
             ("{ universal_logit: {} }", "universal_logit"),
             ("{ gkd: { lambda: 0.3 } }", "gkd"),
+            ("{ taid: {} }", "taid"),
+            (
+                "{ taid: { t_start: 0.3, t_end: 0.9, alpha: 0.001, beta: 0.95 } }",
+                "taid",
+            ),
         ];
         for (loss_type, name) in cases {
             let yaml = format!(

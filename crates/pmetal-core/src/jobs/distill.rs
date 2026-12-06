@@ -110,7 +110,7 @@ pub struct DistillSpec {
     pub offline_top_k: usize,
 
     #[job(label = "Loss Type", group = "Distillation", argv = "--loss-type", kind = "enum",
-          enum_options = ["kl_divergence", "reverse_kl", "jensen_shannon", "soft_cross_entropy", "mse_loss", "jsd_skewed", "skew_kl", "skew_reverse_kl", "universal_logit"],
+          enum_options = ["kl_divergence", "reverse_kl", "jensen_shannon", "soft_cross_entropy", "mse_loss", "jsd_skewed", "skew_kl", "skew_reverse_kl", "universal_logit", "taid"],
           default = "kl_divergence",
           help = "jsd_skewed and skew_kl take --skew-alpha, universal_logit (different tokenizers) --universal-logit-top-k; for GKD, pair --on-policy with jsd_skewed")]
     #[serde(default = "default_loss_type")]
@@ -681,6 +681,7 @@ mod tests {
             "skew_kl",
             "skew_reverse_kl",
             "universal_logit",
+            "taid",
         ] {
             assert!(options.contains(&name), "{name} is not offered");
         }

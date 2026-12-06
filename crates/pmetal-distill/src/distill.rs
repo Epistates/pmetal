@@ -9,10 +9,9 @@ use pmetal_runtime::training::CrossEntropy;
 use crate::{
     DistillConfig, DistillError, DistillMethod, LossType, Result, SparseLogits, SparseTargets,
     losses::{
-        AttentionTransferLoss, DistillLoss, HiddenStateLoss, JensenShannonLoss, KlDivergenceLoss,
-        MseLoss, SoftCrossEntropyLoss, SparseKlLoss,
-        hidden_state::{LayerDistillation, mean_over_layer_pairs},
-        reduce_per_token, tempered_log_probs,
+        DistillLoss, HiddenStateLoss, JensenShannonLoss, KlDivergenceLoss, MseLoss,
+        SoftCrossEntropyLoss, SparseKlLoss, hidden_state::LayerDistillation, reduce_per_token,
+        tempered_log_probs,
     },
 };
 
@@ -110,17 +109,9 @@ impl DistillerBuilder {
                         lambda,
                         sampler_temperature,
                     } => Box::new(crate::losses::GkdLoss::new(lambda, sampler_temperature)),
+                    LossType::Taid { .. } => Box::new(KlDivergenceLoss::new()),
                 }
             }
-        });
-
-        // The attention-transfer term, from `loss.attention`.
-        let attention = config.loss.attention.as_ref().map(|a| AttentionTerm {
-            loss: AttentionTransferLoss::new()
-                .with_loss_type(a.loss_type.clone())
-                .with_head_reduction(a.head_reduction.clone()),
-            layer_mapping: a.layer_mapping.clone(),
-            weight: a.weight,
         });
 
         // The hidden-state term: the config names the layer pairs and the
@@ -144,7 +135,6 @@ impl DistillerBuilder {
             config,
             loss,
             layer_distill,
-            attention,
         })
     }
 }
@@ -163,15 +153,6 @@ pub struct Distiller {
     loss: Box<dyn DistillLoss>,
     /// Hidden-state alignment across the configured layer pairs, if any.
     layer_distill: Option<LayerDistillation>,
-    /// Attention-map transfer across the configured layer pairs, if any.
-    attention: Option<AttentionTerm>,
-}
-
-/// The attention-transfer term of a [`Distiller`], from `loss.attention`.
-struct AttentionTerm {
-    loss: AttentionTransferLoss,
-    layer_mapping: Vec<(usize, usize)>,
-    weight: f32,
 }
 
 impl Distiller {
@@ -202,6 +183,12 @@ impl Distiller {
         step: usize,
         total_steps: usize,
     ) -> Result<DistillLossOutput> {
+        if matches!(self.config.loss.loss_type, LossType::Taid { .. }) {
+            return Err(DistillError::InvalidConfig(
+                "LossType::Taid is stateful; use TaidDistiller or DistillationTrainer instead of Distiller::compute_loss"
+                    .to_string(),
+            ));
+        }
         check_logit_pair(teacher_logits, student_logits)?;
         let (temperature, alpha) = self.schedule(step, total_steps);
 
@@ -298,6 +285,17 @@ impl Distiller {
         }
     }
 
+    /// Whether a sparse/sampled teacher cache is supported by the configured loss.
+    pub fn supports_sparse_forward_kl(&self) -> bool {
+        self.require_forward_kl().is_ok()
+    }
+
+    /// `(temperature, alpha)` at `step`: the static config, or the progressive
+    /// schedule when the method is `Progressive`, so the schedule takes effect.
+    pub fn schedule_params(&self, step: usize, total_steps: usize) -> (f32, f32) {
+        self.schedule(step, total_steps)
+    }
+
     /// `(temperature, alpha)` at `step`: the static config, or the progressive
     /// schedule when the method is `Progressive`, so the schedule takes effect.
     fn schedule(&self, step: usize, total_steps: usize) -> (f32, f32) {
@@ -386,36 +384,13 @@ impl Distiller {
         Ok(output)
     }
 
-    /// The attention-transfer term configured by `loss.attention`: the mean
-    /// over the mapped layer pairs of the chosen attention loss, times the
-    /// configured weight. `None` when no attention transfer is configured.
-    ///
-    /// `teacher_attn` and `student_attn` are the post-softmax attention maps
-    /// of every layer, `[batch, heads, q, k]` each. Add the result to the
-    /// total of [`compute_loss`](Self::compute_loss) like the hidden term.
-    pub fn compute_attention_loss(
-        &self,
-        teacher_attn: &[Array],
-        student_attn: &[Array],
-    ) -> Result<Option<Array>> {
-        let Some(term) = &self.attention else {
-            return Ok(None);
-        };
-        let weights = vec![1.0; term.layer_mapping.len()];
-        mean_over_layer_pairs(
-            &term.layer_mapping,
-            &weights,
-            term.weight,
-            teacher_attn,
-            student_attn,
-            |teacher, student| term.loss.compute(teacher, student),
-        )
-        .map(Some)
-    }
-
     /// The name of the soft loss in use (`"kl_divergence"`, `"skew_kl"`, ...).
     pub fn loss_name(&self) -> &'static str {
-        self.loss.name()
+        if matches!(self.config.loss.loss_type, LossType::Taid { .. }) {
+            "taid"
+        } else {
+            self.loss.name()
+        }
     }
 
     /// Get the configuration.
@@ -465,6 +440,17 @@ pub struct DistillLossOutput {
 }
 
 impl DistillLossOutput {
+    /// Construct a lazy [`DistillLossOutput`] with empty auxiliary metrics.
+    pub fn new(total: Array, soft: Array, hard: Option<Array>) -> Self {
+        Self {
+            total,
+            soft,
+            hard,
+            hidden: None,
+            metrics: std::collections::HashMap::new(),
+        }
+    }
+
     /// Compute and attach observability scalars from the teacher/student
     /// logit pair used for this loss. This forces an eval on small reductions
     /// — only call it when you actually need to emit telemetry (e.g. once per
@@ -841,5 +827,25 @@ mod tests {
         let value: f32 = output.hard.unwrap().item();
         assert!(value.is_finite(), "loss must be finite");
         assert!(value.abs() < 1e-6, "all-ignored loss must be zero");
+    }
+
+    #[test]
+    #[serial]
+    fn distiller_compute_loss_rejects_stateful_taid() {
+        let mut config = test_config();
+        config.loss.loss_type = LossType::Taid {
+            t_start: 0.2,
+            t_end: 1.0,
+            alpha: 5e-4,
+            beta: 0.99,
+        };
+        let distiller = Distiller::new(config).unwrap();
+        assert_eq!(distiller.loss_name(), "taid");
+        let t = Array::from_f32_slice(&[1.0_f32, 0.0, 0.0], &[1, 1, 3]);
+        let s = Array::from_f32_slice(&[0.0_f32, 1.0, 0.0], &[1, 1, 3]);
+        let err = distiller
+            .compute_loss(&t, &s, None, None, 0, 10)
+            .unwrap_err();
+        assert!(matches!(err, DistillError::InvalidConfig(_)), "{err:?}");
     }
 }

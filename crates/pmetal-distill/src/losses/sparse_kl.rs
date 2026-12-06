@@ -124,6 +124,67 @@ impl SparseKlLoss {
             weights,
         )
     }
+
+    /// Forward KL `Σ_i p_i · (log p_i − student_log_q_i)` using pre-gathered
+    /// student log-probabilities `[.., k]` (e.g. from chunked cut-distillation
+    /// without materializing `[.., vocab]` student logits).
+    pub fn compute_from_log_q(
+        &self,
+        teacher_values: &Array,
+        student_log_q: &Array,
+        temperature: f32,
+        weights: Option<&Array>,
+    ) -> Result<Array> {
+        if teacher_values.shape() != student_log_q.shape() {
+            return Err(DistillError::ShapeMismatch {
+                teacher: teacher_values.shape().to_vec(),
+                student: student_log_q.shape().to_vec(),
+            });
+        }
+        let f32_ = Dtype::Float32.as_i32();
+        let log_p = teacher_values
+            .as_dtype(f32_)
+            .multiply(&Array::from_f32(1.0 / temperature.max(1e-6)))
+            .stop_gradient()
+            .log_softmax(-1);
+        let p = log_p.exp();
+        let log_q = student_log_q.as_dtype(f32_);
+        let per_token = p.multiply(&log_p.subtract(&log_q)).sum_axes(&[-1], false);
+        reduce_per_token(&per_token, weights)
+    }
+
+    /// Sampled forward KL `KL(empirical || student)` using pre-gathered
+    /// student log-probabilities `[.., k]`.
+    pub fn compute_sampled_from_log_q(
+        &self,
+        teacher_probs: &Array,
+        teacher_temperature: f32,
+        student_log_q: &Array,
+        temperature: f32,
+        weights: Option<&Array>,
+    ) -> Result<Array> {
+        if teacher_probs.shape() != student_log_q.shape() {
+            return Err(DistillError::ShapeMismatch {
+                teacher: teacher_probs.shape().to_vec(),
+                student: student_log_q.shape().to_vec(),
+            });
+        }
+        if !temperature.is_finite()
+            || temperature <= 0.0
+            || (temperature - teacher_temperature).abs() > 1e-6 * temperature.abs().max(1.0)
+        {
+            return Err(DistillError::InvalidConfig(format!(
+                "the sampled teacher was drawn at temperature {teacher_temperature} but the loss uses {temperature}; \
+                 the draws estimate the teacher at their own temperature only"
+            )));
+        }
+        let f32_ = Dtype::Float32.as_i32();
+        let p = teacher_probs.stop_gradient().as_dtype(f32_);
+        let log_p = ops::maximum(&p, &Array::from_f32(f32::MIN_POSITIVE)).log();
+        let log_q = student_log_q.as_dtype(f32_);
+        let per_token = p.multiply(&log_p.subtract(&log_q)).sum_axes(&[-1], false);
+        reduce_per_token(&per_token, weights)
+    }
 }
 
 /// The teacher's `[.., k]` layout must sit on the student's leading axes and

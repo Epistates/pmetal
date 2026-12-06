@@ -4,7 +4,7 @@
 //! optimized for Apple Silicon:
 //!
 //! - **Loss Functions**: KL Divergence, Jensen-Shannon / generalized JSD, skew KL,
-//!   Soft Cross-Entropy, Universal Logit Distillation, MiniLLM, GKD
+//!   Soft Cross-Entropy, Universal Logit Distillation, GKD
 //! - **Hidden State Alignment**: MSE, Cosine, L1 losses between teacher/student layers
 //! - **Offline Distillation**: Compressed logit caching for efficient training
 //! - **Progressive Distillation**: Temperature annealing support
@@ -72,18 +72,16 @@ pub mod reasoning;
 pub mod taid;
 
 pub use config::{
-    AttentionConfig, AttentionHeadReduction, AttentionLossType, CompressionMethod, DistillConfig,
-    DistillMethod, HiddenStateConfig, HiddenStateLossType, LossConfig, LossType, OfflineConfig,
-    TrainingConfig,
+    CompressionMethod, DistillConfig, DistillMethod, HiddenStateConfig, HiddenStateLossType,
+    LossConfig, LossType, OfflineConfig, TrainingConfig,
 };
 pub use distill::{DistillLossOutput, Distiller, DistillerBuilder};
 pub use error::{DistillError, Result};
 pub use losses::{
-    AttentionTransferLoss, DistillLoss, GkdLoss, GreedySampler, HiddenStateLoss, HingeRankingLoss,
-    JensenShannonLoss, JsdSkewedLoss, KlDivergenceLoss, LogisticRankingLoss, MiniLlmLoss,
-    MiniLlmOutput, MseLoss, OnPolicySampler, SampledTokenKl, SampledTokenKlOutput,
+    DistillLoss, GkdLoss, GreedySampler, HiddenStateLoss, JensenShannonLoss, JsdSkewedLoss,
+    KlDivergenceLoss, MseLoss, OnPolicySampler, SampledTokenKl, SampledTokenKlOutput,
     SampledTokenKlTarget, SkewKlLoss, SoftCrossEntropyLoss, SparseKlLoss, TemperatureSampler,
-    TvdLoss, UniversalLogitLoss,
+    UniversalLogitLoss,
 };
 pub use offline::{
     CacheMetadata, CompressedLogits, LogitCache, LogitCompressor, SparseLogits, SparseTargets,

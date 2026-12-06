@@ -3,9 +3,7 @@
 //! Compiling every integration test module into one binary avoids linking
 //! static MLX / Metal libraries dozens of times per crate.
 
-mod attention_transfer;
 mod loss_contract;
-mod minillm_policy_gradient;
 mod offline_cache;
 mod rationale;
 mod sampled_kd;

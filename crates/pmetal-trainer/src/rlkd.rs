@@ -26,17 +26,13 @@
 
 use pmetal_core::TrainingConfig;
 use pmetal_lora::TrainableModel;
-use pmetal_runtime::compat::{
-    Array, Exception,
-    module::{Module, ModuleParameters},
-    optimizers::Optimizer,
-};
+use pmetal_runtime::compat::{Array, Exception, optimizers::Optimizer};
 
 use crate::{
     adaptive_lr::AdaptiveLrConfig,
     grpo::{
         CombinedReward, CompletionGroup, GrpoConfig, GrpoError, GrpoPrompt, GrpoResult,
-        GrpoTrainer, TeacherTerm,
+        GrpoTrainer, ReferenceLogpsModel, TeacherTerm,
     },
 };
 
@@ -281,7 +277,7 @@ impl RlkdTrainer {
     where
         M: TrainableModel,
         T: TeacherModel,
-        R: ModuleParameters + Module<Array, Error = Exception, Output = Array>,
+        R: ReferenceLogpsModel,
         O: Optimizer + pmetal_runtime::compat::optimizers::Updatable,
     {
         let mut term = self.teacher_term(teacher);
@@ -331,7 +327,7 @@ impl RlkdTrainer {
     where
         M: TrainableModel,
         T: TeacherModel,
-        R: ModuleParameters + Module<Array, Error = Exception, Output = Array>,
+        R: ReferenceLogpsModel,
         O: Optimizer + pmetal_runtime::compat::optimizers::Updatable,
         F: FnMut(&mut O, f32),
     {

@@ -8,9 +8,8 @@
 //! * logits of any dtype are normalized in f32.
 
 use pmetal_distill::losses::{
-    DistillLoss, HiddenStateLoss, HingeRankingLoss, JensenShannonLoss, JsdSkewedLoss,
-    KlDivergenceLoss, LogisticRankingLoss, MseLoss, SkewKlLoss, SoftCrossEntropyLoss, TvdLoss,
-    UniversalLogitLoss,
+    DistillLoss, HiddenStateLoss, JensenShannonLoss, JsdSkewedLoss, KlDivergenceLoss, MseLoss,
+    SkewKlLoss, SoftCrossEntropyLoss, UniversalLogitLoss,
 };
 use pmetal_runtime::compat::nn::value_and_grad_explicit;
 use pmetal_runtime::compat::{Array, Dtype};
@@ -59,17 +58,11 @@ fn every_loss() -> Vec<(&'static str, Box<dyn DistillLoss>)> {
         ("reverse_kl", Box::new(KlDivergenceLoss::reverse())),
         ("jsd", Box::new(JensenShannonLoss::new())),
         ("soft_ce", Box::new(SoftCrossEntropyLoss::new())),
-        ("tvd", Box::new(TvdLoss::new())),
         ("jsd_skewed", Box::new(JsdSkewedLoss::new(0.3))),
         ("skew_kl", Box::new(SkewKlLoss::forward(0.1))),
         ("skew_reverse_kl", Box::new(SkewKlLoss::reverse(0.1))),
         ("uld", Box::new(UniversalLogitLoss::new())),
         ("mse", Box::new(MseLoss::new())),
-        ("hinge", Box::new(HingeRankingLoss::new().with_top_k(5))),
-        (
-            "logistic",
-            Box::new(LogisticRankingLoss::new().with_top_k(5)),
-        ),
     ]
 }
 
@@ -178,14 +171,6 @@ fn reference(
         / TOKENS as f64
 }
 
-fn tvd(lt: &[f64], ls: &[f64]) -> f64 {
-    0.5 * lt
-        .iter()
-        .zip(ls)
-        .map(|(a, b)| (a.exp() - b.exp()).abs())
-        .sum::<f64>()
-}
-
 /// `alpha * KL(T || M) + (1 - alpha) * KL(S || M)`, `M = alpha T + (1 - alpha) S`.
 fn skewed_jsd(alpha: f64) -> impl Fn(&[f64], &[f64]) -> f64 {
     move |lt, ls| {
@@ -235,7 +220,6 @@ fn bf16_logits_are_normalised_in_f32() {
     type Case = (&'static str, Box<dyn DistillLoss>, PerToken);
     let cases: Vec<Case> = vec![
         ("kl", Box::new(KlDivergenceLoss::new()), Box::new(kl)),
-        ("tvd", Box::new(TvdLoss::new()), Box::new(tvd)),
         (
             "jsd_skewed",
             Box::new(JsdSkewedLoss::new(0.3)),
@@ -642,79 +626,6 @@ fn teacher_ids_beyond_the_student_vocabulary_leave_the_support() {
     assert!(
         (got - want).abs() <= 1e-4 * want.abs(),
         "got {got}, support-restricted float64 reference {want}"
-    );
-}
-
-/// The ranking losses against their definitions. Over the teacher's top-k
-/// tokens, every ordered pair `(i, j)` with a teacher probability gap above
-/// 1e-6 is penalised: hinge by `relu(gap_T - gap_S)` on softened
-/// probabilities, logistic by `softplus(-(z_i - z_j))` on the student's softened
-/// logits; each is averaged over a token's valid pairs, then over tokens.
-#[test]
-#[serial]
-fn ranking_losses_match_their_definitions() {
-    let (t, s) = (logits(0.3), logits(1.9));
-    let (t64, s64) = (rounded(&t, Dtype::Float32), rounded(&s, Dtype::Float32));
-    let (teacher, student) = (array(&t, Dtype::Float32), array(&s, Dtype::Float32));
-    let temperature = 2.0_f64;
-    let k = 4;
-
-    let mut hinge = 0.0;
-    let mut logistic = 0.0;
-    for tok in 0..TOKENS {
-        let tp: Vec<f64> = log_softmax(&t64[tok * VOCAB..(tok + 1) * VOCAB], temperature)
-            .iter()
-            .map(|x| x.exp())
-            .collect();
-        let sp: Vec<f64> = log_softmax(&s64[tok * VOCAB..(tok + 1) * VOCAB], temperature)
-            .iter()
-            .map(|x| x.exp())
-            .collect();
-        let sz: Vec<f64> = s64[tok * VOCAB..(tok + 1) * VOCAB]
-            .iter()
-            .map(|x| x / temperature)
-            .collect();
-        let mut order: Vec<usize> = (0..VOCAB).collect();
-        order.sort_by(|&a, &b| tp[b].partial_cmp(&tp[a]).unwrap());
-        let top = &order[..k];
-
-        let (mut h, mut l, mut pairs) = (0.0, 0.0, 0.0);
-        for &i in top {
-            for &j in top {
-                let gap = tp[i] - tp[j];
-                if gap > 1e-6 {
-                    h += (gap - (sp[i] - sp[j])).max(0.0);
-                    let d = sz[i] - sz[j];
-                    l += (-d).max(0.0) + (-d.abs()).exp().ln_1p();
-                    pairs += 1.0;
-                }
-            }
-        }
-        hinge += h / pairs;
-        logistic += l / pairs;
-    }
-    hinge /= TOKENS as f64;
-    logistic /= TOKENS as f64;
-
-    let got_hinge = scalar(
-        &HingeRankingLoss::new()
-            .with_top_k(k as i32)
-            .compute(&teacher, &student, temperature as f32)
-            .unwrap(),
-    ) as f64;
-    let got_logistic = scalar(
-        &LogisticRankingLoss::new()
-            .with_top_k(k as i32)
-            .compute(&teacher, &student, temperature as f32)
-            .unwrap(),
-    ) as f64;
-    assert!(
-        (got_hinge - hinge).abs() <= 2e-5 * hinge.abs().max(1e-3),
-        "hinge: {got_hinge} vs {hinge}"
-    );
-    assert!(
-        (got_logistic - logistic).abs() <= 2e-5 * logistic,
-        "logistic: {got_logistic} vs {logistic}"
     );
 }
 

@@ -23,8 +23,12 @@
 //! (`none`, `int8`, `int4`) are loaded as `[batch, seq, vocab]`.
 
 use pmetal_data::{DataLoader, TrainingBatch, TrainingDataset};
-use pmetal_distill::{DistillLossOutput, Distiller, LogitCache, SparseLogits, SparseTargets};
+use pmetal_distill::{
+    DistillLossOutput, Distiller, LogitCache, LossType, SparseLogits, SparseTargets, TaidConfig,
+    TaidDistiller, losses::SparseKlLoss,
+};
 use pmetal_lora::TrainableModel;
+use pmetal_models::dispatcher::CceLoss;
 use pmetal_runtime::compat::{
     Array, Dtype, Exception, nn, ops,
     optimizers::{Optimizer, Updatable},
@@ -245,6 +249,8 @@ pub struct DistillationTrainer {
     on_policy: Option<OnPolicyConfig>,
     /// Batches seen: the index the on-policy coin and rollouts are drawn from.
     batches_seen: u64,
+    /// Temporally Adaptive Interpolated Distillation state when `loss_type` is `Taid`.
+    taid: Option<TaidDistiller>,
 }
 
 impl DistillationTrainer {
@@ -252,7 +258,7 @@ impl DistillationTrainer {
     ///
     /// The configuration is validated, and a distillation the trainer cannot
     /// carry out is an error rather than a term that silently never runs:
-    /// hidden-state and attention transfer need every layer's states from both
+    /// hidden-state transfer needs every layer's states from both
     /// models, which the trainable-model interface does not expose, and
     /// outcome supervision needs per-sample correctness labels the dataset
     /// does not carry.
@@ -267,10 +273,10 @@ impl DistillationTrainer {
             .validate()
             .map_err(|e| config_error(e.to_string()))?;
         let loss = &distiller.config().loss;
-        if loss.hidden_state.is_some() || loss.attention.is_some() {
+        if loss.hidden_state.is_some() {
             return Err(config_error(
-                "hidden-state and attention distillation are not supported by the trainer: \
-                 they need every layer's hidden states or attention maps from both models, \
+                "hidden-state distillation is not supported by the trainer: \
+                 it needs every layer's hidden states from both models, \
                  which the trainable-model interface does not expose",
             ));
         }
@@ -280,12 +286,36 @@ impl DistillationTrainer {
                  the dataset does not carry",
             ));
         }
+        let taid = if let LossType::Taid {
+            t_start,
+            t_end,
+            alpha,
+            beta,
+        } = loss.loss_type
+        {
+            let mut taid_cfg = TaidConfig::new()
+                .with_t_start(t_start)
+                .with_t_end(t_end)
+                .with_alpha(alpha)
+                .with_beta(beta)
+                .with_hard_target_weight(f64::from((1.0 - loss.alpha).clamp(0.0, 1.0)));
+            taid_cfg.ignore_index = distiller.config().training.ignore_index;
+            Some(TaidDistiller::new(taid_cfg).map_err(|e| config_error(e.to_string()))?)
+        } else {
+            None
+        };
         Ok(Self {
             distiller,
             loop_state: TrainingLoop::new(config)?,
             on_policy: None,
             batches_seen: 0,
+            taid,
         })
+    }
+
+    /// Current TAID interpolation parameter `t`, when `loss_type` is `LossType::Taid`.
+    pub fn taid_t(&self) -> Option<f64> {
+        self.taid.as_ref().map(TaidDistiller::t)
     }
 
     /// Distill on the student's own samples for a share of the batches (GKD);
@@ -352,6 +382,21 @@ impl DistillationTrainer {
         total_steps: usize,
     ) -> Result<DistillLossOutput> {
         let (step, total) = (current_step, total_steps.max(1));
+        if let Some(taid) = &self.taid {
+            let TeacherSignal::Dense(teacher) = signal else {
+                return Err(config_error(
+                    "TAID distillation requires dense teacher logits (online or none/int8/int4 cache)",
+                ));
+            };
+            let out = taid
+                .compute_loss(teacher, student_logits, Some(weights), labels)
+                .map_err(|e| config_error(e.to_string()))?;
+            return Ok(DistillLossOutput::new(
+                out.total,
+                out.distillation,
+                out.hard_target,
+            ));
+        }
         let out = match signal {
             TeacherSignal::Dense(teacher) => self.distiller.compute_loss(
                 teacher,
@@ -379,6 +424,102 @@ impl DistillationTrainer {
             ),
         };
         out.map_err(|e| config_error(e.to_string()))
+    }
+
+    /// Zero-full-logit sparse / sampled cut-distillation when the student
+    /// exposes `forward_hidden` and an `LmHead` with matching vocab. Returns
+    /// `Ok(None)` when the full-logit path should run instead.
+    fn compute_distillation_output_cut<S: TrainableModel>(
+        &self,
+        student: &mut S,
+        input_ids: &Array,
+        raw_labels: Option<&Array>,
+        signal: &TeacherSignal,
+        weights: &Array,
+        schedule: (usize, usize),
+    ) -> std::result::Result<Option<DistillLossOutput>, Exception> {
+        let (current_step, total_steps) = schedule;
+        if self.taid.is_some() || !self.distiller.supports_sparse_forward_kl() {
+            return Ok(None);
+        }
+        let seq_len = input_ids.dim(1);
+        if seq_len <= 1 {
+            return Ok(None);
+        }
+        let teacher_vocab = match signal {
+            TeacherSignal::Sparse(t) => t.vocab_size(),
+            TeacherSignal::Sampled(t) => t.vocab_size(),
+            TeacherSignal::Dense(_) => return Ok(None),
+        };
+        let Some(head) = student.lm_head() else {
+            return Ok(None);
+        };
+        if teacher_vocab != head.weight.dim(0) as usize {
+            return Ok(None);
+        }
+        let Some(hidden_res) = student.forward_hidden(input_ids, None) else {
+            return Ok(None);
+        };
+        let hidden = hidden_res.map_err(|e| Exception::custom(e.to_string()))?;
+        let batch = hidden.dim(0);
+        let width = hidden.dim(2);
+        let (temperature, alpha) = self
+            .distiller
+            .schedule_params(current_step, total_steps.max(1));
+        let w_shift = weights.slice(&[0, 0], &[batch, seq_len - 1]);
+
+        let soft = match signal {
+            TeacherSignal::Sparse(teacher) => {
+                let k = teacher.indices().dim(2);
+                let Some(log_q) =
+                    head.shifted_sparse_logps(&hidden, teacher.indices(), temperature)?
+                else {
+                    return Ok(None);
+                };
+                let t_vals = teacher.values().slice(&[0, 0, 0], &[batch, seq_len - 1, k]);
+                SparseKlLoss::new()
+                    .compute_from_log_q(&t_vals, &log_q, temperature, Some(&w_shift))
+                    .map_err(|e| Exception::custom(e.to_string()))?
+            }
+            TeacherSignal::Sampled(teacher) => {
+                let k = teacher.indices().dim(2);
+                let Some(log_q) =
+                    head.shifted_sparse_logps(&hidden, teacher.indices(), temperature)?
+                else {
+                    return Ok(None);
+                };
+                let t_probs = teacher.probs().slice(&[0, 0, 0], &[batch, seq_len - 1, k]);
+                SparseKlLoss::new()
+                    .compute_sampled_from_log_q(
+                        &t_probs,
+                        teacher.temperature(),
+                        &log_q,
+                        temperature,
+                        Some(&w_shift),
+                    )
+                    .map_err(|e| Exception::custom(e.to_string()))?
+            }
+            TeacherSignal::Dense(_) => return Ok(None),
+        };
+
+        let soft_scaled = soft.multiply(&Array::from_f32(temperature * temperature));
+        let (total, hard) = if let Some(labels) = raw_labels {
+            let shift_hidden = hidden
+                .slice(&[0, 0, 0], &[batch, seq_len - 1, width])
+                .reshape(&[-1, width]);
+            let shift_labels = labels.slice(&[0, 1], &[batch, seq_len]).reshape(&[-1]);
+            let ignore = self.distiller.config().training.ignore_index;
+            let hard =
+                head.cut_cross_entropy(&shift_hidden, &shift_labels, CceLoss::new(ignore))?;
+            let total = soft_scaled
+                .multiply(&Array::from_f32(alpha))
+                .add(&hard.multiply(&Array::from_f32(1.0 - alpha)));
+            (total, Some(hard))
+        } else {
+            (soft_scaled.clone(), None)
+        };
+
+        Ok(Some(DistillLossOutput::new(total, soft_scaled, hard)))
     }
 
     /// The batch with the student's own completions in place of the corpus's:
@@ -540,8 +681,19 @@ impl DistillationTrainer {
         let current_step = self.loop_state.optimizer_steps_taken();
         let (loss, grads) = {
             let this = &*self;
+            let raw_labels = hard_labels.then_some(&batch.labels);
             let loss_fn =
                 |student: &mut S, input_ids: &Array| -> std::result::Result<Array, Exception> {
+                    if let Some(output) = this.compute_distillation_output_cut(
+                        student,
+                        input_ids,
+                        raw_labels,
+                        signal,
+                        &weights,
+                        (current_step, total_steps),
+                    )? {
+                        return Ok(output.total);
+                    }
                     let student_logits = student
                         .forward(input_ids, None)
                         .map_err(|e| Exception::custom(e.to_string()))?;
@@ -578,6 +730,13 @@ impl DistillationTrainer {
                 )?);
             }
             crate::step_check::apply_and_materialize(student, optimizer, grads)?;
+            if let Some(taid) = &mut self.taid {
+                taid.observe(
+                    f64::from(loss_val),
+                    self.loop_state.optimizer_steps_taken(),
+                    total_steps.max(1),
+                );
+            }
         }
 
         Ok((
@@ -615,18 +774,34 @@ impl DistillationTrainer {
             .map_err(|e| config_error(e.to_string()))?
         {
             let signal = source.signal(&batch)?;
-            let student_logits = student
-                .forward(&batch.input_ids, None)
-                .map_err(|e| config_error(e.to_string()))?;
             let (labels, weights) = shifted_targets(&batch.labels, ignore);
-            let output = self.compute_distillation_output(
-                &signal,
-                &student_logits,
-                Some(&labels),
-                &weights,
-                self.loop_state.optimizer_steps_taken().min(total_steps),
-                total_steps,
-            )?;
+            let step = self.loop_state.optimizer_steps_taken().min(total_steps);
+            let output = match self
+                .compute_distillation_output_cut(
+                    student,
+                    &batch.input_ids,
+                    Some(&batch.labels),
+                    &signal,
+                    &weights,
+                    (step, total_steps),
+                )
+                .map_err(|e| config_error(e.to_string()))?
+            {
+                Some(out) => out,
+                None => {
+                    let student_logits = student
+                        .forward(&batch.input_ids, None)
+                        .map_err(|e| config_error(e.to_string()))?;
+                    self.compute_distillation_output(
+                        &signal,
+                        &student_logits,
+                        Some(&labels),
+                        &weights,
+                        step,
+                        total_steps,
+                    )?
+                }
+            };
             output.total.eval();
             total_loss += f64::from(output.total.item_f32());
             num_batches += 1;
@@ -752,14 +927,14 @@ impl DistillationTrainer {
             "Distilling for {total_steps} optimizer steps ({total_micro} micro-batches)"
         );
 
+        let mut dataloader = DataLoader::new(
+            train_dataset,
+            self.loop_state.config.dataloader.clone(),
+            None,
+        );
+
         'epochs: for epoch in start_epoch..num_epochs {
             self.loop_state.epoch = epoch;
-
-            let mut dataloader = DataLoader::new(
-                train_dataset.clone(),
-                self.loop_state.config.dataloader.clone(),
-                None,
-            );
 
             if epoch > 0 {
                 dataloader.reset(Some(seed + epoch as u64));
@@ -1488,5 +1663,140 @@ mod tests {
                 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn taid_distillation_advances_t_and_trains_student() {
+        pmetal_runtime::compat::random::seed(31);
+        let mut teacher = pmetal_models::DynamicModel::from_config(CONFIG).unwrap();
+        pmetal_runtime::compat::random::seed(32);
+        let mut student = student_model();
+        let before = adapter_values(&student);
+
+        let loss = pmetal_distill::LossConfig {
+            loss_type: pmetal_distill::LossType::Taid {
+                t_start: 0.2,
+                t_end: 0.8,
+                alpha: 1e-3,
+                beta: 0.9,
+            },
+            alpha: 0.7,
+            temperature: 1.0,
+            ..Default::default()
+        };
+        let mut trainer = distill_config(loss);
+        trainer.loop_state.config.training.num_epochs = 4;
+        let t_initial = trainer.taid_t().expect("TAID should be active");
+        assert!((t_initial - 0.2).abs() < 1e-9);
+
+        trainer
+            .run(&mut student, &mut teacher, corpus(), None, None)
+            .unwrap();
+        pmetal_runtime::check_unobserved_error().unwrap();
+
+        let t_final = trainer.taid_t().unwrap();
+        assert!(
+            t_final > t_initial && t_final <= 0.8 + 1e-9,
+            "TAID t did not advance monotonically: {t_initial} -> {t_final}"
+        );
+        assert_ne!(before, adapter_values(&student));
+    }
+
+    #[test]
+    fn cut_sparse_distillation_matches_full_logits_values_and_gradients() {
+        use pmetal_runtime::compat::{ModuleParametersExt, nn};
+        let mut teacher = pmetal_models::DynamicModel::from_config(CONFIG).unwrap();
+        let dir = tempdir().unwrap();
+        let mut cache = LogitCache::new(dir.path(), CompressionMethod::TopK, 8).unwrap();
+        let dataset = TrainingDataset::from_samples(vec![
+            pmetal_data::Sample::new(vec![1, 2, 3, 4, 5, 6]),
+            pmetal_data::Sample::new(vec![7, 8, 9, 10, 11, 12]),
+        ]);
+        generate_teacher_logit_cache(&mut teacher, &dataset, &mut cache, "teacher", 6).unwrap();
+
+        let signal = CachedTeacher(&cache)
+            .signal(&batch_of(
+                &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+                &[-100, -100, 3, 4, 5, 6, -100, 8, 9, 10, 11, 12],
+                2,
+            ))
+            .unwrap();
+        let batch = batch_of(
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            &[-100, -100, 3, 4, 5, 6, -100, 8, 9, 10, 11, 12],
+            2,
+        );
+        let ignore = -100;
+        let (next_labels, weights) = shifted_targets(&batch.labels, ignore);
+
+        for (alpha, hard_labels) in [(1.0_f32, false), (0.6_f32, true)] {
+            pmetal_runtime::compat::random::seed(41);
+            let mut s_cut = student_model();
+            pmetal_runtime::compat::random::seed(41);
+            let mut s_ref = student_model();
+            let loss_cfg = pmetal_distill::LossConfig {
+                alpha,
+                temperature: 2.0,
+                ..Default::default()
+            };
+            let trainer = distill_config(loss_cfg);
+
+            let (loss_cut, grads_cut) = {
+                let raw_labels = hard_labels.then_some(&batch.labels);
+                let mut f =
+                    nn::value_and_grad(|student: &mut pmetal_lora::AdaptedModel, x: &Array| {
+                        let out = trainer
+                            .compute_distillation_output_cut(
+                                student,
+                                x,
+                                raw_labels,
+                                &signal,
+                                &weights,
+                                (0, 1),
+                            )?
+                            .expect("cut path must engage for AdaptedModel");
+                        Ok(out.total)
+                    });
+                f(&mut s_cut, &batch.input_ids).unwrap()
+            };
+
+            let (loss_ref, grads_ref) = {
+                let labels = hard_labels.then_some(&next_labels);
+                let mut f =
+                    nn::value_and_grad(|student: &mut pmetal_lora::AdaptedModel, x: &Array| {
+                        let logits = student.forward(x, None).map_err(|e| {
+                            pmetal_runtime::compat::Exception::custom(e.to_string())
+                        })?;
+                        let out = trainer
+                            .compute_distillation_output(&signal, &logits, labels, &weights, 0, 1)
+                            .map_err(|e| {
+                                pmetal_runtime::compat::Exception::custom(e.to_string())
+                            })?;
+                        Ok(out.total)
+                    });
+                f(&mut s_ref, &batch.input_ids).unwrap()
+            };
+
+            loss_cut.eval();
+            loss_ref.eval();
+            let v_cut = loss_cut.item_f32();
+            let v_ref = loss_ref.item_f32();
+            assert!(
+                (v_cut - v_ref).abs() < 1e-4 * v_ref.abs().max(1.0),
+                "hard_labels={hard_labels}: loss cut {v_cut} vs ref {v_ref}"
+            );
+
+            for (name, g_cut) in grads_cut {
+                let g_ref = grads_ref.get(&name).expect("matching grad key");
+                let diff = g_cut.subtract(g_ref).abs().max(None);
+                diff.eval();
+                let d = diff.item_f32();
+                assert!(
+                    d < 1e-4,
+                    "hard_labels={hard_labels}: grad mismatch at {name}: {d}"
+                );
+            }
+            let _ = s_cut.flatten_params();
+        }
     }
 }
