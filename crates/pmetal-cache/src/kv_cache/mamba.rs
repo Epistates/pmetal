@@ -176,6 +176,111 @@ impl MambaCache {
             .all(|e| e.conv_state.is_none() && e.ssm_state.is_none())
     }
 
+    /// Restore every layer's state into flat `(key, Array)` pairs prefixed by `prefix`.
+    pub fn export_tensors(&self, prefix: &str) -> Vec<(String, Array)> {
+        let mut out = Vec::new();
+        for (idx, entry) in self.layers.iter().enumerate() {
+            if let Some(conv) = &entry.conv_state {
+                out.push((format!("{prefix}.l{idx}.conv"), conv.clone()));
+            }
+            if let Some(ssm) = &entry.ssm_state {
+                out.push((format!("{prefix}.l{idx}.ssm"), ssm.clone()));
+            }
+        }
+        out
+    }
+
+    /// Materialize all lazy MLX arrays held in this cache so snapshots do not
+    /// pin prefill graphs in memory.
+    pub fn eval(&self) {
+        for entry in &self.layers {
+            if let Some(conv) = &entry.conv_state {
+                conv.eval();
+            }
+            if let Some(ssm) = &entry.ssm_state {
+                ssm.eval();
+            }
+        }
+    }
+
+    /// Record `(layer_idx, has_conv, has_ssm)` for every populated layer so
+    /// disk deserialization can validate all expected state tensors are present.
+    pub fn populated_slots(&self) -> Vec<(usize, bool, bool)> {
+        self.layers
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, e)| {
+                let hc = e.conv_state.is_some();
+                let hs = e.ssm_state.is_some();
+                (hc || hs).then_some((idx, hc, hs))
+            })
+            .collect()
+    }
+
+    /// Reconstruct a [`MambaCache`] from tensors exported via [`Self::export_tensors`].
+    pub fn import_tensors(
+        num_layers: usize,
+        prefix: &str,
+        tensors: &std::collections::HashMap<String, Array>,
+    ) -> Self {
+        let mut cache = Self::new(num_layers);
+        for (idx, entry) in cache.layers.iter_mut().enumerate() {
+            entry.conv_state = tensors.get(&format!("{prefix}.l{idx}.conv")).cloned();
+            entry.ssm_state = tensors.get(&format!("{prefix}.l{idx}.ssm")).cloned();
+        }
+        cache
+    }
+
+    /// Reconstruct a [`MambaCache`] and verify every expected layer tensor is present
+    /// with valid dimensions.
+    pub fn import_tensors_checked(
+        num_layers: usize,
+        prefix: &str,
+        expected_slots: Option<&[(usize, bool, bool)]>,
+        tensors: &std::collections::HashMap<String, Array>,
+    ) -> Result<Self, Exception> {
+        let mut cache = Self::import_tensors(num_layers, prefix, tensors);
+        if let Some(slots) = expected_slots {
+            for &(idx, need_conv, need_ssm) in slots {
+                if idx >= num_layers {
+                    return Err(Exception::custom(format!(
+                        "MambaCache import: layer index {idx} out of range (num_layers={num_layers})"
+                    )));
+                }
+                let entry = &cache.layers[idx];
+                if need_conv && entry.conv_state.is_none() {
+                    return Err(Exception::custom(format!(
+                        "MambaCache import: missing {prefix}.l{idx}.conv"
+                    )));
+                }
+                if need_ssm && entry.ssm_state.is_none() {
+                    return Err(Exception::custom(format!(
+                        "MambaCache import: missing {prefix}.l{idx}.ssm"
+                    )));
+                }
+            }
+        }
+        for (idx, entry) in cache.layers.iter_mut().enumerate() {
+            if let Some(conv) = &entry.conv_state
+                && (conv.ndim() < 2 || conv.shape().iter().any(|&d| d <= 0))
+            {
+                return Err(Exception::custom(format!(
+                    "MambaCache import: invalid conv shape {:?} for {prefix}.l{idx}",
+                    conv.shape()
+                )));
+            }
+            if let Some(ssm) = &entry.ssm_state
+                && (ssm.ndim() < 2 || ssm.shape().iter().any(|&d| d <= 0))
+            {
+                return Err(Exception::custom(format!(
+                    "MambaCache import: invalid ssm shape {:?} for {prefix}.l{idx}",
+                    ssm.shape()
+                )));
+            }
+        }
+        Ok(cache)
+    }
+
     /// Snapshot every layer's current state for a speculative verify step.
     ///
     /// Returns a parallel `Vec<MambaSnapshot>` that can later be replayed via

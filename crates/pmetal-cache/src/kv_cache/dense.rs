@@ -375,6 +375,97 @@ impl DenseLayer {
         *self = Self::default();
     }
 
+    /// Compact the tree-verify suffix at `[past_length..past_length+tree_length]` down to
+    /// `accepted_indices` placed contiguously at `past_length..past_length+accepted_indices.len()`.
+    pub(super) fn compact_tree_suffix(
+        &mut self,
+        past_length: usize,
+        tree_length: usize,
+        accepted_indices: &[usize],
+    ) -> Result<(), Exception> {
+        if self.seen < past_length + tree_length || self.filled < past_length + tree_length {
+            return Err(Exception::custom(format!(
+                "KV cache compact_tree_suffix: layer holds seen={}, filled={}, expected >= {}",
+                self.seen,
+                self.filled,
+                past_length + tree_length
+            )));
+        }
+        let gather_positions: Vec<i32> = accepted_indices
+            .iter()
+            .map(|&idx| {
+                if idx >= tree_length {
+                    return Err(Exception::custom(format!(
+                        "KV cache compact_tree_suffix: index {idx} out of bounds for tree_length={tree_length}"
+                    )));
+                }
+                Ok((past_length + idx) as i32)
+            })
+            .collect::<Result<_, _>>()?;
+        let new_len = past_length + gather_positions.len();
+        if gather_positions.is_empty() {
+            self.filled = past_length;
+            self.seen = past_length;
+            if self.seen == 0 {
+                self.reset();
+            }
+            return Ok(());
+        }
+        let gather_arr = Array::from_i32_slice(&gather_positions);
+        let write_in_place = |buf: Option<&Array>| -> Option<Array> {
+            let b = buf?;
+            let gathered = b.take_axis(&gather_arr, 2);
+            Some(b.slice_set(
+                &gathered,
+                &[0, 0, past_length as i32, 0],
+                &[b.dim(0), b.dim(1), new_len as i32, b.dim(3)],
+            ))
+        };
+        let new_k = write_in_place(self.keys.as_ref());
+        let new_v = write_in_place(self.values.as_ref());
+        self.keys = new_k;
+        self.values = new_v;
+        self.filled = new_len;
+        self.seen = new_len;
+        Ok(())
+    }
+
+    /// Export active `0..filled` key and value slices plus `(filled, seen, evicted)`
+    /// for disk persistence, or `None` when empty.
+    pub(super) fn export_active(&self) -> Option<(Array, Array, usize, usize, usize)> {
+        if self.filled == 0 {
+            return None;
+        }
+        let k = self.keys.as_ref()?;
+        let v = self.values.as_ref()?;
+        let kf = k.slice(
+            &[0, 0, 0, 0],
+            &[k.dim(0), k.dim(1), self.filled as i32, k.dim(3)],
+        );
+        let vf = v.slice(
+            &[0, 0, 0, 0],
+            &[v.dim(0), v.dim(1), self.filled as i32, v.dim(3)],
+        );
+        Some((kf, vf, self.filled, self.seen, self.evicted))
+    }
+
+    /// Reconstruct a dense layer from exported active slices and bookkeeping counters.
+    pub(super) fn from_exported(
+        keys: Array,
+        values: Array,
+        filled: usize,
+        seen: usize,
+        evicted: usize,
+    ) -> Self {
+        Self {
+            keys: Some(keys),
+            values: Some(values),
+            filled,
+            seen,
+            evicted,
+        }
+    }
+
     /// This layer for a batch of `n` identical rows: every row holds what
     /// the one row held. The buffers are broadcast views until the first
     /// write gives each row its own.

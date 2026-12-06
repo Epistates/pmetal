@@ -38,204 +38,51 @@
 //!   quantized as it was, so the logits equal a cold run's within the
 //!   cache's quantization error, not bit for bit.
 //! - Models with recurrent state (Mamba, GDN) hold state that is not
-//!   per-token and cannot be cut back. Their entries
-//!   ([`insert_with_state`](PrefixCache::insert_with_state)) carry the
-//!   recurrent state as it was at the end of the prompt, and serve only a
-//!   request that begins with the whole of it (a chat's next turn, which
-//!   repeats the conversation so far); the state is restored beside the KV
-//!   cache and the rest of the request runs from there. A request that
-//!   diverges inside a stateful entry cannot use it.
+//!   per-token and cannot be rolled back arbitrarily. Their entries carry
+//!   either a single end-of-prompt state ([`insert_with_state`](PrefixCache::insert_with_state))
+//!   or periodic/tail recurrent checkpoints ([`insert_with_marks`](PrefixCache::insert_with_marks))
+//!   recording snapshots at multiple sequence offsets; lookups reuse the
+//!   deepest checkpoint `<= shared_len` and roll the attention KV cache back to
+//!   that exact boundary.
 //!
-//! # Eviction
+//! # Eviction & SSD Tier
 //!
 //! Entries are evicted least-recently-used first once either the entry
-//! count or the byte budget is exceeded. Forks of one lineage that have
-//! since diverged do not share storage, and each entry is counted at the
-//! bytes its own arrays hold.
+//! count or the byte budget is exceeded. When [`enable_disk_tier`](PrefixCache::enable_disk_tier)
+//! is configured, evicted RAM entries spill to SSD as `.safetensors` + `.json`
+//! sidecars and promote back on subsequent cache hits (even across restarts).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 
 use pmetal_runtime::compat::Exception;
 
 use crate::kv_cache::{KVCache, KVCacheConfig, MambaCache};
+use crate::prefix_disk::{PrefixDiskTier, RadixEntryMeta, RadixNode, is_prefix_eligible};
 
 /// One cached prefix.
 struct Entry {
     tokens: Vec<u32>,
+    model_namespace: String,
+    mamba_num_layers: Option<usize>,
     cache: KVCache,
-    /// The recurrent state at the end of `tokens`, for a hybrid model.
-    state: Option<MambaCache>,
+    /// Recurrent state snapshots keyed by token position (`1..=tokens.len()`),
+    /// sorted ascending. Empty for pure-attention models.
+    recurrent_marks: Vec<(usize, MambaCache)>,
+    mark_positions: Vec<usize>,
     /// Monotonic counter; higher is more recently touched.
     last_used: u64,
     /// Memory held, measured once at insert.
     bytes: usize,
 }
 
-/// Compressed edge in the radix tree. Invariant: `!tokens.is_empty()`.
-#[derive(Debug)]
-struct RadixEdge {
-    tokens: Vec<u32>,
-    child: RadixNode,
-}
-
-/// Node in the compressed radix tree (Patricia trie) indexing cached prefixes
-/// by their token sequences.
-///
-/// Lookup walks the incoming prompt down the tree in `O(L)` time (where `L` is
-/// the matched prefix length), independent of the total number of cached
-/// prefixes. Each node tracks `stateless_count` — the number of non-stateful
-/// entries stored at or below it — so rollback-eligible branches are identified
-/// in `O(1)` without scanning unrelated subtrees.
-#[derive(Debug, Default)]
-struct RadixNode {
-    edges: HashMap<u32, RadixEdge>,
-    /// Entry whose token sequence ends at this exact node, if any.
-    entry: Option<u64>,
-    /// Count of non-stateful (`state.is_none()`) entries at or beneath this node.
-    stateless_count: usize,
-}
-
-impl RadixNode {
-    fn get(&self, mut tokens: &[u32]) -> Option<u64> {
-        let mut node = self;
-        while let Some(&first) = tokens.first() {
-            let edge = node.edges.get(&first)?;
-            if tokens.len() < edge.tokens.len() || !tokens.starts_with(&edge.tokens) {
-                return None;
-            }
-            tokens = &tokens[edge.tokens.len()..];
-            node = &edge.child;
-        }
-        node.entry
+impl RadixEntryMeta for Entry {
+    fn tokens_slice(&self) -> &[u32] {
+        &self.tokens
     }
 
-    fn insert(&mut self, tokens: &[u32], id: u64, is_stateless: bool) {
-        if is_stateless {
-            self.stateless_count += 1;
-        }
-        let Some(&first) = tokens.first() else {
-            self.entry = Some(id);
-            return;
-        };
-        let Some(mut edge) = self.edges.remove(&first) else {
-            let mut leaf = RadixNode {
-                edges: HashMap::new(),
-                entry: Some(id),
-                stateless_count: usize::from(is_stateless),
-            };
-            let _ = &mut leaf;
-            self.edges.insert(
-                first,
-                RadixEdge {
-                    tokens: tokens.to_vec(),
-                    child: leaf,
-                },
-            );
-            return;
-        };
-
-        let shared = common_prefix(&edge.tokens, tokens);
-        if shared == edge.tokens.len() {
-            edge.child.insert(&tokens[shared..], id, is_stateless);
-            self.edges.insert(first, edge);
-            return;
-        }
-
-        // Split `edge` at `shared`.
-        let old_tail = edge.tokens.split_off(shared);
-        let old_first = old_tail[0];
-        let old_stateless = edge.child.stateless_count;
-        let old_child = edge.child;
-
-        let mut mid = RadixNode {
-            edges: HashMap::new(),
-            entry: None,
-            stateless_count: old_stateless + usize::from(is_stateless),
-        };
-        mid.edges.insert(
-            old_first,
-            RadixEdge {
-                tokens: old_tail,
-                child: old_child,
-            },
-        );
-        if shared == tokens.len() {
-            mid.entry = Some(id);
-        } else {
-            let new_tail = tokens[shared..].to_vec();
-            let new_first = new_tail[0];
-            mid.edges.insert(
-                new_first,
-                RadixEdge {
-                    tokens: new_tail,
-                    child: RadixNode {
-                        edges: HashMap::new(),
-                        entry: Some(id),
-                        stateless_count: usize::from(is_stateless),
-                    },
-                },
-            );
-        }
-        self.edges.insert(
-            first,
-            RadixEdge {
-                tokens: edge.tokens,
-                child: mid,
-            },
-        );
-    }
-
-    fn remove(&mut self, tokens: &[u32], is_stateless: bool) -> bool {
-        let Some(&first) = tokens.first() else {
-            if self.entry.take().is_some() {
-                if is_stateless {
-                    self.stateless_count = self.stateless_count.saturating_sub(1);
-                }
-                return true;
-            }
-            return false;
-        };
-        let Some(mut edge) = self.edges.remove(&first) else {
-            return false;
-        };
-        if tokens.len() < edge.tokens.len() || !tokens.starts_with(&edge.tokens) {
-            self.edges.insert(first, edge);
-            return false;
-        }
-        let removed = edge
-            .child
-            .remove(&tokens[edge.tokens.len()..], is_stateless);
-        if removed && is_stateless {
-            self.stateless_count = self.stateless_count.saturating_sub(1);
-        }
-
-        // Prune empty nodes and re-compress single-child internal nodes.
-        if edge.child.entry.is_none() && edge.child.edges.is_empty() {
-            return removed;
-        }
-        if edge.child.entry.is_none() && edge.child.edges.len() == 1 {
-            let (_, grand) = edge.child.edges.drain().next().expect("len == 1");
-            edge.tokens.extend_from_slice(&grand.tokens);
-            edge.child = grand.child;
-        }
-        self.edges.insert(first, edge);
-        removed
-    }
-
-    fn collect_stateless_ids(&self, entries: &HashMap<u64, Entry>, out: &mut Vec<u64>) {
-        if self.stateless_count == 0 {
-            return;
-        }
-        if let Some(id) = self.entry
-            && entries.get(&id).is_some_and(|e| e.state.is_none())
-        {
-            out.push(id);
-        }
-        for edge in self.edges.values() {
-            if edge.child.stateless_count > 0 {
-                edge.child.collect_stateless_ids(entries, out);
-            }
-        }
+    fn mark_positions(&self) -> &[usize] {
+        &self.mark_positions
     }
 }
 
@@ -251,6 +98,9 @@ pub struct PrefixHit {
     /// For a hybrid model, the recurrent state at `prefix_len`, ready for the
     /// rest of the request.
     pub restored_state: Option<MambaCache>,
+    /// Preserved hybrid recurrent marks at positions `<= prefix_len` from the matched entry,
+    /// so retries and multi-turn continuations never erase earlier marks.
+    pub preserved_marks: Vec<(usize, MambaCache)>,
 }
 
 /// Bounded radix-tree prefix cache; see the module docs.
@@ -262,6 +112,8 @@ pub struct PrefixCache {
     radix: RadixNode,
     /// `(last_used, entry_id)` ordered oldest-first for `O(log N)` LRU eviction.
     lru: BTreeSet<(u64, u64)>,
+    disk: Option<PrefixDiskTier>,
+    model_namespace: String,
     next_id: u64,
     max_entries: usize,
     max_bytes: usize,
@@ -275,14 +127,10 @@ impl std::fmt::Debug for Entry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Entry")
             .field("tokens", &self.tokens.len())
+            .field("marks", &self.mark_positions.len())
             .field("bytes", &self.bytes)
             .finish()
     }
-}
-
-/// Leading tokens `a` and `b` share.
-fn common_prefix(a: &[u32], b: &[u32]) -> usize {
-    a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
 impl PrefixCache {
@@ -293,6 +141,8 @@ impl PrefixCache {
             entries: HashMap::new(),
             radix: RadixNode::default(),
             lru: BTreeSet::new(),
+            disk: None,
+            model_namespace: String::new(),
             next_id: 1,
             max_entries,
             max_bytes,
@@ -301,6 +151,57 @@ impl PrefixCache {
             hits: 0,
             misses: 0,
         }
+    }
+
+    /// Builder method setting the model/runtime namespace used to isolate cached
+    /// states across models, precisions, and LoRA adapters.
+    pub fn with_model_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.model_namespace = namespace.into();
+        self
+    }
+
+    /// Update the active model/adapter namespace, spilling current RAM entries
+    /// to SSD (when configured) before clearing RAM so each namespace remains
+    /// isolated and reusable across adapter switches.
+    pub fn set_model_namespace(&mut self, namespace: impl Into<String>) {
+        let next = namespace.into();
+        if next != self.model_namespace {
+            let ids: Vec<u64> = self.entries.keys().copied().collect();
+            for id in ids {
+                self.remove_entry(id, true);
+            }
+            self.radix = RadixNode::default();
+            self.lru.clear();
+            self.current_bytes = 0;
+            self.model_namespace = next;
+        }
+    }
+
+    /// Current active model/adapter namespace.
+    pub fn model_namespace(&self) -> &str {
+        &self.model_namespace
+    }
+
+    /// Whether prefix caching has either RAM or SSD capacity enabled.
+    pub fn is_enabled(&self) -> bool {
+        self.max_entries > 0 || self.disk.is_some()
+    }
+
+    /// Attach an SSD-backed spillover & persistence tier under `dir`.
+    pub fn enable_disk_tier(&mut self, dir: PathBuf, max_bytes: usize) -> std::io::Result<()> {
+        let tier = PrefixDiskTier::open(dir, max_bytes)?;
+        self.disk = Some(tier);
+        Ok(())
+    }
+
+    /// Bytes currently held by the SSD disk tier, or `0` if disabled.
+    pub fn disk_bytes(&self) -> usize {
+        self.disk.as_ref().map_or(0, PrefixDiskTier::bytes)
+    }
+
+    /// Number of entries currently stored in the SSD disk tier.
+    pub fn disk_len(&self) -> usize {
+        self.disk.as_ref().map_or(0, PrefixDiskTier::len)
     }
 
     fn tick(&mut self) -> u64 {
@@ -314,11 +215,20 @@ impl PrefixCache {
         id
     }
 
-    fn remove_entry(&mut self, id: u64) {
+    fn remove_entry(&mut self, id: u64, spill_to_disk: bool) {
         if let Some(old) = self.entries.remove(&id) {
             self.lru.remove(&(old.last_used, id));
             self.current_bytes = self.current_bytes.saturating_sub(old.bytes);
-            self.radix.remove(&old.tokens, old.state.is_none());
+            let eligible = is_prefix_eligible(&old.tokens, &old.mark_positions);
+            self.radix.remove(&old.tokens, id, eligible);
+            if spill_to_disk && let Some(disk) = &mut self.disk {
+                disk.store(
+                    &old.tokens,
+                    &old.cache,
+                    &old.recurrent_marks,
+                    &old.model_namespace,
+                );
+            }
         }
     }
 
@@ -335,12 +245,28 @@ impl PrefixCache {
                 "prefix-cache hit had a mismatched KVCacheConfig",
             ));
         }
+        let restored_state = if stored.recurrent_marks.is_empty() {
+            None
+        } else {
+            let Ok(mark_idx) = stored
+                .recurrent_marks
+                .binary_search_by_key(&usable, |(pos, _)| *pos)
+            else {
+                return Ok(None);
+            };
+            Some(stored.recurrent_marks[mark_idx].1.clone())
+        };
         let cut = stored.tokens.len() - usable;
         if cut > 0 && restored.rollback(cut) != cut {
             return Ok(None);
         }
+        let preserved_marks: Vec<(usize, MambaCache)> = stored
+            .recurrent_marks
+            .iter()
+            .filter(|(pos, _)| *pos <= usable)
+            .map(|(pos, mc)| (*pos, mc.clone()))
+            .collect();
         let old_ts = stored.last_used;
-        let restored_state = stored.state.clone();
         self.hits = self.hits.saturating_add(1);
         let now = self.tick();
         if let Some(entry) = self.entries.get_mut(&id) {
@@ -352,6 +278,7 @@ impl PrefixCache {
             prefix_len: usable,
             restored_cache: restored,
             restored_state,
+            preserved_marks,
         }))
     }
 
@@ -368,120 +295,141 @@ impl PrefixCache {
         incoming: &[u32],
         kv_config: &KVCacheConfig,
     ) -> Result<Option<PrefixHit>, Exception> {
-        if incoming.len() < 2 || self.entries.is_empty() {
+        self.lookup_impl(incoming, kv_config, None)
+    }
+
+    /// Like [`Self::find_longest_prefix`], but strictly isolates hybrid vs
+    /// pure-attention models: `expected_mamba_layers` is `Some(layers)` for a
+    /// hybrid model (`MambaCache::num_layers`) and `None` for a pure-attention model.
+    /// Entries from the other kind are ignored before counting hits or promoting
+    /// from disk.
+    pub fn find_longest_prefix_for(
+        &mut self,
+        incoming: &[u32],
+        kv_config: &KVCacheConfig,
+        expected_mamba_layers: Option<usize>,
+    ) -> Result<Option<PrefixHit>, Exception> {
+        self.lookup_impl(incoming, kv_config, Some(expected_mamba_layers))
+    }
+
+    fn lookup_impl(
+        &mut self,
+        incoming: &[u32],
+        kv_config: &KVCacheConfig,
+        expected_mamba_layers: Option<Option<usize>>,
+    ) -> Result<Option<PrefixHit>, Exception> {
+        if incoming.len() < 2 || (self.entries.is_empty() && self.disk_len() == 0) {
             self.misses = self.misses.saturating_add(1);
             return Ok(None);
         }
 
-        let max_usable = incoming.len() - 1;
+        #[derive(Clone, Copy)]
+        struct Cand {
+            usable: usize,
+            is_ram: bool,
+            stored_len: usize,
+            id: u64,
+        }
 
-        // Walk down the compressed radix tree in O(L) time, collecting the
-        // matched path and any mid-edge divergence branch.
-        let levels: Vec<(usize, Vec<u64>)> = {
-            let mut path: Vec<(usize, &RadixNode)> = Vec::new();
-            let mut div_branch: Option<(usize, &RadixNode)> = None;
-            let mut depth = 0usize;
-            let mut node = &self.radix;
-
-            loop {
-                path.push((depth, node));
-                if depth >= incoming.len() {
-                    break;
-                }
-                let Some(edge) = node.edges.get(&incoming[depth]) else {
-                    break;
-                };
-                let m = common_prefix(&edge.tokens, &incoming[depth..]);
-                if m < edge.tokens.len() {
-                    let div_usable = (depth + m).min(max_usable);
-                    if div_usable > 0 && edge.child.stateless_count > 0 {
-                        div_branch = Some((div_usable, &edge.child));
-                    }
-                    break;
-                }
-                depth += m;
-                node = &edge.child;
+        let mut merged: Vec<Cand> = Vec::new();
+        for (usable, id) in self.radix.find_candidates(incoming, &self.entries) {
+            let entry = &self.entries[&id];
+            if entry.model_namespace != self.model_namespace {
+                continue;
             }
-
-            let mut out: Vec<(usize, Vec<u64>)> = Vec::new();
-            let mut seen: HashSet<u64> = HashSet::new();
-
-            if let Some((usable, branch)) = div_branch {
-                let mut ids = Vec::new();
-                branch.collect_stateless_ids(&self.entries, &mut ids);
-                ids.retain(|id| seen.insert(*id));
-                ids.sort_by_key(|id| self.entries[id].tokens.len());
-                if !ids.is_empty() {
-                    out.push((usable, ids));
-                }
+            if let Some(want_mamba) = expected_mamba_layers
+                && entry.mamba_num_layers != want_mamba
+            {
+                continue;
             }
-
-            for &(node_depth, node) in path.iter().rev() {
-                if node_depth == 0 {
-                    break;
-                }
-                let mut level_ids: Vec<(usize, u64)> = Vec::new();
-                if let Some(id) = node.entry
-                    && seen.insert(id)
-                {
-                    let e = &self.entries[&id];
-                    let usable = if e.state.is_some() {
-                        if incoming.len() > node_depth {
-                            node_depth
-                        } else {
-                            0
-                        }
-                    } else {
-                        node_depth.min(max_usable)
-                    };
-                    if usable > 0 {
-                        level_ids.push((usable, id));
-                    }
-                }
-                let stateless_usable = node_depth.min(max_usable);
-                if stateless_usable > 0 && node.stateless_count > 0 {
-                    let mut ids = Vec::new();
-                    node.collect_stateless_ids(&self.entries, &mut ids);
-                    for id in ids {
-                        if seen.insert(id) {
-                            level_ids.push((stateless_usable, id));
-                        }
-                    }
-                }
-                if !level_ids.is_empty() {
-                    // Prefer longer usable prefix, then shorter stored sequence
-                    // (smallest rollback distance, maximizing windowed cache reuse).
-                    level_ids.sort_by_key(|&(u, id)| {
-                        (std::cmp::Reverse(u), self.entries[&id].tokens.len())
-                    });
-                    for (u, id) in level_ids {
-                        if let Some((last_u, last_ids)) = out.last_mut()
-                            && *last_u == u
-                        {
-                            last_ids.push(id);
-                        } else {
-                            out.push((u, vec![id]));
-                        }
-                    }
-                }
-            }
-            out
-        };
-
-        // Ensure strict descending order of usable prefix length across all
-        // candidate levels (e.g., if `div_branch` tied with the deepest path node).
-        let mut flat: Vec<(usize, u64)> = Vec::new();
-        for (usable, ids) in levels {
-            for id in ids {
-                flat.push((usable, id));
+            merged.push(Cand {
+                usable,
+                is_ram: true,
+                stored_len: entry.tokens.len(),
+                id,
+            });
+        }
+        if let Some(disk) = self.disk.as_ref() {
+            for (usable, id) in disk.find_candidates(
+                incoming,
+                kv_config,
+                &self.model_namespace,
+                expected_mamba_layers,
+            ) {
+                merged.push(Cand {
+                    usable,
+                    is_ram: false,
+                    stored_len: 0,
+                    id,
+                });
             }
         }
-        flat.sort_by_key(|&(u, id)| (std::cmp::Reverse(u), self.entries[&id].tokens.len()));
+        merged.sort_by_key(|c| (std::cmp::Reverse(c.usable), !c.is_ram, c.stored_len));
 
-        for (usable, id) in flat {
-            if let Some(hit) = self.try_restore_entry(id, usable, kv_config)? {
-                return Ok(Some(hit));
+        let mut config_err: Option<Exception> = None;
+        for cand in merged {
+            if cand.is_ram {
+                match self.try_restore_entry(cand.id, cand.usable, kv_config) {
+                    Ok(Some(hit)) => return Ok(Some(hit)),
+                    Ok(None) => continue,
+                    Err(e) => {
+                        if config_err.is_none() {
+                            config_err = Some(e);
+                        }
+                    }
+                }
+            } else if let Some(disk) = &mut self.disk
+                && let Some(loaded) = disk.load_candidate(
+                    cand.id,
+                    cand.usable,
+                    kv_config,
+                    &self.model_namespace,
+                    expected_mamba_layers,
+                )
+            {
+                let mut restored = loaded.cache.fork();
+                let restored_state = if loaded.recurrent_marks.is_empty() {
+                    None
+                } else {
+                    loaded
+                        .recurrent_marks
+                        .binary_search_by_key(&loaded.usable_len, |(p, _)| *p)
+                        .ok()
+                        .map(|idx| loaded.recurrent_marks[idx].1.clone())
+                };
+                let cut = loaded.tokens.len().saturating_sub(loaded.usable_len);
+                let rollback_ok = if cut == 0 {
+                    true
+                } else {
+                    restored.rollback(cut) == cut
+                };
+                let state_ok = loaded.recurrent_marks.is_empty() || restored_state.is_some();
+                if rollback_ok && state_ok {
+                    let preserved_marks: Vec<(usize, MambaCache)> = loaded
+                        .recurrent_marks
+                        .iter()
+                        .filter(|(pos, _)| *pos <= loaded.usable_len)
+                        .map(|(pos, mc)| (*pos, mc.clone()))
+                        .collect();
+                    self.insert_with_marks_internal(
+                        &loaded.tokens,
+                        &loaded.cache,
+                        loaded.recurrent_marks,
+                        false,
+                    );
+                    self.hits = self.hits.saturating_add(1);
+                    return Ok(Some(PrefixHit {
+                        prefix_len: loaded.usable_len,
+                        restored_cache: restored,
+                        restored_state,
+                        preserved_marks,
+                    }));
+                }
             }
+        }
+
+        if let Some(err) = config_err {
+            return Err(err);
         }
         self.misses = self.misses.saturating_add(1);
         Ok(None)
@@ -495,7 +443,7 @@ impl PrefixCache {
     /// wrong RoPE offset and corrupt the next prefill, so it is skipped. An
     /// entry with the same tokens is replaced, which refreshes it.
     pub fn insert(&mut self, tokens: &[u32], cache: &KVCache) {
-        self.insert_with_state(tokens, cache, None);
+        self.insert_with_marks(tokens, cache, Vec::new());
     }
 
     /// [`insert`](Self::insert) for a hybrid model, with the recurrent state
@@ -507,7 +455,31 @@ impl PrefixCache {
         cache: &KVCache,
         state: Option<&MambaCache>,
     ) {
-        if tokens.is_empty() || self.max_entries == 0 {
+        let marks = state
+            .map(|s| vec![(tokens.len(), s.clone())])
+            .unwrap_or_default();
+        self.insert_with_marks(tokens, cache, marks);
+    }
+
+    /// [`insert`](Self::insert) for a hybrid model with periodic and/or tail
+    /// recurrent checkpoints keyed by `(pos, state)` (`1 <= pos <= tokens.len()`).
+    pub fn insert_with_marks(
+        &mut self,
+        tokens: &[u32],
+        cache: &KVCache,
+        marks: Vec<(usize, MambaCache)>,
+    ) {
+        self.insert_with_marks_internal(tokens, cache, marks, true);
+    }
+
+    fn insert_with_marks_internal(
+        &mut self,
+        tokens: &[u32],
+        cache: &KVCache,
+        mut marks: Vec<(usize, MambaCache)>,
+        allow_disk_only_if_disabled: bool,
+    ) {
+        if tokens.is_empty() || (self.max_entries == 0 && self.disk.is_none()) {
             return;
         }
         // A hybrid model's first layers may keep no KV, so the tokens its
@@ -523,42 +495,90 @@ impl PrefixCache {
             return;
         }
 
+        marks.retain(|(pos, _)| *pos > 0 && *pos <= tokens.len());
+        let mamba_num_layers = marks.first().map(|(_, s)| s.num_layers());
+
+        // Preserve any prior marks for this exact `(tokens, namespace, mamba_layers)`
+        // entry at positions not supplied in this insert so retries never drop marks.
+        let matching_old_id = self.radix.entries_at(tokens).iter().copied().find(|&id| {
+            self.entries.get(&id).is_some_and(|e| {
+                e.model_namespace == self.model_namespace && e.mamba_num_layers == mamba_num_layers
+            })
+        });
+        if let Some(old_id) = matching_old_id
+            && let Some(old_entry) = self.entries.get(&old_id)
+        {
+            let new_positions: std::collections::HashSet<usize> =
+                marks.iter().map(|(pos, _)| *pos).collect();
+            for (pos, state) in &old_entry.recurrent_marks {
+                if *pos > 0 && *pos <= tokens.len() && !new_positions.contains(pos) {
+                    marks.push((*pos, state.clone()));
+                }
+            }
+        }
+
+        // Sort ascending; if duplicate positions occur, keep the last one supplied.
+        let mut deduped: Vec<(usize, MambaCache)> = Vec::with_capacity(marks.len());
+        marks.sort_by_key(|(pos, _)| *pos);
+        for (pos, state) in marks {
+            if let Some(last) = deduped.last_mut()
+                && last.0 == pos
+            {
+                last.1 = state;
+            } else {
+                deduped.push((pos, state));
+            }
+        }
+        let mark_positions: Vec<usize> = deduped.iter().map(|(pos, _)| *pos).collect();
+
+        if self.max_entries == 0 {
+            if allow_disk_only_if_disabled && let Some(disk) = &mut self.disk {
+                disk.store(tokens, cache, &deduped, &self.model_namespace);
+            }
+            return;
+        }
+
         let cached = cache.fork();
-        let state = state.cloned();
-        let bytes = cached.memory_usage() + state.as_ref().map_or(0, MambaCache::memory_usage);
-        // Never insert an entry that alone exceeds the byte budget — doing so
-        // would make `evict_to_budget()` wipe every valid cached prefix and
-        // then evict the new entry too.
+        let marks_bytes: usize = deduped.iter().map(|(_, s)| s.memory_usage()).sum();
+        let bytes = cached.memory_usage() + marks_bytes;
+        // Never insert an entry into RAM that alone exceeds the byte budget —
+        // spill directly to SSD if configured instead of wiping RAM.
         if self.max_bytes > 0 && bytes > self.max_bytes {
             tracing::debug!(
                 target = "pmetal_cache::prefix_cache",
                 entry_bytes = bytes,
                 max_bytes = self.max_bytes,
-                "skipping prefix save: entry exceeds cache byte budget"
+                "skipping RAM prefix save: entry exceeds cache byte budget"
             );
+            if allow_disk_only_if_disabled && let Some(disk) = &mut self.disk {
+                disk.store(tokens, &cached, &deduped, &self.model_namespace);
+            }
             return;
         }
 
-        if let Some(old_id) = self.radix.get(tokens) {
-            self.remove_entry(old_id);
+        if let Some(old_id) = matching_old_id {
+            self.remove_entry(old_id, false);
         }
 
         let id = self.alloc_id();
         let last_used = self.tick();
-        let is_stateless = state.is_none();
+        let eligible = is_prefix_eligible(tokens, &mark_positions);
         self.current_bytes = self.current_bytes.saturating_add(bytes);
         self.entries.insert(
             id,
             Entry {
                 tokens: tokens.to_vec(),
+                model_namespace: self.model_namespace.clone(),
+                mamba_num_layers,
                 cache: cached,
-                state,
+                recurrent_marks: deduped,
+                mark_positions,
                 last_used,
                 bytes,
             },
         );
         self.lru.insert((last_used, id));
-        self.radix.insert(tokens, id, is_stateless);
+        self.radix.insert(tokens, id, eligible);
         self.evict_to_budget();
     }
 
@@ -569,16 +589,19 @@ impl PrefixCache {
             let Some(&(_, oldest_id)) = self.lru.first() else {
                 break;
             };
-            self.remove_entry(oldest_id);
+            self.remove_entry(oldest_id, true);
         }
     }
 
-    /// Drop every entry (a model swap, say).
+    /// Drop every entry (a model swap or adapter reload, say).
     pub fn clear(&mut self) {
         self.entries.clear();
         self.radix = RadixNode::default();
         self.lru.clear();
         self.current_bytes = 0;
+        if let Some(disk) = &mut self.disk {
+            disk.clear();
+        }
     }
 
     /// Change the limits, evicting down to them.
@@ -1016,8 +1039,332 @@ mod tests {
         // Evicting down to 0 leaves the radix tree completely empty.
         pc.set_limits(0, 0);
         assert!(pc.is_empty());
-        assert_eq!(pc.radix.edges.len(), 0);
-        assert_eq!(pc.radix.stateless_count, 0);
         assert!(pc.lru.is_empty());
+    }
+
+    #[test]
+    fn hybrid_periodic_marks_serve_diverged_prompts() {
+        let cfg = config();
+        let make = |n: usize| {
+            let mut c = KVCache::new(cfg.clone());
+            let k = Array::zeros_f32(&[1, 4, n as i32, 64]);
+            c.update_and_fetch(0, &k, &k).unwrap();
+            c.update_and_fetch(1, &k, &k).unwrap();
+            c
+        };
+        let state_at = |marker: f32| {
+            let mut s = MambaCache::new(2);
+            s.get_mut(0)
+                .unwrap()
+                .set_ssm_state(Array::from_slice(&[marker; 4], &[1, 1, 2, 2]));
+            s
+        };
+
+        let prompt: Vec<u32> = (1..=128).collect();
+        let marks = vec![
+            (32, state_at(32.0)),
+            (64, state_at(64.0)),
+            (96, state_at(96.0)),
+            (128, state_at(128.0)),
+        ];
+
+        let mut pc = PrefixCache::new(8, 0);
+        pc.insert_with_marks(&prompt, &make(128), marks);
+
+        // Prompt diverging after 80 tokens hits mark 64.
+        let mut query: Vec<u32> = (1..=80).collect();
+        query.extend([999, 1000]);
+        let hit = pc
+            .find_longest_prefix(&query, &cfg)
+            .unwrap()
+            .expect("periodic mark hit");
+        assert_eq!(hit.prefix_len, 64);
+        assert_eq!(hit.restored_cache.total_tokens(), 64);
+        let restored = hit.restored_state.expect("mamba state restored");
+        let vals =
+            crate::test_utils::to_f32_vec_eval(restored.get(0).unwrap().get_ssm_state().unwrap());
+        assert_eq!(vals, vec![64.0; 4]);
+    }
+
+    #[test]
+    fn hybrid_tail_mark_serves_retry_or_rephrased_question() {
+        let cfg = config();
+        let make = |n: usize| {
+            let mut c = KVCache::new(cfg.clone());
+            let k = Array::zeros_f32(&[1, 4, n as i32, 64]);
+            c.update_and_fetch(0, &k, &k).unwrap();
+            c.update_and_fetch(1, &k, &k).unwrap();
+            c
+        };
+        let state_at = |marker: f32| {
+            let mut s = MambaCache::new(2);
+            s.get_mut(0)
+                .unwrap()
+                .set_ssm_state(Array::from_slice(&[marker; 4], &[1, 1, 2, 2]));
+            s
+        };
+
+        let prompt: Vec<u32> = (1..=64).collect();
+        let marks = vec![
+            (48, state_at(48.0)), // tail mark (len - 16)
+            (63, state_at(63.0)), // len - 1 retry mark
+            (64, state_at(64.0)),
+        ];
+
+        let mut pc = PrefixCache::new(8, 0);
+        pc.insert_with_marks(&prompt, &make(64), marks);
+
+        // Retry with the exact same 64-token prompt hits len - 1 (63 tokens).
+        let retry = pc
+            .find_longest_prefix(&prompt, &cfg)
+            .unwrap()
+            .expect("retry hit");
+        assert_eq!(retry.prefix_len, 63);
+        let s63 = crate::test_utils::to_f32_vec_eval(
+            retry
+                .restored_state
+                .unwrap()
+                .get(0)
+                .unwrap()
+                .get_ssm_state()
+                .unwrap(),
+        );
+        assert_eq!(s63, vec![63.0; 4]);
+
+        // Re-phrased closing question after token 52 hits the tail mark at 48.
+        let mut rephrased: Vec<u32> = (1..=52).collect();
+        rephrased.extend([700, 701, 702]);
+        let hit = pc
+            .find_longest_prefix(&rephrased, &cfg)
+            .unwrap()
+            .expect("tail mark hit");
+        assert_eq!(hit.prefix_len, 48);
+        let s48 = crate::test_utils::to_f32_vec_eval(
+            hit.restored_state
+                .unwrap()
+                .get(0)
+                .unwrap()
+                .get_ssm_state()
+                .unwrap(),
+        );
+        assert_eq!(s48, vec![48.0; 4]);
+    }
+
+    #[test]
+    fn ssd_disk_tier_spills_promotes_survives_restart_and_evicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config();
+        let make = |fill: f32, seq_len: usize| {
+            let mut c = KVCache::new(cfg.clone());
+            let k = Array::from_slice(&vec![fill; 4 * seq_len * 64], &[1, 4, seq_len as i32, 64]);
+            let v = Array::from_slice(
+                &vec![fill * 2.0; 4 * seq_len * 64],
+                &[1, 4, seq_len as i32, 64],
+            );
+            c.update_and_fetch(0, &k, &v).unwrap();
+            c.update_and_fetch(1, &k, &v).unwrap();
+            c
+        };
+        let state_at = |marker: f32| {
+            let mut s = MambaCache::new(2);
+            s.get_mut(0)
+                .unwrap()
+                .set_ssm_state(Array::from_slice(&[marker; 4], &[1, 1, 2, 2]));
+            s
+        };
+
+        // 1. Spill from RAM (max_entries = 1) to SSD tier, including hybrid marks.
+        {
+            let mut pc = PrefixCache::new(1, 0);
+            pc.enable_disk_tier(dir.path().to_path_buf(), 0).unwrap();
+
+            let p1: Vec<u32> = (10..26).collect(); // 16 tokens
+            pc.insert_with_marks(
+                &p1,
+                &make(3.5, 16),
+                vec![(8, state_at(8.0)), (16, state_at(16.0))],
+            );
+            let p2: Vec<u32> = (100..116).collect(); // 16 tokens, evicts p1 to SSD
+            pc.insert(&p2, &make(7.0, 16));
+
+            assert_eq!(pc.len(), 1);
+            assert_eq!(pc.disk_len(), 1);
+            assert!(pc.disk_bytes() > 0);
+
+            // Lookup diverged prompt from spilled p1 -> restores from SSD mark 8 and promotes.
+            let mut query: Vec<u32> = (10..22).collect();
+            query.extend([999, 998]);
+            let hit = pc
+                .find_longest_prefix(&query, &cfg)
+                .unwrap()
+                .expect("disk tier hit");
+            assert_eq!(hit.prefix_len, 8);
+            assert_eq!(hit.restored_cache.total_tokens(), 8);
+            let s8 = crate::test_utils::to_f32_vec_eval(
+                hit.restored_state
+                    .unwrap()
+                    .get(0)
+                    .unwrap()
+                    .get_ssm_state()
+                    .unwrap(),
+            );
+            assert_eq!(s8, vec![8.0; 4]);
+            let (k0, _v0) = hit.restored_cache.get(0).unwrap();
+            assert_eq!(crate::test_utils::to_f32_vec_eval(&k0)[0], 3.5);
+        }
+
+        // 2. Cold restart against the same directory still sees both spilled entries on disk
+        // (`p1` spilled on `p2` insert, and `p2` spilled when `p1` promoted back to RAM).
+        {
+            let mut pc = PrefixCache::new(4, 0);
+            pc.enable_disk_tier(dir.path().to_path_buf(), 0).unwrap();
+            assert_eq!(pc.disk_len(), 2);
+            let mut full_q: Vec<u32> = (10..26).collect();
+            full_q.push(999);
+            let hit = pc
+                .find_longest_prefix(&full_q, &cfg)
+                .unwrap()
+                .expect("hit after cold restart");
+            assert_eq!(hit.prefix_len, 16);
+        }
+
+        // 3. Enforce small disk byte budget -> oldest disk entry is evicted from SSD.
+        {
+            let one_bytes = {
+                let mut pc_measure = PrefixCache::new(1, 0);
+                let d2 = tempfile::tempdir().unwrap();
+                pc_measure
+                    .enable_disk_tier(d2.path().to_path_buf(), 0)
+                    .unwrap();
+                pc_measure.insert(&(300..316).collect::<Vec<_>>(), &make(1.0, 16));
+                pc_measure.insert(&(400..416).collect::<Vec<_>>(), &make(2.0, 16));
+                pc_measure.disk_bytes()
+            };
+            let eviction_dir = tempfile::tempdir().unwrap();
+            let mut pc = PrefixCache::new(1, 0);
+            pc.enable_disk_tier(eviction_dir.path().to_path_buf(), one_bytes)
+                .unwrap();
+            pc.insert(&(1..=16).collect::<Vec<_>>(), &make(1.0, 16));
+            pc.insert(&(101..=116).collect::<Vec<_>>(), &make(2.0, 16));
+            pc.insert(&(201..=216).collect::<Vec<_>>(), &make(3.0, 16));
+            assert_eq!(pc.disk_len(), 1);
+            assert!(pc.disk_bytes() <= one_bytes);
+        }
+    }
+
+    #[test]
+    fn namespace_and_hybrid_isolation_prevent_cross_model_corruption_and_false_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config();
+        let prompt: Vec<u32> = (1..=12).collect();
+
+        let make = |n: usize| {
+            let mut c = KVCache::new(cfg.clone());
+            let k = Array::zeros_f32(&[1, 4, n as i32, 64]);
+            c.update_and_fetch(0, &k, &k).unwrap();
+            c.update_and_fetch(1, &k, &k).unwrap();
+            c
+        };
+        let state = state_with(2);
+
+        // Save hybrid prompt under namespace A.
+        let mut pc = PrefixCache::new(1, 0).with_model_namespace("model_a|fp8=false");
+        pc.enable_disk_tier(dir.path().to_path_buf(), 0).unwrap();
+        pc.insert_with_state(&prompt, &make(12), Some(&state));
+
+        // Same prompt + pure-attention lookup (`None`) MUST miss and NOT increment hits.
+        let hits_before = pc.hits();
+        let query = (1..=14).collect::<Vec<_>>();
+        assert!(
+            pc.find_longest_prefix_for(&query, &cfg, None)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(pc.hits(), hits_before);
+
+        // Switching namespace to model B isolates RAM and SSD lookup even for identical tokens.
+        pc.set_model_namespace("model_b|fp8=false");
+        assert!(
+            pc.find_longest_prefix_for(&query, &cfg, Some(2))
+                .unwrap()
+                .is_none()
+        );
+        pc.insert(&prompt, &make(12));
+        // Now switching back to model A promotes A's hybrid entry cleanly without colliding on radix.
+        pc.set_model_namespace("model_a|fp8=false");
+        let hit = pc
+            .find_longest_prefix_for(&query, &cfg, Some(2))
+            .unwrap()
+            .expect("model A hybrid entry restored from SSD");
+        assert_eq!(hit.prefix_len, 12);
+        assert!(hit.restored_state.is_some());
+    }
+
+    #[test]
+    fn corrupt_disk_entry_is_evicted_and_preserves_marks_across_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config();
+        let make = |n: usize| {
+            let mut c = KVCache::new(cfg.clone());
+            let k = Array::zeros_f32(&[1, 4, n as i32, 64]);
+            c.update_and_fetch(0, &k, &k).unwrap();
+            c.update_and_fetch(1, &k, &k).unwrap();
+            c
+        };
+        let state_at = |marker: f32| {
+            let mut s = MambaCache::new(2);
+            s.get_mut(0)
+                .unwrap()
+                .set_ssm_state(Array::from_slice(&[marker; 4], &[1, 1, 2, 2]));
+            s
+        };
+
+        // Create leftover temp/orphan artifacts to verify cleanup on open.
+        std::fs::write(dir.path().join("stale.tmp.safetensors"), b"junk").unwrap();
+        std::fs::write(dir.path().join("stale.partial"), b"junk").unwrap();
+        std::fs::write(dir.path().join("orphan.safetensors"), b"junk").unwrap();
+        std::fs::write(dir.path().join("bad.json"), b"{not json").unwrap();
+
+        let mut pc = PrefixCache::new(1, 0);
+        pc.enable_disk_tier(dir.path().to_path_buf(), 0).unwrap();
+        assert!(!dir.path().join("stale.tmp.safetensors").exists());
+        assert!(!dir.path().join("stale.partial").exists());
+        assert!(!dir.path().join("orphan.safetensors").exists());
+        assert!(!dir.path().join("bad.json").exists());
+
+        // Hybrid mark preservation on retry (insert with partial mark list doesn't lose older marks).
+        let prompt: Vec<u32> = (1..=32).collect();
+        pc.insert_with_marks(
+            &prompt,
+            &make(32),
+            vec![
+                (16, state_at(16.0)),
+                (31, state_at(31.0)),
+                (32, state_at(32.0)),
+            ],
+        );
+        // Simulate retry re-inserting only the new boundary mark (32): marks 16 & 31 survive!
+        pc.insert_with_marks(&prompt, &make(32), vec![(32, state_at(32.0))]);
+        let hit = pc
+            .find_longest_prefix_for(&prompt, &cfg, Some(2))
+            .unwrap()
+            .expect("retry hit");
+        assert_eq!(hit.prefix_len, 31);
+        assert_eq!(hit.preserved_marks.len(), 2);
+
+        // Corrupt the safetensors shard of an evicted entry -> lookup evicts it instead of failing.
+        pc.insert(&(100..116).collect::<Vec<_>>(), &make(16)); // evicts prompt to SSD
+        for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
+            if entry.path().extension().and_then(|s| s.to_str()) == Some("safetensors") {
+                std::fs::write(entry.path(), b"corrupt safetensors payload").unwrap();
+            }
+        }
+        assert_eq!(pc.disk_len(), 1);
+        assert!(
+            pc.find_longest_prefix_for(&prompt, &cfg, Some(2))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(pc.disk_len(), 0);
     }
 }

@@ -221,6 +221,53 @@ impl AffineLayer {
         self.offset = 0;
     }
 
+    /// Export active `0..offset` packed K/V tuples alongside `(offset, dtype_raw)`.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn export_active(&self) -> Option<([(String, Array); 6], usize, i32)> {
+        if self.offset == 0 {
+            return None;
+        }
+        let (kp, ks, kb) = self.keys.rows(0, self.offset);
+        let (vp, vs, vb) = self.values.rows(0, self.offset);
+        Some((
+            [
+                ("k.packed".to_string(), kp),
+                ("k.scales".to_string(), ks),
+                ("k.biases".to_string(), kb),
+                ("v.packed".to_string(), vp),
+                ("v.scales".to_string(), vs),
+                ("v.biases".to_string(), vb),
+            ],
+            self.offset,
+            self.dtype,
+        ))
+    }
+
+    /// Reconstruct an affine layer from imported packed K/V tuples and metadata.
+    pub(super) fn from_exported(
+        key_bits: u8,
+        value_bits: u8,
+        group_size: usize,
+        offset: usize,
+        dtype: i32,
+        k_tuple: Option<QuantizedTuple>,
+        v_tuple: Option<QuantizedTuple>,
+    ) -> Self {
+        Self {
+            group_size,
+            keys: Side {
+                bits: key_bits,
+                tuple: k_tuple,
+            },
+            values: Side {
+                bits: value_bits,
+                tuple: v_tuple,
+            },
+            offset,
+            dtype,
+        }
+    }
+
     /// Drop the newest `n` tokens; their slots are overwritten by the next
     /// call. Returns how many were dropped.
     pub(super) fn rollback(&mut self, n: usize) -> usize {

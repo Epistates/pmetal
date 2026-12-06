@@ -1,8 +1,11 @@
 //! The KV cache every model's layers share.
 
-use pmetal_runtime::compat::{Array, Exception};
+use std::collections::HashMap;
 
+use pmetal_runtime::compat::{Array, Exception};
+use pmetal_runtime::native_common::kv_cache::QuantizedTuple;
 use pmetal_runtime::nn::FusedAttentionConfig;
+use serde::{Deserialize, Serialize};
 
 use super::affine::AffineLayer;
 use super::dense::{DenseLayer, Window};
@@ -272,6 +275,37 @@ impl KVCache {
         trimmed
     }
 
+    /// Compact a tree-verify suffix `[past_length..past_length+tree_length]` in every
+    /// populated layer down to the accepted branch positions `accepted_indices`, placed
+    /// contiguously at `past_length..past_length+accepted_indices.len()`.
+    ///
+    /// Supported only on non-windowed dense KV caches (`CacheMode::Standard`).
+    pub fn compact_tree_suffix(
+        &mut self,
+        past_length: usize,
+        tree_length: usize,
+        accepted_indices: &[usize],
+    ) -> Result<(), Exception> {
+        if self.quantized_layers.is_some()
+            || self.turboquant_layers.is_some()
+            || self.window.is_some()
+        {
+            return Err(Exception::custom(
+                "KVCache::compact_tree_suffix requires CacheMode::Standard",
+            ));
+        }
+        if tree_length == 0 {
+            return Ok(());
+        }
+        for layer in &mut self.layer_caches {
+            if !layer.is_empty() {
+                layer.compact_tree_suffix(past_length, tree_length, accepted_indices)?;
+            }
+        }
+        self.total_tokens = past_length + accepted_indices.len();
+        Ok(())
+    }
+
     /// Update the cache with new keys and values for a layer.
     ///
     /// Keys/values are expected in **attention format** `[B, heads, seq, head_dim]`
@@ -529,6 +563,288 @@ impl KVCache {
             ))
         })
     }
+
+    /// Export active K/V tensors and per-layer metadata for disk tiering.
+    ///
+    /// Returns `None` for TurboQuant caches whose internal quantizer tables
+    /// are not serialized cleanly as flat safetensors.
+    pub fn export_tensors(&self) -> Option<ExportedKVCache> {
+        if self.turboquant_layers.is_some() {
+            return None;
+        }
+        let mut tensors = Vec::new();
+        let mut layers = Vec::with_capacity(self.config.num_layers);
+        if let Some(q_layers) = &self.quantized_layers {
+            for (idx, layer) in q_layers.iter().enumerate() {
+                if let Some((pairs, offset, dtype_raw)) = layer.export_active() {
+                    for (suffix, arr) in pairs {
+                        tensors.push((format!("kv.l{idx}.{suffix}"), arr));
+                    }
+                    layers.push(ExportedLayerMeta::Affine { offset, dtype_raw });
+                } else {
+                    layers.push(ExportedLayerMeta::Empty);
+                }
+            }
+        } else {
+            for (idx, layer) in self.layer_caches.iter().enumerate() {
+                if let Some((k, v, filled, seen, evicted)) = layer.export_active() {
+                    tensors.push((format!("kv.l{idx}.k"), k));
+                    tensors.push((format!("kv.l{idx}.v"), v));
+                    layers.push(ExportedLayerMeta::Dense {
+                        filled,
+                        seen,
+                        evicted,
+                    });
+                } else {
+                    layers.push(ExportedLayerMeta::Empty);
+                }
+            }
+        }
+        Some(ExportedKVCache {
+            tensors,
+            total_tokens: self.total_tokens,
+            token_count_layer: self.token_count_layer,
+            layers,
+        })
+    }
+
+    /// Materialize all lazy MLX arrays held across layers so prefix-cache
+    /// snapshots do not pin full prefill computation graphs in memory.
+    pub fn eval(&self) {
+        if let Some(ref q_layers) = self.quantized_layers {
+            for layer in q_layers {
+                if let Some((pairs, _, _)) = layer.export_active() {
+                    for (_, arr) in pairs {
+                        arr.eval();
+                    }
+                }
+            }
+        } else if let Some(ref tq_layers) = self.turboquant_layers {
+            for layer in tq_layers {
+                if let Some((k, v)) = layer.current() {
+                    k.eval();
+                    v.eval();
+                }
+            }
+        } else {
+            for layer in &self.layer_caches {
+                if let Some((k, v, _, _, _)) = layer.export_active() {
+                    k.eval();
+                    v.eval();
+                }
+            }
+        }
+    }
+
+    /// Reconstruct a [`KVCache`] from tensors and metadata produced by
+    /// [`Self::export_tensors`].
+    pub fn import_tensors(
+        config: KVCacheConfig,
+        total_tokens: usize,
+        token_count_layer: Option<usize>,
+        layer_metas: &[ExportedLayerMeta],
+        tensors: &HashMap<String, Array>,
+    ) -> Result<Self, Exception> {
+        if layer_metas.len() != config.num_layers {
+            return Err(Exception::custom(format!(
+                "KV cache import: expected {} layers, got {}",
+                config.num_layers,
+                layer_metas.len()
+            )));
+        }
+        if matches!(config.mode, CacheMode::TurboQuant { .. }) {
+            return Err(Exception::custom(
+                "KV cache import does not support TurboQuant caches",
+            ));
+        }
+        if let Some(layer_idx) = token_count_layer
+            && layer_idx >= config.num_layers
+        {
+            return Err(Exception::custom(format!(
+                "KV cache import: token_count_layer {layer_idx} out of range (num_layers={})",
+                config.num_layers
+            )));
+        }
+        if total_tokens > 0
+            && layer_metas
+                .iter()
+                .all(|m| matches!(m, ExportedLayerMeta::Empty))
+        {
+            return Err(Exception::custom(
+                "KV cache import: non-zero total_tokens with all empty layers",
+            ));
+        }
+        let mut cache = Self::new(config.clone());
+        cache.total_tokens = total_tokens;
+        cache.token_count_layer = token_count_layer;
+
+        if let Some(q_layers) = cache.quantized_layers.as_mut() {
+            let (key_bits, value_bits, group_size) = match config.mode {
+                CacheMode::Quantized { bits, group_size } => (bits, bits, group_size),
+                CacheMode::AsymmetricQuantized {
+                    key_bits,
+                    value_bits,
+                    group_size,
+                } => (key_bits, value_bits, group_size),
+                _ => unreachable!("quantized_layers only built for Affine modes"),
+            };
+            for (idx, meta) in layer_metas.iter().enumerate() {
+                match *meta {
+                    ExportedLayerMeta::Empty => {}
+                    ExportedLayerMeta::Affine { offset, dtype_raw } => {
+                        if offset > config.max_seq_len {
+                            return Err(Exception::custom(format!(
+                                "KV cache import: affine offset {offset} exceeds max_seq_len {}",
+                                config.max_seq_len
+                            )));
+                        }
+                        let req = |suffix: &str| -> Result<Array, Exception> {
+                            tensors
+                                .get(&format!("kv.l{idx}.{suffix}"))
+                                .cloned()
+                                .ok_or_else(|| {
+                                    Exception::custom(format!(
+                                        "KV cache import: missing tensor kv.l{idx}.{suffix}"
+                                    ))
+                                })
+                        };
+                        let k_tuple = QuantizedTuple {
+                            packed: req("k.packed")?,
+                            scales: req("k.scales")?,
+                            biases: req("k.biases")?,
+                        };
+                        let v_tuple = QuantizedTuple {
+                            packed: req("v.packed")?,
+                            scales: req("v.scales")?,
+                            biases: req("v.biases")?,
+                        };
+                        for (name, arr) in [
+                            ("k.packed", &k_tuple.packed),
+                            ("k.scales", &k_tuple.scales),
+                            ("k.biases", &k_tuple.biases),
+                            ("v.packed", &v_tuple.packed),
+                            ("v.scales", &v_tuple.scales),
+                            ("v.biases", &v_tuple.biases),
+                        ] {
+                            if arr.ndim() != 4
+                                || arr.dim(0) <= 0
+                                || arr.dim(1) != config.num_kv_heads as i32
+                                || (arr.dim(2) as usize) < offset
+                            {
+                                return Err(Exception::custom(format!(
+                                    "KV cache import: invalid shape {:?} for kv.l{idx}.{name} (offset={offset}, heads={})",
+                                    arr.shape(),
+                                    config.num_kv_heads
+                                )));
+                            }
+                        }
+                        q_layers[idx] = AffineLayer::from_exported(
+                            key_bits,
+                            value_bits,
+                            group_size,
+                            offset,
+                            dtype_raw,
+                            Some(k_tuple),
+                            Some(v_tuple),
+                        );
+                    }
+                    ExportedLayerMeta::Dense { .. } => {
+                        return Err(Exception::custom(
+                            "KV cache import: dense layer metadata for quantized cache",
+                        ));
+                    }
+                }
+            }
+        } else {
+            for (idx, meta) in layer_metas.iter().enumerate() {
+                match *meta {
+                    ExportedLayerMeta::Empty => {}
+                    ExportedLayerMeta::Dense {
+                        filled,
+                        seen,
+                        evicted,
+                    } => {
+                        let req = |suffix: &str| -> Result<Array, Exception> {
+                            tensors
+                                .get(&format!("kv.l{idx}.{suffix}"))
+                                .cloned()
+                                .ok_or_else(|| {
+                                    Exception::custom(format!(
+                                        "KV cache import: missing tensor kv.l{idx}.{suffix}"
+                                    ))
+                                })
+                        };
+                        let k = req("k")?;
+                        let v = req("v")?;
+                        if k.ndim() != 4
+                            || v.ndim() != 4
+                            || k.dim(0) <= 0
+                            || k.dim(0) != v.dim(0)
+                            || k.dim(1) != config.num_kv_heads as i32
+                            || v.dim(1) != config.num_kv_heads as i32
+                            || k.dim(2) != v.dim(2)
+                            || k.dim(3) != config.head_dim as i32
+                            || v.dim(3) != config.value_head_dim as i32
+                            || filled > k.dim(2) as usize
+                            || filled > seen
+                            || evicted > seen
+                        {
+                            return Err(Exception::custom(format!(
+                                "KV cache import: invalid dense tensor shape/bounds k={:?} v={:?} (filled={filled}, seen={seen}, evicted={evicted})",
+                                k.shape(),
+                                v.shape()
+                            )));
+                        }
+                        cache.layer_caches[idx] =
+                            DenseLayer::from_exported(k, v, filled, seen, evicted);
+                    }
+                    ExportedLayerMeta::Affine { .. } => {
+                        return Err(Exception::custom(
+                            "KV cache import: quantized layer metadata for dense cache",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(cache)
+    }
+}
+
+/// Per-layer metadata recorded alongside exported safetensors shards.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExportedLayerMeta {
+    /// Layer had not received any tokens.
+    Empty,
+    /// Dense / sliding / rotating active key-value slices.
+    Dense {
+        /// Number of slots filled (`0..filled` active in the tensor slice).
+        filled: usize,
+        /// Total tokens processed by this layer.
+        seen: usize,
+        /// Tokens evicted between sinks and tail.
+        evicted: usize,
+    },
+    /// Affine quantized key-value layer.
+    Affine {
+        /// Number of quantized tokens stored.
+        offset: usize,
+        /// Raw MLX dtype discriminant of the stored activations.
+        dtype_raw: i32,
+    },
+}
+
+/// Exported active tensors and bookkeeping for persisting a [`KVCache`].
+#[derive(Debug)]
+pub struct ExportedKVCache {
+    /// Named active arrays to store in a `.safetensors` file.
+    pub tensors: Vec<(String, Array)>,
+    /// Total tokens processed by the cache.
+    pub total_tokens: usize,
+    /// First layer that recorded token counts.
+    pub token_count_layer: Option<usize>,
+    /// Per-layer reconstruction metadata.
+    pub layers: Vec<ExportedLayerMeta>,
 }
 
 /// Batch of KV caches for parallel generation.

@@ -445,6 +445,45 @@ fn test_kv_cache_rotating_window_preserves_keep_tokens() {
 }
 
 #[test]
+fn test_kv_cache_compact_tree_suffix_packs_noncontiguous_branch() {
+    let config = KVCacheConfig::new(2, 32, 1, 1);
+    let mut cache = KVCache::new(config);
+    let seq_tensor = |start: f32, len: usize| {
+        let data: Vec<f32> = (0..len).map(|i| start + i as f32).collect();
+        Array::from_slice(&data, &[1, 1, len as i32, 1])
+    };
+
+    // Prefill 4 prompt tokens [0, 1, 2, 3].
+    let prompt = seq_tensor(0.0, 4);
+    cache.update_and_fetch(0, &prompt, &prompt).unwrap();
+    cache.update_and_fetch(1, &prompt, &prompt).unwrap();
+
+    // Append 6 tree nodes [10, 11, 12, 13, 14, 15].
+    let tree = seq_tensor(10.0, 6);
+    cache.update_and_fetch(0, &tree, &tree).unwrap();
+    cache.update_and_fetch(1, &tree, &tree).unwrap();
+
+    // Accept non-contiguous branch [0, 3, 5] -> [10, 13, 15].
+    cache.compact_tree_suffix(4, 6, &[0, 3, 5]).unwrap();
+    assert_eq!(cache.total_tokens(), 7);
+    assert_eq!(cache.seq_len(), 7);
+    assert_eq!(cache.rope_offset_for(0), 7);
+    assert_eq!(cache.rope_offset_for(1), 7);
+
+    for layer in 0..2 {
+        let (k, v) = cache.get(layer).unwrap();
+        assert_eq!(
+            to_f32_vec_eval(&k),
+            vec![0.0, 1.0, 2.0, 3.0, 10.0, 13.0, 15.0]
+        );
+        assert_eq!(
+            to_f32_vec_eval(&v),
+            vec![0.0, 1.0, 2.0, 3.0, 10.0, 13.0, 15.0]
+        );
+    }
+}
+
+#[test]
 fn test_kv_cache_memory_estimation() {
     let config = KVCacheConfig::new(32, 2048, 8, 128).with_dtype(Dtype::Float16);
     let cache = KVCache::new(config);

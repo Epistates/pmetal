@@ -14,6 +14,7 @@
 
 pub mod kv_cache;
 pub mod prefix_cache;
+pub mod prefix_disk;
 pub mod speculative;
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -21,6 +22,7 @@ pub mod test_utils;
 
 pub use kv_cache::*;
 pub use prefix_cache::*;
+pub use prefix_disk::*;
 pub use speculative::*;
 
 /// Compiles the code blocks in `README.md` as doctests, so the crate's front
