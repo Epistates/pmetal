@@ -165,10 +165,12 @@ pub use auto::{AutoDiscoveryBackend, AutoDiscoveryConfig};
 pub use compression::{CompressionStrategy, GradientCompressor, QuantizationType};
 pub use config::DistributedConfig;
 pub use disaggregated::{
-    DisaggregatedDecodeClient, DisaggregatedKvStream, DisaggregatedPrefillServer, KvDtype,
-    KvLayerChunk, KvLayout, KvStreamDone, KvStreamError, KvStreamHeader, KvStreamMessage,
-    KvStreamWriter, KvWireCodec, MAX_KV_FRAME_BYTES, PrefillJobRequest, RecurrentStateChunk,
-    StateTensorBlob, dequantize_symmetric_i8, quantize_symmetric_i8,
+    DEFAULT_WARMUP_TAIL_TOKENS, DisaggregatedDecodeClient, DisaggregatedKvStream,
+    DisaggregatedPrefillServer, KvDtype, KvLayerChunk, KvLayout, KvStreamDone, KvStreamError,
+    KvStreamHeader, KvStreamMessage, KvStreamWriter, KvWireCodec, MAX_KV_FRAME_BYTES,
+    PrefillJobRequest, RecurrentStateChunk, SparseWarmupChunk, SparseWarmupConfig, StateTensorBlob,
+    TailWarmupSelector, UnpackedWarmupBlocks, dequantize_symmetric_i8, pack_sparse_warmup_blocks,
+    quantize_symmetric_i8, unpack_sparse_warmup_blocks,
 };
 pub use election::{
     DEFAULT_STALL_THRESHOLD, ElectionBallot, ElectionOutcome, HEARTBEAT_INTERVAL,

@@ -178,6 +178,7 @@ async fn disaggregated_prefill_server_streams_real_model_kv_caches() {
                 token_ids: vec![1, 2, 3, 4],
                 start_pos: 0,
                 preferred_codec: codec,
+                sparse_warmup: None,
             },
         )
         .await
@@ -208,7 +209,7 @@ async fn disaggregated_prefill_server_streams_real_model_kv_caches() {
                     saw_done = true;
                     break;
                 }
-                KvStreamMessage::RecurrentState(_) => {}
+                KvStreamMessage::RecurrentState(_) | KvStreamMessage::SparseWarmup(_) => {}
                 KvStreamMessage::Error(e) => panic!("unexpected error: {e:?}"),
             }
         }

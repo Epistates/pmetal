@@ -21,6 +21,7 @@
 
 use crate::error::{DistributedError, DistributedResult};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -30,6 +31,10 @@ use tokio::net::{TcpListener, TcpStream};
 /// Hard ceiling on a single disaggregated wire frame (256 MiB) to guard
 /// against malformed length prefixes exhausting host memory.
 pub const MAX_KV_FRAME_BYTES: usize = 256 * 1024 * 1024;
+
+/// Default trailing prompt-token window used for sparse KV decode cache warm-up
+/// (MFlashKV §6.3: last `min(L_ext, 512)` prompt tokens).
+pub const DEFAULT_WARMUP_TAIL_TOKENS: u32 = 512;
 
 /// Element dtype of KV / recurrent state tensors on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +78,40 @@ pub enum KvLayout {
     /// Multi-Head Latent Attention (DeepSeek V3 / Kimi K2): `keys` carries the
     /// compressed `c_KV` + `k_R` latent and `values` is empty.
     MlaLatent,
+    /// Sparse-attention tail warm-up payload carrying only the union of Top-k
+    /// blocks selected by the trailing prompt tokens plus optional compressed
+    /// index keys (MFlashKV §6.3).
+    SparseBlockWarmup {
+        /// Tokens per block.
+        block_size: u32,
+    },
+}
+
+/// Configuration for best-effort prefill tail Top-k warm-up on sparse-attention
+/// models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparseWarmupConfig {
+    /// Trailing computed prompt tokens whose selected blocks seed the decode
+    /// cache (capped at `min(prompt_len, tail_tokens)`).
+    pub tail_tokens: u32,
+    /// Maximum number of blocks sent per layer to warm the decode cache.
+    pub max_blocks_per_layer: u32,
+    /// Number of tokens in each sparse KV block.
+    pub block_size: u32,
+    /// Whether to attach the layer's compressed indexer keys alongside the
+    /// warm-up KV blocks.
+    pub include_indexer_keys: bool,
+}
+
+impl Default for SparseWarmupConfig {
+    fn default() -> Self {
+        Self {
+            tail_tokens: DEFAULT_WARMUP_TAIL_TOKENS,
+            max_blocks_per_layer: 2048,
+            block_size: 16,
+            include_indexer_keys: true,
+        }
+    }
 }
 
 /// Request sent by a decode worker to a prefill worker to compute and stream
@@ -84,6 +123,10 @@ pub struct PrefillJobRequest {
     pub token_ids: Vec<u32>,
     pub start_pos: u32,
     pub preferred_codec: KvWireCodec,
+    /// When `Some`, requests sparse tail Top-k warm-up instead of streaming
+    /// full dense KV history.
+    #[serde(default)]
+    pub sparse_warmup: Option<SparseWarmupConfig>,
 }
 
 /// Stream header sent once by the prefill worker before any layer chunks.
@@ -131,6 +174,24 @@ pub struct RecurrentStateChunk {
     pub tensors: Vec<StateTensorBlob>,
 }
 
+/// One layer's sparse-attention tail warm-up payload (`block_ids.len()` blocks
+/// of shape `[n_kv_heads, block_size, head_dim]`), optionally accompanied by
+/// the layer's compressed indexer keys.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SparseWarmupChunk {
+    pub layer_idx: u32,
+    pub block_size: u32,
+    pub total_tokens: u32,
+    pub n_kv_heads: u32,
+    pub head_dim: u32,
+    pub block_ids: Vec<u32>,
+    pub keys: Vec<u8>,
+    pub values: Vec<u8>,
+    pub k_scales: Vec<f32>,
+    pub v_scales: Vec<f32>,
+    pub compressed_index_keys: Option<StateTensorBlob>,
+}
+
 /// Terminal success marker for a disaggregated KV stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KvStreamDone {
@@ -150,8 +211,290 @@ pub struct KvStreamError {
 pub enum KvStreamMessage {
     KvLayer(KvLayerChunk),
     RecurrentState(RecurrentStateChunk),
+    SparseWarmup(SparseWarmupChunk),
     Done(KvStreamDone),
     Error(KvStreamError),
+}
+
+/// Best-effort prefill tail Top-k block tracker (MFlashKV §6.3).
+///
+/// Tracks, for each `(layer_idx, block_id)`, the highest token position within
+/// the trailing `min(prompt_len, tail_tokens)` computed tokens that selected it
+/// (`atomicMax` semantics), allowing the prefill worker to warm the decode node's
+/// bounded cache with the most recently salient blocks.
+#[derive(Debug, Clone)]
+pub struct TailWarmupSelector {
+    window_start: u32,
+    last_selected: HashMap<u32, HashMap<u32, u32>>,
+}
+
+impl TailWarmupSelector {
+    /// Create a selector covering the trailing `min(prompt_len, tail_tokens)`
+    /// tokens of `[prompt_start, prompt_start + prompt_len)`.
+    pub fn new(prompt_start: u32, prompt_len: u32, tail_tokens: u32) -> Self {
+        let active = prompt_len.min(tail_tokens);
+        let window_end = prompt_start.saturating_add(prompt_len);
+        let window_start = window_end.saturating_sub(active);
+        Self {
+            window_start,
+            last_selected: HashMap::new(),
+        }
+    }
+
+    /// Inclusive lower bound of the active tail token window.
+    pub fn window_start(&self) -> u32 {
+        self.window_start
+    }
+
+    /// Record the block IDs selected by token `token_pos` at `layer_idx`.
+    /// Selections outside the trailing tail window are ignored.
+    pub fn record_selection(&mut self, layer_idx: u32, token_pos: u32, selected_blocks: &[u32]) {
+        if token_pos < self.window_start {
+            return;
+        }
+        let layer_map = self.last_selected.entry(layer_idx).or_default();
+        for &blk in selected_blocks {
+            layer_map
+                .entry(blk)
+                .and_modify(|prev| *prev = (*prev).max(token_pos))
+                .or_insert(token_pos);
+        }
+    }
+
+    /// Return up to `max_blocks` unique block IDs for `layer_idx`, keeping
+    /// `pinned_blocks` first and filling remaining capacity by descending
+    /// last-selected token position (tie-broken by descending block ID).
+    /// The returned list is sorted ascending by block ID for deterministic packing.
+    pub fn select_blocks(
+        &self,
+        layer_idx: u32,
+        max_blocks: usize,
+        pinned_blocks: &[u32],
+    ) -> Vec<u32> {
+        if max_blocks == 0 {
+            return Vec::new();
+        }
+        let mut chosen = Vec::with_capacity(max_blocks);
+        let mut seen = HashSet::new();
+        for &blk in pinned_blocks {
+            if chosen.len() >= max_blocks {
+                break;
+            }
+            if seen.insert(blk) {
+                chosen.push(blk);
+            }
+        }
+        if chosen.len() < max_blocks
+            && let Some(layer_map) = self.last_selected.get(&layer_idx)
+        {
+            let mut candidates: Vec<(u32, u32)> = layer_map
+                .iter()
+                .filter(|(blk, _)| !seen.contains(blk))
+                .map(|(&blk, &pos)| (pos, blk))
+                .collect();
+            candidates.sort_unstable_by(|a, b| b.cmp(a));
+            for (_pos, blk) in candidates {
+                if chosen.len() >= max_blocks {
+                    break;
+                }
+                if seen.insert(blk) {
+                    chosen.push(blk);
+                }
+            }
+        }
+        chosen.sort_unstable();
+        chosen
+    }
+}
+
+/// Pack selected sparse KV blocks from `[n_kv_heads, total_tokens, head_dim]`
+/// `f32` buffers into a [`SparseWarmupChunk`] using `codec`.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_sparse_warmup_blocks(
+    layer_idx: u32,
+    block_size: u32,
+    total_tokens: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    selected_block_ids: &[u32],
+    full_k: &[f32],
+    full_v: &[f32],
+    codec: KvWireCodec,
+    compressed_index_keys: Option<StateTensorBlob>,
+) -> DistributedResult<SparseWarmupChunk> {
+    if block_size == 0 || n_kv_heads == 0 || head_dim == 0 {
+        return Err(DistributedError::Protocol(
+            "sparse warmup dimensions must be non-zero".into(),
+        ));
+    }
+    let hkv = n_kv_heads as usize;
+    let total = total_tokens as usize;
+    let d = head_dim as usize;
+    let bs = block_size as usize;
+    let expected = hkv
+        .checked_mul(total)
+        .and_then(|x| x.checked_mul(d))
+        .ok_or_else(|| DistributedError::Protocol("sparse warmup tensor size overflow".into()))?;
+    if full_k.len() != expected || full_v.len() != expected {
+        return Err(DistributedError::Protocol(format!(
+            "sparse warmup K/V buffer lengths ({}, {}) do not match {hkv}x{total}x{d} ({expected})",
+            full_k.len(),
+            full_v.len()
+        )));
+    }
+    let num_blocks = total.div_ceil(bs);
+    let block_elems = hkv
+        .checked_mul(bs)
+        .and_then(|x| x.checked_mul(d))
+        .ok_or_else(|| DistributedError::Protocol("sparse warmup block size overflow".into()))?;
+    let packed_elems = selected_block_ids
+        .len()
+        .checked_mul(block_elems)
+        .ok_or_else(|| DistributedError::Protocol("sparse warmup packed size overflow".into()))?;
+    let mut k_packed = Vec::with_capacity(packed_elems);
+    let mut v_packed = Vec::with_capacity(packed_elems);
+
+    for &blk_id in selected_block_ids {
+        let b = blk_id as usize;
+        if b >= num_blocks {
+            return Err(DistributedError::Protocol(format!(
+                "sparse warmup block_id {blk_id} out of range for {num_blocks} blocks"
+            )));
+        }
+        let t_start = b * bs;
+        let t_end = (t_start + bs).min(total);
+        let valid_t = t_end - t_start;
+        for h in 0..hkv {
+            let head_base = h * total * d;
+            let src_start = head_base + t_start * d;
+            let src_end = head_base + t_end * d;
+            k_packed.extend_from_slice(&full_k[src_start..src_end]);
+            v_packed.extend_from_slice(&full_v[src_start..src_end]);
+            if valid_t < bs {
+                let pad = (bs - valid_t) * d;
+                k_packed.resize(k_packed.len() + pad, 0.0);
+                v_packed.resize(v_packed.len() + pad, 0.0);
+            }
+        }
+    }
+
+    let (keys, values, k_scales, v_scales) = match codec {
+        KvWireCodec::Raw => (
+            k_packed.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            v_packed.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        KvWireCodec::SymmetricInt8 { group_size } => {
+            let gs = (group_size as usize).max(1);
+            let (kq, ks) = quantize_symmetric_i8(&k_packed, gs);
+            let (vq, vs) = quantize_symmetric_i8(&v_packed, gs);
+            (kq, vq, ks, vs)
+        }
+    };
+
+    Ok(SparseWarmupChunk {
+        layer_idx,
+        block_size,
+        total_tokens,
+        n_kv_heads,
+        head_dim,
+        block_ids: selected_block_ids.to_vec(),
+        keys,
+        values,
+        k_scales,
+        v_scales,
+        compressed_index_keys,
+    })
+}
+
+/// Decoded sparse warm-up blocks `(block_id, k_f32, v_f32)` returned by
+/// [`unpack_sparse_warmup_blocks`].
+pub type UnpackedWarmupBlocks = Vec<(u32, Vec<f32>, Vec<f32>)>;
+
+/// Unpack a [`SparseWarmupChunk`] into per-block `(block_id, k_f32, v_f32)`
+/// buffers ready to install into a decode node's paged/SSD KV cache.
+pub fn unpack_sparse_warmup_blocks(
+    chunk: &SparseWarmupChunk,
+    codec: KvWireCodec,
+) -> DistributedResult<UnpackedWarmupBlocks> {
+    if chunk.block_size == 0 || chunk.n_kv_heads == 0 || chunk.head_dim == 0 {
+        return Err(DistributedError::Protocol(
+            "sparse warmup dimensions must be non-zero".into(),
+        ));
+    }
+    let block_elems = (chunk.n_kv_heads as usize)
+        .checked_mul(chunk.block_size as usize)
+        .and_then(|x| x.checked_mul(chunk.head_dim as usize))
+        .ok_or_else(|| DistributedError::Protocol("sparse warmup block size overflow".into()))?;
+    let total_elems = chunk
+        .block_ids
+        .len()
+        .checked_mul(block_elems)
+        .ok_or_else(|| DistributedError::Protocol("sparse warmup total size overflow".into()))?;
+    let (k_all, v_all) = match codec {
+        KvWireCodec::Raw => {
+            let raw_bytes = total_elems.checked_mul(4).ok_or_else(|| {
+                DistributedError::Protocol("sparse warmup raw byte size overflow".into())
+            })?;
+            if chunk.keys.len() != raw_bytes || chunk.values.len() != raw_bytes {
+                return Err(DistributedError::Protocol(format!(
+                    "sparse warmup raw byte length mismatch: expected {raw_bytes}, got ({}, {})",
+                    chunk.keys.len(),
+                    chunk.values.len()
+                )));
+            }
+            let k = chunk
+                .keys
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect::<Vec<_>>();
+            let v = chunk
+                .values
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect::<Vec<_>>();
+            (k, v)
+        }
+        KvWireCodec::SymmetricInt8 { group_size } => {
+            if chunk.keys.len() != total_elems || chunk.values.len() != total_elems {
+                return Err(DistributedError::Protocol(format!(
+                    "sparse warmup i8 byte length mismatch: expected {total_elems}, got ({}, {})",
+                    chunk.keys.len(),
+                    chunk.values.len()
+                )));
+            }
+            let gs = (group_size as usize).max(1);
+            let expected_scales = total_elems.div_ceil(gs);
+            if chunk.k_scales.len() != expected_scales || chunk.v_scales.len() != expected_scales {
+                return Err(DistributedError::Protocol(format!(
+                    "sparse warmup i8 scale length mismatch: expected {expected_scales}, got ({}, {})",
+                    chunk.k_scales.len(),
+                    chunk.v_scales.len()
+                )));
+            }
+            (
+                dequantize_symmetric_i8(&chunk.keys, &chunk.k_scales, gs),
+                dequantize_symmetric_i8(&chunk.values, &chunk.v_scales, gs),
+            )
+        }
+    };
+
+    let mut out = Vec::with_capacity(chunk.block_ids.len());
+    for (i, &blk_id) in chunk.block_ids.iter().enumerate() {
+        let start = i * block_elems;
+        let end = start + block_elems;
+        out.push((
+            blk_id,
+            k_all[start..end].to_vec(),
+            v_all[start..end].to_vec(),
+        ));
+    }
+    Ok(out)
 }
 
 /// Quantize `src` into symmetric per-group INT8 (`[-127, 127]`) with one `f32`
@@ -298,6 +641,12 @@ impl KvStreamWriter {
         chunk: RecurrentStateChunk,
     ) -> DistributedResult<()> {
         write_framed(&mut self.stream, &KvStreamMessage::RecurrentState(chunk)).await
+    }
+
+    /// Stream one layer's sparse tail warm-up blocks and optional compressed
+    /// indexer keys.
+    pub async fn send_sparse_warmup(&mut self, chunk: SparseWarmupChunk) -> DistributedResult<()> {
+        write_framed(&mut self.stream, &KvStreamMessage::SparseWarmup(chunk)).await
     }
 
     /// Mark the end of prefill streaming.
@@ -636,6 +985,7 @@ mod tests {
             token_ids: vec![1, 2, 3, 4],
             start_pos: 0,
             preferred_codec: KvWireCodec::SymmetricInt8 { group_size: 64 },
+            sparse_warmup: None,
         };
         let mut kv_stream = DisaggregatedDecodeClient::request_prefill(addr, &req)
             .await
@@ -675,5 +1025,207 @@ mod tests {
         );
 
         server_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn tail_warmup_selector_enforces_window_recency_pinning_and_cap() {
+        let mut sel = TailWarmupSelector::new(100, 20, 8); // window [112, 120)
+        assert_eq!(sel.window_start(), 112);
+
+        // Pre-window selection must be ignored.
+        sel.record_selection(0, 111, &[1, 2]);
+        // Window selections with overlapping blocks update max token_pos.
+        sel.record_selection(0, 112, &[3, 4]);
+        sel.record_selection(0, 115, &[5, 6]);
+        sel.record_selection(0, 119, &[3, 7]);
+
+        // Pin block 0 (sink), cap at 4 -> [0, 3, 7, 6] sorted ascending -> [0, 3, 6, 7].
+        // (3 was last selected at 119, 7 at 119, 6 at 115, 5 at 115, 4 at 112).
+        let picked = sel.select_blocks(0, 4, &[0]);
+        assert_eq!(picked, vec![0, 3, 6, 7]);
+    }
+
+    #[tokio::test]
+    async fn disaggregated_sparse_tail_warmup_stream_end_to_end() {
+        let server = DisaggregatedPrefillServer::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+
+        let (n_kv_heads, total_tokens, head_dim, block_size) = (2u32, 64u32, 16u32, 8u32);
+        let elems = (n_kv_heads * total_tokens * head_dim) as usize;
+        let full_k: Vec<f32> = (0..elems)
+            .map(|i| ((i as f32) * 0.031).sin() * 2.5)
+            .collect();
+        let full_v: Vec<f32> = (0..elems)
+            .map(|i| ((i as f32) * 0.047).cos() * 2.0)
+            .collect();
+
+        let fk_srv = full_k.clone();
+        let fv_srv = full_v.clone();
+        let handler = Arc::new(move |req: PrefillJobRequest, mut writer: KvStreamWriter| {
+            let fk = fk_srv.clone();
+            let fv = fv_srv.clone();
+            async move {
+                let cfg = req.sparse_warmup.expect("sparse_warmup config");
+                let mut selector = TailWarmupSelector::new(
+                    req.start_pos,
+                    req.token_ids.len() as u32,
+                    cfg.tail_tokens,
+                );
+                selector.record_selection(0, 60, &[1, 5]);
+                selector.record_selection(0, 63, &[2, 5, 7]);
+                let selected = selector.select_blocks(0, cfg.max_blocks_per_layer as usize, &[0]);
+
+                let idx_blob = cfg.include_indexer_keys.then(|| StateTensorBlob {
+                    name: "indexer_keys_l0".to_owned(),
+                    dtype: KvDtype::Bf16,
+                    shape: vec![1, 8, 16],
+                    data: vec![7u8; 256],
+                });
+                let chunk = pack_sparse_warmup_blocks(
+                    0,
+                    cfg.block_size,
+                    total_tokens,
+                    n_kv_heads,
+                    head_dim,
+                    &selected,
+                    &fk,
+                    &fv,
+                    req.preferred_codec,
+                    idx_blob,
+                )?;
+                writer
+                    .send_header(&KvStreamHeader {
+                        request_id: req.request_id.clone(),
+                        model_id: req.model_id.clone(),
+                        num_layers: 1,
+                        dtype: KvDtype::F32,
+                        codec: req.preferred_codec,
+                        layout: KvLayout::SparseBlockWarmup {
+                            block_size: cfg.block_size,
+                        },
+                        start_pos: req.start_pos,
+                    })
+                    .await?;
+                writer.send_sparse_warmup(chunk).await?;
+                writer
+                    .send_done(KvStreamDone {
+                        total_tokens,
+                        prefill_duration_us: 420,
+                    })
+                    .await?;
+                Ok(())
+            }
+        });
+
+        let server_task = tokio::spawn(async move { server.accept_one(handler).await });
+
+        let codec = KvWireCodec::SymmetricInt8 { group_size: 32 };
+        let req = PrefillJobRequest {
+            request_id: "req-warmup".to_owned(),
+            model_id: "Qwen/Qwen3.8-Flash-Next".to_owned(),
+            token_ids: (0..total_tokens).collect(),
+            start_pos: 0,
+            preferred_codec: codec,
+            sparse_warmup: Some(SparseWarmupConfig {
+                tail_tokens: 8,
+                max_blocks_per_layer: 4,
+                block_size,
+                include_indexer_keys: true,
+            }),
+        };
+        let mut kv_stream = DisaggregatedDecodeClient::request_prefill(addr, &req)
+            .await
+            .unwrap();
+        assert_eq!(
+            kv_stream.header.layout,
+            KvLayout::SparseBlockWarmup { block_size }
+        );
+
+        let chunk = match kv_stream.next_message().await.unwrap().unwrap() {
+            KvStreamMessage::SparseWarmup(c) => c,
+            other => panic!("expected SparseWarmup, got {other:?}"),
+        };
+        assert_eq!(chunk.block_ids, vec![0, 2, 5, 7]);
+        assert!(chunk.compressed_index_keys.is_some());
+        // Selected 4 of 8 blocks under INT8 quantization -> substantially smaller than raw full f32 KV.
+        let full_raw_bytes = elems * 4 * 2;
+        let wire_bytes = chunk.keys.len()
+            + chunk.values.len()
+            + (chunk.k_scales.len() + chunk.v_scales.len()) * 4;
+        assert!(
+            wire_bytes * 4 < full_raw_bytes,
+            "expected >4x wire reduction (got wire={wire_bytes}, full_raw={full_raw_bytes})"
+        );
+
+        let unpacked = unpack_sparse_warmup_blocks(&chunk, codec).unwrap();
+        assert_eq!(unpacked.len(), 4);
+
+        // Verify < 0.5% relative L2 reconstruction error on every selected block.
+        for (blk_id, k_rec, v_rec) in unpacked {
+            let mut err_sq = 0.0_f64;
+            let mut ref_sq = 0.0_f64;
+            let t_start = blk_id as usize * block_size as usize;
+            for h in 0..n_kv_heads as usize {
+                for dt in 0..block_size as usize {
+                    for d in 0..head_dim as usize {
+                        let ref_off =
+                            (h * total_tokens as usize + t_start + dt) * head_dim as usize + d;
+                        let rec_off = (h * block_size as usize + dt) * head_dim as usize + d;
+                        let dk = (full_k[ref_off] - k_rec[rec_off]) as f64;
+                        let dv = (full_v[ref_off] - v_rec[rec_off]) as f64;
+                        err_sq += dk * dk + dv * dv;
+                        ref_sq +=
+                            (full_k[ref_off] as f64).powi(2) + (full_v[ref_off] as f64).powi(2);
+                    }
+                }
+            }
+            let rel_l2 = (err_sq / ref_sq).sqrt();
+            assert!(rel_l2 < 0.005, "block {blk_id} rel_l2={rel_l2}");
+        }
+
+        assert!(matches!(
+            kv_stream.next_message().await.unwrap().unwrap(),
+            KvStreamMessage::Done(_)
+        ));
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn unpack_sparse_warmup_rejects_malformed_dimensions_and_scales() {
+        let base_chunk = SparseWarmupChunk {
+            layer_idx: 0,
+            block_size: 4,
+            total_tokens: 4,
+            n_kv_heads: 1,
+            head_dim: 8,
+            block_ids: vec![0],
+            keys: vec![0u8; 32],
+            values: vec![0u8; 32],
+            k_scales: vec![1.0],
+            v_scales: vec![1.0],
+            compressed_index_keys: None,
+        };
+
+        // Zero dimension rejected.
+        let mut zero_dim = base_chunk.clone();
+        zero_dim.block_size = 0;
+        assert!(unpack_sparse_warmup_blocks(&zero_dim, KvWireCodec::Raw).is_err());
+
+        // Overflowing dimension product rejected cleanly instead of panicking or wrapping.
+        let mut overflow = base_chunk.clone();
+        overflow.block_size = u32::MAX;
+        overflow.n_kv_heads = u32::MAX;
+        overflow.head_dim = u32::MAX;
+        assert!(unpack_sparse_warmup_blocks(&overflow, KvWireCodec::Raw).is_err());
+
+        // Truncated/mismatched INT8 scale vector rejected.
+        let mut bad_scales = base_chunk;
+        bad_scales.k_scales.clear();
+        assert!(
+            unpack_sparse_warmup_blocks(&bad_scales, KvWireCodec::SymmetricInt8 { group_size: 32 })
+                .is_err()
+        );
     }
 }
