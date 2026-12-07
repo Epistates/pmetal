@@ -20,7 +20,7 @@ hf-hub = { workspace = true }
 futures = { workspace = true }
 memmap2 = { workspace = true }
 sha2 = { workspace = true }
-tokio = { workspace = true, features = ["rt", "time"] }
+tokio = { workspace = true, features = ["rt", "time", "net"] }
 tracing = { workspace = true }
 dirs = { workspace = true }
 walkdir = { workspace = true }

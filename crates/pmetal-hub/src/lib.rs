@@ -30,6 +30,7 @@ pub mod tensors;
 pub mod torch;
 mod upload;
 mod verify;
+pub mod web_search;
 
 pub use auth::resolve_token;
 pub use cache::*;
