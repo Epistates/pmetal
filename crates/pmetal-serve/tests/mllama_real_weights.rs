@@ -106,6 +106,7 @@ async fn serve_replies_to_an_image_as_transformers_does() {
                 prompt_logprobs_top_n: None,
                 logit_bias: Vec::new(),
                 constraint: None,
+                thinking_budget: None,
                 adapter: None,
             },
         )

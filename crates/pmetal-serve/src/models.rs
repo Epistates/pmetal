@@ -83,6 +83,9 @@ pub struct ServedModels {
     /// The speech-to-text model (`/v1/audio/transcriptions`).
     #[cfg(feature = "speech")]
     pub transcription: Option<ModelSlot<crate::transcription::TranscriptionEngine>>,
+    /// The image super-resolution model (`/v1/images/upscale`).
+    #[cfg(feature = "image")]
+    pub image_upscale: Option<ModelSlot<crate::image_upscale::ImageUpscaleEngine>>,
 }
 
 impl ServedModels {
@@ -94,6 +97,8 @@ impl ServedModels {
             speech: None,
             #[cfg(feature = "speech")]
             transcription: None,
+            #[cfg(feature = "image")]
+            image_upscale: None,
         }
     }
 }

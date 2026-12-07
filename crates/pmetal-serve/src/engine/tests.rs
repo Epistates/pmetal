@@ -252,6 +252,7 @@ fn test_build_generation_config_merges_request_params() {
         prompt_logprobs_top_n: None,
         logit_bias: Vec::new(),
         constraint: None,
+        thinking_budget: None,
         adapter: None,
     };
 
@@ -476,6 +477,7 @@ fn greedy(max_tokens: usize) -> SamplingParams {
         prompt_logprobs_top_n: None,
         logit_bias: Vec::new(),
         constraint: None,
+        thinking_budget: None,
         adapter: None,
     }
 }

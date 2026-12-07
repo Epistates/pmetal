@@ -16,6 +16,8 @@ mod completions_echo;
 mod continuous_http;
 mod count_tokens;
 mod embeddings;
+#[cfg(feature = "image")]
+mod image_upscale_route;
 mod media_tiny_vlm;
 mod mllama_real_weights;
 mod ollama_http;

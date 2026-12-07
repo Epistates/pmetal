@@ -42,6 +42,8 @@ pub mod engine;
 pub mod error;
 pub mod extract;
 pub(crate) mod generate;
+#[cfg(feature = "image")]
+pub mod image_upscale;
 pub mod media;
 pub mod models;
 pub mod ollama;
@@ -79,7 +81,10 @@ pub use engine::{
     InferenceEngine, PreparedPrompt, RequestMetrics, SpeculationInfo, SpeculativeUsage,
     SpeculatorSpec,
 };
+#[cfg(feature = "image")]
+pub use image_upscale::{ImageUpscaleEngine, ImageUpscaler, KandinskyUpscaler};
 pub use models::{ModelSlot, ServedModels};
+pub use pmetal_hub::web_search;
 pub use routes::ServingMetrics;
 pub use server::ServeConfig;
 #[cfg(feature = "speech")]

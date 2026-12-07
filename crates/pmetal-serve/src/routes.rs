@@ -11,7 +11,9 @@ use crate::request::{
 };
 #[cfg(feature = "speech")]
 use crate::speech::SpeechEngine;
-use crate::structured::{Constraint, ConstraintSpec, ToolSchema, tool_call_grammar};
+use crate::structured::{
+    Constraint, ConstraintSpec, ToolSchema, tool_call_auto_grammar, tool_call_grammar,
+};
 use crate::tools::{ParsedCall, ToolChoice as ToolSelection, ToolFormat, ToolPlan};
 use crate::types::*;
 use axum::extract::State;
@@ -183,6 +185,9 @@ pub struct AppState {
     /// The speech-to-text model, if the server serves one.
     #[cfg(feature = "speech")]
     pub transcription: Option<ModelSlot<crate::transcription::TranscriptionEngine>>,
+    /// The image super-resolution model, if the server serves one.
+    #[cfg(feature = "image")]
+    pub image_upscale: Option<ModelSlot<crate::image_upscale::ImageUpscaleEngine>>,
     /// Registered LoRA adapters advertised alongside the base model.
     pub adapters: crate::adapters::AdapterRegistry,
     /// Serializes adapter register/unregister operations to prevent TOCTOU races
@@ -225,7 +230,7 @@ impl AppState {
         Ok((engine, resolved))
     }
 
-    #[cfg(feature = "speech")]
+    #[cfg(any(feature = "speech", feature = "image"))]
     fn resolve_slot<'a, T>(
         slot: &'a Option<ModelSlot<T>>,
         requested: &str,
@@ -262,6 +267,20 @@ impl AppState {
             &self.transcription,
             requested,
             "This server serves no speech-to-text model.",
+        )
+    }
+
+    /// The image super-resolution model a request names: `404` when the server
+    /// serves none or another, `503` while it loads.
+    #[cfg(feature = "image")]
+    pub fn image_upscale_model(
+        &self,
+        requested: &str,
+    ) -> Result<&Arc<crate::image_upscale::ImageUpscaleEngine>, ServeError> {
+        Self::resolve_slot(
+            &self.image_upscale,
+            requested,
+            "This server serves no image upscale model.",
         )
     }
 
@@ -339,6 +358,10 @@ fn ready_models(state: &AppState) -> Vec<ModelInfo> {
     }
     #[cfg(feature = "speech")]
     if let Some(Ok(engine)) = state.transcription.as_ref().map(ModelSlot::get) {
+        models.push(model_info(engine.model_id(), engine.created_at()));
+    }
+    #[cfg(feature = "image")]
+    if let Some(Ok(engine)) = state.image_upscale.as_ref().map(ModelSlot::get) {
         models.push(model_info(engine.model_id(), engine.created_at()));
     }
     models
@@ -829,6 +852,47 @@ pub(crate) async fn chat_constraint(
             )
         })?;
         ConstraintSpec::Lark(lark)
+    } else if plan.choice == ToolSelection::Auto
+        && engine.supports_constraints()
+        && matches!(response_format, None | Some(ResponseFormat::Text))
+        && let Some((format, _)) = &plan.parse
+    {
+        let schemas: Vec<ToolSchema> = plan
+            .prompt
+            .iter()
+            .flatten()
+            .map(|tool| ToolSchema {
+                name: tool.function.name.clone(),
+                parameters: tool.function.parameters.clone(),
+            })
+            .collect();
+        let Some((trigger_token, lark)) =
+            tool_call_auto_grammar(*format, &schemas, !plan.single_call, &|text| {
+                engine.token_id(text)
+            })
+        else {
+            return Ok(None);
+        };
+        return match engine
+            .compile_constraint(
+                ConstraintSpec::TriggeredLark {
+                    trigger_token,
+                    lark,
+                    repeat: !plan.single_call,
+                },
+                prompt,
+                thinks,
+            )
+            .await
+        {
+            Ok(constraint) => Ok(Some(constraint)),
+            Err(err) => {
+                tracing::warn!(
+                    "auto-mode tool grammar compile failed, falling back to self-healing parser: {err}"
+                );
+                Ok(None)
+            }
+        };
     } else {
         match response_format {
             None | Some(ResponseFormat::Text) => return Ok(None),
@@ -1329,6 +1393,7 @@ pub async fn completions(
         logit_bias: req.logit_bias.as_ref(),
         logprobs_top_n,
         prompt_logprobs_top_n,
+        thinking_budget: None,
     };
     for (ids, text) in &prompts {
         let prepared = generate::prepare_raw(

@@ -39,6 +39,8 @@ pub struct SamplingRequest<'a> {
     /// (`echo` with `logprobs` on completions). Such a request may ask for no
     /// output at all (`max_tokens: 0`) and only score.
     pub prompt_logprobs_top_n: Option<usize>,
+    /// Optional cap on reasoning/thinking tokens (`budget_tokens`).
+    pub thinking_budget: Option<usize>,
 }
 
 /// Stop sequences, resolved: the ones that are a single token end generation
@@ -244,6 +246,7 @@ pub fn sampling_params(
         prompt_logprobs_top_n: req.prompt_logprobs_top_n,
         logit_bias: parse_logit_bias(req.logit_bias)?,
         constraint: None,
+        thinking_budget: req.thinking_budget,
         adapter: None,
     })
 }

@@ -220,6 +220,41 @@ impl ToolSet {
         self.tools.iter().any(|t| t.function.name == name)
     }
 
+    /// Whether no tools are configured.
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty()
+    }
+
+    /// Look up an offered tool definition by exact name.
+    fn get(&self, name: &str) -> Option<&ToolDefinition> {
+        self.tools.iter().find(|t| t.function.name == name)
+    }
+
+    /// Validate a parsed tool call against its tool's JSON Schema (if any).
+    pub fn validate_call(&self, call: &ParsedCall) -> Result<(), String> {
+        let Some(tool) = self.get(&call.name) else {
+            return if self.tools.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("unknown tool `{}`", call.name))
+            };
+        };
+        let Some(schema) = tool.function.parameters.as_ref() else {
+            return Ok(());
+        };
+        let args: Value = serde_json::from_str(&call.arguments)
+            .map_err(|e| format!("invalid JSON arguments for `{}`: {e}", call.name))?;
+        let validator = jsonschema::validator_for(schema)
+            .map_err(|e| format!("invalid tool schema for `{}`: {e}", call.name))?;
+        if let Err(err) = validator.validate(&args) {
+            return Err(format!(
+                "arguments for `{}` failed schema: {err}",
+                call.name
+            ));
+        }
+        Ok(())
+    }
+
     /// The `type` JSON Schema gives parameter `param` of tool `name`.
     fn parameter_type(&self, name: &str, param: &str) -> Option<&str> {
         let tool = self.tools.iter().find(|t| t.function.name == name)?;
@@ -245,6 +280,8 @@ pub struct ToolStream {
     /// writes a newline between calls that is no part of the reply.
     pending_space: String,
     calls: usize,
+    /// Number of parsed calls that required structural/schema repair.
+    healed_calls: usize,
     /// Whether anything but whitespace has been seen outside a call.
     started: bool,
     /// Text of the reply from its start, kept while it could still be one
@@ -261,6 +298,7 @@ impl ToolStream {
             in_call: false,
             pending_space: String::new(),
             calls: 0,
+            healed_calls: 0,
             started: false,
             maybe_bare: format.bare_json(),
         }
@@ -269,6 +307,12 @@ impl ToolStream {
     /// How many calls have been parsed.
     pub fn calls(&self) -> usize {
         self.calls
+    }
+
+    /// How many parsed calls were repaired from malformed output or coerced
+    /// to fit the offered tool schema.
+    pub fn healed_calls(&self) -> usize {
+        self.healed_calls
     }
 
     /// Take in `text`; returns what is now known.
@@ -309,7 +353,7 @@ impl ToolStream {
                         if last {
                             let body = std::mem::take(&mut self.buf);
                             match self.parse_body(&body, true) {
-                                Some(calls) => self.push_calls(calls, events),
+                                Some((calls, repaired)) => self.push_calls(calls, repaired, events),
                                 None => events.push(ToolEvent::Text(body)),
                             }
                         }
@@ -390,7 +434,7 @@ impl ToolStream {
 
     fn finish_call(&mut self, body: &str, events: &mut Vec<ToolEvent>) {
         match self.parse_body(body, false) {
-            Some(calls) => self.push_calls(calls, events),
+            Some((calls, repaired)) => self.push_calls(calls, repaired, events),
             // Not a call after all: the marker and body were the model's text.
             None => {
                 let start = self.format.start().unwrap_or("");
@@ -399,13 +443,22 @@ impl ToolStream {
         }
     }
 
-    fn push_calls(&mut self, calls: Vec<ParsedCall>, events: &mut Vec<ToolEvent>) {
+    fn push_calls(
+        &mut self,
+        calls: Vec<ParsedCall>,
+        repaired_json: bool,
+        events: &mut Vec<ToolEvent>,
+    ) {
         self.started = true;
         // Whitespace between calls, and before the first, is no content.
         self.pending_space.clear();
         for call in calls {
+            let (healed_call, healed_schema) = heal_call(call, &self.tools);
+            if repaired_json || healed_schema {
+                self.healed_calls += 1;
+            }
             self.calls += 1;
-            events.push(ToolEvent::Call(call));
+            events.push(ToolEvent::Call(healed_call));
         }
     }
 
@@ -429,24 +482,24 @@ impl ToolStream {
         events.push(ToolEvent::Text(out));
     }
 
-    fn parse_body(&self, body: &str, bare: bool) -> Option<Vec<ParsedCall>> {
-        let calls = self.parse_format(body, bare)?;
-        (!bare || calls.iter().all(|c| self.tools.offers(&c.name))).then_some(calls)
+    fn parse_body(&self, body: &str, bare: bool) -> Option<(Vec<ParsedCall>, bool)> {
+        let (calls, repaired) = self.parse_format(body, bare)?;
+        (!bare || calls.iter().all(|c| self.tools.offers(&c.name))).then_some((calls, repaired))
     }
 
-    fn parse_format(&self, body: &str, bare: bool) -> Option<Vec<ParsedCall>> {
+    fn parse_format(&self, body: &str, bare: bool) -> Option<(Vec<ParsedCall>, bool)> {
         match self.format {
             ToolFormat::Hermes | ToolFormat::QwenXml => {
                 let body = body.trim();
                 if body.starts_with("<function=") {
-                    parse_qwen_xml(body, &self.tools).map(|c| vec![c])
+                    parse_qwen_xml(body, &self.tools).map(|c| (vec![c], false))
                 } else {
-                    parse_json_calls(body)
+                    parse_json_calls_repaired(body)
                 }
             }
             ToolFormat::Llama3 => parse_llama3(body, bare),
             ToolFormat::Mistral => parse_mistral(body, bare),
-            ToolFormat::Gemma4 => parse_gemma4_call(body).map(|c| vec![c]),
+            ToolFormat::Gemma4 => parse_gemma4_call(body).map(|c| (vec![c], false)),
             ToolFormat::Harmony => parse_harmony(body),
         }
     }
@@ -466,14 +519,194 @@ fn partial_suffix(text: &str, marker: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// Attempt to parse `raw` as JSON, falling back to deterministic LLM output
+/// repair (fences, prose extraction, Python `True`/`False`/`None`, raw
+/// newlines inside strings, truncated quotes/brackets/braces, and JSON5).
+/// Returns `(value, was_repaired)`.
+pub(crate) fn repair_json_value(raw: &str) -> Option<(Value, bool)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        return Some((val, false));
+    }
+
+    let stripped = strip_markdown_fence(trimmed);
+    let candidate = extract_json_span(stripped).unwrap_or(stripped);
+    if let Ok(val) = json5::from_str::<Value>(candidate) {
+        return Some((val, true));
+    }
+
+    let normalized = normalize_llm_json(candidate);
+    if let Ok(val) = serde_json::from_str::<Value>(&normalized) {
+        return Some((val, true));
+    }
+    if let Ok(val) = json5::from_str::<Value>(&normalized) {
+        return Some((val, true));
+    }
+    None
+}
+
+fn strip_markdown_fence(input: &str) -> &str {
+    let trimmed = input.trim();
+    let Some(after_open) = trimmed.strip_prefix("```") else {
+        return trimmed;
+    };
+    let after_lang = after_open
+        .find('\n')
+        .map_or(after_open, |nl| &after_open[nl + 1..]);
+    let without_close = after_lang
+        .trim_end()
+        .strip_suffix("```")
+        .unwrap_or(after_lang);
+    without_close.trim()
+}
+
+fn extract_json_span(input: &str) -> Option<&str> {
+    let start = input.find(['{', '['])?;
+    let slice = &input[start..];
+    let mut stack: Vec<u8> = Vec::new();
+    let mut in_string: Option<u8> = None;
+    let mut escaped = false;
+    for (idx, byte) in slice.bytes().enumerate() {
+        if let Some(quote) = in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == quote {
+                in_string = None;
+            }
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => in_string = Some(byte),
+            b'{' => stack.push(b'}'),
+            b'[' => stack.push(b']'),
+            b'}' | b']' if stack.last() == Some(&byte) => {
+                stack.pop();
+                if stack.is_empty() {
+                    return Some(&slice[..=idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    // Truncated before closing delimiters: normalize_llm_json will close it.
+    Some(slice)
+}
+
+fn normalize_llm_json(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    let mut chars = input.char_indices().peekable();
+    let mut in_string: Option<char> = None;
+    let mut escaped = false;
+    let mut stack: Vec<char> = Vec::new();
+    let mut prev_outside: Option<char> = None;
+
+    while let Some((idx, ch)) = chars.next() {
+        if let Some(quote) = in_string {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                out.push(ch);
+                escaped = true;
+            } else if ch == quote {
+                out.push(ch);
+                in_string = None;
+                prev_outside = Some(ch);
+            } else if ch == '\n' {
+                out.push_str("\\n");
+            } else if ch == '\r' {
+                out.push_str("\\r");
+            } else {
+                out.push(ch);
+            }
+            continue;
+        }
+
+        if ch == '"' || ch == '\'' {
+            in_string = Some(ch);
+            out.push(ch);
+            prev_outside = None;
+            continue;
+        }
+
+        // Replace standalone Python literals (`True`, `False`, `None`).
+        let is_boundary_before =
+            prev_outside.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+        if is_boundary_before {
+            let rest = &input[idx..];
+            let replacement = if rest.starts_with("True")
+                && rest[4..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+            {
+                Some(("True", "true"))
+            } else if rest.starts_with("False")
+                && rest[5..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+            {
+                Some(("False", "false"))
+            } else if rest.starts_with("None")
+                && rest[4..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+            {
+                Some(("None", "null"))
+            } else {
+                None
+            };
+            if let Some((src, dst)) = replacement {
+                out.push_str(dst);
+                for _ in 1..src.len() {
+                    chars.next();
+                }
+                prev_outside = dst.chars().last();
+                continue;
+            }
+        }
+
+        match ch {
+            '{' => stack.push('}'),
+            '[' => stack.push(']'),
+            '}' | ']' if stack.last() == Some(&ch) => {
+                stack.pop();
+            }
+            _ => {}
+        }
+        out.push(ch);
+        prev_outside = Some(ch);
+    }
+
+    if let Some(quote) = in_string {
+        if escaped {
+            out.pop();
+        }
+        out.push(quote);
+    }
+    while let Some(closer) = stack.pop() {
+        out.push(closer);
+    }
+    out
+}
+
 /// Compact JSON text of `value`, which must be an object: a string holding
-/// one (a model that double-encodes) is unwrapped.
-fn arguments_text(value: Value) -> Option<String> {
+/// one (a model that double-encodes) is unwrapped, with repair fallback.
+fn arguments_text(value: Value) -> Option<(String, bool)> {
     match value {
-        Value::Object(_) => serde_json::to_string(&value).ok(),
-        Value::Null => Some("{}".into()),
-        Value::String(s) => match serde_json::from_str::<Value>(&s).ok()? {
-            object @ Value::Object(_) => serde_json::to_string(&object).ok(),
+        Value::Object(_) => serde_json::to_string(&value).ok().map(|s| (s, false)),
+        Value::Null => Some(("{}".into(), false)),
+        Value::String(s) => match repair_json_value(&s)? {
+            (object @ Value::Object(_), repaired) => {
+                serde_json::to_string(&object).ok().map(|j| (j, repaired))
+            }
             _ => None,
         },
         _ => None,
@@ -482,7 +715,7 @@ fn arguments_text(value: Value) -> Option<String> {
 
 /// A call object: `{"name": ..., "arguments": {...}}`, also with
 /// `parameters`, or nested under `function` (OpenAI's shape).
-fn call_from_object(value: &Value) -> Option<ParsedCall> {
+fn call_from_object(value: &Value) -> Option<(ParsedCall, bool)> {
     let object = value.as_object()?;
     let inner = object
         .get("function")
@@ -497,29 +730,28 @@ fn call_from_object(value: &Value) -> Option<ParsedCall> {
         .or_else(|| inner.get("parameters"))
         .cloned()
         .unwrap_or(Value::Null);
-    Some(ParsedCall {
-        name,
-        arguments: arguments_text(arguments)?,
-    })
+    let (arguments, repaired) = arguments_text(arguments)?;
+    Some((ParsedCall { name, arguments }, repaired))
 }
 
 /// The call of `name` with `arguments` written as JSON text (empty for none).
 pub(crate) fn call_with_arguments(name: &str, arguments: &str) -> Option<ParsedCall> {
-    let value: Value = if arguments.trim().is_empty() {
-        Value::Null
+    let (value, _) = if arguments.trim().is_empty() {
+        (Value::Null, false)
     } else {
-        serde_json::from_str(arguments.trim()).ok()?
+        repair_json_value(arguments)?
     };
+    let (arguments, _) = arguments_text(value)?;
     Some(ParsedCall {
         name: name.to_owned(),
-        arguments: arguments_text(value)?,
+        arguments,
     })
 }
 
 /// One call object, an array of them, or `{"tool_calls": [...]}`.
-pub(crate) fn parse_json_calls(text: &str) -> Option<Vec<ParsedCall>> {
-    let value: Value = serde_json::from_str(text.trim()).ok()?;
-    let calls: Vec<ParsedCall> = match &value {
+fn parse_json_calls_repaired(text: &str) -> Option<(Vec<ParsedCall>, bool)> {
+    let (value, mut repaired) = repair_json_value(text)?;
+    let parsed: Vec<(ParsedCall, bool)> = match &value {
         Value::Array(items) => items.iter().map(call_from_object).collect::<Option<_>>()?,
         Value::Object(object) => match object.get("tool_calls").and_then(Value::as_array) {
             Some(items) => items.iter().map(call_from_object).collect::<Option<_>>()?,
@@ -527,7 +759,12 @@ pub(crate) fn parse_json_calls(text: &str) -> Option<Vec<ParsedCall>> {
         },
         _ => return None,
     };
-    (!calls.is_empty()).then_some(calls)
+    let mut calls = Vec::with_capacity(parsed.len());
+    for (call, arg_repaired) in parsed {
+        repaired |= arg_repaired;
+        calls.push(call);
+    }
+    (!calls.is_empty()).then_some((calls, repaired))
 }
 
 /// Qwen 3.5 / Qwen3-Coder: `<function=NAME>` and `<parameter=P>` blocks.
@@ -592,16 +829,19 @@ fn coerce_parameter(text: &str, kind: Option<&str>) -> Value {
 
 /// Llama 3.1: JSON objects after `<|python_tag|>`, separated by `;` or
 /// newlines, or the whole reply as one object.
-fn parse_llama3(body: &str, bare: bool) -> Option<Vec<ParsedCall>> {
+fn parse_llama3(body: &str, bare: bool) -> Option<(Vec<ParsedCall>, bool)> {
     let body = body.trim();
     if bare {
-        return parse_json_calls(body);
+        return parse_json_calls_repaired(body);
     }
     let mut calls = Vec::new();
+    let mut repaired = false;
     for part in split_json_values(body) {
-        calls.extend(parse_json_calls(part)?);
+        let (part_calls, part_repaired) = parse_json_calls_repaired(part)?;
+        repaired |= part_repaired;
+        calls.extend(part_calls);
     }
-    (!calls.is_empty()).then_some(calls)
+    (!calls.is_empty()).then_some((calls, repaired))
 }
 
 /// The top-level JSON values of `text`, adjacent or separated by `;`/space.
@@ -627,34 +867,37 @@ fn split_json_values(text: &str) -> Vec<&str> {
 
 /// Mistral: `[{"name", "arguments"}, ...]`, or `NAME[ARGS]{...}` (the newer
 /// tokenizers), after `[TOOL_CALLS]`.
-fn parse_mistral(body: &str, bare: bool) -> Option<Vec<ParsedCall>> {
+fn parse_mistral(body: &str, bare: bool) -> Option<(Vec<ParsedCall>, bool)> {
     let body = body.trim();
     if bare {
-        return parse_json_calls(body);
+        return parse_json_calls_repaired(body);
     }
-    if body.starts_with('[') || body.starts_with('{') {
-        return parse_json_calls(body);
+    if body.starts_with('[') || body.starts_with('{') || body.starts_with("```") {
+        return parse_json_calls_repaired(body);
     }
     // NAME[ARGS]{...}, possibly several, each opened by its own [TOOL_CALLS]
     // (which the stream cut at, so only the first is here).
     let mut calls = Vec::new();
+    let mut repaired = false;
     for segment in body.split("[TOOL_CALLS]") {
         let (name, args) = segment.split_once("[ARGS]")?;
         let name = name.trim();
         if name.is_empty() {
             return None;
         }
-        let value: Value = serde_json::from_str(args.trim()).ok()?;
+        let (value, arg_repaired) = repair_json_value(args)?;
+        let (arguments, text_repaired) = arguments_text(value)?;
+        repaired |= arg_repaired || text_repaired;
         calls.push(ParsedCall {
             name: name.to_owned(),
-            arguments: arguments_text(value)?,
+            arguments,
         });
     }
-    (!calls.is_empty()).then_some(calls)
+    (!calls.is_empty()).then_some((calls, repaired))
 }
 
 /// Harmony, after `<|channel|>commentary to=functions.`: `NAME <|constrain|>json<|message|>{...}`.
-fn parse_harmony(body: &str) -> Option<Vec<ParsedCall>> {
+fn parse_harmony(body: &str) -> Option<(Vec<ParsedCall>, bool)> {
     let (header, args) = body.split_once("<|message|>")?;
     let name = header
         .split(|c: char| c.is_whitespace() || c == '<')
@@ -663,7 +906,172 @@ fn parse_harmony(body: &str) -> Option<Vec<ParsedCall>> {
     if name.is_empty() {
         return None;
     }
-    call_with_arguments(name, args).map(|call| vec![call])
+    let (value, arg_repaired) = if args.trim().is_empty() {
+        (Value::Null, false)
+    } else {
+        repair_json_value(args)?
+    };
+    let (arguments, text_repaired) = arguments_text(value)?;
+    Some((
+        vec![ParsedCall {
+            name: name.to_owned(),
+            arguments,
+        }],
+        arg_repaired || text_repaired,
+    ))
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Self-healing tool call repair (tool name & schema key/type coercion)
+// ────────────────────────────────────────────────────────────────────────────
+
+fn normalize_ident(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+fn resolve_tool_name(name: &str, tools: &ToolSet) -> Option<String> {
+    if tools.is_empty() || tools.offers(name) {
+        return None;
+    }
+    let norm = normalize_ident(name);
+    let norm_matches: Vec<&str> = tools
+        .tools
+        .iter()
+        .map(|t| t.function.name.as_str())
+        .filter(|cand| normalize_ident(cand) == norm)
+        .collect();
+    if let [only] = norm_matches.as_slice() {
+        return Some((*only).to_owned());
+    }
+    let lower = name.to_ascii_lowercase();
+    let mut best: Option<(usize, &str, bool)> = None;
+    for tool in &tools.tools {
+        let cand = tool.function.name.as_str();
+        let cand_lower = cand.to_ascii_lowercase();
+        let dist = levenshtein(&lower, &cand_lower);
+        let max_len = lower.len().max(cand_lower.len());
+        if dist <= 2 && dist.saturating_mul(3) <= max_len {
+            match best {
+                None => best = Some((dist, cand, true)),
+                Some((best_dist, _, _)) if dist < best_dist => {
+                    best = Some((dist, cand, true));
+                }
+                Some((best_dist, _, ref mut unique)) if dist == best_dist => {
+                    *unique = false;
+                }
+                _ => {}
+            }
+        }
+    }
+    match best {
+        Some((_, cand, true)) => Some(cand.to_owned()),
+        _ => None,
+    }
+}
+
+fn heal_call(mut call: ParsedCall, tools: &ToolSet) -> (ParsedCall, bool) {
+    let mut healed = false;
+    if let Some(fixed_name) = resolve_tool_name(&call.name, tools) {
+        call.name = fixed_name;
+        healed = true;
+    }
+    let Some(tool) = tools.get(&call.name) else {
+        return (call, healed);
+    };
+    let Some(props) = tool
+        .function
+        .parameters
+        .as_ref()
+        .and_then(|p| p.get("properties"))
+        .and_then(Value::as_object)
+    else {
+        return (call, healed);
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&call.arguments) else {
+        return (call, healed);
+    };
+
+    let mut repaired_map = Map::with_capacity(map.len());
+    let mut changed_args = false;
+    for (key, value) in map {
+        let target_key = if props.contains_key(&key) {
+            key
+        } else {
+            let norm = normalize_ident(&key);
+            let matches: Vec<&String> = props
+                .keys()
+                .filter(|cand| normalize_ident(cand) == norm)
+                .collect();
+            if let [only] = matches.as_slice() {
+                changed_args = true;
+                (*only).clone()
+            } else {
+                key
+            }
+        };
+
+        let expected_type = props
+            .get(&target_key)
+            .and_then(|s| s.get("type"))
+            .and_then(Value::as_str);
+        let coerced = match (expected_type, &value) {
+            (Some("string"), Value::Number(n)) => {
+                changed_args = true;
+                Value::String(n.to_string())
+            }
+            (Some("string"), Value::Bool(b)) => {
+                changed_args = true;
+                Value::String(b.to_string())
+            }
+            (
+                Some(kind @ ("integer" | "number" | "boolean" | "object" | "array" | "null")),
+                Value::String(text),
+            ) => {
+                let candidate = match kind {
+                    "boolean" => match text.trim() {
+                        "True" | "TRUE" | "yes" => "true",
+                        "False" | "FALSE" | "no" => "false",
+                        other => other,
+                    },
+                    _ => text.as_str(),
+                };
+                let parsed = coerce_parameter(candidate, Some(kind));
+                if parsed != value {
+                    changed_args = true;
+                }
+                parsed
+            }
+            _ => value,
+        };
+        repaired_map.insert(target_key, coerced);
+    }
+
+    if changed_args {
+        if let Ok(serialized) = serde_json::to_string(&Value::Object(repaired_map)) {
+            call.arguments = serialized;
+            healed = true;
+        }
+    }
+    (call, healed)
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -1075,5 +1483,103 @@ mod tests {
             ToolFormat::detect(&ChatTemplate::new(ChatTemplateType::Alpaca)),
             None
         );
+    }
+
+    #[test]
+    fn self_healing_repairs_malformed_json_and_tracks_healed_count() {
+        let tools = ToolSet::new(&[tool(
+            "get_weather",
+            serde_json::json!({
+                "city": {"type": "string"},
+                "max_days": {"type": "integer"},
+                "include_wind": {"type": "boolean"}
+            }),
+        )]);
+
+        // Trailing comma + single quotes + Python True + fenced block + camelCase key + string-int coercion.
+        let mut stream = ToolStream::new(ToolFormat::Hermes, tools.clone());
+        let mut events = stream.push(
+            "<tool_call>\n```json\n{'name': 'get_weather', 'arguments': {'maxDays': '5', 'include_wind': True, 'city': 'SF',},}\n```\n</tool_call>",
+        );
+        events.extend(stream.finish());
+        assert_eq!(stream.calls(), 1);
+        assert_eq!(stream.healed_calls(), 1);
+        let ToolEvent::Call(c) = &events[0] else {
+            panic!("expected tool call, got {events:?}");
+        };
+        assert_eq!(c.name, "get_weather");
+        let args: Value = serde_json::from_str(&c.arguments).unwrap();
+        assert_eq!(args["city"], "SF");
+        assert_eq!(args["max_days"], 5);
+        assert_eq!(args["include_wind"], true);
+        assert!(tools.validate_call(c).is_ok());
+    }
+
+    #[test]
+    fn self_healing_closes_truncated_json_and_escapes_newlines() {
+        let tools = ToolSet::new(&[tool(
+            "run_python",
+            serde_json::json!({"code": {"type": "string"}}),
+        )]);
+        let events = run_with(
+            ToolFormat::Hermes,
+            tools,
+            &["<tool_call>{\"name\":\"run_python\",\"arguments\":{\"code\":\"x = 1\nprint(x)\""],
+        );
+        assert_eq!(
+            events,
+            vec![call("run_python", r#"{"code":"x = 1\nprint(x)"}"#)]
+        );
+    }
+
+    #[test]
+    fn self_healing_fuzzy_matches_close_tool_names_but_leaves_unrelated_alone() {
+        let tools = ToolSet::new(&[
+            tool(
+                "web_search",
+                serde_json::json!({"query": {"type": "string"}}),
+            ),
+            tool(
+                "run_bash",
+                serde_json::json!({"command": {"type": "string"}}),
+            ),
+        ]);
+
+        // Typo within edit distance 2 -> healed to `web_search`
+        let events = run_with(
+            ToolFormat::Hermes,
+            tools.clone(),
+            &[r#"<tool_call>{"name":"web_serch","arguments":{"query":"rust"}}</tool_call>"#],
+        );
+        assert_eq!(events, vec![call("web_search", r#"{"query":"rust"}"#)]);
+
+        // Unrelated name must NOT be blindly remapped
+        let events = run_with(
+            ToolFormat::Hermes,
+            tools,
+            &[r#"<tool_call>{"name":"delete_database","arguments":{}}</tool_call>"#],
+        );
+        assert_eq!(events, vec![call("delete_database", "{}")]);
+    }
+
+    #[test]
+    fn self_healing_works_across_mistral_and_llama3() {
+        let tools = ToolSet::new(&[tool(
+            "fetch_item",
+            serde_json::json!({"item_id": {"type": "integer"}}),
+        )]);
+        let events = run_with(
+            ToolFormat::Mistral,
+            tools.clone(),
+            &["[TOOL_CALLS]fetchItem[ARGS]{'itemId': '42',}"],
+        );
+        assert_eq!(events, vec![call("fetch_item", r#"{"item_id":42}"#)]);
+
+        let events = run_with(
+            ToolFormat::Llama3,
+            tools,
+            &["<|python_tag|>{'name': 'fetch_item', 'parameters': {'item_id': '7',}}"],
+        );
+        assert_eq!(events, vec![call("fetch_item", r#"{"item_id":7}"#)]);
     }
 }

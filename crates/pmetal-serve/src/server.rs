@@ -116,6 +116,8 @@ fn build_router_for_with_state(
     let label = label
         .or_else(|| models.speech.as_ref().map(ModelSlot::id))
         .or_else(|| models.transcription.as_ref().map(ModelSlot::id));
+    #[cfg(feature = "image")]
+    let label = label.or_else(|| models.image_upscale.as_ref().map(ModelSlot::id));
     let label = label.unwrap_or("none").to_owned();
     let state = Arc::new(AppState {
         telemetry: crate::telemetry::Telemetry::new(&label),
@@ -124,6 +126,8 @@ fn build_router_for_with_state(
         speech: models.speech,
         #[cfg(feature = "speech")]
         transcription: models.transcription,
+        #[cfg(feature = "image")]
+        image_upscale: models.image_upscale,
         adapters: crate::adapters::AdapterRegistry::with_max_loaded(config.max_adapters),
         adapter_ops: tokio::sync::Mutex::new(()),
         #[cfg(feature = "distributed")]
@@ -178,6 +182,11 @@ fn build_router_for_with_state(
             "/v1/audio/transcriptions",
             axum::routing::post(crate::transcription::transcriptions),
         );
+    #[cfg(feature = "image")]
+    let router = router.route(
+        "/v1/images/upscale",
+        axum::routing::post(crate::image_upscale::upscale),
+    );
     let router = router
         // Native Ollama API compatibility (both `/api/*` for Ollama clients
         // and `/ollama/api/*` for OpenWebUI / exo-compatible clients).
@@ -502,6 +511,9 @@ pub struct ModelLoads {
     /// The speech-to-text model.
     #[cfg(feature = "speech")]
     pub transcription: Option<ModelLoad<crate::transcription::TranscriptionEngine>>,
+    /// The image super-resolution model.
+    #[cfg(feature = "image")]
+    pub image_upscale: Option<ModelLoad<crate::image_upscale::ImageUpscaleEngine>>,
 }
 
 /// Start the server at once and load `loads` behind it. `/health` answers from
@@ -520,6 +532,11 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
         .transcription
         .as_ref()
         .map(|l| ModelSlot::loading(l.id.clone()));
+    #[cfg(feature = "image")]
+    let image_upscale = loads
+        .image_upscale
+        .as_ref()
+        .map(|l| ModelSlot::loading(l.id.clone()));
     let (router, state) = build_router_for_with_state(
         ServedModels {
             llm: llm.clone(),
@@ -527,6 +544,8 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
             speech: speech.clone(),
             #[cfg(feature = "speech")]
             transcription: transcription.clone(),
+            #[cfg(feature = "image")]
+            image_upscale: image_upscale.clone(),
         },
         &config,
     );
@@ -535,7 +554,7 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("PMetal server listening on http://{addr}; loading models");
 
-    let (failed, mut failures) = tokio::sync::mpsc::channel::<anyhow::Error>(3);
+    let (failed, mut failures) = tokio::sync::mpsc::channel::<anyhow::Error>(4);
     #[cfg(feature = "distributed")]
     let disaggregated_prefill_handle = match config.disaggregated {
         crate::cluster::DisaggregatedServeRole::Prefill { bind, kv_codec } => {
@@ -573,6 +592,15 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
             loads.transcription,
             transcription,
             "speech-to-text model",
+            failed.clone(),
+        );
+    }
+    #[cfg(feature = "image")]
+    {
+        load_into(
+            loads.image_upscale,
+            image_upscale,
+            "image upscale model",
             failed.clone(),
         );
     }

@@ -163,6 +163,7 @@ fn greedy(max_tokens: usize, logprobs_top_n: Option<usize>) -> SamplingParams {
         prompt_logprobs_top_n: None,
         logit_bias: Vec::new(),
         constraint: None,
+        thinking_budget: None,
         adapter: None,
     }
 }

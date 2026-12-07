@@ -5690,6 +5690,7 @@ version = "0.8.0"
 dependencies = [
  "arrow",
  "base64 0.23.1",
+ "flate2",
  "image",
  "jiff",
  "memmap2",
@@ -5799,6 +5800,7 @@ name = "pmetal-image"
 version = "0.8.0"
 dependencies = [
  "image",
+ "pmetal-gguf",
  "pmetal-runtime",
  "rayon",
  "safetensors",
@@ -5964,10 +5966,14 @@ dependencies = [
  "criterion",
  "futures",
  "image",
+ "json5",
+ "jsonschema",
  "llguidance",
  "pmetal-cache",
  "pmetal-data",
  "pmetal-distributed",
+ "pmetal-hub",
+ "pmetal-image",
  "pmetal-models",
  "pmetal-runtime",
  "pmetal-speech",

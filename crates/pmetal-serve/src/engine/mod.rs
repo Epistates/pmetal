@@ -66,6 +66,8 @@ pub struct SamplingParams {
     /// enforced by masking the logits at every step through the request's own
     /// sampler, in a batch as well as alone.
     pub constraint: Option<crate::structured::Constraint>,
+    /// Optional cap on reasoning tokens before forcing the close marker.
+    pub thinking_budget: Option<usize>,
     /// Optional registered LoRA adapter name to fuse for this request (`None`
     /// runs the unmodified base weights).
     pub adapter: Option<String>,
@@ -888,6 +890,8 @@ struct GpuRequest {
     prompt_logprobs_top_n: Option<usize>,
     /// The grammar the output must conform to.
     constraint: Option<crate::structured::Constraint>,
+    /// Optional cap on reasoning tokens.
+    thinking_budget: Option<usize>,
     /// The images and videos the prompt's media tokens stand for.
     media: Option<Arc<PromptMedia>>,
     /// Registered LoRA adapter to activate before running the forward pass.
@@ -1422,9 +1426,13 @@ impl InferenceEngine {
             logprobs_top_n: params.logprobs_top_n,
             prompt_logprobs_top_n: None,
             constraint: params.constraint,
+            thinking_budget: params.thinking_budget,
             media: None,
             adapter: params.adapter,
         };
+        let slot_budget = params.thinking_budget.map(|budget| {
+            crate::structured::ThinkingBudget::new(&self.tokenizer, input_ids, budget)
+        });
         let ctx = self.gpu_request_context();
         // Room for every event the request can produce: the scheduler never
         // waits on one slow reader, and a full channel would drop tokens.
@@ -1459,6 +1467,9 @@ impl InferenceEngine {
                             request.constraint.clone(),
                             tx.clone(),
                         );
+                        if let (Ok(slot), Some(budget)) = (&res, slot_budget) {
+                            pump.set_thinking_budget(*slot, budget);
+                        }
                         state
                             .continuous_depth
                             .update(pump.active_slots(), pump.pending_depth());
@@ -2038,6 +2049,11 @@ impl InferenceEngine {
             )));
         }
         Ok(())
+    }
+
+    /// Whether this engine supports grammar-constrained decoding (`false` on ANE).
+    pub fn supports_constraints(&self) -> bool {
+        self.backend != PreferredGenerationBackend::Ane
     }
 
     /// Validate sampling parameters against this engine's serving limits and
@@ -2764,6 +2780,16 @@ impl InferenceEngine {
         let stop_tokens = request.gen_config.stop_tokens.clone();
         let prefill_step_size = request.gen_config.prefill_step_size;
         let mut sampler = request.gen_config.sampler(&request.input_ids);
+        if let Some(budget) = request.thinking_budget {
+            sampler = sampler.with_processor(
+                crate::structured::ThinkingBudget::new(
+                    ctx.tokenizer.as_ref(),
+                    &request.input_ids,
+                    budget,
+                )
+                .processor(),
+            );
+        }
         if let Some(constraint) = &request.constraint {
             sampler = sampler.with_processor(constraint.processor());
         }
@@ -2817,6 +2843,16 @@ impl InferenceEngine {
         let _stream = GenerationStream::enter();
 
         let mut sampler = request.gen_config.sampler(&request.input_ids);
+        if let Some(budget) = request.thinking_budget {
+            sampler = sampler.with_processor(
+                crate::structured::ThinkingBudget::new(
+                    ctx.tokenizer.as_ref(),
+                    &request.input_ids,
+                    budget,
+                )
+                .processor(),
+            );
+        }
         if let Some(constraint) = &request.constraint {
             sampler = sampler.with_processor(constraint.processor());
         }
@@ -3350,6 +3386,7 @@ impl InferenceEngine {
             logprobs_top_n: params.logprobs_top_n,
             prompt_logprobs_top_n: params.prompt_logprobs_top_n,
             constraint: params.constraint.clone(),
+            thinking_budget: params.thinking_budget,
             media: prompt.media.clone(),
             adapter: params.adapter,
         };

@@ -86,6 +86,7 @@ impl OllamaOptions {
             logit_bias: None,
             logprobs_top_n: None,
             prompt_logprobs_top_n: None,
+            thinking_budget: None,
         }
     }
 }

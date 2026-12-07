@@ -636,6 +636,11 @@ pub async fn messages(
         Some(MAX_ANTHROPIC_STOP_SEQUENCES),
         &engine,
     )?;
+    let thinking_budget = req
+        .thinking
+        .as_ref()
+        .filter(|t| t.kind != "disabled")
+        .and_then(|t| t.budget_tokens);
     let generate::Prepared { prompt, params } = generate::prepare(
         &engine,
         &messages,
@@ -646,6 +651,7 @@ pub async fn messages(
             top_p: req.top_p,
             top_k: req.top_k,
             max_tokens: Some(req.max_tokens),
+            thinking_budget,
             ..SamplingRequest::default()
         },
         &stops,

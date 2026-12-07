@@ -105,6 +105,8 @@ struct SlotRecord {
     /// A grammar the output must conform to; its processor joins the slot's
     /// sampler at admission.
     constraint: Option<Constraint>,
+    /// Optional reasoning token budget enforced before closing thinking.
+    thinking_budget: Option<crate::structured::ThinkingBudget>,
     /// Time (ms from `start`) at which the first token was emitted.
     /// Populated lazily; reported in the final `RequestMetrics`.
     first_token_ms: Option<f64>,
@@ -249,6 +251,15 @@ impl ContinuousPump {
     /// [`enqueue`](Self::enqueue) into a channel the caller made, which must
     /// hold [`events_capacity`](Self::events_capacity) events. On error
     /// nothing is sent, so the caller can still use `tx` for the request.
+    /// Attach a [`ThinkingBudget`](crate::structured::ThinkingBudget)
+    /// processor to an already-enqueued slot before its first admission tick.
+    pub fn set_thinking_budget(&mut self, slot: SlotId, budget: crate::structured::ThinkingBudget) {
+        if let Some(rec) = self.records.get_mut(&slot) {
+            rec.thinking_budget = Some(budget);
+        }
+    }
+
+    /// Remove any idle prefix cache entry references before dropping.
     pub fn enqueue_with_sender(
         &mut self,
         prompt: Vec<u32>,
@@ -335,6 +346,7 @@ impl ContinuousPump {
                 stop_sequences,
                 logprobs_top_n,
                 constraint,
+                thinking_budget: None,
                 first_token_ms: None,
                 prefix_seed,
                 state_seed,
@@ -566,6 +578,9 @@ impl ContinuousPump {
         let config = rec.map(|r| r.gen_config.clone()).unwrap_or_default();
         let prompt = rec.map_or(&[][..], |r| r.prompt.as_slice());
         let mut sampler = config.sampler(prompt);
+        if let Some(budget) = rec.and_then(|r| r.thinking_budget.as_ref()) {
+            sampler = sampler.with_processor(budget.processor());
+        }
         if let Some(constraint) = rec.and_then(|r| r.constraint.as_ref()) {
             sampler = sampler.with_processor(constraint.processor());
         }
