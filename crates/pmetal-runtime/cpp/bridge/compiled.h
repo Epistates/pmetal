@@ -42,6 +42,26 @@ void mlx_inline_fused_precise_swiglu(mlx_inline_array* dst,
 void mlx_inline_fused_precise_sigmoid_gate(mlx_inline_array* dst,
     const mlx_inline_array* x, const mlx_inline_array* gate);
 
+// fused_gelu_erf: exact GELU computed in f32 and cast back to x.dtype() in one compiled kernel
+void mlx_inline_fused_gelu_erf(mlx_inline_array* dst, const mlx_inline_array* x);
+
+// fused_adaln_modulate: cast(layer_norm(x_f32, eps) * (1 + scale_f32) + shift_f32, out_dtype)
+void mlx_inline_fused_adaln_modulate(
+    mlx_inline_array* dst,
+    const mlx_inline_array* x_f32,
+    const mlx_inline_array* shift_f32,
+    const mlx_inline_array* scale_f32,
+    float eps,
+    int out_dtype);
+
+// fused_gated_residual: residual_f32 + gate_f32 * astype(branch, f32) [+ bias_opt]
+void mlx_inline_fused_gated_residual(
+    mlx_inline_array* dst,
+    const mlx_inline_array* residual_f32,
+    const mlx_inline_array* gate_f32,
+    const mlx_inline_array* branch,
+    const mlx_inline_array* bias_opt);
+
 // ── Layer-level fixed-shape compiled graphs (shapeless=false) ────────────
 // First call traces; subsequent calls replay the tape with zero graph overhead.
 void mlx_inline_compiled_gdn_layer_fixed(

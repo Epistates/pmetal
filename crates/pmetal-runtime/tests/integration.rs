@@ -17,6 +17,7 @@ mod conv1d_graph;
 mod device_controls;
 mod eval_batch;
 mod external_array;
+mod fused_image_ops;
 mod generation_stream_leak;
 mod generation_stream_threads;
 mod gradient_checkpointing;

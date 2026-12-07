@@ -1017,4 +1017,61 @@ impl InlineArray {
             }
         }
     }
+
+    /// Fused exact GELU (`0.5 * x * (1 + erf(x / sqrt(2)))`) computed in f32
+    /// and cast back to `self.dtype()` inside one compiled kernel.
+    #[inline]
+    pub fn fused_gelu_erf(&self) -> Self {
+        let mut dst = MaybeUninit::<RawBuf>::uninit();
+        unsafe {
+            mlx_inline_fused_gelu_erf(dst.as_mut_ptr(), &self.raw);
+            Self {
+                raw: dst.assume_init(),
+            }
+        }
+    }
+
+    /// Fused AdaLN modulation: `cast(layer_norm(x, eps) * (1 + scale) + shift, out_dtype)`
+    /// in f32, then cast once to `out_dtype`.
+    #[inline]
+    pub fn fused_adaln_modulate(
+        &self,
+        shift: &Self,
+        scale: &Self,
+        eps: f32,
+        out_dtype: crate::compat::Dtype,
+    ) -> Self {
+        let mut dst = MaybeUninit::<RawBuf>::uninit();
+        unsafe {
+            mlx_inline_fused_adaln_modulate(
+                dst.as_mut_ptr(),
+                &self.raw,
+                &shift.raw,
+                &scale.raw,
+                eps,
+                out_dtype.as_i32(),
+            );
+            Self {
+                raw: dst.assume_init(),
+            }
+        }
+    }
+
+    /// Fused gated residual in f32: `residual + gate * branch.f32() [+ bias]`.
+    #[inline]
+    pub fn fused_gated_residual(&self, gate: &Self, branch: &Self, bias: Option<&Self>) -> Self {
+        let mut dst = MaybeUninit::<RawBuf>::uninit();
+        unsafe {
+            mlx_inline_fused_gated_residual(
+                dst.as_mut_ptr(),
+                &self.raw,
+                &gate.raw,
+                &branch.raw,
+                raw_or_null(bias),
+            );
+            Self {
+                raw: dst.assume_init(),
+            }
+        }
+    }
 }

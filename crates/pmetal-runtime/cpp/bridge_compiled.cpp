@@ -152,6 +152,116 @@ void mlx_inline_fused_precise_sigmoid_gate(mlx_inline_array* dst,
     });
 }
 
+void mlx_inline_fused_gelu_erf(mlx_inline_array* dst, const mlx_inline_array* x) {
+    BRIDGE_TRY_DST("fused_gelu_erf", dst, {
+        CompileCacheLock cache_lock;
+        static auto* compiled = make_compiled(
+            [](const std::vector<array>& inputs) -> std::vector<array> {
+                auto& x = inputs[0];
+                auto dt = x.dtype();
+                auto x32 = astype(x, float32);
+                auto half = array(0.5f);
+                auto one = array(1.0f);
+                auto inv_sqrt2 = array(static_cast<float>(M_SQRT1_2));
+                auto out32 = multiply(
+                    multiply(half, x32),
+                    add(one, erf(multiply(x32, inv_sqrt2))));
+                return {astype(out32, dt)};
+            });
+        auto result = (*compiled)({as_arr(x)});
+        new (dst->buf) array(result[0]);
+    });
+}
+
+void mlx_inline_fused_adaln_modulate(
+    mlx_inline_array* dst,
+    const mlx_inline_array* x_f32,
+    const mlx_inline_array* shift_f32,
+    const mlx_inline_array* scale_f32,
+    float eps,
+    int out_dtype) {
+    struct Key {
+        uint32_t eps_bits;
+        int out_dtype;
+        bool operator==(const Key&) const = default;
+    };
+    struct Entry {
+        Key key;
+        CompiledFn compiled;
+    };
+    BRIDGE_TRY_DST("fused_adaln_modulate", dst, {
+        CompileCacheLock cache_lock;
+        static auto* entries = new std::vector<Entry>();
+        uint32_t eps_bits = 0;
+        std::memcpy(&eps_bits, &eps, sizeof(eps));
+        const Key key{eps_bits, out_dtype};
+        CompiledFn* found = nullptr;
+        for (auto& e : *entries) {
+            if (e.key == key) {
+                found = &e.compiled;
+                break;
+            }
+        }
+        if (found == nullptr) {
+            if (entries->size() >= kMaxCompiledEntries) {
+                entries->erase(entries->begin());
+            }
+            const auto target_dt = dtype_from_int(out_dtype);
+            entries->push_back(Entry{
+                key,
+                mlx::core::compile(
+                    CompiledFn([eps, target_dt](const std::vector<array>& inputs) -> std::vector<array> {
+                        auto x32 = astype(inputs[0], float32);
+                        auto shift = astype(inputs[1], float32);
+                        auto scale = astype(inputs[2], float32);
+                        auto normed = fast::layer_norm(x32, std::nullopt, std::nullopt, eps);
+                        auto modulated = add(multiply(normed, add(array(1.0f), scale)), shift);
+                        return {astype(modulated, target_dt)};
+                    }),
+                    /*shapeless=*/true),
+            });
+            found = &entries->back().compiled;
+        }
+        auto result = (*found)({as_arr(x_f32), as_arr(shift_f32), as_arr(scale_f32)});
+        new (dst->buf) array(std::move(result[0]));
+    });
+}
+
+void mlx_inline_fused_gated_residual(
+    mlx_inline_array* dst,
+    const mlx_inline_array* residual_f32,
+    const mlx_inline_array* gate_f32,
+    const mlx_inline_array* branch,
+    const mlx_inline_array* bias_opt) {
+    BRIDGE_TRY_DST("fused_gated_residual", dst, {
+        CompileCacheLock cache_lock;
+        if (bias_opt != nullptr) {
+            static auto* compiled_with_bias = make_compiled(
+                [](const std::vector<array>& inputs) -> std::vector<array> {
+                    auto r = astype(inputs[0], float32);
+                    auto g = astype(inputs[1], float32);
+                    auto b = astype(inputs[2], float32);
+                    auto bias = astype(inputs[3], float32);
+                    return {add(add(r, multiply(g, b)), bias)};
+                });
+            auto result = (*compiled_with_bias)(
+                {as_arr(residual_f32), as_arr(gate_f32), as_arr(branch), as_arr(bias_opt)});
+            new (dst->buf) array(std::move(result[0]));
+        } else {
+            static auto* compiled_no_bias = make_compiled(
+                [](const std::vector<array>& inputs) -> std::vector<array> {
+                    auto r = astype(inputs[0], float32);
+                    auto g = astype(inputs[1], float32);
+                    auto b = astype(inputs[2], float32);
+                    return {add(r, multiply(g, b))};
+                });
+            auto result = (*compiled_no_bias)(
+                {as_arr(residual_f32), as_arr(gate_f32), as_arr(branch)});
+            new (dst->buf) array(std::move(result[0]));
+        }
+    });
+}
+
 // shapeless=false version — fixed shapes, works with ALL primitives.
 //
 // ⚠️ The traced graph bakes in the head geometry, the epsilons and the gate

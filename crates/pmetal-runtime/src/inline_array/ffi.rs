@@ -1019,6 +1019,22 @@ bridge_extern! {
         x: *const RawBuf,
         gate: *const RawBuf,
     );
+    pub(super) fn mlx_inline_fused_gelu_erf(dst: *mut RawBuf, x: *const RawBuf);
+    pub(super) fn mlx_inline_fused_adaln_modulate(
+        dst: *mut RawBuf,
+        x_f32: *const RawBuf,
+        shift_f32: *const RawBuf,
+        scale_f32: *const RawBuf,
+        eps: f32,
+        out_dtype: i32,
+    );
+    pub(super) fn mlx_inline_fused_gated_residual(
+        dst: *mut RawBuf,
+        residual_f32: *const RawBuf,
+        gate_f32: *const RawBuf,
+        branch: *const RawBuf,
+        bias_opt: *const RawBuf,
+    );
 
     // Batch safetensors load — parses the file once and fills caller-provided buffers.
     // Returns number of entries written, or -1 on error.
