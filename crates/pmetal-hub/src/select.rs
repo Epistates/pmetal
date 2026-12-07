@@ -204,14 +204,30 @@ fn wanted_aux(file: &RepoFile) -> bool {
     file.size <= MAX_AUX_BYTES
 }
 
+fn is_hybrid_diffusers_gguf(files: &[RepoFile]) -> bool {
+    let has_model_index = files.iter().any(|f| f.path == "model_index.json");
+    if !has_model_index || gguf_variants(files).is_empty() {
+        return false;
+    }
+    let has_top_safetensors = files
+        .iter()
+        .any(|f| f.name().ends_with(".safetensors") && !f.path.contains('/'));
+    let has_component_safetensors = files
+        .iter()
+        .any(|f| f.name().ends_with(".safetensors") && f.path.contains('/'));
+    has_component_safetensors && !has_top_safetensors
+}
+
 /// The paths of the index files that decide which shards of `files` to fetch:
 /// the ones the plan must read before it can be completed.
 pub fn index_files_to_read(files: &[RepoFile], format: WeightFormat) -> Vec<String> {
     let has_safetensors = files.iter().any(|f| f.name().ends_with(".safetensors"));
     let has_gguf = !gguf_variants(files).is_empty();
+    let hybrid_diffusers_gguf = is_hybrid_diffusers_gguf(files);
     let wanted = |name: &str| match format {
         WeightFormat::Safetensors => is_index(name, ".safetensors"),
         WeightFormat::PyTorch => is_index(name, ".bin"),
+        WeightFormat::Gguf if hybrid_diffusers_gguf => is_index(name, ".safetensors"),
         WeightFormat::Auto if has_safetensors => is_index(name, ".safetensors"),
         WeightFormat::Auto if has_gguf => false,
         WeightFormat::Auto => is_index(name, ".bin"),
@@ -255,11 +271,13 @@ pub fn plan_model(
     let has_safetensors = has(&|f| f.name().ends_with(".safetensors"));
     let has_gguf = !gguf_variants(files).is_empty();
     let has_pytorch = has(&|f| is_pytorch_weight(f.name()));
+    let hybrid_diffusers_gguf = is_hybrid_diffusers_gguf(files);
 
     let chosen = match format {
         WeightFormat::Safetensors => WeightFormat::Safetensors,
         WeightFormat::Gguf => WeightFormat::Gguf,
         WeightFormat::PyTorch => WeightFormat::PyTorch,
+        WeightFormat::Auto if hybrid_diffusers_gguf => WeightFormat::Gguf,
         WeightFormat::Auto if has_safetensors => WeightFormat::Safetensors,
         WeightFormat::Auto if has_gguf => WeightFormat::Gguf,
         WeightFormat::Auto if has_pytorch => WeightFormat::PyTorch,
@@ -308,6 +326,16 @@ pub fn plan_model(
             SelectedWeights::PyTorch
         }
         WeightFormat::Gguf => {
+            if hybrid_diffusers_gguf {
+                select_sharded(
+                    files,
+                    &by_path,
+                    indexes,
+                    ".safetensors",
+                    |n| n.ends_with(".safetensors"),
+                    &mut selected,
+                )?;
+            }
             let variants = gguf_variants(files);
             let variant = pick_gguf(&variants, gguf_quant)?;
             for f in &variant.files {
@@ -834,5 +862,28 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("outside"), "{err}");
+    }
+
+    #[test]
+    fn hybrid_diffusers_gguf_selects_both_gguf_and_component_safetensors() {
+        let files = vec![
+            f("model_index.json", 400),
+            f("transformer/config.json", 700),
+            f("vae/config.json", 800),
+            f("vae/diffusion_pytorch_model.safetensors", 168_000_000),
+            f("Kandinsky-ImageSR-2.0-x1-Q8_0.gguf", 4_200_000_000),
+        ];
+        for fmt in [WeightFormat::Auto, WeightFormat::Gguf] {
+            let plan = plan_model(&files, &HashMap::new(), fmt, None).unwrap();
+            assert_eq!(
+                plan.weights,
+                SelectedWeights::Gguf {
+                    quant: "Q8_0".into()
+                }
+            );
+            let chosen = paths(&plan);
+            assert!(chosen.contains(&"Kandinsky-ImageSR-2.0-x1-Q8_0.gguf"));
+            assert!(chosen.contains(&"vae/diffusion_pytorch_model.safetensors"));
+        }
     }
 }

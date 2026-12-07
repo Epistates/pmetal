@@ -69,6 +69,11 @@ pub fn verify_model_dir(dir: &Path) -> ModelDirReport {
             return report;
         }
     };
+    if dir.join("model_index.json").is_file() {
+        verify_diffusers_bundle(dir, &names, &mut report);
+        return report;
+    }
+
     let has = |pred: &dyn Fn(&str) -> bool| names.iter().any(|n| pred(n));
     let has_safetensors = has(&|n| n.ends_with(".safetensors"));
     let has_gguf = has(&|n| n.ends_with(".gguf") && !n.starts_with("mmproj"));
@@ -130,16 +135,151 @@ fn size_of(path: &Path) -> Option<u64> {
         .map(|m| m.len())
 }
 
+fn verify_diffusers_bundle(dir: &Path, top_names: &[String], report: &mut ModelDirReport) {
+    match std::fs::read(dir.join("model_index.json")) {
+        Ok(bytes) => {
+            if serde_json::from_slice::<serde_json::Value>(&bytes).is_err() {
+                report
+                    .problems
+                    .push("model_index.json is not valid JSON".into());
+            }
+        }
+        Err(e) => {
+            report
+                .problems
+                .push(format!("cannot read model_index.json: {e}"));
+        }
+    }
+
+    let mut found_gguf = false;
+    let mut found_safetensors = false;
+
+    let has_top_gguf = top_names
+        .iter()
+        .any(|n| n.ends_with(".gguf") && !n.starts_with("mmproj"));
+    if has_top_gguf {
+        check_gguf(dir, top_names, report);
+        found_gguf = true;
+    }
+    if top_names.iter().any(|n| n.ends_with(".safetensors")) {
+        check_safetensors(dir, top_names, report);
+        found_safetensors = true;
+    }
+
+    let mut subdirs: Vec<PathBuf> = match std::fs::read_dir(dir) {
+        Ok(rd) => rd
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter(|e| e.file_name().to_str().is_some_and(|s| !s.starts_with('.')))
+            .map(|e| e.path())
+            .collect(),
+        Err(e) => {
+            report
+                .problems
+                .push(format!("cannot list {}: {e}", dir.display()));
+            return;
+        }
+    };
+    subdirs.sort();
+
+    for sub in subdirs {
+        let Ok(sub_names) = top_level_files(&sub) else {
+            continue;
+        };
+        let sub_has_st = sub_names.iter().any(|n| n.ends_with(".safetensors"));
+        let sub_has_idx = sub_names
+            .iter()
+            .any(|n| n.ends_with(".safetensors.index.json"));
+        let sub_has_gguf = sub_names
+            .iter()
+            .any(|n| n.ends_with(".gguf") && !n.starts_with("mmproj"));
+
+        if sub_has_st || sub_has_idx {
+            let mut sub_report = ModelDirReport::default();
+            check_safetensors(&sub, &sub_names, &mut sub_report);
+            report.weight_files.extend(sub_report.weight_files);
+            report.weight_bytes += sub_report.weight_bytes;
+            if let Some(summary) = sub_report.safetensors {
+                report
+                    .safetensors
+                    .get_or_insert_with(SafetensorsSummary::default)
+                    .merge(&summary);
+            }
+            let dir_name = sub
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("component");
+            for prob in sub_report.problems {
+                report.problems.push(format!("{dir_name}: {prob}"));
+            }
+            found_safetensors = true;
+        }
+        if sub_has_gguf {
+            let mut sub_report = ModelDirReport::default();
+            check_gguf(&sub, &sub_names, &mut sub_report);
+            report.weight_files.extend(sub_report.weight_files);
+            report.weight_bytes += sub_report.weight_bytes;
+            let dir_name = sub
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("component");
+            for prob in sub_report.problems {
+                report.problems.push(format!("{dir_name}: {prob}"));
+            }
+            found_gguf = true;
+        }
+        let cfg_path = sub.join("config.json");
+        if cfg_path.is_file()
+            && let Ok(bytes) = std::fs::read(&cfg_path)
+            && serde_json::from_slice::<serde_json::Value>(&bytes).is_err()
+        {
+            let dir_name = sub
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("component");
+            report
+                .problems
+                .push(format!("{dir_name}/config.json is not valid JSON"));
+        }
+    }
+
+    if report.weight_files.is_empty() && report.problems.is_empty() {
+        report
+            .problems
+            .push("no model weights (.safetensors or .gguf) in Diffusers bundle".into());
+    }
+    report.format = if found_gguf {
+        Some(WeightFormat::Gguf)
+    } else if found_safetensors {
+        Some(WeightFormat::Safetensors)
+    } else {
+        None
+    };
+}
+
 fn check_safetensors(dir: &Path, names: &[String], report: &mut ModelDirReport) {
     report.format = Some(WeightFormat::Safetensors);
-    let index_name = "model.safetensors.index.json";
+    let index_name = names
+        .iter()
+        .find(|n| *n == "model.safetensors.index.json")
+        .or_else(|| {
+            names
+                .iter()
+                .find(|n| *n == "diffusion_pytorch_model.safetensors.index.json")
+        })
+        .or_else(|| {
+            names
+                .iter()
+                .find(|n| n.ends_with(".safetensors.index.json"))
+        })
+        .cloned();
     let mut files: Vec<String> = names
         .iter()
         .filter(|n| n.ends_with(".safetensors"))
         .cloned()
         .collect();
-    if names.iter().any(|n| n == index_name) {
-        match std::fs::read(dir.join(index_name))
+    if let Some(index_name) = index_name {
+        match std::fs::read(dir.join(&index_name))
             .map_err(|e| e.to_string())
             .and_then(|b| shards_in_index(&b).map_err(|e| e.to_string()))
         {
@@ -449,6 +589,78 @@ mod tests {
             report.problems.iter().any(|p| p.contains("00002-of-00002")),
             "{:?}",
             report.problems
+        );
+    }
+
+    #[test]
+    fn diffusers_safetensors_and_hybrid_gguf_bundles_verify_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("model_index.json"),
+            r#"{"_class_name":"KandinskyImageSRPipeline"}"#,
+        )
+        .unwrap();
+        let tx = root.join("transformer");
+        let vae = root.join("vae");
+        std::fs::create_dir_all(&tx).unwrap();
+        std::fs::create_dir_all(&vae).unwrap();
+        std::fs::write(tx.join("config.json"), r#"{"model_dim":16}"#).unwrap();
+        std::fs::write(vae.join("config.json"), r#"{"in_channels":3}"#).unwrap();
+        write_test_safetensors(
+            &tx.join("diffusion_pytorch_model.safetensors"),
+            &[("w", "BF16", &[4, 4])],
+        );
+        write_test_safetensors(
+            &vae.join("diffusion_pytorch_model.safetensors"),
+            &[("v", "BF16", &[4, 4])],
+        );
+
+        let report = verify_model_dir(root);
+        assert!(report.is_complete(), "{:?}", report.problems);
+        assert!(report.is_loadable_language_model());
+        assert_eq!(report.format, Some(WeightFormat::Safetensors));
+        assert_eq!(report.weight_files.len(), 2);
+
+        // Hybrid Diffusers + root GGUF bundle (e.g. Kandinsky-ImageSR-2.0-GGUF):
+        let hybrid = tempfile::tempdir().unwrap();
+        let hroot = hybrid.path();
+        std::fs::write(
+            hroot.join("model_index.json"),
+            r#"{"_class_name":"KandinskyImageSRPipeline"}"#,
+        )
+        .unwrap();
+        let htx = hroot.join("transformer");
+        let hvae = hroot.join("vae");
+        std::fs::create_dir_all(&htx).unwrap();
+        std::fs::create_dir_all(&hvae).unwrap();
+        std::fs::write(htx.join("config.json"), r#"{"model_dim":16}"#).unwrap();
+        std::fs::write(hvae.join("config.json"), r#"{"in_channels":3}"#).unwrap();
+        write_gguf(hroot, "Kandinsky-ImageSR-2.0-x1-Q8_0.gguf", None, &["a"]);
+        write_test_safetensors(
+            &hvae.join("diffusion_pytorch_model.safetensors"),
+            &[("v", "BF16", &[4, 4])],
+        );
+
+        let hreport = verify_model_dir(hroot);
+        assert!(hreport.is_complete(), "{:?}", hreport.problems);
+        assert!(hreport.is_loadable_language_model());
+        assert_eq!(hreport.format, Some(WeightFormat::Gguf));
+        assert_eq!(hreport.weight_files.len(), 2);
+
+        // Incomplete indexed Diffusers component fails verification.
+        std::fs::remove_file(tx.join("diffusion_pytorch_model.safetensors")).unwrap();
+        std::fs::write(
+            tx.join("diffusion_pytorch_model.safetensors.index.json"),
+            r#"{"weight_map":{"a":"diffusion_pytorch_model-00001-of-00002.safetensors"}}"#,
+        )
+        .unwrap();
+        let bad = verify_model_dir(root);
+        assert!(!bad.is_complete());
+        assert!(
+            bad.problems.iter().any(|p| p.contains("missing")),
+            "{:?}",
+            bad.problems
         );
     }
 }
