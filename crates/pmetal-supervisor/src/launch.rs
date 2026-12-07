@@ -193,7 +193,7 @@ mod tests {
         GrpoSpec, ImatrixSpec, InferSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec,
         QuantizeSpec, RlkdSpec, ServeSpec, SpeakSpec, TokenizeSpec, TrainAsrSpec,
         TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec,
-        VocodeSpec,
+        UpscaleSpec, VocodeSpec,
     };
 
     fn arg_after<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
@@ -422,6 +422,7 @@ mod tests {
         check(VocodeSpec::default(), false);
         check(SpeakSpec::default(), false);
         check(TranscribeSpec::default(), false);
+        check(UpscaleSpec::default(), false);
         check(TrainTtsSpec::default(), true);
         check(TrainAsrSpec::default(), true);
     }

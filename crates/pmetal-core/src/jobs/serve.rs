@@ -70,6 +70,30 @@ pub struct ServeSpec {
     #[serde(default)]
     pub stt_aligner: Option<String>,
 
+    /// An image super-resolution model (Kandinsky ImageSR 2.0) served on `/v1/images/upscale`.
+    #[job(
+        label = "Image Model",
+        group = "Model",
+        argv = "--image-model",
+        kind = "model_picker",
+        help = "A Kandinsky ImageSR 2.0 bundle to serve warm on /v1/images/upscale"
+    )]
+    #[serde(default)]
+    pub image_model: Option<String>,
+
+    /// Quantization applied when loading `--image-model`.
+    #[job(
+        label = "Image Quantization",
+        group = "Model",
+        argv = "--image-quant",
+        kind = "enum",
+        enum_options = ["none", "q8", "q4", "mxfp4", "nvfp4"],
+        default = "none",
+        help = "Transformer block quantization for --image-model (none, q8, q4, mxfp4, nvfp4)"
+    )]
+    #[serde(default = "default_image_quant")]
+    pub image_quant: String,
+
     #[job(
         label = "Host",
         group = "Server",
@@ -521,6 +545,8 @@ impl Default for ServeSpec {
             tts_voice: Vec::new(),
             stt_model: None,
             stt_aligner: None,
+            image_model: None,
+            image_quant: default_image_quant(),
             host: default_host(),
             port: default_port(),
             cors_origin: Vec::new(),
@@ -576,6 +602,7 @@ impl ServeSpec {
             &mut self.tts_model,
             &mut self.stt_model,
             &mut self.stt_aligner,
+            &mut self.image_model,
             &mut self.lora,
             &mut self.draft_model,
             &mut self.mtp_model,
@@ -610,10 +637,10 @@ impl ServeSpec {
             ));
         }
         if self.model.trim().is_empty() {
-            if self.tts_model.is_none() && self.stt_model.is_none() {
+            if self.tts_model.is_none() && self.stt_model.is_none() && self.image_model.is_none() {
                 errs.push(FieldError::new(
                     "model",
-                    "name a model to serve: a language model (--model), a speech model (--tts-model), a transcription model (--stt-model), or several",
+                    "name a model to serve: a language model (--model), a speech model (--tts-model), a transcription model (--stt-model), an image model (--image-model), or several",
                 ));
             }
             // The language model's own settings need one.
@@ -729,6 +756,9 @@ impl ServeSpec {
 
 fn default_host() -> String {
     "127.0.0.1".to_string()
+}
+fn default_image_quant() -> String {
+    "none".to_string()
 }
 fn default_port() -> u16 {
     8080

@@ -1203,6 +1203,70 @@ fn speech_commands_round_trip_every_field() {
     );
 }
 
+#[cfg(feature = "image")]
+#[test]
+fn upscale_command_round_trips_every_field() {
+    use pmetal_core::jobs::UpscaleSpec;
+    round_trips(
+        "upscale",
+        [
+            UpscaleSpec {
+                model: "m".into(),
+                input: "in.png".into(),
+                output: "out.png".into(),
+                upscale_factor: 4,
+                recursive: 1,
+                quant: "none".into(),
+                color_fix: "none".into(),
+                bit_depth: 8,
+                quality: 92,
+                ..Default::default()
+            },
+            UpscaleSpec {
+                model: "m".into(),
+                input: "in_dir".into(),
+                output: "out_dir".into(),
+                upscale_factor: 2,
+                recursive: 3,
+                creativity: Some(4),
+                one_step_t: None,
+                overlap: Some(0.25),
+                quant: "mxfp4".into(),
+                color_fix: "wavelet".into(),
+                bit_depth: 16,
+                quality: 95,
+                target_width: Some(1920),
+                target_height: Some(1080),
+                staged: true,
+                vae_tiling: true,
+                vae_tile_size: Some(256),
+                lora: vec!["style.safetensors:0.8".into()],
+                transformer_gguf: Some("dit.gguf".into()),
+                save_quantized: Some("bundle-q4".into()),
+                profile: true,
+                video_codec: "hevc_videotoolbox".into(),
+                video_crf: 20,
+                fps: Some(24.0),
+                max_frames: Some(120),
+                no_audio: true,
+            },
+            UpscaleSpec {
+                model: "m".into(),
+                input: "in.jpg".into(),
+                output: "out.jpg".into(),
+                upscale_factor: 1,
+                creativity: None,
+                one_step_t: Some(0.15),
+                ..Default::default()
+            },
+        ],
+        |c| match c {
+            Commands::Upscale(a) => Some(a),
+            _ => None,
+        },
+    );
+}
+
 #[cfg(all(feature = "speech", feature = "trainer"))]
 #[test]
 fn train_tts_round_trips_every_field() {
@@ -1434,6 +1498,8 @@ fn serve_spec_round_trips_every_field_but_the_keys() {
         tts_voice: vec!["nick=nick.wav".into(), "ana=ana.wav".into()],
         stt_model: Some("asr".into()),
         stt_aligner: Some("aligner".into()),
+        image_model: Some("image".into()),
+        image_quant: "q8".into(),
         host: "0.0.0.0".into(),
         port: 9000,
         cors_origin: vec!["https://a.example".into(), "*".into()],
@@ -1491,7 +1557,11 @@ fn serve_spec_round_trips_every_field_but_the_keys() {
         stt_model: Some("asr".into()),
         ..Default::default()
     };
-    for spec in [plain, busy, speech_only, transcription_only] {
+    let image_only = ServeSpec {
+        image_model: Some("image".into()),
+        ..Default::default()
+    };
+    for spec in [plain, busy, speech_only, transcription_only, image_only] {
         let Ok(Commands::Serve(args)) = try_parse("serve", spec.to_argv()) else {
             panic!("serve argv failed to parse")
         };

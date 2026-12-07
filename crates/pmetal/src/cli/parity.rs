@@ -194,6 +194,7 @@ parity!(merge, MergeSpec, feature = "merge");
 parity!(vocode, VocodeSpec, feature = "vocoder");
 parity!(speak, SpeakSpec, feature = "speech");
 parity!(transcribe, TranscribeSpec, feature = "speech");
+parity!(upscale, UpscaleSpec, feature = "image");
 parity!(
     train_tts,
     TrainTtsSpec,

@@ -8,7 +8,7 @@
 
 use pmetal_core::jobs::{
     DecideSpec, DflashSpec, EvalSpec, FuseSpec, ImatrixSpec, MergeSpec, PackExpertsSpec,
-    QuantizeSpec, SpeakSpec, TokenizeSpec, TranscribeSpec, VocodeSpec,
+    QuantizeSpec, SpeakSpec, TokenizeSpec, TranscribeSpec, UpscaleSpec, VocodeSpec,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -36,6 +36,7 @@ enum Tool {
     Decide,
     Speak,
     Transcribe,
+    Upscale,
     Vocode,
 }
 
@@ -137,6 +138,10 @@ impl ToolTab {
         Self::build::<TranscribeSpec>("Transcribe", Tool::Transcribe, None)
     }
 
+    pub fn upscale() -> Self {
+        Self::build::<UpscaleSpec>("Upscale", Tool::Upscale, None)
+    }
+
     pub fn vocode() -> Self {
         Self::build::<VocodeSpec>("Vocode", Tool::Vocode, None)
     }
@@ -206,6 +211,7 @@ impl ToolTab {
             | Tool::Decide
             | Tool::Speak
             | Tool::Transcribe
+            | Tool::Upscale
             | Tool::Vocode => {
                 if matches!(self.panel.run, RunState::Completed { .. }) {
                     // The commands print their result as the last lines.

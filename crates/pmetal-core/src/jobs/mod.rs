@@ -42,6 +42,7 @@ pub mod train_draft;
 pub mod train_mtp;
 pub mod train_tts;
 pub mod transcribe;
+pub mod upscale;
 pub mod vocode;
 
 pub use bench::BenchSpec;
@@ -70,6 +71,7 @@ pub use train_draft::TrainDraftSpec;
 pub use train_mtp::TrainMtpSpec;
 pub use train_tts::TrainTtsSpec;
 pub use transcribe::TranscribeSpec;
+pub use upscale::UpscaleSpec;
 pub use vocode::VocodeSpec;
 
 /// Which of a command's flags were given, as opposed to left at their defaults.
@@ -187,5 +189,6 @@ impl_spec!(
     TrainTtsSpec,
     TrainAsrSpec,
     TranscribeSpec,
+    UpscaleSpec,
     VocodeSpec,
 );

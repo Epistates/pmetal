@@ -12,7 +12,7 @@ use pmetal_core::jobs::{
     BenchSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec,
     ImatrixSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec, RlkdSpec,
     ServeSpec, SpeakSpec, Spec, TokenizeSpec, TrainAsrSpec, TrainDiffusionSpec, TrainDraftSpec,
-    TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec, VocodeSpec,
+    TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec, UpscaleSpec, VocodeSpec,
 };
 use serde_json::{Value, json};
 
@@ -86,6 +86,10 @@ fn filled() -> Forms {
     f.transcribe
         .on_pick("Transcription Model", model("Qwen/Qwen3-ASR"));
     set(&mut f.transcribe, "Recording", "clip.wav");
+    f.upscale
+        .on_pick("Model", model("kandinskylab/Kandinsky-ImageSR-2.0"));
+    set(&mut f.upscale, "Input", "in.png");
+    set(&mut f.upscale, "Output", "out.png");
     f.vocode.on_pick("Vocoder", model("nvidia/bigvgan"));
     set(&mut f.vocode, "Input", "in.wav");
     set(&mut f.vocode, "Output WAV", "out.wav");
@@ -195,6 +199,7 @@ fn every_spec_flag_is_on_the_form_or_left_off_for_a_stated_reason() {
     check!(ServeSpec);
     check!(SpeakSpec);
     check!(TranscribeSpec);
+    check!(UpscaleSpec);
     check!(VocodeSpec);
     check!(FuseSpec);
     check!(QuantizeSpec);
@@ -350,6 +355,27 @@ fn what_the_cli_reads_from_each_form_is_the_spec_the_form_built() {
     };
     let parsed = json_of(TokenizeSpec::from(args));
     assert_eq!(form_spec::<TokenizeSpec>(&f.tokenize, &parsed), parsed);
+
+    set(&mut f.upscale, "Upscale Factor", "2");
+    set(&mut f.upscale, "Recursive Passes", "3");
+    set(&mut f.upscale, "Quantization", "mxfp4");
+    set(&mut f.upscale, "Color Fix", "wavelet");
+    set(&mut f.upscale, "Staged Execution", "Enabled");
+    set(&mut f.upscale, "Profile Stages", "Enabled");
+    set(&mut f.upscale, "Video Codec", "hevc_videotoolbox");
+    set(&mut f.upscale, "Video CRF", "20");
+    set(&mut f.upscale, "Output FPS", "24");
+    set(&mut f.upscale, "Max Frames", "120");
+    set(&mut f.upscale, "Strip Audio", "Enabled");
+    let plan = f.upscale.plan().unwrap();
+    let Commands::Upscale(args) = assert_parses(&plan) else {
+        panic!("not an upscale command")
+    };
+    let parsed = json_of(UpscaleSpec::from(args));
+    assert_eq!(parsed["upscale_factor"], 2);
+    assert_eq!(parsed["quant"], "mxfp4");
+    assert_eq!(parsed["color_fix"], "wavelet");
+    assert_eq!(form_spec::<UpscaleSpec>(&f.upscale, &parsed), parsed);
 }
 
 #[test]

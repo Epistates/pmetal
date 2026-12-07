@@ -34,7 +34,7 @@ use pmetal_core::jobs::{
     DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec, ImatrixSpec, InferSpec,
     MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec, RlkdSpec, ServeSpec,
     SpeakSpec, TokenizeSpec, TrainAsrSpec, TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec,
-    TrainSpec, TrainTtsSpec, TranscribeSpec, VocodeSpec,
+    TrainSpec, TrainTtsSpec, TranscribeSpec, UpscaleSpec, VocodeSpec,
 };
 use serde_json::Value;
 use turbomcp::prelude::*;
@@ -286,7 +286,7 @@ pub fn spec_tool_list() -> Vec<Box<dyn SpecTool>> {
             ServeSpec, "start_serve",
             "Start an OpenAI- and Anthropic-compatible inference server as a background job (pmetal serve). Returns a job ID; talk to it with chat. Binds to 127.0.0.1 by default.",
             JOB, Hints::CREATE,
-            docs: &[], paths: &["lora", "adapter", "draft_model", "mtp_model", "experts_dir", "tts_model", "stt_model", "stt_aligner", "tts_voice"], check: Some(serve_host_check)
+            docs: &[], paths: &["lora", "adapter", "draft_model", "mtp_model", "experts_dir", "tts_model", "stt_model", "stt_aligner", "tts_voice", "image_model"], check: Some(serve_host_check)
         ),
         // Run to completion.
         spec_tool!(
@@ -298,6 +298,11 @@ pub fn spec_tool_list() -> Vec<Box<dyn SpecTool>> {
         spec_tool!(
             SpeakSpec, "speak",
             "Speak a line with a Qwen3-TTS model and write it as a 16-bit 24 kHz WAV: a CustomVoice model's named speaker (voice), a VoiceDesign model's described voice (instructions), or a Base model's voice cloned from a recording (reference) (pmetal speak). Blocks until done.",
+            NOW, Hints::OVERWRITE
+        ),
+        spec_tool!(
+            UpscaleSpec, "upscale",
+            "Upscale and enhance an image, animated GIF, video file (MP4/MOV/MKV/WebM/AVI via ffmpeg), or directory of media files with Kandinsky ImageSR 2.0 on Metal (pmetal upscale), supporting recursive multi-pass scaling, quantization, LoRA adapters, GGUF transformers, RGBA/audio preservation, and color-fix post-processing. Blocks until done.",
             NOW, Hints::OVERWRITE
         ),
         spec_tool!(

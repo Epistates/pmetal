@@ -101,6 +101,7 @@ from .pmetal import (
     TranscribeSpec as TranscribeSpec,
     UnsupportedArchitectureError as UnsupportedArchitectureError,
     UploadReport as UploadReport,
+    UpscaleSpec as UpscaleSpec,
     VocodeSpec as VocodeSpec,
     __version__ as __version__,
     configure_metallib as _configure_metallib,

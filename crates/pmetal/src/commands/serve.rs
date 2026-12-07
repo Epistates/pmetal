@@ -167,6 +167,41 @@ async fn transcription_load(
     })
 }
 
+/// The image super-resolution model `id` names, resolved now and loaded
+/// once the server is up.
+#[cfg(feature = "serve")]
+async fn image_upscale_load(
+    id: &str,
+    quant_str: &str,
+) -> anyhow::Result<pmetal_serve::server::ModelLoad<pmetal_serve::ImageUpscaleEngine>> {
+    use pmetal_image::QuantizationMode;
+    use pmetal_serve::ImageUpscaleEngine;
+    use pmetal_serve::server::ModelLoad;
+
+    let quant: QuantizationMode = quant_str.parse().map_err(anyhow::Error::msg)?;
+    tracing::info!("Resolving image model: {id}");
+    let path = if pmetal_image::resolve_bundle_dir_and_gguf(std::path::Path::new(id), None)
+        .is_some()
+    {
+        std::path::PathBuf::from(id)
+    } else {
+        let resolved = pmetal_hub::resolve_model_path(id, None, None).await?;
+        if !resolved.join("model_index.json").is_file() {
+            anyhow::bail!(
+                "--image-model {id} is not a Kandinsky ImageSR bundle: {} has no model_index.json",
+                resolved.display()
+            );
+        }
+        resolved
+    };
+    let id_owned = id.to_owned();
+    let label = id.to_owned();
+    Ok(ModelLoad {
+        id: id_owned,
+        load: Box::new(move || ImageUpscaleEngine::load_kandinsky(label, path, quant)),
+    })
+}
+
 /// Start the OpenAI-compatible inference server.
 ///
 /// The server listens at once and loads its models behind it: `/health`
@@ -187,11 +222,16 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         Some(id) => Some(transcription_load(id, spec.stt_aligner.as_deref()).await?),
         None => None,
     };
+    let image_upscale = match spec.image_model.as_deref() {
+        Some(id) => Some(image_upscale_load(id, &spec.image_quant).await?),
+        None => None,
+    };
     if spec.model.trim().is_empty() {
         let loads = ModelLoads {
             llm: None,
             speech,
             transcription,
+            image_upscale,
         };
         return run_server_loading(loads, access_config(&spec, api_keys)?).await;
     }
@@ -247,9 +287,9 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
     tracing::info!("Resolving model: {}", model_id);
     let model_path = pmetal_hub::resolve_model_path(&model_id, None, None).await?;
     if pmetal_models::decision::is_decision_model(&model_path) {
-        if speech.is_some() || transcription.is_some() {
+        if speech.is_some() || transcription.is_some() || image_upscale.is_some() {
             anyhow::bail!(
-                "a decision model serves alone on /v1/systemone; serve the speech models from their own `pmetal serve --tts-model` / `--stt-model`"
+                "a decision model serves alone on /v1/systemone; serve other models from their own `pmetal serve` instance"
             );
         }
         return run_decision_serve(model_id, &model_path, access_config(&spec, api_keys)?).await;
@@ -481,6 +521,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         }),
         speech,
         transcription,
+        image_upscale,
     };
     run_server_loading(loads, access_config(&spec, api_keys)?).await
 }

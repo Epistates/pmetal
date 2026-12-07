@@ -154,6 +154,9 @@ impl FormTab for ServeTab {
                 if !self.panel.form.value("STT Model").is_empty() {
                     apis.push("/v1/audio/transcriptions");
                 }
+                if !self.panel.form.value("Image Model").is_empty() {
+                    apis.push("/v1/images/upscale");
+                }
                 if cfg!(feature = "distributed") {
                     apis.push("/v1/cluster/*");
                 }

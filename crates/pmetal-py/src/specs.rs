@@ -7,7 +7,7 @@ use pmetal_core::jobs::{
     BenchSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec,
     ImatrixSpec, InferSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec,
     RlkdSpec, ServeSpec, SpeakSpec, TokenizeSpec, TrainAsrSpec, TrainDiffusionSpec, TrainDraftSpec,
-    TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec, VocodeSpec,
+    TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec, UpscaleSpec, VocodeSpec,
 };
 use pyo3::prelude::*;
 
@@ -168,6 +168,12 @@ py_spec!(
     "Text to speech with a Qwen3-TTS model (`pmetal speak`)."
 );
 py_spec!(
+    PyUpscaleSpec,
+    "UpscaleSpec",
+    UpscaleSpec,
+    "Image super-resolution and enhancement with Kandinsky ImageSR 2.0 (`pmetal upscale`)."
+);
+py_spec!(
     PyTranscribeSpec,
     "TranscribeSpec",
     TranscribeSpec,
@@ -219,6 +225,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyVocodeSpec>()?;
     m.add_class::<PySpeakSpec>()?;
     m.add_class::<PyTranscribeSpec>()?;
+    m.add_class::<PyUpscaleSpec>()?;
     m.add_class::<PyTrainTtsSpec>()?;
     m.add_class::<PyTrainAsrSpec>()?;
     m.add_class::<PyPackExpertsSpec>()?;

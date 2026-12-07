@@ -80,6 +80,8 @@ pub enum JobKind {
     Vocode,
     /// Speak a line (text to speech).
     Speak,
+    /// Super-resolve an image (Kandinsky ImageSR).
+    Upscale,
     /// Transcribe a recording (speech to text).
     Transcribe,
     /// Fine-tune a text-to-speech model on one speaker.

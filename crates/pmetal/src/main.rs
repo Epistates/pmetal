@@ -559,7 +559,11 @@ async fn tokio_main(
 
         #[cfg(feature = "image")]
         Commands::Upscale(args) => {
-            commands::upscale::run_upscale(args).await?;
+            use pmetal_core::jobs::UpscaleSpec;
+            let mut spec = UpscaleSpec::from(args);
+            spec.normalize()
+                .map_err(|errors| commands::invalid_spec::<UpscaleSpec>(&errors))?;
+            commands::upscale::run_upscale(spec).await?;
         }
 
         #[cfg(feature = "lora")]

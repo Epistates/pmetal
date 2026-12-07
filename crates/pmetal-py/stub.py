@@ -49,6 +49,7 @@ SPEC_ORDER = [
     "VocodeSpec",
     "SpeakSpec",
     "TranscribeSpec",
+    "UpscaleSpec",
     "TrainTtsSpec",
     "TrainAsrSpec",
     "PackExpertsSpec",

@@ -33,6 +33,15 @@ pub struct ServeArgs {
     #[arg(long = "stt-aligner")]
     pub stt_aligner: Option<String>,
 
+    /// A Kandinsky ImageSR 2.0 model (Hugging Face id or local path) to serve
+    /// warm on /v1/images/upscale.
+    #[arg(long = "image-model")]
+    pub image_model: Option<String>,
+
+    /// Quantization applied when loading --image-model: none (BF16), q8, q4, mxfp4, or nvfp4
+    #[arg(long = "image-quant", default_value = "none", value_parser = ["none", "q8", "q4", "mxfp4", "nvfp4"])]
+    pub image_quant: String,
+
     /// Port to listen on
     #[arg(short, long = "port", default_value_t = 8080)]
     pub port: u16,
@@ -249,6 +258,8 @@ impl ServeArgs {
             tts_voice: self.tts_voice,
             stt_model: self.stt_model,
             stt_aligner: self.stt_aligner,
+            image_model: self.image_model,
+            image_quant: self.image_quant,
             host: self.host,
             port: self.port,
             cors_origin: self.cors_origin,

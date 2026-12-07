@@ -587,6 +587,8 @@ class ServeOptions(TypedDict, total=False):
     tts_voice: list[str]
     stt_model: str | None
     stt_aligner: str | None
+    image_model: str | None
+    image_quant: Literal['none', 'q8', 'q4', 'mxfp4', 'nvfp4']
     host: str
     port: int
     cors_origin: list[str]
@@ -654,6 +656,10 @@ class ServeSpec(_Spec):
     """Transcription Model. A Qwen3-ASR model to serve on /v1/audio/transcriptions. Flag: ``--stt-model``. Default: ``None``."""
     stt_aligner: str | None
     """Word Aligner. A Qwen3-ForcedAligner model, which times each word of a transcript; needs --stt-model. Flag: ``--stt-aligner``. Default: ``None``."""
+    image_model: str | None
+    """Image Model. A Kandinsky ImageSR 2.0 bundle to serve warm on /v1/images/upscale. Flag: ``--image-model``. Default: ``None``."""
+    image_quant: Literal['none', 'q8', 'q4', 'mxfp4', 'nvfp4']
+    """Image Quantization. Transformer block quantization for --image-model (none, q8, q4, mxfp4, nvfp4). Flag: ``--image-quant``. One of: ``none``, ``q8``, ``q4``, ``mxfp4``, ``nvfp4``. Default: ``'none'``."""
     host: str
     """Host. Flag: ``--host``. Default: ``'127.0.0.1'``."""
     port: int
@@ -2240,6 +2246,103 @@ class TranscribeSpec(_Spec):
     """Format. text: the transcript alone; json: the text, the language and, with an aligner, each word's start and end in seconds. Flag: ``--format``. One of: ``text``, ``json``. Default: ``'text'``."""
     output: str | None
     """Output File. Where to write the transcript; left out, it is printed. Flag: ``--output``. Default: ``None``."""
+
+@type_check_only
+class UpscaleOptions(TypedDict, total=False):
+    """The fields of ``UpscaleSpec``, as keyword arguments."""
+
+    model: str
+    input: str
+    output: str
+    upscale_factor: int
+    recursive: int
+    creativity: int | None
+    one_step_t: float | None
+    overlap: float | None
+    quant: Literal['none', 'q8', 'q4', 'mxfp4', 'nvfp4']
+    color_fix: Literal['none', 'adain', 'wavelet']
+    bit_depth: int
+    quality: int
+    target_width: int | None
+    target_height: int | None
+    staged: bool
+    vae_tiling: bool
+    vae_tile_size: int | None
+    lora: list[str]
+    transformer_gguf: str | None
+    save_quantized: str | None
+    profile: bool
+    video_codec: Literal['libx264', 'libx265', 'h264_videotoolbox', 'hevc_videotoolbox', 'libvpx-vp9', 'prores_ks']
+    video_crf: int
+    fps: float | None
+    max_frames: int | None
+    no_audio: bool
+
+@final
+class UpscaleSpec(_Spec):
+    """Image super-resolution and enhancement with Kandinsky ImageSR 2.0 (`pmetal upscale`)."""
+    def __new__(cls, **options: Unpack[UpscaleOptions]) -> Self:
+        """Args:
+            **options: Any field of the spec; the rest keep their defaults.
+
+        Raises:
+            TypeError: An unknown field, or a value of the wrong type.
+        """
+    def copy(self, **changes: Unpack[UpscaleOptions]) -> Self:
+        """A copy with the given fields replaced."""
+
+    model: str
+    """Model. Hugging Face repo ID or local Kandinsky ImageSR bundle directory. Flag: ``--model``. Default: ``'kandinskylab/Kandinsky-ImageSR-2.0'``."""
+    input: str
+    """Input. Input image (PNG, JPEG, WebP, TIFF), GIF, video (MP4/MOV/MKV/WebM/AVI), or directory of media files. Flag: ``--input``. Default: ``''``."""
+    output: str
+    """Output. Output file (image, GIF, or video) or output directory (when input is a directory). Flag: ``--output``. Default: ``''``."""
+    upscale_factor: int
+    """Upscale Factor. Output upscale factor per pass: 1 (native enhancement), 2, or 4. Flag: ``--upscale-factor``. From 1 to 4. Default: ``4``."""
+    recursive: int
+    """Recursive Passes. Number of recursive passes feeding output back into input (e.g. factor 2 with recursive 2 = 4x total). Flag: ``--recursive``. From 1 to 16. Default: ``1``."""
+    creativity: int | None
+    """Creativity. Calibrated creativity level (0..=8; mutually exclusive with --one-step-t). Flag: ``--creativity``. From 0 to 8. Default: ``None``."""
+    one_step_t: float | None
+    """One-Step t. Explicit flow timestep in (0, 1) (mutually exclusive with --creativity). Flag: ``--one-step-t``. From 0.001 to 0.999. Default: ``None``."""
+    overlap: float | None
+    """Tile Overlap. Low-resolution tile overlap fraction in [0, 1) (defaults to bundle setting, 0.25). Flag: ``--overlap``. From 0 to 0.95. Default: ``None``."""
+    quant: Literal['none', 'q8', 'q4', 'mxfp4', 'nvfp4']
+    """Quantization. Transformer block quantization: none (BF16), q8, q4, mxfp4, or nvfp4. Flag: ``--quant``. One of: ``none``, ``q8``, ``q4``, ``mxfp4``, ``nvfp4``. Default: ``'none'``."""
+    color_fix: Literal['none', 'adain', 'wavelet']
+    """Color Fix. Post-upscale tone matching against the bicubic input: none, adain, or wavelet. Flag: ``--color-fix``. One of: ``none``, ``adain``, ``wavelet``. Default: ``'none'``."""
+    bit_depth: int
+    """Bit Depth. Output bit depth per channel (8 or 16 for PNG/TIFF). Flag: ``--bit-depth``. From 8 to 16. Default: ``8``."""
+    quality: int
+    """Quality. JPEG encoder quality (1..=100). Flag: ``--quality``. From 1 to 100. Default: ``92``."""
+    target_width: int | None
+    """Target Width. Optional exact output width (auto-resizes via Lanczos3; preserves aspect when height omitted). Flag: ``--target-width``. From 1 to 65536. Default: ``None``."""
+    target_height: int | None
+    """Target Height. Optional exact output height (auto-resizes via Lanczos3; preserves aspect when width omitted). Flag: ``--target-height``. From 1 to 65536. Default: ``None``."""
+    staged: bool
+    """Staged Execution. Run VAE encode for all tiles -> DiT -> VAE decode to reduce peak VRAM. Flag: ``--staged``. Default: ``False``."""
+    vae_tiling: bool
+    """Tiled VAE. Enable tiled VAE encoding/decoding inside each pixel tile. Flag: ``--vae-tiling``. Default: ``False``."""
+    vae_tile_size: int | None
+    """VAE Tile Size. Pixel tile size used when --vae-tiling is enabled (default: 512). Flag: ``--vae-tile-size``. From 64 to 4096. Default: ``None``."""
+    lora: list[str]
+    """LoRA Adapters. LoRA adapter .safetensors path, optionally suffixed with :SCALE (e.g. style.safetensors:0.8). Flag: ``--lora``. Default: ``[]``."""
+    transformer_gguf: str | None
+    """Transformer GGUF. Optional GGUF transformer file overriding transformer/*.safetensors. Flag: ``--transformer-gguf``. Default: ``None``."""
+    save_quantized: str | None
+    """Save Quantized Bundle. Persist loaded (and quantized/LoRA-merged) bundle directory for instant warm reloads. Flag: ``--save-quantized``. Default: ``None``."""
+    profile: bool
+    """Profile Stages. Synchronize stages and print VAE encode, DiT, VAE decode, and CPU wall times. Flag: ``--profile``. Default: ``False``."""
+    video_codec: Literal['libx264', 'libx265', 'h264_videotoolbox', 'hevc_videotoolbox', 'libvpx-vp9', 'prores_ks']
+    """Video Codec. Output video codec passed to ffmpeg when writing video files. Flag: ``--video-codec``. One of: ``libx264``, ``libx265``, ``h264_videotoolbox``, ``hevc_videotoolbox``, ``libvpx-vp9``, ``prores_ks``. Default: ``'libx264'``."""
+    video_crf: int
+    """Video CRF. Video quality CRF (0..=51; lower is higher quality). Flag: ``--video-crf``. From 0 to 51. Default: ``18``."""
+    fps: float | None
+    """Output FPS. Optional frame rate override when upscaling GIF or video files. Flag: ``--fps``. From 0.1 to 240. Default: ``None``."""
+    max_frames: int | None
+    """Max Frames. Optional cap on the number of frames processed for GIF/video inputs. Flag: ``--max-frames``. From 1 to 1e+06. Default: ``None``."""
+    no_audio: bool
+    """Strip Audio. Do not copy the source audio stream into output video files. Flag: ``--no-audio``. Default: ``False``."""
 
 @type_check_only
 class TrainTtsOptions(TypedDict, total=False):
