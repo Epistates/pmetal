@@ -781,12 +781,61 @@ fn read_json(path: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
+/// Detect quantization bit depth (2..=8) from `config.json` quantization
+/// metadata or checkpoint path/filename suffixes (e.g. `Q4_K_M`, `4bit`,
+/// `nvfp4`, `mxfp4`, `nf4`, `q8_0`, `fp8`). Returns `None` for unquantized
+/// FP16/BF16/FP32 checkpoints.
+pub fn detect_quant_bits(model_path: &Path) -> Option<u8> {
+    if let Some(config) = read_json(&model_path.join("config.json")) {
+        for key in ["quantization", "quantization_config"] {
+            if let Some(bits) = config
+                .get(key)
+                .and_then(|q| q.get("bits"))
+                .and_then(|v| v.as_u64())
+                .and_then(|b| u8::try_from(b).ok())
+                .filter(|&b| (2..=8).contains(&b))
+            {
+                return Some(bits);
+            }
+        }
+    }
+    let name = format!(
+        "{} {}",
+        model_name(model_path),
+        model_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+    )
+    .to_ascii_lowercase();
+    for (markers, bits) in [
+        (&["q2_k", "iq2_", "2bit", "2-bit"][..], 2u8),
+        (&["q3_k", "iq3_", "3bit", "3-bit"][..], 3u8),
+        (
+            &[
+                "q4_k", "q4_0", "q4_1", "iq4_", "4bit", "4-bit", "nvfp4", "mxfp4", "nf4",
+            ][..],
+            4u8,
+        ),
+        (&["q5_k", "q5_0", "q5_1", "5bit", "5-bit"][..], 5u8),
+        (&["q6_k", "6bit", "6-bit"][..], 6u8),
+        (&["q8_0", "8bit", "8-bit", "int8", "fp8"][..], 8u8),
+    ] {
+        if markers.iter().any(|m| name.contains(m)) {
+            return Some(bits);
+        }
+    }
+    None
+}
+
 /// Load sampling defaults with the full resolution chain:
 ///
 /// 1. Start with transformers' defaults (`SamplingDefaults::default()`: greedy)
 /// 2. Override with `generation_config.json` (if present), as transformers
 ///    reads it ([`load_sampling_from_generation_config`])
 /// 3. Override with mode preset (if mode is set and model family has presets)
+/// 4. Apply subtle anti-loop safeguards on low-bit (≤4-bit) quantized weights
+///    when sampling (`temperature > 0.0`)
 ///
 /// CLI/GUI explicit overrides happen in the caller (inference_runner.rs), not here.
 pub fn load_sampling_defaults(
@@ -813,6 +862,18 @@ pub fn load_sampling_defaults(
             "Applying model-card sampling preset"
         );
         defaults = preset;
+    }
+
+    // Step 4: low-bit (<= 4-bit) quantized checkpoints benefit from gentle
+    // tail truncation (min_p) and repetition damping when sampling so quant
+    // noise does not trigger loops.
+    if defaults.temperature > 0.0 && detect_quant_bits(model_path).is_some_and(|b| b <= 4) {
+        if defaults.min_p == 0.0 {
+            defaults.min_p = 0.05;
+        }
+        if defaults.repetition_penalty == 1.0 && defaults.presence_penalty == 0.0 {
+            defaults.repetition_penalty = 1.05;
+        }
     }
 
     defaults
@@ -1085,5 +1146,39 @@ mod tests {
         let path = Path::new("/hf/models--Qwen--Qwen3.8-27B/snapshots/1d4bf0f2");
         assert_eq!(model_name(path), "Qwen/Qwen3.8-27B");
         assert_eq!(model_name(Path::new("/m/gpt-oss-20b")), "gpt-oss-20b");
+    }
+
+    #[test]
+    fn quant_aware_sampling_safeguards_apply_to_low_bit_quants_only() {
+        // Explicit config.json quantization.bits = 4 applies min_p & repetition_penalty.
+        let dir4 = model_dir(&[
+            (
+                "config.json",
+                r#"{"model_type": "qwen3", "quantization": {"bits": 4}}"#,
+            ),
+            ("generation_config.json", r#"{"do_sample": true}"#),
+        ]);
+        assert_eq!(detect_quant_bits(dir4.path()), Some(4));
+        let tuned = load_sampling_defaults(dir4.path(), SamplingMode::Auto, true);
+        assert_eq!(tuned.temperature, 0.6);
+        assert!((tuned.min_p - 0.05).abs() < 1e-6);
+        assert!((tuned.repetition_penalty - 1.05).abs() < 1e-6);
+
+        // Full precision / 8-bit keeps exact model-card defaults untouched.
+        let dir8 = model_dir(&[(
+            "config.json",
+            r#"{"model_type": "qwen3", "quantization": {"bits": 8}}"#,
+        )]);
+        assert_eq!(detect_quant_bits(dir8.path()), Some(8));
+        let plain = load_sampling_defaults(dir8.path(), SamplingMode::Auto, true);
+        assert_eq!(plain.min_p, 0.0);
+        assert_eq!(plain.repetition_penalty, 1.0);
+
+        // GGUF filename marker Q4_K_M triggers 4-bit detection.
+        assert_eq!(
+            detect_quant_bits(Path::new("/models/Qwen3-8B-Q4_K_M.gguf")),
+            Some(4)
+        );
+        assert_eq!(detect_quant_bits(Path::new("/models/Qwen3-8B-bf16")), None);
     }
 }

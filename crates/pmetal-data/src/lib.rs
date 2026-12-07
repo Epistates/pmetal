@@ -21,6 +21,7 @@ pub mod calibration;
 pub mod chat_templates;
 pub mod dataloader;
 pub mod dataset;
+pub mod doc_ingest;
 pub mod gguf_tokenizer;
 pub mod image_processing;
 pub mod infer_stream;
