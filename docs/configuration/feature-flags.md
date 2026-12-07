@@ -6,7 +6,7 @@ PMetal uses Cargo feature flags to control which crates and capabilities are com
 
 ## Feature Matrix
 
-The default set is `cli`, `dashboard`, `trainer`, `lora`, `merge`, `vocoder`, `speech`, `ane` and `distributed`.
+The default set is `cli`, `dashboard`, `trainer`, `lora`, `merge`, `vocoder`, `speech`, `image`, `ane` and `distributed`.
 Entries marked `Yes*` are not listed in `default` but arrive through one of those.
 
 | Feature | Default | Crate | Description |
@@ -30,6 +30,7 @@ Entries marked `Yes*` are not listed in `default` but arrive through one of thos
 | `native-only` | **No** | `pmetal-runtime` | Bridge-only build, without `pmetal-cache` or `pmetal-models` |
 | `vocoder` | Yes | `pmetal-vocoder` | BigVGAN neural vocoder |
 | `speech` | Yes | `pmetal-speech` | Text to speech and speech to text (`pmetal speak`, `pmetal transcribe`); with `trainer`, fine-tuning them (`pmetal train-tts`, `pmetal train-asr`) |
+| `image` | Yes | `pmetal-image` | Image, animated GIF, and video super-resolution (`pmetal upscale`, Kandinsky ImageSR 2.0) and FLUX primitives |
 | `serve` | **No** | `pmetal-serve` | OpenAI-compatible inference server (`pmetal serve`) |
 | `mcp` | **No** | `pmetal-mcp` | MCP server for Claude Desktop (`pmetal mcp`) |
 | `full` | **No** | — | Every sub-crate feature (not `cli`, `serve` or `mcp`) |

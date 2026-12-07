@@ -22,6 +22,9 @@ pmetal-serve = { version = "0.8", default-features = false }
 # Speech synthesis & transcription only
 pmetal-speech = "0.8"
 
+# Image, GIF & video super-resolution + FLUX diffusion primitives
+pmetal-image = "0.8"
+
 # Job specs & supervised subprocess runner only (zero MLX/Metal dependency!)
 pmetal-core = "0.8"
 pmetal-supervisor = "0.8"
@@ -39,6 +42,7 @@ pmetal-supervisor = "0.8"
 | Embedded HTTP server (OpenAI/Anthropic/Ollama/Audio) | `pmetal-serve` (`default-features = false` or default with `distributed`) | Yes | Only with `distributed` |
 | SFT / LoRA / GRPO / DPO / Distillation | `pmetal` (`default-features = false, features = ["hub", "trainer", "ane"]`) | Yes | No |
 | Speech TTS / ASR / Forced Alignment | `pmetal-speech` | Yes | No |
+| Image / GIF / Video Super-Resolution & FLUX | `pmetal-image` | Yes | No |
 | Model merging & LoRA fusing | `pmetal-merge` | Yes | No |
 | Multi-Mac cluster, RDMA/JACCL & placement | `pmetal-distributed` | Only with `mlx-collectives` | Yes |
 
@@ -60,19 +64,20 @@ Layer 2 (Models, Adaptation & Engines):
   ├── pmetal-lora    (DynamicLoraModel, AdaptedModel, QLoRA, DoRA, rsLoRA, PiSSA/OLoRA/LoftQ)
   ├── pmetal-distill (Distiller, TaidDistiller, offline logit caches)
   ├── pmetal-merge   (18 merge strategies, LoRA fusion, memory-mapped streaming)
-  └── pmetal-speech  (Qwen3Tts, Qwen3Asr, Qwen3ForcedAligner, TTS/ASR fine-tuning)
+  ├── pmetal-speech  (Qwen3Tts, Qwen3Asr, Qwen3ForcedAligner, TTS/ASR fine-tuning)
+  └── pmetal-image   (Kandinsky ImageSR 2.0, GIF/ffmpeg video SR, FluxTransformer2D, FluxPipeline)
 
 Layer 3 (Training, Serving & Surfaces):
   pmetal-trainer (orchestrator, TrainingLoop, GRPO, Preference, KTO, RLKD, MTP/DFlash, Diffusion)
-  pmetal-serve   (InferenceEngine, AdapterRegistry, SpeechEngine, TranscriptionEngine, Axum router)
+  pmetal-serve   (InferenceEngine, AdapterRegistry, SpeechEngine, ImageUpscaleEngine, Axum router)
   pmetal-mcp     (62-tool MCP stdio server via turbomcp)
   pmetal-py      (PyO3 / abi3 Python extension module)
-  pmetal         (Umbrella facade, CLI binary, 33-tab TUI)
+  pmetal         (Umbrella facade, CLI binary, 34-tab TUI)
 ```
 
 ## Single Source of Truth: `pmetal-core` Job Specs
 
-Every PMetal workflow (`train`, `grpo`, `serve`, `infer`, `merge`, `quantize`, `speak`, `transcribe`, `train-tts`, `train-asr`, etc.) has a strongly typed spec struct in `pmetal_core::jobs` (27 specs total). Every spec implements `pmetal_core::jobs::Spec` and `pmetal_core::JobFields`:
+Every PMetal workflow (`train`, `grpo`, `serve`, `infer`, `merge`, `quantize`, `speak`, `transcribe`, `upscale`, `train-tts`, `train-asr`, etc.) has a strongly typed spec struct in `pmetal_core::jobs` (28 specs total). Every spec implements `pmetal_core::jobs::Spec` and `pmetal_core::JobFields`:
 
 ```rust,no_run
 use pmetal_core::jobs::{Spec, TrainSpec};

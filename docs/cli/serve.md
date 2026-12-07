@@ -8,8 +8,12 @@ The server always decodes on the shared model, not on an architecture's own engi
 
 ## Usage
 
+# Audio and image super-resolution in one process, or image super-resolution alone
+pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```bash
-pmetal serve --model <MODEL> [--tts-model <SPEECH_MODEL>] [--stt-model <TRANSCRIPTION_MODEL> [--stt-aligner <ALIGNER>]] [OPTIONS]
+pmetal serve --model <MODEL> [--tts-model <SPEECH_MODEL>] [--stt-model <TRANSCRIPTION_MODEL> [--stt-aligner <ALIGNER>]] [--image-model <IMAGE_MODEL>] [OPTIONS]
+# Audio and image super-resolution in one process, or image super-resolution alone
+pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```
 
 The server listens as soon as it starts and loads its models behind it. `/health` answers from the start; `/v1/models` lists a model once it has loaded and warmed up (so the first request is as quick as the rest), and a request for a model still loading gets `503` with a `Retry-After` header. A model that fails to load stops the server with its error.
@@ -23,6 +27,8 @@ The server listens as soon as it starts and loads its models behind it. `/health
 | `--tts-voice` | none | A voice for a Qwen3-TTS Base model to clone at load, as `NAME=RECORDING.wav` (or FLAC, MP3, M4A and the other formats the transcription route reads); repeat for several. A transcript beside the recording (`RECORDING.txt`) is read with it |
 | `--stt-model` | none | A Qwen3-ASR model to serve on `/v1/audio/transcriptions` (see [Speech to text](#speech-to-text)), beside the other models or alone |
 | `--stt-aligner` | none | A Qwen3-ForcedAligner model, which times each word of a transcript (`timestamp_granularities[]=word`); needs `--stt-model` |
+| `--image-model` | none | A Kandinsky ImageSR 2.0 bundle directory or Hub repo ID to serve on `/v1/images/upscale` (see [Image super-resolution](#image-super-resolution)), beside the other models or alone |
+| `--image-quant` | `none` | Transformer quantization for `--image-model`: `none` (BF16), `q8`, `q4`, `mxfp4`, or `nvfp4` |
 | `-p`, `--port` | `8080` | Port to listen on |
 | `--host` | `127.0.0.1` | Address to bind. The default is this machine only; binding another address without `--api-key` logs a warning |
 | `--api-key` | none | API key clients must send (`Authorization: Bearer <key>` or `x-api-key: <key>`); repeatable. The `PMETAL_API_KEY` environment variable (comma-separated) sets the same without the key appearing in the process list. With none, the server is open: keep it on loopback |
@@ -65,6 +71,8 @@ The server listens as soon as it starts and loads its models behind it. `/health
 
 ## Examples
 
+# Audio and image super-resolution in one process, or image super-resolution alone
+pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```bash
 # Start server
 pmetal serve --model Qwen/Qwen3-0.6B --port 8080
@@ -90,6 +98,8 @@ pmetal serve --model Qwen/Qwen3-0.6B \
   --tts-model mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16 \
   --stt-model mlx-community/Qwen3-ASR-1.7B-8bit \
   --stt-aligner Qwen/Qwen3-ForcedAligner-0.6B
+# Audio and image super-resolution in one process, or image super-resolution alone
+pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```
 
 ## API Compatibility
@@ -104,6 +114,7 @@ The server speaks the OpenAI, Anthropic, and native Ollama wire formats, plus li
 - `POST /v1/messages/count_tokens`: the input tokens a messages request would use
 - `POST /v1/audio/speech`: text to speech in OpenAI's shape, the audio streamed as it is synthesized (see [Text to speech](#text-to-speech))
 - `POST /v1/audio/transcriptions`: speech to text in OpenAI's shape, with word timestamps (see [Speech to text](#speech-to-text))
+- `POST /v1/images/upscale`: tiled Kandinsky ImageSR 2.0 super-resolution via multipart, JSON base64, raw binary, or SSE streaming (see [Image super-resolution](#image-super-resolution))
 - `GET /v1/models` and `GET /v1/models/{id}`: list loaded base models and registered LoRA adapters, or describe one
 - `GET /v1/adapters`, `POST /v1/adapters`, `DELETE /v1/adapters/{name}`: inspect, hot-load, and unload LoRA adapters with bit-exact base weight restoration
 - `GET /api/version`, `/api/tags`, `/api/ps`, `POST /api/show`, `/api/chat`, `/api/generate` (and `/ollama/api/*` aliases): native Ollama API with NDJSON streaming
@@ -145,6 +156,8 @@ A message may hold any number of images and videos, in any order among its text,
 may add more. The Qwen and Llama 3.2 Vision model cards show the image before the question, which
 is what `pmetal infer --image` sends.
 
+# Audio and image super-resolution in one process, or image super-resolution alone
+pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```bash
 curl http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
@@ -155,6 +168,8 @@ curl http://localhost:8080/v1/chat/completions \
       {"type": "text", "text": "Describe this image in one sentence."}
     ]}]
   }'
+# Audio and image super-resolution in one process, or image super-resolution alone
+pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```
 
 On `/v1/messages`, an image is a block
@@ -195,10 +210,14 @@ different router: `POST /v1/systemone` answers typed questions about a state, ne
 `GET /v1/models` and `GET /health`. A decision model never generates, so the generation flags do
 not apply. See [pmetal decide](/cli/decide/) for the request and response bodies.
 
+# Audio and image super-resolution in one process, or image super-resolution alone
+pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```bash
 curl http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model": "Qwen/Qwen3-0.6B", "messages": [{"role": "user", "content": "Hello"}]}'
+# Audio and image super-resolution in one process, or image super-resolution alone
+pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```
 
 ### Continuous batching
@@ -275,12 +294,16 @@ them (a value inside `chat_template_kwargs` wins). Qwen3.8 reads
 `preserve_thinking`; gpt-oss reads `reasoning_effort` (`low`, `medium`,
 `high`). A level the model refuses is a 400.
 
+# Audio and image super-resolution in one process, or image super-resolution alone
+pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```bash
 curl http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model": "Qwen/Qwen3.8-27B", "reasoning_effort": "low",
        "chat_template_kwargs": {"preserve_thinking": false},
        "messages": [{"role": "user", "content": "Hello"}]}'
+# Audio and image super-resolution in one process, or image super-resolution alone
+pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```
 
 For multi-turn conversations, send an assistant turn's thinking back as
@@ -331,9 +354,13 @@ without a drafter.
 | `--draft-model <id or path>` | a Gemma 4 assistant, or a DFlash draft model | Gemma 4; Qwen, Llama, Mistral, Gemma, Phi, DeepSeek and GPT-OSS for DFlash |
 | `--draft-tokens <n>` | tokens a round proposes (default 3 for MTP, the assistant's own setting, the DFlash block size) | |
 
+# Audio and image super-resolution in one process, or image super-resolution alone
+pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```bash
 pmetal serve --model Qwen/Qwen3.5-0.8B --mtp
 pmetal serve --model Qwen/Qwen3-4B --draft-model z-lab/Qwen3-4B-DFlash-b16
+# Audio and image super-resolution in one process, or image super-resolution alone
+pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```
 
 The drafter is loaded and checked against the model at startup: one for another
@@ -434,11 +461,15 @@ The fields:
 `flac`) are refused by name. With `pcm` the first audio arrives as soon as two 80 ms frames are
 decoded, before the line is finished; a client that disconnects stops the synthesis.
 
+# Audio and image super-resolution in one process, or image super-resolution alone
+pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```bash
 curl -s http://127.0.0.1:8080/v1/audio/speech -H 'content-type: application/json' \
   -d '{"model": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "input": "Your build finished.",
        "voice": "aiden", "instructions": "warm and unhurried", "response_format": "pcm"}' \
   | play -t raw -r 24000 -e signed -b 16 -c 1 -
+# Audio and image super-resolution in one process, or image super-resolution alone
+pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```
 
 On an M4 Max the first audio of a sentence reaches the client in about 55–60 ms, and a clip is
@@ -479,11 +510,15 @@ Segment timestamps, `srt` and `vtt`, `stream` and a `temperature` other than 0 a
 name: the transcript is decoded greedily and sent whole. WebM and Vorbis, which macOS does not
 decode, are refused too.
 
+# Audio and image super-resolution in one process, or image super-resolution alone
+pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```bash
 curl -s http://127.0.0.1:8080/v1/audio/transcriptions \
   -F file=@note.wav -F model=mlx-community/Qwen3-ASR-1.7B-8bit -F language=en \
   -F prompt="TurboClipboard mcpotion pmetal" \
   -F response_format=verbose_json -F 'timestamp_granularities[]=word'
+# Audio and image super-resolution in one process, or image super-resolution alone
+pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```
 
 The 8-bit 1.7B model is the one to start with: across 203 LibriSpeech utterances its word error
@@ -498,6 +533,41 @@ encoder builds that window mask but never applies it, so every frame there sees 
 recording. And a prompt is tokenized with the model's own pre-tokenizer; the transformers
 wrapper swaps in another one, which splits a `prompt`'s CamelCase words apart.
 
+### Image super-resolution
+
+With `--image-model`, `POST /v1/images/upscale` serves Kandinsky ImageSR 2.0 (`none`, `q8`, `q4`, `mxfp4`, or `nvfp4` via `--image-quant`) either standalone or alongside language/speech models. Requests accept `multipart/form-data` (`file` or `image` binary upload) or `application/json` (`image` as base64 or a `data:image/...;base64,...` URI), capped at 64 MiB:
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `file` / `image` | required | Uploaded image bytes (multipart) or base64 / data URI (`json`) |
+| `model` | loaded `--image-model` | Image model id listed by `/v1/models` |
+| `upscale_factor` | `4` | Scale factor per pass: `1`, `2`, or `4` |
+| `recursive` | `1` | Recursive passes (`1..=16`) feeding each pass output back into the next |
+| `creativity` | model default | Calibrated creativity level `0..=8` (mutually exclusive with `one_step_t`) |
+| `one_step_t` | model default | Explicit flow timestep in `(0, 1)` (mutually exclusive with `creativity`) |
+| `overlap` | `0.25` | Fractional low-resolution tile overlap in `[0, 1)` |
+| `color_fix` | `none` | Tone matching: `none`, `adain`, or `wavelet` |
+| `bit_depth` | `8` | Output bit depth (`8` or `16`) |
+| `quality` | `92` | JPEG encoder quality (`1..=100`) |
+| `target_width`, `target_height` | none | Optional Lanczos3 target size (preserves aspect if only one is set) |
+| `staged`, `vae_tiling` | `false` | Low-memory staged execution or per-tile VAE tiling |
+| `response_format` | `png` | `png`, `jpeg`, `webp` (binary body + `X-PMetal-*` headers), or `b64_json` (`{"created", "data": [{"b64_json"}], "meta"}`) |
+| `stream` | `false` | When `true`, returns `text/event-stream` (`event: progress` per tile/pass, `event: complete` with `b64_json` & metadata) |
+
+Non-streaming responses set `x-pmetal-tiles`, `x-pmetal-passes`, `x-pmetal-elapsed-ms`, and `x-pmetal-timestep` headers.
+
+```bash
+# Multipart upload returning an upscaled PNG
+curl -s http://127.0.0.1:8080/v1/images/upscale \
+  -F file=@photo.png -F upscale_factor=2 -F color_fix=wavelet -o photo_2x.png
+
+# JSON base64 with recursive passes and SSE tile progress
+B64=$(base64 < photo.png)
+curl -s http://127.0.0.1:8080/v1/images/upscale \
+  -H 'content-type: application/json' \
+  -d "{\"image\": \"$B64\", \"upscale_factor\": 2, \"recursive\": 2, \"stream\": true}"
+```
+
 :::note
 The prebuilt release binary and the Homebrew formula both ship this command (they are built with
 `--features serve,mcp`). If you build PMetal yourself, `serve` is opt-in:
@@ -507,6 +577,7 @@ The prebuilt release binary and the Homebrew formula both ship this command (the
 ## See Also
 
 - [pmetal infer](/cli/infer/): Single-prompt inference
+- [pmetal upscale](/cli/upscale/): Image, GIF, and video super-resolution, also served on `/v1/images/upscale`
 - [pmetal decide](/cli/decide/): Decision-model requests, also served on `/v1/systemone`
 - [pmetal mcp](/cli/mcp/): MCP server for Claude Desktop and Claude Code
 - [Feature Flags](/configuration/feature-flags/): Enable the serve feature
