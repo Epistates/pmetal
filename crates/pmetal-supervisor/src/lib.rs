@@ -46,6 +46,7 @@ mod group;
 mod launch;
 mod log;
 mod metrics;
+pub mod sandbox;
 mod supervisor;
 mod tail;
 mod text;
@@ -55,6 +56,10 @@ pub use group::kill_group;
 pub use launch::{EVENTS_FILE, EventsFile, LaunchOptions, LaunchPlan, METRICS_FILE};
 pub use log::{LogLine, LogPage, MAX_LINE_BYTES, MAX_LOG_BYTES, MAX_LOG_LINES, Stream};
 pub use metrics::{JobMetrics, parse_record};
+pub use sandbox::{
+    SandboxError, SandboxOutput, SandboxPolicy, build_sbpl_profile, run_bash, run_python,
+    wrap_command_args,
+};
 pub use supervisor::{
     Error, Event, EventKind, JobId, JobRequest, JobSummary, Limits, ProcessStatus, StepPage,
     Supervisor,
