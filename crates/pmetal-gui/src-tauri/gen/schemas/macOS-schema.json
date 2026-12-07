@@ -183,6 +183,12 @@
           "markdownDescription": "Enables the add_model_directory command without any pre-configured scope."
         },
         {
+          "description": "Enables the build_dataset_from_documents command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-build-dataset-from-documents",
+          "markdownDescription": "Enables the build_dataset_from_documents command without any pre-configured scope."
+        },
+        {
           "description": "Enables the cancel_download command without any pre-configured scope.",
           "type": "string",
           "const": "allow-cancel-download",
@@ -333,6 +339,12 @@
           "markdownDescription": "Enables the pick_file command without any pre-configured scope."
         },
         {
+          "description": "Enables the read_image_preview command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-read-image-preview",
+          "markdownDescription": "Enables the read_image_preview command without any pre-configured scope."
+        },
+        {
           "description": "Enables the refresh_models command without any pre-configured scope.",
           "type": "string",
           "const": "allow-refresh-models",
@@ -343,6 +355,12 @@
           "type": "string",
           "const": "allow-remove-model-directory",
           "markdownDescription": "Enables the remove_model_directory command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the run_sandboxed_tool command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-run-sandboxed-tool",
+          "markdownDescription": "Enables the run_sandboxed_tool command without any pre-configured scope."
         },
         {
           "description": "Enables the search_hub_datasets command without any pre-configured scope.",
@@ -403,6 +421,12 @@
           "type": "string",
           "const": "deny-add-model-directory",
           "markdownDescription": "Denies the add_model_directory command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the build_dataset_from_documents command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-build-dataset-from-documents",
+          "markdownDescription": "Denies the build_dataset_from_documents command without any pre-configured scope."
         },
         {
           "description": "Denies the cancel_download command without any pre-configured scope.",
@@ -555,6 +579,12 @@
           "markdownDescription": "Denies the pick_file command without any pre-configured scope."
         },
         {
+          "description": "Denies the read_image_preview command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-read-image-preview",
+          "markdownDescription": "Denies the read_image_preview command without any pre-configured scope."
+        },
+        {
           "description": "Denies the refresh_models command without any pre-configured scope.",
           "type": "string",
           "const": "deny-refresh-models",
@@ -565,6 +595,12 @@
           "type": "string",
           "const": "deny-remove-model-directory",
           "markdownDescription": "Denies the remove_model_directory command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the run_sandboxed_tool command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-run-sandboxed-tool",
+          "markdownDescription": "Denies the run_sandboxed_tool command without any pre-configured scope."
         },
         {
           "description": "Denies the search_hub_datasets command without any pre-configured scope.",

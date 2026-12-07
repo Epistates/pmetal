@@ -4222,6 +4222,7 @@ version = "0.8.0"
 dependencies = [
  "arrow",
  "base64 0.23.1",
+ "flate2",
  "image",
  "jiff 0.2.46",
  "memmap2",
@@ -4341,6 +4342,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "uuid",

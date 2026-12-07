@@ -232,6 +232,7 @@
             <span class="badge-neutral">Ollama /api/chat</span>
             <span class="badge-neutral">Multi-LoRA /v1/adapters</span>
             <span class="badge-neutral">Audio /v1/audio/*</span>
+            <span class="badge-neutral">Images /v1/images/upscale</span>
             <span class="badge-neutral">Metrics /metrics</span>
           </div>
           <pre class="overflow-x-auto text-xs"><code>curl {job.serve.url}/v1/chat/completions -H 'Content-Type: application/json' -d '{'{"messages":[{"role":"user","content":"Hello"}]}'}'</code></pre>

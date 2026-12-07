@@ -34,12 +34,25 @@ const MAX_REPLIES: usize = 4;
 const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 
 /// One turn of the conversation so far.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Default)]
 pub struct ChatTurn {
     pub role: String,
+    #[serde(default)]
     pub content: String,
     #[serde(default)]
     pub reasoning_content: Option<String>,
+    #[serde(default)]
+    pub tool_calls: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+}
+
+/// A parsed tool invocation emitted by the chat model.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ParsedToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
 }
 
 /// What a finished generation measured.
@@ -55,6 +68,8 @@ pub struct Metrics {
     pub truncated_thinking: bool,
     /// Ended by Stop, not by the model.
     pub stopped: bool,
+    /// Tool invocations parsed from the reply when built-in tools are enabled.
+    pub tool_calls: Vec<ParsedToolCall>,
 }
 
 /// New text of a reply: the model's reasoning and its answer, apart.
@@ -190,6 +205,7 @@ impl Chat {
         token: Option<SecretString>,
         sink: Arc<dyn Sink>,
         session_id: String,
+        enabled_tools: Option<Vec<String>>,
     ) -> Result<()> {
         // Everything that can be wrong with the request is said before a
         // process is started and a model is loaded.
@@ -225,6 +241,26 @@ impl Chat {
                 )));
             }
         }
+        let allowed_tools = normalize_enabled_tools(enabled_tools)?;
+        let tools_file = if allowed_tools.is_empty() {
+            None
+        } else {
+            let defs_json = build_builtin_tools_json(&allowed_tools)?;
+            let file = tempfile::Builder::new()
+                .prefix("pmetal-tools-")
+                .suffix(".json")
+                .tempfile()
+                .and_then(|mut f| {
+                    use std::io::Write;
+                    f.write_all(defs_json.as_bytes())?;
+                    f.flush()?;
+                    Ok(f)
+                })
+                .map_err(|e| AppError::new(format!("Could not write tool definitions: {e}")))?;
+            spec.tools = Some(file.path().display().to_string());
+            Some(file)
+        };
+
         let mut conversation = Vec::with_capacity(history.len() + 2);
         if let Some(system) = spec.system.take().filter(|s| !s.trim().is_empty()) {
             conversation.push(ChatMessage::new("system", system));
@@ -233,6 +269,8 @@ impl Chat {
         conversation.extend(history.into_iter().map(|t| {
             let mut msg = ChatMessage::new(t.role, t.content);
             msg.reasoning_content = t.reasoning_content;
+            msg.tool_calls = t.tool_calls;
+            msg.tool_call_id = t.tool_call_id;
             msg
         }));
         if !prompt.trim().is_empty() {
@@ -315,9 +353,17 @@ impl Chat {
 
         let chat = self.clone();
         tokio::spawn(async move {
-            // The file lives until the command has read it and gone.
-            let _file = file;
-            let outcome = follow(&chat.shared.supervisor, events, &job, &session_id, &*sink).await;
+            // The files live until the command has read them and gone.
+            let (_file, _tools_file) = (file, tools_file);
+            let outcome = follow(
+                &chat.shared.supervisor,
+                events,
+                &job,
+                &session_id,
+                &allowed_tools,
+                &*sink,
+            )
+            .await;
             match outcome {
                 Ok(metrics) => sink.done(&metrics),
                 Err(message) => sink.failed(&session_id, &message),
@@ -326,6 +372,382 @@ impl Chat {
         });
         Ok(())
     }
+}
+
+fn normalize_enabled_tools(enabled: Option<Vec<String>>) -> Result<Vec<String>> {
+    let Some(list) = enabled else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for raw in list {
+        let name = raw.trim().to_owned();
+        if name.is_empty() {
+            continue;
+        }
+        if !matches!(name.as_str(), "python" | "bash" | "web_search") {
+            return Err(AppError::new(format!(
+                "Unsupported chat tool `{name}`. Only python, bash, and web_search are available."
+            )));
+        }
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    Ok(out)
+}
+
+fn build_builtin_tools_json(enabled: &[String]) -> Result<String> {
+    let mut defs = Vec::with_capacity(enabled.len());
+    for name in enabled {
+        let def = match name.as_str() {
+            "python" => serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "python",
+                    "description": "Execute Python 3 code in an isolated macOS Seatbelt sandbox and return stdout/stderr.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "code": {
+                                "type": "string",
+                                "description": "Python 3 source code to run."
+                            }
+                        },
+                        "required": ["code"]
+                    }
+                }
+            }),
+            "bash" => serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "description": "Execute a Bash shell command in an isolated macOS Seatbelt sandbox without network access.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": {
+                                "type": "string",
+                                "description": "Shell command to execute inside the scratch sandbox."
+                            }
+                        },
+                        "required": ["command"]
+                    }
+                }
+            }),
+            "web_search" => serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "web_search",
+                    "description": "Search the public web privately and return cited snippets and page excerpts.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {
+                                "type": "string",
+                                "description": "Search query keywords."
+                            }
+                        },
+                        "required": ["query"]
+                    }
+                }
+            }),
+            _ => continue,
+        };
+        defs.push(def);
+    }
+    serde_json::to_string(&defs)
+        .map_err(|e| AppError::new(format!("Could not serialize tool definitions: {e}")))
+}
+
+fn normalize_llm_json_light(input: &str) -> String {
+    let trimmed = input.trim();
+    let stripped = if let Some(rest) = trimmed.strip_prefix("```") {
+        let after = rest.find('\n').map_or(rest, |i| &rest[i + 1..]);
+        after.trim_end().strip_suffix("```").unwrap_or(after).trim()
+    } else {
+        trimmed
+    };
+    let mut out = String::with_capacity(stripped.len() + 8);
+    let mut in_string: Option<char> = None;
+    let mut escaped = false;
+    let mut stack: Vec<char> = Vec::new();
+    let mut prev_outside: Option<char> = None;
+    let mut chars = stripped.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if let Some(quote) = in_string {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                out.push(ch);
+                escaped = true;
+            } else if ch == quote {
+                out.push('"');
+                in_string = None;
+                prev_outside = Some('"');
+            } else if ch == '\n' {
+                out.push_str("\\n");
+            } else if ch == '\r' {
+                out.push_str("\\r");
+            } else if quote == '\'' && ch == '"' {
+                out.push_str("\\\"");
+            } else {
+                out.push(ch);
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            in_string = Some(ch);
+            out.push('"');
+            prev_outside = None;
+            continue;
+        }
+        let boundary = prev_outside.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+        if boundary {
+            let rest = &stripped[idx..];
+            let rep = if rest.starts_with("True")
+                && rest[4..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+            {
+                Some(("True", "true"))
+            } else if rest.starts_with("False")
+                && rest[5..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+            {
+                Some(("False", "false"))
+            } else if rest.starts_with("None")
+                && rest[4..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+            {
+                Some(("None", "null"))
+            } else {
+                None
+            };
+            if let Some((src, dst)) = rep {
+                out.push_str(dst);
+                for _ in 1..src.len() {
+                    chars.next();
+                }
+                prev_outside = dst.chars().last();
+                continue;
+            }
+        }
+        // Drop trailing commas immediately before `}` or `]`.
+        if ch == ',' && stripped[idx + 1..].trim_start().starts_with(['}', ']']) {
+            continue;
+        }
+        match ch {
+            '{' => stack.push('}'),
+            '[' => stack.push(']'),
+            '}' | ']' if stack.last() == Some(&ch) => {
+                stack.pop();
+            }
+            _ => {}
+        }
+        out.push(ch);
+        prev_outside = Some(ch);
+    }
+    if in_string.is_some() {
+        if escaped {
+            out.pop();
+        }
+        out.push('"');
+    }
+    while let Some(c) = stack.pop() {
+        out.push(c);
+    }
+    out
+}
+
+fn parse_repaired_json(raw: &str) -> Option<serde_json::Value> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return Some(v);
+    }
+    let repaired = normalize_llm_json_light(trimmed);
+    serde_json::from_str::<serde_json::Value>(&repaired).ok()
+}
+
+fn call_from_json_value(val: &serde_json::Value, allowed: &[String]) -> Option<(String, String)> {
+    let obj = val.as_object()?;
+    let inner = obj
+        .get("function")
+        .and_then(serde_json::Value::as_object)
+        .unwrap_or(obj);
+    let name = inner.get("name")?.as_str()?.trim();
+    if !allowed.iter().any(|a| a == name) {
+        return None;
+    }
+    let args = inner
+        .get("arguments")
+        .or_else(|| inner.get("parameters"))
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let args_str = match args {
+        serde_json::Value::Object(_) => serde_json::to_string(&args).ok()?,
+        serde_json::Value::Null => "{}".to_owned(),
+        serde_json::Value::String(s) => match parse_repaired_json(&s)? {
+            o @ serde_json::Value::Object(_) => serde_json::to_string(&o).ok()?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((name.to_owned(), args_str))
+}
+
+fn parse_qwen_xml_body(body: &str, allowed: &[String]) -> Option<(String, String)> {
+    let rest = body.trim().strip_prefix("<function=")?;
+    let (name, mut rest) = rest.split_once('>')?;
+    let name = name.trim();
+    if !allowed.iter().any(|a| a == name) {
+        return None;
+    }
+    let mut map = serde_json::Map::new();
+    loop {
+        rest = rest.trim_start();
+        let Some(after) = rest.strip_prefix("<parameter=") else {
+            break;
+        };
+        let (param, after) = after.split_once('>')?;
+        let (val, next) = match after.find("</parameter>") {
+            Some(at) => (&after[..at], &after[at + "</parameter>".len()..]),
+            None => {
+                let end = after.find("</function>").unwrap_or(after.len());
+                (&after[..end], &after[end..])
+            }
+        };
+        let val = val.strip_prefix('\n').unwrap_or(val);
+        let val = val.strip_suffix('\n').unwrap_or(val);
+        map.insert(
+            param.trim().to_owned(),
+            serde_json::Value::String(val.to_owned()),
+        );
+        rest = next;
+    }
+    Some((
+        name.to_owned(),
+        serde_json::to_string(&serde_json::Value::Object(map)).ok()?,
+    ))
+}
+
+/// Extract tool calls emitted in `answer` when built-in tools are enabled,
+/// returning `(cleaned_text, parsed_calls)`.
+pub(crate) fn extract_tool_calls(
+    answer: &str,
+    allowed: &[String],
+) -> (String, Vec<ParsedToolCall>) {
+    if allowed.is_empty() || answer.trim().is_empty() {
+        return (answer.to_owned(), Vec::new());
+    }
+    let mut calls = Vec::new();
+    let mut cleaned = String::new();
+    let mut pos = 0usize;
+
+    fn push_call(calls: &mut Vec<ParsedToolCall>, name: String, arguments: String) {
+        let next_id = calls.len() + 1;
+        calls.push(ParsedToolCall {
+            id: format!("call_{next_id}"),
+            name,
+            arguments,
+        });
+    }
+
+    // Pass 1: `<tool_call>...</tool_call>` blocks (JSON or Qwen XML).
+    while let Some(rel) = answer[pos..].find("<tool_call>") {
+        let start = pos + rel;
+        let body_start = start + "<tool_call>".len();
+        let (body, end) = match answer[body_start..].find("</tool_call>") {
+            Some(e) => (
+                &answer[body_start..body_start + e],
+                body_start + e + "</tool_call>".len(),
+            ),
+            None => (&answer[body_start..], answer.len()),
+        };
+        let parsed = if body.trim_start().starts_with("<function=") {
+            parse_qwen_xml_body(body, allowed).map(|c| vec![c])
+        } else {
+            parse_repaired_json(body).and_then(|v| match &v {
+                serde_json::Value::Array(items) => items
+                    .iter()
+                    .map(|item| call_from_json_value(item, allowed))
+                    .collect::<Option<Vec<_>>>(),
+                _ => call_from_json_value(&v, allowed).map(|c| vec![c]),
+            })
+        };
+        if let Some(found) = parsed {
+            cleaned.push_str(&answer[pos..start]);
+            for (name, arguments) in found {
+                push_call(&mut calls, name, arguments);
+            }
+            pos = end;
+        } else {
+            cleaned.push_str(&answer[pos..end]);
+            pos = end;
+        }
+    }
+    if !calls.is_empty() {
+        cleaned.push_str(&answer[pos..]);
+        return (cleaned.trim().to_owned(), calls);
+    }
+
+    // Pass 2: bare `<function=NAME>...</function>` (if `<tool_call>` special token was stripped).
+    cleaned.clear();
+    pos = 0;
+    while let Some(rel) = answer[pos..].find("<function=") {
+        let start = pos + rel;
+        let end = answer[start..]
+            .find("</function>")
+            .map_or(answer.len(), |e| start + e + "</function>".len());
+        if let Some((name, arguments)) = parse_qwen_xml_body(&answer[start..end], allowed) {
+            cleaned.push_str(&answer[pos..start]);
+            push_call(&mut calls, name, arguments);
+            pos = end;
+        } else {
+            break;
+        }
+    }
+    if !calls.is_empty() {
+        cleaned.push_str(&answer[pos..]);
+        return (cleaned.trim().to_owned(), calls);
+    }
+
+    // Pass 3: `<|python_tag|>...` or `[TOOL_CALLS]...` or bare JSON call matching `allowed`.
+    let trimmed = answer
+        .trim()
+        .strip_prefix("<|python_tag|>")
+        .or_else(|| answer.trim().strip_prefix("[TOOL_CALLS]"))
+        .unwrap_or(answer.trim())
+        .trim();
+    if let Some(val) = parse_repaired_json(trimmed) {
+        match &val {
+            serde_json::Value::Array(items) => {
+                let parsed: Vec<_> = items
+                    .iter()
+                    .filter_map(|item| call_from_json_value(item, allowed))
+                    .collect();
+                if !parsed.is_empty() && parsed.len() == items.len() {
+                    for (name, arguments) in parsed {
+                        push_call(&mut calls, name, arguments);
+                    }
+                    return (String::new(), calls);
+                }
+            }
+            _ => {
+                if let Some((name, arguments)) = call_from_json_value(&val, allowed) {
+                    push_call(&mut calls, name, arguments);
+                    return (String::new(), calls);
+                }
+            }
+        }
+    }
+
+    (answer.to_owned(), Vec::new())
 }
 
 /// What has been sent on of a reply, so each piece goes once.
@@ -360,6 +782,7 @@ async fn follow(
     mut events: tokio::sync::broadcast::Receiver<pmetal_supervisor::Event>,
     job: &str,
     session: &str,
+    allowed_tools: &[String],
     sink: &dyn Sink,
 ) -> std::result::Result<Metrics, String> {
     let mut stream = InferStream::new();
@@ -432,11 +855,9 @@ async fn follow(
             ));
         }
     };
-    let (thinking, answer) = split_reasoning(&text);
-    let (thinking, answer) = (
-        thinking.map(|t| t.trim().to_string()),
-        answer.trim().to_string(),
-    );
+    let (thinking, raw_answer) = split_reasoning(&text);
+    let thinking = thinking.map(|t| t.trim().to_string());
+    let (answer, tool_calls) = extract_tool_calls(raw_answer.trim(), allowed_tools);
     Ok(Metrics {
         session_id: session.to_string(),
         generated_tokens: if complete { stats.tokens } else { 0 },
@@ -445,10 +866,14 @@ async fn follow(
             .map_or(0.0, |ttft| (ttft + stats.generating_seconds) * 1000.0),
         ttft_ms: stats.first_token_seconds.map(|s| s * 1000.0),
         tok_per_sec: (stats.tokens_per_second > 0.0).then_some(stats.tokens_per_second),
-        truncated_thinking: !stopped && thinking.is_some() && answer.is_empty(),
+        truncated_thinking: !stopped
+            && thinking.is_some()
+            && answer.is_empty()
+            && tool_calls.is_empty(),
         response_text: answer,
         thinking,
         stopped,
+        tool_calls,
     })
 }
 
@@ -516,6 +941,7 @@ mod tests {
                 None,
                 Arc::new(recorder.clone()),
                 "s1".to_string(),
+                None,
             )
             .await;
         (recorder, started)
@@ -546,12 +972,12 @@ mod tests {
             ChatTurn {
                 role: "user".into(),
                 content: "Hi".into(),
-                reasoning_content: None,
+                ..ChatTurn::default()
             },
             ChatTurn {
                 role: "assistant".into(),
                 content: "Hello!".into(),
-                reasoning_content: None,
+                ..ChatTurn::default()
             },
         ];
         let (recorder, started) = ask(&chat, spec(), history).await;
@@ -702,7 +1128,7 @@ mod tests {
         let chat = Chat::new(Ok(fake_pmetal(dir.path(), "exit 0")));
         let sink: Arc<dyn Sink> = Arc::new(Nobody);
         let start = |spec: InferSpec, history: Vec<ChatTurn>, id: &str| {
-            chat.start(spec, history, None, sink.clone(), id.to_string())
+            chat.start(spec, history, None, sink.clone(), id.to_string(), None)
         };
 
         let no_model = start(InferSpec::default(), Vec::new(), "s1")
@@ -715,7 +1141,7 @@ mod tests {
             vec![ChatTurn {
                 role: "robot".into(),
                 content: "x".into(),
-                reasoning_content: None,
+                ..ChatTurn::default()
             }],
             "s2",
         )
@@ -736,7 +1162,7 @@ mod tests {
             vec![ChatTurn {
                 role: "assistant".into(),
                 content: "x".into(),
-                reasoning_content: None,
+                ..ChatTurn::default()
             }],
             "s3",
         )
@@ -750,11 +1176,33 @@ mod tests {
 
         let missing = Chat::new(Err("PMetal's command-line tool was not found".into()));
         let no_binary = missing
-            .start(spec(), Vec::new(), None, sink.clone(), "s4".into())
+            .start(spec(), Vec::new(), None, sink.clone(), "s4".into(), None)
             .await
             .unwrap_err();
         assert!(no_binary.message().contains("not found"));
         assert_eq!(chat.active(), 0);
         assert_eq!(missing.active(), 0);
+    }
+
+    #[test]
+    fn extract_tool_calls_parses_tagged_xml_and_repaired_json() {
+        let allowed = vec!["python".into(), "web_search".into()];
+        let (text, calls) = extract_tool_calls(
+            "Let me compute.\n<tool_call>\n{'name': 'python', 'arguments': {'code': 'print(2+2)',},}\n</tool_call>",
+            &allowed,
+        );
+        assert_eq!(text, "Let me compute.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "python");
+        assert!(calls[0].arguments.contains("print(2+2)"));
+
+        let (text2, calls2) = extract_tool_calls(
+            "<function=web_search>\n<parameter=query>\nmlx rust\n</parameter>\n</function>",
+            &allowed,
+        );
+        assert_eq!(text2, "");
+        assert_eq!(calls2.len(), 1);
+        assert_eq!(calls2[0].name, "web_search");
+        assert!(calls2[0].arguments.contains("mlx rust"));
     }
 }

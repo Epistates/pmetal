@@ -18,7 +18,7 @@ use pmetal::core::jobs::{
     BenchSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec,
     ImatrixSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec, RlkdSpec,
     ServeSpec, SpeakSpec, Spec, TokenizeSpec, TrainAsrSpec, TrainDiffusionSpec, TrainDraftSpec,
-    TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec, VocodeSpec,
+    TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec, UpscaleSpec, VocodeSpec,
 };
 use pmetal::core::{FieldKind, JobFields, default_text, spec_from_text};
 use pmetal_supervisor::{LaunchOptions, LaunchPlan};
@@ -488,6 +488,11 @@ pub fn all() -> &'static [Box<dyn Kind>] {
                 "Transcribe",
                 "Transcribe a recording, optionally timing each word",
             ),
+            spec_kind::<UpscaleSpec>(
+                "upscale",
+                "Upscale",
+                "Super-resolve and enhance images with Kandinsky ImageSR 2.0",
+            ),
             spec_kind::<TrainTtsSpec>(
                 "train_tts",
                 "Voice",
@@ -567,6 +572,7 @@ mod tests {
             JobKind::Vocode,
             JobKind::Speak,
             JobKind::Transcribe,
+            JobKind::Upscale,
             JobKind::TrainTts,
             JobKind::TrainAsr,
         ] {
@@ -609,6 +615,7 @@ mod tests {
             writes::<VocodeSpec>(),
             writes::<SpeakSpec>(),
             writes::<TranscribeSpec>(),
+            writes::<UpscaleSpec>(),
             writes::<TrainTtsSpec>(),
             writes::<TrainAsrSpec>(),
             writes::<DecideSpec>(),

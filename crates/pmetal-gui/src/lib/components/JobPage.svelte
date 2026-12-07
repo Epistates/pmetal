@@ -9,6 +9,8 @@
   import { getStatusBadgeClass, stateLabel, formatDuration } from '#lib/utils.js';
   import SpecForm from './SpecForm.svelte';
   import JobMonitor from './JobMonitor.svelte';
+  import ImageCompareSlider from './ImageCompareSlider.svelte';
+  import { applyRecipe, recipesFor, type TrainingRecipe } from '#lib/recipes.js';
 
   interface Props {
     kind: JobKey;
@@ -25,7 +27,10 @@
   let formError = $state<string | null>(null);
   let submitting = $state(false);
   let selectedId = $state<string | null>(null);
+  let activeRecipeId = $state<string | null>(null);
   let loadedKind = '';
+
+  const recipes = $derived(recipesFor(kind));
 
   const selected = $derived(
     jobsStore.get(selectedId) ?? (selectedId === null ? (jobs[0] ?? null) : null),
@@ -51,10 +56,33 @@
       if (name in next) next[name] = text;
     }
     values = next;
+    activeRecipeId = null;
     issues = {};
     formError = null;
     selectedId = null;
   });
+
+  function chooseRecipe(recipe: TrainingRecipe) {
+    if (!form) return;
+    values = applyRecipe(form, recipe, values);
+    activeRecipeId = recipe.id;
+    formError = null;
+    issues = {};
+  }
+
+  function extractFlagValue(command: string, flag: string): string | null {
+    const escaped = flag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?:^|\\s)${escaped}\\s+(?:'([^']*)'|"([^"]*)"|(\\S+))`);
+    const m = command.match(re);
+    return m ? (m[1] ?? m[2] ?? m[3] ?? null) : null;
+  }
+
+  const selectedBeforePath = $derived(
+    selected ? (extractFlagValue(selected.command, '--input') ?? values.input ?? '') : '',
+  );
+  const selectedAfterPath = $derived(
+    selected ? (selected.result?.output_path ?? selected.output ?? values.output ?? '') : '',
+  );
 
   async function submit(e: Event) {
     e.preventDefault();
@@ -112,6 +140,42 @@
     <div class="grid grid-cols-1 gap-6 xl:grid-cols-2">
       <form onsubmit={submit} class="card" aria-label={`${form.label} settings`}>
         <div class="card-body space-y-4">
+          {#if recipes.length > 0}
+            <div class="rounded-lg border border-surface-200 dark:border-surface-700 bg-surface-50/70 dark:bg-surface-900/40 p-3 space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-xs font-semibold uppercase tracking-wide text-surface-600 dark:text-surface-300">
+                  1-Click Recipes
+                </span>
+                {#if activeRecipeId}
+                  {@const activeRecipe = recipes.find((r) => r.id === activeRecipeId)}
+                  {#if activeRecipe}
+                    <span class="text-xs text-surface-500 dark:text-surface-400 truncate">
+                      {activeRecipe.summary}
+                    </span>
+                  {/if}
+                {/if}
+              </div>
+              <div class="flex flex-wrap gap-2">
+                {#each recipes as recipe (recipe.id)}
+                  <button
+                    type="button"
+                    class={activeRecipeId === recipe.id
+                      ? 'inline-flex items-center gap-1.5 rounded-lg border border-accent-500 bg-accent-50 dark:bg-accent-950/50 px-2.5 py-1.5 text-xs font-medium text-accent-700 dark:text-accent-300 transition-colors'
+                      : 'inline-flex items-center gap-1.5 rounded-lg border border-surface-300 dark:border-surface-600 bg-white dark:bg-surface-800 px-2.5 py-1.5 text-xs font-medium text-surface-700 dark:text-surface-200 hover:border-accent-400 transition-colors'}
+                    title={recipe.summary}
+                    onclick={() => chooseRecipe(recipe)}
+                  >
+                    <span>{recipe.label}</span>
+                    {#if recipe.badge}
+                      <span class="rounded bg-surface-200/80 dark:bg-surface-700 px-1.5 py-0.5 text-[10px] font-semibold">
+                        {recipe.badge}
+                      </span>
+                    {/if}
+                  </button>
+                {/each}
+              </div>
+            </div>
+          {/if}
           <SpecForm {form} bind:values {issues} />
         </div>
         <div class="card-footer space-y-3">
@@ -156,6 +220,9 @@
 
         {#if selected}
           {#key selected.id}
+            {#if kind === 'upscale' && selected.state === 'completed' && selectedBeforePath && selectedAfterPath}
+              <ImageCompareSlider beforePath={selectedBeforePath} afterPath={selectedAfterPath} />
+            {/if}
             <JobMonitor job={selected} onremoved={() => (selectedId = null)} />
           {/key}
         {:else}

@@ -1,11 +1,59 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { datasetsStore, downloadsStore } from '#lib/stores.svelte.js';
-  import { errorMessage } from '#lib/api.js';
+  import { buildDatasetFromDocuments, errorMessage, pickFile } from '#lib/api.js';
+  import type { DatasetRecipeMode, DocIngestReport } from '#lib/api.js';
   import { formatBytes, formatEta, getStatusBadgeClass } from '#lib/utils.js';
 
   let query = $state('');
   let downloadError = $state<string | null>(null);
+
+  // Document-to-dataset recipe builder state
+  let docPaths = $state<string[]>([]);
+  let recipeMode = $state<DatasetRecipeMode>('section_qa');
+  let chunkChars = $state(1800);
+  let topicHint = $state('');
+  let recipeOutput = $state('custom-docs.jsonl');
+  let buildingRecipe = $state(false);
+  let recipeError = $state<string | null>(null);
+  let recipeReport = $state<DocIngestReport | null>(null);
+
+  async function addDocumentFile() {
+    recipeError = null;
+    try {
+      const picked = await pickFile('Select PDF, Markdown, TXT, HTML, DOCX, CSV, or JSON file');
+      if (picked && !docPaths.includes(picked)) {
+        docPaths = [...docPaths, picked];
+      }
+    } catch (e) {
+      recipeError = errorMessage(e);
+    }
+  }
+
+  function removeDocumentFile(path: string) {
+    docPaths = docPaths.filter((p) => p !== path);
+  }
+
+  async function buildRecipe(e: Event) {
+    e.preventDefault();
+    if (docPaths.length === 0 || buildingRecipe) return;
+    buildingRecipe = true;
+    recipeError = null;
+    recipeReport = null;
+    try {
+      recipeReport = await buildDatasetFromDocuments({
+        inputPaths: docPaths,
+        outputPath: recipeOutput.trim() || 'custom-docs.jsonl',
+        mode: recipeMode,
+        chunkChars,
+        topicHint: topicHint.trim() || null,
+      });
+    } catch (err) {
+      recipeError = errorMessage(err);
+    } finally {
+      buildingRecipe = false;
+    }
+  }
 
   const showTrending = $derived(!datasetsStore.searchQuery && datasetsStore.searchResults.length === 0);
   const shown = $derived(showTrending ? datasetsStore.trending : datasetsStore.searchResults);
@@ -125,4 +173,84 @@
       </div>
     </section>
   </div>
+
+  <!-- Document-to-Dataset Recipe Builder -->
+  <section class="card" aria-label="Build Dataset from Documents">
+    <div class="card-header flex items-center justify-between gap-3">
+      <div>
+        <h2 class="font-semibold">Build Dataset from Documents</h2>
+        <p class="text-xs text-surface-500 mt-0.5">
+          Convert PDF, Markdown, TXT, HTML, DOCX, CSV, or JSON files directly into a training JSONL dataset.
+        </p>
+      </div>
+      <button type="button" class="btn-secondary btn-sm" onclick={addDocumentFile}>Add Document</button>
+    </div>
+    <form class="card-body space-y-4" onsubmit={buildRecipe}>
+      {#if docPaths.length === 0}
+        <p class="text-sm text-surface-500">No documents added yet. Click &ldquo;Add Document&rdquo; to select local files.</p>
+      {:else}
+        <ul class="space-y-1.5">
+          {#each docPaths as docPath}
+            <li class="flex items-center justify-between gap-2 rounded bg-surface-50 dark:bg-surface-700/40 px-3 py-1.5 text-xs font-mono">
+              <span class="truncate">{docPath}</span>
+              <button type="button" class="btn-ghost btn-sm text-red-500 shrink-0" onclick={() => removeDocumentFile(docPath)}>Remove</button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+
+      <div class="grid grid-cols-1 md:grid-cols-4 gap-3">
+        <div>
+          <label class="label text-xs" for="doc-recipe-mode">Recipe Format</label>
+          <select id="doc-recipe-mode" class="input text-sm" bind:value={recipeMode}>
+            <option value="section_qa">Chat Q&amp;A (messages)</option>
+            <option value="pretrain_text">Continued Pretrain (text)</option>
+            <option value="prompt_completion">Prompt / Completion</option>
+          </select>
+        </div>
+        <div>
+          <label class="label text-xs" for="doc-chunk-chars">Chunk Size (chars)</label>
+          <input id="doc-chunk-chars" type="number" class="input text-sm" min="256" max="16384" step="128" bind:value={chunkChars} />
+        </div>
+        <div>
+          <label class="label text-xs" for="doc-topic-hint">Topic Hint (optional)</label>
+          <input id="doc-topic-hint" type="text" class="input text-sm" placeholder="e.g. Metal kernels" bind:value={topicHint} />
+        </div>
+        <div>
+          <label class="label text-xs" for="doc-output">Output JSONL (under output dir)</label>
+          <input id="doc-output" type="text" class="input text-sm" placeholder="custom-docs.jsonl" bind:value={recipeOutput} />
+        </div>
+      </div>
+
+      {#if recipeError}
+        <p role="alert" class="text-sm text-red-600 dark:text-red-400">{recipeError}</p>
+      {/if}
+
+      <div class="flex items-center gap-3">
+        <button class="btn-primary" disabled={docPaths.length === 0 || buildingRecipe}>
+          {buildingRecipe ? 'Building JSONL…' : 'Build JSONL'}
+        </button>
+        {#if recipeReport}
+          <span class="text-xs text-surface-600 dark:text-surface-400">
+            Wrote {recipeReport.rows_written} rows (~{recipeReport.approx_tokens} tokens) from {recipeReport.files_processed} file(s)
+          </span>
+          <a
+            href={`/run/train?dataset=${encodeURIComponent(recipeReport.output_path)}`}
+            class="btn-secondary btn-sm ml-auto"
+          >
+            Train on this dataset →
+          </a>
+        {/if}
+      </div>
+
+      {#if recipeReport && recipeReport.sample_rows.length > 0}
+        <details class="rounded-lg border border-surface-200 dark:border-surface-700 p-3 text-xs">
+          <summary class="cursor-pointer font-medium text-surface-600 dark:text-surface-300">
+            Preview sample rows ({recipeReport.sample_rows.length})
+          </summary>
+          <pre class="mt-2 max-h-60 overflow-auto font-mono text-[11px] text-surface-700 dark:text-surface-300">{JSON.stringify(recipeReport.sample_rows, null, 2)}</pre>
+        </details>
+      {/if}
+    </form>
+  </section>
 </div>

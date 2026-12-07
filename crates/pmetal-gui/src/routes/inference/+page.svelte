@@ -2,19 +2,53 @@
   import { onMount, onDestroy, tick } from 'svelte';
   import { page } from '$app/state';
   import { modelsStore } from '#lib/stores.svelte.js';
-  import { startChat, stopChat, onChatToken, onChatDone, onChatError, listTrainedAdapters, getModelDefaults, errorMessage } from '#lib/api.js';
-  import type { InferSpec, TrainedAdapter, ChatMetrics } from '#lib/api.js';
+  import {
+    startChat,
+    stopChat,
+    runSandboxedTool,
+    onChatToken,
+    onChatDone,
+    onChatError,
+    listTrainedAdapters,
+    getModelDefaults,
+    errorMessage,
+  } from '#lib/api.js';
+  import type {
+    InferSpec,
+    TrainedAdapter,
+    ChatMetrics,
+    ModelDefaults,
+    ParsedToolCall,
+    ToolExecResult,
+    ChatTurn,
+  } from '#lib/api.js';
   import { renderMarkdown } from '#lib/utils.js';
   import type { UnlistenFn } from '@tauri-apps/api/event';
 
   const DEFAULT_MAX_TOKENS = 1024;
+  const MAX_AGENT_TURNS = 6;
+
+  interface AbSide {
+    content: string;
+    thinking?: string;
+    isStreaming: boolean;
+    metrics?: ChatMetrics;
+    error?: string;
+  }
 
   interface ChatMessage {
-    role: 'user' | 'assistant';
+    role: 'user' | 'assistant' | 'tool';
     content: string;
     thinking?: string;
     isStreaming?: boolean;
     metrics?: ChatMetrics;
+    tool_calls?: ParsedToolCall[];
+    toolStatus?: Record<string, 'pending' | 'running' | 'done' | 'skipped'>;
+    toolResults?: Record<string, ToolExecResult>;
+    tool_call_id?: string;
+    tool_name?: string;
+    agentTurn?: number;
+    abBase?: AbSide;
   }
 
   // Model config
@@ -46,6 +80,11 @@
   let presencePenalty = $state<number | null>(null);
   let seed = $state<number | null>(null);
   let fp8 = $state(false);
+  let enableWebSearch = $state(false);
+  let enablePython = $state(false);
+  let enableBash = $state(false);
+  let toolApprovalMode = $state<'ask' | 'auto'>('ask');
+  let compareAb = $state(false);
   let noThinking = $state(false);
   let hideThinking = $state(false);
   let reasoningEffort = $state(''); // '' = the chat template's default
@@ -71,20 +110,51 @@
   let chatTemplateKwargs = $state('');
   let showParams = $state(false);
   let defaultsSource = $state(''); // which model the current defaults came from
+  let resolvedDefaults = $state<ModelDefaults | null>(null);
 
-  /** Reset sampling overrides and apply new model's defaults when model selection changes. */
+  function autoPh(value: number | null | undefined, fallback = 'Auto'): string {
+    return value == null ? fallback : `Auto (${value})`;
+  }
+
+  let autoTuneBadge = $derived.by(() => {
+    const d = resolvedDefaults;
+    if (!d || !selectedModel) return '';
+    const parts: string[] = [];
+    if (d.family) parts.push(d.family);
+    parts.push(noThinking ? 'instruct' : 'thinking');
+    if (d.quant_bits != null) parts.push(`${d.quant_bits}-bit`);
+    if (d.temperature != null) parts.push(`t=${d.temperature}`);
+    return parts.join(' · ');
+  });
+
+  /** Reset sampling overrides when model changes, and re-resolve preset defaults when model/mode/thinking changes. */
   $effect(() => {
     const model = selectedModel;
-    if (!model || model === defaultsSource) return;
-    defaultsSource = model;
-    temperature = null;
-    topK = null;
-    topP = null;
-    repetitionPenalty = null;
-    maxTokens = DEFAULT_MAX_TOKENS;
-    getModelDefaults(model).then((d) => {
-      if (defaultsSource !== model) return;
-      if (d.max_new_tokens != null) maxTokens = normalizeMaxTokensValue(d.max_new_tokens);
+    const mode = samplingMode;
+    const thinking = !noThinking;
+    if (!model) {
+      defaultsSource = '';
+      resolvedDefaults = null;
+      return;
+    }
+    const modelChanged = model !== defaultsSource;
+    if (modelChanged) {
+      defaultsSource = model;
+      temperature = null;
+      topK = null;
+      topP = null;
+      minP = null;
+      repetitionPenalty = null;
+      frequencyPenalty = null;
+      presencePenalty = null;
+      maxTokens = DEFAULT_MAX_TOKENS;
+    }
+    getModelDefaults(model, mode, thinking).then((d) => {
+      if (selectedModel !== model || samplingMode !== mode || !noThinking !== thinking) return;
+      resolvedDefaults = d;
+      if (modelChanged && d.max_new_tokens != null) {
+        maxTokens = normalizeMaxTokensValue(d.max_new_tokens);
+      }
     }).catch(() => {});
   });
 
@@ -154,9 +224,408 @@
 
   /** The reply being generated, if any: events of other sessions are not ours. */
   let session: string | null = null;
+  let compareSessionBase: string | null = null;
 
-  function finishLast(update: (m: ChatMessage) => ChatMessage) {
-    messages = messages.map((m, i) => (i === messages.length - 1 ? update(m) : m));
+  function activeToolsList(): string[] {
+    const tools: string[] = [];
+    if (enableWebSearch) tools.push('web_search');
+    if (enablePython) tools.push('python');
+    if (enableBash) tools.push('bash');
+    return tools;
+  }
+
+  function buildHistoryTurns(beforeIdx?: number): ChatTurn[] {
+    const slice = beforeIdx == null ? messages : messages.slice(0, beforeIdx);
+    const turns: ChatTurn[] = [];
+    for (const m of slice) {
+      if (m.role === 'user') {
+        if (!m.content.trim()) continue;
+        turns.push({ role: 'user', content: m.content });
+      } else if (m.role === 'assistant') {
+        const hasCalls = Boolean(m.tool_calls && m.tool_calls.length > 0);
+        if (!m.content.trim() && !hasCalls) continue;
+        turns.push({
+          role: 'assistant',
+          content: m.content,
+          reasoning_content: m.thinking ?? undefined,
+          tool_calls: hasCalls
+            ? m.tool_calls!.map((c) => ({
+                id: c.id,
+                type: 'function',
+                function: { name: c.name, arguments: c.arguments },
+              }))
+            : undefined,
+        });
+      } else if (m.role === 'tool' && m.tool_call_id) {
+        turns.push({
+          role: 'tool',
+          content: m.content,
+          tool_call_id: m.tool_call_id,
+        });
+      }
+    }
+    return turns;
+  }
+
+  function buildInferSpec(prompt: string, loraOverride: string | undefined): InferSpec {
+    return {
+      model: selectedModel,
+      lora: loraOverride,
+      prompt,
+      system: systemMessage || undefined,
+      temperature: temperature ?? undefined,
+      top_k: topK ?? undefined,
+      top_p: topP ?? undefined,
+      min_p: minP,
+      max_tokens: normalizeMaxTokensValue(maxTokens),
+      repetition_penalty: repetitionPenalty ?? undefined,
+      frequency_penalty: frequencyPenalty,
+      presence_penalty: presencePenalty,
+      seed,
+      fp8: fp8 || undefined,
+      no_thinking: noThinking || undefined,
+      hide_thinking: hideThinking || undefined,
+      reasoning_effort: reasoningEffort || undefined,
+      no_preserve_thinking: noPreserveThinking || undefined,
+      detect_repetition: detectRepetition || undefined,
+      mode: samplingMode !== 'auto' ? samplingMode : undefined,
+      backend: backend !== 'auto' ? backend : undefined,
+      ane_weights: aneWeights !== 'int8' ? aneWeights : undefined,
+      ane_max_seq_len: aneMaxSeqLen ?? undefined,
+      draft_model: draftModel.trim() || undefined,
+      mtp: mtp || undefined,
+      mtp_model: mtpModel.trim() || undefined,
+      mtp_draft_tokens: mtpDraftTokens ?? undefined,
+      experts_dir: expertsDir || undefined,
+      kv_quant:
+        kvQuant === 'tq4'
+          ? 4
+          : kvQuant === 'tq8'
+            ? 8
+            : kvQuant === 'auto' || kvQuant === '0' || kvQuant.startsWith('tq')
+              ? undefined
+              : parseInt(kvQuant),
+      kv_k_bits: kvKBits ?? undefined,
+      kv_v_bits: kvVBits ?? undefined,
+      kv_group_size: kvGroupSize ?? undefined,
+      kv_qjl: kvQjl || undefined,
+      no_kv_quant: kvQuant === '0' ? true : undefined,
+      kv_turboquant:
+        kvQuant === 'tq4' ||
+        kvQuant === 'tq8' ||
+        kvQuant === 'tq2_5' ||
+        kvQuant === 'tq3_5'
+          ? true
+          : undefined,
+      kv_turboquant_preset:
+        kvQuant === 'tq2_5' ? 'q2_5' : kvQuant === 'tq3_5' ? 'q3_5' : undefined,
+      prefill_step_size: prefillStepSize ?? undefined,
+      image: imagePaths.trim()
+        ? imagePaths.split(',').map((s) => s.trim()).filter(Boolean)
+        : undefined,
+      video: videoPaths.trim()
+        ? videoPaths.split(',').map((s) => s.trim()).filter(Boolean)
+        : undefined,
+      chat_template_kwargs: chatTemplateKwargs.trim() || undefined,
+    };
+  }
+
+  function updateMsgAt(idx: number, update: (m: ChatMessage) => ChatMessage) {
+    messages = messages.map((m, i) => (i === idx ? update(m) : m));
+  }
+
+  function parseToolArgs(raw: string): Record<string, unknown> {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
+    } catch {
+      return {};
+    }
+  }
+
+  async function continueAfterTools(assistantIdx: number) {
+    const msg = messages[assistantIdx];
+    if (!msg || isGenerating) return;
+    const calls = msg.tool_calls ?? [];
+    if (calls.length === 0) return;
+    const statusMap = msg.toolStatus ?? {};
+    if (calls.some((c) => statusMap[c.id] === 'pending' || statusMap[c.id] === 'running')) return;
+    const turn = msg.agentTurn ?? 0;
+    if (turn >= MAX_AGENT_TURNS) return;
+    const anyExecuted = calls.some((c) => statusMap[c.id] === 'done');
+    if (!anyExecuted) return;
+
+    const history = buildHistoryTurns();
+    const nextIdx = messages.length;
+    messages = [...messages, { role: 'assistant', content: '', isStreaming: true, agentTurn: turn + 1 }];
+    await scrollToBottom();
+    await runSingleReply(history, '', nextIdx, turn + 1);
+  }
+
+  async function executeToolCall(assistantIdx: number, call: ParsedToolCall, autoContinue = true) {
+    const msg = messages[assistantIdx];
+    if (!msg) return;
+    updateMsgAt(assistantIdx, (m) => ({
+      ...m,
+      toolStatus: { ...(m.toolStatus ?? {}), [call.id]: 'running' },
+    }));
+    let exec: ToolExecResult;
+    try {
+      exec = await runSandboxedTool(call.name, parseToolArgs(call.arguments));
+    } catch (e) {
+      exec = {
+        tool: call.name,
+        ok: false,
+        content: `Tool execution error: ${errorMessage(e)}`,
+        stdout: '',
+        stderr: errorMessage(e),
+        exit_code: 1,
+        timed_out: false,
+        duration_ms: 0,
+        citations: [],
+      };
+    }
+    updateMsgAt(assistantIdx, (m) => ({
+      ...m,
+      toolStatus: { ...(m.toolStatus ?? {}), [call.id]: 'done' },
+      toolResults: { ...(m.toolResults ?? {}), [call.id]: exec },
+    }));
+    messages = [
+      ...messages,
+      {
+        role: 'tool',
+        tool_call_id: call.id,
+        tool_name: call.name,
+        content: exec.content,
+      },
+    ];
+    await scrollToBottom();
+    if (autoContinue) {
+      await continueAfterTools(assistantIdx);
+    }
+  }
+
+  async function skipToolCall(assistantIdx: number, call: ParsedToolCall) {
+    updateMsgAt(assistantIdx, (m) => ({
+      ...m,
+      toolStatus: { ...(m.toolStatus ?? {}), [call.id]: 'skipped' },
+    }));
+    messages = [
+      ...messages,
+      {
+        role: 'tool',
+        tool_call_id: call.id,
+        tool_name: call.name,
+        content: '[Tool execution skipped by user.]',
+      },
+    ];
+    await continueAfterTools(assistantIdx);
+  }
+
+  async function runSingleReply(
+    history: ChatTurn[],
+    prompt: string,
+    assistantIdx: number,
+    agentTurn: number,
+  ) {
+    isGenerating = true;
+    inferenceStatus = 'loading';
+    const mine = crypto.randomUUID();
+    session = mine;
+    compareSessionBase = null;
+    let content = '';
+    let thinking = '';
+    const tools = activeToolsList();
+
+    try {
+      unlistenToken?.();
+      unlistenDone?.();
+      unlistenError?.();
+      unlistenToken = await onChatToken((e) => {
+        if (e.session_id !== mine) return;
+        inferenceStatus = 'generating';
+        thinking += e.thinking;
+        content += e.text;
+        updateMsgAt(assistantIdx, (m) => ({ ...m, content, thinking: thinking || undefined }));
+        scrollToBottom();
+      });
+      unlistenDone = await onChatDone(async (metrics) => {
+        if (metrics.session_id !== mine) return;
+        const parsed = metrics.truncated_thinking
+          ? { thinking: metrics.thinking, reply: truncatedThinkingReply }
+          : { thinking: metrics.thinking, reply: metrics.response_text };
+        const initialStatus: Record<string, 'pending' | 'running' | 'done' | 'skipped'> = {};
+        for (const call of metrics.tool_calls ?? []) {
+          initialStatus[call.id] = 'pending';
+        }
+        updateMsgAt(assistantIdx, (m) => ({
+          ...m,
+          content: parsed.reply,
+          thinking: parsed.thinking ?? undefined,
+          isStreaming: false,
+          metrics,
+          tool_calls: metrics.tool_calls?.length ? metrics.tool_calls : undefined,
+          toolStatus: metrics.tool_calls?.length ? initialStatus : undefined,
+          agentTurn,
+        }));
+        session = null;
+        isGenerating = false;
+        inferenceStatus = 'done';
+        await scrollToBottom();
+
+        if (
+          toolApprovalMode === 'auto' &&
+          metrics.tool_calls?.length &&
+          agentTurn < MAX_AGENT_TURNS &&
+          !metrics.stopped
+        ) {
+          for (const call of metrics.tool_calls) {
+            await executeToolCall(assistantIdx, call, false);
+          }
+          await continueAfterTools(assistantIdx);
+        }
+      });
+      unlistenError = await onChatError((e) => {
+        if (e.session_id !== mine) return;
+        error = e.error;
+        messages = messages.filter((m, i) => !(i === assistantIdx && m.isStreaming));
+        session = null;
+        isGenerating = false;
+        inferenceStatus = 'idle';
+      });
+
+      await startChat(
+        buildInferSpec(prompt, loraPath || undefined),
+        history,
+        mine,
+        tools,
+      );
+    } catch (e) {
+      error = errorMessage(e);
+      messages = messages.filter((_, i) => i !== assistantIdx);
+      session = null;
+      isGenerating = false;
+      inferenceStatus = 'idle';
+    }
+  }
+
+  async function runCompareAbReply(history: ChatTurn[], prompt: string, assistantIdx: number) {
+    isGenerating = true;
+    inferenceStatus = 'loading';
+    const adapterId = crypto.randomUUID();
+    const baseId = crypto.randomUUID();
+    session = adapterId;
+    compareSessionBase = baseId;
+    let adapterContent = '';
+    let adapterThinking = '';
+    let baseContent = '';
+    let baseThinking = '';
+    let adapterFinished = false;
+    let baseFinished = false;
+
+    const maybeFinishBoth = () => {
+      if (adapterFinished && baseFinished) {
+        session = null;
+        compareSessionBase = null;
+        isGenerating = false;
+        inferenceStatus = 'done';
+      }
+    };
+
+    try {
+      unlistenToken?.();
+      unlistenDone?.();
+      unlistenError?.();
+      unlistenToken = await onChatToken((e) => {
+        if (e.session_id === adapterId) {
+          inferenceStatus = 'generating';
+          adapterThinking += e.thinking;
+          adapterContent += e.text;
+          updateMsgAt(assistantIdx, (m) => ({
+            ...m,
+            content: adapterContent,
+            thinking: adapterThinking || undefined,
+          }));
+          scrollToBottom();
+        } else if (e.session_id === baseId) {
+          inferenceStatus = 'generating';
+          baseThinking += e.thinking;
+          baseContent += e.text;
+          updateMsgAt(assistantIdx, (m) => ({
+            ...m,
+            abBase: {
+              ...(m.abBase ?? { content: '', isStreaming: true }),
+              content: baseContent,
+              thinking: baseThinking || undefined,
+              isStreaming: true,
+            },
+          }));
+          scrollToBottom();
+        }
+      });
+      unlistenDone = await onChatDone((metrics) => {
+        if (metrics.session_id === adapterId) {
+          adapterFinished = true;
+          updateMsgAt(assistantIdx, (m) => ({
+            ...m,
+            content: metrics.truncated_thinking ? truncatedThinkingReply : metrics.response_text,
+            thinking: metrics.thinking ?? undefined,
+            isStreaming: false,
+            metrics,
+          }));
+          maybeFinishBoth();
+        } else if (metrics.session_id === baseId) {
+          baseFinished = true;
+          updateMsgAt(assistantIdx, (m) => ({
+            ...m,
+            abBase: {
+              content: metrics.truncated_thinking ? truncatedThinkingReply : metrics.response_text,
+              thinking: metrics.thinking ?? undefined,
+              isStreaming: false,
+              metrics,
+            },
+          }));
+          maybeFinishBoth();
+        }
+      });
+      unlistenError = await onChatError((e) => {
+        if (e.session_id === adapterId) {
+          adapterFinished = true;
+          error = `Adapter error: ${e.error}`;
+          updateMsgAt(assistantIdx, (m) => ({ ...m, isStreaming: false }));
+          maybeFinishBoth();
+        } else if (e.session_id === baseId) {
+          baseFinished = true;
+          updateMsgAt(assistantIdx, (m) => ({
+            ...m,
+            abBase: {
+              ...(m.abBase ?? { content: '', isStreaming: false }),
+              isStreaming: false,
+              error: e.error,
+            },
+          }));
+          maybeFinishBoth();
+        }
+      });
+
+      await Promise.all([
+        startChat(buildInferSpec(prompt, undefined), history, baseId, null),
+        startChat(buildInferSpec(prompt, loraPath || undefined), history, adapterId, null),
+      ]);
+    } catch (e) {
+      error = errorMessage(e);
+      session = null;
+      compareSessionBase = null;
+      isGenerating = false;
+      inferenceStatus = 'idle';
+      updateMsgAt(assistantIdx, (m) => ({
+        ...m,
+        isStreaming: false,
+        abBase: m.abBase ? { ...m.abBase, isStreaming: false } : undefined,
+      }));
+    }
   }
 
   async function handleSend() {
@@ -166,156 +635,41 @@
     error = null;
     const prompt = userInput.trim();
     userInput = '';
-    const history = messages
-      .filter(
-        (m) =>
-          (m.role === 'user' || m.role === 'assistant') &&
-          m.content.trim().length > 0,
-      )
-      .map((m) => ({
-        role: m.role,
-        content: m.content,
-        reasoning_content: m.role === 'assistant' && m.thinking ? m.thinking : undefined,
-      }));
+    const history = buildHistoryTurns();
+    const isAb = compareAb && loraPath.trim().length > 0;
+    const assistantIdx = messages.length + 1;
 
     messages = [
       ...messages,
       { role: 'user', content: prompt },
-      { role: 'assistant', content: '', isStreaming: true },
+      {
+        role: 'assistant',
+        content: '',
+        isStreaming: true,
+        agentTurn: 0,
+        abBase: isAb ? { content: '', isStreaming: true } : undefined,
+      },
     ];
     await scrollToBottom();
 
-    isGenerating = true;
-    inferenceStatus = 'loading';
-    const mine = crypto.randomUUID();
-    session = mine;
-    let content = '';
-    let thinking = '';
-
-    try {
-      // Listening before starting, and for this session only, so a reply that
-      // was stopped cannot leak its last tokens into the next one.
-      unlistenToken?.();
-      unlistenDone?.();
-      unlistenError?.();
-      unlistenToken = await onChatToken((e) => {
-        if (e.session_id !== mine) return;
-        inferenceStatus = 'generating';
-        // The reasoning arrives apart from the answer, so it shows as it is
-        // written, in its own block.
-        thinking += e.thinking;
-        content += e.text;
-        finishLast((m) => ({ ...m, content, thinking: thinking || undefined }));
-        scrollToBottom();
-      });
-      unlistenDone = await onChatDone((metrics) => {
-        if (metrics.session_id !== mine) return;
-        const parsed = metrics.truncated_thinking
-          ? { thinking: metrics.thinking, reply: truncatedThinkingReply }
-          : { thinking: metrics.thinking, reply: metrics.response_text };
-        finishLast((m) => ({
-          ...m,
-          content: parsed.reply,
-          thinking: parsed.thinking ?? undefined,
-          isStreaming: false,
-          metrics,
-        }));
-        session = null;
-        isGenerating = false;
-        inferenceStatus = 'done';
-        scrollToBottom();
-      });
-      unlistenError = await onChatError((e) => {
-        if (e.session_id !== mine) return;
-        error = e.error;
-        messages = messages.filter((m, i) => !(i === messages.length - 1 && m.isStreaming));
-        session = null;
-        isGenerating = false;
-        inferenceStatus = 'idle';
-      });
-
-      await startChat(
-        {
-          model: selectedModel,
-          lora: loraPath || undefined,
-          prompt,
-          system: systemMessage || undefined,
-          temperature: temperature ?? undefined,
-          top_k: topK ?? undefined,
-          top_p: topP ?? undefined,
-          min_p: minP,
-          max_tokens: normalizeMaxTokensValue(maxTokens),
-          repetition_penalty: repetitionPenalty ?? undefined,
-          frequency_penalty: frequencyPenalty,
-          presence_penalty: presencePenalty,
-          seed,
-          fp8: fp8 || undefined,
-          no_thinking: noThinking || undefined,
-          hide_thinking: hideThinking || undefined,
-          reasoning_effort: reasoningEffort || undefined,
-          no_preserve_thinking: noPreserveThinking || undefined,
-          detect_repetition: detectRepetition || undefined,
-          mode: samplingMode !== 'auto' ? samplingMode : undefined,
-          backend: backend !== 'auto' ? backend : undefined,
-          ane_weights: aneWeights !== 'int8' ? aneWeights : undefined,
-          ane_max_seq_len: aneMaxSeqLen ?? undefined,
-          draft_model: draftModel.trim() || undefined,
-          mtp: mtp || undefined,
-          mtp_model: mtpModel.trim() || undefined,
-          mtp_draft_tokens: mtpDraftTokens ?? undefined,
-          experts_dir: expertsDir || undefined,
-          kv_quant:
-            kvQuant === 'tq4'
-              ? 4
-              : kvQuant === 'tq8'
-                ? 8
-                : kvQuant === 'auto' || kvQuant === '0' || kvQuant.startsWith('tq')
-                  ? undefined
-                  : parseInt(kvQuant),
-          kv_k_bits: kvKBits ?? undefined,
-          kv_v_bits: kvVBits ?? undefined,
-          kv_group_size: kvGroupSize ?? undefined,
-          kv_qjl: kvQjl || undefined,
-          no_kv_quant: kvQuant === '0' ? true : undefined,
-          kv_turboquant:
-            kvQuant === 'tq4' ||
-            kvQuant === 'tq8' ||
-            kvQuant === 'tq2_5' ||
-            kvQuant === 'tq3_5'
-              ? true
-              : undefined,
-          kv_turboquant_preset:
-            kvQuant === 'tq2_5' ? 'q2_5' : kvQuant === 'tq3_5' ? 'q3_5' : undefined,
-          prefill_step_size: prefillStepSize ?? undefined,
-          image: imagePaths.trim()
-            ? imagePaths.split(',').map((s) => s.trim()).filter(Boolean)
-            : undefined,
-          video: videoPaths.trim()
-            ? videoPaths.split(',').map((s) => s.trim()).filter(Boolean)
-            : undefined,
-          chat_template_kwargs: chatTemplateKwargs.trim() || undefined,
-        },
-        history,
-        mine,
-      );
-    } catch (e) {
-      error = errorMessage(e);
-      messages = messages.slice(0, -1);
-      session = null;
-      isGenerating = false;
-      inferenceStatus = 'idle';
+    if (isAb) {
+      await runCompareAbReply(history, prompt, assistantIdx);
+    } else {
+      await runSingleReply(history, prompt, assistantIdx, 0);
     }
   }
 
   async function handleStop() {
-    await stopChat(session ?? undefined).catch(console.error);
+    if (session) await stopChat(session).catch(console.error);
+    if (compareSessionBase) await stopChat(compareSessionBase).catch(console.error);
     // The reply stops at its next token; what was written is kept.
   }
 
   async function clearChat() {
     if (isGenerating) {
-      await stopChat(session ?? undefined).catch(console.error);
+      await handleStop();
       session = null;
+      compareSessionBase = null;
       isGenerating = false;
       inferenceStatus = 'idle';
     }
@@ -444,6 +798,41 @@
         <span class="text-surface-600 dark:text-surface-400">Show thinking</span>
       </label>
 
+      {#if loraPath.trim()}
+        <label class="flex items-center gap-2 text-sm cursor-pointer" title="Stream Base model and Fine-tuned Adapter side by side">
+          <input type="checkbox" class="rounded" bind:checked={compareAb} />
+          <span class="text-surface-600 dark:text-surface-400">Compare A/B</span>
+        </label>
+      {/if}
+
+      <div class="flex items-center gap-2 rounded-lg border border-surface-200 dark:border-surface-700 px-2.5 py-1 text-xs">
+        <span class="font-medium text-surface-500 uppercase tracking-wide">Tools</span>
+        <label class="flex items-center gap-1 cursor-pointer">
+          <input type="checkbox" class="rounded" bind:checked={enableWebSearch} disabled={compareAb && loraPath.trim().length > 0} />
+          <span>Web Search</span>
+        </label>
+        <label class="flex items-center gap-1 cursor-pointer">
+          <input type="checkbox" class="rounded" bind:checked={enablePython} disabled={compareAb && loraPath.trim().length > 0} />
+          <span>Python</span>
+        </label>
+        <label class="flex items-center gap-1 cursor-pointer">
+          <input type="checkbox" class="rounded" bind:checked={enableBash} disabled={compareAb && loraPath.trim().length > 0} />
+          <span>Bash</span>
+        </label>
+        {#if enableWebSearch || enablePython || enableBash}
+          <select class="bg-transparent text-xs font-medium text-surface-700 dark:text-surface-300 outline-none" aria-label="Tool approval mode" bind:value={toolApprovalMode}>
+            <option value="ask">Ask</option>
+            <option value="auto">Auto</option>
+          </select>
+        {/if}
+      </div>
+
+      {#if autoTuneBadge}
+        <span class="hidden lg:inline-flex items-center gap-1 rounded-full bg-accent-500/10 px-2.5 py-0.5 text-xs font-medium text-accent-700 dark:text-accent-300" title="Automatic model-card & quantization-aware sampling parameters">
+          {resolvedDefaults?.auto_tuned ? 'Auto-tuned:' : 'Defaults:'} {autoTuneBadge}
+        </span>
+      {/if}
+
       <button
         class="btn-ghost btn-sm text-surface-500"
         aria-label="Clear conversation"
@@ -462,34 +851,34 @@
         <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
           <div>
             <label class="label" for="inf-temp">Temperature</label>
-            <input id="inf-temp" type="number" class="input text-sm" step="0.05" min="0" max="2" bind:value={temperature} />
+            <input id="inf-temp" type="number" class="input text-sm" step="0.05" min="0" max="2" placeholder={autoPh(resolvedDefaults?.temperature)} bind:value={temperature} />
           </div>
           <div>
             <label class="label" for="inf-topk">Top-K</label>
-            <input id="inf-topk" type="number" class="input text-sm" min="0" bind:value={topK} />
+            <input id="inf-topk" type="number" class="input text-sm" min="0" placeholder={autoPh(resolvedDefaults?.top_k)} bind:value={topK} />
           </div>
           <div>
             <label class="label" for="inf-topp">Top-P</label>
-            <input id="inf-topp" type="number" class="input text-sm" step="0.05" min="0" max="1" bind:value={topP} />
+            <input id="inf-topp" type="number" class="input text-sm" step="0.05" min="0" max="1" placeholder={autoPh(resolvedDefaults?.top_p)} bind:value={topP} />
           </div>
           <div>
             <label class="label" for="inf-minp">Min-P</label>
-            <input id="inf-minp" type="number" class="input text-sm" step="0.01" min="0" max="1" bind:value={minP} />
+            <input id="inf-minp" type="number" class="input text-sm" step="0.01" min="0" max="1" placeholder={autoPh(resolvedDefaults?.min_p, 'Auto (off)')} bind:value={minP} />
           </div>
         </div>
         <!-- Row 2: penalties, seed, KV cache -->
         <div class="grid grid-cols-2 md:grid-cols-5 gap-4">
           <div>
             <label class="label" for="inf-rep">Rep. Penalty</label>
-            <input id="inf-rep" type="number" class="input text-sm" step="0.05" min="1" bind:value={repetitionPenalty} />
+            <input id="inf-rep" type="number" class="input text-sm" step="0.05" min="1" placeholder={autoPh(resolvedDefaults?.repetition_penalty, 'Auto (1.0)')} bind:value={repetitionPenalty} />
           </div>
           <div>
             <label class="label" for="inf-freq">Freq. Penalty</label>
-            <input id="inf-freq" type="number" class="input text-sm" step="0.05" min="0" max="2" bind:value={frequencyPenalty} />
+            <input id="inf-freq" type="number" class="input text-sm" step="0.05" min="0" max="2" placeholder={autoPh(resolvedDefaults?.frequency_penalty, 'Auto (0.0)')} bind:value={frequencyPenalty} />
           </div>
           <div>
             <label class="label" for="inf-pres">Pres. Penalty</label>
-            <input id="inf-pres" type="number" class="input text-sm" step="0.05" min="0" max="2" bind:value={presencePenalty} />
+            <input id="inf-pres" type="number" class="input text-sm" step="0.05" min="0" max="2" placeholder={autoPh(resolvedDefaults?.presence_penalty, 'Auto (0.0)')} bind:value={presencePenalty} />
           </div>
           <div>
             <label class="label" for="inf-seed">Seed</label>
@@ -711,6 +1100,52 @@
             {message.content}
           </div>
         </div>
+      {:else if message.role === 'tool'}
+        <!-- Tool output turn -->
+        <div class="flex justify-start" role="article" aria-label="Tool result">
+          <details class="max-w-[80%] rounded-lg border border-surface-200 dark:border-surface-700 bg-surface-50 dark:bg-surface-900/60 px-3 py-2 text-xs">
+            <summary class="cursor-pointer select-none font-mono font-medium text-surface-600 dark:text-surface-300">
+              Tool result: {message.tool_name ?? 'tool'} ({message.content.length} chars)
+            </summary>
+            <pre class="mt-2 max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-surface-700 dark:text-surface-300">{message.content}</pre>
+          </details>
+        </div>
+      {:else if message.abBase}
+        <!-- Base vs. Adapter Side-by-Side A/B Card -->
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3" role="article" aria-label="Base vs Adapter comparison">
+          <div class="rounded-2xl bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 p-4 space-y-2">
+            <div class="flex items-center justify-between text-xs font-semibold text-surface-500 uppercase tracking-wider">
+              <span>Base Model</span>
+              {#if message.abBase.metrics?.tok_per_sec != null}
+                <span class="font-mono">{message.abBase.metrics.tok_per_sec.toFixed(1)} tok/s · {message.abBase.metrics.ttft_ms?.toFixed(0) ?? '-'}ms TTFT</span>
+              {/if}
+            </div>
+            {#if message.abBase.error}
+              <p class="text-xs text-red-600 dark:text-red-400">{message.abBase.error}</p>
+            {:else}
+              <div class="text-sm leading-relaxed text-surface-900 dark:text-surface-100 markdown-content">
+                {#if message.abBase.content}{@html renderMarkdown(message.abBase.content)}{/if}
+                {#if message.abBase.isStreaming}
+                  <span class="inline-block w-2 h-4 bg-surface-400 animate-pulse ml-0.5 align-text-bottom"></span>
+                {/if}
+              </div>
+            {/if}
+          </div>
+          <div class="rounded-2xl bg-white dark:bg-surface-800 border border-accent-500/40 p-4 space-y-2">
+            <div class="flex items-center justify-between text-xs font-semibold text-accent-600 dark:text-accent-400 uppercase tracking-wider">
+              <span>Adapter ({configLabel})</span>
+              {#if message.metrics?.tok_per_sec != null}
+                <span class="font-mono">{message.metrics.tok_per_sec.toFixed(1)} tok/s · {message.metrics.ttft_ms?.toFixed(0) ?? '-'}ms TTFT</span>
+              {/if}
+            </div>
+            <div class="text-sm leading-relaxed text-surface-900 dark:text-surface-100 markdown-content">
+              {#if message.content}{@html renderMarkdown(message.content)}{/if}
+              {#if message.isStreaming}
+                <span class="inline-block w-2 h-4 bg-primary-500 animate-pulse ml-0.5 align-text-bottom"></span>
+              {/if}
+            </div>
+          </div>
+        </div>
       {:else}
         <!-- Assistant message -->
         <div class="group flex justify-start gap-1 items-end" role="article" aria-label="Assistant message">
@@ -743,14 +1178,50 @@
             {/if}
 
             <!-- Response with markdown rendering -->
-            <div class="rounded-2xl rounded-tl-sm bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 px-4 py-3 text-sm leading-relaxed text-surface-900 dark:text-surface-100 markdown-content">
-              {#if message.content}
-                {@html renderMarkdown(message.content)}
-              {/if}
-              {#if message.isStreaming}
-                <span class="inline-block w-2 h-4 bg-primary-500 animate-pulse ml-0.5 align-text-bottom" aria-label="Generating..." aria-live="polite"></span>
-              {/if}
-            </div>
+            {#if message.content || message.isStreaming || !message.tool_calls?.length}
+              <div class="rounded-2xl rounded-tl-sm bg-white dark:bg-surface-800 border border-surface-200 dark:border-surface-700 px-4 py-3 text-sm leading-relaxed text-surface-900 dark:text-surface-100 markdown-content">
+                {#if message.content}
+                  {@html renderMarkdown(message.content)}
+                {/if}
+                {#if message.isStreaming}
+                  <span class="inline-block w-2 h-4 bg-primary-500 animate-pulse ml-0.5 align-text-bottom" aria-label="Generating..." aria-live="polite"></span>
+                {/if}
+              </div>
+            {/if}
+            <!-- Inline sandboxed tool-call cards -->
+            {#if message.tool_calls?.length}
+              <div class="space-y-2">
+                {#each message.tool_calls as call (call.id)}
+                  {@const status = message.toolStatus?.[call.id] ?? 'pending'}
+                  {@const result = message.toolResults?.[call.id]}
+                  <div class="rounded-xl border border-surface-200 dark:border-surface-700 bg-surface-50 dark:bg-surface-900/60 p-3 text-xs space-y-2">
+                    <div class="flex items-center justify-between gap-3">
+                      <span class="font-mono font-semibold text-surface-800 dark:text-surface-200">
+                        {call.name === 'python' ? 'Python (Seatbelt)' : call.name === 'bash' ? 'Bash (Seatbelt)' : 'Web Search'}
+                      </span>
+                      {#if status === 'pending'}
+                        <div class="flex items-center gap-2">
+                          <button class="btn-primary btn-sm text-xs" disabled={isGenerating} onclick={() => executeToolCall(idx, call)}>Run (Sandboxed)</button>
+                          <button class="btn-ghost btn-sm text-xs" disabled={isGenerating} onclick={() => skipToolCall(idx, call)}>Skip</button>
+                        </div>
+                      {:else}
+                        <span class="font-mono uppercase text-[10px] text-surface-500">{status}</span>
+                      {/if}
+                    </div>
+                    <pre class="overflow-x-auto rounded bg-surface-100 dark:bg-surface-800 p-2 font-mono text-[11px] text-surface-700 dark:text-surface-300">{call.arguments}</pre>
+                    {#if result?.citations.length}
+                      <ul class="space-y-1 text-[11px]">
+                        {#each result.citations as cite}
+                          <li class="truncate text-surface-600 dark:text-surface-400">
+                            <span class="font-medium text-surface-800 dark:text-surface-200">{cite.title}</span> — {cite.url}
+                          </li>
+                        {/each}
+                      </ul>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+            {/if}
             <!-- Inference metrics -->
             {#if message.metrics && !message.isStreaming}
               <div class="flex items-center gap-3 px-2 text-[10px] text-surface-400 dark:text-surface-500 font-mono">

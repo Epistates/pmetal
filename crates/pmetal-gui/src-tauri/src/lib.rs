@@ -122,6 +122,7 @@ pub fn run() {
             clear_hf_token,
             pick_directory,
             pick_file,
+            read_image_preview,
             list_models,
             refresh_models,
             get_model_info,
@@ -141,6 +142,7 @@ pub fn run() {
             get_trending_datasets,
             list_cached_datasets,
             peek_dataset_columns,
+            build_dataset_from_documents,
             list_job_forms,
             start_job,
             stop_job,
@@ -150,6 +152,7 @@ pub fn run() {
             job_output,
             job_steps,
             list_trained_adapters,
+            run_sandboxed_tool,
             start_chat,
             stop_chat,
         ])

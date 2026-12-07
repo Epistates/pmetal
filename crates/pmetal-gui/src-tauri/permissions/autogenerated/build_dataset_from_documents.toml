@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-build-dataset-from-documents"
+description = "Enables the build_dataset_from_documents command without any pre-configured scope."
+commands.allow = ["build_dataset_from_documents"]
+
+[[permission]]
+identifier = "deny-build-dataset-from-documents"
+description = "Denies the build_dataset_from_documents command without any pre-configured scope."
+commands.deny = ["build_dataset_from_documents"]

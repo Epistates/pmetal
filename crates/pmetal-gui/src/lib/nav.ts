@@ -40,6 +40,7 @@ const icons = {
   speaker:
     'M15.536 8.464a5 5 0 010 7.072m2.828-9.9a9 9 0 010 12.728M5.586 15H4a1 1 0 01-1-1v-4a1 1 0 011-1h1.586l4.707-4.707C10.923 3.663 12 4.109 12 5v14c0 .891-1.077 1.337-1.707.707L5.586 15z',
   mic: 'M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z',
+  image: 'M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z',
 };
 
 /** How a job appears in the sidebar. */
@@ -80,6 +81,7 @@ export const SECTIONS: NavSection[] = [
       job('dflash', 'DFlash', 'Speculative decoding', icons.bolt),
       job('speak', 'Speak', 'Text to speech', icons.speaker),
       job('transcribe', 'Transcribe', 'Speech to text', icons.mic),
+      job('upscale', 'Upscale', 'Image super-resolution', icons.image),
     ],
   },
   {

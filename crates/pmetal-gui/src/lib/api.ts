@@ -113,6 +113,15 @@ export const pickDirectory = (title?: string) =>
 export const pickFile = (title?: string) =>
   invoke<string | null>('pick_file', { title: title ?? null });
 
+export interface ImagePreview {
+  data_url: string;
+  filename: string;
+  size_bytes: number;
+}
+
+export const readImagePreview = (path: string) =>
+  invoke<ImagePreview>('read_image_preview', { path });
+
 // =============================================================================
 // Models
 // =============================================================================
@@ -163,8 +172,14 @@ export interface ModelDefaults {
   temperature: number | null;
   top_k: number | null;
   top_p: number | null;
+  min_p: number | null;
   max_new_tokens: number | null;
   repetition_penalty: number | null;
+  frequency_penalty: number | null;
+  presence_penalty: number | null;
+  family: string | null;
+  quant_bits: number | null;
+  auto_tuned: boolean;
   max_position_embeddings: number | null;
   hidden_size: number | null;
   num_hidden_layers: number | null;
@@ -199,8 +214,16 @@ export const listModels = () => invoke<CachedModel[]>('list_models');
 export const refreshModels = () => invoke<CachedModel[]>('refresh_models');
 export const getModelInfo = (modelId: string) =>
   invoke<ModelInfo | null>('get_model_info', { modelId });
-export const getModelDefaults = (modelId: string) =>
-  invoke<ModelDefaults>('get_model_defaults', { modelId });
+export const getModelDefaults = (
+  modelId: string,
+  mode?: string | null,
+  thinking?: boolean | null,
+) =>
+  invoke<ModelDefaults>('get_model_defaults', {
+    modelId,
+    mode: mode ?? null,
+    thinking: thinking ?? null,
+  });
 export const getModelFit = (modelId: string) => invoke<ModelFitInfo>('get_model_fit', { modelId });
 export const deleteModel = (modelId: string) => invoke<void>('delete_model', { modelId });
 export const addModelDirectory = (path: string) =>
@@ -249,6 +272,31 @@ export const getTrendingDatasets = (limit?: number) =>
 export const listCachedDatasets = () => invoke<CachedDatasetInfo[]>('list_cached_datasets');
 export const peekDatasetColumns = (path: string, limit?: number) =>
   invoke<DatasetPeek>('peek_dataset_columns', { path, limit: limit ?? null });
+
+export type DatasetRecipeMode = 'section_qa' | 'pretrain_text' | 'prompt_completion';
+
+export interface DocIngestReport {
+  output_path: string;
+  files_processed: number;
+  rows_written: number;
+  approx_tokens: number;
+  sample_rows: Record<string, unknown>[];
+}
+
+export const buildDatasetFromDocuments = (args: {
+  inputPaths: string[];
+  outputPath: string;
+  mode: DatasetRecipeMode;
+  chunkChars?: number;
+  topicHint?: string | null;
+}) =>
+  invoke<DocIngestReport>('build_dataset_from_documents', {
+    inputPaths: args.inputPaths,
+    outputPath: args.outputPath,
+    mode: args.mode,
+    chunkChars: args.chunkChars ?? null,
+    topicHint: args.topicHint ?? null,
+  });
 
 // =============================================================================
 // Downloads
@@ -414,10 +462,41 @@ export function startJob<K extends JobKey>(kind: K, values: JobValues<K>): Promi
 // Chat
 // =============================================================================
 
+export interface ParsedToolCall {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+export interface ToolCitation {
+  title: string;
+  url: string;
+  snippet: string;
+  page_excerpt: string | null;
+}
+
+export interface ToolExecResult {
+  tool: string;
+  ok: boolean;
+  content: string;
+  stdout: string;
+  stderr: string;
+  exit_code: number | null;
+  timed_out: boolean;
+  duration_ms: number;
+  citations: ToolCitation[];
+}
+
 export interface ChatTurn {
-  role: 'user' | 'assistant' | 'system';
+  role: 'user' | 'assistant' | 'system' | 'tool';
   content: string;
   reasoning_content?: string | null;
+  tool_calls?: Array<{
+    id: string;
+    type: 'function';
+    function: { name: string; arguments: string };
+  }>;
+  tool_call_id?: string;
 }
 
 export interface ChatMetrics {
@@ -431,16 +510,29 @@ export interface ChatMetrics {
   thinking: string | null;
   truncated_thinking: boolean;
   stopped: boolean;
+  tool_calls: ParsedToolCall[];
 }
 
 /**
  * Start a reply. The events it produces carry `sessionId`, which the page
  * chooses so it can recognise them before this resolves.
  */
-export const startChat = (spec: InferSpec, messages: ChatTurn[] | null, sessionId: string) =>
-  invoke<void>('start_chat', { spec, messages, sessionId });
+export const startChat = (
+  spec: InferSpec,
+  messages: ChatTurn[] | null,
+  sessionId: string,
+  enabledTools?: string[] | null,
+) =>
+  invoke<void>('start_chat', {
+    spec,
+    messages,
+    sessionId,
+    enabledTools: enabledTools && enabledTools.length > 0 ? enabledTools : null,
+  });
 export const stopChat = (sessionId?: string) =>
   invoke<void>('stop_chat', { sessionId: sessionId ?? null });
+export const runSandboxedTool = (tool: string, args: Record<string, unknown>) =>
+  invoke<ToolExecResult>('run_sandboxed_tool', { tool, arguments: args });
 
 // =============================================================================
 // Events
