@@ -1,6 +1,7 @@
 //! Tile grid scheduling, replicate padding, PyTorch-compatible float bicubic
 //! resampling, and boundary-aware Hanning blending windows.
 
+use std::borrow::Cow;
 use std::f32::consts::PI;
 
 use rayon::prelude::*;
@@ -21,21 +22,22 @@ pub fn tile_positions(length: usize, tile: usize, stride: usize) -> Vec<usize> {
 }
 
 /// Replicate-pad an HWC `[H, W, 3]` RGB buffer on the bottom and right edges so both
-/// spatial dimensions are at least `min_tile`.
+/// spatial dimensions are at least `min_tile`, borrowing `rgb` without copying when
+/// padding is unnecessary.
 ///
 /// Returns `(padded_rgb, padded_h, padded_w)`.
-pub fn pad_to_min_tile_rgb(
-    rgb: &[f32],
+pub fn pad_to_min_tile_rgb<'a>(
+    rgb: &'a [f32],
     height: usize,
     width: usize,
     min_tile: usize,
-) -> (Vec<f32>, usize, usize) {
+) -> (Cow<'a, [f32]>, usize, usize) {
     assert_eq!(rgb.len(), height * width * 3);
     assert!(height > 0 && width > 0, "image dimensions must be positive");
     let padded_h = height.max(min_tile);
     let padded_w = width.max(min_tile);
     if padded_h == height && padded_w == width {
-        return (rgb.to_vec(), height, width);
+        return (Cow::Borrowed(rgb), height, width);
     }
     let mut out = vec![0.0f32; padded_h * padded_w * 3];
     for r in 0..padded_h {
@@ -47,7 +49,7 @@ pub fn pad_to_min_tile_rgb(
             out[dst_idx..dst_idx + 3].copy_from_slice(&rgb[src_idx..src_idx + 3]);
         }
     }
-    (out, padded_h, padded_w)
+    (Cow::Owned(out), padded_h, padded_w)
 }
 
 #[inline]
@@ -95,16 +97,17 @@ fn plan_bicubic_axis(src_len: usize, dst_len: usize) -> BicubicAxisPlan {
     BicubicAxisPlan { indices, weights }
 }
 
-/// Resize an HWC `[src_h, src_w, 3]` float32 RGB image to `[dst_h, dst_w, 3]`,
+/// Resize an HWC `[src_h, src_w, CHANNELS]` float32 buffer to `[dst_h, dst_w, CHANNELS]`,
 /// matching PyTorch `F.interpolate(..., mode="bicubic", align_corners=False).clamp(0.0, 1.0)`.
-pub fn bicubic_resize_rgb_f32(
+pub fn bicubic_resize_channels_f32<const CHANNELS: usize>(
     src: &[f32],
     src_h: usize,
     src_w: usize,
     dst_h: usize,
     dst_w: usize,
 ) -> Vec<f32> {
-    assert_eq!(src.len(), src_h * src_w * 3);
+    assert!(CHANNELS > 0);
+    assert_eq!(src.len(), src_h * src_w * CHANNELS);
     assert!(src_h > 0 && src_w > 0 && dst_h > 0 && dst_w > 0);
     if src_h == dst_h && src_w == dst_w {
         return src.iter().map(|v| v.clamp(0.0, 1.0)).collect();
@@ -113,20 +116,20 @@ pub fn bicubic_resize_rgb_f32(
     let x_plan = plan_bicubic_axis(src_w, dst_w);
     let y_plan = plan_bicubic_axis(src_h, dst_h);
 
-    // Horizontal pass: [src_h, src_w, 3] -> [src_h, dst_w, 3] (unclamped intermediate).
-    let mut horiz = vec![0.0f32; src_h * dst_w * 3];
+    // Horizontal pass: [src_h, src_w, C] -> [src_h, dst_w, C] (unclamped intermediate).
+    let mut horiz = vec![0.0f32; src_h * dst_w * CHANNELS];
     horiz
-        .par_chunks_exact_mut(dst_w * 3)
+        .par_chunks_exact_mut(dst_w * CHANNELS)
         .enumerate()
         .for_each(|(r, dst_row)| {
-            let src_row = &src[r * src_w * 3..(r + 1) * src_w * 3];
+            let src_row = &src[r * src_w * CHANNELS..(r + 1) * src_w * CHANNELS];
             for (c, (idx, w)) in x_plan.indices.iter().zip(x_plan.weights.iter()).enumerate() {
-                let o0 = idx[0] * 3;
-                let o1 = idx[1] * 3;
-                let o2 = idx[2] * 3;
-                let o3 = idx[3] * 3;
-                let d = c * 3;
-                for ch in 0..3 {
+                let o0 = idx[0] * CHANNELS;
+                let o1 = idx[1] * CHANNELS;
+                let o2 = idx[2] * CHANNELS;
+                let o3 = idx[3] * CHANNELS;
+                let d = c * CHANNELS;
+                for ch in 0..CHANNELS {
                     dst_row[d + ch] = src_row[o0 + ch] * w[0]
                         + src_row[o1 + ch] * w[1]
                         + src_row[o2 + ch] * w[2]
@@ -135,9 +138,9 @@ pub fn bicubic_resize_rgb_f32(
             }
         });
 
-    // Vertical pass: [src_h, dst_w, 3] -> [dst_h, dst_w, 3], clamped to [0, 1].
-    let mut out = vec![0.0f32; dst_h * dst_w * 3];
-    let row_elems = dst_w * 3;
+    // Vertical pass: [src_h, dst_w, C] -> [dst_h, dst_w, C], clamped to [0, 1].
+    let mut out = vec![0.0f32; dst_h * dst_w * CHANNELS];
+    let row_elems = dst_w * CHANNELS;
     out.par_chunks_exact_mut(row_elems)
         .enumerate()
         .for_each(|(r, dst_row)| {
@@ -154,6 +157,29 @@ pub fn bicubic_resize_rgb_f32(
         });
 
     out
+}
+
+/// Resize an HWC `[src_h, src_w, 3]` float32 RGB image to `[dst_h, dst_w, 3]`,
+/// matching PyTorch `F.interpolate(..., mode="bicubic", align_corners=False).clamp(0.0, 1.0)`.
+pub fn bicubic_resize_rgb_f32(
+    src: &[f32],
+    src_h: usize,
+    src_w: usize,
+    dst_h: usize,
+    dst_w: usize,
+) -> Vec<f32> {
+    bicubic_resize_channels_f32::<3>(src, src_h, src_w, dst_h, dst_w)
+}
+
+/// Resize a single-channel `[src_h, src_w]` float32 plane (e.g. RGBA alpha) to `[dst_h, dst_w]`.
+pub fn bicubic_resize_plane_f32(
+    src: &[f32],
+    src_h: usize,
+    src_w: usize,
+    dst_h: usize,
+    dst_w: usize,
+) -> Vec<f32> {
+    bicubic_resize_channels_f32::<1>(src, src_h, src_w, dst_h, dst_w)
 }
 
 /// Boundary-aware Hanning blend weights shaped `[height * width]` (row-major).
@@ -209,11 +235,16 @@ mod tests {
     }
 
     #[test]
-    fn pad_to_min_tile_replicates_edges() {
+    fn pad_to_min_tile_borrows_unpadded_and_replicates_edges() {
+        let large = vec![0.5f32; 4 * 4 * 3];
+        let (borrowed, lh, lw) = pad_to_min_tile_rgb(&large, 4, 4, 4);
+        assert_eq!((lh, lw), (4, 4));
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+
         let src = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6]; // 1x2
         let (padded, ph, pw) = pad_to_min_tile_rgb(&src, 1, 2, 3);
         assert_eq!((ph, pw), (3, 3));
-        // Row 2, Col 2 must replicate (row 0, col 1).
+        assert!(matches!(padded, Cow::Owned(_)));
         let idx = (2 * 3 + 2) * 3;
         assert_eq!(&padded[idx..idx + 3], &[0.4, 0.5, 0.6]);
     }
@@ -229,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn bicubic_preserves_constant_and_identity() {
+    fn bicubic_preserves_constant_and_identity_rgb_and_plane() {
         let constant = vec![0.42f32; 8 * 10 * 3];
         let resized = bicubic_resize_rgb_f32(&constant, 8, 10, 24, 30);
         assert_eq!(resized.len(), 24 * 30 * 3);
@@ -240,5 +271,12 @@ mod tests {
         let ident: Vec<f32> = (0..(6 * 6 * 3)).map(|i| (i as f32) / 150.0).collect();
         let same = bicubic_resize_rgb_f32(&ident, 6, 6, 6, 6);
         assert_eq!(ident, same);
+
+        let alpha = vec![0.73f32; 4 * 5];
+        let alpha_up = bicubic_resize_plane_f32(&alpha, 4, 5, 16, 20);
+        assert_eq!(alpha_up.len(), 16 * 20);
+        for &v in &alpha_up {
+            assert!((v - 0.73).abs() < 1e-5, "got {v}");
+        }
     }
 }

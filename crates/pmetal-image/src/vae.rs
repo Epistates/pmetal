@@ -7,13 +7,15 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use pmetal_runtime::compat::nn::{Conv2d, GroupNorm, Linear};
-use pmetal_runtime::compat::{Array, Dtype, Param, nn, ops};
+use pmetal_runtime::compat::{Array, Dtype, Param, ops};
+use pmetal_runtime::inline_array::clear_cache;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ImageError, Result};
+use crate::kernels::group_norm_nhwc;
 use crate::weights::{
-    cast_if_needed, ensure_all_consumed, expect_shape, load_component_tensors, take_opt_tensor,
-    take_tensor,
+    cast_if_needed, ensure_all_consumed, expect_shape, load_component_tensors,
+    load_fused_qkv_linear, load_linear_maybe_quantized, take_opt_tensor, take_tensor,
 };
 
 const VAE_GROUP_NORM_EPS: f32 = 1e-6;
@@ -173,12 +175,15 @@ fn load_conv2d(
     )?;
     // PyTorch OIHW -> MLX OHWI
     let weight = cast_if_needed(raw_w.transpose_axes(&[0, 2, 3, 1]), dtype);
+    weight.eval();
 
     let b_key = format!("{prefix}.bias");
     let bias = match take_opt_tensor(tensors, &b_key) {
         Some(b) => {
             expect_shape(&b, &[out_ch as i32], &b_key)?;
-            Some(cast_if_needed(b, dtype))
+            let b = cast_if_needed(b, dtype);
+            b.eval();
+            Some(b)
         }
         None => None,
     };
@@ -206,35 +211,29 @@ fn load_group_norm(
     let b = take_tensor(tensors, &b_key)?;
     expect_shape(&w, &[channels as i32], &w_key)?;
     expect_shape(&b, &[channels as i32], &b_key)?;
+    let w = cast_if_needed(w, dtype);
+    let b = cast_if_needed(b, dtype);
+    w.eval();
+    b.eval();
     Ok(GroupNorm {
         group_count: groups,
         dimensions: channels as i32,
         eps: VAE_GROUP_NORM_EPS,
-        weight: Param::new(Some(cast_if_needed(w, dtype))),
-        bias: Param::new(Some(cast_if_needed(b, dtype))),
+        weight: Param::new(Some(w)),
+        bias: Param::new(Some(b)),
     })
 }
 
-fn load_linear(
-    tensors: &mut HashMap<String, Array>,
-    prefix: &str,
-    out_features: usize,
-    in_features: usize,
-    dtype: Dtype,
-) -> Result<Linear> {
-    let w_key = format!("{prefix}.weight");
-    let w = take_tensor(tensors, &w_key)?;
-    expect_shape(&w, &[out_features as i32, in_features as i32], &w_key)?;
-    let weight = cast_if_needed(w, dtype);
-    let b_key = format!("{prefix}.bias");
-    let bias = match take_opt_tensor(tensors, &b_key) {
-        Some(b) => {
-            expect_shape(&b, &[out_features as i32], &b_key)?;
-            Some(cast_if_needed(b, dtype))
-        }
-        None => None,
-    };
-    Ok(Linear::from_weight(weight, bias))
+#[inline]
+fn run_group_norm_silu(gn: &GroupNorm, x: &Array, apply_silu: bool) -> Result<Array> {
+    group_norm_nhwc(
+        x,
+        gn.weight.value.as_ref(),
+        gn.bias.value.as_ref(),
+        gn.group_count,
+        gn.eps,
+        apply_silu,
+    )
 }
 
 #[derive(Debug)]
@@ -297,16 +296,16 @@ impl ResnetBlock2D {
         })
     }
 
-    fn forward(&self, x: &Array) -> Array {
-        let h = nn::silu(&self.norm1.forward(x));
+    fn forward(&self, x: &Array) -> Result<Array> {
+        let h = run_group_norm_silu(&self.norm1, x, true)?;
         let h = self.conv1.forward(&h);
-        let h = nn::silu(&self.norm2.forward(&h));
+        let h = run_group_norm_silu(&self.norm2, &h, true)?;
         let h = self.conv2.forward(&h);
         let skip = match &self.conv_shortcut {
             Some(shortcut) => shortcut.forward(x),
             None => x.clone(),
         };
-        h.add(&skip)
+        Ok(h.add(&skip))
     }
 }
 
@@ -375,9 +374,7 @@ impl Upsample2D {
 #[derive(Debug)]
 struct MidAttention2D {
     group_norm: GroupNorm,
-    to_q: Linear,
-    to_k: Linear,
-    to_v: Linear,
+    to_qkv: Linear,
     to_out: Linear,
 }
 
@@ -396,44 +393,36 @@ impl MidAttention2D {
             groups,
             dtype,
         )?;
-        let to_q = load_linear(
+        let to_qkv = load_fused_qkv_linear(
             tensors,
-            &format!("{prefix}.to_q"),
+            prefix,
+            ("to_q", "to_k", "to_v"),
             channels,
-            channels,
+            true,
             dtype,
+            None,
         )?;
-        let to_k = load_linear(
-            tensors,
-            &format!("{prefix}.to_k"),
-            channels,
-            channels,
-            dtype,
-        )?;
-        let to_v = load_linear(
-            tensors,
-            &format!("{prefix}.to_v"),
-            channels,
-            channels,
-            dtype,
-        )?;
-        let to_out = load_linear(
+        let to_out = load_linear_maybe_quantized(
             tensors,
             &format!("{prefix}.to_out.0"),
             channels,
             channels,
+            false,
             dtype,
+            None,
         )?;
+        to_out.weight.value.eval();
+        if let Some(ref b) = to_out.bias.value {
+            b.eval();
+        }
         Ok(Self {
             group_norm,
-            to_q,
-            to_k,
-            to_v,
+            to_qkv,
             to_out,
         })
     }
 
-    fn forward(&self, x: &Array) -> Array {
+    fn forward(&self, x: &Array) -> Result<Array> {
         let shape = x.shape();
         let batch = shape[0];
         let height = shape[1];
@@ -441,13 +430,13 @@ impl MidAttention2D {
         let channels = shape[3];
         let seq_len = height * width;
 
-        let h = self
-            .group_norm
-            .forward(x)
-            .reshape(&[batch, seq_len, channels]);
-        let q = self.to_q.forward(&h);
-        let k = self.to_k.forward(&h);
-        let v = self.to_v.forward(&h);
+        let h =
+            run_group_norm_silu(&self.group_norm, x, false)?.reshape(&[batch, seq_len, channels]);
+        let qkv = self.to_qkv.forward(&h);
+        let parts = ops::split(&qkv, 3, -1);
+        let q = &parts[0];
+        let k = &parts[1];
+        let v = &parts[2];
 
         let k_t = k.transpose_axes(&[0, 2, 1]);
         let scale = Array::from_f32((channels as f32).powf(-0.5));
@@ -459,7 +448,7 @@ impl MidAttention2D {
                 .as_dtype(Dtype::Float32.as_i32())
                 .multiply(&scale);
             let probs = scores.softmax(-1).as_dtype(v_dtype);
-            probs.matmul(&v)
+            probs.matmul(v)
         } else {
             // Chunk over queries so 128x128 (N = 16,384) attention stays bounded in memory.
             let mut chunks = Vec::new();
@@ -472,7 +461,7 @@ impl MidAttention2D {
                     .as_dtype(Dtype::Float32.as_i32())
                     .multiply(&scale);
                 let probs = scores.softmax(-1).as_dtype(v_dtype);
-                chunks.push(probs.matmul(&v));
+                chunks.push(probs.matmul(v));
                 start = end;
             }
             ops::concatenate_owned_axis(&chunks, 1)
@@ -482,7 +471,7 @@ impl MidAttention2D {
             .to_out
             .forward(&attn)
             .reshape(&[batch, height, width, channels]);
-        x.add(&out)
+        Ok(x.add(&out))
     }
 }
 
@@ -536,10 +525,10 @@ impl MidBlock2D {
         })
     }
 
-    fn forward(&self, x: &Array) -> Array {
-        let mut h = self.resnet0.forward(x);
+    fn forward(&self, x: &Array) -> Result<Array> {
+        let mut h = self.resnet0.forward(x)?;
         if let Some(attn) = &self.attention {
-            h = attn.forward(&h);
+            h = attn.forward(&h)?;
         }
         self.resnet1.forward(&h)
     }
@@ -590,15 +579,15 @@ impl DownEncoderBlock2D {
         })
     }
 
-    fn forward(&self, x: &Array) -> Array {
+    fn forward(&self, x: &Array) -> Result<Array> {
         let mut h = x.clone();
         for resnet in &self.resnets {
-            h = resnet.forward(&h);
+            h = resnet.forward(&h)?;
         }
         if let Some(ds) = &self.downsample {
             h = ds.forward(&h);
         }
-        h
+        Ok(h)
     }
 }
 
@@ -644,15 +633,15 @@ impl UpDecoderBlock2D {
         Ok(Self { resnets, upsample })
     }
 
-    fn forward(&self, x: &Array) -> Array {
+    fn forward(&self, x: &Array) -> Result<Array> {
         let mut h = x.clone();
         for resnet in &self.resnets {
-            h = resnet.forward(&h);
+            h = resnet.forward(&h)?;
         }
         if let Some(us) = &self.upsample {
             h = us.forward(&h);
         }
-        h
+        Ok(h)
     }
 }
 
@@ -729,14 +718,14 @@ impl Encoder2D {
         })
     }
 
-    fn forward(&self, x: &Array) -> Array {
+    fn forward(&self, x: &Array) -> Result<Array> {
         let mut h = self.conv_in.forward(x);
         for block in &self.down_blocks {
-            h = block.forward(&h);
+            h = block.forward(&h)?;
         }
-        h = self.mid_block.forward(&h);
-        h = nn::silu(&self.conv_norm_out.forward(&h));
-        self.conv_out.forward(&h)
+        h = self.mid_block.forward(&h)?;
+        h = run_group_norm_silu(&self.conv_norm_out, &h, true)?;
+        Ok(self.conv_out.forward(&h))
     }
 }
 
@@ -813,14 +802,14 @@ impl Decoder2D {
         })
     }
 
-    fn forward(&self, z: &Array) -> Array {
+    fn forward(&self, z: &Array) -> Result<Array> {
         let mut h = self.conv_in.forward(z);
-        h = self.mid_block.forward(&h);
+        h = self.mid_block.forward(&h)?;
         for block in &self.up_blocks {
-            h = block.forward(&h);
+            h = block.forward(&h)?;
         }
-        h = nn::silu(&self.conv_norm_out.forward(&h));
-        self.conv_out.forward(&h)
+        h = run_group_norm_silu(&self.conv_norm_out, &h, true)?;
+        Ok(self.conv_out.forward(&h))
     }
 }
 
@@ -841,7 +830,7 @@ impl AutoencoderKl {
     pub fn from_dir(vae_dir: &Path, dtype: Dtype) -> Result<Self> {
         let cfg_path = vae_dir.join("config.json");
         let cfg: AutoencoderKlConfig = serde_json::from_str(&std::fs::read_to_string(&cfg_path)?)?;
-        let tensors = load_component_tensors(vae_dir)?;
+        let tensors = load_component_tensors(vae_dir, dtype)?;
         Self::from_weights(cfg, tensors, dtype)
     }
 
@@ -881,6 +870,7 @@ impl AutoencoderKl {
             None
         };
         ensure_all_consumed(&tensors, "AutoencoderKL")?;
+        clear_cache();
         Ok(Self {
             config,
             compute_dtype: dtype,
@@ -889,6 +879,113 @@ impl AutoencoderKl {
             quant_conv,
             post_quant_conv,
         })
+    }
+
+    /// Copy `config.json` and save VAE weights to `vae_dir`.
+    pub fn save_to_dir(&self, vae_dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(vae_dir)?;
+        std::fs::write(
+            vae_dir.join("config.json"),
+            serde_json::to_string_pretty(&self.config)?,
+        )?;
+        let mut out = Vec::new();
+        let push_conv = |out: &mut Vec<(String, Array)>, prefix: &str, c: &Conv2d| {
+            // MLX OHWI -> PyTorch OIHW
+            let w_oihw = c.weight.value.transpose_axes(&[0, 3, 1, 2]);
+            w_oihw.eval();
+            out.push((format!("{prefix}.weight"), w_oihw));
+            if let Some(b) = &c.bias.value {
+                out.push((format!("{prefix}.bias"), b.clone()));
+            }
+        };
+        let push_gn = |out: &mut Vec<(String, Array)>, prefix: &str, gn: &GroupNorm| {
+            if let Some(w) = &gn.weight.value {
+                out.push((format!("{prefix}.weight"), w.clone()));
+            }
+            if let Some(b) = &gn.bias.value {
+                out.push((format!("{prefix}.bias"), b.clone()));
+            }
+        };
+        let push_resnet = |out: &mut Vec<(String, Array)>, prefix: &str, r: &ResnetBlock2D| {
+            push_gn(out, &format!("{prefix}.norm1"), &r.norm1);
+            push_conv(out, &format!("{prefix}.conv1"), &r.conv1);
+            push_gn(out, &format!("{prefix}.norm2"), &r.norm2);
+            push_conv(out, &format!("{prefix}.conv2"), &r.conv2);
+            if let Some(sc) = &r.conv_shortcut {
+                push_conv(out, &format!("{prefix}.conv_shortcut"), sc);
+            }
+        };
+        let push_mid = |out: &mut Vec<(String, Array)>, prefix: &str, m: &MidBlock2D| {
+            push_resnet(out, &format!("{prefix}.resnets.0"), &m.resnet0);
+            if let Some(a) = &m.attention {
+                push_gn(
+                    out,
+                    &format!("{prefix}.attentions.0.group_norm"),
+                    &a.group_norm,
+                );
+                crate::weights::export_linear_tensors(
+                    out,
+                    &format!("{prefix}.attentions.0.to_qkv"),
+                    &a.to_qkv,
+                );
+                crate::weights::export_linear_tensors(
+                    out,
+                    &format!("{prefix}.attentions.0.to_out.0"),
+                    &a.to_out,
+                );
+            }
+            push_resnet(out, &format!("{prefix}.resnets.1"), &m.resnet1);
+        };
+
+        push_conv(&mut out, "encoder.conv_in", &self.encoder.conv_in);
+        for (i, blk) in self.encoder.down_blocks.iter().enumerate() {
+            for (j, r) in blk.resnets.iter().enumerate() {
+                push_resnet(&mut out, &format!("encoder.down_blocks.{i}.resnets.{j}"), r);
+            }
+            if let Some(ds) = &blk.downsample {
+                push_conv(
+                    &mut out,
+                    &format!("encoder.down_blocks.{i}.downsamplers.0.conv"),
+                    &ds.conv,
+                );
+            }
+        }
+        push_mid(&mut out, "encoder.mid_block", &self.encoder.mid_block);
+        push_gn(
+            &mut out,
+            "encoder.conv_norm_out",
+            &self.encoder.conv_norm_out,
+        );
+        push_conv(&mut out, "encoder.conv_out", &self.encoder.conv_out);
+
+        push_conv(&mut out, "decoder.conv_in", &self.decoder.conv_in);
+        push_mid(&mut out, "decoder.mid_block", &self.decoder.mid_block);
+        for (i, blk) in self.decoder.up_blocks.iter().enumerate() {
+            for (j, r) in blk.resnets.iter().enumerate() {
+                push_resnet(&mut out, &format!("decoder.up_blocks.{i}.resnets.{j}"), r);
+            }
+            if let Some(us) = &blk.upsample {
+                push_conv(
+                    &mut out,
+                    &format!("decoder.up_blocks.{i}.upsamplers.0.conv"),
+                    &us.conv,
+                );
+            }
+        }
+        push_gn(
+            &mut out,
+            "decoder.conv_norm_out",
+            &self.decoder.conv_norm_out,
+        );
+        push_conv(&mut out, "decoder.conv_out", &self.decoder.conv_out);
+
+        if let Some(qc) = &self.quant_conv {
+            push_conv(&mut out, "quant_conv", qc);
+        }
+        if let Some(pqc) = &self.post_quant_conv {
+            push_conv(&mut out, "post_quant_conv", pqc);
+        }
+        crate::weights::save_component_safetensors(vae_dir, &out)
     }
 
     /// Return the loaded VAE configuration.
@@ -912,7 +1009,7 @@ impl AutoencoderKl {
             )));
         }
         let x = cast_if_needed(x.clone(), self.compute_dtype);
-        let mut moments = self.encoder.forward(&x);
+        let mut moments = self.encoder.forward(&x)?;
         if let Some(qc) = &self.quant_conv {
             moments = qc.forward(&moments);
         }
@@ -934,7 +1031,180 @@ impl AutoencoderKl {
         if let Some(pqc) = &self.post_quant_conv {
             z = pqc.forward(&z);
         }
-        Ok(self.decoder.forward(&z))
+        self.decoder.forward(&z)
+    }
+
+    /// Encode `[1, H, W, C]` in overlapping pixel tiles of size `tile_px` (aligned to VAE scale)
+    /// to bound peak GPU activation memory on large or memory-constrained devices.
+    pub fn encode_mode_tiled(&self, x: &Array, tile_px: usize, overlap_px: usize) -> Result<Array> {
+        let shape = x.shape();
+        if shape.len() != 4 || shape[0] != 1 || shape[3] != self.config.in_channels as i32 {
+            return Err(ImageError::InvalidInput(format!(
+                "tiled VAE encode expected [1, H, W, {}], got {shape:?}",
+                self.config.in_channels
+            )));
+        }
+        let scale = self.config.spatial_scale_factor();
+        let h = shape[1] as usize;
+        let w = shape[2] as usize;
+        if h <= tile_px && w <= tile_px {
+            return self.encode_mode(x);
+        }
+        if tile_px < scale
+            || tile_px % scale != 0
+            || overlap_px >= tile_px
+            || overlap_px % scale != 0
+        {
+            return Err(ImageError::InvalidInput(format!(
+                "VAE tile_px ({tile_px}) and overlap_px ({overlap_px}) must be aligned to {scale} with overlap < tile"
+            )));
+        }
+        let stride_px = tile_px - overlap_px;
+        let tops = crate::tiling::tile_positions(h, tile_px.min(h), stride_px.max(scale));
+        let lefts = crate::tiling::tile_positions(w, tile_px.min(w), stride_px.max(scale));
+        let th = tile_px.min(h);
+        let tw = tile_px.min(w);
+        let lat_h = h / scale;
+        let lat_w = w / scale;
+        let lat_ch = self.config.latent_channels;
+        let mut accum = vec![0.0f32; lat_h * lat_w * lat_ch];
+        let mut weights = vec![0.0f32; lat_h * lat_w];
+
+        let mut windows: HashMap<(bool, bool, bool, bool), Vec<f32>> = HashMap::new();
+        for (ri, &top) in tops.iter().enumerate() {
+            for (ci, &left) in lefts.iter().enumerate() {
+                let tile = x.slice(
+                    &[0, top as i32, left as i32, 0],
+                    &[1, (top + th) as i32, (left + tw) as i32, shape[3]],
+                );
+                let lat = self.encode_mode(&tile)?.as_dtype(Dtype::Float32.as_i32());
+                lat.eval();
+                let lat_data = lat.as_slice::<f32>();
+                let lth = th / scale;
+                let ltw = tw / scale;
+                let ltop = top / scale;
+                let lleft = left / scale;
+                let bkey = (
+                    ri == 0,
+                    ri + 1 == tops.len(),
+                    ci == 0,
+                    ci + 1 == lefts.len(),
+                );
+                let win = windows.entry(bkey).or_insert_with(|| {
+                    crate::tiling::boundary_aware_window(lth, ltw, bkey.0, bkey.1, bkey.2, bkey.3)
+                });
+                for r in 0..lth {
+                    for c in 0..ltw {
+                        let wv = win[r * ltw + c];
+                        let dst_idx = (ltop + r) * lat_w + (lleft + c);
+                        weights[dst_idx] += wv;
+                        let src_off = (r * ltw + c) * lat_ch;
+                        let dst_off = dst_idx * lat_ch;
+                        for ch in 0..lat_ch {
+                            accum[dst_off + ch] += lat_data[src_off + ch] * wv;
+                        }
+                    }
+                }
+            }
+        }
+        for (i, &w) in weights.iter().enumerate().take(lat_h * lat_w) {
+            let inv = 1.0 / w.max(1e-6);
+            let off = i * lat_ch;
+            for ch in 0..lat_ch {
+                accum[off + ch] *= inv;
+            }
+        }
+        Ok(Array::from_f32_slice(
+            &accum,
+            &[1, lat_h as i32, lat_w as i32, lat_ch as i32],
+        ))
+    }
+
+    /// Decode `[1, H_lat, W_lat, latent_channels]` in overlapping latent tiles (`tile_lat x tile_lat`)
+    /// to bound peak GPU activation memory during decode.
+    pub fn decode_tiled(
+        &self,
+        latents: &Array,
+        tile_lat: usize,
+        overlap_lat: usize,
+    ) -> Result<Array> {
+        let shape = latents.shape();
+        if shape.len() != 4 || shape[0] != 1 || shape[3] != self.config.latent_channels as i32 {
+            return Err(ImageError::InvalidInput(format!(
+                "tiled VAE decode expected [1, H, W, {}], got {shape:?}",
+                self.config.latent_channels
+            )));
+        }
+        let h = shape[1] as usize;
+        let w = shape[2] as usize;
+        if h <= tile_lat && w <= tile_lat {
+            return self.decode(latents);
+        }
+        if tile_lat == 0 || overlap_lat >= tile_lat {
+            return Err(ImageError::InvalidInput(format!(
+                "VAE latent tile_lat ({tile_lat}) must be > overlap_lat ({overlap_lat})"
+            )));
+        }
+        let scale = self.config.spatial_scale_factor();
+        let out_h = h * scale;
+        let out_w = w * scale;
+        let out_ch = self.config.out_channels;
+        let stride_lat = tile_lat - overlap_lat;
+        let tops = crate::tiling::tile_positions(h, tile_lat.min(h), stride_lat.max(1));
+        let lefts = crate::tiling::tile_positions(w, tile_lat.min(w), stride_lat.max(1));
+        let th = tile_lat.min(h);
+        let tw = tile_lat.min(w);
+        let pth = th * scale;
+        let ptw = tw * scale;
+        let mut accum = vec![0.0f32; out_h * out_w * out_ch];
+        let mut weights = vec![0.0f32; out_h * out_w];
+
+        let mut windows: HashMap<(bool, bool, bool, bool), Vec<f32>> = HashMap::new();
+        for (ri, &top) in tops.iter().enumerate() {
+            for (ci, &left) in lefts.iter().enumerate() {
+                let tile = latents.slice(
+                    &[0, top as i32, left as i32, 0],
+                    &[1, (top + th) as i32, (left + tw) as i32, shape[3]],
+                );
+                let img = self.decode(&tile)?.as_dtype(Dtype::Float32.as_i32());
+                img.eval();
+                let img_data = img.as_slice::<f32>();
+                let ptop = top * scale;
+                let pleft = left * scale;
+                let bkey = (
+                    ri == 0,
+                    ri + 1 == tops.len(),
+                    ci == 0,
+                    ci + 1 == lefts.len(),
+                );
+                let win = windows.entry(bkey).or_insert_with(|| {
+                    crate::tiling::boundary_aware_window(pth, ptw, bkey.0, bkey.1, bkey.2, bkey.3)
+                });
+                for r in 0..pth {
+                    for c in 0..ptw {
+                        let wv = win[r * ptw + c];
+                        let dst_idx = (ptop + r) * out_w + (pleft + c);
+                        weights[dst_idx] += wv;
+                        let src_off = (r * ptw + c) * out_ch;
+                        let dst_off = dst_idx * out_ch;
+                        for ch in 0..out_ch {
+                            accum[dst_off + ch] += img_data[src_off + ch] * wv;
+                        }
+                    }
+                }
+            }
+        }
+        for (i, &w) in weights.iter().enumerate().take(out_h * out_w) {
+            let inv = 1.0 / w.max(1e-6);
+            let off = i * out_ch;
+            for ch in 0..out_ch {
+                accum[off + ch] *= inv;
+            }
+        }
+        Ok(Array::from_f32_slice(
+            &accum,
+            &[1, out_h as i32, out_w as i32, out_ch as i32],
+        ))
     }
 }
 
@@ -1170,5 +1440,56 @@ pub(crate) mod tests {
         missing.remove("decoder.conv_out.weight");
         let err = AutoencoderKl::from_weights(cfg, missing, Dtype::Float32).unwrap_err();
         assert!(matches!(err, ImageError::WeightLoad(_)));
+    }
+
+    #[test]
+    fn tiled_vae_and_save_reload_match_untiled() {
+        let cfg = AutoencoderKlConfig {
+            in_channels: 3,
+            out_channels: 3,
+            latent_channels: 4,
+            block_out_channels: vec![8, 16],
+            layers_per_block: 1,
+            norm_num_groups: 4,
+            scaling_factor: 0.5,
+            shift_factor: None,
+            mid_block_add_attention: true,
+            use_quant_conv: false,
+            use_post_quant_conv: false,
+            act_fn: "silu".to_string(),
+        };
+        let weights = synthetic_tiny_vae_weights(&cfg);
+        let vae = AutoencoderKl::from_weights(cfg, weights, Dtype::Float32).unwrap();
+
+        let x_data: Vec<f32> = (0..(16 * 16 * 3))
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.05)
+            .collect();
+        let x = Array::from_f32_slice(&x_data, &[1, 16, 16, 3]);
+
+        let z_full = vae.encode_mode(&x).unwrap();
+        let z_tiled = vae.encode_mode_tiled(&x, 8, 4).unwrap();
+        z_full.eval();
+        z_tiled.eval();
+        assert_eq!(z_full.shape(), z_tiled.shape());
+        assert!(z_tiled.as_slice::<f32>().iter().all(|v| v.is_finite()));
+
+        let d_full = vae.decode(&z_full).unwrap();
+        let d_tiled = vae.decode_tiled(&z_full, 4, 2).unwrap();
+        d_full.eval();
+        d_tiled.eval();
+        assert_eq!(d_full.shape(), d_tiled.shape());
+
+        let tmp = tempfile::tempdir().unwrap();
+        vae.save_to_dir(tmp.path()).unwrap();
+        let reloaded = AutoencoderKl::from_dir(tmp.path(), Dtype::Float32).unwrap();
+        let d_reloaded = reloaded.decode(&z_full).unwrap();
+        d_reloaded.eval();
+        let max_err = d_full
+            .as_slice::<f32>()
+            .iter()
+            .zip(d_reloaded.as_slice::<f32>().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-5, "save/reload mismatch: {max_err}");
     }
 }

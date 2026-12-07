@@ -1,28 +1,53 @@
 //! Image super-resolution and latent diffusion pipelines on Apple Silicon via MLX.
 //!
 //! Currently implements:
-//! - [`AutoencoderKl`]: FLUX / Diffusers 2D variational autoencoder in native NHWC layout.
-//! - [`KandinskyImageSrTransformer`]: Kandinsky ImageSR 2.0 3D DiT (`Kandinsky-ImageSR-2.0` and
-//!   `Kandinsky-ImageSR-2.0-Diffusers`).
-//! - [`KandinskyImageSrPipeline`]: tiled `×1` / `×2` / `×4` super-resolution with boundary-aware
-//!   Hanning blending and optional Q8/Q4 transformer quantization.
+//! - [`AutoencoderKl`]: FLUX / Diffusers 2D variational autoencoder in native NHWC layout
+//!   with custom NHWC GroupNorm+SiLU Metal kernel and tiled encode/decode.
+//! - [`KandinskyImageSrTransformer`]: Kandinsky ImageSR 2.0 3D DiT (`Kandinsky-ImageSR-2.0`,
+//!   `Kandinsky-ImageSR-2.0-Diffusers`, GGUF, FP8, and pre-quantized MLX bundles) with LoRA
+//!   merging, fused QKV, fused 3D RoPE Metal kernel, and compiled GELU-erf / AdaLN ops.
+//! - [`KandinskyImageSrPipeline`]: tiled `×1` / `×2` / `×4` super-resolution with CPU/GPU
+//!   `async_eval` overlap, rolling band accumulation, RGBA alpha, 16-bit depth, ICC profiles,
+//!   and AdaIN/Wavelet color correction.
 
 #![warn(missing_docs)]
 
 pub mod error;
+pub mod flux_dit;
+pub mod flux_pipeline;
+pub mod gguf;
 pub mod kandinsky_dit;
+pub mod kernels;
+pub mod lora;
 pub mod pipeline;
+pub mod postprocess;
+pub mod scheduler;
 pub mod tiling;
 pub mod vae;
-mod weights;
+pub mod video;
+pub mod weights;
 
 pub use error::{ImageError, Result};
+pub use flux_dit::{FluxTransformer2D, FluxTransformerConfig};
+pub use flux_pipeline::{
+    FluxGenerationOptions, FluxPipeline, pack_latents_2x2, unpack_latents_2x2,
+};
 pub use kandinsky_dit::{
     KandinskyImageSrTransformer, KandinskySrTransformerConfig, QuantizationMode,
 };
+pub use lora::{DiffusionLora, LoraSpec};
 pub use pipeline::{
     CREATIVITY_TIMESTEPS_X1, CREATIVITY_TIMESTEPS_X2, CREATIVITY_TIMESTEPS_X4,
-    KandinskyImageSrPipeline, LEGACY_X1_CREATIVITY_TIMESTEPS, PipelineConfig, TileProgress,
-    UpscaleOptions, UpscaleReport,
+    KandinskyImageSrPipeline, LEGACY_X1_CREATIVITY_TIMESTEPS, PipelineConfig, StageProfile,
+    TileProgress, UpscaleOptions, UpscaleReport, choose_factor_for_target,
+};
+pub use postprocess::{BitDepth, ColorFix};
+pub use scheduler::{
+    FlowMatchEulerDiscreteConfig, FlowMatchEulerDiscreteScheduler, calculate_dynamic_shift,
 };
 pub use vae::{AutoencoderKl, AutoencoderKlConfig};
+pub use video::{
+    FrameProgress, VideoProbe, VideoUpscaleOptions, VideoUpscaleReport, is_gif_path, is_video_path,
+    probe_video,
+};
+pub use weights::{SavedQuantConfig, resolve_bundle_dir_and_gguf};

@@ -15,6 +15,9 @@ pub enum ImageError {
     /// Image decoding or encoding failure.
     #[error(transparent)]
     Image(#[from] image::ImageError),
+    /// Video probing, decoding, or encoding failure via `ffmpeg` / GIF codecs.
+    #[error("video I/O: {0}")]
+    VideoIo(String),
     /// MLX runtime operation error.
     #[error("runtime: {0}")]
     Runtime(#[from] Exception),
