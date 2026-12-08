@@ -8,7 +8,6 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 documentation = "https://epistates.github.io/pmetal/pmetal_core/"
-homepage.workspace = true
 readme = "README.md"
 keywords.workspace = true
 categories.workspace = true
@@ -42,7 +41,3 @@ workspace = true
 [[test]]
 name = "integration"
 path = "tests/integration.rs"
-
-[package.metadata.docs.rs]
-# Apple Silicon only: document the platform the crate runs on.
-targets = ["aarch64-apple-darwin"]

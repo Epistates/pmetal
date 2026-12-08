@@ -291,7 +291,6 @@ bump new_version:
     sed -i '' "s/version = \"$OLD\"/version = \"$NEW\"/" crates/pmetal-gui/src-tauri/Cargo.toml
     sed -i '' "s/\"version\": \"$OLD\"/\"version\": \"$NEW\"/" crates/pmetal-gui/package.json
     sed -i '' "s/\"version\": \"$OLD\"/\"version\": \"$NEW\"/" crates/pmetal-gui/src-tauri/tauri.conf.json
-    sed -i '' "s/appVersion = \$state('$OLD')/appVersion = \$state('$NEW')/" crates/pmetal-gui/src/routes/+layout.svelte
     # Update lockfiles across all three Cargo workspaces
     cargo update --workspace
     cargo update --workspace --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml
@@ -367,9 +366,12 @@ bench-metal:
 
 # ─── Fuzzing ────────────────────────────────────────────────────────
 
-# Run GGUF fuzz tests (CI: fuzz job, 5 min)
-fuzz duration="300":
+# Run GGUF and PyTorch pickle fuzz targets (CI: fuzz job)
+fuzz duration="90":
     cargo +nightly fuzz run gguf_reader -- -max_total_time={{ duration }}
+    cargo +nightly fuzz run gguf_dequant -- -max_total_time={{ duration }}
+    cargo +nightly fuzz run gguf_quantize -- -max_total_time={{ duration }}
+    cargo +nightly fuzz run torch_pickle -- -max_total_time={{ duration }}
 
 # ─── Kani Verification ──────────────────────────────────────────────
 

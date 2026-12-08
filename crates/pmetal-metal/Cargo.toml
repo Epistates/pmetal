@@ -8,7 +8,6 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 documentation = "https://epistates.github.io/pmetal/pmetal_metal/"
-homepage.workspace = true
 readme = "README.md"
 keywords = ["metal", "gpu", "neural-engine", "apple-silicon", "machine-learning"]
 categories = ["hardware-support", "science"]
@@ -64,10 +63,6 @@ required-features = ["ane"]
 [[bench]]
 name = "vs_runtime"
 harness = false
-
-[[test]]
-name = "ane_lm"
-required-features = ["ane"]
 
 [[test]]
 name = "integration"

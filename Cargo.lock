@@ -6075,6 +6075,7 @@ dependencies = [
  "objc2-core-audio-types",
  "pmetal-hub",
  "pmetal-runtime",
+ "pmetal-vocoder",
  "safetensors",
  "serde",
  "serde_json",

@@ -8,7 +8,6 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 documentation = "https://epistates.github.io/pmetal/pmetal_speech/"
-homepage.workspace = true
 readme = "README.md"
 keywords = ["text-to-speech", "speech-to-text", "speech", "apple-silicon", "mlx"]
 categories = ["multimedia::audio", "science"]

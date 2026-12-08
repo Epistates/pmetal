@@ -1,8 +1,11 @@
-//! Validate a PMetal job spec and construct a supervised `LaunchPlan` without
-//! linking MLX or running a model directly.
+//! Validate a PMetal job spec and construct a supervised `LaunchPlan`.
+//!
+//! Downstream library consumers can enable just `core` and `supervisor`
+//! (`default-features = false, features = ["core", "supervisor"]`) to build
+//! and supervise job specs without linking MLX or running a model in-process.
 //!
 //! ```sh
-//! cargo run -p pmetal --example sdk_supervisor
+//! cargo run -p pmetal --no-default-features --features core,supervisor --example sdk_supervisor
 //! ```
 
 use pmetal::core::jobs::TrainSpec;
@@ -27,6 +30,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let plan = LaunchPlan::for_spec(&spec, &LaunchOptions::default())?;
     println!("Subcommand : {}", plan.subcommand);
     println!("Events file: {:?}", plan.events_file);
-    println!("Command    : pmetal {}", plan.argv.join(" "));
+    println!(
+        "Command    : pmetal {} {}",
+        plan.subcommand,
+        plan.argv.join(" ")
+    );
     Ok(())
 }

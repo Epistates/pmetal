@@ -7,7 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 documentation = "https://epistates.github.io/pmetal/pmetal_cache/"
-homepage.workspace = true
 readme = "README.md"
 keywords = ["kv-cache", "llm", "inference", "speculative-decoding", "apple-silicon"]
 categories = ["science", "caching"]

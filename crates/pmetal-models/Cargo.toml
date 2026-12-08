@@ -8,7 +8,6 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 documentation = "https://epistates.github.io/pmetal/pmetal_models/"
-homepage.workspace = true
 readme = "README.md"
 keywords.workspace = true
 categories.workspace = true

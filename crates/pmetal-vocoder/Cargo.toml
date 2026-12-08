@@ -8,7 +8,6 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 documentation = "https://epistates.github.io/pmetal/pmetal_vocoder/"
-homepage.workspace = true
 readme = "README.md"
 keywords = ["vocoder", "bigvgan", "text-to-speech", "audio", "apple-silicon"]
 categories = ["multimedia::audio", "science"]
@@ -30,6 +29,8 @@ objc2-audio-toolbox = { workspace = true }
 objc2-core-audio-types = { workspace = true }
 
 [dev-dependencies]
+# Enable `train` for README doctests and training tests; stripped on publish.
+pmetal-vocoder = { path = ".", features = ["train"] }
 # Fail every test at the runtime op that throws (pmetal-runtime `strict-errors`).
 pmetal-runtime = { workspace = true, features = ["strict-errors"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }

@@ -63,7 +63,8 @@ while IFS=$'\t' read -r name version; do
     file="$target_dir/package/$name-$version.crate"
     size=$(wc -c <"$file")
     if ((size > limit)); then
-        problems+=${problems:+$'\n'}"$name: the package is $((size / 1024 / 1024)) MiB, crates.io takes at most 10 (\`cargo package --list -p $name\` shows what is in it)"
+        mib=$(awk -v s="$size" 'BEGIN { printf "%.2f", s / 1048576 }')
+        problems+=${problems:+$'\n'}"$name: the package is ${mib} MiB, crates.io takes at most 10 (\`cargo package --list -p $name\` shows what is in it)"
     fi
 done < <(jq -r '.packages[] | select(.publish != []) | [.name, .version] | @tsv' <<<"$metadata")
 

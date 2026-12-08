@@ -7,7 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 documentation = "https://epistates.github.io/pmetal/pmetal_core_derive/"
-homepage.workspace = true
 readme = "README.md"
 keywords = ["derive", "proc-macro", "job-spec", "cli", "pmetal"]
 categories = ["development-tools::procedural-macro-helpers"]
@@ -22,7 +21,3 @@ syn = { workspace = true, features = ["derive"] }
 
 [lints]
 workspace = true
-
-[package.metadata.docs.rs]
-# Apple Silicon only: document the platform the crate runs on.
-targets = ["aarch64-apple-darwin"]

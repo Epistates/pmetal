@@ -28,6 +28,7 @@ core = ["dep:pmetal-core"]
 gguf = ["dep:pmetal-gguf", "core"]
 metal = ["dep:pmetal-metal", "core"]
 hub = ["dep:pmetal-hub", "core"]
+supervisor = ["dep:pmetal-supervisor", "core"]
 distributed = ["dep:pmetal-distributed", "pmetal-trainer?/distributed"]
 
 # Runtime-dependent crates
@@ -68,7 +69,7 @@ cli = [
 ]
 
 # Dashboard: TUI (adds ratatui/crossterm on top of cli)
-dashboard = ["cli", "dep:ratatui", "dep:crossterm", "dep:futures", "dep:tokio-util", "dep:pmetal-supervisor"]
+dashboard = ["cli", "supervisor", "dep:ratatui", "dep:crossterm", "dep:futures", "dep:tokio-util"]
 
 # Serve: HTTP inference server
 serve = ["cli", "dep:pmetal-serve"]
@@ -172,7 +173,7 @@ required-features = ["trainer", "ane"]
 [[example]]
 name = "sdk_supervisor"
 path = "examples/sdk_supervisor.rs"
-required-features = ["core", "dashboard"]
+required-features = ["core", "supervisor"]
 
 [lints]
 workspace = true
