@@ -35,10 +35,16 @@
 //! - [`mil`]: MIL 1.3 program builder (builder pattern)
 //! - [`kernel`]: Weight blob format, int8 quantization and RoPE helpers
 //!   shared by the kernel generators
+//! - [`fp16_preflight`]: Dynamic FP16 preflight scaling
+//! - [`heterogeneous`]: Heterogeneous ANE+GPU execution helpers
+//! - [`palettize`]: LUT4/LUT6 weight palettization
 //! - [`dynamic_kernel`]: Dynamic weight kernel generators (compile once)
 //! - [`dynamic_trainer`]: Compile-once training loop
+//! - [`loss`]: Composable loss functions for the trainer
+//! - [`scratch`]: Pre-allocated scratch pool for the backward pass
 //! - [`extend`]: Multi-layer inference kernels over an IOSurface KV cache, one
 //!   family for prefill, decode and speculative verification
+//! - [`lm_head`]: ANE LM head projection and chunking
 //! - [`lm`]: Text generation from a Hugging Face checkpoint on the extend
 //!   kernels
 

@@ -84,10 +84,16 @@ impl DwGemm {
                 &HashMap::new(),
             ) {
                 Ok(pso) => (pso, true),
-                Err(_) => (
-                    cache.get_or_create_pipeline(ctx.device(), "dw_gemm_accum", None)?,
-                    false,
-                ),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Metal 4 dw_gemm_accum_metal4 pipeline unavailable; falling back to Metal 3 dw_gemm_accum"
+                    );
+                    (
+                        cache.get_or_create_pipeline(ctx.device(), "dw_gemm_accum", None)?,
+                        false,
+                    )
+                }
             }
         } else {
             let mut cache = ctx.pipeline_cache_mut();

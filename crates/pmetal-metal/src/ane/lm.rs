@@ -363,11 +363,42 @@ impl AneLm {
         };
         let mut fp16_alpha: Option<f32> = None;
         if opts.fp16_preflight {
+            // Inspect embedding, final norm, and sampled transformer layer
+            // projections/norms (first, middle, last layer) so preflight catches
+            // overflow risk in layer weights and residual projections, not just
+            // token embeddings.
+            let mut probe_buffers: Vec<Vec<f32>> = Vec::new();
+            let mut sample_layers = vec![0usize];
+            if n_layers > 2 {
+                sample_layers.push(n_layers / 2);
+            }
+            if n_layers > 1 {
+                sample_layers.push(n_layers - 1);
+            }
+            for i in sample_layers {
+                for (suffix, elems) in [
+                    ("input_layernorm.weight", d),
+                    ("post_attention_layernorm.weight", d),
+                    ("self_attn.o_proj.weight", d * qd),
+                    ("mlp.down_proj.weight", d * h),
+                ] {
+                    if let Ok(buf) = ckpt.f32(&format!("model.layers.{i}.{suffix}"), elems) {
+                        probe_buffers.push(buf);
+                    }
+                }
+            }
+            let mut weight_slices: Vec<&[f32]> = Vec::with_capacity(2 + probe_buffers.len());
+            weight_slices.push(&embed_f32);
+            weight_slices.push(&final_norm);
+            for buf in &probe_buffers {
+                weight_slices.push(buf.as_slice());
+            }
             let report = crate::ane::fp16_preflight::analyze_fp16_compatibility(
-                &[&embed_f32],
+                &weight_slices,
                 None,
                 crate::ane::fp16_preflight::DEFAULT_FP16_SAFE_CEILING,
             );
+            drop(probe_buffers);
             if report.needs_scaling {
                 let alpha = report.recommended_alpha;
                 tracing::warn!(
