@@ -51,7 +51,7 @@ You can also derive `LoraConfig` and `TrainingConfig` directly from a validated 
 
 ## 2. Step-by-Step Control (`DynamicLoraModel` + `TrainingLoop`)
 
-When you need custom dataloading, custom loss schedules, or direct access to model parameters between epochs, compose `DynamicLoraModel` (`pmetal-lora`) and `TrainingLoop` (`pmetal-trainer`). See [Advanced SDK Usage](advanced.md) and [`crates/pmetal/examples/finetune_manual.rs`](../../crates/pmetal/examples/finetune_manual.rs) for the complete walkthrough.
+When you need custom dataloading, custom loss schedules, or direct access to model parameters between epochs, compose `DynamicLoraModel` (`pmetal-lora`) and `TrainingLoop` (`pmetal-trainer`). See [Advanced SDK Usage](/sdk/advanced/) and [`crates/pmetal/examples/finetune_manual.rs`](https://github.com/Epistates/pmetal/blob/main/crates/pmetal/examples/finetune_manual.rs) for the complete walkthrough.
 
 Key adapter capabilities in `pmetal-lora`:
 - **Unified architecture coverage**: `DynamicLoraModel::from_pretrained` attaches adapters directly to `DynamicModel`'s `Linear` layers (including per-expert LoRA on Qwen3-MoE, DeepSeek, and Nemotron-H).
@@ -101,7 +101,7 @@ Each post-training method has a dedicated trainer struct in `pmetal-trainer` (an
 | **Sentence Embeddings** | `EmbeddingTrainer`, `EmbeddingTrainerConfig` | InfoNCE, Triplet, CoSENT over encoder and decoder backbones |
 | **Speculative Drafters** | `pmetal_trainer::mtp_training`, `dflash_training` | Train Qwen3Next/3.6 MTP heads, Gemma 4 assistants, and DFlash block-diffusion drafts |
 | **Streamed LoRA** | `pmetal_trainer::streamed_lora` | Boundary-checkpointed LoRA training streamed layer-by-layer from disk |
-| **ANE Training** | `AneTrainingLoop`, `AneTrainingLoopConfig` | Dynamic Apple Neural Engine training (see [`examples/finetune_ane.rs`](../../crates/pmetal/examples/finetune_ane.rs)) |
+| **ANE Training** | `AneTrainingLoop`, `AneTrainingLoopConfig` | Dynamic Apple Neural Engine training (see [`examples/finetune_ane.rs`](https://github.com/Epistates/pmetal/blob/main/crates/pmetal/examples/finetune_ane.rs)) |
 
 ## 5. Custom Callbacks & Live Steering
 

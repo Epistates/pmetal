@@ -29,7 +29,7 @@ async fn ask_model() -> anyhow::Result<()> {
 
 ## 2. Direct `DynamicModel` + `generate_cached_async`
 
-For fine-grained control over prompts, KV caches, hybrid Mamba/GDN recurrent state, or custom token loops, use `pmetal-models` and `pmetal-data` directly (see [`crates/pmetal/examples/inference.rs`](../../crates/pmetal/examples/inference.rs)):
+For fine-grained control over prompts, KV caches, hybrid Mamba/GDN recurrent state, or custom token loops, use `pmetal-models` and `pmetal-data` directly (see [`crates/pmetal/examples/inference.rs`](https://github.com/Epistates/pmetal/blob/main/crates/pmetal/examples/inference.rs)):
 
 ```rust,no_run
 use pmetal::data::Tokenizer;
@@ -102,7 +102,7 @@ For models larger than unified memory, `pmetal_models::layer_stream::Safetensors
 
 ## 5. Embedding the HTTP Server (`pmetal-serve`)
 
-`pmetal-serve` exposes an Axum router supporting OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/transcriptions`), Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), native Ollama (`/api/*`), hot-swappable multi-LoRA adapters (`/v1/adapters`), Prometheus (`/metrics`), and cluster diagnostics (`/v1/cluster/*`).
+`pmetal-serve` exposes an Axum router supporting OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/images/upscale`), Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), native Ollama (`/api/*`), hot-swappable multi-LoRA adapters (`/v1/adapters`), Prometheus (`/metrics`), and cluster diagnostics (`/v1/cluster/*`).
 
 ### Standard Embedded Server with Pre-Loaded LoRA Adapters
 
@@ -142,7 +142,7 @@ async fn embed_server(model_dir: &str) -> anyhow::Result<()> {
 
 ### Non-Blocking Startup (`run_server_loading`)
 
-Use `pmetal_serve::server::run_server_loading` to bind the TCP socket immediately while the LLM, TTS, and STT models load and warm up asynchronously. `/health` responds immediately; inference endpoints return `503` with `Retry-After` until the model slot transitions to ready.
+Use `pmetal_serve::server::run_server_loading` to bind the TCP socket immediately while the LLM, TTS, STT, and image upscale models load and warm up asynchronously. `/health` responds immediately; inference endpoints return `503` with `Retry-After` until the model slot transitions to ready.
 
 ### Composing with Your Own Axum App
 

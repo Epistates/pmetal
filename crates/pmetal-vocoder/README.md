@@ -116,6 +116,8 @@ fn stream(vocoder: &BigVGAN, chunks: &[Array]) -> Result<Vec<Array>> {
 
 ### Fine-tuning
 
+Requires the `train` feature (`pmetal-vocoder = { version = "0.8", features = ["train"] }`).
+
 ```rust,no_run
 use pmetal_runtime::compat::Array;
 use pmetal_vocoder::discriminator::{BigVGANDiscriminator, DiscriminatorConfig};
@@ -144,12 +146,13 @@ fn fine_tune(dir: &Path, batches: &[(Array, Array)]) -> Result<()> {
 | Module | Contents |
 |--------|----------|
 | `generator` | `BigVGAN`: forward, `generate`, streaming and chunked synthesis, receptive field, loading and saving |
+| `codec` | `Qwen3TtsCodec`, `Qwen3TtsCodecStream`, and `Qwen3TtsCodecEncoder` (Qwen3-TTS 12 Hz codec decoding & voice-cloning encoding) |
 | `nn` | `Conv1d` / `ConvTranspose1d` / `Conv2d` with weight norm, Snake and SnakeBeta, anti-aliased `Activation1d` with its fused kernel, `AMPBlock` (both layouts), Kaiser-sinc and `firwin2` filters |
-| `discriminator` | Multi-period, multi-resolution, multi-band and multi-scale sub-band CQT discriminators |
-| `loss` | Least-squares GAN, feature matching, single-scale and multi-scale mel losses |
-| `audio` | STFT and iSTFT, mel filterbank and the BigVGAN front end, CQT, sample-rate conversion |
+| `discriminator` | Multi-period, multi-resolution, multi-band and multi-scale sub-band CQT discriminators (`train` feature) |
+| `loss` | Least-squares GAN, feature matching, single-scale and multi-scale mel losses (`train` feature) |
+| `audio` | STFT and iSTFT, mel filterbank and BigVGAN front end, WAV & AudioToolbox I/O (`read_wav`, `write_wav_pcm16`, `read_audio`), sample-rate conversion, CQT (`train` feature) |
 | `checkpoint` | `.pt` (restricted unpickler) and safetensors readers into a strict `StateDict` |
-| `train` | `GanTrainer`: the adversarial training loop, learning-rate schedule, gradient clipping, checkpoints |
+| `train` | `GanTrainer`: the adversarial training loop, learning-rate schedule, gradient clipping, checkpoints (`train` feature) |
 
 ## Correctness
 
@@ -191,7 +194,9 @@ your machine.
 
 ## Feature flags
 
-None.
+| Feature | Default | Description |
+|---------|---------|-------------|
+| `train` | no | Enables MPD/MRD/MBD/CQT discriminators (`discriminator`), CQT transform (`audio::cqt`), GAN/mel losses (`loss`), and `GanTrainer` (`train`) |
 
 ## Requirements
 

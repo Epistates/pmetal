@@ -32,7 +32,7 @@ Compute ranked placement plans (`LocalMetal`, `MlxJacclRdma`, `HybridJacclPp`, `
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--model` | none | Optional local checkpoint directory (auto-reads `config.json`, safetensors total bytes, and computes exact layer-streaming residency) |
+| `-m`, `--model` | none | Optional local checkpoint directory (auto-reads `config.json`, safetensors total bytes, and computes exact layer-streaming residency) |
 | `--layers` | inferred or required | Number of decoder layers |
 | `--heads` | `32` | Number of attention query heads |
 | `--kv-heads` | `8` | Number of KV heads |

@@ -27,17 +27,27 @@ pmetal grpo \
 | `--num-generations` | `8` | Completions sampled per prompt (the group size) |
 | `--beta` | `0.0` | KL penalty coefficient; the frozen reference model is loaded only when this is above 0 |
 | `--learning-rate` | `5e-6` | Learning rate |
+| `--lr-schedule` | `cosine` | `constant`, `linear`, `cosine`, `cosine_with_restarts`, `polynomial` or `wsd` |
 | `--optimizer` | `adamw` | `adamw`, `sgd` (momentum 0.9), `lion`, `adafactor`, `muon`, `adamw_schedule_free` or `adamw_8bit`. Lion wants a 3-10x smaller learning rate and 3-10x larger weight decay than AdamW; schedule-free AdamW wants a constant rate |
+| `--weight-decay` | `0.01` | Weight decay coefficient |
+| `--max-grad-norm` | `1.0` | Maximum gradient norm for clipping (`0` disables) |
+| `--gradient-accumulation-steps` | `1` | Gradient accumulation steps |
 | `--epochs` | `1` | Training epochs |
 | `--lora-r` | `16` | Policy LoRA rank |
 | `--lora-alpha` | `32.0` | Policy LoRA alpha |
 | `--max-seq-len` | `512` | Maximum prompt length |
 | `--max-completion-length` | `512` | Maximum completion length per generation |
+| `--temperature` | `1.0` | Sampling temperature for rollout completions (must be `> 0`) |
+| `--top-p` | `1.0` | Nucleus sampling threshold for rollouts (`1.0` = full distribution) |
+| `--top-k` | `0` | Top-k sampling for rollouts (`0` disables) |
 | `--seed` | `42` | Random seed |
 | `--checkpoint-every` | `50` | Save a LoRA checkpoint every N policy updates; `0` disables |
 | `--resume` | `false` | Resume the LoRA weights from the latest checkpoint in the output directory |
 | `--dapo` | `false` | DAPO recipe: token-level loss, no KL, clip-higher (0.2, 0.28), dynamic sampling, overlong penalty, at least 16 completions |
 | `--loss-type` | `dapo` | `dapo` (token-level), `grpo` (each completion averaged over its length), `dr_grpo` (constant normalizer, no std scaling), `gspo` (sequence-level ratio, clip 3e-4/4e-4; needs `--num-iterations` above 1) |
+| `--kl-estimator` | `k2` | Per-token KL penalty estimator (`k2` or `k3`) |
+| `--epsilon-low` | none | Override lower PPO clip epsilon |
+| `--epsilon-high` | none | Override upper PPO clip epsilon |
 | `--num-iterations` | `1` | Optimizer updates per generation batch (μ). The ratio against the generating policy is 1 on the first, so clipping and GSPO only act from the second |
 | `--reasoning-rewards` | `false` | Reasoning-aware rewards (length, formatting, and the accuracy of the final answer when every row has an `answer`) |
 | `--vlm` | `false` | Vision-language model mode, with image inputs |
@@ -50,6 +60,8 @@ pmetal grpo \
 | `--reward-cmd` | none | A command that scores completions over JSON lines (see [Reward commands](#reward-commands)); repeatable |
 | `--reward-weight` | `1` | The weight of each `--reward-cmd`, in order; a negative weight penalises |
 | `--reward-timeout` | `120` | Seconds a reward command has to answer one batch |
+| `--env-cmd` | none | Optional external multi-turn rollout environment command (newline-delimited JSON reset/step protocol over stdin/stdout) |
+| `--env-max-turns` | `4` | Maximum turns per trajectory when `--env-cmd` is set |
 | `--reward-regex` | none | A pattern the completion should match anywhere (1, else 0) |
 | `--reward-regex-weight` | `1` | Weight of `--reward-regex` |
 | `--reward-json` | `false` | Reward a completion that is a JSON document |
@@ -58,6 +70,7 @@ pmetal grpo \
 | `--prompt-column` | none | Column holding the prompt |
 | `--response-column` | none | Column holding the reference answer |
 | `--grpo-kv-bits` | none | KV cache quantization bits for rollout generation (2, 4 or 8) |
+| `--grpo-kv-mode` | none | Rollout KV cache mode (`fp16`, `q8`, `q4`, `q2`, `tq4`, `tq3.5`, `tq2.5`, `tq2`; overrides `--grpo-kv-bits`) |
 | `--log-metrics` | none | Write per-step metrics as JSONL to this path |
 
 ## Dataset Format

@@ -37,6 +37,8 @@ pmetal speak --model <MODEL> --text <TEXT> --output <OUT.wav> \
 | `--top-k` | the model's (`50`) | |
 | `--top-p` | the model's (`1`) | |
 | `--repetition-penalty` | the model's (`1.05`) | |
+| `--max-frames` | `8192` | Maximum 12.5 Hz speech frames to synthesize |
+| `--text-input` | none | How text tokens are fed to the talker: `prompt` or `interleaved` |
 
 ## Examples
 

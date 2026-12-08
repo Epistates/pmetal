@@ -32,7 +32,7 @@ Every `pmetal` subcommand has a spec class: `TrainSpec`, `GrpoSpec`,
 `PreferenceSpec`, `DistillSpec`, `RlkdSpec`, `EmbedTrainSpec`, `PretrainSpec`,
 `QuantizeSpec`, `ImatrixSpec`, `MergeSpec`, `FuseSpec`, `ServeSpec`, `InferSpec`, `EvalSpec`,
 `DflashSpec`, `TrainMtpSpec`, `TrainDraftSpec`, `TrainDiffusionSpec`, `DecideSpec`,
-`TokenizeSpec`, `VocodeSpec`, `SpeakSpec`, `TranscribeSpec`, `TrainTtsSpec`, `TrainAsrSpec`, `PackExpertsSpec` and `BenchSpec`. They wrap the
+`TokenizeSpec`, `VocodeSpec`, `SpeakSpec`, `TranscribeSpec`, `UpscaleSpec`, `TrainTtsSpec`, `TrainAsrSpec`, `PackExpertsSpec` and `BenchSpec`. They wrap the
 job specs of `pmetal-core`, which define every field, default, bound and check
 for the command line, the TUI, the GUI, the MCP server and Python alike: there
 is no second list of options here to drift.
@@ -171,8 +171,8 @@ pmetal.estimate_fit(path, context_length=8192, kv_cache_bits=8)
 ## Errors
 
 Everything pmetal raises is a `pmetal.PMetalError`: `ConfigError` (a
-`ValueError`), `SpecValidationError`, `HubError`, `ModelLoadError`,
-`TokenizerError`, `TrainingError`, `QuantizationError`, `BackendError`,
+`ValueError`), `SerializationError` (a `ValueError`), `SpecValidationError`, `HubError`, `ModelLoadError`,
+`UnsupportedArchitectureError` (a `ModelLoadError`), `TokenizerError`, `TrainingError`, `RewardError` (a `TrainingError`), `QuantizationError`, `BackendError`,
 `OutOfMemoryError` (a `MemoryError`), `CancelledError`, and `JobError`
 (`JobFailedError`, `CliNotFoundError`). I/O failures are the matching `OSError`
 subclass. A Rust panic is `pyo3_runtime.PanicException`, not a crash.
@@ -192,10 +192,11 @@ python -m pytest tests    # about 30 seconds; no download needed
 ```
 
 The suite writes a tiny random checkpoint for generation and training tests and
-serves a fake Hub on localhost. Tests that need a real model or the network are
-skipped unless `PMETAL_TEST_MODEL_DIR` (a local model directory) or
-`PMETAL_TEST_HUB=1` is set. `python -m pytest tests/test_stubs.py` runs mypy,
-pyright and `mypy.stubtest` against the stubs.
+serves a fake Hub on localhost. Tests that need a real model, the network, or
+a built CLI binary are skipped unless `PMETAL_TEST_MODEL_DIR` (a local model
+directory), `PMETAL_TEST_HUB=1`, or `PMETAL_BIN` is set.
+`python -m pytest tests/test_stubs.py` runs mypy, pyright and `mypy.stubtest`
+against the stubs.
 
 The `test-hooks` cargo feature adds functions that panic on purpose, for the
 tests that check a panic is an exception; it is never in a published wheel.

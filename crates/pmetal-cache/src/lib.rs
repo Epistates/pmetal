@@ -6,7 +6,11 @@
 //!
 //! - [`kv_cache`]: KV caches (dense, rotating, quantized, TurboQuant,
 //!   recurrent state) and the batched view of several sequences' caches
+//! - [`paged_kv`]: Global exact-LRU KV block pool (`GlobalKvBlockPool`) and
+//!   layer cache planner
 //! - [`prefix_cache`]: reuse of a shared prompt prefix across requests
+//! - [`prefix_disk`]: SSD-backed spill and reload tier for `PrefixCache`
+//! - [`sparse_kv_store`]: 16 KiB page-aligned SSD sparse KV offload store
 //! - [`speculative`]: the state a target model records for speculative
 //!   decoding
 

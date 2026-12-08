@@ -247,17 +247,15 @@ fn manage() -> Result<(), Box<dyn std::error::Error>> {
 
 | Module | Description |
 |--------|-------------|
-| `download` | Model downloads, plans, verification options |
-| `dataset` | Dataset and Parquet-split downloads |
-| `select` | Which files a model needs (weight formats, GGUF quantizations, shards) |
-| `verify` | Checking a model directory is complete |
-| `search` | Model search, metadata, model cards, GGUF variants |
 | `fit` | Memory and decode-speed estimates for a device |
+| `local` | Discovering and inspecting locally cached and on-disk models |
+| `resolve` | `resolve_model_path`, `is_hf_id` and the `org/repo:QUANT` selector: a repository id or a local path to a directory on disk |
+| `search` | Model search, metadata, model cards, GGUF variants |
+| `select` | Which files a model needs (weight formats, GGUF quantizations, shards) |
 | `tensors` | Safetensors header summaries |
 | `torch` | Memory-mapped, restricted reading of PyTorch checkpoints; conversion to safetensors |
-| `cache` | Local cache management |
-| `upload` | Publishing a model directory |
-| `resolve` | `resolve_model_path`, `is_hf_id` and the `org/repo:QUANT` selector: a repository id or a local path to a directory on disk |
+| `web_search` | Private web search and SSRF-guarded page reader |
+| *(re-exported)* | Model downloads (`download_model`, `download_file`, `DownloadPlan`), dataset downloads (`download_dataset`), directory verification (`verify_model`), local cache management (`list_cached_models`, `clear_cache`), and publishing (`upload_model`, `create_repo`) |
 
 ## Feature flags
 

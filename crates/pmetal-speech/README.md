@@ -35,39 +35,39 @@ transcripts when decoding greedily, and the same word timings.
 use pmetal_speech::{Qwen3Tts, SpeechRequest, SynthesisOptions, Voice};
 use std::ops::ControlFlow;
 
-# fn main() -> pmetal_speech::Result<()> {
-let mut tts = Qwen3Tts::from_dir("Qwen3-TTS-12Hz-1.7B-CustomVoice".as_ref())?;
-let request = SpeechRequest {
-    text: "Hello from PMetal.",
-    voice: Voice::Speaker("ryan"),
-    language: "english",
-    delivery: Some("warm and unhurried"),
-};
-let frames = tts.generate_codes(&request, &SynthesisOptions::default(), |_frame| {
-    ControlFlow::Continue(())
-})?;
-# let _ = frames;
-# Ok(())
-# }
+fn main() -> pmetal_speech::Result<()> {
+    let mut tts = Qwen3Tts::from_dir("Qwen3-TTS-12Hz-1.7B-CustomVoice".as_ref())?;
+    let request = SpeechRequest {
+        text: "Hello from PMetal.",
+        voice: Voice::Speaker("ryan"),
+        language: "english",
+        delivery: Some("warm and unhurried"),
+    };
+    let frames = tts.generate_codes(&request, &SynthesisOptions::default(), |_frame| {
+        ControlFlow::Continue(())
+    })?;
+    let _ = frames;
+    Ok(())
+}
 ```
 
 ```rust,no_run
 use pmetal_speech::{Qwen3Asr, Qwen3ForcedAligner, TranscribeOptions};
 
-# fn main() -> pmetal_speech::Result<()> {
-let mut asr = Qwen3Asr::from_dir("Qwen3-ASR-1.7B".as_ref())?;
-let mut aligner = Qwen3ForcedAligner::from_dir("Qwen3-ForcedAligner-0.6B".as_ref())?;
-let audio = vec![0.0f32; 16_000]; // mono, 16 kHz
-let options = TranscribeOptions {
-    language: Some("English".into()),
-    context: Some("TurboClipboard mcpotion pmetal".into()),
-};
-let transcript = asr.transcribe(&audio, &options)?;
-for word in aligner.align(&audio, &transcript.text, transcript.language.as_deref())? {
-    println!("{:.2} {:.2} {}", word.start, word.end, word.word);
+fn main() -> pmetal_speech::Result<()> {
+    let mut asr = Qwen3Asr::from_dir("Qwen3-ASR-1.7B".as_ref())?;
+    let mut aligner = Qwen3ForcedAligner::from_dir("Qwen3-ForcedAligner-0.6B".as_ref())?;
+    let audio = vec![0.0f32; 16_000]; // mono, 16 kHz
+    let options = TranscribeOptions {
+        language: Some("English".into()),
+        context: Some("TurboClipboard mcpotion pmetal".into()),
+    };
+    let transcript = asr.transcribe(&audio, &options)?;
+    for word in aligner.align(&audio, &transcript.text, transcript.language.as_deref())? {
+        println!("{:.2} {:.2} {}", word.start, word.end, word.word);
+    }
+    Ok(())
 }
-# Ok(())
-# }
 ```
 
 Licensed under MIT or Apache-2.0, at your option. The Qwen3-TTS, Qwen3-ASR

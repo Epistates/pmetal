@@ -6,7 +6,7 @@ Model merging toolkit for Apple Silicon.
 
 This crate provides utilities for merging multiple fine-tuned models into a single model. It supports various merging strategies and is optimized for memory-efficient processing of large models.
 
-It computes on `pmetal-runtime` arrays and needs only `pmetal-hub` to resolve model ids. `pmetal-trainer` borrows its checkpoint helpers (behind the trainer's `ane` feature), and the `pmetal` CLI exposes it as `pmetal merge` and `pmetal fuse`.
+It computes on `pmetal-runtime` arrays and needs only `pmetal-hub` to resolve model ids. `pmetal-trainer` uses its checkpoint helpers for full-parameter fine-tuning (including ANE), and the `pmetal` CLI exposes it as `pmetal merge` and `pmetal fuse`.
 
 ## Merge Methods
 
@@ -236,13 +236,10 @@ model.
 | Module | Description |
 |--------|-------------|
 | `methods` | All merge strategy implementations |
-| `config` | Configuration types and method enum |
-| `consensus` | Sign election and the disjoint merge |
-| `loader` | Memory-mapped model loading and the sharded writer |
 | `lora_merge` | LoRA adapter folding |
 | `moe_align` | Expert permutation alignment for MoE merges |
 | `sanity` | NaN/inf checks on merged tensors |
-| `sparsify` | Magnitude, DARE, DELLA and Breadcrumbs sparsifiers |
+| *(re-exported)* | Configuration types (`MergeConfig`, `MergeBuilder`, `MergeMethodConfig`), sign election/disjoint merge, memory-mapped model loader and sharded writer (`SafetensorsLoader`), and sparsifiers (`sparsify_by_magnitude`, `dare_sparsify`, `della_sparsify`) |
 
 ## Feature flags
 

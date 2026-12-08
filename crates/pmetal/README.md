@@ -79,7 +79,7 @@ fn main() {
 
 ## Feature Flags
 
-The default set is `cli`, `dashboard`, `trainer`, `lora`, `merge`, `vocoder`, `speech`, `ane` and `distributed`; the
+The default set is `cli`, `dashboard`, `trainer`, `lora`, `merge`, `vocoder`, `speech`, `image`, `ane` and `distributed`; the
 rest come in transitively.
 
 | Feature | Crate | Default | Description |
@@ -89,6 +89,7 @@ rest come in transitively.
 | `gguf` | `pmetal-gguf` | yes* | GGUF format with imatrix quantization |
 | `metal` | `pmetal-metal` | yes* | Custom Metal GPU kernels + ANE runtime |
 | `hub` | `pmetal-hub` | yes* | HuggingFace Hub integration |
+| `supervisor` | `pmetal-supervisor` | yes* | Supervised `pmetal` subprocess runner and macOS Seatbelt sandbox (*via `dashboard`, no MLX dependency) |
 | `runtime` | `pmetal-runtime` | yes* | Tensor runtime: arrays, ops, attention, RoPE, native engines |
 | `cache` | `pmetal-cache` | yes* | KV caches, prefix reuse, speculative-decoding state |
 | `models` | `pmetal-models` | yes* | LLM architectures (Llama, Qwen, DeepSeek, ...) |
@@ -103,6 +104,9 @@ rest come in transitively.
 | `native-only` | `pmetal-runtime` | no | Bridge-only build, without `pmetal-cache` or `pmetal-models` |
 | `vocoder` | `pmetal-vocoder` | yes | BigVGAN neural vocoder (`pmetal vocode`) |
 | `speech` | `pmetal-speech` | yes | Qwen3-TTS & Qwen3-ASR synthesis, transcription, forced alignment, and fine-tuning |
+| `image` | `pmetal-image` | yes | Kandinsky ImageSR 2.0 image/GIF/video super-resolution (`pmetal upscale`) and FLUX primitives |
+| `japanese-word-timings` | `pmetal-speech` | no | Embeds Japanese dictionary for Qwen3-ForcedAligner word timings |
+| `korean-word-timings` | `pmetal-speech` | no | Embeds Korean dictionary for Qwen3-ForcedAligner word timings |
 | `serve` | `pmetal-serve` | no | OpenAI-, Anthropic-, and Ollama-compatible inference server (`pmetal serve`) |
 | `mcp` | `pmetal-mcp` | no | MCP server over stdio (`pmetal mcp`) |
 | `full` | sub-crates | no | Every sub-crate feature (not `cli`, `serve` or `mcp`) |
@@ -136,8 +140,11 @@ cargo run -p pmetal --example finetune_manual -- \
     --model ./path/to/model --dataset data.jsonl
 
 # Benchmark fine-tuning on the Apple Neural Engine
-cargo run -p pmetal --example finetune_ane --features ane -- \
+cargo run -p pmetal --example finetune_ane -- \
     --dim 768 --seq 256 --steps 5
+
+# Supervise a pmetal CLI subprocess without linking MLX in the caller
+cargo run -p pmetal --example sdk_supervisor
 ```
 
 ## Re-exports
@@ -147,15 +154,25 @@ All sub-crates are available as modules:
 ```rust
 use pmetal::cache; // pmetal-cache
 use pmetal::core; // pmetal-core
+use pmetal::data; // pmetal-data
+use pmetal::distill; // pmetal-distill
+use pmetal::distributed; // pmetal-distributed
 use pmetal::gguf; // pmetal-gguf
 use pmetal::hub; // pmetal-hub
+use pmetal::image; // pmetal-image
 use pmetal::lora; // pmetal-lora
+use pmetal::merge; // pmetal-merge
 use pmetal::metal; // pmetal-metal
 use pmetal::models; // pmetal-models
 use pmetal::prelude::*; // commonly used types from all crates
 use pmetal::runtime; // pmetal-runtime
+use pmetal::speech; // pmetal-speech
+use pmetal::supervisor; // pmetal-supervisor (enabled with `dashboard`)
 use pmetal::trainer; // pmetal-trainer
+use pmetal::vocoder; // pmetal-vocoder
 ```
+
+With the `serve` and `mcp` features enabled, `pmetal::serve` (`pmetal-serve`) and `pmetal::mcp` (`pmetal-mcp`) are also re-exported.
 
 ## License
 

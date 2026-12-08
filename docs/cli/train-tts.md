@@ -46,9 +46,11 @@ Clean recordings of one speaker, a sentence or two each, work best.
 | `--epochs` | `3` | Passes over the recordings |
 | `--batch-size` | `2` | Recordings a step |
 | `--learning-rate` | `2e-6` | The peak learning rate |
+| `--lr-schedule` | `constant` | Learning rate schedule after warmup: `constant`, `linear`, `cosine`, `cosine_with_restarts`, `polynomial` or `wsd` |
 | `--warmup-steps` | `0` | Steps the learning rate rises over at the start |
 | `--weight-decay` | `0.01` | AdamW's weight decay |
 | `--max-grad-norm` | `1.0` | The longest gradient norm a step takes; `0` disables clipping |
+| `--lora-r` | `0` | Train low-rank adapters of this rank in the talker and fold them in on save; `0` trains every weight |
 | `--seed` | `42` | The order the recordings come in |
 
 The weights train in float32 and are saved in bfloat16: at these learning rates most steps are smaller than bfloat16 resolves beside a weight.

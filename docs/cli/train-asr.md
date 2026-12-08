@@ -54,7 +54,8 @@ The general recordings for `--replay-dataset` (and a held-out set for `--eval-da
 | `--lora-r` | `16` | Train low-rank adapters of this rank in the language model, folded into the weights at the end; `0` trains every weight, the encoder's included |
 | `--epochs` | `2` | Passes over the recordings |
 | `--batch-size` | `8` | Recordings a step, replayed ones included |
-| `--learning-rate` | `1e-4` with LoRA, `5e-6` for every weight | The peak learning rate, falling linearly to 0 |
+| `--learning-rate` | `1e-4` with LoRA, `5e-6` for every weight | The peak learning rate |
+| `--lr-schedule` | `linear` | Learning rate schedule after warmup: `constant`, `linear`, `cosine`, `cosine_with_restarts`, `polynomial` or `wsd` |
 | `--warmup-steps` | `0` | Steps the learning rate rises over at the start |
 | `--weight-decay` | `0` | AdamW's weight decay |
 | `--max-grad-norm` | `1.0` | The longest gradient norm a step takes; `0` disables clipping |

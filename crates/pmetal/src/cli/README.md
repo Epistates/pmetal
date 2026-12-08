@@ -37,7 +37,8 @@ in `CLI_ONLY` in `parity.rs` with its reason.
 
 `--log-events <file>` (global) writes the run's `JobEvent`s as JSONL. Every
 trainer command takes it (`train`, `distill`, `grpo`, `rlkd`, `preference`,
-`pretrain`, `embed-train`, `train-mtp`, `train-draft`, `train-diffusion`)
+`pretrain`, `embed-train`, `train-mtp`, `train-draft`, `train-diffusion`,
+`train-tts`, `train-asr`)
 through `commands::with_run_context`; a write that fails is reported when the
 run ends (`commands/events.rs`). A command declares it on its spec
 (`#[spec(events)]`), and `main` refuses the flag for a command whose spec does

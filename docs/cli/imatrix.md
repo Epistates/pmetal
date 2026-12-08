@@ -41,9 +41,9 @@ pmetal quantize \
 
 | Flag | Description |
 |------|-------------|
-| `--model` | The model to measure: a Hub id or a local directory (safetensors) |
-| `--dataset` | Calibration data: a text file (one document), or a JSONL or Parquet dataset, local or a Hub dataset id |
-| `--output` | Where to write the matrix: a `.gguf` file (the imatrix format of current tools) or, for a `.dat` path, the legacy format (default `./imatrix.gguf`) |
+| `-m`, `--model` | The model to measure: a Hub id or a local directory (safetensors) |
+| `-d`, `--dataset` | Calibration data: a text file (one document), or a JSONL or Parquet dataset, local or a Hub dataset id |
+| `-o`, `--output` | Where to write the matrix: a `.gguf` file (the imatrix format of current tools) or, for a `.dat` path, the legacy format (default `./imatrix.gguf`) |
 | `--ctx-size` | Tokens per chunk, the context each forward runs at (default 512) |
 | `--chunks` | Chunks to run (default 0, all the data makes) |
 | `--batch-size` | Chunks per forward pass (default 4) |

@@ -6,7 +6,7 @@ OpenAI-compatible inference server for PMetal.
 
 This crate provides a drop-in local inference backend compatible with the OpenAI API. Built on Axum, it serves PMetal models via standard OpenAI-format HTTP endpoints with streaming SSE support.
 
-It builds on `pmetal-models`, `pmetal-data`, `pmetal-cache`, `pmetal-metal` and `pmetal-runtime`, and the `pmetal` CLI (`pmetal serve`, behind that crate's `serve` feature) is its main user. The `pmetal serve` flags that shape the engine (ANE, a DFlash draft model, quantized and TurboQuant KV caches, the continuous-batching knobs) are fields of `pmetal_core::jobs::ServeSpec`.
+It builds on `pmetal-models`, `pmetal-data`, `pmetal-cache`, `pmetal-hub` and `pmetal-runtime` (plus optional `pmetal-speech`, `pmetal-vocoder`, `pmetal-image`, and `pmetal-distributed`), and the `pmetal` CLI (`pmetal serve`, behind that crate's `serve` feature) is its main user. The `pmetal serve` flags that shape the engine (ANE, a DFlash draft model, quantized and TurboQuant KV caches, the continuous-batching knobs) are fields of `pmetal_core::jobs::ServeSpec`.
 
 ## Installation
 
@@ -25,8 +25,9 @@ pmetal-serve = "0.8"
 | `/v1/responses` | POST | OpenAI Responses API: output items, function tools, streaming events |
 | `/v1/messages` | POST | Anthropic-compatible messages, with image blocks |
 | `/v1/messages/count_tokens` | POST | The input tokens a messages request would use |
-| `/v1/audio/speech` | POST | Text-to-speech synthesis (Qwen3-TTS, streamed PCM/WAV) |
-| `/v1/audio/transcriptions` | POST | Speech-to-text transcription with optional word timestamps (Qwen3-ASR) |
+| `/v1/audio/speech` | POST | Text-to-speech synthesis (Qwen3-TTS, streamed PCM/WAV, `speech` feature) |
+| `/v1/audio/transcriptions` | POST | Speech-to-text transcription with optional word timestamps (Qwen3-ASR, `speech` feature) |
+| `/v1/images/upscale` | POST | Image super-resolution (Kandinsky ImageSR 2.0, `image` feature) |
 | `/v1/models`, `/v1/models/{id}` | GET | List loaded models and LoRA adapters; fetch one |
 | `/v1/adapters`, `/v1/adapters/{name}` | GET/POST/DELETE | List, hot-load, and unload LoRA adapters with bit-exact base restoration |
 | `/api/*`, `/ollama/api/*` | GET/POST | Native Ollama API (`version`, `tags`, `ps`, `show`, `chat`, `generate`) |
@@ -160,7 +161,8 @@ async fn serve(model_dir: &str) -> anyhow::Result<()> {
 | `max_choices` | Largest `n` a request may ask for | 16 |
 | `max_adapters` | Maximum number of hot-loaded LoRA adapters kept in `AdapterRegistry` | 32 |
 | `startup_adapters` | `(name, path)` LoRA adapters pre-loaded when the server starts | none |
-| `disaggregated` | Optional prefill/decode role (`DisaggregatedServeRole`, requires `distributed`) | `None` (standalone) |
+| `continuous_batching` | Optional continuous-batching scheduler configuration (`Option<BatcherConfig>`) | `None` |
+| `disaggregated` | Prefill/decode role (`DisaggregatedServeRole`, requires `distributed`) | `DisaggregatedServeRole::Standalone` |
 
 Errors are the APIs' own: OpenAI's `{"error": {"message", "type", "param", "code"}}` on every
 route but `/v1/messages`, whose errors are Anthropic's `{"type": "error", "error": {"type",
@@ -216,8 +218,9 @@ frees a request's slot the moment its client hangs up.
 | `continuous_pump` | The pump that runs the scheduler against the model, per request events |
 | `routes` | Axum route handlers, `AppState`, `ModelSlot`, and `ServingMetrics` |
 | `ollama` | Native Ollama HTTP wire protocol (`/api/*` and `/ollama/api/*`) |
-| `speech` | `SpeechEngine`, `Synthesizer`, `Qwen3Voices`, and `/v1/audio/speech` |
-| `transcription` | `TranscriptionEngine`, `Transcriber`, `Qwen3Transcriber`, and `/v1/audio/transcriptions` |
+| `speech` | `SpeechEngine`, `Synthesizer`, `Qwen3Voices`, and `/v1/audio/speech` (`speech` feature) |
+| `transcription` | `TranscriptionEngine`, `Transcriber`, `Qwen3Transcriber`, and `/v1/audio/transcriptions` (`speech` feature) |
+| `image_upscale` | `ImageUpscaleEngine`, `ImageUpscaler`, `KandinskyUpscaler`, and `/v1/images/upscale` (`image` feature) |
 | `cluster` | RDMA probe, ranked placement preview, election, and disaggregated prefill/decode (`distributed`) |
 | `models` | Model discovery/metadata routes (`/v1/models`, `/v1/models/{id}`) |
 | `telemetry` | The Prometheus registry, the request-counting middleware and `GET /metrics` |
@@ -240,7 +243,7 @@ frees a request's slot the moment its client hangs up.
 - **axum** 0.8: HTTP framework
 - **tower-http**: CORS and tracing middleware
 - **tokio**: async runtime
-- **tokio-stream**: SSE streaming
+- **futures**: async stream combinators for SSE streaming
 - **prometheus-client**: the metrics registry and OpenMetrics encoding
 
 ## Feature flags
@@ -248,6 +251,8 @@ frees a request's slot the moment its client hangs up.
 | Feature | Default | Description |
 |---------|---------|-------------|
 | `distributed` | Yes | Cluster diagnostics (`/v1/cluster/*`) and disaggregated prefill/decode KV streaming (`pmetal-distributed`) |
+| `speech` | Yes | Text-to-speech (`/v1/audio/speech`) and speech-to-text (`/v1/audio/transcriptions`) endpoints via `pmetal-speech` / `pmetal-vocoder` |
+| `image` | Yes | Image super-resolution (`/v1/images/upscale`) endpoint via `pmetal-image` |
 | `japanese-word-timings` | No | Word-level Japanese timestamps on `/v1/audio/transcriptions` (embeds UniDic ~190 MB) |
 | `korean-word-timings` | No | Word-level Korean timestamps on `/v1/audio/transcriptions` (embeds mecab-ko-dic ~80 MB) |
 

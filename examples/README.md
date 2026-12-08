@@ -76,12 +76,19 @@ Most examples can be customized with environment variables:
 | `PROMPT` | Inference prompt |
 | `MAX_TOKENS` | Generated token budget |
 | `LORA_PATH` | Adapter directory for `inference_lora.sh` (the `OUTPUT` of a training script) |
+| `LORA_SPEC` | Startup adapter `name=path` spec for `serve_multilora_ollama.sh` |
 | `HOST` | Server bind host |
 | `PORT` | Server port |
 | `DATASET` | Training JSONL file or workload dataset |
+| `INPUT` | Input JSONL corpus for `tokenize_corpus.sh` |
+| `TEXT_COLUMN` | Text column name for `tokenize_corpus.sh` |
+| `DOCS_PER_SHARD` | Documents per shard for `tokenize_corpus.sh` |
 | `TOKENIZER` | Tokenizer model ID or local path |
 | `METHOD` | GGUF quantization method |
 | `PRESET` | Workload benchmark preset |
+| `LAYERS` | Transformer layer count for `cluster_preview.sh` |
+| `WEIGHT_GB` | Model weight size (GiB) for `cluster_preview.sh` |
+| `KV_GB` | KV cache budget (GiB) for `cluster_preview.sh` |
 
 Example:
 

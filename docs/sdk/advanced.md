@@ -28,6 +28,7 @@ PMetal is a Rust workspace of 22 crates, plus the desktop app (`pmetal-gui`, its
 | `pmetal-distributed` | Distributed training, TB5 RDMA/JACCL, leader election, shard planning, disaggregated KV |
 | `pmetal-vocoder` | BigVGAN neural vocoder & Qwen3-TTS 12 Hz causal speech codec |
 | `pmetal-speech` | Qwen3-TTS, Qwen3-ASR, Qwen3-ForcedAligner, and speech fine-tuning |
+| `pmetal-image` | Kandinsky ImageSR 2.0, GIF/video super-resolution, and FLUX.1 diffusion primitives |
 | `pmetal-serve` | OpenAI-, Anthropic-, Ollama-, and Audio-compatible server with hot-swap multi-LoRA |
 | `pmetal-supervisor` | Runs `pmetal` commands as supervised child processes (TUI, MCP server, GUI, Python) |
 | `pmetal-mcp` | MCP server for Claude Desktop and other MCP clients (62 tools via `turbomcp`) |

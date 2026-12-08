@@ -14,6 +14,7 @@ This crate provides Low-Rank Adaptation (LoRA) and Quantized LoRA (QLoRA) traini
 - **Initializations**: standard, PiSSA, OLoRA and LoftQ, each tested against its paper's definition
 - **Routed experts**: one adapter per expert on Qwen3-MoE, DeepSeek and Nemotron-H
 - **QLoRA**: base weights packed to NF4, NVFP4 or 8-bit integers, adapters in full precision; a checkpoint already packed (NVIDIA ModelOpt NVFP4 or FP8) trains with no dense copy of its base
+- **QAT (Quantization-Aware Training)**: STE fake quantization during training (`QatConfig`, `attach_qat_to_model`, `detach_qat_from_model`, `set_model_qat_enabled`) with optional warmup delay
 - **Any architecture the dispatcher loads**, encoders included (the embedding trainer takes an adapted BERT-family model)
 - **PEFT layout**: adapters are written and read as `adapter_config.json` and `adapter_model.safetensors`, in both directions
 - **Packed sequences**: `forward_with_positions` takes explicit positions, so documents packed into one row stay apart
@@ -116,7 +117,6 @@ fn qlora(model_dir: &str) -> Result<(), Box<dyn std::error::Error>> {
 
 ```rust,no_run
 use pmetal_runtime::compat::Array;
-use pmetal_core::LoraConfig;
 use pmetal_lora::{DynamicLoraModel, TrainableModel};
 
 fn infer(model_dir: &str, input_ids: &Array) -> Result<Array, Box<dyn std::error::Error>> {
@@ -168,11 +168,9 @@ are left alone.
 | Module | Description |
 |--------|-------------|
 | `adapted` | `AdaptedModel`: LoRA adapters attached to a `DynamicModel` |
-| `dynamic` | `DynamicLoraModel`, the trainer-facing shell over `AdaptedModel` |
-| `qlora` | `quantize_base` and the QLoRA schemes |
 | `peft` | The PEFT adapter layout: `adapter_config.json`, tensor names, `lora_config_from_peft` |
-| `lora` | `LoraError` and adapter-file IO |
-| `trainable` | `TrainableModel` trait definition |
+| `qat` | Quantization-Aware Training (`QatConfig`, `QatReport`, `attach_qat_to_model`, `detach_qat_from_model`, `set_model_qat_enabled`) |
+| *(re-exported)* | `DynamicLoraModel`, `TrainableModel`, `LoraError`, `QLoraConfig`, `QLoraScheme`, `quantize_base`, `QuantScheme` |
 
 ## Feature flags
 

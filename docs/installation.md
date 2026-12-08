@@ -77,7 +77,7 @@ MLX is linked statically into a release build, so the installed binary does not 
 ```bash
 git clone https://github.com/epistates/pmetal.git && cd pmetal
 
-# Release build (default features: CLI, TUI, trainer, LoRA, merge, vocoder, ANE, distributed)
+# Release build (default features: CLI, TUI, trainer, LoRA, merge, vocoder, speech, image, ANE, distributed)
 cargo build --release --features serve,mcp
 
 # Build without the Neural Engine

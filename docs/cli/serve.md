@@ -8,10 +8,9 @@ The server always decodes on the shared model, not on an architecture's own engi
 
 ## Usage
 
-# Audio and image super-resolution in one process, or image super-resolution alone
-pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```bash
 pmetal serve --model <MODEL> [--tts-model <SPEECH_MODEL>] [--stt-model <TRANSCRIPTION_MODEL> [--stt-aligner <ALIGNER>]] [--image-model <IMAGE_MODEL>] [OPTIONS]
+
 # Audio and image super-resolution in one process, or image super-resolution alone
 pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```
@@ -51,6 +50,8 @@ The server listens as soon as it starts and loads its models behind it. `/health
 | `--mtp` | `false` | Enable Qwen3.5/3.6/3.8 bundled multi-token-prediction speculative decoding on the GPU |
 | `--mtp-model` | none | External MTP checkpoint directory (used with `--mtp`) |
 | `--draft-tokens` | drafter default | Draft tokens proposed per speculative step |
+| `--pld` | `false` | Enable zero-config Prompt Lookup Decoding (n-gram matching over prompt and generated tokens) |
+| `--draft-tree-budget` | none | Adaptive verification tree node budget for DFlash `--draft-model` |
 | `--continuous-batch` | `false` | Serve requests together (see [Continuous batching](#continuous-batching)) |
 | `--cb-max-slots` | `8` | Requests running at once |
 | `--cb-max-queue-depth` | `256` | Requests that may wait for a slot |
@@ -64,6 +65,8 @@ The server listens as soon as it starts and loads its models behind it. `/health
 | `--max-choices` | `16` | Maximum `n` choices a request may ask for |
 | `--prefix-cache-entries` | `64` | Maximum cached prompt prefixes |
 | `--prefix-cache-mb` | `2048` | Memory budget in MiB for the prefix KV cache |
+| `--prefix-cache-disk` | none | Directory for persistent SSD spillover and warm restarts of KV/recurrent prefix caches |
+| `--prefix-cache-disk-mb` | `8192` | Maximum SSD disk budget in MiB for persisted prefix caches |
 | `--pd-role` | `standalone` | Disaggregated serving role: `standalone`, `prefill`, or `decode` (`distributed` feature) |
 | `--prefill-bind` | none | Listen address for disaggregated prefill KV streaming (`--pd-role prefill`) |
 | `--prefill-peer` | none | Prefill worker address to pull KV chunks from (`--pd-role decode`) |
@@ -71,8 +74,6 @@ The server listens as soon as it starts and loads its models behind it. `/health
 
 ## Examples
 
-# Audio and image super-resolution in one process, or image super-resolution alone
-pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```bash
 # Start server
 pmetal serve --model Qwen/Qwen3-0.6B --port 8080
@@ -98,7 +99,8 @@ pmetal serve --model Qwen/Qwen3-0.6B \
   --tts-model mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16 \
   --stt-model mlx-community/Qwen3-ASR-1.7B-8bit \
   --stt-aligner Qwen/Qwen3-ForcedAligner-0.6B
-# Audio and image super-resolution in one process, or image super-resolution alone
+
+# Image super-resolution alone
 pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```
 
@@ -156,8 +158,6 @@ A message may hold any number of images and videos, in any order among its text,
 may add more. The Qwen and Llama 3.2 Vision model cards show the image before the question, which
 is what `pmetal infer --image` sends.
 
-# Audio and image super-resolution in one process, or image super-resolution alone
-pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```bash
 curl http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
@@ -168,8 +168,6 @@ curl http://localhost:8080/v1/chat/completions \
       {"type": "text", "text": "Describe this image in one sentence."}
     ]}]
   }'
-# Audio and image super-resolution in one process, or image super-resolution alone
-pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```
 
 On `/v1/messages`, an image is a block

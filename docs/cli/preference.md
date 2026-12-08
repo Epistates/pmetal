@@ -29,7 +29,8 @@ pmetal preference \
 | `--label-smoothing` | `0.0` | DPO: share of labels assumed flipped; above 0 trains Robust DPO |
 | `--desirable-weight` | `1.0` | KTO weight of desirable examples |
 | `--undesirable-weight` | `1.0` | KTO weight of undesirable examples |
-| `--learning-rate` | `1e-5` | Peak learning rate (cosine decay after warmup) |
+| `--learning-rate` | `1e-5` | Peak learning rate |
+| `--lr-schedule` | `cosine` | `constant`, `linear`, `cosine`, `cosine_with_restarts`, `polynomial` or `wsd` |
 | `--batch-size` | `2` | Pairs or KTO examples per micro-batch |
 | `--gradient-accumulation-steps` | `8` | Micro-batches per optimizer step |
 | `--epochs` | `1` | Passes over the dataset |
@@ -40,6 +41,9 @@ pmetal preference \
 | `--optimizer` | `adamw` | `adamw`, `sgd` (momentum 0.9), `lion`, `adafactor`, `muon`, `adamw_schedule_free`, `adamw_8bit`. Lion wants a 3-10x smaller learning rate and 3-10x larger weight decay than AdamW; schedule-free AdamW wants a constant rate |
 | `--lora-r` | `16` | LoRA rank |
 | `--lora-alpha` | `32` | LoRA alpha |
+| `--lora-dropout` | `0.0` | Dropout applied to the LoRA branch during training |
+| `--dora` | `false` | Weight-decomposed low-rank adaptation (DoRA) |
+| `--rslora` | `false` | Rank-stabilized LoRA scaling (`alpha / sqrt(r)`) |
 | `--full` | `false` | Train every weight and save a whole model instead of an adapter (see below) |
 | `--freeze-embeddings` | `false` | With `--full`, keep the input token embedding as loaded |
 | `--no-memory-check` | `false` | With `--full`, skip the check of the memory estimate against the device |

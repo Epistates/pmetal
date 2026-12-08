@@ -6,14 +6,14 @@ Metal GPU kernels and direct Apple Neural Engine programming for Apple Silicon.
 
 This crate provides custom Metal shaders for the operations the tensor runtime has no op for. Dense attention, RoPE, SwiGLU, LoRA and GEMM are deliberately not here: the runtime runs them in its lazy graph, with autodiff, and a hand-written kernel for any of them measured slower than the runtime op.
 
-It sits under the training and inference crates: `pmetal-trainer`, `pmetal-models`, `pmetal-serve` and `pmetal-mcp` depend on it, and the `pmetal` CLI and `pmetal-py` reach it through them. It needs only `pmetal-core` from the workspace. The whole crate is `cfg(target_os = "macos")`.
+It sits under the training and inference crates: `pmetal-trainer`, `pmetal-models` and `pmetal-mcp` depend on it, and the `pmetal` CLI and `pmetal-py` reach it through them. It needs only `pmetal-core` from the workspace. The whole crate is `cfg(target_os = "macos")`.
 
 ## Features
 
 - **dW GEMM**: the f32 weight-gradient GEMM the ANE trainer batches into one command buffer
 - **Apple Neural Engine**: MIL program generation, IOSurface transfer, a compile-once training loop and the `AneLm` inference engine (prefill, decode and speculative verification on one set of kernels)
 - **CPU helpers**: vDSP and cblas wrappers (`accelerate`) and NEON f16/f32 bulk conversion (`neon_convert`)
-- **Device management**: a thread-safe `MetalContext` with a pipeline cache, typed `MetalBuffer`s over unified memory, and zero-copy views of runtime arrays
+- **Device management**: a thread-safe `MetalContext` with a pipeline cache and typed `MetalBuffer`s over unified memory
 
 ## Architecture
 
@@ -22,12 +22,12 @@ pmetal-metal/
 ├── src/
 │   ├── context.rs        # Thread-safe Metal device management
 │   ├── buffer.rs         # Type-safe GPU buffer abstraction
-│   ├── view.rs           # Zero-copy Metal views of runtime arrays
 │   ├── pipeline.rs       # Compute pipeline management
 │   ├── accelerate.rs     # vDSP/cblas wrappers (RMSNorm, GEMM, etc.)
 │   ├── neon_convert.rs   # NEON f16 <-> f32 bulk conversion
 │   ├── kernels/
 │   │   ├── metal/        # .metal shader source files
+│   │   ├── metal4/       # Metal 4 / MPP shader source files
 │   │   └── *.rs          # Rust wrappers for each kernel
 │   └── ane/              # Apple Neural Engine (feature-gated: `ane`)
 │       ├── mod.rs            # Module root and architecture diagram
@@ -35,11 +35,15 @@ pmetal-metal/
 │       ├── iosurface.rs      # IOSurface zero-copy (fp16 + fp32)
 │       ├── mil.rs            # MIL 1.3 program builder
 │       ├── kernel.rs         # Weight blobs, int8 quantization, RoPE helpers
+│       ├── fp16_preflight.rs # Dynamic FP16 preflight scaling
+│       ├── heterogeneous.rs  # Heterogeneous ANE+GPU execution helpers
+│       ├── palettize.rs      # LUT4/LUT6 weight palettization
 │       ├── dynamic_kernel.rs # Dynamic weight kernel generators (training)
-│       ├── dynamic_trainer.rs# Compile-once training loop
+│       ├── dynamic_trainer/  # Compile-once training loop
 │       ├── loss.rs           # Composable loss functions for the trainer
 │       ├── scratch.rs        # Pre-allocated scratch pool for the backward pass
 │       ├── extend.rs         # Multi-layer prefill/decode/verify kernels over an IOSurface KV cache
+│       ├── lm_head.rs        # ANE LM head projection and chunking
 │       └── lm.rs             # ANE text generation from a Hugging Face checkpoint
 ```
 

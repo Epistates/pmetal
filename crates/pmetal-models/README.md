@@ -12,7 +12,7 @@ It sits between the runtime and the training and serving crates: it builds on `p
 
 ### Dispatched Models (via `DynamicModel`)
 
-These are the `ModelArchitecture` variants. Each is detected from `config.json` by an exact lookup of its `model_type`, or failing that of a whole `architectures` class name, and every one but `Flux` loads as a `DynamicModel`. A family not listed is refused with an `UnsupportedModel` error that names the `model_type` and lists these, never run as the nearest one:
+These are the `ModelArchitecture` variants. Each is detected from `config.json` by an exact lookup of its `model_type`, or failing that of a whole `architectures` class name, and every one loads as a `DynamicModel`. A family not listed is refused with an `UnsupportedModel` error that names the `model_type` and lists these, never run as the nearest one:
 
 | Architecture | `model_type` | Models |
 |-------------|--------------|--------|
@@ -161,21 +161,25 @@ fn detect(model_dir: &str) -> Result<ModelArchitecture, Exception> {
 | Module | Description |
 |--------|-------------|
 | `architectures/` | Model implementations (Llama, Qwen, etc.) |
+| `cache_policy` | Per-model KV cache layout and memory sizing policy |
+| `calibration` | Layer sensitivity and activation calibration helpers |
 | `decision` | Decision models (Clef): record encoding, the joint schema head, `/v1/systemone` |
 | `dispatcher` | Dynamic model loading and dispatch |
 | `generation` | Token generation with sampling |
+| `layer_stream` | SSD-streamed layer execution (`SafetensorsLayerStreamer`) for models larger than memory |
 | `loader` | Reading checkpoints, unpacking quantization, assigning and auditing weights |
+| `native` | Bridges to `pmetal-runtime` native decode engines |
+| `pack_experts` | Offline packing of MoE routed experts for SSD offload |
+| `pld` | Prompt Lookup Decoding (n-gram speculative drafting) |
 | `pooling` | Sentence-embedding pooling over hidden states |
+| `resolve` | Model config and weight resolution helpers |
 | `weight_format` | GGUF weight loading and tensor-name mapping |
-| `sampling/` | Diffusion sampling strategies |
 | `traits` | `CausalLMModel` and `ModelConfig` |
-| `dflash_*`, `ddtree`, `mtp`, `speculative` | Speculative decoding: DFlash drafters, tree verification, MTP heads, the shared rejection-sampling correction |
+| `dflash_*`, `ddtree`, `gemma4_mtp`, `mtp`, `qwen3_next_mtp`, `speculative`, `speculator` | Speculative decoding: DFlash drafters, tree verification, MTP heads, and rejection-sampling correction |
 | `expert_layout`, `expert_io`, `expert_offload` | SSD-offloaded routed experts |
 | `model_thread` | A thread that owns a model and its arrays |
 | `rl_generation` | Batched group sampling for GRPO-style training |
-| `shard` | Splitting a forward pass into stages for pipeline inference |
 | `ollama` | Ollama Modelfile generation and parsing |
-| `pipelines` | The Flux diffusion pipeline |
 
 ## Feature flags
 

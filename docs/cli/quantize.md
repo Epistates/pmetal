@@ -31,6 +31,9 @@ pmetal quantize \
 | `--kl-calibrate` | `false` | Choose each tensor's quantization type by KL-divergence calibration |
 | `--target-bpw` | none | Target average bits per weight, for KL calibration (e.g. `4.5`) and for MLX bit allocation |
 | `--kl-threshold` | `0.01` | Quality-loss threshold for KL calibration |
+| `--importance-percentile` | `0.2` | Fraction of highest-importance tensors promoted to high precision in dynamic quantization |
+| `--attention-high-precision` | `false` | Keep attention projections at high precision in dynamic quantization |
+| `--edge-layers-high-precision` | `0` | Number of first and last transformer layers kept at high precision in dynamic quantization |
 | `--format` | `gguf` | `gguf` or `mlx` |
 | `--bits` | `4` | Default bit-width of MLX quantization (3, 4, 5, 6 or 8) |
 | `--group-size` | `64` | Group size of MLX quantization |

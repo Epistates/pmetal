@@ -29,7 +29,6 @@ every shard in order (`rows::RowReader`).
 ## Features
 
 - **Sequence Packing**: First-fit / best-fit decreasing, block-diagonal masks, per-document positions, padding
-- **Chat Templates**: Apply model-specific conversation formatting
 - **Response Masking**: The loss covers the assistant's turns (or the completion) only, cut from token offsets
 - **Resumable Loading**: Epoch order is a function of the seed; `state()` / `restore()` resume mid-epoch; ranks shard equally
 - **Length-Grouped Batching, Mixing, Deduplication**: `DataLoader::with_length_grouping`, `TrainingDataset::mix`, `dedup`
@@ -224,11 +223,13 @@ A tokenizer also reports the span of the text each token covers
 | `dataset` | Dataset abstractions, loading, mixing and deduplication |
 | `rows` | Rows of any dataset container (JSONL, JSON, Parquet, Arrow, CSV, shard directories) |
 | `dataloader` | Batching, sharding, resumable epochs |
+| `doc_ingest` | Raw document ingestion (`.txt`, `.md`, `.pdf`, `.html`, `.csv`, `.json`, `.yaml`, `.docx`/`.rtf`) into fine-tuning/pretraining JSONL |
 | `packing` | Sequence packing utilities |
+| `calibration` | Fixed-length token chunks for importance-matrix calibration runs |
 | `streaming` | Pretraining shards: tokenize a corpus, read it back resumably |
 | `chat_templates`, `jinja_chat` | Conversation formatting: template detection, response masks, upstream Jinja execution |
 | `tokenizer`, `gguf_tokenizer` | Tokenizer integration, and rebuilding one from GGUF metadata |
-| `stream_format` | Splitting a reasoning channel from the answer in a token stream |
+| `stream_format`, `infer_stream` | Splitting a reasoning channel from the answer in a token stream, and parsing `pmetal infer` stream output/stats |
 | `inference_config` | Stop tokens and per-family sampling presets |
 | `image_processing`, `qwen_vl_processing`, `pillow_resample` | Image and video preprocessing for vision models |
 

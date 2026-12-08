@@ -21,7 +21,7 @@ pmetal merge --config recipe.yaml [--output <OUTPUT>] [--dry-run]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `-c`, `--config` | none | YAML merge recipe file (`MergeConfig` format) for N-way merges and layer slices |
+| `--config` | none | YAML merge recipe file (`MergeConfig` format) for N-way merges and layer slices |
 | `-a`, `--model-a` | required without `--config` | First model: a path or Hub ID |
 | `-b`, `--model-b` | required without `--config` | Second model: a path or Hub ID |
 | `-o`, `--output` | required without `--config` | Output directory for the merged model |

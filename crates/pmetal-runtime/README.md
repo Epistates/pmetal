@@ -15,9 +15,9 @@ crates above this one.
 
 This is the bottom of the workspace. `pmetal-cache`, `pmetal-models`,
 `pmetal-lora`, `pmetal-trainer`, `pmetal-data`, `pmetal-distill`,
-`pmetal-distributed`, `pmetal-merge`, `pmetal-vocoder`, `pmetal-serve`, the
-`pmetal` CLI and the Python bindings all depend on it; it depends on no other
-workspace crate. It wraps pinned MLX `v0.32.5` statically and inherits the
+`pmetal-distributed`, `pmetal-merge`, `pmetal-vocoder`, `pmetal-speech`,
+`pmetal-image`, `pmetal-serve`, the `pmetal` CLI and the Python bindings all
+depend on it; it depends on no other workspace crate. It wraps pinned MLX `v0.32.5` statically and inherits the
 workspace's `unsafe_code = "deny"` lint: only the FFI boundary modules opt into
 `unsafe`, keeping the pure-Rust native engines and quantization code `unsafe`-free.
 
@@ -116,6 +116,7 @@ assert!((values[1] - 1.4621172).abs() < 1e-5);
 | `mlx_quant` | MLX-format weight quantization |
 | `native` | Unified facade over the 5 native inference engines (`qwen3`, `gemma4`, `deepseek`, `gpt_oss`, `llama4`) and shared native plumbing (gated behind `native-models`) |
 | `native_weight` | Core quantized/dense weight abstractions (`LayerWeight`, `QuantParams`, `EmbeddingWeight`) |
+| `gdn_chunk_kernel`, `hadamard`, `qsa_kernel` | Custom Metal/CPU kernel helpers (chunked Gated DeltaNet recurrence, Walsh-Hadamard transform, quantized self-attention) |
 | `optimizer`, `training` | `AdamW` and parameter groups over `InlineArray`s; the language-model loss and gradient clipping |
 | `distributed` | Process groups and collectives |
 | `memory` | Allocator counters, system memory and the estimates the trainers size a run with |

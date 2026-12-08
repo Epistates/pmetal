@@ -40,11 +40,18 @@ pmetal distill \
 | `--rationale-weight` | `1.0` | Weight of reasoning tokens with `--rationale` |
 | `--on-policy` | `0.0` | Share of batches (0 to 1) whose responses the student samples and the teacher scores; online and progressive runs only |
 | `--on-policy-max-tokens` | `256` | Longest response sampled for an on-policy batch |
+| `--on-policy-temperature` | `1.0` | Sampling temperature when the student generates on-policy responses |
 | `--lora-r` | `16` | Student LoRA rank |
 | `--lora-alpha` | `32.0` | Student LoRA alpha |
+| `--dora` | `false` | Weight-decomposed low-rank adaptation (DoRA) on student LoRA layers |
+| `--rslora` | `false` | Rank-stabilized LoRA scaling (`alpha / sqrt(r)`) |
 | `--learning-rate` | `2e-5` | Learning rate |
 | `--optimizer` | `adamw` | `adamw`, `sgd`, `lion`, `adafactor`, `muon`, `adamw_schedule_free` or `adamw_8bit` |
+| `--lr-schedule` | `cosine` | `constant`, `linear`, `cosine`, `cosine_with_restarts`, `polynomial` or `wsd` |
+| `--weight-decay` | `0.01` | Weight decay coefficient |
+| `--max-grad-norm` | `1.0` | Maximum gradient norm for clipping (`0` disables) |
 | `--batch-size` | `1` | Batch size |
+| `--gradient-accumulation-steps` | `1` | Gradient accumulation steps |
 | `--epochs` | `1` | Number of epochs |
 | `--max-seq-len` | `1024` | Maximum sequence length |
 | `--seed` | `42` | Random seed for shuffling and initialization |

@@ -23,7 +23,9 @@ pmetal-distill = "0.8"
 | **Jensen-Shannon** | Symmetric divergence |
 | **Generalized JSD** (`JsdSkewedLoss`) | `JSD(β)` of GKD (Agarwal et al., 2024); `β = 0` / `1` are forward / reverse KL |
 | **Skew KL** (`SkewKlLoss`) | DistiLLM's `KL(T ‖ αT + (1-α)S)` and its reverse (Ko et al., 2024) |
-| **Soft Cross-Entropy** | Temperature-scaled CE |
+| **Soft Cross-Entropy** (`SoftCrossEntropyLoss`) | Temperature-scaled CE |
+| **Logit MSE** (`MseLoss`) | Mean squared error directly on raw logits |
+| **Sampled Token KL** (`SampledTokenKl`) | Random-Sampling KD over sampled offline teacher token targets |
 | **Universal Logit** (`UniversalLogitLoss`) | ULD (Boizard et al., 2024): L1 between sorted distributions, for teachers and students with different tokenizers |
 | **GKD** (`GkdLoss`) | On-policy distillation with a chosen divergence (Agarwal et al., 2024) |
 | **Sparse KL** (`SparseKlLoss`) | Forward KL against a top-k teacher read from an offline cache, without a dense teacher |
@@ -97,7 +99,7 @@ For end-to-end model training, use the `pmetal distill` CLI or
 | `reverse_kl` | Reverse KL (student ‖ teacher) | false |
 | `rationale`, `rationale_weight` | Reasoning-aware distillation, and the weight of high-entropy tokens | false, 1.0 |
 | `hidden_state` | Layer mapping, loss type and `weight` (default 0.1) for hidden-state alignment | none |
-| `attention` | Attention transfer | none |
+| `outcome_supervised`, `start_marker`, `end_marker` | Restrict rationale distillation to a delimited reasoning span | false, none, none |
 
 ## Feature flags
 

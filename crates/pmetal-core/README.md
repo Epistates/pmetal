@@ -103,6 +103,7 @@ assert_eq!(event.job_id(), "job-1");
 | `paths` | Home expansion, lexical path normalisation, Hub cache folder naming, and adapter discovery |
 | `constants` | Shared numeric tables (quantisation bytes per param, KV bytes per element) |
 | `defaults` | Canonical defaults shared across CLI, TUI, GUI, MCP, and trainers |
+| `scheduler` | `LearningRateScheduler` schedules (constant, linear, cosine, cosine with restarts, polynomial, WSD) |
 | `adamw` | Host-side AdamW optimizer primitives |
 | `format` | Human-readable byte / duration / throughput formatting |
 | `logging` | Unified `tracing` subscriber initialisation and private owner-only log rotation |

@@ -197,7 +197,6 @@ decoded.
 | Module | Description |
 |--------|-------------|
 | `reader` | GGUF header parsing and validation (`GgufContent`) |
-| `GgufModel` | Memory-mapped model, split sets |
 | `dequant` | Tensor dequantization |
 | `quantize` | Quantization, importance weighting, row-length fallbacks |
 | `dynamic` | Per-tensor type selection and bit-budget allocation |
@@ -205,6 +204,7 @@ decoded.
 | `k_quants`, `iq_quants` | Block formats |
 | `tokenizer` | Tokenizer metadata extraction |
 | `config` | `GgufArchConfig`: architecture parameters, RoPE scaling and per-layer facts, as a typed value or a `config.json` |
+| *(re-exported)* | `GgufModel` (memory-mapped model, split sets) and GGUF writers (`GgufBuilder`, `GgufFileWriter`, `GgufStreamWriter`) |
 
 ## Feature flags
 

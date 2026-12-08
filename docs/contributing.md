@@ -77,7 +77,7 @@ A command's fields, defaults, ranges and checks live in its job spec under `crat
 
 - Add tests for all new functionality
 - Use descriptive names: `test_<function>_<scenario>_<expected>`
-- The GGUF decoders have fuzz targets (`gguf_reader`, `gguf_dequant`, `gguf_quantize`); CI runs `gguf_reader` on every PR:
+- The GGUF and PyTorch unpickler decoders have fuzz targets (`gguf_reader`, `gguf_dequant`, `gguf_quantize`, `torch_pickle`); CI runs all four targets on every PR:
 
 ```bash
 cargo +nightly install cargo-fuzz
@@ -87,7 +87,7 @@ cargo +nightly fuzz run gguf_reader -- -max_total_time=60
 ### Adding a New Model Architecture
 
 1. Implement the model in `pmetal-models/src/architectures/`, with its config parsing (see `traits.rs` for `CausalLMModel`)
-2. Add the variant, `model_type` detection and the load and forward arms in `dispatcher.rs`
+2. Add the variant, `model_type` detection and the load and forward arms in `dispatcher/mod.rs`
 3. LoRA and QLoRA need no per-architecture wrapper: adapters attach to the model's `Linear` layers through `pmetal-lora`'s `AdaptedModel`
 4. Add tests covering the forward pass and generation, and a parity check against reference outputs
 5. Update the model support tables
@@ -121,6 +121,7 @@ crates/
 ├── pmetal-distributed/ # Distributed training (mDNS, ring all-reduce)
 ├── pmetal-vocoder/     # BigVGAN neural vocoder & Qwen3-TTS 12 Hz codec
 ├── pmetal-speech/      # Qwen3-TTS, Qwen3-ASR, Qwen3-ForcedAligner, speech fine-tuning
+├── pmetal-image/       # Kandinsky ImageSR 2.0, GIF/video super-resolution, FLUX primitives
 ├── pmetal-serve/       # OpenAI-, Anthropic-, Ollama-, and Audio-compatible inference server
 ├── pmetal-supervisor/  # Runs pmetal commands as supervised child processes
 ├── pmetal-mcp/         # MCP server

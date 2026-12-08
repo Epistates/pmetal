@@ -4,7 +4,7 @@ Fine-tune a model with LoRA, QLoRA or DoRA using supervised fine-tuning (SFT).
 
 Supports SFT on any supported architecture with automatic hardware detection and kernel tuning. The adapter is written to the output directory in the layout `peft` reads.
 
-Ctrl-C (SIGINT) or SIGTERM finishes the step in flight, saves the adapter and exits with status 130; `--resume` continues from the latest checkpoint. `--log-events <file>` (a global option, given before or after the command) writes the run's events as JSONL, which is how the TUI, the desktop app and the Python bindings follow a run. The option is available on every training command (`train`, `distill`, `grpo`, `rlkd`, `preference`, `pretrain`, `embed-train`, `train-mtp`, `train-draft` and `train-diffusion`); a command that is not a training run refuses it.
+Ctrl-C (SIGINT) or SIGTERM finishes the step in flight, saves the adapter and exits with status 130; `--resume` continues from the latest checkpoint. `--log-events <file>` (a global option, given before or after the command) writes the run's events as JSONL, which is how the TUI, the desktop app and the Python bindings follow a run. The option is available on every training command (`train`, `distill`, `grpo`, `rlkd`, `preference`, `pretrain`, `embed-train`, `train-mtp`, `train-draft`, `train-diffusion`, `train-tts` and `train-asr`); a command that is not a training run refuses it.
 
 ## Usage
 
@@ -43,11 +43,15 @@ pmetal train \
 | `--lora-alpha` | `32.0` | LoRA scaling factor (2x rank is the usual choice) |
 | `--lora-dropout` | `0.0` | Dropout applied to the LoRA branch during training |
 | `--lora-targets` | all linear layers | Projections to adapt, comma-separated (`q_proj,v_proj`); MoE routers never are |
+| `--lora-init` | `standard` | LoRA A/B initialization: `standard`, `pissa`, `olora` or `loftq` |
+| `--loraplus-lr-ratio` | none | LoRA+ learning-rate multiplier for `B` matrices relative to `A` matrices (e.g. `16.0`) |
 | `--dora` | `false` | Train DoRA (weight-decomposed LoRA) adapters: slower per step, usually better at low rank |
 | `--rslora` | `false` | Rank-stabilized scaling (`alpha/sqrt(r)` instead of `alpha/r`), which keeps the update magnitude steady as rank grows |
 | `--quantization` | `none` | QLoRA base format: `none`, `nf4`, `fp4` (NVFP4) or `int8` |
 | `--quant-block-size` | `64` | Weights per scale for `nf4` and `int8` (32, 64 or 128; `fp4`'s block is 16) |
 | `--double-quant` | `false` | Pack `nf4`'s absmax values to 8 bits as well |
+| `--qat` | none | Quantization-Aware Training target scheme (STE fake quantization during training) |
+| `--qat-delay` | `0.0` | Fraction of steps to warm up before enabling QAT fake quantization (`0.0`..`0.95`, e.g. `0.8`) |
 
 ### Full-parameter fine-tuning
 
@@ -74,6 +78,7 @@ pmetal train \
 | `--label-smoothing` | `0.0` | Label smoothing of the training loss, in [0, 1); evaluation reports the plain loss |
 | `--z-loss` | `0.0` | Weight of the z-loss `weight * lse^2` added to each token's loss (PaLM; 1e-4 is the paper's value) |
 | `--neftune-alpha` | none | NEFTune noise alpha on the token embeddings of every training forward pass (5 for small models, 15 for larger) |
+| `--auto` | `false` | Auto-select QLoRA/BF16, batch size, gradient accumulation, cut cross-entropy and checkpointing for this Mac's unified memory |
 | `--seed` | `42` | Random seed |
 | `--resume` | `false` | Resume from the latest checkpoint in the output directory |
 
@@ -113,6 +118,11 @@ pmetal train \
 | `--distributed-peers` | none | Distributed training: comma-separated peer addresses (`ip:port`) |
 | `--distributed-auto` | `false` | Distributed training: discover peers automatically over mDNS |
 | `--compression-strategy` | `none` | Gradient compression for distributed training: `none`, `topk`, `fp16` or `random` |
+| `--gradient-port` | `52416` | Port used for ring gradient synchronization |
+| `--topk-ratio` | `0.01` | Fraction of gradient elements kept per step under `topk` compression |
+| `--no-error-feedback` | `false` | Disable residual error feedback accumulation for lossy gradient compression |
+| `--diloco-sync-every` | none | DiLoCo local inner steps *H* between outer pseudo-gradient synchronizations |
+| `--zero-stage` | `0` | ZeRO sharding stage (`0` = DDP, `1` = sharded optimizer state, `2` = sharded state + gradients) |
 
 ## Examples
 

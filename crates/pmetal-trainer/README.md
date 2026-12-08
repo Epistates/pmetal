@@ -288,10 +288,12 @@ fn score(model: DynamicModel, tokenizer: &Tokenizer, data: &TaskData) -> Result<
 | `optimizer` | AdamW, SGD with momentum, Lion, Adafactor, Muon, schedule-free AdamW and 8-bit AdamW, in parameter groups |
 | `adaptive_lr` | EMA-based adaptive learning rate control |
 | `checkpoint` | Checkpoint save/load |
-| `scheduler` | Learning rate schedulers |
-| `callbacks` | Training callbacks (`MetricsJsonCallback`, `StepMetrics`) |
+| `callbacks` | Training callbacks (`ProgressCallback`, `LoggingCallback`, `MetricsJsonCallback`, `TensorBoardCallback`, `CompositeCallback`) |
+| `planner` | Hardware-aware Apple Silicon training planner (`--auto`) |
+| `run_manifest` | Schema-versioned `run_manifest.json` training ledger |
 | `param_groups` | Per-layer learning rates |
 | `distributed_bridge` | Distributed training sync (feature-gated: `distributed`) |
+| *(re-exported)* | `LearningRateScheduler` (from `pmetal-core`) |
 
 ## Configuration
 
@@ -302,12 +304,12 @@ fn score(model: DynamicModel, tokenizer: &Tokenizer, data: &TaskData) -> Result<
 | `batch_size` | Micro-batch size | 1 |
 | `gradient_accumulation_steps` | Accumulation steps | 4 |
 | `learning_rate` | Initial learning rate | 2e-4 |
-| `num_epochs` | Epochs | 3 |
+| `num_epochs` | Epochs | 1 |
 | `max_grad_norm` | Gradient clipping | 1.0 |
 | `warmup_steps` | LR warmup steps | 0 |
 | `weight_decay` | Decoupled weight decay | 0.01 |
 
-`pmetal train` starts from the `TrainSpec` defaults instead (a single epoch and a sequence length
+`pmetal train` starts from the `TrainSpec` defaults instead (a sequence length
 taken from the data, among others), which `TrainingJobConfig::from_spec` applies.
 
 ## Feature flags
@@ -316,7 +318,7 @@ taken from the data, among others), which `TrainingJobConfig::from_spec` applies
 |---------|---------|-------------|
 | `ane` | yes | Apple Neural Engine training (`AneTrainingLoop`, `DynamicAneTrainer`); turns on `pmetal-metal/ane` |
 | `hub` | yes | Resolve Hugging Face model and dataset ids through `pmetal-hub` |
-| `distributed` | no | Data-parallel gradient synchronisation over the `pmetal-distributed` ring (`DistributedGradientSync`), with optional compression. A process launched into an MLX distributed group averages gradients on the device instead |
+| `distributed` | no | Data-parallel gradient synchronisation (`DistributedGradientSync`), DiLoCo (`DiLoCoSync`), and ZeRO-1/2 sharding (`ZeroShardedSync`, `ZeROStage`) over `pmetal-distributed`, with optional compression. A process launched into an MLX distributed group averages gradients on the device instead |
 | `tensorboard` | no | A no-op, kept so manifests that name it still resolve |
 
 ## Requirements

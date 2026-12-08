@@ -241,6 +241,11 @@ environment (`MLX_RANK`, `MLX_HOSTFILE`, ...); the TCP ring does not need it.
 | `ultrafusion` | Planning a dual-die Mac as a local multi-stage pipeline over in-memory channels |
 | `expert_shard` | The one expert-to-rank mapping that expert and tensor parallelism share |
 | `cluster_runtime` | The short-lived discovery session behind the `pmetal cluster` subcommands |
+| `disaggregated` | Disaggregated prefill/decode KV-cache streaming (`DisaggregatedPrefillServer`, `DisaggregatedDecodeClient`, `KvWireCodec`) |
+| `election` | Leader election, membership events, and sleep/wake hold |
+| `rdma` | Local Thunderbolt RDMA capability probing, clique discovery, and JACCL mesh construction |
+| `shard_plan` | Cluster sharding planner and placement preview |
+| `prelude` | Convenience re-export prelude |
 | `config`, `error` | `DistributedConfig`, `DistributedError` |
 
 ## Requirements

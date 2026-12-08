@@ -100,7 +100,7 @@ A command's fields, defaults, ranges and checks live in its job spec under `crat
 - Maintain existing test coverage.
 - Use descriptive test names: `test_<function>_<scenario>_<expected>`
 - Tests that touch the GPU run single-threaded (`just test` does this).
-- **Fuzzing:** the GGUF decoders have fuzz targets (`gguf_reader`, `gguf_dequant`, `gguf_quantize`), and CI runs `gguf_reader` on every PR.
+- **Fuzzing:** the GGUF and PyTorch unpickler decoders have fuzz targets (`gguf_reader`, `gguf_dequant`, `gguf_quantize`, `torch_pickle`), and CI runs all four targets on every PR.
   - To run fuzz tests locally, install the nightly toolchain and `cargo-fuzz`:
     ```bash
     cargo +nightly install cargo-fuzz
@@ -137,6 +137,7 @@ crates/
 ├── pmetal-distributed/ # Distributed training (mDNS, ring all-reduce)
 ├── pmetal-vocoder/     # BigVGAN neural vocoder & Qwen3-TTS 12 Hz codec
 ├── pmetal-speech/      # Qwen3-TTS, Qwen3-ASR, Qwen3-ForcedAligner, speech fine-tuning
+├── pmetal-image/       # Kandinsky ImageSR 2.0, GIF/video super-resolution, FLUX primitives
 ├── pmetal-serve/       # OpenAI-, Anthropic-, Ollama-, and Audio-compatible inference server
 ├── pmetal-supervisor/  # Runs pmetal commands as supervised child processes
 ├── pmetal-mcp/         # MCP server
@@ -148,7 +149,7 @@ crates/
 ### Adding a New Model Architecture
 
 1. Implement the model in `pmetal-models/src/architectures/`, with its config parsing (see `traits.rs` for `CausalLMModel`)
-2. Add the variant, `model_type` detection and the load and forward arms in `dispatcher.rs`
+2. Add the variant, `model_type` detection and the load and forward arms in `dispatcher/mod.rs`
 3. LoRA and QLoRA need no per-architecture wrapper: adapters attach to the model's `Linear` layers through `pmetal-lora`'s `AdaptedModel`, so check that the module's parameter names and gradient checkpointing work with it
 4. Add tests: forward pass and generation, and a parity check against reference outputs for a small config (the existing architectures are checked against `transformers`)
 5. Update the model support tables (`README.md`, `docs/models/supported.md`, `crates/pmetal-models/README.md`)

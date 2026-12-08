@@ -124,8 +124,8 @@ of each choice, and the verdict.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `--model` | *required* | Model ID or local path |
-| `--dataset` | — | Perplexity: the text to score. With `--task`: a local file of the task's data |
+| `-m`, `--model` | *required* | Model ID or local path |
+| `-d`, `--dataset` | — | Perplexity: the text to score. With `--task`: a local file of the task's data |
 | `--task` | — | `gsm8k`, `mmlu`, `arc_challenge`, `hellaswag`, `ifeval-lite` or `custom`; without it, perplexity |
 | `--fewshot` | the task's | Examples shown before each question |
 | `--lora` | — | LoRA adapter to attach: a directory written by `pmetal train`, or its weights file |

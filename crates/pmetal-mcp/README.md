@@ -69,7 +69,8 @@ Every path a client gives is made absolute and checked against an allow-list
 `PMETAL_MCP_ROOTS`, the roots the client lists), including symlinks that lead
 out. Jobs run in their own process group and the server stops every one it
 started when it exits; output is bounded and tokens in it are redacted;
-`start_serve` binds to loopback unless `PMETAL_MCP_ALLOW_REMOTE_BIND=1`.
+`start_serve` binds to loopback unless `PMETAL_MCP_ALLOW_REMOTE_BIND=1`;
+`grpo` external `reward_cmd`/`env_cmd` execution is blocked unless `PMETAL_MCP_ALLOW_REWARD_CMD=1`.
 
 ## Feature flags
 
@@ -133,8 +134,8 @@ cancellation, progress heartbeat).
 `tests/` drives the server through `McpHandlerExt::handle_request`, the same
 JSON-RPC entry point a transport uses, against a shell script standing in for
 `pmetal`. The flags the `cli_tools` rows spell, and the argv the spec tools
-build, are checked against the CLI's real parser by the `mcp_tools_parse` tests
-in the `pmetal` crate (`cargo test -p pmetal --features mcp mcp_tools_parse`).
+build, are checked against the CLI's real parser by the `cli::mcp_tools` tests
+in the `pmetal` crate (`cargo test -p pmetal --features mcp cli::mcp_tools`).
 
 ## License
 

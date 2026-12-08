@@ -54,7 +54,7 @@ a frozen embedding and cut cross-entropy are what shrink it. The learning rate s
 ## Preference Optimization
 
 `pmetal preference` (alias `pmetal dpo`) trains a LoRA adapter on preference data with one of six
-objectives, chosen with `--loss`. See [`pmetal preference`](../cli/preference.md) for the data
+objectives, chosen with `--loss`. See [`pmetal preference`](/cli/preference/) for the data
 formats and every flag.
 
 ```bash

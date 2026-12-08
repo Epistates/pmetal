@@ -26,8 +26,12 @@ process group. This crate does it once, so all of them behave the same:
   up from the supervisor's state; a job never waits for a reader.
 - **Limits.** `Limits` caps the jobs running at once and the finished jobs kept
   for inspection.
+- **Seatbelt sandboxing (`sandbox`).** On macOS, `SandboxPolicy`, `run_python`,
+  `run_bash`, and `wrap_command_args` execute model-generated Python/Bash
+  tool calls or RLVR verifiers under `/usr/bin/sandbox-exec` with filesystem
+  write confinement, scrubbed environments, and optional network denial.
 
-It depends only on `pmetal-core` (the `JobEvent` type). `pmetal-mcp`, the `pmetal`
+It depends only on `pmetal-core` (the `JobEvent` and `JobSpec` types). `pmetal-mcp`, the `pmetal`
 CLI's terminal UI (its `dashboard` feature), the Python bindings' job API and the
 desktop app run their jobs through it.
 

@@ -16,7 +16,7 @@ field, its default and its range are the command line's own.
 | **Dashboard** | Models on this Mac, what is running, the device |
 | **Jobs** | Every job since the app was opened, with progress, output and the result |
 | **Train** | Fine-tune (LoRA, QLoRA, full), GRPO, RLKD, preference tuning, distillation, embedding training, pretraining, Voice (`train-tts`), Transcription (`train-asr`) |
-| **Run** | Chat, the OpenAI/Anthropic/Ollama-compatible server, DFlash decoding, Speak (`speak`), Transcribe (`transcribe`) |
+| **Run** | Chat, the OpenAI/Anthropic/Ollama-compatible server, DFlash decoding, Speak (`speak`), Transcribe (`transcribe`), Upscale (`upscale`) |
 | **Models**, **Datasets** | What is on this Mac, search and download from the Hub, fit estimates |
 | **Tools** | Merge, fuse an adapter, quantize, importance matrix (`imatrix`), write an Ollama Modelfile, pack experts |
 | **Measure** | Perplexity, training throughput, a real workload |

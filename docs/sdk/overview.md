@@ -134,7 +134,7 @@ Starting in v0.8.0, PMetal follows strict semver-friendly patterns for downstrea
 
 ## Next Guides
 
-- [Inference & Serving SDK](inference-and-serving.md)
-- [Training & Adaptation SDK](training-and-adaptation.md)
-- [Speech, Distributed & Merging SDK](speech-and-distributed.md)
-- [Advanced SDK Usage](advanced.md)
+- [Inference & Serving SDK](/sdk/inference-and-serving/)
+- [Training & Adaptation SDK](/sdk/training-and-adaptation/)
+- [Speech, Distributed & Merging SDK](/sdk/speech-and-distributed/)
+- [Advanced SDK Usage](/sdk/advanced/)

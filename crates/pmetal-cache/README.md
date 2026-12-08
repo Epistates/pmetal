@@ -57,7 +57,10 @@ assert_eq!(fork.seq_len(), 10);
 | Module | Description |
 |--------|-------------|
 | `kv_cache` | Key-value caches for inference |
+| `paged_kv` | Global exact-LRU KV block pool (`GlobalKvBlockPool`) and layer cache planner |
 | `prefix_cache` | Prompt-prefix reuse |
+| `prefix_disk` | SSD-backed spill and reload tier for `PrefixCache` |
+| `sparse_kv_store` | 16 KiB page-aligned SSD sparse KV offload store |
 | `speculative` | `SpecCapture`, the state a target's forward pass records for speculative decoding |
 | `test_utils` | Parity and numerical-comparison helpers for tests (behind the `test-utils` feature) |
 

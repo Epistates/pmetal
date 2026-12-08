@@ -5,9 +5,9 @@ Apple Silicon image and video super-resolution and latent diffusion pipelines ba
 ## Capabilities
 
 - **Kandinsky ImageSR 2.0 (`KandinskyImageSrPipeline`)**:
-  - Loads baked bundles (`Kandinsky-ImageSR-2.0`), Diffusers bundles (`Kandinsky-ImageSR-2.0-Diffusers`), GGUF transformers (`--transformer-gguf`), FP8 `e4m3fn` checkpoints, and Diffusers/Kohya LoRA adapters.
+  - Loads baked bundles (`Kandinsky-ImageSR-2.0`), Diffusers bundles (`Kandinsky-ImageSR-2.0-Diffusers`), GGUF transformers (`from_dir_with_options`, CLI `pmetal upscale --transformer-gguf`), FP8 `e4m3fn` checkpoints, and Diffusers/Kohya LoRA adapters.
   - Custom NHWC `GroupNorm`+`SiLU` and interleaved 3D RoPE Metal kernels alongside shapeless compiled `fused_gelu_erf`, `fused_adaln_modulate`, and `fused_gated_residual` ops from `pmetal-runtime`.
-  - CPU/GPU `async_eval` tile overlap, rolling row-band blending, optional `--staged` execution, tiled VAE encode/decode (`vae_tiling`), and explicit stage profiling (`StageProfile`).
+  - CPU/GPU `async_eval` tile overlap, rolling row-band blending, optional staged execution (`UpscaleOptions::staged`, CLI `--staged`), tiled VAE encode/decode (`vae_tiling`), and explicit stage profiling (`StageProfile`).
   - `None` (BF16), `Q8`, `Q4`, `Mxfp4`, and `Nvfp4` quantization plus `save_quantized()` pre-quantized checkpoint export for sub-second warm reloads.
   - Recursive multi-pass upscaling (`recursive_passes`) with 16-bit intermediate buffers so precision is preserved between passes.
   - RGBA alpha preservation, 8/16-bit depth, ICC profile + JPEG quality preservation, arbitrary aspect-preserving target sizes, and `ColorFix::{Adain, Wavelet}` tone matching.
@@ -16,6 +16,13 @@ Apple Silicon image and video super-resolution and latent diffusion pipelines ba
   - `FlowMatchEulerDiscreteScheduler` (static + dynamic exponential time shift)
   - `FluxTransformer2D` (dual-stream + single-stream DiT blocks)
   - `FluxPipeline` (2×2 latent packing/unpacking, T2I & img2img from precomputed embeddings)
+
+## Installation
+
+```toml
+[dependencies]
+pmetal-image = "0.8"
+```
 
 ## Quickstart
 
@@ -69,3 +76,7 @@ fn main() -> pmetal_image::Result<()> {
     Ok(())
 }
 ```
+
+## License
+
+MIT OR Apache-2.0

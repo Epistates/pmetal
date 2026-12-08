@@ -17,7 +17,7 @@ What sets it apart:
 - **Training adapts the model the server runs.** LoRA attaches to the same module graph inference uses, and the architectures are checked against reference outputs from `transformers`, so what you tune is what you serve.
 - **Drafters trained on a Mac.** `train-mtp` and `train-draft` produce MTP predictors and DFlash block-diffusion drafts; `infer --mtp`, `infer --draft-model` and `dflash` use them for exact speculative decoding (every drafted token is verified).
 - **Packed weights stay packed.** NVFP4, FP8 and MXFP4 checkpoints run in their stored form, MoE experts can be offloaded to SSD, and the KV cache can be TurboQuant-compressed to 2 to 4 bits.
-- **One server, three API families.** OpenAI (`chat/completions`, `completions`, `responses`, `embeddings`, `audio/speech`, `audio/transcriptions`), Anthropic Messages, and native Ollama (`/api/*` and `/ollama/api/*`), with hot-swappable multi-LoRA adapters (`/v1/adapters`), tool calls, grammar-constrained JSON-schema output, vision input, adaptive speculation, and continuous batching.
+- **One server, three API families.** OpenAI (`chat/completions`, `completions`, `responses`, `embeddings`, `audio/speech`, `audio/transcriptions`, `images/upscale`), Anthropic Messages, and native Ollama (`/api/*` and `/ollama/api/*`), with hot-swappable multi-LoRA adapters (`/v1/adapters`), tool calls, grammar-constrained JSON-schema output, vision input, adaptive speculation, and continuous batching.
 - **The Neural Engine, for training and inference.** Whole-model inference on the ANE (int8 and LUT4/LUT6 palettized weights, dynamic FP16 preflight scaling, multi-layer chunking, DFlash drafting), and a dynamic ANE training path.
 - **Quantization you can budget.** GGUF output with importance matrices and KL-calibrated per-tensor types under a bits-per-weight target.
 - **Multi-Mac cluster & SSD layer streaming.** Thunderbolt 5 RDMA / JACCL capability probing (`cluster rdma`), ranked placement planning across `MlxJacclRdma`, `HybridJacclPp`, `MlxRing`, `DisaggregatedPd`, and zero-copy `SsdStreamed` (`cluster preview`), plus authenticated, encrypted Thunderbolt-preferred ring all-reduce for training (`ZeRO-1/2` and `DiLoCo` in `pmetal-distributed`).
@@ -102,11 +102,12 @@ pmetal infer --model Qwen/Qwen3.6-35B-A3B --mtp --mtp-model ./qwen-mtp --prompt 
 | `vocode` | Mel spectrogram to waveform with a BigVGAN vocoder |
 | `speak` | Text to speech with a Qwen3-TTS model: named speakers, a voice described in words, or a cloned voice |
 | `transcribe` | Speech to text with a Qwen3-ASR model, with each word timed by a Qwen3-ForcedAligner |
+| `upscale` | Image, GIF, and video super-resolution with Kandinsky ImageSR 2.0 |
 | `train-tts` | Fine-tune a Qwen3-TTS Base model on one speaker into a CustomVoice model that speaks as them by name |
 | `train-asr` | Fine-tune a Qwen3-ASR model on recordings and their transcripts |
 | `ollama` | Modelfile generation for Ollama |
 | `tui`, `dashboard` | The terminal UI; `dashboard` opens it on the Monitor tab |
-| `mcp` | MCP server over stdio (61 tools) |
+| `mcp` | MCP server over stdio (62 tools) |
 | `cluster` | Multi-Mac cluster: keys, RDMA/JACCL probe, placement preview, discovery, status, benchmarks |
 | `info`, `memory`, `init`, `completions` | Device report, memory report, sample training config, shell completions |
 | `bench`, `bench-gen`, `bench-workload`, `bench-corpus`, `bench-gdn` | Training, generation, workload and kernel benchmarks |
@@ -122,7 +123,7 @@ pmetal infer --model Qwen/Qwen3.6-35B-A3B --mtp --mtp-model ./qwen-mtp --prompt 
 pmetal tui
 ```
 
-33 tabs covering all 27 job specs. Every job tab is a form built from the command's job spec; `S` shows the exact `pmetal` command and starts it as a supervised child process with a scrollable log, and quitting stops what you started.
+34 tabs covering all 28 job specs. Every job tab is a form built from the command's job spec; `S` shows the exact `pmetal` command and starts it as a supervised child process with a scrollable log, and quitting stops what you started.
 
 | Tab | Description |
 |-----|-------------|
@@ -134,7 +135,7 @@ pmetal tui
 | **Monitor** | Live loss, learning rate, throughput and timing of a running or recorded run |
 | **Inference** | Chat with a generation-settings sidebar (sampling, KV cache, thinking, backend, ANE weights, MTP) |
 | **DFlash**, **Decide**, **Serve** | Speculative decoding; Clef decision models; the OpenAI/Anthropic/Ollama/Audio HTTP server |
-| **Speak**, **Transcribe**, **Vocode** | Qwen3-TTS synthesis, Qwen3-ASR transcription + alignment, BigVGAN vocoding |
+| **Speak**, **Transcribe**, **Upscale**, **Vocode** | Qwen3-TTS synthesis, Qwen3-ASR transcription + alignment, Kandinsky ImageSR 2.0 super-resolution, BigVGAN vocoding |
 | **Fuse**, **Quantize**, **Imatrix**, **PackExperts**, **Merge**, **Bench**, **Eval**, **Modelfile** | Adapter fusing, quantization & importance matrices, MoE packing, merging, benchmarks, evaluation, Ollama Modelfiles |
 | **Jobs** | Jobs from this session and finished runs found on disk, with logs |
 
@@ -154,7 +155,7 @@ cd crates/pmetal-gui && bun install && bun tauri dev
 
 ### MCP server
 
-`pmetal mcp` exposes 61 tools over stdio for Claude Desktop, Claude Code and other MCP clients: training, inference, model and dataset operations, device information and job control, with read-only resources and prompts. The tools are generated from the same job specs. See [`docs/cli/mcp.md`](docs/cli/mcp.md).
+`pmetal mcp` exposes 62 tools over stdio for Claude Desktop, Claude Code and other MCP clients: training, inference, model and dataset operations, device information and job control, with read-only resources and prompts. The tools are generated from the same job specs. See [`docs/cli/mcp.md`](docs/cli/mcp.md).
 
 ### Python
 
@@ -252,6 +253,8 @@ Quantized checkpoints load packed: MLX-quantized (affine, mxfp4, nvfp4, mxfp8), 
 
 **Speech**: Qwen3-TTS (CustomVoice, VoiceDesign and Base, with voice cloning) speaks on `/v1/audio/speech`, and Qwen3-ASR with the Qwen3-ForcedAligner transcribes on `/v1/audio/transcriptions`, with word timings. See [`docs/models/speech.md`](docs/models/speech.md).
 
+**Image & video**: Kandinsky ImageSR 2.0 upscales images, GIFs, and videos via `pmetal upscale` and `/v1/images/upscale`, alongside FLUX.1 diffusion primitives in `pmetal-image`. See [`docs/models/image.md`](docs/models/image.md).
+
 **Fine-tuning**: LoRA and QLoRA (`--quantization nf4|fp4|int8`) apply to every architecture the dispatcher loads, with sequence packing, gradient checkpointing and the fused optimizer. The LM head, MoE routers and routed experts stay as loaded; LoRA adapts the routed experts of Qwen3-MoE, DeepSeek and Nemotron-H one adapter per expert. Adapters are written in the PEFT layout. DiffusionGemma trains through `train-diffusion`.
 
 **Speculative decoding** (exact: every drafted token is verified, so output quality does not change):
@@ -290,7 +293,7 @@ Common to the training commands: optimizers `adamw`, `sgd`, `lion`, `adafactor`,
 - **Own tensor runtime** (`pmetal-runtime`): arrays, autodiff, compiled graphs, native inference engines and custom Metal kernels, with MLX as the backend. Dense attention, RoPE, SwiGLU, LoRA and GEMM run as runtime ops; custom kernels cover what the runtime has no op for (fused Gated DeltaNet recurrence, fused AdamW, the Neural Engine's weight-gradient GEMM).
 - **TurboQuant KV cache** (`infer --kv-turboquant`, native Qwen3, Qwen3.5 and Llama 4 engines): rotated, Lloyd-Max-quantized keys and values stored bit-packed, 1 to 8 bits per coordinate, with decode attending straight from the packed cache. At head dimension 128 that is 3.8x smaller than bf16 at 4 bits, 4.9x at 3 bits and 7.1x at 2 bits. Sinks and a recent window stay exact; each KV head's keys are centred and scaled from the first tokens the cache sees. On Qwen3-0.6B text this keeps 4-bit keys and values within 0.3% perplexity of bf16 and 3-bit within 2.3%.
 - **Neural Engine**: training kernels compiled once, with weights packed beside activations in IOSurfaces; inference with the whole model on the ANE, several layers per program over a KV cache in IOSurfaces, int8 weights by default (`infer --ane`, `serve --ane`).
-- **Server**: OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/transcriptions`), Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), native Ollama (`/api/*`, `/ollama/api/*`), live multi-LoRA adapters (`/v1/adapters`), and cluster diagnostics (`/v1/cluster/*`), with streaming, tool calls parsed per model family, JSON-schema and `tool_choice` enforced by constrained decoding, `logit_bias`, logprobs (including prompt logprobs with `echo`), `reasoning_content`, images and videos (Qwen3.5 family, Llama 3.2 Vision), prefix caching, `--continuous-batch`, adaptive speculative decoding on the GPU (`--mtp`, `--draft-model`), Prometheus metrics at `/metrics`, optional API keys and CORS origins. See [`crates/pmetal-serve/README.md`](crates/pmetal-serve/README.md).
+- **Server**: OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/images/upscale`), Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), native Ollama (`/api/*`, `/ollama/api/*`), live multi-LoRA adapters (`/v1/adapters`), and cluster diagnostics (`/v1/cluster/*`), with streaming, tool calls parsed per model family, JSON-schema and `tool_choice` enforced by constrained decoding, `logit_bias`, logprobs (including prompt logprobs with `echo`), `reasoning_content`, images and videos (Qwen3.5 family, Llama 3.2 Vision), prefix caching, `--continuous-batch`, adaptive speculative decoding on the GPU (`--mtp`, `--draft-model`), Prometheus metrics at `/metrics`, optional API keys and CORS origins. See [`crates/pmetal-serve/README.md`](crates/pmetal-serve/README.md).
 - **Datasets**: JSONL, JSON, Parquet, Arrow and CSV, or a directory of shards; messages, ShareGPT, Alpaca, prompt/completion, reasoning and plain-text rows are detected automatically. `pmetal dataset` analyzes, converts, filters, splits and prepares them.
 - **Merging**: 18 strategies in the library (16 on the command line: linear, SLERP, TIES, DARE-TIES, DARE-Linear, DELLA, DELLA-Linear, task arithmetic, Breadcrumbs, Model Stock, consensus, Multi-SLERP, nearswap, passthrough, RAM, RAM+, plus `--config` YAML recipes), streamed tensor by tensor from memory-mapped checkpoints, with FP8 inputs, layer slices, MoE expert alignment, and reproducible masks. See [`docs/models/merging.md`](docs/models/merging.md).
 - **Quantization**: GGUF (26 methods including K-quants, IQ4_NL and IQ4_XS, ternary, MXFP4 and NVFP4, with importance matrices measured by `pmetal imatrix` or on the fly with `--calibration-dataset`, and KL-calibrated `--kl-calibrate --target-bpw`) and MLX-format output. See [`docs/models/quantization.md`](docs/models/quantization.md).
@@ -395,6 +398,7 @@ crates/
 ├── pmetal-distributed  # Ring all-reduce, mDNS discovery, authenticated transport
 ├── pmetal-vocoder      # BigVGAN neural vocoder & Qwen3-TTS 12 Hz codec
 ├── pmetal-speech       # Qwen3-TTS, Qwen3-ASR, Qwen3-ForcedAligner, speech fine-tuning
+├── pmetal-image        # Kandinsky ImageSR 2.0, GIF/video super-resolution, FLUX primitives
 ├── pmetal-serve        # OpenAI-, Anthropic-, Ollama-, and Audio-compatible HTTP server
 ├── pmetal-supervisor   # Runs pmetal commands as supervised child processes
 ├── pmetal-mcp          # MCP server (62 tools)
@@ -403,7 +407,7 @@ crates/
 └── pmetal-gui          # Desktop app (Tauri + Svelte), its own workspace
 ```
 
-Cargo features of the umbrella crate (defaults: `cli`, `dashboard`, `trainer`, `lora`, `merge`, `vocoder`, `speech`, `ane`, `distributed`) are listed in [`docs/configuration/feature-flags.md`](docs/configuration/feature-flags.md).
+Cargo features of the umbrella crate (defaults: `cli`, `dashboard`, `trainer`, `lora`, `merge`, `vocoder`, `speech`, `image`, `ane`, `distributed`) are listed in [`docs/configuration/feature-flags.md`](docs/configuration/feature-flags.md).
 
 ## Documentation
 
