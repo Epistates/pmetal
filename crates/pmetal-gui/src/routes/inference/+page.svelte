@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from 'svelte';
   import { page } from '$app/state';
-  import { modelsStore } from '#lib/stores.svelte.js';
+  import { configStore, modelsStore } from '#lib/stores.svelte.js';
   import {
     startChat,
     stopChat,
@@ -189,9 +189,13 @@
   let models = $derived(modelsStore.models);
 
   onMount(() => {
-    // Deep-link: pre-select model from query param
+    // Deep-link: pre-select model from query param, or fall back to configured default model
     const modelParam = page.url.searchParams.get('model');
-    if (modelParam) selectedModel = modelParam;
+    if (modelParam) {
+      selectedModel = modelParam;
+    } else if (!selectedModel && configStore.config?.default_model?.trim()) {
+      selectedModel = configStore.config.default_model.trim();
+    }
 
     // Load trained adapters for the dropdown
     listTrainedAdapters().then(a => trainedAdapters = a).catch(() => {});

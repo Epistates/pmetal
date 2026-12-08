@@ -4,7 +4,7 @@
  * at all (a field read off something that is not there, a missing prop).
  */
 
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, mock, test } from 'bun:test';
 import { render } from 'svelte/server';
 import type { FieldInfo, FormInfo, JobView } from '../api';
 import Field from './Field.svelte';
@@ -12,6 +12,14 @@ import SpecForm from './SpecForm.svelte';
 import JobMonitor from './JobMonitor.svelte';
 import LossChart from './LossChart.svelte';
 import ConfirmDialog from './ConfirmDialog.svelte';
+import ImageCompareSlider from './ImageCompareSlider.svelte';
+import { formsStore } from '../stores.svelte';
+
+mock.module('$app/state', () => ({
+  page: { url: new URL('http://localhost/train') },
+}));
+
+const { default: JobPage } = await import('./JobPage.svelte');
 
 function field(name: string, over: Partial<FieldInfo> = {}): FieldInfo {
   return {
@@ -169,5 +177,39 @@ describe('LossChart and ConfirmDialog', () => {
     });
     expect(body).toContain('<dialog');
     expect(body).toContain('aria-labelledby="confirm-title"');
+  });
+});
+
+describe('ImageCompareSlider and JobPage', () => {
+  test('ImageCompareSlider renders its comparison card', () => {
+    const { body } = render(ImageCompareSlider, {
+      props: { beforePath: '/tmp/before.png', afterPath: '/tmp/after.png' },
+    });
+    expect(body).toContain('Before / After Comparison');
+  });
+
+  test('JobPage renders its loading state and full form once loaded', () => {
+    const loading = render(JobPage, {
+      props: { kind: 'train' },
+    }).body;
+    expect(loading).toContain('role="status"');
+    expect(loading).toContain('Loading…');
+
+    const prevForms = formsStore.forms;
+    const prevLoaded = formsStore.loaded;
+    try {
+      formsStore.forms = [form];
+      formsStore.loaded = true;
+      const ready = render(JobPage, {
+        props: { kind: 'train' },
+      }).body;
+      expect(ready).toContain('Fine-tune');
+      expect(ready).toContain('1-Click Recipes');
+      expect(ready).toContain('Start fine-tune');
+      expect(ready).toContain('Nothing has run here yet.');
+    } finally {
+      formsStore.forms = prevForms;
+      formsStore.loaded = prevLoaded;
+    }
   });
 });

@@ -55,6 +55,10 @@
     for (const [name, text] of page.url.searchParams) {
       if (name in next) next[name] = text;
     }
+    const defaultModel = configStore.config?.default_model?.trim();
+    if (defaultModel && 'model' in next && !next.model?.trim()) {
+      next.model = defaultModel;
+    }
     values = next;
     activeRecipeId = null;
     issues = {};

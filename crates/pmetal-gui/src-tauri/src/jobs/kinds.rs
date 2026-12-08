@@ -264,31 +264,50 @@ impl<S: Spec> Kind for SpecKind<S> {
             }
         }
 
-        // Reject arbitrary shell/process execution via GRPO `reward_cmd` from
-        // the webview so IPC stays within the Tauri capability sandbox.
-        if let Some(cmd) = json.get("reward_cmd").and_then(Value::as_str)
-            && !cmd.trim().is_empty()
-        {
+        // Reject arbitrary shell/process execution via GRPO `reward_cmd` or
+        // `env_cmd` from the webview so IPC stays within the Tauri capability
+        // sandbox. `reward_cmd` serializes as a JSON array (`Vec<String>`) or
+        // string; check both shapes so neither can bypass the guard.
+        let has_reward_cmd = match json.get("reward_cmd") {
+            Some(Value::String(s)) => !s.trim().is_empty(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())),
+            _ => false,
+        };
+        if has_reward_cmd {
             issues.push(FieldIssue::new(
                 "reward_cmd",
                 "External reward commands cannot be launched from the desktop GUI for sandbox \
                  safety; run `pmetal grpo --reward-cmd` from a terminal instead.",
             ));
         }
-
-        // Validate auxiliary write-target paths (such as distillation's
-        // `--offline-cache`) through the same output sandbox checks.
-        if let Some(given) = json.get("offline_cache").and_then(Value::as_str)
-            && !given.trim().is_empty()
+        if let Some(cmd) = json.get("env_cmd").and_then(Value::as_str)
+            && !cmd.trim().is_empty()
         {
-            match paths::resolve_output(given, &ctx.output_root) {
-                Ok(path) => {
-                    json.insert(
-                        "offline_cache".into(),
-                        Value::String(path.display().to_string()),
-                    );
+            issues.push(FieldIssue::new(
+                "env_cmd",
+                "External environment commands cannot be launched from the desktop GUI for \
+                 sandbox safety; run `pmetal grpo --env-cmd` from a terminal instead.",
+            ));
+        }
+
+        // Validate auxiliary write-target paths (`offline_cache`,
+        // `save_quantized`, `prefix_cache_disk`) through the same output
+        // sandbox checks.
+        for aux_field in ["offline_cache", "save_quantized", "prefix_cache_disk"] {
+            if let Some(given) = json.get(aux_field).and_then(Value::as_str)
+                && !given.trim().is_empty()
+            {
+                match paths::resolve_output(given, &ctx.output_root) {
+                    Ok(path) => {
+                        json.insert(
+                            aux_field.into(),
+                            Value::String(path.display().to_string()),
+                        );
+                    }
+                    Err(message) => issues.push(FieldIssue::new(aux_field, message)),
                 }
-                Err(message) => issues.push(FieldIssue::new("offline_cache", message)),
             }
         }
 
@@ -831,5 +850,50 @@ mod tests {
         assert_eq!(short_name("/models/my model/"), "my-model");
         assert_eq!(short_name("a b/../c d"), "c-d");
         assert_eq!(short_name(""), "");
+    }
+
+    #[test]
+    fn grpo_shell_command_hooks_are_refused_in_gui_sandbox() {
+        let root = tempfile::tempdir().unwrap();
+        let issues = find("grpo")
+            .unwrap()
+            .prepare(
+                &values(&[
+                    ("model", "m"),
+                    ("dataset", "d"),
+                    ("reward_cmd", "echo ok"),
+                ]),
+                &ctx(root.path()),
+            )
+            .unwrap_err();
+        assert!(
+            issues.iter().any(|i| i.field == "reward_cmd"),
+            "{issues:?}"
+        );
+
+        let issues = find("grpo")
+            .unwrap()
+            .prepare(
+                &values(&[("model", "m"), ("dataset", "d"), ("env_cmd", "echo env")]),
+                &ctx(root.path()),
+            )
+            .unwrap_err();
+        assert!(issues.iter().any(|i| i.field == "env_cmd"), "{issues:?}");
+    }
+
+    #[test]
+    fn secondary_output_paths_cannot_escape_sandbox() {
+        let root = tempfile::tempdir().unwrap();
+        let issues = find("serve")
+            .unwrap()
+            .prepare(
+                &values(&[("model", "m"), ("prefix_cache_disk", "../outside")]),
+                &ctx(root.path()),
+            )
+            .unwrap_err();
+        assert!(
+            issues.iter().any(|i| i.field == "prefix_cache_disk"),
+            "{issues:?}"
+        );
     }
 }
