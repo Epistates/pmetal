@@ -81,16 +81,25 @@ fn normalize_kohya_key(raw: &str) -> String {
         .strip_prefix("lora_transformer_")
         .or_else(|| s.strip_prefix("lora_unet_"))
     {
-        // Convert underscore-delimited Kohya names on known blocks (`double_blocks_0_img_attn_qkv`)
-        // as best effort to dotted Diffusers paths, while keeping unknown segments intact.
+        // Convert underscore-delimited Kohya names (including FLUX double/single
+        // blocks and Kandinsky/Diffusers blocks) to dotted Diffusers paths.
         return rest
             .replace("visual_transformer_blocks_", "visual_transformer_blocks.")
-            .replace("transformer_blocks_", "transformer_blocks.")
             .replace("single_transformer_blocks_", "single_transformer_blocks.")
+            .replace("transformer_blocks_", "transformer_blocks.")
+            .replace("double_blocks_", "transformer_blocks.")
+            .replace("single_blocks_", "single_transformer_blocks.")
             .replace("_self_attention_", ".self_attention.")
             .replace("_feed_forward_", ".feed_forward.")
+            .replace("_img_attn_", ".attn.")
+            .replace("_txt_attn_", ".attn.")
+            .replace("_img_mlp_", ".ff.")
+            .replace("_txt_mlp_", ".ff_context.")
             .replace("_attn_", ".attn.")
-            .replace("_ff_", ".ff.");
+            .replace("_ff_", ".ff.")
+            .replace("_linear1", ".linear1")
+            .replace("_linear2", ".linear2")
+            .replace("_modulation_lin", ".norm.linear");
     }
     s.to_string()
 }
@@ -197,9 +206,11 @@ impl DiffusionLora {
     /// before QKV fusion or weight quantization. Returns number of merged layers.
     pub fn apply_to_tensors(&self, tensors: &mut HashMap<String, Array>) -> Result<usize> {
         let mut applied = 0usize;
+        let mut unmatched: Vec<String> = Vec::new();
         for (prefix, (a, b, factor)) in &self.pairs {
             let weight_key = format!("{prefix}.weight");
             let Some(base) = tensors.get_mut(&weight_key) else {
+                unmatched.push(weight_key);
                 continue;
             };
             let orig_dtype = base.dtype_raw();
@@ -230,6 +241,15 @@ impl DiffusionLora {
             updated.eval();
             *base = updated;
             applied += 1;
+        }
+        if !unmatched.is_empty() && applied > 0 {
+            unmatched.sort();
+            tracing::warn!(
+                applied,
+                skipped = unmatched.len(),
+                first_skipped = ?unmatched.iter().take(5).collect::<Vec<_>>(),
+                "Some diffusion LoRA layers did not match any base model tensor"
+            );
         }
         Ok(applied)
     }

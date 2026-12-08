@@ -283,14 +283,25 @@ impl FluxPipeline {
         }
         let vae_scale = self.vae.config().spatial_scale_factor() as u32;
         let step_px = vae_scale * 2;
-        let (w, h) = init_image.dimensions();
-        if w == 0 || h == 0 || w % step_px != 0 || h % step_px != 0 {
+        let (init_w, init_h) = init_image.dimensions();
+        let target_w = if opts.width > 0 { opts.width } else { init_w };
+        let target_h = if opts.height > 0 { opts.height } else { init_h };
+        if target_w == 0 || target_h == 0 || target_w % step_px != 0 || target_h % step_px != 0 {
             return Err(ImageError::InvalidInput(format!(
-                "FLUX img2img dimensions ({w}x{h}) must be positive multiples of {step_px}"
+                "FLUX img2img dimensions ({target_w}x{target_h}) must be positive multiples of {step_px}"
             )));
         }
 
-        let rgb = init_image.to_rgb8();
+        let resized;
+        let source_img = if target_w != init_w || target_h != init_h {
+            resized =
+                init_image.resize_exact(target_w, target_h, image::imageops::FilterType::Lanczos3);
+            &resized
+        } else {
+            init_image
+        };
+        let (w, h) = (target_w, target_h);
+        let rgb = source_img.to_rgb8();
         let norm_f32: Vec<f32> = rgb
             .as_raw()
             .iter()

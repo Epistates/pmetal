@@ -4,6 +4,8 @@
 //!   it is generated.
 //! - [`stt`]: Qwen3-ASR, steered toward the words a clip is likely to hold,
 //!   and its words timed by Qwen3-ForcedAligner.
+//! - [`finetune`]: Qwen3-TTS speaker fine-tuning (`Qwen3Tts::finetune_speaker`)
+//!   and Qwen3-ASR fine-tuning (`Qwen3Asr::finetune`).
 
 #![warn(missing_docs)]
 

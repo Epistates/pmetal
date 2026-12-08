@@ -35,21 +35,18 @@ use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: speak MODEL_DIR TEXT (SPEAKER | designed | REFERENCE) LANGUAGE OUT.wav [--delivery D] [--transcript T] [--runs N] [--seed S] [--f32] [--greedy] [--json] [--batch N] [--cache-limit MB]";
-    let (Some(dir), Some(text), Some(speaker), Some(language), Some(out)) = (
-        args.next(),
-        args.next(),
-        args.next(),
-        args.next(),
-        args.next(),
-    ) else {
+    let usage = "usage: speak MODEL_DIR TEXT (SPEAKER | designed | REFERENCE) LANGUAGE [OUT.wav] [--delivery D] [--transcript T] [--runs N] [--seed S] [--f32] [--greedy] [--json] [--batch N] [--cache-limit MB]";
+    let (Some(dir), Some(text), Some(speaker), Some(language)) =
+        (args.next(), args.next(), args.next(), args.next())
+    else {
         return Err(usage.into());
     };
+    let mut out: Option<String> = None;
     let (mut delivery, mut transcript, mut runs, mut seed, mut f32, mut json, mut batch) =
         (None, None, 3usize, 1u64, false, false, 0usize);
     let mut sampling = SpeechSampling::default();
-    while let Some(flag) = args.next() {
-        match flag.as_str() {
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
             "--delivery" => delivery = args.next(),
             "--transcript" => transcript = args.next(),
             "--runs" => runs = args.next().ok_or(usage)?.parse()?,
@@ -62,8 +59,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--json" => json = true,
             "--batch" => batch = args.next().ok_or(usage)?.parse()?,
+            other if !other.starts_with("--") && out.is_none() => out = Some(arg),
             _ => return Err(usage.into()),
         }
+    }
+    if batch == 0 && out.is_none() {
+        return Err(usage.into());
     }
 
     let load = Instant::now();
@@ -207,6 +208,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    let out = out.expect("validated above when batch == 0");
     let pcm = pmetal_vocoder::audio::to_pcm16(&pmetal_runtime::compat::Array::from_f32_slice(
         &samples,
         &[samples.len() as i32],

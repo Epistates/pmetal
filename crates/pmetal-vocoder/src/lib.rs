@@ -18,9 +18,10 @@
 //! live or very long input piece by piece with output identical to a single
 //! pass.
 //!
-//! The crate also decodes neural codec tokens to audio ([`codec`]): the
-//! Qwen3-TTS 12 Hz codec, streamed frame by frame as a text-to-speech model
-//! generates them.
+//! The crate also encodes and decodes neural codec tokens ([`codec`]): the
+//! Qwen3-TTS 12 Hz codec, decoding streamed frame by frame as a text-to-speech
+//! model generates them (`Qwen3TtsCodec`, `Qwen3TtsCodecStream`) and encoding
+//! reference audio for voice cloning (`Qwen3TtsCodecEncoder`).
 //!
 //! # Example
 //!
@@ -58,6 +59,6 @@ pub use generator::{BigVGAN, StreamingSynthesizer};
 /// Compiles the code blocks in `README.md` as doctests, so the crate's front
 /// page cannot drift away from its API. `cfg(doctest)` keeps the item out of
 /// the rendered docs and out of every normal build.
-#[cfg(all(doctest, feature = "train"))]
+#[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 pub struct ReadmeDoctests;

@@ -202,6 +202,12 @@ impl Qwen3Tts {
                 self.model.dtype, options.learning_rate, self.model.dtype
             )));
         }
+        if options.replay_share > 0.0 {
+            return Err(SpeechError::Request(
+                "speaker fine-tuning does not take a replay corpus; set replay_share = 0.0"
+                    .to_string(),
+            ));
+        }
         let embedding = data.embedding.as_dtype(self.model.dtype);
         train(
             &mut self.model.weights.talker,
@@ -318,12 +324,23 @@ pub(crate) fn train(
     callbacks: &mut dyn TrainingCallback,
 ) -> Result<FinetuneReport> {
     let groups = config.talker_config.num_code_groups as usize;
+    // When eval_every / patience is requested and we have at least 2 examples,
+    // carve out a deterministic held-out split (10%, min 1) so early stopping
+    // and best-checkpoint restoration actually run instead of silently no-oping.
+    let (train_slice, held_out_slice) =
+        if (options.eval_every > 0 || options.patience > 0) && examples.len() >= 2 {
+            let held = (examples.len() / 10).max(1);
+            let split = examples.len() - held;
+            (&examples[..split], &examples[split..])
+        } else {
+            (examples, &examples[..0])
+        };
     crate::finetune::train(
         talker,
         crate::finetune::Examples {
-            train: examples,
+            train: train_slice,
             replay: &[],
-            held_out: &[],
+            held_out: held_out_slice,
         },
         options,
         callbacks,

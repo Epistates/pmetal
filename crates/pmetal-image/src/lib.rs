@@ -8,7 +8,11 @@
 //!   merging, fused QKV, fused 3D RoPE Metal kernel, and compiled GELU-erf / AdaLN ops.
 //! - [`KandinskyImageSrPipeline`]: tiled `×1` / `×2` / `×4` super-resolution with CPU/GPU
 //!   `async_eval` overlap, rolling band accumulation, RGBA alpha, 16-bit depth, ICC profiles,
-//!   and AdaIN/Wavelet color correction.
+//!   and AdaIN/Wavelet color correction, plus animated GIF and streaming `ffmpeg` video
+//!   upscaling ([`KandinskyImageSrPipeline::upscale_gif_file`],
+//!   [`KandinskyImageSrPipeline::upscale_video_file`], [`probe_video`]).
+//! - [`FluxTransformer2D`], [`FluxPipeline`], [`FlowMatchEulerDiscreteScheduler`]: FLUX.1
+//!   latent diffusion primitives.
 
 #![warn(missing_docs)]
 
