@@ -618,6 +618,13 @@ impl ZeroShardedSync {
         }
     }
 
+    /// Clear sharded optimizer moments (e.g. after an adaptive-LR rollback) so
+    /// the next step starts with fresh first/second moments at the restored
+    /// weights.
+    pub fn reset_state(&mut self) {
+        self.optimizer = None;
+    }
+
     /// Optimizer state memory held on this rank in bytes (`0` before first step).
     pub fn state_bytes(&self) -> usize {
         self.optimizer
@@ -806,13 +813,19 @@ pub async fn create_distributed_context(
             ..Default::default()
         };
 
+        let min_peers = auto_config.min_peers;
+        let peer_timeout = auto_config.peer_timeout;
         let backend = pmetal_distributed::AutoDiscoveryBackend::with_config(auto_config)
             .await
             .map_err(|e| SftError::Mlx(Exception::custom(format!("auto-discovery failed: {e}"))))?;
 
-        tracing::info!("Waiting for peers via mDNS auto-discovery...");
+        tracing::info!(
+            min_peers,
+            timeout_secs = peer_timeout.as_secs(),
+            "Waiting for peers via mDNS auto-discovery..."
+        );
         let peer_count = backend
-            .wait_for_peers(1, std::time::Duration::from_secs(60))
+            .wait_for_peers(min_peers, peer_timeout)
             .await
             .map_err(|e| {
                 SftError::Mlx(Exception::custom(format!("peer discovery timeout: {e}")))

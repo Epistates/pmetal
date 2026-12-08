@@ -409,6 +409,267 @@ impl<S: StreamedLayerSource> StreamedLoraTrainer<S> {
     }
 }
 
+/// Geometry parameters for [`SafetensorsDecoderSource`] (read from `config.json`).
+#[derive(Debug, Clone)]
+pub struct StreamedDecoderGeometry {
+    pub num_attention_heads: i32,
+    pub num_key_value_heads: i32,
+    pub head_dim: i32,
+    pub rms_norm_eps: f32,
+    pub rope_theta: f32,
+    pub lora_scale: f32,
+}
+
+impl StreamedDecoderGeometry {
+    /// Read decoder geometry from a HuggingFace checkpoint's `config.json`.
+    pub fn from_model_dir(model_dir: &std::path::Path, lora_scale: f32) -> Result<Self, Exception> {
+        let cfg_text = std::fs::read_to_string(model_dir.join("config.json"))
+            .map_err(|e| Exception::custom(format!("read config.json: {e}")))?;
+        let val: serde_json::Value = serde_json::from_str(&cfg_text)
+            .map_err(|e| Exception::custom(format!("parse config.json: {e}")))?;
+        let cfg = val.get("text_config").unwrap_or(&val);
+        let hidden_size = cfg["hidden_size"]
+            .as_i64()
+            .ok_or_else(|| Exception::custom("config.json missing hidden_size"))?
+            as i32;
+        let num_attention_heads = cfg["num_attention_heads"]
+            .as_i64()
+            .ok_or_else(|| Exception::custom("config.json missing num_attention_heads"))?
+            as i32;
+        let num_key_value_heads = cfg["num_key_value_heads"]
+            .as_i64()
+            .unwrap_or(num_attention_heads as i64) as i32;
+        let head_dim = cfg["head_dim"]
+            .as_i64()
+            .map(|h| h as i32)
+            .unwrap_or(hidden_size / num_attention_heads.max(1));
+        let rms_norm_eps = cfg["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32;
+        let rope_theta = cfg["rope_theta"].as_f64().unwrap_or(10_000.0) as f32;
+        Ok(Self {
+            num_attention_heads,
+            num_key_value_heads,
+            head_dim,
+            rms_norm_eps,
+            rope_theta,
+            lora_scale,
+        })
+    }
+}
+
+/// Frozen weights for one standard pre-norm SwiGLU GQA decoder layer streamed
+/// from a safetensors checkpoint.
+pub struct StreamedDecoderLayer {
+    pub weights: pmetal_models::layer_stream::StreamedLayerWeights,
+    pub geometry: StreamedDecoderGeometry,
+}
+
+/// Production [`StreamedLayerSource`] backed by
+/// [`pmetal_models::SafetensorsLayerStreamer`].
+///
+/// Streams frozen pre-norm GQA + RoPE + SwiGLU transformer decoder layers
+/// (Llama / Qwen2 / Qwen3 / Mistral layout) directly from HuggingFace
+/// safetensors shards with double-buffered async prefetch, applying resident
+/// LoRA adapters keyed as `"{proj}.lora_a"` / `"{proj}.lora_b"` (where `proj`
+/// is any of `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`,
+/// `down_proj`).
+pub struct SafetensorsDecoderSource {
+    streamer: pmetal_models::SafetensorsLayerStreamer,
+    geometry: StreamedDecoderGeometry,
+    prefetched: Option<(usize, pmetal_models::layer_stream::PrefetchedLayer)>,
+}
+
+impl SafetensorsDecoderSource {
+    /// Open a HuggingFace safetensors checkpoint directory for layer-streamed LoRA.
+    pub fn open(model_dir: &std::path::Path, lora_scale: f32) -> Result<Self, Exception> {
+        let geometry = StreamedDecoderGeometry::from_model_dir(model_dir, lora_scale)?;
+        let streamer = pmetal_models::SafetensorsLayerStreamer::open(model_dir)
+            .map_err(|e| Exception::custom(format!("open SafetensorsLayerStreamer: {e}")))?;
+        Ok(Self {
+            streamer,
+            geometry,
+            prefetched: None,
+        })
+    }
+
+    /// Underlying safetensors streamer (for residency planning and I/O stats).
+    pub fn streamer(&self) -> &pmetal_models::SafetensorsLayerStreamer {
+        &self.streamer
+    }
+
+    fn proj(
+        x: &Array,
+        weights: &pmetal_models::layer_stream::StreamedLayerWeights,
+        adapters: &FlattenedModuleParam,
+        suffix: &str,
+        short_name: &str,
+        lora_scale: f32,
+    ) -> Result<Array, Exception> {
+        let prefix = format!("model.layers.{}.", weights.layer_idx);
+        let key = format!("{prefix}{suffix}");
+        let w = weights
+            .tensors
+            .get(&key)
+            .ok_or_else(|| Exception::custom(format!("streamed layer missing tensor '{key}'")))?;
+        let mut out = x.matmul(&w.t());
+        let bias_key = key.replace(".weight", ".bias");
+        if let Some(b) = weights.tensors.get(&bias_key) {
+            out = out.add(b);
+        }
+        let a_key = format!("{short_name}.lora_a");
+        let b_key = format!("{short_name}.lora_b");
+        if let (Some(a), Some(b)) = (adapters.get(a_key.as_str()), adapters.get(b_key.as_str())) {
+            let delta = x
+                .matmul(&a.t())
+                .matmul(&b.t())
+                .multiply(&Array::from_f32(lora_scale));
+            out = out.add(&delta);
+        }
+        Ok(out)
+    }
+}
+
+impl StreamedLayerSource for SafetensorsDecoderSource {
+    type FrozenLayer = StreamedDecoderLayer;
+
+    fn num_layers(&self) -> usize {
+        self.streamer.num_layers()
+    }
+
+    fn prefetch_layer(&mut self, layer_idx: usize) {
+        if layer_idx < self.streamer.num_layers() {
+            if let Ok(handle) = self.streamer.prefetch_layer(layer_idx) {
+                self.prefetched = Some((layer_idx, handle));
+            }
+        }
+    }
+
+    fn load_layer(&mut self, layer_idx: usize) -> Result<Self::FrozenLayer, Exception> {
+        let weights = match self.prefetched.take() {
+            Some((idx, handle)) if idx == layer_idx => handle.wait()?,
+            _ => self.streamer.load_layer(layer_idx)?,
+        };
+        Ok(StreamedDecoderLayer {
+            weights,
+            geometry: self.geometry.clone(),
+        })
+    }
+
+    fn forward_layer(
+        frozen: &Self::FrozenLayer,
+        adapters: &FlattenedModuleParam,
+        hidden: &Array,
+    ) -> Result<Array, Exception> {
+        use pmetal_runtime::compat::{fast, nn};
+
+        let g = &frozen.geometry;
+        let w = &frozen.weights;
+        let p = format!("model.layers.{}.", w.layer_idx);
+        let in_norm_w = w
+            .tensors
+            .get(&format!("{p}input_layernorm.weight"))
+            .ok_or_else(|| Exception::custom("missing input_layernorm.weight"))?;
+        let post_norm_w = w
+            .tensors
+            .get(&format!("{p}post_attention_layernorm.weight"))
+            .ok_or_else(|| Exception::custom("missing post_attention_layernorm.weight"))?;
+
+        let b = hidden.dim(0);
+        let s = hidden.dim(1);
+        let h_norm = fast::rms_norm(hidden, in_norm_w, g.rms_norm_eps);
+
+        let q = Self::proj(
+            &h_norm,
+            w,
+            adapters,
+            "self_attn.q_proj.weight",
+            "q_proj",
+            g.lora_scale,
+        )?;
+        let k = Self::proj(
+            &h_norm,
+            w,
+            adapters,
+            "self_attn.k_proj.weight",
+            "k_proj",
+            g.lora_scale,
+        )?;
+        let v = Self::proj(
+            &h_norm,
+            w,
+            adapters,
+            "self_attn.v_proj.weight",
+            "v_proj",
+            g.lora_scale,
+        )?;
+
+        let q = q
+            .reshape(&[b, s, g.num_attention_heads, g.head_dim])
+            .transpose_axes(&[0, 2, 1, 3]);
+        let k = k
+            .reshape(&[b, s, g.num_key_value_heads, g.head_dim])
+            .transpose_axes(&[0, 2, 1, 3]);
+        let v = v
+            .reshape(&[b, s, g.num_key_value_heads, g.head_dim])
+            .transpose_axes(&[0, 2, 1, 3]);
+
+        // Optional Qwen3 QK-norm.
+        let q = match w.tensors.get(&format!("{p}self_attn.q_norm.weight")) {
+            Some(qn) => fast::rms_norm(&q, qn, g.rms_norm_eps),
+            None => q,
+        };
+        let k = match w.tensors.get(&format!("{p}self_attn.k_norm.weight")) {
+            Some(kn) => fast::rms_norm(&k, kn, g.rms_norm_eps),
+            None => k,
+        };
+
+        let q = fast::rope(&q, g.head_dim, false, g.rope_theta, 1.0, 0);
+        let k = fast::rope(&k, g.head_dim, false, g.rope_theta, 1.0, 0);
+
+        let scale = (g.head_dim as f32).sqrt().recip();
+        let attn = q.sdpa(&k, &v, scale, "causal");
+        let attn =
+            attn.transpose_axes(&[0, 2, 1, 3])
+                .reshape(&[b, s, g.num_attention_heads * g.head_dim]);
+        let o = Self::proj(
+            &attn,
+            w,
+            adapters,
+            "self_attn.o_proj.weight",
+            "o_proj",
+            g.lora_scale,
+        )?;
+        let h = hidden.add(&o);
+
+        let mlp_in = fast::rms_norm(&h, post_norm_w, g.rms_norm_eps);
+        let gate = Self::proj(
+            &mlp_in,
+            w,
+            adapters,
+            "mlp.gate_proj.weight",
+            "gate_proj",
+            g.lora_scale,
+        )?;
+        let up = Self::proj(
+            &mlp_in,
+            w,
+            adapters,
+            "mlp.up_proj.weight",
+            "up_proj",
+            g.lora_scale,
+        )?;
+        let act = nn::silu(&gate).multiply(&up);
+        let down = Self::proj(
+            &act,
+            w,
+            adapters,
+            "mlp.down_proj.weight",
+            "down_proj",
+            g.lora_scale,
+        )?;
+        Ok(h.add(&down))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

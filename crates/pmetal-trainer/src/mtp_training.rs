@@ -18,8 +18,8 @@ use pmetal_cache::{
 use pmetal_core::{LearningRateScheduler, LrSchedulerType, TrainingCallback};
 use pmetal_models::architectures::{
     DFlashDraftModel, Gemma4AssistantConfig, Gemma4AssistantForCausalLM,
-    Gemma4AssistantGenerationConfig, Gemma4Config, Gemma4ForCausalLM, Qwen3ForCausalLM,
-    Qwen3NextConfig, Qwen3NextForCausalLM, Qwen3NextMtpForCausalLM,
+    Gemma4AssistantGenerationConfig, Gemma4Config, Gemma4ForCausalLM, Qwen3NextConfig,
+    Qwen3NextForCausalLM, Qwen3NextMtpForCausalLM,
 };
 use pmetal_models::{Gemma4MtpKvSources, validate_gemma4_mtp_pair, validate_qwen3_next_mtp_pair};
 use pmetal_runtime::compat::{
@@ -261,24 +261,36 @@ pub fn qwen3_next_mtp_loss(
         target.forward_hidden_with_capture(input_ids, None, None, None, &mut capture)?;
     target_hidden.eval();
 
-    let input_tokens = input_ids.slice(&[0, 1], &[batch, seq - 1]);
-    let hidden = target_hidden.slice(&[0, 0, 0], &[batch, seq - 2, target_hidden.dim(2)]);
-    let teacher_logits = target_logits.slice(&[0, 1, 0], &[batch, seq - 1, target_logits.dim(2)]);
-    let labels = ops::argmax_axis(&teacher_logits, -1);
-
     let layers = mtp.config.mtp_num_hidden_layers().max(1);
+    let max_depth = layers.min((seq as usize).saturating_sub(2)).max(1);
+    let mut cur_hidden = target_hidden.slice(&[0, 0, 0], &[batch, seq - 2, target_hidden.dim(2)]);
     let mut total: Option<Array> = None;
-    for layer_idx in 0..layers {
-        let (_, logits) = mtp.forward_logits(&input_tokens, &hidden, None, None, layer_idx)?;
+    for layer_idx in 0..max_depth {
+        let shift = layer_idx as i32;
+        let window = seq - 2 - shift;
+        let tok_slice = input_ids.slice(&[0, 1 + shift], &[batch, 1 + shift + window]);
+        let h_slice = if cur_hidden.dim(1) > window {
+            cur_hidden.slice(&[0, 0, 0], &[batch, window, cur_hidden.dim(2)])
+        } else {
+            cur_hidden
+        };
+        let teacher_slice = target_logits.slice(
+            &[0, 1 + shift, 0],
+            &[batch, 1 + shift + window, target_logits.dim(2)],
+        );
+        let labels = ops::argmax_axis(&teacher_slice, -1);
+        let (next_hidden, logits) =
+            mtp.forward_logits(&tok_slice, &h_slice, None, None, layer_idx)?;
         let loss = pmetal_runtime::training::cross_entropy_loss(&logits, &labels, -100);
         total = Some(match total {
             Some(acc) => acc.add(&loss),
             None => loss,
         });
+        cur_hidden = next_hidden;
     }
     Ok(total
         .ok_or_else(|| Exception::custom("qwen3_next_mtp_loss produced no layer losses"))?
-        .divide(&Array::from_f32(layers as f32)))
+        .divide(&Array::from_f32(max_depth as f32)))
 }
 
 /// The assistant's loss on `input_ids`: at each position `i` it reads the
@@ -451,16 +463,17 @@ where
     )
 }
 
-/// Train a DFlash draft against the frozen `target`; `callbacks` as in
-/// [`run_qwen3_next_mtp_training`].
-pub fn run_dflash_draft_training<I>(
-    target: &mut Qwen3ForCausalLM,
+/// Train a DFlash draft against any frozen [`pmetal_models::dflash_decoder::DFlashTarget`];
+/// `callbacks` as in [`run_qwen3_next_mtp_training`].
+pub fn run_dflash_draft_training<T, I>(
+    target: &mut T,
     draft: &mut DFlashDraftModel,
     config: &MtpTrainingConfig,
     batches: I,
     callbacks: &mut dyn TrainingCallback,
 ) -> Result<MtpTrainingResult, Exception>
 where
+    T: pmetal_models::dflash_decoder::DFlashTarget,
     I: Iterator<Item = Array>,
 {
     run_training_loop(

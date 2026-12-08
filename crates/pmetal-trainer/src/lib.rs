@@ -6,7 +6,7 @@
 //!   fine-tuning ([`TrainingLoop`], [`full_finetune`])
 //! - Layer-streamed LoRA for training huge models in tight unified memory
 //!   ([`streamed_lora`])
-//! - Apple Neural Engine (ANE) full-parameter training ([`ane_training`],
+//! - Apple Neural Engine (ANE) full-parameter training (`ane_training`,
 //!   feature `ane`) and DiffusionGemma LoRA training ([`diffusion_gemma_train`])
 //! - Full-parameter pretraining ([`pretrain`])
 //! - Offline preference optimization ([`preference`]): DPO, IPO, hinge,
@@ -126,7 +126,8 @@ pub use run_manifest::{
 };
 pub use sft::*;
 pub use streamed_lora::{
-    BoundaryCheckpointStore, StreamedLayerSource, StreamedLoraConfig, StreamedLoraMemoryEstimate,
+    BoundaryCheckpointStore, SafetensorsDecoderSource, StreamedDecoderGeometry,
+    StreamedDecoderLayer, StreamedLayerSource, StreamedLoraConfig, StreamedLoraMemoryEstimate,
     StreamedLoraTrainer, StreamedStepStats, streamed_lora_linear_vjp,
 };
 pub use training_loop::*;

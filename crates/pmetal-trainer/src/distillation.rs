@@ -304,10 +304,30 @@ impl DistillationTrainer {
         } else {
             None
         };
+        // Auto-wire on-policy sampling when `LossType::Gkd` specifies `lambda > 0`
+        // so GKD doesn't silently degenerate into plain off-policy forward KL.
+        // Callers can still customize `max_new_tokens` / `stop_tokens` via
+        // `.with_on_policy(...)`.
+        let on_policy = match loss.loss_type {
+            LossType::Gkd {
+                lambda,
+                sampler_temperature,
+            } if lambda > 0.0 => Some(OnPolicyConfig {
+                probability: lambda.clamp(0.0, 1.0),
+                max_new_tokens: config.training.max_seq_len.clamp(1, 256),
+                temperature: if sampler_temperature.is_finite() && sampler_temperature > 0.0 {
+                    sampler_temperature
+                } else {
+                    1.0
+                },
+                stop_tokens: Vec::new(),
+            }),
+            _ => None,
+        };
         Ok(Self {
             distiller,
             loop_state: TrainingLoop::new(config)?,
-            on_policy: None,
+            on_policy,
             batches_seen: 0,
             taid,
         })
@@ -679,9 +699,10 @@ impl DistillationTrainer {
         let (next_labels, weights) = shifted_targets(&batch.labels, ignore);
         let labels = hard_labels.then_some(&next_labels);
         let current_step = self.loop_state.optimizer_steps_taken();
-        let (loss, grads) = {
+        let (loss, distill_loss_arr, grads) = {
             let this = &*self;
             let raw_labels = hard_labels.then_some(&batch.labels);
+            let distill_slot: std::cell::RefCell<Option<Array>> = std::cell::RefCell::new(None);
             let loss_fn =
                 |student: &mut S, input_ids: &Array| -> std::result::Result<Array, Exception> {
                     if let Some(output) = this.compute_distillation_output_cut(
@@ -692,6 +713,7 @@ impl DistillationTrainer {
                         &weights,
                         (current_step, total_steps),
                     )? {
+                        *distill_slot.borrow_mut() = Some(output.soft);
                         return Ok(output.total);
                     }
                     let student_logits = student
@@ -707,14 +729,24 @@ impl DistillationTrainer {
                             total_steps,
                         )
                         .map_err(|e| Exception::custom(e.to_string()))?;
+                    *distill_slot.borrow_mut() = Some(output.soft);
                     Ok(output.total)
                 };
             let mut loss_and_grad_fn = nn::value_and_grad(loss_fn);
-            with_training_mode(|| loss_and_grad_fn(student, &batch.input_ids))?
+            let (loss, grads) = with_training_mode(|| loss_and_grad_fn(student, &batch.input_ids))?;
+            let soft = distill_slot.borrow_mut().take();
+            (loss, soft, grads)
         };
 
         self.loop_state.accumulate_gradients(grads, &[&loss])?;
         let loss_val = crate::step_check::check_step(self.loop_state.step + 1, loss.item_f32())?;
+        let distill_loss_val = match distill_loss_arr {
+            Some(d) => {
+                d.eval();
+                f64::from(d.item_f32())
+            }
+            None => f64::from(loss_val),
+        };
         let applied = self.loop_state.should_apply_gradients();
         let mut grad_norm = None;
         if applied {
@@ -732,7 +764,7 @@ impl DistillationTrainer {
             crate::step_check::apply_and_materialize(student, optimizer, grads)?;
             if let Some(taid) = &mut self.taid {
                 taid.observe(
-                    f64::from(loss_val),
+                    distill_loss_val,
                     self.loop_state.optimizer_steps_taken(),
                     total_steps.max(1),
                 );
@@ -773,6 +805,22 @@ impl DistillationTrainer {
             .try_next_batch()
             .map_err(|e| config_error(e.to_string()))?
         {
+            // An offline `CachedTeacher` only stores logits indexed by the
+            // training set; querying it with eval_dataset sample indices would
+            // pair eval inputs against unrelated training logits. Measure
+            // student hard-label cross-entropy NLL on the eval set instead.
+            if !source.scores_new_sequences() {
+                let student_logits = student
+                    .forward(&batch.input_ids, None)
+                    .map_err(|e| config_error(e.to_string()))?;
+                let (labels, _) = shifted_targets(&batch.labels, ignore);
+                let ce =
+                    pmetal_runtime::training::cross_entropy_loss(&student_logits, &labels, ignore);
+                ce.eval();
+                total_loss += f64::from(ce.item_f32());
+                num_batches += 1;
+                continue;
+            }
             let signal = source.signal(&batch)?;
             let (labels, weights) = shifted_targets(&batch.labels, ignore);
             let step = self.loop_state.optimizer_steps_taken().min(total_steps);

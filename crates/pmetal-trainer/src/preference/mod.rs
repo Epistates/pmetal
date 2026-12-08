@@ -198,6 +198,7 @@ impl PreferenceTrainer {
                 "Scoring {} pairs with the reference model before training",
                 pairs.len()
             );
+            model.set_training(false);
             let seqs: Vec<&Sequence> = pairs
                 .iter()
                 .flat_map(|p| [&p.chosen, &p.rejected])
@@ -412,6 +413,7 @@ where
     for cb in callbacks.iter_mut() {
         cb.on_train_start();
     }
+    model.set_training(true);
 
     let mut rng = rand::rngs::StdRng::seed_from_u64(config.seed);
     let mut history = Vec::with_capacity(total_steps);
@@ -586,6 +588,7 @@ where
             }
             history.push(metrics);
             if callbacks.iter().any(|cb| cb.should_stop()) {
+                model.set_training(false);
                 for cb in callbacks.iter_mut() {
                     cb.on_train_end();
                 }
@@ -594,6 +597,7 @@ where
         }
     }
 
+    model.set_training(false);
     let mut eval = EvalMetrics::default();
     eval.loss = history.last().map(|m| m.loss as f64).unwrap_or(0.0);
     eval.accuracy = history.last().and_then(|m| m.accuracy.map(f64::from));

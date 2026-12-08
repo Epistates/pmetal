@@ -424,6 +424,8 @@ pub struct GrpoTrainer {
     /// Cached model KV head dimension so TurboQuant/quantized KV rollouts
     /// don't allocate a throwaway `KVCache` on every step.
     cached_head_dim: Option<usize>,
+    /// Total prompt + completion tokens processed across trained groups.
+    pub total_tokens: usize,
 }
 
 impl GrpoTrainer {
@@ -450,6 +452,7 @@ impl GrpoTrainer {
             last_checkpoint_step: 0,
             schedule_total_steps: None,
             cached_head_dim: None,
+            total_tokens: 0,
         })
     }
 
@@ -1774,6 +1777,11 @@ impl GrpoTrainer {
             return Ok(Flow::Continue);
         }
 
+        let group_tokens: usize = group
+            .completion_ids
+            .iter()
+            .map(|c| group.prompt_ids.len() + c.len())
+            .sum();
         let stats = self.train_step_inner(
             policy_model,
             ref_model,
@@ -1783,6 +1791,7 @@ impl GrpoTrainer {
             teacher,
         )?;
         self.learned += 1;
+        self.total_tokens = self.total_tokens.saturating_add(group_tokens);
 
         let action = self.apply_adaptive_lr_action(stats.loss as f64);
 
@@ -1805,6 +1814,26 @@ impl GrpoTrainer {
             );
         }
 
+        // External checkpoint save request via control file
+        if action == crate::training_loop::AdaptiveAction::SaveCheckpoint {
+            tracing::info!(
+                step = self.step,
+                "External checkpoint save requested during GRPO"
+            );
+            self.maybe_save_checkpoint(policy_model, stats.loss as f64, true)?;
+        }
+
+        // Graceful stop request via control file
+        if action == crate::training_loop::AdaptiveAction::GracefulStop {
+            tracing::info!(
+                step = self.step,
+                "External graceful stop requested during GRPO"
+            );
+            self.restore_best_weights(policy_model);
+            self.maybe_save_checkpoint(policy_model, stats.loss as f64, true)?;
+            return Ok(Flow::EarlyStop);
+        }
+
         // Early stop: restore best weights and finish
         if action == crate::training_loop::AdaptiveAction::EarlyStop {
             self.restore_best_weights(policy_model);
@@ -1817,7 +1846,8 @@ impl GrpoTrainer {
 
         let step_ms = started.elapsed().as_secs_f64() * 1000.0;
         let lr = self.get_learning_rate();
-        if (self.learned - 1) % 10 == 0 {
+        let log_every = self.training_config.logging_steps.max(1);
+        if (self.learned - 1) % log_every == 0 {
             info!(
                 "Step {}: loss={:.4}, kl={:.4}, reward={:.4}, clip_fraction={:.3} over {} update(s), \
                  lr={:.2e}, completion_len={:.1}",

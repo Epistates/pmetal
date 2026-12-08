@@ -788,6 +788,8 @@ impl TrainingLoop {
         #[cfg(feature = "distributed")]
         {
             self.distributed.as_ref().is_none_or(|d| d.is_master())
+                && self.zero.as_ref().is_none_or(|z| z.context().is_master())
+                && self.diloco.as_ref().is_none_or(|d| d.context().is_master())
         }
         #[cfg(not(feature = "distributed"))]
         {

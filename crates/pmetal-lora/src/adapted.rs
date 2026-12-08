@@ -259,12 +259,23 @@ impl AdaptedModel {
             }
             let expert_rank = (rank / top_k.max(1) as i32).max(1);
             match projection.attach_lora(expert_rank, alpha, use_rslora) {
-                Ok(_) => experts.push(path.to_string()),
+                Ok(adapter) => {
+                    adapter.dropout = dropout;
+                    experts.push(path.to_string());
+                }
                 Err(e) => failure = Some(LoraError::Mlx(e)),
             }
         });
         if let Some(e) = failure {
             return Err(e);
+        }
+        if !experts.is_empty() && (config.use_dora || init != LoraInit::Standard) {
+            tracing::warn!(
+                expert_layers = experts.len(),
+                use_dora = config.use_dora,
+                init = ?init,
+                "Stacked MoE routed expert adapters use standard LoRA initialization without DoRA magnitude vectors"
+            );
         }
         adapted.extend(experts.iter().cloned());
         let experts: std::collections::BTreeSet<String> = experts.into_iter().collect();
@@ -394,6 +405,11 @@ impl AdaptedModel {
     pub fn set_training(&mut self, training: bool) {
         self.model
             .visit_linears_mut("", &mut |_, linear| linear.set_adapter_training(training));
+        self.model.visit_experts_mut("", 1, &mut |_, _, expert| {
+            if let Some(adapter) = expert.adapter.as_mut() {
+                adapter.training = training;
+            }
+        });
     }
 
     /// Enable (`true`) or temporarily bypass (`false`) every attached adapter
@@ -629,6 +645,11 @@ impl AdaptedModel {
         let mut any_merged = false;
         self.model.visit_linears_mut("", &mut |_, linear| {
             if linear.adapter.as_deref().is_some_and(|a| a.merged) {
+                any_merged = true;
+            }
+        });
+        self.model.visit_experts_mut("", 1, &mut |_, _, expert| {
+            if expert.adapter.as_ref().is_some_and(|a| a.merged) {
                 any_merged = true;
             }
         });
@@ -1048,6 +1069,13 @@ impl crate::TrainableModel for AdaptedModel {
         noise_alpha: f32,
     ) -> Result<Array, LoraError> {
         if !self.model.set_neftune_alpha(Some(noise_alpha)) {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    noise_alpha,
+                    "Model embedding does not support NEFTune noise; running un-noised forward"
+                );
+            });
             return AdaptedModel::forward(self, input_ids, mask);
         }
         let out = AdaptedModel::forward(self, input_ids, mask);

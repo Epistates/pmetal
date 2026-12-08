@@ -176,6 +176,7 @@ impl KtoTrainer {
             "Scoring {} completions with the reference model before training",
             2 * samples.len()
         );
+        model.set_training(false);
         let seqs: Vec<&Sequence> = samples
             .iter()
             .flat_map(|s| [&s.sequence, &s.mismatched])

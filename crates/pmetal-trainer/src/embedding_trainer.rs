@@ -232,6 +232,9 @@ pub trait EmbeddingModel: ModuleParameters {
         input_ids: &Array,
         attention_mask: &Array,
     ) -> Result<Array, Exception>;
+
+    /// Toggle training/eval mode (e.g. LoRA dropout) across the model.
+    fn set_training(&mut self, _training: bool) {}
 }
 
 impl EmbeddingModel for EncoderModel {
@@ -241,6 +244,11 @@ impl EmbeddingModel for EncoderModel {
         attention_mask: &Array,
     ) -> Result<Array, Exception> {
         self.forward(input_ids, Some(attention_mask))
+    }
+
+    fn set_training(&mut self, training: bool) {
+        use pmetal_runtime::compat::VisitLinears;
+        self.visit_linears_mut("", &mut |_, linear| linear.set_adapter_training(training));
     }
 }
 
@@ -252,6 +260,10 @@ impl EmbeddingModel for AdaptedModel {
     ) -> Result<Array, Exception> {
         self.forward(input_ids, Some(attention_mask))
             .map_err(|e| Exception::custom(e.to_string()))
+    }
+
+    fn set_training(&mut self, training: bool) {
+        AdaptedModel::set_training(self, training);
     }
 }
 
@@ -422,6 +434,7 @@ impl EmbeddingTrainer {
         let mut optimizer = crate::TrainOptimizer::from_config(&self.config.training);
 
         self.fire_train_start();
+        model.set_training(true);
         tracing::info!(
             "Embedding training ({}): {} examples, batch={}, epochs={epochs}, {total_steps} steps, loss={}, {:?} schedule",
             if triplets { "triplets" } else { "pairs" },
@@ -453,7 +466,9 @@ impl EmbeddingTrainer {
                 // batch to form negatives; drop a trailing 1-sample remainder.
                 if matches!(
                     self.config.loss_type,
-                    EmbeddingLossType::InfoNce | EmbeddingLossType::CoSent
+                    EmbeddingLossType::InfoNce
+                        | EmbeddingLossType::Mnrl
+                        | EmbeddingLossType::CoSent
                 ) && examples.len() > 1
                     && chunk.len() < 2
                 {
@@ -542,6 +557,7 @@ impl EmbeddingTrainer {
         }
 
         // Expose averaged x weights for ScheduleFreeAdamW before returning.
+        model.set_training(false);
         optimizer.eval_weights(model);
         self.fire_train_end();
         Ok(losses)
@@ -561,6 +577,7 @@ impl EmbeddingTrainer {
         tokenizer: &Tokenizer,
         texts: &[&str],
     ) -> EmbeddingResult<Array> {
+        model.set_training(false);
         let (ids, mask) = tokenize_batch(tokenizer, texts, self.config.max_seq_len)?;
         Ok(encode_inner(
             model,

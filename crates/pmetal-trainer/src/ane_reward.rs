@@ -54,6 +54,8 @@ struct ScoreRequest {
     references: Vec<Option<String>>,
     /// Each completion's dataset row; empty when the caller has none.
     columns: Vec<DatasetRow>,
+    /// Optional per-completion vision inputs forwarded to VLM reward models.
+    images: Option<Vec<Vec<Array>>>,
     /// One-shot channel: the worker sends the result back here.
     response_tx: mpsc::SyncSender<GrpoResult<Vec<f64>>>,
 }
@@ -180,7 +182,7 @@ impl AsyncRewardModel {
                         completions: &req.completions,
                         references: &references,
                         columns: &req.columns,
-                        images: None,
+                        images: req.images.as_deref(),
                     });
                     // Ignore send errors: the caller may have dropped the
                     // receiver if it timed out or exited early.
@@ -245,6 +247,19 @@ impl AsyncRewardModel {
         references: Vec<Option<String>>,
         columns: Vec<DatasetRow>,
     ) -> GrpoResult<PendingRewards> {
+        self.score_async_full(prompts, completions, references, columns, None)
+    }
+
+    /// Full async submission forwarding prompts, completions, references,
+    /// dataset rows, and optional multimodal images.
+    pub fn score_async_full(
+        &self,
+        prompts: Vec<String>,
+        completions: Vec<String>,
+        references: Vec<Option<String>>,
+        columns: Vec<DatasetRow>,
+        images: Option<Vec<Vec<Array>>>,
+    ) -> GrpoResult<PendingRewards> {
         // One-shot channel for this specific request's response.
         // SyncSender with capacity 1: the worker sends exactly one result.
         let (response_tx, response_rx) = mpsc::sync_channel(1);
@@ -254,6 +269,7 @@ impl AsyncRewardModel {
             completions,
             references,
             columns,
+            images,
             response_tx,
         };
 
@@ -281,9 +297,15 @@ impl RewardFunction for AsyncRewardModel {
         &self,
         prompts: &[String],
         completions: &[String],
-        _images: Option<&[Vec<Array>]>,
+        images: Option<&[Vec<Array>]>,
     ) -> GrpoResult<Vec<f64>> {
-        let pending = self.score_async(prompts.to_vec(), completions.to_vec())?;
+        let pending = self.score_async_full(
+            prompts.to_vec(),
+            completions.to_vec(),
+            Vec::new(),
+            Vec::new(),
+            images.map(|s| s.to_vec()),
+        )?;
         pending.collect()
     }
 
@@ -292,22 +314,25 @@ impl RewardFunction for AsyncRewardModel {
         prompts: &[String],
         completions: &[String],
         references: &[Option<String>],
-        _images: Option<&[Vec<Array>]>,
+        images: Option<&[Vec<Array>]>,
     ) -> GrpoResult<Vec<f64>> {
-        self.score_async_with_references(
+        self.score_async_full(
             prompts.to_vec(),
             completions.to_vec(),
             references.to_vec(),
+            Vec::new(),
+            images.map(|s| s.to_vec()),
         )?
         .collect()
     }
 
     fn score(&self, batch: &RewardBatch<'_>) -> GrpoResult<Vec<f64>> {
-        self.score_async_with_columns(
+        self.score_async_full(
             batch.prompts.to_vec(),
             batch.completions.to_vec(),
             batch.references.to_vec(),
             batch.columns.to_vec(),
+            batch.images.map(|s| s.to_vec()),
         )?
         .collect()
     }

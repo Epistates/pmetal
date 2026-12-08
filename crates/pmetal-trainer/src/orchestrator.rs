@@ -1237,7 +1237,13 @@ pub async fn run_training(
         let method = if config.full.is_some() {
             "full"
         } else if config.qlora.is_some() {
-            "qlora"
+            if full_config.lora.use_dora {
+                "qdora"
+            } else {
+                "qlora"
+            }
+        } else if full_config.lora.use_dora {
+            "dora"
         } else {
             "lora"
         };
@@ -1834,7 +1840,14 @@ async fn attempt_ane_training(
             }
         },
         accum_steps: gradient_accumulation_steps.max(1),
-        warmup_steps: full_config.training.warmup_steps.max(50),
+        warmup_steps: pmetal_core::warmup_steps_for(
+            &full_config.training,
+            full_config
+                .training
+                .max_steps
+                .map(|m| m.min(total_batches))
+                .unwrap_or(total_batches),
+        ),
         gradient_clip_norm: full_config.training.max_grad_norm as f32,
         loss_scale: config.dispatch.loss_scale,
         embedding_lr: full_config
@@ -1966,7 +1979,7 @@ async fn attempt_ane_training(
 
     tracing::info!(
         final_loss,
-        steps = total_batches,
+        steps = state.step,
         tokens = total_tokens_processed,
         output = output_dir,
         "Training complete"
@@ -1974,7 +1987,7 @@ async fn attempt_ane_training(
 
     Ok(TrainingResult {
         final_loss,
-        total_steps: total_batches,
+        total_steps: state.step,
         total_tokens: total_tokens_processed,
         output_dir: output,
         lora_weights_path: weights_path,

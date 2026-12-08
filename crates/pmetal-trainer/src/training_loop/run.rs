@@ -146,6 +146,13 @@ impl TrainingLoop {
                 world_size
             );
             self.distributed_barrier()?;
+            // Broadcast rank 0's initial parameters across DiLoCo workers so
+            // all ranks start round 0 from identical weights.
+            if let Some(ref mut diloco) = self.diloco {
+                let mut params = run.model.flatten_trainable_params();
+                crate::distributed_bridge::block_on(diloco.synchronize_initial(&mut params))?;
+                run.model.set_lora_parameters(&params);
+            }
         }
 
         let first_epoch = self.epoch;
@@ -664,8 +671,14 @@ impl TrainingLoop {
                 if self.restore_best_weights(run.model) {
                     // The moments the diverged trajectory built point away
                     // from the restored weights.
+                    let rollback_lr = self.get_learning_rate();
                     run.optimizer = self.build_optimizer(run.output_projection.clone());
-                    run.optimizer.set_learning_rate(self.get_learning_rate());
+                    run.optimizer.set_learning_rate(rollback_lr);
+                    #[cfg(feature = "distributed")]
+                    if let Some(ref mut zero) = self.zero {
+                        zero.reset_state();
+                        zero.set_learning_rate(rollback_lr);
+                    }
                 }
                 Ok(false)
             }

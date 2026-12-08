@@ -5,6 +5,7 @@
 //!   the dispatcher loads ([`AdaptedModel`])
 //! - QLoRA: the same, over a base packed to NF4, NVFP4 or 8-bit integers
 //!   ([`quantize_base`])
+//! - Quantization-Aware Training (QAT) via STE fake quantization ([`qat`])
 //! - Adapters saved and read in the PEFT layout ([`peft`])
 //!
 //! # Architecture-Agnostic Training

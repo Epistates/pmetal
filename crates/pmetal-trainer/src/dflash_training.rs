@@ -38,7 +38,6 @@
 
 use pmetal_cache::speculative::SpecCapture;
 use pmetal_models::architectures::dflash_draft::DFlashDraftModel;
-use pmetal_models::architectures::qwen3::Qwen3ForCausalLM;
 use pmetal_models::dflash_decoder::DFlashTarget;
 use pmetal_runtime::compat::{Array, Exception, ops};
 
@@ -94,14 +93,14 @@ pub struct DFlashTrainStepOutput {
 ///
 /// # Arguments
 ///
-/// * `target` — the frozen Qwen3 target model. Its forward pass, embedding
+/// * `target` — any frozen [`DFlashTarget`] model. Its forward pass, embedding
 ///   table and `lm_head` are used; no gradient flows into it.
 /// * `draft` — the DFlash drafter whose parameters we want to train.
 /// * `input_ids` — `[B, T]` token ids; every anchor `a` of `cfg` satisfies
 ///   `1 <= a` and `a + block_size <= T`.
 /// * `cfg` — which blocks to train on.
-pub fn dflash_train_step(
-    target: &mut Qwen3ForCausalLM,
+pub fn dflash_train_step<T: DFlashTarget>(
+    target: &mut T,
     draft: &mut DFlashDraftModel,
     input_ids: &Array,
     cfg: &DFlashTrainStepConfig,
@@ -145,9 +144,15 @@ pub fn dflash_train_step(
     // position are the contexts of every block. It is frozen, so nothing
     // flows back into it, and it is not kept in the graph.
     let mut kv_cache = target.make_kv_cache(seq);
+    let mut mamba_cache = target.make_mamba_cache();
     let mut capture = SpecCapture::with_layers(draft.config.target_layer_ids());
-    let _target_logits =
-        target.forward_with_capture(input_ids, None, Some(&mut kv_cache), &mut capture)?;
+    let _target_logits = target.forward_with_capture(
+        input_ids,
+        None,
+        Some(&mut kv_cache),
+        mamba_cache.as_mut(),
+        &mut capture,
+    )?;
     let target_hidden = capture.stack_hidden()?.stop_gradient();
     target_hidden.eval();
 
@@ -209,7 +214,7 @@ pub fn dflash_train_step(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pmetal_models::architectures::qwen3::Qwen3Config;
+    use pmetal_models::architectures::qwen3::{Qwen3Config, Qwen3ForCausalLM};
     use pmetal_models::architectures::{DFlashDraftConfig, DFlashExtras};
     use pmetal_runtime::compat::ModuleParameters as _;
 

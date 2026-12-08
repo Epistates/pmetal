@@ -510,7 +510,7 @@ pub async fn run_grpo_job(
             ),
             hyperparameters: crate::run_manifest::HyperparametersManifest {
                 batch_size: num_generations,
-                gradient_accumulation_steps: 1,
+                gradient_accumulation_steps: trainer.training_config.gradient_accumulation_steps,
                 max_seq_len,
                 learning_rate,
                 num_epochs: epochs,
@@ -524,10 +524,10 @@ pub async fn run_grpo_job(
             },
             results: crate::run_manifest::ResultsManifest {
                 total_steps: trainer.step,
-                total_tokens: 0,
+                total_tokens: trainer.total_tokens,
                 final_loss: trainer.last_loss.unwrap_or(0.0),
                 elapsed_secs: train_elapsed_secs,
-                tokens_per_sec: 0.0,
+                tokens_per_sec: (trainer.total_tokens as f64) / train_elapsed_secs,
                 peak_memory_bytes: (peak_mem > 0).then_some(peak_mem),
                 weights_path: weights_path.display().to_string(),
             },

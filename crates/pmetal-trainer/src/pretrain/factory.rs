@@ -59,11 +59,30 @@ impl ModuleParameters for PretrainModel {
     fn trainable_parameters(&self) -> ModuleParamRef<'_> {
         dispatch!(self, trainable_parameters)
     }
+    fn freeze_parameters(&mut self, recursive: bool) {
+        dispatch!(self, freeze_parameters, recursive)
+    }
+    fn unfreeze_parameters(&mut self, recursive: bool) {
+        dispatch!(self, unfreeze_parameters, recursive)
+    }
+    fn all_frozen(&self) -> Option<bool> {
+        dispatch!(self, all_frozen)
+    }
+    fn any_frozen(&self) -> Option<bool> {
+        dispatch!(self, any_frozen)
+    }
 }
 
 impl CausalLm for PretrainModel {
     fn forward_logits(&mut self, input_ids: &Array) -> Result<Array, Exception> {
         dispatch!(self, forward_logits, input_ids)
+    }
+    fn forward_logits_masked(
+        &mut self,
+        input_ids: &Array,
+        mask: Option<&Array>,
+    ) -> Result<Array, Exception> {
+        dispatch!(self, forward_logits_masked, input_ids, mask)
     }
     fn vocab_size(&self) -> i32 {
         dispatch!(self, vocab_size)
