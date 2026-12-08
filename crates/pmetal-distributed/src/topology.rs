@@ -375,17 +375,22 @@ impl ClusterTopology {
 
     /// Check if the topology forms a valid ring for all-reduce.
     ///
-    /// A valid ring requires at least 2 nodes where each node can reach
-    /// the next in a cycle.
+    /// A valid ring requires at least 2 nodes where every remote peer has a
+    /// reachable address, and (when directed link edges have been populated)
+    /// every node in the ring can reach its successor.
     pub fn can_form_ring(&self) -> bool {
         let node_count = self.graph.node_count();
         if node_count < 2 {
             return false;
         }
-
-        // For a ring, we need each node to have at least one outgoing edge
-        // In practice, we'll form the ring ourselves, so just check connectivity
-        self.graph.node_count() >= 2
+        let all_remote_addressable = self.remote_nodes().all(|n| n.socket_addr().is_some());
+        if !all_remote_addressable {
+            return false;
+        }
+        if self.graph.edge_count() > 0 && petgraph::algo::connected_components(&self.graph) != 1 {
+            return false;
+        }
+        true
     }
 
     /// Get nodes ordered for ring formation.
@@ -756,5 +761,41 @@ mod tests {
         node.upsert_addr(wifi, InterfaceKind::Ethernet);
         let w = node.addrs.iter().find(|(a, _)| *a == wifi).unwrap();
         assert_eq!(w.1, InterfaceKind::Ethernet);
+    }
+
+    #[test]
+    fn test_can_form_ring_checks_reachability_and_connectivity() {
+        let local_id = PeerId::random();
+        let mut topology = ClusterTopology::new(local_id, test_profile());
+
+        // Remote peer with no routable address cannot form a ring.
+        let p1 = PeerId::random();
+        topology.add_node(p1, Vec::new());
+        assert!(!topology.can_form_ring());
+
+        // Assigning an address makes a 2-node ring viable.
+        topology.upsert_node_addr(
+            &p1,
+            "10.0.0.2:5000".parse().unwrap(),
+            InterfaceKind::Ethernet,
+        );
+        assert!(topology.can_form_ring());
+
+        // Adding a disconnected third node when explicit edges exist breaks connectivity.
+        let p2 = PeerId::random();
+        topology.add_node(
+            p2,
+            vec![("10.0.0.3:5000".parse().unwrap(), InterfaceKind::Ethernet)],
+        );
+        topology
+            .add_connection(local_id, p1, ConnectionProfile::ethernet())
+            .unwrap();
+        assert!(!topology.can_form_ring());
+
+        // Connecting p1 -> p2 restores a single connected component.
+        topology
+            .add_connection(p1, p2, ConnectionProfile::ethernet())
+            .unwrap();
+        assert!(topology.can_form_ring());
     }
 }

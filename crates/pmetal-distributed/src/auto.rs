@@ -5,18 +5,23 @@
 //!
 //! # Usage
 //!
-//! ```ignore
-//! use pmetal_distributed::{AutoDiscoveryBackend, DistributedContext};
+//! ```no_run
+//! use pmetal_distributed::{AutoDiscoveryBackend, DistributedContext, ReduceOp};
+//! use std::time::Duration;
 //!
+//! # async fn sync(gradients: &mut [f32]) -> anyhow::Result<()> {
 //! // Create backend with automatic peer discovery
 //! let backend = AutoDiscoveryBackend::new().await?;
 //!
-//! // Wait for peers to join
+//! // Wait for peers to join and establish the ring
 //! backend.wait_for_peers(2, Duration::from_secs(30)).await?;
+//! backend.establish_ring().await?;
 //!
 //! // Use for distributed training
 //! let ctx = DistributedContext::new(Box::new(backend));
-//! ctx.all_reduce(&mut gradients).await?;
+//! ctx.all_reduce_f32(gradients, ReduceOp::Mean).await?;
+//! # Ok(())
+//! # }
 //! ```
 
 use crate::collective::RingCollective;
@@ -233,6 +238,12 @@ impl AutoDiscoveryBackend {
     /// Get the number of discovered peers.
     pub fn peer_count(&self) -> usize {
         read_locked(&self.discovery_state).connected_count()
+    }
+
+    /// Wait for the minimum number of peers configured in [`AutoDiscoveryConfig`].
+    pub async fn wait_for_configured_peers(&self) -> Result<usize> {
+        self.wait_for_peers(self.config.min_peers, self.config.peer_timeout)
+            .await
     }
 
     /// Wait for a minimum number of peers to be discovered.

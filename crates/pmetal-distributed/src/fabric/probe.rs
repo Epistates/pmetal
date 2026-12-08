@@ -43,8 +43,8 @@ pub struct LocalFabric {
 impl LocalFabric {
     /// Construct directly from a pre-classified interface list. Test-only
     /// hatch — production code should use [`probe_local_fabric`].
-    #[doc(hidden)]
-    pub fn from_interfaces(interfaces: Vec<InterfaceInfo>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn from_interfaces(interfaces: Vec<InterfaceInfo>) -> Self {
         Self { interfaces }
     }
 

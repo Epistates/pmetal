@@ -55,7 +55,7 @@ pub enum CompressionStrategy {
 }
 
 /// Quantization type.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QuantizationType {
     /// FP16 (IEEE half precision), saturating at its largest finite value.
     FP16,
@@ -615,9 +615,24 @@ pub fn deserialize_compressed(bytes: &[u8]) -> Option<CompressedGradient> {
         _ => return None,
     };
 
+    let strategy = match &data {
+        CompressedData::Full(_) => CompressionStrategy::None,
+        CompressedData::Sparse { indices, .. } => CompressionStrategy::TopK {
+            ratio: if original_size == 0 {
+                0.0
+            } else {
+                indices.len() as f32 / original_size as f32
+            },
+        },
+        CompressedData::FP16(_) => CompressionStrategy::Quantize(QuantizationType::FP16),
+        CompressedData::BF16(_) => CompressionStrategy::Quantize(QuantizationType::BF16),
+        CompressedData::INT8 { .. } => CompressionStrategy::Quantize(QuantizationType::INT8),
+        CompressedData::OneBit { .. } => CompressionStrategy::Quantize(QuantizationType::OneBit),
+    };
+
     Some(CompressedGradient {
         original_size,
-        strategy: CompressionStrategy::None, // Not tracked in serialization
+        strategy,
         data,
     })
 }

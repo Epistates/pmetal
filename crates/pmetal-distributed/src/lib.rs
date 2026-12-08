@@ -357,7 +357,7 @@ impl DistributedContext {
     }
 
     /// Borrow the underlying [`DistributedBackend`] (for protocols like
-    /// [`DiLoCo`] that operate directly on the backend trait).
+    /// `DiLoCo` that operate directly on the backend trait).
     pub fn backend(&self) -> &dyn DistributedBackend {
         self.backend.as_ref()
     }
@@ -533,6 +533,9 @@ pub mod prelude {
 
     #[cfg(feature = "zero")]
     pub use crate::zero::{ZeROStage, ZeroLayout, ZeroOptimizer};
+
+    #[cfg(feature = "diloco")]
+    pub use crate::diloco::{DiLoCo, DiLoCoConfig, SyncStats};
 }
 
 /// Compiles the code blocks in `README.md` as doctests, so the crate's front

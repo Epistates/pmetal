@@ -226,6 +226,15 @@ fn every_format_survives_a_serialization_round_trip() {
         let bytes = serialize_compressed(&packet);
         let restored = deserialize_compressed(&bytes).unwrap_or_else(|| panic!("{strategy:?}"));
         assert_eq!(restored.original_size, 77);
+        match (&strategy, &restored.strategy) {
+            (CompressionStrategy::None, CompressionStrategy::None) => {}
+            (CompressionStrategy::TopK { .. }, CompressionStrategy::TopK { .. })
+            | (CompressionStrategy::Random { .. }, CompressionStrategy::TopK { .. }) => {}
+            (CompressionStrategy::Quantize(a), CompressionStrategy::Quantize(b)) => {
+                assert_eq!(a, b);
+            }
+            (want, got) => panic!("strategy mismatch: want {want:?}, got {got:?}"),
+        }
         assert_eq!(
             restored.to_dense(),
             packet.to_dense(),

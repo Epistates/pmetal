@@ -723,7 +723,16 @@ impl DisaggregatedPrefillServer {
                  set PMETAL_CLUSTER_SECRET or use bind_with_auth() to authenticate KV streams"
             );
         }
-        let listener = TcpListener::bind(addr).await?;
+        let socket = if addr.is_ipv4() {
+            tokio::net::TcpSocket::new_v4()?
+        } else {
+            tokio::net::TcpSocket::new_v6()?
+        };
+        let _ = socket.set_reuseaddr(true);
+        let _ = socket.set_send_buffer_size(4 * 1024 * 1024);
+        let _ = socket.set_recv_buffer_size(4 * 1024 * 1024);
+        socket.bind(addr)?;
+        let listener = socket.listen(128)?;
         let local_addr = listener.local_addr()?;
         Ok(Self {
             listener,
@@ -853,7 +862,14 @@ impl DisaggregatedDecodeClient {
         request: &PrefillJobRequest,
         auth_token: Option<&str>,
     ) -> DistributedResult<DisaggregatedKvStream> {
-        let mut stream = TcpStream::connect(prefill_addr).await?;
+        let socket = if prefill_addr.is_ipv4() {
+            tokio::net::TcpSocket::new_v4()?
+        } else {
+            tokio::net::TcpSocket::new_v6()?
+        };
+        let _ = socket.set_send_buffer_size(4 * 1024 * 1024);
+        let _ = socket.set_recv_buffer_size(4 * 1024 * 1024);
+        let mut stream = socket.connect(prefill_addr).await?;
         let _ = stream.set_nodelay(true);
         if let Some(token) = auth_token {
             write_framed(

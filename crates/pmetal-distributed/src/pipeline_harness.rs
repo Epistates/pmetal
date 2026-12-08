@@ -276,14 +276,15 @@ impl PipelineHarness {
                 })??;
             (None, Some(link.receiver))
         } else if local_rank == world_size - 1 {
-            // Last rank: connect to first rank's result_port.
-            // Use the rank-0 peer's primary IP.
-            let first_ip = peer_addrs[0]
-                .first()
-                .copied()
-                .ok_or_else(|| DistributedError::Protocol("no rank-0 address known".into()))?
-                .ip();
-            let result_addr: SocketAddr = SocketAddr::new(first_ip, cfg.result_port);
+            // Last rank: connect to first rank's result_port, trying all
+            // candidate fabric addresses (Thunderbolt first, then Ethernet/Wi-Fi).
+            let result_addrs: Vec<SocketAddr> = peer_addrs[0]
+                .iter()
+                .map(|addr| SocketAddr::new(addr.ip(), cfg.result_port))
+                .collect();
+            if result_addrs.is_empty() {
+                return Err(DistributedError::Protocol("no rank-0 address known".into()));
+            }
             let params = LinkParams {
                 security: security.clone(),
                 channel: Channel::Results,
@@ -292,7 +293,7 @@ impl PipelineHarness {
             };
             // Retry until rank 0's listener is up.
             let link =
-                TcpTransport::connect_with_fallback(0, &[result_addr], cfg.max_retries, &params)
+                TcpTransport::connect_with_fallback(0, &result_addrs, cfg.max_retries, &params)
                     .await?;
             (Some(link.sender), None)
         } else {

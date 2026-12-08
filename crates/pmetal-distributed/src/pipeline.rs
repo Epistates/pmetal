@@ -269,31 +269,28 @@ impl PipelineGenerationLoop {
     /// # Returns
     ///
     /// The ordered list of generated token IDs (not including the prompt).
-    pub async fn generate_first_shard(
+    /// Run rank 0's generation loop using `next_step_hidden` to re-embed and
+    /// run rank 0's local transformer layers for each newly sampled token.
+    ///
+    /// * `input_hidden` / `input_shape`: rank 0's prefill hidden output.
+    /// * `vocab_size`: target vocabulary size used to validate sampled token IDs.
+    /// * `next_step_hidden`: called after each non-stop token `t` to produce
+    ///   rank 0's next-step `(hidden_bytes, shape)` sent to rank 1.
+    pub async fn generate_first_shard_with<F>(
         &mut self,
         input_hidden: &[u8],
         input_shape: &[u32],
         vocab_size: u32,
-    ) -> DistributedResult<Vec<u32>> {
+        mut next_step_hidden: F,
+    ) -> DistributedResult<Vec<u32>>
+    where
+        F: FnMut(u32) -> DistributedResult<(Vec<u8>, Vec<u32>)>,
+    {
         let mut generated: Vec<u32> = Vec::with_capacity(self.max_tokens);
-
-        // The first step uses the caller-supplied hidden state.  Subsequent
-        // steps re-use whatever the caller passes in via the outer loop — but
-        // because we own the stage here we thread the token feedback through
-        // a separate result channel rather than calling the model again.
-        //
-        // Concretely the loop is:
-        //   1. Send hidden to next shard.
-        //   2. Await the 4-byte token from the last shard.
-        //   3. Append token to output, check stop condition.
-        //   4. The next iteration's `hidden` is produced by the caller embedding
-        //      the new token; here we just encode the token as a 1-token "hidden"
-        //      signal so the caller can reconstruct it.  We return after the loop.
-
         let mut current_hidden: Vec<u8> = input_hidden.to_vec();
         let mut current_shape: Vec<u32> = input_shape.to_vec();
 
-        for _ in 0..self.max_tokens {
+        for step in 0..self.max_tokens {
             let nonce = self.stage.next_nonce();
 
             // Send our local output to the next stage in the pipeline.
@@ -316,30 +313,40 @@ impl PipelineGenerationLoop {
 
             let token =
                 u32::from_le_bytes(result_msg.data[..4].try_into().expect("slice is 4 bytes"));
+            if vocab_size > 0 && token >= vocab_size {
+                return Err(DistributedError::Protocol(format!(
+                    "last shard returned out-of-range token id {token} (vocab_size={vocab_size})"
+                )));
+            }
             generated.push(token);
 
-            // Stop on EOS / stop token.
-            if self.stop_tokens.contains(&token) {
+            // Stop on EOS / stop token or final requested step.
+            if self.stop_tokens.contains(&token) || step + 1 >= self.max_tokens {
                 break;
             }
 
-            // The next hidden state is a single-token slice.  For pipeline
-            // purposes we encode the token ID as a 4-byte int32 tensor so the
-            // first shard can embed it on the next call.  In practice the caller
-            // drives embedding outside this loop and passes in the fresh hidden;
-            // this path is used when `generate_first_shard` is called once for
-            // the full sequence and the shard also owns embedding.
-            //
-            // We store the raw token bytes as the "hidden" to re-enter the loop:
-            // the caller can detect a 4-byte, shape=[1] payload and re-embed.
-            current_hidden = token.to_le_bytes().to_vec();
-            current_shape = vec![1];
-
-            // Sanity: log if the vocab_size doesn't match (non-fatal, best effort).
-            let _ = vocab_size; // used only for documentation intent above
+            let (next_hidden, next_shape) = next_step_hidden(token)?;
+            current_hidden = next_hidden;
+            current_shape = next_shape;
         }
 
         Ok(generated)
+    }
+
+    /// Convenience transport-only wrapper around [`Self::generate_first_shard_with`]
+    /// that forwards each sampled token's 4-byte ID on subsequent steps (used by
+    /// pipeline transport benchmarks and smoke tests where rank 0 has no local
+    /// embedding layer).
+    pub async fn generate_first_shard(
+        &mut self,
+        input_hidden: &[u8],
+        input_shape: &[u32],
+        vocab_size: u32,
+    ) -> DistributedResult<Vec<u32>> {
+        self.generate_first_shard_with(input_hidden, input_shape, vocab_size, |token| {
+            Ok((token.to_le_bytes().to_vec(), vec![1]))
+        })
+        .await
     }
 
     /// Run a **middle or last shard's** receive → compute → send loop.
@@ -438,9 +445,24 @@ fn greedy_argmax_last_position(data: &[u8], shape: &[u32]) -> DistributedResult<
         )));
     }
 
-    // The last-position slice starts at (total_elems - vocab_size) * 4.
-    let last_pos_start = (total_elems - vocab_size) * 4;
-    let last_pos_bytes = &data[last_pos_start..];
+    // Compute the byte offset of position `[0, seq_len - 1, :]`:
+    // - 1-D `[vocab]`: starts at 0.
+    // - 2-D `[seq_len, vocab]`: starts at `(seq_len - 1) * vocab`.
+    // - 3-D `[batch, seq_len, vocab]`: batch item 0's last token is `(seq_len - 1) * vocab`.
+    let last_pos_elem = match shape {
+        [_v] => 0usize,
+        [seq_len, _v] | [_, seq_len, _v] => (*seq_len as usize).saturating_sub(1) * vocab_size,
+        _ => total_elems - vocab_size,
+    };
+    let last_pos_start = last_pos_elem * 4;
+    let last_pos_end = last_pos_start + vocab_size * 4;
+    if last_pos_end > data.len() {
+        return Err(DistributedError::Protocol(format!(
+            "logit buffer too short for shape {shape:?}: need {last_pos_end} bytes, got {}",
+            data.len()
+        )));
+    }
+    let last_pos_bytes = &data[last_pos_start..last_pos_end];
 
     let mut best_idx: u32 = 0;
     let mut best_val: f32 = f32::NEG_INFINITY;

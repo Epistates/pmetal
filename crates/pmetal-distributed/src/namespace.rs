@@ -11,7 +11,7 @@
 //! # Usage
 //!
 //! ```ignore
-//! let namespace = NetworkNamespace::new("pmetal/0.1.0", Some("my-cluster"));
+//! let namespace = NetworkNamespace::new("pmetal/0.8.0", Some("my-cluster"));
 //! let psk = namespace.psk();
 //! ```
 //!
