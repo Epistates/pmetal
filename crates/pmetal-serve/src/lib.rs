@@ -15,8 +15,9 @@
 //! - `POST /v1/embeddings` — embeddings
 //! - `POST /v1/messages` — Anthropic-compatible message generation
 //! - `POST /v1/messages/count_tokens` — the input tokens a messages request would use
-//! - `POST /v1/audio/speech` — text-to-speech synthesis
-//! - `POST /v1/audio/transcriptions` — speech-to-text transcription
+//! - `POST /v1/audio/speech` — text-to-speech synthesis (`speech` feature)
+//! - `POST /v1/audio/transcriptions` — speech-to-text transcription (`speech` feature)
+//! - `POST /v1/images/upscale` — image super-resolution (`image` feature, see [`image_upscale`])
 //! - `GET /v1/models`, `GET /v1/models/{id}` — list and inspect loaded models & adapters
 //! - `GET /v1/adapters`, `POST /v1/adapters`, `DELETE /v1/adapters/{name}` — live multi-LoRA adapter management
 //! - `GET /api/*` & `/ollama/api/*` (`version`, `tags`, `ps`, `show`, `chat`, `generate`) — Ollama-compatible API

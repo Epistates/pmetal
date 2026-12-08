@@ -85,13 +85,91 @@ impl ClusterState {
     }
 }
 
+/// Estimate realistic Apple Silicon unified-memory bandwidth (GB/s) and FP16
+/// dense TFLOPS from the Metal device's marketing name (e.g. `"Apple M4 Max"`).
+fn estimate_apple_silicon_perf(chip_name: &str) -> (f64, f64) {
+    let lower = chip_name.to_ascii_lowercase();
+    let is_ultra = lower.contains("ultra");
+    let is_max = lower.contains("max");
+    let is_pro = lower.contains("pro");
+    if lower.contains("m5") {
+        if is_ultra {
+            (1092.0, 96.0)
+        } else if is_max {
+            (614.0, 52.0)
+        } else if is_pro {
+            (307.0, 26.0)
+        } else {
+            (153.0, 12.0)
+        }
+    } else if lower.contains("m4") {
+        if is_ultra {
+            (1092.0, 72.0)
+        } else if is_max {
+            (546.0, 36.0)
+        } else if is_pro {
+            (273.0, 18.0)
+        } else {
+            (120.0, 8.8)
+        }
+    } else if lower.contains("m3") {
+        if is_ultra {
+            (800.0, 54.0)
+        } else if is_max {
+            (400.0, 28.4)
+        } else if is_pro {
+            (150.0, 12.8)
+        } else {
+            (100.0, 7.1)
+        }
+    } else if lower.contains("m2") {
+        if is_ultra {
+            (800.0, 54.4)
+        } else if is_max {
+            (400.0, 27.2)
+        } else if is_pro {
+            (200.0, 13.6)
+        } else {
+            (100.0, 7.1)
+        }
+    } else if lower.contains("m1") {
+        if is_ultra {
+            (800.0, 42.0)
+        } else if is_max {
+            (400.0, 20.8)
+        } else if is_pro {
+            (200.0, 10.4)
+        } else {
+            (68.25, 5.2)
+        }
+    } else {
+        (200.0, 16.0)
+    }
+}
+
 /// Probe the local Apple Silicon host as a [`PlacementNodeState`] for placement
 /// previews when callers do not supply an explicit cluster topology.
 pub fn local_placement_node_state() -> PlacementNodeState {
-    let total_ram = pmetal_runtime::memory::get_system_memory().unwrap_or(16 * (1u64 << 30));
+    let dev = pmetal_runtime::inline_array::device_info().ok();
+    let total_ram = dev
+        .as_ref()
+        .map(|d| d.memory_size)
+        .filter(|&b| b > 0)
+        .or_else(pmetal_runtime::memory::get_system_memory)
+        .unwrap_or(16 * (1u64 << 30));
     let active_bytes = pmetal_runtime::inline_array::get_active_memory() as u64;
     let available_ram = total_ram.saturating_sub(active_bytes);
-    let gpu_working_set = (total_ram * 3) / 4;
+    let gpu_working_set = dev
+        .as_ref()
+        .map(|d| d.max_recommended_working_set_size)
+        .filter(|&b| b > 0)
+        .unwrap_or((total_ram * 3) / 4);
+    let chip_name = dev
+        .as_ref()
+        .map(|d| d.device_name.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Apple Silicon".to_owned());
+    let (memory_bandwidth_gbps, prefill_tflops) = estimate_apple_silicon_perf(&chip_name);
     let cpu_cores = std::thread::available_parallelism()
         .map(|n| n.get() as u32)
         .unwrap_or(8);
@@ -103,7 +181,7 @@ pub fn local_placement_node_state() -> PlacementNodeState {
     profile.available_ram = available_ram;
     profile.cpu_cores = cpu_cores;
     profile.gpu_memory = gpu_working_set;
-    profile.chip_name = "Apple Silicon".to_owned();
+    profile.chip_name = chip_name;
     profile.unified_memory = true;
     PlacementNodeState {
         node_id,
@@ -113,8 +191,8 @@ pub fn local_placement_node_state() -> PlacementNodeState {
         pending_load_bytes: 0,
         cached_weight_fraction: 1.0,
         rdma_enabled: rdma.is_ready(),
-        memory_bandwidth_gbps: 400.0,
-        prefill_tflops: 32.0,
+        memory_bandwidth_gbps,
+        prefill_tflops,
     }
 }
 

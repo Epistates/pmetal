@@ -65,20 +65,25 @@ pub struct OllamaOptions {
 }
 
 impl OllamaOptions {
-    fn max_tokens(&self) -> Option<usize> {
+    /// Map Ollama's `num_predict` to `max_tokens`:
+    /// - `Some(n)` with `n > 0`: exact cap `Some(n as usize)`.
+    /// - `Some(-1)` (infinite) or `Some(-2)` (fill context): remaining context room.
+    /// - `None` or `Some(0)`: server default.
+    fn max_tokens(&self, context_room: usize) -> Option<usize> {
         match self.num_predict {
             Some(n) if n > 0 => Some(n as usize),
+            Some(-1) | Some(-2) if context_room > 0 => Some(context_room),
             _ => None,
         }
     }
 
-    fn to_sampling_request(&self) -> SamplingRequest<'static> {
+    fn to_sampling_request(&self, context_room: usize) -> SamplingRequest<'static> {
         SamplingRequest {
             temperature: self.temperature,
             top_p: self.top_p,
             top_k: self.top_k,
             min_p: self.min_p,
-            max_tokens: self.max_tokens(),
+            max_tokens: self.max_tokens(context_room),
             repetition_penalty: self.repeat_penalty,
             frequency_penalty: self.frequency_penalty,
             presence_penalty: self.presence_penalty,
@@ -243,6 +248,7 @@ pub async fn tags(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let now = Utc::now().to_rfc3339();
     if let Ok(engine) = state.llm() {
         let active_bytes = pmetal_runtime::inline_array::get_active_memory();
+        let meta = engine.model_metadata();
         models.push(json!({
             "name": engine.model_id(),
             "model": engine.model_id(),
@@ -251,9 +257,9 @@ pub async fn tags(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "digest": format!("pmetal:{}", engine.model_id()),
             "details": {
                 "format": "mlx",
-                "family": "pmetal",
-                "parameter_size": "unknown",
-                "quantization_level": "native",
+                "family": meta.family,
+                "parameter_size": meta.parameter_size,
+                "quantization_level": meta.quantization_level,
             }
         }));
         for adapter in state.adapters.list() {
@@ -266,7 +272,7 @@ pub async fn tags(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 "details": {
                     "parent_model": adapter.base_model,
                     "format": "lora",
-                    "family": "pmetal",
+                    "family": meta.family,
                     "parameter_size": format!("r={}", adapter.rank.unwrap_or(0)),
                     "quantization_level": "adapter",
                 }
@@ -281,6 +287,7 @@ pub async fn ps(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let mut models = Vec::new();
     if let Ok(engine) = state.llm() {
         let active_bytes = pmetal_runtime::inline_array::get_active_memory();
+        let meta = engine.model_metadata();
         models.push(json!({
             "name": engine.model_id(),
             "model": engine.model_id(),
@@ -289,7 +296,9 @@ pub async fn ps(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "digest": format!("pmetal:{}", engine.model_id()),
             "details": {
                 "format": "mlx",
-                "family": "pmetal",
+                "family": meta.family,
+                "parameter_size": meta.parameter_size,
+                "quantization_level": meta.quantization_level,
             }
         }));
     }
@@ -302,20 +311,31 @@ pub async fn show(
     ApiJson(req): ApiJson<OllamaShowRequest>,
 ) -> Result<impl IntoResponse, ServeError> {
     let (engine, resolved) = state.resolve_llm(&req.model)?;
+    let meta = engine.model_metadata();
+    let mut capabilities = vec!["completion", "tools"];
+    if meta.has_thinking {
+        capabilities.push("thinking");
+    }
+    if meta.has_vision {
+        capabilities.push("vision");
+    }
     Ok(Json(json!({
         "modelfile": format!("FROM {}", resolved.model_id),
         "parameters": "",
         "template": "",
         "details": {
             "format": "mlx",
-            "family": "pmetal",
+            "family": meta.family,
+            "parameter_size": meta.parameter_size,
+            "quantization_level": meta.quantization_level,
             "parent_model": engine.model_id(),
         },
         "model_info": {
-            "general.architecture": "pmetal",
+            "general.architecture": meta.architecture,
             "general.context_length": engine.room_after(0).unwrap_or(0),
+            "general.load_duration_ns": meta.load_duration_ns,
         },
-        "capabilities": ["completion", "tools", "thinking"],
+        "capabilities": capabilities,
     })))
 }
 
@@ -365,7 +385,7 @@ pub async fn chat(
 
     let opts = req.options.unwrap_or_default();
     let stops = resolve_stop_sequences(opts.stop.as_deref(), None, &engine)?;
-    let sampling = opts.to_sampling_request();
+    let sampling = opts.to_sampling_request(engine.room_after(0).unwrap_or(0));
 
     let prepared = generate::prepare(
         &engine,
@@ -442,7 +462,7 @@ pub async fn generate_text(
 
     let opts = req.options.unwrap_or_default();
     let stops = resolve_stop_sequences(opts.stop.as_deref(), None, &engine)?;
-    let sampling = opts.to_sampling_request();
+    let sampling = opts.to_sampling_request(engine.room_after(0).unwrap_or(0));
 
     let prepared = if req.raw {
         let ids = engine.tokenize(&req.prompt)?;

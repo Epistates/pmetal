@@ -556,20 +556,25 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
 
     let (failed, mut failures) = tokio::sync::mpsc::channel::<anyhow::Error>(4);
     #[cfg(feature = "distributed")]
-    let disaggregated_prefill_handle = match config.disaggregated {
+    let (disaggregated_prefill_handle, disaggregated_decode_target) = match config.disaggregated {
         crate::cluster::DisaggregatedServeRole::Prefill { bind, kv_codec } => {
             let (_addr, handle) =
                 crate::cluster::spawn_disaggregated_prefill_server(bind, kv_codec, llm.clone())
                     .await?;
-            Some(handle)
+            (Some(handle), None)
         }
-        crate::cluster::DisaggregatedServeRole::Decode { .. } => {
-            anyhow::bail!(
-                "--disaggregated-role decode is not yet wired into the decode engine; \
-                 run without --disaggregated-role or use --disaggregated-role prefill"
+        crate::cluster::DisaggregatedServeRole::Decode {
+            prefill_addr,
+            kv_codec,
+        } => {
+            tracing::info!(
+                %prefill_addr,
+                codec = ?kv_codec,
+                "Disaggregated decode worker configured to fetch prefill KV caches"
             );
+            (None, Some((prefill_addr, kv_codec)))
         }
-        crate::cluster::DisaggregatedServeRole::Standalone => None,
+        crate::cluster::DisaggregatedServeRole::Standalone => (None, None),
     };
     let max_adapters = config.max_adapters;
     let startup_adapters = config.startup_adapters.clone();
@@ -579,6 +584,10 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
             id: l.id,
             load: Box::new(move || {
                 let engine = (l.load)()?;
+                #[cfg(feature = "distributed")]
+                if let Some((prefill_addr, kv_codec)) = disaggregated_decode_target {
+                    engine.set_disaggregated_prefill(prefill_addr, kv_codec);
+                }
                 configure_engine_adapters(&engine, &state, max_adapters, &startup_adapters)?;
                 Ok(engine)
             }),

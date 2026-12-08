@@ -23,6 +23,7 @@
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;
+use std::time::{Duration, Instant};
 
 use pmetal_cache::kv_cache::{FusedBatchKVCache, KVCache, KVCacheConfig};
 use pmetal_models::architectures::llama::{LlamaConfig, LlamaForCausalLM};
@@ -85,49 +86,81 @@ fn bench_decode_step(c: &mut Criterion) {
 
         // One real prefill step so caches contain at least one entry —
         // matches the actual continuous-batching workload (decode after
-        // prompt prefill).
+        // prompt prefill). Evaluate eagerly so lazy prefill work is never
+        // folded into the timed decode step.
         for (slot, cache) in serial_caches.iter_mut().enumerate() {
             let tok = ((slot as i32) % 17) + 3;
             let prompt = Array::from_i32_slice(&[tok]).reshape(&[1, 1]);
-            let _ = serial_model
+            let prefill = serial_model
                 .forward_with_cache(&prompt, None, Some(cache))
                 .unwrap();
+            prefill.eval();
         }
         let fused_prompt: Vec<i32> = (0..n_active as i32).map(|i| (i % 17) + 3).collect();
         let fused_input = Array::from_i32_slice(&fused_prompt).reshape(&[n_active as i32, 1]);
         let active: Vec<usize> = (0..n_active).collect();
-        let _ = fused_model
+        let prefill = fused_model
             .forward_batched_impl(&fused_input, &active, &mut fused_cache)
             .unwrap();
+        prefill.eval();
 
         group.throughput(Throughput::Elements(n_active as u64));
 
-        // Serial: `n_active` independent forward_with_cache calls.
+        // Serial: `n_active` independent forward_with_cache calls at fixed offset 1 -> 2.
+        // Roll back the decoded token outside the timed window so caches never
+        // overflow `max_position_embeddings` and every iteration measures the
+        // same sequence length.
         group.bench_with_input(BenchmarkId::new("serial", n_active), &n_active, |b, &n| {
-            b.iter(|| {
-                for (slot, cache) in serial_caches.iter_mut().enumerate().take(n) {
-                    let tok = ((slot as i32) % 17) + 3;
-                    let inp = Array::from_i32_slice(&[tok]).reshape(&[1, 1]);
-                    let logits = serial_model
-                        .forward_with_cache(&inp, None, Some(cache))
-                        .unwrap();
-                    logits.eval();
-                    black_box(logits);
+            b.iter_custom(|iters| {
+                let mut elapsed = Duration::ZERO;
+                for _ in 0..iters {
+                    let start = Instant::now();
+                    for (slot, cache) in serial_caches.iter_mut().enumerate().take(n) {
+                        let tok = ((slot as i32) % 17) + 3;
+                        let inp = Array::from_i32_slice(&[tok]).reshape(&[1, 1]);
+                        let logits = serial_model
+                            .forward_with_cache(&inp, None, Some(cache))
+                            .unwrap();
+                        logits.eval();
+                        black_box(logits);
+                    }
+                    elapsed += start.elapsed();
+                    for cache in serial_caches.iter_mut().take(n) {
+                        cache.rollback(1);
+                    }
                 }
+                elapsed
             });
         });
 
-        // Fused: one forward_batched_impl call.
+        // Fused: one forward_batched_impl call at fixed offset 1 -> 2.
+        // Re-seed slots outside the timed window so the cache never overflows
+        // `max_position_embeddings` and every iteration measures the same step.
         group.bench_with_input(BenchmarkId::new("fused", n_active), &n_active, |b, &n| {
-            b.iter(|| {
+            b.iter_custom(|iters| {
                 let toks: Vec<i32> = (0..n as i32).map(|i| (i % 17) + 3).collect();
-                let inp = Array::from_i32_slice(&toks).reshape(&[n as i32, 1]);
                 let active: Vec<usize> = (0..n).collect();
-                let logits = fused_model
-                    .forward_batched_impl(&inp, &active, &mut fused_cache)
-                    .unwrap();
-                logits.eval();
-                black_box(logits);
+                let mut elapsed = Duration::ZERO;
+                for _ in 0..iters {
+                    for slot in 0..n {
+                        fused_cache.admit(slot).unwrap();
+                    }
+                    let prefill_inp = Array::from_i32_slice(&toks).reshape(&[n as i32, 1]);
+                    let prefill = fused_model
+                        .forward_batched_impl(&prefill_inp, &active, &mut fused_cache)
+                        .unwrap();
+                    prefill.eval();
+
+                    let start = Instant::now();
+                    let inp = Array::from_i32_slice(&toks).reshape(&[n as i32, 1]);
+                    let logits = fused_model
+                        .forward_batched_impl(&inp, &active, &mut fused_cache)
+                        .unwrap();
+                    logits.eval();
+                    black_box(logits);
+                    elapsed += start.elapsed();
+                }
+                elapsed
             });
         });
     }

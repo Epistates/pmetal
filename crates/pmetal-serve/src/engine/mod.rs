@@ -406,6 +406,99 @@ pub struct InferenceEngine {
     /// Mirror of the currently active LoRA adapter on the model thread (`None`
     /// = unmodified base model weights), readable without blocking the thread.
     active_adapter: Arc<Mutex<Option<String>>>,
+    /// Detected architecture / family / quantization / load-time metadata for
+    /// discovery endpoints (`/api/tags`, `/api/show`, `/api/ps`).
+    model_meta: ModelMetadata,
+    /// Optional remote disaggregated prefill server (`--disaggregated-role decode`).
+    #[cfg(feature = "distributed")]
+    disaggregated_prefill:
+        Arc<Mutex<Option<(std::net::SocketAddr, pmetal_distributed::KvWireCodec)>>>,
+}
+
+/// Model metadata surfaced by Ollama-compatible discovery endpoints.
+#[derive(Debug, Clone)]
+pub struct ModelMetadata {
+    pub family: String,
+    pub architecture: String,
+    pub parameter_size: String,
+    pub quantization_level: String,
+    pub has_vision: bool,
+    pub has_thinking: bool,
+    pub load_duration_ns: u64,
+}
+
+impl ModelMetadata {
+    fn from_model(
+        model_id: &str,
+        model_path: &Path,
+        num_parameters: usize,
+        has_vision: bool,
+        has_thinking: bool,
+        load_duration_ns: u64,
+    ) -> Self {
+        let cfg = std::fs::read_to_string(model_path.join("config.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        let family = cfg
+            .as_ref()
+            .and_then(|c| c.get("model_type").and_then(|v| v.as_str()))
+            .map(str::to_owned)
+            .unwrap_or_else(|| "pmetal".to_owned());
+        let architecture = cfg
+            .as_ref()
+            .and_then(|c| {
+                c.get("architectures")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+            })
+            .map(str::to_owned)
+            .unwrap_or_else(|| family.clone());
+        let parameter_size = if num_parameters >= 1_000_000_000 {
+            format!("{:.1}B", num_parameters as f64 / 1e9)
+        } else if num_parameters >= 1_000_000 {
+            format!("{}M", (num_parameters as f64 / 1e6).round() as u64)
+        } else if num_parameters > 0 {
+            format!("{num_parameters}")
+        } else {
+            "unknown".to_owned()
+        };
+        let quantization_level = cfg
+            .as_ref()
+            .and_then(|c| {
+                let q = c
+                    .get("quantization")
+                    .or_else(|| c.get("quantization_config"))?;
+                if let Some(bits) = q.get("bits").and_then(|v| v.as_u64()) {
+                    let mode = q.get("mode").and_then(|v| v.as_str()).unwrap_or("affine");
+                    return Some(format!("{mode}-{bits}bit"));
+                }
+                q.get("quant_method")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| {
+                let lower = model_id.to_ascii_lowercase();
+                if lower.contains("4bit") || lower.contains("q4") {
+                    "4bit".to_owned()
+                } else if lower.contains("8bit") || lower.contains("q8") {
+                    "8bit".to_owned()
+                } else if lower.contains("fp8") {
+                    "fp8".to_owned()
+                } else {
+                    "bf16".to_owned()
+                }
+            });
+        Self {
+            family,
+            architecture,
+            parameter_size,
+            quantization_level,
+            has_vision,
+            has_thinking,
+            load_duration_ns,
+        }
+    }
 }
 
 /// Lock-free continuous-batching depth & capacity counters.
@@ -977,13 +1070,17 @@ impl InferenceEngine {
             Err(_) => PreferredGenerationBackend::Gpu,
         };
 
+        let load_started = Instant::now();
         let continuous_depth = Arc::new(ContinuousDepthCounters::default());
         let continuous_depth_thread = Arc::clone(&continuous_depth);
+        let num_params_holder = Arc::new(AtomicUsize::new(0));
+        let num_params_thread = Arc::clone(&num_params_holder);
 
         let model = ModelThread::spawn_with_background(
             "pmetal-model",
             move || {
                 load().and_then(|mut model| {
+                    num_params_thread.store(model.num_parameters(), Ordering::Relaxed);
                     if let Ok(group) = pmetal_runtime::distributed::Group::init(false)
                         && group.size() > 1
                     {
@@ -1037,6 +1134,18 @@ impl InferenceEngine {
             .unwrap_or_else(|_| model_path.to_path_buf())
             .display()
             .to_string();
+        let vision = Vision::detect(model_path);
+        let has_vision = !matches!(vision, Vision::Unsupported(_));
+        let has_thinking = chat_template.has_thinking();
+        let load_duration_ns = load_started.elapsed().as_nanos() as u64;
+        let model_meta = ModelMetadata::from_model(
+            &model_id,
+            model_path,
+            num_params_holder.load(Ordering::Relaxed),
+            has_vision,
+            has_thinking,
+            load_duration_ns,
+        );
         Ok(Self {
             model,
             tokenizer: Arc::new(tokenizer),
@@ -1045,7 +1154,7 @@ impl InferenceEngine {
             grammar: Arc::new(std::sync::OnceLock::new()),
             model_vocab: model_vocab_size(model_path),
             embedding: EmbeddingDefaults::read(model_path),
-            vision: Vision::detect(model_path),
+            vision,
             model_id,
             model_path: model_path.to_path_buf(),
             max_seq_len,
@@ -1068,6 +1177,9 @@ impl InferenceEngine {
             continuous_depth,
             speculation: Mutex::new(None),
             active_adapter: Arc::new(Mutex::new(None)),
+            model_meta,
+            #[cfg(feature = "distributed")]
+            disaggregated_prefill: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -1573,6 +1685,28 @@ impl InferenceEngine {
     /// Model ID for API responses.
     pub fn model_id(&self) -> &str {
         &self.model_id
+    }
+
+    /// Detected model metadata (architecture, family, parameter count,
+    /// quantization, vision/thinking capabilities, load duration).
+    pub fn model_metadata(&self) -> &ModelMetadata {
+        &self.model_meta
+    }
+
+    /// Configure a remote disaggregated prefill server (`--disaggregated-role decode`).
+    ///
+    /// Text-only requests that miss the local prefix cache fetch the first
+    /// `prompt.len() - 1` tokens' KV cache from `prefill_addr`, seed the local
+    /// prefix cache, and run only the final prompt token + decode loop locally.
+    #[cfg(feature = "distributed")]
+    pub fn set_disaggregated_prefill(
+        &self,
+        prefill_addr: std::net::SocketAddr,
+        kv_codec: pmetal_distributed::KvWireCodec,
+    ) {
+        if let Ok(mut guard) = self.disaggregated_prefill.lock() {
+            *guard = Some((prefill_addr, kv_codec));
+        }
     }
 
     /// Generate two tokens of a short prompt and wait for them, so the GPU
@@ -3416,6 +3550,130 @@ impl InferenceEngine {
                     ane_max_seq_len,
                     &tx,
                 );
+            });
+            return rx;
+        }
+
+        #[cfg(feature = "distributed")]
+        if let Some((prefill_addr, kv_codec)) =
+            self.disaggregated_prefill.lock().ok().and_then(|g| *g)
+            && request.media.is_none()
+            && request.prompt_logprobs_top_n.is_none()
+            && request.adapter.is_none()
+            && request.input_ids.len() > 1
+        {
+            let model_id = self.model_id.clone();
+            let prefix_tokens = request.input_ids[..request.input_ids.len() - 1].to_vec();
+            tokio::spawn(async move {
+                let req = pmetal_distributed::PrefillJobRequest {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    model_id,
+                    token_ids: prefix_tokens.clone(),
+                    start_pos: 0,
+                    preferred_codec: kv_codec,
+                    sparse_warmup: None,
+                };
+                let mut stream =
+                    match pmetal_distributed::DisaggregatedDecodeClient::request_prefill(
+                        prefill_addr,
+                        &req,
+                    )
+                    .await
+                    {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = tx
+                                .send(TokenEvent::Error(format!(
+                                    "disaggregated prefill connect failed ({prefill_addr}): {e}"
+                                )))
+                                .await;
+                            return;
+                        }
+                    };
+                let header = stream.header.clone();
+                let mut chunks: Vec<pmetal_distributed::KvLayerChunk> =
+                    Vec::with_capacity(header.num_layers as usize);
+                loop {
+                    match stream.next_message().await {
+                        Ok(Some(pmetal_distributed::KvStreamMessage::KvLayer(chunk))) => {
+                            chunks.push(chunk);
+                        }
+                        Ok(Some(pmetal_distributed::KvStreamMessage::Done(_))) | Ok(None) => break,
+                        Ok(Some(pmetal_distributed::KvStreamMessage::Error(err))) => {
+                            let _ = tx
+                                .send(TokenEvent::Error(format!(
+                                    "disaggregated prefill worker error ({}): {}",
+                                    err.code, err.message
+                                )))
+                                .await;
+                            return;
+                        }
+                        Ok(Some(_)) => {}
+                        Err(e) => {
+                            let _ = tx
+                                .send(TokenEvent::Error(format!(
+                                    "disaggregated prefill stream error: {e}"
+                                )))
+                                .await;
+                            return;
+                        }
+                    }
+                }
+                let queued = model.submit(move |state| {
+                    let mut cache = state.model.create_cache(ctx.max_seq_len);
+                    let mut seed_ok = true;
+                    for chunk in &chunks {
+                        let decode_floats = |raw: &[u8], scales: &[f32]| -> Vec<f32> {
+                            match header.codec {
+                                pmetal_distributed::KvWireCodec::Raw => raw
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .map(|b| f32::from_le_bytes(*b))
+                                    .collect(),
+                                pmetal_distributed::KvWireCodec::SymmetricInt8 { group_size } => {
+                                    pmetal_distributed::disaggregated::dequantize_symmetric_i8(
+                                        raw,
+                                        scales,
+                                        (group_size as usize).max(1),
+                                    )
+                                }
+                            }
+                        };
+                        let k_f32 = decode_floats(&chunk.keys, &chunk.k_scales);
+                        let v_f32 = decode_floats(&chunk.values, &chunk.v_scales);
+                        let shape = [
+                            1,
+                            chunk.n_kv_heads as i32,
+                            chunk.num_tokens as i32,
+                            chunk.head_dim as i32,
+                        ];
+                        let k_arr = Array::from_f32_slice(&k_f32, &shape)
+                            .as_dtype(cache.config().dtype.as_i32());
+                        let v_arr = Array::from_f32_slice(&v_f32, &shape)
+                            .as_dtype(cache.config().dtype.as_i32());
+                        if let Err(e) =
+                            cache.update_and_fetch(chunk.layer_idx as usize, &k_arr, &v_arr)
+                        {
+                            tracing::error!(
+                                layer = chunk.layer_idx,
+                                "failed to seed disaggregated KV layer: {e}"
+                            );
+                            seed_ok = false;
+                            break;
+                        }
+                    }
+                    if seed_ok {
+                        cache.eval();
+                        if let Ok(mut pc) = ctx.prefix_cache.lock() {
+                            pc.insert(&prefix_tokens, &cache);
+                        }
+                    }
+                    Self::stream_on_model(state, &ctx, request, &tx);
+                });
+                if queued.is_err() {
+                    tracing::error!("the model thread has exited");
+                }
             });
             return rx;
         }
