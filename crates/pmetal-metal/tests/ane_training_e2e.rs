@@ -1,10 +1,10 @@
 //! ANE training end-to-end validation.
 //!
 //! These tests require ANE hardware (Apple Silicon with a Neural Engine) and
-//! are marked `#[ignore]` so that `cargo test` skips them by default.
+//! are marked `#[ignore = "requires ANE hardware"]` so that `cargo test` skips them by default.
 //!
 //! Run with:
-//!     cargo test -p pmetal-metal --test ane_training_e2e --release -- --ignored
+//!     cargo test -p pmetal-metal --release --test integration -- ane_training_e2e --ignored
 //!
 //! The `#[cfg(target_os = "macos")]` guard ensures the module compiles only on
 //! macOS, matching the `#![cfg(target_os = "macos")]` gate in the crate root.
@@ -120,7 +120,7 @@ fn make_batch(batch_size: usize, seq_len: usize, vocab_size: usize) -> Vec<(Vec<
 ///   - no NaN / Inf appears in any loss value, and
 ///   - the loss after 10 steps is strictly lower than the initial loss.
 #[test]
-#[ignore]
+#[ignore = "requires ANE hardware"]
 fn ane_training_reduces_loss() {
     let dim = 64;
     let hidden_dim = 128;
@@ -201,7 +201,7 @@ fn ane_training_reduces_loss() {
 /// dimension scales. Compilation is the expensive gate; we only verify that
 /// it returns `Ok(())`.
 #[test]
-#[ignore]
+#[ignore = "requires ANE hardware"]
 fn ane_kernels_compile_all_configs() {
     struct Case {
         name: &'static str,
@@ -570,7 +570,7 @@ fn forward_parity_case(seq_len: usize, residual: Residual) {
 /// checkpoint's scale, where an RMSNorm computed in fp16 on the ANE
 /// overflowed and the loss was NaN.
 #[test]
-#[ignore]
+#[ignore = "requires ANE hardware"]
 fn ane_training_forward_matches_cpu_reference() {
     forward_parity_case(32, Residual::Small);
     forward_parity_case(1024, Residual::Small);
@@ -690,7 +690,7 @@ fn backward_sign_case(seq_len: usize, samples: usize) {
 /// move should oppose a finite-difference gradient of the CPU reference.
 /// A scrambled weight layout or a zero dQ/dK/dV agrees only by chance.
 #[test]
-#[ignore]
+#[ignore = "requires ANE hardware"]
 fn ane_training_gradients_match_cpu_reference() {
     backward_sign_case(32, 12);
     backward_sign_case(1024, 6);

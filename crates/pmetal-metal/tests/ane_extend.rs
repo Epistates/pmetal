@@ -1,6 +1,6 @@
 //! Extend kernels against a CPU reference, on ANE hardware.
 //!
-//!     cargo test -p pmetal-metal --test ane_extend --release -- --ignored
+//!     cargo test -p pmetal-metal --test integration -- ane_extend --ignored
 
 #![cfg(target_os = "macos")]
 

@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! PMETAL_QWEN3_DIR=<snapshot> PMETAL_DFLASH_LAYERS=1,9,17,25,33 \
-//!     cargo test -p pmetal-models --test dflash_targets_real_weights -- --nocapture
+//!     cargo test -p pmetal-models --test integration -- dflash_targets_real_weights --ignored --nocapture
 //! ```
 
 use std::path::PathBuf;

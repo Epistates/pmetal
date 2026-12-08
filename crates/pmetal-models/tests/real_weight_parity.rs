@@ -52,7 +52,7 @@
 //!
 //! ```bash
 //! PMETAL_REAL_WEIGHTS=<dir> \
-//!     cargo test -p pmetal-models --test real_weight_parity -- --ignored --nocapture
+//!     cargo test -p pmetal-models --test integration -- real_weight_parity --ignored --nocapture
 //! ```
 //!
 //! `<dir>/_references/` holds the `transformers` side, from

@@ -1,7 +1,7 @@
 //! `compat::eval` submits a set of arrays as one evaluation.
 //!
 //! The correctness tests run everywhere; the timing comparison is ignored:
-//! `cargo test --release -p pmetal-runtime --test eval_batch -- --ignored --nocapture`
+//! `cargo test --release -p pmetal-runtime --test integration -- eval_batch --ignored --nocapture`
 
 use pmetal_runtime::InlineArray;
 use pmetal_runtime::compat::{self, Dtype, transforms};

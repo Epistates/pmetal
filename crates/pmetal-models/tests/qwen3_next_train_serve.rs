@@ -10,7 +10,7 @@
 //!
 //! ```bash
 //! PMETAL_QWEN_CHECKPOINTS=/models/Qwen3.5-0.8B:/models/Qwen3.6-35B-A3B-NVFP4 \
-//!     cargo test -p pmetal-models --test qwen3_next_train_serve -- --ignored --nocapture
+//!     cargo test -p pmetal-models --test integration -- qwen3_next_train_serve --ignored --nocapture
 //! ```
 //!
 //! Each checkpoint runs a 16-token prompt through the engine's cached prefill,

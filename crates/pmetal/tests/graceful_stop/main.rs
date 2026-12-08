@@ -51,6 +51,8 @@ impl Run {
                     | "train-mtp"
                     | "train-draft"
                     | "train-diffusion"
+                    | "train-tts"
+                    | "train-asr"
             )
         );
         let mut command = Command::new(env!("CARGO_BIN_EXE_pmetal"));

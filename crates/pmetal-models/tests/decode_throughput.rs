@@ -7,7 +7,7 @@
 //! ```bash
 //! PMETAL_DECODE_MODEL=/path/to/checkpoint \
 //! PMETAL_DECODE_LOGITS=/path/to/logits.bin \
-//!     cargo test -p pmetal-models --test decode_throughput -- --ignored --nocapture
+//!     cargo test -p pmetal-models --test integration -- decode_throughput --ignored --nocapture
 //! ```
 //!
 //! It prints greedy decode tok/s over 128 tokens through

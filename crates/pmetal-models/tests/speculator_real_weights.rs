@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! PMETAL_QWEN35_DIR=<snapshot> cargo test --release -p pmetal-models \
-//!     --test speculator_real_weights -- --nocapture
+//!     --test integration -- speculator_real_weights --ignored --nocapture
 //! ```
 //!
 //! The model runs bf16, and the verify's block-shaped forward rounds

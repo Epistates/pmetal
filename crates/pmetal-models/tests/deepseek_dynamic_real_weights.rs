@@ -13,7 +13,7 @@
 //!
 //! ```bash
 //! PMETAL_DEEPSEEK_V2_LITE_DIR=<snapshot dir> \
-//!     cargo test -p pmetal-models --test deepseek_dynamic_real_weights -- --ignored --nocapture
+//!     cargo test -p pmetal-models --test integration -- deepseek_dynamic_real_weights --ignored --nocapture
 //! ```
 //!
 //! `PMETAL_DEEPSEEK_DEPTHS` (comma-separated layer counts) picks the depths;

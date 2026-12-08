@@ -20,7 +20,7 @@
 //!
 //! ```bash
 //! PMETAL_GRANITE_HEADERS=<dir of checkpoint headers> \
-//!     cargo test -p pmetal-models --test granite_checkpoint_layout -- --ignored --nocapture
+//!     cargo test -p pmetal-models --test integration -- granite_checkpoint_layout --ignored --nocapture
 //! ```
 //!
 //! MLX-quantized conversions are covered too: a packed weight's unpacked

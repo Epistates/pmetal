@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! PMETAL_QWEN3_5_DIR=<Qwen3.5-0.8B snapshot> \
-//!     cargo test -p pmetal --test infer_video_real_weights -- --nocapture
+//!     cargo test -p pmetal --test integration -- infer_video_real_weights --ignored --nocapture
 //! ```
 
 use std::path::{Path, PathBuf};

@@ -1,7 +1,7 @@
 //! Sampling on the ANE is the GPU path's sampling, penalties included.
 //!
 //!     PMETAL_TEST_QWEN3_0_6B=<dir> [PMETAL_TEST_QWEN3_4B=<dir>] \
-//!     cargo test -p pmetal-models --features ane --release --test ane_penalties -- --ignored --nocapture
+//!     cargo test -p pmetal-models --features ane --release --test integration -- ane_penalties --ignored --nocapture
 //!
 //! The ANE engine sampled greedily or top-k on its own and dropped the
 //! repetition, frequency and presence penalties (and top-p and min-p). It now

@@ -216,7 +216,7 @@ fn text_only_forward_skips_cross_attention() {
 ///
 /// ```text
 /// PMETAL_MLLAMA_CHECKPOINT=/path/to/Llama-3.2-11B-Vision-Instruct \
-///     cargo test -p pmetal-models --test mllama_parity -- --ignored --nocapture
+///     cargo test -p pmetal-models --test integration -- mllama_parity --ignored --nocapture
 /// ```
 #[test]
 #[ignore = "needs a ~20 GB Llama 3.2 Vision checkpoint; set PMETAL_MLLAMA_CHECKPOINT"]

@@ -258,7 +258,7 @@ fn every_adapter_gets_its_gradient() {
 }
 
 /// One architecture at a time, for narrowing down a failure:
-/// `PMETAL_GRAD_ARCH=llama4 cargo test --test adapter_gradients one_architecture -- --ignored`.
+/// `PMETAL_GRAD_ARCH=llama4 cargo test -p pmetal-lora --test integration -- adapter_gradients::one_architecture --ignored`.
 #[test]
 #[ignore = "diagnostic; set PMETAL_GRAD_ARCH"]
 fn one_architecture() {

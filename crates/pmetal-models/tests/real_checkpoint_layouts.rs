@@ -16,7 +16,7 @@
 //!
 //! ```bash
 //! PMETAL_REAL_CHECKPOINTS=<dir>[:<dir>...] \
-//!     cargo test -p pmetal-models --test real_checkpoint_layouts -- --ignored --nocapture
+//!     cargo test -p pmetal-models --test integration -- real_checkpoint_layouts --ignored --nocapture
 //! ```
 //!
 //! Checkpoints whose architecture pmetal declines (an encoder family, an

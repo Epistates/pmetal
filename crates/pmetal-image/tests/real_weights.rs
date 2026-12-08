@@ -1,12 +1,24 @@
 //! Real-weights verification against local Kandinsky ImageSR 2.0 snapshots.
+//!
+//! Run with:
+//! ```text
+//! PMETAL_KANDINSKY_BAKED_DIR=<baked-snapshot> \
+//! PMETAL_KANDINSKY_DIFFUSERS_DIR=<diffusers-snapshot> \
+//!     cargo test --release -p pmetal-image --test integration -- real_weights --ignored --nocapture
+//! ```
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use image::{GenericImageView, ImageReader, RgbImage};
 use pmetal_image::{KandinskyImageSrPipeline, QuantizationMode, UpscaleOptions};
 
-const BAKED_SNAPSHOT: &str = "/Volumes/Elements/huggingface/hub/models--kandinskylab--Kandinsky-ImageSR-2.0/snapshots/2b5a3acd2f42c87d9a5125c51cc15a47e21bffe2";
-const DIFFUSERS_SNAPSHOT: &str = "/Volumes/Elements/huggingface/hub/models--kandinskylab--Kandinsky-ImageSR-2.0-Diffusers/snapshots/dc12e9842f9756290d802ba5a72d3d170b07b519";
+fn snapshot_dir(env_var: &str) -> PathBuf {
+    std::env::var_os(env_var)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            panic!("{env_var} must be set to a local Kandinsky ImageSR 2.0 snapshot")
+        })
+}
 
 fn psnr_db(a: &RgbImage, b: &RgbImage) -> f64 {
     assert_eq!(a.dimensions(), b.dimensions());
@@ -28,8 +40,8 @@ fn psnr_db(a: &RgbImage, b: &RgbImage) -> f64 {
     }
 }
 
-fn load_test_crop(snapshot: &Path) -> image::DynamicImage {
-    let poster = Path::new(BAKED_SNAPSHOT).join("assets/promo_poster.png");
+fn load_test_crop(baked_snapshot: &Path, snapshot: &Path) -> image::DynamicImage {
+    let poster = baked_snapshot.join("assets/promo_poster.png");
     let source = if poster.is_file() {
         poster
     } else {
@@ -45,13 +57,13 @@ fn load_test_crop(snapshot: &Path) -> image::DynamicImage {
     img.crop_imm((w - cw) / 2, (h - ch) / 2, cw, ch)
 }
 
-fn verify_snapshot(snapshot: &Path, quant: QuantizationMode, label: &str) {
+fn verify_snapshot(baked_snapshot: &Path, snapshot: &Path, quant: QuantizationMode, label: &str) {
     assert!(
         snapshot.is_dir(),
         "snapshot not present at {}",
         snapshot.display()
     );
-    let crop = load_test_crop(snapshot);
+    let crop = load_test_crop(baked_snapshot, snapshot);
     let input_rgb = crop.to_rgb8();
 
     let pipe = KandinskyImageSrPipeline::from_dir(snapshot, quant)
@@ -88,17 +100,11 @@ fn verify_snapshot(snapshot: &Path, quant: QuantizationMode, label: &str) {
 }
 
 #[test]
-#[ignore = "requires local Kandinsky ImageSR 2.0 snapshots and Apple Silicon GPU"]
+#[ignore = "requires PMETAL_KANDINSKY_BAKED_DIR and PMETAL_KANDINSKY_DIFFUSERS_DIR"]
 fn real_weights_baked_and_diffusers_x1_parity() {
-    verify_snapshot(
-        Path::new(BAKED_SNAPSHOT),
-        QuantizationMode::None,
-        "baked-bf16",
-    );
-    verify_snapshot(Path::new(BAKED_SNAPSHOT), QuantizationMode::Q8, "baked-q8");
-    verify_snapshot(
-        Path::new(DIFFUSERS_SNAPSHOT),
-        QuantizationMode::None,
-        "diffusers-bf16",
-    );
+    let baked = snapshot_dir("PMETAL_KANDINSKY_BAKED_DIR");
+    let diffusers = snapshot_dir("PMETAL_KANDINSKY_DIFFUSERS_DIR");
+    verify_snapshot(&baked, &baked, QuantizationMode::None, "baked-bf16");
+    verify_snapshot(&baked, &baked, QuantizationMode::Q8, "baked-q8");
+    verify_snapshot(&baked, &diffusers, QuantizationMode::None, "diffusers-bf16");
 }

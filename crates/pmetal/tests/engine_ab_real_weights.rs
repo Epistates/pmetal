@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! PMETAL_ENGINE_AB_MODEL_DIR=<checkpoint directory> \
-//!     cargo test --release -p pmetal --test engine_ab_real_weights -- --nocapture
+//!     cargo test --release -p pmetal --test integration -- engine_ab_real_weights --ignored --nocapture
 //! ```
 //!
 //! Two processes run back to back see two machines: a GPU that has been

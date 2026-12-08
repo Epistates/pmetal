@@ -1,7 +1,7 @@
 //! ANE generation through `generate_cached_ane_streaming`, on Qwen3-0.6B.
 //!
 //!     PMETAL_TEST_QWEN3_0_6B=<dir> \
-//!     cargo test -p pmetal-models --features ane --release --test ane_generation -- --ignored --nocapture
+//!     cargo test -p pmetal-models --features ane --release --test integration -- ane_generation --ignored --nocapture
 
 #![cfg(all(target_os = "macos", feature = "ane"))]
 

@@ -9,7 +9,7 @@
 //!
 //! ```text
 //! PMETAL_QWEN3_5_VL_DIR=<snapshot> PMETAL_QWEN3_5_VL_REFERENCE=<reference dir> \
-//!     cargo test -p pmetal-models --test qwen3_5_vision_real_weights -- --nocapture
+//!     cargo test -p pmetal-models --test integration -- qwen3_5_vision_real_weights --ignored --nocapture
 //! ```
 //!
 //! The reference ran in f32 on CPU, pmetal runs the checkpoint's bf16, so the

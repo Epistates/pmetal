@@ -8,7 +8,7 @@
 //! alone in a child process, for its peak memory and time.
 //!
 //! `PMETAL_CCE_CHECKPOINT=/path/to/Qwen3-0.6B cargo test -p pmetal-models
-//! --test cce_precision -- --ignored --nocapture`, several paths separated by
+//! --test integration -- cce_precision --ignored --nocapture`, several paths separated by
 //! `:` to sweep. `PMETAL_CCE_TOKENS` sets the batch's length (the text is
 //! repeated to fill it), `PMETAL_CCE_TEXT` names a file to read the text
 //! from instead of the built-in one, and `PMETAL_CCE_PROFILE_VARIANTS`

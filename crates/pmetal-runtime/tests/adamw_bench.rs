@@ -1,6 +1,6 @@
 //! AdamW step time: the fused Metal kernel against the op-based reference.
 //!
-//! `cargo test --release -p pmetal-runtime --test adamw_bench -- --ignored --nocapture`
+//! `cargo test --release -p pmetal-runtime --test integration -- adamw_bench --ignored --nocapture`
 //!
 //! Two parameter sets, each stepped with the gradients already computed and
 //! every output evaluated before the clock stops:
@@ -182,7 +182,7 @@ fn adamw_step_time() {
 /// The optimizer step with its parameters and state waited for one array at a
 /// time and in one call, alternated in this process so machine load cancels.
 ///
-/// `cargo test --release -p pmetal-runtime --test adamw_bench eval_set_step_time -- --ignored --nocapture`
+/// `cargo test --release -p pmetal-runtime --test integration -- adamw_bench::eval_set_step_time --ignored --nocapture`
 #[test]
 #[ignore = "benchmark"]
 fn eval_set_step_time() {

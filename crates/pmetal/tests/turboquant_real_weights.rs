@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! PMETAL_TQ_MODEL_DIR=<checkpoint directory> \
-//!     cargo test --release -p pmetal --test turboquant_real_weights -- --nocapture
+//!     cargo test --release -p pmetal --test integration -- turboquant_real_weights --ignored --nocapture
 //! ```
 //!
 //! The text is the changelog's first 1,600 tokens. The first 256 go through

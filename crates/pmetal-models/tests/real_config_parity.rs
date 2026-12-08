@@ -40,7 +40,7 @@
 //! ```bash
 //! hf download <org>/<name> --include '*.json' --local-dir <dir>/<org>__<name>
 //! PMETAL_REAL_CONFIGS=<dir> \
-//!     cargo test -p pmetal-models --test real_config_parity -- --ignored --nocapture
+//!     cargo test -p pmetal-models --test integration -- real_config_parity --ignored --nocapture
 //! ```
 //!
 //! The download is JSON only, never weights, so the sweep covers a 30 GB

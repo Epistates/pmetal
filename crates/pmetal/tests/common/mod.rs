@@ -3,6 +3,16 @@
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// Ask the OS for an unused loopback TCP port so tests do not collide on
+/// hardcoded port numbers.
+pub fn pick_free_port() -> u16 {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .expect("bind ephemeral loopback port")
+        .local_addr()
+        .expect("read ephemeral port")
+        .port()
+}
+
 /// POST `body` to `path` on the server at `port`; the status and the body
 /// (de-chunked).
 pub async fn post(port: u16, path: &str, body: &Value) -> (u16, String) {

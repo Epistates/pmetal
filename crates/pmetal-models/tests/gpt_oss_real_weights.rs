@@ -20,7 +20,7 @@
 //! ```bash
 //! PMETAL_GPT_OSS_DIR=<snapshot dir> PMETAL_GPT_OSS_REFERENCE=<reference.safetensors> \
 //! PMETAL_GPT_OSS_REFERENCE_FP32=<reference_fp32.safetensors> \
-//!     cargo test -p pmetal-models --test gpt_oss_real_weights -- --ignored --nocapture
+//!     cargo test -p pmetal-models --test integration -- gpt_oss_real_weights --ignored --nocapture
 //! ```
 
 use std::path::PathBuf;

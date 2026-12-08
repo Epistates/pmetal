@@ -17,7 +17,7 @@
 //!
 //! ```bash
 //! PMETAL_DEEPSEEK_V2_LITE_DIR=<snapshot dir> PMETAL_DEEPSEEK_V2_LITE_REFERENCE=<reference.safetensors> \
-//!     cargo test -p pmetal-models --test deepseek_native_real_weights -- --ignored --nocapture
+//!     cargo test -p pmetal-models --test integration -- deepseek_native_real_weights --ignored --nocapture
 //! ```
 
 use std::path::PathBuf;
@@ -62,7 +62,7 @@ fn worst(cosines: &[f32]) -> f32 {
 ///
 /// ```bash
 /// PMETAL_DEEPSEEK_MLX_DIR=<snapshot dir> PMETAL_DEEPSEEK_MLX_REFERENCE=<reference.safetensors> \
-///     cargo test -p pmetal-models --test deepseek_native_real_weights -- --ignored --nocapture
+///     cargo test -p pmetal-models --test integration -- deepseek_native_real_weights --ignored --nocapture
 /// ```
 #[test]
 #[ignore = "needs the 9 GB MLX 4-bit DeepSeek-V2-Lite-Chat checkpoint and its MLX reference"]

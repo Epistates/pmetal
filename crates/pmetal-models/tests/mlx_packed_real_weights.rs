@@ -13,7 +13,7 @@
 //!
 //! ```bash
 //! PMETAL_PACKED_MODEL=/path/to/mlx-4bit-checkpoint \
-//!     cargo test -p pmetal-models --test mlx_packed_real_weights -- --ignored --nocapture
+//!     cargo test -p pmetal-models --test integration -- mlx_packed_real_weights --ignored --nocapture
 //! ```
 
 use pmetal_data::Tokenizer;

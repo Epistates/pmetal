@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! PMETAL_QWEN3_5_DIR=<snapshot> cargo test --release -p pmetal --features serve \
-//!     --test serve_reasoning_real_weights -- --nocapture
+//!     --test integration -- serve_reasoning_real_weights --ignored --nocapture
 //! ```
 //!
 //! With thinking on, Qwen3.5's chat template opens the `<think>` block in the
@@ -23,7 +23,7 @@ use crate::common;
 
 use std::path::PathBuf;
 
-use common::{post, sse_data, wait_for};
+use common::{pick_free_port, post, sse_data, wait_for};
 use pmetal_data::stream_format::SplitOutput;
 use pmetal_models::DynamicModel;
 use pmetal_serve::engine::SamplingParams;
@@ -32,7 +32,6 @@ use serde_json::{Value, json};
 
 const QUESTION: &str = "What is 17 + 25? Answer with the number.";
 const MAX_TOKENS: usize = 1500;
-const PORT: u16 = 18732;
 
 fn model_dir() -> Option<PathBuf> {
     std::env::var_os("PMETAL_QWEN3_5_DIR").map(PathBuf::from)
@@ -112,14 +111,15 @@ fn serve_returns_reasoning_apart_from_the_answer() {
         assert!(answer.contains("42"), "{answer:?}");
         assert!(!reasoning.contains("think>") && !answer.contains("think>"));
 
+        let port = pick_free_port();
         tokio::spawn(pmetal_serve::server::run_server(
             engine,
             ServeConfig {
-                port: PORT,
+                port,
                 ..Default::default()
             },
         ));
-        wait_for(PORT).await;
+        wait_for(port).await;
 
         let chat = |stream: bool, enable_thinking: bool| {
             json!({
@@ -129,14 +129,14 @@ fn serve_returns_reasoning_apart_from_the_answer() {
             })
         };
 
-        let (status, body) = post(PORT, "/v1/chat/completions", &chat(false, true)).await;
+        let (status, body) = post(port, "/v1/chat/completions", &chat(false, true)).await;
         assert_eq!(status, 200, "{body}");
         let reply: Value = serde_json::from_str(&body).unwrap();
         let message = &reply["choices"][0]["message"];
         assert_eq!(message["reasoning_content"], json!(reasoning));
         assert_eq!(message["content"].as_str().unwrap().trim(), answer);
 
-        let (status, body) = post(PORT, "/v1/chat/completions", &chat(true, true)).await;
+        let (status, body) = post(port, "/v1/chat/completions", &chat(true, true)).await;
         assert_eq!(status, 200, "{body}");
         let chunks = sse_data(&body);
         assert_eq!(streamed(&chunks, "reasoning_content").trim(), reasoning);
@@ -152,7 +152,7 @@ fn serve_returns_reasoning_apart_from_the_answer() {
                 .all(|c| c["choices"][0]["delta"]["reasoning_content"].is_null())
         );
 
-        let (status, body) = post(PORT, "/v1/chat/completions", &chat(false, false)).await;
+        let (status, body) = post(port, "/v1/chat/completions", &chat(false, false)).await;
         assert_eq!(status, 200, "{body}");
         let reply: Value = serde_json::from_str(&body).unwrap();
         assert!(reply["choices"][0]["message"]["reasoning_content"].is_null());
@@ -170,7 +170,7 @@ fn serve_returns_reasoning_apart_from_the_answer() {
                 "messages": [{"role": "user", "content": QUESTION}]
             })
         };
-        let (status, body) = post(PORT, "/v1/messages", &messages(false)).await;
+        let (status, body) = post(port, "/v1/messages", &messages(false)).await;
         assert_eq!(status, 200, "{body}");
         let reply: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(reply["content"][0]["type"], "thinking");
@@ -178,7 +178,7 @@ fn serve_returns_reasoning_apart_from_the_answer() {
         assert_eq!(reply["content"][1]["type"], "text");
         assert_eq!(reply["content"][1]["text"].as_str().unwrap().trim(), answer);
 
-        let (status, body) = post(PORT, "/v1/messages", &messages(true)).await;
+        let (status, body) = post(port, "/v1/messages", &messages(true)).await;
         assert_eq!(status, 200, "{body}");
         let events = sse_data(&body);
         let deltas = |kind: &str, field: &str| -> String {

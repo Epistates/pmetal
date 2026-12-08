@@ -18,7 +18,7 @@
 //!
 //! ```bash
 //! PMETAL_NEMOTRON_HEADERS=<dir of checkpoint headers> \
-//!     cargo test -p pmetal-models --test nemotron_h_checkpoint_layout -- --ignored --nocapture
+//!     cargo test -p pmetal-models --test integration -- nemotron_h_checkpoint_layout --ignored --nocapture
 //! ```
 
 use std::collections::HashMap;

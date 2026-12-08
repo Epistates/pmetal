@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! PMETAL_QWEN3_5_VL_DIR=<snapshot> cargo test --release -p pmetal --features serve \
-//!     --test serve_vision_real_weights -- --nocapture
+//!     --test integration -- serve_vision_real_weights --ignored --nocapture
 //! ```
 //!
 //! The same image (then the same video) and question go to both: to
@@ -44,7 +44,6 @@ use serde_json::{Value, json};
 const QUESTION: &str = "Describe this image in one sentence.";
 const VIDEO_QUESTION: &str = "Which way does the ball move?";
 const MAX_TOKENS: usize = 96;
-const PORT: u16 = 18631;
 /// The video's frames and their rate.
 const FRAMES: u32 = 8;
 const FPS: f64 = 4.0;
@@ -326,21 +325,22 @@ fn serve_replies_to_media_as_infer_does() {
                 ..Default::default()
             })
             .unwrap();
+        let port = common::pick_free_port();
         tokio::spawn(pmetal_serve::server::run_server(
             engine,
             ServeConfig {
-                port: PORT,
+                port,
                 ..Default::default()
             },
         ));
-        common::wait_for(PORT).await;
+        common::wait_for(port).await;
         let chat = |stream: bool| {
             json!({
                 "model": "qwen3_5-vl", "max_tokens": MAX_TOKENS, "temperature": 0,
                 "stream": stream, "messages": [{"role": "user", "content": content}]
             })
         };
-        let (status, body) = common::post(PORT, "/v1/chat/completions", &chat(false)).await;
+        let (status, body) = common::post(port, "/v1/chat/completions", &chat(false)).await;
         assert_eq!(status, 200, "{body}");
         let reply: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(reply["choices"][0]["message"]["content"], json!(text));
@@ -348,7 +348,7 @@ fn serve_replies_to_media_as_infer_does() {
             reply["usage"]["prompt_tokens"],
             json!(infer_image.prompt.len())
         );
-        let (status, body) = common::post(PORT, "/v1/chat/completions", &chat(true)).await;
+        let (status, body) = common::post(port, "/v1/chat/completions", &chat(true)).await;
         assert_eq!(status, 200, "{body}");
         let streamed: String = sse_data(&body)
             .iter()
@@ -358,7 +358,7 @@ fn serve_replies_to_media_as_infer_does() {
 
         let payload = image_uri.split_once(',').unwrap().1;
         let (status, body) = common::post(
-            PORT,
+            port,
             "/v1/messages",
             &json!({
                 "model": "qwen3_5-vl", "max_tokens": MAX_TOKENS, "temperature": 0, "stream": true,

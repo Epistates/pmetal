@@ -1,7 +1,7 @@
 //! DFlash drafting (GPU) for a model on the ANE, on Qwen3-4B.
 //!
 //!     PMETAL_TEST_QWEN3_4B=<dir> PMETAL_TEST_QWEN3_4B_DFLASH=<dir> \
-//!     cargo test -p pmetal-models --features ane --release --test ane_dflash -- --ignored --nocapture
+//!     cargo test -p pmetal-models --features ane --release --test integration -- ane_dflash --ignored --nocapture
 //!
 //! The draft model is z-lab/Qwen3-4B-DFlash-b16.
 

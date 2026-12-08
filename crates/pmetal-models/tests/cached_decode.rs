@@ -197,7 +197,7 @@ fn ids(tokens: &[i32]) -> Array {
 ///
 /// ```bash
 /// PMETAL_CACHED_DECODE_MODEL=/path/to/checkpoint \
-///     cargo test -p pmetal-models --test cached_decode -- --ignored --nocapture
+///     cargo test -p pmetal-models --test integration -- cached_decode --ignored --nocapture
 /// ```
 #[test]
 #[ignore = "needs a real checkpoint; set PMETAL_CACHED_DECODE_MODEL"]

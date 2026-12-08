@@ -23,7 +23,7 @@
 //!
 //! ```bash
 //! PMETAL_QWEN4_EXP_HEADERS=<dir of checkpoint headers> \
-//!     cargo test -p pmetal-models --test qwen4_exp_checkpoint_layout -- --ignored --nocapture
+//!     cargo test -p pmetal-models --test integration -- qwen4_exp_checkpoint_layout --ignored --nocapture
 //! ```
 
 use std::collections::{BTreeMap, HashMap};

@@ -1,6 +1,6 @@
 //! A routed layer's prefill, with the `(token, expert)` pairs in router order
 //! and grouped by expert. Run on an otherwise idle machine:
-//! `cargo test -p pmetal-runtime --release --test moe_prefill_bench -- --ignored --nocapture`.
+//! `cargo test -p pmetal-runtime --release --test integration -- moe_prefill_bench --ignored --nocapture`.
 
 use std::time::Instant;
 
