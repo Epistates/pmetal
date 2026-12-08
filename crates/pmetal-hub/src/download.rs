@@ -589,7 +589,12 @@ pub async fn download_tokenizer_with(model_id: &str, options: &DownloadOptions) 
     }
     let paths: Vec<String> = wanted.iter().map(|f| f.path.clone()).collect();
     let (snapshot, in_progress) = repo
-        .download_snapshot(&commit, &paths, options.max_workers, None)
+        .download_snapshot(
+            &commit,
+            &paths,
+            options.max_workers,
+            progress_handle(&options.progress),
+        )
         .await?;
     check_downloaded(&snapshot, &wanted, options.verify)?;
     let ref_name = match revision {

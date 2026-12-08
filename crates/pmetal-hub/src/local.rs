@@ -222,6 +222,14 @@ fn describe(id: String, reference: String, dir: &Path, source: ModelSource) -> L
                 .then(|| folder.split_once("--").map(|(base, _)| base.to_string()))
                 .flatten()
         });
+    let cfg = read_config(dir);
+    let weights = weight_format(dir);
+    let quantized = dir.join("quantization_config.json").exists()
+        || weights == Some("gguf")
+        || cfg.as_ref().is_some_and(|c| {
+            c.get("quantization").is_some_and(|v| !v.is_null())
+                || c.get("quantization_config").is_some_and(|v| !v.is_null())
+        });
     LocalModel {
         folder,
         id,
@@ -232,14 +240,14 @@ fn describe(id: String, reference: String, dir: &Path, source: ModelSource) -> L
         source,
         is_adapter,
         base_model,
-        architecture: read_config(dir).and_then(|cfg| {
+        architecture: cfg.and_then(|cfg| {
             cfg["model_type"]
                 .as_str()
                 .or_else(|| cfg["architectures"].as_array()?.first()?.as_str())
                 .map(String::from)
         }),
-        weights: weight_format(dir),
-        quantized: dir.join("quantization_config.json").exists(),
+        weights,
+        quantized,
     }
 }
 

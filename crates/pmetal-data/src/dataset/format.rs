@@ -7,6 +7,8 @@
 //! - **completion**: a prompt and what answers it, the answer trained;
 //! - **chat**: a conversation, the assistant's turns trained.
 
+use std::path::PathBuf;
+
 use crate::chat_templates::{ContentPart, Message, ToolCall, ToolDefinition};
 use crate::rows::Row;
 use pmetal_core::{PMetalError, Result};
@@ -123,6 +125,9 @@ pub(crate) struct Conversation {
     /// (a prompt's few-shot turn, a `weight` of 0); `None` leaves it to the
     /// role.
     pub trained: Vec<Option<bool>>,
+    /// Image paths referenced by multimodal content parts or top-level
+    /// `images`/`image` columns, in message order.
+    pub images: Vec<PathBuf>,
 }
 
 /// A row, read.
@@ -399,6 +404,7 @@ fn question_and_answer(question: String, answer: String) -> Example {
         messages: vec![Message::user(question), Message::assistant(answer)],
         tools: Vec::new(),
         trained: vec![None, None],
+        images: Vec::new(),
     })
 }
 
@@ -433,12 +439,16 @@ fn parse_prompt_completion(row: &Row) -> Result<Example> {
         };
         for m in messages {
             conversation.trained.push(trained.or(m.trained));
+            conversation.images.extend(m.images);
             conversation.messages.push(m.message);
         }
         Ok(())
     };
     add(prompt, "user", Some(false))?;
     add(completion, "assistant", None)?;
+    if conversation.images.is_empty() {
+        conversation.images = parse_row_images(row);
+    }
     conversation.tools = parse_tools(row)?;
     Ok(Example::Chat(conversation))
 }
@@ -551,6 +561,7 @@ fn extract_text(value: &Value) -> String {
 struct ParsedMessage {
     message: Message,
     trained: Option<bool>,
+    images: Vec<PathBuf>,
 }
 
 impl ParsedMessage {
@@ -558,6 +569,7 @@ impl ParsedMessage {
         Self {
             message: Message::new(canonical_role(role), content),
             trained: None,
+            images: Vec::new(),
         }
     }
 }
@@ -576,17 +588,27 @@ fn canonical_role(role: &str) -> String {
 }
 
 /// A message's content: text, a list of parts, nothing (a tool call carries
-/// none), or JSON (a tool result).
-fn parse_content(value: Option<&Value>) -> (String, Option<Vec<ContentPart>>) {
+/// none), or JSON (a tool result), along with any image paths referenced by
+/// multimodal content items.
+fn parse_content(value: Option<&Value>) -> (String, Option<Vec<ContentPart>>, Vec<PathBuf>) {
     match value {
-        None | Some(Value::Null) => (String::new(), None),
-        Some(Value::String(s)) => (s.clone(), None),
+        None | Some(Value::Null) => (String::new(), None, Vec::new()),
+        Some(Value::String(s)) => (s.clone(), None, Vec::new()),
         Some(Value::Array(items)) => {
-            let parts: Vec<ContentPart> = items.iter().filter_map(content_part).collect();
+            let mut parts = Vec::with_capacity(items.len());
+            let mut images = Vec::new();
+            for item in items {
+                if let Some((part, img)) = content_part_with_media(item) {
+                    if let Some(path) = img {
+                        images.push(path);
+                    }
+                    parts.push(part);
+                }
+            }
             let media = parts.iter().any(|p| !matches!(p, ContentPart::Text(_)));
             if media {
                 let message = Message::with_parts("user", parts);
-                (message.content, message.parts)
+                (message.content, message.parts, images)
             } else {
                 let text = parts
                     .into_iter()
@@ -595,26 +617,74 @@ fn parse_content(value: Option<&Value>) -> (String, Option<Vec<ContentPart>>) {
                         _ => None,
                     })
                     .collect::<String>();
-                (text, None)
+                (text, None, images)
             }
         }
-        Some(other) => (other.to_string(), None),
+        Some(other) => (other.to_string(), None, Vec::new()),
     }
 }
 
-/// One item of a content list; `None` for an item that is not text or media.
-fn content_part(item: &Value) -> Option<ContentPart> {
+/// Extract a local path or URL string from a multimodal image content item
+/// (`{"type": "image", "image": "..."}`, `{"type": "image_url", "image_url": {"url": "..."}}`,
+/// `{"type": "input_image", "image_url": "..."}`, or `"path"`).
+fn extract_image_path(item: &Value) -> Option<PathBuf> {
+    let raw = item
+        .get("image")
+        .and_then(Value::as_str)
+        .or_else(|| item.get("path").and_then(Value::as_str))
+        .or_else(|| {
+            item.get("image_url")
+                .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
+        })
+        .or_else(|| item.get("url").and_then(Value::as_str))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+    Some(PathBuf::from(path))
+}
+
+/// Extract image paths from top-level `images` (list of strings/objects) or
+/// `image` (single string) columns when a dataset stores paths out-of-band.
+fn parse_row_images(row: &Row) -> Vec<PathBuf> {
+    if let Some(Value::Array(items)) = field(row, "images") {
+        return items
+            .iter()
+            .filter_map(|v| {
+                v.as_str()
+                    .map(|s| PathBuf::from(s.strip_prefix("file://").unwrap_or(s)))
+                    .or_else(|| extract_image_path(v))
+            })
+            .collect();
+    }
+    if let Some(Value::String(s)) = field(row, "image") {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return vec![PathBuf::from(
+                trimmed.strip_prefix("file://").unwrap_or(trimmed),
+            )];
+        }
+    }
+    Vec::new()
+}
+
+/// One item of a content list and its optional image path; `None` for an item
+/// that is not text or media.
+fn content_part_with_media(item: &Value) -> Option<(ContentPart, Option<PathBuf>)> {
     if let Some(text) = item.as_str() {
-        return Some(ContentPart::Text(text.to_string()));
+        return Some((ContentPart::Text(text.to_string()), None));
     }
     let kind = item.get("type").and_then(Value::as_str);
     match kind {
-        Some("image" | "image_url" | "input_image") => Some(ContentPart::Image),
-        Some("video" | "video_url" | "input_video") => Some(ContentPart::Video),
+        Some("image" | "image_url" | "input_image") => {
+            Some((ContentPart::Image, extract_image_path(item)))
+        }
+        Some("video" | "video_url" | "input_video") => Some((ContentPart::Video, None)),
         _ => item
             .get("text")
             .and_then(Value::as_str)
-            .map(|t| ContentPart::Text(t.to_string())),
+            .map(|t| (ContentPart::Text(t.to_string()), None)),
     }
 }
 
@@ -689,7 +759,8 @@ fn parse_messages(items: &[Value]) -> Result<Vec<ParsedMessage>> {
                 .or_else(|| obj.get("from"))
                 .and_then(Value::as_str)
                 .ok_or_else(|| invalid(format!("message {} has no role", i + 1)))?;
-            let (content, parts) = parse_content(obj.get("content").or_else(|| obj.get("value")));
+            let (content, parts, images) =
+                parse_content(obj.get("content").or_else(|| obj.get("value")));
             let mut message = Message::new(canonical_role(role), content);
             message.parts = parts;
             if let Some(calls) = obj.get("tool_calls").filter(|v| !v.is_null()) {
@@ -713,7 +784,11 @@ fn parse_messages(items: &[Value]) -> Result<Vec<ParsedMessage>> {
             let trained = (message.role == "assistant"
                 && obj.get("weight").and_then(Value::as_f64) == Some(0.0))
             .then_some(false);
-            Ok(ParsedMessage { message, trained })
+            Ok(ParsedMessage {
+                message,
+                trained,
+                images,
+            })
         })
         .collect()
 }
@@ -744,7 +819,11 @@ fn parse_chat(row: &Row, key: &str) -> Result<Example> {
     }
     for m in parse_messages(items)? {
         conversation.trained.push(m.trained);
+        conversation.images.extend(m.images);
         conversation.messages.push(m.message);
+    }
+    if conversation.images.is_empty() {
+        conversation.images = parse_row_images(row);
     }
     conversation.tools = parse_tools(row)?;
     Ok(Example::Chat(conversation))

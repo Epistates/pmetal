@@ -9,6 +9,7 @@
 
 use std::borrow::Cow;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Once;
 
 use pmetal_core::Result;
@@ -47,6 +48,8 @@ pub struct TextSample {
     /// end-of-turn) are then already in the text, so the tokenizer adds none
     /// of its own and no end-of-sequence token is appended.
     pub templated: bool,
+    /// Optional image paths referenced by a multimodal row.
+    pub images: Option<Vec<PathBuf>>,
 }
 
 impl TextSample {
@@ -57,6 +60,7 @@ impl TextSample {
             prompt: None,
             trained: None,
             templated: false,
+            images: None,
         }
     }
 
@@ -69,6 +73,7 @@ impl TextSample {
             prompt: Some(prompt),
             trained: None,
             templated: false,
+            images: None,
         }
     }
 
@@ -83,7 +88,14 @@ impl TextSample {
             prompt,
             trained: Some(trained),
             templated,
+            images: None,
         }
+    }
+
+    /// Attach multimodal image paths to this sample.
+    pub fn with_images(mut self, images: Vec<PathBuf>) -> Self {
+        self.images = (!images.is_empty()).then_some(images);
+        self
     }
 
     /// How many tokens this sample has in training: the length
@@ -160,10 +172,16 @@ fn render_chat(
     loss: AssistantLoss,
 ) -> Vec<TextSample> {
     let trained = trained_messages(conversation, loss);
-    match template {
+    let mut samples = match template {
         Some(template) => render_templated(conversation, template, &trained),
         None => vec![render_plain(&conversation.messages, &trained)],
+    };
+    if !conversation.images.is_empty() {
+        for sample in &mut samples {
+            sample.images = Some(conversation.images.clone());
+        }
     }
+    samples
 }
 
 /// Render through the chat template.
@@ -274,6 +292,8 @@ pub(crate) struct Tokenized {
     pub labels: Vec<i64>,
     /// Length before truncation.
     pub original_len: usize,
+    /// Optional image paths preserved from multimodal rows.
+    pub images: Option<Vec<PathBuf>>,
 }
 
 impl Tokenized {
@@ -337,6 +357,7 @@ pub(crate) fn tokenize(
         input_ids: ids,
         labels,
         original_len,
+        images: sample.images.clone(),
     })
 }
 
@@ -356,6 +377,7 @@ mod tests {
             prompt: Some("zzz".into()),
             trained: None,
             templated: false,
+            images: None,
         };
         assert_eq!(odd.spans(), None);
     }

@@ -30,13 +30,18 @@ pub fn bytes_per_param(quantization: &str) -> f64 {
         "fp32" | "f32" | "float32" => 4.0,
         "fp16" | "f16" | "bf16" | "bfloat16" | "float16" | "" => 2.0,
         "fp8" | "f8" | "e4m3" | "e5m2" => 1.05,
-        "q8_0" | "q8_k" | "q8k" | "int8" | "8bit" | "mlx-8bit" | "w8a16" => 1.05,
-        "q6_k" | "q6k" => 0.80,
-        "q5_k_m" | "q5_k_s" | "q5km" | "q5_0" | "q5_1" => 0.68,
-        "q4_k_m" | "q4_k_s" | "q4km" | "q4_0" | "q4_1" | "4bit" | "mlx-4bit" | "nf4" | "fp4"
-        | "awq" | "gptq" | "w4a16" => 0.58,
-        "q3_k_m" | "q3_k_s" | "q3_k_l" | "q3k" => 0.48,
-        "q2_k" | "q2_k_s" | "q2k" | "2bit" => 0.37,
+        "q8_0" | "q8_1" | "q8_k" | "q8k" | "int8" | "8bit" | "mlx-8bit" | "w8a16" => 1.05,
+        "q6_k" | "q6k" | "6bit" | "mlx-6bit" => 0.80,
+        "q5_k_l" | "q5_k_m" | "q5_k_s" | "q5_k" | "q5km" | "q5_0" | "q5_1" | "5bit"
+        | "mlx-5bit" => 0.68,
+        "q4_k_l" | "q4_k_m" | "q4_k_s" | "q4_k" | "q4km" | "q4_0" | "q4_1" | "iq4_nl"
+        | "iq4_xs" | "4bit" | "mlx-4bit" | "nf4" | "fp4" | "mxfp4" | "nvfp4" | "awq" | "gptq"
+        | "w4a16" => 0.58,
+        "q3_k_l" | "q3_k_m" | "q3_k_s" | "q3_k" | "q3k" | "iq3_s" | "iq3_xxs" | "3bit"
+        | "mlx-3bit" => 0.48,
+        "q2_k" | "q2_k_s" | "q2k" | "iq2_s" | "iq2_xs" | "iq2_xxs" | "tq2_0" | "2bit"
+        | "mlx-2bit" => 0.37,
+        "iq1_m" | "iq1_s" | "tq1_0" | "1bit" => 0.24,
         _ => 2.0, // default to fp16
     }
 }
@@ -51,7 +56,10 @@ pub fn bytes_per_param(quantization: &str) -> f64 {
 /// |------|-----------:|----------------------------------|
 /// | `None` | 2.0      | fp16 / bf16 default              |
 /// | 8    | 1.1        | q8: ~50 % reduction + overhead   |
+/// | 6    | 0.82       | q6: ~60 % reduction + overhead   |
+/// | 5    | 0.70       | q5: ~65 % reduction + overhead   |
 /// | 4    | 0.6        | q4: ~75 % reduction + overhead   |
+/// | 3    | 0.45       | q3: ~78 % reduction + overhead   |
 /// | 2    | 0.35       | q2: ~87 % reduction + overhead   |
 ///
 /// Any other value falls back to fp16 — unrecognised bit widths are
@@ -60,7 +68,10 @@ pub fn bytes_per_param(quantization: &str) -> f64 {
 pub fn kv_bytes_per_element(bits: Option<u8>) -> f64 {
     match bits {
         Some(8) => 1.1,
+        Some(6) => 0.82,
+        Some(5) => 0.70,
         Some(4) => 0.6,
+        Some(3) => 0.45,
         Some(2) => 0.35,
         _ => 2.0,
     }
@@ -88,17 +99,40 @@ pub fn kv_bytes_per_element(bits: Option<u8>) -> f64 {
 /// ```
 pub fn detect_quantization_from_id(model_id: &str) -> String {
     let lower = model_id.to_lowercase();
-    if lower.contains("q2_k") {
+    if lower.contains("iq1_m") {
+        "IQ1_M".to_string()
+    } else if lower.contains("iq1_s") {
+        "IQ1_S".to_string()
+    } else if lower.contains("tq1_0") {
+        "TQ1_0".to_string()
+    } else if lower.contains("iq2_xxs") {
+        "IQ2_XXS".to_string()
+    } else if lower.contains("iq2_xs") {
+        "IQ2_XS".to_string()
+    } else if lower.contains("iq2_s") {
+        "IQ2_S".to_string()
+    } else if lower.contains("tq2_0") {
+        "TQ2_0".to_string()
+    } else if lower.contains("q2_k") {
         "Q2_K".to_string()
+    } else if lower.contains("iq3_xxs") {
+        "IQ3_XXS".to_string()
+    } else if lower.contains("iq3_s") {
+        "IQ3_S".to_string()
     } else if lower.contains("q3_k") {
         "Q3_K_M".to_string()
-    } else if lower.contains("q4_k") || lower.contains("q4_0") {
+    } else if lower.contains("iq4_xs") {
+        "IQ4_XS".to_string()
+    } else if lower.contains("iq4_nl") {
+        "IQ4_NL".to_string()
+    } else if lower.contains("q4_k") || lower.contains("q4_0") || lower.contains("q4_1") {
         "Q4_K_M".to_string()
-    } else if lower.contains("q5_k") {
+    } else if lower.contains("q5_k") || lower.contains("q5_0") || lower.contains("q5_1") {
         "Q5_K_M".to_string()
     } else if lower.contains("q6_k") {
         "Q6_K".to_string()
     } else if lower.contains("q8_0")
+        || lower.contains("q8_1")
         || lower.contains("q8_k")
         || lower.contains("int8")
         || lower.contains("8bit")
@@ -110,8 +144,20 @@ pub fn detect_quantization_from_id(model_id: &str) -> String {
         || lower.contains(".f8")
     {
         "fp8".to_string()
+    } else if lower.contains("mxfp4") {
+        "mxfp4".to_string()
+    } else if lower.contains("nvfp4") {
+        "nvfp4".to_string()
+    } else if lower.contains("fp4") {
+        "fp4".to_string()
     } else if lower.contains("4bit") || lower.contains("mlx-4bit") || lower.contains("w4a16") {
         "mlx-4bit".to_string()
+    } else if lower.contains("6bit") || lower.contains("mlx-6bit") {
+        "mlx-6bit".to_string()
+    } else if lower.contains("3bit") || lower.contains("mlx-3bit") {
+        "mlx-3bit".to_string()
+    } else if lower.contains("2bit") || lower.contains("mlx-2bit") {
+        "mlx-2bit".to_string()
     } else if lower.contains("gptq") {
         "gptq".to_string()
     } else if lower.contains("awq") {
@@ -168,10 +214,13 @@ mod tests {
     fn kv_bytes_per_element_covers_quant_modes() {
         assert_eq!(kv_bytes_per_element(None), 2.0);
         assert_eq!(kv_bytes_per_element(Some(8)), 1.1);
+        assert_eq!(kv_bytes_per_element(Some(6)), 0.82);
+        assert_eq!(kv_bytes_per_element(Some(5)), 0.70);
         assert_eq!(kv_bytes_per_element(Some(4)), 0.6);
+        assert_eq!(kv_bytes_per_element(Some(3)), 0.45);
         assert_eq!(kv_bytes_per_element(Some(2)), 0.35);
         // Unknown bit widths fall back to fp16 rather than extrapolating.
-        assert_eq!(kv_bytes_per_element(Some(3)), 2.0);
+        assert_eq!(kv_bytes_per_element(Some(7)), 2.0);
         assert_eq!(kv_bytes_per_element(Some(16)), 2.0);
     }
 
@@ -238,11 +287,17 @@ mod tests {
             "foo.Q2_K",
             "foo.Q3_K_M",
             "foo.Q4_K_M",
+            "foo.Q4_K_L",
             "foo.q5_k",
             "foo.Q6_K",
             "foo.Q8_0",
+            "foo.IQ4_XS",
+            "foo.TQ2_0",
             "foo-fp8",
+            "foo-fp4",
+            "foo-3bit",
             "foo-4bit",
+            "foo-6bit",
             "foo-gptq",
             "foo-awq",
             "foo.gguf",

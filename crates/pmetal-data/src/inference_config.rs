@@ -1012,13 +1012,13 @@ mod tests {
     }
 
     /// Needs a gpt-oss snapshot (its tokenizer and generation config are
-    /// enough): `PMETAL_GPT_OSS_DIR=<snapshot> cargo test -p pmetal-data`.
+    /// enough): `PMETAL_GPT_OSS_DIR=<snapshot> cargo test -p pmetal-data -- --ignored`.
     #[test]
+    #[ignore = "requires PMETAL_GPT_OSS_DIR"]
     fn harmony_stops_at_the_end_of_the_turn_not_of_a_message() {
-        let Some(dir) = std::env::var_os("PMETAL_GPT_OSS_DIR").map(std::path::PathBuf::from) else {
-            eprintln!("PMETAL_GPT_OSS_DIR is not set; skipping");
-            return;
-        };
+        let dir = std::env::var_os("PMETAL_GPT_OSS_DIR")
+            .map(std::path::PathBuf::from)
+            .expect("PMETAL_GPT_OSS_DIR must be set");
         let dir = dir.as_path();
         let tokenizer = Tokenizer::from_model_dir(dir).unwrap();
         let stops = collect_all_stop_tokens(dir, &tokenizer, Some(ChatTemplateType::GptOss));

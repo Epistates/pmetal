@@ -267,8 +267,10 @@ impl ConfigValidator for DistributedTrainingConfig {
         if self.gradient_port == 0 {
             p.add("distributed.gradient_port", "must be a real port, not 0");
         }
-        if self.compression == DistributedCompression::TopK
-            && !(self.topk_ratio.is_finite() && self.topk_ratio > 0.0 && self.topk_ratio <= 1.0)
+        if matches!(
+            self.compression,
+            DistributedCompression::TopK | DistributedCompression::Random
+        ) && !(self.topk_ratio.is_finite() && self.topk_ratio > 0.0 && self.topk_ratio <= 1.0)
         {
             p.add(
                 "distributed.topk_ratio",
@@ -451,11 +453,13 @@ mod tests {
 
     #[test]
     fn distributed_top_k_needs_a_ratio() {
-        let config = DistributedTrainingConfig {
-            compression: DistributedCompression::TopK,
-            topk_ratio: 0.0,
-            ..Default::default()
-        };
-        assert!(message(config.validate()).contains("topk_ratio"));
+        for compression in [DistributedCompression::TopK, DistributedCompression::Random] {
+            let config = DistributedTrainingConfig {
+                compression,
+                topk_ratio: 0.0,
+                ..Default::default()
+            };
+            assert!(message(config.validate()).contains("topk_ratio"));
+        }
     }
 }

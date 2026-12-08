@@ -60,6 +60,9 @@ fn read(dir: &Path, name: &str) -> Result<String> {
 fn pre_tokenizer_of(class: &str) -> Option<&'static str> {
     match class.strip_suffix("Fast").unwrap_or(class) {
         "Qwen2Tokenizer" => Some("qwen2"),
+        "GPT2Tokenizer" | "CLIPTokenizer" | "CodeGenTokenizer" | "BartTokenizer" => Some("gpt-2"),
+        "RobertaTokenizer" | "LongformerTokenizer" => Some("roberta-bpe"),
+        "LlamaTokenizer" | "PreTrainedTokenizer" => Some("llama3"),
         _ => None,
     }
 }

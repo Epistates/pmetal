@@ -301,7 +301,7 @@ impl TrainingDataset {
                     samples.push(Sample {
                         input_ids: tokenized.input_ids,
                         labels: Some(tokenized.labels),
-                        images: None,
+                        images: tokenized.images,
                     });
                 }
                 Ok(())

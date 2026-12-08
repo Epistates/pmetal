@@ -2,14 +2,16 @@
 //!
 //! This crate provides:
 //! - Dataset loading from JSONL, JSON, Parquet, Arrow and CSV, in chat,
-//!   instruction, prompt/completion and text layouts ([`rows`], [`dataset`])
+//!   instruction, prompt/completion and text layouts ([`rows`], [`dataset`]),
+//!   plus raw document ingestion ([`doc_ingest`])
 //! - DataLoader for creating training batches, sharded and resumable
 //!   ([`dataloader`])
-//! - Sequence packing for efficient training ([`packing`])
+//! - Sequence packing ([`packing`]) and calibration chunking ([`calibration`])
 //! - Tokenizer integration, including tokenizers rebuilt from GGUF metadata
 //!   ([`tokenizer`], [`gguf_tokenizer`])
 //! - Chat template system with response masking, backed by each model's own
-//!   Jinja template ([`chat_templates`], [`jinja_chat`])
+//!   Jinja template ([`chat_templates`], [`jinja_chat`]), plus stream formatting
+//!   and sampling presets ([`stream_format`], [`infer_stream`], [`inference_config`])
 //! - Streaming pretraining shards ([`streaming`])
 //! - Image and video preprocessing for vision-language models
 //!   ([`image_processing`], [`qwen_vl_processing`], [`pillow_resample`])

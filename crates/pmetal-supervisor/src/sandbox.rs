@@ -105,7 +105,7 @@ fn validate_sbpl_path(path: &Path) -> Result<String, SandboxError> {
             reason: "path is empty",
         });
     }
-    if raw.contains(['"', '\n', '\r', '\0', ')']) {
+    if raw.contains(['"', '\\', '\n', '\r', '\0', ')']) {
         return Err(SandboxError::InvalidPath {
             path: raw,
             reason: "contains characters forbidden in SBPL profiles",
@@ -116,8 +116,8 @@ fn validate_sbpl_path(path: &Path) -> Result<String, SandboxError> {
 
 /// Render an Apple Seatbelt (`.sb`) profile for `policy` and `scratch_dir`.
 ///
-/// Paths containing `"`, newlines, NUL bytes, or `)` are rejected to prevent
-/// SBPL injection.
+/// Paths containing `"`, `\`, newlines, NUL bytes, or `)` are rejected to
+/// prevent SBPL injection.
 pub fn build_sbpl_profile(
     policy: &SandboxPolicy,
     scratch_dir: &Path,
@@ -361,15 +361,39 @@ mod tests {
             .push(PathBuf::from("/tmp/evil\") (allow file-write*"));
         let err = build_sbpl_profile(&bad, dir.path()).unwrap_err();
         assert!(matches!(err, SandboxError::InvalidPath { .. }));
+
+        let mut bad_backslash = SandboxPolicy::default();
+        bad_backslash.read_paths.push(PathBuf::from("/tmp/evil\\"));
+        let err = build_sbpl_profile(&bad_backslash, dir.path()).unwrap_err();
+        assert!(matches!(err, SandboxError::InvalidPath { .. }));
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn seatbelt_executes_python_and_bash_and_blocks_outside_writes_and_secrets() {
-        // Test Python execution + env scrubbing (verify secret env var isn't leaked).
-        // Avoid writing real secrets; test a dummy sentinel env var removed by env_clear.
+        // Test Python execution + env scrubbing against a variable guaranteed
+        // to exist in the parent process (not in run_wrapped's minimal allowlist),
+        // so the assertion would fail if env_clear() were removed.
+        let allowlist = [
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "LANG",
+            "PYTHONNOUSERSITE",
+            "PYTHONDONTWRITEBYTECODE",
+        ];
+        let sentinel = std::env::var_os("CARGO_PKG_NAME")
+            .map(|_| "CARGO_PKG_NAME".to_owned())
+            .or_else(|| {
+                std::env::vars().map(|(k, _)| k).find(|k| {
+                    !allowlist.contains(&k.as_str())
+                        && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                })
+            })
+            .expect("parent process should have a non-allowlisted environment variable");
+        assert!(std::env::var_os(&sentinel).is_some());
         let py = run_python(
-            "import os\nprint(21 * 2, os.environ.get('PMETAL_SANDBOX_SECRET', 'clean'))",
+            &format!("import os\nprint(21 * 2, os.environ.get({sentinel:?}, 'clean'))"),
             &SandboxPolicy::default(),
         )
         .unwrap();

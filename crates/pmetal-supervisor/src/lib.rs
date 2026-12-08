@@ -20,6 +20,9 @@
 //!   happens to every job ([`Event`]). A subscriber that falls behind is told
 //!   so and catches up from the supervisor's state; a job never waits for a
 //!   reader.
+//! - **Seatbelt sandboxing.** On macOS, [`sandbox`] runs Python and Bash under
+//!   `/usr/bin/sandbox-exec` with filesystem write confinement and scrubbed
+//!   environments (`SandboxPolicy`, `run_python`, `run_bash`, `wrap_command_args`).
 //!
 //! ```no_run
 //! # async fn demo() -> Result<(), pmetal_supervisor::Error> {

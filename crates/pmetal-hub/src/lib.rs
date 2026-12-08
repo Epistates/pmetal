@@ -9,7 +9,9 @@
 //! - Checking that a local model directory is complete
 //! - Hub search with "will it fit on this Mac" estimates
 //! - Publishing a model directory to the Hub
-//! - Local cache management, in the standard Hub cache layout
+//! - Local cache and on-disk model discovery ([`local`])
+//! - Restricted memory-mapped PyTorch checkpoint conversion ([`torch`])
+//! - Private web search and SSRF-guarded page reader ([`web_search`])
 
 #![warn(missing_docs)]
 
