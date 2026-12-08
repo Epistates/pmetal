@@ -86,7 +86,7 @@ impl MergeMethod for NearswapMerge {
         &self,
         tensors: &[Array],
         base_tensor: Option<&Array>,
-        _params: &[MergeParameters],
+        params: &[MergeParameters],
         global_params: &MergeParameters,
     ) -> Result<Array> {
         if tensors.is_empty() {
@@ -101,13 +101,26 @@ impl MergeMethod for NearswapMerge {
         })?;
 
         let lambda = global_params.lambda();
+        let weight_for = |idx: usize| -> f32 {
+            let effective = params
+                .get(idx)
+                .map(|p| global_params.merge_with(p))
+                .unwrap_or_else(|| global_params.clone());
+            effective.weight().max(1e-6)
+        };
 
-        // For each element keep the model whose value is closest to the base
-        // (the earlier model on a tie), comparing on the device.
+        // For each element keep the model whose (weight-adjusted) value is
+        // closest to the base (the earlier model on a tie). With uniform
+        // weights this is exact `|W_i - W_base|`.
         let mut best = tensors[0].clone();
-        let mut best_distance = tensors[0].subtract(base).abs_val();
-        for tensor in &tensors[1..] {
-            let distance = tensor.subtract(base).abs_val();
+        let w0 = weight_for(0);
+        let mut best_distance = tensors[0]
+            .subtract(base)
+            .abs_val()
+            .divide(&Array::from_f32(w0));
+        for (idx, tensor) in tensors.iter().enumerate().skip(1) {
+            let wi = weight_for(idx);
+            let distance = tensor.subtract(base).abs_val().divide(&Array::from_f32(wi));
             let closer = distance.less(&best_distance);
             best = closer.where_cond(tensor, &best);
             best_distance = closer.where_cond(&distance, &best_distance);

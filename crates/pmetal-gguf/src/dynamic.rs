@@ -252,19 +252,55 @@ pub struct DynamicQuantizer {
     imatrix: Option<IMatrix>,
     /// Cached thresholds (computed lazily).
     thresholds: Option<ImportanceThresholds>,
+    /// Total transformer layers in the model, used so
+    /// `edge_layers_high_precision` protects both the first N and the last N
+    /// layers. Inferred automatically from imatrix keys when available, and
+    /// overridable via [`Self::with_total_layers`].
+    total_layers: Option<usize>,
 }
 
 impl DynamicQuantizer {
     /// Create a new dynamic quantizer.
     pub fn new(config: DynamicQuantizationConfig, imatrix: Option<IMatrix>) -> Self {
+        let total_layers = imatrix.as_ref().and_then(|im| {
+            im.data
+                .keys()
+                .filter_map(|k| Self::extract_layer_index(k))
+                .max()
+                .map(|max_idx| max_idx + 1)
+        });
         let mut quantizer = Self {
             config,
             imatrix,
             thresholds: None,
+            total_layers,
         };
         // Pre-compute thresholds if imatrix is available
         quantizer.thresholds = quantizer.compute_thresholds();
         quantizer
+    }
+
+    /// Set the total number of transformer layers in the model so that
+    /// `edge_layers_high_precision` protects both the first N and last N layers.
+    pub fn with_total_layers(mut self, total_layers: usize) -> Self {
+        self.total_layers = (total_layers > 0).then_some(total_layers);
+        self
+    }
+
+    /// Infer and set the total number of transformer layers from a collection of
+    /// model tensor names.
+    pub fn with_total_layers_from_names<'a>(
+        mut self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        if let Some(max_idx) = names
+            .into_iter()
+            .filter_map(Self::extract_layer_index)
+            .max()
+        {
+            self.total_layers = Some(max_idx + 1);
+        }
+        self
     }
 
     /// Check if a tensor name indicates a critical layer that should always be high precision.
@@ -337,11 +373,15 @@ impl DynamicQuantizer {
             return self.config.high_precision_type;
         }
 
-        // Check edge layers (first/last N)
-        if self.config.edge_layers_high_precision > 0 {
+        // Check edge layers (first N and last N)
+        let edge_n = self.config.edge_layers_high_precision;
+        if edge_n > 0 {
             if let Some(layer_idx) = Self::extract_layer_index(name) {
-                // We don't know total layers here, so just check first N
-                if layer_idx < self.config.edge_layers_high_precision {
+                let is_first_edge = layer_idx < edge_n;
+                let is_last_edge = self
+                    .total_layers
+                    .is_some_and(|total| layer_idx + edge_n >= total);
+                if is_first_edge || is_last_edge {
                     return self.config.high_precision_type;
                 }
             }
@@ -980,6 +1020,40 @@ mod tests {
         assert_eq!(
             quantizer.get_tensor_type("model.layers.5.self_attn.q_proj.weight", &[]),
             GgmlType::Q6K
+        );
+    }
+
+    #[test]
+    fn test_edge_layers_protect_first_and_last() {
+        let config = DynamicQuantizationConfig {
+            edge_layers_high_precision: 2,
+            high_precision_type: GgmlType::Q6K,
+            base_type: GgmlType::Q4K,
+            ..Default::default()
+        };
+        let quantizer = DynamicQuantizer::new(config, None).with_total_layers(10);
+
+        // First 2 layers (0, 1) and last 2 layers (8, 9) get high precision.
+        assert_eq!(
+            quantizer.get_tensor_type("model.layers.0.mlp.gate_proj.weight", &[]),
+            GgmlType::Q6K
+        );
+        assert_eq!(
+            quantizer.get_tensor_type("model.layers.1.mlp.gate_proj.weight", &[]),
+            GgmlType::Q6K
+        );
+        assert_eq!(
+            quantizer.get_tensor_type("model.layers.8.mlp.gate_proj.weight", &[]),
+            GgmlType::Q6K
+        );
+        assert_eq!(
+            quantizer.get_tensor_type("model.layers.9.mlp.gate_proj.weight", &[]),
+            GgmlType::Q6K
+        );
+        // Middle layers stay at base precision.
+        assert_eq!(
+            quantizer.get_tensor_type("model.layers.4.mlp.gate_proj.weight", &[]),
+            GgmlType::Q4K
         );
     }
 

@@ -54,6 +54,10 @@ pub struct LogitCache {
     metadata: CacheMetadata,
 }
 
+fn default_sampling_temperature() -> f32 {
+    1.0
+}
+
 /// Metadata for the logit cache.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -70,6 +74,9 @@ pub struct CacheMetadata {
     pub max_seq_len: usize,
     /// Model name/path used for generation.
     pub model: String,
+    /// Sampling temperature used when `compression == "sampled"`.
+    #[serde(default = "default_sampling_temperature")]
+    pub sampling_temperature: f32,
 }
 
 impl Default for CacheMetadata {
@@ -81,6 +88,7 @@ impl Default for CacheMetadata {
             vocab_size: 0,
             max_seq_len: 0,
             model: String::new(),
+            sampling_temperature: 1.0,
         }
     }
 }
@@ -158,7 +166,7 @@ impl LogitCache {
             cache_dir,
             compression,
             top_k: metadata.top_k,
-            sampling_temperature: 1.0,
+            sampling_temperature: metadata.sampling_temperature,
             metadata,
         })
     }
@@ -170,6 +178,7 @@ impl LogitCache {
     /// compressions.
     pub fn with_sampling_temperature(mut self, temperature: f32) -> Self {
         self.sampling_temperature = temperature;
+        self.metadata.sampling_temperature = temperature;
         self
     }
 

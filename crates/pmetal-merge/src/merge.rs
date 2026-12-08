@@ -453,10 +453,12 @@ pub fn create_merge_method(method: &MergeMethodConfig) -> Box<dyn MergeMethod> {
         MergeMethodConfig::RegMean {
             gram_paths,
             ridge,
+            alpha,
             fallback_to_mean,
         } => Box::new(
             crate::methods::RegMeanMerge::new(gram_paths.clone())
                 .with_ridge(*ridge)
+                .with_alpha(*alpha)
                 .with_fallback_to_mean(*fallback_to_mean),
         ),
     }
@@ -910,6 +912,46 @@ pub fn run_merge_sliced(config: &MergeConfig) -> Result<PathBuf> {
         );
 
         let first_names = src_loaders[0].tensor_names();
+        let slice_moe_present = contains_moe_experts(&first_names);
+        if slice_moe_present && !config.align_moe_experts && src_loaders.len() > 1 {
+            warn!(
+                slice = slice_idx,
+                method = method.name(),
+                "MoE routed experts detected in slice — {}",
+                moe_merge_caveat()
+            );
+        }
+        let slice_alignment = if slice_moe_present
+            && config.align_moe_experts
+            && src_loaders.len() > 1
+        {
+            let mut all_loaders: Vec<&dyn TensorLoader> = Vec::with_capacity(src_loaders.len() + 1);
+            if let Some(b) = base_loader {
+                all_loaders.push(b);
+            }
+            for l in &src_loaders {
+                all_loaders.push(l);
+            }
+            match crate::moe_align::align_experts(&all_loaders) {
+                Ok(a) => {
+                    info!(
+                        "slice[{slice_idx}]: MoE alignment computed across {} models",
+                        a.permutations.len()
+                    );
+                    Some(a)
+                }
+                Err(e) => {
+                    warn!(
+                        "slice[{slice_idx}]: MoE alignment failed: {e}; falling back to name-only merge"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let base_offset = usize::from(base_loader.is_some());
+
         let mut slice_tensor_count = 0usize;
         for delta in 0..n_layers {
             let out_layer = out_start + delta;
@@ -931,6 +973,7 @@ pub fn run_merge_sliced(config: &MergeConfig) -> Result<PathBuf> {
 
             for suffix in suffixes {
                 let out_name = format!("{prefix}.{out_layer}.{suffix}");
+                let canonical_src_name = format!("{prefix}.{first_layer}.{suffix}");
 
                 // The matching tensor of each source; a source may take a
                 // different layer of its model for the same output layer.
@@ -939,23 +982,32 @@ pub fn run_merge_sliced(config: &MergeConfig) -> Result<PathBuf> {
                     Vec::with_capacity(src_loaders.len());
                 let mut dtypes: Vec<(String, safetensors::Dtype)> = Vec::new();
                 for (src_idx, (loader, src)) in src_loaders.iter().zip(&slice.sources).enumerate() {
-                    let src_name = format!("{prefix}.{}.{suffix}", src.layer_range.0 + delta);
-                    if loader.has_tensor(&src_name) {
+                    let raw_src_name = format!("{prefix}.{}.{suffix}", src.layer_range.0 + delta);
+                    let model_idx = src_idx + base_offset;
+                    let lookup_name = match slice_alignment.as_ref() {
+                        Some(a) => a.remap_tensor_name(model_idx, &raw_src_name),
+                        None => raw_src_name.clone(),
+                    };
+                    if loader.has_tensor(&lookup_name) {
                         dtypes.push((
                             format!("sources[{src_idx}]"),
-                            loader.tensor_dtype(&src_name)?,
+                            loader.tensor_dtype(&lookup_name)?,
                         ));
-                        tensors.push(loader.load_tensor(&src_name)?);
+                        let mut tensor = loader.load_tensor(&lookup_name)?;
+                        if let Some(a) = slice_alignment.as_ref() {
+                            tensor = a.permute_router_tensor(model_idx, &raw_src_name, tensor);
+                        }
+                        tensors.push(tensor);
                         per_src_params.push(effective_params.merge_with(&src.parameters));
                     } else {
                         debug!(
-                            "slice[{slice_idx}] src[{src_idx}]: tensor {src_name} not found, skipping"
+                            "slice[{slice_idx}] src[{src_idx}]: tensor {lookup_name} not found, skipping"
                         );
                     }
                 }
 
-                let base_tensor = if method.requires_base_model() {
-                    let base_name = format!("{prefix}.{first_layer}.{suffix}");
+                let mut base_tensor = if method.requires_base_model() {
+                    let base_name = canonical_src_name.clone();
                     match base_loader {
                         Some(base) if base.has_tensor(&base_name) => {
                             if !config.allow_mixed_dtype {
@@ -976,12 +1028,22 @@ pub fn run_merge_sliced(config: &MergeConfig) -> Result<PathBuf> {
                     check_same_dtype(&out_name, &dtypes)?;
                 }
 
+                if is_vocab_tensor(&out_name) {
+                    align_vocab_rows(
+                        &out_name,
+                        &mut tensors,
+                        &mut base_tensor,
+                        config.vocab_mismatch,
+                    )?;
+                }
+
                 verify_shapes(&out_name, &tensors, base_tensor.as_ref())?;
 
-                // Route through `merge_named` so name-aware methods
-                // (Fisher, RegMean) work in the slice pipeline too.
+                // Route through `merge_named` using the source tensor name so
+                // name-aware methods (Fisher, RegMean) look up the actual source
+                // layer's statistics even when `out_layer != first_layer`.
                 let merged = method.merge_named(
-                    &out_name,
+                    &canonical_src_name,
                     &tensors,
                     base_tensor.as_ref(),
                     &per_src_params,
@@ -1016,12 +1078,43 @@ pub fn run_merge_sliced(config: &MergeConfig) -> Result<PathBuf> {
         info!("tied embeddings detected: skipping alias {}", skip.1);
         non_layer.remove(&skip.1);
     }
+    let mut non_layer_tensors: Vec<(String, Array)> = Vec::with_capacity(non_layer.len());
     for (name, loader) in &non_layer {
-        let tensor = loader.load_tensor(name)?;
-        emit_tensor(name, &tensor, config, writer.as_mut())?;
+        non_layer_tensors.push((name.clone(), loader.load_tensor(name)?));
+    }
+    // Reconcile vocabulary row mismatches across input embeddings and output
+    // `lm_head` when the first and last slices come from models with different
+    // vocab sizes.
+    let vocab_indices: Vec<usize> = non_layer_tensors
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, _))| is_vocab_tensor(name))
+        .map(|(idx, _)| idx)
+        .collect();
+    let mut reconciled_vocab_rows: Option<usize> = None;
+    if vocab_indices.len() >= 2 {
+        let mut vocab_arrays: Vec<Array> = vocab_indices
+            .iter()
+            .map(|&idx| non_layer_tensors[idx].1.clone())
+            .collect();
+        let mut none_base: Option<Array> = None;
+        reconciled_vocab_rows = align_vocab_rows(
+            "embed_tokens/lm_head",
+            &mut vocab_arrays,
+            &mut none_base,
+            config.vocab_mismatch,
+        )?;
+        if reconciled_vocab_rows.is_some() {
+            for (&idx, aligned) in vocab_indices.iter().zip(vocab_arrays) {
+                non_layer_tensors[idx].1 = aligned;
+            }
+        }
+    }
+    for (name, tensor) in &non_layer_tensors {
+        emit_tensor(name, tensor, config, writer.as_mut())?;
         debug!("Copied non-layer tensor: {name}");
     }
-    info!("Copied {} non-layer tensors", non_layer.len());
+    info!("Copied {} non-layer tensors", non_layer_tensors.len());
 
     if config.dry_run {
         info!("Dry-run slice merge complete: no output written");
@@ -1035,7 +1128,7 @@ pub fn run_merge_sliced(config: &MergeConfig) -> Result<PathBuf> {
         &output_path,
         target_dtype,
         &ConfigEdits {
-            vocab_rows: None,
+            vocab_rows: reconciled_vocab_rows,
             layer_map: Some(layer_map),
         },
     )?;

@@ -190,6 +190,12 @@ impl MergeMethod for FisherMerge {
         params: &[MergeParameters],
         global_params: &MergeParameters,
     ) -> Result<Array> {
+        if !self.fallback_to_mean {
+            return Err(MergeError::InvalidConfig(
+                "FisherMerge::merge requires a tensor name via merge_named when fallback_to_mean is false"
+                    .to_string(),
+            ));
+        }
         // Without a tensor name we cannot key into the Fisher store —
         // degrade cleanly to the weighted mean fallback. Callers should
         // route through `merge_named` to get the actual Fisher path.

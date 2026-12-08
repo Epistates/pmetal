@@ -86,12 +86,30 @@ impl RamMerge {
         self
     }
 
-    fn merge_impl(&self, tensors: &[Array], base: &Array) -> Result<Array> {
+    fn merge_impl(
+        &self,
+        tensors: &[Array],
+        base: &Array,
+        params: &[MergeParameters],
+        global_params: &MergeParameters,
+    ) -> Result<Array> {
         if tensors.is_empty() {
             return Ok(base.clone());
         }
         let f32_code = Dtype::Float32.as_i32();
-        let epsilon = Array::from_f32(self.epsilon);
+        let eps = global_params.epsilon.unwrap_or(self.epsilon).max(0.0);
+        let epsilon = Array::from_f32(eps);
+
+        // Per-model weights (default 1.0 when unset).
+        let weights: Vec<f32> = (0..tensors.len())
+            .map(|i| {
+                let effective = params
+                    .get(i)
+                    .map(|p| global_params.merge_with(p))
+                    .unwrap_or_else(|| global_params.clone());
+                effective.weight().max(0.0)
+            })
+            .collect();
 
         // Task vectors and, per model, where its delta is non-trivial, as 0/1.
         let deltas: Vec<Array> = tensors.iter().map(|t| t.subtract(base)).collect();
@@ -128,22 +146,36 @@ impl RamMerge {
             vec![1.0; tensors.len()]
         };
 
-        // Unique entries keep their one contributor's delta (times its lambda);
-        // shared ones average over the models that moved them (no lambda in
-        // basic RAM); untouched ones stay at the base.
+        // Unique entries keep their one contributor's delta (times its lambda and weight);
+        // shared ones compute the weight-normalized mean over active contributors;
+        // untouched ones stay at the base.
+        let w0 = Array::from_f32(weights[0]);
         let mut unique_sum = deltas[0]
             .multiply(&masks[0])
-            .multiply(&Array::from_f32(lambdas[0]));
-        let mut shared_sum = deltas[0].multiply(&masks[0]);
-        for ((delta, mask), &lambda) in deltas.iter().zip(&masks).zip(&lambdas).skip(1) {
+            .multiply(&Array::from_f32(lambdas[0] * weights[0]));
+        let mut shared_sum = deltas[0].multiply(&masks[0]).multiply(&w0);
+        let mut shared_weight_sum = masks[0].multiply(&w0);
+        for (((delta, mask), &lambda), &w) in deltas
+            .iter()
+            .zip(&masks)
+            .zip(&lambdas)
+            .zip(&weights)
+            .skip(1)
+        {
             let moved = delta.multiply(mask);
-            unique_sum = unique_sum.add(&moved.multiply(&Array::from_f32(lambda)));
-            shared_sum = shared_sum.add(&moved);
+            let wa = Array::from_f32(w);
+            unique_sum = unique_sum.add(&moved.multiply(&Array::from_f32(lambda * w)));
+            shared_sum = shared_sum.add(&moved.multiply(&wa));
+            shared_weight_sum = shared_weight_sum.add(&mask.multiply(&wa));
         }
-        let shared_mean = shared_sum.divide(&contributors.maximum(&Array::from_f32(1.0)));
-        let merged = unique_sum
+        let shared_mean = shared_sum.divide(&shared_weight_sum.maximum(&Array::from_f32(1e-12)));
+        let mut merged = unique_sum
             .multiply(&unique)
             .add(&shared_mean.multiply(&shared));
+        let global_lambda = global_params.lambda();
+        if (global_lambda - 1.0).abs() >= 1e-7 {
+            merged = merged.multiply(&Array::from_f32(global_lambda));
+        }
         Ok(base.add(&merged))
     }
 }
@@ -169,13 +201,13 @@ impl MergeMethod for RamMerge {
         &self,
         tensors: &[Array],
         base_tensor: Option<&Array>,
-        _params: &[MergeParameters],
-        _global_params: &MergeParameters,
+        params: &[MergeParameters],
+        global_params: &MergeParameters,
     ) -> Result<Array> {
         let base = base_tensor.ok_or_else(|| MergeError::BaseModelRequired {
             method: self.name().to_string(),
         })?;
-        self.merge_impl(tensors, base)
+        self.merge_impl(tensors, base, params, global_params)
     }
 }
 

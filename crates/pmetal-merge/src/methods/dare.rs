@@ -80,7 +80,6 @@ impl DareMerge {
         params: &[MergeParameters],
         global_params: &MergeParameters,
     ) -> Result<Array> {
-        let rescale = global_params.rescale();
         let seed = self.seed.unwrap_or_else(|| global_params.seed());
         super::merge_task_vectors_with(
             self.name(),
@@ -94,7 +93,7 @@ impl DareMerge {
                     task_vector,
                     effective.density(),
                     mask_seed(seed, name, slot),
-                    rescale,
+                    effective.rescale(),
                 )
             },
         )

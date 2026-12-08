@@ -298,6 +298,12 @@ impl MergeMethod for RegMeanMerge {
         params: &[MergeParameters],
         global_params: &MergeParameters,
     ) -> Result<Array> {
+        if !self.fallback_to_mean {
+            return Err(MergeError::InvalidConfig(
+                "RegMeanMerge::merge requires a tensor name via merge_named when fallback_to_mean is false"
+                    .to_string(),
+            ));
+        }
         LinearMerge::weighted_average(tensors, params, global_params)
     }
 

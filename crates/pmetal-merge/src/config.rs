@@ -401,6 +401,9 @@ pub enum MergeMethodConfig {
         /// Tikhonov ridge for `(Σ G + ridge·I)`.
         #[serde(default = "default_regmean_ridge")]
         ridge: f32,
+        /// Off-diagonal scaling factor alpha (paper default 0.9; 1.0 disables scaling).
+        #[serde(default = "default_regmean_alpha")]
+        alpha: f32,
         /// Mean fallback for tensors without a Gram entry.
         #[serde(default = "default_regmean_fallback")]
         fallback_to_mean: bool,
@@ -415,6 +418,9 @@ fn default_fisher_fallback() -> bool {
 }
 fn default_regmean_ridge() -> f32 {
     1e-3
+}
+fn default_regmean_alpha() -> f32 {
+    0.9
 }
 fn default_regmean_fallback() -> bool {
     true

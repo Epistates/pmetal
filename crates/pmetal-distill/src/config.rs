@@ -449,20 +449,51 @@ impl DistillConfig {
             }
         }
 
-        if let LossType::Taid {
-            t_start,
-            t_end,
-            alpha,
-            beta,
-        } = self.loss.loss_type
-        {
-            crate::TaidConfig::new()
-                .with_t_start(t_start)
-                .with_t_end(t_end)
-                .with_alpha(alpha)
-                .with_beta(beta)
-                .validate()
-                .map_err(|e| crate::DistillError::InvalidConfig(e.to_string()))?;
+        match self.loss.loss_type {
+            LossType::JsdSkewed { alpha } => {
+                if !(alpha.is_finite() && (0.0..=1.0).contains(&alpha)) {
+                    return Err(crate::DistillError::InvalidConfig(format!(
+                        "JsdSkewed alpha must be finite and in [0, 1], got {alpha}"
+                    )));
+                }
+            }
+            LossType::SkewKl { alpha, .. } => {
+                if !(alpha.is_finite() && (0.0..=1.0).contains(&alpha)) {
+                    return Err(crate::DistillError::InvalidConfig(format!(
+                        "SkewKl alpha must be finite and in [0, 1], got {alpha}"
+                    )));
+                }
+            }
+            LossType::Gkd {
+                lambda,
+                sampler_temperature,
+            } => {
+                if !(lambda.is_finite() && (0.0..=1.0).contains(&lambda)) {
+                    return Err(crate::DistillError::InvalidConfig(format!(
+                        "Gkd lambda must be finite and in [0, 1], got {lambda}"
+                    )));
+                }
+                if !(sampler_temperature.is_finite() && sampler_temperature > 0.0) {
+                    return Err(crate::DistillError::InvalidConfig(format!(
+                        "Gkd sampler_temperature must be finite and > 0, got {sampler_temperature}"
+                    )));
+                }
+            }
+            LossType::Taid {
+                t_start,
+                t_end,
+                alpha,
+                beta,
+            } => {
+                crate::TaidConfig::new()
+                    .with_t_start(t_start)
+                    .with_t_end(t_end)
+                    .with_alpha(alpha)
+                    .with_beta(beta)
+                    .validate()
+                    .map_err(|e| crate::DistillError::InvalidConfig(e.to_string()))?;
+            }
+            _ => {}
         }
 
         Ok(())
