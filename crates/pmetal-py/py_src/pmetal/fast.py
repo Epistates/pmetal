@@ -44,6 +44,7 @@ from .pmetal import (
     Trainer,
     TrainResult,
     TrainSpec,
+    infer,
 )
 
 # Map common Unsloth/GGUF quantization method aliases to PMetal QuantizeSpec methods.
@@ -184,7 +185,7 @@ class FastLanguageModel:
                     cached = download_model(model_name, offline=True)
                     model_path = Path(cached)
             if model_path.is_dir():
-                tokenizer = Tokenizer.from_model_dir(str(model_path))
+                tokenizer = Tokenizer.from_pretrained(str(model_path))
                 handle._tokenizer = tokenizer
         return handle, tokenizer
 
@@ -268,6 +269,32 @@ class FastLanguageModel:
 
     def to_grpo_spec(self, dataset: str, **overrides: Any) -> GrpoSpec:
         """Build a validated :class:`pmetal.GrpoSpec` from this handle's settings."""
+        import warnings
+
+        ignored: list[str] = []
+        if self.quantization is not None:
+            ignored.append(f"quantization={self.quantization!r}")
+        if self.lora_dropout > 0.0:
+            ignored.append(f"lora_dropout={self.lora_dropout}")
+        if self.use_rslora:
+            ignored.append("use_rslora=True")
+        if self.use_dora:
+            ignored.append("use_dora=True")
+        if self.target_modules:
+            ignored.append("target_modules")
+        if not self.gradient_checkpointing:
+            ignored.append("gradient_checkpointing=False")
+        if self.qat is not None:
+            ignored.append(f"qat={self.qat!r}")
+        if self.auto_fit:
+            ignored.append("auto_fit=True")
+        if ignored:
+            warnings.warn(
+                "GrpoSpec does not accept these SFT-only FastLanguageModel options "
+                f"and they will not be applied: {', '.join(ignored)}",
+                UserWarning,
+                stacklevel=2,
+            )
         kwargs: dict[str, Any] = {
             "model": self.model_name,
             "dataset": dataset,
@@ -324,8 +351,19 @@ class FastLanguageModel:
         seed: int | None = None,
     ) -> str:
         """Generate text using PMetal's native Apple Silicon inference engine."""
+        if self.adapter_path is not None:
+            return infer(
+                self.model_name,
+                prompt,
+                lora=self.adapter_path,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                seed=seed,
+            )
         if self._loaded_model is None:
-            self._loaded_model = Model.load(self.model_name, lora=self.adapter_path)
+            self._loaded_model = Model.load(self.model_name)
         cfg = GenerationConfig(
             max_tokens=max_tokens,
             temperature=temperature,
@@ -333,7 +371,7 @@ class FastLanguageModel:
             top_k=top_k,
             seed=seed,
         )
-        return self._loaded_model.generate(prompt, cfg).text
+        return self._loaded_model.generate(prompt, cfg)
 
     def save_pretrained(self, save_directory: str | Path) -> Path:
         """Copy trained adapter weights (and adjacent config/manifest) to ``save_directory``."""
@@ -372,11 +410,13 @@ class FastLanguageModel:
         """Export the model (with LoRA fused if trained) directly to GGUF."""
         key = quantization_method.strip().lower()
         method = _GGUF_QUANT_ALIASES.get(key, key)
-        spec = QuantizeSpec(
-            model=self.model_name,
-            output=str(output_path),
-            method=method,
-            lora=self.adapter_path,
+        spec = QuantizeSpec.from_dict(
+            {
+                "model": self.model_name,
+                "output": str(output_path),
+                "method": method,
+                "lora": self.adapter_path,
+            }
         )
         return run(spec)
 
@@ -405,7 +445,7 @@ class SFTConfig:
     diloco_sync_every: int | None = None
     zero_stage: int = 0
     distributed_auto: bool = False
-    distributed_peers: list[str] | None = None
+    distributed_peers: str | Sequence[str] | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_train_overrides(self) -> dict[str, Any]:
@@ -443,7 +483,11 @@ class SFTConfig:
         if self.distributed_auto:
             overrides["distributed_auto"] = True
         if self.distributed_peers is not None:
-            overrides["distributed_peers"] = list(self.distributed_peers)
+            peers = (
+                self.distributed_peers if isinstance(self.distributed_peers, str) else ",".join(self.distributed_peers)
+            )
+            if peers:
+                overrides["distributed_peers"] = peers
         overrides.update(self.extra)
         return overrides
 

@@ -99,7 +99,7 @@ def field_doc(info: object) -> str:
     return " ".join(parts).replace('"""', "'''")
 
 
-def spec_stub(name: str, cls: type, only: set[str] | None = None) -> str:
+def spec_stub(name: str, cls: type) -> str:
     """The stub of one spec class, with its options ``TypedDict``."""
     fields = cls.fields()  # type: ignore[attr-defined]
     options = options_name(name)

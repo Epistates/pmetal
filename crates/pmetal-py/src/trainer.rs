@@ -69,6 +69,7 @@ impl PyTrainResult {
         d.set_item("total_tokens", self.total_tokens)?;
         d.set_item("output_dir", &self.output_dir)?;
         d.set_item("weights_path", &self.weights_path)?;
+        d.set_item("manifest_path", &self.manifest_path)?;
         Ok(d)
     }
 

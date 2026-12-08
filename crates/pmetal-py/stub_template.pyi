@@ -188,6 +188,9 @@ class TrainResult:
     @property
     def weights_path(self) -> str:
         """The trained weights: the LoRA adapter, or for full-parameter Neural Engine training the model's own weights."""
+    @property
+    def manifest_path(self) -> str | None:
+        """Path to ``run_manifest.json`` in ``output_dir``, when written by the training run."""
     def to_dict(self) -> dict[str, Any]:
         """The result as a dict."""
 

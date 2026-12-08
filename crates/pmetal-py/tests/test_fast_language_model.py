@@ -46,6 +46,7 @@ def test_fast_language_model_qlora_and_peft_to_train_spec() -> None:
             qat="nvfp4",
             qat_delay=0.25,
             diloco_sync_every=50,
+            distributed_peers=["192.168.1.10:52416", "192.168.1.11:52416"],
         ),
     )
     spec = trainer.to_spec()
@@ -68,8 +69,17 @@ def test_fast_language_model_qlora_and_peft_to_train_spec() -> None:
     assert spec.qat == "nvfp4"
     assert spec.qat_delay == pytest.approx(0.25)
     assert spec.diloco_sync_every == 50
+    assert spec.distributed_peers == "192.168.1.10:52416,192.168.1.11:52416"
     # SFTConfig(seed=None) must preserve get_peft_model(..., random_state=123).
     assert spec.seed == 123
+
+    # String distributed_peers is also accepted directly.
+    str_spec = SFTTrainer(
+        model=model,
+        train_dataset="train.jsonl",
+        args=SFTConfig(distributed_peers="10.0.0.1:52416,10.0.0.2:52416"),
+    ).to_spec()
+    assert str_spec.distributed_peers == "10.0.0.1:52416,10.0.0.2:52416"
 
 
 def test_fast_language_model_grpo_trainer_spec() -> None:
@@ -135,3 +145,38 @@ def test_save_pretrained_and_gguf_export(tmp_path: Path) -> None:
         assert isinstance(spec, pmetal.QuantizeSpec)
         assert spec.method == "q4_k_m"
         assert spec.lora == str(adapter)
+
+
+def test_from_pretrained_loads_local_tokenizer(tiny_model: Path) -> None:
+    model, tok = FastLanguageModel.from_pretrained(str(tiny_model), load_tokenizer=True)
+    assert isinstance(tok, pmetal.Tokenizer)
+    assert model.tokenizer is tok
+    assert tok.vocab_size > 0
+
+
+def test_generate_uses_model_load_or_infer_for_adapter(tmp_path: Path) -> None:
+    model, _ = FastLanguageModel.from_pretrained("Qwen/Qwen3-0.6B", load_tokenizer=False)
+
+    fake_model = mock.MagicMock()
+    fake_model.generate.return_value = "base output"
+    with mock.patch("pmetal.fast.Model.load", return_value=fake_model) as mock_load:
+        out = model.generate("hello", max_tokens=16, temperature=0.0, seed=7)
+        assert out == "base output"
+        mock_load.assert_called_once_with("Qwen/Qwen3-0.6B")
+        assert fake_model.generate.call_args.args[0] == "hello"
+
+    adapter = str(tmp_path / "adapter_model.safetensors")
+    model.adapter_path = adapter
+    with mock.patch("pmetal.fast.infer", return_value="lora output") as mock_infer:
+        out = model.generate("hello", max_tokens=16, temperature=0.5, top_p=0.9, top_k=20, seed=3)
+        assert out == "lora output"
+        mock_infer.assert_called_once_with(
+            "Qwen/Qwen3-0.6B",
+            "hello",
+            lora=adapter,
+            max_tokens=16,
+            temperature=0.5,
+            top_p=0.9,
+            top_k=20,
+            seed=3,
+        )

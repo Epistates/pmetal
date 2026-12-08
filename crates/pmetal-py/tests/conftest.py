@@ -31,10 +31,6 @@ VOCAB = {UNK: 0, EOS: 1, **{c: i + 2 for i, c in enumerate(ALPHABET)}}
 HIDDEN, LAYERS, HEADS, KV_HEADS, HEAD_DIM, INTERMEDIATE = 32, 2, 4, 2, 8, 64
 
 
-def pytest_addoption(parser: pytest.Parser) -> None:
-    parser.addoption("--run-real-model", action="store_true", help="run tests that load a real model")
-
-
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "real_model: needs a real model (PMETAL_TEST_MODEL_DIR)")
     config.addinivalue_line("markers", "needs_hub: needs network access to the Hugging Face Hub")

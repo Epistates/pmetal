@@ -40,6 +40,7 @@ def specs() -> None:
     pmetal.ServeSpec()
     pmetal.QuantizeSpec()
     pmetal.DflashSpec(max_new_tokens=64)
+    pmetal.UpscaleSpec(input="in.png", output="out.png")
 
 
 def training() -> None:
@@ -57,7 +58,8 @@ def training() -> None:
     result: pmetal.TrainResult = trainer.train()
     loss: float = result.final_loss
     weights: str = result.weights_path
-    print(loss, weights, result.to_dict(), trainer.spec)
+    manifest: str | None = result.manifest_path
+    print(loss, weights, manifest, result.to_dict(), trainer.spec)
 
     result2 = pmetal.finetune("m", "d", epochs=1, lora_r=4, optimizer="adamw")
     print(result2.total_steps)
@@ -74,6 +76,24 @@ def training() -> None:
         grpo_trainer.train()
     except pmetal.RewardError as error:
         print(error.__cause__)
+
+    fast_model, fast_tok = pmetal.FastLanguageModel.from_pretrained("m", load_in_4bit=True)
+    fast_model = pmetal.FastLanguageModel.get_peft_model(fast_model, r=8, lora_alpha=16)
+    sft = pmetal.SFTTrainer(
+        model=fast_model,
+        train_dataset="d",
+        args=pmetal.SFTConfig(distributed_peers=["10.0.0.1:52416"]),
+    )
+    sft_spec: pmetal.TrainSpec = sft.to_spec()
+    grpo_fast = pmetal.GRPOTrainer(
+        model=fast_model,
+        train_dataset="d",
+        reward_funcs=[exact],
+        args=pmetal.GRPOConfig(num_generations=4),
+    )
+    grpo_fast_spec: pmetal.GrpoSpec = grpo_fast.to_spec()
+    fast_out: str = fast_model.generate("Hello", max_tokens=8, temperature=0.0)
+    print(fast_tok, sft_spec, grpo_fast_spec, fast_out)
 
 
 def inference() -> None:
