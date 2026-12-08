@@ -72,6 +72,42 @@ pub trait Parameter {
     fn collect_params_mut<'a>(&'a mut self, key: &str, out: &mut ModuleParamMut<'a>);
     /// Count leaf arrays.
     fn count_params(&self) -> usize;
+    /// Freeze this parameter (and any nested parameters when `recursive` is true).
+    fn freeze_params(&mut self, _recursive: bool) {}
+    /// Unfreeze this parameter (and any nested parameters when `recursive` is true).
+    fn unfreeze_params(&mut self, _recursive: bool) {}
+    /// `Some(true)` if all freezable parameters here are frozen, `Some(false)` if any
+    /// is unfrozen, `None` if there are no freezable parameters.
+    fn all_params_frozen(&self) -> Option<bool> {
+        None
+    }
+    /// `Some(true)` if any freezable parameter here is frozen, `Some(false)` if all
+    /// are unfrozen, `None` if there are no freezable parameters.
+    fn any_param_frozen(&self) -> Option<bool> {
+        None
+    }
+}
+
+/// Fold helper for combining `all_frozen` across child fields.
+#[doc(hidden)]
+pub fn combine_all_frozen(acc: Option<bool>, next: Option<bool>) -> Option<bool> {
+    match (acc, next) {
+        (Some(a), Some(b)) => Some(a && b),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Fold helper for combining `any_frozen` across child fields.
+#[doc(hidden)]
+pub fn combine_any_frozen(acc: Option<bool>, next: Option<bool>) -> Option<bool> {
+    match (acc, next) {
+        (Some(a), Some(b)) => Some(a || b),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 // Param<Array> — contributes one leaf; excluded from trainable_parameters when frozen.
@@ -89,6 +125,18 @@ impl Parameter for Param<Array> {
     }
     fn count_params(&self) -> usize {
         1
+    }
+    fn freeze_params(&mut self, _recursive: bool) {
+        self.is_frozen = true;
+    }
+    fn unfreeze_params(&mut self, _recursive: bool) {
+        self.is_frozen = false;
+    }
+    fn all_params_frozen(&self) -> Option<bool> {
+        Some(self.is_frozen)
+    }
+    fn any_param_frozen(&self) -> Option<bool> {
+        Some(self.is_frozen)
     }
 }
 
@@ -136,6 +184,18 @@ impl Parameter for Param<Option<Array>> {
     }
     fn count_params(&self) -> usize {
         if self.value.is_some() { 1 } else { 0 }
+    }
+    fn freeze_params(&mut self, _recursive: bool) {
+        self.is_frozen = true;
+    }
+    fn unfreeze_params(&mut self, _recursive: bool) {
+        self.is_frozen = false;
+    }
+    fn all_params_frozen(&self) -> Option<bool> {
+        self.value.as_ref().map(|_| self.is_frozen)
+    }
+    fn any_param_frozen(&self) -> Option<bool> {
+        self.value.as_ref().map(|_| self.is_frozen)
     }
 }
 
@@ -228,6 +288,26 @@ where
 
     fn count_params(&self) -> usize {
         self.num_parameters()
+    }
+
+    fn freeze_params(&mut self, recursive: bool) {
+        if recursive {
+            self.freeze_parameters(recursive);
+        }
+    }
+
+    fn unfreeze_params(&mut self, recursive: bool) {
+        if recursive {
+            self.unfreeze_parameters(recursive);
+        }
+    }
+
+    fn all_params_frozen(&self) -> Option<bool> {
+        self.all_frozen()
+    }
+
+    fn any_param_frozen(&self) -> Option<bool> {
+        self.any_frozen()
     }
 }
 
@@ -452,6 +532,30 @@ macro_rules! impl_module_params {
                 $( $crate::compat::Parameter::collect_params_mut(&mut self.$field, stringify!($field), &mut out); )*
                 out
             }
+
+            fn freeze_parameters(&mut self, recursive: bool) {
+                let _ = recursive;
+                $( $crate::compat::Parameter::freeze_params(&mut self.$field, recursive); )*
+            }
+
+            fn unfreeze_parameters(&mut self, recursive: bool) {
+                let _ = recursive;
+                $( $crate::compat::Parameter::unfreeze_params(&mut self.$field, recursive); )*
+            }
+
+            fn all_frozen(&self) -> Option<bool> {
+                #[allow(unused_mut)]
+                let mut acc = None;
+                $( acc = $crate::compat::combine_all_frozen(acc, $crate::compat::Parameter::all_params_frozen(&self.$field)); )*
+                acc
+            }
+
+            fn any_frozen(&self) -> Option<bool> {
+                #[allow(unused_mut)]
+                let mut acc = None;
+                $( acc = $crate::compat::combine_any_frozen(acc, $crate::compat::Parameter::any_param_frozen(&self.$field)); )*
+                acc
+            }
         }
 
         impl $crate::compat::VisitLinears for $ty {
@@ -531,6 +635,30 @@ macro_rules! impl_module_params {
                 let mut out = ::std::collections::BTreeMap::new();
                 $( $crate::compat::Parameter::collect_params_mut(&mut self.$field, stringify!($field), &mut out); )*
                 out
+            }
+
+            fn freeze_parameters(&mut self, recursive: bool) {
+                let _ = recursive;
+                $( $crate::compat::Parameter::freeze_params(&mut self.$field, recursive); )*
+            }
+
+            fn unfreeze_parameters(&mut self, recursive: bool) {
+                let _ = recursive;
+                $( $crate::compat::Parameter::unfreeze_params(&mut self.$field, recursive); )*
+            }
+
+            fn all_frozen(&self) -> Option<bool> {
+                #[allow(unused_mut)]
+                let mut acc = None;
+                $( acc = $crate::compat::combine_all_frozen(acc, $crate::compat::Parameter::all_params_frozen(&self.$field)); )*
+                acc
+            }
+
+            fn any_frozen(&self) -> Option<bool> {
+                #[allow(unused_mut)]
+                let mut acc = None;
+                $( acc = $crate::compat::combine_any_frozen(acc, $crate::compat::Parameter::any_param_frozen(&self.$field)); )*
+                acc
             }
         }
 

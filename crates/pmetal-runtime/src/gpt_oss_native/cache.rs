@@ -17,8 +17,8 @@ use super::weights::NativeWeights;
 ///     no order (keys are rotated before they are stored), only the count of
 ///     filled slots.
 ///
-/// Zero-overhead affine quantization is supported for full-attention layers
-/// only. TurboQuant is not: its attention kernels have no sink term.
+/// Zero-overhead affine quantization and TurboQuant (with per-head attention
+/// sinks) are supported for full-attention layers.
 #[derive(Clone)]
 pub struct KvLayerCache {
     pub keys: Option<InlineArray>, // [B, H, MAX_T, D] (or [B, H, window, D] for sliding)
@@ -31,6 +31,8 @@ pub struct KvLayerCache {
     pub quantized_values: Option<crate::qwen3_native::QuantizedTuple>,
     /// None on sliding-window layers or when bf16 cache is used.
     pub quant_config: Option<crate::qwen3_native::QuantCacheConfig>,
+    /// TurboQuant KV cache (full-attention layers only; fused kernel applies per-head sinks).
+    pub turboquant: Option<crate::turboquant::QuantizedKvCache>,
 }
 
 /// Full model cache — one KV entry per layer.
@@ -80,6 +82,9 @@ impl NativeCache {
             if let Some(ref mut q) = c.quantized_values {
                 q.collect_mut(&mut to_eval);
             }
+            if let Some(ref mut tq) = c.turboquant {
+                tq.eval_and_detach_gpu_state();
+            }
         }
         bridge::eval_and_detach_many(&mut to_eval);
     }
@@ -112,6 +117,41 @@ impl NativeCache {
                     None
                 } else {
                     quant_config
+                },
+                turboquant: None,
+            })
+            .collect();
+
+        NativeCache {
+            kv_caches,
+            rope_offset: 0,
+        }
+    }
+
+    /// Create a cache with TurboQuant compression on full-attention layers.
+    ///
+    /// Sliding-window layers keep their fixed-size ring in the model dtype;
+    /// full-attention layers use TurboQuant with per-head attention sinks.
+    pub fn new_with_turboquant(
+        weights: &NativeWeights,
+        config: crate::turboquant::TurboQuantConfig,
+    ) -> Self {
+        let kv_caches = weights
+            .layers
+            .iter()
+            .map(|lw| KvLayerCache {
+                keys: None,
+                values: None,
+                offset: 0,
+                is_sliding: lw.attn_is_sliding,
+                window: lw.attn_sliding_window,
+                quantized_keys: None,
+                quantized_values: None,
+                quant_config: None,
+                turboquant: if lw.attn_is_sliding {
+                    None
+                } else {
+                    Some(crate::turboquant::new_cache(config))
                 },
             })
             .collect();

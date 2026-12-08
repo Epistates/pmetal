@@ -390,6 +390,32 @@ pub fn prefill_first_token(
     )
 }
 
+/// Run one Gemma 4 native benchmark trial (prefill + fixed-length decode, EOS disabled).
+pub fn benchmark_trial(
+    weights: &NativeWeights,
+    cache: &mut NativeCache,
+    prompt_ids: &[u32],
+    generation_tokens: usize,
+) -> crate::decode::BenchmarkTrial {
+    let model_dtype = weights.model_dtype;
+    let reserve = generation_tokens.min(i32::MAX as usize) as i32;
+    crate::native_common::generate::run_benchmark_trial(
+        "GEMMA4",
+        model_dtype,
+        weights,
+        cache,
+        prompt_ids,
+        generation_tokens,
+        crate::decode::PREFILL_CHUNK,
+        move |cache| {
+            cache.eval_and_detach_states();
+            cache.reserve_decode_inputs(reserve, model_dtype);
+        },
+        forward_step_last,
+        forward_step,
+    )
+}
+
 pub fn generate(
     weights: &NativeWeights,
     _config: &Gemma4Config,

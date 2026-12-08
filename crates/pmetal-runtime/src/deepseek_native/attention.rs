@@ -94,6 +94,17 @@ pub(super) fn mla_forward(
     let next = prev + s;
 
     let (all_kv_latent, all_k_pe) = if let Some(qcfg) = cache.quant_config {
+        if qcfg.mixed_bit.is_some() || qcfg.qjl {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    bits = qcfg.bits,
+                    mixed_bit = qcfg.mixed_bit.is_some(),
+                    qjl = qcfg.qjl,
+                    "DeepSeek native affine MLA cache only supports uniform bit-width; ignoring mixed_bit/qjl"
+                );
+            });
+        }
         // ── Quantized latent cache path ───────────────────────────────────
         let bits = qcfg.bits as i32;
         let group_size = qcfg.group_size;

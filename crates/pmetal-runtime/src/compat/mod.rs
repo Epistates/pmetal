@@ -116,27 +116,48 @@ impl Dtype {
         }
     }
 
-    /// Type promotion following MLX's rules (subset — covers float/int cases).
+    /// Full MLX type promotion table (matches `mlx::core::promote_types`).
     pub fn promote_with(self, other: Self) -> Self {
         use Dtype::*;
-        // Simplified promotion: the cases that arise in model code, not MLX's
-        // full promotion table.
-        match (self, other) {
-            (a, b) if a == b => a,
-            (Complex64, _) | (_, Complex64) => Complex64,
-            (Float32, _) | (_, Float32) => Float32,
-            (Bfloat16, Float16) | (Float16, Bfloat16) => Float32,
-            (Bfloat16, _) | (_, Bfloat16) => Bfloat16,
-            (Float16, _) | (_, Float16) => Float16,
-            (Int64, _) | (_, Int64) => Int64,
-            (Uint64, _) | (_, Uint64) => Uint64,
-            (Int32, _) | (_, Int32) => Int32,
-            (Uint32, _) | (_, Uint32) => Uint32,
-            (Int16, _) | (_, Int16) => Int16,
-            (Uint16, _) | (_, Uint16) => Uint16,
-            (Int8, _) | (_, Int8) => Int8,
-            (Uint8, _) | (_, Uint8) => Uint8,
-            _ => self,
+        if self == other {
+            return self;
+        }
+        // Canonicalize ordering so symmetric pairs are handled once.
+        let (a, b) = if (self as u8) <= (other as u8) {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        match (a, b) {
+            // Bool promotes to whatever it is paired with.
+            (Bool, x) => x,
+            // Complex64 dominates everything.
+            (_, Complex64) => Complex64,
+            // Float32 dominates all real & integer types.
+            (_, Float32) => Float32,
+            // Float16 + Bfloat16 promotes to Float32; either float dominates ints.
+            (Float16, Bfloat16) => Float32,
+            (_, Bfloat16) => Bfloat16,
+            (_, Float16) => Float16,
+            // Unsigned + Unsigned: wider wins.
+            (Uint8, Uint16) => Uint16,
+            (Uint8 | Uint16, Uint32) => Uint32,
+            (Uint8 | Uint16 | Uint32, Uint64) => Uint64,
+            // Signed + Signed: wider wins.
+            (Int8, Int16) => Int16,
+            (Int8 | Int16, Int32) => Int32,
+            (Int8 | Int16 | Int32, Int64) => Int64,
+            // Mixed Unsigned + Signed (exact MLX table):
+            // unsigned width < signed width -> signed type holds both.
+            (Uint8, Int16) => Int16,
+            (Uint8 | Uint16, Int32) => Int32,
+            (Uint8 | Uint16 | Uint32, Int64) => Int64,
+            // unsigned width >= signed width -> next wider signed type (or Float32 for 64-bit).
+            (Uint8, Int8) => Int16,
+            (Uint16, Int8 | Int16) => Int32,
+            (Uint32, Int8 | Int16 | Int32) => Int64,
+            (Uint64, Int8 | Int16 | Int32 | Int64) => Float32,
+            _ => unreachable!("all ordered Dtype pairs are covered"),
         }
     }
 }

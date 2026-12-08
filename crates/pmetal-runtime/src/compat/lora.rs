@@ -54,6 +54,8 @@ pub struct LoraAdapter {
     /// the unmodified base weight (e.g. reference-policy log-probs in GRPO/DPO
     /// without keeping a second copy of the base model in memory).
     pub enabled: bool,
+    /// Set by `ModuleParameters::freeze_parameters` to freeze adapter weights.
+    pub frozen: bool,
     /// The base weight as it stood before a merge.
     ///
     /// Only populated for DoRA, whose merge is
@@ -97,6 +99,7 @@ impl LoraAdapter {
             magnitude: None,
             merged: false,
             enabled: true,
+            frozen: false,
             unmerged_weight: None,
         })
     }

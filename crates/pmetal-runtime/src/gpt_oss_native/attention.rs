@@ -54,6 +54,8 @@ pub(super) fn attn_forward(
 
     let output = if lw.attn_is_sliding {
         sliding_attention(lw, &q, &k, &v, cache, dtype)
+    } else if cache.turboquant.is_some() {
+        turboquant_attention(lw, &q, &k, &v, cache)
     } else if cache.quant_config.is_some() {
         quantized_attention(lw, &q, &k, &v, cache, dtype)
     } else {
@@ -86,7 +88,11 @@ fn compiled_decode(
     rope_offset: i32,
     dtype: i32,
 ) -> Option<InlineArray> {
-    if s != 1 || cache.quant_config.is_some() || !crate::decode::compiled_decode_enabled() {
+    if s != 1
+        || cache.quant_config.is_some()
+        || cache.turboquant.is_some()
+        || !crate::decode::compiled_decode_enabled()
+    {
         return None;
     }
     let rope = lw.attn_rotary.fixed_kernel(rope_offset as i64 + 1)?;
@@ -318,6 +324,46 @@ fn full_attention(
     q.sdpa_with_sinks(&keys, &values, lw.attn_scale, mode, None, &lw.attn_sinks)
 }
 
+/// Full attention over a TurboQuant-compressed KV cache with per-head sinks.
+fn turboquant_attention(
+    lw: &LayerWeights,
+    q: &InlineArray,
+    k: &InlineArray,
+    v: &InlineArray,
+    cache: &mut KvLayerCache,
+) -> InlineArray {
+    let s = k.dim(2);
+    let prev = cache.offset;
+    let next = prev + s;
+    let tq_cache = cache.turboquant.as_mut().expect("turboquant cache");
+    tq_cache
+        .append(k, v)
+        .expect("GPT-OSS TurboQuant append failed");
+    cache.offset = next;
+    if s == 1 {
+        tq_cache
+            .compute_attention(q, lw.attn_scale, 0, Some(&lw.attn_sinks))
+            .expect("GPT-OSS TurboQuant decode attention failed")
+    } else if prev == 0 {
+        q.sdpa_with_sinks(k, v, lw.attn_scale, "causal", None, &lw.attn_sinks)
+    } else {
+        let full_k = tq_cache
+            .dequantize_keys()
+            .expect("GPT-OSS TurboQuant prefill failed to dequantize keys");
+        let full_v = tq_cache
+            .dequantize_values()
+            .expect("GPT-OSS TurboQuant prefill failed to dequantize values");
+        q.sdpa_with_sinks(
+            &full_k,
+            &full_v,
+            lw.attn_scale,
+            "causal",
+            None,
+            &lw.attn_sinks,
+        )
+    }
+}
+
 /// Full attention over the zero-overhead affine-quantized cache.
 fn quantized_attention(
     lw: &LayerWeights,
@@ -328,6 +374,17 @@ fn quantized_attention(
     dtype: i32,
 ) -> InlineArray {
     let qcfg = cache.quant_config.expect("quantized cache");
+    if qcfg.mixed_bit.is_some() || qcfg.qjl {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                bits = qcfg.bits,
+                mixed_bit = qcfg.mixed_bit.is_some(),
+                qjl = qcfg.qjl,
+                "GPT-OSS native affine KV cache only supports uniform bit-width; ignoring mixed_bit/qjl"
+            );
+        });
+    }
     let (b, n_kv_heads, num_new, head_dim) = (k.dim(0), k.dim(1), k.dim(2), k.dim(3));
     let prev = cache.offset;
     let next = prev + num_new;

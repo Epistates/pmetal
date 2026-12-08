@@ -266,26 +266,35 @@ pub(super) fn attn_forward(
             crate::error::check_last_error()
                 .expect("Llama 4 TurboQuant masked prefill SDPA failed");
             output
-        } else if kv_start > 0 {
-            // A decode past the first chunk on a chunked layer reads only its
-            // chunk, which the fused kernels can't restrict to: dequantize and
-            // attend over that slice.
+        } else if kv_start > 0 && num_new == 1 {
+            // Single-token decode past chunk 0 on a chunked RoPE layer:
+            // append and attend directly over the packed TurboQuant suffix
+            // `[kv_start..]` via the fused kernel (`first_token = kv_start`).
             tq_cache
                 .append(&keys, &values)
                 .expect("Llama 4 TurboQuant chunked decode append failed");
+            cache.offset = next;
+            tq_cache
+                .compute_attention(&queries, scale, kv_start as usize, None)
+                .expect("Llama 4 TurboQuant chunked decode packed attention failed")
+        } else if kv_start > 0 {
+            // Multi-token prefill starting past chunk 0: dequantize the chunk slice.
+            tq_cache
+                .append(&keys, &values)
+                .expect("Llama 4 TurboQuant chunked prefill append failed");
             let all_keys = tq_cache
                 .dequantize_keys()
-                .expect("Llama 4 TurboQuant chunked decode failed to dequantize keys");
+                .expect("Llama 4 TurboQuant chunked prefill failed to dequantize keys");
             let all_values = tq_cache
                 .dequantize_values()
-                .expect("Llama 4 TurboQuant chunked decode failed to dequantize values");
+                .expect("Llama 4 TurboQuant chunked prefill failed to dequantize values");
             cache.offset = next;
             let chunk =
                 |a: &InlineArray| a.slice(&[0, 0, kv_start, 0], &[b, n_kv_heads, next, head_dim]);
             let output =
                 queries.sdpa_with_mask(&chunk(&all_keys), &chunk(&all_values), scale, None);
             crate::error::check_last_error()
-                .expect("Llama 4 TurboQuant chunked decode SDPA failed");
+                .expect("Llama 4 TurboQuant chunked prefill SDPA failed");
             output
         } else {
             let out = crate::turboquant_dispatch::turboquant_attention_step(
@@ -304,6 +313,17 @@ pub(super) fn attn_forward(
         // For prefill with a chunk_mask we must dequantize for the masked SDPA
         // call (quantized_sdpa does not accept an additive mask). Memory savings
         // still apply for the stored tokens.
+        if qcfg.mixed_bit.is_some() || qcfg.qjl {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    bits = qcfg.bits,
+                    mixed_bit = qcfg.mixed_bit.is_some(),
+                    qjl = qcfg.qjl,
+                    "Llama 4 native affine KV cache only supports uniform bit-width; ignoring mixed_bit/qjl"
+                );
+            });
+        }
         let bits = qcfg.bits as i32;
         let group_size = qcfg.group_size;
         let packed_dim = (head_dim * bits + 31) / 32;

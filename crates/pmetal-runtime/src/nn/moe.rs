@@ -41,12 +41,18 @@ pub struct ExpertLora {
     pub rank: i32,
     /// `alpha / rank`, or `alpha / sqrt(rank)` under rsLoRA.
     pub scale: f32,
+    /// Dropout applied to the adapter's input while training.
+    pub dropout: f32,
+    /// Whether dropout is active.
+    pub training: bool,
     /// Set once folded into the experts' weight, after which it contributes
     /// nothing further.
     pub merged: bool,
     /// When `false`, the expert adapter is temporarily bypassed so forward
     /// passes run the unmodified base experts.
     pub enabled: bool,
+    /// Set by `ModuleParameters::freeze_parameters` to freeze adapter weights.
+    pub frozen: bool,
 }
 
 impl ExpertLora {
@@ -76,9 +82,18 @@ impl ExpertLora {
             b: ops::zeros(&[experts, out_features, rank], Dtype::Float32),
             rank,
             scale,
+            dropout: 0.0,
+            training: false,
             merged: false,
             enabled: true,
+            frozen: false,
         })
+    }
+
+    /// Set input dropout probability for this expert adapter.
+    pub fn with_dropout(mut self, p: f32) -> Self {
+        self.dropout = p;
+        self
     }
 
     /// `s·B_e·A_e` for every expert, `[experts, out, in]`: the dense update.
@@ -92,9 +107,16 @@ impl ExpertLora {
     /// as for the base projection's gather matmul (`sorted` is the same flag),
     /// and the result has the same shape as its output, in f32.
     pub fn contribution(&self, x: &Array, ids: &Array, sorted: bool) -> Array {
+        let x_in = if self.training && self.dropout > 0.0 {
+            let keep = 1.0 - self.dropout;
+            let mask = random::bernoulli(&Array::from_f32(keep), x.shape()).as_dtype(x.dtype_raw());
+            x.multiply(&mask).mul_scalar(1.0 / keep)
+        } else {
+            x.clone()
+        };
         let down = self.a.swap_axes(-1, -2);
         let up = self.b.swap_axes(-1, -2);
-        x.gather_mm(&down, None, Some(ids), sorted)
+        x_in.gather_mm(&down, None, Some(ids), sorted)
             .gather_mm(&up, None, Some(ids), sorted)
             .mul_scalar(self.scale)
     }
@@ -144,6 +166,8 @@ pub struct Linear {
     pub quant: Option<Box<LinearQuant>>,
     /// Optional Quantization-Aware Training (QAT) fake-quantization hook.
     pub qat: Option<QatState>,
+    /// Whether this projection's base weight is frozen via `ModuleParameters::freeze_parameters`.
+    pub frozen: bool,
 }
 
 impl Linear {
@@ -154,6 +178,7 @@ impl Linear {
             adapter: None,
             quant: None,
             qat: None,
+            frozen: false,
         }
     }
 
@@ -164,6 +189,7 @@ impl Linear {
             adapter: None,
             quant: None,
             qat: None,
+            frozen: false,
         }
     }
 
@@ -363,19 +389,50 @@ impl ModuleParameters for Linear {
     }
 
     /// As for a [`compat::Linear`](crate::compat::Linear): an adapted
-    /// projection trains its adapter alone, and a packed weight with none trains
-    /// nothing.
+    /// projection trains its adapter alone (unless frozen), and a packed or
+    /// frozen weight with none trains nothing.
     fn trainable_parameters(&self) -> ModuleParamRef<'_> {
         let Some(adapter) = &self.adapter else {
-            if self.quant.is_some() {
+            if self.quant.is_some() || self.frozen {
                 return BTreeMap::new();
             }
             return self.parameters();
         };
+        if adapter.frozen {
+            return BTreeMap::new();
+        }
         let mut out = BTreeMap::new();
         out.insert(Rc::from("lora_a"), NestedValue::Value(&adapter.a));
         out.insert(Rc::from("lora_b"), NestedValue::Value(&adapter.b));
         out
+    }
+
+    fn freeze_parameters(&mut self, _recursive: bool) {
+        self.frozen = true;
+        if let Some(adapter) = &mut self.adapter {
+            adapter.frozen = true;
+        }
+    }
+
+    fn unfreeze_parameters(&mut self, _recursive: bool) {
+        self.frozen = false;
+        if let Some(adapter) = &mut self.adapter {
+            adapter.frozen = false;
+        }
+    }
+
+    fn all_frozen(&self) -> Option<bool> {
+        match &self.adapter {
+            Some(adapter) => Some(self.frozen && adapter.frozen),
+            None => Some(self.frozen),
+        }
+    }
+
+    fn any_frozen(&self) -> Option<bool> {
+        match &self.adapter {
+            Some(adapter) => Some(self.frozen || adapter.frozen),
+            None => Some(self.frozen),
+        }
     }
 }
 

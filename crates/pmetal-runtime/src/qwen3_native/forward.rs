@@ -2,7 +2,7 @@
 //! activation-capturing variant for DFlash, and the tree-verify variant for
 //! EAGLE-style speculative decoding.
 
-use crate::InlineArray;
+use crate::{InlineArray, RuntimeError, RuntimeResult};
 
 use super::attention::{TreeVerifyInputs, attn_forward, attn_forward_with_tree_ctx};
 use super::cache::NativeCache;
@@ -11,7 +11,7 @@ use super::mrope::MropeTables;
 use super::speculative::{GdnReplay, GdnTreeReplay, commit_tree_gdn};
 use super::weights::NativeWeights;
 
-fn assert_tree_verify_plain_kv(cache: &NativeCache, op: &str) {
+fn check_tree_verify_plain_kv(cache: &NativeCache, op: &str) -> RuntimeResult<()> {
     if let Some(layer) = cache.kv_caches.iter().position(|kv| {
         kv.turboquant.is_some()
             || kv.quant_config.is_some()
@@ -20,9 +20,33 @@ fn assert_tree_verify_plain_kv(cache: &NativeCache, op: &str) {
             || kv.quantized_keys_hi.is_some()
             || kv.quantized_values_hi.is_some()
     }) {
-        panic!(
+        return Err(RuntimeError::Config(format!(
             "{op} requires the plain bf16 KV cache path; layer {layer} uses TurboQuant or affine-quantized KV"
-        );
+        )));
+    }
+    Ok(())
+}
+
+fn check_rollback_supported_kv(cache: &NativeCache, op: &str) -> RuntimeResult<()> {
+    // Plain bf16 and affine-quantized KV caches both track write cursor via
+    // `kv.offset` (subsequent writes clobber rolled-back slots cleanly).
+    // TurboQuant maintains packed cold blocks + dense ring that cannot be
+    // rewound by decrementing `offset` alone.
+    if let Some(layer) = cache
+        .kv_caches
+        .iter()
+        .position(|kv| kv.turboquant.is_some())
+    {
+        return Err(RuntimeError::Config(format!(
+            "{op} is not supported on TurboQuant KV caches (layer {layer}); use plain or affine-quantized KV"
+        )));
+    }
+    Ok(())
+}
+
+fn assert_tree_verify_plain_kv(cache: &NativeCache, op: &str) {
+    if let Err(err) = check_tree_verify_plain_kv(cache, op) {
+        panic!("{err}");
     }
 }
 
@@ -349,6 +373,35 @@ pub fn forward_step_with_capture(
 /// Only the plain-bf16 KV cache path is wired today. TurboQuant and
 /// affine-quantized KV modes are rejected because their append/compact/
 /// rollback semantics do not yet preserve the tree attention context.
+/// Fallible variant of [`forward_step_tree_verify`] that returns a
+/// [`RuntimeError::Config`] instead of panicking when the cache uses
+/// TurboQuant or affine-quantized KV layers.
+#[allow(clippy::too_many_arguments)]
+pub fn try_forward_step_tree_verify(
+    weights: &NativeWeights,
+    token_ids: &InlineArray,
+    cache: &mut NativeCache,
+    position_ids: &InlineArray,
+    attention_mask: &InlineArray,
+    parents: &[i32],
+    tap_layers: &[usize],
+    captured: &mut Vec<InlineArray>,
+    gdn_tree_replays: Option<&mut Vec<GdnTreeReplay>>,
+) -> RuntimeResult<InlineArray> {
+    check_tree_verify_plain_kv(cache, "Qwen tree verify")?;
+    Ok(forward_step_tree_verify(
+        weights,
+        token_ids,
+        cache,
+        position_ids,
+        attention_mask,
+        parents,
+        tap_layers,
+        captured,
+        gdn_tree_replays,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn forward_step_tree_verify(
     weights: &NativeWeights,
@@ -575,13 +628,23 @@ fn compact_tree_cache_kv(
 ///
 /// Caller is responsible for ensuring the cache is in a quiescent state
 /// (no pending ops referencing the rolled-back slots).
-pub fn rollback_cache(cache: &mut NativeCache, n: i32) {
+/// Fallible variant of [`rollback_cache`] that supports both plain bf16 and
+/// affine-quantized KV caches, returning [`RuntimeError::Config`] on
+/// TurboQuant caches rather than panicking.
+pub fn try_rollback_cache(cache: &mut NativeCache, n: i32) -> RuntimeResult<()> {
     if n <= 0 {
-        return;
+        return Ok(());
     }
-    assert_tree_verify_plain_kv(cache, "Qwen tree cache rollback");
+    check_rollback_supported_kv(cache, "Qwen cache rollback")?;
     cache.rope_offset = cache.rope_offset.saturating_sub(n);
     for kv in cache.kv_caches.iter_mut() {
         kv.offset = kv.offset.saturating_sub(n);
+    }
+    Ok(())
+}
+
+pub fn rollback_cache(cache: &mut NativeCache, n: i32) {
+    if let Err(err) = try_rollback_cache(cache, n) {
+        panic!("{err}");
     }
 }

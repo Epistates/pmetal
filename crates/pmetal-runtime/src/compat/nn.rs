@@ -224,6 +224,9 @@ where
         // As in `value_and_grad`: the loss function's error, returned after.
         let mut failure: Option<super::Exception> = None;
         let failure_ptr: *mut Option<super::Exception> = &mut failure;
+        // Preserve any auxiliary outputs returned alongside the scalar loss.
+        let mut aux_outputs: Vec<super::Array> = Vec::new();
+        let aux_ptr: *mut Vec<super::Array> = &mut aux_outputs;
 
         let flat_loss = move |all_arrays: &[super::Array]| -> super::Array {
             let loss_fn_mut = unsafe { &mut *loss_fn_ptr };
@@ -241,10 +244,20 @@ where
 
             match loss_fn_mut(param_map, inp) {
                 Ok(mut vals) => {
-                    // If there are multiple values, reduce to first (loss).
-                    vals.drain(..)
-                        .next()
-                        .unwrap_or_else(|| super::Array::from_f32(0.0))
+                    if vals.is_empty() {
+                        unsafe {
+                            *failure_ptr = Some(super::Exception::custom(
+                                "keyed_value_and_grad: loss function returned empty output vec",
+                            ));
+                        }
+                        super::Array::from_f32(f32::NAN)
+                    } else {
+                        let loss = vals.remove(0);
+                        if !vals.is_empty() {
+                            unsafe { *aux_ptr = vals };
+                        }
+                        loss
+                    }
                 }
                 Err(e) => {
                     unsafe { *failure_ptr = Some(e) };
@@ -263,7 +276,10 @@ where
         // Re-key gradients.
         let grads: FlattenedModuleParam = keys.into_iter().zip(grad_arrays).collect();
 
-        Ok((vec![loss_val], grads))
+        let mut outputs = Vec::with_capacity(1 + aux_outputs.len());
+        outputs.push(loss_val);
+        outputs.extend(aux_outputs);
+        Ok((outputs, grads))
     }
 }
 
@@ -442,5 +458,67 @@ mod tests {
                 assert_eq!(values(out, n), values(f(&upcast), n), "{name} on {dtype:?}");
             }
         }
+    }
+
+    #[test]
+    fn keyed_value_and_grad_preserves_aux_and_errors_on_empty() {
+        use std::collections::BTreeMap;
+        use std::rc::Rc;
+
+        let mut params = BTreeMap::new();
+        params.insert(Rc::<str>::from("w"), Array::from_f32(3.0));
+
+        let mut vg = keyed_value_and_grad(|p, ()| {
+            let w = &p[&Rc::<str>::from("w")];
+            let loss = w.multiply(w); // d/dw = 2w = 6
+            let aux = w.mul_scalar(10.0);
+            Ok(vec![loss, aux])
+        });
+        let (outs, grads) = vg(params.clone(), ()).expect("aux outputs preserved");
+        assert_eq!(outs.len(), 2);
+        outs[0].eval();
+        outs[1].eval();
+        assert!((outs[0].item_f32() - 9.0).abs() < 1e-5);
+        assert!((outs[1].item_f32() - 30.0).abs() < 1e-5);
+        let dw = &grads[&Rc::<str>::from("w")];
+        dw.eval();
+        assert!((dw.item_f32() - 6.0).abs() < 1e-5);
+
+        let mut empty_vg = keyed_value_and_grad(|_p, ()| Ok(Vec::new()));
+        assert!(empty_vg(params, ()).is_err());
+    }
+
+    #[test]
+    fn dtype_promote_with_handles_signed_unsigned_pairs() {
+        assert_eq!(Dtype::Uint8.promote_with(Dtype::Int8), Dtype::Int16);
+        assert_eq!(Dtype::Uint16.promote_with(Dtype::Int16), Dtype::Int32);
+        assert_eq!(Dtype::Uint32.promote_with(Dtype::Int32), Dtype::Int64);
+        assert_eq!(Dtype::Uint64.promote_with(Dtype::Int64), Dtype::Float32);
+        assert_eq!(Dtype::Float16.promote_with(Dtype::Bfloat16), Dtype::Float32);
+        assert_eq!(Dtype::Int32.promote_with(Dtype::Float16), Dtype::Float16);
+    }
+
+    #[test]
+    fn linear_training_mode_and_freeze_propagate_to_lora_adapter() {
+        use crate::compat::{Linear, LoraAdapter, Module, ModuleParameters};
+
+        let mut lin = Linear::new(4, 4, false).expect("linear");
+        let mut adapter = LoraAdapter::new(4, 4, 2, 4.0, false).expect("adapter");
+        adapter.dropout = 0.2;
+        lin.adapter = Some(Box::new(adapter));
+
+        lin.training_mode(false);
+        assert!(!lin.adapter.as_ref().unwrap().training);
+        lin.training_mode(true);
+        assert!(lin.adapter.as_ref().unwrap().training);
+
+        assert!(!lin.all_frozen().unwrap());
+        assert_eq!(lin.trainable_parameters().len(), 2);
+        lin.freeze_parameters(true);
+        assert!(lin.all_frozen().unwrap());
+        assert_eq!(lin.trainable_parameters().len(), 0);
+        lin.unfreeze_parameters(true);
+        assert!(!lin.any_frozen().unwrap());
+        assert_eq!(lin.trainable_parameters().len(), 2);
     }
 }

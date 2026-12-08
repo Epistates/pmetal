@@ -1004,15 +1004,21 @@ impl ModuleParameters for Linear {
 
     /// An adapted layer trains its adapter and nothing else: that is what makes
     /// it LoRA rather than a full fine-tune. An unadapted one is ordinary and
-    /// trains everything, unless its weight is packed, which can't train
-    /// (`mlx.nn.QuantizedLinear` freezes itself the same way).
+    /// trains its unfrozen parameters, unless its weight is packed, which can't
+    /// train (`mlx.nn.QuantizedLinear` freezes itself the same way).
     fn trainable_parameters(&self) -> ModuleParamRef<'_> {
         let Some(adapter) = self.adapter.as_deref() else {
             if self.quant.is_some() {
                 return BTreeMap::new();
             }
-            return self.parameters();
+            let mut out = BTreeMap::new();
+            Parameter::collect_trainable_params(&self.weight, "weight", &mut out);
+            Parameter::collect_trainable_params(&self.bias, "bias", &mut out);
+            return out;
         };
+        if adapter.frozen {
+            return BTreeMap::new();
+        }
         let mut out = BTreeMap::new();
         out.insert(Rc::from("lora_a"), NestedValue::Value(&adapter.a));
         out.insert(Rc::from("lora_b"), NestedValue::Value(&adapter.b));
@@ -1020,6 +1026,44 @@ impl ModuleParameters for Linear {
             out.insert(Rc::from("lora_magnitude"), NestedValue::Value(magnitude));
         }
         out
+    }
+
+    fn freeze_parameters(&mut self, recursive: bool) {
+        Parameter::freeze_params(&mut self.weight, recursive);
+        Parameter::freeze_params(&mut self.bias, recursive);
+        if let Some(adapter) = self.adapter.as_deref_mut() {
+            adapter.frozen = true;
+        }
+    }
+
+    fn unfreeze_parameters(&mut self, recursive: bool) {
+        Parameter::unfreeze_params(&mut self.weight, recursive);
+        Parameter::unfreeze_params(&mut self.bias, recursive);
+        if let Some(adapter) = self.adapter.as_deref_mut() {
+            adapter.frozen = false;
+        }
+    }
+
+    fn all_frozen(&self) -> Option<bool> {
+        let base = super::combine_all_frozen(
+            Parameter::all_params_frozen(&self.weight),
+            Parameter::all_params_frozen(&self.bias),
+        );
+        match self.adapter.as_deref() {
+            Some(adapter) => super::combine_all_frozen(base, Some(adapter.frozen)),
+            None => base,
+        }
+    }
+
+    fn any_frozen(&self) -> Option<bool> {
+        let base = super::combine_any_frozen(
+            Parameter::any_param_frozen(&self.weight),
+            Parameter::any_param_frozen(&self.bias),
+        );
+        match self.adapter.as_deref() {
+            Some(adapter) => super::combine_any_frozen(base, Some(adapter.frozen)),
+            None => base,
+        }
     }
 }
 
@@ -1492,6 +1536,22 @@ impl super::ModuleParameters for Embedding {
         super::Parameter::collect_params_mut(&mut self.weight, "weight", &mut out);
         out
     }
+
+    fn freeze_parameters(&mut self, recursive: bool) {
+        super::Parameter::freeze_params(&mut self.weight, recursive);
+    }
+
+    fn unfreeze_parameters(&mut self, recursive: bool) {
+        super::Parameter::unfreeze_params(&mut self.weight, recursive);
+    }
+
+    fn all_frozen(&self) -> Option<bool> {
+        super::Parameter::all_params_frozen(&self.weight)
+    }
+
+    fn any_frozen(&self) -> Option<bool> {
+        super::Parameter::any_param_frozen(&self.weight)
+    }
 }
 
 impl super::VisitLinears for Embedding {
@@ -1675,6 +1735,30 @@ impl<T: ModuleParameters> ModuleParameters for Vec<T> {
         }
         out
     }
+
+    fn freeze_parameters(&mut self, recursive: bool) {
+        for m in self.iter_mut() {
+            m.freeze_parameters(recursive);
+        }
+    }
+
+    fn unfreeze_parameters(&mut self, recursive: bool) {
+        for m in self.iter_mut() {
+            m.unfreeze_parameters(recursive);
+        }
+    }
+
+    fn all_frozen(&self) -> Option<bool> {
+        self.iter().fold(None, |acc, m| {
+            super::combine_all_frozen(acc, m.all_frozen())
+        })
+    }
+
+    fn any_frozen(&self) -> Option<bool> {
+        self.iter().fold(None, |acc, m| {
+            super::combine_any_frozen(acc, m.any_frozen())
+        })
+    }
 }
 
 // ── Option<T> where T: ModuleParameters ──────────────────────────────────
@@ -1698,6 +1782,26 @@ impl<T: ModuleParameters> ModuleParameters for Option<T> {
         self.as_ref()
             .map_or(BTreeMap::new(), |m| m.trainable_parameters())
     }
+
+    fn freeze_parameters(&mut self, recursive: bool) {
+        if let Some(m) = self.as_mut() {
+            m.freeze_parameters(recursive);
+        }
+    }
+
+    fn unfreeze_parameters(&mut self, recursive: bool) {
+        if let Some(m) = self.as_mut() {
+            m.unfreeze_parameters(recursive);
+        }
+    }
+
+    fn all_frozen(&self) -> Option<bool> {
+        self.as_ref().and_then(|m| m.all_frozen())
+    }
+
+    fn any_frozen(&self) -> Option<bool> {
+        self.as_ref().and_then(|m| m.any_frozen())
+    }
 }
 
 // ── Module<&Array> impls for layer types ──────────────────────────────────
@@ -1711,7 +1815,9 @@ impl super::Module<&Array> for Linear {
     fn forward(&mut self, x: &Array) -> Result<Array, super::Exception> {
         Ok(Linear::forward(self, x))
     }
-    fn training_mode(&mut self, _mode: bool) {}
+    fn training_mode(&mut self, mode: bool) {
+        self.set_adapter_training(mode);
+    }
 }
 
 impl super::Module<&Array> for RmsNorm {

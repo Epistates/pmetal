@@ -38,7 +38,9 @@ mod weights;
 pub use attention::{Gemma4LayerRope, gemma4_layer_rope};
 pub use cache::{LayerCache, NativeCache, SLIDING_SLACK, build_cache};
 pub use config::{Gemma4Config, Gemma4RopeConfig, Gemma4RopeLayerConfig, load_config};
-pub use forward::{forward_step, forward_step_last, generate, prefill_first_token};
+pub use forward::{
+    benchmark_trial, forward_step, forward_step_last, generate, prefill_first_token,
+};
 pub use load::{load_model, normalize_checkpoint_key};
 pub use weights::{
     AttentionKv, LayerWeights, MoeWeights, NativeWeights, PerLayerGateWeights, PerLayerInputWeights,

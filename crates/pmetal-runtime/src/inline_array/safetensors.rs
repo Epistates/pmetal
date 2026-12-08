@@ -209,15 +209,11 @@ fn inline_array_from_tensor_view(
             InlineArray::from_u8_slice(as_typed_slice::<u8>(tensor.data())?, &shape)
         }
         SafeDtype::I64 => {
-            let values = as_typed_slice::<i64>(tensor.data())?;
-            let narrowed: Result<Vec<i32>, String> = values
-                .iter()
-                .map(|&value| {
-                    i32::try_from(value)
-                        .map_err(|_| format!("the i64 value {value} does not fit an i32"))
-                })
-                .collect();
-            InlineArray::from_i32_slice_shaped(&narrowed?, &shape)
+            let mut owned = as_typed_slice::<i64>(tensor.data())?.to_vec();
+            let ptr = owned.as_mut_ptr().cast::<u8>();
+            // SAFETY: `owned` is moved into the MLX external-buffer owner and
+            // remains immutable until MLX releases its last reference.
+            unsafe { InlineArray::from_external(ptr, &shape, crate::dtype::I64, owned) }
         }
         other => return Err(format!("the dtype {other:?} is not supported")),
     })
