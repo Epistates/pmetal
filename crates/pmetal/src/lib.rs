@@ -144,7 +144,7 @@ pub use pmetal_serve as serve;
 #[cfg(feature = "mcp")]
 pub use pmetal_mcp as mcp;
 
-#[cfg(feature = "dashboard")]
+#[cfg(feature = "supervisor")]
 pub use pmetal_supervisor as supervisor;
 
 /// Convenience re-exports of the most commonly used types.

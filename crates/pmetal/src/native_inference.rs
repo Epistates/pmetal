@@ -45,11 +45,13 @@ pub enum NativeArch {
 impl NativeArch {
     pub fn supports_turboquant(self) -> bool {
         // qwen3_native owns the most-tested TurboQuant integration (incl. the
-        // hot/cold split). llama4_native got the same path wired through the
-        // shared dispatch helper; deepseek's MLA layout is structurally
-        // different and remains a follow-up. gpt-oss's attention sinks have
-        // no place in TurboQuant's attention kernels.
-        matches!(self, Self::Qwen3 | Self::Qwen3_5 | Self::Llama4)
+        // hot/cold split). llama4_native and gpt_oss_native (with per-head
+        // attention sinks) both dispatch through TurboQuant's fused kernels;
+        // deepseek's MLA layout is structurally different and remains a follow-up.
+        matches!(
+            self,
+            Self::Qwen3 | Self::Qwen3_5 | Self::Llama4 | Self::GptOss
+        )
     }
 
     /// Whether the engine's cache can hold affine-quantized keys and values
@@ -253,8 +255,8 @@ pub fn load_native_runtime_info(
                 num_kv_heads: config.num_key_value_heads as usize,
                 head_dim: config.head_dim as usize,
                 value_head_dim: config.head_dim as usize,
-                // Attention sinks: TurboQuant's kernels have no sink term.
-                supports_turboquant: false,
+                // TurboQuant's Metal kernels support per-head attention sinks.
+                supports_turboquant: arch.supports_turboquant(),
             }
         }
         NativeArch::Gemma4 => {
@@ -516,9 +518,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(info.arch, NativeArch::GptOss);
-        // Its attention sinks have no place in TurboQuant's kernels.
-        assert!(!info.supports_turboquant);
-        assert!(!NativeArch::GptOss.supports_turboquant());
+        // TurboQuant's kernels support GPT-OSS per-head attention sinks.
+        assert!(info.supports_turboquant);
+        assert!(NativeArch::GptOss.supports_turboquant());
     }
 
     #[test]
@@ -694,6 +696,7 @@ pub fn run_native_inference_ext(
             input_ids,
             max_tokens,
             params,
+            turboquant,
             quant_config,
             &mut on_token,
         ),
@@ -1160,16 +1163,33 @@ pub fn benchmark_native(
             let weights =
                 gpt_oss_native::load_model(model_path, &config).map_err(|e| e.to_string())?;
             run_benchmark_trials(prompt_ids.len(), generation_tokens, num_trials, || {
+                let mut cache = if let Some(tq) = turboquant {
+                    gpt_oss_native::NativeCache::new_with_turboquant(&weights, tq)
+                } else {
+                    gpt_oss_native::NativeCache::new_with_quant(&weights, quant_config)
+                };
                 Ok(gpt_oss_native::benchmark_trial(
                     &weights,
-                    &mut gpt_oss_native::NativeCache::new_with_quant(&weights, quant_config),
+                    &mut cache,
                     prompt_ids,
                     generation_tokens,
                 ))
             })
         }
         NativeArch::Gemma4 => {
-            return Err("Gemma 4 native benchmark mode is not implemented yet".to_string());
+            use pmetal_runtime::gemma4_native;
+            let config = gemma4_native::load_config(model_path).map_err(|e| e.to_string())?;
+            let weights =
+                gemma4_native::load_model(model_path, &config).map_err(|e| e.to_string())?;
+            run_benchmark_trials(prompt_ids.len(), generation_tokens, num_trials, || {
+                let mut cache = gemma4_native::build_cache(&weights, &config);
+                Ok(gemma4_native::benchmark_trial(
+                    &weights,
+                    &mut cache,
+                    prompt_ids,
+                    generation_tokens,
+                ))
+            })
         }
     };
 
@@ -1283,6 +1303,7 @@ fn run_gpt_oss(
     input_ids: &[u32],
     max_tokens: usize,
     params: pmetal_runtime::decode::SamplingParams,
+    turboquant: Option<TurboQuantConfig>,
     quant_config: Option<pmetal_runtime::qwen3_native::QuantCacheConfig>,
     on_token: &mut dyn FnMut(u32) -> bool,
 ) -> Result<NativeGenerationOutput, String> {
@@ -1305,9 +1326,15 @@ fn run_gpt_oss(
             )
         },
         gpt_oss_native::load_model,
-        // Affine quant on full-attention layers only — sliding layers stay
-        // in the model dtype.
-        move |weights, _| gpt_oss_native::NativeCache::new_with_quant(weights, quant_config),
+        // TurboQuant or affine quant on full-attention layers only — sliding
+        // layers stay in the model dtype.
+        move |weights, _| {
+            if let Some(tq) = turboquant {
+                gpt_oss_native::NativeCache::new_with_turboquant(weights, tq)
+            } else {
+                gpt_oss_native::NativeCache::new_with_quant(weights, quant_config)
+            }
+        },
         gpt_oss_native::prefill_first_token,
         |weights, _config, cache, first_tok, remaining, sampler, on_token| {
             gpt_oss_native::generate(weights, cache, first_tok, remaining, sampler, on_token)

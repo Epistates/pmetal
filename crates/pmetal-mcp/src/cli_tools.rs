@@ -7,7 +7,7 @@
 //! leaves out is not passed.
 //!
 //! Every row is checked against the real CLI parser by a test in the `pmetal`
-//! crate (`mcp_tools_parse`), because the flags here have to match flags that
+//! crate (`cli::mcp_tools`), because the flags here have to match flags that
 //! live elsewhere.
 
 use serde_json::{Map, Value, json};

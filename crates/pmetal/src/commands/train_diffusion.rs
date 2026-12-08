@@ -152,12 +152,13 @@ pub(crate) async fn run_train_diffusion(args: TrainDiffusionSpec, ctx: RunContex
         } else {
             0.98 * running_loss + 0.02 * stats.loss as f64
         };
+        let step_tokens = ctx_ids.len().min(args.max_context_len) + canvas_len;
         callbacks.on_step_end_with_metrics(&plain_step_metrics(
             step + 1,
             args.steps,
             f64::from(stats.loss),
             f64::from(args.learning_rate),
-            0,
+            step_tokens,
             step_start.elapsed(),
         ));
 

@@ -969,12 +969,28 @@ fn render_progress(area: Rect, buf: &mut Buffer, title: &str, message: &str, pro
         .wrap(Wrap { trim: false })
         .render(msg_area, buf);
 
-    let pct = (progress * 100.0) as u16;
-    ratatui::widgets::Gauge::default()
-        .gauge_style(THEME.status_running)
-        .ratio(progress.clamp(0.0, 1.0))
-        .label(format!("{pct}%"))
+    if progress > 0.0 {
+        let pct = (progress * 100.0) as u16;
+        ratatui::widgets::Gauge::default()
+            .gauge_style(THEME.status_running)
+            .ratio(progress.clamp(0.0, 1.0))
+            .label(format!("{pct}%"))
+            .render(gauge_area, buf);
+    } else {
+        // Indeterminate activity indicator when the operation does not report
+        // byte-level completion ratios (avoids showing a permanently stuck 0%).
+        const FRAMES: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+        let tick = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() / 120)
+            .unwrap_or(0) as usize)
+            % FRAMES.len();
+        Line::from(vec![
+            Span::styled(format!("{} ", FRAMES[tick]), THEME.status_running),
+            Span::styled("Working…", THEME.text_muted),
+        ])
         .render(gauge_area, buf);
+    }
 }
 
 fn render_hf_search(

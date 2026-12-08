@@ -601,6 +601,65 @@ fn run_preview(args: PreviewArgs) -> Result<()> {
         .map(|n| n.get() as u32)
         .unwrap_or(8);
     profile.gpu_memory = gpu_ws;
+    let prefill_tflops = {
+        let lower = chip_name.to_ascii_lowercase();
+        let is_ultra = lower.contains("ultra");
+        let is_max = lower.contains("max");
+        let is_pro = lower.contains("pro");
+        if lower.contains("m5") {
+            if is_ultra {
+                96.0
+            } else if is_max {
+                52.0
+            } else if is_pro {
+                26.0
+            } else {
+                12.0
+            }
+        } else if lower.contains("m4") {
+            if is_ultra {
+                72.0
+            } else if is_max {
+                36.0
+            } else if is_pro {
+                18.0
+            } else {
+                8.8
+            }
+        } else if lower.contains("m3") {
+            if is_ultra {
+                54.0
+            } else if is_max {
+                28.4
+            } else if is_pro {
+                12.8
+            } else {
+                7.1
+            }
+        } else if lower.contains("m2") {
+            if is_ultra {
+                54.4
+            } else if is_max {
+                27.2
+            } else if is_pro {
+                13.6
+            } else {
+                7.1
+            }
+        } else if lower.contains("m1") {
+            if is_ultra {
+                42.0
+            } else if is_max {
+                20.8
+            } else if is_pro {
+                10.4
+            } else {
+                5.2
+            }
+        } else {
+            16.0
+        }
+    };
     profile.chip_name = chip_name;
     profile.unified_memory = true;
     let local_node = PlacementNodeState {
@@ -612,7 +671,7 @@ fn run_preview(args: PreviewArgs) -> Result<()> {
         cached_weight_fraction: 1.0,
         rdma_enabled: rdma.is_ready(),
         memory_bandwidth_gbps,
-        prefill_tflops: 32.0,
+        prefill_tflops,
     };
 
     let model_dir_opt = args
@@ -622,13 +681,29 @@ fn run_preview(args: PreviewArgs) -> Result<()> {
         .filter(|p| p.is_dir())
         .map(Path::to_path_buf);
 
+    let local_cfg_hidden = model_dir_opt.as_deref().and_then(|dir| {
+        let text = std::fs::read_to_string(dir.join("config.json")).ok()?;
+        let val: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let text_cfg = val.get("text_config").unwrap_or(&val);
+        text_cfg
+            .get("hidden_size")
+            .and_then(|v| v.as_u64())
+            .map(|h| h as usize)
+    });
+    let local_streamer = model_dir_opt
+        .as_deref()
+        .and_then(|dir| pmetal_models::SafetensorsLayerStreamer::open(dir).ok());
+
     let workload = ModelWorkloadSpec {
         model_id: args.model.unwrap_or_else(|| "workload".to_owned()),
         num_layers,
         num_heads: num_heads.max(1),
         num_kv_heads: num_kv_heads.max(1),
         param_bytes,
-        non_layer_bytes: param_bytes / 20,
+        non_layer_bytes: local_streamer
+            .as_ref()
+            .map(|s| s.non_layer_bytes())
+            .unwrap_or(param_bytes / 20),
         kv_cache_bytes: (args.kv_gb * (1u64 << 30) as f64) as u64,
     };
     let previews =
@@ -637,28 +712,31 @@ fn run_preview(args: PreviewArgs) -> Result<()> {
     // When a local checkpoint directory is provided, also compute the exact
     // zero-duplication safetensors layer-streaming residency plan and streamed
     // LoRA training memory budget.
-    let layer_stream_plan = model_dir_opt.as_deref().and_then(|dir| {
-        let streamer = pmetal_models::SafetensorsLayerStreamer::open(dir).ok()?;
+    let layer_stream_plan = local_streamer.as_ref().map(|streamer| {
         let plan = streamer.plan_residency(workload.kv_cache_bytes, gpu_ws);
-        Some(serde_json::json!({
+        serde_json::json!({
             "num_layers": streamer.num_layers(),
             "resident_layers": plan.resident_layers,
             "streamed_layers": plan.streamed_layers,
             "non_layer_bytes": streamer.non_layer_bytes(),
             "peak_ram_bytes": plan.peak_working_set_bytes,
             "estimated_ssd_bytes_per_token": plan.ssd_bytes_per_pass,
-        }))
+        })
     });
 
     #[cfg(feature = "trainer")]
     let streamed_lora_estimate = {
         let per_layer = workload.bytes_per_layer().max(1);
+        let hidden_size =
+            local_cfg_hidden.unwrap_or_else(|| workload.num_heads.saturating_mul(128).max(512));
+        // Estimate LoRA params for rank-16 across 4 attention/MLP projections per layer: ~8 * hidden_size * 16.
+        let lora_per_layer = (hidden_size as u64).saturating_mul(128);
         let cfg = pmetal_trainer::StreamedLoraConfig {
             num_layers: workload.num_layers,
-            hidden_size: workload.num_heads.saturating_mul(128).max(512),
+            hidden_size,
             bytes_per_frozen_layer: per_layer,
             non_layer_bytes: workload.non_layer_bytes,
-            total_lora_params: (workload.num_layers as u64).saturating_mul(262_144),
+            total_lora_params: (workload.num_layers as u64).saturating_mul(lora_per_layer),
             seq_len: 2048,
             batch_size: 1,
             activation_elem_bytes: 2,

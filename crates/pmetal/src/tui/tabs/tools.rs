@@ -61,16 +61,22 @@ pub struct ToolTab {
     readout: Readout,
 }
 
-/// MLX knobs show only for MLX output, the KL settings only with calibration,
-/// and the importance matrix (a GGUF quantizer's weighting) not for MLX output.
+/// MLX knobs show only for MLX output; GGUF-only dynamic/KL/LoRA knobs hide in
+/// MLX mode; IMatrix, Calibration Data, and Target BPW are shared across both
+/// MLX (mixed-bit budget allocation) and GGUF (importance-weighted / KL).
 fn quantize_visibility(view: &FormView<'_>, field: &FormField) -> bool {
+    let is_mlx = view.value("Format") == "mlx";
     match field.label.as_str() {
-        "MLX Bits" | "MLX Group Size" => view.value("Format") == "mlx",
-        "IMatrix" | "Calibration Data" => view.value("Format") != "mlx",
-        "Calibration Context" | "Calibration Chunks" => {
-            view.value("Format") != "mlx" && !view.value("Calibration Data").is_empty()
-        }
-        "Target BPW" | "KL Threshold" => view.value("KL Calibration") == "Enabled",
+        "MLX Bits" | "MLX Group Size" => is_mlx,
+        "Method"
+        | "LoRA Adapter"
+        | "KL Calibration"
+        | "Importance Percentile"
+        | "High-Prec Attention"
+        | "High-Prec Edge Layers" => !is_mlx,
+        "KL Threshold" => !is_mlx && view.value("KL Calibration") == "Enabled",
+        "Target BPW" => is_mlx || view.value("KL Calibration") == "Enabled",
+        "Calibration Context" | "Calibration Chunks" => !view.value("Calibration Data").is_empty(),
         _ => true,
     }
 }

@@ -157,12 +157,28 @@ pub(crate) async fn run_quantize(spec: pmetal_core::jobs::QuantizeSpec) -> anyho
     };
 
     if spec.format == "mlx" {
-        // The MLX path takes no adapter: fuse it first with `pmetal fuse`.
+        // The MLX path takes no adapter and does not use GGUF-only KL/dynamic flags.
         anyhow::ensure!(
             spec.lora.is_none(),
             "--lora is not supported with --format mlx; fuse the adapter first with `pmetal fuse`, \
              then quantize the fused model"
         );
+        anyhow::ensure!(
+            !spec.kl_calibrate,
+            "--kl-calibrate is only supported with --format gguf; for --format mlx pass --target-bpw with an imatrix/calibration dataset"
+        );
+        anyhow::ensure!(
+            !spec.attention_high_precision && spec.edge_layers_high_precision == 0,
+            "--attention-high-precision and --edge-layers-high-precision are only supported with --format gguf"
+        );
+        if !spec.method.eq_ignore_ascii_case("dynamic")
+            && !spec.method.eq_ignore_ascii_case("q4_k_m")
+        {
+            tracing::warn!(
+                method = %spec.method,
+                "--method is ignored with --format mlx (use --bits / --group-size / --target-bpw)"
+            );
+        }
         return run_quantization_mlx(
             &spec.model,
             &spec.output,
@@ -404,6 +420,9 @@ pub(crate) async fn run_quantization(
     let mut source = crate::commands::quantize_source::open(&resolved_model_path)?;
     let metas: Vec<TensorMeta> = source.tensors().to_vec();
     tracing::info!("Found {} float tensors", metas.len());
+
+    // Ensure `edge_layers_high_precision` protects both the first N and last N layers.
+    let quantizer = quantizer.with_total_layers_from_names(metas.iter().map(|m| m.name.as_str()));
 
     // 5. Plan: which tensors the file holds and in what order, under the names
     // it gives them (the names the imatrix and the calibration are keyed by).

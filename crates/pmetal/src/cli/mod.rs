@@ -762,6 +762,10 @@ mod event_log_tests {
             &["train-mtp", "-m", "m", "-s", "a.bin"],
             &["train-draft", "--target", "t", "-s", "a.bin"],
             &["train-diffusion", "--model", "m", "--dataset", "d"],
+            #[cfg(feature = "speech")]
+            &["train-tts", "-m", "m", "-d", "d", "--speaker", "ryan"],
+            #[cfg(feature = "speech")]
+            &["train-asr", "-m", "m", "-d", "d"],
         ] {
             assert!(writes_event_log(argv), "{argv:?}");
         }

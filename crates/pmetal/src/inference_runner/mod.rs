@@ -799,11 +799,25 @@ impl InferenceRunner {
 
                 let cache = build_cache_from_base_config(&base_cache_config, cache_selection.mode);
                 let mamba_cache = m.create_mamba_cache();
+                if config.kv_quant_preset.is_some() || config.kv_qjl {
+                    tracing::warn!(
+                        kv_quant_preset = ?config.kv_quant_preset,
+                        kv_qjl = config.kv_qjl,
+                        "--kv-quant-preset and --kv-qjl are only active on the native inference path; ignoring on shared model fallback"
+                    );
+                }
                 (LoadedModel::Standard(m), cache, mamba_cache, None, None)
             }
         } else if let Some(ref lora_path) = config.lora_path {
             #[cfg(feature = "lora")]
             {
+                if config.kv_quant_preset.is_some() || config.kv_qjl {
+                    tracing::warn!(
+                        kv_quant_preset = ?config.kv_quant_preset,
+                        kv_qjl = config.kv_qjl,
+                        "--kv-quant-preset and --kv-qjl are not supported with LoRA inference; ignoring"
+                    );
+                }
                 let (lora_model, cache, mamba_cache, cache_selection) =
                     load_model_with_lora(model_path, lora_path, max_seq_len, &config)?;
                 log_cache_selection(&cache_selection, max_seq_len);
@@ -826,6 +840,13 @@ impl InferenceRunner {
             let m = preloaded_model
                 .take()
                 .expect("standard path should preload the dynamic model");
+            if config.kv_quant_preset.is_some() || config.kv_qjl {
+                tracing::warn!(
+                    kv_quant_preset = ?config.kv_quant_preset,
+                    kv_qjl = config.kv_qjl,
+                    "--kv-quant-preset and --kv-qjl are only supported on native inference architectures; ignoring"
+                );
+            }
 
             let base_cache_config = m.create_cache(max_seq_len).config().clone();
             tracing::info!(tokens = max_seq_len, "Base KV cache created");

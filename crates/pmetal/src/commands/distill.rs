@@ -509,7 +509,7 @@ pub(crate) async fn run_distillation(spec: DistillSpec, ctx: RunContext) -> anyh
         pmetal_distill::DistillMethod::Offline => {
             let offline_cfg = offline_config.expect("offline config required for offline mode");
             let metadata_path = offline_cfg.logits_path.join("metadata.json");
-            let mut cache = if metadata_path.exists() {
+            let mut cache = if !offline_cfg.generate && metadata_path.exists() {
                 LogitCache::load(&offline_cfg.logits_path)?
             } else {
                 // A sampled cache's draws are taken at the loss's temperature,
@@ -522,15 +522,29 @@ pub(crate) async fn run_distillation(spec: DistillSpec, ctx: RunContext) -> anyh
                 .with_sampling_temperature(temperature)
             };
 
-            let cache_complete = metadata_path.exists()
+            let cache_complete = !offline_cfg.generate
+                && metadata_path.exists()
                 && validate_offline_cache(&cache, teacher_id, max_seq_len, train_dataset.len())
                     .is_ok();
             if !cache_complete {
-                validate_cache_for_generation(&cache, teacher_id, max_seq_len)?;
-                tracing::info!(
-                    "Generating teacher logits for offline distillation into {:?}",
-                    offline_cfg.logits_path
-                );
+                if !offline_cfg.generate && metadata_path.exists() {
+                    // Existing cache is incomplete or mismatched and `--offline-generate`
+                    // was not requested — surface the validation error rather than silently
+                    // overwriting cached logits.
+                    validate_offline_cache(&cache, teacher_id, max_seq_len, train_dataset.len())?;
+                }
+                if offline_cfg.generate {
+                    tracing::info!(
+                        "Forcing teacher logit cache generation (--offline-generate) into {:?}",
+                        offline_cfg.logits_path
+                    );
+                } else {
+                    validate_cache_for_generation(&cache, teacher_id, max_seq_len)?;
+                    tracing::info!(
+                        "Generating teacher logits for offline distillation into {:?}",
+                        offline_cfg.logits_path
+                    );
+                }
                 let mut teacher_model = pmetal_models::DynamicModel::load(&teacher_path)
                     .map_err(|e| anyhow::anyhow!("Failed to load teacher model: {}", e))?;
                 generate_teacher_logit_cache(

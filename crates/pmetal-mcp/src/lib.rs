@@ -60,7 +60,7 @@ returns a job_id at once. Follow it with job_status (state, step, loss), job_log
 `since` for only what is new) and stop_job. Steer a running training job with job_set_lr, \
 job_reduce_lr, job_reset_lr, job_save_checkpoint and job_graceful_stop. When it finishes, \
 inspect_output shows what it wrote.\n\n\
-generate, eval_perplexity, bench_train, bench_gen, bench_corpus, decide and chat run to \
+generate, speak, upscale, transcribe, vocode, eval_perplexity, bench_train, bench_gen, bench_corpus, decide and chat run to \
 completion and return the result. The dataset_* tools prepare training data.\n\n\
 Every tool's parameters are those of the matching `pmetal` command, with the same defaults: \
 leave a parameter out to get the CLI's default. Paths must lie under the server's working \
