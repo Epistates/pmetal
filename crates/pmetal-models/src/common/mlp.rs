@@ -142,5 +142,9 @@ impl Module<Array> for SwiGluMlp {
         SwiGluMlp::forward(self, &x)
     }
 
-    fn training_mode(&mut self, _mode: bool) {}
+    fn training_mode(&mut self, mode: bool) {
+        self.gate_proj.set_adapter_training(mode);
+        self.up_proj.set_adapter_training(mode);
+        self.down_proj.set_adapter_training(mode);
+    }
 }

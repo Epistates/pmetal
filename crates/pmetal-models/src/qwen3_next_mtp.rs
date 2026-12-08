@@ -129,7 +129,12 @@ impl<T: MtpTarget> MtpDrafter<T> for Qwen3NextMtpDrafter<'_> {
         let n = prompt.len();
         if n > 1 {
             let head = slice_axis(hidden, 1, 0, n as i32 - 1);
-            self.append(&prompt[1..], &head, 0)?;
+            let num_layers = self.mtp.model.layers.len().max(1);
+            let mut cur_hidden = head;
+            for layer_idx in 0..num_layers {
+                let (next_hidden, _) = self.append(&prompt[1..], &cur_hidden, layer_idx)?;
+                cur_hidden = next_hidden;
+            }
         }
         Ok(())
     }
@@ -175,7 +180,12 @@ impl<T: MtpTarget> MtpDrafter<T> for Qwen3NextMtpDrafter<'_> {
                 1,
             )
         };
-        self.append(&tokens, &hidden, 0)?;
+        let num_layers = self.mtp.model.layers.len().max(1);
+        let mut cur_hidden = hidden;
+        for layer_idx in 0..num_layers {
+            let (next_hidden, _) = self.append(&tokens, &cur_hidden, layer_idx)?;
+            cur_hidden = next_hidden;
+        }
         Ok(())
     }
 }

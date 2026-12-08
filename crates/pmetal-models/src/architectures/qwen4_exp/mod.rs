@@ -986,6 +986,26 @@ impl ModuleParameters for Qwen4ExpAttention {
         Parameter::collect_params_mut(&mut self.indexer, "indexer", &mut out);
         out
     }
+    fn freeze_parameters(&mut self, recursive: bool) {
+        self.attn.freeze_parameters(recursive);
+        Parameter::freeze_params(&mut self.indexer, recursive);
+    }
+    fn unfreeze_parameters(&mut self, recursive: bool) {
+        self.attn.unfreeze_parameters(recursive);
+        Parameter::unfreeze_params(&mut self.indexer, recursive);
+    }
+    fn all_frozen(&self) -> Option<bool> {
+        pmetal_runtime::compat::combine_all_frozen(
+            self.attn.all_frozen(),
+            Parameter::all_params_frozen(&self.indexer),
+        )
+    }
+    fn any_frozen(&self) -> Option<bool> {
+        pmetal_runtime::compat::combine_any_frozen(
+            self.attn.any_frozen(),
+            Parameter::any_param_frozen(&self.indexer),
+        )
+    }
 }
 
 impl VisitLinears for Qwen4ExpAttention {

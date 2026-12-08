@@ -690,8 +690,23 @@ impl Gemma4VisionModel {
             self.patch_embedder
                 .forward(pixel_values, position_ids, &padding_positions);
 
-        // No-padding fast path uses a fully-visible mask (None).
-        let hidden = self.encoder.forward(&inputs_embeds, position_ids, None)?;
+        // Build an additive attention mask `[B, 1, 1, N]` that masks out
+        // padding patches (`-1e9` on padding keys, `0.0` on valid keys) when
+        // any padding patches are present, keeping the fast `None` path when
+        // all patches are valid.
+        let has_padding = padding_positions.as_type::<f32>().sum_all().item_f32() > 0.0;
+        let attn_mask = if has_padding {
+            let b = pixel_values.dim(0);
+            let neg_large = Array::from_f32(-1.0e9).as_dtype(inputs_embeds.dtype().as_i32());
+            let zero = Array::from_f32(0.0).as_dtype(inputs_embeds.dtype().as_i32());
+            let m = ops::where_fn(&padding_positions, &neg_large, &zero).reshape(&[b, 1, 1, n]);
+            Some(m)
+        } else {
+            None
+        };
+        let hidden = self
+            .encoder
+            .forward(&inputs_embeds, position_ids, attn_mask.as_ref())?;
 
         let (mut pooled, _mask) =
             self.pooler
@@ -859,6 +874,15 @@ pub fn load_gemma4_vision_weights(
         ] {
             vload_param(norm, weights, &format!("{p}.{key}.weight"), &mut report);
         }
+    }
+
+    if let Some(bias) = weights.get("std_bias") {
+        model.std_bias = Some(bias.clone());
+        report.loaded += 1;
+    }
+    if let Some(scale) = weights.get("std_scale") {
+        model.std_scale = Some(scale.clone());
+        report.loaded += 1;
     }
 
     Ok(report)

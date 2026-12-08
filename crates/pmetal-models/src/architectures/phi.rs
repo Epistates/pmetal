@@ -319,7 +319,7 @@ impl PhiAttention {
                 logit_softcap: None,
                 allow_compressed: true,
                 skip_compressed_in_training: false,
-                apply_windowed_mask: false,
+                apply_windowed_mask: self.sliding_window.is_some(),
             },
             mask,
             cache,

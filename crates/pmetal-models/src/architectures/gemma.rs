@@ -55,7 +55,7 @@ pub struct GemmaConfig {
     #[serde(default = "default_rope_theta")]
     pub rope_theta: f32,
     /// Hidden activation function.
-    #[serde(default = "default_hidden_act")]
+    #[serde(default = "default_hidden_act", alias = "hidden_activation")]
     pub hidden_act: String,
     /// Attention logit softcapping (Gemma2 only).
     #[serde(default)]
@@ -578,7 +578,13 @@ impl GemmaMLP {
             "gelu" | "gelu_pytorch_tanh" | "gelu_tanh" => gelu_tanh(x),
             "silu" | "swish" => pmetal_runtime::compat::nn::silu(x),
             "relu" => pmetal_runtime::compat::nn::relu(x),
-            _ => gelu_tanh(x), // Default to gelu_tanh for Gemma
+            other => {
+                tracing::warn!(
+                    hidden_act = other,
+                    "Unrecognized Gemma hidden_act; falling back to gelu_tanh"
+                );
+                gelu_tanh(x)
+            }
         }
     }
 

@@ -37,7 +37,7 @@ pub struct DynamicModelLoadOptions {
     /// wants the dense base (or QLoRA, asked for).
     ///
     /// Honoured by every decoder architecture except Qwen4-Exp, Mllama and the
-    /// encoder, diffusion and image models
+    /// encoder and diffusion models
     /// ([`ModelArchitecture::keeps_quantized_packed`]); those unpack, and log
     /// that they did.
     pub keep_quantized: bool,
@@ -1714,8 +1714,11 @@ impl DynamicModel {
                     )));
                 }
                 let mut model = GemmaForCausalLM::new(gguf_config.to_gemma_config())?;
-                crate::loader::load_gemma_weights(&mut model, &weights)
-                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let policy = ModelArchitecture::Gemma.load_policy();
+                load_checked(&mut model, path, &policy, |model| {
+                    crate::loader::load_gemma_weights(model, &weights)
+                        .map_err(|e| Exception::custom(e.to_string()))
+                })?;
                 eval_module_parameters_batched(&model)?;
                 Self::Gemma(model)
             }
@@ -2250,7 +2253,9 @@ impl DynamicModel {
             Some(linear) => (linear.effective_weight()?, linear.bias.value.clone()),
             None => {
                 let params = self.flatten_params();
-                let tied = params.get("model.embed_tokens.weight")?;
+                let tied = params
+                    .get("model.embed_tokens.weight")
+                    .or_else(|| params.get("backbone.embeddings.weight"))?;
                 let tied = if tied.dtype() == Dtype::Uint8 {
                     ops::from_fp8(tied, Dtype::Bfloat16).ok()?
                 } else {
@@ -2809,8 +2814,13 @@ impl Module<Array> for DynamicModel {
         self.forward(&input, None)
     }
 
-    fn training_mode(&mut self, _mode: bool) {
-        // No-op for now as most models don't implement Module trait yet
+    fn training_mode(&mut self, mode: bool) {
+        self.visit_linears_mut("", &mut |_, linear| linear.set_adapter_training(mode));
+        self.visit_experts_mut("", 1, &mut |_, _, expert| {
+            if let Some(adapter) = expert.adapter.as_mut() {
+                adapter.training = mode;
+            }
+        });
     }
 }
 

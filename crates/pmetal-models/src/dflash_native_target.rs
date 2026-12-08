@@ -216,7 +216,8 @@ impl DFlashTarget for NativeQwen3Target {
     /// internal `NativeCache` instead.
     fn rollback_rejected(&mut self, _kv_cache: &mut KVCache, n: usize) -> Result<(), Exception> {
         if !self.has_gdn() {
-            qwen3_native::rollback_cache(&mut self.cache, n as i32);
+            qwen3_native::try_rollback_cache(&mut self.cache, n as i32)
+                .map_err(|e| Exception::custom(format!("NativeQwen3Target: {e}")))?;
             return Ok(());
         }
         // Only a verify recorded what replaying its GDN layers takes, and
@@ -250,7 +251,7 @@ impl DFlashTarget for NativeQwen3Target {
         let tap_layers: Vec<usize> = capture.requested_hidden_layers.clone();
         let mut captured: Vec<Array> = Vec::with_capacity(tap_layers.len());
         let has_gdn = self.has_gdn();
-        let logits = qwen3_native::forward_step_tree_verify(
+        let logits = qwen3_native::try_forward_step_tree_verify(
             &self.weights,
             input_ids,
             &mut self.cache,
@@ -260,7 +261,8 @@ impl DFlashTarget for NativeQwen3Target {
             &tap_layers,
             &mut captured,
             has_gdn.then_some(&mut self.gdn_tree_replays),
-        );
+        )
+        .map_err(|e| Exception::custom(format!("NativeQwen3Target: {e}")))?;
         if captured.len() != tap_layers.len() {
             return Err(Exception::custom(format!(
                 "NativeQwen3Target: forward_step_tree_verify returned {} hidden states, \

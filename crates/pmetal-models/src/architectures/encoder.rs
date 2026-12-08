@@ -94,6 +94,34 @@ impl ModuleParameters for EncoderModel {
             Self::ModernBert(model) => model.parameters_mut(),
         }
     }
+
+    fn freeze_parameters(&mut self, recursive: bool) {
+        match self {
+            Self::Bert(model) => model.freeze_parameters(recursive),
+            Self::ModernBert(model) => model.freeze_parameters(recursive),
+        }
+    }
+
+    fn unfreeze_parameters(&mut self, recursive: bool) {
+        match self {
+            Self::Bert(model) => model.unfreeze_parameters(recursive),
+            Self::ModernBert(model) => model.unfreeze_parameters(recursive),
+        }
+    }
+
+    fn all_frozen(&self) -> Option<bool> {
+        match self {
+            Self::Bert(model) => model.all_frozen(),
+            Self::ModernBert(model) => model.all_frozen(),
+        }
+    }
+
+    fn any_frozen(&self) -> Option<bool> {
+        match self {
+            Self::Bert(model) => model.any_frozen(),
+            Self::ModernBert(model) => model.any_frozen(),
+        }
+    }
 }
 
 impl VisitLinears for EncoderModel {
@@ -105,6 +133,17 @@ impl VisitLinears for EncoderModel {
         match self {
             Self::Bert(model) => model.visit_linears_mut(prefix, f),
             Self::ModernBert(model) => model.visit_linears_mut(prefix, f),
+        }
+    }
+
+    fn visit_embeddings_mut(
+        &mut self,
+        prefix: &str,
+        f: &mut dyn FnMut(&str, &mut pmetal_runtime::compat::Embedding),
+    ) {
+        match self {
+            Self::Bert(model) => model.visit_embeddings_mut(prefix, f),
+            Self::ModernBert(model) => model.visit_embeddings_mut(prefix, f),
         }
     }
 }

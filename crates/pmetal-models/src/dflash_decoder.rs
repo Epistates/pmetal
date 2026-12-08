@@ -999,6 +999,10 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
         ) {
             config
         } else {
+            tracing::warn!(
+                requested_cache_mode = ?config.cache_mode,
+                "DDTree speculative verify requires CacheMode::Standard; switching cache mode to Standard"
+            );
             tree_config = DFlashConfig {
                 cache_mode: pmetal_cache::kv_cache::CacheMode::Standard,
                 ..config.clone()
@@ -1369,7 +1373,7 @@ impl DFlashTarget for DynamicModel {
             Self::Cohere(_) => Err(dflash_architecture_unsupported("Cohere")),
             Self::Granite(_) => Err(dflash_architecture_unsupported("Granite")),
             Self::NemotronH(_) => Err(dflash_architecture_unsupported("NemotronH")),
-            Self::Qwen4Exp(_) => Err(dflash_architecture_unsupported("Qwen4Exp")),
+            Self::Qwen4Exp(m) => Ok(m.model.embed_tokens.forward(input_ids)),
             // Mllama's decoder interleaves cross-attention layers whose KV
             // comes from images, so a text-only draft model cannot mirror it.
             Self::Mllama(_) => Err(dflash_architecture_unsupported("Mllama")),
@@ -1449,7 +1453,19 @@ impl DFlashTarget for DynamicModel {
             Self::Cohere(_) => Err(dflash_architecture_unsupported("Cohere")),
             Self::Granite(_) => Err(dflash_architecture_unsupported("Granite")),
             Self::NemotronH(_) => Err(dflash_architecture_unsupported("NemotronH")),
-            Self::Qwen4Exp(_) => Err(dflash_architecture_unsupported("Qwen4Exp")),
+            Self::Qwen4Exp(m) => {
+                let hidden = m.model.forward_with_cache_and_capture(
+                    input_ids,
+                    mask,
+                    kv_cache,
+                    mamba_cache,
+                    Some(capture),
+                )?;
+                match &mut m.lm_head {
+                    Some(lm) => Module::forward(lm, &hidden),
+                    None => Ok(m.model.embed_tokens.as_linear(&hidden)),
+                }
+            }
             Self::Mllama(_) => Err(dflash_architecture_unsupported("Mllama")),
             Self::Bert(_) | Self::DiffusionGemma(_) => Err(Exception::custom(
                 "DFlashTarget: BERT / DiffusionGemma are not causal LMs",
@@ -1503,6 +1519,10 @@ impl DFlashTarget for DynamicModel {
                     m.config.final_logit_softcapping,
                 ))
             }
+            Self::Qwen4Exp(m) => match &mut m.lm_head {
+                Some(lm) => Ok(Module::forward(lm, hidden)?),
+                None => Ok(m.model.embed_tokens.as_linear(hidden)),
+            },
             _ => Err(dflash_architecture_unsupported("lm_head_project")),
         }
     }

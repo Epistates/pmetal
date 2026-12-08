@@ -619,5 +619,8 @@ impl pmetal_runtime::compat::Module<Array> for BertModel {
         BertModel::forward(self, &input, None)
     }
 
-    fn training_mode(&mut self, _mode: bool) {}
+    fn training_mode(&mut self, mode: bool) {
+        use pmetal_runtime::compat::VisitLinears;
+        self.visit_linears_mut("", &mut |_, linear| linear.set_adapter_training(mode));
+    }
 }

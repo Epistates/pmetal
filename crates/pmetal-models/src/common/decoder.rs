@@ -87,6 +87,46 @@ where
         );
         out
     }
+
+    fn freeze_parameters(&mut self, recursive: bool) {
+        Parameter::freeze_params(&mut self.self_attn, recursive);
+        Parameter::freeze_params(&mut self.mlp, recursive);
+        Parameter::freeze_params(&mut self.input_layernorm, recursive);
+        Parameter::freeze_params(&mut self.post_attention_layernorm, recursive);
+    }
+
+    fn unfreeze_parameters(&mut self, recursive: bool) {
+        Parameter::unfreeze_params(&mut self.self_attn, recursive);
+        Parameter::unfreeze_params(&mut self.mlp, recursive);
+        Parameter::unfreeze_params(&mut self.input_layernorm, recursive);
+        Parameter::unfreeze_params(&mut self.post_attention_layernorm, recursive);
+    }
+
+    fn all_frozen(&self) -> Option<bool> {
+        use pmetal_runtime::compat::combine_all_frozen;
+        let a = combine_all_frozen(
+            Parameter::all_params_frozen(&self.self_attn),
+            Parameter::all_params_frozen(&self.mlp),
+        );
+        let b = combine_all_frozen(
+            Parameter::all_params_frozen(&self.input_layernorm),
+            Parameter::all_params_frozen(&self.post_attention_layernorm),
+        );
+        combine_all_frozen(a, b)
+    }
+
+    fn any_frozen(&self) -> Option<bool> {
+        use pmetal_runtime::compat::combine_any_frozen;
+        let a = combine_any_frozen(
+            Parameter::any_param_frozen(&self.self_attn),
+            Parameter::any_param_frozen(&self.mlp),
+        );
+        let b = combine_any_frozen(
+            Parameter::any_param_frozen(&self.input_layernorm),
+            Parameter::any_param_frozen(&self.post_attention_layernorm),
+        );
+        combine_any_frozen(a, b)
+    }
 }
 
 impl<A, M, N> VisitLinears for PreNormDecoderLayer<A, M, N>

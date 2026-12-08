@@ -160,6 +160,30 @@ impl ModuleParameters for SwitchMlp {
             ("down_proj", &mut self.down_proj),
         ])
     }
+
+    fn freeze_parameters(&mut self, recursive: bool) {
+        self.gate_proj.freeze_parameters(recursive);
+        self.up_proj.freeze_parameters(recursive);
+        self.down_proj.freeze_parameters(recursive);
+    }
+
+    fn unfreeze_parameters(&mut self, recursive: bool) {
+        self.gate_proj.unfreeze_parameters(recursive);
+        self.up_proj.unfreeze_parameters(recursive);
+        self.down_proj.unfreeze_parameters(recursive);
+    }
+
+    fn all_frozen(&self) -> Option<bool> {
+        use pmetal_runtime::compat::combine_all_frozen;
+        let acc = combine_all_frozen(self.gate_proj.all_frozen(), self.up_proj.all_frozen());
+        combine_all_frozen(acc, self.down_proj.all_frozen())
+    }
+
+    fn any_frozen(&self) -> Option<bool> {
+        use pmetal_runtime::compat::combine_any_frozen;
+        let acc = combine_any_frozen(self.gate_proj.any_frozen(), self.up_proj.any_frozen());
+        combine_any_frozen(acc, self.down_proj.any_frozen())
+    }
 }
 
 impl pmetal_runtime::compat::VisitLinears for SwitchMlp {
@@ -268,6 +292,24 @@ impl ModuleParameters for PlainSwitchMlp {
 
     fn parameters_mut(&mut self) -> ModuleParamMut<'_> {
         named_parameters_mut(vec![("fc1", &mut self.fc1), ("fc2", &mut self.fc2)])
+    }
+
+    fn freeze_parameters(&mut self, recursive: bool) {
+        self.fc1.freeze_parameters(recursive);
+        self.fc2.freeze_parameters(recursive);
+    }
+
+    fn unfreeze_parameters(&mut self, recursive: bool) {
+        self.fc1.unfreeze_parameters(recursive);
+        self.fc2.unfreeze_parameters(recursive);
+    }
+
+    fn all_frozen(&self) -> Option<bool> {
+        pmetal_runtime::compat::combine_all_frozen(self.fc1.all_frozen(), self.fc2.all_frozen())
+    }
+
+    fn any_frozen(&self) -> Option<bool> {
+        pmetal_runtime::compat::combine_any_frozen(self.fc1.any_frozen(), self.fc2.any_frozen())
     }
 }
 

@@ -692,9 +692,9 @@ impl GraniteAttention {
         &mut self,
         x: &Array,
         mask: Option<&Array>,
-        _position_ids: Option<&Array>,
+        position_ids: Option<&Array>,
     ) -> Result<Array, Exception> {
-        self.forward_with_cache(x, mask, None, None)
+        self.forward_with_cache(x, mask, None, position_ids)
     }
 
     /// Forward pass with optional KV cache.

@@ -197,6 +197,7 @@ impl Qwen2Config {
             num_hidden_layers: 24,
             num_attention_heads: 14,
             num_key_value_heads: Some(2),
+            head_dim: Some(64),
             ..Default::default()
         }
     }

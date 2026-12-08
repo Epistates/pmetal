@@ -428,6 +428,30 @@ impl ModuleParameters for Llama4FeedForward {
             Self::Moe(m) => m.parameters_mut(),
         }
     }
+    fn freeze_parameters(&mut self, recursive: bool) {
+        match self {
+            Self::Dense(m) => m.freeze_parameters(recursive),
+            Self::Moe(m) => m.freeze_parameters(recursive),
+        }
+    }
+    fn unfreeze_parameters(&mut self, recursive: bool) {
+        match self {
+            Self::Dense(m) => m.unfreeze_parameters(recursive),
+            Self::Moe(m) => m.unfreeze_parameters(recursive),
+        }
+    }
+    fn all_frozen(&self) -> Option<bool> {
+        match self {
+            Self::Dense(m) => m.all_frozen(),
+            Self::Moe(m) => m.all_frozen(),
+        }
+    }
+    fn any_frozen(&self) -> Option<bool> {
+        match self {
+            Self::Dense(m) => m.any_frozen(),
+            Self::Moe(m) => m.any_frozen(),
+        }
+    }
 }
 
 impl Llama4FeedForward {

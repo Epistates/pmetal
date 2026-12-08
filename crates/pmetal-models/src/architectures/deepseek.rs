@@ -263,7 +263,9 @@ impl DeepSeekAttention {
                 let q_a = nn::LinearBuilder::new(hidden_size, q_lora_rank)
                     .bias(config.attention_bias)
                     .build()?;
-                let q_a_norm = nn::RmsNormBuilder::new(q_lora_rank).eps(1e-6).build()?;
+                let q_a_norm = nn::RmsNormBuilder::new(q_lora_rank)
+                    .eps(config.rms_norm_eps)
+                    .build()?;
                 let q_b = nn::LinearBuilder::new(q_lora_rank, n_heads * q_head_dim)
                     .bias(false)
                     .build()?;
@@ -279,7 +281,7 @@ impl DeepSeekAttention {
                 .bias(config.attention_bias)
                 .build()?;
         let kv_a_layernorm = nn::RmsNormBuilder::new(config.kv_lora_rank)
-            .eps(1e-6)
+            .eps(config.rms_norm_eps)
             .build()?;
         let kv_b_proj = nn::LinearBuilder::new(
             config.kv_lora_rank,
@@ -1123,20 +1125,22 @@ impl DeepSeek {
         }
         let mut h_prev = hidden_final;
         let embeddings = self.model.embed_tokens.forward(input_ids);
-        for mtp_module in &mut self.mtp_modules {
-            let e_curr = pmetal_runtime::compat::ops::slice_axis_from(&embeddings, 1, 1);
-            let e_curr_padded = pmetal_runtime::compat::ops::concatenate_axis(
-                &[
-                    &e_curr,
-                    &Array::zeros_f32(&[embeddings.dim(0), 1, self.config.hidden_size]),
-                ],
-                1,
+        let seq_len = embeddings.dim(1);
+        let emb_dtype = embeddings.dtype();
+        for (depth_idx, mtp_module) in self.mtp_modules.iter_mut().enumerate() {
+            let shift = (depth_idx as i32 + 1).min(seq_len);
+            let e_curr = pmetal_runtime::compat::ops::slice_axis_from(&embeddings, 1, shift);
+            let pad = pmetal_runtime::compat::ops::zeros_dtype(
+                &[embeddings.dim(0), shift, self.config.hidden_size],
+                emb_dtype,
             );
+            let e_curr_padded = pmetal_runtime::compat::ops::concatenate_axis(&[&e_curr, &pad], 1);
             h_prev = mtp_module.forward(&h_prev, &e_curr_padded, mask)?;
+            let normed = self.model.norm.forward(&h_prev);
             all_logits.push(Self::project(
                 &self.lm_head,
                 &self.model.embed_tokens,
-                &h_prev,
+                &normed,
             ));
         }
         Ok(all_logits)

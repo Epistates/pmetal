@@ -1467,7 +1467,6 @@ mod tests {
 
     #[test]
     #[serial]
-    #[ignore = "bridge ModuleParameters default freeze/unfreeze are no-ops — impl_module_params! does not generate them"]
     fn test_freeze_unfreeze_delegation() {
         let config = tiny_moe_config();
         let mut mlp = Qwen3MoEFeedForward::MoE(Qwen3MoEBlock::new(&config).unwrap());
@@ -1475,9 +1474,22 @@ mod tests {
         // Freeze all parameters
         mlp.freeze_parameters(true);
         assert_eq!(mlp.all_frozen(), Some(true));
+        assert_eq!(mlp.any_frozen(), Some(true));
 
         // Unfreeze all parameters
         mlp.unfreeze_parameters(true);
         assert_eq!(mlp.all_frozen(), Some(false));
+        assert_eq!(mlp.any_frozen(), Some(false));
+
+        // Dense variant also delegates freeze/unfreeze and updates trainable_parameters
+        let mut dense = Qwen3MoEFeedForward::Dense(
+            Qwen3MoEDenseMLP::new(config.hidden_size, config.intermediate_size).unwrap(),
+        );
+        dense.freeze_parameters(true);
+        assert_eq!(dense.all_frozen(), Some(true));
+        assert!(dense.trainable_parameters().is_empty());
+        dense.unfreeze_parameters(true);
+        assert_eq!(dense.all_frozen(), Some(false));
+        assert!(!dense.trainable_parameters().is_empty());
     }
 }

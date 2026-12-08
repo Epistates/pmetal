@@ -440,21 +440,34 @@ pub fn load_gemma4_assistant_weights(
         report.loaded += 1;
     }
 
-    let mut required = vec![
-        "model.embed_tokens.weight",
-        "model.norm.weight",
-        "pre_projection.weight",
-        "post_projection.weight",
-        "lm_head.weight",
+    let mut required: Vec<String> = vec![
+        "model.embed_tokens.weight".to_string(),
+        "model.norm.weight".to_string(),
+        "pre_projection.weight".to_string(),
+        "post_projection.weight".to_string(),
+        "lm_head.weight".to_string(),
     ];
     if model.config.use_ordered_embeddings {
-        required.push("masked_embedding.centroids.weight");
-        required.push("masked_embedding.token_ordering");
+        required.push("masked_embedding.centroids.weight".to_string());
+        required.push("masked_embedding.token_ordering".to_string());
+    }
+    for i in 0..model.model.layers.len() {
+        for suffix in [
+            "input_layernorm.weight",
+            "self_attn.q_proj.weight",
+            "self_attn.k_proj.weight",
+            "self_attn.v_proj.weight",
+            "self_attn.o_proj.weight",
+            "mlp.gate_proj.weight",
+            "mlp.up_proj.weight",
+            "mlp.down_proj.weight",
+        ] {
+            required.push(format!("model.layers.{i}.{suffix}"));
+        }
     }
     let missing: Vec<String> = required
         .into_iter()
-        .filter(|key| !loaded_keys.contains(*key))
-        .map(str::to_string)
+        .filter(|key| !loaded_keys.contains(key))
         .collect();
     if !missing.is_empty() {
         return Err(Exception::custom(format!(

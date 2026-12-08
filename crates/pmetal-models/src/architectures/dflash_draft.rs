@@ -789,9 +789,13 @@ fn assign_layer_weight(layer: &mut DFlashDecoderLayer, suffix: &str, weight: Arr
             layer.post_attention_layernorm.weight = Param::new(weight);
         }
         "self_attn.q_proj.weight" => layer.self_attn.q_proj.weight = Param::new(weight),
+        "self_attn.q_proj.bias" => layer.self_attn.q_proj.bias = Param::new(Some(weight)),
         "self_attn.k_proj.weight" => layer.self_attn.k_proj.weight = Param::new(weight),
+        "self_attn.k_proj.bias" => layer.self_attn.k_proj.bias = Param::new(Some(weight)),
         "self_attn.v_proj.weight" => layer.self_attn.v_proj.weight = Param::new(weight),
+        "self_attn.v_proj.bias" => layer.self_attn.v_proj.bias = Param::new(Some(weight)),
         "self_attn.o_proj.weight" => layer.self_attn.o_proj.weight = Param::new(weight),
+        "self_attn.o_proj.bias" => layer.self_attn.o_proj.bias = Param::new(Some(weight)),
         "self_attn.q_norm.weight" => layer.self_attn.q_norm.weight = Param::new(weight),
         "self_attn.k_norm.weight" => layer.self_attn.k_norm.weight = Param::new(weight),
         "mlp.gate_proj.weight" => layer.mlp.gate_proj.weight = Param::new(weight),
