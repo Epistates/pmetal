@@ -10,6 +10,27 @@ use crate::InlineArray;
 use crate::native_weight::LayerWeight;
 use crate::nn::moe::ExpertLora;
 
+/// Runtime override for Mixture-of-Experts top-k routing.
+///
+/// Supports changing the number of active experts per token at inference time
+/// (e.g. `k=8 → k=16` for reasoning/coding or `k=8 → k=4` for memory/bandwidth
+/// savings) with optional per-token α norm rescaling (Eq. 4 of "Watch Your
+/// Norms," Ebing & Glavaš, EMNLP 2026).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MoeRoutingOverride {
+    /// Override active experts per token (`None` keeps the model's `num_experts_per_tok`).
+    pub top_k: Option<i32>,
+    /// Apply Eq. 4 per-token α rescaling when `top_k` differs from `train_top_k`.
+    pub norm_rescale: bool,
+}
+
+impl MoeRoutingOverride {
+    /// Whether this override changes runtime routing behavior.
+    pub fn is_active(&self) -> bool {
+        self.top_k.is_some() || self.norm_rescale
+    }
+}
+
 /// The top-k softmax router of Qwen3-MoE and the Qwen3.5 family, as
 /// transformers' `Qwen3MoeTopKRouter` and `Qwen3_5MoeTopKRouter` compute it:
 /// `[S, experts]` router logits to each row's `top_k` experts and their
@@ -31,10 +52,30 @@ pub fn route_top_k(
     norm_topk_prob: bool,
     out_dtype: i32,
 ) -> (InlineArray, InlineArray) {
+    route_top_k_wyn(
+        router_logits,
+        top_k,
+        top_k,
+        norm_topk_prob,
+        false,
+        out_dtype,
+    )
+}
+
+/// [`route_top_k`] with runtime `top_k` override and optional Eq. 4
+/// "Watch Your Norms" per-token α rescaling (`α = sum(top-r) / sum(top-k_train)`).
+pub fn route_top_k_wyn(
+    router_logits: &InlineArray,
+    top_k: i32,
+    train_top_k: i32,
+    norm_topk_prob: bool,
+    norm_rescale: bool,
+    out_dtype: i32,
+) -> (InlineArray, InlineArray) {
     let probs = router_logits
         .as_dtype(crate::compat::Dtype::Float32.as_i32())
         .softmax_precise(-1);
-    let (inds, weights) = top_k_scores(&probs, top_k, norm_topk_prob);
+    let (inds, weights) = top_k_scores_wyn(&probs, top_k, train_top_k, norm_topk_prob, norm_rescale);
     (inds, weights.as_dtype(out_dtype))
 }
 
@@ -72,6 +113,76 @@ pub fn top_k_scores(
         let floor = InlineArray::scalar_like(1e-8, &total);
         weights = weights.divide(&crate::compat::ops::maximum(&total, &floor));
     }
+    (inds, weights)
+}
+
+/// [`top_k_scores`] with optional Eq. 4 "Watch Your Norms" per-token α rescaling
+/// (Ebing & Glavaš, EMNLP 2026) when `norm_rescale` is enabled and
+/// `top_k != train_top_k`.
+///
+/// Given post-activation router scores `scores` (`[S, experts]`):
+/// - If `!norm_rescale || top_k == train_top_k`, delegates to [`top_k_scores`].
+/// - If `norm_topk_prob == true`: normalizes by `max(sum(top-k_train scores), 1e-8)`,
+///   which equals `(top_r / sum_r) * (sum_r / sum_train) = α * w_norm`.
+/// - If `norm_topk_prob == false`: preserves training probability mass via
+///   `top_r * (sum_train / max(sum_r, 1e-8))`.
+///
+/// # Panics
+///
+/// If `top_k` or `train_top_k` is not in `1..=experts`.
+pub fn top_k_scores_wyn(
+    scores: &InlineArray,
+    top_k: i32,
+    train_top_k: i32,
+    norm_topk_prob: bool,
+    norm_rescale: bool,
+) -> (InlineArray, InlineArray) {
+    if !norm_rescale || top_k == train_top_k {
+        return top_k_scores(scores, top_k, norm_topk_prob);
+    }
+    let (rows, experts) = (scores.dim(0), scores.dim(1));
+    assert!(
+        (1..=experts).contains(&top_k),
+        "top_k {top_k} is not within the {experts} experts"
+    );
+    assert!(
+        (1..=experts).contains(&train_top_k),
+        "train_top_k {train_top_k} is not within the {experts} experts"
+    );
+
+    let inds = scores
+        .argpartition(-top_k, -1)
+        .slice(&[0, experts - top_k], &[rows, experts])
+        .stop_gradient();
+    let top_r_weights = scores.take_along_axis(&inds, -1);
+
+    // When r > k_train, the top-k_train scores live inside top_r_weights, so we
+    // only partition width `top_k` rather than width `experts`.
+    let sum_train = if top_k > train_top_k {
+        let train_inds = top_r_weights
+            .argpartition(-train_top_k, -1)
+            .slice(&[0, top_k - train_top_k], &[rows, top_k])
+            .stop_gradient();
+        top_r_weights
+            .take_along_axis(&train_inds, -1)
+            .sum_axis(-1, true)
+    } else {
+        let train_inds = scores
+            .argpartition(-train_top_k, -1)
+            .slice(&[0, experts - train_top_k], &[rows, experts])
+            .stop_gradient();
+        scores.take_along_axis(&train_inds, -1).sum_axis(-1, true)
+    };
+
+    let weights = if norm_topk_prob {
+        let floor = InlineArray::scalar_like(1e-8, &sum_train);
+        top_r_weights.divide(&crate::compat::ops::maximum(&sum_train, &floor))
+    } else {
+        let sum_r = top_r_weights.sum_axis(-1, true);
+        let floor = InlineArray::scalar_like(1e-8, &sum_r);
+        let scale = sum_train.divide(&crate::compat::ops::maximum(&sum_r, &floor));
+        top_r_weights.multiply(&scale)
+    };
     (inds, weights)
 }
 
@@ -1190,6 +1301,61 @@ mod dispatch_tests {
                     row[e] / kept
                 );
             }
+        }
+    }
+
+    #[test]
+    fn wyn_rescale_matches_stock_when_r_equals_k_train() {
+        let logits = array(&[3, 12], 41);
+        let (inds_stock, w_stock) = route_top_k(&logits, 4, true, crate::dtype::F32);
+        let (inds_wyn, w_wyn) = route_top_k_wyn(&logits, 4, 4, true, true, crate::dtype::F32);
+        assert_eq!(to_vec(&inds_stock.as_dtype(crate::dtype::F32)), to_vec(&inds_wyn.as_dtype(crate::dtype::F32)));
+        assert_eq!(to_vec(&w_stock), to_vec(&w_wyn));
+    }
+
+    #[test]
+    fn wyn_rescale_expand_and_reduce_eq4() {
+        // Construct probabilities with clear ordering over 6 experts.
+        let scores = InlineArray::from_f32_slice(
+            &[
+                0.40, 0.25, 0.15, 0.10, 0.06, 0.04, // row 0: top-2=0.65, top-4=0.90, top-1=0.40
+                0.05, 0.30, 0.10, 0.35, 0.12, 0.08, // row 1: top-2=0.65, top-4=0.87, top-1=0.35
+            ],
+            &[2, 6],
+        );
+
+        // Expansion: r=4, k_train=2 with norm_topk_prob=true => weight sum = sum_4 / sum_2
+        let (inds_exp, w_exp) = top_k_scores_wyn(&scores, 4, 2, true, true);
+        let w_exp_v = to_vec(&w_exp);
+        let inds_exp_v = to_vec(&inds_exp.as_dtype(crate::dtype::F32));
+        let row0_sum: f32 = w_exp_v[0..4].iter().sum();
+        let row1_sum: f32 = w_exp_v[4..8].iter().sum();
+        assert!((row0_sum - 0.90 / 0.65).abs() < 1e-5, "row0_sum={row0_sum}");
+        assert!((row1_sum - 0.87 / 0.65).abs() < 1e-5, "row1_sum={row1_sum}");
+        // Verify top-2 experts retain exact k=2 normalized weights.
+        for slot in 0..4 {
+            if inds_exp_v[slot] as i32 == 0 {
+                assert!((w_exp_v[slot] - 0.40 / 0.65).abs() < 1e-5);
+            }
+        }
+
+        // Reduction: r=1, k_train=2 with norm_topk_prob=true => alpha = sum_1 / sum_2 < 1
+        let (_, w_red) = top_k_scores_wyn(&scores, 1, 2, true, true);
+        let w_red_v = to_vec(&w_red);
+        assert!((w_red_v[0] - 0.40 / 0.65).abs() < 1e-5);
+        assert!((w_red_v[1] - 0.35 / 0.65).abs() < 1e-5);
+
+        // norm_topk_prob=false: weights scale by sum_train / sum_r so total mass == sum_train
+        let (_, w_unnorm) = top_k_scores_wyn(&scores, 4, 2, false, true);
+        let w_unnorm_v = to_vec(&w_unnorm);
+        assert!((w_unnorm_v[0..4].iter().sum::<f32>() - 0.65).abs() < 1e-5);
+        assert!((w_unnorm_v[4..8].iter().sum::<f32>() - 0.65).abs() < 1e-5);
+
+        // Underflow safety: all zeros must yield zeros, not NaNs
+        let zeros = InlineArray::zeros(&[1, 6], crate::dtype::F32);
+        let (_, w_zero) = top_k_scores_wyn(&zeros, 4, 2, true, true);
+        for v in to_vec(&w_zero) {
+            assert_eq!(v, 0.0);
         }
     }
 }

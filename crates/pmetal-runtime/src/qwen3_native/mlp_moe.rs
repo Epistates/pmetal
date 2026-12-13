@@ -51,13 +51,15 @@ fn moe_routed_forward(lw: &LayerWeights, x_flat: &InlineArray) -> InlineArray {
     // ── Router ──────────────────────────────────────────────────────────────
     // The experts a token goes to and their weights, `[S, top_k]` each, from
     // an f32 softmax as transformers computes it.
-    let (inds, scores) = crate::native_moe::route_top_k(
+    let (inds, scores) = crate::native_moe::route_top_k_wyn(
         &lw.moe_router_w
             .as_ref()
             .expect("a MoE layer loads a router")
             .matmul_from(x_flat),
         lw.moe_top_k,
+        lw.moe_train_top_k,
         lw.moe_norm_topk_prob,
+        lw.moe_norm_rescale,
         x_flat.dtype_raw(),
     );
 
@@ -79,7 +81,8 @@ pub(super) fn moe_forward(lw: &LayerWeights, x: &InlineArray) -> InlineArray {
     let h = x.dim(2);
     let s = b * t; // flattened sequence length
 
-    if (1..=8).contains(&s) && crate::decode::compiled_decode_enabled() {
+    let wyn_active = lw.moe_norm_rescale && lw.moe_top_k != lw.moe_train_top_k;
+    if (1..=8).contains(&s) && !wyn_active && crate::decode::compiled_decode_enabled() {
         let shared = match (
             lw.shared_gate_w.as_ref(),
             lw.shared_up_w.as_ref(),

@@ -40,7 +40,9 @@ pub(crate) struct LayerWeights {
     pub(crate) shared_expert_gate_w: Option<LayerWeight>,
 
     pub(crate) moe_top_k: i32,
+    pub(crate) moe_train_top_k: i32,
     pub(crate) moe_norm_topk_prob: bool,
+    pub(crate) moe_norm_rescale: bool,
     pub(crate) is_moe_layer: bool,
 
     // Attention-specific (only when !is_linear)
@@ -124,6 +126,38 @@ impl std::fmt::Debug for NativeWeights {
             .field("tie_word_embeddings", &self.tie_word_embeddings)
             .field("model_dtype", &self.model_dtype)
             .finish()
+    }
+}
+
+impl NativeWeights {
+    /// Apply a runtime MoE top-k / WYN per-token α norm rescale override across all MoE layers.
+    pub fn set_moe_routing_override(
+        &mut self,
+        override_cfg: crate::native_moe::MoeRoutingOverride,
+    ) -> crate::RuntimeResult<()> {
+        for lw in &mut self.layers {
+            if !lw.is_moe_layer {
+                continue;
+            }
+            if let Some(k) = override_cfg.top_k {
+                let num_experts = lw
+                    .moe_router_w
+                    .as_ref()
+                    .map(|w| match w {
+                        LayerWeight::Dense(arr) => arr.dim(1),
+                        LayerWeight::Quantized { weight, .. } => weight.dim(0),
+                    })
+                    .unwrap_or(k);
+                if k <= 0 || k > num_experts {
+                    return Err(crate::RuntimeError::Config(format!(
+                        "moe_top_k {k} must be within 1..={num_experts}"
+                    )));
+                }
+                lw.moe_top_k = k;
+            }
+            lw.moe_norm_rescale = override_cfg.norm_rescale;
+        }
+        Ok(())
     }
 }
 

@@ -539,7 +539,9 @@ pub fn load_model(
             shared_down_w,
             shared_expert_gate_w,
             moe_top_k: config.num_experts_per_tok,
+            moe_train_top_k: config.num_experts_per_tok,
             moe_norm_topk_prob: config.norm_topk_prob,
+            moe_norm_rescale: false,
             is_moe_layer,
             // Attention — filled below when !is_linear
             attn_q_w: None,
