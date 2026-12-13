@@ -26,12 +26,7 @@ fn small_model() -> AdaptedModel {
         DynamicModel::from_config(&serde_json::to_string(&config).unwrap()).expect("llama builds");
     AdaptedModel::attach(
         base,
-        LoraConfig {
-            r: 8,
-            alpha: 16.0,
-            dropout: 0.0,
-            ..Default::default()
-        },
+        LoraConfig::builder().r(8).alpha(16.0).dropout(0.0).build(),
     )
     .expect("attach adapters")
 }
@@ -52,19 +47,18 @@ fn pairs(n: usize) -> Vec<PreferencePair> {
 }
 
 fn config(steps: usize, lr: f64) -> TrainingConfig {
-    TrainingConfig {
-        learning_rate: lr,
-        batch_size: 4,
-        gradient_accumulation_steps: 1,
-        num_epochs: 100,
-        max_steps: Some(steps),
-        warmup_steps: 0,
-        lr_scheduler: pmetal_core::LrSchedulerType::Constant,
-        max_grad_norm: 1.0,
-        logging_steps: 1000,
-        seed: 3,
-        ..Default::default()
-    }
+    TrainingConfig::builder()
+        .learning_rate(lr)
+        .batch_size(4)
+        .gradient_accumulation_steps(1)
+        .num_epochs(100)
+        .max_steps(steps)
+        .warmup_steps(0)
+        .lr_scheduler(pmetal_core::LrSchedulerType::Constant)
+        .max_grad_norm(1.0)
+        .logging_steps(1000)
+        .seed(3)
+        .build()
 }
 
 fn adamw(lr: f64) -> AdamW {
@@ -232,10 +226,8 @@ fn kto_learns_desirable_from_undesirable() {
 /// built, not somewhere in the first step.
 #[test]
 fn trainers_validate_their_training_configuration_at_construction() {
-    let bad = TrainingConfig {
-        learning_rate: f64::NAN,
-        ..config(1, 1e-3)
-    };
+    let mut bad = config(1, 1e-3);
+    bad.learning_rate = f64::NAN;
     let dpo = PreferenceLoss::Dpo {
         beta: 0.1,
         label_smoothing: 0.0,

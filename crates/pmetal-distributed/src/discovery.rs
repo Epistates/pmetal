@@ -19,13 +19,11 @@
 use crate::error::DistributedError;
 use crate::identity::NodeIdentity;
 use crate::namespace::{NetworkNamespace, validate_peer_namespace};
+use crate::peer::{Multiaddr, PeerId};
 use crate::secret::ClusterSecret;
 use anyhow::Result;
 use futures::StreamExt;
-use libp2p::{
-    Multiaddr, PeerId, Swarm, SwarmBuilder, identify, mdns, noise, ping, swarm::SwarmEvent, tcp,
-    yamux,
-};
+use libp2p::{Swarm, SwarmBuilder, identify, mdns, noise, ping, swarm::SwarmEvent, tcp, yamux};
 use pmetal_core::sync::{read_locked, write_locked};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -81,7 +79,7 @@ mod behaviour {
     }
 }
 
-pub use behaviour::{PMetalBehaviour, PMetalBehaviourEvent};
+use behaviour::{PMetalBehaviour, PMetalBehaviourEvent};
 
 /// Discovered peer information.
 #[derive(Debug, Clone)]
@@ -213,7 +211,7 @@ impl DiscoveryService {
         let mut swarm = self.build_swarm()?;
 
         // Listen on all interfaces
-        let listen_addr: Multiaddr = format!("/ip4/0.0.0.0/tcp/{}", self.listen_port)
+        let listen_addr: libp2p::Multiaddr = format!("/ip4/0.0.0.0/tcp/{}", self.listen_port)
             .parse()
             .map_err(|e| DistributedError::Config(format!("Invalid listen address: {}", e)))?;
 
@@ -243,9 +241,10 @@ impl DiscoveryService {
                 SwarmEvent::ConnectionEstablished {
                     peer_id, endpoint, ..
                 } => {
-                    let addr = endpoint.get_remote_address();
+                    let peer_id = PeerId::from_libp2p(peer_id);
+                    let addr = Multiaddr::from_libp2p(endpoint.get_remote_address().clone());
                     info!("Connection established with {} at {}", peer_id, addr);
-                    let socket_addr = multiaddr_to_socket_addr(addr);
+                    let socket_addr = multiaddr_to_socket_addr(&addr);
                     if self.secret.is_some() {
                         // Not a member until its identify message attests.
                         unattested.insert(peer_id, socket_addr);
@@ -258,6 +257,7 @@ impl DiscoveryService {
                     num_established,
                     ..
                 } => {
+                    let peer_id = PeerId::from_libp2p(peer_id);
                     if num_established > 0 {
                         debug!(
                             "One connection closed with {}, {} still active",
@@ -325,7 +325,7 @@ impl DiscoveryService {
             .map_err(|e| DistributedError::Config(format!("TCP config error: {}", e)))?
             .with_behaviour(
                 |key| -> Result<PMetalBehaviour, Box<dyn std::error::Error + Send + Sync>> {
-                    let peer_id = PeerId::from(key.public());
+                    let peer_id = libp2p::PeerId::from(key.public());
                     let mdns = mdns::tokio::Behaviour::new(mdns_config, peer_id)?;
 
                     Ok(PMetalBehaviour {
@@ -346,7 +346,9 @@ impl DiscoveryService {
     async fn handle_mdns_event(&self, swarm: &mut Swarm<PMetalBehaviour>, event: mdns::Event) {
         match event {
             mdns::Event::Discovered(peers) => {
-                for (peer_id, addr) in peers {
+                for (raw_peer_id, raw_addr) in peers {
+                    let peer_id = PeerId::from_libp2p(raw_peer_id);
+                    let addr = Multiaddr::from_libp2p(raw_addr.clone());
                     if peer_id == *self.identity.peer_id() {
                         continue; // Skip ourselves
                     }
@@ -369,7 +371,7 @@ impl DiscoveryService {
                     }
 
                     // Dial the peer
-                    if let Err(e) = swarm.dial(addr.clone()) {
+                    if let Err(e) = swarm.dial(raw_addr) {
                         debug!("Failed to dial {}: {}", peer_id, e);
                     }
 
@@ -389,7 +391,8 @@ impl DiscoveryService {
                 }
             }
             mdns::Event::Expired(peers) => {
-                for (peer_id, _addr) in peers {
+                for (raw_peer_id, _addr) in peers {
+                    let peer_id = PeerId::from_libp2p(raw_peer_id);
                     debug!("mDNS peer expired: {}", peer_id);
 
                     let _ = self
@@ -438,7 +441,13 @@ impl DiscoveryService {
         event: identify::Event,
         unattested: &mut HashMap<PeerId, Option<SocketAddr>>,
     ) {
-        if let identify::Event::Received { peer_id, info, .. } = event {
+        if let identify::Event::Received {
+            peer_id: raw_peer_id,
+            info,
+            ..
+        } = event
+        {
+            let peer_id = PeerId::from_libp2p(raw_peer_id);
             debug!(
                 "Identified peer {}: {} ({})",
                 peer_id, info.protocol_version, info.agent_version
@@ -449,7 +458,7 @@ impl DiscoveryService {
                     "Peer {} has incompatible namespace protocol {}, disconnecting",
                     peer_id, info.protocol_version
                 );
-                let _ = swarm.disconnect_peer_id(peer_id);
+                let _ = swarm.disconnect_peer_id(peer_id.as_libp2p());
                 return;
             }
 
@@ -460,7 +469,7 @@ impl DiscoveryService {
                         peer_id
                     );
                     unattested.remove(&peer_id);
-                    let _ = swarm.disconnect_peer_id(peer_id);
+                    let _ = swarm.disconnect_peer_id(peer_id.as_libp2p());
                     return;
                 }
                 if let Some(socket_addr) = unattested.remove(&peer_id) {
@@ -523,7 +532,7 @@ fn multiaddr_to_socket_addr(addr: &Multiaddr) -> Option<SocketAddr> {
     let mut ip = None;
     let mut port = None;
 
-    for protocol in addr.iter() {
+    for protocol in addr.as_libp2p().iter() {
         match protocol {
             libp2p::multiaddr::Protocol::Ip4(ipv4) => {
                 ip = Some(std::net::IpAddr::V4(ipv4));

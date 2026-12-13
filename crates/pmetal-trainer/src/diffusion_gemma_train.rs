@@ -133,7 +133,8 @@ pub fn encoder_ar_loss(encoder_logits: &Array, input_ids: &Array, ignore_index: 
 /// for every other architecture ([`AdaptedModel`]). Gradients are taken with
 /// [`value_and_grad_explicit`] over the adapter arrays alone, so the frozen
 /// base weights never receive gradients.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, pmetal_core::ConfigBuilder)]
+#[non_exhaustive]
 pub struct DiffusionGemmaTrainConfig {
     /// AdamW learning rate.
     pub learning_rate: f32,
@@ -654,15 +655,16 @@ mod tests {
     use pmetal_runtime::compat::ModuleParametersExt;
 
     fn lora_config() -> LoraConfig {
-        LoraConfig {
-            r: 4,
-            alpha: 8.0,
-            target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            ..Default::default()
-        }
+        LoraConfig::builder()
+            .r(4)
+            .alpha(8.0)
+            .target_modules(
+                ["q_proj", "k_proj", "v_proj", "o_proj"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+            )
+            .build()
     }
 
     /// Tiny DiffusionGemma, mirroring the model crate's `tiny_config` so the

@@ -19,8 +19,9 @@
 //!
 //! # Example
 //!
-//! ```ignore
+//! ```rust,no_run
 //! use pmetal_distributed::mlx_dist::{DistributedGroup, ops};
+//! use pmetal_runtime::compat::Array;
 //!
 //! if DistributedGroup::is_available() {
 //!     let group = DistributedGroup::init(false).expect("distributed init");
@@ -28,6 +29,7 @@
 //!
 //!     let x = Array::from_slice(&[1.0f32, 2.0, 3.0], &[3]);
 //!     let sum = ops::all_sum(&x, Some(&group)).unwrap();
+//! #   let _ = sum;
 //! }
 //! ```
 

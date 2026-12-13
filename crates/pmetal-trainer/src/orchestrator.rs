@@ -69,7 +69,8 @@ pub enum QuantizationScheme {
 }
 
 /// QLoRA-specific configuration.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, pmetal_core::ConfigBuilder)]
+#[non_exhaustive]
 pub struct QLoraOrchConfig {
     pub scheme: QuantizationScheme,
     pub block_size: usize,
@@ -88,6 +89,7 @@ impl Default for QLoraOrchConfig {
 
 /// Quantization-Aware Training (QAT) configuration for the orchestrator.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct QatOrchConfig {
     /// Target scheme name (`int4`, `int4-sym`, `int8`, `nf4`, `nf4-dq`, `nvfp4`, `mxfp4`).
     pub scheme: String,
@@ -97,8 +99,35 @@ pub struct QatOrchConfig {
     pub delay_fraction: f32,
 }
 
+impl QatOrchConfig {
+    /// Create a QAT configuration targeting `scheme` with group size `64` and `delay_fraction = 0.0`.
+    #[must_use]
+    pub fn new(scheme: impl Into<String>) -> Self {
+        Self {
+            scheme: scheme.into(),
+            group_size: 64,
+            delay_fraction: 0.0,
+        }
+    }
+
+    /// Set the block group size (32, 64, or 128).
+    #[must_use]
+    pub fn with_group_size(mut self, group_size: i32) -> Self {
+        self.group_size = group_size;
+        self
+    }
+
+    /// Set the warmup fraction in `[0.0, 0.95]` before enabling STE fake quantization.
+    #[must_use]
+    pub fn with_delay_fraction(mut self, delay_fraction: f32) -> Self {
+        self.delay_fraction = delay_fraction;
+        self
+    }
+}
+
 /// Dispatch / optimization flags.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, pmetal_core::ConfigBuilder)]
+#[non_exhaustive]
 pub struct DispatchConfig {
     pub sequence_packing: bool,
     /// Explicit override for the packing sequence length.
@@ -143,7 +172,8 @@ impl Default for DispatchConfig {
 }
 
 /// Complete training job configuration — replaces 38 positional parameters.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, pmetal_core::ConfigBuilder)]
+#[non_exhaustive]
 pub struct TrainingJobConfig {
     /// Model identifier (HF repo ID or local path).
     pub model_id: String,
@@ -1026,15 +1056,14 @@ pub async fn run_training(
         )?;
     }
 
-    let dataloader_config = DataLoaderConfig {
-        batch_size: full_config.training.batch_size,
-        max_seq_len: full_config.training.max_seq_len,
-        shuffle: full_config.dataset.shuffle,
-        seed: config.seed,
-        pad_token_id: tokenizer.pad_token_id().unwrap_or(0),
-        drop_last: false,
-        ..Default::default()
-    };
+    let dataloader_config = DataLoaderConfig::builder()
+        .batch_size(full_config.training.batch_size)
+        .max_seq_len(full_config.training.max_seq_len)
+        .shuffle(full_config.dataset.shuffle)
+        .seed(config.seed)
+        .pad_token_id(tokenizer.pad_token_id().unwrap_or(0))
+        .drop_last(false)
+        .build();
 
     #[cfg(feature = "distributed")]
     let mut distributed_sync: DistributedSyncOption = if let Some(ref distributed_config) =
@@ -1972,7 +2001,7 @@ async fn attempt_ane_training(
         model_path.parent().unwrap_or(Path::new("."))
     };
     pmetal_merge::copy_side_files(source_dir, &output)?;
-    pmetal_merge::patch_config_dtype(&output, safetensors::Dtype::F32)?;
+    pmetal_merge::patch_config_dtype(&output, pmetal_merge::Dtype::Float32)?;
     let weights_path = output.join("model.safetensors");
     training_loop.save_model(&weights_path)?;
     tracing::info!(path = %weights_path.display(), "Saved ANE-trained model");
@@ -2189,12 +2218,11 @@ mod tests {
     #[test]
     fn the_adapter_config_names_its_base_model() {
         let dir = tempfile::tempdir().unwrap();
-        let lora = LoraConfig {
-            r: 8,
-            alpha: 16.0,
-            use_rslora: true,
-            ..LoraConfig::default()
-        };
+        let lora = LoraConfig::builder()
+            .r(8)
+            .alpha(16.0)
+            .use_rslora(true)
+            .build();
         let targets = vec!["q_proj".to_string(), "v_proj".to_string()];
         pmetal_lora::peft::write_adapter_config(
             dir.path(),
@@ -2325,22 +2353,14 @@ mod tests {
         full.dataset.dataset_id = "yaml.jsonl".to_string();
         full.training.num_epochs = 7;
 
-        let overrides = TrainingConfig {
-            num_epochs: 2,
-            max_steps: Some(5),
-            ..TrainingConfig::default()
-        };
-        let job = TrainingJobConfig {
-            model_id: "cli/model".to_string(),
-            dataset: "cli.jsonl".to_string(),
-            lora: LoraConfig {
-                r: 8,
-                ..LoraConfig::default()
-            },
-            training: overrides,
-            explicit: only(&["--epochs", "--max-steps", "--lora-r"]),
-            ..TrainingJobConfig::default()
-        };
+        let overrides = TrainingConfig::builder().num_epochs(2).max_steps(5).build();
+        let job = TrainingJobConfig::builder()
+            .model_id("cli/model")
+            .dataset("cli.jsonl")
+            .lora(LoraConfig::builder().r(8).build())
+            .training(overrides)
+            .explicit(only(&["--epochs", "--max-steps", "--lora-r"]))
+            .build();
 
         merge_job_overrides_into_full_config(&mut full, &job);
 
@@ -2379,13 +2399,12 @@ mod tests {
     fn the_override_merge_carries_every_field_a_job_sets() {
         let mut full = FullTrainingConfig::default();
         full.training.weight_decay = 0.3;
-        let overrides = TrainingConfig {
-            label_smoothing: 0.1,
-            z_loss: 1e-4,
-            neftune_noise_alpha: Some(5.0),
-            optimizer: pmetal_core::OptimizerType::Muon,
-            ..TrainingConfig::default()
-        };
+        let overrides = TrainingConfig::builder()
+            .label_smoothing(0.1)
+            .z_loss(1e-4)
+            .neftune_noise_alpha(5.0)
+            .optimizer(pmetal_core::OptimizerType::Muon)
+            .build();
         let job = TrainingJobConfig {
             training: overrides,
             explicit: only(&[

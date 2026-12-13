@@ -158,12 +158,19 @@ async fn a_peer_that_is_the_wrong_rank_is_refused() {
     let acceptor =
         tokio::spawn(async move { accept_authenticated(&listener, &accept_params).await });
     let stream = TcpStream::connect(addr).await.unwrap();
-    let _ = client_handshake(stream, &params(2, 1)).await;
+    let client_res = client_handshake(stream, &params(2, 1)).await;
     let err = acceptor.await.unwrap().err().unwrap();
     assert!(
         matches!(&err, DistributedError::ClusterMismatch(m) if m.contains("rank")),
         "{err}"
     );
+    if let Ok(mut link) = client_res {
+        let mut buf = [0u8; 4];
+        assert!(
+            link.receiver.recv(&mut buf).await.is_err(),
+            "rejected peer link should close once acceptor refuses it"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -425,7 +432,9 @@ async fn connect_falls_back_when_first_fabric_unreachable() {
     // The "primary" address points at a closed port.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let working_addr = listener.local_addr().unwrap();
-    let unreachable: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let dead_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let unreachable: SocketAddr = dead_probe.local_addr().unwrap();
+    drop(dead_probe);
     let endpoints = vec![unreachable, working_addr];
 
     let security = fresh_security();

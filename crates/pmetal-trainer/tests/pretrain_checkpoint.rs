@@ -35,12 +35,11 @@ fn checkpoint_resume_preserves_optimizer_state() {
     let vocab: i32 = 64;
     random::seed(42);
 
-    let config = PretrainConfig {
-        num_steps: 10,
-        learning_rate: 1e-2,
-        weight_decay: 0.0,
-        ..PretrainConfig::default()
-    };
+    let config = PretrainConfig::builder()
+        .num_steps(10)
+        .learning_rate(1e-2)
+        .weight_decay(0.0)
+        .build();
 
     // -- Phase A: train 10 steps --
     let mut model_a = GptOssForCausalLM::new(tiny_config()).unwrap();

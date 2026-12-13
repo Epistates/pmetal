@@ -6,9 +6,9 @@
 
 use crate::auto::{AutoDiscoveryBackend, AutoDiscoveryConfig};
 use crate::fabric::InterfaceKind;
+use crate::peer::PeerId;
 use crate::topology::ClusterTopology;
 use anyhow::Result;
-use libp2p::PeerId;
 use pmetal_core::sync::read_locked;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;

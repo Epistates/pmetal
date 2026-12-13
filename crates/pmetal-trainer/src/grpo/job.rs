@@ -229,11 +229,7 @@ pub async fn run_grpo_job(
 
     // 5. Load Model (Trainable LoRA)
     tracing::info!("Loading model with LoRA...");
-    let lora_config = LoraConfig {
-        r: lora_r,
-        alpha: lora_alpha,
-        ..Default::default()
-    };
+    let lora_config = LoraConfig::builder().r(lora_r).alpha(lora_alpha).build();
     let mut model = DynamicLoraModel::from_pretrained(&model_path, lora_config.clone())?;
 
     // 5. Setup GRPO Config
@@ -337,24 +333,23 @@ pub async fn run_grpo_job(
     }
 
     // 7. Setup Trainer
-    let training_config = TrainingConfig {
-        learning_rate,
-        optimizer,
-        lr_scheduler,
-        weight_decay,
-        max_grad_norm,
-        gradient_accumulation_steps,
-        batch_size: 1, // GRPO generates num_generations per prompt, so batch_size 1 is typical
-        num_epochs: epochs,
-        max_seq_len,
-        output_dir: output_dir.to_string(),
-        save_steps: if checkpoint_every > 0 {
+    let training_config = TrainingConfig::builder()
+        .learning_rate(learning_rate)
+        .optimizer(optimizer)
+        .lr_scheduler(lr_scheduler)
+        .weight_decay(weight_decay)
+        .max_grad_norm(max_grad_norm)
+        .gradient_accumulation_steps(gradient_accumulation_steps)
+        .batch_size(1) // GRPO generates num_generations per prompt, so batch_size 1 is typical
+        .num_epochs(epochs)
+        .max_seq_len(max_seq_len)
+        .output_dir(output_dir)
+        .save_steps_opt(if checkpoint_every > 0 {
             Some(checkpoint_every)
         } else {
             None
-        },
-        ..Default::default()
-    };
+        })
+        .build();
 
     let mut trainer = GrpoTrainer::new(grpo_config, training_config)?;
 

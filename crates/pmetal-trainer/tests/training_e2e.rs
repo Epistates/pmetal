@@ -30,22 +30,22 @@ fn small_llama_config() -> LlamaConfig {
 }
 
 fn small_lora_config() -> LoraConfig {
-    LoraConfig {
-        r: 4,
-        alpha: 8.0,
-        dropout: 0.0,
-        use_rslora: false,
-        target_modules: vec![
+    LoraConfig::builder()
+        .r(4)
+        .alpha(8.0)
+        .dropout(0.0)
+        .use_rslora(false)
+        .target_modules(vec![
             "q_proj".to_string(),
             "k_proj".to_string(),
             "v_proj".to_string(),
             "o_proj".to_string(),
-        ],
-        bias: pmetal_core::LoraBias::None,
-        init_lora_weights: pmetal_core::LoraInit::Standard,
-        loraplus_lr_ratio: None,
-        use_dora: false,
-    }
+        ])
+        .bias(pmetal_core::LoraBias::None)
+        .init_lora_weights(pmetal_core::LoraInit::Standard)
+        .loraplus_lr_ratio_opt(None)
+        .use_dora(false)
+        .build()
 }
 
 /// The trainable model these tests run against: the dispatcher's own Llama
@@ -72,25 +72,26 @@ fn test_training_loop_single_step() {
     let mut model = small_model();
 
     // Create training loop config
-    let config = TrainingLoopConfig {
-        training: TrainingConfig {
-            learning_rate: 1e-4,
-            batch_size: 2,
-            gradient_accumulation_steps: 1,
-            ..Default::default()
-        },
-        dataloader: DataLoaderConfig {
-            batch_size: 2,
-            max_seq_len: 16,
-            shuffle: false,
-            pad_token_id: 0,
-            ..Default::default()
-        },
-        log_every: 1,
-        checkpoint_every: 0,
-        eval_every: 0,
-        ..Default::default()
-    };
+    let config = TrainingLoopConfig::builder()
+        .training(
+            TrainingConfig::builder()
+                .learning_rate(1e-4)
+                .batch_size(2)
+                .gradient_accumulation_steps(1)
+                .build(),
+        )
+        .dataloader(
+            DataLoaderConfig::builder()
+                .batch_size(2)
+                .max_seq_len(16)
+                .shuffle(false)
+                .pad_token_id(0)
+                .build(),
+        )
+        .log_every(1)
+        .checkpoint_every(0)
+        .eval_every(0)
+        .build();
 
     let mut training_loop = TrainingLoop::new(config).unwrap();
 
@@ -98,13 +99,12 @@ fn test_training_loop_single_step() {
     let dataset = create_dummy_dataset(4, 16);
     let mut dataloader = pmetal_data::DataLoader::new(
         dataset,
-        DataLoaderConfig {
-            batch_size: 2,
-            max_seq_len: 16,
-            shuffle: false,
-            pad_token_id: 0,
-            ..Default::default()
-        },
+        DataLoaderConfig::builder()
+            .batch_size(2)
+            .max_seq_len(16)
+            .shuffle(false)
+            .pad_token_id(0)
+            .build(),
         None,
     );
 
@@ -130,37 +130,37 @@ fn test_training_loop_single_step() {
 fn test_training_loop_gradient_accumulation() {
     let mut model = small_model();
 
-    let config = TrainingLoopConfig {
-        training: TrainingConfig {
-            learning_rate: 1e-4,
-            batch_size: 1,
-            gradient_accumulation_steps: 2, // Accumulate over 2 steps
-            ..Default::default()
-        },
-        dataloader: DataLoaderConfig {
-            batch_size: 1,
-            max_seq_len: 8,
-            shuffle: false,
-            pad_token_id: 0,
-            ..Default::default()
-        },
-        log_every: 100,
-        checkpoint_every: 0,
-        eval_every: 0,
-        ..Default::default()
-    };
+    let config = TrainingLoopConfig::builder()
+        .training(
+            TrainingConfig::builder()
+                .learning_rate(1e-4)
+                .batch_size(1)
+                .gradient_accumulation_steps(2) // Accumulate over 2 steps
+                .build(),
+        )
+        .dataloader(
+            DataLoaderConfig::builder()
+                .batch_size(1)
+                .max_seq_len(8)
+                .shuffle(false)
+                .pad_token_id(0)
+                .build(),
+        )
+        .log_every(100)
+        .checkpoint_every(0)
+        .eval_every(0)
+        .build();
 
     let mut training_loop = TrainingLoop::new(config).unwrap();
     let dataset = create_dummy_dataset(4, 8);
     let mut dataloader = pmetal_data::DataLoader::new(
         dataset,
-        DataLoaderConfig {
-            batch_size: 1,
-            max_seq_len: 8,
-            shuffle: false,
-            pad_token_id: 0,
-            ..Default::default()
-        },
+        DataLoaderConfig::builder()
+            .batch_size(1)
+            .max_seq_len(8)
+            .shuffle(false)
+            .pad_token_id(0)
+            .build(),
         None,
     );
 
@@ -195,42 +195,52 @@ fn test_training_loop_gradient_accumulation() {
 fn test_training_loop_multiple_steps() {
     let mut model = small_model();
 
-    let config = TrainingLoopConfig {
-        training: TrainingConfig {
-            learning_rate: 1e-3,
-            batch_size: 2,
-            gradient_accumulation_steps: 1,
-            max_grad_norm: 1.0, // Enable gradient clipping
-            ..Default::default()
-        },
-        dataloader: DataLoaderConfig {
-            batch_size: 2,
-            max_seq_len: 16,
-            shuffle: false,
-            pad_token_id: 0,
-            ..Default::default()
-        },
-        log_every: 100,
-        checkpoint_every: 0,
-        eval_every: 0,
-        ..Default::default()
-    };
+    let config = TrainingLoopConfig::builder()
+        .training(
+            TrainingConfig::builder()
+                .learning_rate(1e-3)
+                .batch_size(2)
+                .gradient_accumulation_steps(1)
+                .max_grad_norm(1.0) // Enable gradient clipping
+                .build(),
+        )
+        .dataloader(
+            DataLoaderConfig::builder()
+                .batch_size(2)
+                .max_seq_len(16)
+                .shuffle(false)
+                .pad_token_id(0)
+                .build(),
+        )
+        .log_every(100)
+        .checkpoint_every(0)
+        .eval_every(0)
+        .build();
 
     let mut training_loop = TrainingLoop::new(config).unwrap();
     let dataset = create_dummy_dataset(8, 16);
     let mut dataloader = pmetal_data::DataLoader::new(
         dataset,
-        DataLoaderConfig {
-            batch_size: 2,
-            max_seq_len: 16,
-            shuffle: false,
-            pad_token_id: 0,
-            ..Default::default()
-        },
+        DataLoaderConfig::builder()
+            .batch_size(2)
+            .max_seq_len(16)
+            .shuffle(false)
+            .pad_token_id(0)
+            .build(),
         None,
     );
 
     let mut optimizer = Sgd::new(1e-3);
+
+    let before: Vec<f32> = model
+        .lora_parameters()
+        .values()
+        .flat_map(|a| {
+            let mut a = a.clone();
+            let n = a.size();
+            a.to_f32_vec(n).unwrap()
+        })
+        .collect();
 
     let mut losses = Vec::new();
 
@@ -249,14 +259,113 @@ fn test_training_loop_multiple_steps() {
             );
         }
     }
+    pmetal_runtime::check_unobserved_error().expect("no runtime error");
+
+    let after: Vec<f32> = model
+        .lora_parameters()
+        .values()
+        .flat_map(|a| {
+            let mut a = a.clone();
+            let n = a.size();
+            a.to_f32_vec(n).unwrap()
+        })
+        .collect();
+    assert_ne!(
+        before, after,
+        "multi-step training must update adapter parameters"
+    );
 
     assert_eq!(training_loop.current_step(), 4);
     assert_eq!(losses.len(), 4);
 
-    // All losses should be positive
+    // All losses should be positive and finite
     for loss in &losses {
-        assert!(*loss > 0.0);
+        assert!(*loss > 0.0 && loss.is_finite());
     }
+}
+
+#[test]
+fn test_checkpoint_save_and_resume_roundtrip() {
+    pmetal_runtime::compat::random::seed(17);
+    let mut model = small_model();
+    let dir = tempfile::tempdir().unwrap();
+    let manager = pmetal_trainer::CheckpointManager::new(dir.path()).unwrap();
+
+    let mut training_loop = TrainingLoop::new(
+        TrainingLoopConfig::builder()
+            .training(
+                TrainingConfig::builder()
+                    .learning_rate(1e-2)
+                    .batch_size(2)
+                    .gradient_accumulation_steps(1)
+                    .build(),
+            )
+            .dataloader(
+                DataLoaderConfig::builder()
+                    .batch_size(2)
+                    .max_seq_len(16)
+                    .shuffle(false)
+                    .pad_token_id(0)
+                    .build(),
+            )
+            .log_every(100)
+            .checkpoint_every(0)
+            .eval_every(0)
+            .build(),
+    )
+    .unwrap();
+
+    let dataset = create_dummy_dataset(2, 16);
+    let mut dataloader = pmetal_data::DataLoader::new(
+        dataset,
+        DataLoaderConfig::builder()
+            .batch_size(2)
+            .max_seq_len(16)
+            .shuffle(false)
+            .pad_token_id(0)
+            .build(),
+        None,
+    );
+    let batch = dataloader.next_batch().unwrap();
+    let mut opt = pmetal_runtime::compat::optimizers::AdamW::new(1e-2, 0.0);
+
+    let mut losses = Vec::new();
+    for _ in 0..6 {
+        losses.push(
+            training_loop
+                .train_step(&mut model, &batch, &mut opt)
+                .unwrap()
+                .loss,
+        );
+    }
+    assert!(losses[5] < losses[0] - 0.1, "loss did not drop: {losses:?}");
+
+    let ckpt_dir = training_loop
+        .save_checkpoint(&model, &manager, true, Some(losses[5] as f64))
+        .unwrap();
+    drop(training_loop); // Wait for async checkpoint writer to flush cleanly.
+
+    let (loaded_params, loaded_meta) =
+        pmetal_trainer::CheckpointManager::load_checkpoint(&ckpt_dir).unwrap();
+    assert_eq!(loaded_meta.step, 6);
+
+    pmetal_runtime::compat::random::seed(17);
+    let mut restored = small_model();
+    restored.set_lora_parameters(&loaded_params);
+
+    let eval_ids = pmetal_runtime::compat::Array::from_i32_slice_shaped(&[1, 2, 3, 4], &[1, 4]);
+    let orig_logits = model.forward(&eval_ids, None).unwrap();
+    let rest_logits = restored.forward(&eval_ids, None).unwrap();
+    let max_diff = orig_logits
+        .subtract(&rest_logits)
+        .abs_val()
+        .max(None)
+        .item_f32();
+    pmetal_runtime::check_unobserved_error().unwrap();
+    assert!(
+        max_diff < 1e-5,
+        "restored checkpoint logits diverged from saved model: {max_diff}"
+    );
 }
 
 #[test]
@@ -267,16 +376,16 @@ fn test_learning_rate_schedules() {
         pmetal_core::LrSchedulerType::Linear,
         pmetal_core::LrSchedulerType::Cosine,
     ] {
-        let config = TrainingLoopConfig {
-            training: TrainingConfig {
-                learning_rate: 1e-4,
-                warmup_steps: 10,
-                max_steps: Some(100),
-                lr_scheduler: scheduler,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let config = TrainingLoopConfig::builder()
+            .training(
+                TrainingConfig::builder()
+                    .learning_rate(1e-4)
+                    .warmup_steps(10)
+                    .max_steps(100)
+                    .lr_scheduler(scheduler)
+                    .build(),
+            )
+            .build();
 
         let mut training_loop = TrainingLoop::new(config).unwrap();
 
@@ -337,26 +446,29 @@ fn small_qlora_model(scheme: pmetal_lora::QLoraScheme) -> (AdaptedModel, pmetal_
 }
 
 fn qlora_loop(learning_rate: f64) -> TrainingLoop {
-    TrainingLoop::new(TrainingLoopConfig {
-        training: TrainingConfig {
-            learning_rate,
-            batch_size: 2,
-            gradient_accumulation_steps: 1,
-            max_grad_norm: 1.0,
-            ..Default::default()
-        },
-        dataloader: DataLoaderConfig {
-            batch_size: 2,
-            max_seq_len: 16,
-            shuffle: false,
-            pad_token_id: 0,
-            ..Default::default()
-        },
-        log_every: 100,
-        checkpoint_every: 0,
-        eval_every: 0,
-        ..Default::default()
-    })
+    TrainingLoop::new(
+        TrainingLoopConfig::builder()
+            .training(
+                TrainingConfig::builder()
+                    .learning_rate(learning_rate)
+                    .batch_size(2)
+                    .gradient_accumulation_steps(1)
+                    .max_grad_norm(1.0)
+                    .build(),
+            )
+            .dataloader(
+                DataLoaderConfig::builder()
+                    .batch_size(2)
+                    .max_seq_len(16)
+                    .shuffle(false)
+                    .pad_token_id(0)
+                    .build(),
+            )
+            .log_every(100)
+            .checkpoint_every(0)
+            .eval_every(0)
+            .build(),
+    )
     .expect("a valid loop configuration")
 }
 
@@ -377,13 +489,12 @@ fn test_qlora_training_step() {
     let mut training_loop = qlora_loop(1e-4);
     let mut dataloader = pmetal_data::DataLoader::new(
         create_dummy_dataset(4, 16),
-        DataLoaderConfig {
-            batch_size: 2,
-            max_seq_len: 16,
-            shuffle: false,
-            pad_token_id: 0,
-            ..Default::default()
-        },
+        DataLoaderConfig::builder()
+            .batch_size(2)
+            .max_seq_len(16)
+            .shuffle(false)
+            .pad_token_id(0)
+            .build(),
         None,
     );
     let mut optimizer = Sgd::new(1e-4);
@@ -412,13 +523,12 @@ fn test_qlora_loss_decreases_for_every_scheme() {
         let mut training_loop = qlora_loop(1e-2);
         let mut dataloader = pmetal_data::DataLoader::new(
             create_dummy_dataset(2, 16),
-            DataLoaderConfig {
-                batch_size: 2,
-                max_seq_len: 16,
-                shuffle: false,
-                pad_token_id: 0,
-                ..Default::default()
-            },
+            DataLoaderConfig::builder()
+                .batch_size(2)
+                .max_seq_len(16)
+                .shuffle(false)
+                .pad_token_id(0)
+                .build(),
             None,
         );
         let batch = dataloader.next_batch().expect("a batch");
@@ -445,25 +555,26 @@ fn test_evaluation_metrics() {
     // Test that evaluation returns comprehensive metrics (loss, perplexity, accuracy)
     let mut model = small_model();
 
-    let config = TrainingLoopConfig {
-        training: TrainingConfig {
-            learning_rate: 1e-4,
-            batch_size: 2,
-            gradient_accumulation_steps: 1,
-            ..Default::default()
-        },
-        dataloader: DataLoaderConfig {
-            batch_size: 2,
-            max_seq_len: 16,
-            shuffle: false,
-            pad_token_id: 0,
-            ..Default::default()
-        },
-        log_every: 1,
-        checkpoint_every: 0,
-        eval_every: 0,
-        ..Default::default()
-    };
+    let config = TrainingLoopConfig::builder()
+        .training(
+            TrainingConfig::builder()
+                .learning_rate(1e-4)
+                .batch_size(2)
+                .gradient_accumulation_steps(1)
+                .build(),
+        )
+        .dataloader(
+            DataLoaderConfig::builder()
+                .batch_size(2)
+                .max_seq_len(16)
+                .shuffle(false)
+                .pad_token_id(0)
+                .build(),
+        )
+        .log_every(1)
+        .checkpoint_every(0)
+        .eval_every(0)
+        .build();
 
     let training_loop = TrainingLoop::new(config).unwrap();
     let eval_dataset = create_dummy_dataset(4, 16);

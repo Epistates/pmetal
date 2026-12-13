@@ -4,7 +4,7 @@
 //! encryption cost on this machine.
 //!
 //! ```text
-//! cargo test -p pmetal-distributed --release --test ring_throughput -- --ignored --nocapture
+//! cargo test -p pmetal-distributed --release --test integration -- ring_throughput:: --ignored --nocapture
 //! ```
 //!
 //! All ranks share this machine's cores and loopback, so the figures bound

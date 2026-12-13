@@ -1,7 +1,8 @@
 use std::fs;
 
 use pmetal_models::architectures::Qwen3MoEConfig;
-use pmetal_trainer::pretrain::{PretrainModel, create_model};
+use pmetal_runtime::compat::{Array, ModuleParametersExt, optimizers::AdamWBuilder};
+use pmetal_trainer::pretrain::{PretrainModel, create_model, pretrain_step};
 
 fn tiny_qwen3_moe_config() -> Qwen3MoEConfig {
     Qwen3MoEConfig {
@@ -64,4 +65,62 @@ fn pretrain_factory_accepts_qwen3_moe_dash_alias() {
 
     let model = create_model("qwen3-moe", Some(&config_path)).expect("create_model");
     assert!(matches!(model, PretrainModel::Qwen3MoE(_)));
+}
+
+#[test]
+fn qwen3_moe_takes_pretrain_steps_and_updates_weights() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_path = dir.path().join("config.json");
+    fs::write(
+        &config_path,
+        serde_json::to_string_pretty(&tiny_qwen3_moe_config()).unwrap(),
+    )
+    .unwrap();
+
+    let mut model = create_model("qwen3_moe", Some(&config_path)).expect("create_model");
+    let before: Vec<f32> = model
+        .flatten_params()
+        .values()
+        .take(2)
+        .flat_map(|a| {
+            let mut a = a.clone();
+            let n = a.size();
+            a.to_f32_vec(n).unwrap()
+        })
+        .collect();
+    let batch = Array::from_i32_slice_shaped(&[1, 2, 3, 4, 5, 6, 7, 8], &[1, 8]);
+    let mut opt = AdamWBuilder::new(1e-2).weight_decay(0.0).build().unwrap();
+    let losses: Vec<f32> = (0..4)
+        .map(|_| {
+            pretrain_step(
+                &mut model,
+                &mut opt,
+                std::slice::from_ref(&batch),
+                None,
+                None,
+                Some(1.0),
+            )
+            .unwrap()
+        })
+        .collect();
+    pmetal_runtime::check_unobserved_error().unwrap();
+    assert!(
+        losses.iter().all(|l| l.is_finite() && *l > 0.0),
+        "{losses:?}"
+    );
+    assert!(
+        losses[3] < losses[0],
+        "qwen3_moe pretrain loss did not drop: {losses:?}"
+    );
+    let after: Vec<f32> = model
+        .flatten_params()
+        .values()
+        .take(2)
+        .flat_map(|a| {
+            let mut a = a.clone();
+            let n = a.size();
+            a.to_f32_vec(n).unwrap()
+        })
+        .collect();
+    assert_ne!(before, after, "qwen3_moe pretrain must update parameters");
 }

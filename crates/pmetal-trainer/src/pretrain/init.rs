@@ -53,3 +53,87 @@ pub fn zero_biases<M: ModuleParameters>(model: &mut M) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pmetal_runtime::compat::{Dtype, Param};
+
+    struct DummyProj {
+        weight: Param<Array>,
+        bias: Param<Array>,
+    }
+    pmetal_runtime::impl_module_params!(DummyProj; weight, bias);
+
+    struct DummyBlock {
+        o_proj: DummyProj,
+        down_proj: DummyProj,
+        q_proj: DummyProj,
+    }
+    pmetal_runtime::impl_module_params!(DummyBlock; o_proj, down_proj, q_proj);
+
+    struct DummyResidualModel {
+        block: DummyBlock,
+    }
+    pmetal_runtime::impl_module_params!(DummyResidualModel; block);
+
+    #[test]
+    fn depth_scaled_init_and_zero_biases_target_expected_parameters() {
+        let mut model = DummyResidualModel {
+            block: DummyBlock {
+                o_proj: DummyProj {
+                    weight: Param::new(Array::from_f32_slice(&[2.0, 4.0], &[1, 2])),
+                    bias: Param::new(
+                        Array::from_f32_slice(&[5.0, -5.0], &[2])
+                            .as_dtype(Dtype::Bfloat16.as_i32()),
+                    ),
+                },
+                down_proj: DummyProj {
+                    weight: Param::new(Array::from_f32_slice(&[-2.0, 6.0], &[1, 2])),
+                    bias: Param::new(Array::from_f32_slice(&[1.0, 1.0], &[2])),
+                },
+                q_proj: DummyProj {
+                    weight: Param::new(Array::from_f32_slice(&[3.0, -3.0], &[1, 2])),
+                    bias: Param::new(Array::from_f32_slice(&[-2.0, 2.0], &[2])),
+                },
+            },
+        };
+
+        // n_layers == 0 is a no-op.
+        apply_depth_scaled_init(&mut model, 0).unwrap();
+        assert_eq!(
+            model.block.o_proj.weight.value.to_f32_vec(2).unwrap(),
+            vec![2.0, 4.0]
+        );
+
+        // n_layers == 2 => scale = 1 / sqrt(4) = 0.5.
+        apply_depth_scaled_init(&mut model, 2).unwrap();
+        zero_biases(&mut model);
+
+        assert_eq!(
+            model.block.o_proj.weight.value.to_f32_vec(2).unwrap(),
+            vec![1.0, 2.0]
+        );
+        assert_eq!(
+            model.block.down_proj.weight.value.to_f32_vec(2).unwrap(),
+            vec![-1.0, 3.0]
+        );
+        assert_eq!(
+            model.block.q_proj.weight.value.to_f32_vec(2).unwrap(),
+            vec![3.0, -3.0]
+        );
+        assert_eq!(model.block.o_proj.bias.value.dtype(), Dtype::Bfloat16);
+        assert_eq!(
+            model.block.o_proj.bias.value.to_f32_vec(2).unwrap(),
+            vec![0.0, 0.0]
+        );
+        assert_eq!(
+            model.block.down_proj.bias.value.to_f32_vec(2).unwrap(),
+            vec![0.0, 0.0]
+        );
+        assert_eq!(
+            model.block.q_proj.bias.value.to_f32_vec(2).unwrap(),
+            vec![0.0, 0.0]
+        );
+    }
+}

@@ -566,7 +566,17 @@ mod tests {
     #[test]
     fn local_rdma_probe_never_panics() {
         let caps = LocalRdmaCapabilities::probe();
-        // On any host, probe returns a valid status variant without panicking.
-        let _ = caps.is_ready();
+        assert_eq!(
+            caps.is_ready(),
+            caps.rdma_ctl == RdmaCtlStatus::Enabled && !caps.rdma_interfaces.is_empty()
+        );
+        assert_eq!(caps.fast_synch_recommended, caps.is_ready());
+        assert!(
+            caps.rdma_interfaces
+                .iter()
+                .all(|iface| iface.starts_with("rdma_")),
+            "unexpected non-rdma interface: {:?}",
+            caps.rdma_interfaces
+        );
     }
 }

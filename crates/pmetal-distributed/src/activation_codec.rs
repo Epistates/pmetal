@@ -12,6 +12,7 @@ use half::{bf16, f16};
 
 /// Compression codec for activations transferred between pipeline stages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum ActivationCodec {
     /// No compression — transfer as-is.
     None,

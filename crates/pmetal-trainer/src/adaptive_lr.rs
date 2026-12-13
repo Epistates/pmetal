@@ -109,7 +109,8 @@ impl std::fmt::Display for LrEvent {
 }
 
 /// Configuration for the adaptive LR controller.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, pmetal_core::ConfigBuilder)]
+#[non_exhaustive]
 pub struct AdaptiveLrConfig {
     /// Enable adaptive LR adjustments. When false, only the base scheduler runs.
     pub enabled: bool,

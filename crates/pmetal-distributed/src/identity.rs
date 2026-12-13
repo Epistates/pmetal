@@ -10,8 +10,8 @@
 //! - Compatibility with libp2p's PeerId system
 
 use crate::error::DistributedError;
+use crate::peer::PeerId;
 use anyhow::Result;
-use libp2p::PeerId;
 use libp2p::identity::{Keypair, ed25519};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -65,7 +65,7 @@ impl NodeIdentity {
             }
         };
 
-        let peer_id = PeerId::from(keypair.public());
+        let peer_id = PeerId::from_libp2p(libp2p::PeerId::from(keypair.public()));
         info!("Node identity: {}", peer_id);
 
         Ok(Self { keypair, peer_id })
@@ -74,13 +74,14 @@ impl NodeIdentity {
     /// Generate a new ephemeral identity (for testing).
     pub fn ephemeral() -> Self {
         let keypair = Keypair::generate_ed25519();
-        let peer_id = PeerId::from(keypair.public());
+        let peer_id = PeerId::from_libp2p(libp2p::PeerId::from(keypair.public()));
         debug!("Generated ephemeral identity: {}", peer_id);
         Self { keypair, peer_id }
     }
 
-    /// Get the keypair.
-    pub fn keypair(&self) -> &Keypair {
+    /// Get the underlying libp2p keypair (crate-internal so `libp2p` types stay
+    /// encapsulated).
+    pub(crate) fn keypair(&self) -> &Keypair {
         &self.keypair
     }
 

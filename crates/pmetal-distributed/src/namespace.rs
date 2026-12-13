@@ -10,9 +10,12 @@
 //!
 //! # Usage
 //!
-//! ```ignore
+//! ```
+//! use pmetal_distributed::namespace::NetworkNamespace;
+//!
 //! let namespace = NetworkNamespace::new("pmetal/0.8.0", Some("my-cluster"));
 //! let psk = namespace.psk();
+//! assert_eq!(psk.len(), 32);
 //! ```
 //!
 //! # Environment Variable

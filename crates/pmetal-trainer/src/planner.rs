@@ -181,6 +181,9 @@ impl ModelProfile {
                 | "qwen3_5_moe"
                 | "qwen3_5_moe_text"
                 | "qwen4_exp"
+                | "qwen4_exp_text"
+                | "qwen4_moe"
+                | "qwen4_moe_text"
         );
 
         let embedding_params = vocab_size.saturating_mul(hidden_size);

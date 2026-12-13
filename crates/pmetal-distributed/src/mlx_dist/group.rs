@@ -85,16 +85,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn init_non_strict_returns_none_when_unavailable() {
-        if !DistributedGroup::is_available() {
-            assert!(DistributedGroup::init(false).is_none());
-        }
+    fn init_non_strict_matches_availability() {
+        let group = DistributedGroup::init(false);
+        assert_eq!(group.is_some(), DistributedGroup::is_available());
     }
 
     /// Not launched as part of a group, this process is a group of one.
     #[test]
     fn a_lone_process_is_rank_zero_of_one() {
-        if let Some(group) = DistributedGroup::init(false) {
+        let group = DistributedGroup::init(false);
+        assert_eq!(group.is_some(), DistributedGroup::is_available());
+        if let Some(group) = group {
             assert_eq!((group.rank(), group.size()), (0, 1));
         }
     }

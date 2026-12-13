@@ -9,8 +9,6 @@
 //! The ignored test at the end times a training step on a small model, for
 //! comparing the cost of the ordered maps against the unordered ones.
 
-use std::time::Instant;
-
 use pmetal_core::{LoraConfig, TrainingConfig};
 use pmetal_data::{DataLoaderConfig, Sample, TrainingDataset};
 use pmetal_lora::{AdaptedModel, FullFineTune};
@@ -71,29 +69,30 @@ fn dataset(samples: usize, vocab: u32) -> TrainingDataset {
 }
 
 fn loop_config(epochs: usize) -> TrainingLoopConfig {
-    TrainingLoopConfig {
-        training: TrainingConfig {
-            learning_rate: 1e-2,
-            batch_size: 2,
-            num_epochs: epochs,
-            gradient_accumulation_steps: 1,
-            warmup_steps: 0,
-            max_grad_norm: 1.0,
-            ..Default::default()
-        },
-        dataloader: DataLoaderConfig {
-            batch_size: 2,
-            max_seq_len: 16,
-            shuffle: false,
-            pad_token_id: 0,
-            ..Default::default()
-        },
-        log_every: 1,
-        checkpoint_every: 0,
-        eval_every: 0,
-        use_sequence_packing: false,
-        ..Default::default()
-    }
+    TrainingLoopConfig::builder()
+        .training(
+            TrainingConfig::builder()
+                .learning_rate(1e-2)
+                .batch_size(2)
+                .num_epochs(epochs)
+                .gradient_accumulation_steps(1)
+                .warmup_steps(0)
+                .max_grad_norm(1.0)
+                .build(),
+        )
+        .dataloader(
+            DataLoaderConfig::builder()
+                .batch_size(2)
+                .max_seq_len(16)
+                .shuffle(false)
+                .pad_token_id(0)
+                .build(),
+        )
+        .log_every(1)
+        .checkpoint_every(0)
+        .eval_every(0)
+        .use_sequence_packing(false)
+        .build()
 }
 
 /// How the model under test is trained.
@@ -110,12 +109,7 @@ fn train(config_json: &str, mode: Mode, epochs: usize, vocab: u32) -> AdaptedMod
         Mode::Full => AdaptedModel::full(base, FullFineTune::default()).expect("full"),
         Mode::Lora => AdaptedModel::attach(
             base,
-            LoraConfig {
-                r: 4,
-                alpha: 8.0,
-                dropout: 0.0,
-                ..Default::default()
-            },
+            LoraConfig::builder().r(4).alpha(8.0).dropout(0.0).build(),
         )
         .expect("attach"),
     };
@@ -165,43 +159,4 @@ fn full_fine_tuning_is_bit_identical_run_to_run() {
 #[test]
 fn lora_training_is_bit_identical_run_to_run() {
     assert_identical(&llama(64, 2, 256), Mode::Lora, 256, "llama lora");
-}
-
-/// Step time of a small model, for before/after comparisons.
-/// `cargo test --release -p pmetal-trainer --test determinism -- --ignored --nocapture`
-#[test]
-#[ignore = "timing report"]
-fn step_time_report() {
-    let config = llama(256, 8, 4096);
-    for (label, mode) in [("full", Mode::Full), ("lora", Mode::Lora)] {
-        let mut per_step = Vec::new();
-        // The first run warms the kernel caches.
-        for epochs in [1, 6, 6, 6] {
-            random::seed(11);
-            let base = DynamicModel::from_config(&config).expect("builds");
-            let mut model = match mode {
-                Mode::Full => AdaptedModel::full(base, FullFineTune::default()).unwrap(),
-                Mode::Lora => AdaptedModel::attach(
-                    base,
-                    LoraConfig {
-                        r: 8,
-                        alpha: 16.0,
-                        dropout: 0.0,
-                        ..Default::default()
-                    },
-                )
-                .unwrap(),
-            };
-            let mut training_loop = TrainingLoop::new(loop_config(epochs)).unwrap();
-            let started = Instant::now();
-            training_loop
-                .run(&mut model, dataset(16, 4096), None, None)
-                .unwrap();
-            let steps = training_loop.current_step().max(1);
-            per_step.push((started.elapsed().as_secs_f64() * 1e3 / steps as f64, epochs));
-        }
-        let timed: Vec<f64> = per_step.iter().skip(1).map(|(ms, _)| *ms).collect();
-        let best = timed.iter().cloned().fold(f64::INFINITY, f64::min);
-        println!("step_time {label}: runs(ms/step)={timed:.2?} best={best:.2}");
-    }
 }

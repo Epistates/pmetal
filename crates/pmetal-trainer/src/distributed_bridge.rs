@@ -34,6 +34,7 @@ fn map_compression(
         pmetal_core::DistributedCompression::Random => CompressionStrategy::Random {
             probability: topk_ratio,
         },
+        _ => CompressionStrategy::None,
     }
 }
 
@@ -766,6 +767,7 @@ impl ZeroShardedSync {
 }
 
 /// Active multi-Mac distributed training strategy attached to [`crate::TrainingLoop`].
+#[non_exhaustive]
 pub enum DistributedMode {
     /// Standard Data-Parallel: all-reduce gradients on every optimizer step.
     Ddp(DistributedGradientSync),
@@ -808,10 +810,9 @@ pub async fn create_distributed_context(
 
     if config.auto_discover {
         // Zero-config mDNS discovery
-        let auto_config = pmetal_distributed::AutoDiscoveryConfig {
-            gradient_port: config.gradient_port,
-            ..Default::default()
-        };
+        let auto_config = pmetal_distributed::AutoDiscoveryConfig::builder()
+            .gradient_port(config.gradient_port)
+            .build();
 
         let min_peers = auto_config.min_peers;
         let peer_timeout = auto_config.peer_timeout;

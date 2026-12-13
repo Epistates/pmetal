@@ -253,21 +253,21 @@ where
         return Err(Exception::custom("max_turns must be > 0"));
     }
 
-    let generation = GenerationConfig {
-        max_new_tokens: config.max_tokens_per_turn,
-        temperature: config.rollout.temperature,
-        top_k: config.rollout.top_k,
-        top_p: config.rollout.top_p,
-        min_p: config.rollout.min_p,
-        repetition_penalty: 1.0,
-        frequency_penalty: 0.0,
-        presence_penalty: 0.0,
-        stop_tokens: config.rollout.stop_tokens.clone(),
-        seed: config.rollout.seed,
-        logit_bias: Vec::new(),
-        do_sample: config.rollout.temperature > 0.0,
-        prefill_step_size: 2048,
-    };
+    let generation = GenerationConfig::builder()
+        .max_new_tokens(config.max_tokens_per_turn)
+        .temperature(config.rollout.temperature)
+        .top_k(config.rollout.top_k)
+        .top_p(config.rollout.top_p)
+        .min_p(config.rollout.min_p)
+        .repetition_penalty(1.0)
+        .frequency_penalty(0.0)
+        .presence_penalty(0.0)
+        .stop_tokens(config.rollout.stop_tokens.clone())
+        .seed_opt(config.rollout.seed)
+        .logit_bias(Vec::new())
+        .do_sample(config.rollout.temperature > 0.0)
+        .prefill_step_size(2048)
+        .build();
 
     // Prefill the shared prompt ONCE into `prefilled` and fork per trajectory.
     let prompt_logits =

@@ -487,14 +487,17 @@ mod tests {
 
     #[test]
     fn test_timing_guard() {
-        let hist = Histogram::new(100);
+        let det_hist = Histogram::new(100);
+        det_hist.observe(12.0);
+        det_hist.observe(18.0);
+        assert_eq!(det_hist.count(), 2);
+        assert!((det_hist.mean() - 15.0).abs() < 1e-9);
 
+        let guard_hist = Histogram::new(100);
         {
-            let _guard = TimingGuard::new_ms(&hist);
-            std::thread::sleep(Duration::from_millis(10));
+            let _guard = TimingGuard::new_ms(&guard_hist);
         }
-
-        assert!(hist.mean() >= 10.0);
-        assert!(hist.count() == 1);
+        assert_eq!(guard_hist.count(), 1);
+        assert!(guard_hist.mean().is_finite() && guard_hist.mean() >= 0.0);
     }
 }

@@ -31,7 +31,8 @@ use serde::{Deserialize, Serialize};
 use crate::checkpoint::TrainState;
 use crate::dflash_training::{DFlashTrainStepConfig, dflash_train_step};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, pmetal_core::ConfigBuilder)]
+#[non_exhaustive]
 pub struct MtpTrainingConfig {
     pub num_steps: usize,
     pub learning_rate: f32,
@@ -1347,6 +1348,7 @@ mod tests {
             num_experts: None,
             top_k_experts: None,
             moe_intermediate_size: None,
+            use_bidirectional_attention: None,
         }
     }
 

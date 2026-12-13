@@ -25,11 +25,10 @@
 //! use pmetal_trainer::reward_model::{MLRewardModel, RewardModelConfig};
 //! use pmetal_data::Tokenizer;
 //!
-//! let config = RewardModelConfig {
-//!     model_path: "/path/to/reward-model".into(),
-//!     max_length: 2048,
-//!     ..Default::default()
-//! };
+//! let config = RewardModelConfig::builder()
+//!     .model_path("/path/to/reward-model")
+//!     .max_length(2048)
+//!     .build();
 //! let tokenizer = Tokenizer::from_model_dir("/path/to/reward-model").unwrap();
 //! let reward_model = MLRewardModel::from_pretrained(
 //!     "/path/to/reward-model",
@@ -47,7 +46,8 @@ use std::sync::Mutex;
 use super::grpo::{GrpoError, GrpoResult, RewardFunction};
 
 /// Configuration for ML-based reward model inference.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, pmetal_core::ConfigBuilder)]
+#[non_exhaustive]
 pub struct RewardModelConfig {
     /// Path to the pretrained reward model (HF model ID or local path).
     ///
@@ -388,35 +388,5 @@ mod tests {
         assert!(check_score_head(&[2, 32], 32).is_err());
         assert!(check_score_head(&[1, 64], 32).is_err());
         assert!(check_score_head(&[1000, 1], 32).is_err());
-    }
-
-    #[test]
-    fn test_format_input_no_template() {
-        // We can't easily instantiate MLRewardModel without a real model,
-        // so test the template logic inline.
-        let template: Option<String> = None;
-        let prompt = "What is 2+2?";
-        let completion = "4";
-        let result = match &template {
-            Some(t) => t
-                .replace("{prompt}", prompt)
-                .replace("{completion}", completion),
-            None => format!("{}{}", prompt, completion),
-        };
-        assert_eq!(result, "What is 2+2?4");
-    }
-
-    #[test]
-    fn test_format_input_with_template() {
-        let template = Some("Human: {prompt}\nAssistant: {completion}".to_string());
-        let prompt = "What is 2+2?";
-        let completion = "4";
-        let result = match &template {
-            Some(t) => t
-                .replace("{prompt}", prompt)
-                .replace("{completion}", completion),
-            None => format!("{}{}", prompt, completion),
-        };
-        assert_eq!(result, "Human: What is 2+2?\nAssistant: 4");
     }
 }

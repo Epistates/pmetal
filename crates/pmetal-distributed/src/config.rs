@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 
 /// Configuration for distributed training.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct DistributedConfig {
     /// Primary address per node (one per rank). The order must be consistent
     /// across the cluster. Entry `i` is the preferred fabric for rank `i`
@@ -104,6 +105,28 @@ impl DistributedConfig {
     /// available. See [`Self::allow_plaintext`].
     pub fn with_plaintext_allowed(mut self) -> Self {
         self.allow_plaintext = true;
+        self
+    }
+
+    /// Set per-rank fallback socket addresses (`fallback_addrs[r]` is tried in
+    /// order if `nodes[r]` fails).
+    #[must_use]
+    pub fn with_fallback_addrs(mut self, fallback_addrs: Vec<Vec<SocketAddr>>) -> Self {
+        self.fallback_addrs = fallback_addrs;
+        self
+    }
+
+    /// Set connection timeout in milliseconds.
+    #[must_use]
+    pub fn with_connection_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.connection_timeout_ms = timeout_ms;
+        self
+    }
+
+    /// Set maximum connection retry attempts.
+    #[must_use]
+    pub fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries;
         self
     }
 

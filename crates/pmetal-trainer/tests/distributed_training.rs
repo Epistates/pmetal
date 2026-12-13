@@ -44,13 +44,12 @@ fn model() -> AdaptedModel {
         ..Default::default()
     };
     let base = DynamicModel::from_config(&serde_json::to_string(&config).unwrap()).unwrap();
-    let lora = LoraConfig {
-        r: 4,
-        alpha: 8.0,
-        dropout: 0.0,
-        target_modules: vec!["q_proj".into(), "v_proj".into()],
-        ..Default::default()
-    };
+    let lora = LoraConfig::builder()
+        .r(4)
+        .alpha(8.0)
+        .dropout(0.0)
+        .target_modules(vec!["q_proj".into(), "v_proj".into()])
+        .build();
     AdaptedModel::attach(base, lora).unwrap()
 }
 
@@ -76,28 +75,29 @@ fn run_rank(
     // The loop blocks on the ring's futures from this plain thread.
     let _inside = runtime.enter();
 
-    let mut config = TrainingLoopConfig {
-        training: TrainingConfig {
-            learning_rate: 1e-2,
-            batch_size: 1,
-            num_epochs: 1,
-            max_grad_norm: 1.0,
-            ..Default::default()
-        },
-        dataloader: DataLoaderConfig {
-            batch_size: 1,
-            max_seq_len: 16,
-            shuffle: true,
-            seed: 11,
-            ..Default::default()
-        },
-        use_sequence_packing: packed,
-        pack_max_seq_len: Some(16),
-        log_every: 1,
-        checkpoint_every: 0,
-        eval_every: 0,
-        ..Default::default()
-    };
+    let mut config = TrainingLoopConfig::builder()
+        .training(
+            TrainingConfig::builder()
+                .learning_rate(1e-2)
+                .batch_size(1)
+                .num_epochs(1)
+                .max_grad_norm(1.0)
+                .build(),
+        )
+        .dataloader(
+            DataLoaderConfig::builder()
+                .batch_size(1)
+                .max_seq_len(16)
+                .shuffle(true)
+                .seed(11)
+                .build(),
+        )
+        .use_sequence_packing(packed)
+        .pack_max_seq_len(16)
+        .log_every(1)
+        .checkpoint_every(0)
+        .eval_every(0)
+        .build();
     config.training.warmup_steps = 0;
     let mut training_loop = TrainingLoop::new(config).expect("a valid configuration");
     training_loop.set_distributed(sync);

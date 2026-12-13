@@ -16,8 +16,8 @@
 
 use crate::error::DistributedError;
 use crate::fabric::InterfaceKind;
+use crate::peer::PeerId;
 use anyhow::Result;
-use libp2p::PeerId;
 use petgraph::graph::{DiGraph, NodeIndex};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

@@ -209,7 +209,9 @@ async fn ranks_with_different_node_lists_refuse_to_form_a_ring() {
     let nodes = sockets.nodes.clone();
     // Rank 0 believes there is a third rank; rank 1 believes there are two.
     let mut three = nodes.clone();
-    three.push("127.0.0.1:9".parse().unwrap());
+    let dead_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    three.push(dead_probe.local_addr().unwrap());
+    drop(dead_probe);
     let secret = ClusterSecret::generate();
 
     let a = tokio::spawn(sockets.join(config(&three, 0, &secret), 0));

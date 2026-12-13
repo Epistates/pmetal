@@ -118,7 +118,9 @@ mod tests {
     /// binary using them failed to link.
     #[test]
     fn collectives_over_a_group_of_one_return_their_input() {
-        let Some(group) = DistributedGroup::init(false) else {
+        let group = DistributedGroup::init(false);
+        assert_eq!(group.is_some(), DistributedGroup::is_available());
+        let Some(group) = group else {
             return;
         };
         let x = Array::from_f32_slice(&[1.5, -2.0], &[2]);

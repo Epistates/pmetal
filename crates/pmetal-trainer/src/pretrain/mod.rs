@@ -22,7 +22,8 @@ use pmetal_models::architectures;
 use pmetal_runtime::compat::{Array, Exception, module::ModuleParameters};
 
 /// Runtime configuration for a pretraining run.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, pmetal_core::ConfigBuilder)]
+#[non_exhaustive]
 pub struct PretrainConfig {
     pub num_steps: usize,
     pub learning_rate: f32,

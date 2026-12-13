@@ -119,6 +119,7 @@ pub mod transport;
 pub mod compression;
 pub mod metrics;
 pub mod namespace;
+pub mod peer;
 
 // Canonical expert-ID ↔ rank mapping (pure Rust, no MLX dependency).
 // Shared by tensor_parallel weight sharding and ZeRO MoE partitioning
@@ -185,15 +186,14 @@ pub use identity::NodeIdentity;
 pub use layer_assignment::{
     LayerProblem, StageNode, assign_layers, assign_layers_proportional, best_ring_order,
 };
-/// The peer identifier and address that errors, discovery events and the
-/// topology carry. They are libp2p's own types for now, so a libp2p upgrade is
-/// a breaking change for this crate.
-pub use libp2p::{Multiaddr, PeerId};
 pub use metrics::{DistributedMetrics, MetricsSnapshot, SharedMetrics};
 pub use namespace::{
     CURRENT_WIRE_VERSION, INCOMPATIBLE_PEER_TTL, IncompatiblePeerReport, IncompatiblePeerTracker,
     MAX_TRACKED_INCOMPATIBLE_ADDRS, NetworkNamespace, PeerCompatibility, WireCompatibilityTag,
 };
+/// PMetal's own peer identifier and network address types, decoupled from
+/// the underlying P2P transport.
+pub use peer::{Multiaddr, PeerId};
 pub use pipeline::{
     PipelineGenerationLoop, PipelineStageConfig, PipelineStageRuntime, StreamMultiplexer,
 };

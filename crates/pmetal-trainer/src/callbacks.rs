@@ -93,11 +93,16 @@ impl TrainingCallback for LoggingCallback {
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```
+/// use pmetal_core::TrainingCallback;
 /// use pmetal_trainer::callbacks::MetricsJsonCallback;
 ///
-/// let callback = MetricsJsonCallback::new("./output/metrics.jsonl")?;
-/// trainer.add_callback(Box::new(callback));
+/// let path = std::env::temp_dir().join(format!("pmetal-doc-metrics-{:?}.jsonl", std::thread::current().id()));
+/// let mut callback = MetricsJsonCallback::new(&path)?;
+/// callback.on_step_end(1, 0.42);
+/// callback.on_train_end();
+/// std::fs::remove_file(&path)?;
+/// # Ok::<(), std::io::Error>(())
 /// ```
 ///
 /// The output format is JSONL with one JSON object per line:
@@ -277,11 +282,16 @@ impl TrainingCallback for MetricsJsonCallback {
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```
+/// use pmetal_core::TrainingCallback;
 /// use pmetal_trainer::callbacks::TensorBoardCallback;
 ///
-/// let callback = TensorBoardCallback::new("./output/tensorboard")?;
-/// trainer.add_callback(Box::new(callback));
+/// let log_dir = std::env::temp_dir().join(format!("pmetal-doc-tb-{:?}", std::thread::current().id()));
+/// let mut callback = TensorBoardCallback::new(&log_dir)?;
+/// callback.on_step_end(1, 0.42);
+/// callback.on_train_end();
+/// std::fs::remove_dir_all(&log_dir)?;
+/// # Ok::<(), std::io::Error>(())
 /// ```
 pub struct TensorBoardCallback {
     writer: crate::tensorboard::EventWriter,
@@ -382,13 +392,17 @@ impl TrainingCallback for TensorBoardCallback {
 ///
 /// # Example
 ///
-/// ```ignore
-/// use pmetal_trainer::callbacks::{CompositeCallback, ProgressCallback, MetricsJsonCallback};
+/// ```
+/// use pmetal_trainer::callbacks::{CompositeCallback, MetricsJsonCallback, ProgressCallback};
 ///
+/// let path = std::env::temp_dir().join(format!("pmetal-doc-composite-{:?}.jsonl", std::thread::current().id()));
 /// let mut composite = CompositeCallback::new();
 /// composite.add(Box::new(ProgressCallback::new(1000)));
-/// composite.add(Box::new(MetricsJsonCallback::new("metrics.jsonl")?));
-/// trainer.add_callback(Box::new(composite));
+/// composite.add(Box::new(MetricsJsonCallback::new(&path)?));
+/// assert_eq!(composite.len(), 2);
+/// drop(composite);
+/// std::fs::remove_file(&path)?;
+/// # Ok::<(), std::io::Error>(())
 /// ```
 pub struct CompositeCallback {
     callbacks: Vec<Box<dyn TrainingCallback>>,
@@ -517,4 +531,89 @@ pub fn plain_step_metrics(
     metrics.total_ms = secs * 1000.0;
     metrics.tokens = tokens;
     metrics
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingCallback {
+        events: Arc<Mutex<Vec<String>>>,
+        stop: bool,
+    }
+
+    impl TrainingCallback for RecordingCallback {
+        fn on_train_start(&mut self) {
+            self.events.lock().unwrap().push("start".into());
+        }
+        fn on_step_end(&mut self, step: usize, loss: f64) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("step:{step}:{loss:.2}"));
+        }
+        fn should_stop(&self) -> bool {
+            self.stop
+        }
+    }
+
+    #[test]
+    fn metrics_json_callback_writes_valid_jsonl_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub/metrics.jsonl");
+        let mut cb = MetricsJsonCallback::new(&path)
+            .unwrap()
+            .with_run_name("unit-run");
+
+        cb.on_train_start();
+        let m = plain_step_metrics(
+            3,
+            10,
+            1.25,
+            1e-4,
+            200,
+            std::time::Duration::from_millis(500),
+        );
+        assert_eq!(m.step, 3);
+        assert!((m.tok_sec - 400.0).abs() < 1e-6);
+        assert!((m.total_ms - 500.0).abs() < 1e-6);
+        cb.on_step_end_with_metrics(&m);
+        cb.on_train_end();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["event"], "train_start");
+        assert_eq!(lines[0]["run_name"], "unit-run");
+        assert_eq!(lines[1]["step"], 3);
+        assert_eq!(lines[1]["loss"], 1.25);
+        assert_eq!(lines[1]["tokens"], 200);
+        assert_eq!(lines[2]["event"], "train_end");
+    }
+
+    #[test]
+    fn composite_callback_forwards_events_and_stop_signal() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut composite = CompositeCallback::new();
+        composite.add(Box::new(RecordingCallback {
+            events: Arc::clone(&events),
+            stop: false,
+        }));
+        composite.add(Box::new(RecordingCallback {
+            events: Arc::clone(&events),
+            stop: true,
+        }));
+
+        composite.on_train_start();
+        composite.on_step_end(2, 0.75);
+        assert!(composite.should_stop());
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["start", "start", "step:2:0.75", "step:2:0.75"]
+        );
+    }
 }

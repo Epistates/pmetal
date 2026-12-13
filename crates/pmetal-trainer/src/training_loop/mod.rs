@@ -54,7 +54,8 @@ mod tests;
 pub(crate) use step::LossSpec;
 
 /// Training loop configuration.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, pmetal_core::ConfigBuilder)]
+#[non_exhaustive]
 pub struct TrainingLoopConfig {
     /// Training hyperparameters.
     pub training: TrainingConfig,

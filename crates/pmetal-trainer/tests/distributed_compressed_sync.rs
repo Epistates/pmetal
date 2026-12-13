@@ -60,12 +60,11 @@ fn run_rank(
             .await
             .expect("ring");
         let ctx = Arc::new(DistributedContext::new(Box::new(backend)));
-        let config = DistributedTrainingConfig {
-            compression,
-            topk_ratio: 0.5,
-            error_feedback: true,
-            ..Default::default()
-        };
+        let config = DistributedTrainingConfig::builder()
+            .compression(compression)
+            .topk_ratio(0.5)
+            .error_feedback(true)
+            .build();
         let mut sync = DistributedGradientSync::new(ctx, &config);
         let mut grads = gradients(&values);
         sync.sync_gradients(&mut grads).await.expect("sync");

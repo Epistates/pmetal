@@ -19,6 +19,7 @@ use pmetal_runtime::compat::{Array, Exception, ops};
 
 /// A paired preference objective and its hyperparameters.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum PreferenceLoss {
     /// Direct Preference Optimization (Rafailov et al. 2023, arXiv:2305.18290).
     ///

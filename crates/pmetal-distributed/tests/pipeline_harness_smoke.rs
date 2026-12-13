@@ -103,13 +103,19 @@ async fn run_worker() {
         }
         eprintln!("rank 0 OK — got {:?}", tokens);
     } else {
-        // Last rank: receive activation, build a one-hot logit, send back.
+        // Last rank: run `PipelineGenerationLoop::run_shard_loop` so the
+        // production last-shard loop (logits -> greedy argmax -> send_result)
+        // is exercised across processes. Note: rank 0 drops the forward ring
+        // connection once all requested tokens have been collected; if the last
+        // shard sees a closed activation stream after serving at least
+        // `TOKENS_TO_GENERATE` requests, shutdown is clean.
         let mut gen_loop = PipelineGenerationLoop::new(harness.stage, 0, vec![]);
-
+        let mut iters = 0usize;
         let forward_fn =
             |_data: &[u8],
              _shape: &[u32]|
              -> pmetal_distributed::error::DistributedResult<(Vec<u8>, Vec<u32>)> {
+                iters += 1;
                 let mut logits = vec![0.0_f32; VOCAB];
                 logits[EXPECTED_TOKEN as usize] = 1.0;
                 let mut bytes = Vec::with_capacity(VOCAB * 4);
@@ -119,43 +125,17 @@ async fn run_worker() {
                 Ok((bytes, vec![1, 1, VOCAB as u32]))
             };
 
-        let mut iters = 0usize;
-        let res: pmetal_distributed::error::DistributedResult<()> = async {
-            for _ in 0..TOKENS_TO_GENERATE {
-                let msg = gen_loop.stage.recv_from_prev().await?;
-                let nonce = msg.nonce;
-                let (out_data, _out_shape) = forward_fn(&msg.data, &msg.shape)?;
-                let token = greedy_argmax_last_position(&out_data, VOCAB);
-                gen_loop
-                    .stage
-                    .send_result(&token.to_le_bytes(), &[1], nonce)
-                    .await?;
-                iters += 1;
+        if let Err(e) = gen_loop.run_shard_loop(forward_fn).await {
+            if iters < TOKENS_TO_GENERATE {
+                panic!("rank 1 run_shard_loop failed after {iters} tokens: {e}");
             }
-            Ok(())
         }
-        .await;
-
-        if let Err(e) = res {
-            panic!("rank 1 shard loop failed: {e}");
-        }
-        eprintln!("rank 1 OK — served {} tokens", iters);
+        assert_eq!(
+            iters, TOKENS_TO_GENERATE,
+            "last shard did not serve all requested tokens"
+        );
+        eprintln!("rank 1 OK — served {iters} tokens via run_shard_loop");
     }
-}
-
-fn greedy_argmax_last_position(data: &[u8], vocab: usize) -> u32 {
-    let total = data.len() / 4;
-    let last_pos_start = (total - vocab) * 4;
-    let mut best_idx: u32 = 0;
-    let mut best_val: f32 = f32::NEG_INFINITY;
-    for (i, c) in data[last_pos_start..].as_chunks::<4>().0.iter().enumerate() {
-        let v = f32::from_le_bytes(*c);
-        if v > best_val {
-            best_val = v;
-            best_idx = i as u32;
-        }
-    }
-    best_idx
 }
 
 #[test]
@@ -193,7 +173,7 @@ fn pipeline_harness_two_process_smoke() {
                 .env(ENV_ACT0, port_0.to_string())
                 .env(ENV_ACT1, port_1.to_string())
                 .env(ENV_RESULT, result_port.to_string())
-                .arg("pipeline_harness_two_process_smoke")
+                .arg("pipeline_harness_smoke::pipeline_harness_two_process_smoke")
                 .arg("--exact")
                 .arg("--nocapture")
                 .stderr(std::process::Stdio::piped())
@@ -210,15 +190,19 @@ fn pipeline_harness_two_process_smoke() {
             String::from_utf8_lossy(&out_1.stderr).into_owned(),
         );
         eprintln!("--- rank 0\n{log_0}\n--- rank 1\n{log_1}");
-        if out_0.status.success() && out_1.status.success() {
+        if out_0.status.success()
+            && out_1.status.success()
+            && log_0.contains("rank 0 OK")
+            && log_1.contains("rank 1 OK")
+        {
             return;
         }
-        let port_taken = [&log_0, &log_1]
-            .iter()
-            .any(|log| log.to_lowercase().contains("address already in use"));
         assert!(
-            port_taken && attempt < ATTEMPTS,
-            "rank 0: {:?}, rank 1: {:?}",
+            attempt < ATTEMPTS
+                && [&log_0, &log_1]
+                    .iter()
+                    .any(|log| log.to_lowercase().contains("address already in use")),
+            "rank 0: {:?}, rank 1: {:?}\nrank 0 logs:\n{log_0}\nrank 1 logs:\n{log_1}",
             out_0.status,
             out_1.status
         );

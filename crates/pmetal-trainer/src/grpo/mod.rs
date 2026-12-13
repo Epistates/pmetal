@@ -2295,13 +2295,12 @@ pub(super) mod tests {
         let base =
             pmetal_models::DynamicModel::from_config(&serde_json::to_string(&config).unwrap())
                 .unwrap();
-        let lora = pmetal_core::LoraConfig {
-            r: 4,
-            alpha: 8.0,
-            dropout: 0.0,
-            target_modules: vec!["q_proj".into(), "v_proj".into()],
-            ..Default::default()
-        };
+        let lora = pmetal_core::LoraConfig::builder()
+            .r(4)
+            .alpha(8.0)
+            .dropout(0.0)
+            .target_modules(vec!["q_proj".into(), "v_proj".into()])
+            .build();
         pmetal_lora::AdaptedModel::attach(base, lora).unwrap()
     }
 
@@ -2482,14 +2481,13 @@ pub(super) mod tests {
         let prompt = vec![1u32, 2, 3];
         let before = expected_reward(&mut model, &prompt);
 
-        let training = pmetal_core::TrainingConfig {
-            learning_rate: 0.05,
-            num_epochs: epochs,
-            warmup_steps: 0,
-            lr_scheduler: pmetal_core::LrSchedulerType::Constant,
-            weight_decay: 0.0,
-            ..Default::default()
-        };
+        let training = pmetal_core::TrainingConfig::builder()
+            .learning_rate(0.05)
+            .num_epochs(epochs)
+            .warmup_steps(0)
+            .lr_scheduler(pmetal_core::LrSchedulerType::Constant)
+            .weight_decay(0.0)
+            .build();
         let mut trainer = GrpoTrainer::new(config, training).unwrap();
         let mut optimizer = crate::TrainOptimizer::from_config(&trainer.training_config);
         let mut combined = CombinedReward::new();
@@ -2510,13 +2508,12 @@ pub(super) mod tests {
     }
 
     fn one_token_config() -> GrpoConfig {
-        GrpoConfig {
-            num_generations: 16,
-            max_completion_length: 1,
-            max_prompt_length: 8,
-            seed: Some(5),
-            ..GrpoConfig::default()
-        }
+        GrpoConfig::builder()
+            .num_generations(16)
+            .max_completion_length(1)
+            .max_prompt_length(8)
+            .seed(5)
+            .build()
     }
 
     /// The point of the whole loop: sampling, scoring, advantages and the
@@ -2527,10 +2524,8 @@ pub(super) mod tests {
     #[serial]
     fn every_loss_variant_raises_the_expected_reward() {
         for preset in ["dapo", "grpo", "dr_grpo", "gspo"] {
-            let config = GrpoConfig {
-                num_iterations: if preset == "gspo" { 2 } else { 1 },
-                ..one_token_config().with_loss_preset(preset).unwrap()
-            };
+            let mut config = one_token_config().with_loss_preset(preset).unwrap();
+            config.num_iterations = if preset == "gspo" { 2 } else { 1 };
             let (before, after) = learn_the_target_set(config, 40, Box::new(InTargetSet));
             println!("{preset}: expected reward {before:.3} -> {after:.3}");
             assert!(
@@ -2548,10 +2543,7 @@ pub(super) mod tests {
     fn periodic_checkpoints_follow_the_steps_taken_not_their_multiples() {
         let dir = tempfile::tempdir().unwrap();
         let model = small_policy();
-        let training = pmetal_core::TrainingConfig {
-            save_steps: Some(5),
-            ..Default::default()
-        };
+        let training = pmetal_core::TrainingConfig::builder().save_steps(5).build();
         let mut trainer = GrpoTrainer::new(GrpoConfig::default(), training).unwrap();
         trainer.set_checkpoint_manager(
             crate::CheckpointManager::new(dir.path())
@@ -2802,22 +2794,20 @@ pub(super) mod tests {
         let tokenizer = word_tokenizer();
         let prompts = vec![GrpoPrompt::new(vec![1u32, 2, 3])];
 
-        let grpo_config = GrpoConfig {
-            num_generations: 2,
-            max_prompt_length: 8,
-            max_completion_length: 16,
-            beta: 0.05,
-            temperature: 0.7,
-            ..GrpoConfig::default()
-        };
-        let training_config = pmetal_core::TrainingConfig {
-            learning_rate: 1e-2,
-            num_epochs: 1,
-            warmup_steps: 0,
-            lr_scheduler: pmetal_core::LrSchedulerType::Constant,
-            weight_decay: 0.0,
-            ..Default::default()
-        };
+        let grpo_config = GrpoConfig::builder()
+            .num_generations(2)
+            .max_prompt_length(8)
+            .max_completion_length(16)
+            .beta(0.05)
+            .temperature(0.7)
+            .build();
+        let training_config = pmetal_core::TrainingConfig::builder()
+            .learning_rate(1e-2)
+            .num_epochs(1)
+            .warmup_steps(0)
+            .lr_scheduler(pmetal_core::LrSchedulerType::Constant)
+            .weight_decay(0.0)
+            .build();
         let mut trainer = GrpoTrainer::new(grpo_config, training_config).unwrap();
         let mut optimizer = crate::TrainOptimizer::from_config(&trainer.training_config);
 
@@ -2904,6 +2894,17 @@ pub(super) mod tests {
             completion_masks: None,
             pixel_values: None,
         };
+        let snapshot = |m: &pmetal_lora::AdaptedModel| -> Vec<f32> {
+            let flat =
+                pmetal_runtime::compat::module::ModuleParametersExt::flatten_trainable_params(m);
+            flat.values()
+                .flat_map(|w| {
+                    w.eval();
+                    w.as_slice::<f32>().to_vec()
+                })
+                .collect()
+        };
+        let before = snapshot(&policy);
         let stats = trainer
             .train_step(
                 &mut policy,
@@ -2913,8 +2914,10 @@ pub(super) mod tests {
                 &mut |_, _| {},
             )
             .unwrap();
+        let after = snapshot(&policy);
         assert!(stats.loss.is_finite());
         assert!(stats.kl.is_finite());
         assert_eq!(trainer.step, 1);
+        assert_ne!(before, after, "GRPO step must update policy weights");
     }
 }

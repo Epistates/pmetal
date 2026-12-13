@@ -125,11 +125,10 @@ fn a_document_masked_step_trains() {
 #[serial]
 fn a_data_error_stops_the_run() {
     let mut model = tiny_llama();
-    let config = PretrainConfig {
-        num_steps: 5,
-        warmup_steps: 0,
-        ..PretrainConfig::default()
-    };
+    let config = PretrainConfig::builder()
+        .num_steps(5)
+        .warmup_steps(0)
+        .build();
     let tokens = random::randint(0, 64, &[2, 8], Dtype::Int32, None).unwrap();
     let mut served = 0;
     let batches = std::iter::from_fn(move || {
@@ -198,16 +197,15 @@ fn callbacks_follow_pretraining_and_can_stop_it() {
     let mut model = tiny_llama();
     let tokens = random::randint(0, 64, &[2, 8], Dtype::Int32, None).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let config = PretrainConfig {
-        num_steps: 20,
-        learning_rate: 1e-3,
-        warmup_steps: 0,
-        max_grad_norm: None,
-        checkpoint_dir: Some(dir.path().to_path_buf()),
-        checkpoint_every: Some(100),
-        log_every: 0,
-        ..PretrainConfig::default()
-    };
+    let config = PretrainConfig::builder()
+        .num_steps(20)
+        .learning_rate(1e-3)
+        .warmup_steps(0)
+        .max_grad_norm_opt(None)
+        .checkpoint_dir(dir.path().to_path_buf())
+        .checkpoint_every(100)
+        .log_every(0)
+        .build();
     let log = Arc::new(Mutex::new(Vec::new()));
     let mut recorder = Recorder {
         log: Arc::clone(&log),
@@ -244,40 +242,26 @@ fn callbacks_follow_pretraining_and_can_stop_it() {
 fn a_pretrain_config_that_cannot_work_is_refused_before_the_run() {
     let refused = |config: PretrainConfig| config.validate().unwrap_err().to_string();
     let base = PretrainConfig::default;
+    assert!(refused(PretrainConfig::builder().num_steps(0).build()).contains("num_steps"));
     assert!(
-        refused(PretrainConfig {
-            num_steps: 0,
-            ..base()
-        })
-        .contains("num_steps")
+        refused(PretrainConfig::builder().learning_rate(-1.0).build()).contains("learning_rate")
     );
     assert!(
-        refused(PretrainConfig {
-            learning_rate: -1.0,
-            ..base()
-        })
-        .contains("learning_rate")
-    );
-    assert!(
-        refused(PretrainConfig {
-            min_lr: 1.0,
-            learning_rate: 1e-3,
-            ..base()
-        })
+        refused(
+            PretrainConfig::builder()
+                .min_lr(1.0)
+                .learning_rate(1e-3)
+                .build()
+        )
         .contains("min_lr")
     );
+    assert!(refused(PretrainConfig::builder().betas((0.9, 1.0)).build()).contains("betas.1"));
     assert!(
-        refused(PretrainConfig {
-            betas: (0.9, 1.0),
-            ..base()
-        })
-        .contains("betas.1")
-    );
-    assert!(
-        refused(PretrainConfig {
-            gradient_accumulation_steps: 0,
-            ..base()
-        })
+        refused(
+            PretrainConfig::builder()
+                .gradient_accumulation_steps(0)
+                .build()
+        )
         .contains("accumulation")
     );
     base().validate().unwrap();
@@ -286,10 +270,7 @@ fn a_pretrain_config_that_cannot_work_is_refused_before_the_run() {
     let mut model = tiny_llama();
     let result = run_pretrain_with_state(
         &mut model,
-        &PretrainConfig {
-            num_steps: 0,
-            ..base()
-        },
+        &PretrainConfig::builder().num_steps(0).build(),
         std::iter::empty::<Result<PretrainBatch, PretrainError>>(),
         AdamW::new(1e-3, 0.0),
         0,

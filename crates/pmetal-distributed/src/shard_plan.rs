@@ -69,6 +69,7 @@ impl ModelWorkloadSpec {
 
 /// Selected distributed execution topology.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum ParallelismStrategy {
     /// Entire model fits comfortably on rank 0 without sharding.
@@ -389,6 +390,7 @@ pub fn plan_cluster_sharding(
 
 /// Concrete execution transport / runtime mode for a [`PlacementPreview`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum PlacementBackend {
     /// Single-Mac Metal / MLX execution (zero network hops).

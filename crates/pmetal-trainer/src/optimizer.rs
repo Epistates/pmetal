@@ -93,6 +93,7 @@ impl TrainOptimizer {
                 Self::ScheduleFree(ScheduleFreeAdamW::new(lr, weight_decay))
             }
             OptimizerType::AdamW8bit => Self::AdamW8bit(Box::new(AdamW8bit::new(lr, weight_decay))),
+            other => panic!("unsupported optimizer type: {other:?}"),
         }
     }
 

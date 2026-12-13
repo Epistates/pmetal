@@ -325,25 +325,34 @@ for line in sys.stdin:
         let mut env = ExternalRolloutEnvironment::spawn(cfg, &tok).unwrap();
         let mut model = super::super::tests::small_policy();
 
-        let grpo_config = GrpoConfig {
-            num_generations: 2,
-            max_prompt_length: 8,
-            max_completion_length: 16,
-            beta: 0.05,
-            temperature: 0.7,
-            ..GrpoConfig::default()
-        };
-        let training_config = pmetal_core::TrainingConfig {
-            learning_rate: 1e-2,
-            num_epochs: 1,
-            warmup_steps: 0,
-            lr_scheduler: pmetal_core::LrSchedulerType::Constant,
-            weight_decay: 0.0,
-            ..Default::default()
-        };
+        let grpo_config = GrpoConfig::builder()
+            .num_generations(2)
+            .max_prompt_length(8)
+            .max_completion_length(16)
+            .beta(0.05)
+            .temperature(0.7)
+            .build();
+        let training_config = pmetal_core::TrainingConfig::builder()
+            .learning_rate(1e-2)
+            .num_epochs(1)
+            .warmup_steps(0)
+            .lr_scheduler(pmetal_core::LrSchedulerType::Constant)
+            .weight_decay(0.0)
+            .build();
         let mut trainer = GrpoTrainer::new(grpo_config, training_config).unwrap();
         let mut optimizer = crate::TrainOptimizer::from_config(&trainer.training_config);
 
+        let snapshot = |m: &pmetal_lora::AdaptedModel| -> Vec<f32> {
+            m.lora_parameters()
+                .values()
+                .flat_map(|v| {
+                    let mut v = v.clone();
+                    let n = v.size();
+                    v.to_f32_vec(n).unwrap()
+                })
+                .collect()
+        };
+        let before = snapshot(&model);
         trainer
             .run_multiturn(
                 &mut model,
@@ -357,7 +366,12 @@ for line in sys.stdin:
                 |opt: &mut crate::TrainOptimizer, lr| opt.set_lr(lr),
             )
             .unwrap();
+        let after = snapshot(&model);
 
         assert_eq!(trainer.step, 1);
+        assert_ne!(
+            before, after,
+            "external env rollout must update policy weights"
+        );
     }
 }

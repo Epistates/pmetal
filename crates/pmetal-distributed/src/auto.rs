@@ -30,13 +30,13 @@ use crate::error::DistributedError;
 use crate::fabric::{InterfaceKind, LocalFabric, probe_local_fabric};
 use crate::identity::NodeIdentity;
 use crate::namespace::NetworkNamespace;
+use crate::peer::PeerId;
 use crate::secret::ClusterSecret;
 use crate::topology::{NodeProfile, SharedTopology, new_shared_topology};
 use crate::transport::{Channel, LinkSecurity, RingMembership, TcpTransport};
 use crate::{DistributedBackend, ReduceOp};
 use anyhow::Result;
 use async_trait::async_trait;
-use libp2p::PeerId;
 use pmetal_core::sync::{read_locked, write_locked};
 use std::net::SocketAddr;
 use std::ops::Range;
@@ -52,7 +52,8 @@ const DEFAULT_GRADIENT_PORT: u16 = 52416;
 const DEFAULT_DISCOVERY_PORT: u16 = 52415;
 
 /// Configuration for auto-discovery backend.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, pmetal_core::ConfigBuilder)]
+#[non_exhaustive]
 pub struct AutoDiscoveryConfig {
     /// Port for gradient exchange (default: 52416).
     pub gradient_port: u16,
@@ -589,7 +590,7 @@ mod tests {
         // AutoDiscoveryBackend::with_config uses at startup: probe fabric →
         // build advertised addrs → set on local node. We verify that the
         // local node's primary fabric is the highest-ranked interface.
-        let local_id = libp2p::PeerId::random();
+        let local_id = PeerId::random();
         let mut topo = crate::topology::ClusterTopology::new(
             local_id,
             crate::topology::NodeProfile::default(),

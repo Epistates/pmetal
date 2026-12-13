@@ -19,11 +19,11 @@
 //!
 //! # Usage
 //!
-//! ```ignore
-//! use pmetal_trainer::ane_reward::{AsyncRewardModel, PendingRewards};
-//! use pmetal_trainer::{CombinedReward, RewardFunction};
+//! ```
+//! use pmetal_trainer::ane_reward::AsyncRewardModel;
+//! use pmetal_trainer::CombinedReward;
 //!
-//! let inner = CombinedReward::new();
+//! let inner = CombinedReward::reasoning(200, false);
 //! let async_model = AsyncRewardModel::new(Box::new(inner));
 //!
 //! let prompts = vec!["Hello".to_string()];
@@ -33,6 +33,7 @@
 //!     .expect("failed to submit");
 //!
 //! let rewards = pending.collect().expect("scoring failed");
+//! assert_eq!(rewards.len(), 1);
 //! ```
 
 use std::sync::mpsc;
@@ -676,15 +677,18 @@ mod tests {
             .score_async(vec!["p".into()], vec!["xyz".into()])
             .unwrap();
 
-        // Poll until ready — use sleep instead of spin_loop to give the
-        // async task time to complete, especially on CI with fewer cores.
+        // Poll until ready — yield first so fast tasks complete without sleeping.
         let mut result = None;
-        for _ in 0..100 {
+        for i in 0..500 {
             if let Some(r) = pending.try_collect() {
                 result = Some(r);
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            if i < 4 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         }
 
         let rewards = result

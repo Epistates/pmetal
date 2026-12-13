@@ -38,6 +38,7 @@ pub const DEFAULT_WARMUP_TAIL_TOKENS: u32 = 512;
 
 /// Element dtype of KV / recurrent state tensors on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum KvDtype {
     F16,
@@ -57,6 +58,7 @@ impl KvDtype {
 
 /// Wire encoding applied to KV tensors during prefill → decode handoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum KvWireCodec {
     /// Uncompressed raw element bytes in [`KvDtype`].
@@ -71,6 +73,7 @@ pub enum KvWireCodec {
 
 /// Structural layout of transferred KV state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum KvLayout {
     /// Standard MHA / GQA separated key and value tensors.
@@ -89,7 +92,8 @@ pub enum KvLayout {
 
 /// Configuration for best-effort prefill tail Top-k warm-up on sparse-attention
 /// models.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, pmetal_core::ConfigBuilder)]
+#[non_exhaustive]
 pub struct SparseWarmupConfig {
     /// Trailing computed prompt tokens whose selected blocks seed the decode
     /// cache (capped at `min(prompt_len, tail_tokens)`).
@@ -1243,5 +1247,74 @@ mod tests {
             unpack_sparse_warmup_blocks(&bad_scales, KvWireCodec::SymmetricInt8 { group_size: 32 })
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn disaggregated_server_serve_rejects_bad_auth_and_accepts_valid_auth() {
+        let server = DisaggregatedPrefillServer::bind_with_auth(
+            "127.0.0.1:0".parse().unwrap(),
+            Some("secret-token".to_owned()),
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+
+        let handler = Arc::new(
+            |req: PrefillJobRequest, mut writer: KvStreamWriter| async move {
+                writer
+                    .send_header(&KvStreamHeader {
+                        request_id: req.request_id,
+                        model_id: req.model_id,
+                        num_layers: 1,
+                        dtype: KvDtype::F32,
+                        codec: req.preferred_codec,
+                        layout: KvLayout::StandardKv,
+                        start_pos: req.start_pos,
+                    })
+                    .await?;
+                writer
+                    .send_done(KvStreamDone {
+                        total_tokens: req.token_ids.len() as u32,
+                        prefill_duration_us: 10,
+                    })
+                    .await?;
+                Ok(())
+            },
+        );
+
+        let server_task = tokio::spawn(async move { server.serve(handler).await });
+
+        let req = PrefillJobRequest {
+            request_id: "req-auth".to_owned(),
+            model_id: "test-model".to_owned(),
+            token_ids: vec![1, 2, 3],
+            start_pos: 0,
+            preferred_codec: KvWireCodec::Raw,
+            sparse_warmup: None,
+        };
+
+        // Wrong token must fail instead of returning a KV stream.
+        let bad =
+            DisaggregatedDecodeClient::request_prefill_with_auth(addr, &req, Some("wrong")).await;
+        assert!(bad.is_err(), "wrong auth token should be rejected");
+
+        // Missing token must also fail.
+        let missing = DisaggregatedDecodeClient::request_prefill_with_auth(addr, &req, None).await;
+        assert!(missing.is_err(), "missing auth token should be rejected");
+
+        // Matching token succeeds through the same `serve` accept loop.
+        let mut ok_stream =
+            DisaggregatedDecodeClient::request_prefill_with_auth(addr, &req, Some("secret-token"))
+                .await
+                .unwrap();
+        assert_eq!(ok_stream.header.request_id, "req-auth");
+        assert!(matches!(
+            ok_stream.next_message().await.unwrap().unwrap(),
+            KvStreamMessage::Done(KvStreamDone {
+                total_tokens: 3,
+                ..
+            })
+        ));
+        server_task.abort();
     }
 }

@@ -28,11 +28,17 @@ use tracing::debug;
 ///
 /// # Usage
 ///
-/// ```ignore
+/// ```rust,no_run
+/// use pmetal_distributed::{DistributedContext, ReduceOp};
+/// use pmetal_distributed::mlx_dist::{DistributedGroup, MlxDistributedBackend};
+///
+/// # async fn step(gradient_buffer: &mut [f32]) -> anyhow::Result<()> {
 /// let group = DistributedGroup::init(true).expect("init");
 /// let backend = MlxDistributedBackend::new(group);
 /// let ctx = DistributedContext::new(Box::new(backend));
-/// ctx.all_reduce(&mut gradient_buffer, ReduceOp::Mean).await?;
+/// ctx.all_reduce_f32(gradient_buffer, ReduceOp::Mean).await?;
+/// # Ok(())
+/// # }
 /// ```
 pub struct MlxDistributedBackend {
     group: DistributedGroup,
@@ -257,9 +263,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn try_new_returns_none_when_unavailable() {
-        if !DistributedGroup::is_available() {
-            assert!(MlxDistributedBackend::try_new(false).is_none());
+    fn try_new_matches_availability_and_reports_lone_rank() {
+        let backend = MlxDistributedBackend::try_new(false);
+        assert_eq!(backend.is_some(), DistributedGroup::is_available());
+        if let Some(b) = backend {
+            assert_eq!(b.rank(), 0);
+            assert_eq!(b.world_size(), 1);
         }
     }
 }

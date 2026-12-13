@@ -39,22 +39,22 @@ fn small_config() -> LlamaConfig {
 }
 
 fn small_lora_config() -> LoraConfig {
-    LoraConfig {
-        r: 8,
-        alpha: 16.0,
-        dropout: 0.0,
-        use_rslora: false,
-        target_modules: vec![
+    LoraConfig::builder()
+        .r(8)
+        .alpha(16.0)
+        .dropout(0.0)
+        .use_rslora(false)
+        .target_modules(vec![
             "q_proj".to_string(),
             "k_proj".to_string(),
             "v_proj".to_string(),
             "o_proj".to_string(),
-        ],
-        bias: pmetal_core::LoraBias::None,
-        init_lora_weights: pmetal_core::LoraInit::Standard,
-        use_dora: false,
-        loraplus_lr_ratio: None,
-    }
+        ])
+        .bias(pmetal_core::LoraBias::None)
+        .init_lora_weights(pmetal_core::LoraInit::Standard)
+        .use_dora(false)
+        .loraplus_lr_ratio_opt(None)
+        .build()
 }
 
 /// The small model with every adapter nonzero, so each has a gradient.
@@ -176,32 +176,31 @@ fn config_of(
     batch_size: usize,
     max_seq_len: usize,
 ) -> TrainingLoopConfig {
-    TrainingLoopConfig {
-        training,
-        dataloader: DataLoaderConfig {
-            batch_size,
-            max_seq_len,
-            shuffle: false,
-            pad_token_id: 0,
-            ..Default::default()
-        },
-        log_every: 1,
-        checkpoint_every: 0,
-        eval_every: 0,
-        ..Default::default()
-    }
+    TrainingLoopConfig::builder()
+        .training(training)
+        .dataloader(
+            DataLoaderConfig::builder()
+                .batch_size(batch_size)
+                .max_seq_len(max_seq_len)
+                .shuffle(false)
+                .pad_token_id(0)
+                .build(),
+        )
+        .log_every(1)
+        .checkpoint_every(0)
+        .eval_every(0)
+        .build()
 }
 
 fn simple_training(max_steps: Option<usize>) -> TrainingConfig {
-    TrainingConfig {
-        learning_rate: 1e-4,
-        batch_size: 1,
-        gradient_accumulation_steps: 1,
-        num_epochs: 1,
-        max_steps,
-        max_grad_norm: 1.0,
-        ..Default::default()
-    }
+    TrainingConfig::builder()
+        .learning_rate(1e-4)
+        .batch_size(1)
+        .gradient_accumulation_steps(1)
+        .num_epochs(1)
+        .max_steps_opt(max_steps)
+        .max_grad_norm(1.0)
+        .build()
 }
 
 /// A loop is never built on a configuration that cannot work: the training
@@ -373,18 +372,12 @@ fn small_hybrid_model() -> AdaptedModel {
 }
 
 fn packing_config(learning_rate: f64) -> TrainingLoopConfig {
-    TrainingLoopConfig {
-        use_sequence_packing: true,
-        pack_max_seq_len: Some(64),
-        ..config_of(
-            TrainingConfig {
-                learning_rate,
-                ..simple_training(None)
-            },
-            1,
-            64,
-        )
-    }
+    let mut training = simple_training(None);
+    training.learning_rate = learning_rate;
+    let mut cfg = config_of(training, 1, 64);
+    cfg.use_sequence_packing = true;
+    cfg.pack_max_seq_len = Some(64);
+    cfg
 }
 
 fn short_sequences() -> TrainingDataset {
@@ -896,19 +889,13 @@ fn every_optimizer_trains_through_the_loop() {
     let mut model = small_model();
     let init = model.lora_parameters();
     for kind in OptimizerType::ALL {
-        let mut config = config_of(
-            TrainingConfig {
-                learning_rate: rate(kind),
-                optimizer: kind,
-                weight_decay: 0.0,
-                lr_scheduler: LrSchedulerType::Constant,
-                max_steps: Some(24),
-                ..simple_training(None)
-            },
-            1,
-            16,
-        );
-        config.training.num_epochs = 20;
+        let mut training = simple_training(Some(24));
+        training.learning_rate = rate(kind);
+        training.optimizer = kind;
+        training.weight_decay = 0.0;
+        training.lr_scheduler = LrSchedulerType::Constant;
+        training.num_epochs = 20;
+        let config = config_of(training, 1, 16);
         let capture = MetricsCapture::default();
         let seen = capture.clone();
         model.set_lora_parameters(&init);
@@ -947,20 +934,14 @@ fn every_optimizer_trains_through_the_loop() {
 // ---------------------------------------------------------------------------
 
 fn resume_config(kind: OptimizerType, steps: usize) -> TrainingLoopConfig {
-    let mut config = config_of(
-        TrainingConfig {
-            learning_rate: 1e-2,
-            optimizer: kind,
-            weight_decay: 0.01,
-            lr_scheduler: LrSchedulerType::Constant,
-            max_steps: Some(steps),
-            num_epochs: 2,
-            seed: 5,
-            ..simple_training(None)
-        },
-        1,
-        12,
-    );
+    let mut training = simple_training(Some(steps));
+    training.learning_rate = 1e-2;
+    training.optimizer = kind;
+    training.weight_decay = 0.01;
+    training.lr_scheduler = LrSchedulerType::Constant;
+    training.num_epochs = 2;
+    training.seed = 5;
+    let mut config = config_of(training, 1, 12);
     // Shuffled, so the position in the epoch's order matters to resume.
     config.dataloader.shuffle = true;
     config.dataloader.seed = 5;
@@ -1132,15 +1113,14 @@ fn ids_of(micro: &MicroBatch) -> Vec<i32> {
 
 fn source_for(rank: usize, world: usize, packed: bool) -> BatchSource {
     let dataset = Arc::new(unique_token_dataset(12, 4));
-    let config = DataLoaderConfig {
-        batch_size: 1,
-        max_seq_len: 8,
-        shuffle: true,
-        seed: 3,
-        rank,
-        world_size: world,
-        ..Default::default()
-    };
+    let config = DataLoaderConfig::builder()
+        .batch_size(1)
+        .max_seq_len(8)
+        .shuffle(true)
+        .seed(3)
+        .rank(rank)
+        .world_size(world)
+        .build();
     if packed {
         BatchSource::packed(&dataset, &config, Some(8)).unwrap().0
     } else {
@@ -1481,6 +1461,7 @@ fn a_failed_step_stops_the_run_and_names_the_step() {
             let mut model = Breaking::new(3, fault);
             let mut training_loop = TrainingLoop::new(TrainingLoopConfig {
                 use_sequence_packing: packing,
+                pack_max_seq_len: packing.then_some(24),
                 ..short_run_config()
             })
             .unwrap();
@@ -1489,8 +1470,13 @@ fn a_failed_step_stops_the_run_and_names_the_step() {
             })
             .expect_err("the run should stop at the broken step");
             let message = err.to_string();
-            assert!(message.contains("step 3") || packing, "{message}");
-            assert!(message.contains(expect) || packing, "{message}");
+            assert!(message.contains("step 3"), "{message}");
+            assert!(message.contains(expect), "{message}");
+            assert_eq!(
+                training_loop.current_step(),
+                2,
+                "failed step should leave step count at 2 (packing={packing})"
+            );
             pmetal_runtime::check_unobserved_error().expect("the failure was drained");
         }
     }
@@ -1511,10 +1497,8 @@ fn cut_cross_entropy_trains_an_adapter_on_the_lm_head() {
             tie_word_embeddings: false,
             ..small_config()
         };
-        let lora = LoraConfig {
-            target_modules: vec!["q_proj".to_string(), "lm_head".to_string()],
-            ..small_lora_config()
-        };
+        let mut lora = small_lora_config();
+        lora.target_modules = vec!["q_proj".to_string(), "lm_head".to_string()];
         random::seed(5);
         let base = DynamicModel::from_config(&serde_json::to_string(&config).unwrap()).unwrap();
         AdaptedModel::attach(base, lora).unwrap()
@@ -1591,10 +1575,8 @@ fn a_packed_cut_cross_entropy_step_matches_the_full_logits_step() {
 fn cut_cross_entropy_says_when_it_does_not_apply() {
     let model = small_model();
     let config = |neftune: Option<f64>| {
-        let mut config = TrainingLoopConfig {
-            use_cut_cross_entropy: true,
-            ..short_run_config()
-        };
+        let mut config = short_run_config();
+        config.use_cut_cross_entropy = true;
         config.training.neftune_noise_alpha = neftune;
         config
     };
@@ -1612,11 +1594,9 @@ fn cut_cross_entropy_says_when_it_does_not_apply() {
     assert!(plain.cce_unavailable_reported.get());
 
     // Not asked for: nothing to say.
-    let off = TrainingLoop::new(TrainingLoopConfig {
-        use_cut_cross_entropy: false,
-        ..config(None)
-    })
-    .unwrap();
+    let mut off_cfg = config(None);
+    off_cfg.use_cut_cross_entropy = false;
+    let off = TrainingLoop::new(off_cfg).unwrap();
     assert!(!off.cut_cross_entropy_applies(&model, true));
     assert!(!off.cce_unavailable_reported.get());
 }
@@ -1656,10 +1636,8 @@ fn a_cut_cross_entropy_step_without_hidden_states_fails() {
 #[test]
 fn the_loop_trains_the_parameter_groups_the_config_describes() {
     use std::collections::HashMap;
-    let lora = LoraConfig {
-        target_modules: ["q_proj", "v_proj", "lm_head"].map(String::from).to_vec(),
-        ..small_lora_config()
-    };
+    let mut lora = small_lora_config();
+    lora.target_modules = ["q_proj", "v_proj", "lm_head"].map(String::from).to_vec();
     random::seed(29);
     let untied = LlamaConfig {
         tie_word_embeddings: false,

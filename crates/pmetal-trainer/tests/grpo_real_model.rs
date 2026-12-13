@@ -3,11 +3,11 @@
 //! Ignored by default. Point `PMETAL_GRPO_MODEL` at a small causal LM
 //! directory (config.json, tokenizer.json and safetensors; Qwen3-0.6B is
 //! what this was written against) and run
-//! `cargo test -p pmetal-trainer --test grpo_real_model -- --ignored --nocapture`.
+//! `cargo test -p pmetal-trainer --test integration -- grpo_real_model:: --ignored --nocapture`.
 
 use pmetal_core::{LoraConfig, LrSchedulerType, TrainingConfig};
 use pmetal_data::Tokenizer;
-use pmetal_lora::DynamicLoraModel;
+use pmetal_lora::{DynamicLoraModel, TrainableModel};
 use pmetal_trainer::{CompletionGroup, GrpoConfig, GrpoTrainer, TrainOptimizer};
 
 /// Reward the share of a completion's characters that are digits: it varies
@@ -18,18 +18,21 @@ fn digit_share(text: &str) -> f64 {
 }
 
 fn run(loss_type: &str) {
-    let Ok(dir) = std::env::var("PMETAL_GRPO_MODEL") else {
-        eprintln!("PMETAL_GRPO_MODEL is not set; skipping");
-        return;
-    };
+    let dir = std::env::var("PMETAL_GRPO_MODEL")
+        .expect("set PMETAL_GRPO_MODEL to run grpo_real_model ignored tests");
     pmetal_runtime::compat::random::seed(7);
     let tokenizer = Tokenizer::from_model_dir(&dir).unwrap();
-    let lora = LoraConfig {
-        r: 8,
-        alpha: 16.0,
-        ..Default::default()
-    };
+    let lora = LoraConfig::builder().r(8).alpha(16.0).build();
     let mut model = DynamicLoraModel::from_pretrained(&dir, lora).unwrap();
+    let before: Vec<f32> = model
+        .lora_parameters()
+        .values()
+        .flat_map(|v| {
+            let mut v = v.clone();
+            let n = v.size();
+            v.to_f32_vec(n).unwrap()
+        })
+        .collect();
 
     let prompts = [
         "Q: What is 27 + 58?\nA:",
@@ -41,24 +44,22 @@ fn run(loss_type: &str) {
         .map(|p| tokenizer.encode(p).unwrap())
         .collect();
 
-    let config = GrpoConfig {
-        num_generations: 8,
-        max_completion_length: 32,
-        max_prompt_length: 64,
-        beta: 0.0,
-        num_iterations: 2,
-        seed: Some(7),
-        ..GrpoConfig::default()
-    }
-    .with_loss_preset(loss_type)
-    .unwrap();
-    let training = TrainingConfig {
-        learning_rate: 5e-5,
-        num_epochs: 2,
-        warmup_steps: 0,
-        lr_scheduler: LrSchedulerType::Cosine,
-        ..Default::default()
-    };
+    let config = GrpoConfig::builder()
+        .num_generations(8)
+        .max_completion_length(32)
+        .max_prompt_length(64)
+        .beta(0.0)
+        .num_iterations(2)
+        .seed(7)
+        .build()
+        .with_loss_preset(loss_type)
+        .unwrap();
+    let training = TrainingConfig::builder()
+        .learning_rate(5e-5)
+        .num_epochs(2)
+        .warmup_steps(0)
+        .lr_scheduler(LrSchedulerType::Cosine)
+        .build();
     let mut trainer = GrpoTrainer::new(config, training).unwrap();
     let total = trainer.plan_schedule(prompts.len());
     let mut optimizer = TrainOptimizer::from_config(&trainer.training_config);
@@ -113,6 +114,19 @@ fn run(loss_type: &str) {
         }
     }
     assert_eq!(trainer.step, total);
+    let after: Vec<f32> = model
+        .lora_parameters()
+        .values()
+        .flat_map(|v| {
+            let mut v = v.clone();
+            let n = v.size();
+            v.to_f32_vec(n).unwrap()
+        })
+        .collect();
+    assert_ne!(
+        before, after,
+        "GRPO training must update adapter parameters"
+    );
     println!("{loss_type}: clipped on some update: {clipped_any}");
 }
 

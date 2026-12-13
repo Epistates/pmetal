@@ -71,9 +71,40 @@ impl TeacherModel for pmetal_lora::DynamicLoraModel {
 /// isn't covered by the concrete impls above.  Use this when the teacher is an
 /// architecture-specific LoRA model (e.g. `LlamaLoraForCausalLM`).
 ///
-/// ```rust,ignore
-/// let teacher_wrapped = TrainableTeacher(my_lora_model);
-/// trainer.run(&mut policy, &mut teacher_wrapped, ...);
+/// ```rust,no_run
+/// use pmetal_lora::TrainableModel;
+/// use pmetal_runtime::compat::optimizers::{Optimizer, Updatable};
+/// use pmetal_trainer::CombinedReward;
+/// use pmetal_trainer::grpo::{GrpoPrompt, ReferenceLogpsModel};
+/// use pmetal_trainer::rlkd::{RlkdTrainer, TrainableTeacher};
+///
+/// # fn run_doc<P, T, O>(
+/// #     trainer: &mut RlkdTrainer,
+/// #     policy: &mut P,
+/// #     my_lora_model: T,
+/// #     tokenizer: &pmetal_data::Tokenizer,
+/// #     prompts: &[GrpoPrompt],
+/// #     reward_fn: &CombinedReward,
+/// #     optimizer: &mut O,
+/// # ) -> pmetal_trainer::grpo::GrpoResult<()>
+/// # where
+/// #     P: TrainableModel + ReferenceLogpsModel,
+/// #     T: TrainableModel,
+/// #     O: Optimizer + Updatable,
+/// # {
+/// let mut teacher_wrapped = TrainableTeacher(my_lora_model);
+/// trainer.run(
+///     policy,
+///     &mut teacher_wrapped,
+///     None::<&mut P>,
+///     tokenizer,
+///     prompts,
+///     reward_fn,
+///     optimizer,
+///     |_, _| {},
+/// )?;
+/// # Ok(())
+/// # }
 /// ```
 pub struct TrainableTeacher<T: TrainableModel>(pub T);
 
@@ -90,7 +121,8 @@ impl<T: TrainableModel> TeacherModel for TrainableTeacher<T> {
 // ---------------------------------------------------------------------------
 
 /// RLKD training configuration.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, pmetal_core::ConfigBuilder)]
+#[non_exhaustive]
 pub struct RlkdConfig {
     /// GRPO configuration (generation parameters, rewards, KL penalty, etc.).
     pub grpo: GrpoConfig,
@@ -493,28 +525,27 @@ mod tests {
         let mut teacher = llama(1);
         let mut student = pmetal_lora::AdaptedModel::attach(
             llama(2),
-            pmetal_core::LoraConfig {
-                r: 4,
-                alpha: 8.0,
-                dropout: 0.0,
-                target_modules: vec!["q_proj".into(), "v_proj".into()],
-                ..Default::default()
-            },
+            pmetal_core::LoraConfig::builder()
+                .r(4)
+                .alpha(8.0)
+                .dropout(0.0)
+                .target_modules(vec!["q_proj".into(), "v_proj".into()])
+                .build(),
         )
         .unwrap();
-        let config = RlkdConfig {
-            distill_alpha: 1.0,
-            distill_temperature: 1.0,
-            anneal_alpha: false,
-            training: TrainingConfig {
-                learning_rate: 0.05,
-                warmup_steps: 0,
-                lr_scheduler: pmetal_core::LrSchedulerType::Constant,
-                weight_decay: 0.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let config = RlkdConfig::builder()
+            .distill_alpha(1.0)
+            .distill_temperature(1.0)
+            .anneal_alpha(false)
+            .training(
+                TrainingConfig::builder()
+                    .learning_rate(0.05)
+                    .warmup_steps(0)
+                    .lr_scheduler(pmetal_core::LrSchedulerType::Constant)
+                    .weight_decay(0.0)
+                    .build(),
+            )
+            .build();
         let mut trainer = RlkdTrainer::new(config.clone()).unwrap();
         let mut optimizer = crate::TrainOptimizer::from_config(&config.training);
         let mut group = CompletionGroup::new(vec![1, 2, 3], 4);
@@ -558,5 +589,97 @@ mod tests {
             ..Default::default()
         };
         assert!(RlkdTrainer::new(bad).is_err());
+    }
+
+    #[test]
+    fn blended_alpha_and_anneal_schedule_exercise_both_terms() {
+        let mut teacher = llama(1);
+        let mut student = pmetal_lora::AdaptedModel::attach(
+            llama(2),
+            pmetal_core::LoraConfig::builder()
+                .r(4)
+                .alpha(8.0)
+                .dropout(0.0)
+                .target_modules(vec!["q_proj".into(), "v_proj".into()])
+                .build(),
+        )
+        .unwrap();
+        let config = RlkdConfig::builder()
+            .distill_alpha(0.5)
+            .distill_temperature(1.0)
+            .anneal_alpha(true)
+            .training(
+                TrainingConfig::builder()
+                    .learning_rate(1e-2)
+                    .warmup_steps(0)
+                    .lr_scheduler(pmetal_core::LrSchedulerType::Constant)
+                    .weight_decay(0.0)
+                    .build(),
+            )
+            .build();
+        let before: Vec<f32> = student
+            .lora_parameters()
+            .values()
+            .flat_map(|v| {
+                let mut v = v.clone();
+                let n = v.size();
+                v.to_f32_vec(n).unwrap()
+            })
+            .collect();
+        let mut trainer = RlkdTrainer::new(config.clone()).unwrap();
+        let mut optimizer = crate::TrainOptimizer::from_config(&config.training);
+        let mut group = CompletionGroup::new(vec![1, 2, 3], 4);
+        group.add_completion(vec![4, 5, 6], 1.0, false);
+        group.add_completion(vec![7, 8], 0.0, false);
+        group.add_completion(vec![9, 10, 11, 12], 1.0, false);
+        group.add_completion(vec![13, 14, 15], 0.0, false);
+
+        let s0 = trainer
+            .train_step(
+                &mut student,
+                &mut teacher,
+                None::<&mut pmetal_models::DynamicModel>,
+                std::slice::from_ref(&group),
+                &mut optimizer,
+                &mut |opt: &mut crate::TrainOptimizer, lr| opt.set_lr(lr),
+            )
+            .unwrap();
+        let s1 = trainer
+            .train_step(
+                &mut student,
+                &mut teacher,
+                None::<&mut pmetal_models::DynamicModel>,
+                std::slice::from_ref(&group),
+                &mut optimizer,
+                &mut |opt: &mut crate::TrainOptimizer, lr| opt.set_lr(lr),
+            )
+            .unwrap();
+        pmetal_runtime::check_unobserved_error().unwrap();
+
+        assert!(
+            s0.alpha > 0.0 && s0.alpha < 1.0,
+            "expected blended alpha, got {}",
+            s0.alpha
+        );
+        assert!(
+            s1.alpha <= s0.alpha,
+            "anneal should decay or hold alpha: {} -> {}",
+            s0.alpha,
+            s1.alpha
+        );
+        assert!(s0.total_loss.is_finite() && s0.distill_loss > 0.0);
+        let after: Vec<f32> = student
+            .lora_parameters()
+            .values()
+            .flat_map(|v| {
+                let mut v = v.clone();
+                let n = v.size();
+                v.to_f32_vec(n).unwrap()
+            })
+            .collect();
+        assert_ne!(
+            before, after,
+            "blended RLKD step must update adapter weights"
+        );
     }
 }

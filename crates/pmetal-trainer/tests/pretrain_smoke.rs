@@ -45,14 +45,13 @@ fn pretrain_smoke_loss_decreases() {
         random::randint(0, vocab, &[batch, seq], Dtype::Int32, None).expect("random tokens");
     let batch_iter = std::iter::repeat_with(move || fixed_batch.clone());
 
-    let config = PretrainConfig {
-        num_steps: 20,
-        learning_rate: 1e-2,
-        weight_decay: 0.0,
-        warmup_steps: 0,
-        max_grad_norm: None,
-        ..PretrainConfig::default()
-    };
+    let config = PretrainConfig::builder()
+        .num_steps(20)
+        .learning_rate(1e-2)
+        .weight_decay(0.0)
+        .warmup_steps(0)
+        .max_grad_norm_opt(None)
+        .build();
 
     let losses = run_pretrain(&mut model, &config, batch_iter).expect("run_pretrain");
 
@@ -85,19 +84,18 @@ fn a_stop_request_ends_pretraining_after_its_step_and_saves_it() {
 
     let stop = Arc::new(AtomicBool::new(false));
     let dir = tempfile::tempdir().unwrap();
-    let config = PretrainConfig {
-        num_steps: 50,
-        learning_rate: 1e-2,
-        weight_decay: 0.0,
-        warmup_steps: 0,
-        max_grad_norm: None,
-        checkpoint_dir: Some(dir.path().to_path_buf()),
+    let config = PretrainConfig::builder()
+        .num_steps(50)
+        .learning_rate(1e-2)
+        .weight_decay(0.0)
+        .warmup_steps(0)
+        .max_grad_norm_opt(None)
+        .checkpoint_dir(dir.path().to_path_buf())
         // Neither lands on the step the stop does.
-        checkpoint_every: Some(40),
-        log_every: 0,
-        stop: Some(Arc::clone(&stop)),
-        ..PretrainConfig::default()
-    };
+        .checkpoint_every(40)
+        .log_every(0)
+        .stop(Arc::clone(&stop))
+        .build();
     // The request arrives while the fourth step's batch is fetched.
     let batches = (0..).map({
         let stop = Arc::clone(&stop);

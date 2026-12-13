@@ -25,7 +25,8 @@ use super::{
 };
 
 /// KTO hyperparameters.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, pmetal_core::ConfigBuilder)]
+#[non_exhaustive]
 pub struct KtoConfig {
     /// β: how sharply the value function saturates. Default 0.1.
     pub beta: f32,

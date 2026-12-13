@@ -1226,15 +1226,11 @@ mod tests {
     use tempfile::tempdir;
 
     fn distiller_with(loss: pmetal_distill::LossConfig) -> Distiller {
-        Distiller::new(DistillConfig {
-            teacher: "teacher".to_string(),
-            student: "student".to_string(),
-            method: pmetal_distill::DistillMethod::Online,
-            loss,
-            offline: None,
-            output_path: None,
-            training: pmetal_distill::TrainingConfig::default(),
-        })
+        Distiller::new(
+            DistillConfig::new("teacher", "student")
+                .with_method(pmetal_distill::DistillMethod::Online)
+                .with_loss(loss),
+        )
         .unwrap()
     }
 
@@ -1245,15 +1241,15 @@ mod tests {
     fn test_trainer_with(loss: pmetal_distill::LossConfig) -> DistillationTrainer {
         DistillationTrainer::new(
             distiller_with(loss),
-            TrainingLoopConfig {
-                dataloader: DataLoaderConfig {
-                    batch_size: 2,
-                    max_seq_len: 8,
-                    shuffle: false,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
+            TrainingLoopConfig::builder()
+                .dataloader(
+                    DataLoaderConfig::builder()
+                        .batch_size(2)
+                        .max_seq_len(8)
+                        .shuffle(false)
+                        .build(),
+                )
+                .build(),
         )
         .unwrap()
     }
@@ -1329,10 +1325,7 @@ mod tests {
         let signal = TeacherSignal::Dense(student.clone());
 
         // Pure hard-label loss.
-        let trainer = test_trainer_with(pmetal_distill::LossConfig {
-            alpha: 0.0,
-            ..Default::default()
-        });
+        let trainer = test_trainer_with(pmetal_distill::LossConfig::builder().alpha(0.0).build());
         let (labels, weights) = shifted_targets(&batch.labels, -100);
         assert_eq!(values(&weights), vec![0.0, 1.0, 1.0, 1.0, 0.0]);
         let out = trainer
@@ -1365,10 +1358,7 @@ mod tests {
         // Positions 1 and 2 agree.
         let student = spike(&[0, 5, 5, 0]);
         let teacher = spike(&[1, 5, 5, 3]);
-        let trainer = test_trainer_with(pmetal_distill::LossConfig {
-            alpha: 1.0,
-            ..Default::default()
-        });
+        let trainer = test_trainer_with(pmetal_distill::LossConfig::builder().alpha(1.0).build());
         let (labels, weights) = shifted_targets(&batch.labels, -100);
         // Weights keep positions 1 and 2 only (labels at t+1 are 5 and 6).
         assert_eq!(values(&weights), vec![0.0, 1.0, 1.0, 0.0]);
@@ -1414,12 +1404,11 @@ mod tests {
     fn student_model() -> pmetal_lora::AdaptedModel {
         pmetal_lora::AdaptedModel::attach(
             pmetal_models::DynamicModel::from_config(CONFIG).unwrap(),
-            pmetal_core::LoraConfig {
-                r: 4,
-                alpha: 8.0,
-                target_modules: vec!["q_proj".into(), "v_proj".into()],
-                ..Default::default()
-            },
+            pmetal_core::LoraConfig::builder()
+                .r(4)
+                .alpha(8.0)
+                .target_modules(vec!["q_proj".into(), "v_proj".into()])
+                .build(),
         )
         .unwrap()
     }
@@ -1567,27 +1556,28 @@ mod tests {
     fn distill_config(loss: pmetal_distill::LossConfig) -> DistillationTrainer {
         DistillationTrainer::new(
             distiller_with(loss),
-            TrainingLoopConfig {
-                training: pmetal_core::TrainingConfig {
-                    learning_rate: 0.03,
-                    num_epochs: 25,
-                    warmup_steps: 0,
-                    lr_scheduler: pmetal_core::LrSchedulerType::Constant,
-                    weight_decay: 0.0,
-                    gradient_accumulation_steps: 1,
-                    ..Default::default()
-                },
-                dataloader: DataLoaderConfig {
-                    batch_size: 2,
-                    max_seq_len: 8,
-                    shuffle: false,
-                    ..Default::default()
-                },
-                checkpoint_every: 0,
-                eval_every: 0,
-                log_every: 1000,
-                ..Default::default()
-            },
+            TrainingLoopConfig::builder()
+                .training(
+                    pmetal_core::TrainingConfig::builder()
+                        .learning_rate(0.03)
+                        .num_epochs(25)
+                        .warmup_steps(0)
+                        .lr_scheduler(pmetal_core::LrSchedulerType::Constant)
+                        .weight_decay(0.0)
+                        .gradient_accumulation_steps(1)
+                        .build(),
+                )
+                .dataloader(
+                    DataLoaderConfig::builder()
+                        .batch_size(2)
+                        .max_seq_len(8)
+                        .shuffle(false)
+                        .build(),
+                )
+                .checkpoint_every(0)
+                .eval_every(0)
+                .log_every(1000)
+                .build(),
         )
         .unwrap()
     }
@@ -1610,12 +1600,11 @@ mod tests {
     /// the adapters move, and a run with nothing to learn from does not.
     #[test]
     fn distillation_pulls_the_student_toward_the_teacher() {
-        let loss = pmetal_distill::LossConfig {
+        let loss = pmetal_distill::LossConfig::builder()
             // Soft loss only: the corpus tokens are not the teacher's choices.
-            alpha: 1.0,
-            temperature: 1.0,
-            ..Default::default()
-        };
+            .alpha(1.0)
+            .temperature(1.0)
+            .build();
         for on_policy in [None, Some(1.0f32)] {
             pmetal_runtime::compat::random::seed(21);
             let mut teacher = pmetal_models::DynamicModel::from_config(CONFIG).unwrap();
@@ -1653,11 +1642,10 @@ mod tests {
     /// teacher.
     #[test]
     fn offline_distillation_from_a_top_k_cache_learns_too() {
-        let loss = pmetal_distill::LossConfig {
-            alpha: 1.0,
-            temperature: 1.0,
-            ..Default::default()
-        };
+        let loss = pmetal_distill::LossConfig::builder()
+            .alpha(1.0)
+            .temperature(1.0)
+            .build();
         pmetal_runtime::compat::random::seed(21);
         let mut teacher = pmetal_models::DynamicModel::from_config(CONFIG).unwrap();
         pmetal_runtime::compat::random::seed(22);
@@ -1683,22 +1671,25 @@ mod tests {
         };
         assert!(with(pmetal_distill::LossConfig::default()).is_ok());
         assert!(
-            with(pmetal_distill::LossConfig {
-                hidden_state: Some(pmetal_distill::HiddenStateConfig {
-                    layer_mapping: vec![(1, 1)],
-                    loss_type: Default::default(),
-                    weight: 0.1,
-                    use_projection: false,
-                }),
-                ..Default::default()
-            })
+            with(
+                pmetal_distill::LossConfig::builder()
+                    .hidden_state(
+                        pmetal_distill::HiddenStateConfig::builder()
+                            .layer_mapping(vec![(1, 1)])
+                            .weight(0.1)
+                            .use_projection(false)
+                            .build(),
+                    )
+                    .build(),
+            )
             .is_err()
         );
         assert!(
-            with(pmetal_distill::LossConfig {
-                outcome_supervised: true,
-                ..Default::default()
-            })
+            with(
+                pmetal_distill::LossConfig::builder()
+                    .outcome_supervised(true)
+                    .build(),
+            )
             .is_err()
         );
         assert!(
@@ -1721,17 +1712,16 @@ mod tests {
         let mut student = student_model();
         let before = adapter_values(&student);
 
-        let loss = pmetal_distill::LossConfig {
-            loss_type: pmetal_distill::LossType::Taid {
+        let loss = pmetal_distill::LossConfig::builder()
+            .loss_type(pmetal_distill::LossType::Taid {
                 t_start: 0.2,
                 t_end: 0.8,
                 alpha: 1e-3,
                 beta: 0.9,
-            },
-            alpha: 0.7,
-            temperature: 1.0,
-            ..Default::default()
-        };
+            })
+            .alpha(0.7)
+            .temperature(1.0)
+            .build();
         let mut trainer = distill_config(loss);
         trainer.loop_state.config.training.num_epochs = 4;
         let t_initial = trainer.taid_t().expect("TAID should be active");
@@ -1782,11 +1772,10 @@ mod tests {
             let mut s_cut = student_model();
             pmetal_runtime::compat::random::seed(41);
             let mut s_ref = student_model();
-            let loss_cfg = pmetal_distill::LossConfig {
-                alpha,
-                temperature: 2.0,
-                ..Default::default()
-            };
+            let loss_cfg = pmetal_distill::LossConfig::builder()
+                .alpha(alpha)
+                .temperature(2.0)
+                .build();
             let trainer = distill_config(loss_cfg);
 
             let (loss_cut, grads_cut) = {

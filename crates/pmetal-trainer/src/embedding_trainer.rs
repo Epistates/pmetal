@@ -18,15 +18,23 @@
 //!
 //! ## Usage
 //!
-//! ```ignore
-//! use pmetal_trainer::embedding_trainer::{EmbeddingTrainer, EmbeddingTrainerConfig};
+//! ```rust,no_run
 //! use pmetal_data::EmbeddingDataset;
+//! use pmetal_trainer::embedding_trainer::{
+//!     EmbeddingModel, EmbeddingTrainer, EmbeddingTrainerConfig,
+//! };
 //!
+//! # fn run_doc<E: EmbeddingModel>(
+//! #     mut encoder: E,
+//! #     tokenizer: pmetal_data::Tokenizer,
+//! # ) -> Result<(), Box<dyn std::error::Error>> {
 //! let dataset = EmbeddingDataset::from_jsonl("data/pairs.jsonl")?;
 //! let mut trainer = EmbeddingTrainer::new(EmbeddingTrainerConfig::default())?;
 //!
 //! // encoder: EncoderModel (or an AdaptedModel over one), tokenizer: Tokenizer
-//! trainer.run(&mut encoder, &tokenizer, &dataset)?;
+//! let _ = trainer.run(&mut encoder, &tokenizer, &dataset)?;
+//! # Ok(())
+//! # }
 //! ```
 
 use pmetal_core::{ConfigValidator, EvalMetrics, TrainingCallback, TrainingConfig};
@@ -44,6 +52,7 @@ use crate::contrastive_loss;
 
 /// Embedding loss function selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub enum EmbeddingLossType {
     /// InfoNCE with in-batch negatives. Equivalent to MNRL.
     /// Best for large batch sizes (≥ 32) with no explicit negative labels.
@@ -73,7 +82,8 @@ impl std::fmt::Display for EmbeddingLossType {
 }
 
 /// Configuration for embedding training.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, pmetal_core::ConfigBuilder)]
+#[non_exhaustive]
 pub struct EmbeddingTrainerConfig {
     /// Core training hyperparameters: learning rate and its schedule, weight
     /// decay, gradient clipping, batch size, epochs.
@@ -775,19 +785,19 @@ mod tests {
     }
 
     fn config(epochs: usize) -> EmbeddingTrainerConfig {
-        EmbeddingTrainerConfig {
-            training: TrainingConfig {
-                learning_rate: 3e-3,
-                num_epochs: epochs,
-                batch_size: 4,
-                warmup_steps: 0,
-                lr_scheduler: pmetal_core::LrSchedulerType::Constant,
-                weight_decay: 0.0,
-                ..Default::default()
-            },
-            max_seq_len: 8,
-            ..Default::default()
-        }
+        EmbeddingTrainerConfig::builder()
+            .training(
+                TrainingConfig::builder()
+                    .learning_rate(3e-3)
+                    .num_epochs(epochs)
+                    .batch_size(4)
+                    .warmup_steps(0)
+                    .lr_scheduler(pmetal_core::LrSchedulerType::Constant)
+                    .weight_decay(0.0)
+                    .build(),
+            )
+            .max_seq_len(8)
+            .build()
     }
 
     /// Training lowers the InfoNCE loss of both backbones: the whole encoder
@@ -812,12 +822,11 @@ mod tests {
         pmetal_runtime::compat::random::seed(31);
         let mut adapted = AdaptedModel::attach(
             pmetal_models::DynamicModel::from_config(BERT).unwrap(),
-            pmetal_core::LoraConfig {
-                r: 8,
-                alpha: 16.0,
-                dropout: 0.0,
-                ..Default::default()
-            },
+            pmetal_core::LoraConfig::builder()
+                .r(8)
+                .alpha(16.0)
+                .dropout(0.0)
+                .build(),
         )
         .unwrap();
         let before: Vec<_> = adapted
@@ -825,14 +834,9 @@ mod tests {
             .into_values()
             .map(|p| p.as_dtype(Dtype::Float32.as_i32()))
             .collect();
-        let mut trainer = EmbeddingTrainer::new(EmbeddingTrainerConfig {
-            training: TrainingConfig {
-                learning_rate: 1e-2,
-                ..config(40).training
-            },
-            ..config(40)
-        })
-        .unwrap();
+        let mut cfg = config(40);
+        cfg.training.learning_rate = 1e-2;
+        let mut trainer = EmbeddingTrainer::new(cfg).unwrap();
         let losses = trainer.run(&mut adapted, &tokenizer, &dataset).unwrap();
         pmetal_runtime::check_unobserved_error().unwrap();
         let (first, last) = (mean(&losses[..4]), mean(&losses[losses.len() - 4..]));

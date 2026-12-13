@@ -40,6 +40,7 @@ use tracing::{debug, warn};
 
 /// Compression strategy.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum CompressionStrategy {
     /// No compression.
     #[default]
@@ -56,6 +57,7 @@ pub enum CompressionStrategy {
 
 /// Quantization type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum QuantizationType {
     /// FP16 (IEEE half precision), saturating at its largest finite value.
     FP16,

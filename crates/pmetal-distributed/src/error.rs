@@ -1,6 +1,6 @@
 //! Comprehensive error types for distributed operations.
 
-use libp2p::PeerId;
+use crate::peer::PeerId;
 use std::net::SocketAddr;
 use thiserror::Error;
 

@@ -29,7 +29,8 @@ pub use pmetal_runtime::optimizer::{
 };
 
 /// The parameter groups of a training run.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, pmetal_core::ConfigBuilder)]
+#[non_exhaustive]
 pub struct ParameterGroupConfig {
     /// Each group's learning rate (as a multiple of the base rate) and
     /// weight decay.

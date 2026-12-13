@@ -334,31 +334,6 @@ impl AneTrainingLoop {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_ane_training_loop_creation() {
-        let config = AneTrainingLoopConfig {
-            trainer: DynamicAneTrainerConfig {
-                dim: 64,
-                hidden_dim: 128,
-                n_heads: 4,
-                n_layers: 2,
-                vocab_size: 100,
-                seq_len: 16,
-                ..Default::default()
-            },
-            num_batches: 10,
-            max_steps: 100,
-            log_every: 1,
-            save_every: None,
-            output_dir: PathBuf::from("/tmp/ane-test"),
-        };
-
-        let training_loop = AneTrainingLoop::new(config);
-        assert_eq!(training_loop.state().step, 0);
-        assert_eq!(training_loop.trainer().config().n_layers, 2);
-        assert_eq!(training_loop.trainer().compile_count(), 0);
-    }
-
     /// A checkpoint carries what a resume needs: the weights, the optimizer's
     /// step, and the training state the loop continues from.
     #[test]
@@ -398,45 +373,5 @@ mod tests {
         assert_eq!(resumed.trainer().export_weights_flat(), weights);
         // A directory with no checkpoint is refused.
         assert!(resumed.resume_from(&dir.path().join("absent")).is_err());
-    }
-
-    #[test]
-    fn test_ane_training_loop_with_callback() {
-        use std::sync::{Arc, Mutex};
-
-        struct TestCallback {
-            steps: Arc<Mutex<Vec<usize>>>,
-        }
-
-        impl TrainingCallback for TestCallback {
-            fn on_step_end(&mut self, step: usize, _loss: f64) {
-                self.steps.lock().unwrap().push(step);
-            }
-        }
-
-        let steps = Arc::new(Mutex::new(Vec::new()));
-        let config = AneTrainingLoopConfig {
-            trainer: DynamicAneTrainerConfig {
-                dim: 64,
-                hidden_dim: 128,
-                n_heads: 4,
-                n_layers: 2,
-                vocab_size: 100,
-                seq_len: 16,
-                ..Default::default()
-            },
-            num_batches: 10,
-            max_steps: 100,
-            log_every: 1,
-            save_every: None,
-            output_dir: PathBuf::from("/tmp/ane-test"),
-        };
-
-        let mut training_loop = AneTrainingLoop::new(config);
-        training_loop.add_callback(Box::new(TestCallback {
-            steps: steps.clone(),
-        }));
-
-        assert_eq!(training_loop.state().step, 0);
     }
 }

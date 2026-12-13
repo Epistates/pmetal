@@ -138,6 +138,7 @@ fn optimizer_bytes(request: &MemoryRequest) -> f64 {
         OptimizerType::Muon => 4.0 * trainable + 4.0 * embedding,
         OptimizerType::Lion | OptimizerType::Sgd => 4.0 * trainable,
         OptimizerType::Adafactor => 1.0 * trainable,
+        _ => 8.0 * trainable,
     };
     moments + master * trainable
 }
@@ -542,15 +543,6 @@ pub fn source_tensors(
     Ok(out)
 }
 
-/// The safetensors dtype a model of `dtype` parameters is saved in.
-fn on_disk(dtype: Dtype) -> safetensors::Dtype {
-    match dtype {
-        Dtype::Bfloat16 => safetensors::Dtype::BF16,
-        Dtype::Float16 => safetensors::Dtype::F16,
-        _ => safetensors::Dtype::F32,
-    }
-}
-
 /// The dtype most of the model's elements are stored in, which the whole
 /// checkpoint is saved in.
 fn dominant_dtype(dtypes: impl Iterator<Item = (Dtype, usize)>) -> Dtype {
@@ -624,7 +616,7 @@ pub fn save_full_model(
     }));
     pmetal_merge::copy_side_files(source_dir, output_dir).map_err(|e| save(&e))?;
 
-    let mut writer = TensorWriter::with_dtype(output_dir, on_disk(dtype)).map_err(|e| save(&e))?;
+    let mut writer = TensorWriter::with_dtype(output_dir, dtype).map_err(|e| save(&e))?;
     for (path, name) in &plan.renames {
         let value = parameters
             .get(path.as_str())
@@ -639,7 +631,7 @@ pub fn save_full_model(
         }
     }
     writer.finalize().map_err(|e| save(&e))?;
-    pmetal_merge::patch_config_dtype(output_dir, on_disk(dtype)).map_err(|e| save(&e))?;
+    pmetal_merge::patch_config_dtype(output_dir, dtype).map_err(|e| save(&e))?;
 
     let single = output_dir.join("model.safetensors");
     Ok(if single.exists() {

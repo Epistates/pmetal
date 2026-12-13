@@ -58,7 +58,7 @@ fn write_checkpoint(dir: &Path, config_json: &str) {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("config.json"), config_json).unwrap();
     std::fs::write(dir.join("chat_template.jinja"), "{{ messages }}").unwrap();
-    let mut writer = TensorWriter::with_dtype(dir, safetensors::Dtype::F32).unwrap();
+    let mut writer = TensorWriter::with_dtype(dir, pmetal_merge::Dtype::Float32).unwrap();
     for (name, value) in &model.flatten_params() {
         writer.write_tensor(name, value).unwrap();
     }
@@ -80,29 +80,30 @@ fn dataset() -> TrainingDataset {
 }
 
 fn loop_config(epochs: usize, checkpoint_every: usize) -> TrainingLoopConfig {
-    TrainingLoopConfig {
-        training: TrainingConfig {
-            learning_rate: 1e-2,
-            batch_size: 2,
-            num_epochs: epochs,
-            gradient_accumulation_steps: 1,
-            warmup_steps: 0,
-            max_grad_norm: 1.0,
-            ..Default::default()
-        },
-        dataloader: DataLoaderConfig {
-            batch_size: 2,
-            max_seq_len: 16,
-            shuffle: false,
-            pad_token_id: 0,
-            ..Default::default()
-        },
-        log_every: 1,
-        checkpoint_every,
-        eval_every: 0,
-        use_sequence_packing: false,
-        ..Default::default()
-    }
+    TrainingLoopConfig::builder()
+        .training(
+            TrainingConfig::builder()
+                .learning_rate(1e-2)
+                .batch_size(2)
+                .num_epochs(epochs)
+                .gradient_accumulation_steps(1)
+                .warmup_steps(0)
+                .max_grad_norm(1.0)
+                .build(),
+        )
+        .dataloader(
+            DataLoaderConfig::builder()
+                .batch_size(2)
+                .max_seq_len(16)
+                .shuffle(false)
+                .pad_token_id(0)
+                .build(),
+        )
+        .log_every(1)
+        .checkpoint_every(checkpoint_every)
+        .eval_every(0)
+        .use_sequence_packing(false)
+        .build()
 }
 
 #[derive(Clone, Default)]

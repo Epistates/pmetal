@@ -4,7 +4,7 @@
 //! mean across two processes communicating over localhost TCP.
 //!
 //! Run with:
-//!   cargo test -p pmetal-trainer --features distributed --test distributed_smoke
+//!   cargo test -p pmetal-trainer --features distributed --test integration -- distributed_smoke::
 //!
 //! The entire test is feature-gated; without `--features distributed` the test
 //! file compiles to an empty crate and nothing runs.
@@ -113,58 +113,62 @@ mod inner {
         // would: through the environment.
         let secret = pmetal_distributed::ClusterSecret::generate().to_hex();
 
+        let child_args = [
+            "distributed_smoke::inner::distributed_smoke_worker",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ];
+
         // Spawn rank 0.
-        let mut child_0 = std::process::Command::new(&bin)
+        let child_0 = std::process::Command::new(&bin)
             .env(ENV_RANK, "0")
             .env(pmetal_distributed::secret::ENV_VAR, &secret)
             .env(ENV_PORT_0, port_0.to_string())
             .env(ENV_PORT_1, port_1.to_string())
-            // Tell the test harness to run only this function in the child.
-            .arg("distributed_smoke_worker")
-            // Suppress test harness output so only our eprintln! shows.
-            .arg("--nocapture")
+            .args(child_args)
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("failed to spawn child rank 0");
 
         // Spawn rank 1.
-        let mut child_1 = std::process::Command::new(&bin)
+        let child_1 = std::process::Command::new(&bin)
             .env(ENV_RANK, "1")
             .env(pmetal_distributed::secret::ENV_VAR, &secret)
             .env(ENV_PORT_0, port_0.to_string())
             .env(ENV_PORT_1, port_1.to_string())
-            .arg("distributed_smoke_worker")
-            .arg("--nocapture")
+            .args(child_args)
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .expect("failed to spawn child rank 1");
 
-        let status_0 = child_0.wait().expect("wait child 0");
-        let status_1 = child_1.wait().expect("wait child 1");
+        let out_0 = child_0.wait_with_output().expect("wait child 0");
+        let out_1 = child_1.wait_with_output().expect("wait child 1");
+        let log_0 = String::from_utf8_lossy(&out_0.stderr);
+        let log_1 = String::from_utf8_lossy(&out_1.stderr);
 
         assert!(
-            status_0.success(),
-            "rank 0 child exited with failure: {status_0}"
+            out_0.status.success() && log_0.contains("all_reduce OK"),
+            "rank 0 child failed ({}):\n{log_0}",
+            out_0.status
         );
         assert!(
-            status_1.success(),
-            "rank 1 child exited with failure: {status_1}"
+            out_1.status.success() && log_1.contains("all_reduce OK"),
+            "rank 1 child failed ({}):\n{log_1}",
+            out_1.status
         );
     }
 
     // ── Worker shim ─────────────────────────────────────────────────────────
 
     /// This function is the test that *child* processes run.
-    ///
-    /// When the parent spawns `--test distributed_smoke_worker`, the cargo
-    /// test harness invokes this function.  It drives an async runtime and
-    /// calls `run_worker()`.
     #[test]
+    #[ignore = "worker process spawned by ring_allreduce_two_process_smoke"]
     fn distributed_smoke_worker() {
-        // Only run as a worker when the env var is set; this prevents the
-        // function from doing real work when the parent harness enumerates
-        // tests (e.g. `cargo test -- --list`).
-        if std::env::var(ENV_RANK).is_err() {
-            return;
-        }
+        assert!(
+            std::env::var(ENV_RANK).is_ok(),
+            "PMETAL_TEST_RANK must be set when running distributed_smoke_worker"
+        );
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

@@ -40,6 +40,7 @@ fn tiny_gemma4_config() -> Gemma4Config {
         num_experts: None,
         top_k_experts: None,
         moe_intermediate_size: None,
+        use_bidirectional_attention: None,
     }
 }
 
@@ -60,14 +61,13 @@ fn gemma4_pretrain_smoke_with_small_model_features() {
         move || b.clone()
     });
 
-    let config = PretrainConfig {
-        num_steps: 16,
-        learning_rate: 5e-3,
-        weight_decay: 0.0,
-        warmup_steps: 0,
-        max_grad_norm: None,
-        ..PretrainConfig::default()
-    };
+    let config = PretrainConfig::builder()
+        .num_steps(16)
+        .learning_rate(5e-3)
+        .weight_decay(0.0)
+        .warmup_steps(0)
+        .max_grad_norm_opt(None)
+        .build();
 
     let losses = run_pretrain(&mut model, &config, batch_iter).expect("run_pretrain");
     assert_eq!(losses.len(), config.num_steps);

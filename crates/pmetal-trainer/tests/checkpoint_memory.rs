@@ -8,7 +8,7 @@
 //! checkpointing the trunk keeps one hidden state per layer and recomputes the
 //! rest, so that cost has to be a small fraction of what it is without.
 //!
-//! `cargo test --release -p pmetal-trainer --test checkpoint_memory -- --nocapture`
+//! `cargo test --release -p pmetal-trainer --test integration -- checkpoint_memory:: --nocapture`
 
 use pmetal_core::{LoraConfig, TrainingConfig};
 use pmetal_data::{DataLoaderConfig, Sample, TrainingBatch, TrainingDataset};
@@ -50,14 +50,15 @@ fn model(mode: Mode) -> AdaptedModel {
     match mode {
         Mode::Lora => AdaptedModel::attach(
             base,
-            LoraConfig {
-                r: 8,
-                alpha: 16.0,
-                target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
-                    .map(String::from)
-                    .to_vec(),
-                ..Default::default()
-            },
+            LoraConfig::builder()
+                .r(8)
+                .alpha(16.0)
+                .target_modules(
+                    ["q_proj", "k_proj", "v_proj", "o_proj"]
+                        .map(String::from)
+                        .to_vec(),
+                )
+                .build(),
         )
         .expect("adapters"),
         Mode::Full => AdaptedModel::full(base, FullFineTune::default()).expect("full"),
@@ -72,32 +73,33 @@ fn batch(seq_len: usize) -> TrainingBatch {
     )];
     let mut loader = pmetal_data::DataLoader::new(
         TrainingDataset::from_samples(samples),
-        DataLoaderConfig {
-            batch_size: 1,
-            max_seq_len: seq_len,
-            shuffle: false,
-            pad_token_id: 0,
-            ..Default::default()
-        },
+        DataLoaderConfig::builder()
+            .batch_size(1)
+            .max_seq_len(seq_len)
+            .shuffle(false)
+            .pad_token_id(0)
+            .build(),
         None,
     );
     loader.next_batch().expect("a batch")
 }
 
 fn training_loop() -> TrainingLoop {
-    TrainingLoop::new(TrainingLoopConfig {
-        training: TrainingConfig {
-            learning_rate: 1e-4,
-            batch_size: 1,
-            gradient_accumulation_steps: 1,
-            max_grad_norm: 1.0,
-            ..Default::default()
-        },
-        // The model carries the switch; the loop's own is the orchestrator's.
-        gradient_checkpointing: false,
-        use_sequence_packing: false,
-        ..Default::default()
-    })
+    TrainingLoop::new(
+        TrainingLoopConfig::builder()
+            .training(
+                TrainingConfig::builder()
+                    .learning_rate(1e-4)
+                    .batch_size(1)
+                    .gradient_accumulation_steps(1)
+                    .max_grad_norm(1.0)
+                    .build(),
+            )
+            // The model carries the switch; the loop's own is the orchestrator's.
+            .gradient_checkpointing(false)
+            .use_sequence_packing(false)
+            .build(),
+    )
     .expect("loop")
 }
 

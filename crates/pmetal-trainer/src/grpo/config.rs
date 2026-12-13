@@ -5,6 +5,7 @@ use super::{GrpoError, GrpoResult};
 
 /// How the per-token clipped surrogate losses are aggregated into one loss.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum GrpoLossType {
     /// The original GRPO aggregation (DeepSeekMath, arXiv 2402.03300): each
     /// sequence's tokens averaged over its own length, then the sequences
@@ -61,7 +62,8 @@ pub enum KlEstimator {
 }
 
 /// GRPO configuration.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, pmetal_core::ConfigBuilder)]
+#[non_exhaustive]
 pub struct GrpoConfig {
     /// Number of completions to generate per prompt. The advantage is relative
     /// to the group, so at least 2.

@@ -165,19 +165,28 @@ async fn barrier_waits_for_the_slowest_rank() {
     for n in 2..=5 {
         let ring = tcp_ring(n, fresh_security()).await;
         let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let last_release = Arc::new(tokio::sync::Notify::new());
         let mut tasks = Vec::new();
         for (rank, ring) in ring.into_iter().enumerate() {
             let entered = Arc::clone(&entered);
+            let last_release = Arc::clone(&last_release);
             tasks.push(tokio::spawn(async move {
-                // The last rank arrives late.
+                // The last rank waits until all other ranks are at the barrier.
                 if rank == n - 1 {
-                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    last_release.notified().await;
                 }
                 entered.fetch_add(1, Ordering::SeqCst);
                 ring.barrier().await.expect("barrier");
                 entered.load(Ordering::SeqCst)
             }));
         }
+        while entered.load(Ordering::SeqCst) < n - 1 {
+            tokio::task::yield_now().await;
+        }
+        // None of the n-1 ranks can have left barrier() yet.
+        assert_eq!(entered.load(Ordering::SeqCst), n - 1);
+        last_release.notify_one();
+
         for task in tasks {
             assert_eq!(
                 task.await.expect("task"),

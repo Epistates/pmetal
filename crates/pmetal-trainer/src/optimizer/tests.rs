@@ -293,7 +293,7 @@ fn an_update_that_fails_on_the_gpu_stops_the_step_and_names_the_parameter() {
             .expect_err("a gradient that doesn't fit its weight must fail the update");
         assert!(err.what().contains("`w`"), "{kind:?}: {}", err.what());
         // The failure was reported; nothing is left pending for the next kind.
-        let _ = pmetal_runtime::check_unobserved_error();
+        pmetal_runtime::check_unobserved_error().unwrap();
     }
 }
 
@@ -302,7 +302,7 @@ fn the_plain_adamw_update_reports_a_failed_parameter_too() {
     let mut model = one_weight();
     let mut opt = AdamWBuilder::new(0.1).weight_decay(0.0).build().unwrap();
     assert!(expect_runtime_errors(|| opt.update(&mut model, misfit_gradient())).is_err());
-    let _ = pmetal_runtime::check_unobserved_error();
+    pmetal_runtime::check_unobserved_error().unwrap();
 
     // A gradient that fits still trains.
     let mut model = one_weight();

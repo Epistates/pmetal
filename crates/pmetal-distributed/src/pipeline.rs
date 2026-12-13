@@ -33,6 +33,7 @@ use tokio::sync::oneshot;
 
 /// Configuration for a pipeline stage.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct PipelineStageConfig {
     /// This stage's rank (0-indexed).
     pub rank: usize,
@@ -50,6 +51,52 @@ pub struct PipelineStageConfig {
     pub wire_dtype: DtypeTag,
     /// Activation compression codec.
     pub codec: ActivationCodec,
+}
+
+impl PipelineStageConfig {
+    /// Create a pipeline stage configuration with `is_first = (rank == 0)`,
+    /// `is_last = (rank + 1 == world_size)`, `wire_dtype = DtypeTag::F32`, and
+    /// `codec = ActivationCodec::None`.
+    #[must_use]
+    pub fn new(rank: usize, world_size: usize, layer_range: Range<usize>) -> Self {
+        Self {
+            rank,
+            world_size,
+            layer_range,
+            is_first: rank == 0,
+            is_last: world_size > 0 && rank + 1 == world_size,
+            wire_dtype: DtypeTag::Float32,
+            codec: ActivationCodec::None,
+        }
+    }
+
+    /// Override whether this is the first pipeline stage.
+    #[must_use]
+    pub fn with_is_first(mut self, is_first: bool) -> Self {
+        self.is_first = is_first;
+        self
+    }
+
+    /// Override whether this is the last pipeline stage.
+    #[must_use]
+    pub fn with_is_last(mut self, is_last: bool) -> Self {
+        self.is_last = is_last;
+        self
+    }
+
+    /// Set the wire tensor dtype.
+    #[must_use]
+    pub fn with_wire_dtype(mut self, wire_dtype: DtypeTag) -> Self {
+        self.wire_dtype = wire_dtype;
+        self
+    }
+
+    /// Set the activation compression codec.
+    #[must_use]
+    pub fn with_codec(mut self, codec: ActivationCodec) -> Self {
+        self.codec = codec;
+        self
+    }
 }
 
 /// Runtime state for one stage of the pipeline.
