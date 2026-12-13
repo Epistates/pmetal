@@ -154,7 +154,7 @@ jobs:
     needs: [changes, deny]
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.deny.result != 'failure' && needs.deny.result != 'cancelled' }}
     runs-on: macos-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -171,6 +171,7 @@ jobs:
         with:
           cache-shared-key: ci-mlx
           cache-all-crates: 'true'
+          cache-on-failure: 'true'
 
       # Clippy first — triggers the bridge build. If the MLX prefix cache
       # hit, cmake is skipped and only the bridge C++ sources compile.
@@ -179,7 +180,6 @@ jobs:
           cargo clippy --workspace --all-targets --profile ci -- -D warnings
           cargo clippy --workspace --all-targets --all-features --profile ci -- -D warnings
           cargo clippy -p pmetal --all-targets --no-default-features --features cli --profile ci -- -D warnings
-          cargo clippy -p pmetal-trainer --all-targets --profile ci -- -D warnings
 
       # Saved right after the first build on main/tags so a failing test does not discard MLX.
       - name: Save MLX
@@ -205,7 +205,7 @@ jobs:
     needs: [changes, deny, gui-frontend]
     if: ${{ !cancelled() && needs.changes.outputs.gui_rust == 'true' && needs.deny.result != 'failure' && needs.deny.result != 'cancelled' && needs.gui-frontend.result != 'failure' && needs.gui-frontend.result != 'cancelled' }}
     runs-on: macos-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
       # .cargo/config.toml sets target-dir = "target", which differs from the GUI
       # cache workspace below unless CARGO_TARGET_DIR is pinned here.
@@ -232,6 +232,7 @@ jobs:
         with:
           cache-workspaces: './crates/pmetal-gui/src-tauri -> target'
           cache-shared-key: ci-gui
+          cache-on-failure: 'true'
 
       - name: Clippy GUI Rust crate
         run: cargo clippy --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml --all-targets -- -D warnings

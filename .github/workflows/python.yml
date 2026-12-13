@@ -88,13 +88,10 @@ jobs:
     needs: [changes, lint]
     if: ${{ !cancelled() && needs.changes.outputs.python != 'false' && needs.lint.result != 'failure' && needs.lint.result != 'cancelled' }}
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       # Keep panic="unwind" from [profile.wheel] and static MLX, while skipping
       # fat LTO in CI so linking completes in minutes instead of 40+ minutes.
-      CARGO_PROFILE_RELEASE_LTO: "off"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-      CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
       CARGO_PROFILE_WHEEL_LTO: "off"
       CARGO_PROFILE_WHEEL_CODEGEN_UNITS: "16"
       CARGO_PROFILE_WHEEL_OPT_LEVEL: "1"
@@ -113,6 +110,7 @@ jobs:
         with:
           cache-shared-key: py-wheel
           cache-all-crates: 'true'
+          cache-on-failure: 'true'
 
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:

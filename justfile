@@ -141,16 +141,15 @@ build-wheel interpreter="":
     export PMETAL_MLX_STATIC=1 MACOSX_DEPLOYMENT_TARGET=14.0
     PKG=crates/pmetal-py/py_src/pmetal
     mkdir -p "$PKG/_bin"
-    cargo build --release -p pmetal --features serve,mcp
-    cp target/release/pmetal "$PKG/_bin/pmetal"
     META=$(
-      cargo build --profile wheel -p pmetal-py --message-format=json \
+      cargo build --profile wheel -p pmetal --features serve,mcp --message-format=json-render-diagnostics \
         | jq -r 'select(.reason == "build-script-executed")
             | select(.package_id | test("pmetal-runtime"))
             | .env | map({(.[0]): .[1]}) | add
             | "\(.PMETAL_RUNTIME_MLX_METALLIB) \(.PMETAL_RUNTIME_MLX_METALLIB_SHA256)"' \
         | tail -n 1
     )
+    cp target/wheel/pmetal "$PKG/_bin/pmetal"
     # Not `path`: in zsh that is the array tied to PATH, and reading into it
     # leaves the next command with no search path.
     read -r METALLIB SHA256 <<< "$META"

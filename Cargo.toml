@@ -85,14 +85,14 @@ llguidance = "1.9"
 tower = { version = "0.5", features = ["util"] }
 
 # MCP server (pmetal-mcp)
-turbomcp = "3.7.2"
-turbomcp-types = "3.7.2"
+turbomcp = "3.7.3"
+turbomcp-types = "3.7.3"
 schemars = { version = "1.2", features = ["derive"] }
 
 # Peer discovery and networking (pmetal-distributed)
 libp2p = "0.57"
 petgraph = "0.8"
-if-addrs = "0.15"
+if-addrs = "0.16"
 sha3 = "0.12"
 # Noise handshake and AEAD framing of the ring's TCP links (pmetal-distributed)
 snow = "0.10"
@@ -104,7 +104,7 @@ crossterm = "0.29"
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-serde-saphyr = "2.2"
+serde-saphyr = "3.0"
 # Names the key a deserialization error came from.
 serde_path_to_error = "0.1"
 json5 = "1.3.8"
@@ -178,13 +178,13 @@ ndarray = { version = "0.17", features = ["rayon"] }
 rayon = "1"
 # Floors at or past RUSTSEC-2026-0097 (rand) and RUSTSEC-2026-0186 (memmap2),
 # so a library consumer can't resolve below them.
-rand = "0.10.4"
+rand = "0.10.5"
 byteorder = "1.5"
 indicatif = "0.18"
 dirs = "7"
-walkdir = "2"
+walkdir = "3"
 memmap2 = "0.9.12"
-chrono = "0.4.45"
+chrono = "0.4.46"
 # Every decoder `image` has, without its default `avif` feature: that one is an
 # AVIF *encoder* (rav1e and its dependency tree), and nothing here writes AVIF.
 image = { version = "0.25.10", default-features = false, features = [
@@ -202,10 +202,10 @@ uuid = "1.29"
 # Splits a user's command line into arguments without a shell (pmetal-trainer rewards)
 shlex = "2.0"
 # JSON Schema validation (pmetal-trainer's schema reward); no HTTP: a schema never fetches
-jsonschema = { version = "0.64", default-features = false }
+jsonschema = { version = "0.66", default-features = false }
 # Japanese and Korean word splitting for the forced aligner (pmetal-speech's
 # `japanese-word-timings` and `korean-word-timings`, which embed a dictionary)
-lindera = { version = "7.3", default-features = false }
+lindera = { version = "7.4", default-features = false }
 
 # Proc-macro authoring (pmetal-core-derive)
 proc-macro2 = "1.0"
@@ -213,7 +213,7 @@ quote = "1.0"
 syn = "3.0"
 
 # Native build helpers
-cc = "1.13"
+cc = "1.14"
 cmake = "0.1"
 
 # Python bindings

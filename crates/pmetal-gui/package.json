@@ -20,7 +20,7 @@
   "devDependencies": {
     "@sveltejs/adapter-static": "4.0.1",
     "@sveltejs/kit": "3.4.1",
-    "@sveltejs/vite-plugin-svelte": "7.3.2",
+    "@sveltejs/vite-plugin-svelte": "7.3.3",
     "@tailwindcss/vite": "4.3.5",
     "@tauri-apps/cli": "2.13.0",
     "@types/bun": "1.4.5",

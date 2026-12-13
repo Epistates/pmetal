@@ -38,7 +38,7 @@ serde_json = "1.0"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "fs", "net", "signal", "sync", "time"] }
 
 # Time
-chrono = { version = "0.4.45", features = ["serde"] }
+chrono = { version = "0.4.46", features = ["serde"] }
 
 # IDs
 uuid = { version = "1.29", features = ["v4", "serde"] }
