@@ -25,7 +25,8 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-const PARAM_EVAL_BATCH_SIZE: usize = 128;
+const PARAM_EVAL_BATCH_SIZE: usize = 64;
+const PARAM_EVAL_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DynamicModelLoadOptions {
@@ -77,10 +78,25 @@ fn is_quantized_gguf_linear(proj_path: &str, quantized_tensors: &HashSet<String>
 
 fn eval_module_parameters_batched(module: &impl ModuleParametersExt) -> Result<(), Exception> {
     let params = module.flatten_params();
-    let arrays: Vec<Array> = params.values().cloned().collect();
+    let mut batch: Vec<Array> = Vec::with_capacity(PARAM_EVAL_BATCH_SIZE);
+    let mut batch_bytes = 0usize;
 
-    for chunk in arrays.chunks(PARAM_EVAL_BATCH_SIZE) {
-        pmetal_runtime::compat::transforms::eval(chunk.iter())?;
+    for arr in params.into_values() {
+        let arr_bytes = arr.nbytes();
+        if !batch.is_empty()
+            && (batch.len() >= PARAM_EVAL_BATCH_SIZE
+                || batch_bytes.saturating_add(arr_bytes) > PARAM_EVAL_MAX_BYTES)
+        {
+            pmetal_runtime::compat::transforms::eval(batch.iter())?;
+            batch.clear();
+            batch_bytes = 0;
+        }
+        batch.push(arr);
+        batch_bytes = batch_bytes.saturating_add(arr_bytes);
+    }
+
+    if !batch.is_empty() {
+        pmetal_runtime::compat::transforms::eval(batch.iter())?;
     }
 
     Ok(())
@@ -483,8 +499,16 @@ impl ModelArchitecture {
     }
 
     pub fn detect<P: AsRef<Path>>(model_dir: P) -> Result<Self, Exception> {
-        let config_path = model_dir.as_ref().join("config.json");
+        let model_dir = model_dir.as_ref();
+        let config_path = model_dir.join("config.json");
         if !config_path.exists() {
+            if let Ok(pmetal_gguf::GgufPathResolution::Found(gguf_path)) =
+                pmetal_gguf::resolve_gguf_path(model_dir)
+                && let Ok(content) = pmetal_gguf::GgufContent::from_file(&gguf_path)
+                && let Some(arch) = content.architecture()
+            {
+                return Self::resolve(arch, &[]).map_err(Into::into);
+            }
             return Err(Exception::custom(format!(
                 "Config file not found: {:?}",
                 config_path
@@ -1884,6 +1908,45 @@ impl DynamicModel {
         options: DynamicModelLoadOptions,
     ) -> Result<Self, Exception> {
         let path = path.as_ref();
+        if let Ok(pmetal_gguf::GgufPathResolution::Found(gguf_path)) =
+            pmetal_gguf::resolve_gguf_path(path)
+            && let Ok(content) = pmetal_gguf::GgufContent::from_file(&gguf_path)
+            && let Some(arch_name) = content.architecture()
+            && matches!(
+                ModelArchitecture::resolve(arch_name, &[]),
+                Ok(ModelArchitecture::Qwen4Exp)
+            )
+        {
+            if options.ple_model_dir.is_some() {
+                return Err(Exception::custom(
+                    "GGUF qwen4exp loader does not support --ple-model donor overrides",
+                ));
+            }
+            let load_options = Qwen4ExpLoadOptions {
+                skip_routed_experts: options.prefer_expert_offload,
+                ngram_rows_on_disk: matches!(
+                    options.ple_offload,
+                    pmetal_runtime::disk_embedding::PleOffloadMode::On
+                ),
+                unpack_quantized_experts: false,
+                keep_quantized: options.keep_quantized,
+                ple_dir: None,
+                ple_offload: Some(options.ple_offload),
+            };
+            let inner =
+                crate::architectures::qwen4_exp::gguf::load_qwen4_exp_gguf(path, load_options)
+                    .map_err(|e| Exception::custom(format!("GGUF: {e}")))?;
+            eval_module_parameters_batched(&inner)?;
+            let mut model = Self::Qwen4Exp(inner);
+            if options.moe_routing.is_active() {
+                model.set_moe_routing_override(options.moe_routing)?;
+            }
+            if let Some(loop_cfg) = options.looped_depth {
+                model.set_looped_depth(loop_cfg)?;
+            }
+            return Ok(model);
+        }
+
         let gguf_config = GgufModelConfig::from_path(path)
             .map_err(|e| Exception::custom(format!("GGUF config: {e}")))?;
         let arch = ModelArchitecture::resolve(&gguf_config.architecture, &[])

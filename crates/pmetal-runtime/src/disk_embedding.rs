@@ -100,6 +100,8 @@ pub enum RowEncoding {
         group_size: i32,
         mode: QuantizedMode,
     },
+    /// Raw rows decoded by an external callback (e.g. GGUF block-quantized rows).
+    External { row_bytes: usize },
 }
 
 impl RowEncoding {
@@ -108,10 +110,13 @@ impl RowEncoding {
             Self::Bf16 | Self::F16 => 2,
             Self::F32 => 4,
             Self::Fp8E4m3 { .. } => 1,
-            Self::MlxQuantized { .. } => 0,
+            Self::MlxQuantized { .. } | Self::External { .. } => 0,
         }
     }
 }
+
+/// Callback decoding `row_count` tightly packed rows into a `[row_count, dim]` array.
+pub type ExternalRowDecoder = Arc<dyn Fn(&[u8], usize) -> RuntimeResult<InlineArray> + Send + Sync>;
 
 /// Companion tensor location for an MLX-quantized shard (`scales` or `biases`).
 #[derive(Debug, Clone)]
@@ -159,16 +164,29 @@ struct StatsCounters {
 ///
 /// Supports arbitrary sharding across one or more contiguous row ranges, row
 /// deduplication across prompt tokens during prefill, parallel positional reads
-/// for large batches, and dense or MLX-quantized row encodings.
-#[derive(Debug)]
+/// for large batches, and dense, MLX-quantized, or externally decoded row encodings.
 pub struct DiskEmbeddingTable {
     pub ranges: Vec<DiskRowRange>,
     pub dim: usize,
     pub encoding: RowEncoding,
     pub out_dtype: Dtype,
+    external_decoder: Option<ExternalRowDecoder>,
     row_starts: Vec<u64>,
     total_rows: u64,
     stats: StatsCounters,
+}
+
+impl std::fmt::Debug for DiskEmbeddingTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskEmbeddingTable")
+            .field("ranges", &self.ranges)
+            .field("dim", &self.dim)
+            .field("encoding", &self.encoding)
+            .field("out_dtype", &self.out_dtype)
+            .field("has_external_decoder", &self.external_decoder.is_some())
+            .field("total_rows", &self.total_rows)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -197,10 +215,25 @@ impl DiskEmbeddingTable {
             dim,
             encoding,
             out_dtype,
+            external_decoder: None,
             row_starts,
             total_rows: total,
             stats: StatsCounters::default(),
         }
+    }
+
+    /// Construct a [`DiskEmbeddingTable`] whose rows are decoded from raw
+    /// fixed-width byte records (`row_bytes` per row) by `decoder`.
+    pub fn with_external_decoder(
+        ranges: Vec<DiskRowRange>,
+        dim: usize,
+        row_bytes: usize,
+        out_dtype: Dtype,
+        decoder: ExternalRowDecoder,
+    ) -> Self {
+        let mut table = Self::new(ranges, dim, RowEncoding::External { row_bytes }, out_dtype);
+        table.external_decoder = Some(decoder);
+        table
     }
 
     /// Total number of rows addressable across all ranges.
@@ -679,6 +712,25 @@ impl DiskEmbeddingTable {
             return Ok((out, total_bytes));
         }
 
+        if let RowEncoding::External { row_bytes } = self.encoding {
+            let decoder = self.external_decoder.as_ref().ok_or_else(|| {
+                RuntimeError::Weights(
+                    "external disk embedding encoding has no decoder callback".to_string(),
+                )
+            })?;
+            let mut bytes = vec![0u8; unique_ids.len() * row_bytes];
+            self.read_slots(unique_ids, &mut bytes, row_bytes, |r| {
+                Ok((r.file.as_ref(), r.start))
+            })?;
+            let rows = decoder(&bytes, unique_ids.len())?;
+            let out = if rows.dtype_raw() == self.out_dtype.as_i32() {
+                rows
+            } else {
+                rows.as_dtype(self.out_dtype.as_i32())
+            };
+            return Ok((out, bytes.len() as u64));
+        }
+
         let width = self.dim * self.encoding.bytes_per_value();
         let mut bytes = vec![0u8; unique_ids.len() * width];
         self.read_slots(unique_ids, &mut bytes, width, |r| {
@@ -712,7 +764,9 @@ impl DiskEmbeddingTable {
             RowEncoding::Fp8E4m3 { scale } => InlineArray::from_u8_slice(&bytes, &shape)
                 .from_fp8(Dtype::Float32.as_i32())
                 .multiply(&InlineArray::from_f32(scale)),
-            RowEncoding::MlxQuantized { .. } => unreachable!("handled above"),
+            RowEncoding::MlxQuantized { .. } | RowEncoding::External { .. } => {
+                unreachable!("handled above")
+            }
         };
         let out = if rows.dtype_raw() == self.out_dtype.as_i32() {
             rows
@@ -1142,5 +1196,50 @@ mod tests {
             assert_eq!(got.dtype_raw(), Dtype::Bfloat16.as_i32());
             assert!(max_abs_diff(&got, &want) < 1e-4);
         }
+    }
+
+    #[test]
+    fn disk_embedding_external_decoder_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = 8usize;
+        let dim = 4usize;
+        let vals: Vec<f32> = (0..rows * dim).map(|i| i as f32 * 0.25 - 1.5).collect();
+        let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let path = dir.path().join("external.bin");
+        std::fs::write(&path, &raw).unwrap();
+        let file = Arc::new(File::open(&path).unwrap());
+        let range = DiskRowRange {
+            file,
+            start: 0,
+            rows: rows as u64,
+            scales: None,
+            biases: None,
+        };
+        let decoder: ExternalRowDecoder = Arc::new(move |bytes, row_count| {
+            let floats: Vec<f32> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            Ok(InlineArray::from_f32_slice(
+                &floats,
+                &[row_count as i32, dim as i32],
+            ))
+        });
+        let table = DiskEmbeddingTable::with_external_decoder(
+            vec![range],
+            dim,
+            dim * 4,
+            Dtype::Bfloat16,
+            decoder,
+        );
+        let ids = [5i32, 2, 5, 7];
+        let got = table.gather(&ids).unwrap();
+        let full = InlineArray::from_f32_slice(&vals, &[rows as i32, dim as i32])
+            .as_dtype(Dtype::Bfloat16.as_i32());
+        let want = full.take_axis(&InlineArray::from_i32_slice(&ids), 0);
+        assert_eq!(got.dtype_raw(), Dtype::Bfloat16.as_i32());
+        assert!(max_abs_diff(&got, &want) < 1e-4);
     }
 }

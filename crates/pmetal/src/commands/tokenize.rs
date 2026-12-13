@@ -75,7 +75,9 @@ async fn load_tokenizer(
     let file = if p.is_file() {
         p.to_path_buf()
     } else if p.is_dir() {
-        let file = p.join("tokenizer.json");
+        let direct = p.join("tokenizer.json");
+        let compat = p.join("tokenizer-compat").join("tokenizer.json");
+        let file = if direct.is_file() { direct } else { compat };
         anyhow::ensure!(
             file.is_file(),
             "directory '{}' does not contain a tokenizer.json",

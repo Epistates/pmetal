@@ -602,6 +602,7 @@ fn map_architecture_class(arch: &str) -> String {
         "qwen3" => "Qwen3ForCausalLM".to_string(),
         "qwen3moe" => "Qwen3MoeForCausalLM".to_string(),
         "qwen35" | "qwen3_5" | "qwen3next" | "qwen3_next" => "Qwen3NextForCausalLM".to_string(),
+        "qwen4exp" | "qwen4_exp" | "qwen4moe" | "qwen4_moe" => "Qwen4ExpForCausalLM".to_string(),
         "phi" | "phi2" | "phi3" => "PhiForCausalLM".to_string(),
         "gpt2" => "GPT2LMHeadModel".to_string(),
         "gptoss" | "gpt_oss" => "GptOssForCausalLM".to_string(),

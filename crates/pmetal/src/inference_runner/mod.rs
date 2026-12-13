@@ -2418,17 +2418,32 @@ fn load_qwen3_next_config_for_mtp(model_path: &Path) -> Result<Qwen3NextConfig, 
 
 /// Check if a model directory looks instruction-tuned and should default to chat.
 ///
-/// Primary signal is `tokenizer_config.json` containing a `chat_template`,
-/// which is authoritative for modern HF checkpoints including Qwen 3.5 VLM
-/// wrappers. Name markers are only a fallback for older repos.
+/// Primary signal is a standalone `chat_template.jinja` or `tokenizer_config.json`
+/// containing a `chat_template` (including inside `tokenizer-compat/`) or GGUF
+/// `tokenizer.chat_template`, which is authoritative for modern HF checkpoints
+/// including Qwen 3.5 / Qwen 4 VLM wrappers. Name markers are only a fallback
+/// for older repos.
 fn model_looks_instruction_tuned(model_path: &Path) -> bool {
-    let config_path = model_path.join("tokenizer_config.json");
-    if let Ok(content) = std::fs::read_to_string(&config_path) {
-        if let Ok(config) = serde_json::from_str::<serde_json::Value>(&content) {
-            if config.get("chat_template").is_some() {
-                return true;
+    let compat = model_path.join("tokenizer-compat");
+    if model_path.join("chat_template.jinja").is_file()
+        || compat.join("chat_template.jinja").is_file()
+    {
+        return true;
+    }
+    for config_path in [
+        model_path.join("tokenizer_config.json"),
+        compat.join("tokenizer_config.json"),
+    ] {
+        if let Ok(content) = std::fs::read_to_string(&config_path) {
+            if let Ok(config) = serde_json::from_str::<serde_json::Value>(&content) {
+                if config.get("chat_template").is_some_and(|v| !v.is_null()) {
+                    return true;
+                }
             }
         }
+    }
+    if pmetal_data::tokenizer::has_gguf_chat_template(model_path) {
+        return true;
     }
 
     let name = model_path.to_string_lossy().to_lowercase();

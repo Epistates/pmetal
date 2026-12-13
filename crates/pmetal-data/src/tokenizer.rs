@@ -28,39 +28,15 @@ fn extract_token_string(value: &serde_json::Value) -> Option<&str> {
 /// Resolve a `.gguf` weight file from a model path.
 ///
 /// Accepts a direct `.gguf` file, or a directory containing `model.gguf` or a
-/// single `.gguf`. Returns `None` when no unambiguous GGUF is present (callers
+/// single GGUF model (split or unsplit), ignoring AppleDouble `._*` and `mmproj*`
+/// sidecars. Returns `None` when no unambiguous GGUF is present (callers
 /// then fall back to the HuggingFace directory loader).
 fn resolve_gguf_path(path: &Path) -> Option<PathBuf> {
-    if path.is_file() {
-        return path
-            .extension()
-            .and_then(|e| e.to_str())
-            .filter(|e| e.eq_ignore_ascii_case("gguf"))
-            .map(|_| path.to_path_buf());
-    }
-    if !path.is_dir() {
-        return None;
-    }
-    let mut gguf_files: Vec<PathBuf> = std::fs::read_dir(path)
-        .ok()?
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-        })
-        .collect();
-    gguf_files.sort();
-
-    if let Some(model_gguf) = gguf_files
-        .iter()
-        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("model.gguf"))
-    {
-        return Some(model_gguf.clone());
-    }
-    match gguf_files.len() {
-        1 => Some(gguf_files.remove(0)),
-        _ => None,
+    match pmetal_gguf::resolve_gguf_path(path).ok()? {
+        pmetal_gguf::GgufPathResolution::Found(p) => Some(p),
+        pmetal_gguf::GgufPathResolution::None | pmetal_gguf::GgufPathResolution::Multiple(_) => {
+            None
+        }
     }
 }
 
@@ -141,6 +117,29 @@ pub(crate) struct GgufChatTemplate {
     pub eos_token: Option<String>,
 }
 
+/// Subdirectory where some checkpoints (e.g. Qwen4) ship HF-compatible
+/// `tokenizer.json`, `chat_template.jinja`, and BPE files when the root ships
+/// `tiktoken.model`.
+pub(crate) fn compat_tokenizer_dir(dir: &Path) -> Option<PathBuf> {
+    let compat = dir.join("tokenizer-compat");
+    compat.is_dir().then_some(compat)
+}
+
+fn resolve_tokenizer_json(dir: &Path) -> Option<PathBuf> {
+    let direct = dir.join("tokenizer.json");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let compat = compat_tokenizer_dir(dir)?.join("tokenizer.json");
+    compat.is_file().then_some(compat)
+}
+
+/// Whether `path` (a `.gguf` file or a directory holding one) embeds a non-empty
+/// `tokenizer.chat_template`.
+pub fn has_gguf_chat_template(path: &Path) -> bool {
+    gguf_chat_template(path).is_some()
+}
+
 /// The chat template embedded in the GGUF at `path` (a `.gguf` file, or a
 /// directory holding one), if it has any.
 pub(crate) fn gguf_chat_template(path: &Path) -> Option<GgufChatTemplate> {
@@ -191,10 +190,17 @@ impl Tokenizer {
     /// than relying solely on heuristic name matching.
     pub fn from_model_dir<P: AsRef<Path>>(model_dir: P) -> Result<Self> {
         let dir = model_dir.as_ref();
-        let tokenizer_path = dir.join("tokenizer.json");
-        let inner = if !tokenizer_path.exists() && crate::bpe_files::present(dir) {
+        let inner = if let Some(tokenizer_path) = resolve_tokenizer_json(dir) {
+            tokenizers::Tokenizer::from_file(&tokenizer_path)
+                .map_err(|e| pmetal_core::PMetalError::Tokenizer(e.to_string()))?
+        } else if crate::bpe_files::present(dir) {
             crate::bpe_files::build(dir)?
+        } else if let Some(compat) = compat_tokenizer_dir(dir)
+            && crate::bpe_files::present(&compat)
+        {
+            crate::bpe_files::build(&compat)?
         } else {
+            let tokenizer_path = dir.join("tokenizer.json");
             tokenizers::Tokenizer::from_file(&tokenizer_path)
                 .map_err(|e| pmetal_core::PMetalError::Tokenizer(e.to_string()))?
         };
@@ -207,14 +213,18 @@ impl Tokenizer {
     /// metadata when no `tokenizer.json` is available.
     ///
     /// Resolution order:
-    /// 1. Directory with `tokenizer.json` → canonical HuggingFace loader.
+    /// 1. Directory with `tokenizer.json` (or `tokenizer-compat/tokenizer.json`) → canonical HuggingFace loader.
     /// 2. A `.gguf` file, or a directory whose weights are a single `.gguf` →
     ///    reconstruct the tokenizer from `tokenizer.ggml.*` metadata.
     /// 3. Otherwise fall back to the directory loader (clear error if nothing).
     pub fn from_model_path<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
 
-        if path.is_dir() && path.join("tokenizer.json").exists() {
+        if path.is_dir()
+            && (resolve_tokenizer_json(path).is_some()
+                || crate::bpe_files::present(path)
+                || compat_tokenizer_dir(path).is_some_and(|c| crate::bpe_files::present(&c)))
+        {
             return Self::from_model_dir(path);
         }
         if let Some(gguf_path) = resolve_gguf_path(path) {
@@ -569,71 +579,81 @@ impl Tokenizer {
     fn load_special_tokens(inner: &tokenizers::Tokenizer, model_dir: &Path) -> SpecialTokenIds {
         let mut ids = SpecialTokenIds::default();
 
+        let search_dirs: Vec<PathBuf> = std::iter::once(model_dir.to_path_buf())
+            .chain(compat_tokenizer_dir(model_dir))
+            .collect();
+
         // 1. Try special_tokens_map.json (most authoritative for token strings)
-        let stm_path = model_dir.join("special_tokens_map.json");
-        if let Ok(content) = std::fs::read_to_string(&stm_path) {
-            if let Ok(map) = serde_json::from_str::<serde_json::Value>(&content) {
-                if let Some(obj) = map.as_object() {
-                    for (key, value) in obj {
-                        let token_str = match extract_token_string(value) {
-                            Some(s) => s,
-                            None => continue,
+        for dir in &search_dirs {
+            let stm_path = dir.join("special_tokens_map.json");
+            if let Ok(content) = std::fs::read_to_string(&stm_path) {
+                if let Ok(map) = serde_json::from_str::<serde_json::Value>(&content) {
+                    if let Some(obj) = map.as_object() {
+                        for (key, value) in obj {
+                            let token_str = match extract_token_string(value) {
+                                Some(s) => s,
+                                None => continue,
+                            };
+                            let token_id = match Self::resolve_token(inner, token_str) {
+                                Some(id) => id,
+                                None => continue,
+                            };
+                            match key.as_str() {
+                                "bos_token" if ids.bos.is_none() => ids.bos = Some(token_id),
+                                "eos_token" if ids.eos.is_none() => ids.eos = Some(token_id),
+                                "pad_token" if ids.pad.is_none() => ids.pad = Some(token_id),
+                                "unk_token" if ids.unk.is_none() => ids.unk = Some(token_id),
+                                _ => {}
+                            }
+                        }
+                        tracing::debug!(
+                            "Loaded special tokens from {}: \
+                             bos={:?} eos={:?} pad={:?} unk={:?}",
+                            stm_path.display(),
+                            ids.bos,
+                            ids.eos,
+                            ids.pad,
+                            ids.unk
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Fill gaps from tokenizer_config.json (root first, then tokenizer-compat/)
+        for dir in &search_dirs {
+            let tc_path = dir.join("tokenizer_config.json");
+            if let Ok(content) = std::fs::read_to_string(&tc_path) {
+                if let Ok(config) = serde_json::from_str::<serde_json::Value>(&content) {
+                    let keys = ["bos_token", "eos_token", "pad_token", "unk_token"];
+                    for key in &keys {
+                        let slot = match *key {
+                            "bos_token" => &mut ids.bos,
+                            "eos_token" => &mut ids.eos,
+                            "pad_token" => &mut ids.pad,
+                            "unk_token" => &mut ids.unk,
+                            _ => unreachable!(),
                         };
-                        let token_id = match Self::resolve_token(inner, token_str) {
-                            Some(id) => id,
-                            None => continue,
-                        };
-                        match key.as_str() {
-                            "bos_token" => ids.bos = Some(token_id),
-                            "eos_token" => ids.eos = Some(token_id),
-                            "pad_token" => ids.pad = Some(token_id),
-                            "unk_token" => ids.unk = Some(token_id),
-                            _ => {}
+                        if slot.is_some() {
+                            continue;
+                        }
+                        if let Some(val) = config.get(*key) {
+                            if let Some(token_str) = extract_token_string(val) {
+                                if let Some(id) = Self::resolve_token(inner, token_str) {
+                                    *slot = Some(id);
+                                }
+                            }
                         }
                     }
                     tracing::debug!(
-                        "Loaded special tokens from special_tokens_map.json: \
-                         bos={:?} eos={:?} pad={:?} unk={:?}",
+                        "After {}: bos={:?} eos={:?} pad={:?} unk={:?}",
+                        tc_path.display(),
                         ids.bos,
                         ids.eos,
                         ids.pad,
                         ids.unk
                     );
                 }
-            }
-        }
-
-        // 2. Fill gaps from tokenizer_config.json
-        let tc_path = model_dir.join("tokenizer_config.json");
-        if let Ok(content) = std::fs::read_to_string(&tc_path) {
-            if let Ok(config) = serde_json::from_str::<serde_json::Value>(&content) {
-                let keys = ["bos_token", "eos_token", "pad_token", "unk_token"];
-                for key in &keys {
-                    let slot = match *key {
-                        "bos_token" => &mut ids.bos,
-                        "eos_token" => &mut ids.eos,
-                        "pad_token" => &mut ids.pad,
-                        "unk_token" => &mut ids.unk,
-                        _ => unreachable!(),
-                    };
-                    if slot.is_some() {
-                        continue;
-                    }
-                    if let Some(val) = config.get(*key) {
-                        if let Some(token_str) = extract_token_string(val) {
-                            if let Some(id) = Self::resolve_token(inner, token_str) {
-                                *slot = Some(id);
-                            }
-                        }
-                    }
-                }
-                tracing::debug!(
-                    "After tokenizer_config.json: bos={:?} eos={:?} pad={:?} unk={:?}",
-                    ids.bos,
-                    ids.eos,
-                    ids.pad,
-                    ids.unk
-                );
             }
         }
 
@@ -1023,5 +1043,26 @@ mod tests {
         let tk = word_level(&["<unk>", "a", "bb"], &[]);
         let enc = tk.encode_with_offsets("a  bb", false).unwrap();
         assert_eq!(enc.offsets, vec![(0, 1), (3, 5)]);
+    }
+
+    #[test]
+    fn loads_tokenizer_from_tokenizer_compat_subdir() {
+        let bpe_tk = byte_level_bpe(&["h i"], &["<|endoftext|>", "<|im_end|>"], None);
+        let dir = tempfile::tempdir().unwrap();
+        let compat = dir.path().join("tokenizer-compat");
+        std::fs::create_dir_all(&compat).unwrap();
+        bpe_tk
+            .inner()
+            .save(compat.join("tokenizer.json"), false)
+            .unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{"eos_token": "<|im_end|>", "pad_token": "<|endoftext|>"}"#,
+        )
+        .unwrap();
+
+        let tk = super::Tokenizer::from_model_path(dir.path()).unwrap();
+        assert_eq!(tk.eos_token_id(), tk.inner().token_to_id("<|im_end|>"));
+        assert_eq!(tk.pad_token_id(), tk.inner().token_to_id("<|endoftext|>"));
     }
 }

@@ -110,6 +110,8 @@ const MODEL_TYPES: &[(&str, ModelArchitecture)] = &[
     ("qwen4_exp_text", ModelArchitecture::Qwen4Exp),
     ("qwen4_moe", ModelArchitecture::Qwen4Exp),
     ("qwen4_moe_text", ModelArchitecture::Qwen4Exp),
+    ("qwen4exp", ModelArchitecture::Qwen4Exp),
+    ("qwen4moe", ModelArchitecture::Qwen4Exp),
     ("inkling2", ModelArchitecture::Inkling2),
     ("inkling2_text", ModelArchitecture::Inkling2),
     ("inkling2_loop", ModelArchitecture::Inkling2),

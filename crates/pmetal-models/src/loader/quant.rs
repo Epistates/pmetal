@@ -299,6 +299,27 @@ pub(crate) struct PackedLinear {
 }
 
 impl PackedLinear {
+    /// Construct an affine-packed quantized linear/expert module.
+    pub(crate) fn affine(
+        weight: Array,
+        scales: Array,
+        biases: Array,
+        bits: i32,
+        group_size: i32,
+    ) -> Self {
+        Self {
+            weight,
+            scales,
+            biases: Some(biases),
+            tensor_scale: None,
+            params: QuantParams {
+                group_size,
+                bits,
+                mode: pmetal_runtime::QuantizedMode::Affine,
+            },
+        }
+    }
+
     /// The tensors as MLX's quantized kernels read them, for a holder that
     /// runs the gather matmuls itself (a layer's stacked experts): the words
     /// as stored, `[experts, out, in * bits / 32]` when stacked, with their
@@ -369,6 +390,16 @@ impl PackedLinears {
     /// The module paths, for a loader to account for their `weight`s.
     pub(crate) fn modules(&self) -> impl Iterator<Item = &str> {
         self.modules.keys().map(String::as_str)
+    }
+
+    /// Insert a packed module at canonical module path `module`.
+    pub(crate) fn insert(&mut self, module: String, packed: PackedLinear) {
+        self.modules.insert(module, packed);
+    }
+
+    /// Override the compute dtype recorded for the packed modules.
+    pub(crate) fn set_dtype(&mut self, dtype: pmetal_runtime::compat::Dtype) {
+        self.dtype = Some(dtype);
     }
 
     /// Keep only packed modules matching `predicate`.

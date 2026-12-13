@@ -115,10 +115,16 @@ impl Checkpoint {
         mut keep: impl FnMut(&str) -> bool,
     ) -> Result<HashMap<String, Array>, LoadError> {
         match &self.layout {
-            Layout::Single(path) => Ok(read_file(path, self.format)?
-                .into_iter()
-                .filter(|(key, _)| keep(key))
-                .collect()),
+            Layout::Single(path) => {
+                let filtered: HashMap<String, Array> = read_file(path, self.format)?
+                    .into_iter()
+                    .filter(|(key, _)| keep(key))
+                    .collect();
+                if self.format == FileFormat::Safetensors {
+                    eval_loaded_safetensors(filtered.values())?;
+                }
+                Ok(filtered)
+            }
             Layout::Sharded(index) => {
                 let wanted: HashSet<&str> = index
                     .weight_map
@@ -126,26 +132,63 @@ impl Checkpoint {
                     .map(String::as_str)
                     .filter(|key| keep(key))
                     .collect();
-                let shards: HashSet<&String> = index
+                let mut shards: Vec<&String> = index
                     .weight_map
                     .iter()
                     .filter(|(key, _)| wanted.contains(key.as_str()))
                     .map(|(_, shard)| shard)
                     .collect();
+                // Read shards sequentially on disk rather than in HashSet order.
+                shards.sort_unstable();
+                shards.dedup();
 
                 let mut tensors = HashMap::new();
                 for shard in shards {
                     let path = validate_shard_path(&self.dir, shard)?;
-                    tensors.extend(
-                        read_file(&path, self.format)?
-                            .into_iter()
-                            .filter(|(key, _)| wanted.contains(key.as_str())),
-                    );
+                    let filtered: HashMap<String, Array> = read_file(&path, self.format)?
+                        .into_iter()
+                        .filter(|(key, _)| wanted.contains(key.as_str()))
+                        .collect();
+                    // Materialize raw Load ops shard-by-shard on MLX's CPU stream
+                    // so slow external storage never stalls a Metal GPU command buffer.
+                    if self.format == FileFormat::Safetensors {
+                        eval_loaded_safetensors(filtered.values())?;
+                    }
+                    tensors.extend(filtered);
                 }
                 Ok(tensors)
             }
         }
     }
+}
+
+const SAFETENSORS_EVAL_MAX_BYTES: usize = 256 * 1024 * 1024;
+const SAFETENSORS_EVAL_MAX_ARRAYS: usize = 64;
+
+fn eval_loaded_safetensors<'a>(
+    arrays: impl IntoIterator<Item = &'a Array>,
+) -> Result<(), LoadError> {
+    let mut batch: Vec<&'a Array> = Vec::with_capacity(SAFETENSORS_EVAL_MAX_ARRAYS);
+    let mut batch_bytes = 0usize;
+    for arr in arrays {
+        let arr_bytes = arr.nbytes();
+        if !batch.is_empty()
+            && (batch.len() >= SAFETENSORS_EVAL_MAX_ARRAYS
+                || batch_bytes.saturating_add(arr_bytes) > SAFETENSORS_EVAL_MAX_BYTES)
+        {
+            pmetal_runtime::compat::transforms::eval(batch.iter().copied())
+                .map_err(|e| LoadError::Mlx(e.to_string()))?;
+            batch.clear();
+            batch_bytes = 0;
+        }
+        batch.push(arr);
+        batch_bytes = batch_bytes.saturating_add(arr_bytes);
+    }
+    if !batch.is_empty() {
+        pmetal_runtime::compat::transforms::eval(batch.iter().copied())
+            .map_err(|e| LoadError::Mlx(e.to_string()))?;
+    }
+    Ok(())
 }
 
 fn read_file(path: &Path, format: FileFormat) -> Result<HashMap<String, Array>, LoadError> {

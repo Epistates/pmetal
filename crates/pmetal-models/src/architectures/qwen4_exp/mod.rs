@@ -63,7 +63,8 @@ use serde::{Deserialize, Serialize};
 use super::qwen3_next::{
     GateActivation, Qwen3NextAttention, Qwen3NextConfig, Qwen3NextGatedDeltaNet,
     Qwen3NextRoutedExpertMode, Qwen3NextSanitizeOptions, Qwen3NextSparseMoeBlock, RopeParameters,
-    attach_expert_offload, attach_expert_offload_with_options, sanitize_weights, take_packed_experts,
+    attach_expert_offload, attach_expert_offload_with_options, sanitize_weights,
+    take_packed_experts,
 };
 use super::utils::LoadReport;
 use crate::loader::LoadError;
@@ -1250,6 +1251,31 @@ impl DiskNgramRows {
         }
     }
 
+    /// Construct a disk-backed n-gram table whose rows are decoded from raw
+    /// fixed-width byte records (`row_bytes` per row) by `decoder`.
+    pub fn with_external_decoder(
+        ranges: Vec<NgramRowRange>,
+        dim: usize,
+        row_bytes: usize,
+        out_dtype: Dtype,
+        decoder: pmetal_runtime::disk_embedding::ExternalRowDecoder,
+    ) -> Self {
+        let inner = pmetal_runtime::disk_embedding::DiskEmbeddingTable::with_external_decoder(
+            ranges.clone(),
+            dim,
+            row_bytes,
+            out_dtype,
+            decoder,
+        );
+        Self {
+            inner,
+            ranges,
+            dim,
+            encoding: NgramRowEncoding::External { row_bytes },
+            out_dtype,
+        }
+    }
+
     pub fn rows(&self) -> u64 {
         self.inner.rows()
     }
@@ -1914,8 +1940,13 @@ impl Qwen4ExpModel {
             let base_pos = first_attn_layer
                 .map(|idx| store.seq_len(history_id, idx as u32) as i32)
                 .unwrap_or(0);
-            for layer_idx in 0..rt.config.start_layer {
-                h = self.layers[layer_idx].forward_with_backend(
+            for (layer_idx, layer) in self
+                .layers
+                .iter_mut()
+                .enumerate()
+                .take(rt.config.start_layer)
+            {
+                h = layer.forward_with_backend(
                     &h,
                     &tokens,
                     Qwen4AttentionBackend::SparseOffload { store, history_id },
@@ -1945,14 +1976,21 @@ impl Qwen4ExpModel {
                     h = rt.prepare_next_pass(pass, &pass_entry, &h);
                     pass_entry = next_entry;
                 }
-                let repeat_positions = (pass > 0 && rt.config.adaptive_threshold.is_some()).then(|| {
-                    Array::from_i32_slice(&(base_pos..base_pos + l_len).collect::<Vec<_>>())
-                });
+                let repeat_positions =
+                    (pass > 0 && rt.config.adaptive_threshold.is_some()).then(|| {
+                        Array::from_i32_slice(&(base_pos..base_pos + l_len).collect::<Vec<_>>())
+                    });
                 let run_ple = pass == 0 || rt.config.run_ple_on_repeat;
-                for layer_idx in rt.config.start_layer..=rt.config.end_layer {
+                for (layer_idx, layer) in self
+                    .layers
+                    .iter_mut()
+                    .enumerate()
+                    .take(rt.config.end_layer + 1)
+                    .skip(rt.config.start_layer)
+                {
                     let kv_slot = rt.config.kv_slot(layer_idx, pass, num_layers);
                     let mamba_slot = rt.config.mamba_slot(layer_idx, pass, base_entries);
-                    h = self.layers[layer_idx].forward_with_backend(
+                    h = layer.forward_with_backend(
                         &h,
                         &tokens,
                         Qwen4AttentionBackend::SparseOffload { store, history_id },
@@ -1965,8 +2003,13 @@ impl Qwen4ExpModel {
                     )?;
                 }
             }
-            for layer_idx in (rt.config.end_layer + 1)..num_layers {
-                h = self.layers[layer_idx].forward_with_backend(
+            for (layer_idx, layer) in self
+                .layers
+                .iter_mut()
+                .enumerate()
+                .skip(rt.config.end_layer + 1)
+            {
+                h = layer.forward_with_backend(
                     &h,
                     &tokens,
                     Qwen4AttentionBackend::SparseOffload { store, history_id },
@@ -2064,8 +2107,13 @@ impl Qwen4ExpModel {
                 .as_deref()
                 .and_then(|c| first_attn_layer.map(|idx| c.rope_offset_for(idx)))
                 .unwrap_or(0);
-            for layer_idx in 0..rt.config.start_layer {
-                h = self.layers[layer_idx].forward(
+            for (layer_idx, layer) in self
+                .layers
+                .iter_mut()
+                .enumerate()
+                .take(rt.config.start_layer)
+            {
+                h = layer.forward(
                     &h,
                     &tokens,
                     kv_cache.as_deref_mut(),
@@ -2108,10 +2156,16 @@ impl Qwen4ExpModel {
                 .then(|| Array::from_i32_slice(&(base_pos..base_pos + l_len).collect::<Vec<_>>()));
                 let eff_pos = repeat_positions.as_ref().or(positions);
                 let run_ple = pass == 0 || rt.config.run_ple_on_repeat;
-                for layer_idx in rt.config.start_layer..=rt.config.end_layer {
+                for (layer_idx, layer) in self
+                    .layers
+                    .iter_mut()
+                    .enumerate()
+                    .take(rt.config.end_layer + 1)
+                    .skip(rt.config.start_layer)
+                {
                     let kv_slot = rt.config.kv_slot(layer_idx, pass, num_layers);
                     let mamba_slot = rt.config.mamba_slot(layer_idx, pass, base_entries);
-                    h = self.layers[layer_idx].forward(
+                    h = layer.forward(
                         &h,
                         &tokens,
                         kv_cache.as_deref_mut(),
@@ -2129,8 +2183,13 @@ impl Qwen4ExpModel {
                     }
                 }
             }
-            for layer_idx in (rt.config.end_layer + 1)..num_layers {
-                h = self.layers[layer_idx].forward(
+            for (layer_idx, layer) in self
+                .layers
+                .iter_mut()
+                .enumerate()
+                .skip(rt.config.end_layer + 1)
+            {
+                h = layer.forward(
                     &h,
                     &tokens,
                     kv_cache.as_deref_mut(),
@@ -2418,10 +2477,8 @@ impl Qwen4ExpForCausalLM {
         &mut self,
         config: crate::looped_depth::LoopedDepthConfig,
     ) -> Result<(), Exception> {
-        let rt = crate::looped_depth::LoopedDepthRuntime::from_config(
-            config,
-            self.model.layers.len(),
-        )?;
+        let rt =
+            crate::looped_depth::LoopedDepthRuntime::from_config(config, self.model.layers.len())?;
         self.model.looped_depth = Some(rt);
         Ok(())
     }
@@ -2537,7 +2594,11 @@ const NGRAM_PREFIX: &str = ".ple.ple_embedding.";
 /// `weight_scale`, `weight_scale_2`, `input_scale`) classify with the weight
 /// they belong to.
 pub fn checkpoint_key_role(key: &str) -> CheckpointKeyRole {
-    if key.starts_with("model.visual.") || key.starts_with("visual.") {
+    if key.starts_with("model.visual.")
+        || key.starts_with("visual.")
+        || key.starts_with("vision_tower.")
+        || key.starts_with("model.vision_tower.")
+    {
         return CheckpointKeyRole::Skipped("vision tower (text path only)");
     }
     if key.starts_with("mtp.") || key.contains(".mtp.") {
@@ -3347,6 +3408,8 @@ fn verify_hash_buffers(
     }
     Ok(())
 }
+
+pub mod gguf;
 
 #[cfg(test)]
 mod tests;

@@ -99,47 +99,17 @@ fn has_safetensors_weights(path: &Path) -> bool {
 }
 
 fn find_gguf_file_in_dir(path: &Path) -> Result<PathBuf, WeightFormatError> {
-    let mut matches: Vec<PathBuf> = std::fs::read_dir(path)?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| {
-            path.extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
-        })
-        .collect();
-    // Multimodal projector files sit next to the language model but are not
-    // it; the shards of a split model are one model, named by its first shard.
-    matches.retain(|path| {
-        !path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("mmproj"))
-    });
-    for path in &mut matches {
-        if let Some(first) = pmetal_gguf::first_shard_path(path) {
-            *path = first;
+    match pmetal_gguf::resolve_gguf_path(path)? {
+        pmetal_gguf::GgufPathResolution::Found(p) => Ok(p),
+        pmetal_gguf::GgufPathResolution::None => Err(WeightFormatError::UnsupportedFormat(
+            format!("No .gguf file found in: {}", path.display()),
+        )),
+        pmetal_gguf::GgufPathResolution::Multiple(_) => {
+            Err(WeightFormatError::UnsupportedFormat(format!(
+                "Multiple .gguf files found in {}; pass the file path explicitly",
+                path.display()
+            )))
         }
-    }
-    matches.sort();
-    matches.dedup();
-
-    if let Some(model_gguf) = matches
-        .iter()
-        .find(|path| path.file_name().and_then(|n| n.to_str()) == Some("model.gguf"))
-    {
-        return Ok(model_gguf.clone());
-    }
-
-    match matches.len() {
-        0 => Err(WeightFormatError::UnsupportedFormat(format!(
-            "No .gguf file found in: {}",
-            path.display()
-        ))),
-        1 => Ok(matches.remove(0)),
-        _ => Err(WeightFormatError::UnsupportedFormat(format!(
-            "Multiple .gguf files found in {}; pass the file path explicitly",
-            path.display()
-        ))),
     }
 }
 

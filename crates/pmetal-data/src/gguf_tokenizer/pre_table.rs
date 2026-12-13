@@ -298,7 +298,7 @@ pub(super) fn lookup(name: &str) -> Option<PreSpec> {
         "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" => {
             spec(PATTERNS_QWEN2, true, false, false)
         }
-        "qwen35" => spec(PATTERNS_QWEN35, true, false, false),
+        "qwen35" | "qwen4" => spec(PATTERNS_QWEN35, true, false, false),
         "stablelm2" => spec(PATTERNS_STABLELM2, true, false, false),
         "olmo" => spec(PATTERNS_OLMO, true, false, false),
         "dbrx" => spec(PATTERNS_DBRX, true, false, false),
@@ -388,6 +388,7 @@ pub(super) const NAMES: &[&str] = &[
     "kormo",
     "f2llmv2",
     "qwen35",
+    "qwen4",
     "stablelm2",
     "olmo",
     "dbrx",

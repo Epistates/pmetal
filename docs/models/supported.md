@@ -17,7 +17,7 @@ Loaded from the Hugging Face Hub or a local directory; the architecture is detec
 | Qwen 3 | `Qwen3` | dense | `qwen3` |
 | Qwen 3 MoE | `Qwen3MoE` | e.g. Qwen3-30B-A3B | `qwen3_moe` |
 | Qwen 3.5 / 3.6 / 3.8 | `Qwen3Next` | hybrid Gated DeltaNet, dense and MoE; image and video input | `qwen3_next`, `qwen3_5`, `qwen3.5`, `qwen3_5_moe`, `qwen3_6`, `qwen3.6`, `qwen3_6_moe` (and their `_text` forms) |
-| Qwen 4 / Qwen 3.8 Flash Next | `Qwen4Exp` | sparse attention + hybrid Gated DeltaNet + PLE n-gram tables; image and video input; packed MLX / NVFP4 | `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text` |
+| Qwen 4 / Qwen 3.8 Flash Next | `Qwen4Exp` | sparse attention + hybrid Gated DeltaNet + PLE n-gram tables; image and video input; packed MLX / NVFP4 / GGUF | `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text`, `qwen4exp`, `qwen4moe` |
 | DeepSeek | `DeepSeek` | V2, V3, R1 (dense multi-head latent attention) | `deepseek_v2`, `deepseek_v3`, `deepseek2` |
 | Mistral | `Mistral` | 7B and the other dense Mistral decoders | `mistral` |
 | Gemma | `Gemma` | 1, 2, 3 | `gemma`, `gemma2`, `gemma3`, `gemma3_text` |

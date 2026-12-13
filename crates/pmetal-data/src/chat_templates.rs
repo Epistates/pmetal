@@ -1449,22 +1449,38 @@ pub fn detect_chat_template(model_path: &std::path::Path, model_name: &str) -> C
     template
 }
 
-/// A model directory's `tokenizer_config.json`, or `null` without one.
+/// A model directory's `tokenizer_config.json` (or `tokenizer-compat/tokenizer_config.json`),
+/// or `null` without one.
 pub(crate) fn read_tokenizer_config(model_dir: &std::path::Path) -> serde_json::Value {
     std::fs::read_to_string(model_dir.join("tokenizer_config.json"))
+        .or_else(|_| {
+            std::fs::read_to_string(
+                model_dir
+                    .join("tokenizer-compat")
+                    .join("tokenizer_config.json"),
+            )
+        })
         .ok()
         .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
         .unwrap_or(serde_json::Value::Null)
 }
 
 /// The Jinja chat template a model directory ships: a standalone
-/// `chat_template.jinja`, which transformers writes since v4.43 and reads
-/// ahead of the config (the gpt-oss release ships its template only there),
-/// else the `chat_template` in `tokenizer_config.json` (`config`).
+/// `chat_template.jinja` (root or `tokenizer-compat/chat_template.jinja`),
+/// else the `chat_template` in `tokenizer_config.json` (`config`) or
+/// `tokenizer-compat/tokenizer_config.json`.
 fn read_jinja_template(model_dir: &std::path::Path, config: &serde_json::Value) -> Option<String> {
+    let compat = model_dir.join("tokenizer-compat");
     std::fs::read_to_string(model_dir.join("chat_template.jinja"))
         .ok()
+        .or_else(|| std::fs::read_to_string(compat.join("chat_template.jinja")).ok())
         .or_else(|| extract_jinja_template(config))
+        .or_else(|| {
+            let compat_cfg = std::fs::read_to_string(compat.join("tokenizer_config.json"))
+                .ok()
+                .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())?;
+            extract_jinja_template(&compat_cfg)
+        })
 }
 
 /// Whether the model's own chat template opens a conversation with the BOS
@@ -1826,6 +1842,26 @@ mod tests {
             template.jinja_source.as_deref(),
             Some("{{ 'from the config' }}")
         );
+    }
+
+    #[test]
+    fn reads_chat_template_from_tokenizer_compat_subdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let compat = dir.path().join("tokenizer-compat");
+        std::fs::create_dir_all(&compat).unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{"eos_token": "<|im_end|>"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            compat.join("chat_template.jinja"),
+            "{%- for m in messages -%}<|im_start|>{{ m['role'] }}\\n{{ m['content'] }}{%- endfor -%}",
+        )
+        .unwrap();
+        let template = detect_chat_template(dir.path(), "Qwen4-35B-A3B");
+        assert!(template.jinja_source.is_some());
+        assert_eq!(template.eos_token, "<|im_end|>");
     }
 
     /// A template of no family this knows is `Custom` (it used to be called

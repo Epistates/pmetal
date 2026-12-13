@@ -341,6 +341,14 @@ fn checkpoint_keys_classify_by_role() {
         checkpoint_key_role("model.visual.blocks.0.attn.qkv.weight"),
         Skipped(_)
     ));
+    assert!(matches!(
+        checkpoint_key_role("vision_tower.blocks.0.attn.qkv.weight"),
+        Skipped(_)
+    ));
+    assert!(matches!(
+        checkpoint_key_role("model.vision_tower.blocks.0.attn.qkv.weight"),
+        Skipped(_)
+    ));
 }
 
 #[test]
@@ -1006,48 +1014,49 @@ fn ple_dir_donor_overrides_ngram_and_ple_projections() {
 }
 
 fn tiny_loop_test_config() -> Qwen4ExpConfig {
-    let mut config = Qwen4ExpConfig::default();
-    config.vocab_size = 64;
-    config.hidden_size = 32;
-    config.num_hidden_layers = 4;
-    config.full_attention_interval = 2;
-    config.layer_types = Some(vec![
-        "linear_attention".to_string(),
-        "indexed_attention".to_string(),
-        "linear_attention".to_string(),
-        "indexed_attention".to_string(),
-    ]);
-    config.num_attention_heads = 2;
-    config.num_key_value_heads = 1;
-    config.head_dim = 64;
-    config.linear_conv_kernel_dim = 2;
-    config.linear_key_head_dim = 16;
-    config.linear_value_head_dim = 16;
-    config.linear_num_key_heads = 2;
-    config.linear_num_value_heads = 2;
-    config.num_experts = 4;
-    config.num_experts_per_tok = 2;
-    config.moe_intermediate_size = 32;
-    config.shared_expert_intermediate_size = 32;
-    config.hc_count = 4;
-    config.hc_lowrank = 16;
-    config.ple_layer_ids = vec![1];
-    config.ple_embed_dim = Some(32);
-    config.ple_conv_kernel_size = 2;
-    config.ngram_size = 3;
-    config.heads_per_ngram = 1;
-    config.ngram_vocab_size_base = 17;
-    config.make_ngram_vocab_size_divisible_by = 8;
-    config.split_ngram_parts = 1;
-    config.indexer_n_heads = Some(2);
-    config.indexer_kv_heads = Some(1);
-    config.indexer_head_dim = Some(32);
-    config.indexer_compress_ratio = Some(2);
-    config.indexer_budget = Some(4);
-    config.partial_rotary_factor = Some(0.25);
-    config.eos_token_id = Some(TokenIds::One(1));
-    config.tie_word_embeddings = true;
-    config
+    Qwen4ExpConfig {
+        vocab_size: 64,
+        hidden_size: 32,
+        num_hidden_layers: 4,
+        full_attention_interval: 2,
+        layer_types: Some(vec![
+            "linear_attention".to_string(),
+            "indexed_attention".to_string(),
+            "linear_attention".to_string(),
+            "indexed_attention".to_string(),
+        ]),
+        num_attention_heads: 2,
+        num_key_value_heads: 1,
+        head_dim: 64,
+        linear_conv_kernel_dim: 2,
+        linear_key_head_dim: 16,
+        linear_value_head_dim: 16,
+        linear_num_key_heads: 2,
+        linear_num_value_heads: 2,
+        num_experts: 4,
+        num_experts_per_tok: 2,
+        moe_intermediate_size: 32,
+        shared_expert_intermediate_size: 32,
+        hc_count: 4,
+        hc_lowrank: 16,
+        ple_layer_ids: vec![1],
+        ple_embed_dim: Some(32),
+        ple_conv_kernel_size: 2,
+        ngram_size: 3,
+        heads_per_ngram: 1,
+        ngram_vocab_size_base: 17,
+        make_ngram_vocab_size_divisible_by: 8,
+        split_ngram_parts: 1,
+        indexer_n_heads: Some(2),
+        indexer_kv_heads: Some(1),
+        indexer_head_dim: Some(32),
+        indexer_compress_ratio: Some(2),
+        indexer_budget: Some(4),
+        partial_rotary_factor: Some(0.25),
+        eos_token_id: Some(TokenIds::One(1)),
+        tie_word_embeddings: true,
+        ..Default::default()
+    }
 }
 
 #[test]
@@ -1074,7 +1083,11 @@ fn looped_depth_single_pass_matches_unlooped_and_two_pass_cached_matches_uncache
         .reshape(&[-1])
         .max_axis(0, false);
     diff1.eval();
-    assert!(diff1.item::<f32>() < 1e-6, "1-pass diff={}", diff1.item::<f32>());
+    assert!(
+        diff1.item::<f32>() < 1e-6,
+        "1-pass diff={}",
+        diff1.item::<f32>()
+    );
 
     // 2. max_passes = 2: uncached vs prefill + 1-token decode must match within fp32 tol.
     model
@@ -1225,7 +1238,9 @@ fn qwen4_exp_mtp_and_dflash_match_plain_greedy_output() {
     let mut plain_mamba = target_dyn.create_mamba_cache();
     let mut plain_tokens = Vec::new();
     let plain_out = crate::generation::generate_cached_async_streaming(
-        |input, kv| target_dyn.forward_with_hybrid_cache_last(input, None, Some(kv), plain_mamba.as_mut()),
+        |input, kv| {
+            target_dyn.forward_with_hybrid_cache_last(input, None, Some(kv), plain_mamba.as_mut())
+        },
         &prompt,
         gen_cfg.clone(),
         &mut plain_kv,
@@ -1237,14 +1252,22 @@ fn qwen4_exp_mtp_and_dflash_match_plain_greedy_output() {
     .unwrap();
 
     // 1. Qwen4Exp MTP parity (with random MTP head -> frequent rejections, testing rollback).
-    let mtp_head = crate::architectures::Qwen3NextMtpForCausalLM::new(config.qwen3_next_view()).unwrap();
-    let mut mtp_spec = crate::speculator::Speculator::from_qwen_mtp(&target_dyn, mtp_head, 3, 32).unwrap();
+    let mtp_head =
+        crate::architectures::Qwen3NextMtpForCausalLM::new(config.qwen3_next_view()).unwrap();
+    let mut mtp_spec =
+        crate::speculator::Speculator::from_qwen_mtp(&target_dyn, mtp_head, 3, 32).unwrap();
     let mut mtp_tokens = Vec::new();
     mtp_spec
-        .generate(&mut target_dyn, &prompt, &gen_cfg, gen_cfg.sampler(&prompt), |tok| {
-            mtp_tokens.push(tok);
-            true
-        })
+        .generate(
+            &mut target_dyn,
+            &prompt,
+            &gen_cfg,
+            gen_cfg.sampler(&prompt),
+            |tok| {
+                mtp_tokens.push(tok);
+                true
+            },
+        )
         .unwrap();
     assert_eq!(mtp_tokens, plain_tokens, "Qwen4Exp MTP greedy mismatch");
     assert_eq!(mtp_tokens.len(), plain_out.num_generated);
@@ -1280,8 +1303,8 @@ fn qwen4_exp_mtp_and_dflash_match_plain_greedy_output() {
     };
     let draft = crate::architectures::dflash_draft::DFlashDraftModel::new(draft_cfg).unwrap();
     let mut decoder = crate::dflash_decoder::DFlashDecoder::new(&mut target_dyn, draft);
-    let dflash_cfg = crate::dflash_decoder::DFlashConfig::new(gen_cfg.clone())
-        .with_adaptive_draft_width(true);
+    let dflash_cfg =
+        crate::dflash_decoder::DFlashConfig::new(gen_cfg.clone()).with_adaptive_draft_width(true);
     let mut dflash_tokens = Vec::new();
     decoder
         .generate_with(&prompt, &dflash_cfg, gen_cfg.sampler(&prompt), &mut |tok| {
@@ -1358,7 +1381,11 @@ fn qwen4_exp_two_segment_qsa_matches_contiguous_prefix_and_avoids_cow() {
     pref_mamba.eval();
     pref_kv.freeze_shared_prefix(77);
     assert_eq!(pref_kv.shared_prefix_len(), prefix_ids.len());
-    let shared_ptr = pref_kv.layer_prefix_and_tail(attn_layer).unwrap().0.data_ptr();
+    let shared_ptr = pref_kv
+        .layer_prefix_and_tail(attn_layer)
+        .unwrap()
+        .0
+        .data_ptr();
 
     let mut kv_a = pref_kv.fork();
     let mut mamba_a = pref_mamba.clone();
@@ -1416,7 +1443,11 @@ fn qwen4_exp_two_segment_qsa_matches_contiguous_prefix_and_avoids_cow() {
         .reshape(&[-1])
         .max_axis(0, false);
     diff_pre.eval();
-    assert!(diff_pre.item::<f32>() < 1e-3, "suffix prefill mismatch: {}", diff_pre.item::<f32>());
+    assert!(
+        diff_pre.item::<f32>() < 1e-3,
+        "suffix prefill mismatch: {}",
+        diff_pre.item::<f32>()
+    );
 
     let diff_dec = two_seg_step0
         .as_dtype(Dtype::Float32.as_i32())
@@ -1425,5 +1456,9 @@ fn qwen4_exp_two_segment_qsa_matches_contiguous_prefix_and_avoids_cow() {
         .reshape(&[-1])
         .max_axis(0, false);
     diff_dec.eval();
-    assert!(diff_dec.item::<f32>() < 1e-3, "decode mismatch: {}", diff_dec.item::<f32>());
+    assert!(
+        diff_dec.item::<f32>() < 1e-3,
+        "decode mismatch: {}",
+        diff_dec.item::<f32>()
+    );
 }

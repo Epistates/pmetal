@@ -780,4 +780,13 @@ mod tests {
         }
         assert!(checked > 0, "no reference in {}", dir.display());
     }
+
+    #[test]
+    fn qwen4_pre_tokenizer_builds_and_round_trips() {
+        let mut data = tiny_bpe();
+        data.pre = Some("qwen4".to_string());
+        let tk = build_tokenizer(&data).unwrap();
+        let enc = tk.encode("hi there", false).unwrap();
+        assert!(!enc.get_ids().is_empty());
+    }
 }

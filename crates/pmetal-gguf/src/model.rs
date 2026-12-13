@@ -129,6 +129,83 @@ pub fn first_shard_path(path: &Path) -> Option<PathBuf> {
     Some(path.with_file_name(first))
 }
 
+/// Outcome of resolving a GGUF file or directory to its primary weight file
+/// (or first shard of a split set).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GgufPathResolution {
+    /// A single GGUF file (or the first shard of a single split set) was found.
+    Found(PathBuf),
+    /// No non-auxiliary `.gguf` file was present.
+    None,
+    /// More than one distinct GGUF model was present in the directory.
+    Multiple(Vec<PathBuf>),
+}
+
+/// Resolve a `.gguf` file or model directory to the primary `.gguf` path (the
+/// first shard for split models), ignoring macOS AppleDouble (`._*`) / hidden
+/// entries and multimodal projector sidecars (`mmproj*`).
+pub fn resolve_gguf_path(path: &Path) -> std::io::Result<GgufPathResolution> {
+    if path.is_file() {
+        let is_gguf = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
+        return Ok(if is_gguf {
+            GgufPathResolution::Found(path.to_path_buf())
+        } else {
+            GgufPathResolution::None
+        });
+    }
+    if !path.is_dir() {
+        return Ok(GgufPathResolution::None);
+    }
+
+    let mut matches: Vec<PathBuf> = std::fs::read_dir(path)?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|candidate| {
+            let Some(name) = candidate.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            // Skip dotfiles and macOS AppleDouble (`._*`) stubs on exFAT/network mounts,
+            // and skip multimodal projector sidecars (`mmproj*.gguf`).
+            if name.starts_with('.') {
+                return false;
+            }
+            let is_gguf = candidate
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
+            if !is_gguf {
+                return false;
+            }
+            !name
+                .get(..6)
+                .is_some_and(|head| head.eq_ignore_ascii_case("mmproj"))
+        })
+        .collect();
+
+    for candidate in &mut matches {
+        if let Some(first) = first_shard_path(candidate) {
+            *candidate = first;
+        }
+    }
+    matches.sort();
+    matches.dedup();
+
+    if let Some(model_gguf) = matches
+        .iter()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("model.gguf"))
+    {
+        return Ok(GgufPathResolution::Found(model_gguf.clone()));
+    }
+
+    Ok(match matches.len() {
+        0 => GgufPathResolution::None,
+        1 => GgufPathResolution::Found(matches.remove(0)),
+        _ => GgufPathResolution::Multiple(matches),
+    })
+}
+
 impl GgufModel {
     /// Open a model. Passing any shard of a split set opens the whole set.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, GgufReadError> {
@@ -275,6 +352,20 @@ impl GgufModel {
             .iter()
             .flat_map(|s| s.content.tensors_by_offset())
             .collect()
+    }
+
+    /// The owning shard file path and absolute byte range of a tensor inside it.
+    pub fn tensor_file_range(
+        &self,
+        name: &str,
+    ) -> Result<(&Path, std::ops::Range<u64>), GgufReadError> {
+        let shard = *self
+            .owner
+            .get(name)
+            .ok_or_else(|| GgufReadError::TensorNotFound(name.to_string()))?;
+        let shard = &self.shards[shard];
+        let range = shard.content.tensor_data_range(name)?;
+        Ok((shard.path.as_path(), range))
     }
 
     /// The raw bytes of a tensor, borrowed from the mapping.
@@ -442,5 +533,34 @@ mod tests {
         );
         assert_eq!(split_file_name(Path::new("model.gguf")), None);
         assert_eq!(split_file_name(Path::new("m-1-of-0003.gguf")), None);
+    }
+
+    #[test]
+    fn resolve_gguf_path_ignores_apple_double_mmproj_and_collapses_splits() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = write_shard(
+            dir.path(),
+            "Qwen4-Q8_0-00001-of-00002.gguf",
+            Some((0, 2, 2)),
+            &[("a", 1.0)],
+        );
+        let _second = write_shard(
+            dir.path(),
+            "Qwen4-Q8_0-00002-of-00002.gguf",
+            Some((1, 2, 2)),
+            &[("b", 2.0)],
+        );
+        std::fs::write(dir.path().join("._Qwen4-Q8_0-00001-of-00002.gguf"), b"stub").unwrap();
+        std::fs::write(dir.path().join("mmproj-Qwen4-BF16.gguf"), b"mmproj").unwrap();
+
+        assert_eq!(
+            resolve_gguf_path(dir.path()).unwrap(),
+            GgufPathResolution::Found(first.clone())
+        );
+
+        let model = GgufModel::open(&first).unwrap();
+        let (path_b, range_b) = model.tensor_file_range("b").unwrap();
+        assert!(path_b.ends_with("Qwen4-Q8_0-00002-of-00002.gguf"));
+        assert_eq!(range_b.end - range_b.start, 16);
     }
 }

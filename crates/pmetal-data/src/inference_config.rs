@@ -363,6 +363,8 @@ impl ModelFamily {
             || model_type.starts_with("qwen3_6")
             || model_type.starts_with("qwen4_exp")
             || model_type.starts_with("qwen4_moe")
+            || model_type == "qwen4exp"
+            || model_type == "qwen4moe"
             || model_type == "qwen3_next"
         {
             return Some(if has("qwen3-next") || model_type == "qwen3_next" {

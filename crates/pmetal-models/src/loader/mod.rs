@@ -40,7 +40,8 @@ pub(crate) use assign::{
 pub(crate) use checkpoint::validate_shard_path;
 pub(crate) use families::{install_gemma4_packed, read_gemma4_checkpoint_with};
 pub(crate) use quant::{
-    PackedLinears, QuantConfig, dequantize_sidecar_weights, report_unpacked, take_packed_linears,
+    PackedLinear, PackedLinears, QuantConfig, dequantize_sidecar_weights, report_unpacked,
+    take_packed_linears,
 };
 
 use checkpoint::Checkpoint;
