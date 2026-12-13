@@ -195,73 +195,100 @@ mod tests {
         );
     }
 
+    fn kl_f64_ref(t: &[f32], s: &[f32], vocab: usize, temp: f32, reverse: bool) -> f64 {
+        let inv_t = 1.0 / temp as f64;
+        let softmax = |row: &[f32]| -> Vec<f64> {
+            let scaled: Vec<f64> = row.iter().map(|&v| v as f64 * inv_t).collect();
+            let max = scaled.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let exps: Vec<f64> = scaled.iter().map(|&v| (v - max).exp()).collect();
+            let sum: f64 = exps.iter().sum();
+            exps.into_iter().map(|e| e / sum).collect()
+        };
+        let rows = t.len() / vocab;
+        let mut total = 0.0;
+        for (tr, sr) in t.chunks_exact(vocab).zip(s.chunks_exact(vocab)) {
+            let p = softmax(tr);
+            let q = softmax(sr);
+            let kl: f64 = p
+                .iter()
+                .zip(&q)
+                .map(|(&pi, &qi)| {
+                    if reverse {
+                        if qi > 0.0 { qi * (qi / pi).ln() } else { 0.0 }
+                    } else if pi > 0.0 {
+                        pi * (pi / qi).ln()
+                    } else {
+                        0.0
+                    }
+                })
+                .sum();
+            total += kl;
+        }
+        total / rows as f64
+    }
+
     #[test]
     #[serial]
     fn test_kl_different_distributions() {
-        let teacher = Array::from_f32_slice(&[1.0_f32, 2.0, 3.0, 4.0], &[1, 1, 4]);
-        let student = Array::from_f32_slice(&[4.0_f32, 3.0, 2.0, 1.0], &[1, 1, 4]);
+        let t_vals = [1.0_f32, 2.0, 3.0, 4.0];
+        let s_vals = [4.0_f32, 3.0, 2.0, 1.0];
+        let teacher = Array::from_f32_slice(&t_vals, &[1, 1, 4]);
+        let student = Array::from_f32_slice(&s_vals, &[1, 1, 4]);
 
-        let loss = KlDivergenceLoss::new();
-        let result = loss.compute(&teacher, &student, 1.0).unwrap();
-        let value: f32 = result.item();
-
-        // KL divergence should be positive
+        let value = KlDivergenceLoss::new()
+            .compute(&teacher, &student, 1.0)
+            .unwrap()
+            .item::<f32>() as f64;
+        let expected = kl_f64_ref(&t_vals, &s_vals, 4, 1.0, false);
         assert!(
-            value > 0.0,
-            "KL divergence should be positive, got {}",
-            value
+            value > 1.0 && (value - expected).abs() < 1e-4,
+            "KL {value} vs host f64 {expected}"
         );
     }
 
     #[test]
     #[serial]
     fn test_kl_temperature_effect() {
-        let teacher = Array::from_f32_slice(&[1.0_f32, 2.0, 3.0, 4.0], &[1, 1, 4]);
-        let student = Array::from_f32_slice(&[4.0_f32, 3.0, 2.0, 1.0], &[1, 1, 4]);
-
+        let t_vals = [1.0_f32, 2.0, 3.0, 4.0];
+        let s_vals = [4.0_f32, 3.0, 2.0, 1.0];
+        let teacher = Array::from_f32_slice(&t_vals, &[1, 1, 4]);
+        let student = Array::from_f32_slice(&s_vals, &[1, 1, 4]);
         let loss = KlDivergenceLoss::new();
 
-        // Higher temperature should reduce KL (softer distributions are more similar)
-        let kl_t1 = loss.compute(&teacher, &student, 1.0).unwrap();
-        let kl_t2 = loss.compute(&teacher, &student, 2.0).unwrap();
-        let kl_t4 = loss.compute(&teacher, &student, 4.0).unwrap();
-
-        let v1: f32 = kl_t1.item();
-        let v2: f32 = kl_t2.item();
-        let v4: f32 = kl_t4.item();
-
-        assert!(
-            v2 < v1,
-            "Higher temp should reduce KL: T=1: {}, T=2: {}",
-            v1,
-            v2
-        );
-        assert!(
-            v4 < v2,
-            "Higher temp should reduce KL: T=2: {}, T=4: {}",
-            v2,
-            v4
-        );
+        let v1 = loss.compute(&teacher, &student, 1.0).unwrap().item::<f32>() as f64;
+        let v2 = loss.compute(&teacher, &student, 2.0).unwrap().item::<f32>() as f64;
+        let v4 = loss.compute(&teacher, &student, 4.0).unwrap().item::<f32>() as f64;
+        assert!((v1 - kl_f64_ref(&t_vals, &s_vals, 4, 1.0, false)).abs() < 1e-4);
+        assert!((v2 - kl_f64_ref(&t_vals, &s_vals, 4, 2.0, false)).abs() < 1e-4);
+        assert!((v4 - kl_f64_ref(&t_vals, &s_vals, 4, 4.0, false)).abs() < 1e-4);
+        assert!(v4 < v2 && v2 < v1);
     }
 
     #[test]
     #[serial]
     fn test_forward_vs_reverse_kl() {
-        let teacher = Array::from_f32_slice(&[1.0_f32, 2.0, 3.0, 4.0], &[1, 1, 4]);
-        let student = Array::from_f32_slice(&[4.0_f32, 3.0, 2.0, 1.0], &[1, 1, 4]);
+        let t_vals = [1.0_f32, 2.0, 4.0, 4.0];
+        let s_vals = [4.0_f32, 3.0, 2.0, 1.0];
+        let teacher = Array::from_f32_slice(&t_vals, &[1, 1, 4]);
+        let student = Array::from_f32_slice(&s_vals, &[1, 1, 4]);
 
-        let forward = KlDivergenceLoss::new();
-        let reverse = KlDivergenceLoss::reverse();
+        let fwd_val = KlDivergenceLoss::new()
+            .compute(&teacher, &student, 1.0)
+            .unwrap()
+            .item::<f32>() as f64;
+        let rev_val = KlDivergenceLoss::reverse()
+            .compute(&teacher, &student, 1.0)
+            .unwrap()
+            .item::<f32>() as f64;
 
-        let fwd_loss = forward.compute(&teacher, &student, 1.0).unwrap();
-        let rev_loss = reverse.compute(&teacher, &student, 1.0).unwrap();
-
-        let fwd_val: f32 = fwd_loss.item();
-        let rev_val: f32 = rev_loss.item();
-
-        // Both should be positive
-        assert!(fwd_val > 0.0);
-        assert!(rev_val > 0.0);
+        let fwd_ref = kl_f64_ref(&t_vals, &s_vals, 4, 1.0, false);
+        let rev_ref = kl_f64_ref(&t_vals, &s_vals, 4, 1.0, true);
+        assert!((fwd_val - fwd_ref).abs() < 1e-4, "{fwd_val} vs {fwd_ref}");
+        assert!((rev_val - rev_ref).abs() < 1e-4, "{rev_val} vs {rev_ref}");
+        assert!(
+            (fwd_val - rev_val).abs() > 0.1,
+            "asymmetric inputs must give fwd != rev"
+        );
     }
 
     #[test]
@@ -282,79 +309,75 @@ mod tests {
         let teacher = Array::from_f32_slice(&teacher_data, &[batch_size, seq_len, vocab_size]);
         let student = Array::from_f32_slice(&student_data, &[batch_size, seq_len, vocab_size]);
 
-        let loss = KlDivergenceLoss::new();
-        let result = loss.compute(&teacher, &student, 2.0).unwrap();
-        let value: f32 = result.item();
-
-        // Should be positive and finite
-        assert!(value > 0.0, "KL should be positive");
-        assert!(value.is_finite(), "KL should be finite");
+        let value = KlDivergenceLoss::new()
+            .compute(&teacher, &student, 2.0)
+            .unwrap()
+            .item::<f32>() as f64;
+        let expected = kl_f64_ref(
+            &teacher_data,
+            &student_data,
+            vocab_size as usize,
+            2.0,
+            false,
+        );
+        assert!(
+            (value - expected).abs() < 1e-3,
+            "large batch KL {value} vs host f64 {expected}"
+        );
     }
 
     // -----------------------------------------------------------------
     // Cross-vocab / sparse top-k tests
     // -----------------------------------------------------------------
 
-    /// KL divergence with mismatched vocab (teacher smaller than student).
-    /// Mirrors Qwen3-4B (151936) → Qwen3.5-0.8B (152080).
+    /// KL divergence with mismatched vocab matches the top-k projection against host f64.
     #[test]
     #[serial]
     fn test_kl_cross_vocab_teacher_smaller() {
-        let teacher_vocab = 80_i32;
-        let student_vocab = 100_i32;
-        let batch = 2_i32;
-        let seq = 4_i32;
+        let mut t_row = vec![-20.0_f32; 8];
+        t_row[0] = 3.0;
+        t_row[1] = 1.0;
+        let mut s_row = vec![-20.0_f32; 12];
+        s_row[0] = 1.0;
+        s_row[1] = 3.0;
 
-        let teacher_data: Vec<f32> = (0..(batch * seq * teacher_vocab))
-            .map(|i| (i % 40) as f32 - 20.0)
-            .collect();
-        let student_data: Vec<f32> = (0..(batch * seq * student_vocab))
-            .map(|i| (i * 3 % 40) as f32 - 20.0)
-            .collect();
-        let teacher = Array::from_f32_slice(&teacher_data, &[batch, seq, teacher_vocab]);
-        let student = Array::from_f32_slice(&student_data, &[batch, seq, student_vocab]);
-
-        let loss = KlDivergenceLoss::new().with_sparse_top_k(32);
-        let result = loss.compute(&teacher, &student, 2.0).unwrap();
-        let value: f32 = result.item();
-
-        assert!(value >= 0.0, "KL must be non-negative, got {}", value);
-        assert!(value.is_finite(), "KL must be finite, got {}", value);
+        let teacher = Array::from_f32_slice(&t_row, &[1, 1, 8]);
+        let student = Array::from_f32_slice(&s_row, &[1, 1, 12]);
+        let value = KlDivergenceLoss::new()
+            .with_sparse_top_k(2)
+            .compute(&teacher, &student, 2.0)
+            .unwrap()
+            .item::<f32>() as f64;
+        let expected = kl_f64_ref(&t_row[..2], &s_row[..2], 2, 2.0, false);
+        assert!((value - expected).abs() < 1e-4, "{value} vs {expected}");
     }
 
-    /// KL divergence with mismatched vocab (teacher larger than student).
+    /// KL divergence with teacher larger than student vocab matches top-k f64 reference.
     #[test]
     #[serial]
     fn test_kl_cross_vocab_teacher_larger() {
-        let teacher_vocab = 100_i32;
-        let student_vocab = 80_i32;
-        let batch = 2_i32;
-        let seq = 4_i32;
+        let mut t_row = vec![-20.0_f32; 12];
+        t_row[0] = 3.0;
+        t_row[1] = 1.0;
+        let mut s_row = vec![-20.0_f32; 8];
+        s_row[0] = 1.0;
+        s_row[1] = 3.0;
 
-        let teacher_data: Vec<f32> = (0..(batch * seq * teacher_vocab))
-            .map(|i| (i % 40) as f32 - 20.0)
-            .collect();
-        let student_data: Vec<f32> = (0..(batch * seq * student_vocab))
-            .map(|i| (i * 3 % 40) as f32 - 20.0)
-            .collect();
-        let teacher = Array::from_f32_slice(&teacher_data, &[batch, seq, teacher_vocab]);
-        let student = Array::from_f32_slice(&student_data, &[batch, seq, student_vocab]);
-
-        let loss = KlDivergenceLoss::new().with_sparse_top_k(32);
-        let result = loss.compute(&teacher, &student, 2.0).unwrap();
-        let value: f32 = result.item();
-
-        assert!(value >= 0.0, "KL must be non-negative, got {}", value);
-        assert!(value.is_finite(), "KL must be finite, got {}", value);
+        let teacher = Array::from_f32_slice(&t_row, &[1, 1, 12]);
+        let student = Array::from_f32_slice(&s_row, &[1, 1, 8]);
+        let value = KlDivergenceLoss::new()
+            .with_sparse_top_k(2)
+            .compute(&teacher, &student, 2.0)
+            .unwrap()
+            .item::<f32>() as f64;
+        let expected = kl_f64_ref(&t_row[..2], &s_row[..2], 2, 2.0, false);
+        assert!((value - expected).abs() < 1e-4, "{value} vs {expected}");
     }
 
     /// Cross-vocab KL should return higher loss when distributions differ.
     #[test]
     #[serial]
     fn test_kl_cross_vocab_ordered_distributions() {
-        // teacher: vocab=6, student: vocab=4
-        // Same ordering: teacher top tokens overlap with student → lower KL
-        // vs. completely inverted: → higher KL
         let teacher_same = Array::from_f32_slice(&[4.0_f32, 3.0, 2.0, 1.0, 0.5, 0.1], &[1, 1, 6]);
         let teacher_inv = Array::from_f32_slice(&[0.1_f32, 0.5, 1.0, 2.0, 3.0, 4.0], &[1, 1, 6]);
         let student = Array::from_f32_slice(&[4.0_f32, 3.0, 2.0, 1.0], &[1, 1, 4]);
@@ -369,66 +392,64 @@ mod tests {
             .unwrap()
             .item::<f32>();
 
-        assert!(kl_same.is_finite());
-        assert!(kl_inv.is_finite());
-        // The inverted teacher puts all mass on tokens 4-5 which are out-of-range
-        // for the 4-token student, so the student cannot match it → higher KL.
         assert!(
-            kl_inv >= kl_same,
-            "inverted teacher should give >= KL vs aligned teacher: inv={}, same={}",
-            kl_inv,
-            kl_same
+            kl_same.abs() < 1e-5,
+            "identical top-4 logits should yield ~0, got {kl_same}"
+        );
+        assert!(
+            kl_inv > 0.4 && kl_inv > kl_same + 0.4,
+            "out-of-range teacher modes must produce high KL: {kl_inv} vs {kl_same}"
         );
     }
 
-    /// Configurable top-k builder compiles and produces valid output.
+    /// Full-k matches dense KL; reverse KL cross-vocab matches host f64 on sparse support.
     #[test]
     #[serial]
     fn test_kl_with_sparse_top_k_builder() {
-        let teacher = Array::from_f32_slice(
-            &(0..200).map(|i| i as f32).collect::<Vec<_>>(),
-            &[1, 1, 200],
-        );
-        let student = Array::from_f32_slice(
-            &(0..150).map(|i| i as f32).collect::<Vec<_>>(),
-            &[1, 1, 150],
-        );
+        let n = 64_usize;
+        let t_vals: Vec<f32> = (0..n).map(|i| (i as f32) * 0.15).collect();
+        let s_vals: Vec<f32> = (0..n).map(|i| ((n - 1 - i) as f32) * 0.15).collect();
+        let teacher = Array::from_f32_slice(&t_vals, &[1, 1, n as i32]);
+        let student = Array::from_f32_slice(&s_vals, &[1, 1, n as i32]);
 
-        for k in [8, 32, 64, 128] {
-            let loss = KlDivergenceLoss::new().with_sparse_top_k(k);
-            let result = loss.compute(&teacher, &student, 2.0).unwrap();
-            let value: f32 = result.item();
-            assert!(
-                value.is_finite(),
-                "KL should be finite for k={}: {}",
-                k,
-                value
-            );
-        }
+        let expected = kl_f64_ref(&t_vals, &s_vals, n, 2.0, false);
+        let got = KlDivergenceLoss::new()
+            .with_sparse_top_k(64)
+            .compute(&teacher, &student, 2.0)
+            .unwrap()
+            .item::<f32>() as f64;
+        assert!((got - expected).abs() < 1e-4, "{got} vs {expected}");
     }
 
-    /// Reverse KL also works across mismatched vocabs.
+    /// Reverse KL across mismatched vocabs matches the host f64 formula on the
+    /// aligned top-k support (both with matching top-k support and mismatched modes).
     #[test]
     #[serial]
     fn test_reverse_kl_cross_vocab() {
-        let teacher_vocab = 90_i32;
-        let student_vocab = 70_i32;
-        let batch = 1_i32;
-        let seq = 3_i32;
+        let t_vals = vec![
+            -20.0_f32, 3.0, 1.0, -20.0, -20.0, -20.0, // token 0 (pad -20)
+            -20.0, -20.0, 4.0, 2.0, -20.0, -20.0, // token 1
+        ];
+        let s_vals = vec![
+            -20.0_f32, 1.0, 3.0, -20.0, // token 0
+            -20.0, -20.0, 2.0, 4.0, // token 1
+        ];
+        let teacher = Array::from_f32_slice(&t_vals, &[1, 2, 6]);
+        let student = Array::from_f32_slice(&s_vals, &[1, 2, 4]);
 
-        let teacher_data: Vec<f32> = (0..(batch * seq * teacher_vocab))
-            .map(|i| (i % 30) as f32 - 15.0)
-            .collect();
-        let student_data: Vec<f32> = (0..(batch * seq * student_vocab))
-            .map(|i| (i % 30) as f32 - 15.0)
-            .collect();
-        let teacher = Array::from_f32_slice(&teacher_data, &[batch, seq, teacher_vocab]);
-        let student = Array::from_f32_slice(&student_data, &[batch, seq, student_vocab]);
+        let got = KlDivergenceLoss::reverse()
+            .with_sparse_top_k(2)
+            .compute(&teacher, &student, 2.0)
+            .unwrap()
+            .item::<f32>() as f64;
 
-        let loss = KlDivergenceLoss::reverse().with_sparse_top_k(16);
-        let result = loss.compute(&teacher, &student, 2.0).unwrap();
-        let value: f32 = result.item();
-        assert!(value.is_finite(), "reverse KL cross-vocab must be finite");
+        let t_top = [3.0_f32, 1.0, 4.0, 2.0];
+        let s_top = [1.0_f32, 3.0, 2.0, 4.0];
+        let expected = kl_f64_ref(&t_top, &s_top, 2, 2.0, true);
+        assert!(
+            got > 0.1 && (got - expected).abs() < 1e-4,
+            "reverse KL cross-vocab {got} vs host f64 {expected}"
+        );
     }
 
     // -----------------------------------------------------------------

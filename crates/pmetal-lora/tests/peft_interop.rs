@@ -34,14 +34,13 @@ fn build(config_json: &str) -> DynamicModel {
 }
 
 fn lora(use_dora: bool, use_rslora: bool) -> LoraConfig {
-    LoraConfig {
-        r: 4,
-        alpha: 12.0,
-        use_dora,
-        use_rslora,
-        target_modules: vec!["all-linear".to_string()],
-        ..Default::default()
-    }
+    LoraConfig::builder()
+        .r(4)
+        .alpha(12.0)
+        .use_dora(use_dora)
+        .use_rslora(use_rslora)
+        .target_modules(vec!["all-linear".to_string()])
+        .build()
 }
 
 fn drain() {
@@ -200,18 +199,14 @@ fn an_adapter_that_does_not_fit_is_refused_with_a_reason() {
     let dir = tempfile::tempdir().unwrap();
     model.save_adapter(dir.path(), None).unwrap();
 
-    let wide = LoraConfig {
-        r: 8,
-        ..lora(false, false)
-    };
+    let mut wide = lora(false, false);
+    wide.r = 8;
     let mut other_rank = AdaptedModel::attach(build(case("llama")), wide).unwrap();
     let err = other_rank.load_lora_weights(dir.path()).unwrap_err();
     assert!(err.to_string().contains("rank"), "{err}");
 
-    let few = LoraConfig {
-        target_modules: vec!["q_proj".to_string()],
-        ..lora(false, false)
-    };
+    let mut few = lora(false, false);
+    few.target_modules = vec!["q_proj".to_string()];
     let mut fewer = AdaptedModel::attach(build(case("llama")), few).unwrap();
     let err = fewer.load_lora_weights(dir.path()).unwrap_err();
     assert!(err.to_string().contains("no adapter on"), "{err}");
@@ -276,13 +271,11 @@ fn gemma_variant_prefixes_do_not_reach_the_file() {
 /// those modules and no others.
 #[test]
 fn full_module_names_select_their_modules() {
-    let config = LoraConfig {
-        target_modules: vec![
-            "model.layers.0.self_attn.q_proj".to_string(),
-            "layers.1.mlp.down_proj".to_string(),
-        ],
-        ..lora(false, false)
-    };
+    let mut config = lora(false, false);
+    config.target_modules = vec![
+        "model.layers.0.self_attn.q_proj".to_string(),
+        "layers.1.mlp.down_proj".to_string(),
+    ];
     let model = AdaptedModel::attach(build(case("llama")), config).unwrap();
     let mut adapted = model.adapted_projections().to_vec();
     adapted.sort();

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 /// Complete distillation configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct DistillConfig {
     /// Teacher model path or HuggingFace repo ID.
     pub teacher: String,
@@ -35,6 +36,7 @@ pub struct DistillConfig {
 
 /// Distillation method.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum DistillMethod {
     /// Online distillation - teacher runs alongside student.
@@ -49,7 +51,8 @@ pub enum DistillMethod {
 }
 
 /// Loss function configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, pmetal_core_derive::ConfigBuilder)]
+#[non_exhaustive]
 pub struct LossConfig {
     /// Primary loss type.
     #[serde(default)]
@@ -126,6 +129,7 @@ fn default_rationale_weight() -> f32 {
 
 /// Loss function type.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum LossType {
     /// KL Divergence (forward: teacher || student).
@@ -231,7 +235,8 @@ fn default_taid_beta() -> f64 {
 }
 
 /// Hidden state distillation configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, pmetal_core_derive::ConfigBuilder)]
+#[non_exhaustive]
 pub struct HiddenStateConfig {
     /// Layer mapping from teacher to student.
     /// Format: [(teacher_layer, student_layer), ...]
@@ -251,12 +256,24 @@ pub struct HiddenStateConfig {
     pub use_projection: bool,
 }
 
+impl Default for HiddenStateConfig {
+    fn default() -> Self {
+        Self {
+            layer_mapping: Vec::new(),
+            loss_type: HiddenStateLossType::default(),
+            weight: default_hidden_weight(),
+            use_projection: false,
+        }
+    }
+}
+
 fn default_hidden_weight() -> f32 {
     0.1
 }
 
 /// Hidden state loss type.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum HiddenStateLossType {
     /// Mean Squared Error.
@@ -272,6 +289,7 @@ pub enum HiddenStateLossType {
 
 /// Offline distillation configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct OfflineConfig {
     /// Path to pre-computed logits.
     pub logits_path: PathBuf,
@@ -290,12 +308,47 @@ pub struct OfflineConfig {
     pub generate: bool,
 }
 
+impl OfflineConfig {
+    /// Create an offline distillation configuration for `logits_path`.
+    #[must_use]
+    pub fn new(logits_path: impl Into<PathBuf>) -> Self {
+        Self {
+            logits_path: logits_path.into(),
+            compression: CompressionMethod::default(),
+            top_k: default_top_k(),
+            generate: false,
+        }
+    }
+
+    /// Set the logit compression method.
+    #[must_use]
+    pub fn with_compression(mut self, compression: CompressionMethod) -> Self {
+        self.compression = compression;
+        self
+    }
+
+    /// Set `top_k` (kept logits or sampled draws per token).
+    #[must_use]
+    pub fn with_top_k(mut self, top_k: usize) -> Self {
+        self.top_k = top_k;
+        self
+    }
+
+    /// Set whether to generate logits instead of loading existing ones.
+    #[must_use]
+    pub fn with_generate(mut self, generate: bool) -> Self {
+        self.generate = generate;
+        self
+    }
+}
+
 fn default_top_k() -> usize {
     128
 }
 
 /// Compression method for offline logits.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum CompressionMethod {
     /// No compression - store full logits.
@@ -320,7 +373,8 @@ pub enum CompressionMethod {
 }
 
 /// Training configuration for distillation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, pmetal_core_derive::ConfigBuilder)]
+#[non_exhaustive]
 pub struct TrainingConfig {
     /// Batch size.
     #[serde(default = "default_batch_size")]
@@ -393,6 +447,55 @@ fn default_max_seq_len() -> usize {
 }
 
 impl DistillConfig {
+    /// Create a distillation configuration for `teacher` and `student`.
+    #[must_use]
+    pub fn new(teacher: impl Into<String>, student: impl Into<String>) -> Self {
+        Self {
+            teacher: teacher.into(),
+            student: student.into(),
+            method: DistillMethod::default(),
+            loss: LossConfig::default(),
+            offline: None,
+            output_path: None,
+            training: TrainingConfig::default(),
+        }
+    }
+
+    /// Set the distillation method.
+    #[must_use]
+    pub fn with_method(mut self, method: DistillMethod) -> Self {
+        self.method = method;
+        self
+    }
+
+    /// Set the loss configuration.
+    #[must_use]
+    pub fn with_loss(mut self, loss: LossConfig) -> Self {
+        self.loss = loss;
+        self
+    }
+
+    /// Set offline distillation settings.
+    #[must_use]
+    pub fn with_offline(mut self, offline: OfflineConfig) -> Self {
+        self.offline = Some(offline);
+        self
+    }
+
+    /// Set the output directory path.
+    #[must_use]
+    pub fn with_output_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.output_path = Some(path.into());
+        self
+    }
+
+    /// Set the training hyperparameters.
+    #[must_use]
+    pub fn with_training(mut self, training: TrainingConfig) -> Self {
+        self.training = training;
+        self
+    }
+
     /// Load configuration from a YAML file.
     pub fn from_yaml_file(path: impl AsRef<std::path::Path>) -> crate::Result<Self> {
         let content = std::fs::read_to_string(path)?;

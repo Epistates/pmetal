@@ -68,12 +68,11 @@ const CASES: &[(&str, &str)] = &[
 const SEQ_LEN: i32 = 16;
 
 fn build(config_json: &str) -> AdaptedModel {
-    let config = LoraConfig {
-        r: 4,
-        alpha: 8.0,
-        target_modules: vec!["q_proj".into(), "v_proj".into()],
-        ..Default::default()
-    };
+    let config = LoraConfig::builder()
+        .r(4)
+        .alpha(8.0)
+        .target_modules(vec!["q_proj".into(), "v_proj".into()])
+        .build();
     let model = DynamicModel::from_config(config_json).expect("architecture should build");
     AdaptedModel::attach(model, config).expect("adapters should attach")
 }

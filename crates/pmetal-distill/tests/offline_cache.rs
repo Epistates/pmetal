@@ -332,7 +332,7 @@ fn sparse_kl_gradient_is_softmax_minus_teacher() {
 #[test]
 #[serial]
 fn the_distiller_with_a_sparse_teacher_equals_the_dense_distiller() {
-    use pmetal_distill::{DistillConfig, DistillMethod, Distiller, LossConfig, LossType};
+    use pmetal_distill::{DistillConfig, Distiller, LossConfig, LossType};
 
     let (seq, vocab, k) = (3_usize, 11_usize, 4_usize);
     let teacher_logits = distinct(seq, vocab);
@@ -354,21 +354,16 @@ fn the_distiller_with_a_sparse_teacher_equals_the_dense_distiller() {
     let sparse = cache.load_sequence_sparse(0).unwrap();
 
     let make = |loss_type: LossType, reverse_kl: bool| {
-        Distiller::new(DistillConfig {
-            teacher: "t".to_string(),
-            student: "s".to_string(),
-            method: DistillMethod::Online,
-            loss: LossConfig {
-                loss_type,
-                reverse_kl,
-                temperature: 2.0,
-                alpha: 0.7,
-                ..LossConfig::default()
-            },
-            offline: None,
-            output_path: None,
-            training: Default::default(),
-        })
+        Distiller::new(
+            DistillConfig::new("t", "s").with_loss(
+                LossConfig::builder()
+                    .loss_type(loss_type)
+                    .reverse_kl(reverse_kl)
+                    .temperature(2.0)
+                    .alpha(0.7)
+                    .build(),
+            ),
+        )
         .unwrap()
     };
 
@@ -474,4 +469,36 @@ fn writing_a_sequence_leaves_no_temporary_file() {
     let reloaded = LogitCache::load(dir.path()).unwrap();
     let back = reloaded.load_sequence(0).unwrap();
     assert_eq!(back.shape(), &[2, 8]);
+}
+
+/// Disk write/load round-trip via `LogitCache` for `None`, `Int8`, and `Int4`.
+#[test]
+#[serial]
+fn disk_roundtrip_none_int8_and_int4() {
+    let data = logits(3, 16, 4.0);
+    let original = Array::from_f32_slice(&data, &[3, 16]);
+
+    for (method, max_err) in [
+        (CompressionMethod::None, 1e-6_f32),
+        (CompressionMethod::Int8, 0.08_f32),
+        (CompressionMethod::Int4, 0.6_f32),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = LogitCache::new(dir.path(), method.clone(), 0).unwrap();
+        cache.cache_sequence(0, &original).unwrap();
+        cache.set_metadata("m".into(), 16, 3);
+        cache.save_metadata().unwrap();
+
+        let reloaded = LogitCache::load(dir.path()).unwrap();
+        assert!(reloaded.has_sequence(0));
+        let back = reloaded.load_sequence(0).unwrap();
+        assert_eq!(back.shape(), &[3, 16]);
+        let decoded = read(&back, data.len());
+        for (a, b) in data.iter().zip(&decoded) {
+            assert!(
+                (a - b).abs() <= max_err,
+                "{method:?}: disk roundtrip diff |{a} - {b}| > {max_err}"
+            );
+        }
+    }
 }

@@ -368,23 +368,18 @@ fn uld_gradient_matches_finite_differences() {
 #[test]
 #[serial]
 fn mse_distillation_is_independent_of_the_temperature() {
-    use pmetal_distill::{DistillConfig, DistillMethod, Distiller, LossConfig, LossType};
+    use pmetal_distill::{DistillConfig, Distiller, LossConfig, LossType};
 
     let loss_at = |temperature: f32| {
-        let distiller = Distiller::new(DistillConfig {
-            teacher: "t".to_string(),
-            student: "s".to_string(),
-            method: DistillMethod::Online,
-            loss: LossConfig {
-                loss_type: LossType::MseLoss,
-                temperature,
-                alpha: 1.0,
-                ..LossConfig::default()
-            },
-            offline: None,
-            output_path: None,
-            training: Default::default(),
-        })
+        let distiller = Distiller::new(
+            DistillConfig::new("t", "s").with_loss(
+                LossConfig::builder()
+                    .loss_type(LossType::MseLoss)
+                    .temperature(temperature)
+                    .alpha(1.0)
+                    .build(),
+            ),
+        )
         .unwrap();
         let teacher = array(&logits(0.3), Dtype::Float32);
         let student = array(&logits(1.9), Dtype::Float32);
@@ -522,7 +517,7 @@ fn generalized_jsd_matches_the_definition_and_its_limits() {
 #[test]
 #[serial]
 fn hard_label_loss_is_computed_in_f32() {
-    use pmetal_distill::{DistillConfig, DistillMethod, Distiller, LossConfig};
+    use pmetal_distill::{DistillConfig, Distiller};
 
     let vocab = 61;
     let tokens = 5;
@@ -535,16 +530,7 @@ fn hard_label_loss_is_computed_in_f32() {
     let label_ids = [3_i32, 40, -100, 17, 60];
     let labels = Array::from_i32_slice_shaped(&label_ids, &[1, tokens as i32]);
 
-    let distiller = Distiller::new(DistillConfig {
-        teacher: "t".to_string(),
-        student: "s".to_string(),
-        method: DistillMethod::Online,
-        loss: LossConfig::default(),
-        offline: None,
-        output_path: None,
-        training: Default::default(),
-    })
-    .unwrap();
+    let distiller = Distiller::new(DistillConfig::new("t", "s")).unwrap();
     let out = distiller
         .compute_loss(&teacher, &student, Some(&labels), None, 0, 1)
         .unwrap();
@@ -579,15 +565,7 @@ fn hard_label_loss_is_computed_in_f32() {
 fn distiller_with(
     loss: pmetal_distill::LossConfig,
 ) -> pmetal_distill::Result<pmetal_distill::Distiller> {
-    pmetal_distill::Distiller::new(pmetal_distill::DistillConfig {
-        teacher: "t".to_string(),
-        student: "s".to_string(),
-        method: pmetal_distill::DistillMethod::Online,
-        loss,
-        offline: None,
-        output_path: None,
-        training: Default::default(),
-    })
+    pmetal_distill::Distiller::new(pmetal_distill::DistillConfig::new("t", "s").with_loss(loss))
 }
 
 /// When the teacher's vocabulary is the larger, its top-k can include ids the
@@ -665,18 +643,9 @@ fn an_invalid_config_does_not_build() {
     use pmetal_distill::LossConfig;
 
     for bad in [
-        LossConfig {
-            temperature: 0.0,
-            ..LossConfig::default()
-        },
-        LossConfig {
-            temperature: f32::NAN,
-            ..LossConfig::default()
-        },
-        LossConfig {
-            alpha: 1.5,
-            ..LossConfig::default()
-        },
+        LossConfig::builder().temperature(0.0).build(),
+        LossConfig::builder().temperature(f32::NAN).build(),
+        LossConfig::builder().alpha(1.5).build(),
     ] {
         assert!(distiller_with(bad).is_err());
     }
@@ -880,27 +849,21 @@ fn a_layer_pair_out_of_range_is_an_error() {
 #[serial]
 fn the_injected_hidden_loss_is_the_one_used() {
     use pmetal_distill::{
-        DistillConfig, DistillMethod, DistillerBuilder, HiddenStateConfig, HiddenStateLossType,
-        LossConfig,
+        DistillConfig, DistillerBuilder, HiddenStateConfig, HiddenStateLossType, LossConfig,
     };
 
-    let config = DistillConfig {
-        teacher: "t".to_string(),
-        student: "s".to_string(),
-        method: DistillMethod::Online,
-        loss: LossConfig {
-            hidden_state: Some(HiddenStateConfig {
-                layer_mapping: vec![(0, 0)],
-                loss_type: HiddenStateLossType::Mse,
-                weight: 1.0,
-                use_projection: false,
-            }),
-            ..LossConfig::default()
-        },
-        offline: None,
-        output_path: None,
-        training: Default::default(),
-    };
+    let config = DistillConfig::new("t", "s").with_loss(
+        LossConfig::builder()
+            .hidden_state(
+                HiddenStateConfig::builder()
+                    .layer_mapping(vec![(0, 0)])
+                    .loss_type(HiddenStateLossType::Mse)
+                    .weight(1.0)
+                    .use_projection(false)
+                    .build(),
+            )
+            .build(),
+    );
     let distiller = DistillerBuilder::new()
         .with_config(config)
         .with_hidden_loss(HiddenStateLoss::l1())

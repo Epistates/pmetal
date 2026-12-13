@@ -78,12 +78,7 @@ fn compare(case: &ArchCase, dir: &Path) -> Result<ParityReport, String> {
 
     // Rank 8 with the stock zero-init on `lora_b`: adapters are present and
     // trainable, and contribute nothing until the first optimizer step.
-    let lora_config = LoraConfig {
-        r: 8,
-        alpha: 16.0,
-        dropout: 0.0,
-        ..Default::default()
-    };
+    let lora_config = LoraConfig::builder().r(8).alpha(16.0).dropout(0.0).build();
     let mut lora = DynamicLoraModel::from_pretrained(dir, lora_config)
         .map_err(|e| format!("lora load: {e}"))?;
     let lora_logits =
@@ -167,12 +162,7 @@ fn fresh_adapters_contribute_nothing() {
     let case = &cases()[0];
     let dir = stage(case).expect("stage llama");
 
-    let lora_config = LoraConfig {
-        r: 8,
-        alpha: 16.0,
-        dropout: 0.0,
-        ..Default::default()
-    };
+    let lora_config = LoraConfig::builder().r(8).alpha(16.0).dropout(0.0).build();
     let lora = DynamicLoraModel::from_pretrained(dir.path(), lora_config).expect("load lora");
     let params = lora.lora_parameters();
 
@@ -228,16 +218,13 @@ fn reference_forward_is_non_degenerate() {
 /// `lora_parameters`, but wrong for anything keyed on parameter paths.
 #[test]
 fn parameter_paths_do_not_collide() {
+    let mut checked = 0;
     for case in cases() {
         let Ok(dir) = stage(&case) else { continue };
-        let lora_config = LoraConfig {
-            r: 8,
-            alpha: 16.0,
-            dropout: 0.0,
-            ..Default::default()
-        };
+        let lora_config = LoraConfig::builder().r(8).alpha(16.0).dropout(0.0).build();
         let model = DynamicLoraModel::from_pretrained(dir.path(), lora_config);
         let Ok(model) = model else { continue };
+        checked += 1;
 
         let params = model.flatten_params();
         // A path that is a strict prefix of another means one module was merged
@@ -260,6 +247,7 @@ fn parameter_paths_do_not_collide() {
             );
         }
     }
+    assert!(checked >= 1, "no staged DynamicLoraModel cases ran");
 }
 
 /// Every projection the walker reaches must sit at the same path its weight
@@ -273,10 +261,12 @@ fn parameter_paths_do_not_collide() {
 fn the_linear_walker_agrees_with_the_parameter_tree() {
     use pmetal_runtime::compat::VisitLinears;
 
+    let mut checked = 0;
     for case in cases() {
         let Ok(mut model) = DynamicModel::from_config(case.config_json) else {
             continue;
         };
+        checked += 1;
 
         let weight_paths: std::collections::HashSet<String> = model
             .flatten_params()
@@ -308,6 +298,7 @@ fn the_linear_walker_agrees_with_the_parameter_tree() {
             );
         }
     }
+    assert!(checked >= 15, "only {checked} architectures were exercised");
 }
 
 // ─── The generic path ────────────────────────────────────────────────────────
@@ -319,12 +310,7 @@ fn the_linear_walker_agrees_with_the_parameter_tree() {
 // to be talked into.
 
 fn lora_config() -> LoraConfig {
-    LoraConfig {
-        r: 8,
-        alpha: 16.0,
-        dropout: 0.0,
-        ..Default::default()
-    }
+    LoraConfig::builder().r(8).alpha(16.0).dropout(0.0).build()
 }
 
 /// Attaching adapters must not change what the model computes.
@@ -386,17 +372,14 @@ fn every_adapter_reaches_the_output() {
 /// LoRA step on either produced a NaN loss.
 #[test]
 fn every_architecture_trains() {
-    let lora = LoraConfig {
-        r: 8,
-        alpha: 16.0,
-        dropout: 0.0,
-        ..Default::default()
-    };
+    let lora = LoraConfig::builder().r(8).alpha(16.0).dropout(0.0).build();
     let mut failures = Vec::new();
+    let mut checked = 0;
     for case in cases() {
         let Ok(base) = DynamicModel::from_config(case.config_json) else {
             continue;
         };
+        checked += 1;
         let mut model = AdaptedModel::attach(base, lora.clone()).expect("attach");
         let ids = input_ids(config_int(&case, "vocab_size").expect("vocab"));
         let mut optimizer = pmetal_runtime::compat::optimizers::AdamW::new(1e-2, 0.0);
@@ -408,6 +391,7 @@ fn every_architecture_trains() {
             failures.push(format!("{}: {losses:?}", case.name));
         }
     }
+    assert!(checked >= 15, "only {checked} architectures were exercised");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -561,10 +545,8 @@ fn adapters_round_trip_through_a_file() {
 fn targeting_selects_projections_by_name() {
     let case = &cases()[0];
     let base = DynamicModel::from_config(case.config_json).expect("build");
-    let config = LoraConfig {
-        target_modules: vec!["q_proj".to_string(), "v_proj".to_string()],
-        ..lora_config()
-    };
+    let mut config = lora_config();
+    config.target_modules = vec!["q_proj".to_string(), "v_proj".to_string()];
     let adapted = AdaptedModel::attach(base, config).expect("attach");
 
     let names: Vec<&str> = adapted
@@ -586,10 +568,8 @@ fn targeting_selects_projections_by_name() {
 fn an_unmatched_target_is_an_error() {
     let case = &cases()[0];
     let base = DynamicModel::from_config(case.config_json).expect("build");
-    let config = LoraConfig {
-        target_modules: vec!["not_a_projection".to_string()],
-        ..lora_config()
-    };
+    let mut config = lora_config();
+    config.target_modules = vec!["not_a_projection".to_string()];
     assert!(AdaptedModel::attach(base, config).is_err());
 }
 
@@ -606,15 +586,11 @@ fn empty_targets_adapt_every_projection_but_the_output_layer() {
             continue;
         };
         let head = base.output_projection_path();
-        let every = LoraConfig {
-            target_modules: every_projection(&mut base),
-            ..lora_config()
-        };
+        let mut every = lora_config();
+        every.target_modules = every_projection(&mut base);
         let all = AdaptedModel::attach(base, every).expect("attach every projection");
-        let empty = LoraConfig {
-            target_modules: Vec::new(),
-            ..lora_config()
-        };
+        let mut empty = lora_config();
+        empty.target_modules = Vec::new();
         let default = AdaptedModel::attach(build().unwrap(), empty).expect("attach");
 
         let mut want: Vec<&String> = all
@@ -646,10 +622,8 @@ fn empty_targets_adapt_every_projection_but_the_output_layer() {
                     "{}: naming the head did not adapt `{head}`",
                     case.name
                 );
-                let only_head = LoraConfig {
-                    target_modules: vec![head.rsplit('.').next().unwrap().to_string()],
-                    ..lora_config()
-                };
+                let mut only_head = lora_config();
+                only_head.target_modules = vec![head.rsplit('.').next().unwrap().to_string()];
                 let adapted = AdaptedModel::attach(build().unwrap(), only_head).expect("attach");
                 assert_eq!(adapted.adapted_projections(), [head], "{}", case.name);
             }
@@ -678,19 +652,15 @@ fn an_adapter_the_model_has_no_slot_for_fails_to_load() {
         .expect("llama case");
     let mut base = DynamicModel::from_config(case.config_json).expect("build");
     assert_eq!(base.output_projection_path().as_deref(), Some("lm_head"));
-    let every = LoraConfig {
-        target_modules: every_projection(&mut base),
-        ..lora_config()
-    };
+    let mut every = lora_config();
+    every.target_modules = every_projection(&mut base);
     let trained = AdaptedModel::attach(base, every).expect("attach");
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("adapter.safetensors");
     trained.save_lora_weights(&file).expect("save");
 
-    let empty = LoraConfig {
-        target_modules: Vec::new(),
-        ..lora_config()
-    };
+    let mut empty = lora_config();
+    empty.target_modules = Vec::new();
     let base = DynamicModel::from_config(case.config_json).expect("build");
     let mut model = AdaptedModel::attach(base, empty).expect("attach");
     let err = model
@@ -708,10 +678,12 @@ fn an_adapter_the_model_has_no_slot_for_fails_to_load() {
 /// fine-tune wearing a LoRA config.
 #[test]
 fn only_adapters_are_trainable() {
+    let mut checked = 0;
     for case in cases() {
         let Ok(base) = DynamicModel::from_config(case.config_json) else {
             continue;
         };
+        checked += 1;
         let adapted = AdaptedModel::attach(base, lora_config()).expect("attach");
 
         let trainable = adapted.flatten_trainable_params();
@@ -740,6 +712,7 @@ fn only_adapters_are_trainable() {
             case.name
         );
     }
+    assert!(checked >= 15, "only {checked} architectures were exercised");
 }
 
 /// The adapted model answers for the architecture it wraps.
@@ -748,10 +721,12 @@ fn only_adapters_are_trainable() {
 /// re-deriving is the point.
 #[test]
 fn the_adapted_model_reports_its_architecture() {
+    let mut checked = 0;
     for case in cases() {
         let Ok(base) = DynamicModel::from_config(case.config_json) else {
             continue;
         };
+        checked += 1;
         let expected = base.architecture();
         let mut adapted = AdaptedModel::attach(base, lora_config()).expect("attach");
 
@@ -775,4 +750,5 @@ fn the_adapted_model_reports_its_architecture() {
             case.name
         );
     }
+    assert!(checked >= 15, "only {checked} architectures were exercised");
 }

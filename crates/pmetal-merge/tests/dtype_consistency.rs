@@ -48,9 +48,9 @@ fn mismatched_dtype_errors_by_default() {
     write_one_tensor_model(&model_a, "tensor.weight", &values, Dtype::F16);
     write_one_tensor_model(&model_b, "tensor.weight", &values, Dtype::BF16);
 
-    let config = MergeConfig {
-        merge_method: MergeMethodConfig::Linear,
-        models: vec![
+    let config = MergeConfig::builder()
+        .merge_method(MergeMethodConfig::Linear)
+        .models(vec![
             ModelConfig {
                 model: model_a.to_string_lossy().into_owned(),
                 parameters: Default::default(),
@@ -59,18 +59,13 @@ fn mismatched_dtype_errors_by_default() {
                 model: model_b.to_string_lossy().into_owned(),
                 parameters: Default::default(),
             },
-        ],
-        base_model: None,
-        output_path: Some(workdir.path().join("out_strict")),
-        dtype: "float16".to_string(),
-        parameters: Default::default(),
-        tokenizer: None,
-        slices: None,
-        allow_mixed_dtype: false,
-        sanity: pmetal_merge::SanityLevel::default(),
-        dry_run: false,
-        ..Default::default()
-    };
+        ])
+        .output_path(workdir.path().join("out_strict"))
+        .dtype("float16")
+        .allow_mixed_dtype(false)
+        .sanity(pmetal_merge::SanityLevel::default())
+        .dry_run(false)
+        .build();
 
     let err = run_merge(&config).expect_err("should reject mixed-dtype inputs");
     match err {
@@ -94,9 +89,9 @@ fn mismatched_dtype_passes_with_allow_mixed_flag() {
     write_one_tensor_model(&model_b, "tensor.weight", &values, Dtype::BF16);
 
     let out = workdir.path().join("out_loose");
-    let config = MergeConfig {
-        merge_method: MergeMethodConfig::Linear,
-        models: vec![
+    let config = MergeConfig::builder()
+        .merge_method(MergeMethodConfig::Linear)
+        .models(vec![
             ModelConfig {
                 model: model_a.to_string_lossy().into_owned(),
                 parameters: Default::default(),
@@ -105,18 +100,13 @@ fn mismatched_dtype_passes_with_allow_mixed_flag() {
                 model: model_b.to_string_lossy().into_owned(),
                 parameters: Default::default(),
             },
-        ],
-        base_model: None,
-        output_path: Some(out.clone()),
-        dtype: "float32".to_string(),
-        parameters: Default::default(),
-        tokenizer: None,
-        slices: None,
-        allow_mixed_dtype: true,
-        sanity: pmetal_merge::SanityLevel::default(),
-        dry_run: false,
-        ..Default::default()
-    };
+        ])
+        .output_path(out.clone())
+        .dtype("float32")
+        .allow_mixed_dtype(true)
+        .sanity(pmetal_merge::SanityLevel::default())
+        .dry_run(false)
+        .build();
 
     let path = run_merge(&config).expect("mixed dtypes should be allowed when opted in");
     assert_eq!(path, out);
@@ -133,12 +123,28 @@ fn matching_dtype_passes_through() {
     write_one_tensor_model(&model_a, "tensor.weight", &values, Dtype::F16);
     write_one_tensor_model(&model_b, "tensor.weight", &values, Dtype::F16);
 
-    let _ = MergeBuilder::new()
+    let out_dir = workdir.path().join("out_match");
+    let out_path = MergeBuilder::new()
         .method(MergeMethodConfig::Linear)
         .add_model(model_a.to_string_lossy())
         .add_model(model_b.to_string_lossy())
-        .output(workdir.path().join("out_match"))
+        .output(out_dir.clone())
         .dtype("float16")
         .run()
         .expect("matching f16 inputs should merge");
+    assert_eq!(out_path, out_dir);
+
+    let st_bytes = std::fs::read(out_dir.join("model.safetensors")).expect("output safetensors");
+    let st = safetensors::SafeTensors::deserialize(&st_bytes).expect("valid safetensors");
+    let view = st.tensor("tensor.weight").expect("merged tensor present");
+    assert_eq!(view.dtype(), Dtype::F16);
+    assert_eq!(view.shape(), &[4]);
+    let decoded: Vec<f32> = view
+        .data()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| half::f16::from_le_bytes(*b).to_f32())
+        .collect();
+    assert_eq!(decoded, values);
 }

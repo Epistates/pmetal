@@ -606,19 +606,40 @@ mod tests {
     #[test]
     #[serial]
     fn test_compute_loss() {
-        let config = test_config();
+        let mut config = test_config();
+        config.loss.temperature = 1.0;
+        config.loss.alpha = 0.5;
         let distiller = Distiller::new(config).unwrap();
 
-        let teacher = Array::from_f32_slice(&[1.0_f32, 2.0, 3.0, 4.0], &[1, 1, 4]);
-        let student = Array::from_f32_slice(&[4.0_f32, 3.0, 2.0, 1.0], &[1, 1, 4]);
+        let t_vals = [1.0_f32, 2.0, 3.0, 4.0];
+        let s_vals = [4.0_f32, 3.0, 2.0, 1.0];
+        let teacher = Array::from_f32_slice(&t_vals, &[1, 1, 4]);
+        let student = Array::from_f32_slice(&s_vals, &[1, 1, 4]);
 
+        let expected_kl = KlDivergenceLoss::new()
+            .compute(&teacher, &student, 1.0)
+            .unwrap()
+            .item::<f32>();
         let output = distiller
             .compute_loss(&teacher, &student, None, None, 0, 1000)
             .unwrap();
 
-        // Loss should be positive
+        let soft: f32 = output.soft.item();
         let value: f32 = output.total.item();
-        assert!(value > 0.0);
+        assert!((soft - expected_kl).abs() < 1e-5, "{soft} vs {expected_kl}");
+        assert!(
+            (value - soft).abs() < 1e-5,
+            "with no labels, total {value} must equal soft {soft}"
+        );
+
+        let labels = Array::from_i32_slice_shaped(&[3], &[1, 1]);
+        let with_labels = distiller
+            .compute_loss(&teacher, &student, Some(&labels), None, 0, 1000)
+            .unwrap();
+        let hard = with_labels.hard.unwrap().item::<f32>();
+        let blended = with_labels.total.item::<f32>();
+        let want = 0.5 * soft + 0.5 * hard;
+        assert!((blended - want).abs() < 1e-5, "{blended} vs {want}");
     }
 
     #[test]

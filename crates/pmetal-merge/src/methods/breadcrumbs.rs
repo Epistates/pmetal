@@ -151,10 +151,13 @@ mod tests {
 
     #[test]
     fn combines_models_by_weighted_sum_and_normalize() {
-        // Full density, no outlier removal: two task vectors [2] and [6]
-        // with weights 1 and 3.
-        let base = arr(&[0.0], &[1]);
-        let models = [arr(&[2.0], &[1]), arr(&[6.0], &[1])];
+        // Full density, no outlier removal: two 4-element task vectors with
+        // weights 1 and 3.
+        let base = arr(&[1.0; 4], &[4]);
+        let models = [
+            arr(&[3.0, 5.0, -1.0, 9.0], &[4]),
+            arr(&[7.0, 9.0, 3.0, -3.0], &[4]),
+        ];
         let params = [weight_density(1.0, 1.0), weight_density(3.0, 1.0)];
         let run = |normalize| {
             values(
@@ -163,22 +166,45 @@ mod tests {
                     .unwrap(),
             )
         };
-        // (1*2 + 3*6) / 4 = 5, or 20 summed.
-        assert_close(&run(true), &[5.0], 1e-6);
-        assert_close(&run(false), &[20.0], 1e-6);
+        // Task vectors: [2, 4, -2, 8] and [6, 8, 2, -4].
+        // Weighted sum: [20, 28, 4, -4]; normalized by 4: [5, 7, 1, -1]; + base 1.
+        assert_close(&run(true), &[6.0, 8.0, 2.0, 0.0], 1e-5);
+        assert_close(&run(false), &[21.0, 29.0, 5.0, -3.0], 1e-5);
     }
 
     #[test]
     fn ties_variant_drops_the_minority_sign() {
-        let base = arr(&[0.0], &[1]);
-        let models = [arr(&[10.0], &[1]), arr(&[-1.0], &[1]), arr(&[-1.0], &[1])];
+        let base = arr(&[0.0; 4], &[4]);
+        let models = [
+            arr(&[10.0, -10.0, 4.0, 2.0], &[4]),
+            arr(&[-1.0, 1.0, 6.0, -2.0], &[4]),
+            arr(&[-1.0, 1.0, -2.0, -2.0], &[4]),
+        ];
         let params = vec![weight_density(1.0, 1.0); 3];
         let out = BreadcrumbsMerge::new()
             .with_ties()
             .merge(&models, Some(&base), &params, &global(0.0, true))
             .unwrap();
-        // Mass +8 elects positive; only +10 agrees.
-        assert_close(&values(&out), &[10.0], 1e-6);
+        // Masses: +8 -> +10; -8 -> -10; +8 -> (4+6)/2=5; -2 -> (-2-2)/2=-2.
+        assert_close(&values(&out), &[10.0, -10.0, 5.0, -2.0], 1e-5);
+    }
+
+    #[test]
+    fn ties_variant_combines_outlier_masking_and_density() {
+        let base = arr(&[0.0; 4], &[4]);
+        // Model 1: [1, -2, 3, 10] -> drops |1| (noise) & 10 (outlier) -> [0, -2, 3, 0]
+        // Model 2: [0.5, 4, 5, -20] -> drops |0.5| & |-20| -> [0, 4, 5, 0]
+        let models = [
+            arr(&[1.0, -2.0, 3.0, 10.0], &[4]),
+            arr(&[0.5, 4.0, 5.0, -20.0], &[4]),
+        ];
+        let params = [weight_density(1.0, 0.75), weight_density(1.0, 0.75)];
+        let out = BreadcrumbsMerge::new()
+            .with_ties()
+            .merge(&models, Some(&base), &params, &global(0.25, true))
+            .unwrap();
+        // Surviving column sums: [0, +2, +8, 0] -> winners are [0, +4, (3+5)/2=4, 0].
+        assert_close(&values(&out), &[0.0, 4.0, 4.0, 0.0], 1e-5);
     }
 
     #[test]

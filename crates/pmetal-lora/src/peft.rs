@@ -56,6 +56,7 @@ pub fn peft_config(config: &LoraConfig, targets: &[String], base_model: Option<&
         pmetal_core::LoraInit::Pissa => Value::String("pissa".into()),
         pmetal_core::LoraInit::Olora => Value::String("olora".into()),
         pmetal_core::LoraInit::Loftq => Value::String("loftq".into()),
+        other => Value::String(other.as_str().to_string()),
     };
     json!({
         "peft_type": "LORA",
@@ -154,16 +155,15 @@ pub fn lora_config_from_peft(config: &Value) -> Result<LoraConfig, LoraError> {
         Value::String(s) if s.eq_ignore_ascii_case("gaussian") => pmetal_core::LoraInit::Standard,
         other => return refuse(&format!("init_lora_weights {other}")),
     };
-    Ok(LoraConfig {
-        r: r as usize,
-        alpha: alpha as f32,
-        dropout: config["lora_dropout"].as_f64().unwrap_or(0.0) as f32,
-        target_modules,
-        use_rslora: config["use_rslora"].as_bool().unwrap_or(false),
-        use_dora: config["use_dora"].as_bool().unwrap_or(false),
-        init_lora_weights,
-        ..LoraConfig::default()
-    })
+    Ok(LoraConfig::builder()
+        .r(r as usize)
+        .alpha(alpha as f32)
+        .dropout(config["lora_dropout"].as_f64().unwrap_or(0.0) as f32)
+        .target_modules(target_modules)
+        .use_rslora(config["use_rslora"].as_bool().unwrap_or(false))
+        .use_dora(config["use_dora"].as_bool().unwrap_or(false))
+        .init_lora_weights(init_lora_weights)
+        .build())
 }
 
 #[cfg(test)]
@@ -193,14 +193,13 @@ mod tests {
 
     #[test]
     fn a_written_config_reads_back() {
-        let config = LoraConfig {
-            r: 8,
-            alpha: 24.0,
-            dropout: 0.1,
-            use_rslora: true,
-            use_dora: true,
-            ..Default::default()
-        };
+        let config = LoraConfig::builder()
+            .r(8)
+            .alpha(24.0)
+            .dropout(0.1)
+            .use_rslora(true)
+            .use_dora(true)
+            .build();
         let targets = vec!["q_proj".to_string(), "down_proj".to_string()];
         let json = peft_config(&config, &targets, Some("org/model"));
         assert_eq!(json["peft_type"], "LORA");

@@ -107,17 +107,15 @@ fn all_linear_equals_the_default_and_explicit_targets_still_win() {
     let build = || DynamicModel::from_config(case.config_json).expect("build");
 
     let default = AdaptedModel::attach(build(), LoraConfig::default()).expect("attach");
-    let word = LoraConfig {
-        target_modules: vec![LoraConfig::ALL_LINEAR.to_string()],
-        ..Default::default()
-    };
+    let word = LoraConfig::builder()
+        .target_modules(vec![LoraConfig::ALL_LINEAR.to_string()])
+        .build();
     let spelled = AdaptedModel::attach(build(), word).expect("attach");
     assert_eq!(default.adapted_projections(), spelled.adapted_projections());
 
-    let explicit = LoraConfig {
-        target_modules: vec!["q_proj".into(), "v_proj".into()],
-        ..Default::default()
-    };
+    let explicit = LoraConfig::builder()
+        .target_modules(vec!["q_proj".into(), "v_proj".into()])
+        .build();
     let model = AdaptedModel::attach(build(), explicit).expect("attach");
     assert!(
         model

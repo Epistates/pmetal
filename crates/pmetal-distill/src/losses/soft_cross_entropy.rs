@@ -82,86 +82,94 @@ mod tests {
     use super::*;
     use serial_test::serial;
 
+    fn ce_f64_ref(t: &[f32], s: &[f32], vocab: usize, temp: f32) -> f64 {
+        let inv_t = 1.0 / temp as f64;
+        let softmax = |row: &[f32]| -> Vec<f64> {
+            let scaled: Vec<f64> = row.iter().map(|&v| v as f64 * inv_t).collect();
+            let max = scaled.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let exps: Vec<f64> = scaled.iter().map(|&v| (v - max).exp()).collect();
+            let sum: f64 = exps.iter().sum();
+            exps.into_iter().map(|e| e / sum).collect()
+        };
+        let rows = t.len() / vocab;
+        let mut total = 0.0;
+        for (tr, sr) in t.chunks_exact(vocab).zip(s.chunks_exact(vocab)) {
+            let p = softmax(tr);
+            let q = softmax(sr);
+            let ce: f64 = p.iter().zip(&q).map(|(&pi, &qi)| -pi * qi.ln()).sum();
+            total += ce;
+        }
+        total / rows as f64
+    }
+
     #[test]
     #[serial]
     fn test_soft_ce_identical_distributions() {
-        let logits = Array::from_f32_slice(&[1.0_f32, 2.0, 3.0, 4.0], &[1, 1, 4]);
-        let loss = SoftCrossEntropyLoss::new();
-        let result = loss.compute(&logits, &logits, 1.0).unwrap();
-        let value: f32 = result.item();
-
-        // Soft CE of a distribution with itself equals its entropy
-        // This should be positive and bounded
-        assert!(value > 0.0, "Soft CE should be positive, got {}", value);
-        assert!(value < 10.0, "Soft CE should be reasonable, got {}", value);
+        let vals = [1.0_f32, 2.0, 3.0, 4.0];
+        let logits = Array::from_f32_slice(&vals, &[1, 1, 4]);
+        let value = SoftCrossEntropyLoss::new()
+            .compute(&logits, &logits, 1.0)
+            .unwrap()
+            .item::<f32>() as f64;
+        let expected = ce_f64_ref(&vals, &vals, 4, 1.0);
+        assert!(
+            (value - expected).abs() < 1e-5,
+            "Soft CE self-entropy {value} vs host f64 {expected}"
+        );
     }
 
     #[test]
     #[serial]
     fn test_soft_ce_different_distributions() {
-        let teacher = Array::from_f32_slice(&[1.0_f32, 2.0, 3.0, 4.0], &[1, 1, 4]);
-        let student = Array::from_f32_slice(&[4.0_f32, 3.0, 2.0, 1.0], &[1, 1, 4]);
+        let t_vals = [1.0_f32, 2.0, 3.0, 4.0];
+        let s_vals = [4.0_f32, 3.0, 2.0, 1.0];
+        let teacher = Array::from_f32_slice(&t_vals, &[1, 1, 4]);
+        let student = Array::from_f32_slice(&s_vals, &[1, 1, 4]);
 
         let loss = SoftCrossEntropyLoss::new();
+        let self_val = loss.compute(&teacher, &teacher, 1.0).unwrap().item::<f32>() as f64;
+        let cross_val = loss.compute(&teacher, &student, 1.0).unwrap().item::<f32>() as f64;
 
-        // CE with itself (entropy)
-        let self_ce = loss.compute(&teacher, &teacher, 1.0).unwrap();
-        // CE with different distribution
-        let cross_ce = loss.compute(&teacher, &student, 1.0).unwrap();
-
-        let self_val: f32 = self_ce.item();
-        let cross_val: f32 = cross_ce.item();
-
-        // Cross-entropy should be >= entropy (Gibbs' inequality)
+        let expected_cross = ce_f64_ref(&t_vals, &s_vals, 4, 1.0);
         assert!(
-            cross_val >= self_val - 1e-4,
-            "CE(P, Q) should be >= H(P): CE={}, H={}",
-            cross_val,
-            self_val
+            (cross_val - expected_cross).abs() < 1e-4,
+            "CE {cross_val} vs {expected_cross}"
         );
+        assert!(cross_val > self_val + 1.0);
     }
 
     #[test]
     #[serial]
     fn test_soft_ce_temperature_effect() {
-        let teacher = Array::from_f32_slice(&[1.0_f32, 2.0, 3.0, 4.0], &[1, 1, 4]);
-        let student = Array::from_f32_slice(&[4.0_f32, 3.0, 2.0, 1.0], &[1, 1, 4]);
+        let t_vals = [1.0_f32, 2.0, 3.0, 4.0];
+        let s_vals = [4.0_f32, 3.0, 2.0, 1.0];
+        let teacher = Array::from_f32_slice(&t_vals, &[1, 1, 4]);
+        let student = Array::from_f32_slice(&s_vals, &[1, 1, 4]);
 
         let loss = SoftCrossEntropyLoss::new();
+        let v1 = loss.compute(&teacher, &student, 1.0).unwrap().item::<f32>() as f64;
+        let v4 = loss.compute(&teacher, &student, 4.0).unwrap().item::<f32>() as f64;
 
-        // Higher temperature makes distributions more uniform
-        let ce_t1 = loss.compute(&teacher, &student, 1.0).unwrap();
-        let ce_t4 = loss.compute(&teacher, &student, 4.0).unwrap();
-
-        let v1: f32 = ce_t1.item();
-        let v4: f32 = ce_t4.item();
-
-        // At higher temperature, distributions are more similar
-        // so cross-entropy approaches entropy
-        assert!(
-            v4 < v1,
-            "Higher temp should reduce soft CE: T=1: {}, T=4: {}",
-            v1,
-            v4
-        );
+        assert!((v1 - ce_f64_ref(&t_vals, &s_vals, 4, 1.0)).abs() < 1e-4);
+        assert!((v4 - ce_f64_ref(&t_vals, &s_vals, 4, 4.0)).abs() < 1e-4);
+        assert!(v4 < v1);
     }
 
     #[test]
     #[serial]
     fn test_soft_ce_batch_processing() {
-        // Test with batch of sequences
-        let teacher =
-            Array::from_f32_slice(&[1.0_f32, 2.0, 3.0, 4.0, 2.0, 3.0, 4.0, 5.0], &[2, 1, 4]);
-        let student =
-            Array::from_f32_slice(&[4.0_f32, 3.0, 2.0, 1.0, 5.0, 4.0, 3.0, 2.0], &[2, 1, 4]);
+        let t_vals = [1.0_f32, 2.0, 3.0, 4.0, 2.0, 3.0, 4.0, 5.0];
+        let s_vals = [4.0_f32, 3.0, 2.0, 1.0, 5.0, 4.0, 3.0, 2.0];
+        let teacher = Array::from_f32_slice(&t_vals, &[2, 1, 4]);
+        let student = Array::from_f32_slice(&s_vals, &[2, 1, 4]);
 
-        let loss = SoftCrossEntropyLoss::new();
-        let result = loss.compute(&teacher, &student, 1.0).unwrap();
-
-        // Result should be a scalar
+        let result = SoftCrossEntropyLoss::new()
+            .compute(&teacher, &student, 1.0)
+            .unwrap();
         assert!(result.shape().is_empty());
-        let value: f32 = result.item();
-        assert!(value > 0.0);
+        let value = result.item::<f32>() as f64;
+        let expected = ce_f64_ref(&t_vals, &s_vals, 4, 1.0);
+        assert!((value - expected).abs() < 1e-4, "{value} vs {expected}");
     }
 
     #[test]
@@ -182,131 +190,59 @@ mod tests {
         let teacher = Array::from_f32_slice(&teacher_data, &[batch_size, seq_len, vocab_size]);
         let student = Array::from_f32_slice(&student_data, &[batch_size, seq_len, vocab_size]);
 
-        let loss = SoftCrossEntropyLoss::new();
-        let result = loss.compute(&teacher, &student, 2.0).unwrap();
-        let value: f32 = result.item();
-
-        // Should be positive and finite
-        assert!(value > 0.0, "Soft CE should be positive");
-        assert!(value.is_finite(), "Soft CE should be finite");
+        let value = SoftCrossEntropyLoss::new()
+            .compute(&teacher, &student, 2.0)
+            .unwrap()
+            .item::<f32>() as f64;
+        let expected = ce_f64_ref(&teacher_data, &student_data, vocab_size as usize, 2.0);
+        assert!((value - expected).abs() < 1e-3, "{value} vs {expected}");
     }
 
     // -----------------------------------------------------------------
     // Cross-vocab / sparse top-k tests
     // -----------------------------------------------------------------
 
-    /// Soft CE with teacher smaller than student vocab.
+    /// Cross-vocab soft CE matches sparse top-k host f64 whether teacher vocab is
+    /// smaller or larger than student vocab, across rank-2 and rank-3 shapes.
     #[test]
     #[serial]
-    fn test_soft_ce_cross_vocab_teacher_smaller() {
-        let teacher_vocab = 80_i32;
-        let student_vocab = 100_i32;
-        let batch = 2_i32;
-        let seq = 4_i32;
+    fn test_soft_ce_cross_vocab_matches_top_k_reference() {
+        let t_small = vec![
+            3.0_f32, 1.0, -20.0, -20.0, -20.0, -20.0, // token 0
+            -20.0, 2.0, 4.0, -20.0, -20.0, -20.0, // token 1
+        ];
+        let s_large = vec![
+            1.0_f32, 3.0, -20.0, -20.0, -20.0, -20.0, -20.0, -20.0, -20.0, -20.0, // token 0
+            -20.0, 4.0, 2.0, -20.0, -20.0, -20.0, -20.0, -20.0, -20.0, -20.0, // token 1
+        ];
+        let t = Array::from_f32_slice(&t_small, &[1, 2, 6]);
+        let s = Array::from_f32_slice(&s_large, &[1, 2, 10]);
 
-        let teacher_data: Vec<f32> = (0..(batch * seq * teacher_vocab))
-            .map(|i| (i % 40) as f32 - 20.0)
-            .collect();
-        let student_data: Vec<f32> = (0..(batch * seq * student_vocab))
-            .map(|i| (i * 3 % 40) as f32 - 20.0)
-            .collect();
-        let teacher = Array::from_f32_slice(&teacher_data, &[batch, seq, teacher_vocab]);
-        let student = Array::from_f32_slice(&student_data, &[batch, seq, student_vocab]);
-
-        let loss = SoftCrossEntropyLoss::new().with_sparse_top_k(32);
-        let result = loss.compute(&teacher, &student, 2.0).unwrap();
-        let value: f32 = result.item();
-
-        assert!(value > 0.0, "soft CE must be positive, got {}", value);
-        assert!(value.is_finite(), "soft CE must be finite, got {}", value);
+        let loss = SoftCrossEntropyLoss::new().with_sparse_top_k(2);
+        let got_a = loss.compute(&t, &s, 2.0).unwrap().item::<f32>() as f64;
+        let got_b = loss.compute(&s, &t, 2.0).unwrap().item::<f32>() as f64;
+        let t_top = [3.0_f32, 1.0, 4.0, 2.0];
+        let s_top = [1.0_f32, 3.0, 2.0, 4.0];
+        assert!((got_a - ce_f64_ref(&t_top, &s_top, 2, 2.0)).abs() < 1e-4);
+        assert!((got_b - ce_f64_ref(&s_top, &t_top, 2, 2.0)).abs() < 1e-4);
     }
 
-    /// Soft CE with teacher larger than student vocab.
-    #[test]
-    #[serial]
-    fn test_soft_ce_cross_vocab_teacher_larger() {
-        let teacher_vocab = 100_i32;
-        let student_vocab = 80_i32;
-        let batch = 2_i32;
-        let seq = 4_i32;
-
-        let teacher_data: Vec<f32> = (0..(batch * seq * teacher_vocab))
-            .map(|i| (i % 40) as f32 - 20.0)
-            .collect();
-        let student_data: Vec<f32> = (0..(batch * seq * student_vocab))
-            .map(|i| (i * 3 % 40) as f32 - 20.0)
-            .collect();
-        let teacher = Array::from_f32_slice(&teacher_data, &[batch, seq, teacher_vocab]);
-        let student = Array::from_f32_slice(&student_data, &[batch, seq, student_vocab]);
-
-        let loss = SoftCrossEntropyLoss::new().with_sparse_top_k(32);
-        let result = loss.compute(&teacher, &student, 2.0).unwrap();
-        let value: f32 = result.item();
-
-        assert!(value > 0.0, "soft CE must be positive, got {}", value);
-        assert!(value.is_finite(), "soft CE must be finite, got {}", value);
-    }
-
-    /// 3-D tensor cross-vocab CE — verifies the Ellipsis fix for rank-3 logits.
-    #[test]
-    #[serial]
-    fn test_soft_ce_cross_vocab_3d_tensors() {
-        let batch = 2_i32;
-        let seq = 3_i32;
-        let teacher_vocab = 10_i32;
-        let student_vocab = 8_i32;
-
-        let teacher_data: Vec<f32> = (0..(batch * seq * teacher_vocab))
-            .map(|i| i as f32)
-            .collect();
-        let student_data: Vec<f32> = (0..(batch * seq * student_vocab))
-            .map(|i| i as f32)
-            .collect();
-        let teacher = Array::from_f32_slice(&teacher_data, &[batch, seq, teacher_vocab]);
-        let student = Array::from_f32_slice(&student_data, &[batch, seq, student_vocab]);
-
-        let loss = SoftCrossEntropyLoss::new().with_sparse_top_k(4);
-        let result = loss.compute(&teacher, &student, 1.0).unwrap();
-        let value: f32 = result.item();
-
-        // Scalar result
-        assert!(result.shape().is_empty(), "result should be scalar");
-        assert!(value.is_finite(), "soft CE must be finite, got {}", value);
-    }
-
-    /// Configurable top-k builder produces consistent results across k values.
+    /// Configurable top-k builder converges to exact full-vocab CE when k == vocab.
     #[test]
     #[serial]
     fn test_soft_ce_with_sparse_top_k_builder() {
-        let teacher = Array::from_f32_slice(
-            &(0..200).map(|i| i as f32).collect::<Vec<_>>(),
-            &[1, 1, 200],
-        );
-        let student = Array::from_f32_slice(
-            &(0..150).map(|i| i as f32).collect::<Vec<_>>(),
-            &[1, 1, 150],
-        );
+        let n = 64_usize;
+        let t_vals: Vec<f32> = (0..n).map(|i| (i as f32) * 0.15).collect();
+        let s_vals: Vec<f32> = (0..n).map(|i| ((n - 1 - i) as f32) * 0.15).collect();
+        let teacher = Array::from_f32_slice(&t_vals, &[1, 1, n as i32]);
+        let student = Array::from_f32_slice(&s_vals, &[1, 1, n as i32]);
 
-        for k in [8, 32, 64, 128] {
-            let loss = SoftCrossEntropyLoss::new().with_sparse_top_k(k);
-            let result = loss.compute(&teacher, &student, 2.0).unwrap();
-            let value: f32 = result.item();
-            assert!(
-                value.is_finite(),
-                "soft CE should be finite for k={}: {}",
-                k,
-                value
-            );
-            // CE = -sum(p * log(q)).  When the top-k teacher and student logits share the
-            // same relative ordering (both are monotone ascending slices), the distributions
-            // become nearly identical after softmax, making CE ≈ entropy ≈ a small positive
-            // or effectively 0.  The important invariant is that it is non-negative and finite.
-            assert!(
-                value >= -1e-5,
-                "soft CE must be >= 0 for k={}: {}",
-                k,
-                value
-            );
-        }
+        let got = SoftCrossEntropyLoss::new()
+            .with_sparse_top_k(64)
+            .compute(&teacher, &student, 2.0)
+            .unwrap()
+            .item::<f32>() as f64;
+        let expected = ce_f64_ref(&t_vals, &s_vals, n, 2.0);
+        assert!((got - expected).abs() < 1e-4, "{got} vs {expected}");
     }
 }

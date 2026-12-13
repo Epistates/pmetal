@@ -7,9 +7,7 @@
 //! contract test: the new variants are wire-complete from YAML config →
 //! `compute_loss` output.
 
-use pmetal_distill::{
-    DistillConfig, DistillMethod, Distiller, LossConfig, LossType, TrainingConfig,
-};
+use pmetal_distill::{DistillConfig, Distiller, LossConfig, LossType};
 use pmetal_runtime::compat::Array;
 
 fn make_logits() -> (Array, Array) {
@@ -19,19 +17,8 @@ fn make_logits() -> (Array, Array) {
 }
 
 fn distiller_for(loss_type: LossType) -> Distiller {
-    let loss = LossConfig {
-        loss_type,
-        ..LossConfig::default()
-    };
-    let config = DistillConfig {
-        teacher: "t".to_string(),
-        student: "s".to_string(),
-        method: DistillMethod::Online,
-        loss,
-        offline: None,
-        output_path: None,
-        training: TrainingConfig::default(),
-    };
+    let loss = LossConfig::builder().loss_type(loss_type).build();
+    let config = DistillConfig::new("t", "s").with_loss(loss);
     Distiller::new(config).unwrap()
 }
 
@@ -88,8 +75,8 @@ fn dispatch_every_sota_variant() {
             .unwrap_or_else(|e| panic!("variant {} failed: {}", label, e));
         let v: f32 = out.total.item();
         assert!(
-            v.is_finite() && v >= -1e-3,
-            "loss for {} must be finite & non-negative; got {}",
+            v.is_finite() && v > 1e-2,
+            "loss for {} on distinct logits must be strictly positive & finite; got {}",
             label,
             v
         );
@@ -101,11 +88,42 @@ fn dispatch_every_sota_variant() {
                 .unwrap();
             let zv: f32 = zero_out.total.item();
             assert!(
-                zv.abs() < 1e-3,
+                zv.abs() < 1e-4,
                 "{} loss should be ~0 for identical inputs; got {}",
                 label,
                 zv
             );
+        } else {
+            // Soft-CE on identical distributions must equal non-zero self-entropy H(P).
+            let self_out = distiller
+                .compute_loss(&teacher, &teacher, None, None, 0, 1)
+                .unwrap();
+            let sv: f32 = self_out.total.item();
+            assert!(
+                sv > 0.5 && sv <= v + 1e-4,
+                "soft_ce H(P)={sv} should be positive and <= cross_ce={v}"
+            );
         }
     }
+
+    // Stateful TAID is rejected by the stateless Distiller path and runs via TaidDistiller.
+    let taid_distiller = distiller_for(LossType::Taid {
+        t_start: 0.4,
+        t_end: 0.9,
+        alpha: 0.5,
+        beta: 0.99,
+    });
+    assert!(
+        taid_distiller
+            .compute_loss(&teacher, &student, None, None, 0, 1)
+            .is_err(),
+        "Distiller::compute_loss must refuse stateful LossType::Taid"
+    );
+
+    let mut taid =
+        pmetal_distill::TaidDistiller::new(pmetal_distill::TaidConfig::default()).unwrap();
+    let taid_out = taid.compute_loss(&teacher, &student, None, None).unwrap();
+    let tv: f32 = taid_out.total.item();
+    assert!(tv.is_finite() && tv > 1e-2, "TaidDistiller produced {tv}");
+    taid.observe(taid_out.distillation.item::<f32>() as f64, 1, 10);
 }

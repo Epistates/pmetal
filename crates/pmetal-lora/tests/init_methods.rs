@@ -31,12 +31,11 @@ fn build() -> DynamicModel {
 }
 
 fn config(init: LoraInit) -> LoraConfig {
-    LoraConfig {
-        r: 8,
-        alpha: 16.0,
-        init_lora_weights: init,
-        ..Default::default()
-    }
+    LoraConfig::builder()
+        .r(8)
+        .alpha(16.0)
+        .init_lora_weights(init)
+        .build()
 }
 
 fn drain() {
@@ -108,6 +107,30 @@ fn pissa_and_olora_train() {
             "{init}: loss did not fall: {losses:?}"
         );
     }
+}
+
+#[test]
+fn loftq_quantized_model_trains_and_lowers_loss() {
+    let ids = ids();
+    let qlora = QLoraConfig {
+        scheme: QLoraScheme::Nf4,
+        group_size: 64,
+        double_quant: false,
+    };
+    let (mut model, packed) =
+        AdaptedModel::attach_quantized(build(), config(LoraInit::Loftq), &qlora)
+            .expect("attach_quantized loftq");
+    assert!(packed.packed > 0, "expected packed projections");
+    let mut optimizer = AdamW::new(1e-3, 0.0);
+    let losses: Vec<f32> = (0..10)
+        .map(|_| common::train_step(&mut model, &mut optimizer, &ids))
+        .collect();
+    drain();
+    assert!(losses.iter().all(|l| l.is_finite()), "{losses:?}");
+    assert!(
+        losses[9] < losses[0] - 0.05,
+        "LoftQ loss did not fall: {losses:?}"
+    );
 }
 
 /// A LoftQ start leaves the quantized model closer to the unquantized one than

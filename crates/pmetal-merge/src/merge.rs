@@ -54,9 +54,10 @@ where
 /// with expert `i` in checkpoint B — even if the training runs specialised
 /// those slots to semantically different experts. If the two checkpoints did
 /// not share a common base model or share the same expert routing order, the
-/// merged expert bank can be incoherent. Adapter / LoRA merging is unaffected
-/// because PMetal's LoRA path targets the shared expert only (see
-/// `pmetal-lora`).
+/// merged expert bank can be incoherent. Adapter / LoRA merging (`lora_merge`)
+/// operates on adapter deltas separately from full-model merging (note:
+/// `pmetal-lora` adapts routed experts on `Qwen3MoE`, `Qwen3Next`, `DeepSeek`,
+/// and `NemotronH`, while leaving MoE routers untouched).
 ///
 /// Mitigations:
 /// * Use `base_model` (TIES / DARE) — task vectors relative to a shared base
@@ -247,7 +248,7 @@ fn output_dir(config: &MergeConfig) -> PathBuf {
 fn open_writer(
     config: &MergeConfig,
     output_path: &Path,
-    dtype: safetensors::Dtype,
+    dtype: pmetal_runtime::compat::Dtype,
 ) -> Result<Option<TensorWriter>> {
     if config.dry_run {
         return Ok(None);
@@ -285,7 +286,7 @@ fn emit_tensor(
 fn finish_output(
     sidecar_dir: Option<&Path>,
     output_path: &Path,
-    target_dtype: safetensors::Dtype,
+    target_dtype: pmetal_runtime::compat::Dtype,
     edits: &ConfigEdits,
 ) -> Result<()> {
     match sidecar_dir {
@@ -348,7 +349,7 @@ fn sidecar_source(config: &MergeConfig) -> Result<Option<PathBuf>> {
 /// and per-layer lists. A missing or unparseable config is left alone.
 fn patch_output_config(
     output_path: &Path,
-    dtype: safetensors::Dtype,
+    dtype: pmetal_runtime::compat::Dtype,
     edits: &ConfigEdits,
 ) -> Result<()> {
     crate::loader::patch_config_dtype(output_path, dtype)?;
@@ -434,6 +435,7 @@ pub fn create_merge_method(method: &MergeMethodConfig) -> Box<dyn MergeMethod> {
         MergeMethodConfig::Della => Box::new(DellaMerge::new()),
         MergeMethodConfig::DellaLinear => Box::new(DellaMerge::linear()),
         MergeMethodConfig::Breadcrumbs => Box::new(BreadcrumbsMerge::new()),
+        MergeMethodConfig::BreadcrumbsTies => Box::new(BreadcrumbsMerge::new().with_ties()),
         MergeMethodConfig::ModelStock => Box::new(ModelStockMerge::new()),
         MergeMethodConfig::Consensus => Box::new(ConsensusMerge::new()),
         MergeMethodConfig::Nearswap => Box::new(NearswapMerge::new()),

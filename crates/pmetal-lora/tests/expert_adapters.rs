@@ -34,11 +34,7 @@ fn build(name: &str) -> DynamicModel {
 }
 
 fn lora(r: usize) -> LoraConfig {
-    LoraConfig {
-        r,
-        alpha: 16.0,
-        ..Default::default()
-    }
+    LoraConfig::builder().r(r).alpha(16.0).build()
 }
 
 fn drain() {
@@ -195,10 +191,8 @@ fn the_experts_train() {
 /// Naming only attention leaves the experts alone.
 #[test]
 fn explicit_attention_targets_leave_the_experts_out() {
-    let config = LoraConfig {
-        target_modules: vec!["q_proj".into(), "v_proj".into()],
-        ..lora(8)
-    };
+    let mut config = lora(8);
+    config.target_modules = vec!["q_proj".into(), "v_proj".into()];
     let model = AdaptedModel::attach(build("qwen3_moe"), config).unwrap();
     assert!(
         model

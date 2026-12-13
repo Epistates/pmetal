@@ -35,10 +35,9 @@
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let a = Array::from_f32_slice(&[1.0, 0.0], &[2]);
 //! let b = Array::from_f32_slice(&[0.0, 1.0], &[2]);
-//! let global = MergeParameters {
-//!     t: Some(ParameterSetting::Scalar(0.5)),
-//!     ..Default::default()
-//! };
+//! let global = MergeParameters::builder()
+//!     .t(ParameterSetting::Scalar(0.5))
+//!     .build();
 //!
 //! let per_model = [MergeParameters::default(), MergeParameters::default()];
 //! let mut merged = SlerpMerge::new().merge(&[a, b], None, &per_model, &global)?;
@@ -76,6 +75,7 @@ pub use error::*;
 pub use loader::*;
 pub use lora_merge::{AccurateMergeConfig, LoraMergeStats, streaming_lora_merge};
 pub use merge::*;
+pub use pmetal_runtime::compat::Dtype;
 pub use sanity::{MergedTensorReport, SanityLevel, check_tensor};
 pub use sparsify::*;
 

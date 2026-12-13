@@ -49,11 +49,7 @@ fn model_in(name: &str, dtype: Dtype) -> (AdaptedModel, i32) {
     for (_, param) in base.flatten_params_mut() {
         *param = param.as_dtype(dtype.as_i32());
     }
-    let config = LoraConfig {
-        r: 8,
-        alpha: 16.0,
-        ..Default::default()
-    };
+    let config = LoraConfig::builder().r(8).alpha(16.0).build();
     (
         AdaptedModel::attach(base, config).expect("attach"),
         config_int(&case, "vocab_size").unwrap(),

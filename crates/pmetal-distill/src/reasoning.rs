@@ -272,37 +272,72 @@ mod tests {
     use super::*;
     use serial_test::serial;
 
+    fn rationale_f64_ref(
+        t: &[f32],
+        s: &[f32],
+        vocab: usize,
+        temp: f32,
+        reasoning_weight: f32,
+        ext_weights: Option<&[f32]>,
+    ) -> f64 {
+        let inv_t = 1.0 / temp as f64;
+        let max_h = (vocab.max(2) as f64).ln();
+        let softmax = |row: &[f32]| -> Vec<f64> {
+            let s: Vec<f64> = row.iter().map(|&v| v as f64 * inv_t).collect();
+            let max = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let e: Vec<f64> = s.iter().map(|&v| (v - max).exp()).collect();
+            let sum: f64 = e.iter().sum();
+            e.into_iter().map(|v| v / sum).collect()
+        };
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for (idx, (tr, sr)) in t.chunks_exact(vocab).zip(s.chunks_exact(vocab)).enumerate() {
+            let p = softmax(tr);
+            let q = softmax(sr);
+            let h: f64 = p
+                .iter()
+                .map(|&pi| if pi > 0.0 { -pi * pi.ln() } else { 0.0 })
+                .sum();
+            let kl: f64 = p
+                .iter()
+                .zip(&q)
+                .map(|(&pi, &qi)| if pi > 0.0 { pi * (pi / qi).ln() } else { 0.0 })
+                .sum();
+            let mut w = 1.0 + reasoning_weight as f64 * (h / max_h);
+            if let Some(ext) = ext_weights {
+                w *= ext[idx] as f64;
+            }
+            num += w * kl;
+            den += w;
+        }
+        num / den.max(1e-6)
+    }
+
     #[test]
     #[serial]
     fn test_outcome_supervised_loss() {
-        // Use asymmetric logits so the two samples have different KL divergences
-        let teacher = Array::from_f32_slice(&[1.0_f32, 2.0, 3.0, 1.0], &[2, 1, 2]);
-        let student = Array::from_f32_slice(&[2.0_f32, 1.0, 1.0, 3.0], &[2, 1, 2]);
+        let t_vals = [1.0_f32, 2.0, 3.0, 1.0];
+        let s_vals = [2.0_f32, 1.0, 1.0, 3.0];
+        let teacher = Array::from_f32_slice(&t_vals, &[2, 1, 2]);
+        let student = Array::from_f32_slice(&s_vals, &[2, 1, 2]);
 
         let loss = OutcomeSupervisedRationaleLoss::new(1.0);
 
-        // Case 1: First sample is correct, second is incorrect
         let correctness = Array::from_f32_slice(&[1.0_f32, 0.0], &[2]);
-        let result = loss
+        let val1 = loss
             .compute_with_outcome(&teacher, &student, 1.0, &correctness)
-            .unwrap();
-        result.eval();
-        let val1: f32 = result.item();
+            .unwrap()
+            .item::<f32>() as f64;
+        let exp1 = rationale_f64_ref(&t_vals, &s_vals, 2, 1.0, 1.0, Some(&[1.0, 0.0]));
+        assert!((val1 - exp1).abs() < 1e-4, "{val1} vs {exp1}");
 
-        // Case 2: Both correct
         let correctness_all = Array::from_f32_slice(&[1.0_f32, 1.0], &[2]);
-        let result_all = loss
+        let val_all = loss
             .compute_with_outcome(&teacher, &student, 1.0, &correctness_all)
-            .unwrap();
-        result_all.eval();
-        let val_all: f32 = result_all.item();
-
-        assert!(val1 > 0.0);
-        assert!(val_all > 0.0);
-        assert!(
-            (val1 - val_all).abs() > 1e-5,
-            "Weighting should change the loss value"
-        );
+            .unwrap()
+            .item::<f32>() as f64;
+        let exp_all = rationale_f64_ref(&t_vals, &s_vals, 2, 1.0, 1.0, Some(&[1.0, 1.0]));
+        assert!((val_all - exp_all).abs() < 1e-4, "{val_all} vs {exp_all}");
     }
 
     #[test]
@@ -314,7 +349,6 @@ mod tests {
         result.eval();
         let value: f32 = result.item();
 
-        // KL of identical distributions should be ~0
         assert!(
             value.abs() < 1e-4,
             "Loss of identical distributions should be ~0, got {}",
@@ -325,63 +359,79 @@ mod tests {
     #[test]
     #[serial]
     fn test_different_distributions() {
-        let teacher = Array::from_f32_slice(&[1.0_f32, 2.0, 3.0, 4.0], &[1, 1, 4]);
-        let student = Array::from_f32_slice(&[4.0_f32, 3.0, 2.0, 1.0], &[1, 1, 4]);
+        let t = [1.0_f32, 2.0, 3.0, 4.0];
+        let s = [4.0_f32, 3.0, 2.0, 1.0];
+        let teacher = Array::from_f32_slice(&t, &[1, 1, 4]);
+        let student = Array::from_f32_slice(&s, &[1, 1, 4]);
 
-        let loss = RationaleLoss::new(1.0);
-        let result = loss.compute(&teacher, &student, 1.0).unwrap();
-        result.eval();
-        let value: f32 = result.item();
-
-        // Loss should be positive
-        assert!(value > 0.0, "Loss should be positive, got {}", value);
+        let value = RationaleLoss::new(1.5)
+            .compute(&teacher, &student, 1.0)
+            .unwrap()
+            .item::<f32>() as f64;
+        let expected = rationale_f64_ref(&t, &s, 4, 1.0, 1.5, None);
+        assert!((value - expected).abs() < 1e-4, "{value} vs {expected}");
     }
 
     #[test]
     #[serial]
     fn test_per_token_kl_shape() {
-        let teacher = Array::from_f32_slice(
-            &[
-                1.0_f32, 2.0, 3.0, 4.0, 2.0, 3.0, 4.0, 5.0, 3.0, 4.0, 5.0, 6.0,
-            ],
-            &[2, 3, 2], // batch=2, seq=3, vocab=2
-        );
-        let student = Array::from_f32_slice(
-            &[
-                4.0_f32, 3.0, 5.0, 4.0, 6.0, 5.0, 3.0, 2.0, 4.0, 3.0, 5.0, 4.0,
-            ],
-            &[2, 3, 2],
-        );
+        let t_vals = [
+            1.0_f32, 2.0, 3.0, 4.0, 2.0, 3.0, 4.0, 5.0, 3.0, 4.0, 5.0, 6.0,
+        ];
+        let s_vals = [
+            4.0_f32, 3.0, 5.0, 4.0, 6.0, 5.0, 3.0, 2.0, 4.0, 3.0, 5.0, 4.0,
+        ];
+        let teacher = Array::from_f32_slice(&t_vals, &[2, 3, 2]);
+        let student = Array::from_f32_slice(&s_vals, &[2, 3, 2]);
 
-        let loss = RationaleLoss::new(1.0);
-        let kl = loss.per_token_kl(&teacher, &student, 1.0).unwrap();
+        let kl = RationaleLoss::new(1.0)
+            .per_token_kl(&teacher, &student, 1.0)
+            .unwrap();
         kl.eval();
-
-        // Should be [batch, seq] = [2, 3]
         assert_eq!(kl.shape(), &[2, 3]);
+        let got = kl.clone().to_f32_vec(6).unwrap();
+        for (i, (tr, sr)) in t_vals
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(s_vals.as_chunks::<2>().0.iter())
+            .enumerate()
+        {
+            let expected = rationale_f64_ref(tr, sr, 2, 1.0, 0.0, None);
+            assert!(
+                (got[i] as f64 - expected).abs() < 1e-4,
+                "token {i}: {} vs {expected}",
+                got[i]
+            );
+        }
     }
 
     #[test]
     #[serial]
     fn test_entropy_shape() {
-        let teacher = Array::from_f32_slice(
-            &[
-                1.0_f32, 2.0, 3.0, 4.0, 2.0, 3.0, 4.0, 5.0, 3.0, 4.0, 5.0, 6.0,
-            ],
-            &[2, 3, 2], // batch=2, seq=3, vocab=2
-        );
+        let t_vals = [
+            1.0_f32, 2.0, 3.0, 4.0, 2.0, 3.0, 4.0, 5.0, 3.0, 4.0, 5.0, 6.0,
+        ];
+        let teacher = Array::from_f32_slice(&t_vals, &[2, 3, 2]);
 
-        let loss = RationaleLoss::new(1.0);
-        let entropy = loss.compute_entropy(&teacher, 1.0).unwrap();
+        let entropy = RationaleLoss::new(1.0)
+            .compute_entropy(&teacher, 1.0)
+            .unwrap();
         entropy.eval();
-
-        // Should be [batch, seq] = [2, 3]
         assert_eq!(entropy.shape(), &[2, 3]);
-
-        // Entropy should be non-negative
-        let vals: Vec<f32> = entropy.clone().to_f32_vec(6).unwrap();
-        for &v in &vals {
-            assert!(v >= 0.0, "Entropy should be non-negative");
+        let vals = entropy.clone().to_f32_vec(6).unwrap();
+        for (i, tr) in t_vals.as_chunks::<2>().0.iter().enumerate() {
+            let max = tr[0].max(tr[1]) as f64;
+            let e0 = (tr[0] as f64 - max).exp();
+            let e1 = (tr[1] as f64 - max).exp();
+            let p0 = e0 / (e0 + e1);
+            let p1 = e1 / (e0 + e1);
+            let h = -(p0 * p0.ln() + p1 * p1.ln());
+            assert!(
+                (vals[i] as f64 - h).abs() < 1e-4,
+                "entropy[{i}]: {} vs {h}",
+                vals[i]
+            );
         }
     }
 
@@ -402,13 +452,19 @@ mod tests {
         let teacher = Array::from_f32_slice(&teacher_data, &[batch_size, seq_len, vocab_size]);
         let student = Array::from_f32_slice(&student_data, &[batch_size, seq_len, vocab_size]);
 
-        let loss = RationaleLoss::new(1.5);
-        let result = loss.compute(&teacher, &student, 2.0).unwrap();
-        result.eval();
-        let value: f32 = result.item();
-
-        assert!(value > 0.0, "Loss should be positive");
-        assert!(value.is_finite(), "Loss should be finite");
+        let value = RationaleLoss::new(1.5)
+            .compute(&teacher, &student, 2.0)
+            .unwrap()
+            .item::<f32>() as f64;
+        let expected = rationale_f64_ref(
+            &teacher_data,
+            &student_data,
+            vocab_size as usize,
+            2.0,
+            1.5,
+            None,
+        );
+        assert!((value - expected).abs() < 1e-3, "{value} vs {expected}");
     }
 
     #[test]

@@ -29,11 +29,10 @@ fn assert_close(got: &[f32], want: &[f32], tol: f32) {
 }
 
 fn weight_density(weight: f32, density: f32) -> MergeParameters {
-    MergeParameters {
-        weight: Some(weight.into()),
-        density: Some(density.into()),
-        ..Default::default()
-    }
+    MergeParameters::builder()
+        .weight(weight.into())
+        .density(density.into())
+        .build()
 }
 
 /// Model Stock (Jang et al. 2024): w_H = t w_avg + (1 - t) w_0 with
@@ -79,11 +78,10 @@ fn della_keeps_large_magnitudes_more_often_than_small_ones() {
     let task: Vec<f32> = (1..=n).map(|i| i as f32).collect();
     let base = Array::from_f32_slice(&vec![0.0; n], &[1, n as i32]);
     let model = Array::from_f32_slice(&task, &[1, n as i32]);
-    let global = MergeParameters {
-        epsilon: Some(0.4),
-        normalize: Some(false),
-        ..Default::default()
-    };
+    let global = MergeParameters::builder()
+        .epsilon(0.4)
+        .normalize(false)
+        .build();
     let out = DellaMerge::linear()
         .merge(&[model], Some(&base), &[weight_density(1.0, 0.5)], &global)
         .unwrap();
@@ -105,11 +103,10 @@ fn della_keeps_large_magnitudes_more_often_than_small_ones() {
 fn breadcrumbs_uses_density_and_gamma_and_does_not_rescale() {
     let task = [1.0, -2.0, 3.0, -4.0, 5.0, -6.0, 7.0, -8.0, 9.0, -10.0];
     let base = arr(&[0.0; 10]);
-    let global = MergeParameters {
-        gamma: Some(0.1),
-        normalize: Some(false),
-        ..Default::default()
-    };
+    let global = MergeParameters::builder()
+        .gamma(0.1)
+        .normalize(false)
+        .build();
     let out = BreadcrumbsMerge::new()
         .merge(
             &[arr(&task)],
@@ -131,19 +128,10 @@ fn task_arithmetic_sums_the_weighted_task_vectors() {
     let base = arr(&[1.0, 1.0]);
     let models = [arr(&[2.0, 3.0]), arr(&[4.0, 0.0])];
     let params = [
-        MergeParameters {
-            weight: Some(0.5_f32.into()),
-            ..Default::default()
-        },
-        MergeParameters {
-            weight: Some(2.0_f32.into()),
-            ..Default::default()
-        },
+        MergeParameters::builder().weight(0.5_f32.into()).build(),
+        MergeParameters::builder().weight(2.0_f32.into()).build(),
     ];
-    let global = MergeParameters {
-        lambda: Some(0.5_f32.into()),
-        ..Default::default()
-    };
+    let global = MergeParameters::builder().lambda(0.5_f32.into()).build();
     let out = TaskArithmeticMerge::new()
         .merge(&models, Some(&base), &params, &global)
         .unwrap();
@@ -170,14 +158,8 @@ fn slerp_interpolates_along_the_arc() {
 fn multislerp_of_two_models_is_the_slerp_point() {
     let (a, b) = (arr(&[1.0, 0.0]), arr(&[0.0, 1.0]));
     let params = [
-        MergeParameters {
-            weight: Some(0.75_f32.into()),
-            ..Default::default()
-        },
-        MergeParameters {
-            weight: Some(0.25_f32.into()),
-            ..Default::default()
-        },
+        MergeParameters::builder().weight(0.75_f32.into()).build(),
+        MergeParameters::builder().weight(0.25_f32.into()).build(),
     ];
     let out = MultiSlerpMerge::new()
         .merge(&[a, b], None, &params, &MergeParameters::default())

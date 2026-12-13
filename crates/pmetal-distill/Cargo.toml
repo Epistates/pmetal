@@ -13,6 +13,7 @@ keywords = ["distillation", "teacher-student", "llm", "machine-learning", "apple
 categories = ["science", "algorithms"]
 
 [dependencies]
+pmetal-core-derive = { workspace = true }
 pmetal-runtime = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

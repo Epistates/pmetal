@@ -103,10 +103,12 @@ fn a_packed_base_computes_what_its_unpacked_weights_compute() {
 /// routers and the routed experts.
 #[test]
 fn every_projection_is_packed_or_kept_for_a_reason() {
+    let mut checked = 0;
     for case in cases() {
         let Ok(mut model) = DynamicModel::from_config(case.config_json) else {
             continue;
         };
+        checked += 1;
         let mut total = 0;
         model.visit_linears_mut("", &mut |_, _| total += 1);
         let head = model.output_projection_path();
@@ -142,6 +144,7 @@ fn every_projection_is_packed_or_kept_for_a_reason() {
             report.dense_bytes
         );
     }
+    assert!(checked >= 15, "only {checked} architectures were exercised");
 }
 
 /// An adapter on a packed projection changes the output: the architecture
@@ -164,13 +167,12 @@ fn an_adapter_on_a_packed_base_reaches_the_output() {
 /// unpacked, which is how `pmetal infer --lora` applies them.
 #[test]
 fn every_architecture_trains_with_a_packed_base() {
-    let lora = LoraConfig {
-        r: 8,
-        alpha: 16.0,
-        dropout: 0.0,
-        target_modules: Vec::new(),
-        ..Default::default()
-    };
+    let lora = LoraConfig::builder()
+        .r(8)
+        .alpha(16.0)
+        .dropout(0.0)
+        .target_modules(Vec::new())
+        .build();
     let build = |config_json: &str| {
         random::seed(11);
         DynamicModel::from_config(config_json).expect("build")

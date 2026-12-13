@@ -204,7 +204,8 @@ impl From<f32> for ParameterSetting {
 /// - **Flat** (`models` field): all models merged together uniformly.
 /// - **Slice** (`slices` field): layer-range based frankenmerging where each
 ///   output slice specifies which source models and layer ranges to draw from.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, pmetal_core_derive::ConfigBuilder)]
+#[non_exhaustive]
 pub struct MergeConfig {
     /// The merge method to use (can be overridden per slice).
     pub merge_method: MergeMethodConfig,
@@ -290,6 +291,7 @@ pub struct MergeConfig {
 /// token id, which is only meaningful when the models share a tokenizer
 /// prefix, so the default is to refuse and let the user opt in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum VocabMismatch {
     /// Fail with an error naming the tensor and the shapes. Default.
@@ -320,6 +322,7 @@ pub struct ModelConfig {
 
 /// Merge method configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum MergeMethodConfig {
     /// Simple weighted averaging.
@@ -350,6 +353,9 @@ pub enum MergeMethodConfig {
 
     /// Model breadcrumbs (outlier removal).
     Breadcrumbs,
+
+    /// Model breadcrumbs with TIES sign consensus.
+    BreadcrumbsTies,
 
     /// Geometric interpolation based on task vector similarity.
     ModelStock,
@@ -451,7 +457,8 @@ fn default_regmean_fallback() -> bool {
 ///       filter: "mlp"
 ///     - value: 0.5   # default fallback
 /// ```
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, pmetal_core_derive::ConfigBuilder)]
+#[non_exhaustive]
 pub struct MergeParameters {
     /// Weight for this model in the merge.  Supports conditional filtering.
     #[serde(default)]
@@ -857,6 +864,7 @@ impl MergeMethodConfig {
                 | Self::Della
                 | Self::DellaLinear
                 | Self::Breadcrumbs
+                | Self::BreadcrumbsTies
                 | Self::ModelStock
                 | Self::Consensus
                 | Self::Nearswap
@@ -1013,11 +1021,23 @@ parameters:
     fn every_task_vector_method_requires_a_base_model() {
         for method in [
             MergeMethodConfig::TaskArithmetic,
-            MergeMethodConfig::Nearswap,
             MergeMethodConfig::Ties,
-            MergeMethodConfig::ModelStock,
+            MergeMethodConfig::DareTies,
+            MergeMethodConfig::DareLinear,
+            MergeMethodConfig::Della,
+            MergeMethodConfig::DellaLinear,
             MergeMethodConfig::Breadcrumbs,
+            MergeMethodConfig::BreadcrumbsTies,
+            MergeMethodConfig::ModelStock,
+            MergeMethodConfig::Consensus,
+            MergeMethodConfig::Nearswap,
+            MergeMethodConfig::Ram,
+            MergeMethodConfig::RamPlus,
         ] {
+            assert!(
+                method.requires_base_model(),
+                "{method:?} should require base_model"
+            );
             let config = MergeConfig {
                 merge_method: method.clone(),
                 models: vec![model("a"), model("b")],
@@ -1031,6 +1051,42 @@ parameters:
                 ..config
             };
             with_base.validate().unwrap();
+        }
+
+        for (method, models) in [
+            (MergeMethodConfig::Linear, vec![model("a"), model("b")]),
+            (MergeMethodConfig::Slerp, vec![model("a"), model("b")]),
+            (MergeMethodConfig::MultiSlerp, vec![model("a"), model("b")]),
+            (MergeMethodConfig::Passthrough, vec![model("a")]),
+            (
+                MergeMethodConfig::Fisher {
+                    fisher_paths: vec!["f1".into(), "f2".into()],
+                    fallback_to_mean: true,
+                    eps: 1e-6,
+                },
+                vec![model("a"), model("b")],
+            ),
+            (
+                MergeMethodConfig::RegMean {
+                    gram_paths: vec!["g1".into(), "g2".into()],
+                    alpha: 0.9,
+                    ridge: 1e-3,
+                    fallback_to_mean: true,
+                },
+                vec![model("a"), model("b")],
+            ),
+        ] {
+            assert!(
+                !method.requires_base_model(),
+                "{method:?} should not require base_model"
+            );
+            let config = MergeConfig {
+                merge_method: method,
+                models,
+                base_model: None,
+                ..Default::default()
+            };
+            config.validate().unwrap();
         }
     }
 

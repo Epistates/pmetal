@@ -44,19 +44,18 @@ fn config(
         a.display()
     ))
     .unwrap();
-    MergeConfig {
-        merge_method: method,
-        models: vec![
+    MergeConfig::builder()
+        .merge_method(method)
+        .models(vec![
             model_a,
             ModelConfig {
                 model: b.to_string_lossy().into_owned(),
                 parameters: Default::default(),
             },
-        ],
-        output_path: Some(out.to_path_buf()),
-        dtype: "float32".into(),
-        ..Default::default()
-    }
+        ])
+        .output_path(out.to_path_buf())
+        .dtype("float32")
+        .build()
 }
 
 #[test]

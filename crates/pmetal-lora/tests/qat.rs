@@ -25,15 +25,9 @@ fn tiny_qwen3() -> DynamicModel {
 #[test]
 fn lora_qat_attaches_toggles_and_flows_ste_gradients_on_dynamic_model() {
     random::seed(42);
-    let mut model = AdaptedModel::attach(
-        tiny_qwen3(),
-        LoraConfig {
-            r: 4,
-            alpha: 8.0,
-            ..Default::default()
-        },
-    )
-    .expect("attach lora");
+    let mut model =
+        AdaptedModel::attach(tiny_qwen3(), LoraConfig::builder().r(4).alpha(8.0).build())
+            .expect("attach lora");
 
     let input_ids = Array::from_slice(&[1i32, 5, 12, 3, 9, 2], &[1, 6]);
     let baseline = model.forward(&input_ids, None).expect("baseline forward");

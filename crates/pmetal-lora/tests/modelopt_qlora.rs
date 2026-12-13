@@ -74,11 +74,7 @@ fn modelopt_llama() -> tempfile::TempDir {
 }
 
 fn lora() -> LoraConfig {
-    LoraConfig {
-        r: 4,
-        alpha: 8.0,
-        ..Default::default()
-    }
+    LoraConfig::builder().r(4).alpha(8.0).build()
 }
 
 fn drain() {
@@ -197,11 +193,7 @@ fn a_released_modelopt_checkpoint_trains() {
     use pmetal_lora::TrainableModel;
     let dir = std::env::var("PMETAL_MODELOPT_DIR").expect("PMETAL_MODELOPT_DIR");
     let model = DynamicModel::load(std::path::Path::new(&dir)).expect("load");
-    let config = LoraConfig {
-        r: 8,
-        alpha: 16.0,
-        ..Default::default()
-    };
+    let config = LoraConfig::builder().r(8).alpha(16.0).build();
     let mut model = AdaptedModel::attach(model, config).expect("attach");
     if model.supports_gradient_checkpointing() {
         model.enable_gradient_checkpointing(1);

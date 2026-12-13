@@ -13,6 +13,9 @@
 //! - **Model Breadcrumbs**: masks the smallest entries and the outliers
 //! - **Consensus**: TALL-mask consensus merging (Wang et al.)
 //! - **Model Stock**: geometric interpolation toward the pre-trained weights
+//! - **RAM / RAM+**: unique vs. shared update handling for RL-trained agents
+//! - **Nearswap**: per-parameter selection of the value nearest the base
+//! - **Passthrough**: layer stacking (frankenmerges) with `slices`
 //! - **Fisher / RegMean**: data-informed averaging from precomputed statistics
 
 mod breadcrumbs;

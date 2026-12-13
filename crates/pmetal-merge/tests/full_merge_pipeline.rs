@@ -115,9 +115,9 @@ fn dry_run_does_not_write_weights() {
 
     let out = workdir.path().join("out_dry");
 
-    let config = MergeConfig {
-        merge_method: MergeMethodConfig::Linear,
-        models: vec![
+    let config = MergeConfig::builder()
+        .merge_method(MergeMethodConfig::Linear)
+        .models(vec![
             ModelConfig {
                 model: model_a.to_string_lossy().into_owned(),
                 parameters: Default::default(),
@@ -126,18 +126,13 @@ fn dry_run_does_not_write_weights() {
                 model: model_b.to_string_lossy().into_owned(),
                 parameters: Default::default(),
             },
-        ],
-        base_model: None,
-        output_path: Some(out.clone()),
-        dtype: "float16".to_string(),
-        parameters: Default::default(),
-        tokenizer: None,
-        slices: None,
-        allow_mixed_dtype: false,
-        sanity: SanityLevel::Quick,
-        dry_run: true,
-        ..Default::default()
-    };
+        ])
+        .output_path(out.clone())
+        .dtype("float16")
+        .allow_mixed_dtype(false)
+        .sanity(SanityLevel::Quick)
+        .dry_run(true)
+        .build();
 
     run_merge(&config).expect("dry run should succeed");
     assert!(
@@ -169,4 +164,119 @@ fn sanity_quick_rejects_nan_tensor() {
     let _: &MergedTensorReport = &r;
     assert!(!r.is_corrupt());
     assert!(r.mean.is_some());
+}
+
+#[test]
+fn all_merge_methods_run_end_to_end() {
+    let workdir = tempfile::tempdir().unwrap();
+    let base = workdir.path().join("base");
+    let model_a = workdir.path().join("model_a");
+    let model_b = workdir.path().join("model_b");
+    let side_a = workdir.path().join("side_a");
+    let side_b = workdir.path().join("side_b");
+
+    // Non-collinear 2x4 matrices keep SLERP/MultiSlerp/ModelStock well-conditioned.
+    let w_base = vec![1.0_f32, 0.5, -0.5, 0.25, -0.25, 1.0, 0.5, -0.5];
+    let w_a = vec![1.5_f32, 0.7, -0.2, 0.4, -0.1, 1.4, 0.8, -0.3];
+    let w_b = vec![0.8_f32, 1.1, -0.8, 0.1, -0.4, 0.7, 0.9, -0.9];
+    write_model_dir(&base, &[("layer.weight", w_base, vec![2, 4])], "");
+    write_model_dir(&model_a, &[("layer.weight", w_a, vec![2, 4])], "");
+    write_model_dir(&model_b, &[("layer.weight", w_b, vec![2, 4])], "");
+
+    // Sidecars for Fisher ([2, 4] matching weights) and RegMean ([4, 4] input Gram).
+    let fisher_vals = vec![2.0_f32; 8];
+    let gram_vals = vec![
+        2.0_f32, 0.1, 0.0, 0.0, //
+        0.1, 2.0, 0.0, 0.0, //
+        0.0, 0.0, 2.0, 0.1, //
+        0.0, 0.0, 0.1, 2.0,
+    ];
+    write_model_dir(
+        &side_a,
+        &[("layer.weight", fisher_vals.clone(), vec![2, 4])],
+        "",
+    );
+    write_model_dir(&side_b, &[("layer.weight", fisher_vals, vec![2, 4])], "");
+    // Overwrite sidecars for regmean specifically inside their own subdirs.
+    let gram_a = workdir.path().join("gram_a");
+    let gram_b = workdir.path().join("gram_b");
+    write_model_dir(
+        &gram_a,
+        &[("layer.weight", gram_vals.clone(), vec![4, 4])],
+        "",
+    );
+    write_model_dir(&gram_b, &[("layer.weight", gram_vals, vec![4, 4])], "");
+
+    let methods = [
+        ("linear", MergeMethodConfig::Linear, false),
+        ("slerp", MergeMethodConfig::Slerp, false),
+        ("multi_slerp", MergeMethodConfig::MultiSlerp, false),
+        ("passthrough", MergeMethodConfig::Passthrough, false),
+        ("task_arithmetic", MergeMethodConfig::TaskArithmetic, true),
+        ("ties", MergeMethodConfig::Ties, true),
+        ("dare_ties", MergeMethodConfig::DareTies, true),
+        ("dare_linear", MergeMethodConfig::DareLinear, true),
+        ("della", MergeMethodConfig::Della, true),
+        ("della_linear", MergeMethodConfig::DellaLinear, true),
+        ("breadcrumbs", MergeMethodConfig::Breadcrumbs, true),
+        ("breadcrumbs_ties", MergeMethodConfig::BreadcrumbsTies, true),
+        ("model_stock", MergeMethodConfig::ModelStock, true),
+        ("consensus", MergeMethodConfig::Consensus, true),
+        ("nearswap", MergeMethodConfig::Nearswap, true),
+        ("ram", MergeMethodConfig::Ram, true),
+        ("ram_plus", MergeMethodConfig::RamPlus, true),
+        (
+            "fisher",
+            MergeMethodConfig::Fisher {
+                fisher_paths: vec![side_a.clone(), side_b.clone()],
+                fallback_to_mean: false,
+                eps: 1e-6,
+            },
+            false,
+        ),
+        (
+            "regmean",
+            MergeMethodConfig::RegMean {
+                gram_paths: vec![gram_a.clone(), gram_b.clone()],
+                alpha: 0.9,
+                ridge: 1e-3,
+                fallback_to_mean: false,
+            },
+            false,
+        ),
+    ];
+
+    for (tag, method, needs_base) in methods {
+        let out = workdir.path().join(format!("out_{tag}"));
+        let mut builder = MergeBuilder::new()
+            .method(method)
+            .add_model(model_a.to_string_lossy())
+            .add_model(model_b.to_string_lossy())
+            .output(out.clone())
+            .dtype("float32");
+        if needs_base {
+            builder = builder.base_model(base.to_string_lossy());
+        }
+        builder
+            .run()
+            .unwrap_or_else(|e| panic!("end-to-end merge `{tag}` failed: {e}"));
+
+        let st_bytes = std::fs::read(out.join("model.safetensors"))
+            .unwrap_or_else(|e| panic!("{tag}: missing model.safetensors: {e}"));
+        let st = safetensors::SafeTensors::deserialize(&st_bytes).unwrap();
+        let view = st.tensor("layer.weight").expect("layer.weight present");
+        assert_eq!(view.dtype(), Dtype::F32, "{tag}: unexpected dtype");
+        assert_eq!(view.shape(), &[2, 4], "{tag}: unexpected shape");
+        let vals: Vec<f32> = view
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        assert!(
+            vals.iter().all(|v| v.is_finite()),
+            "{tag}: non-finite values: {vals:?}"
+        );
+    }
 }

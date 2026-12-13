@@ -8,6 +8,7 @@ mod common;
 mod adapted_decode;
 mod adapter_dtype;
 mod adapter_gradients;
+mod adapter_modes;
 mod attention_gradients;
 mod base_parity;
 mod default_targets;

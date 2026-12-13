@@ -4,8 +4,8 @@
 
 use pmetal_distill::losses::{DistillLoss, KlDivergenceLoss, SparseKlLoss};
 use pmetal_distill::{
-    CompressedLogits, CompressionMethod, DistillConfig, DistillMethod, Distiller, LogitCache,
-    LogitCompressor, LossConfig, SparseTargets,
+    CompressedLogits, CompressionMethod, DistillConfig, Distiller, LogitCache, LogitCompressor,
+    LossConfig, SparseTargets,
 };
 use pmetal_runtime::compat::nn::value_and_grad_explicit;
 use pmetal_runtime::compat::{Array, random};
@@ -316,19 +316,10 @@ fn the_distiller_with_sampled_targets_equals_the_dense_distiller() {
     let targets = cache.load_sequence_sampled(0).unwrap();
     let dense = cache.load_sequence(0).unwrap();
 
-    let distiller = Distiller::new(DistillConfig {
-        teacher: "t".to_string(),
-        student: "s".to_string(),
-        method: DistillMethod::Online,
-        loss: LossConfig {
-            temperature: 2.0,
-            alpha: 0.6,
-            ..LossConfig::default()
-        },
-        offline: None,
-        output_path: None,
-        training: Default::default(),
-    })
+    let distiller = Distiller::new(
+        DistillConfig::new("t", "s")
+            .with_loss(LossConfig::builder().temperature(2.0).alpha(0.6).build()),
+    )
     .unwrap();
     let student = Array::from_f32_slice(&student, &shape);
     let labels = Array::from_i32_slice_shaped(&[3, -100, 7], &[1, seq as i32]);

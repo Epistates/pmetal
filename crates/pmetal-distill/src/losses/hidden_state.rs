@@ -517,26 +517,54 @@ mod tests {
         assert!(msg.contains("projection.dim(-2) = 3"), "got: {msg}");
     }
 
-    /// A correctly-shaped projection must let the loss run and return a
-    /// finite, non-negative value.
+    /// A correctly-shaped projection runs the projected loss pathway, matches
+    /// the analytical projected MSE, and propagates gradients to both student
+    /// hidden states and the projection matrix.
     #[test]
     #[serial]
     fn correct_projection_runs_loss_pathway() {
+        use pmetal_runtime::compat::nn::value_and_grad_explicit;
+
         let teacher = Array::from_f32_slice(&[1.0_f32; 8], &[1, 2, 4]);
         let student = Array::from_f32_slice(&[0.5_f32; 4], &[1, 2, 2]);
-        // [hidden_student=2, hidden_teacher=4]; identity-style.
+        // [hidden_student=2, hidden_teacher=4]; projects [0.5, 0.5] -> [0.5, 0.5, 0, 0].
+        // diff against [1, 1, 1, 1] is [-0.5, -0.5, -1.0, -1.0],
+        // mean squared = (0.25 + 0.25 + 1.0 + 1.0) / 4 = 0.625.
         let proj = Array::from_f32_slice(&[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0], &[2, 4]);
 
-        let loss = HiddenStateLoss::mse().with_projection(proj);
-        let result = loss.compute(&teacher, &student).unwrap();
-        let value: f32 = result.item();
-        assert!(value.is_finite() && value >= 0.0);
+        let (val, grads) = value_and_grad_explicit(
+            |inputs: &[Array]| {
+                HiddenStateLoss::mse()
+                    .with_projection(inputs[1].clone())
+                    .compute(&teacher, &inputs[0])
+                    .unwrap()
+            },
+            &[student, proj],
+            &[],
+        )
+        .unwrap();
+        val.eval();
+        grads[0].eval();
+        grads[1].eval();
+        let value: f32 = val.item();
+        assert!((value - 0.625).abs() < 1e-5, "got {value}");
+
+        let student_grad = grads[0].clone().to_f32_vec(4).unwrap();
+        let proj_grad = grads[1].clone().to_f32_vec(8).unwrap();
+        assert!(
+            student_grad.iter().any(|g| g.abs() > 1e-3)
+                && student_grad.iter().all(|g| g.is_finite()),
+            "student grad failed: {student_grad:?}"
+        );
+        assert!(
+            proj_grad.iter().any(|g| g.abs() > 1e-3) && proj_grad.iter().all(|g| g.is_finite()),
+            "projection grad failed: {proj_grad:?}"
+        );
     }
 
     #[test]
     #[serial]
     fn test_larger_batch() {
-        // Realistic hidden width
         let batch_size = 4;
         let seq_len = 8;
         let hidden_dim = 256;
@@ -552,11 +580,17 @@ mod tests {
         let student = Array::from_f32_slice(&student_data, &[batch_size, seq_len, hidden_dim]);
 
         let loss = HiddenStateLoss::mse();
-        let result = loss.compute(&teacher, &student).unwrap();
-        let value: f32 = result.item();
+        let value = loss.compute(&teacher, &student).unwrap().item::<f32>() as f64;
+        let expected: f64 = teacher_data
+            .iter()
+            .zip(&student_data)
+            .map(|(&a, &b)| (a as f64 - b as f64).powi(2))
+            .sum::<f64>()
+            / teacher_data.len() as f64;
 
-        // Should be positive and finite
-        assert!(value >= 0.0, "MSE should be non-negative");
-        assert!(value.is_finite(), "MSE should be finite");
+        assert!(
+            (value - expected).abs() < 1e-5,
+            "hidden MSE {value} vs host f64 {expected}"
+        );
     }
 }

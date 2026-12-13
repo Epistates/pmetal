@@ -28,10 +28,11 @@ fn force(result: &Array) -> f32 {
 
 fn params(n: usize, density: f32) -> Vec<MergeParameters> {
     (0..n)
-        .map(|_| MergeParameters {
-            weight: Some(1.0_f32.into()),
-            density: Some(density.into()),
-            ..Default::default()
+        .map(|_| {
+            MergeParameters::builder()
+                .weight(1.0_f32.into())
+                .density(density.into())
+                .build()
         })
         .collect()
 }

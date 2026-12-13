@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 /// How aggressively to validate each merged tensor before writing it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum SanityLevel {
     /// No checks. Fastest path; never fails.

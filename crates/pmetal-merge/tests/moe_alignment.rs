@@ -89,9 +89,9 @@ fn align_moe_experts_recovers_per_expert_blend() {
     // averages two copies of the *same* identity → result equals A's
     // expert 0 (and the diff to A.expert.0 is small).
     fn run_with_alignment(a: &Path, b: &Path, align: bool, out: &Path) -> Vec<f32> {
-        let config = MergeConfig {
-            merge_method: MergeMethodConfig::Linear,
-            models: vec![
+        let config = MergeConfig::builder()
+            .merge_method(MergeMethodConfig::Linear)
+            .models(vec![
                 ModelConfig {
                     model: a.to_string_lossy().into_owned(),
                     parameters: Default::default(),
@@ -100,19 +100,14 @@ fn align_moe_experts_recovers_per_expert_blend() {
                     model: b.to_string_lossy().into_owned(),
                     parameters: Default::default(),
                 },
-            ],
-            base_model: None,
-            output_path: Some(out.to_path_buf()),
-            dtype: "float32".to_string(),
-            parameters: Default::default(),
-            tokenizer: None,
-            slices: None,
-            allow_mixed_dtype: false,
-            sanity: SanityLevel::Quick,
-            dry_run: false,
-            align_moe_experts: align,
-            ..Default::default()
-        };
+            ])
+            .output_path(out.to_path_buf())
+            .dtype("float32")
+            .allow_mixed_dtype(false)
+            .sanity(SanityLevel::Quick)
+            .dry_run(false)
+            .align_moe_experts(align)
+            .build();
         run_merge(&config).unwrap();
 
         // Reload the merged expert 0 tensor.

@@ -14,15 +14,19 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! use pmetal_lora::DynamicLoraModel;
+//! ```rust,no_run
 //! use pmetal_core::LoraConfig;
+//! use pmetal_lora::{DynamicLoraModel, TrainableModel};
+//! use pmetal_runtime::compat::Array;
 //!
 //! let mut model = DynamicLoraModel::from_pretrained(
 //!     "/path/to/model",
 //!     LoraConfig::default(),
 //! )?;
+//! let input_ids = Array::from_slice(&[1i32, 2, 3], &[1, 3]);
 //! let logits = model.forward(&input_ids, None)?;
+//! # let _ = logits;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 use std::path::Path;
@@ -532,12 +536,7 @@ mod tests {
         DynamicLoraModel {
             inner: AdaptedModel::attach(
                 model,
-                LoraConfig {
-                    r: 4,
-                    alpha: 8.0,
-                    dropout: 0.0,
-                    ..Default::default()
-                },
+                LoraConfig::builder().r(4).alpha(8.0).dropout(0.0).build(),
             )
             .expect("attach"),
         }

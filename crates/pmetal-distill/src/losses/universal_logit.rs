@@ -183,34 +183,62 @@ mod tests {
         assert!(v.abs() < 1e-4, "permutation should yield ~0, got {}", v);
     }
 
-    /// Different shapes with the same total mass should still produce a
-    /// finite, non-negative loss.
+    fn sorted_probs_desc(logits: &[f32], temp: f32) -> Vec<f64> {
+        let inv_t = 1.0 / temp as f64;
+        let scaled: Vec<f64> = logits.iter().map(|&v| v as f64 * inv_t).collect();
+        let max = scaled.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let exps: Vec<f64> = scaled.iter().map(|&v| (v - max).exp()).collect();
+        let sum: f64 = exps.iter().sum();
+        let mut probs: Vec<f64> = exps.into_iter().map(|e| e / sum).collect();
+        probs.sort_by(|a, b| b.total_cmp(a));
+        probs
+    }
+
     #[test]
     #[serial]
     fn cross_vocab_finite() {
-        // Teacher vocab = 4, student vocab = 6.
-        let teacher = Array::from_f32_slice(&[1.0_f32, 2.0, 3.0, 4.0], &[1, 1, 4]);
-        let student = Array::from_f32_slice(&[1.0_f32, 1.0, 1.0, 1.0, 1.0, 1.0], &[1, 1, 6]);
-        let loss = UniversalLogitLoss::new()
+        let t_vals = [1.0_f32, 2.0, 3.0, 4.0];
+        let s_vals = [1.0_f32, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let teacher = Array::from_f32_slice(&t_vals, &[1, 1, 4]);
+        let student = Array::from_f32_slice(&s_vals, &[1, 1, 6]);
+        let v = UniversalLogitLoss::new()
             .compute(&teacher, &student, 1.0)
-            .unwrap();
-        let v: f32 = loss.item();
-        assert!(v.is_finite() && v >= 0.0, "got {}", v);
+            .unwrap()
+            .item::<f32>() as f64;
+        let mut pt = sorted_probs_desc(&t_vals, 1.0);
+        let ps = sorted_probs_desc(&s_vals, 1.0);
+        pt.resize(ps.len(), 0.0);
+        let expected: f64 = pt.iter().zip(&ps).map(|(a, b)| (a - b).abs()).sum();
+        assert!(
+            (v - expected).abs() < 1e-4,
+            "ULD {v} vs host f64 {expected}"
+        );
     }
 
-    /// `with_top_k` truncates without changing the relative ordering. For
-    /// distributions that are already concentrated on the top-K entries,
-    /// the loss should change by at most the tail mass.
+    /// `with_top_k` truncates both sorted distributions to K entries and
+    /// computes the sorted L1 distance over those K entries.
     #[test]
     #[serial]
     fn top_k_truncation_is_finite() {
-        let teacher = Array::from_f32_slice(&[5.0_f32, 4.0, 3.0, 2.0, 1.0, 0.0], &[1, 1, 6]);
-        let student = Array::from_f32_slice(&[4.0_f32, 5.0, 2.0, 3.0, 0.0, 1.0], &[1, 1, 6]);
-        let loss = UniversalLogitLoss::new()
+        let t_vals = [5.0_f32, 4.0, 3.0, 2.0, 1.0, 0.0];
+        let s_vals = [3.0_f32, 3.0, 1.0, 1.0, 0.0, 0.0];
+        let teacher = Array::from_f32_slice(&t_vals, &[1, 1, 6]);
+        let student = Array::from_f32_slice(&s_vals, &[1, 1, 6]);
+        let v = UniversalLogitLoss::new()
             .with_top_k(3)
             .compute(&teacher, &student, 1.0)
-            .unwrap();
-        let v: f32 = loss.item();
-        assert!(v.is_finite() && v >= 0.0);
+            .unwrap()
+            .item::<f32>() as f64;
+        let pt = sorted_probs_desc(&t_vals, 1.0);
+        let ps = sorted_probs_desc(&s_vals, 1.0);
+        let expected: f64 = pt[..3]
+            .iter()
+            .zip(&ps[..3])
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(
+            v > 0.05 && (v - expected).abs() < 1e-4,
+            "ULD top-k {v} vs host f64 {expected}"
+        );
     }
 }

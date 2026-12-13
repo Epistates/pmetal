@@ -24,11 +24,16 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use pmetal_distill::losses::{KlDivergenceLoss, DistillLoss};
+//! ```
+//! use pmetal_distill::losses::{DistillLoss, KlDivergenceLoss};
+//! use pmetal_runtime::compat::Array;
 //!
+//! let teacher_logits = Array::from_slice(&[2.0f32, 0.5, -1.0, 0.0], &[1, 1, 4]);
+//! let student_logits = Array::from_slice(&[0.2f32, 0.3, 0.4, 0.1], &[1, 1, 4]);
 //! let loss = KlDivergenceLoss::new();
 //! let result = loss.compute(&teacher_logits, &student_logits, 2.0)?;
+//! assert!(result.item::<f32>() > 0.0);
+//! # Ok::<(), pmetal_distill::DistillError>(())
 //! ```
 
 mod gkd;

@@ -9,9 +9,8 @@
 //! loaders expect.
 
 use pmetal_hub::safetensors_index::{INDEX_FILE, IndexError, ShardIndex};
-use pmetal_runtime::compat::Array;
+use pmetal_runtime::compat::{Array, Dtype};
 use rayon::prelude::*;
-use safetensors::Dtype;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
@@ -39,18 +38,19 @@ pub trait TensorLoader: Send + Sync {
     fn tensor_shape(&self, name: &str) -> Result<Vec<usize>>;
 
     /// Get the dtype of a tensor.
-    fn tensor_dtype(&self, name: &str) -> Result<Dtype>;
+    fn tensor_dtype(&self, name: &str) -> Result<safetensors::Dtype>;
 }
 
 /// Decode little-endian tensor bytes of `dtype` to f32.
 ///
 /// Reads the bytes without assuming any alignment: a safetensors header may
 /// have any length, so tensor data can start at any byte offset.
-pub(crate) fn decode_f32(bytes: &[u8], dtype: Dtype, name: &str) -> Result<Vec<f32>> {
+pub(crate) fn decode_f32(bytes: &[u8], dtype: safetensors::Dtype, name: &str) -> Result<Vec<f32>> {
+    use safetensors::Dtype as StDtype;
     let width = match dtype {
-        Dtype::F16 | Dtype::BF16 => 2,
-        Dtype::F32 => 4,
-        Dtype::F64 => 8,
+        StDtype::F16 | StDtype::BF16 => 2,
+        StDtype::F32 => 4,
+        StDtype::F64 => 8,
         other => {
             return Err(MergeError::ModelLoad(format!(
                 "Unsupported dtype {other:?} for tensor {name}"
@@ -69,19 +69,19 @@ pub(crate) fn decode_f32(bytes: &[u8], dtype: Dtype, name: &str) -> Result<Vec<f
     let num_elems = bytes.len() / width;
     if num_elems >= PAR_THRESHOLD {
         return Ok(match dtype {
-            Dtype::F32 => bytes
+            StDtype::F32 => bytes
                 .par_chunks_exact(4)
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect(),
-            Dtype::F16 => bytes
+            StDtype::F16 => bytes
                 .par_chunks_exact(2)
                 .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
                 .collect(),
-            Dtype::BF16 => bytes
+            StDtype::BF16 => bytes
                 .par_chunks_exact(2)
                 .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
                 .collect(),
-            Dtype::F64 => bytes
+            StDtype::F64 => bytes
                 .par_chunks_exact(8)
                 .map(|c| {
                     f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32
@@ -91,25 +91,25 @@ pub(crate) fn decode_f32(bytes: &[u8], dtype: Dtype, name: &str) -> Result<Vec<f
         });
     }
     Ok(match dtype {
-        Dtype::F32 => bytes
+        StDtype::F32 => bytes
             .as_chunks::<4>()
             .0
             .iter()
             .map(|c| f32::from_le_bytes(*c))
             .collect(),
-        Dtype::F16 => bytes
+        StDtype::F16 => bytes
             .as_chunks::<2>()
             .0
             .iter()
             .map(|c| half::f16::from_le_bytes(*c).to_f32())
             .collect(),
-        Dtype::BF16 => bytes
+        StDtype::BF16 => bytes
             .as_chunks::<2>()
             .0
             .iter()
             .map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16))
             .collect(),
-        Dtype::F64 => bytes
+        StDtype::F64 => bytes
             .as_chunks::<8>()
             .0
             .iter()
@@ -231,7 +231,7 @@ impl SafetensorsLoader {
         for (name, &file_idx) in &tensor_to_file {
             let is_fp8 = files[file_idx]
                 .tensor_meta(name)
-                .is_ok_and(|m| m.dtype == Dtype::F8_E4M3);
+                .is_ok_and(|m| m.dtype == safetensors::Dtype::F8_E4M3);
             let scale = format!("{name}_scale_inv");
             if is_fp8 && tensor_to_file.contains_key(&scale) {
                 fp8_scales.insert(name.clone(), scale);
@@ -329,7 +329,7 @@ impl TensorLoader for SafetensorsLoader {
                 })
             })
             .collect::<Result<Vec<i32>>>()?;
-        if meta.dtype == Dtype::F8_E4M3 {
+        if meta.dtype == safetensors::Dtype::F8_E4M3 {
             return self.load_fp8(name, file, &shape);
         }
         let values = decode_f32(file.tensor_bytes(name)?, meta.dtype, name)?;
@@ -340,7 +340,7 @@ impl TensorLoader for SafetensorsLoader {
         Ok(self.locate(name)?.tensor_meta(name)?.shape.clone())
     }
 
-    fn tensor_dtype(&self, name: &str) -> Result<Dtype> {
+    fn tensor_dtype(&self, name: &str) -> Result<safetensors::Dtype> {
         Ok(self.locate(name)?.tensor_meta(name)?.dtype)
     }
 }
@@ -573,7 +573,7 @@ pub fn copy_side_files(src_dir: &Path, dst_dir: &Path) -> Result<()> {
 /// Patch the `torch_dtype` field in a `config.json` next to the merged weights
 /// so HF loaders apply the right cast on load. Best-effort: silently no-ops if
 /// the file is missing, malformed, or doesn't contain the field.
-pub fn patch_config_dtype(dst_dir: &Path, dtype: safetensors::Dtype) -> Result<()> {
+pub fn patch_config_dtype(dst_dir: &Path, dtype: Dtype) -> Result<()> {
     let path = dst_dir.join("config.json");
     if !path.exists() {
         return Ok(());
@@ -587,9 +587,9 @@ pub fn patch_config_dtype(dst_dir: &Path, dtype: safetensors::Dtype) -> Result<(
         Err(_) => return Ok(()),
     };
     let label = match dtype {
-        safetensors::Dtype::F32 => "float32",
-        safetensors::Dtype::F16 => "float16",
-        safetensors::Dtype::BF16 => "bfloat16",
+        Dtype::Float32 => "float32",
+        Dtype::Float16 => "float16",
+        Dtype::Bfloat16 => "bfloat16",
         _ => return Ok(()),
     };
     if let Some(map) = value.as_object_mut() {
@@ -608,12 +608,12 @@ pub fn patch_config_dtype(dst_dir: &Path, dtype: safetensors::Dtype) -> Result<(
 }
 
 /// Parse a dtype string ("float16" / "bfloat16" / "float32" and common aliases)
-/// into a [`safetensors::Dtype`]. Case-insensitive.
-pub fn parse_dtype(s: &str) -> Result<safetensors::Dtype> {
+/// into a [`Dtype`]. Case-insensitive.
+pub fn parse_dtype(s: &str) -> Result<Dtype> {
     match s.to_ascii_lowercase().as_str() {
-        "f32" | "fp32" | "float32" => Ok(safetensors::Dtype::F32),
-        "f16" | "fp16" | "float16" | "half" => Ok(safetensors::Dtype::F16),
-        "bf16" | "bfloat16" => Ok(safetensors::Dtype::BF16),
+        "f32" | "fp32" | "float32" => Ok(Dtype::Float32),
+        "f16" | "fp16" | "float16" | "half" => Ok(Dtype::Float16),
+        "bf16" | "bfloat16" => Ok(Dtype::Bfloat16),
         other => Err(MergeError::UnsupportedDtype(other.to_string())),
     }
 }
@@ -621,8 +621,8 @@ pub fn parse_dtype(s: &str) -> Result<safetensors::Dtype> {
 /// The `"dtype"` tag of the safetensors header for the supported targets.
 fn dtype_tag(dtype: Dtype) -> &'static str {
     match dtype {
-        Dtype::F32 => "F32",
-        Dtype::F16 => "F16",
+        Dtype::Float32 => "F32",
+        Dtype::Float16 => "F16",
         _ => "BF16",
     }
 }
@@ -633,7 +633,7 @@ fn pack_f32_to_dtype(src: &[f32], dtype: Dtype) -> (Vec<u8>, usize) {
     const PAR_THRESHOLD: usize = 65_536;
     if src.len() >= PAR_THRESHOLD {
         match dtype {
-            Dtype::F16 => {
+            Dtype::Float16 => {
                 let overflowed = AtomicUsize::new(0);
                 let mut bytes = vec![0u8; src.len() * 2];
                 bytes
@@ -648,7 +648,7 @@ fn pack_f32_to_dtype(src: &[f32], dtype: Dtype) -> (Vec<u8>, usize) {
                     });
                 return (bytes, overflowed.load(Ordering::Relaxed));
             }
-            Dtype::BF16 => {
+            Dtype::Bfloat16 => {
                 let mut bytes = vec![0u8; src.len() * 2];
                 bytes
                     .par_chunks_exact_mut(2)
@@ -671,7 +671,7 @@ fn pack_f32_to_dtype(src: &[f32], dtype: Dtype) -> (Vec<u8>, usize) {
         }
     }
     match dtype {
-        Dtype::F16 => {
+        Dtype::Float16 => {
             let mut overflowed = 0;
             let bytes = src
                 .iter()
@@ -685,7 +685,7 @@ fn pack_f32_to_dtype(src: &[f32], dtype: Dtype) -> (Vec<u8>, usize) {
                 .collect();
             (bytes, overflowed)
         }
-        Dtype::BF16 => (
+        Dtype::Bfloat16 => (
             src.iter()
                 .flat_map(|&f| half::bf16::from_f32(f).to_le_bytes())
                 .collect(),
@@ -765,10 +765,10 @@ pub struct TensorWriter {
 }
 
 impl TensorWriter {
-    /// Create a new tensor writer with default dtype `F16` (legacy default).
+    /// Create a new tensor writer with default dtype `Float16` (legacy default).
     /// Prefer [`TensorWriter::with_dtype`] for new call-sites.
     pub fn new(output_path: impl AsRef<Path>) -> Result<Self> {
-        Self::with_dtype(output_path, Dtype::F16)
+        Self::with_dtype(output_path, Dtype::Float16)
     }
 
     /// Create a new tensor writer with an explicit target dtype.
@@ -778,7 +778,7 @@ impl TensorWriter {
         // Reject unsupported dtypes early so we never accumulate a shard we
         // cannot serialize.
         match target_dtype {
-            Dtype::F32 | Dtype::F16 | Dtype::BF16 => {}
+            Dtype::Float32 | Dtype::Float16 | Dtype::Bfloat16 => {}
             other => {
                 return Err(MergeError::UnsupportedDtype(format!(
                     "TensorWriter does not support {other:?}"
@@ -1114,13 +1114,13 @@ mod tests {
 
     #[test]
     fn parse_dtype_aliases() {
-        assert_eq!(parse_dtype("float16").unwrap(), Dtype::F16);
-        assert_eq!(parse_dtype("FP16").unwrap(), Dtype::F16);
-        assert_eq!(parse_dtype("half").unwrap(), Dtype::F16);
-        assert_eq!(parse_dtype("bfloat16").unwrap(), Dtype::BF16);
-        assert_eq!(parse_dtype("BF16").unwrap(), Dtype::BF16);
-        assert_eq!(parse_dtype("float32").unwrap(), Dtype::F32);
-        assert_eq!(parse_dtype("fp32").unwrap(), Dtype::F32);
+        assert_eq!(parse_dtype("float16").unwrap(), Dtype::Float16);
+        assert_eq!(parse_dtype("FP16").unwrap(), Dtype::Float16);
+        assert_eq!(parse_dtype("half").unwrap(), Dtype::Float16);
+        assert_eq!(parse_dtype("bfloat16").unwrap(), Dtype::Bfloat16);
+        assert_eq!(parse_dtype("BF16").unwrap(), Dtype::Bfloat16);
+        assert_eq!(parse_dtype("float32").unwrap(), Dtype::Float32);
+        assert_eq!(parse_dtype("fp32").unwrap(), Dtype::Float32);
         assert!(parse_dtype("float8").is_err());
         assert!(parse_dtype("").is_err());
     }
@@ -1141,7 +1141,7 @@ mod tests {
             .map(|(n, b, s)| {
                 (
                     n.as_str(),
-                    TensorView::new(Dtype::F32, s.clone(), b).unwrap(),
+                    TensorView::new(safetensors::Dtype::F32, s.clone(), b).unwrap(),
                 )
             })
             .collect();
@@ -1154,10 +1154,15 @@ mod tests {
     #[test]
     fn dtype_round_trip_f32_f16_bf16() {
         let data: Vec<f32> = (0..32).map(|i| (i as f32) * 0.125 - 2.0).collect();
-        for (label, dtype, tol) in [
-            ("float32", Dtype::F32, 0.0_f32),
-            ("float16", Dtype::F16, 1e-3_f32),
-            ("bfloat16", Dtype::BF16, 1e-2_f32),
+        for (label, dtype, st_dtype, tol) in [
+            ("float32", Dtype::Float32, safetensors::Dtype::F32, 0.0_f32),
+            ("float16", Dtype::Float16, safetensors::Dtype::F16, 1e-3_f32),
+            (
+                "bfloat16",
+                Dtype::Bfloat16,
+                safetensors::Dtype::BF16,
+                1e-2_f32,
+            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let mut writer = TensorWriter::with_dtype(dir.path(), dtype).unwrap();
@@ -1165,7 +1170,7 @@ mod tests {
             let out_dir = writer.finalize().unwrap();
 
             let loader = SafetensorsLoader::new(&out_dir).unwrap();
-            assert_eq!(loader.tensor_dtype("t").unwrap(), dtype, "{label}");
+            assert_eq!(loader.tensor_dtype("t").unwrap(), st_dtype, "{label}");
             assert_eq!(loader.tensor_shape("t").unwrap(), vec![4, 8], "{label}");
             assert_close(&values(&loader.load_tensor("t").unwrap()), &data, tol);
         }
@@ -1318,7 +1323,7 @@ mod tests {
     #[test]
     fn one_shard_is_model_safetensors_with_hf_metadata_and_no_scratch_files() {
         let dir = tempfile::tempdir().unwrap();
-        let mut writer = TensorWriter::with_dtype(dir.path(), Dtype::F32).unwrap();
+        let mut writer = TensorWriter::with_dtype(dir.path(), Dtype::Float32).unwrap();
         writer.write_tensor("a", &arr(&[1.0, 2.0], &[2])).unwrap();
         writer.write_tensor("b", &arr(&[3.0], &[1])).unwrap();
         writer.finalize().unwrap();
@@ -1339,7 +1344,7 @@ mod tests {
     fn shards_roll_over_with_hf_names_and_an_index() {
         let dir = tempfile::tempdir().unwrap();
         // 8 bytes per tensor, 16-byte shards: two tensors per shard.
-        let mut writer = TensorWriter::with_dtype(dir.path(), Dtype::F32)
+        let mut writer = TensorWriter::with_dtype(dir.path(), Dtype::Float32)
             .unwrap()
             .with_max_shard_size(16);
         for i in 0..5 {
@@ -1392,7 +1397,7 @@ mod tests {
     #[test]
     fn a_shard_whose_header_outgrows_the_reserve_still_loads() {
         let dir = tempfile::tempdir().unwrap();
-        let mut writer = TensorWriter::with_dtype(dir.path(), Dtype::F32).unwrap();
+        let mut writer = TensorWriter::with_dtype(dir.path(), Dtype::Float32).unwrap();
         let count = 20_000;
         for i in 0..count {
             writer
@@ -1420,7 +1425,7 @@ mod tests {
     #[test]
     fn a_tensor_larger_than_the_limit_gets_its_own_shard() {
         let dir = tempfile::tempdir().unwrap();
-        let mut writer = TensorWriter::with_dtype(dir.path(), Dtype::F32)
+        let mut writer = TensorWriter::with_dtype(dir.path(), Dtype::Float32)
             .unwrap()
             .with_max_shard_size(4);
         writer
@@ -1435,7 +1440,7 @@ mod tests {
     fn dropping_a_writer_without_finalize_leaves_nothing_behind() {
         let dir = tempfile::tempdir().unwrap();
         {
-            let mut writer = TensorWriter::with_dtype(dir.path(), Dtype::F32)
+            let mut writer = TensorWriter::with_dtype(dir.path(), Dtype::Float32)
                 .unwrap()
                 .with_max_shard_size(8);
             writer.write_tensor("a", &arr(&[1.0, 2.0], &[2])).unwrap();
@@ -1454,7 +1459,7 @@ mod tests {
             std::fs::write(dir.path().join(old), b"stale").unwrap();
         }
         std::fs::write(dir.path().join("config.json"), b"{}").unwrap();
-        let mut writer = TensorWriter::with_dtype(dir.path(), Dtype::F32).unwrap();
+        let mut writer = TensorWriter::with_dtype(dir.path(), Dtype::Float32).unwrap();
         writer.write_tensor("a", &arr(&[1.0], &[1])).unwrap();
         writer.finalize().unwrap();
         assert_eq!(list(dir.path()), vec!["config.json", "model.safetensors"]);
@@ -1463,25 +1468,25 @@ mod tests {
     #[test]
     fn writing_a_name_twice_or_nothing_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        let mut writer = TensorWriter::with_dtype(dir.path(), Dtype::F32).unwrap();
+        let mut writer = TensorWriter::with_dtype(dir.path(), Dtype::Float32).unwrap();
         writer.write_tensor("a", &arr(&[1.0], &[1])).unwrap();
         assert!(writer.write_tensor("a", &arr(&[2.0], &[1])).is_err());
         drop(writer);
 
-        let writer = TensorWriter::with_dtype(dir.path(), Dtype::F32).unwrap();
+        let writer = TensorWriter::with_dtype(dir.path(), Dtype::Float32).unwrap();
         assert!(writer.finalize().is_err());
     }
 
     #[test]
     fn a_value_that_overflows_float16_is_an_error_not_infinity() {
         let dir = tempfile::tempdir().unwrap();
-        let mut writer = TensorWriter::with_dtype(dir.path(), Dtype::F16).unwrap();
+        let mut writer = TensorWriter::with_dtype(dir.path(), Dtype::Float16).unwrap();
         let err = writer
             .write_tensor("big", &arr(&[1.0, 70000.0], &[2]))
             .expect_err("must fail");
         assert!(err.to_string().contains("overflow"), "{err}");
         // bfloat16 has the range for it.
-        let mut writer = TensorWriter::with_dtype(dir.path(), Dtype::BF16).unwrap();
+        let mut writer = TensorWriter::with_dtype(dir.path(), Dtype::Bfloat16).unwrap();
         writer
             .write_tensor("big", &arr(&[1.0, 70000.0], &[2]))
             .unwrap();
@@ -1490,7 +1495,7 @@ mod tests {
     #[test]
     fn unsupported_writer_dtypes_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(TensorWriter::with_dtype(dir.path(), Dtype::I8).is_err());
+        assert!(TensorWriter::with_dtype(dir.path(), Dtype::Int8).is_err());
     }
 
     #[test]

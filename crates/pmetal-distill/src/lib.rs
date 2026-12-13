@@ -4,7 +4,8 @@
 //! optimized for Apple Silicon:
 //!
 //! - **Loss Functions**: KL Divergence, Jensen-Shannon / generalized JSD, skew KL,
-//!   Soft Cross-Entropy, Universal Logit Distillation, GKD
+//!   Soft Cross-Entropy, Logit MSE, Sparse KL, Sampled Token KL (RS-KD),
+//!   Universal Logit Distillation, GKD, and Rationale Distillation
 //! - **Hidden State Alignment**: MSE, Cosine, L1 losses between teacher/student layers
 //! - **Offline Distillation**: Compressed logit caching for efficient training
 //! - **Progressive Distillation**: Temperature annealing support

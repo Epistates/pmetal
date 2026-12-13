@@ -63,17 +63,16 @@ fn qwen3_5_config(head_dim: i32) -> String {
 }
 
 fn lora_config() -> LoraConfig {
-    LoraConfig {
-        r: 4,
-        alpha: 8.0,
-        target_modules: vec![
+    LoraConfig::builder()
+        .r(4)
+        .alpha(8.0)
+        .target_modules(vec![
             "q_proj".into(),
             "k_proj".into(),
             "v_proj".into(),
             "o_proj".into(),
-        ],
-        ..Default::default()
-    }
+        ])
+        .build()
 }
 
 fn adapted(config_json: &str) -> AdaptedModel {

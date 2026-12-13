@@ -235,6 +235,11 @@ pub(crate) fn initialise(
             })?;
             loftq(&w, rank, scale, LOFTQ_ITERATIONS, quantize)?
         }
+        other => {
+            return Err(LoraError::InvalidState(format!(
+                "unsupported LoRA initialisation method: {other}"
+            )));
+        }
     };
     let adapter = linear
         .adapter

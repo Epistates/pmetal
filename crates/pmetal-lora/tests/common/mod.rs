@@ -585,13 +585,12 @@ pub fn every_projection(model: &mut DynamicModel) -> Vec<String> {
 
 /// A rank-4 adapter on every projection of `model`, the LM head's included.
 pub fn every_projection_lora(model: &mut DynamicModel) -> LoraConfig {
-    LoraConfig {
-        r: 4,
-        alpha: 8.0,
-        dropout: 0.0,
-        target_modules: every_projection(model),
-        ..Default::default()
-    }
+    LoraConfig::builder()
+        .r(4)
+        .alpha(8.0)
+        .dropout(0.0)
+        .target_modules(every_projection(model))
+        .build()
 }
 
 /// Deterministic token ids inside the configured vocab.
@@ -607,10 +606,12 @@ pub fn input_ids(vocab_size: i32) -> Array {
 /// than through `Linear::forward`, never sees the adapter on it.
 pub fn silent_adapters(prepare: impl Fn(&mut DynamicModel)) -> Vec<String> {
     let mut silent = Vec::new();
+    let mut checked = 0;
     for case in cases() {
         let Ok(mut base) = DynamicModel::from_config(case.config_json) else {
             continue;
         };
+        checked += 1;
         prepare(&mut base);
         let lora = every_projection_lora(&mut base);
         let mut model = AdaptedModel::attach(base, lora).expect("attach");
@@ -649,6 +650,10 @@ pub fn silent_adapters(prepare: impl Fn(&mut DynamicModel)) -> Vec<String> {
             model.set_lora_parameters(&FlattenedModuleParam::from([(b_key, b.clone())]));
         }
     }
+    assert!(
+        checked >= 15,
+        "silent_adapters exercised only {checked} architectures"
+    );
     silent
 }
 

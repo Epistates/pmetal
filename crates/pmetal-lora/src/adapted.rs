@@ -90,7 +90,10 @@ impl AdaptedModel {
     /// `config.target_modules` gets one. An empty `target_modules` (the
     /// default) or `all-linear` adapts every projection except the output
     /// layer (the LM head), as PEFT's `all-linear` does; name it (`lm_head`)
-    /// to adapt it. MoE routers and routed experts are never adapted.
+    /// to adapt it. MoE routers are never adapted; routed experts on models
+    /// whose experts implement `visit_experts_mut` (`Qwen3MoE`, `Qwen3Next`,
+    /// `DeepSeek`, `NemotronH`) receive one adapter per expert at rank
+    /// `r / top_k` when adapted.
     ///
     /// `config.init_lora_weights` says how the adapters start. PiSSA and
     /// OLoRA move part of each adapted weight into its adapter and need a

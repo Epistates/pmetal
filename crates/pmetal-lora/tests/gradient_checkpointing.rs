@@ -221,12 +221,11 @@ const CASES: &[(&str, &str)] = &[
 const SEQ_LEN: i32 = 32;
 
 fn build(config_json: &str) -> AdaptedModel {
-    let config = LoraConfig {
-        r: 8,
-        alpha: 16.0,
-        target_modules: vec!["q_proj".into(), "v_proj".into()],
-        ..Default::default()
-    };
+    let config = LoraConfig::builder()
+        .r(8)
+        .alpha(16.0)
+        .target_modules(vec!["q_proj".into(), "v_proj".into()])
+        .build();
     let model = DynamicModel::from_config(config_json).expect("architecture should build");
     AdaptedModel::attach(model, config).expect("adapters should attach")
 }
@@ -321,16 +320,34 @@ fn the_support_check_and_the_setter_agree() {
     // `supports_gradient_checkpointing` and `set_gradient_checkpointing` carry
     // separate match arms on `DynamicModel`, because callers have to ask before
     // enabling and enabling needs `&mut self`. This holds the two lists
-    // against each other, including for architectures that support neither.
-    let all_configs = CASES.iter().map(|(name, json)| (*name, *json));
-    for (name, config_json) in all_configs {
+    // against each other, including architectures that support neither.
+    let unsupported: Vec<_> = crate::common::cases()
+        .into_iter()
+        .filter(|c| c.name == "gemma4")
+        .map(|c| (c.name, c.config_json))
+        .collect();
+    assert!(
+        !unsupported.is_empty(),
+        "expected gemma4 in common::cases()"
+    );
+
+    let mut saw_supported = false;
+    let mut saw_unsupported = false;
+    for (name, config_json) in CASES.iter().copied().chain(unsupported) {
         let mut model = DynamicModel::from_config(config_json).unwrap();
+        let supported = model.supports_gradient_checkpointing();
         assert_eq!(
-            model.supports_gradient_checkpointing(),
+            supported,
             model.set_gradient_checkpointing(true),
             "{name}: the support check and the setter disagree"
         );
+        if supported {
+            saw_supported = true;
+        } else {
+            saw_unsupported = true;
+        }
     }
+    assert!(saw_supported && saw_unsupported);
 }
 
 #[test]

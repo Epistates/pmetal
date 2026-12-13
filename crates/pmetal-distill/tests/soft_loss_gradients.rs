@@ -11,7 +11,7 @@
 use pmetal_distill::losses::{
     DistillLoss, HiddenStateLoss, JensenShannonLoss, KlDivergenceLoss, SoftCrossEntropyLoss,
 };
-use pmetal_distill::{DistillConfig, DistillMethod, Distiller, LossConfig, LossType};
+use pmetal_distill::{DistillConfig, Distiller, LossConfig, LossType};
 use pmetal_runtime::compat::Array;
 use pmetal_runtime::compat::nn::value_and_grad_explicit;
 use serial_test::serial;
@@ -179,20 +179,15 @@ fn softmax_rows(x: &[f32], vocab: usize, temperature: f32) -> Vec<f32> {
 }
 
 fn kl_distiller(temperature: f32, alpha: f32) -> Distiller {
-    Distiller::new(DistillConfig {
-        teacher: "t".to_string(),
-        student: "s".to_string(),
-        method: DistillMethod::Online,
-        loss: LossConfig {
-            loss_type: LossType::KlDivergence,
-            temperature,
-            alpha,
-            ..LossConfig::default()
-        },
-        offline: None,
-        output_path: None,
-        training: Default::default(),
-    })
+    Distiller::new(
+        DistillConfig::new("t", "s").with_loss(
+            LossConfig::builder()
+                .loss_type(LossType::KlDivergence)
+                .temperature(temperature)
+                .alpha(alpha)
+                .build(),
+        ),
+    )
     .unwrap()
 }
 

@@ -148,19 +148,18 @@ mod tests {
         );
     }
 
-    /// Verify gradients flow through MSE loss (finite + non-zero).
+    /// Verify gradients flow through `MseLoss::compute` and match the
+    /// analytical derivative `2 * (student - teacher) / N`.
     #[test]
     #[serial]
     fn test_mse_gradient_flow() {
         use pmetal_runtime::compat::nn::value_and_grad_explicit;
 
         let teacher = Array::from_f32_slice(&[1.0_f32, 2.0, 3.0, 4.0], &[1, 1, 4]);
+        let mse = MseLoss::new();
 
-        let loss_fn = |inputs: &[Array]| -> Array {
-            let student = &inputs[0];
-            let diff = student.subtract(&teacher);
-            diff.multiply(&diff).mean_all()
-        };
+        let loss_fn =
+            |inputs: &[Array]| -> Array { mse.compute(&teacher, &inputs[0], 1.0).unwrap() };
 
         let student = Array::from_f32_slice(&[4.0_f32, 3.0, 2.0, 1.0], &[1, 1, 4]);
         let (loss_val_arr, grads) = value_and_grad_explicit(loss_fn, &[student], &[]).unwrap();
@@ -169,29 +168,21 @@ mod tests {
         grads[0].eval();
 
         let loss_val: f32 = loss_val_arr.item();
+        // diff = [3, 1, -1, -3], mean squared = (9 + 1 + 1 + 9) / 4 = 5.0
         assert!(
-            loss_val.is_finite(),
-            "MSE loss must be finite, got {}",
-            loss_val
-        );
-        assert!(
-            loss_val > 0.0,
-            "MSE loss must be positive, got {}",
+            (loss_val - 5.0).abs() < 1e-5,
+            "MSE loss must be 5.0, got {}",
             loss_val
         );
 
         let grad_data: Vec<f32> = grads[0].clone().to_f32_vec(4).unwrap();
-        let grad_norm: f32 = grad_data.iter().map(|&g| g * g).sum::<f32>().sqrt();
-        assert!(
-            grad_norm.is_finite(),
-            "gradient must be finite, got norm={}",
-            grad_norm
-        );
-        assert!(
-            grad_norm > 1e-10,
-            "gradient must be non-zero, got norm={}",
-            grad_norm
-        );
+        let expected_grads = [1.5_f32, 0.5, -0.5, -1.5];
+        for (got, want) in grad_data.iter().zip(expected_grads) {
+            assert!(
+                (got - want).abs() < 1e-5,
+                "gradient {got} != analytical {want}"
+            );
+        }
     }
 
     #[test]

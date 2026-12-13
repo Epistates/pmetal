@@ -46,3 +46,33 @@ impl MergeMethod for PassthroughMerge {
         Ok(tensors[0].clone())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{arr, assert_close, values};
+
+    #[test]
+    fn passthrough_returns_first_tensor_unchanged() {
+        let first = arr(&[1.5, -2.5, 3.0], &[3]);
+        let second = arr(&[9.0, 9.0, 9.0], &[3]);
+        let base = arr(&[0.0, 0.0, 0.0], &[3]);
+        let out = PassthroughMerge::new()
+            .merge(
+                &[first, second],
+                Some(&base),
+                &[],
+                &MergeParameters::default(),
+            )
+            .unwrap();
+        assert_close(&values(&out), &[1.5, -2.5, 3.0], 1e-6);
+    }
+
+    #[test]
+    fn passthrough_rejects_empty_models() {
+        let err = PassthroughMerge::new()
+            .merge(&[], None, &[], &MergeParameters::default())
+            .unwrap_err();
+        assert!(matches!(err, MergeError::NotEnoughModels { .. }));
+    }
+}

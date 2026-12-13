@@ -91,19 +91,20 @@ fn fp8_models_merge_as_their_dequantized_weights() {
     );
     write_fp8_model(&a, 4.0, 4.0, [0.5, 2.0], 1.0); // dequantizes to 2 | 8
     write_fp8_model(&b, 2.0, 1.0, [1.0, 4.0], 3.0); // dequantizes to 2 | 4
-    let config = MergeConfig {
-        merge_method: MergeMethodConfig::Linear,
-        models: [&a, &b]
-            .iter()
-            .map(|d| ModelConfig {
-                model: d.to_string_lossy().into_owned(),
-                parameters: Default::default(),
-            })
-            .collect(),
-        output_path: Some(out.clone()),
-        dtype: "float32".into(),
-        ..Default::default()
-    };
+    let config = MergeConfig::builder()
+        .merge_method(MergeMethodConfig::Linear)
+        .models(
+            [&a, &b]
+                .iter()
+                .map(|d| ModelConfig {
+                    model: d.to_string_lossy().into_owned(),
+                    parameters: Default::default(),
+                })
+                .collect(),
+        )
+        .output_path(out.clone())
+        .dtype("float32")
+        .build();
     run_merge(&config).unwrap();
 
     let merged = read_tensor(&out, W);

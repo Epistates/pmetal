@@ -415,4 +415,41 @@ mod tests {
         let v = crate::test_util::values(&result);
         assert!((v[0] - 7.5).abs() < 1e-5, "got {}", v[0]);
     }
+
+    #[test]
+    fn fallback_disabled_rejects_nameless_merge_and_missing_fisher_errors() {
+        let workdir = tempfile::tempdir().unwrap();
+        let f_a = workdir.path().join("fisher_a");
+        let f_b = workdir.path().join("fisher_b");
+        write_fisher_safetensors(&f_a, &[("w", vec![1.0_f32; 2], vec![2])]);
+        write_fisher_safetensors(&f_b, &[("other", vec![1.0_f32; 2], vec![2])]);
+
+        let t1 = Array::from_f32_slice(&[2.0_f32, 4.0], &[2]);
+        let t2 = Array::from_f32_slice(&[6.0_f32, 8.0], &[2]);
+        let strict = FisherMerge::new(vec![f_a, f_b]).with_fallback_to_mean(false);
+
+        let nameless = strict
+            .merge(
+                &[t1.clone(), t2.clone()],
+                None,
+                &[MergeParameters::default(), MergeParameters::default()],
+                &MergeParameters::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(nameless, MergeError::InvalidConfig(_)));
+
+        let missing = strict
+            .merge_named(
+                "w",
+                &[t1, t2],
+                None,
+                &[MergeParameters::default(), MergeParameters::default()],
+                &MergeParameters::default(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(missing, MergeError::TensorNotFound(_)),
+            "got {missing:?}"
+        );
+    }
 }

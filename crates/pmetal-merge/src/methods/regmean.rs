@@ -574,4 +574,55 @@ mod tests {
             "{diagonal:?}"
         );
     }
+
+    #[test]
+    fn fallback_disabled_rejects_nameless_merge_and_zero_gram_errors() {
+        let workdir = tempfile::tempdir().unwrap();
+        let g_a = workdir.path().join("g_a");
+        let g_b = workdir.path().join("g_b");
+        write_grams(&g_a, &[("w", vec![0.0_f32; 4], vec![2, 2])]);
+        write_grams(&g_b, &[("w", vec![0.0_f32; 4], vec![2, 2])]);
+
+        let t1 = Array::from_f32_slice(&[1.0_f32, 2.0, 3.0, 4.0], &[2, 2]);
+        let t2 = Array::from_f32_slice(&[5.0_f32, 6.0, 7.0, 8.0], &[2, 2]);
+
+        let strict = RegMeanMerge::new(vec![g_a.clone(), g_b.clone()])
+            .with_ridge(0.0)
+            .with_fallback_to_mean(false);
+        let nameless_err = strict
+            .merge(
+                &[t1.clone(), t2.clone()],
+                None,
+                &[MergeParameters::default(), MergeParameters::default()],
+                &MergeParameters::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(nameless_err, MergeError::InvalidConfig(_)));
+
+        let singular_err = strict
+            .merge_named(
+                "w",
+                &[t1.clone(), t2.clone()],
+                None,
+                &[MergeParameters::default(), MergeParameters::default()],
+                &MergeParameters::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(singular_err, MergeError::InvalidConfig(_)));
+
+        let fallback_ok = RegMeanMerge::new(vec![g_a, g_b])
+            .with_fallback_to_mean(true)
+            .merge_named(
+                "missing.weight",
+                &[t1, t2],
+                None,
+                &[MergeParameters::default(), MergeParameters::default()],
+                &MergeParameters::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            crate::test_util::values(&fallback_ok),
+            vec![3.0, 4.0, 5.0, 6.0]
+        );
+    }
 }

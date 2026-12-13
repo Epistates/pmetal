@@ -36,11 +36,7 @@ fn build(config: &str) -> DynamicModel {
 }
 
 fn lora() -> LoraConfig {
-    LoraConfig {
-        r: 4,
-        alpha: 8.0,
-        ..Default::default()
-    }
+    LoraConfig::builder().r(4).alpha(8.0).build()
 }
 
 fn drain() {

@@ -59,6 +59,7 @@ use pmetal_hub::safetensors_index::{INDEX_FILE, IndexError, ShardIndex};
 
 /// Configuration for the streaming f64-accurate LoRA merge.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct AccurateMergeConfig {
     /// Path to the base model directory or single `.safetensors` file.
     pub base_model_path: PathBuf,

@@ -171,6 +171,34 @@ mod tests {
         );
     }
 
+    fn js_f64_ref(t: &[f32], s: &[f32], vocab: usize, temp: f32) -> f64 {
+        let inv_t = 1.0 / temp as f64;
+        let softmax = |row: &[f32]| -> Vec<f64> {
+            let scaled: Vec<f64> = row.iter().map(|&v| v as f64 * inv_t).collect();
+            let max = scaled.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let exps: Vec<f64> = scaled.iter().map(|&v| (v - max).exp()).collect();
+            let sum: f64 = exps.iter().sum();
+            exps.into_iter().map(|e| e / sum).collect()
+        };
+        let rows = t.len() / vocab;
+        let mut total = 0.0;
+        for (tr, sr) in t.chunks_exact(vocab).zip(s.chunks_exact(vocab)) {
+            let p = softmax(tr);
+            let q = softmax(sr);
+            let js: f64 = p
+                .iter()
+                .zip(&q)
+                .map(|(&pi, &qi)| {
+                    let m = 0.5 * (pi + qi);
+                    0.5 * (if pi > 0.0 { pi * (pi / m).ln() } else { 0.0 }
+                        + if qi > 0.0 { qi * (qi / m).ln() } else { 0.0 })
+                })
+                .sum();
+            total += js;
+        }
+        total / rows as f64
+    }
+
     #[test]
     #[serial]
     fn test_larger_batch() {
@@ -190,78 +218,66 @@ mod tests {
         let student = Array::from_f32_slice(&student_data, &[batch_size, seq_len, vocab_size]);
 
         let loss = JensenShannonLoss::new();
-        let result = loss.compute(&teacher, &student, 2.0).unwrap();
-        let value: f32 = result.item();
-
-        // Should be positive and finite
-        assert!(value >= 0.0, "JS should be non-negative");
-        assert!(value.is_finite(), "JS should be finite");
+        let value = loss.compute(&teacher, &student, 2.0).unwrap().item::<f32>() as f64;
+        let expected = js_f64_ref(&teacher_data, &student_data, vocab_size as usize, 2.0);
+        assert!(
+            (value - expected).abs() < 1e-4,
+            "large batch JS {value} vs host f64 {expected}"
+        );
     }
 
     // -----------------------------------------------------------------
     // Cross-vocab / sparse top-k tests
     // -----------------------------------------------------------------
 
-    /// JS divergence with teacher smaller than student vocab.
+    /// Cross-vocab JS matches sparse top-k projection and respects ln(2) bound
+    /// whether teacher or student has the wider vocabulary.
     #[test]
     #[serial]
     fn test_js_cross_vocab_teacher_smaller() {
-        let teacher_vocab = 80_i32;
-        let student_vocab = 100_i32;
-        let batch = 2_i32;
-        let seq = 4_i32;
+        let teacher_vocab = 8_i32;
+        let student_vocab = 12_i32;
+        let mut t_row = vec![-10.0_f32; 8];
+        t_row[0] = 3.0;
+        t_row[1] = 1.0;
+        let mut s_row = vec![-10.0_f32; 12];
+        s_row[0] = 1.0;
+        s_row[1] = 3.0;
 
-        let teacher_data: Vec<f32> = (0..(batch * seq * teacher_vocab))
-            .map(|i| (i % 40) as f32 - 20.0)
-            .collect();
-        let student_data: Vec<f32> = (0..(batch * seq * student_vocab))
-            .map(|i| (i * 3 % 40) as f32 - 20.0)
-            .collect();
-        let teacher = Array::from_f32_slice(&teacher_data, &[batch, seq, teacher_vocab]);
-        let student = Array::from_f32_slice(&student_data, &[batch, seq, student_vocab]);
+        let teacher = Array::from_f32_slice(&t_row, &[1, 1, teacher_vocab]);
+        let student = Array::from_f32_slice(&s_row, &[1, 1, student_vocab]);
 
-        let loss = JensenShannonLoss::new().with_sparse_top_k(32);
-        let result = loss.compute(&teacher, &student, 2.0).unwrap();
-        let value: f32 = result.item();
-
-        assert!(value >= 0.0, "JS must be non-negative, got {}", value);
-        assert!(value.is_finite(), "JS must be finite, got {}", value);
-        // JS is bounded by ln(2) ≈ 0.693
+        let loss = JensenShannonLoss::new().with_sparse_top_k(2);
+        let value = loss.compute(&teacher, &student, 1.0).unwrap().item::<f32>() as f64;
+        let expected = js_f64_ref(&t_row[..2], &s_row[..2], 2, 1.0);
         assert!(
-            value <= 2.0_f32.ln() + 1e-4,
-            "JS must be bounded by ln(2), got {}",
-            value
+            value > 0.1 && (value - expected).abs() < 1e-4,
+            "{value} vs {expected}"
         );
     }
 
-    /// JS divergence with teacher larger than student vocab.
+    /// JS divergence with teacher larger than student vocab matches top-k slice.
     #[test]
     #[serial]
     fn test_js_cross_vocab_teacher_larger() {
-        let teacher_vocab = 100_i32;
-        let student_vocab = 80_i32;
-        let batch = 2_i32;
-        let seq = 4_i32;
+        let teacher_vocab = 12_i32;
+        let student_vocab = 8_i32;
+        let mut t_row = vec![-10.0_f32; 12];
+        t_row[0] = 3.0;
+        t_row[1] = 1.0;
+        let mut s_row = vec![-10.0_f32; 8];
+        s_row[0] = 1.0;
+        s_row[1] = 3.0;
 
-        let teacher_data: Vec<f32> = (0..(batch * seq * teacher_vocab))
-            .map(|i| (i % 40) as f32 - 20.0)
-            .collect();
-        let student_data: Vec<f32> = (0..(batch * seq * student_vocab))
-            .map(|i| (i * 3 % 40) as f32 - 20.0)
-            .collect();
-        let teacher = Array::from_f32_slice(&teacher_data, &[batch, seq, teacher_vocab]);
-        let student = Array::from_f32_slice(&student_data, &[batch, seq, student_vocab]);
+        let teacher = Array::from_f32_slice(&t_row, &[1, 1, teacher_vocab]);
+        let student = Array::from_f32_slice(&s_row, &[1, 1, student_vocab]);
 
-        let loss = JensenShannonLoss::new().with_sparse_top_k(32);
-        let result = loss.compute(&teacher, &student, 2.0).unwrap();
-        let value: f32 = result.item();
-
-        assert!(value >= 0.0, "JS must be non-negative, got {}", value);
-        assert!(value.is_finite(), "JS must be finite, got {}", value);
+        let loss = JensenShannonLoss::new().with_sparse_top_k(2);
+        let value = loss.compute(&teacher, &student, 1.0).unwrap().item::<f32>() as f64;
+        let expected = js_f64_ref(&t_row[..2], &s_row[..2], 2, 1.0);
         assert!(
-            value <= 2.0_f32.ln() + 1e-4,
-            "JS must be bounded by ln(2), got {}",
-            value
+            value > 0.1 && (value - expected).abs() < 1e-4,
+            "{value} vs {expected}"
         );
     }
 
@@ -274,78 +290,79 @@ mod tests {
         let teacher_vocab = 10_i32;
         let student_vocab = 8_i32;
 
-        let teacher_data: Vec<f32> = (0..(batch * seq * teacher_vocab))
-            .map(|i| i as f32)
+        // Identical top-k logits across both tensors -> JS ~ 0.
+        let shared: Vec<f32> = (0..(batch * seq * student_vocab))
+            .map(|i| (i % student_vocab) as f32)
             .collect();
-        let student_data: Vec<f32> = (0..(batch * seq * student_vocab))
-            .map(|i| i as f32)
-            .collect();
+        let mut teacher_data = Vec::with_capacity((batch * seq * teacher_vocab) as usize);
+        for chunk in shared.chunks_exact(student_vocab as usize) {
+            teacher_data.extend_from_slice(chunk);
+            teacher_data.extend_from_slice(&[-20.0, -20.0]);
+        }
         let teacher = Array::from_f32_slice(&teacher_data, &[batch, seq, teacher_vocab]);
-        let student = Array::from_f32_slice(&student_data, &[batch, seq, student_vocab]);
+        let student = Array::from_f32_slice(&shared, &[batch, seq, student_vocab]);
 
-        let loss = JensenShannonLoss::new().with_sparse_top_k(4);
+        let loss = JensenShannonLoss::new().with_sparse_top_k(8);
         let result = loss.compute(&teacher, &student, 1.0).unwrap();
         let value: f32 = result.item();
 
-        // Scalar result
         assert!(result.shape().is_empty(), "result should be scalar");
-        assert!(value.is_finite(), "JS must be finite, got {}", value);
-        assert!(value >= 0.0, "JS must be non-negative, got {}", value);
+        assert!(
+            value.abs() < 1e-5,
+            "matching top-k logits should give ~0 JS, got {value}"
+        );
     }
 
-    /// Cross-vocab JS is symmetric: JS(teacher_a, student_a) ≈ JS(teacher_b, student_b)
-    /// when the roles are swapped via argument order.
+    /// Cross-vocab JS is symmetric: JS(teacher, student) == JS(student, teacher)
+    /// when both top-k slices share the same support.
     #[test]
     #[serial]
     fn test_js_cross_vocab_symmetry_hint() {
-        // When both are within range (student_vocab > teacher_vocab so no masking),
-        // swapping teacher/student should give the same value (JS is symmetric).
-        let teacher_vocab = 6_i32;
-        let student_vocab = 10_i32;
-
-        // Identical logit values for the shared 6 tokens
-        let shared: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
-        let extended: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0, 0.0, 0.0, 0.0];
-        let teacher = Array::from_f32_slice(&shared, &[1, 1, teacher_vocab]);
-        let student = Array::from_f32_slice(&extended, &[1, 1, student_vocab]);
+        let a_vals = [1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0, -30.0, -30.0];
+        let b_vals = [6.0_f32, 5.0, 4.0, 3.0, 2.0, 1.0, -30.0, -30.0, -30.0, -30.0];
+        let a = Array::from_f32_slice(&a_vals, &[1, 1, 8]);
+        let b = Array::from_f32_slice(&b_vals, &[1, 1, 10]);
 
         let loss = JensenShannonLoss::new().with_sparse_top_k(6);
-        let result = loss.compute(&teacher, &student, 1.0).unwrap();
-        let value: f32 = result.item();
+        let js_ab = loss.compute(&a, &b, 1.0).unwrap().item::<f32>() as f64;
+        let js_ba = loss.compute(&b, &a, 1.0).unwrap().item::<f32>() as f64;
+        let expected = js_f64_ref(&a_vals[..6], &b_vals[..6], 6, 1.0);
 
-        assert!(value.is_finite(), "JS must be finite, got {}", value);
-        assert!(value >= 0.0, "JS must be non-negative, got {}", value);
+        assert!(
+            js_ab > 0.2,
+            "non-identical distributions must have >0 JS: {js_ab}"
+        );
+        assert!(
+            (js_ab - js_ba).abs() < 1e-5,
+            "JS must be symmetric: {js_ab} vs {js_ba}"
+        );
+        assert!(
+            (js_ab - expected).abs() < 1e-4,
+            "JS {js_ab} != host f64 {expected}"
+        );
     }
 
-    /// Configurable top-k builder produces valid output for multiple k values.
+    /// Configurable top-k builder converges to exact full-vocab JS as k grows.
     #[test]
     #[serial]
     fn test_js_with_sparse_top_k_builder() {
-        let teacher = Array::from_f32_slice(
-            &(0..200).map(|i| i as f32).collect::<Vec<_>>(),
-            &[1, 1, 200],
-        );
-        let student = Array::from_f32_slice(
-            &(0..150).map(|i| i as f32).collect::<Vec<_>>(),
-            &[1, 1, 150],
-        );
+        let n = 64_usize;
+        let t_data: Vec<f32> = (0..n).map(|i| (i as f32) * 0.2).collect();
+        let s_data: Vec<f32> = (0..n).map(|i| ((n - 1 - i) as f32) * 0.2).collect();
+        let teacher = Array::from_f32_slice(&t_data, &[1, 1, n as i32]);
+        let student = Array::from_f32_slice(&s_data, &[1, 1, n as i32]);
 
-        for k in [8, 32, 64, 128] {
-            let loss = JensenShannonLoss::new().with_sparse_top_k(k);
-            let result = loss.compute(&teacher, &student, 2.0).unwrap();
-            let value: f32 = result.item();
-            assert!(
-                value.is_finite(),
-                "JS should be finite for k={}: {}",
-                k,
-                value
-            );
-            assert!(
-                value >= 0.0,
-                "JS should be non-negative for k={}: {}",
-                k,
-                value
-            );
-        }
+        let full = js_f64_ref(&t_data, &s_data, n, 2.0);
+        // Same vocab + large k must match full-vocab JS closely; mismatched vocab + full k
+        // matches full-vocab with padding excluded.
+        let js_k64 = JensenShannonLoss::new()
+            .with_sparse_top_k(64)
+            .compute(&teacher, &student, 2.0)
+            .unwrap()
+            .item::<f32>() as f64;
+        assert!(
+            (js_k64 - full).abs() < 1e-4,
+            "top_k=vocab should match exact JS: {js_k64} vs {full}"
+        );
     }
 }

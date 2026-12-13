@@ -47,15 +47,20 @@
 //! current `t`; after the optimizer step, hand the objective's value to
 //! [`observe`](TaidDistiller::observe) to advance `t`.
 //!
-//! ```rust,ignore
+//! ```
 //! use pmetal_distill::{TaidConfig, TaidDistiller};
+//! use pmetal_runtime::compat::{Array, Dtype};
 //!
 //! let mut taid = TaidDistiller::new(TaidConfig::default())?;
+//! let teacher_logits = Array::from_slice(&[2.0f32, 0.5, -1.0, 0.0, 1.5, 0.0, -0.5, 0.2], &[1, 2, 4]);
+//! let student_logits = Array::from_slice(&[0.5f32, 0.4, 0.1, 0.0, 0.3, 0.2, 0.1, 0.4], &[1, 2, 4]);
+//! let mask = pmetal_runtime::compat::ops::ones(&[1, 2], Dtype::Float32);
+//! let total_steps = 4;
 //! for step in 1..=total_steps {
 //!     let out = taid.compute_loss(&teacher_logits, &student_logits, Some(&mask), None)?;
-//!     // ... differentiate out.total, update the student ...
 //!     taid.observe(out.distillation.item::<f32>() as f64, step, total_steps);
 //! }
+//! # Ok::<(), pmetal_distill::TaidError>(())
 //! ```
 //!
 //! The teacher and the student must share a vocabulary (the mixture is taken
