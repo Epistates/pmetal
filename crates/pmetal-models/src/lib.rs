@@ -62,9 +62,11 @@ pub mod gemma4_mtp;
 pub mod generation;
 pub mod layer_stream;
 pub mod loader;
+pub mod looped_depth;
 pub mod model_thread;
 pub mod moe_routing;
 pub mod mtp;
+pub mod offload_plan;
 /// Compiled fast-path native inference engines (Qwen3, Gemma 4, DeepSeek,
 /// GPT-OSS, Llama 4) exposed alongside `architectures` / `DynamicModel` so
 /// `pmetal-models` serves as the single canonical model-layer entry point.
@@ -80,6 +82,7 @@ pub mod resolve;
 pub mod rl_generation;
 pub mod speculative;
 pub mod speculator;
+pub mod thinking_budget;
 pub mod traits;
 pub mod weight_format;
 
@@ -92,6 +95,8 @@ pub use layer_stream::{
     StreamedLayerWeights, TensorSliceSpec,
 };
 pub use loader::*;
+pub use looped_depth::{LoopedDepthBridge, LoopedDepthConfig, LoopedDepthRuntime};
+pub use offload_plan::{AdaptiveOffloadPlan, HardwareProfile, plan_moe_offload};
 pub use pld::{PldConfig, PromptLookupDrafter, generate_pld_streaming_with};
 pub use qwen3_next_mtp::*;
 pub use resolve::UnsupportedModel;
@@ -102,6 +107,7 @@ pub use speculative::{
     AdaptiveDraftBudget, SpeculativeDecodeMetrics, SpeculativeDraws, correction_log_probs,
     token_probability_from_log_probs,
 };
+pub use thinking_budget::ThinkingBudget;
 pub use traits::{CausalLMModel, ModelConfig};
 pub use weight_format::{GgufModelConfig, WeightFormat, WeightFormatError, WeightLoader};
 

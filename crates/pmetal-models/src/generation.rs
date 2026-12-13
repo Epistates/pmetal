@@ -1028,9 +1028,28 @@ where
 /// * `config` - Generation configuration
 /// * `cache` - Pre-allocated KV cache
 pub fn generate_cached_async_streaming<F, C>(
+    forward_fn: F,
+    input_ids: &[u32],
+    config: GenerationConfig,
+    cache: &mut KVCache,
+    on_token: C,
+) -> Result<GenerationOutput, Exception>
+where
+    F: FnMut(&Array, &mut KVCache) -> Result<Array, Exception>,
+    C: FnMut(u32) -> bool,
+{
+    let sampler = config.sampler(input_ids);
+    generate_cached_async_streaming_with(forward_fn, input_ids, config, sampler, cache, on_token)
+}
+
+/// Variant of [`generate_cached_async_streaming`] that accepts a pre-built
+/// [`DecodeSampler`] (e.g. with logit processors such as `ThinkingBudget` or
+/// structured-output constraints attached).
+pub fn generate_cached_async_streaming_with<F, C>(
     mut forward_fn: F,
     input_ids: &[u32],
     config: GenerationConfig,
+    mut sampler: DecodeSampler,
     cache: &mut KVCache,
     mut on_token: C,
 ) -> Result<GenerationOutput, Exception>
@@ -1042,7 +1061,6 @@ where
     let _stream = GenerationStream::enter();
 
     let mut all_tokens: Vec<u32> = input_ids.to_vec();
-    let mut sampler = config.sampler(input_ids);
     let prompt_len = input_ids.len();
 
     let logits = run_cached_prefill_chunks(input_ids, config.prefill_step_size, |chunk_input| {

@@ -28,12 +28,22 @@ const PACKED: DynamicModelLoadOptions = DynamicModelLoadOptions {
     keep_quantized: true,
     ple_model_dir: None,
     ple_offload: pmetal_runtime::disk_embedding::PleOffloadMode::Auto,
+    moe_routing: pmetal_models::moe_routing::MoeRoutingOverride {
+        top_k: None,
+        norm_rescale: false,
+    },
+    looped_depth: None,
 };
 const UNPACKED: DynamicModelLoadOptions = DynamicModelLoadOptions {
     prefer_expert_offload: false,
     keep_quantized: false,
     ple_model_dir: None,
     ple_offload: pmetal_runtime::disk_embedding::PleOffloadMode::Auto,
+    moe_routing: pmetal_models::moe_routing::MoeRoutingOverride {
+        top_k: None,
+        norm_rescale: false,
+    },
+    looped_depth: None,
 };
 
 /// `vocab_size` of a config, at the top level or under `text_config`.

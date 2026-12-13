@@ -63,7 +63,7 @@ use serde::{Deserialize, Serialize};
 use super::qwen3_next::{
     GateActivation, Qwen3NextAttention, Qwen3NextConfig, Qwen3NextGatedDeltaNet,
     Qwen3NextRoutedExpertMode, Qwen3NextSanitizeOptions, Qwen3NextSparseMoeBlock, RopeParameters,
-    attach_expert_offload, sanitize_weights, take_packed_experts,
+    attach_expert_offload, attach_expert_offload_with_options, sanitize_weights, take_packed_experts,
 };
 use super::utils::LoadReport;
 use crate::loader::LoadError;
@@ -527,6 +527,7 @@ impl Qwen4ExpConfig {
                     })
                     .collect(),
             ),
+            mtp_num_hidden_layers: self.mtp_num_hidden_layers,
             ..Qwen3NextConfig::default()
         }
     }
@@ -1543,7 +1544,9 @@ impl Qwen4ExpDecoderLayer {
         kv_cache: Option<&mut KVCache>,
         mamba_cache: Option<&mut MambaCache>,
         positions: Option<&Array>,
-        layer_idx: usize,
+        kv_slot: usize,
+        mamba_slot: usize,
+        run_ple: bool,
         layout: Qwen4ExpCacheLayout,
     ) -> Result<Array, Exception> {
         self.forward_with_backend(
@@ -1552,7 +1555,9 @@ impl Qwen4ExpDecoderLayer {
             Qwen4AttentionBackend::Cache(kv_cache),
             mamba_cache,
             positions,
-            layer_idx,
+            kv_slot,
+            mamba_slot,
+            run_ple,
             layout,
         )
     }
@@ -1565,11 +1570,13 @@ impl Qwen4ExpDecoderLayer {
         backend: Qwen4AttentionBackend<'_>,
         mut mamba_cache: Option<&mut MambaCache>,
         positions: Option<&Array>,
-        layer_idx: usize,
+        kv_slot: usize,
+        mamba_slot: usize,
+        run_ple: bool,
         layout: Qwen4ExpCacheLayout,
     ) -> Result<Array, Exception> {
         let mut h = streams.clone();
-        if let (Some(ple), Some(k)) = (&self.ple, self.ple_index) {
+        if run_ple && let (Some(ple), Some(k)) = (&self.ple, self.ple_index) {
             let out = match mamba_cache.as_deref_mut() {
                 Some(cache) => {
                     let mut context = cache.get(layout.ple_tokens(k)).cloned().unwrap_or_default();
@@ -1592,7 +1599,7 @@ impl Qwen4ExpDecoderLayer {
         let out = if let Some(gdn) = self.linear_attn.as_mut() {
             let state = mamba_cache
                 .as_deref_mut()
-                .and_then(|c| c.get_mut(layer_idx));
+                .and_then(|c| c.get_mut(mamba_slot));
             gdn.forward(&mixed, None, state)?
         } else {
             let attention = self
@@ -1603,12 +1610,12 @@ impl Qwen4ExpDecoderLayer {
                 Qwen4AttentionBackend::Cache(kv_cache) => {
                     let offset = kv_cache
                         .as_deref()
-                        .map_or(0, |c| c.rope_offset_for(layer_idx));
+                        .map_or(0, |c| c.rope_offset_for(kv_slot));
                     let is_standard_cache = kv_cache.as_deref().is_some_and(|c| {
                         matches!(c.config().mode, pmetal_cache::kv_cache::CacheMode::Standard)
                     });
                     let index_state = match kv_cache {
-                        Some(_) => mamba_cache.and_then(|c| c.get_mut(layer_idx)),
+                        Some(_) => mamba_cache.and_then(|c| c.get_mut(mamba_slot)),
                         None => None,
                     };
                     let selection = attention.indexer.select_dispatch(
@@ -1618,7 +1625,7 @@ impl Qwen4ExpDecoderLayer {
                         index_state,
                         is_standard_cache && !mixed.is_tracer(),
                     )?;
-                    let kv = kv_cache.map(|c| (c, layer_idx));
+                    let kv = kv_cache.map(|c| (c, kv_slot));
                     match selection {
                         IndexerSelection::DenseCausal => {
                             attention.attn.forward(&mixed, None, kv, positions)?
@@ -1640,8 +1647,8 @@ impl Qwen4ExpDecoderLayer {
                     }
                 }
                 Qwen4AttentionBackend::SparseOffload { store, history_id } => {
-                    let offset = store.seq_len(history_id, layer_idx as u32) as i32;
-                    let index_state = mamba_cache.and_then(|c| c.get_mut(layer_idx));
+                    let offset = store.seq_len(history_id, kv_slot as u32) as i32;
+                    let index_state = mamba_cache.and_then(|c| c.get_mut(mamba_slot));
                     let selection = attention.indexer.select_dispatch(
                         &mixed,
                         offset,
@@ -1656,7 +1663,7 @@ impl Qwen4ExpDecoderLayer {
                             None,
                             block_size,
                             history_id,
-                            layer_idx as u32,
+                            kv_slot as u32,
                             store,
                         )?,
                         IndexerSelection::SparseBlocks {
@@ -1667,7 +1674,7 @@ impl Qwen4ExpDecoderLayer {
                             Some(&block_indices),
                             block_size,
                             history_id,
-                            layer_idx as u32,
+                            kv_slot as u32,
                             store,
                         )?,
                         IndexerSelection::DenseMask(_) => {
@@ -1697,6 +1704,7 @@ pub struct Qwen4ExpModel {
     pub hyper_connection_mixer: Qwen4ExpGatedResidual,
     pub hc_count: i32,
     pub layout: Qwen4ExpCacheLayout,
+    pub looped_depth: Option<crate::looped_depth::LoopedDepthRuntime>,
 }
 impl_module_params!(Qwen4ExpModel; embed_tokens, layers, hyper_connection_mixer);
 
@@ -1718,6 +1726,7 @@ impl Qwen4ExpModel {
             hyper_connection_mixer: Qwen4ExpGatedResidual::new(config, false)?,
             hc_count: config.hc_count,
             layout: config.cache_layout(),
+            looped_depth: None,
         })
     }
 
@@ -1860,14 +1869,22 @@ impl Qwen4ExpModel {
         Ok(self.hyper_connection_mixer.mix(&last).0)
     }
 
+    fn required_mamba_entries(&self) -> usize {
+        self.layout.entries()
+            + self
+                .looped_depth
+                .as_ref()
+                .map_or(0, |rt| rt.config.extra_slots())
+    }
+
     fn validate_mamba_cache(&self, mamba_cache: Option<&MambaCache>) -> Result<(), Exception> {
+        let needed = self.required_mamba_entries();
         if let Some(cache) = mamba_cache
-            && cache.num_layers() < self.layout.entries()
+            && cache.num_layers() < needed
         {
             return Err(Exception::custom(format!(
-                "qwen4_exp needs a Mamba cache of {} entries (create it with \
+                "qwen4_exp needs a Mamba cache of {needed} entries (create it with \
                  create_mamba_cache), got {}",
-                self.layout.entries(),
                 cache.num_layers()
             )));
         }
@@ -1890,6 +1907,79 @@ impl Qwen4ExpModel {
         let embedded = self.embed_tokens.forward(input_ids);
         let mut h = embedded.tile(&[1, 1, self.hc_count]);
         let layout = self.layout;
+        if let Some(rt) = self.looped_depth.clone() {
+            let num_layers = self.layers.len();
+            let base_entries = self.layout.entries();
+            let first_attn_layer = self.layers.iter().position(|l| l.self_attn.is_some());
+            let base_pos = first_attn_layer
+                .map(|idx| store.seq_len(history_id, idx as u32) as i32)
+                .unwrap_or(0);
+            for layer_idx in 0..rt.config.start_layer {
+                h = self.layers[layer_idx].forward_with_backend(
+                    &h,
+                    &tokens,
+                    Qwen4AttentionBackend::SparseOffload { store, history_id },
+                    Some(mamba_cache),
+                    None,
+                    layer_idx,
+                    layer_idx,
+                    true,
+                    layout,
+                )?;
+            }
+            let mut pass_entry = h.clone();
+            let l_len = h.dim(1);
+            for pass in 0..rt.config.max_passes {
+                if pass > 0 {
+                    if let Some(thresh) = rt.config.adaptive_threshold
+                        && l_len == 1
+                        && crate::looped_depth::hc_stream_syndrome(
+                            &h,
+                            self.hc_count,
+                            self.hyper_connection_mixer.hidden_size,
+                        ) < thresh
+                    {
+                        break;
+                    }
+                    let next_entry = h.clone();
+                    h = rt.prepare_next_pass(pass, &pass_entry, &h);
+                    pass_entry = next_entry;
+                }
+                let repeat_positions = (pass > 0 && rt.config.adaptive_threshold.is_some()).then(|| {
+                    Array::from_i32_slice(&(base_pos..base_pos + l_len).collect::<Vec<_>>())
+                });
+                let run_ple = pass == 0 || rt.config.run_ple_on_repeat;
+                for layer_idx in rt.config.start_layer..=rt.config.end_layer {
+                    let kv_slot = rt.config.kv_slot(layer_idx, pass, num_layers);
+                    let mamba_slot = rt.config.mamba_slot(layer_idx, pass, base_entries);
+                    h = self.layers[layer_idx].forward_with_backend(
+                        &h,
+                        &tokens,
+                        Qwen4AttentionBackend::SparseOffload { store, history_id },
+                        Some(mamba_cache),
+                        repeat_positions.as_ref(),
+                        kv_slot,
+                        mamba_slot,
+                        run_ple,
+                        layout,
+                    )?;
+                }
+            }
+            for layer_idx in (rt.config.end_layer + 1)..num_layers {
+                h = self.layers[layer_idx].forward_with_backend(
+                    &h,
+                    &tokens,
+                    Qwen4AttentionBackend::SparseOffload { store, history_id },
+                    Some(mamba_cache),
+                    None,
+                    layer_idx,
+                    layer_idx,
+                    true,
+                    layout,
+                )?;
+            }
+            return Ok(h);
+        }
         for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
             h = layer.forward_with_backend(
                 &h,
@@ -1898,6 +1988,8 @@ impl Qwen4ExpModel {
                 Some(mamba_cache),
                 None,
                 layer_idx,
+                layer_idx,
+                true,
                 layout,
             )?;
         }
@@ -1964,6 +2056,99 @@ impl Qwen4ExpModel {
         };
         let mut h = embedded.tile(&[1, 1, self.hc_count]);
         let layout = self.layout;
+        if let Some(rt) = self.looped_depth.clone() {
+            let num_layers = self.layers.len();
+            let base_entries = self.layout.entries();
+            let first_attn_layer = self.layers.iter().position(|l| l.self_attn.is_some());
+            let base_pos = kv_cache
+                .as_deref()
+                .and_then(|c| first_attn_layer.map(|idx| c.rope_offset_for(idx)))
+                .unwrap_or(0);
+            for layer_idx in 0..rt.config.start_layer {
+                h = self.layers[layer_idx].forward(
+                    &h,
+                    &tokens,
+                    kv_cache.as_deref_mut(),
+                    mamba_cache.as_deref_mut(),
+                    positions,
+                    layer_idx,
+                    layer_idx,
+                    true,
+                    layout,
+                )?;
+                if let Some(buf) = capture.as_deref_mut()
+                    && buf.wants_hidden_for(layer_idx)
+                {
+                    buf.record_hidden(layer_idx, h.clone());
+                }
+            }
+            let mut pass_entry = h.clone();
+            let l_len = h.dim(1);
+            for pass in 0..rt.config.max_passes {
+                if pass > 0 {
+                    if let Some(thresh) = rt.config.adaptive_threshold
+                        && kv_cache.is_some()
+                        && l_len == 1
+                        && crate::looped_depth::hc_stream_syndrome(
+                            &h,
+                            self.hc_count,
+                            self.hyper_connection_mixer.hidden_size,
+                        ) < thresh
+                    {
+                        break;
+                    }
+                    let next_entry = h.clone();
+                    h = rt.prepare_next_pass(pass, &pass_entry, &h);
+                    pass_entry = next_entry;
+                }
+                let repeat_positions = (pass > 0
+                    && positions.is_none()
+                    && rt.config.adaptive_threshold.is_some()
+                    && kv_cache.is_some())
+                .then(|| Array::from_i32_slice(&(base_pos..base_pos + l_len).collect::<Vec<_>>()));
+                let eff_pos = repeat_positions.as_ref().or(positions);
+                let run_ple = pass == 0 || rt.config.run_ple_on_repeat;
+                for layer_idx in rt.config.start_layer..=rt.config.end_layer {
+                    let kv_slot = rt.config.kv_slot(layer_idx, pass, num_layers);
+                    let mamba_slot = rt.config.mamba_slot(layer_idx, pass, base_entries);
+                    h = self.layers[layer_idx].forward(
+                        &h,
+                        &tokens,
+                        kv_cache.as_deref_mut(),
+                        mamba_cache.as_deref_mut(),
+                        eff_pos,
+                        kv_slot,
+                        mamba_slot,
+                        run_ple,
+                        layout,
+                    )?;
+                    if let Some(buf) = capture.as_deref_mut()
+                        && buf.wants_hidden_for(layer_idx)
+                    {
+                        buf.record_hidden(layer_idx, h.clone());
+                    }
+                }
+            }
+            for layer_idx in (rt.config.end_layer + 1)..num_layers {
+                h = self.layers[layer_idx].forward(
+                    &h,
+                    &tokens,
+                    kv_cache.as_deref_mut(),
+                    mamba_cache.as_deref_mut(),
+                    positions,
+                    layer_idx,
+                    layer_idx,
+                    true,
+                    layout,
+                )?;
+                if let Some(buf) = capture.as_deref_mut()
+                    && buf.wants_hidden_for(layer_idx)
+                {
+                    buf.record_hidden(layer_idx, h.clone());
+                }
+            }
+            return Ok(h);
+        }
         for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
             h = layer.forward(
                 &h,
@@ -1972,6 +2157,8 @@ impl Qwen4ExpModel {
                 mamba_cache.as_deref_mut(),
                 positions,
                 layer_idx,
+                layer_idx,
+                true,
                 layout,
             )?;
             if let Some(buf) = capture.as_deref_mut()
@@ -2070,7 +2257,18 @@ impl Qwen4ExpForCausalLM {
         &self.config
     }
 
-    fn lm_head_forward(&self, h: &Array) -> Array {
+    /// Override active MoE experts per token and/or enable Eq. 4 per-token α norm rescaling.
+    pub fn set_moe_routing_override(
+        &mut self,
+        override_cfg: crate::moe_routing::MoeRoutingOverride,
+    ) -> Result<(), Exception> {
+        for layer in &mut self.model.layers {
+            layer.mlp.set_routing_override(override_cfg)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn lm_head_forward(&self, h: &Array) -> Array {
         match &self.lm_head {
             Some(head) => head.forward(h),
             None => self.model.embed_tokens.as_linear(h),
@@ -2215,9 +2413,28 @@ impl Qwen4ExpForCausalLM {
         Ok(self.lm_head_forward(&h))
     }
 
+    /// Configure recurrent / looped-depth execution over a middle block of layers.
+    pub fn set_looped_depth(
+        &mut self,
+        config: crate::looped_depth::LoopedDepthConfig,
+    ) -> Result<(), Exception> {
+        let rt = crate::looped_depth::LoopedDepthRuntime::from_config(
+            config,
+            self.model.layers.len(),
+        )?;
+        self.model.looped_depth = Some(rt);
+        Ok(())
+    }
+
     pub fn create_cache(&self, max_seq_len: usize) -> KVCache {
+        let base_layers = self.config.num_hidden_layers as usize;
+        let total_layers = self
+            .model
+            .looped_depth
+            .as_ref()
+            .map_or(base_layers, |rt| rt.config.total_kv_layers(base_layers));
         KVCache::new(KVCacheConfig::new(
-            self.config.num_hidden_layers as usize,
+            total_layers,
             max_seq_len,
             self.config.num_key_value_heads as usize,
             self.config.head_dim as usize,
@@ -2225,7 +2442,7 @@ impl Qwen4ExpForCausalLM {
     }
 
     pub fn create_mamba_cache(&self) -> MambaCache {
-        MambaCache::new(self.model.layout.entries())
+        MambaCache::new(self.model.required_mamba_entries())
     }
 
     /// Whether some routed experts are placeholders waiting for an offload
@@ -2260,6 +2477,22 @@ impl Qwen4ExpForCausalLM {
         slab_bytes: usize,
     ) -> Result<(), Exception> {
         self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
+    }
+
+    /// Serve routed experts from `experts_dir` with explicit slab and LRU cache options.
+    pub fn enable_expert_offloading_with_options(
+        &mut self,
+        experts_dir: &Path,
+        options: crate::expert_offload::ExpertOffloadOptions,
+    ) -> Result<(), Exception> {
+        let mut blocks: Vec<(usize, &mut Qwen3NextSparseMoeBlock)> = self
+            .model
+            .layers
+            .iter_mut()
+            .enumerate()
+            .map(|(layer_idx, layer)| (layer_idx, &mut layer.mlp))
+            .collect();
+        attach_expert_offload_with_options(experts_dir, &mut blocks, options)
     }
 
     fn enable_expert_offloading_inner(
@@ -2896,15 +3129,29 @@ pub fn load_qwen4_exp_weights(
         }
     }
 
+    let disable_ple =
+        options.ple_offload == Some(pmetal_runtime::disk_embedding::PleOffloadMode::Disable);
+    if disable_ple {
+        for layer in &mut model.model.layers {
+            layer.ple = None;
+            layer.ple_index = None;
+        }
+        model.model.layout.ple_layers = 0;
+    }
+
     let skip_routed = options.skip_routed_experts;
     // Raw, so quantized weights arrive still packed; the assignment decides
     // what to keep packed vs unpack.
     let mut weights = crate::loader::load_weights_filtered_raw(model_dir, |key| {
         checkpoint_key_role(key) == CheckpointKeyRole::Weight
             && !(skip_routed && (key.contains(".mlp.experts.") || key.contains(".mlp.switch_mlp.")))
+            && !(disable_ple && is_qwen4_ple_proj_key(key))
     })?;
     let mut mlx_packed = if options.keep_quantized {
         let mut paths = crate::loader::packable_paths(model);
+        if disable_ple {
+            paths.retain(|p| !is_qwen4_ple_proj_key(&format!("{p}.weight")));
+        }
         if skip_routed {
             paths.retain(|p| !p.contains(".mlp.switch_mlp."));
         } else {
@@ -3033,35 +3280,37 @@ pub fn load_qwen4_exp_weights(
         _ => options.ngram_rows_on_disk,
     };
     let ple_files = donor_files.as_mut().unwrap_or(&mut files);
-    for (layer_idx, layer) in model.model.layers.iter_mut().enumerate() {
-        let Some(ple) = layer.ple.as_mut() else {
-            if ngram_layers.contains(&layer_idx) || hash_layers.contains(&layer_idx) {
+    if !disable_ple {
+        for (layer_idx, layer) in model.model.layers.iter_mut().enumerate() {
+            let Some(ple) = layer.ple.as_mut() else {
+                if ngram_layers.contains(&layer_idx) || hash_layers.contains(&layer_idx) {
+                    return Err(LoadError::SafeTensors(format!(
+                        "checkpoint has PLE tensors for layer {layer_idx}, which the config does \
+                         not list in ple_layer_ids"
+                    )));
+                }
+                continue;
+            };
+            verify_hash_buffers(ple_files, layer_idx, &ple.ple_embedding.hash)?;
+            report.loaded += 3;
+            let rows = ngram_row_source(ple_files, &config, layer_idx, dtype)?;
+            if rows.rows() as i64 != ple.ple_embedding.hash.rows {
                 return Err(LoadError::SafeTensors(format!(
-                    "checkpoint has PLE tensors for layer {layer_idx}, which the config does \
-                     not list in ple_layer_ids"
+                    "layer {layer_idx}: n-gram table has {} rows, the config's hash needs {}",
+                    rows.rows(),
+                    ple.ple_embedding.hash.rows
                 )));
             }
-            continue;
-        };
-        verify_hash_buffers(ple_files, layer_idx, &ple.ple_embedding.hash)?;
-        report.loaded += 3;
-        let rows = ngram_row_source(ple_files, &config, layer_idx, dtype)?;
-        if rows.rows() as i64 != ple.ple_embedding.hash.rows {
-            return Err(LoadError::SafeTensors(format!(
-                "layer {layer_idx}: n-gram table has {} rows, the config's hash needs {}",
-                rows.rows(),
-                ple.ple_embedding.hash.rows
-            )));
-        }
-        report.loaded += rows.ranges.len();
-        let table = &mut ple.ple_embedding.ngram_embedding;
-        if on_disk {
-            table.weight = Param::new(None);
-            table.disk = Some(Arc::new(rows));
-        } else {
-            let all: Vec<i32> = (0..rows.rows() as i32).collect();
-            table.weight = Param::new(Some(rows.gather(&all).map_err(LoadError::from)?));
-            table.disk = None;
+            report.loaded += rows.ranges.len();
+            let table = &mut ple.ple_embedding.ngram_embedding;
+            if on_disk {
+                table.weight = Param::new(None);
+                table.disk = Some(Arc::new(rows));
+            } else {
+                let all: Vec<i32> = (0..rows.rows() as i32).collect();
+                table.weight = Param::new(Some(rows.gather(&all).map_err(LoadError::from)?));
+                table.disk = None;
+            }
         }
     }
     Ok(report)

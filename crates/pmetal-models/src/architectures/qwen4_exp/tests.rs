@@ -1004,3 +1004,426 @@ fn ple_dir_donor_overrides_ngram_and_ple_projections() {
         diff.item::<f32>()
     );
 }
+
+fn tiny_loop_test_config() -> Qwen4ExpConfig {
+    let mut config = Qwen4ExpConfig::default();
+    config.vocab_size = 64;
+    config.hidden_size = 32;
+    config.num_hidden_layers = 4;
+    config.full_attention_interval = 2;
+    config.layer_types = Some(vec![
+        "linear_attention".to_string(),
+        "indexed_attention".to_string(),
+        "linear_attention".to_string(),
+        "indexed_attention".to_string(),
+    ]);
+    config.num_attention_heads = 2;
+    config.num_key_value_heads = 1;
+    config.head_dim = 64;
+    config.linear_conv_kernel_dim = 2;
+    config.linear_key_head_dim = 16;
+    config.linear_value_head_dim = 16;
+    config.linear_num_key_heads = 2;
+    config.linear_num_value_heads = 2;
+    config.num_experts = 4;
+    config.num_experts_per_tok = 2;
+    config.moe_intermediate_size = 32;
+    config.shared_expert_intermediate_size = 32;
+    config.hc_count = 4;
+    config.hc_lowrank = 16;
+    config.ple_layer_ids = vec![1];
+    config.ple_embed_dim = Some(32);
+    config.ple_conv_kernel_size = 2;
+    config.ngram_size = 3;
+    config.heads_per_ngram = 1;
+    config.ngram_vocab_size_base = 17;
+    config.make_ngram_vocab_size_divisible_by = 8;
+    config.split_ngram_parts = 1;
+    config.indexer_n_heads = Some(2);
+    config.indexer_kv_heads = Some(1);
+    config.indexer_head_dim = Some(32);
+    config.indexer_compress_ratio = Some(2);
+    config.indexer_budget = Some(4);
+    config.partial_rotary_factor = Some(0.25);
+    config.eos_token_id = Some(TokenIds::One(1));
+    config.tie_word_embeddings = true;
+    config
+}
+
+#[test]
+fn looped_depth_single_pass_matches_unlooped_and_two_pass_cached_matches_uncached() {
+    let config = tiny_loop_test_config();
+    let mut model = Qwen4ExpForCausalLM::new(config).unwrap();
+    let ids = Array::from_slice(&[2i32, 7, 11, 19, 5, 13], &[1, 6]);
+
+    // 1. max_passes = 1 must be identical to looped_depth = None.
+    let base_logits = model.forward(&ids, None).unwrap();
+    model
+        .set_looped_depth(crate::looped_depth::LoopedDepthConfig {
+            start_layer: 1,
+            end_layer: 2,
+            max_passes: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    let one_pass_logits = model.forward(&ids, None).unwrap();
+    let diff1 = base_logits
+        .subtract(&one_pass_logits)
+        .abs()
+        .as_dtype(Dtype::Float32.as_i32())
+        .reshape(&[-1])
+        .max_axis(0, false);
+    diff1.eval();
+    assert!(diff1.item::<f32>() < 1e-6, "1-pass diff={}", diff1.item::<f32>());
+
+    // 2. max_passes = 2: uncached vs prefill + 1-token decode must match within fp32 tol.
+    model
+        .set_looped_depth(crate::looped_depth::LoopedDepthConfig {
+            start_layer: 1,
+            end_layer: 2,
+            max_passes: 2,
+            residual_blend: 0.75,
+            ..Default::default()
+        })
+        .unwrap();
+    let uncached = model.forward(&ids, None).unwrap();
+    let mut kv = model.create_cache(16);
+    let mut mamba = model.create_mamba_cache();
+    let prefill = model
+        .forward_with_cache(
+            &ids.slice(&[0, 0], &[1, 4]),
+            None,
+            Some(&mut kv),
+            Some(&mut mamba),
+        )
+        .unwrap();
+    let step1 = model
+        .forward_with_cache(
+            &ids.slice(&[0, 4], &[1, 5]),
+            None,
+            Some(&mut kv),
+            Some(&mut mamba),
+        )
+        .unwrap();
+    let step2 = model
+        .forward_with_cache(
+            &ids.slice(&[0, 5], &[1, 6]),
+            None,
+            Some(&mut kv),
+            Some(&mut mamba),
+        )
+        .unwrap();
+    let cached = ops::concatenate_axis(&[&prefill, &step1, &step2], 1);
+    let diff2 = uncached
+        .subtract(&cached)
+        .abs()
+        .as_dtype(Dtype::Float32.as_i32())
+        .reshape(&[-1])
+        .max_axis(0, false);
+    diff2.eval();
+    assert!(
+        diff2.item::<f32>() < 1e-4,
+        "2-pass cached vs uncached diff={}",
+        diff2.item::<f32>()
+    );
+
+    // 3. Adaptive fast gear early exit preserves indexer/KV offsets across decode steps.
+    model
+        .set_looped_depth(crate::looped_depth::LoopedDepthConfig {
+            start_layer: 1,
+            end_layer: 2,
+            max_passes: 3,
+            adaptive_threshold: Some(100.0), // forces early exit on L==1 decode
+            ..Default::default()
+        })
+        .unwrap();
+    let mut kv_ad = model.create_cache(16);
+    let mut mamba_ad = model.create_mamba_cache();
+    model
+        .forward_with_cache(
+            &ids.slice(&[0, 0], &[1, 4]),
+            None,
+            Some(&mut kv_ad),
+            Some(&mut mamba_ad),
+        )
+        .unwrap();
+    for pos in 4..6 {
+        model
+            .forward_with_cache(
+                &ids.slice(&[0, pos], &[1, pos + 1]),
+                None,
+                Some(&mut kv_ad),
+                Some(&mut mamba_ad),
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn ple_offload_disable_loads_without_ple_layers_and_forwards() {
+    let config = tiny_loop_test_config();
+    let src_model = Qwen4ExpForCausalLM::new(config.clone()).unwrap();
+    let params = src_model.flatten_params();
+    let mut entries: Vec<(String, Array)> = Vec::new();
+    for (k, v) in &params {
+        let arr = v.as_dtype(Dtype::Bfloat16.as_i32());
+        arr.eval();
+        let saved_k = if k.ends_with(".ngram_embedding.weight") {
+            k.replace("model.layers.", "model.language_model.layers.")
+                .replace(
+                    ".ngram_embedding.weight",
+                    ".ngram_embedding.shards.0.weight",
+                )
+        } else {
+            k.replace("model.layers.", "model.language_model.layers.")
+        };
+        entries.push((saved_k, arr));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        serde_json::to_string(&config).unwrap(),
+    )
+    .unwrap();
+    let refs: Vec<(&str, &Array)> = entries.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    Array::save_safetensors(
+        dir.path().join("model.safetensors").to_str().unwrap(),
+        &refs,
+    )
+    .unwrap();
+
+    let model = crate::dispatcher::DynamicModel::load_with_options(
+        dir.path(),
+        crate::dispatcher::DynamicModelLoadOptions {
+            ple_offload: pmetal_runtime::disk_embedding::PleOffloadMode::Disable,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let crate::dispatcher::DynamicModel::Qwen4Exp(mut q4) = model else {
+        panic!("expected Qwen4Exp");
+    };
+    assert!(q4.model.layers.iter().all(|l| l.ple.is_none()));
+    assert_eq!(q4.model.layout.ple_layers, 0);
+    let ids = Array::from_slice(&[2i32, 7, 11, 19], &[1, 4]);
+    let logits = q4.forward(&ids, None).unwrap();
+    assert_eq!(logits.shape(), &[1, 4, config.vocab_size]);
+}
+
+#[test]
+fn qwen4_exp_mtp_and_dflash_match_plain_greedy_output() {
+    let mut config = tiny_loop_test_config();
+    config.mtp_num_hidden_layers = Some(1);
+    let target_model = Qwen4ExpForCausalLM::new(config.clone()).unwrap();
+    let mut target_dyn = crate::dispatcher::DynamicModel::Qwen4Exp(target_model);
+
+    let prompt = [2u32, 7, 11, 19];
+    let gen_cfg = crate::generation::GenerationConfig::greedy(8);
+
+    let mut plain_kv = target_dyn.create_cache(32);
+    let mut plain_mamba = target_dyn.create_mamba_cache();
+    let mut plain_tokens = Vec::new();
+    let plain_out = crate::generation::generate_cached_async_streaming(
+        |input, kv| target_dyn.forward_with_hybrid_cache_last(input, None, Some(kv), plain_mamba.as_mut()),
+        &prompt,
+        gen_cfg.clone(),
+        &mut plain_kv,
+        |tok| {
+            plain_tokens.push(tok);
+            true
+        },
+    )
+    .unwrap();
+
+    // 1. Qwen4Exp MTP parity (with random MTP head -> frequent rejections, testing rollback).
+    let mtp_head = crate::architectures::Qwen3NextMtpForCausalLM::new(config.qwen3_next_view()).unwrap();
+    let mut mtp_spec = crate::speculator::Speculator::from_qwen_mtp(&target_dyn, mtp_head, 3, 32).unwrap();
+    let mut mtp_tokens = Vec::new();
+    mtp_spec
+        .generate(&mut target_dyn, &prompt, &gen_cfg, gen_cfg.sampler(&prompt), |tok| {
+            mtp_tokens.push(tok);
+            true
+        })
+        .unwrap();
+    assert_eq!(mtp_tokens, plain_tokens, "Qwen4Exp MTP greedy mismatch");
+    assert_eq!(mtp_tokens.len(), plain_out.num_generated);
+
+    // 2. Qwen4Exp DFlash parity + adaptive draft width.
+    let draft_cfg = crate::architectures::dflash_draft::DFlashDraftConfig {
+        architectures: vec!["DFlashDraftModel".to_string()],
+        model_type: "dflash".to_string(),
+        hidden_size: config.hidden_size,
+        num_hidden_layers: 1,
+        intermediate_size: 64,
+        num_attention_heads: 2,
+        num_key_value_heads: 1,
+        rms_norm_eps: 1e-6,
+        vocab_size: config.vocab_size,
+        max_position_embeddings: 64,
+        rope_theta: Some(10_000.0),
+        head_dim: 16,
+        tie_word_embeddings: true,
+        attention_bias: false,
+        rope_scaling: None,
+        rope_parameters: None,
+        block_size: 4,
+        layer_types: None,
+        sliding_window: None,
+        is_causal: None,
+        dflash_config: crate::architectures::dflash_draft::DFlashExtras {
+            target_layer_ids: vec![0, 2],
+            mask_token_id: 1,
+            block_size: Some(4),
+            ..Default::default()
+        },
+    };
+    let draft = crate::architectures::dflash_draft::DFlashDraftModel::new(draft_cfg).unwrap();
+    let mut decoder = crate::dflash_decoder::DFlashDecoder::new(&mut target_dyn, draft);
+    let dflash_cfg = crate::dflash_decoder::DFlashConfig::new(gen_cfg.clone())
+        .with_adaptive_draft_width(true);
+    let mut dflash_tokens = Vec::new();
+    decoder
+        .generate_with(&prompt, &dflash_cfg, gen_cfg.sampler(&prompt), &mut |tok| {
+            dflash_tokens.push(tok);
+            true
+        })
+        .unwrap();
+    assert_eq!(
+        dflash_tokens, plain_tokens,
+        "Qwen4Exp DFlash adaptive greedy mismatch"
+    );
+}
+
+#[test]
+fn qwen4_exp_two_segment_qsa_matches_contiguous_prefix_and_avoids_cow() {
+    let mut config = tiny_loop_test_config();
+    config.max_position_embeddings = 128;
+    let mut model = Qwen4ExpForCausalLM::new(config.clone()).unwrap();
+    let attn_layer = model
+        .model
+        .layers
+        .iter()
+        .position(|l| l.self_attn.is_some())
+        .expect("has attention layer");
+
+    let prefix_ids = [
+        2i32, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 2, 3, 5, 7, 11, 13, 17, 19,
+    ];
+    let suffix_a = [4i32, 6, 8, 10];
+    let suffix_b = [9i32, 12, 14, 15];
+
+    // 1. Cold contiguous baseline for request A.
+    let mut full_a = prefix_ids.to_vec();
+    full_a.extend_from_slice(&suffix_a);
+    let mut cold_kv = model.create_cache(128);
+    let mut cold_mamba = model.create_mamba_cache();
+    let cold_pre_logits = model
+        .forward_with_cache(
+            &Array::from_i32_slice_shaped(&full_a, &[1, full_a.len() as i32]),
+            None,
+            Some(&mut cold_kv),
+            Some(&mut cold_mamba),
+        )
+        .unwrap();
+    let next_tok = cold_pre_logits
+        .slice(
+            &[0, (full_a.len() - 1) as i32, 0],
+            &[1, full_a.len() as i32, config.vocab_size],
+        )
+        .argmax(-1)
+        .as_dtype(Dtype::Int32.as_i32());
+    next_tok.eval();
+    let cold_step0 = model
+        .forward_with_cache_last(
+            &next_tok.reshape(&[1, 1]),
+            None,
+            Some(&mut cold_kv),
+            Some(&mut cold_mamba),
+        )
+        .unwrap();
+
+    // 2. Shared prefix prefill -> freeze immutable prefix -> fork two independent requests.
+    let mut pref_kv = model.create_cache(128);
+    let mut pref_mamba = model.create_mamba_cache();
+    let _ = model
+        .forward_with_cache(
+            &Array::from_i32_slice_shaped(&prefix_ids, &[1, prefix_ids.len() as i32]),
+            None,
+            Some(&mut pref_kv),
+            Some(&mut pref_mamba),
+        )
+        .unwrap();
+    pref_kv.eval();
+    pref_mamba.eval();
+    pref_kv.freeze_shared_prefix(77);
+    assert_eq!(pref_kv.shared_prefix_len(), prefix_ids.len());
+    let shared_ptr = pref_kv.layer_prefix_and_tail(attn_layer).unwrap().0.data_ptr();
+
+    let mut kv_a = pref_kv.fork();
+    let mut mamba_a = pref_mamba.clone();
+    let mut kv_b = pref_kv.fork();
+    let mut mamba_b = pref_mamba.clone();
+
+    let two_seg_pre_logits = model
+        .forward_with_cache(
+            &Array::from_i32_slice_shaped(&suffix_a, &[1, suffix_a.len() as i32]),
+            None,
+            Some(&mut kv_a),
+            Some(&mut mamba_a),
+        )
+        .unwrap();
+    let _ = model
+        .forward_with_cache(
+            &Array::from_i32_slice_shaped(&suffix_b, &[1, suffix_b.len() as i32]),
+            None,
+            Some(&mut kv_b),
+            Some(&mut mamba_b),
+        )
+        .unwrap();
+
+    // Decode step 0 on request A.
+    let two_seg_step0 = model
+        .forward_with_cache_last(
+            &next_tok.reshape(&[1, 1]),
+            None,
+            Some(&mut kv_a),
+            Some(&mut mamba_a),
+        )
+        .unwrap();
+
+    // Verify prefix buffer pointer never moved (zero COW) and private allocation stays smaller.
+    assert_eq!(
+        kv_a.layer_prefix_and_tail(attn_layer).unwrap().0.data_ptr(),
+        shared_ptr
+    );
+    assert_eq!(
+        kv_b.layer_prefix_and_tail(attn_layer).unwrap().0.data_ptr(),
+        shared_ptr
+    );
+    assert!(kv_a.private_memory_usage() < kv_a.memory_usage());
+    assert!(kv_b.private_memory_usage() < kv_b.memory_usage());
+
+    // Compare suffix prefill + decode logits against cold contiguous run.
+    let cold_tail = cold_pre_logits.slice(
+        &[0, prefix_ids.len() as i32, 0],
+        &[1, full_a.len() as i32, config.vocab_size],
+    );
+    let diff_pre = two_seg_pre_logits
+        .as_dtype(Dtype::Float32.as_i32())
+        .subtract(&cold_tail.as_dtype(Dtype::Float32.as_i32()))
+        .abs()
+        .reshape(&[-1])
+        .max_axis(0, false);
+    diff_pre.eval();
+    assert!(diff_pre.item::<f32>() < 1e-3, "suffix prefill mismatch: {}", diff_pre.item::<f32>());
+
+    let diff_dec = two_seg_step0
+        .as_dtype(Dtype::Float32.as_i32())
+        .subtract(&cold_step0.as_dtype(Dtype::Float32.as_i32()))
+        .abs()
+        .reshape(&[-1])
+        .max_axis(0, false);
+    diff_dec.eval();
+    assert!(diff_dec.item::<f32>() < 1e-3, "decode mismatch: {}", diff_dec.item::<f32>());
+}

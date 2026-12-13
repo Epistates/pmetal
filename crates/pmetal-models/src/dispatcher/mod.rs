@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 const PARAM_EVAL_BATCH_SIZE: usize = 128;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DynamicModelLoadOptions {
     pub prefer_expert_offload: bool,
     /// Keep a quantized (MLX) checkpoint's projections, embedding tables and
@@ -45,8 +45,12 @@ pub struct DynamicModelLoadOptions {
     /// Per-Layer Embedding (PLE) / n-gram weights (`--ple-model`).
     pub ple_model_dir: Option<std::path::PathBuf>,
     /// Policy for streaming large PLE / n-gram embedding tables from SSD/NVMe
-    /// (`auto`, `on`, `off`).
+    /// (`auto`, `on`, `off`, `disable`).
     pub ple_offload: pmetal_runtime::disk_embedding::PleOffloadMode,
+    /// Runtime MoE top-k override and optional Eq. 4 per-token α rescaling.
+    pub moe_routing: crate::moe_routing::MoeRoutingOverride,
+    /// Optional recurrent / looped-depth configuration (for Qwen4-Exp).
+    pub looped_depth: Option<crate::looped_depth::LoopedDepthConfig>,
 }
 
 fn is_quantized_gguf_linear(proj_path: &str, quantized_tensors: &HashSet<String>) -> bool {
@@ -1160,7 +1164,9 @@ impl DynamicModel {
             );
         }
 
-        match arch {
+        let moe_routing = options.moe_routing;
+        let looped_depth = options.looped_depth.clone();
+        let mut model: Self = match arch {
             ModelArchitecture::Llama => simple_load!(
                 LlamaConfig,
                 LlamaForCausalLM::new,
@@ -1466,7 +1472,10 @@ impl DynamicModel {
                 Ok(Self::Qwen3Next(model))
             }
             ModelArchitecture::Qwen4Exp => {
-                let config = Qwen4ExpConfig::from_json(&unwrap_text_config(&config_content)?)?;
+                let mut config = Qwen4ExpConfig::from_json(&unwrap_text_config(&config_content)?)?;
+                if options.ple_offload == pmetal_runtime::disk_embedding::PleOffloadMode::Disable {
+                    config.ple_layer_ids.clear();
+                }
                 let skip_routed_experts = options.prefer_expert_offload;
                 let mut model = Qwen4ExpForCausalLM::new_for_loading(
                     config,
@@ -1478,7 +1487,8 @@ impl DynamicModel {
                 )?;
                 let ngram_rows_on_disk = match options.ple_offload {
                     pmetal_runtime::disk_embedding::PleOffloadMode::On => true,
-                    pmetal_runtime::disk_embedding::PleOffloadMode::Off => false,
+                    pmetal_runtime::disk_embedding::PleOffloadMode::Off
+                    | pmetal_runtime::disk_embedding::PleOffloadMode::Disable => false,
                     pmetal_runtime::disk_embedding::PleOffloadMode::Auto | _ => {
                         model.config.ngram_table_bytes()
                             > Qwen4ExpLoadOptions::RESIDENT_NGRAM_LIMIT_BYTES
@@ -1616,7 +1626,8 @@ impl DynamicModel {
                 let stream_ple_from_disk = if config.uses_per_layer_inputs() {
                     match options.ple_offload {
                         pmetal_runtime::disk_embedding::PleOffloadMode::On => true,
-                        pmetal_runtime::disk_embedding::PleOffloadMode::Off => false,
+                        pmetal_runtime::disk_embedding::PleOffloadMode::Off
+                        | pmetal_runtime::disk_embedding::PleOffloadMode::Disable => false,
                         pmetal_runtime::disk_embedding::PleOffloadMode::Auto | _ => {
                             pmetal_runtime::disk_embedding::DiskEmbeddingTable::estimate_safetensors_single_bytes(
                                 ple_dir,
@@ -1795,7 +1806,14 @@ impl DynamicModel {
                 eval_module_parameters_batched(&model)?;
                 Ok(Self::Mllama(model))
             }
+        }?;
+        if moe_routing.is_active() {
+            model.set_moe_routing_override(moe_routing)?;
         }
+        if let Some(loop_cfg) = looped_depth {
+            model.set_looped_depth(loop_cfg)?;
+        }
+        Ok(model)
     }
 
     /// Load Phi-3 (`is_phi4 = false`) or Phi-4 (`true`), splitting a fused
@@ -2058,6 +2076,13 @@ impl DynamicModel {
             if let Some(err) = pack_err {
                 return Err(err);
             }
+        }
+
+        if options.moe_routing.is_active() {
+            model.set_moe_routing_override(options.moe_routing)?;
+        }
+        if let Some(loop_cfg) = options.looped_depth {
+            model.set_looped_depth(loop_cfg)?;
         }
 
         Ok(model)
@@ -2910,6 +2935,41 @@ impl DynamicModel {
         }
     }
 
+    /// Override active MoE experts per token and/or enable Eq. 4 per-token α
+    /// norm rescaling ("Watch Your Norms") on supported MoE models.
+    pub fn set_moe_routing_override(
+        &mut self,
+        override_cfg: crate::moe_routing::MoeRoutingOverride,
+    ) -> Result<(), Exception> {
+        if !override_cfg.is_active() {
+            return Ok(());
+        }
+        match self {
+            Self::Qwen4Exp(m) => m.set_moe_routing_override(override_cfg),
+            Self::Qwen3Next(m) => m.set_moe_routing_override(override_cfg),
+            Self::Qwen3MoE(m) => m.set_moe_routing_override(override_cfg),
+            other => Err(Exception::custom(format!(
+                "MoE routing override (--moe-top-k / --moe-norm-rescale) is not supported for architecture {:?}",
+                other.architecture()
+            ))),
+        }
+    }
+
+    /// Configure recurrent / looped-depth execution over a middle block of layers
+    /// (currently supported on Qwen4-Exp / Qwen4-MoE).
+    pub fn set_looped_depth(
+        &mut self,
+        config: crate::looped_depth::LoopedDepthConfig,
+    ) -> Result<(), Exception> {
+        match self {
+            Self::Qwen4Exp(m) => m.set_looped_depth(config),
+            other => Err(Exception::custom(format!(
+                "Looped-depth execution (--loop-layers) is not supported for architecture {:?}",
+                other.architecture()
+            ))),
+        }
+    }
+
     /// Access the underlying Gemma4ForCausalLM if this is a Gemma 4 model.
     pub fn as_gemma4_mut(&mut self) -> Option<&mut Gemma4ForCausalLM> {
         match self {
@@ -3038,6 +3098,29 @@ impl DynamicModel {
             Self::Inkling2(m) => {
                 m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes)
             }
+            _ => Err(Exception::custom(
+                "expert offloading is only supported for MoE architectures (qwen3_next, qwen4_exp, qwen3_moe, deepseek, minicpm5_moe, gemma4, llama4, granite, nemotron_h, inkling2)",
+            )),
+        }
+    }
+
+    /// Enable SSD-offloaded MoE inference with explicit slab and LRU cache options.
+    pub fn enable_expert_offloading_with_options(
+        &mut self,
+        experts_dir: &Path,
+        options: crate::expert_offload::ExpertOffloadOptions,
+    ) -> Result<(), Exception> {
+        match self {
+            Self::Qwen3Next(m) => m.enable_expert_offloading_with_options(experts_dir, options),
+            Self::Qwen4Exp(m) => m.enable_expert_offloading_with_options(experts_dir, options),
+            Self::Qwen3MoE(m) => m.enable_expert_offloading_with_options(experts_dir, options),
+            Self::DeepSeek(m) => m.enable_expert_offloading_with_options(experts_dir, options),
+            Self::MiniCpm5MoE(m) => m.enable_expert_offloading_with_options(experts_dir, options),
+            Self::Gemma4(m) => m.enable_expert_offloading_with_options(experts_dir, options),
+            Self::Llama4(m) => m.enable_expert_offloading_with_options(experts_dir, options),
+            Self::Granite(m) => m.enable_expert_offloading_with_options(experts_dir, options),
+            Self::NemotronH(m) => m.enable_expert_offloading_with_options(experts_dir, options),
+            Self::Inkling2(m) => m.enable_expert_offloading_with_options(experts_dir, options),
             _ => Err(Exception::custom(
                 "expert offloading is only supported for MoE architectures (qwen3_next, qwen4_exp, qwen3_moe, deepseek, minicpm5_moe, gemma4, llama4, granite, nemotron_h, inkling2)",
             )),
