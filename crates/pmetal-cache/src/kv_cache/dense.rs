@@ -45,6 +45,11 @@ const WINDOW_SLACK: usize = 256;
 /// A dense buffer grows to a multiple of this many tokens.
 const GROWTH_CHUNK: usize = 256;
 
+/// Private tails in two-segment shared-prefix mode grow in smaller steps so
+/// high-concurrency serving allocates only a few MB per user instead of large
+/// prefix-sized slabs.
+const TAIL_GROWTH_CHUNK: usize = 64;
+
 /// Which tokens a windowed layer keeps; see the module docs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Window {
@@ -80,18 +85,36 @@ impl Window {
     }
 }
 
+/// Non-copying view of a two-segment dense layer after appending new K/V to
+/// the private tail.
+#[derive(Debug)]
+pub(super) struct DenseTwoSegmentView {
+    pub prefix_k: Array,
+    pub prefix_v: Array,
+    pub prefix_len: usize,
+    pub tail_k: Array,
+    pub tail_v: Array,
+    pub tail_len: usize,
+}
+
 /// One layer's keys and values.
 #[derive(Debug, Clone, Default)]
 pub(super) struct DenseLayer {
-    /// `[B, heads, capacity, key_dim]`.
+    /// Immutable shared-prefix keys `[Bp, heads, prefix_cap, key_dim]` when frozen.
+    prefix_keys: Option<Array>,
+    /// Immutable shared-prefix values `[Bp, heads, prefix_cap, value_dim]`.
+    prefix_values: Option<Array>,
+    /// Valid leading tokens held in `prefix_keys` / `prefix_values`.
+    prefix_len: usize,
+    /// Private mutable keys `[B, heads, capacity, key_dim]` (whole buffer in
+    /// contiguous mode, or post-prefix tail when `prefix_len > 0`).
     keys: Option<Array>,
-    /// `[B, heads, capacity, value_dim]`.
+    /// Private mutable values `[B, heads, capacity, value_dim]`.
     values: Option<Array>,
-    /// Slots written, from the first.
+    /// Private tail slots written, from 0.
     filled: usize,
-    /// Tokens this layer has been given: the absolute position of the next
-    /// one, which RoPE needs and `filled` stops tracking once tokens are
-    /// dropped.
+    /// Total tokens this layer has been given (`prefix_len + filled` in
+    /// non-windowed mode).
     seen: usize,
     /// Tokens dropped from between the sinks and the newest.
     evicted: usize,
@@ -106,17 +129,202 @@ impl DenseLayer {
         self.seen == 0
     }
 
-    /// Bytes the buffers occupy (their capacity, in the dtype they hold).
-    pub(super) fn nbytes(&self) -> usize {
+    pub(super) fn has_shared_prefix(&self) -> bool {
+        self.prefix_len > 0 && self.prefix_keys.is_some() && self.prefix_values.is_some()
+    }
+
+    pub(super) fn prefix_len(&self) -> usize {
+        self.prefix_len
+    }
+
+    pub(super) fn prefix_slices(&self) -> Option<(Array, Array, usize)> {
+        if self.prefix_len == 0 {
+            return None;
+        }
+        let pk = self.prefix_keys.as_ref()?;
+        let pv = self.prefix_values.as_ref()?;
+        let plen = self.prefix_len as i32;
+        Some((
+            pk.slice(&[0, 0, 0, 0], &[pk.dim(0), pk.dim(1), plen, pk.dim(3)]),
+            pv.slice(&[0, 0, 0, 0], &[pv.dim(0), pv.dim(1), plen, pv.dim(3)]),
+            self.prefix_len,
+        ))
+    }
+
+    pub(super) fn tail_slices(&self) -> Option<(Array, Array, usize)> {
+        if self.filled == 0 {
+            return None;
+        }
+        let k = self.keys.as_ref()?;
+        let v = self.values.as_ref()?;
+        let flen = self.filled as i32;
+        Some((
+            k.slice(&[0, 0, 0, 0], &[k.dim(0), k.dim(1), flen, k.dim(3)]),
+            v.slice(&[0, 0, 0, 0], &[v.dim(0), v.dim(1), flen, v.dim(3)]),
+            self.filled,
+        ))
+    }
+
+    /// Bytes occupied by private mutable buffers (excluding immutable shared prefix).
+    pub(super) fn private_nbytes(&self) -> usize {
         self.keys.as_ref().map_or(0, Array::nbytes) + self.values.as_ref().map_or(0, Array::nbytes)
+    }
+
+    /// Bytes the buffers occupy (both shared prefix and private tail).
+    pub(super) fn nbytes(&self) -> usize {
+        let prefix_bytes = self.prefix_keys.as_ref().map_or(0, Array::nbytes)
+            + self.prefix_values.as_ref().map_or(0, Array::nbytes);
+        prefix_bytes + self.private_nbytes()
+    }
+
+    /// Materialize underlying arrays individually without concatenating prefix and tail.
+    pub(super) fn eval_arrays(&self) {
+        if let Some(pk) = &self.prefix_keys {
+            pk.eval();
+        }
+        if let Some(pv) = &self.prefix_values {
+            pv.eval();
+        }
+        if let Some(k) = &self.keys {
+            k.eval();
+        }
+        if let Some(v) = &self.values {
+            v.eval();
+        }
+    }
+
+    /// Freeze active contiguous buffers into the immutable shared-prefix segment.
+    ///
+    /// If this layer already holds a frozen shared prefix (`prefix_len > 0`), it
+    /// is left untouched so multi-turn prefix saves never re-copy the prefix.
+    pub(super) fn freeze_as_shared_prefix(&mut self, window: Option<Window>) {
+        if window.is_some() || self.prefix_len > 0 || self.filled == 0 {
+            return;
+        }
+        let (Some(k), Some(v)) = (self.keys.take(), self.values.take()) else {
+            return;
+        };
+        let flen = self.filled as i32;
+        self.prefix_keys = Some(k.slice(&[0, 0, 0, 0], &[k.dim(0), k.dim(1), flen, k.dim(3)]));
+        self.prefix_values = Some(v.slice(&[0, 0, 0, 0], &[v.dim(0), v.dim(1), flen, v.dim(3)]));
+        self.prefix_len = self.filled;
+        self.filled = 0;
     }
 
     /// Tokens held that a single-token step could still attend to.
     pub(super) fn retained(&self, window: Option<Window>) -> usize {
         match window {
             Some(w) => self.filled.min(w.size()),
-            None => self.filled,
+            None => self.prefix_len + self.filled,
         }
+    }
+
+    /// Append `new_keys` `[B, heads, s, key_dim]` and `new_values` strictly into
+    /// the private mutable tail without touching `prefix_keys` / `prefix_values`.
+    pub(super) fn append_two_segment(
+        &mut self,
+        new_keys: &Array,
+        new_values: &Array,
+        max_seq_len: usize,
+    ) -> Result<DenseTwoSegmentView, Exception> {
+        if new_keys.ndim() != 4 || new_values.ndim() != 4 {
+            return Err(Exception::custom(format!(
+                "KV cache: expected [B, heads, seq, dim] keys and values, got {} and {} dimensions",
+                new_keys.ndim(),
+                new_values.ndim()
+            )));
+        }
+        let s = new_keys.dim(2) as usize;
+        if new_values.dim(2) as usize != s
+            || new_keys.dim(0) != new_values.dim(0)
+            || new_keys.dim(1) != new_values.dim(1)
+        {
+            return Err(Exception::custom(format!(
+                "KV cache: keys {:?} and values {:?} disagree on batch, heads or length",
+                new_keys.shape(),
+                new_values.shape()
+            )));
+        }
+        let (Some(pk), Some(pv)) = (&self.prefix_keys, &self.prefix_values) else {
+            return Err(Exception::custom(
+                "KV cache: append_two_segment called without frozen shared prefix",
+            ));
+        };
+        if (pk.dim(0) != 1 && pk.dim(0) != new_keys.dim(0))
+            || pk.dim(1) != new_keys.dim(1)
+            || pk.dim(3) != new_keys.dim(3)
+            || pv.dim(3) != new_values.dim(3)
+        {
+            return Err(Exception::custom(format!(
+                "KV cache shared prefix {:?} / {:?} incompatible with append {:?} / {:?}",
+                pk.shape(),
+                pv.shape(),
+                new_keys.shape(),
+                new_values.shape()
+            )));
+        }
+        if let Some(held) = &self.keys {
+            let want = (held.dim(0), held.dim(1), held.dim(3));
+            let got = (new_keys.dim(0), new_keys.dim(1), new_keys.dim(3));
+            if want != got || self.values.as_ref().map(|v| v.dim(3)) != Some(new_values.dim(3)) {
+                return Err(Exception::custom(format!(
+                    "KV cache private tail holds [{}, {}, *, {}] keys; cannot append {:?}",
+                    want.0,
+                    want.1,
+                    want.2,
+                    new_keys.shape()
+                )));
+            }
+        }
+        if self.seen + s > max_seq_len {
+            return Err(Exception::custom(format!(
+                "KV cache exceeded max_seq_len: {} > {}",
+                self.seen + s,
+                max_seq_len
+            )));
+        }
+
+        let tail_max = max_seq_len.saturating_sub(self.prefix_len).max(self.filled + s);
+        let capacity = self.keys.as_ref().map_or(0, |k| k.dim(2) as usize);
+        if self.keys.is_none() || self.filled + s > capacity {
+            let (b, h) = (new_keys.dim(0), new_keys.dim(1));
+            let (kd, vd) = (new_keys.dim(3), new_values.dim(3));
+            let (kdt, vdt) = (pk.dtype_raw(), pv.dtype_raw());
+            let (old_keys, old_values) = (self.keys.take(), self.values.take());
+            let needed = self.filled + s;
+            let target = needed
+                .div_ceil(TAIL_GROWTH_CHUNK)
+                .max(1)
+                .saturating_mul(TAIL_GROWTH_CHUNK)
+                .max(capacity.saturating_mul(2))
+                .min(tail_max);
+            self.keys = Some(grown(old_keys, [b, h, kd], kdt, self.filled, target));
+            self.values = Some(grown(old_values, [b, h, vd], vdt, self.filled, target));
+        }
+
+        let (Some(key_buf), Some(value_buf)) = (self.keys.take(), self.values.take()) else {
+            unreachable!("tail buffers allocated");
+        };
+        let (b, h) = (new_keys.dim(0), new_keys.dim(1));
+        let (kd, vd) = (new_keys.dim(3), new_values.dim(3));
+        let (start, stop) = (self.filled as i32, (self.filled + s) as i32);
+        let new_keys = as_dtype_of(new_keys, &key_buf);
+        let new_values = as_dtype_of(new_values, &value_buf);
+        self.keys = Some(key_buf.slice_set(&new_keys, &[0, 0, start, 0], &[b, h, stop, kd]));
+        self.values = Some(value_buf.slice_set(&new_values, &[0, 0, start, 0], &[b, h, stop, vd]));
+        self.filled += s;
+        self.seen += s;
+
+        let (prefix_k, prefix_v, prefix_len) = self.prefix_slices().expect("frozen prefix");
+        let (tail_k, tail_v, tail_len) = self.tail_slices().expect("written tail");
+        Ok(DenseTwoSegmentView {
+            prefix_k,
+            prefix_v,
+            prefix_len,
+            tail_k,
+            tail_v,
+            tail_len,
+        })
     }
 
     /// Append `new_keys` `[B, heads, s, key_dim]` and `new_values`, and
@@ -128,6 +336,26 @@ impl DenseLayer {
         window: Option<Window>,
         max_seq_len: usize,
     ) -> Result<(Array, Array), Exception> {
+        if self.has_shared_prefix() && window.is_none() {
+            let seg = self.append_two_segment(new_keys, new_values, max_seq_len)?;
+            let b = seg.tail_k.dim(0);
+            let pk = if seg.prefix_k.dim(0) == 1 && b > 1 {
+                seg.prefix_k
+                    .broadcast_to(&[b, seg.prefix_k.dim(1), seg.prefix_k.dim(2), seg.prefix_k.dim(3)])
+            } else {
+                seg.prefix_k
+            };
+            let pv = if seg.prefix_v.dim(0) == 1 && b > 1 {
+                seg.prefix_v
+                    .broadcast_to(&[b, seg.prefix_v.dim(1), seg.prefix_v.dim(2), seg.prefix_v.dim(3)])
+            } else {
+                seg.prefix_v
+            };
+            return Ok((
+                ops::concatenate_axis(&[&pk, &seg.tail_k], 2),
+                ops::concatenate_axis(&[&pv, &seg.tail_v], 2),
+            ));
+        }
         if new_keys.ndim() != 4 || new_values.ndim() != 4 {
             return Err(Exception::custom(format!(
                 "KV cache: expected [B, heads, seq, dim] keys and values, got {} and {} dimensions",
@@ -297,6 +525,27 @@ impl DenseLayer {
 
     /// What is cached now, as a single-token step would see it.
     pub(super) fn current(&self, window: Option<Window>) -> Option<(Array, Array)> {
+        if self.has_shared_prefix() && window.is_none() {
+            let (pk, pv, _) = self.prefix_slices()?;
+            let Some((tk, tv, _)) = self.tail_slices() else {
+                return Some((pk, pv));
+            };
+            let b = tk.dim(0);
+            let pk = if pk.dim(0) == 1 && b > 1 {
+                pk.broadcast_to(&[b, pk.dim(1), pk.dim(2), pk.dim(3)])
+            } else {
+                pk
+            };
+            let pv = if pv.dim(0) == 1 && b > 1 {
+                pv.broadcast_to(&[b, pv.dim(1), pv.dim(2), pv.dim(3)])
+            } else {
+                pv
+            };
+            return Some((
+                ops::concatenate_axis(&[&pk, &tk], 2),
+                ops::concatenate_axis(&[&pv, &tv], 2),
+            ));
+        }
         if self.filled == 0 {
             return None;
         }
@@ -363,6 +612,21 @@ impl DenseLayer {
     /// slots are free for the next call to overwrite.
     pub(super) fn rollback(&mut self, n: usize, window: Option<Window>) -> usize {
         let n = n.min(self.max_rollback(window));
+        if self.has_shared_prefix() && window.is_none() {
+            let drop_tail = n.min(self.filled);
+            self.filled -= drop_tail;
+            let rem = n - drop_tail;
+            if rem > 0 {
+                self.keys = None;
+                self.values = None;
+                self.prefix_len = self.prefix_len.saturating_sub(rem);
+            }
+            self.seen -= n;
+            if self.seen == 0 {
+                self.reset();
+            }
+            return n;
+        }
         self.filled -= n;
         self.seen -= n;
         if self.seen == 0 {
@@ -383,13 +647,61 @@ impl DenseLayer {
         tree_length: usize,
         accepted_indices: &[usize],
     ) -> Result<(), Exception> {
-        if self.seen < past_length + tree_length || self.filled < past_length + tree_length {
+        let total_held = self.prefix_len + self.filled;
+        if self.seen < past_length + tree_length || total_held < past_length + tree_length {
             return Err(Exception::custom(format!(
                 "KV cache compact_tree_suffix: layer holds seen={}, filled={}, expected >= {}",
                 self.seen,
-                self.filled,
+                total_held,
                 past_length + tree_length
             )));
+        }
+        if self.has_shared_prefix() {
+            if past_length >= self.prefix_len {
+                let tail_past = past_length - self.prefix_len;
+                let gather_positions: Vec<i32> = accepted_indices
+                    .iter()
+                    .map(|&idx| {
+                        if idx >= tree_length {
+                            return Err(Exception::custom(format!(
+                                "KV cache compact_tree_suffix: index {idx} out of bounds for tree_length={tree_length}"
+                            )));
+                        }
+                        Ok((tail_past + idx) as i32)
+                    })
+                    .collect::<Result<_, _>>()?;
+                let new_tail = tail_past + gather_positions.len();
+                if gather_positions.is_empty() {
+                    self.filled = tail_past;
+                    self.seen = self.prefix_len + tail_past;
+                    return Ok(());
+                }
+                let gather_arr = Array::from_i32_slice(&gather_positions);
+                let write_in_place = |buf: Option<&Array>| -> Option<Array> {
+                    let b = buf?;
+                    let gathered = b.take_axis(&gather_arr, 2);
+                    Some(b.slice_set(
+                        &gathered,
+                        &[0, 0, tail_past as i32, 0],
+                        &[b.dim(0), b.dim(1), new_tail as i32, b.dim(3)],
+                    ))
+                };
+                self.keys = write_in_place(self.keys.as_ref());
+                self.values = write_in_place(self.values.as_ref());
+                self.filled = new_tail;
+                self.seen = self.prefix_len + new_tail;
+                return Ok(());
+            }
+            // Suffix compaction spans inside the frozen prefix: materialize into mutable
+            // tail before compacting.
+            if let Some((full_k, full_v)) = self.current(None) {
+                self.prefix_keys = None;
+                self.prefix_values = None;
+                self.prefix_len = 0;
+                self.filled = full_k.dim(2) as usize;
+                self.keys = Some(full_k);
+                self.values = Some(full_v);
+            }
         }
         let gather_positions: Vec<i32> = accepted_indices
             .iter()
@@ -433,6 +745,11 @@ impl DenseLayer {
     /// Export active `0..filled` key and value slices plus `(filled, seen, evicted)`
     /// for disk persistence, or `None` when empty.
     pub(super) fn export_active(&self) -> Option<(Array, Array, usize, usize, usize)> {
+        if self.has_shared_prefix() {
+            let (k, v) = self.current(None)?;
+            let total = k.dim(2) as usize;
+            return Some((k, v, total, self.seen, self.evicted));
+        }
         if self.filled == 0 {
             return None;
         }
@@ -458,6 +775,9 @@ impl DenseLayer {
         evicted: usize,
     ) -> Self {
         Self {
+            prefix_keys: None,
+            prefix_values: None,
+            prefix_len: 0,
             keys: Some(keys),
             values: Some(values),
             filled,
@@ -467,9 +787,10 @@ impl DenseLayer {
     }
 
     /// This layer for a batch of `n` identical rows: every row holds what
-    /// the one row held. The buffers are broadcast views until the first
-    /// write gives each row its own.
-    pub(super) fn repeat_batch(&self, n: usize) -> Result<Self, Exception> {
+    /// the one row held. In non-windowed mode, the shared prefix stays a
+    /// single `[1, heads, prefix_len, dim]` read-only segment (zero duplication)
+    /// while any private tail is repeated across the `n` rows.
+    pub(super) fn repeat_batch(&self, n: usize, window: Option<Window>) -> Result<Self, Exception> {
         let repeat = |a: &Option<Array>| -> Result<Option<Array>, Exception> {
             let Some(a) = a else { return Ok(None) };
             if a.dim(0) != 1 {
@@ -485,7 +806,33 @@ impl DenseLayer {
                 a.dim(3),
             ])))
         };
+        if window.is_none() && self.seen > 0 && n > 1 {
+            if self.prefix_len == 0 && self.filled > 0 {
+                let mut frozen = self.clone();
+                frozen.freeze_as_shared_prefix(None);
+                if let Some(pk) = &frozen.prefix_keys
+                    && pk.dim(0) == 1
+                {
+                    return Ok(frozen);
+                }
+            } else if self.has_shared_prefix()
+                && self.prefix_keys.as_ref().is_some_and(|pk| pk.dim(0) == 1)
+            {
+                return Ok(Self {
+                    prefix_keys: self.prefix_keys.clone(),
+                    prefix_values: self.prefix_values.clone(),
+                    prefix_len: self.prefix_len,
+                    keys: repeat(&self.keys)?,
+                    values: repeat(&self.values)?,
+                    filled: self.filled,
+                    seen: self.seen,
+                    evicted: self.evicted,
+                });
+            }
+        }
         Ok(Self {
+            prefix_keys: repeat(&self.prefix_keys)?,
+            prefix_values: repeat(&self.prefix_values)?,
             keys: repeat(&self.keys)?,
             values: repeat(&self.values)?,
             ..self.clone()

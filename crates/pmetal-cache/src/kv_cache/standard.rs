@@ -4,13 +4,31 @@ use std::collections::HashMap;
 
 use pmetal_runtime::compat::{Array, Exception};
 use pmetal_runtime::native_common::kv_cache::QuantizedTuple;
-use pmetal_runtime::nn::FusedAttentionConfig;
+use pmetal_runtime::nn::{AttentionMaskType, FusedAttentionConfig};
 use serde::{Deserialize, Serialize};
 
 use super::affine::AffineLayer;
 use super::dense::{DenseLayer, Window};
 use super::turbo::{TurboLayer, TurboShared};
 use super::{CacheMode, KVCacheConfig};
+
+/// Two-segment KV tensors returned by [`KVCache::append_two_segment`]: an
+/// immutable read-only shared prefix alongside a tiny mutable private tail.
+#[derive(Debug)]
+pub struct TwoSegmentKv {
+    /// Immutable shared prefix keys `[Bp, num_kv_heads, prefix_len, head_dim]`.
+    pub prefix_k: Array,
+    /// Immutable shared prefix values `[Bp, num_kv_heads, prefix_len, value_head_dim]`.
+    pub prefix_v: Array,
+    /// Valid token count in the shared prefix segment.
+    pub prefix_len: usize,
+    /// Private mutable tail keys `[B, num_kv_heads, tail_len, head_dim]`.
+    pub tail_k: Array,
+    /// Private mutable tail values `[B, num_kv_heads, tail_len, value_head_dim]`.
+    pub tail_v: Array,
+    /// Valid token count in the private tail segment.
+    pub tail_len: usize,
+}
 
 /// Key-Value cache for transformer inference.
 ///
@@ -26,6 +44,8 @@ pub struct KVCache {
     window: Option<Window>,
     /// Per-layer dense entries.
     layer_caches: Vec<DenseLayer>,
+    /// Identifier of the frozen shared prefix when two-segment mode is active.
+    shared_prefix_id: Option<u64>,
     /// Quantized per-layer caches (used when mode is Quantized or AsymmetricQuantized).
     quantized_layers: Option<Vec<AffineLayer>>,
     /// TurboQuant per-layer caches.
@@ -79,6 +99,7 @@ impl KVCache {
             window: Window::of(config.mode),
             config,
             layer_caches,
+            shared_prefix_id: None,
             quantized_layers,
             turboquant_layers,
             total_tokens: 0,
@@ -133,7 +154,7 @@ impl KVCache {
         let layer_caches = self
             .layer_caches
             .iter()
-            .map(|layer| layer.repeat_batch(n))
+            .map(|layer| layer.repeat_batch(n, self.window))
             .collect::<Result<Vec<_>, _>>()?;
         let quantized_layers = match &self.quantized_layers {
             Some(layers) => Some(
@@ -201,6 +222,7 @@ impl KVCache {
         }
         self.total_tokens = 0;
         self.token_count_layer = None;
+        self.shared_prefix_id = None;
     }
 
     /// Roll back (discard) the last `n` tokens from every layer in the cache
@@ -272,7 +294,170 @@ impl KVCache {
             return 0;
         }
         self.total_tokens = self.total_tokens.saturating_sub(trimmed);
+        if self.total_tokens == 0 {
+            self.shared_prefix_id = None;
+        }
         trimmed
+    }
+
+    /// Freeze current non-empty layers as an immutable shared-prefix segment.
+    ///
+    /// No-op for quantized, TurboQuant, or windowed modes, or if this cache
+    /// already holds a frozen shared prefix (avoiding copy-on-write on
+    /// multi-turn saves).
+    pub fn freeze_shared_prefix(&mut self, prefix_id: u64) {
+        if self.window.is_some()
+            || self.quantized_layers.is_some()
+            || self.turboquant_layers.is_some()
+        {
+            return;
+        }
+        if self.shared_prefix_id.is_some()
+            || self.layer_caches.iter().any(DenseLayer::has_shared_prefix)
+        {
+            return;
+        }
+        let mut froze_any = false;
+        for layer in &mut self.layer_caches {
+            layer.freeze_as_shared_prefix(self.window);
+            froze_any |= layer.has_shared_prefix();
+        }
+        if froze_any {
+            self.shared_prefix_id = Some(prefix_id);
+        }
+    }
+
+    /// Shared-prefix identity if this cache holds a frozen two-segment prefix.
+    pub fn shared_prefix_id(&self) -> Option<u64> {
+        self.shared_prefix_id
+    }
+
+    /// Whether `layer_idx` currently stores an immutable shared-prefix segment.
+    pub fn is_two_segment(&self, layer_idx: usize) -> bool {
+        self.window.is_none()
+            && self.quantized_layers.is_none()
+            && self.turboquant_layers.is_none()
+            && self
+                .layer_caches
+                .get(layer_idx)
+                .is_some_and(DenseLayer::has_shared_prefix)
+    }
+
+    /// Length of the frozen shared prefix across populated layers (`0` if none).
+    pub fn shared_prefix_len(&self) -> usize {
+        self.layer_caches
+            .iter()
+            .map(DenseLayer::prefix_len)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Bytes held by private mutable buffers only (excluding the immutable
+    /// shared prefix segment).
+    pub fn private_memory_usage(&self) -> usize {
+        if let Some(ref q_layers) = self.quantized_layers {
+            return q_layers.iter().map(AffineLayer::nbytes).sum();
+        }
+        if let Some(ref tq_layers) = self.turboquant_layers {
+            return tq_layers.iter().map(TurboLayer::nbytes).sum();
+        }
+        self.layer_caches
+            .iter()
+            .map(DenseLayer::private_nbytes)
+            .sum()
+    }
+
+    /// Inspect a layer's frozen shared prefix and optional private tail without
+    /// concatenating them.
+    pub fn layer_prefix_and_tail(
+        &self,
+        layer_idx: usize,
+    ) -> Option<(Array, Array, usize, Option<(Array, Array, usize)>)> {
+        let layer = self.layer_caches.get(layer_idx)?;
+        let (pk, pv, plen) = layer.prefix_slices()?;
+        Some((pk, pv, plen, layer.tail_slices()))
+    }
+
+    /// Append `new_keys` and `new_values` into `layer_idx`'s private mutable tail
+    /// and return both segments without copying or concatenating the prefix.
+    pub fn append_two_segment(
+        &mut self,
+        layer_idx: usize,
+        new_keys: &Array,
+        new_values: &Array,
+    ) -> Result<TwoSegmentKv, Exception> {
+        if layer_idx >= self.config.num_layers {
+            return Err(Exception::custom(format!(
+                "Layer index {} out of range (num_layers={})",
+                layer_idx, self.config.num_layers
+            )));
+        }
+        if !self.is_two_segment(layer_idx) {
+            return Err(Exception::custom(format!(
+                "KV cache layer {layer_idx} does not have a frozen shared prefix"
+            )));
+        }
+        let new_len = new_keys.dim(2) as usize;
+        let is_count_layer = match self.token_count_layer {
+            Some(idx) => idx == layer_idx,
+            None => {
+                self.token_count_layer = Some(layer_idx);
+                true
+            }
+        };
+        let view = self.layer_caches[layer_idx].append_two_segment(
+            new_keys,
+            new_values,
+            self.config.max_seq_len,
+        )?;
+        if is_count_layer {
+            self.total_tokens += new_len;
+        }
+        Ok(TwoSegmentKv {
+            prefix_k: view.prefix_k,
+            prefix_v: view.prefix_v,
+            prefix_len: view.prefix_len,
+            tail_k: view.tail_k,
+            tail_v: view.tail_v,
+            tail_len: view.tail_len,
+        })
+    }
+
+    /// Attend using the two-segment Metal kernel directly over `(prefix, tail)`
+    /// without concatenating or copying the shared prefix, when `mask` is `None`
+    /// and `layer_idx` holds a frozen shared prefix.
+    pub fn try_two_segment_attention(
+        &mut self,
+        layer_idx: usize,
+        queries: &Array,
+        new_keys: &Array,
+        new_values: &Array,
+        attn_config: &FusedAttentionConfig,
+        mask: Option<&Array>,
+    ) -> Result<Option<Array>, Exception> {
+        if mask.is_some() || !self.is_two_segment(layer_idx) {
+            return Ok(None);
+        }
+        let (is_causal, sliding_window) = match attn_config.mask_type {
+            AttentionMaskType::None => (false, None),
+            AttentionMaskType::Causal => (true, None),
+            AttentionMaskType::SlidingWindow(w) => (true, Some(w)),
+        };
+        let seg = self.append_two_segment(layer_idx, new_keys, new_values)?;
+        let out = pmetal_runtime::two_segment_sdpa::two_segment_sdpa(
+            queries,
+            &seg.prefix_k,
+            &seg.prefix_v,
+            &seg.tail_k,
+            &seg.tail_v,
+            None,
+            None,
+            attn_config.scale,
+            is_causal,
+            sliding_window,
+            attn_config.logit_softcapping,
+        )?;
+        Ok(Some(out))
     }
 
     /// Compact a tree-verify suffix `[past_length..past_length+tree_length]` in every
@@ -628,10 +813,7 @@ impl KVCache {
             }
         } else {
             for layer in &self.layer_caches {
-                if let Some((k, v, _, _, _)) = layer.export_active() {
-                    k.eval();
-                    v.eval();
-                }
+                layer.eval_arrays();
             }
         }
     }

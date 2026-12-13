@@ -931,3 +931,63 @@ fn a_turboquant_cache_does_not_repeat_into_a_batch() {
     let cache = KVCache::new(config);
     assert!(cache.repeat_batch(2).is_err());
 }
+
+#[test]
+fn prefix_cache_freezes_shared_segment_and_avoids_cow_on_suffix_append() {
+    use crate::prefix_cache::PrefixCache;
+    use pmetal_runtime::nn::{AttentionMaskType, FusedAttentionConfig};
+
+    let cfg = KVCacheConfig::new(1, 512, 2, 32);
+    let mut prefix_cache = PrefixCache::new(4, 0);
+    let mut cold = KVCache::new(cfg.clone());
+    let k0 = patterned_tensor(1, 2, 128, 32, 0.5);
+    let v0 = patterned_tensor(1, 2, 128, 32, 1.5);
+    let _ = cold.update_and_fetch(0, &k0, &v0).unwrap();
+
+    let prompt: Vec<u32> = (1..=128).collect();
+    prefix_cache.insert(&prompt, &cold);
+
+    // Hit shares 128 tokens and leaves at least 1 token for the caller.
+    let mut incoming = prompt.clone();
+    incoming.extend_from_slice(&[999, 1000, 1001]);
+    let hit = prefix_cache.find_longest_prefix(&incoming, &cfg).unwrap().unwrap();
+    let mut req = hit.restored_cache;
+    assert_eq!(req.shared_prefix_len(), 128);
+    assert!(req.is_two_segment(0));
+    assert_eq!(req.private_memory_usage(), 0);
+
+    let orig_prefix_ptr = req.layer_prefix_and_tail(0).unwrap().0.data_ptr();
+
+    // Two-segment suffix attention writes only into the private tail and never copies the prefix.
+    let q = patterned_tensor(1, 4, 3, 32, 0.25);
+    let k_suf = patterned_tensor(1, 2, 3, 32, 2.5);
+    let v_suf = patterned_tensor(1, 2, 3, 32, 3.5);
+    let attn_cfg = FusedAttentionConfig::new(4, 2, 32)
+        .with_scale((32.0f32).powf(-0.5))
+        .with_mask_type(AttentionMaskType::Causal);
+    let got = req
+        .try_two_segment_attention(0, &q, &k_suf, &v_suf, &attn_cfg, None)
+        .unwrap()
+        .expect("two-segment attention active");
+
+    assert_eq!(
+        req.layer_prefix_and_tail(0).unwrap().0.data_ptr(),
+        orig_prefix_ptr,
+        "shared prefix buffer must never undergo COW"
+    );
+    assert!(req.private_memory_usage() < req.memory_usage());
+    assert_eq!(req.seq_len(), 131);
+
+    // Compare against contiguous KVCache update + fused_sdpa.
+    let (k_all, v_all) = cold.update_and_fetch(0, &k_suf, &v_suf).unwrap();
+    let want = pmetal_runtime::nn::fused_sdpa(&q, &k_all, &v_all, &attn_cfg, None).unwrap();
+    assert!(max_abs_diff(&got, &want) < 1e-4);
+
+    // repeat_batch keeps [1, 2, 128, 32] prefix un-duplicated across 11 rows.
+    let batched = hit_or_clone_repeat_check(&cold);
+    assert_eq!(batched.layer_prefix_and_tail(0).unwrap().0.dim(0), 1);
+}
+
+fn hit_or_clone_repeat_check(cache: &KVCache) -> KVCache {
+    cache.repeat_batch(11).unwrap()
+}
