@@ -13,8 +13,10 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+pmetal-data = { path = "../crates/pmetal-data" }
 pmetal-gguf = { path = "../crates/pmetal-gguf" }
 pmetal-hub = { path = "../crates/pmetal-hub" }
+safetensors = "0.8"
 
 [[bin]]
 name = "gguf_reader"
@@ -37,5 +39,17 @@ doc = false
 [[bin]]
 name = "torch_pickle"
 path = "fuzz_targets/torch_pickle.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "safetensors_header"
+path = "fuzz_targets/safetensors_header.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "jinja_chat"
+path = "fuzz_targets/jinja_chat.rs"
 test = false
 doc = false

@@ -12,16 +12,22 @@ fuzz_target!(|input: &[u8]| {
     let Ok(dtype) = GgmlType::try_from(u32::from(*type_id) % 48) else {
         return;
     };
-    if !quantize::can_quantize(dtype) {
-        return;
-    }
     let values: Vec<f32> = rest
         .as_chunks::<4>()
         .0
         .iter()
         .map(|b| f32::from_le_bytes(*b))
         .collect();
+    if !quantize::can_quantize(dtype) {
+        // Unsupported types must return Err cleanly, never panic.
+        assert!(quantize::quantize_tensor(&values, dtype, values.len().max(1), None).is_err());
+        return;
+    }
     let block = dtype.block_size();
+    // Unaligned tail must be rejected cleanly when non-empty and not block-aligned.
+    if !values.is_empty() && !values.len().is_multiple_of(block) {
+        assert!(quantize::quantize_tensor(&values, dtype, values.len(), None).is_err());
+    }
     let n = values.len() / block * block;
     if n == 0 {
         return;

@@ -23,12 +23,14 @@ fuzz_target!(|data: &[u8]| {
 
         // Decode what is cheap to decode; the shape is the file's own.
         if info.n_elements() <= 1 << 16 && dequant::is_supported(info.dtype) {
-            let shape: Vec<i32> = info
+            if let Ok(shape) = info
                 .dimensions
                 .iter()
-                .map(|&d| i32::try_from(d).unwrap_or(i32::MAX))
-                .collect();
-            let _ = dequant::dequantize(&bytes, info.dtype, &shape);
+                .map(|&d| i32::try_from(d))
+                .collect::<Result<Vec<i32>, _>>()
+            {
+                let _ = dequant::dequantize(&bytes, info.dtype, &shape);
+            }
         }
     }
 });

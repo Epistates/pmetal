@@ -18,12 +18,23 @@ fuzz_target!(|input: &[u8]| {
 
     let n_blocks = data.len() / block_bytes;
     let whole = &data[..n_blocks * block_bytes];
-    let shape = [1, (n_blocks * block_len) as i32];
+    let Ok(cols) = i32::try_from(n_blocks * block_len) else {
+        return;
+    };
+    let shape = [1, cols];
+    match dequant::expected_byte_size_checked(dtype, &shape) {
+        Ok(expected) => assert_eq!(expected, whole.len()),
+        Err(_) => return,
+    }
     match dequant::dequantize(whole, dtype, &shape) {
         Ok(values) => assert_eq!(values.len(), n_blocks * block_len),
         Err(dequant::DequantError::UnsupportedType(_)) => assert!(!dequant::is_supported(dtype)),
         Err(e) => panic!("whole blocks must decode: {e}"),
     }
+
+    // Invalid negative / zero-overflow shapes are rejected cleanly.
+    let _ = dequant::expected_byte_size_checked(dtype, &[-1, cols]);
+    let _ = dequant::dequantize(whole, dtype, &[-1, cols]);
 
     // The ragged input is rejected cleanly.
     if data.len() != n_blocks * block_bytes {

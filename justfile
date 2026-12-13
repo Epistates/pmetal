@@ -366,12 +366,14 @@ bench-metal:
 
 # ─── Fuzzing ────────────────────────────────────────────────────────
 
-# Run GGUF and PyTorch pickle fuzz targets (CI: fuzz job)
+# Run GGUF, pickle, safetensors, and chat-template fuzz targets (CI: fuzz job)
 fuzz duration="90":
     cargo +nightly fuzz run gguf_reader -- -max_total_time={{ duration }}
     cargo +nightly fuzz run gguf_dequant -- -max_total_time={{ duration }}
     cargo +nightly fuzz run gguf_quantize -- -max_total_time={{ duration }}
     cargo +nightly fuzz run torch_pickle -- -max_total_time={{ duration }}
+    cargo +nightly fuzz run safetensors_header -- -max_total_time={{ duration }}
+    cargo +nightly fuzz run jinja_chat -- -max_total_time={{ duration }}
 
 # ─── Kani Verification ──────────────────────────────────────────────
 
