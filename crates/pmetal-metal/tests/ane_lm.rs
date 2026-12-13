@@ -1,6 +1,6 @@
 //! ANE text generation on a real checkpoint.
 //!
-//!     cargo test -p pmetal-metal --test ane_lm --release -- --ignored --nocapture
+//!     cargo test -p pmetal-metal --test integration -- ane_lm:: --release --ignored --nocapture
 //!
 //! Uses Qwen3-0.6B from `PMETAL_TEST_QWEN3_0_6B` (a model directory), and
 //! skips when it isn't set.
@@ -35,10 +35,8 @@ const CASES: [(&[u32], &[u32]); 2] = [
 #[test]
 #[ignore = "requires ANE hardware and PMETAL_TEST_QWEN3_0_6B"]
 fn greedy_generation_matches_the_reference() {
-    let Some(dir) = model_dir() else {
-        eprintln!("PMETAL_TEST_QWEN3_0_6B not set; skipping");
-        return;
-    };
+    let dir =
+        model_dir().expect("PMETAL_TEST_QWEN3_0_6B must be set when running ignored ane_lm test");
     for weights in [WeightFormat::Fp16, WeightFormat::Int8] {
         let opts = AneLmOptions {
             capacity: 512,
@@ -77,10 +75,8 @@ fn greedy_generation_matches_the_reference() {
 #[test]
 #[ignore = "requires ANE hardware and PMETAL_TEST_QWEN3_0_6B"]
 fn speculation_keeps_greedy_output() {
-    let Some(dir) = model_dir() else {
-        eprintln!("PMETAL_TEST_QWEN3_0_6B not set; skipping");
-        return;
-    };
+    let dir =
+        model_dir().expect("PMETAL_TEST_QWEN3_0_6B must be set when running ignored ane_lm test");
     let opts = AneLmOptions {
         capacity: 512,
         weights: WeightFormat::Fp16,
@@ -129,10 +125,8 @@ fn speculation_keeps_greedy_output() {
 #[test]
 #[ignore = "requires ANE hardware and PMETAL_TEST_QWEN3_4B; benchmark"]
 fn qwen3_4b_throughput() {
-    let Some(dir) = std::env::var_os("PMETAL_TEST_QWEN3_4B") else {
-        eprintln!("PMETAL_TEST_QWEN3_4B not set; skipping");
-        return;
-    };
+    let dir = std::env::var_os("PMETAL_TEST_QWEN3_4B")
+        .expect("PMETAL_TEST_QWEN3_4B must be set when running ignored ane_lm test");
     let started = std::time::Instant::now();
     let opts = AneLmOptions {
         capacity: 1024,
@@ -184,10 +178,8 @@ fn qwen3_4b_throughput() {
 #[test]
 #[ignore = "requires ANE hardware and PMETAL_TEST_QWEN3_4B"]
 fn qwen3_4b_answers_a_chat_prompt() {
-    let Some(dir) = std::env::var_os("PMETAL_TEST_QWEN3_4B") else {
-        eprintln!("PMETAL_TEST_QWEN3_4B not set; skipping");
-        return;
-    };
+    let dir = std::env::var_os("PMETAL_TEST_QWEN3_4B")
+        .expect("PMETAL_TEST_QWEN3_4B must be set when running ignored ane_lm test");
     // "<|im_start|>user\nWrite a Python function that returns the nth
     // Fibonacci number.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
     let prompt = [

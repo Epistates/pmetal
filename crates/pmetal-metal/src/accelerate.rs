@@ -854,6 +854,7 @@ mod tests {
     fn test_scale_inplace_empty() {
         let mut data: Vec<f32> = vec![];
         scale_inplace(&mut data, 2.0);
+        assert!(data.is_empty());
     }
 
     #[test]
@@ -1023,12 +1024,20 @@ mod tests {
         let exps: Vec<f32> = logits.iter().map(|x| (x - max_v).exp()).collect();
         let sum: f32 = exps.iter().sum();
         let sm: Vec<f32> = exps.iter().map(|e| e / sum).collect();
-        let expected_loss = -(sm[2] + 1e-10).ln();
+        let expected_loss = -sm[2].ln();
 
         assert!(
-            (loss - expected_loss).abs() < 1e-4,
+            (loss - expected_loss).abs() < 1e-5,
             "loss: {loss} vs {expected_loss}"
         );
+        for (v, &grad) in dlogits.iter().enumerate() {
+            let one_hot = if v == 2 { 1.0 } else { 0.0 };
+            let expected_grad = sm[v] - one_hot;
+            assert!(
+                (grad - expected_grad).abs() < 1e-5,
+                "dlogits[{v}]: {grad} vs {expected_grad}"
+            );
+        }
     }
 
     #[test]
@@ -1151,7 +1160,22 @@ mod tests {
         for (ta, tb) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut c = vec![0.0f32; 8];
             gemm(&a, &b, &mut c, 2, 4, 3, 1.0, 0.0, ta, tb);
-            assert!(c.iter().all(|x| x.is_finite()));
+            for i in 0..2 {
+                for j in 0..4 {
+                    let expected: f32 = (0..3)
+                        .map(|p| {
+                            let av = if ta { a[p * 2 + i] } else { a[i * 3 + p] };
+                            let bv = if tb { b[j * 3 + p] } else { b[p * 4 + j] };
+                            av * bv
+                        })
+                        .sum();
+                    assert!(
+                        (c[i * 4 + j] - expected).abs() < 1e-4,
+                        "ta={ta} tb={tb} ({i},{j}): got={} expected={expected}",
+                        c[i * 4 + j]
+                    );
+                }
+            }
         }
     }
 

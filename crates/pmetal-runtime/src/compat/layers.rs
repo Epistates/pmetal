@@ -2191,23 +2191,52 @@ mod tests {
     }
 
     /// A half-precision activation stays half precision through the layer,
-    /// with the statistics taken in f32.
+    /// with the statistics taken in f32 and values matching an f32 reference.
     #[test]
     fn group_norm_keeps_a_half_precision_dtype() {
         random::seed(22);
+        let x_f32 = random::uniform_range(-2.0, 3.0, &[2, 3, 4, 8], Dtype::Float32);
+        let x_bf16 = x_f32.as_dtype(Dtype::Bfloat16.as_i32());
         // Fresh parameters are f32, a loaded checkpoint's are the activations'.
         for params in [Dtype::Float32, Dtype::Bfloat16] {
             let mut norm = GroupNorm::new(4, 8, 1e-5, true);
+            let mut ref_norm = GroupNorm::new(4, 8, 1e-5, true);
+            let w_f32 = norm
+                .weight
+                .value
+                .as_ref()
+                .unwrap()
+                .as_dtype(Dtype::Float32.as_i32());
+            let b_f32 = norm
+                .bias
+                .value
+                .as_ref()
+                .unwrap()
+                .as_dtype(Dtype::Float32.as_i32());
+            ref_norm.weight.value = Some(w_f32);
+            ref_norm.bias.value = Some(b_f32);
             norm.weight.value = norm
                 .weight
                 .value
                 .take()
                 .map(|w| w.as_dtype(params.as_i32()));
             norm.bias.value = norm.bias.value.take().map(|b| b.as_dtype(params.as_i32()));
-            let x = random::uniform_range(-2.0, 3.0, &[2, 3, 4, 8], Dtype::Bfloat16);
-            let y = norm.forward(&x);
+
+            let y = norm.forward(&x_bf16);
             assert_eq!(y.dtype(), Dtype::Bfloat16, "{params:?} parameters");
-            values(&y);
+            let y_ref = ref_norm.forward(&x_f32);
+            let got = values(&y);
+            let expected = values(&y_ref);
+            assert_eq!(got.len(), expected.len());
+            let max_diff = got
+                .iter()
+                .zip(expected.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff < 0.05,
+                "{params:?} parameters: group_norm bf16 vs f32 max_diff={max_diff}"
+            );
         }
     }
 }

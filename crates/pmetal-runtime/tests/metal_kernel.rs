@@ -145,7 +145,7 @@ fn reusing_a_kernel_name_for_different_source_is_an_error() {
         second.call(&[&a], &[(&[1], Dtype::Float32)], [1, 1, 1], [1, 1, 1], &[])
     });
     assert!(result.is_err());
-    let _ = check_unobserved_error();
+    check_unobserved_error().expect("no unobserved error left behind");
 }
 
 #[test]
@@ -177,7 +177,7 @@ fn reusing_a_kernel_name_for_different_header_or_names_is_an_error() {
         diff_header.call(&[&a], &[(&[1], Dtype::Float32)], [1, 1, 1], [1, 1, 1], &[])
     });
     assert!(res.is_err());
-    let _ = check_unobserved_error();
+    check_unobserved_error().expect("no unobserved error left behind");
 
     // Same source & header, different input name must be rejected.
     let diff_in = MetalKernel::new(
@@ -192,5 +192,5 @@ fn reusing_a_kernel_name_for_different_header_or_names_is_an_error() {
         diff_in.call(&[&a], &[(&[1], Dtype::Float32)], [1, 1, 1], [1, 1, 1], &[])
     });
     assert!(res.is_err());
-    let _ = check_unobserved_error();
+    check_unobserved_error().expect("no unobserved error left behind");
 }

@@ -298,7 +298,7 @@ pub fn load_model(
     let opt = |a: &mut Option<InlineArray>| *a = a.as_ref().map(fresh);
     let embed_w = match embed_w {
         EmbeddingWeight::Dense(w) => EmbeddingWeight::Dense(fresh(&w)),
-        packed @ EmbeddingWeight::Quantized { .. } => packed,
+        other @ (EmbeddingWeight::Quantized { .. } | EmbeddingWeight::Disk(_)) => other,
     };
     let final_norm_w = fresh(&final_norm_w);
     let lm_head_w = lm_head_w.map(|w| w.copy_fresh(&zero));

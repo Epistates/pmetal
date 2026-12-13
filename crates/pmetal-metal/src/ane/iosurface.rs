@@ -823,11 +823,11 @@ mod tests {
         let mut out = vec![0.0f32; channels * spatial];
         surface.read_fp16_as_f32(&mut out, 0, channels, spatial);
 
-        // Verify within fp16 precision
+        // Verify exact fp16 roundtrip equality
         for (i, (orig, read)) in data.iter().zip(out.iter()).enumerate() {
             let expected = half::f16::from_f32(*orig).to_f32();
-            assert!(
-                (read - expected).abs() < 0.01,
+            assert_eq!(
+                *read, expected,
                 "Mismatch at {i}: orig={orig}, read={read}, expected={expected}"
             );
         }
@@ -936,9 +936,9 @@ mod tests {
 
         for (i, (orig, read)) in data.iter().zip(out.iter()).enumerate() {
             let expected = half::f16::from_f32(*orig).to_f32();
-            assert!(
-                (read - expected).abs() < 0.1,
-                "Mismatch at {i}: orig={orig}, read={read}"
+            assert_eq!(
+                *read, expected,
+                "Mismatch at {i}: orig={orig}, read={read}, expected={expected}"
             );
         }
     }

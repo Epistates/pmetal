@@ -263,9 +263,13 @@ impl InlineArray {
     ///
     /// Supports `i32`, `f32`, and `u32` element types via the [`ArrayElement`] trait.
     /// Typical usage:
-    /// ```ignore
-    /// let arr = Array::from_slice(&[1i32, 2, 3], &[1, 3]);
-    /// let arr = Array::from_slice(&[0.1f32, 0.2], &[2]);
+    /// ```
+    /// use pmetal_runtime::compat::Array;
+    ///
+    /// let arr_i32 = Array::from_slice(&[1i32, 2, 3], &[1, 3]);
+    /// let arr_f32 = Array::from_slice(&[0.1f32, 0.2], &[2]);
+    /// assert_eq!(arr_i32.shape(), &[1, 3]);
+    /// assert_eq!(arr_f32.shape(), &[2]);
     /// ```
     pub fn from_slice<T: ArrayElement>(data: &[T], shape: &[i32]) -> Self {
         T::into_array(data, shape)

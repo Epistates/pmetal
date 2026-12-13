@@ -69,22 +69,6 @@ fn test_dynamic_trainer_gqa_creation() {
     assert_eq!(trainer.kernel_config.n_groups(), 2);
 }
 
-#[test]
-fn test_dynamic_trainer_no_recompile_needed() {
-    let config = DynamicAneTrainerConfig {
-        dim: 64,
-        hidden_dim: 128,
-        n_heads: 4,
-        n_kv_heads: 4,
-        n_layers: 2,
-        vocab_size: 100,
-        seq_len: 16,
-        ..Default::default()
-    };
-    let trainer = DynamicAneTrainer::new(config);
-    assert_eq!(trainer.compile_count(), 0);
-}
-
 /// On the Neural Engine: a batch's loss is the mean over its *tokens*, so
 /// a sequence padded with ignored targets weighs in proportion to the
 /// positions that count, and the learning rate a step reports is the

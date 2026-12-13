@@ -13,10 +13,15 @@
 //! existing Rust surface. To detect failure, call [`check_last_error`]
 //! immediately after the op:
 //!
-//! ```ignore
-//! let mut out = InlineArray::new_empty();
-//! unsafe { mlx_inline_matmul(&mut out.raw, &a.raw, &b.raw) };
-//! pmetal_runtime::check_last_error()?;   // ← propagate any C++ exception
+//! ```
+//! use pmetal_runtime::InlineArray;
+//!
+//! let a = InlineArray::from_f32_slice(&[1.0f32; 4], &[2, 2]);
+//! let b = InlineArray::from_f32_slice(&[2.0f32; 4], &[2, 2]);
+//! let out = a.matmul(&b);
+//! pmetal_runtime::check_last_error()?;   // propagate any C++ exception
+//! assert_eq!(out.shape(), &[2, 2]);
+//! # Ok::<(), pmetal_runtime::RuntimeError>(())
 //! ```
 //!
 //! The thread-local slot is cleared by every successful op, so a stale
@@ -25,12 +30,12 @@
 //! only until the next bridge call on the same thread — this module copies
 //! it into an owned `String` before handing it out.
 //!
-//! ## Roadmap
+//! ## Checked operations
 //!
-//! This module intentionally keeps the existing (infallible-looking) ABI
-//! unchanged so downstream crates don't have to migrate in a single
-//! explosion. Later work introduces `try_*` variants on `InlineArray` that
-//! wrap the existing ops + `check_last_error` in a `RuntimeResult<Self>`.
+//! This module keeps the existing void-returning FFI ABI intact for
+//! backwards compatibility, while [`crate::try_ops`] provides additive `try_*`
+//! variants on `InlineArray` that wrap the underlying op + `check_last_error`
+//! in a `RuntimeResult<Self>`.
 
 use std::ffi::CStr;
 use std::fmt;
@@ -238,8 +243,15 @@ pub fn expect_runtime_errors<R>(f: impl FnOnce() -> R) -> R {
 /// slot) is clean again. This reads the unobserved channel instead, which
 /// holds the first failure until it is read, wherever it sits in the chain:
 ///
-/// ```ignore
+/// ```
+/// use pmetal_runtime::InlineArray;
+///
+/// let x = InlineArray::from_f32_slice(&[1.0f32, 2.0, 3.0, 4.0], &[2, 2]);
+/// let w = InlineArray::from_f32_slice(&[1.0f32, 0.0, 0.0, 1.0], &[2, 2]);
+/// let b = InlineArray::from_f32(0.5);
 /// let y = pmetal_runtime::checked(|| x.matmul(&w).add(&b).softmax(-1))?;
+/// assert_eq!(y.shape(), &[2, 2]);
+/// # Ok::<(), pmetal_runtime::RuntimeError>(())
 /// ```
 ///
 /// An error left over from before the call (never read, never cleared) counts

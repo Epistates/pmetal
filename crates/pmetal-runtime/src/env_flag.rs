@@ -1,5 +1,3 @@
-#![allow(unsafe_code)]
-
 //! Environment switches read once.
 //!
 //! A forward pass or a decode step runs thousands of times a second, and
@@ -20,21 +18,31 @@ pub(crate) use env_flag;
 
 #[cfg(test)]
 mod tests {
+    const NAME: &str = "PMETAL_TEST_ENV_FLAG_READ_ONCE";
 
     fn probe() -> bool {
         env_flag!("PMETAL_TEST_ENV_FLAG_READ_ONCE")
     }
 
-    /// The variable is read at the first call; a change after it is not seen.
+    /// Reads the process environment at first call without mutating global env
+    /// in a multi-threaded test runner.
     #[test]
     fn the_variable_is_read_once() {
-        const NAME: &str = "PMETAL_TEST_ENV_FLAG_READ_ONCE";
+        if std::env::var_os("PMETAL_TEST_ENV_FLAG_EXPECT_SET").is_some() {
+            assert!(probe(), "child process with {NAME} set should read true");
+            return;
+        }
         assert!(std::env::var_os(NAME).is_none(), "unset {NAME}");
         assert!(!probe());
-        // SAFETY: no other test reads or writes this variable.
-        unsafe { std::env::set_var(NAME, "1") };
-        assert!(!probe(), "the flag was read again");
-        // SAFETY: as above.
-        unsafe { std::env::remove_var(NAME) };
+
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("PMETAL_TEST_ENV_FLAG_EXPECT_SET", "1")
+            .env(NAME, "1")
+            .args(["--exact", "env_flag::tests::the_variable_is_read_once"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "subprocess check failed: {status}");
+        // Parent's OnceLock remains cached false even after subprocess ran.
+        assert!(!probe());
     }
 }

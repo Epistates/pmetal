@@ -149,12 +149,18 @@ const MAX_OUTPUTS: usize = 64;
 ///
 /// # Usage
 ///
-/// ```ignore
-/// let outputs = checkpoint_apply(&inputs, |arrays| {
-///     // normal forward computation using InlineArray ops
+/// ```
+/// use pmetal_runtime::InlineArray;
+/// use pmetal_runtime::inline_array::checkpoint_apply;
+///
+/// let a = InlineArray::from_f32_slice(&[1.0f32, -2.0, 3.0, 4.0], &[2, 2]);
+/// let b = InlineArray::from_f32_slice(&[1.0f32, 0.0, 0.0, 1.0], &[2, 2]);
+/// let outputs = checkpoint_apply(&[a, b], |arrays| {
 ///     let h = arrays[0].matmul(&arrays[1]);
-///     vec![h.relu()]
+///     let zero = InlineArray::scalar_like(0.0, &h);
+///     vec![h.maximum(&zero)]
 /// });
+/// assert_eq!(outputs[0].shape(), &[2, 2]);
 /// ```
 ///
 /// # Errors

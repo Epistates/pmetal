@@ -220,14 +220,22 @@ mod tests {
         let expected_f32: Vec<u8> = f32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(bytes_f32, expected_f32);
 
-        // f16 and bf16
+        // f16 and bf16: decode raw LE bytes and check exact representation
         let arr_f16 = arr_f32.as_dtype(Dtype::Float16.as_i32());
         let bytes_f16 = arr_f16.to_raw_bytes().unwrap();
-        assert_eq!(bytes_f16.len(), 4 * 2);
+        let expected_f16: Vec<u8> = f32_vals
+            .iter()
+            .flat_map(|&v| half::f16::from_f32(v).to_bits().to_le_bytes())
+            .collect();
+        assert_eq!(bytes_f16, expected_f16);
 
         let arr_bf16 = arr_f32.as_dtype(Dtype::Bfloat16.as_i32());
         let bytes_bf16 = arr_bf16.to_raw_bytes().unwrap();
-        assert_eq!(bytes_bf16.len(), 4 * 2);
+        let expected_bf16: Vec<u8> = f32_vals
+            .iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_bits().to_le_bytes())
+            .collect();
+        assert_eq!(bytes_bf16, expected_bf16);
 
         // u32
         let u32_vals = [10u32, 20, 30, 40];

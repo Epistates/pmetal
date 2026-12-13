@@ -243,3 +243,64 @@ impl From<&str> for MetalError {
         MetalError::Internal(s.to_string())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
+
+    #[test]
+    fn display_formats_variants_and_from_conversions_preserve_message() {
+        let cases: Vec<(MetalError, &str)> = vec![
+            (MetalError::NoDevice, "No Metal device"),
+            (MetalError::CommandQueueCreation, "command queue"),
+            (MetalError::CommandBufferCreation, "command buffer"),
+            (MetalError::EncoderCreation, "compute command encoder"),
+            (
+                MetalError::LibraryLoad("bad metallib".into()),
+                "bad metallib",
+            ),
+            (MetalError::FunctionNotFound("rope_f16".into()), "rope_f16"),
+            (
+                MetalError::BufferCreation {
+                    size: 4096,
+                    reason: "oom".into(),
+                },
+                "4096",
+            ),
+            (
+                MetalError::BufferSizeMismatch {
+                    expected: 64,
+                    actual: 32,
+                },
+                "expected 64 bytes, got 32 bytes",
+            ),
+            (
+                MetalError::DimensionMismatch {
+                    param: "head_dim",
+                    expected: 128,
+                    actual: 64,
+                },
+                "head_dim",
+            ),
+            (
+                MetalError::GpuTimeout {
+                    operation_id: 7,
+                    timeout: Duration::from_secs(5),
+                },
+                "operation 7",
+            ),
+        ];
+
+        for (err, needle) in cases {
+            let msg = err.to_string();
+            assert!(msg.contains(needle), "expected {needle:?} in {msg:?}");
+            assert!(err.source().is_none());
+        }
+
+        let from_str: MetalError = "boom".into();
+        assert!(matches!(from_str, MetalError::Internal(ref s) if s == "boom"));
+        let from_string: MetalError = String::from("kaput").into();
+        assert!(matches!(from_string, MetalError::Internal(ref s) if s == "kaput"));
+    }
+}

@@ -76,11 +76,26 @@ fn fused_adaln_and_gated_residual_match_unfused() {
         assert!((r - g).abs() < 2e-2, "adaln mismatch: ref={r}, got={g}");
     }
 
-    // Shapeless check: also run with different shape [1, 6, 4]
+    // Shapeless check: also run with different shape [1, 6, 4] and compare against reference
     let x2 = Array::from_f32_slice(&[0.3f32; 24], &[1, 6, 4]);
+    let ref_adaln2 = x2
+        .layer_norm(None, None, eps)
+        .multiply(&scale.add(&Array::from_f32(1.0)))
+        .add(&shift);
     let fused_adaln2 = x2.fused_adaln_modulate(&shift, &scale, eps, Dtype::Float32);
+    ref_adaln2.eval();
     fused_adaln2.eval();
     assert_eq!(fused_adaln2.shape(), &[1, 6, 4]);
+    for (&r, &g) in ref_adaln2
+        .as_slice::<f32>()
+        .iter()
+        .zip(fused_adaln2.as_slice::<f32>().iter())
+    {
+        assert!(
+            (r - g).abs() < 1e-4,
+            "shapeless adaln mismatch: ref={r}, got={g}"
+        );
+    }
 
     let ref_res_bias = x
         .add(&gate.multiply(&branch.as_dtype(Dtype::Float32.as_i32())))

@@ -108,13 +108,20 @@ fn short_query_attention_trains_under_checkpoint() {
             });
             out[0].sum_all()
         },
+        &[q.clone(), k.clone(), v.clone()],
+        &[],
+    );
+    let (ref_loss, ref_grads) = value_and_grad(
+        |a| a[0].sdpa(&a[1], &a[2], scale, "causal").sum_all(),
         &[q, k, v],
         &[],
     );
     assert!(loss.item_f32().is_finite());
+    assert!((loss.item_f32() - ref_loss.item_f32()).abs() < 1e-5);
     pmetal_runtime::check_unobserved_error().expect("checkpointed short-query attention");
-    for g in &grads {
-        assert!(g.abs().max(None).item_f32().is_finite());
+    for (g, rg) in grads.iter().zip(ref_grads.iter()) {
+        let diff = g.subtract(rg).abs().max(None).item_f32();
+        assert!(diff < 1e-5, "checkpointed SDPA grad diff={diff}");
     }
 }
 

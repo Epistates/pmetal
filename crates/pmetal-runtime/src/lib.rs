@@ -66,6 +66,7 @@ pub mod qsa_kernel;
 pub(crate) mod softcap_sdpa_kernel;
 pub use optimizer::{AdamW, ParamClass, ParamSet};
 
+pub mod disk_embedding;
 pub mod memory;
 pub mod nn;
 pub mod rope;

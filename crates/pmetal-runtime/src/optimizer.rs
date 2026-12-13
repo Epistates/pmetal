@@ -305,14 +305,24 @@ impl AdamState {
 /// AdamW optimizer with support for parameter groups and LoRA+.
 ///
 /// # Example
-/// ```ignore
+/// ```
+/// use pmetal_runtime::{AdamW, InlineArray, ParamSet};
+///
 /// let mut opt = AdamW::new(1e-4, 0.01)
 ///     .with_loraplus_ratio(16.0)
 ///     .with_embedding_lr(5e-5);
 ///
-/// // training loop
+/// let mut params = ParamSet::from([(
+///     "weight".to_string(),
+///     InlineArray::from_f32_slice(&[1.0f32, 2.0], &[2]),
+/// )]);
+/// let grads = ParamSet::from([(
+///     "weight".to_string(),
+///     InlineArray::from_f32_slice(&[0.5f32, -0.5], &[2]),
+/// )]);
 /// opt.step(&mut params, &grads);
-/// mx::eval_many(&mut params.values_mut().collect::<Vec<_>>());
+/// InlineArray::eval_many(params.values());
+/// assert_eq!(opt.step_count(), 1);
 /// ```
 pub struct AdamW {
     base_lr: f32,

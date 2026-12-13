@@ -81,12 +81,20 @@ name = "integration"
 path = "tests/integration.rs"
 
 [[test]]
+name = "buffer_cache_limit"
+path = "tests/buffer_cache_limit.rs"
+
+[[test]]
 name = "buffer_cache_limit_env"
 path = "tests/buffer_cache_limit_env.rs"
 
 [[test]]
 name = "checkpoint_memory"
 path = "tests/checkpoint_memory.rs"
+
+[[test]]
+name = "generation_stream_leak"
+path = "tests/generation_stream_leak.rs"
 
 [package.metadata.docs.rs]
 # Apple Silicon only: document the platform the crate runs on.

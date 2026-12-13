@@ -496,8 +496,21 @@ impl<T: VisitLinears> VisitLinears for Vec<T> {
 /// Implement `ModuleParameters` for a struct.
 ///
 /// Usage:
-/// ```ignore
-/// impl_module_params!(MyStruct; field1, field2, field3);
+/// ```
+/// use pmetal_runtime::compat::{Array, ModuleParameters, Param};
+/// use pmetal_runtime::impl_module_params;
+///
+/// struct MyStruct {
+///     field1: Param<Array>,
+///     field2: Param<Array>,
+/// }
+/// impl_module_params!(MyStruct; field1, field2);
+///
+/// let s = MyStruct {
+///     field1: Param::new(Array::from_slice(&[1.0f32, 2.0], &[2])),
+///     field2: Param::new(Array::from_slice(&[3.0f32, 4.0], &[2])),
+/// };
+/// assert_eq!(s.num_parameters(), 2);
 /// ```
 ///
 /// The macro inserts every listed field into the parameter tree.  Only fields

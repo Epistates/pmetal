@@ -1507,6 +1507,8 @@ mod tests {
             c
         };
 
+        let in_mem;
+        let dropped;
         {
             let mut pc = PrefixCache::new(1, 0);
             pc.enable_disk_tier_async(dir.path().to_path_buf(), 0, 1)
@@ -1515,6 +1517,8 @@ mod tests {
                 let prompt: Vec<u32> = (base * 100..base * 100 + 16).collect();
                 pc.insert(&prompt, &make(base as f32 + 1.0, 16));
             }
+            in_mem = pc.len();
+            dropped = pc.dropped_disk_writes() as usize;
             // Drop immediately without explicit flush; worker must drain cleanly.
         }
 
@@ -1527,10 +1531,11 @@ mod tests {
             );
         }
 
-        // Reopening synchronously succeeds with all completed entries valid.
+        // Reopening synchronously recovers every evicted, non-dropped entry.
         let mut pc = PrefixCache::new(4, 0);
         pc.enable_disk_tier(dir.path().to_path_buf(), 0).unwrap();
-        assert!(pc.disk_len() >= 1);
+        assert_eq!(in_mem, 1);
+        assert_eq!(in_mem + pc.disk_len() + dropped, 16);
     }
 
     #[test]

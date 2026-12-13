@@ -1,12 +1,136 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
 use super::config::Gemma4Config;
 use super::forward::experts_from_fused;
 use super::weights::{
     AttentionKv, LayerWeights, MoeWeights, NativeWeights, PerLayerGateWeights, PerLayerInputWeights,
 };
 use crate::compat::Dtype;
+use crate::disk_embedding::{DEFAULT_PLE_OFFLOAD_LIMIT_BYTES, DiskEmbeddingTable, PleOffloadMode};
 use crate::inline_array as bridge;
 use crate::native_weight::{EmbeddingWeight, LayerWeight, QuantParams, detect_model_dtype};
 use crate::{InlineArray, RuntimeError, RuntimeResult};
+
+/// Options controlling Gemma 4 native model loading.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Gemma4NativeLoadOptions {
+    /// Optional donor checkpoint directory supplying higher-precision or BF16
+    /// Per-Layer Embedding (PLE) weights (`embed_tokens_per_layer` and PLE
+    /// projections/norms when present).
+    pub ple_model_dir: Option<PathBuf>,
+    /// Policy for streaming `embed_tokens_per_layer` rows from SSD/NVMe.
+    pub ple_offload: PleOffloadMode,
+}
+
+impl Gemma4NativeLoadOptions {
+    /// Create default load options (`ple_model_dir = None`, `ple_offload = Auto`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Override Per-Layer Embedding (PLE) weights from `dir`.
+    pub fn with_ple_model_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.ple_model_dir = Some(dir.into());
+        self
+    }
+
+    /// Set the PLE SSD/NVMe offload policy (`Auto`, `On`, or `Off`).
+    pub fn with_ple_offload(mut self, mode: PleOffloadMode) -> Self {
+        self.ple_offload = mode;
+        self
+    }
+}
+
+fn params_for_tensors_in(
+    q: &Option<crate::native_weight::MlxQuantization>,
+    module: &str,
+    scales: &Option<InlineArray>,
+    biases: &Option<InlineArray>,
+) -> RuntimeResult<QuantParams> {
+    let params = q
+        .as_ref()
+        .and_then(|q| q.params_for(module).or_else(|| q.default_params()))
+        .unwrap_or_else(|| QuantParams::defaults_for(crate::QuantizedMode::Affine));
+    if scales.is_some() {
+        params
+            .for_tensors(module, biases.is_some())
+            .map_err(|e| RuntimeError::Config(format!("Gemma 4 native: {e}")))
+    } else {
+        Ok(params)
+    }
+}
+
+fn take_proj_with(
+    map: &mut std::collections::HashMap<String, InlineArray>,
+    modelopt: &mut std::collections::HashMap<String, LayerWeight>,
+    quantization: &Option<crate::native_weight::MlxQuantization>,
+    module: &str,
+) -> RuntimeResult<LayerWeight> {
+    if let Some(weight) = modelopt.remove(module) {
+        return Ok(weight);
+    }
+    let weight = map.remove(&format!("{module}.weight")).ok_or_else(|| {
+        RuntimeError::Config(format!("Gemma 4 native: missing weight {module}.weight"))
+    })?;
+    let scales = map.remove(&format!("{module}.scales"));
+    let biases = map.remove(&format!("{module}.biases"));
+    let params = params_for_tensors_in(quantization, module, &scales, &biases)?;
+    Ok(LayerWeight::new(weight, scales, biases, params))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn take_ple_proj_with(
+    map: &mut std::collections::HashMap<String, InlineArray>,
+    ple_map: &mut std::collections::HashMap<String, InlineArray>,
+    modelopt: &mut std::collections::HashMap<String, LayerWeight>,
+    ple_modelopt: &mut std::collections::HashMap<String, LayerWeight>,
+    quantization: &Option<crate::native_weight::MlxQuantization>,
+    ple_quantization: &Option<crate::native_weight::MlxQuantization>,
+    module: &str,
+) -> RuntimeResult<LayerWeight> {
+    if let Some(weight) = ple_modelopt.remove(module) {
+        let _ = modelopt.remove(module);
+        map.remove(&format!("{module}.weight"));
+        map.remove(&format!("{module}.scales"));
+        map.remove(&format!("{module}.biases"));
+        return Ok(weight);
+    }
+    if let Some(weight) = ple_map.remove(&format!("{module}.weight")) {
+        let scales = ple_map.remove(&format!("{module}.scales"));
+        let biases = ple_map.remove(&format!("{module}.biases"));
+        let params = params_for_tensors_in(ple_quantization, module, &scales, &biases)?;
+        let _ = modelopt.remove(module);
+        map.remove(&format!("{module}.weight"));
+        map.remove(&format!("{module}.scales"));
+        map.remove(&format!("{module}.biases"));
+        return Ok(LayerWeight::new(weight, scales, biases, params));
+    }
+    take_proj_with(map, modelopt, quantization, module)
+}
+
+fn take_ple_norm_with(
+    map: &mut std::collections::HashMap<String, InlineArray>,
+    ple_map: &mut std::collections::HashMap<String, InlineArray>,
+    key: &str,
+) -> RuntimeResult<InlineArray> {
+    if let Some(donor) = ple_map.remove(key) {
+        map.remove(key);
+        return Ok(donor);
+    }
+    map.remove(key)
+        .ok_or_else(|| RuntimeError::Config(format!("Gemma 4 native: missing weight {key}")))
+}
+
+fn is_gemma4_ple_key(key: &str) -> bool {
+    key.starts_with("model.embed_tokens_per_layer.")
+        || key.starts_with("model.per_layer_model_projection.")
+        || key.starts_with("model.per_layer_projection_norm.")
+        || key.contains(".per_layer_input_gate.")
+        || key.contains(".per_layer_projection.")
+        || key.contains(".post_per_layer_input_norm.")
+}
 
 /// Normalise a Gemma 4 checkpoint key onto the bare `model.*` text-tower
 /// layout, returning `None` for vision / audio entries the text tower never
@@ -52,6 +176,40 @@ pub fn load_model(
     model_dir: &std::path::Path,
     config: &Gemma4Config,
 ) -> RuntimeResult<NativeWeights> {
+    load_model_with_options(model_dir, config, &Gemma4NativeLoadOptions::default())
+}
+
+/// Load a Gemma 4 checkpoint into [`NativeWeights`] with explicit PLE donor
+/// override and SSD/NVMe offload options.
+pub fn load_model_with_options(
+    model_dir: &Path,
+    config: &Gemma4Config,
+    options: &Gemma4NativeLoadOptions,
+) -> RuntimeResult<NativeWeights> {
+    let ple_dir = options.ple_model_dir.as_deref().unwrap_or(model_dir);
+    let ple_embed_candidates = [
+        "model.embed_tokens_per_layer".to_string(),
+        "model.language_model.embed_tokens_per_layer".to_string(),
+        "language_model.model.embed_tokens_per_layer".to_string(),
+    ];
+    let stream_ple_from_disk = if config.uses_per_layer_inputs() {
+        match options.ple_offload {
+            PleOffloadMode::On => true,
+            PleOffloadMode::Off => false,
+            PleOffloadMode::Auto => {
+                DiskEmbeddingTable::estimate_safetensors_single_bytes(
+                    ple_dir,
+                    &ple_embed_candidates,
+                )?
+                .unwrap_or(0)
+                    > DEFAULT_PLE_OFFLOAD_LIMIT_BYTES
+            }
+        }
+    } else {
+        false
+    };
+    let drop_base_ple_embed = stream_ple_from_disk || options.ple_model_dir.is_some();
+
     // Shards come from the index rather than a directory glob. A glob picks up
     // whatever else ends in `.safetensors`, and on a non-APFS volume that
     // includes the `._model-0000N-of-…` AppleDouble sidecars macOS writes
@@ -76,6 +234,9 @@ pub fn load_model(
             let Some(stripped) = normalize_checkpoint_key(&key) else {
                 continue;
             };
+            if drop_base_ple_embed && stripped.starts_with("model.embed_tokens_per_layer.") {
+                continue;
+            }
             // Two layouts normalising onto one key would resolve silently in
             // whatever order the shards happened to be read.
             if raw.insert(stripped.clone(), arr).is_some() {
@@ -86,6 +247,43 @@ pub fn load_model(
         }
     }
 
+    // Load donor PLE tensors when `--ple-model` is specified.
+    let mut ple_raw: std::collections::HashMap<String, InlineArray> =
+        std::collections::HashMap::new();
+    let ple_quantization = if let Some(donor_dir) = options.ple_model_dir.as_deref() {
+        let mut donor_shards = crate::native_loader::discover_safetensors_shards(donor_dir)?;
+        donor_shards.sort();
+        for shard in &donor_shards {
+            let shard_str = shard.to_str().ok_or_else(|| {
+                RuntimeError::Config(format!("shard path is not valid UTF-8: {shard:?}"))
+            })?;
+            let Some(pairs) = bridge::load_safetensors_shard(shard_str) else {
+                return Err(RuntimeError::Config(format!(
+                    "failed to load donor safetensors shard {shard_str}"
+                )));
+            };
+            for (key, arr) in pairs {
+                let Some(stripped) = normalize_checkpoint_key(&key) else {
+                    continue;
+                };
+                if !is_gemma4_ple_key(&stripped) {
+                    continue;
+                }
+                if stream_ple_from_disk && stripped.starts_with("model.embed_tokens_per_layer.") {
+                    continue;
+                }
+                if ple_raw.insert(stripped.clone(), arr).is_some() {
+                    return Err(RuntimeError::Config(format!(
+                        "Gemma 4 native: two donor PLE keys both normalise to {stripped}"
+                    )));
+                }
+            }
+        }
+        crate::native_loader::load_mlx_quantization(donor_dir, normalize_checkpoint_key)?
+    } else {
+        None
+    };
+
     // The `quantization` block, if any, read the way MLX-format loaders read it. Its
     // module paths get the same normalisation as the weight keys, or every
     // per-module override would miss and the 8-bit tensors in a QAT
@@ -93,32 +291,6 @@ pub fn load_model(
     let quantization = crate::native_loader::load_mlx_quantization(model_dir, |path| {
         normalize_checkpoint_key(path)
     })?;
-    // How to read one module's packed tensors: its own override, else the
-    // file-level block, else MLX's affine defaults. Only ever consulted for a
-    // module that has scales, so the last case decodes nothing.
-    let params_for = |module: &str| -> QuantParams {
-        quantization
-            .as_ref()
-            .and_then(|q| q.params_for(module).or_else(|| q.default_params()))
-            .unwrap_or_else(|| QuantParams::defaults_for(crate::QuantizedMode::Affine))
-    };
-    // `params_for`, checked against the tensors the module stores when it is
-    // packed: a block and weights that disagree about the scheme are an error,
-    // not a model that decodes noise.
-    let params_for_tensors = |module: &str,
-                              scales: &Option<InlineArray>,
-                              biases: &Option<InlineArray>|
-     -> RuntimeResult<QuantParams> {
-        let params = params_for(module);
-        if scales.is_some() {
-            params
-                .for_tensors(module, biases.is_some())
-                .map_err(|e| RuntimeError::Config(format!("Gemma 4 native: {e}")))
-        } else {
-            Ok(params)
-        }
-    };
-
     let take = |map: &mut std::collections::HashMap<String, InlineArray>,
                 key: &str|
      -> RuntimeResult<InlineArray> {
@@ -143,31 +315,21 @@ pub fn load_model(
             .map_err(|e| RuntimeError::Config(format!("Gemma 4 native: {module}.weight: {e}")))?;
         modelopt.insert(module, native.into_layer_weight());
     }
-
-    // One module's three tensors. `scales` decides the variant, which is
-    // the MLX checkpoint rule too: a module is quantized exactly when
-    // `{path}.scales` is in the weights.
-    let mut take_proj = |map: &mut std::collections::HashMap<String, InlineArray>,
-                         module: &str|
-     -> RuntimeResult<LayerWeight> {
-        if let Some(weight) = modelopt.remove(module) {
-            return Ok(weight);
-        }
-        let weight = map.remove(&format!("{module}.weight")).ok_or_else(|| {
-            RuntimeError::Config(format!("Gemma 4 native: missing weight {module}.weight"))
+    let mut ple_modelopt: std::collections::HashMap<String, LayerWeight> =
+        std::collections::HashMap::new();
+    for (module, weight) in crate::native_loader::take_modelopt_weights(&mut ple_raw)? {
+        let native = weight.into_native(model_dtype).map_err(|e| {
+            RuntimeError::Config(format!("Gemma 4 native: donor {module}.weight: {e}"))
         })?;
-        let scales = map.remove(&format!("{module}.scales"));
-        let biases = map.remove(&format!("{module}.biases"));
-        let params = params_for_tensors(module, &scales, &biases)?;
-        Ok(LayerWeight::new(weight, scales, biases, params))
-    };
+        ple_modelopt.insert(module, native.into_layer_weight());
+    }
 
     let embed_w = {
         let (scales, biases) = (
             raw.remove("model.embed_tokens.scales"),
             raw.remove("model.embed_tokens.biases"),
         );
-        let params = params_for_tensors("model.embed_tokens", &scales, &biases)?;
+        let params = params_for_tensors_in(&quantization, "model.embed_tokens", &scales, &biases)?;
         EmbeddingWeight::new(
             take(&mut raw, "model.embed_tokens.weight")?,
             scales,
@@ -179,27 +341,69 @@ pub fn load_model(
     let lm_head_w = if config.tie_word_embeddings {
         None
     } else {
-        Some(take_proj(&mut raw, "lm_head")?)
+        Some(take_proj_with(
+            &mut raw,
+            &mut modelopt,
+            &quantization,
+            "lm_head",
+        )?)
     };
     let per_layer_inputs = if config.uses_per_layer_inputs() {
         let total_ple_dim = config.num_hidden_layers * config.per_layer_input_dim();
+        let embed_w = if stream_ple_from_disk {
+            let table = DiskEmbeddingTable::open_safetensors_single(
+                ple_dir,
+                &ple_embed_candidates,
+                Dtype::from_raw(model_dtype),
+                normalize_checkpoint_key,
+            )?
+            .ok_or_else(|| {
+                RuntimeError::Config(format!(
+                    "Gemma 4 native: missing model.embed_tokens_per_layer.weight in {}",
+                    ple_dir.display()
+                ))
+            })?;
+            tracing::info!(
+                rows = table.rows(),
+                dim = table.dim,
+                encoding = ?table.encoding,
+                source = %ple_dir.display(),
+                "Gemma 4 native: streaming embed_tokens_per_layer from NVMe/SSD"
+            );
+            EmbeddingWeight::Disk(Arc::new(table))
+        } else {
+            let module = "model.embed_tokens_per_layer";
+            let (map_ref, q_ref) = if ple_raw.contains_key(&format!("{module}.weight")) {
+                (&mut ple_raw, &ple_quantization)
+            } else {
+                (&mut raw, &quantization)
+            };
+            let (scales, biases) = (
+                map_ref.remove(&format!("{module}.scales")),
+                map_ref.remove(&format!("{module}.biases")),
+            );
+            let params = params_for_tensors_in(q_ref, module, &scales, &biases)?;
+            let weight = map_ref.remove(&format!("{module}.weight")).ok_or_else(|| {
+                RuntimeError::Config(format!("Gemma 4 native: missing weight {module}.weight"))
+            })?;
+            EmbeddingWeight::new(weight, scales, biases, params)
+        };
         Some(PerLayerInputWeights {
-            embed_w: {
-                let module = "model.embed_tokens_per_layer";
-                let (scales, biases) = (
-                    raw.remove(&format!("{module}.scales")),
-                    raw.remove(&format!("{module}.biases")),
-                );
-                let params = params_for_tensors(module, &scales, &biases)?;
-                EmbeddingWeight::new(
-                    take(&mut raw, &format!("{module}.weight"))?,
-                    scales,
-                    biases,
-                    params,
-                )
-            },
-            projection_w: take_proj(&mut raw, "model.per_layer_model_projection")?,
-            projection_norm_w: take(&mut raw, "model.per_layer_projection_norm.weight")?,
+            embed_w,
+            projection_w: take_ple_proj_with(
+                &mut raw,
+                &mut ple_raw,
+                &mut modelopt,
+                &mut ple_modelopt,
+                &quantization,
+                &ple_quantization,
+                "model.per_layer_model_projection",
+            )?,
+            projection_norm_w: take_ple_norm_with(
+                &mut raw,
+                &mut ple_raw,
+                "model.per_layer_projection_norm.weight",
+            )?,
             embed_scale_scalar: InlineArray::scalar_with_dtype(
                 (config.per_layer_input_dim() as f32).sqrt(),
                 model_dtype,
@@ -255,27 +459,62 @@ pub fn load_model(
         let post_ffn_norm_w = take(&mut raw, &format!("{p}.post_feedforward_layernorm.weight"))?;
         let q_norm_w = take(&mut raw, &format!("{p}.self_attn.q_norm.weight"))?;
 
-        let q_w = take_proj(&mut raw, &format!("{p}.self_attn.q_proj"))?;
+        let q_w = take_proj_with(
+            &mut raw,
+            &mut modelopt,
+            &quantization,
+            &format!("{p}.self_attn.q_proj"),
+        )?;
         // A KV-shared layer reads an earlier layer's cache, so the checkpoint
         // ships no k_proj, v_proj or k_norm for it at all. Asking for them is
         // what kept every E2B/E4B checkpoint from loading (#31).
         let kv = match shared_source {
             Some(source_layer) => AttentionKv::Shared { source_layer },
             None => AttentionKv::Projected {
-                k_w: take_proj(&mut raw, &format!("{p}.self_attn.k_proj"))?,
+                k_w: take_proj_with(
+                    &mut raw,
+                    &mut modelopt,
+                    &quantization,
+                    &format!("{p}.self_attn.k_proj"),
+                )?,
                 k_norm_w: take(&mut raw, &format!("{p}.self_attn.k_norm.weight"))?,
                 v_w: if use_k_eq_v {
                     None
                 } else {
-                    Some(take_proj(&mut raw, &format!("{p}.self_attn.v_proj"))?)
+                    Some(take_proj_with(
+                        &mut raw,
+                        &mut modelopt,
+                        &quantization,
+                        &format!("{p}.self_attn.v_proj"),
+                    )?)
                 },
             },
         };
-        let o_w = take_proj(&mut raw, &format!("{p}.self_attn.o_proj"))?;
+        let o_w = take_proj_with(
+            &mut raw,
+            &mut modelopt,
+            &quantization,
+            &format!("{p}.self_attn.o_proj"),
+        )?;
 
-        let gate_w = take_proj(&mut raw, &format!("{p}.mlp.gate_proj"))?;
-        let up_w = take_proj(&mut raw, &format!("{p}.mlp.up_proj"))?;
-        let down_w = take_proj(&mut raw, &format!("{p}.mlp.down_proj"))?;
+        let gate_w = take_proj_with(
+            &mut raw,
+            &mut modelopt,
+            &quantization,
+            &format!("{p}.mlp.gate_proj"),
+        )?;
+        let up_w = take_proj_with(
+            &mut raw,
+            &mut modelopt,
+            &quantization,
+            &format!("{p}.mlp.up_proj"),
+        )?;
+        let down_w = take_proj_with(
+            &mut raw,
+            &mut modelopt,
+            &quantization,
+            &format!("{p}.mlp.down_proj"),
+        )?;
 
         let moe = if config.uses_moe() {
             let experts = format!("{p}.experts");
@@ -292,7 +531,7 @@ pub fn load_model(
                     let mut stacked = |name: &str| -> RuntimeResult<LayerWeight> {
                         let module = format!("{experts}.switch_glu.{name}");
                         if raw.contains_key(&format!("{module}.scales")) {
-                            return take_proj(&mut raw, &module);
+                            return take_proj_with(&mut raw, &mut modelopt, &quantization, &module);
                         }
                         // ⚠️ Not `take_proj`: its dense arm is `.t()`, which
                         // reverses every axis and would make this `[in, out, E]`.
@@ -310,7 +549,12 @@ pub fn load_model(
                     let mut per_expert = |name: &str| -> RuntimeResult<LayerWeight> {
                         let mut parts = Vec::with_capacity(num_experts as usize);
                         for e in 0..num_experts {
-                            parts.push(take_proj(&mut raw, &format!("{experts}.{e}.{name}"))?);
+                            parts.push(take_proj_with(
+                                &mut raw,
+                                &mut modelopt,
+                                &quantization,
+                                &format!("{experts}.{e}.{name}"),
+                            )?);
                         }
                         LayerWeight::stack(parts)
                             .map_err(|e| RuntimeError::Config(format!("{experts}.*.{name}: {e}")))
@@ -332,7 +576,12 @@ pub fn load_model(
                 ))
                 .as_dtype(model_dtype);
             Some(MoeWeights {
-                router_proj_w: take_proj(&mut raw, &format!("{p}.router.proj"))?,
+                router_proj_w: take_proj_with(
+                    &mut raw,
+                    &mut modelopt,
+                    &quantization,
+                    &format!("{p}.router.proj"),
+                )?,
                 router_scale,
                 // Routing weights are fp32 until the experts use them.
                 per_expert_scale: take(&mut raw, &format!("{p}.router.per_expert_scale"))?
@@ -360,9 +609,29 @@ pub fn load_model(
 
         let per_layer_gate = if config.uses_per_layer_inputs() {
             Some(PerLayerGateWeights {
-                gate_w: take_proj(&mut raw, &format!("{p}.per_layer_input_gate"))?,
-                projection_w: take_proj(&mut raw, &format!("{p}.per_layer_projection"))?,
-                post_norm_w: take(&mut raw, &format!("{p}.post_per_layer_input_norm.weight"))?,
+                gate_w: take_ple_proj_with(
+                    &mut raw,
+                    &mut ple_raw,
+                    &mut modelopt,
+                    &mut ple_modelopt,
+                    &quantization,
+                    &ple_quantization,
+                    &format!("{p}.per_layer_input_gate"),
+                )?,
+                projection_w: take_ple_proj_with(
+                    &mut raw,
+                    &mut ple_raw,
+                    &mut modelopt,
+                    &mut ple_modelopt,
+                    &quantization,
+                    &ple_quantization,
+                    &format!("{p}.per_layer_projection"),
+                )?,
+                post_norm_w: take_ple_norm_with(
+                    &mut raw,
+                    &mut ple_raw,
+                    &format!("{p}.post_per_layer_input_norm.weight"),
+                )?,
             })
         } else {
             None
@@ -406,8 +675,12 @@ pub fn load_model(
 
     // A quantized module nothing asked for is a key this loader maps wrongly,
     // and its layer would otherwise have loaded without it.
-    if !modelopt.is_empty() {
-        let mut unused: Vec<&String> = modelopt.keys().collect();
+    if !modelopt.is_empty() || !ple_modelopt.is_empty() {
+        let mut unused: Vec<String> = modelopt
+            .keys()
+            .chain(ple_modelopt.keys())
+            .cloned()
+            .collect();
         unused.sort();
         return Err(RuntimeError::Config(format!(
             "Gemma 4 native: quantized modules with no place in the model: {unused:?}"

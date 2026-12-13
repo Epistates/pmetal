@@ -177,18 +177,49 @@ fn truncate_a_mixed_cache_and_continue() {
     cache
         .append(&w.kv_slice(false, 0, 260), &w.kv_slice(true, 0, 260))
         .unwrap();
+    let before_k = to_host(&cache.dequantize_keys().unwrap());
+    let before_v = to_host(&cache.dequantize_values().unwrap());
     assert_eq!(cache.truncate(90), 90);
     assert_eq!(cache.len(), 170);
-    let kept = to_host(&cache.dequantize_keys().unwrap());
+
+    let deq_k_170 = cache.dequantize_keys().unwrap();
+    let deq_v_170 = cache.dequantize_values().unwrap();
+    let kept = to_host(&deq_k_170);
+    let kept_v = to_host(&deq_v_170);
     assert_eq!(kept.len(), 2 * 170 * 64);
+    assert_eq!(kept_v.len(), 2 * 170 * 64);
+    // Every kept token (0..170) across both KV heads matches pre-truncate keys and values bit-for-bit.
+    for row in 0..2 {
+        let kept_start = row * 170 * 64;
+        let orig_start = row * 260 * 64;
+        assert_eq!(
+            kept[kept_start..kept_start + 170 * 64],
+            before_k[orig_start..orig_start + 170 * 64]
+        );
+        assert_eq!(
+            kept_v[kept_start..kept_start + 170 * 64],
+            before_v[orig_start..orig_start + 170 * 64]
+        );
+    }
+    assert!(attention_error(&w, &deq_k_170, &deq_v_170, 170) < 0.75);
+
     cache
         .append(&w.kv_slice(false, 170, 260), &w.kv_slice(true, 170, 260))
         .unwrap();
     assert_eq!(cache.len(), 260);
-    assert_eq!(
-        to_host(&cache.dequantize_keys().unwrap()).len(),
-        2 * 260 * 64
-    );
+    let deq_k_260 = cache.dequantize_keys().unwrap();
+    let deq_v_260 = cache.dequantize_values().unwrap();
+    let continued = to_host(&deq_k_260);
+    let orig_260 = to_host(&w.kv_slice(false, 0, 260));
+    assert_eq!(continued.len(), 2 * 260 * 64);
+    for row in 0..2 {
+        for t in (0..4).chain(228..260) {
+            let at = (row * 260 + t) * 64;
+            assert_eq!(continued[at..at + 64], orig_260[at..at + 64]);
+        }
+    }
+    assert!(attention_error(&w, &deq_k_260, &deq_v_260, 260) < 0.75);
+
     assert_eq!(cache.truncate(1000), 260);
     assert!(cache.is_empty() && cache.nbytes() == 0);
     assert!(cache.dequantize_keys().is_none());
@@ -267,9 +298,10 @@ fn outlier_counts_are_rounded_to_what_the_kernels_read() {
         .append(&w.kv_slice(false, 0, 40), &w.kv_slice(true, 0, 40))
         .unwrap();
     assert_eq!(cache.len(), 40);
-    assert_eq!(
-        to_host(&cache.dequantize_keys().unwrap()).len(),
-        2 * 40 * 64
-    );
+    let deq_k = cache.dequantize_keys().unwrap();
+    let deq_v = cache.dequantize_values().unwrap();
+    assert_eq!(to_host(&deq_k).len(), 2 * 40 * 64);
+    let err = attention_error(&w, &deq_k, &deq_v, 40);
+    assert!(err < 0.35, "mixed outlier attention error too large: {err}");
     crate::check_unobserved_error().unwrap();
 }

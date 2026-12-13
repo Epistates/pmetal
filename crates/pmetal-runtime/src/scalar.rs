@@ -6,9 +6,14 @@
 //! of the surrounding model's dtype. In mixed-precision code (bf16 / f16
 //! weights), the naïve pattern
 //!
-//! ```ignore
-//! let scale = InlineArray::from_f32(inv_scale);     // f32
-//! let result = x.multiply(&scale);                  // bf16 × f32 → promotes!
+//! ```
+//! use pmetal_runtime::InlineArray;
+//! use pmetal_runtime::compat::Dtype;
+//!
+//! let x = InlineArray::from_f32_slice(&[2.0f32, 4.0], &[2]).as_dtype(Dtype::Bfloat16.as_i32());
+//! let scale = InlineArray::from_f32(0.5);     // f32
+//! let result = x.multiply(&scale);            // bf16 × f32 → promotes!
+//! assert_eq!(result.dtype(), Dtype::Float32);
 //! ```
 //!
 //! silently promotes `x` to f32 for the duration of the op, then casts the
@@ -37,17 +42,25 @@
 //!
 //! ## Example
 //!
-//! ```ignore
+//! ```
+//! use pmetal_runtime::InlineArray;
+//! use pmetal_runtime::compat::Dtype;
+//!
+//! let x = InlineArray::from_f32_slice(&[2.0f32, 4.0], &[2]).as_dtype(Dtype::Bfloat16.as_i32());
+//!
 //! // Before (footgun):
 //! let half    = InlineArray::from_f32(0.5);                // f32 — promotes x!
-//! let result  = x.multiply(&half);
+//! let promoted = x.multiply(&half);
+//! assert_eq!(promoted.dtype(), Dtype::Float32);
 //!
 //! // Before (verbose but correct):
 //! let half    = InlineArray::from_f32(0.5).as_dtype(x.dtype_raw());
-//! let result  = x.multiply(&half);
+//! let verbose = x.multiply(&half);
+//! assert_eq!(verbose.dtype(), Dtype::Bfloat16);
 //!
 //! // After (safe + terse):
 //! let result  = x.mul_scalar(0.5);
+//! assert_eq!(result.dtype(), Dtype::Bfloat16);
 //! ```
 //!
 //! ## Scope
@@ -160,6 +173,8 @@ mod tests {
 
         let s = InlineArray::scalar_like(3.5, &peer);
         assert_eq!(s.dtype(), Dtype::Float32);
+        s.eval();
+        assert_eq!(s.item_f32(), 3.5);
     }
 
     #[test]
@@ -175,6 +190,9 @@ mod tests {
             Dtype::Bfloat16,
             "scalar_like must adopt the peer's non-f32 dtype"
         );
+        let s_f32 = s.as_dtype(Dtype::Float32.as_i32());
+        s_f32.eval();
+        assert_eq!(s_f32.item_f32(), 3.5);
     }
 
     #[test]
@@ -187,6 +205,8 @@ mod tests {
             Dtype::Bfloat16,
             "mul_scalar must keep the array's dtype (no f32 promotion)"
         );
+        let mut y_f32 = y.as_dtype(Dtype::Float32.as_i32());
+        assert_eq!(y_f32.to_f32_vec(4).unwrap(), vec![2.0, 4.0, 6.0, 8.0]);
     }
 
     #[test]

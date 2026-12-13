@@ -7,11 +7,19 @@
 //! block compose the op with [`check_last_error`] so callers can propagate
 //! the failure with `?` instead of checking after every call:
 //!
-//! ```ignore
+//! ```
 //! use pmetal_runtime::{InlineArray, RuntimeResult};
+//!
 //! fn attn_forward(q: &InlineArray, k: &InlineArray, v: &InlineArray) -> RuntimeResult<InlineArray> {
 //!     q.try_matmul(k)?.try_softmax(-1)?.try_matmul(v)
 //! }
+//!
+//! let q = InlineArray::from_f32_slice(&[1.0f32, 0.0, 0.0, 1.0], &[2, 2]);
+//! let k = InlineArray::from_f32_slice(&[1.0f32, 0.0, 0.0, 1.0], &[2, 2]);
+//! let v = InlineArray::from_f32_slice(&[1.0f32, 2.0, 3.0, 4.0], &[2, 2]);
+//! let out = attn_forward(&q, &k, &v)?;
+//! assert_eq!(out.shape(), &[2, 2]);
+//! # Ok::<(), pmetal_runtime::RuntimeError>(())
 //! ```
 //!
 //! The checked variants are purely additive — they call the same underlying
@@ -384,8 +392,10 @@ mod tests {
     fn try_matmul_success_is_silent() {
         let a = InlineArray::from_f32_slice(&[1.0, 2.0, 3.0, 4.0], &[2, 2]);
         let b = InlineArray::from_f32_slice(&[1.0, 0.0, 0.0, 1.0], &[2, 2]);
-        let prod = a.try_matmul(&b).expect("2x2 × 2x2 should succeed");
+        let mut prod = a.try_matmul(&b).expect("2x2 × 2x2 should succeed");
         assert_eq!(prod.shape(), &[2, 2]);
+        assert_eq!(prod.to_f32_vec(4).unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+        crate::check_unobserved_error().unwrap();
     }
 
     #[test]

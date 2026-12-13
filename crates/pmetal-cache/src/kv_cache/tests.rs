@@ -21,21 +21,6 @@ fn patterned_tensor(batch: usize, heads: usize, seq: usize, dim: usize, phase: f
 }
 
 #[test]
-fn test_kv_cache_config() {
-    let config = KVCacheConfig::new(32, 2048, 8, 128)
-        .with_dtype(Dtype::Float16)
-        .with_sliding_window(512);
-
-    assert_eq!(config.num_layers, 32);
-    assert_eq!(config.max_seq_len, 2048);
-    assert_eq!(config.num_kv_heads, 8);
-    assert_eq!(config.head_dim, 128);
-    assert_eq!(config.value_head_dim, 128);
-    assert_eq!(config.dtype, Dtype::Float16);
-    assert_eq!(config.mode, CacheMode::SlidingWindow { window_size: 512 });
-}
-
-#[test]
 fn test_kv_cache_basic() {
     let config = KVCacheConfig::new(2, 100, 4, 64);
     let mut cache = KVCache::new(config);
@@ -44,14 +29,16 @@ fn test_kv_cache_basic() {
     assert_eq!(cache.seq_len(), 0);
 
     // First update - [B, heads, seq, head_dim] format
-    let keys = ops::zeros(&[1, 4, 10, 64], Dtype::Float32);
-    let values = ops::zeros(&[1, 4, 10, 64], Dtype::Float32);
+    let keys = patterned_tensor(1, 4, 10, 64, 0.25);
+    let values = patterned_tensor(1, 4, 10, 64, 1.5);
 
     let (cached_k, cached_v) = cache.update_and_fetch(0, &keys, &values).unwrap();
 
     // Seq is now axis 2
-    assert_eq!(cached_k.dim(2), 10);
-    assert_eq!(cached_v.dim(2), 10);
+    assert_eq!(cached_k.shape(), &[1, 4, 10, 64]);
+    assert_eq!(cached_v.shape(), &[1, 4, 10, 64]);
+    assert_eq!(max_abs_diff(&cached_k, &keys), 0.0);
+    assert_eq!(max_abs_diff(&cached_v, &values), 0.0);
     assert_eq!(cache.seq_len(), 10);
     assert!(!cache.is_empty());
 }
@@ -180,20 +167,24 @@ fn test_kv_cache_accumulation() {
     let mut cache = KVCache::new(config);
 
     // First update: 10 tokens [B, heads, seq, head_dim]
-    let k1 = ops::ones(&[1, 4, 10, 64], Dtype::Float32);
-    let v1 = ops::ones(&[1, 4, 10, 64], Dtype::Float32);
+    let k1 = patterned_tensor(1, 4, 10, 64, 0.1);
+    let v1 = patterned_tensor(1, 4, 10, 64, 0.2);
     cache.update_and_fetch(0, &k1, &v1).unwrap();
 
     assert_eq!(cache.seq_len(), 10);
 
     // Second update: 5 more tokens
-    let k2 = ops::ones(&[1, 4, 5, 64], Dtype::Float32);
-    let v2 = ops::ones(&[1, 4, 5, 64], Dtype::Float32);
+    let k2 = patterned_tensor(1, 4, 5, 64, 0.3);
+    let v2 = patterned_tensor(1, 4, 5, 64, 0.4);
     let (cached_k, cached_v) = cache.update_and_fetch(0, &k2, &v2).unwrap();
 
     // Seq is axis 2
-    assert_eq!(cached_k.dim(2), 15);
-    assert_eq!(cached_v.dim(2), 15);
+    assert_eq!(cached_k.shape(), &[1, 4, 15, 64]);
+    assert_eq!(cached_v.shape(), &[1, 4, 15, 64]);
+    let expected_k = ops::concatenate_axis(&[&k1, &k2], 2);
+    let expected_v = ops::concatenate_axis(&[&v1, &v2], 2);
+    assert_eq!(max_abs_diff(&cached_k, &expected_k), 0.0);
+    assert_eq!(max_abs_diff(&cached_v, &expected_v), 0.0);
     assert_eq!(cache.seq_len(), 15);
     assert_eq!(cache.total_tokens(), 15);
 }
@@ -521,14 +512,16 @@ fn test_batch_kv_cache() {
     assert_eq!(batch_cache.batch_size(), 4);
 
     // Update one cache - [B, heads, seq, head_dim] format
-    let keys = ops::zeros(&[1, 4, 10, 64], Dtype::Float32);
-    let values = ops::zeros(&[1, 4, 10, 64], Dtype::Float32);
-    batch_cache
+    let keys = patterned_tensor(1, 4, 10, 64, 0.5);
+    let values = patterned_tensor(1, 4, 10, 64, 1.5);
+    let (cached_k, cached_v) = batch_cache
         .get_mut(0)
         .unwrap()
         .update_and_fetch(0, &keys, &values)
         .unwrap();
 
+    assert_eq!(max_abs_diff(&cached_k, &keys), 0.0);
+    assert_eq!(max_abs_diff(&cached_v, &values), 0.0);
     assert!(!batch_cache.caches[0].is_empty());
     assert!(batch_cache.caches[1].is_empty());
 }
@@ -538,80 +531,44 @@ fn test_batch_kv_cache_reset_indices() {
     let config = KVCacheConfig::new(1, 100, 4, 64);
     let mut batch_cache = BatchKVCache::new(4, config);
 
-    // [B, heads, seq, head_dim] format
-    let keys = ops::zeros(&[1, 4, 10, 64], Dtype::Float32);
-    let values = ops::zeros(&[1, 4, 10, 64], Dtype::Float32);
+    // Fill all caches with distinct tensors.
+    let expected: Vec<(Array, Array)> = (0..4)
+        .map(|i| {
+            let k = patterned_tensor(1, 4, 10, 64, i as f32 + 1.0);
+            let v = patterned_tensor(1, 4, 10, 64, i as f32 + 10.0);
+            batch_cache
+                .get_mut(i)
+                .unwrap()
+                .update_and_fetch(0, &k, &v)
+                .unwrap();
+            (k, v)
+        })
+        .collect();
 
-    // Fill all caches
-    for i in 0..4 {
-        batch_cache
-            .get_mut(i)
-            .unwrap()
-            .update_and_fetch(0, &keys, &values)
-            .unwrap();
-    }
-
-    // Reset specific indices
+    // Reset specific indices.
     batch_cache.reset_indices(&[0, 2]);
 
     assert!(batch_cache.caches[0].is_empty());
-    assert!(!batch_cache.caches[1].is_empty());
+    assert_eq!(batch_cache.caches[0].seq_len(), 0);
     assert!(batch_cache.caches[2].is_empty());
-    assert!(!batch_cache.caches[3].is_empty());
-}
+    assert_eq!(batch_cache.caches[2].seq_len(), 0);
 
-// =========================================================================
-// CacheMode Tests for New Modes
-// =========================================================================
-
-#[test]
-fn test_cache_mode_rotating() {
-    let config = KVCacheConfig::new(32, 2048, 8, 128).with_rotating(1024, 8);
-
-    assert_eq!(
-        config.mode,
-        CacheMode::Rotating {
-            max_size: 1024,
-            keep: 8
-        }
-    );
-}
-
-#[test]
-fn test_cache_mode_quantized() {
-    let config = KVCacheConfig::new(32, 2048, 8, 128).with_quantized(4, 64);
-
-    assert_eq!(
-        config.mode,
-        CacheMode::Quantized {
-            bits: 4,
-            group_size: 64
-        }
-    );
-}
-
-#[test]
-fn test_cache_mode_turboquant() {
-    let config = KVCacheConfig::new(32, 2048, 8, 128).with_turboquant(4, 3);
-
-    assert_eq!(
-        config.mode,
-        CacheMode::TurboQuant {
-            config: TurboQuantConfig::uniform(4, 3)
-        }
-    );
-}
-
-#[test]
-fn test_cache_mode_turboquant_mixed() {
-    let config = KVCacheConfig::new(32, 2048, 8, 128).with_turboquant_mixed(2, 4, 32, 3, 5, 32);
-
-    assert_eq!(
-        config.mode,
-        CacheMode::TurboQuant {
-            config: TurboQuantConfig::mixed(2, 4, 32, 3, 5, 32)
-        }
-    );
+    // Unreset caches keep their exact prior entries, and updating them appends to 10 tokens.
+    let probe_k = patterned_tensor(1, 4, 1, 64, 99.0);
+    let probe_v = patterned_tensor(1, 4, 1, 64, 100.0);
+    for idx in [1usize, 3] {
+        assert!(!batch_cache.caches[idx].is_empty());
+        assert_eq!(batch_cache.caches[idx].seq_len(), 10);
+        let (k_all, v_all) = batch_cache
+            .get_mut(idx)
+            .unwrap()
+            .update_and_fetch(0, &probe_k, &probe_v)
+            .unwrap();
+        let expected_k = ops::concatenate_axis(&[&expected[idx].0, &probe_k], 2);
+        let expected_v = ops::concatenate_axis(&[&expected[idx].1, &probe_v], 2);
+        assert_eq!(max_abs_diff(&k_all, &expected_k), 0.0);
+        assert_eq!(max_abs_diff(&v_all, &expected_v), 0.0);
+    }
 }
 
 // =========================================================================

@@ -518,3 +518,90 @@ fn zero_conv_state(conv_input: &Array, keep: usize) -> Array {
     let cd = conv_input.dim(2);
     ops::zeros(&[b, keep as i32, cd], conv_input.dtype())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pmetal_runtime::compat::Dtype;
+
+    #[test]
+    fn conv_state_updates_and_rewind_preserves_accepted_prefix() {
+        // B=1, conv_dim=2, kernel_size=4 -> carries last 3 timesteps in conv_state.
+        let mut entry = MambaCacheEntry::default();
+        let x1 = Array::from_f32_slice(&[1.0, 2.0, 3.0, 4.0], &[1, 2, 2]);
+        let padded1 = entry.update_conv_state(&x1, 4).unwrap();
+        padded1.eval();
+        assert_eq!(padded1.shape(), &[1, 5, 2]);
+        // First 3 timesteps zero-padded, followed by x1 = [[1,2],[3,4]].
+        assert_eq!(
+            padded1.as_slice::<f32>(),
+            &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0]
+        );
+
+        let x2 = Array::from_f32_slice(&[5.0, 6.0], &[1, 1, 2]);
+        let padded2 = entry.update_conv_state(&x2, 4).unwrap();
+        padded2.eval();
+        assert_eq!(padded2.shape(), &[1, 4, 2]);
+        // Tail of padded1 ([0,0], [1,2], [3,4]) followed by [5,6].
+        assert_eq!(
+            padded2.as_slice::<f32>(),
+            &[0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        );
+
+        // Prepare initial SSM state [B=1, Hv=1, Dv=2, Dk=2] and snapshot before verify.
+        let init_ssm = ops::zeros(&[1, 1, 2, 2], Dtype::Float32);
+        entry.set_ssm_state(init_ssm.clone());
+        let snap = entry.snapshot();
+
+        // Simulate a 3-token verify step with conv_input and rewind to accepted_tokens = 2.
+        let verify_conv = Array::from_f32_slice(&[7.0, 8.0, 9.0, 10.0, 11.0, 12.0], &[1, 3, 2]);
+        let keys = ops::ones(&[1, 3, 1, 2], Dtype::Float32);
+        let values = Array::from_f32_slice(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[1, 3, 1, 2]);
+        let g = ops::zeros(&[1, 3, 1], Dtype::Float32);
+        let beta = Array::from_f32_slice(&[0.5, 0.5, 0.5], &[1, 3, 1]);
+        let inputs = GdnVerifyInputs {
+            keys,
+            values,
+            g,
+            beta,
+            conv_input: verify_conv,
+            conv_kernel_size: 4,
+        };
+
+        // accepted_tokens = 2 -> conv_state must be last 3 of [[1,2],[3,4],[5,6],[7,8],[9,10]] = [[5,6],[7,8],[9,10]].
+        entry.rewind(&snap, Some(&inputs), 2).unwrap();
+        let rewound_conv = entry.conv_state.as_ref().unwrap().clone();
+        rewound_conv.eval();
+        assert_eq!(rewound_conv.shape(), &[1, 3, 2]);
+        assert_eq!(
+            rewound_conv.as_slice::<f32>(),
+            &[5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
+        );
+
+        // Ground truth SSM replay for 2 tokens via direct advance matches rewound SSM state.
+        let expected_ssm = gated_delta_state_advance(
+            &init_ssm,
+            &inputs.keys.slice(&[0, 0, 0, 0], &[1, 2, 1, 2]),
+            &inputs.values.slice(&[0, 0, 0, 0], &[1, 2, 1, 2]),
+            &inputs.g.slice(&[0, 0, 0], &[1, 2, 1]),
+            &inputs.beta.slice(&[0, 0, 0], &[1, 2, 1]),
+        )
+        .unwrap();
+        let rewound_ssm = entry.get_ssm_state().unwrap().clone();
+        expected_ssm.eval();
+        rewound_ssm.eval();
+        assert_eq!(
+            rewound_ssm.as_slice::<f32>(),
+            expected_ssm.as_slice::<f32>()
+        );
+
+        // accepted_tokens = 0 restores the exact snapshot without mutating state.
+        entry.rewind(&snap, Some(&inputs), 0).unwrap();
+        let restored_conv = entry.conv_state.as_ref().unwrap().clone();
+        restored_conv.eval();
+        assert_eq!(
+            restored_conv.as_slice::<f32>(),
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        );
+    }
+}

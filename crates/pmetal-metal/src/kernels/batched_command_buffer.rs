@@ -32,7 +32,16 @@ use crate::error::{MetalError, Result};
 ///
 /// # Usage
 ///
-/// ```ignore
+/// ```rust,no_run
+/// use std::sync::Arc;
+/// use objc2::runtime::ProtocolObject;
+/// use objc2_metal::MTLComputeCommandEncoder;
+/// use pmetal_metal::MetalContext;
+/// use pmetal_metal::kernels::batched_command_buffer::BatchedCommandBuffer;
+///
+/// # fn encode_first(_: &ProtocolObject<dyn MTLComputeCommandEncoder>) {}
+/// # fn encode_second(_: &ProtocolObject<dyn MTLComputeCommandEncoder>) {}
+/// let ctx = Arc::new(MetalContext::new()?);
 /// let mut batch = BatchedCommandBuffer::new(ctx)?;
 ///
 /// // Encode multiple dispatches (no waiting)
@@ -43,6 +52,7 @@ use crate::error::{MetalError, Result};
 ///
 /// // Execute all at once
 /// batch.execute()?;  // Single GPU-CPU sync
+/// # Ok::<(), pmetal_metal::MetalError>(())
 /// ```
 pub struct BatchedCommandBuffer {
     ctx: Arc<MetalContext>,
@@ -152,5 +162,37 @@ impl Drop for BatchedCommandBuffer {
         }
         // Note: We don't commit or wait - just clean up the encoder.
         // The command buffer will be dropped automatically without execution.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracks_dispatches_and_executes_sync_and_async_or_drops_cleanly() {
+        let ctx = MetalContext::global().expect("MetalContext initialization");
+
+        // Synchronous execution with dispatch tracking.
+        let mut batch = BatchedCommandBuffer::new(Arc::clone(&ctx)).unwrap();
+        assert!(batch.encoder().is_some());
+        assert!(batch.encoder_mut().is_ok());
+        assert_eq!(batch.dispatch_count(), 0);
+        batch.add_dispatch();
+        batch.add_dispatch();
+        assert_eq!(batch.dispatch_count(), 2);
+        batch.execute().unwrap();
+
+        // Asynchronous execution returns committed command buffer.
+        let mut async_batch = BatchedCommandBuffer::new(Arc::clone(&ctx)).unwrap();
+        async_batch.add_dispatch();
+        let cb = async_batch.execute_async().unwrap();
+        cb.waitUntilCompleted();
+        assert!(cb.error().is_none());
+
+        // Dropping an unexecuted batch cleanly ends its encoder without panicking.
+        let unexecuted = BatchedCommandBuffer::new(ctx).unwrap();
+        assert!(unexecuted.encoder().is_some());
+        drop(unexecuted);
     }
 }

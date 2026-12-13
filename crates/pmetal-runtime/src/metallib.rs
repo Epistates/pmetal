@@ -230,6 +230,26 @@ pub struct Located {
 pub fn locate(
     sha256: Option<&str>,
     candidates: &[PathBuf],
+    on_reject: impl FnMut(&Path, &io::Error),
+) -> Option<Located> {
+    let cache = Cache::user();
+    let built = BUILT_PATH.map(PathBuf::from);
+    locate_with_roots(
+        sha256,
+        cache.as_ref(),
+        built.as_deref(),
+        candidates,
+        on_reject,
+    )
+}
+
+/// Same as [`locate`], with explicit cache and build-tree roots.
+#[doc(hidden)]
+pub fn locate_with_roots(
+    sha256: Option<&str>,
+    cache: Option<&Cache>,
+    built: Option<&Path>,
+    candidates: &[PathBuf],
     mut on_reject: impl FnMut(&Path, &io::Error),
 ) -> Option<Located> {
     // An override that names nothing is a mistake worth hearing about too.
@@ -254,13 +274,13 @@ pub fn locate(
             false
         }
     };
-    if let Some(path) = sha256.and_then(|sha| Cache::user()?.get(sha)) {
+    if let Some(path) = sha256.and_then(|sha| cache?.get(sha)) {
         return Some(Located {
             path,
             source: Source::Cache,
         });
     }
-    if let Some(path) = BUILT_PATH.map(PathBuf::from).filter(|p| usable(p)) {
+    if let Some(path) = built.map(Path::to_path_buf).filter(|p| usable(p)) {
         return Some(Located {
             path,
             source: Source::Build,

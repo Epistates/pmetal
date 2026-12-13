@@ -274,3 +274,51 @@ impl IndexOp<(RangeFull, RangeFull, RangeFull, Range<usize>)> for Array {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compat::Dtype;
+
+    #[test]
+    fn array_and_scalar_indexing_selects_expected_slices() {
+        let a = Array::from_f32_slice(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0], &[3, 2]);
+        let mut row1 = IndexOp::index(&a, 1_i32);
+        assert_eq!(row1.shape(), &[2]);
+        assert_eq!(row1.to_f32_vec(2).unwrap(), vec![30.0, 40.0]);
+
+        let gather_idx = Array::from_i32_slice_shaped(&[2, 0], &[2]);
+        let mut gathered = IndexOp::index(&a, &gather_idx);
+        assert_eq!(gathered.shape(), &[2]);
+        assert_eq!(gathered.to_f32_vec(2).unwrap(), vec![30.0, 10.0]);
+
+        let t_idx = Array::from_i32_slice_shaped(&[1, 0, 1], &[3, 1]);
+        let mut picked = take_along_axis(&a, &t_idx, 1);
+        assert_eq!(picked.shape(), &[3, 1]);
+        assert_eq!(picked.to_f32_vec(3).unwrap(), vec![20.0, 30.0, 60.0]);
+    }
+
+    #[test]
+    fn tuple_ranges_and_negative_bounds_slice_along_target_axis() {
+        let data: Vec<f32> = (0..16).map(|i| i as f32).collect();
+        let x = Array::from_f32_slice(&data, &[1, 2, 2, 4]);
+        let mut tail = IndexOp::index(&x, (.., .., .., -2_i32..));
+        assert_eq!(tail.shape(), &[1, 2, 2, 2]);
+        assert_eq!(
+            tail.to_f32_vec(8).unwrap(),
+            vec![2.0, 3.0, 6.0, 7.0, 10.0, 11.0, 14.0, 15.0]
+        );
+
+        let mut mid = IndexOp::index(&x, (.., .., .., 1usize..3usize));
+        assert_eq!(mid.shape(), &[1, 2, 2, 2]);
+        assert_eq!(
+            mid.to_f32_vec(8).unwrap(),
+            vec![1.0, 2.0, 5.0, 6.0, 9.0, 10.0, 13.0, 14.0]
+        );
+
+        // Clamp negative/overlong bounds cleanly instead of crashing.
+        let empty = slice_axis_range(&Array::ones(&[2, 4], Dtype::Float32), 1, 2, 2);
+        assert_eq!(empty.shape(), &[2, 0]);
+        empty.eval();
+    }
+}

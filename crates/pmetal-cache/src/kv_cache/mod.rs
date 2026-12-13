@@ -49,15 +49,19 @@
 //!
 //! ## Usage
 //!
-//! ```ignore
-//! let mut cache = KVCache::new(KVCacheConfig::new(num_layers, max_len, num_kv_heads, head_dim));
-//! for step in 0..generation_length {
-//!     // Read the position before this layer's own update.
-//!     let offset = cache.rope_offset_for(layer_idx);
-//!     // Pass keys/values in [B, heads, seq, head_dim] format
-//!     let (keys, values) = cache.update_and_fetch(layer_idx, &new_keys, &new_values)?;
-//!     // Use keys, values directly in attention (no transpose needed)
+//! ```
+//! use pmetal_cache::kv_cache::{KVCache, KVCacheConfig};
+//! use pmetal_runtime::compat::{Dtype, ops};
+//!
+//! let mut cache = KVCache::new(KVCacheConfig::new(2, 16, 2, 4));
+//! let new_keys = ops::zeros(&[1, 2, 1, 4], Dtype::Float32);
+//! let new_values = ops::zeros(&[1, 2, 1, 4], Dtype::Float32);
+//! for _step in 0..3 {
+//!     let _offset = cache.rope_offset_for(0);
+//!     let (keys, values) = cache.update_and_fetch(0, &new_keys, &new_values).unwrap();
+//!     assert_eq!(values.shape(), keys.shape());
 //! }
+//! assert_eq!(cache.rope_offset_for(0), 3);
 //! ```
 
 mod affine;
@@ -82,6 +86,7 @@ use pmetal_runtime::compat::Dtype;
 
 /// Configuration for KV cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct KVCacheConfig {
     /// Number of transformer layers.
     pub num_layers: usize,
@@ -101,6 +106,7 @@ pub struct KVCacheConfig {
 
 /// KV cache mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CacheMode {
     /// Standard cache - stores all past tokens.
     #[default]
@@ -375,7 +381,7 @@ impl KVCacheConfig {
     /// - 2-bit: ~8x memory reduction
     ///
     /// # Arguments
-    /// * `bits` - Number of bits (2, 4, or 8)
+    /// * `bits` - Number of bits (2, 3, 4, 5, 6, or 8)
     /// * `group_size` - Group size for quantization (default: 64)
     pub fn with_quantized(mut self, bits: u8, group_size: usize) -> Self {
         self.mode = CacheMode::Quantized { bits, group_size };
@@ -389,8 +395,8 @@ impl KVCacheConfig {
     /// aggressive quantization with quality closer to conservative quantization.
     ///
     /// # Arguments
-    /// * `key_bits` - Number of bits for keys (2, 4, or 8)
-    /// * `value_bits` - Number of bits for values (2, 4, or 8)
+    /// * `key_bits` - Number of bits for keys (2, 3, 4, 5, 6, or 8)
+    /// * `value_bits` - Number of bits for values (2, 3, 4, 5, 6, or 8)
     /// * `group_size` - Group size for quantization (default: 64)
     pub fn with_asymmetric_quantized(
         mut self,

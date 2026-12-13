@@ -17,6 +17,9 @@
 //! at the same product by different routes, which is why only the dense arm
 //! calls `.t()` at load.
 
+use std::sync::Arc;
+
+use crate::disk_embedding::DiskEmbeddingTable;
 use crate::{InlineArray, QuantizedMode};
 use crate::{RuntimeError, RuntimeResult};
 
@@ -681,6 +684,8 @@ pub enum EmbeddingWeight {
         biases: Option<InlineArray>,
         params: QuantParams,
     },
+    /// Streamed row by row from safetensors shards on NVMe/SSD.
+    Disk(Arc<DiskEmbeddingTable>),
 }
 
 impl EmbeddingWeight {
@@ -707,6 +712,9 @@ impl EmbeddingWeight {
         match self {
             Self::Dense(w) => w,
             Self::Quantized { weight, .. } => weight,
+            Self::Disk(_) => {
+                panic!("weight_arr() is unavailable on a disk-backed EmbeddingWeight")
+            }
         }
     }
 
@@ -739,6 +747,9 @@ impl EmbeddingWeight {
                     params.mode,
                 )
             }
+            Self::Disk(table) => table
+                .gather_array(ids)
+                .unwrap_or_else(|e| panic!("disk embedding lookup failed: {e}")),
         }
     }
 
@@ -762,6 +773,9 @@ impl EmbeddingWeight {
                 params.bits,
                 params.mode,
             ),
+            Self::Disk(_) => {
+                panic!("disk-backed EmbeddingWeight cannot be used as a tied LM head")
+            }
         }
     }
 
@@ -780,6 +794,7 @@ impl EmbeddingWeight {
                     b.async_eval_ref();
                 }
             }
+            Self::Disk(_) => {}
         }
     }
 
@@ -798,6 +813,7 @@ impl EmbeddingWeight {
                 biases: biases.as_ref().map(|b| copy_fresh_arr(b, zero)),
                 params: *params,
             },
+            Self::Disk(table) => Self::Disk(table.clone()),
         }
     }
 }

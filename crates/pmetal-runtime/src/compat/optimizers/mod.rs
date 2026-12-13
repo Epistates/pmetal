@@ -1,5 +1,6 @@
 //! The optimizer trait and the optimizers over compat arrays: [`AdamW`],
-//! [`Sgd`], [`MomentumSgd`], [`Lion`], [`Adafactor`] and [`Muon`].
+//! [`AdamW8bit`], [`Sgd`], [`MomentumSgd`], [`Lion`], [`Adafactor`], [`Muon`],
+//! [`MuonAdamW`], and [`ScheduleFreeAdamW`].
 
 use super::{Array, Exception, FlattenedModuleParam, ModuleParameters, ModuleParametersExt};
 use std::collections::{BTreeMap, HashMap};

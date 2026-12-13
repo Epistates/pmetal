@@ -1116,6 +1116,8 @@ mod tests {
             comp_k.eval();
             comp_v.eval();
             eager_out.eval();
+            upd_k.eval();
+            upd_v.eval();
             let diff = comp_out
                 .as_dtype(Dtype::Float32)
                 .subtract(&eager_out.as_dtype(Dtype::Float32))
@@ -1126,6 +1128,24 @@ mod tests {
                 diff.item_f32() <= 1e-3,
                 "mode={mode:?} group_size={group_size} gated={gated}: diff={}",
                 diff.item_f32()
+            );
+            let k_diff = comp_k
+                .as_dtype(Dtype::Float32)
+                .subtract(&upd_k.as_dtype(Dtype::Float32))
+                .abs()
+                .max(None);
+            let v_diff = comp_v
+                .as_dtype(Dtype::Float32)
+                .subtract(&upd_v.as_dtype(Dtype::Float32))
+                .abs()
+                .max(None);
+            k_diff.eval();
+            v_diff.eval();
+            assert!(
+                k_diff.item_f32() <= 1e-3 && v_diff.item_f32() <= 1e-3,
+                "mode={mode:?} cache mismatch: k_diff={} v_diff={}",
+                k_diff.item_f32(),
+                v_diff.item_f32()
             );
         }
     }
@@ -1267,6 +1287,28 @@ mod tests {
             diff.item_f32() <= 1e-3,
             "compiled quantized GDN diff={}",
             diff.item_f32()
+        );
+        let conv_comp = c_compiled.conv_state.as_ref().expect("compiled conv_state");
+        let conv_eager = c_eager.conv_state.as_ref().expect("eager conv_state");
+        let ssm_comp = c_compiled.ssm_state.as_ref().expect("compiled ssm_state");
+        let ssm_eager = c_eager.ssm_state.as_ref().expect("eager ssm_state");
+        let conv_diff = conv_comp
+            .as_dtype(Dtype::Float32)
+            .subtract(&conv_eager.as_dtype(Dtype::Float32))
+            .abs()
+            .max(None);
+        let ssm_diff = ssm_comp
+            .as_dtype(Dtype::Float32)
+            .subtract(&ssm_eager.as_dtype(Dtype::Float32))
+            .abs()
+            .max(None);
+        conv_diff.eval();
+        ssm_diff.eval();
+        assert!(
+            conv_diff.item_f32() <= 1e-3 && ssm_diff.item_f32() <= 1e-3,
+            "compiled quantized GDN state mismatch: conv_diff={} ssm_diff={}",
+            conv_diff.item_f32(),
+            ssm_diff.item_f32()
         );
     }
 

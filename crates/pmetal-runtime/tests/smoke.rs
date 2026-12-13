@@ -14,19 +14,23 @@ fn smoke_test_inline_ops() {
 fn smoke_test_matmul() {
     let a = InlineArray::ones(&[2, 3], 10); // dtype 10 = float32
     let b = InlineArray::ones(&[3, 4], 10);
-    let c = a.matmul(&b);
-    let c = c;
+    let mut c = a.matmul(&b);
     c.eval();
-    assert_eq!(c.dim(0), 2);
-    assert_eq!(c.dim(1), 4);
+    assert_eq!(c.shape(), &[2, 4]);
+    assert!(c.to_f32_vec(8).unwrap().iter().all(|&v| v == 3.0));
 }
 
 #[test]
 fn smoke_test_rms_norm() {
     let x = InlineArray::ones(&[1, 1, 4], 10);
     let w = InlineArray::ones(&[4], 10);
-    let out = x.rms_norm(Some(&w), 1e-6);
-    let out = out;
+    let mut out = x.rms_norm(Some(&w), 1e-6);
     out.eval();
-    assert_eq!(out.dim(2), 4);
+    assert_eq!(out.shape(), &[1, 1, 4]);
+    assert!(
+        out.to_f32_vec(4)
+            .unwrap()
+            .iter()
+            .all(|&v| (v - 1.0).abs() < 1e-5)
+    );
 }

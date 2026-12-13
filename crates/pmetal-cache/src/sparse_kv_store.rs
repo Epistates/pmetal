@@ -1188,4 +1188,96 @@ mod tests {
         };
         assert!(SparseKvOffloadStore::open(dir.path().to_path_buf(), bad_geom, 2).is_err());
     }
+
+    #[test]
+    fn sparse_kv_offload_isolates_histories_layers_supports_asymmetric_dims_and_rejects_bad_inputs()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let geom = SparseKvGeometry {
+            num_kv_heads: 2,
+            block_tokens: 4,
+            head_dim: 8,
+            value_head_dim: 4,
+            dtype: Dtype::Float32,
+        };
+        // Capacity = 2 slots across all histories & layers so multi-history/layer appends force evictions.
+        let mut store = SparseKvOffloadStore::open(dir.path().to_path_buf(), geom, 2).unwrap();
+
+        let make_kv = |history: f32, layer: f32, tokens: usize| {
+            let k_len = 2 * tokens * 8;
+            let v_len = 2 * tokens * 4;
+            let k_vals: Vec<f32> = (0..k_len)
+                .map(|i| history * 100.0 + layer * 10.0 + i as f32 * 0.01)
+                .collect();
+            let v_vals: Vec<f32> = (0..v_len)
+                .map(|i| -(history * 100.0 + layer * 10.0 + i as f32 * 0.01))
+                .collect();
+            (
+                Array::from_slice(&k_vals, &[1, 2, tokens as i32, 8]),
+                Array::from_slice(&v_vals, &[1, 2, tokens as i32, 4]),
+            )
+        };
+
+        // Append across block boundaries incrementally: 3 + 5 = 8 tokens for (h=1, l=0),
+        // plus distinct data on (h=1, l=1) and (h=2, l=0).
+        let (k_h1l0_a, v_h1l0_a) = make_kv(1.0, 0.0, 3);
+        let (k_h1l0_b, v_h1l0_b) = make_kv(1.5, 0.0, 5);
+        assert_eq!(store.append_tokens(1, 0, &k_h1l0_a, &v_h1l0_a).unwrap(), 3);
+        assert_eq!(store.append_tokens(1, 0, &k_h1l0_b, &v_h1l0_b).unwrap(), 8);
+
+        let (k_h1l1, v_h1l1) = make_kv(1.0, 1.0, 6);
+        assert_eq!(store.append_tokens(1, 1, &k_h1l1, &v_h1l1).unwrap(), 6);
+
+        let (k_h2l0, v_h2l0) = make_kv(2.0, 0.0, 5);
+        assert_eq!(store.append_tokens(2, 0, &k_h2l0, &v_h2l0).unwrap(), 5);
+
+        assert_eq!(store.seq_len(1, 0), 8);
+        assert_eq!(store.seq_len(1, 1), 6);
+        assert_eq!(store.seq_len(2, 0), 5);
+
+        // Verify asymmetric shapes and isolation across (h=1,l=0), (h=1,l=1), (h=2,l=0).
+        let g10 = store.gather_blocks(1, 0, &[0, 1]).unwrap();
+        assert_eq!(g10.k_pages.shape(), &[2, 2, 4, 8]);
+        assert_eq!(g10.v_pages.shape(), &[2, 2, 4, 4]);
+        let g11 = store.gather_blocks(1, 1, &[0, 1]).unwrap();
+        assert_eq!(g11.total_seq_len, 6);
+        let g20 = store.gather_blocks(2, 0, &[0]).unwrap();
+        assert_eq!(g20.total_seq_len, 5);
+
+        let full_k_10 = pmetal_runtime::compat::ops::concatenate_axis(&[&k_h1l0_a, &k_h1l0_b], 2);
+        let full_v_10 = pmetal_runtime::compat::ops::concatenate_axis(&[&v_h1l0_a, &v_h1l0_b], 2);
+        let p0 = g10.page_map[&0];
+        let k_p0 = slice_axis(&g10.k_pages, 0, p0, p0 + 1).reshape(&[2, 4, 8]);
+        let v_p0 = slice_axis(&g10.v_pages, 0, p0, p0 + 1).reshape(&[2, 4, 4]);
+        let exp_k0 = slice_axis(&full_k_10, 2, 0, 4).reshape(&[2, 4, 8]);
+        let exp_v0 = slice_axis(&full_v_10, 2, 0, 4).reshape(&[2, 4, 4]);
+        k_p0.eval();
+        v_p0.eval();
+        exp_k0.eval();
+        exp_v0.eval();
+        assert_eq!(k_p0.as_slice::<f32>(), exp_k0.as_slice::<f32>());
+        assert_eq!(v_p0.as_slice::<f32>(), exp_v0.as_slice::<f32>());
+
+        // Layer 1 of history 1 must match k_h1l1, not k_h1l0.
+        let p11 = g11.page_map[&0];
+        let k_p11 = slice_axis(&g11.k_pages, 0, p11, p11 + 1).reshape(&[2, 4, 8]);
+        let exp_k11 = slice_axis(&k_h1l1, 2, 0, 4).reshape(&[2, 4, 8]);
+        k_p11.eval();
+        exp_k11.eval();
+        assert_eq!(k_p11.as_slice::<f32>(), exp_k11.as_slice::<f32>());
+
+        // Freeing history 2 leaves history 1 intact on both layers.
+        store.free_history(2);
+        assert_eq!(store.seq_len(2, 0), 0);
+        assert_eq!(store.seq_len(1, 0), 8);
+        assert_eq!(store.seq_len(1, 1), 6);
+
+        // Out-of-range block ids are ignored; freed/missing histories and mismatched shapes error.
+        let empty = store.gather_blocks(1, 0, &[99]).unwrap();
+        assert!(empty.page_map.is_empty());
+        assert!(store.gather_blocks(2, 0, &[0]).is_err());
+        let bad_k = Array::from_slice(&[0.0f32; 2 * 2 * 4], &[1, 2, 2, 4]); // head_dim 4 != 8
+        let ok_v = Array::from_slice(&[0.0f32; 2 * 2 * 4], &[1, 2, 2, 4]);
+        assert!(store.append_tokens(1, 0, &bad_k, &ok_v).is_err());
+    }
 }

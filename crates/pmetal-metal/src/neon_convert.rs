@@ -318,7 +318,11 @@ mod tests {
         let src: Vec<f32> = vec![];
         let mut dst: Vec<u16> = vec![];
         f32_to_f16_bulk(&src, &mut dst);
-        // Should not panic
+        assert!(dst.is_empty());
+
+        let mut f32_dst: Vec<f32> = vec![];
+        f16_to_f32_bulk(&dst, &mut f32_dst);
+        assert!(f32_dst.is_empty());
     }
 
     #[test]
@@ -372,10 +376,12 @@ mod tests {
             f32_buf[3].is_sign_negative() && f32_buf[3] == 0.0,
             "-0.0 should roundtrip"
         );
-        // Subnormal: just verify it doesn't crash and produces a finite result
-        assert!(
-            f32_buf[4].is_finite(),
-            "subnormal should produce finite result"
+        // Subnormal: smallest representable fp16 roundtrips identically to half::f16.
+        let expected_subnormal = half::f16::from_f32(src[4]).to_f32();
+        assert_eq!(
+            f32_buf[4], expected_subnormal,
+            "subnormal mismatch: got={}, expected={expected_subnormal}",
+            f32_buf[4]
         );
     }
 

@@ -1796,6 +1796,9 @@ mod tests {
         let like = InlineArray::from_f32(1.0).as_dtype(crate::compat::Dtype::Bfloat16.as_i32());
         let scalar = scalar_f32_like(0.5, &like);
         assert_eq!(scalar.dtype_raw(), like.dtype_raw());
+        let scalar_f32 = scalar.as_dtype(crate::compat::Dtype::Float32.as_i32());
+        scalar_f32.eval();
+        assert_eq!(scalar_f32.item_f32(), 0.5);
     }
 
     #[test]

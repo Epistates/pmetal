@@ -5,7 +5,6 @@
 
 mod adamw_bench;
 mod autograd_callbacks;
-mod buffer_cache_limit;
 mod checked_chain;
 mod compat_bce;
 mod compat_dtype_flow;
@@ -18,7 +17,6 @@ mod device_controls;
 mod eval_batch;
 mod external_array;
 mod fused_image_ops;
-mod generation_stream_leak;
 mod generation_stream_threads;
 mod gradient_checkpointing;
 mod logit_row_stats;

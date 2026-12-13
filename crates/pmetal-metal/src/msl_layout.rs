@@ -38,3 +38,29 @@ macro_rules! msl_layout {
     };
 }
 pub(crate) use msl_layout;
+
+#[cfg(test)]
+mod tests {
+    #[repr(C)]
+    struct SampleMslParams {
+        flag: bool,
+        _pad0: [u8; 3],
+        count: u32,
+        scale: f32,
+    }
+
+    msl_layout!(SampleMslParams, size = 12, {
+        flag: 0,
+        _pad0: 1,
+        count: 4,
+        scale: 8,
+    });
+
+    #[test]
+    fn msl_layout_pins_size_and_field_offsets() {
+        assert_eq!(core::mem::size_of::<SampleMslParams>(), 12);
+        assert_eq!(core::mem::offset_of!(SampleMslParams, flag), 0);
+        assert_eq!(core::mem::offset_of!(SampleMslParams, count), 4);
+        assert_eq!(core::mem::offset_of!(SampleMslParams, scale), 8);
+    }
+}

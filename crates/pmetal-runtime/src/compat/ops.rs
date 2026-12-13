@@ -608,15 +608,9 @@ mod tests {
         y.eval();
         let got = y.to_f32_vec(6).expect("to_f32_vec");
 
-        assert!(got[0] < -0.75, "expected negative value, got {}", got[0]);
-        assert!(got[1] < -0.25, "expected negative value, got {}", got[1]);
-        assert!(
-            got[2].abs() < 0.05,
-            "expected near-zero value, got {}",
-            got[2]
-        );
-        assert!(got[3] > 0.25, "expected positive value, got {}", got[3]);
-        assert!(got[4] > 0.75, "expected positive value, got {}", got[4]);
-        assert!(got[5] > 1.5, "expected positive value, got {}", got[5]);
+        let expected = [-1.0_f32, -0.5, 0.0, 0.5, 1.0, 2.0];
+        for (&g, &e) in got.iter().zip(expected.iter()) {
+            assert!((g - e).abs() < 1e-6, "fp8 mismatch: got={g}, expected={e}");
+        }
     }
 }

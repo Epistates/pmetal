@@ -34,6 +34,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     if env::var_os("DOCS_RS").is_some() {
         fs::write(out_dir.join("pmetal_kernels.metallib"), b"").unwrap();
+        // Drop any stale compile flags so a subsequent non-DOCS_RS build in
+        // the same target directory never treats the 0-byte placeholder as current.
+        let _ = fs::remove_file(out_dir.join("pmetal_kernels.flags"));
         return;
     }
 
@@ -534,7 +537,8 @@ fn compile_metal_shaders(
     });
 
     let metallib_file = out_dir.join(format!("{lib_name}.metallib"));
-    let library_stale = !stale.is_empty() || !metallib_file.exists();
+    let metallib_invalid = fs::metadata(&metallib_file).map_or(true, |m| m.len() == 0);
+    let library_stale = !stale.is_empty() || metallib_invalid;
 
     // Link all .air files into a single .metallib
     if library_stale {

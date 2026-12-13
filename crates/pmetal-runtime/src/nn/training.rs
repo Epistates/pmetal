@@ -28,12 +28,17 @@ pub fn is_training() -> bool {
 ///
 /// # Example
 ///
-/// ```ignore
-/// with_training_mode(|| {
-///     let logits = model.forward(&input_ids, None)?;
-///     let loss = compute_loss(&logits, &labels)?;
-///     Ok(loss)
-/// })
+/// ```
+/// use pmetal_runtime::nn::{is_training, with_training_mode};
+///
+/// assert!(!is_training());
+/// let out = with_training_mode(|| {
+///     assert!(is_training());
+///     Ok(42)
+/// })?;
+/// assert_eq!(out, 42);
+/// assert!(!is_training());
+/// # Ok::<(), pmetal_runtime::compat::Exception>(())
 /// ```
 pub fn with_training_mode<T>(f: impl FnOnce() -> Result<T, Exception>) -> Result<T, Exception> {
     struct Restore(bool);

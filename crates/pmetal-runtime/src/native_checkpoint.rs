@@ -226,3 +226,116 @@ impl Checkpoint {
         Ok(Some(stacked))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compat::Dtype;
+    use crate::native_weight::LayerWeight;
+
+    fn write_safetensors(path: &Path, entries: &[(&str, &[i32], &[f32])]) {
+        let mut offset = 0usize;
+        let mut header = serde_json::Map::new();
+        let mut blob = Vec::new();
+        for &(name, shape, data) in entries {
+            let nbytes = data.len() * 4;
+            header.insert(
+                name.to_string(),
+                serde_json::json!({
+                    "dtype": "F32",
+                    "shape": shape,
+                    "data_offsets": [offset, offset + nbytes],
+                }),
+            );
+            for &v in data {
+                blob.extend_from_slice(&v.to_le_bytes());
+            }
+            offset += nbytes;
+        }
+        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + blob.len());
+        file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(&header_bytes);
+        file_bytes.extend_from_slice(&blob);
+        std::fs::write(path, file_bytes).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_opens_claims_stacks_experts_and_tracks_unclaimed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), "{}").unwrap();
+        write_safetensors(
+            &dir.path().join("model.safetensors"),
+            &[
+                ("model.embed_tokens.weight", &[2, 2], &[1.0, 2.0, 3.0, 4.0]),
+                ("model.proj.weight", &[2, 2], &[5.0, 6.0, 7.0, 8.0]),
+                (
+                    "model.experts.0.up_proj.weight",
+                    &[2, 2],
+                    &[1.0, 0.0, 0.0, 1.0],
+                ),
+                (
+                    "model.experts.1.up_proj.weight",
+                    &[2, 2],
+                    &[2.0, 0.0, 0.0, 2.0],
+                ),
+                ("visual.patch.weight", &[2], &[9.0, 9.0]),
+                ("model.unused.weight", &[2], &[0.0, 0.0]),
+            ],
+        );
+
+        let mut ckpt = Checkpoint::open("test", dir.path(), |k| {
+            if k.starts_with("visual.") {
+                None
+            } else {
+                Some(k.strip_prefix("model.").unwrap_or(k).to_string())
+            }
+        })
+        .unwrap();
+
+        assert!(!ckpt.contains("visual.patch.weight"));
+        assert!(ckpt.contains("embed_tokens.weight"));
+
+        let _emb = ckpt.embedding("embed_tokens").unwrap();
+        let proj = ckpt.linear("proj").unwrap();
+        assert!(matches!(proj, LayerWeight::Dense(_)));
+        let stacked = ckpt
+            .stack_experts("experts", 2, "up_proj.weight")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stacked.shape(), &[2, 2, 2]);
+        assert!(
+            ckpt.stack_experts("missing", 2, "up_proj.weight")
+                .unwrap()
+                .is_none()
+        );
+
+        assert_eq!(ckpt.unclaimed(), vec!["unused.weight"]);
+        let err = ckpt.take("embed_tokens.weight").unwrap_err().to_string();
+        assert!(err.contains("embed_tokens.weight"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_normalized_keys_and_empty_dirs_are_rejected() {
+        let empty = tempfile::tempdir().unwrap();
+        assert!(Checkpoint::open("test", empty.path(), |_| Some("x".into())).is_err());
+
+        let dup = tempfile::tempdir().unwrap();
+        std::fs::write(dup.path().join("config.json"), "{}").unwrap();
+        write_safetensors(
+            &dup.path().join("model.safetensors"),
+            &[
+                ("a.weight", &[2], &[1.0, 2.0]),
+                ("b.weight", &[2], &[3.0, 4.0]),
+            ],
+        );
+        let err = Checkpoint::open("test", dup.path(), |_| Some("same.weight".into()))
+            .err()
+            .expect("duplicate normalized key must fail")
+            .to_string();
+        assert!(err.contains("same.weight"), "{err}");
+
+        // Confirm Dtype is consistent with helper.
+        assert_eq!(Dtype::Float32.as_i32(), 10);
+    }
+}

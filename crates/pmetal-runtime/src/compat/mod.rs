@@ -10,7 +10,10 @@
 //! - `Module` / `ModuleParameters` traits
 //! - `ModuleParamRef` / `ModuleParamMut` / `FlattenedModuleParam` type aliases
 //! - `eval` / `eval_params` free functions
-//! - `ops::*` / `random::*` / `nn::*` / `fast::*` sub-modules
+//! - `ops::*` / `random::*` / `nn::*` / `fast::*` / `linalg::*` / `fft::*` /
+//!   `losses::*` / `transforms::*` / `indexing::*` sub-modules
+//! - `layers` (`Linear`, `LinearQuant`, `Embedding`), `lora` (`LoraAdapter`),
+//!   `optimizers`, `checkpoint`, and `quant_scheme` sub-modules
 
 mod traits;
 pub use traits::*;

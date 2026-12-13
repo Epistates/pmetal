@@ -276,9 +276,15 @@ pub fn lm_head(weights: &NativeWeights, hidden: &InlineArray) -> InlineArray {
 /// want the concatenated target-hidden tensor for a DFlash draft should
 /// concatenate along the last axis after this returns:
 ///
-/// ```ignore
+/// ```rust,no_run
+/// use pmetal_runtime::InlineArray;
+/// use pmetal_runtime::compat::ops;
+///
+/// # fn concat_taps(captured: &[InlineArray]) -> InlineArray {
 /// let refs: Vec<&InlineArray> = captured.iter().collect();
 /// let target_hidden = ops::concatenate_axis(&refs, -1);
+/// # target_hidden
+/// # }
 /// ```
 ///
 /// With `gdn_replays`, which it clears first, each GDN layer appends its

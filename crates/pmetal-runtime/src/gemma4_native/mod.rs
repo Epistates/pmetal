@@ -41,7 +41,9 @@ pub use config::{Gemma4Config, Gemma4RopeConfig, Gemma4RopeLayerConfig, load_con
 pub use forward::{
     benchmark_trial, forward_step, forward_step_last, generate, prefill_first_token,
 };
-pub use load::{load_model, normalize_checkpoint_key};
+pub use load::{
+    Gemma4NativeLoadOptions, load_model, load_model_with_options, normalize_checkpoint_key,
+};
 pub use weights::{
     AttentionKv, LayerWeights, MoeWeights, NativeWeights, PerLayerGateWeights, PerLayerInputWeights,
 };

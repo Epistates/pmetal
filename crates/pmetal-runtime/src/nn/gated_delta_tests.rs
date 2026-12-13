@@ -1046,7 +1046,7 @@ fn unit_lower_inverse_handles_correlated_chunk_64_and_128_without_overflow() {
             }
         }
 
-        // Verify analytical VJP through unit_lower_inverse stays finite and exact.
+        // Verify analytical VJP through unit_lower_inverse matches -Y^T (2Y) Y^T on strict lower triangle.
         let (loss, grads) = crate::inline_array::value_and_grad(
             |args: &[Array]| {
                 let y = super::unit_lower_inverse(&args[0]);
@@ -1057,10 +1057,20 @@ fn unit_lower_inverse_handles_correlated_chunk_64_and_128_without_overflow() {
         );
         loss.eval();
         grads[0].eval();
+        let inv_t = inv.transpose_axes(&[0, 1, 3, 2]);
+        let two_inv = inv.multiply(&Array::from_f32(2.0));
+        let expected_grad = inv_t
+            .matmul(&two_inv)
+            .matmul(&inv_t)
+            .multiply(&Array::from_f32(-1.0));
+        expected_grad.eval();
         assert!(loss.item_f32().is_finite(), "C={c}: VJP loss non-finite");
+        let diff = grads[0].subtract(&expected_grad).abs().max(None);
+        diff.eval();
         assert!(
-            vec_of(&grads[0]).iter().all(|v| v.is_finite()),
-            "C={c}: VJP grad contained non-finite values"
+            diff.item_f32() < 1e-4,
+            "C={c}: VJP grad max abs diff {} exceeds 1e-4",
+            diff.item_f32()
         );
     }
 }

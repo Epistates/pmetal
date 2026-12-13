@@ -121,7 +121,21 @@ fn building_a_codebook_is_cheap() {
     // largest it uses, at model load.
     let start = std::time::Instant::now();
     for bits in 1..=8u8 {
-        let _ = super::math::build_beta_codebook(131, bits);
+        let cb = super::math::build_beta_codebook(131, bits);
+        assert_eq!(cb.len(), 1usize << bits, "bits={bits}");
+        assert!(cb.iter().all(|v| v.is_finite()), "bits={bits}");
+        assert!(
+            cb.windows(2).all(|w| w[0] < w[1]),
+            "bits={bits} not ascending"
+        );
+        for i in 0..cb.len() / 2 {
+            assert!(
+                (cb[i] + cb[cb.len() - 1 - i]).abs() < 1e-6,
+                "bits={bits} asymmetry at {i}: {} vs {}",
+                cb[i],
+                cb[cb.len() - 1 - i]
+            );
+        }
     }
     let elapsed = start.elapsed();
     assert!(

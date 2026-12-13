@@ -625,3 +625,160 @@ fn compiled_attention_block_is_unchanged_by_trace_eviction() {
     assert!(first.iter().all(|v| v.is_finite()));
     assert_eq!(first, again, "a re-traced block changed its answer");
 }
+
+#[test]
+fn ple_offload_and_donor_override_match_bf16_reference() {
+    use super::cache::build_cache;
+    use super::forward::forward_step;
+    use super::load::{Gemma4NativeLoadOptions, load_model_with_options};
+    use crate::disk_embedding::PleOffloadMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bf16_dir = dir.path().join("gemma4_bf16");
+    let quant_dir = dir.path().join("gemma4_q4");
+    std::fs::create_dir_all(&bf16_dir).unwrap();
+    std::fs::create_dir_all(&quant_dir).unwrap();
+
+    let cfg_json = serde_json::json!({
+        "model_type": "gemma4_text",
+        "vocab_size": 16,
+        "vocab_size_per_layer_input": 16,
+        "hidden_size": 64,
+        "hidden_size_per_layer_input": 32,
+        "num_hidden_layers": 2,
+        "intermediate_size": 128,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 32,
+        "rms_norm_eps": 1e-6,
+        "tie_word_embeddings": true,
+        "sliding_window": 4,
+        "layer_types": ["sliding_attention", "full_attention"]
+    });
+    std::fs::write(bf16_dir.join("config.json"), cfg_json.to_string()).unwrap();
+
+    let make = |rows: i32, cols: i32, seed: usize| -> InlineArray {
+        let vals: Vec<f32> = (0..(rows * cols) as usize)
+            .map(|i| (((i * 31 + seed * 17) % 103) as f32 - 51.0) / 128.0)
+            .collect();
+        InlineArray::from_f32_slice(&vals, &[rows, cols]).as_dtype(Dtype::Bfloat16.as_i32())
+    };
+    let ones = |n: i32| InlineArray::ones(&[n], Dtype::Bfloat16.as_i32());
+
+    let mut raw: Vec<(String, InlineArray)> = vec![
+        ("model.embed_tokens.weight".into(), make(16, 64, 1)),
+        (
+            "model.embed_tokens_per_layer.weight".into(),
+            make(16, 64, 2),
+        ),
+        (
+            "model.per_layer_model_projection.weight".into(),
+            make(64, 64, 3),
+        ),
+        ("model.per_layer_projection_norm.weight".into(), ones(32)),
+        ("model.norm.weight".into(), ones(64)),
+    ];
+    for l in 0..2 {
+        let p = format!("model.layers.{l}");
+        let s = l * 10 + 10;
+        raw.extend([
+            (format!("{p}.input_layernorm.weight"), ones(64)),
+            (format!("{p}.post_attention_layernorm.weight"), ones(64)),
+            (format!("{p}.pre_feedforward_layernorm.weight"), ones(64)),
+            (format!("{p}.post_feedforward_layernorm.weight"), ones(64)),
+            (format!("{p}.self_attn.q_norm.weight"), ones(32)),
+            (format!("{p}.self_attn.k_norm.weight"), ones(32)),
+            (format!("{p}.self_attn.q_proj.weight"), make(64, 64, s + 1)),
+            (format!("{p}.self_attn.k_proj.weight"), make(32, 64, s + 2)),
+            (format!("{p}.self_attn.v_proj.weight"), make(32, 64, s + 3)),
+            (format!("{p}.self_attn.o_proj.weight"), make(64, 64, s + 4)),
+            (format!("{p}.mlp.gate_proj.weight"), make(128, 64, s + 5)),
+            (format!("{p}.mlp.up_proj.weight"), make(128, 64, s + 6)),
+            (format!("{p}.mlp.down_proj.weight"), make(64, 128, s + 7)),
+            (
+                format!("{p}.per_layer_input_gate.weight"),
+                make(32, 64, s + 8),
+            ),
+            (
+                format!("{p}.per_layer_projection.weight"),
+                make(64, 32, s + 9),
+            ),
+            (format!("{p}.post_per_layer_input_norm.weight"), ones(64)),
+        ]);
+    }
+    let refs: Vec<(&str, &InlineArray)> = raw.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    InlineArray::save_safetensors(bf16_dir.join("model.safetensors").to_str().unwrap(), &refs)
+        .unwrap();
+
+    // Build a second checkpoint whose PLE table is corrupted to zeros + quantized 4-bit
+    let mut corrupt = Vec::new();
+    for (k, v) in &raw {
+        if k == "model.embed_tokens_per_layer.weight" {
+            let zeros = InlineArray::zeros(&[16, 64], Dtype::Bfloat16.as_i32());
+            let (w, s, b) = zeros.quantize_weights(64, 4);
+            corrupt.push((k.clone(), w));
+            corrupt.push(("model.embed_tokens_per_layer.scales".into(), s));
+            corrupt.push(("model.embed_tokens_per_layer.biases".into(), b));
+        } else if k == "model.per_layer_model_projection.weight" {
+            corrupt.push((
+                k.clone(),
+                InlineArray::zeros(&[64, 64], Dtype::Bfloat16.as_i32()),
+            ));
+        } else {
+            corrupt.push((k.clone(), v.clone()));
+        }
+    }
+    let q_refs: Vec<(&str, &InlineArray)> = corrupt.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    InlineArray::save_safetensors(
+        quant_dir.join("model.safetensors").to_str().unwrap(),
+        &q_refs,
+    )
+    .unwrap();
+    let mut q_cfg_json = cfg_json.clone();
+    q_cfg_json["quantization"] = serde_json::json!({ "group_size": 64, "bits": 4 });
+    std::fs::write(quant_dir.join("config.json"), q_cfg_json.to_string()).unwrap();
+
+    let cfg = super::config::load_config(&bf16_dir).unwrap();
+    let res_w = load_model_with_options(
+        &bf16_dir,
+        &cfg,
+        &Gemma4NativeLoadOptions::new().with_ple_offload(PleOffloadMode::Off),
+    )
+    .unwrap();
+    let disk_w = load_model_with_options(
+        &bf16_dir,
+        &cfg,
+        &Gemma4NativeLoadOptions::new().with_ple_offload(PleOffloadMode::On),
+    )
+    .unwrap();
+    assert!(matches!(
+        disk_w.per_layer_inputs.as_ref().unwrap().embed_w,
+        EmbeddingWeight::Disk(_)
+    ));
+
+    let donor_disk_w = load_model_with_options(
+        &quant_dir,
+        &cfg,
+        &Gemma4NativeLoadOptions::new()
+            .with_ple_model_dir(&bf16_dir)
+            .with_ple_offload(PleOffloadMode::On),
+    )
+    .unwrap();
+
+    let prompt = InlineArray::from_i32_slice_shaped(&[1, 3, 5, 7], &[1, 4]);
+    let run_logits = |w: &NativeWeights| -> Vec<f32> {
+        let mut cache = build_cache(w, &cfg);
+        let logits = forward_step(w, &prompt, &mut cache);
+        let f32_l = logits.as_dtype(Dtype::Float32.as_i32());
+        f32_l.eval();
+        f32_l.as_slice::<f32>().to_vec()
+    };
+
+    let want = run_logits(&res_w);
+    let got_disk = run_logits(&disk_w);
+    let got_donor = run_logits(&donor_disk_w);
+    for ((w, d), r) in want.iter().zip(&got_disk).zip(&got_donor) {
+        assert!((w - d).abs() < 1e-4, "disk PLE drift: {w} vs {d}");
+        assert!((w - r).abs() < 1e-4, "donor PLE drift: {w} vs {r}");
+    }
+}

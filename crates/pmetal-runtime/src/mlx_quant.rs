@@ -50,6 +50,25 @@ const SHARD_SIZE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 /// assignment and are saved verbatim.
 pub const BITS_PASSTHROUGH: i32 = 0;
 
+/// Precision policy override for Per-Layer Embedding (PLE) and n-gram tables
+/// during MLX-format quantization.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PleQuantMode {
+    /// Follow standard bit-width allocation (default).
+    #[default]
+    Auto,
+    /// Keep all PLE matrix tensors unquantized in BFloat16 (`"module": false`
+    /// in `config.json`).
+    Bf16,
+    /// Keep all PLE matrix tensors unquantized in Float16 (`"module": false`
+    /// in `config.json`).
+    F16,
+    /// Force all quantizable PLE matrix tensors to a specific bit-width
+    /// (`2`, `3`, `4`, `5`, `6`, or `8`).
+    Bits(i32),
+}
+
 // ── Public types ──────────────────────────────────────────────────────────────
 
 /// Per-tensor quantization assignment produced by [`allocate_bits_for_bpw`].
@@ -75,6 +94,27 @@ pub struct TensorQuant {
 }
 
 // ── Critical tensor classification ───────────────────────────────────────────
+
+/// Returns `true` if `name` is a Per-Layer Embedding (PLE) or n-gram table/projection
+/// tensor across supported architectures (Gemma 4 E2B/E4B, Qwen4-Exp / Qwen4-MoE).
+pub fn is_ple_tensor(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("embed_tokens_per_layer")
+        || lower.contains("per_layer_inputs.")
+        || lower.contains("per_layer_model_projection")
+        || lower.contains("per_layer_projection_norm")
+        || lower.contains("per_layer_input_gate")
+        || lower.contains("per_layer_input_block.")
+        || lower.contains("per_layer_projection.")
+        || lower.contains("post_per_layer_input_norm")
+        || lower.contains(".ple.ple_embedding.")
+        || lower.contains(".ple.key_proj")
+        || lower.contains(".ple.value_proj")
+        || lower.contains(".ple.conv1d")
+        || lower.contains(".ple.norm_key")
+        || lower.contains(".ple.norm_query")
+        || lower.contains(".ple.norm_conv")
+}
 
 /// Returns `true` if this tensor must be kept at high precision.
 ///
@@ -539,6 +579,22 @@ pub fn quantize_and_save_mlx(
     output_dir: &Path,
     group_size: i32,
 ) -> RuntimeResult<()> {
+    quantize_and_save_mlx_with_overrides(
+        weights,
+        &HashMap::new(),
+        assignments,
+        output_dir,
+        group_size,
+    )
+}
+
+fn quantize_and_save_mlx_with_overrides(
+    weights: &HashMap<String, InlineArray>,
+    passthrough_overrides: &HashMap<String, InlineArray>,
+    assignments: &[TensorQuant],
+    output_dir: &Path,
+    group_size: i32,
+) -> RuntimeResult<()> {
     std::fs::create_dir_all(output_dir).map_err(|e| {
         RuntimeError::Weights(format!(
             "failed to create output dir '{}: {e}",
@@ -550,7 +606,14 @@ pub fn quantize_and_save_mlx(
     let mut records: Vec<ShardRecord<'_>> = Vec::with_capacity(assignments.len());
 
     for (idx, assignment) in assignments.iter().enumerate() {
-        let array = weights.get(&assignment.name).ok_or_else(|| {
+        let array = if assignment.bits == BITS_PASSTHROUGH {
+            passthrough_overrides
+                .get(&assignment.name)
+                .or_else(|| weights.get(&assignment.name))
+        } else {
+            weights.get(&assignment.name)
+        }
+        .ok_or_else(|| {
             RuntimeError::Weights(format!(
                 "weight '{}' in assignment not found in weights map",
                 assignment.name
@@ -795,8 +858,12 @@ pub fn write_quantization_config(
     // Only modules that differ from the default get an entry. pmetal used to
     // write these as its own `per_tensor_overrides` map, which other MLX loaders ignore
     // (#30); its loaders still read that for older checkpoints.
+    // Passthrough overrides (`BITS_PASSTHROUGH`) write `false`, which both
+    // `mlx-lm` and `MlxQuantization` interpret as intentionally unquantized.
     for (tensor, bits) in per_tensor_overrides {
-        if *bits != default_bits {
+        if *bits == BITS_PASSTHROUGH {
+            quant[module_path(tensor)] = serde_json::Value::Bool(false);
+        } else if *bits != default_bits {
             quant[module_path(tensor)] = serde_json::json!({
                 "group_size": group_size,
                 "bits": bits,
@@ -875,9 +942,44 @@ pub fn quantize_model_calibrated(
     extra_critical: &[&str],
     importance_map: Option<&HashMap<String, Vec<f32>>>,
 ) -> RuntimeResult<Vec<TensorQuant>> {
+    quantize_model_with_ple(
+        weights,
+        source_config_path,
+        output_dir,
+        target_bpw,
+        group_size,
+        bits_candidates,
+        extra_critical,
+        importance_map,
+        PleQuantMode::Auto,
+    )
+}
+
+/// Run the end-to-end sensitivity-analysis quantization pipeline with an
+/// explicit [`PleQuantMode`] precision override for Per-Layer Embedding (PLE)
+/// and n-gram tensors.
+#[allow(clippy::too_many_arguments)]
+pub fn quantize_model_with_ple(
+    weights: &HashMap<String, InlineArray>,
+    source_config_path: &Path,
+    output_dir: &Path,
+    target_bpw: f32,
+    group_size: i32,
+    bits_candidates: &[i32],
+    extra_critical: &[&str],
+    importance_map: Option<&HashMap<String, Vec<f32>>>,
+    ple_mode: PleQuantMode,
+) -> RuntimeResult<Vec<TensorQuant>> {
     if group_size <= 0 {
         return Err(RuntimeError::Config(format!(
             "group_size must be positive, got {group_size}"
+        )));
+    }
+    if let PleQuantMode::Bits(b) = ple_mode
+        && !matches!(b, 2 | 3 | 4 | 5 | 6 | 8)
+    {
+        return Err(RuntimeError::Config(format!(
+            "unsupported PLE bit-width {b} (expected 2, 3, 4, 5, 6, or 8)"
         )));
     }
 
@@ -888,11 +990,15 @@ pub fn quantize_model_calibrated(
     // Phase 1: evaluate quality for each quantizable weight.
     let mut tensor_scores: TensorScores = Vec::with_capacity(weights.len());
     let mut raw_means: Vec<(String, f64)> = Vec::new();
+    let mut passthrough_overrides: HashMap<String, InlineArray> = HashMap::new();
+    let mut forced_passthrough_modules: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
 
     for name in &sorted_names {
         let weight = &weights[*name];
         let param_count = weight.size();
         let is_matrix = weight.ndim() >= 2;
+        let is_ple = is_ple_tensor(name);
 
         // MLX quantize requires last dim divisible by group_size and ndim >= 2.
         let last_dim = if is_matrix {
@@ -905,6 +1011,25 @@ pub fn quantize_model_calibrated(
         let scores: Vec<(i32, f64)> = if !quantizable {
             // Non-matrix or incompatible shape: passthrough.
             Vec::new()
+        } else if is_ple && matches!(ple_mode, PleQuantMode::Bf16 | PleQuantMode::F16) {
+            let target_dtype = match ple_mode {
+                PleQuantMode::Bf16 => crate::compat::Dtype::Bfloat16.as_i32(),
+                PleQuantMode::F16 => crate::compat::Dtype::Float16.as_i32(),
+                _ => unreachable!(),
+            };
+            let casted = if weight.dtype_raw() == target_dtype {
+                weight.clone()
+            } else {
+                weight.as_dtype(target_dtype)
+            };
+            passthrough_overrides.insert((*name).clone(), casted);
+            forced_passthrough_modules.insert((*name).clone());
+            Vec::new()
+        } else if is_ple && matches!(ple_mode, PleQuantMode::Bits(_)) {
+            let PleQuantMode::Bits(b) = ple_mode else {
+                unreachable!();
+            };
+            vec![(b, 0.0)]
         } else if is_critical_tensor(name) || extra_critical.iter().any(|p| name.contains(p)) {
             // Critical: fixed to highest candidate, skip slow evaluation.
             let high_bits = bits_candidates.iter().max().copied().unwrap_or(8);
@@ -951,7 +1076,13 @@ pub fn quantize_model_calibrated(
     }
 
     // Phase 3: quantize and save.
-    quantize_and_save_mlx(weights, &assignments, output_dir, group_size)?;
+    quantize_and_save_mlx_with_overrides(
+        weights,
+        &passthrough_overrides,
+        &assignments,
+        output_dir,
+        group_size,
+    )?;
 
     // Phase 4: write config.
     //
@@ -970,11 +1101,14 @@ pub fn quantize_model_calibrated(
             .unwrap_or(4)
     };
 
-    let per_tensor_overrides: HashMap<String, i32> = assignments
+    let mut per_tensor_overrides: HashMap<String, i32> = assignments
         .iter()
         .filter(|a| a.bits != BITS_PASSTHROUGH && a.bits != default_bits)
         .map(|a| (a.name.clone(), a.bits))
         .collect();
+    for passthrough_key in forced_passthrough_modules {
+        per_tensor_overrides.insert(passthrough_key, BITS_PASSTHROUGH);
+    }
 
     write_quantization_config(
         source_config_path,
@@ -1539,5 +1673,154 @@ mod tests {
                 .unwrap();
         assert_eq!(cfg["quantization"]["group_size"], 32);
         assert!(out_dir.join("model.safetensors.index.json").exists());
+    }
+
+    #[test]
+    fn is_ple_tensor_matches_gemma4_and_qwen4_exp_keys() {
+        assert!(is_ple_tensor("model.embed_tokens_per_layer.weight"));
+        assert!(is_ple_tensor(
+            "model.language_model.embed_tokens_per_layer.weight"
+        ));
+        assert!(is_ple_tensor("model.per_layer_model_projection.weight"));
+        assert!(is_ple_tensor("model.layers.0.per_layer_input_gate.weight"));
+        assert!(is_ple_tensor("model.layers.0.per_layer_projection.weight"));
+        assert!(is_ple_tensor(
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight"
+        ));
+        assert!(is_ple_tensor("model.layers.1.ple.key_proj.weight"));
+        assert!(is_ple_tensor("model.layers.1.ple.value_proj.weight"));
+        assert!(is_ple_tensor("model.layers.1.ple.conv1d.weight"));
+        assert!(!is_ple_tensor("model.embed_tokens.weight"));
+        assert!(!is_ple_tensor("model.layers.0.self_attn.q_proj.weight"));
+    }
+
+    #[test]
+    fn quantize_model_with_ple_switches_ple_to_bf16_or_8bit() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_cfg = dir.path().join("src_config.json");
+        std::fs::write(&src_cfg, r#"{"model_type":"gemma4_text"}"#).unwrap();
+
+        let w_data: Vec<f32> = (0..16 * 64)
+            .map(|i| ((i as f32) * 0.13).sin() * 0.5)
+            .collect();
+        let ple_data: Vec<f32> = (0..32 * 64)
+            .map(|i| ((i as f32) * 0.29).cos() * 0.4)
+            .collect();
+
+        let mut weights = HashMap::new();
+        weights.insert(
+            "model.layers.0.self_attn.q_proj.weight".to_string(),
+            InlineArray::from_slice(&w_data, &[16, 64]),
+        );
+        weights.insert(
+            "model.layers.0.mlp.gate_proj.weight".to_string(),
+            InlineArray::from_slice(&w_data, &[16, 64]),
+        );
+        weights.insert(
+            "model.layers.0.mlp.up_proj.weight".to_string(),
+            InlineArray::from_slice(&w_data, &[16, 64]),
+        );
+        weights.insert(
+            "model.embed_tokens_per_layer.weight".to_string(),
+            InlineArray::from_slice(&ple_data, &[32, 64]),
+        );
+        weights.insert(
+            "model.per_layer_model_projection.weight".to_string(),
+            InlineArray::from_slice(&w_data, &[16, 64]),
+        );
+
+        // 1. BF16 PLE override with 4-bit body
+        let bf16_dir = dir.path().join("out_bf16_ple");
+        let assignments = quantize_model_with_ple(
+            &weights,
+            &src_cfg,
+            &bf16_dir,
+            4.0,
+            64,
+            &[4, 8],
+            &[],
+            None,
+            PleQuantMode::Bf16,
+        )
+        .unwrap();
+        let ple = assignments
+            .iter()
+            .find(|a| a.name == "model.embed_tokens_per_layer.weight")
+            .unwrap();
+        assert_eq!(ple.bits, BITS_PASSTHROUGH);
+        let cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(bf16_dir.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            cfg["quantization"]["model.embed_tokens_per_layer"],
+            serde_json::Value::Bool(false)
+        );
+        assert_eq!(
+            cfg["quantization"]["model.per_layer_model_projection"],
+            serde_json::Value::Bool(false)
+        );
+        let idx: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(bf16_dir.join("model.safetensors.index.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            idx["weight_map"]
+                .get("model.embed_tokens_per_layer.scales")
+                .is_none()
+        );
+        let loaded = crate::inline_array::load_safetensors_shard(
+            bf16_dir
+                .join(
+                    idx["weight_map"]["model.embed_tokens_per_layer.weight"]
+                        .as_str()
+                        .unwrap(),
+                )
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let (_, ple_arr) = loaded
+            .into_iter()
+            .find(|(k, _)| k == "model.embed_tokens_per_layer.weight")
+            .unwrap();
+        assert_eq!(ple_arr.dtype_raw(), crate::compat::Dtype::Bfloat16.as_i32());
+
+        // 2. 8-bit PLE override with 4-bit body
+        let q8_dir = dir.path().join("out_q8_ple");
+        let assignments = quantize_model_with_ple(
+            &weights,
+            &src_cfg,
+            &q8_dir,
+            4.0,
+            64,
+            &[4, 8],
+            &[],
+            None,
+            PleQuantMode::Bits(8),
+        )
+        .unwrap();
+        let ple = assignments
+            .iter()
+            .find(|a| a.name == "model.embed_tokens_per_layer.weight")
+            .unwrap();
+        assert_eq!(ple.bits, 8);
+        let cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(q8_dir.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(cfg["quantization"]["bits"], 4);
+        assert_eq!(
+            cfg["quantization"]["model.embed_tokens_per_layer"]["bits"],
+            8
+        );
+        let qcfg = crate::native_weight::MlxQuantization::from_json(&cfg["quantization"], |p| {
+            Some(p.to_string())
+        })
+        .unwrap();
+        assert_eq!(
+            qcfg.params_for("model.embed_tokens_per_layer")
+                .unwrap()
+                .bits,
+            8
+        );
     }
 }

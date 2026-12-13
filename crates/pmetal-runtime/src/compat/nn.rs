@@ -96,9 +96,28 @@ where
 
 /// Closure-returning form of `value_and_grad` over a module's parameters.
 ///
-/// ```ignore
+/// ```
+/// use pmetal_runtime::compat::{Array, Exception, ModuleParameters, Param, nn};
+/// use pmetal_runtime::impl_module_params;
+///
+/// struct Linear {
+///     w: Param<Array>,
+/// }
+/// impl_module_params!(Linear; w);
+///
+/// fn loss_fn(m: &mut Linear, x: &Array) -> Result<Array, Exception> {
+///     Ok(m.w.multiply(x).sum(None))
+/// }
+///
+/// let mut model = Linear {
+///     w: Param::new(Array::from_slice(&[3.0f32], &[1])),
+/// };
+/// let inputs = Array::from_slice(&[2.0f32], &[1]);
 /// let mut vag = nn::value_and_grad(loss_fn);
-/// let (loss, grads) = vag(model, inputs)?;
+/// let (loss, grads) = vag(&mut model, &inputs)?;
+/// assert!((loss.item::<f32>() - 6.0).abs() < 1e-5);
+/// assert!((grads["w"].item::<f32>() - 2.0).abs() < 1e-5);
+/// # Ok::<(), Exception>(())
 /// ```
 ///
 /// - `loss_fn` takes `(&mut M, T)` and returns `Result<Array, Exception>`.
@@ -192,9 +211,22 @@ where
 /// the flattened param map.
 ///
 /// The returned closure signature:
-/// ```ignore
+/// ```
+/// use pmetal_runtime::compat::{Array, Exception, FlattenedModuleParam, nn::keyed_value_and_grad};
+/// use std::rc::Rc;
+///
+/// fn loss_fn(params: FlattenedModuleParam, x: Array) -> Result<Vec<Array>, Exception> {
+///     Ok(vec![params["w"].multiply(&x).sum(None)])
+/// }
+///
+/// let mut params = FlattenedModuleParam::new();
+/// params.insert(Rc::from("w"), Array::from_slice(&[3.0f32], &[1]));
+/// let inputs = Array::from_slice(&[2.0f32], &[1]);
 /// let mut vg = keyed_value_and_grad(loss_fn);
 /// let (values, grads_map) = vg(params, inputs)?;
+/// assert!((values[0].item::<f32>() - 6.0).abs() < 1e-5);
+/// assert!((grads_map["w"].item::<f32>() - 2.0).abs() < 1e-5);
+/// # Ok::<(), Exception>(())
 /// ```
 pub fn keyed_value_and_grad<T, F>(
     mut loss_fn: F,

@@ -111,11 +111,24 @@ mod tests {
         let mut dlogits = vec![0.0f32; vocab * seq];
 
         let out = loss_fn.compute(&logits, &targets, vocab, seq, 1.0, &mut dlogits);
+        let expected_loss = (vocab as f32).ln();
+        assert_eq!(out.tokens, 2);
         assert!(
-            out.loss > 0.0,
-            "CE loss should be positive, got {}",
+            (out.loss - expected_loss).abs() < 1e-5,
+            "loss={} expected={expected_loss}",
             out.loss
         );
+        for s in 0..seq {
+            for v in 0..vocab {
+                let one_hot = if targets[s] as usize == v { 1.0 } else { 0.0 };
+                let expected_grad = (1.0 / vocab as f32 - one_hot) / seq as f32;
+                let got = dlogits[v * seq + s];
+                assert!(
+                    (got - expected_grad).abs() < 1e-5,
+                    "dlogits[{v},{s}]={got} expected={expected_grad}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -129,13 +142,19 @@ mod tests {
         let logits_uniform = vec![0.0f32; vocab];
         let mut d1 = vec![0.0f32; vocab];
         let l1 = loss_fn.compute(&logits_uniform, &targets, vocab, seq, 1.0, &mut d1);
+        assert!((l1.loss - (vocab as f32).ln()).abs() < 1e-5);
 
         // Confident: target=1, so logits[1*1 + 0] = 5.0
         let logits_confident = vec![0.0, 5.0, 0.0, 0.0]; // [V=4, S=1]
         let mut d2 = vec![0.0f32; vocab];
         let l2 = loss_fn.compute(&logits_confident, &targets, vocab, seq, 1.0, &mut d2);
-
+        let exp5 = 5.0_f32.exp();
+        let denom = 3.0 + exp5;
+        let expected_l2 = (denom / exp5).ln();
+        assert!((l2.loss - expected_l2).abs() < 1e-5);
         assert!(l2.loss < l1.loss, "confident should have lower loss");
+        // Target gradient shrinks toward 0 as confidence rises.
+        assert!(d2[1].abs() < d1[1].abs());
     }
 
     #[test]
@@ -148,16 +167,17 @@ mod tests {
 
         let mut d1 = vec![0.0f32; vocab];
         let mut d2 = vec![0.0f32; vocab];
-        loss_fn.compute(&logits, &targets, vocab, seq, 1.0, &mut d1);
-        loss_fn.compute(&logits, &targets, vocab, seq, 2.0, &mut d2);
+        let out1 = loss_fn.compute(&logits, &targets, vocab, seq, 1.0, &mut d1);
+        let out2 = loss_fn.compute(&logits, &targets, vocab, seq, 2.0, &mut d2);
+        assert!((out1.loss - (vocab as f32).ln()).abs() < 1e-5);
+        assert!((out2.loss - out1.loss).abs() < 1e-6);
 
-        // Gradient with loss_scale=2 should be ~2x gradient with loss_scale=1
+        // Gradient must equal loss_scale * (softmax - one_hot) / N.
         for i in 0..vocab {
-            let ratio = d2[i] / d1[i];
-            assert!(
-                (ratio - 2.0).abs() < 0.01,
-                "element {i}: ratio {ratio}, expected ~2.0"
-            );
+            let one_hot = if i == 0 { 1.0 } else { 0.0 };
+            let expected1 = 1.0 / vocab as f32 - one_hot;
+            assert!((d1[i] - expected1).abs() < 1e-5, "d1[{i}]={}", d1[i]);
+            assert!((d2[i] - 2.0 * expected1).abs() < 1e-5, "d2[{i}]={}", d2[i]);
         }
     }
 }
