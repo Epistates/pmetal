@@ -12,9 +12,13 @@ readme = "README.md"
 keywords = ["dataset", "tokenizer", "chat-template", "llm", "fine-tuning"]
 categories = ["science", "text-processing"]
 
+[features]
+default = ["runtime"]
+runtime = ["dep:pmetal-runtime"]
+
 [dependencies]
 pmetal-core = { workspace = true }
-pmetal-runtime = { workspace = true }
+pmetal-runtime = { workspace = true, optional = true }
 pmetal-gguf = { workspace = true }
 serde = { workspace = true }
 # `preserve_order`: chat-template inputs (tool schemas, template kwargs) render

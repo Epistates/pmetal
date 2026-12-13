@@ -13,7 +13,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-pmetal-data = { path = "../crates/pmetal-data" }
+pmetal-data = { path = "../crates/pmetal-data", default-features = false }
 pmetal-gguf = { path = "../crates/pmetal-gguf" }
 pmetal-hub = { path = "../crates/pmetal-hub" }
 safetensors = "0.8"

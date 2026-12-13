@@ -6,7 +6,7 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use pmetal_core::{PMetalError, Result};
 
 use super::{Sample, TrainingDataset};
-use crate::dataloader::shuffled_indices;
+use crate::shuffle::shuffled_indices;
 
 /// One dataset of a mixture, and its share.
 #[derive(Clone)]

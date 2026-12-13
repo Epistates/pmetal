@@ -24,8 +24,8 @@ pub use mix::MixSource;
 pub use render::{AssistantLoss, TextSample};
 
 use super::chat_templates::ChatTemplate;
-use crate::dataloader::shuffled_indices;
 use crate::rows::{Row, RowReader};
+use crate::shuffle::shuffled_indices;
 use pmetal_core::{PMetalError, Result};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};

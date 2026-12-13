@@ -21,26 +21,36 @@
 mod bpe_files;
 pub mod calibration;
 pub mod chat_templates;
+#[cfg(feature = "runtime")]
 pub mod dataloader;
 pub mod dataset;
 pub mod doc_ingest;
 pub mod gguf_tokenizer;
+#[cfg(feature = "runtime")]
 pub mod image_processing;
 pub mod infer_stream;
 pub mod inference_config;
 pub mod jinja_chat;
+#[cfg(feature = "runtime")]
 pub mod packing;
 pub mod pillow_resample;
+#[cfg(feature = "runtime")]
 pub mod qwen_vl_processing;
 pub mod rows;
+mod shuffle;
 pub mod stream_format;
 pub mod streaming;
 pub mod tokenizer;
 
+#[cfg(feature = "runtime")]
 pub use dataloader::*;
 pub use dataset::*;
+#[cfg(feature = "runtime")]
 pub use image_processing::*;
+#[cfg(feature = "runtime")]
 pub use packing::*;
+#[cfg(not(feature = "runtime"))]
+pub use shuffle::shuffled_indices;
 pub use tokenizer::*;
 
 /// Compiles the code blocks in `README.md` as doctests, so the crate's front

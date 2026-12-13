@@ -165,7 +165,7 @@ impl EmbeddingDataset {
 
     /// Shuffle in-place using a deterministic seed.
     pub fn shuffle(&mut self, seed: u64) {
-        let order = crate::dataloader::shuffled_indices(self.len(), seed);
+        let order = crate::shuffle::shuffled_indices(self.len(), seed);
         match self {
             Self::Pairs(p) => {
                 let orig = std::mem::take(p);
