@@ -122,6 +122,14 @@ pub struct EngineRequest {
     pub ple_model: bool,
     /// SSD/NVMe PLE / n-gram offload mode (`--ple-offload`).
     pub ple_offload: pmetal_runtime::disk_embedding::PleOffloadMode,
+    /// Custom MoE router override (`--moe-top-k` / `--moe-norm-rescale`).
+    pub moe_routing_override: bool,
+    /// Recurrent looped depth execution (`--loop-layers`).
+    pub loop_layers: bool,
+    /// Prompt Lookup Decoding (`--pld`).
+    pub pld: bool,
+    /// Thinking token budget processor (`--thinking-budget`).
+    pub thinking_budget: bool,
 }
 
 /// Choose the engine for the checkpoint in `model_path`: the architecture's
@@ -152,6 +160,18 @@ pub fn select_engine(model_path: &Path, request: &EngineRequest) -> EngineChoice
     }
     if request.gemma_draft_model {
         return shared("Gemma 4 draft-model decoding verifies on the shared model");
+    }
+    if request.moe_routing_override {
+        return shared("MoE router override runs on the shared model");
+    }
+    if request.loop_layers {
+        return shared("recurrent looped-depth execution runs on the shared model");
+    }
+    if request.pld {
+        return shared("Prompt Lookup Decoding runs on the shared model");
+    }
+    if request.thinking_budget {
+        return shared("thinking budget processor runs on the shared model");
     }
     let arch = detect_arch(model_path);
     if (request.ple_model

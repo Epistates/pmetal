@@ -272,17 +272,26 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         cb_block_size,
         cb_max_blocks,
         cb_exact,
+        moe_top_k,
+        moe_norm_rescale,
+        ref loop_layers,
+        expert_cache_mb,
+        adaptive_verify,
         ..
     } = spec;
     let model_id = model_id.clone();
     let experts_dir = experts_dir.clone();
     let ple_model = ple_model.clone();
+    let loop_layers = loop_layers.clone();
     let ple_offload_mode: pmetal_runtime::disk_embedding::PleOffloadMode =
         match ple_offload.as_str() {
             "auto" => pmetal_runtime::disk_embedding::PleOffloadMode::Auto,
             "on" => pmetal_runtime::disk_embedding::PleOffloadMode::On,
             "off" => pmetal_runtime::disk_embedding::PleOffloadMode::Off,
-            other => anyhow::bail!("invalid --ple-offload `{other}`: expected auto, on, or off"),
+            "disable" => pmetal_runtime::disk_embedding::PleOffloadMode::Disable,
+            other => {
+                anyhow::bail!("invalid --ple-offload `{other}`: expected auto, on, off, or disable")
+            }
         };
     let lora = lora.clone();
     let kv_turboquant_preset = kv_turboquant_preset.clone();
@@ -369,6 +378,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
                 path,
                 tokens: draft_tokens,
                 tree_budget: draft_tree_budget,
+                adaptive_draft_width: adaptive_verify,
             })
     };
     if ane_enabled && draft_tree_budget.is_some() {
@@ -410,6 +420,15 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         anyhow::bail!("--lora needs the 'lora' feature: cargo build --features serve,lora");
     }
 
+    let moe_routing = pmetal_models::moe_routing::MoeRoutingOverride {
+        top_k: moe_top_k.map(|k| k as i32),
+        norm_rescale: moe_norm_rescale,
+    };
+    let looped_depth = loop_layers
+        .as_deref()
+        .map(pmetal_models::looped_depth::LoopedDepthConfig::parse_cli_spec)
+        .transpose()?;
+
     // The model loads on the engine's own thread, where every request will
     // run: arrays it leaves unevaluated can't be evaluated anywhere else.
     tracing::info!("Loading model from {:?}...", model_path);
@@ -426,6 +445,8 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
                 keep_quantized: !fp8,
                 ple_model_dir: ple_model_path.clone(),
                 ple_offload: ple_offload_mode,
+                moe_routing,
+                looped_depth: looped_depth.clone(),
             },
         )?;
 
@@ -437,7 +458,28 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
 
         // Enable expert offloading if a packed experts directory is provided
         if let Some(ref experts_dir) = experts_dir {
-            model.enable_expert_offloading(std::path::Path::new(experts_dir))?;
+            let experts_path = std::path::Path::new(experts_dir);
+            let offload_opts = if let Some(mb) = expert_cache_mb {
+                pmetal_models::expert_offload::ExpertOffloadOptions {
+                    cache_bytes: mb.saturating_mul(1024 * 1024),
+                    ..pmetal_models::expert_offload::ExpertOffloadOptions::default()
+                }
+            } else {
+                let hw = pmetal_models::offload_plan::HardwareProfile::detect(Some(experts_path));
+                let plan = pmetal_models::offload_plan::plan_moe_offload(
+                    &load_path,
+                    Some(experts_path),
+                    max_seq_len,
+                    moe_top_k.unwrap_or(8),
+                    &hw,
+                );
+                tracing::info!(plan = %plan.summary(), "Adaptive MoE offload plan");
+                pmetal_models::expert_offload::ExpertOffloadOptions {
+                    slab_bytes: plan.slab_bytes,
+                    cache_bytes: plan.expert_cache_bytes,
+                }
+            };
+            model.enable_expert_offloading_with_options(experts_path, offload_opts)?;
         } else if model.requires_expert_offloading() {
             anyhow::bail!(
                 "this model requires expert offloading; repack routed experts with `pmetal pack-experts` and pass --experts-dir <packed_dir>"

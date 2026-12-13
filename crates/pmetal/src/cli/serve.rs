@@ -89,8 +89,8 @@ pub struct ServeArgs {
     #[arg(long = "ple-model")]
     pub ple_model: Option<String>,
 
-    /// Stream PLE / n-gram tables from NVMe/SSD (auto = offload when > 2 GiB).
-    #[arg(long = "ple-offload", default_value = "auto", value_parser = ["auto", "off", "on"])]
+    /// Stream or drop PLE / n-gram tables (auto = offload when > 2 GiB, disable = drop).
+    #[arg(long = "ple-offload", default_value = "auto", value_parser = ["auto", "off", "on", "disable"])]
     pub ple_offload: String,
 
     /// Path to a LoRA adapter directory or safetensors file to serve on top of the base model.
@@ -254,6 +254,26 @@ pub struct ServeArgs {
     /// Wire codec for disaggregated KV transfer (raw, symmetric_int8).
     #[arg(long = "kv-codec", default_value = "raw", value_parser = ["raw", "symmetric_int8"])]
     pub kv_codec: String,
+
+    /// Override active MoE experts per token (e.g. 16 to expand Qwen4-35B-A3B from k=8).
+    #[arg(long = "moe-top-k")]
+    pub moe_top_k: Option<usize>,
+
+    /// Scale MoE routing weights by sum(top-r)/sum(top-k_train) (Watch Your Norms Eq. 4).
+    #[arg(long = "moe-norm-rescale")]
+    pub moe_norm_rescale: bool,
+
+    /// Loop middle decoder layers START-END:PASSES[@THRESHOLD] (e.g. 12-27:2 or 12-27:3@0.15) or path to a loop adapter.
+    #[arg(long = "loop-layers")]
+    pub loop_layers: Option<String>,
+
+    /// Host RAM LRU cache budget in MiB for offloaded MoE experts (auto-planned if unset).
+    #[arg(long = "expert-cache-mb")]
+    pub expert_cache_mb: Option<usize>,
+
+    /// Dynamically adjust DFlash speculative draft width from acceptance rate.
+    #[arg(long = "adaptive-verify")]
+    pub adaptive_verify: bool,
 }
 
 impl ServeArgs {
@@ -314,6 +334,11 @@ impl ServeArgs {
             prefill_bind: self.prefill_bind,
             prefill_peer: self.prefill_peer,
             kv_codec: self.kv_codec,
+            moe_top_k: self.moe_top_k,
+            moe_norm_rescale: self.moe_norm_rescale,
+            loop_layers: self.loop_layers,
+            expert_cache_mb: self.expert_cache_mb,
+            adaptive_verify: self.adaptive_verify,
         };
         (spec, self.api_key)
     }

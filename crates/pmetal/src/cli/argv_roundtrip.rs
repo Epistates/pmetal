@@ -794,6 +794,14 @@ fn infer_spec_round_trips_every_field() {
         ane_weights: "lut6".into(),
         prefill_step_size: 1024,
         stop_token: vec!["2".into(), "128009".into()],
+        moe_top_k: Some(16),
+        moe_norm_rescale: true,
+        loop_layers: Some("12-27:2".into()),
+        expert_cache_mb: Some(4096),
+        pld: true,
+        pld_draft_tokens: 8,
+        adaptive_verify: true,
+        thinking_budget: Some(1024),
     };
     let plain = InferSpec {
         model: "m".into(),
@@ -1389,6 +1397,11 @@ fn serve_spec_round_trips_every_field_but_the_keys() {
         prefill_bind: Some("127.0.0.1:9100".into()),
         prefill_peer: None,
         kv_codec: "symmetric_int8".into(),
+        moe_top_k: Some(16),
+        moe_norm_rescale: true,
+        loop_layers: Some("12-27:2".into()),
+        expert_cache_mb: Some(4096),
+        adaptive_verify: true,
     };
     let plain = ServeSpec {
         model: "m".into(),

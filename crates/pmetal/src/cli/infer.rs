@@ -182,8 +182,8 @@ pub struct InferArgs {
     #[arg(long = "ple-model")]
     pub ple_model: Option<String>,
 
-    /// Stream PLE / n-gram tables from NVMe/SSD (auto = offload when > 2 GiB).
-    #[arg(long = "ple-offload", default_value = "auto", value_parser = ["auto", "off", "on"])]
+    /// Stream or drop PLE / n-gram tables (auto = offload when > 2 GiB, disable = drop).
+    #[arg(long = "ple-offload", default_value = "auto", value_parser = ["auto", "off", "on", "disable"])]
     pub ple_offload: String,
 
     /// Enable ANE (Apple Neural Engine) for inference (experimental).
@@ -272,6 +272,38 @@ pub struct InferArgs {
     /// Additional stop token IDs to halt generation on (repeatable).
     #[arg(long = "stop-token")]
     pub stop_token: Vec<String>,
+
+    /// Override active MoE experts per token (e.g. 16 to expand Qwen4-35B-A3B from k=8).
+    #[arg(long = "moe-top-k")]
+    pub moe_top_k: Option<usize>,
+
+    /// Scale MoE routing weights by sum(top-r)/sum(top-k_train) (Watch Your Norms Eq. 4).
+    #[arg(long = "moe-norm-rescale")]
+    pub moe_norm_rescale: bool,
+
+    /// Loop middle decoder layers START-END:PASSES[@THRESHOLD] (e.g. 12-27:2 or 12-27:3@0.15) or path to a loop adapter.
+    #[arg(long = "loop-layers")]
+    pub loop_layers: Option<String>,
+
+    /// Host RAM LRU cache budget in MiB for offloaded MoE experts (auto-planned if unset).
+    #[arg(long = "expert-cache-mb")]
+    pub expert_cache_mb: Option<usize>,
+
+    /// Use n-gram Prompt Lookup Decoding speculative drafting.
+    #[arg(long = "pld")]
+    pub pld: bool,
+
+    /// Maximum speculative tokens per step for --pld.
+    #[arg(long = "pld-draft-tokens", default_value_t = 6)]
+    pub pld_draft_tokens: usize,
+
+    /// Dynamically adjust DFlash speculative draft width from acceptance rate.
+    #[arg(long = "adaptive-verify")]
+    pub adaptive_verify: bool,
+
+    /// Cap tokens spent inside <think>...</think> before steering toward </think>.
+    #[arg(long = "thinking-budget")]
+    pub thinking_budget: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -350,6 +382,14 @@ impl From<InferArgs> for InferSpec {
             ane_weights: a.ane_weights,
             prefill_step_size: a.prefill_step_size,
             stop_token: a.stop_token,
+            moe_top_k: a.moe_top_k,
+            moe_norm_rescale: a.moe_norm_rescale,
+            loop_layers: a.loop_layers,
+            expert_cache_mb: a.expert_cache_mb,
+            pld: a.pld,
+            pld_draft_tokens: a.pld_draft_tokens,
+            adaptive_verify: a.adaptive_verify,
+            thinking_budget: a.thinking_budget,
         }
     }
 }

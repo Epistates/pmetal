@@ -384,6 +384,14 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
         benchmark_iters,
         benchmark_prompt_tokens,
         profile_layers,
+        moe_top_k,
+        moe_norm_rescale,
+        ref loop_layers,
+        expert_cache_mb,
+        pld,
+        pld_draft_tokens,
+        adaptive_verify,
+        thinking_budget,
         ..
     } = spec;
     let model_id = model_id.as_str();
@@ -392,7 +400,8 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     let mtp_model = mtp_model.as_deref();
     let experts_dir = experts_dir.as_deref();
     let ple_model = ple_model.as_deref();
-    let _ = ple_offload;
+    let loop_layers = loop_layers.as_deref();
+    let _ = (ple_offload, expert_cache_mb, adaptive_verify);
     let profile_output = validated_profile_output.as_deref();
     // With --json, stdout is the one JSON object; everything a person reads
     // (the banner, the statistics) goes to stderr.
@@ -452,6 +461,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             (benchmark, "--benchmark"),
             (profile_layers, "--profile-layers"),
             (mtp, "--mtp"),
+            (pld, "--pld"),
             (draft_model.is_some(), "--draft-model"),
             (lora_path.is_some(), "--lora"),
             (fp8, "--fp8"),
@@ -469,6 +479,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
         let other = [
             (ane, "--ane / --backend ane"),
             (mtp, "--mtp"),
+            (pld, "--pld"),
             (draft_model.is_some(), "--draft-model"),
             (profile_layers, "--profile-layers"),
         ];
@@ -489,6 +500,9 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             "Use either --mtp for bundled Qwen MTP or --draft-model for Gemma 4 MTP, not both"
         );
     }
+    if pld && (mtp || draft_model.is_some()) {
+        anyhow::bail!("Use one drafter at a time: --pld, --mtp, or --draft-model");
+    }
     if mtp_model.is_some() && !mtp {
         anyhow::bail!("--mtp-model requires --mtp");
     }
@@ -508,13 +522,13 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             draft_model.unwrap_or_default()
         );
     }
-    let mtp_owns_generation = mtp || (draft_model.is_some() && !dflash_draft);
+    let mtp_owns_generation = mtp || pld || (draft_model.is_some() && !dflash_draft);
     // Only the ANE path reads `ane` from here on.
     #[cfg_attr(not(feature = "ane"), allow(unused_variables))]
     let ane = if mtp_owns_generation {
         if ane {
             tracing::info!(
-                "MTP uses its own verifier/drafter generation backend; ignoring the requested non-MTP backend selector"
+                "Speculative/MTP decoding uses its own GPU verifier/drafter backend; ignoring the requested non-MTP backend selector"
             );
         }
         false
@@ -628,6 +642,22 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
         } else {
             say!("MTP:         bundled Qwen ({})", mtp_draft_tokens.max(1));
         }
+    }
+    if pld {
+        say!("PLD:         enabled (draft={})", pld_draft_tokens.max(1));
+    }
+    if let Some(k) = moe_top_k {
+        say!(
+            "MoE router:  top_k={}{}",
+            k,
+            if moe_norm_rescale { " + WYN norm rescale" } else { "" }
+        );
+    }
+    if let Some(spec) = loop_layers {
+        say!("Looped:      {}", spec);
+    }
+    if let Some(budget) = thinking_budget {
+        say!("Think cap:   {} tokens", budget);
     }
     say!("Temperature: {}", gen_config.temperature);
     say!("Top-k:       {}", gen_config.top_k);
@@ -898,14 +928,26 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     // Print what the expert files were asked for if offloading was active
     if let Some(model) = runner.state.dynamic_model() {
         if let Some(stats) = model.expert_read_stats() {
+            let total_lookups = stats.cache_hits + stats.cache_misses;
+            let cache_info = if total_lookups > 0 {
+                format!(
+                    ", cache {:.1}% ({}/{} hits)",
+                    stats.cache_hit_rate() * 100.0,
+                    stats.cache_hits,
+                    total_lookups
+                )
+            } else {
+                String::new()
+            };
             eprintln!(
-                "Expert reads: {} experts, {:.1} MB in {:.1} ms{}",
+                "Expert reads: {} experts, {:.1} MB in {:.1} ms{}{}",
                 stats.experts,
                 stats.bytes as f64 / 1e6,
                 stats.read_us as f64 / 1000.0,
                 stats
                     .bytes_per_second()
                     .map_or(String::new(), |rate| format!(" ({:.2} GB/s)", rate / 1e9)),
+                cache_info,
             );
         }
     }

@@ -38,10 +38,11 @@ pub use pmetal_models::cache_policy::{
 use pmetal_models::dispatcher::{DynamicModel, ModelArchitecture};
 use pmetal_models::generation::GenerationConfig;
 use pmetal_models::{
-    Gemma4MtpConfig, GenerationOutput, Qwen3NextMtpConfig, StopReason,
-    generate_cached_async_streaming, generate_gemma4_mtp_streaming,
+    Gemma4MtpConfig, GenerationOutput, PldConfig, Qwen3NextMtpConfig, StopReason,
+    generate_cached_async_streaming, generate_cached_async_streaming_with,
+    generate_gemma4_mtp_streaming, generate_pld_streaming_with,
     generate_qwen3_native_mtp_streaming, generate_qwen3_next_mtp_streaming,
-    validate_gemma4_mtp_pair, validate_qwen3_next_mtp_pair,
+    generate_qwen4_exp_mtp_streaming, validate_gemma4_mtp_pair, validate_qwen3_next_mtp_pair,
 };
 use pmetal_runtime::compat::{Array, Dtype, Exception, ModuleParameters as _};
 
@@ -174,6 +175,20 @@ pub struct InferenceRunnerConfig {
     pub prefill_step_size: usize,
     /// Additional stop token IDs beyond those discovered from the model/template.
     pub extra_stop_tokens: Vec<u32>,
+    /// Optional training-free MoE router override (`--moe-top-k` / `--moe-norm-rescale`).
+    pub moe_routing: pmetal_models::moe_routing::MoeRoutingOverride,
+    /// Optional recurrent looped-depth spec (`--loop-layers`).
+    pub loop_layers: Option<String>,
+    /// Optional host RAM LRU cache budget in MiB for offloaded MoE experts.
+    pub expert_cache_mb: Option<usize>,
+    /// Enable n-gram Prompt Lookup Decoding speculative drafting (`--pld`).
+    pub pld: bool,
+    /// Maximum speculative tokens per step for `--pld`.
+    pub pld_draft_tokens: usize,
+    /// Dynamically adjust DFlash speculative draft width from acceptance rate.
+    pub adaptive_verify: bool,
+    /// Optional cap on thinking tokens before steering toward `</think>`.
+    pub thinking_budget: Option<usize>,
 }
 
 impl Default for InferenceRunnerConfig {
@@ -220,6 +235,13 @@ impl Default for InferenceRunnerConfig {
             detect_repetition: false,
             prefill_step_size: 2048,
             extra_stop_tokens: Vec::new(),
+            moe_routing: pmetal_models::moe_routing::MoeRoutingOverride::default(),
+            loop_layers: None,
+            expert_cache_mb: None,
+            pld: false,
+            pld_draft_tokens: 6,
+            adaptive_verify: false,
+            thinking_budget: None,
         }
     }
 }
@@ -314,6 +336,16 @@ impl InferenceRunnerConfig {
                         .map_err(|_| format!("stop_token: `{s}` is not a valid token ID"))
                 })
                 .collect::<Result<Vec<_>, _>>()?,
+            moe_routing: pmetal_models::moe_routing::MoeRoutingOverride {
+                top_k: spec.moe_top_k.map(|k| k as i32),
+                norm_rescale: spec.moe_norm_rescale,
+            },
+            loop_layers: spec.loop_layers.clone(),
+            expert_cache_mb: spec.expert_cache_mb,
+            pld: spec.pld,
+            pld_draft_tokens: spec.pld_draft_tokens.max(1),
+            adaptive_verify: spec.adaptive_verify,
+            thinking_budget: spec.thinking_budget,
         })
     }
 }
@@ -325,8 +357,9 @@ fn parse_ple_offload(
         "auto" => Ok(pmetal_runtime::disk_embedding::PleOffloadMode::Auto),
         "on" => Ok(pmetal_runtime::disk_embedding::PleOffloadMode::On),
         "off" => Ok(pmetal_runtime::disk_embedding::PleOffloadMode::Off),
+        "disable" => Ok(pmetal_runtime::disk_embedding::PleOffloadMode::Disable),
         other => Err(format!(
-            "ple_offload: unsupported mode `{other}` (expected auto, on, or off)"
+            "ple_offload: unsupported mode `{other}` (expected auto, on, off, or disable)"
         )),
     }
 }
@@ -403,6 +436,10 @@ pub struct InferenceGenState {
     inkling_image_token_id: u32,
     /// Preprocessed Gemma 4 images and the prompt's `image_token_id`.
     gemma4_batch: Option<(Gemma4ImageBatch, u32)>,
+    /// Optional Prompt Lookup Decoding configuration (`--pld`).
+    pld_config: Option<PldConfig>,
+    /// Optional reasoning token budget enforcer (`--thinking-budget`).
+    thinking_budget: Option<pmetal_models::thinking_budget::ThinkingBudget>,
 }
 
 enum RunnerMedia {
@@ -448,10 +485,13 @@ impl InferenceGenState {
         let mut mamba_cache = self.model.create_mamba_cache();
         let started = Instant::now();
         let mut first_token_at = None;
+        let bench_cfg = GenerationConfig::greedy(generation_tokens);
+        let bench_sampler = bench_cfg.sampler(prompt_ids);
         generate_on_shared_model(
             &mut self.model,
             prompt_ids,
-            GenerationConfig::greedy(generation_tokens),
+            bench_cfg,
+            bench_sampler,
             &mut cache,
             mamba_cache.as_mut(),
             |_| {
@@ -505,6 +545,16 @@ impl InferenceRunner {
             return Err(Exception::custom("--mtp-model requires Qwen --mtp"));
         }
         let mtp_requested = config.mtp_assistant_path.is_some() || config.qwen_mtp;
+        if config.pld && mtp_requested {
+            return Err(Exception::custom(
+                "Use one drafter at a time: --pld, --mtp, or --draft-model",
+            ));
+        }
+        if config.pld && config.lora_path.is_some() {
+            return Err(Exception::custom(
+                "Prompt Lookup Decoding (--pld) is not supported with LoRA-merged inference",
+            ));
+        }
         if config.mtp_assistant_path.is_some() && config.lora_path.is_some() {
             return Err(Exception::custom(
                 "Gemma 4 MTP is only supported for standard target-model inference, not LoRA-merged inference",
@@ -543,6 +593,10 @@ impl InferenceRunner {
             gemma_draft_model: config.mtp_assistant_path.is_some(),
             ple_model: config.ple_model_path.is_some(),
             ple_offload: config.ple_offload,
+            moe_routing_override: config.moe_routing.is_active(),
+            loop_layers: config.loop_layers.is_some(),
+            pld: config.pld,
+            thinking_budget: config.thinking_budget.is_some(),
         };
         let native_bridge_info = if has_media
             && matches!(
@@ -1073,9 +1127,29 @@ impl InferenceRunner {
                     );
                     (Some(mtp), Some(mtp_cache), Some(mtp_config))
                 }
+                LoadedModel::Standard(DynamicModel::Qwen4Exp(target)) => {
+                    let target_view = target.config.qwen3_next_view();
+                    let mut mtp = load_qwen3_next_mtp_from_dir(qwen_mtp_path, &target_view)?;
+                    validate_qwen3_next_mtp_pair(&target_view, &mtp)?;
+                    if config.fp8 {
+                        tracing::info!("Quantizing Qwen4Exp MTP weights to FP8 E4M3");
+                        mtp.quantize_fp8_weights()?;
+                    }
+                    let mtp_cache = mtp.create_cache(max_seq_len);
+                    let mtp_config = Qwen3NextMtpConfig {
+                        num_draft_tokens: config.qwen_mtp_draft_tokens.max(1),
+                    };
+                    tracing::info!(
+                        checkpoint = %qwen_mtp_path.display(),
+                        draft_tokens = mtp_config.num_draft_tokens,
+                        predictor_layers = mtp.config.mtp_num_hidden_layers(),
+                        "Qwen4Exp MTP loaded"
+                    );
+                    (Some(mtp), Some(mtp_cache), Some(mtp_config))
+                }
                 LoadedModel::Standard(other) => {
                     return Err(Exception::custom(format!(
-                        "Qwen MTP requires a Qwen3Next/Qwen3.6 target model; got {:?}",
+                        "Qwen MTP requires a Qwen3Next/Qwen3.6/Qwen4Exp target model; got {:?}",
                         other.architecture()
                     )));
                 }
@@ -1103,9 +1177,29 @@ impl InferenceRunner {
                         );
                         (Some(mtp), Some(mtp_cache), Some(mtp_config))
                     }
+                    DynamicModel::Qwen4Exp(target) => {
+                        let target_view = target.config.qwen3_next_view();
+                        let mut mtp = load_qwen3_next_mtp_from_dir(qwen_mtp_path, &target_view)?;
+                        validate_qwen3_next_mtp_pair(&target_view, &mtp)?;
+                        if config.fp8 {
+                            tracing::info!("Quantizing Qwen4Exp MTP weights to FP8 E4M3");
+                            mtp.quantize_fp8_weights()?;
+                        }
+                        let mtp_cache = mtp.create_cache(max_seq_len);
+                        let mtp_config = Qwen3NextMtpConfig {
+                            num_draft_tokens: config.qwen_mtp_draft_tokens.max(1),
+                        };
+                        tracing::info!(
+                            checkpoint = %qwen_mtp_path.display(),
+                            draft_tokens = mtp_config.num_draft_tokens,
+                            predictor_layers = mtp.config.mtp_num_hidden_layers(),
+                            "Qwen4Exp MTP loaded for LoRA-merged target"
+                        );
+                        (Some(mtp), Some(mtp_cache), Some(mtp_config))
+                    }
                     other => {
                         return Err(Exception::custom(format!(
-                            "Qwen MTP requires a Qwen3Next/Qwen3.6 target model; got {:?}",
+                            "Qwen MTP requires a Qwen3Next/Qwen3.6/Qwen4Exp target model; got {:?}",
                             other.architecture()
                         )));
                     }
@@ -1135,6 +1229,17 @@ impl InferenceRunner {
             (None, None, None)
         };
 
+        let thinking_budget = config
+            .thinking_budget
+            .filter(|&budget| budget > 0)
+            .map(|budget| {
+                pmetal_models::thinking_budget::ThinkingBudget::new(&tokenizer, &input_ids, budget)
+            });
+        let pld_config = config.pld.then(|| PldConfig {
+            max_draft_tokens: config.pld_draft_tokens.max(1),
+            ..PldConfig::default()
+        });
+
         Ok(Self {
             tokenizer,
             state: InferenceGenState {
@@ -1160,6 +1265,8 @@ impl InferenceRunner {
                 inkling_images,
                 inkling_image_token_id,
                 gemma4_batch,
+                pld_config,
+                thinking_budget,
             },
             chat_template_type: template_type,
             is_chat: use_chat,
@@ -1349,8 +1456,21 @@ impl InferenceGenState {
                         on_token_guarded,
                     )
                 }
+                LoadedModel::Standard(DynamicModel::Qwen4Exp(ref mut target)) => {
+                    generate_qwen4_exp_mtp_streaming(
+                        target,
+                        mtp,
+                        &self.input_ids,
+                        self.gen_config.clone(),
+                        &mut self.cache,
+                        target_mamba_cache,
+                        mtp_cache,
+                        qwen_mtp_config,
+                        on_token_guarded,
+                    )
+                }
                 LoadedModel::Standard(ref model) => Err(Exception::custom(format!(
-                    "Qwen MTP requires a Qwen3Next/Qwen3.6 target model; got {:?}",
+                    "Qwen MTP requires a Qwen3Next/Qwen3.6/Qwen4Exp target model; got {:?}",
                     model.architecture()
                 ))),
                 #[cfg(feature = "lora")]
@@ -1366,8 +1486,19 @@ impl InferenceGenState {
                         qwen_mtp_config,
                         on_token_guarded,
                     ),
+                    DynamicModel::Qwen4Exp(target) => generate_qwen4_exp_mtp_streaming(
+                        target,
+                        mtp,
+                        &self.input_ids,
+                        self.gen_config.clone(),
+                        &mut self.cache,
+                        target_mamba_cache,
+                        mtp_cache,
+                        qwen_mtp_config,
+                        on_token_guarded,
+                    ),
                     other => Err(Exception::custom(format!(
-                        "Qwen MTP requires a Qwen3Next/Qwen3.6 target model; got {:?}",
+                        "Qwen MTP requires a Qwen3Next/Qwen3.6/Qwen4Exp target model; got {:?}",
                         other.architecture()
                     ))),
                 },
@@ -1666,10 +1797,37 @@ impl InferenceGenState {
             return Ok(output);
         }
 
+        let sampler = self.build_sampler();
+        if let Some(ref pld_cfg) = self.pld_config {
+            let output = match self.model {
+                LoadedModel::Standard(ref mut dynamic_model) => generate_pld_streaming_with(
+                    dynamic_model,
+                    &mut self.cache,
+                    self.mamba_cache.as_mut(),
+                    &self.input_ids,
+                    0,
+                    &self.gen_config,
+                    sampler,
+                    pld_cfg,
+                    on_token_guarded,
+                ),
+                #[cfg(feature = "lora")]
+                LoadedModel::Lora(_) => Err(Exception::custom(
+                    "Prompt Lookup Decoding (--pld) is not supported with LoRA-merged inference",
+                )),
+                LoadedModel::NativeOnly => Err(Exception::custom(
+                    "Prompt Lookup Decoding (--pld) requires the shared model path",
+                )),
+            }?;
+            self.last_decode_metrics = output.decode_metrics;
+            return Ok(output);
+        }
+
         let output = generate_on_shared_model(
             &mut self.model,
             &self.input_ids,
             self.gen_config.clone(),
+            sampler,
             &mut self.cache,
             self.mamba_cache.as_mut(),
             on_token_guarded,
@@ -1768,6 +1926,16 @@ impl InferenceGenState {
     pub fn mamba_cache_mut(&mut self) -> Option<&mut MambaCache> {
         self.mamba_cache.as_mut()
     }
+
+    /// Construct a [`DecodeSampler`] with any request-level logits processors
+    /// (such as `--thinking-budget`) attached.
+    fn build_sampler(&self) -> pmetal_runtime::decode::DecodeSampler {
+        let mut sampler = self.gen_config.sampler(&self.input_ids);
+        if let Some(ref budget) = self.thinking_budget {
+            sampler = sampler.with_processor(budget.processor());
+        }
+        sampler
+    }
 }
 
 /// Generate on the shared model, standard or LoRA-merged, from `input_ids`
@@ -1776,6 +1944,7 @@ fn generate_on_shared_model<F>(
     model: &mut LoadedModel,
     input_ids: &[u32],
     config: GenerationConfig,
+    sampler: pmetal_runtime::decode::DecodeSampler,
     cache: &mut KVCache,
     mut mamba_cache: Option<&mut MambaCache>,
     on_token: F,
@@ -1784,7 +1953,7 @@ where
     F: FnMut(u32) -> bool,
 {
     match model {
-        LoadedModel::Standard(model) => generate_cached_async_streaming(
+        LoadedModel::Standard(model) => generate_cached_async_streaming_with(
             // Sampling reads the last position's logits alone.
             |input, cache| {
                 model.forward_with_hybrid_cache_last(
@@ -1796,11 +1965,12 @@ where
             },
             input_ids,
             config,
+            sampler,
             cache,
             on_token,
         ),
         #[cfg(feature = "lora")]
-        LoadedModel::Lora(model) => generate_cached_async_streaming(
+        LoadedModel::Lora(model) => generate_cached_async_streaming_with(
             |input, cache| {
                 model
                     .forward_with_hybrid_cache_last(
@@ -1813,6 +1983,7 @@ where
             },
             input_ids,
             config,
+            sampler,
             cache,
             on_token,
         ),
@@ -1980,6 +2151,11 @@ fn load_standard_model_for_inference(
     config: &InferenceRunnerConfig,
 ) -> Result<DynamicModel, Exception> {
     tracing::info!("Loading dynamic model");
+    let looped_depth = config
+        .loop_layers
+        .as_deref()
+        .map(pmetal_models::looped_depth::LoopedDepthConfig::parse_cli_spec)
+        .transpose()?;
     let mut model = DynamicModel::load_with_options(
         model_path,
         pmetal_models::dispatcher::DynamicModelLoadOptions {
@@ -1990,6 +2166,8 @@ fn load_standard_model_for_inference(
             keep_quantized: !config.fp8,
             ple_model_dir: config.ple_model_path.clone(),
             ple_offload: config.ple_offload,
+            moe_routing: config.moe_routing,
+            looped_depth,
         },
     )?;
     tracing::info!(arch = %model.architecture(), "Model loaded");
@@ -2000,7 +2178,32 @@ fn load_standard_model_for_inference(
     }
 
     if let Some(ref experts_dir) = config.experts_dir {
-        model.enable_expert_offloading(Path::new(experts_dir))?;
+        let experts_path = Path::new(experts_dir);
+        let offload_opts = if let Some(mb) = config.expert_cache_mb {
+            pmetal_models::expert_offload::ExpertOffloadOptions {
+                cache_bytes: mb.saturating_mul(1024 * 1024),
+                ..pmetal_models::expert_offload::ExpertOffloadOptions::default()
+            }
+        } else {
+            let hw = pmetal_models::offload_plan::HardwareProfile::detect(Some(experts_path));
+            let plan = pmetal_models::offload_plan::plan_moe_offload(
+                model_path,
+                Some(experts_path),
+                config.max_tokens.unwrap_or(4096),
+                config
+                    .moe_routing
+                    .top_k
+                    .map(|k| k.max(1) as usize)
+                    .unwrap_or(8),
+                &hw,
+            );
+            tracing::info!(plan = %plan.summary(), "Adaptive MoE offload plan");
+            pmetal_models::expert_offload::ExpertOffloadOptions {
+                slab_bytes: plan.slab_bytes,
+                cache_bytes: plan.expert_cache_bytes,
+            }
+        };
+        model.enable_expert_offloading_with_options(experts_path, offload_opts)?;
     } else if model.requires_expert_offloading() {
         return Err(Exception::custom(
             "this model requires expert offloading; repack routed experts with `pmetal pack-experts` and pass --experts-dir <packed_dir>",
