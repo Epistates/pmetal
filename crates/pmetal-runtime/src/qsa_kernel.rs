@@ -386,6 +386,145 @@ const PAGED_SPARSE_SDPA_SOURCE: &str = r#"
     }
 "#;
 
+const TWO_SEGMENT_SPARSE_SDPA_SOURCE: &str = r#"
+    constexpr int ELEMS = (D + 31) / 32;
+    uint lane = thread_position_in_threadgroup.x;
+    uint q_idx = threadgroup_position_in_grid.x;
+    uint hq = threadgroup_position_in_grid.y;
+    uint b = threadgroup_position_in_grid.z;
+    uint B = uint(q_shape[0]);
+    uint Hq = uint(q_shape[1]);
+    uint Q = uint(q_shape[2]);
+    uint Bp = uint(k_prefix_shape[0]);
+    uint Hkv = uint(k_prefix_shape[1]);
+    int S_prefix = k_prefix_shape[2];
+    int S_tail = k_tail_shape[2];
+    uint Hb = uint(block_indices_shape[1]);
+    int TopK = block_indices_shape[3];
+    if (q_idx >= Q || hq >= Hq || b >= B) {
+        return;
+    }
+
+    int BlockSize = params[0];
+    int IsCausal = params[1];
+
+    uint hkv = hq / (Hq / Hkv);
+    uint hb = (Hb == 1u) ? 0u : hq;
+    uint bp = (Bp == 1u) ? 0u : b;
+
+    int t_len = max(0, min(S_tail, tail_lengths[b]));
+    int total_len = S_prefix + t_len;
+    int query_offset = query_offsets[b];
+    int causal_lim = (IsCausal != 0) ? min(total_len, query_offset + int(q_idx) + 1) : total_len;
+
+    int64_t q_row_base = int64_t(b) * q_strides[0]
+        + int64_t(hq) * q_strides[1]
+        + int64_t(q_idx) * q_strides[2];
+    int64_t q_d_stride = q_strides[3];
+    int64_t kp_head_base = int64_t(bp) * k_prefix_strides[0] + int64_t(hkv) * k_prefix_strides[1];
+    int64_t kp_t_stride = k_prefix_strides[2];
+    int64_t kp_d_stride = k_prefix_strides[3];
+    int64_t vp_head_base = int64_t(bp) * v_prefix_strides[0] + int64_t(hkv) * v_prefix_strides[1];
+    int64_t vp_t_stride = v_prefix_strides[2];
+    int64_t vp_d_stride = v_prefix_strides[3];
+    int64_t kt_head_base = int64_t(b) * k_tail_strides[0] + int64_t(hkv) * k_tail_strides[1];
+    int64_t kt_t_stride = k_tail_strides[2];
+    int64_t kt_d_stride = k_tail_strides[3];
+    int64_t vt_head_base = int64_t(b) * v_tail_strides[0] + int64_t(hkv) * v_tail_strides[1];
+    int64_t vt_t_stride = v_tail_strides[2];
+    int64_t vt_d_stride = v_tail_strides[3];
+    int64_t ind_row_base = int64_t(b) * block_indices_strides[0]
+        + int64_t(hb) * block_indices_strides[1]
+        + int64_t(q_idx) * block_indices_strides[2];
+    int64_t ind_k_stride = block_indices_strides[3];
+
+    float attn_scale = scale[0];
+    float q_reg[ELEMS];
+    float acc_reg[ELEMS];
+    for (int e = 0; e < ELEMS; ++e) {
+        int d = int(lane) + e * 32;
+        q_reg[e] = (d < D) ? static_cast<float>(q[q_row_base + int64_t(d) * q_d_stride]) : 0.0f;
+        acc_reg[e] = 0.0f;
+    }
+
+    float m = -INFINITY;
+    float l = 0.0f;
+
+    for (int ki = 0; ki < TopK; ++ki) {
+        int blk = block_indices[ind_row_base + int64_t(ki) * ind_k_stride];
+        if (blk < 0) {
+            continue;
+        }
+        int t_start = blk * BlockSize;
+        if (t_start >= causal_lim) {
+            continue;
+        }
+        int t_end = min(t_start + BlockSize, causal_lim);
+
+        int p_end = min(t_end, S_prefix);
+        for (int t = t_start; t < p_end; ++t) {
+            int64_t k_row = kp_head_base + int64_t(t) * kp_t_stride;
+            int64_t v_row = vp_head_base + int64_t(t) * vp_t_stride;
+            float dot = 0.0f;
+            for (int e = 0; e < ELEMS; ++e) {
+                int d = int(lane) + e * 32;
+                if (d < D) {
+                    dot += q_reg[e] * static_cast<float>(k_prefix[k_row + int64_t(d) * kp_d_stride]);
+                }
+            }
+            dot = simd_sum(dot) * attn_scale;
+
+            float m_new = max(m, dot);
+            float alpha = (m == -INFINITY) ? 0.0f : exp(m - m_new);
+            float p = (dot == -INFINITY || m_new == -INFINITY) ? 0.0f : exp(dot - m_new);
+            l = l * alpha + p;
+            for (int e = 0; e < ELEMS; ++e) {
+                int d = int(lane) + e * 32;
+                float vv = (d < D) ? static_cast<float>(v_prefix[v_row + int64_t(d) * vp_d_stride]) : 0.0f;
+                acc_reg[e] = acc_reg[e] * alpha + p * vv;
+            }
+            m = m_new;
+        }
+
+        if (S_tail > 0) {
+            int lt_start = max(t_start, S_prefix) - S_prefix;
+            int lt_end = min(t_end - S_prefix, t_len);
+            for (int lt = lt_start; lt < lt_end; ++lt) {
+                int64_t k_row = kt_head_base + int64_t(lt) * kt_t_stride;
+                int64_t v_row = vt_head_base + int64_t(lt) * vt_t_stride;
+                float dot = 0.0f;
+                for (int e = 0; e < ELEMS; ++e) {
+                    int d = int(lane) + e * 32;
+                    if (d < D) {
+                        dot += q_reg[e] * static_cast<float>(k_tail[k_row + int64_t(d) * kt_d_stride]);
+                    }
+                }
+                dot = simd_sum(dot) * attn_scale;
+
+                float m_new = max(m, dot);
+                float alpha = (m == -INFINITY) ? 0.0f : exp(m - m_new);
+                float p = (dot == -INFINITY || m_new == -INFINITY) ? 0.0f : exp(dot - m_new);
+                l = l * alpha + p;
+                for (int e = 0; e < ELEMS; ++e) {
+                    int d = int(lane) + e * 32;
+                    float vv = (d < D) ? static_cast<float>(v_tail[v_row + int64_t(d) * vt_d_stride]) : 0.0f;
+                    acc_reg[e] = acc_reg[e] * alpha + p * vv;
+                }
+                m = m_new;
+            }
+        }
+    }
+
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    ulong out_row_base = ((ulong(b) * ulong(Hq) + ulong(hq)) * ulong(Q) + ulong(q_idx)) * ulong(D);
+    for (int e = 0; e < ELEMS; ++e) {
+        int d = int(lane) + e * 32;
+        if (d < D) {
+            out[out_row_base + ulong(d)] = static_cast<T>(acc_reg[e] * inv_l);
+        }
+    }
+"#;
+
 fn radix_select_kernel() -> &'static MetalKernel {
     static KERNEL: OnceLock<MetalKernel> = OnceLock::new();
     KERNEL.get_or_init(|| {
@@ -434,6 +573,32 @@ fn paged_sparse_sdpa_kernel() -> &'static MetalKernel {
             SDPA_HEADER,
         )
         .expect("pmetal_qsa_paged_sparse_sdpa kernel source has no NUL byte")
+        .allow_strided_inputs()
+    })
+}
+
+fn two_segment_sparse_sdpa_kernel() -> &'static MetalKernel {
+    static KERNEL: OnceLock<MetalKernel> = OnceLock::new();
+    KERNEL.get_or_init(|| {
+        MetalKernel::new(
+            "pmetal_qsa_two_segment_sparse_sdpa",
+            &[
+                "q",
+                "k_prefix",
+                "v_prefix",
+                "k_tail",
+                "v_tail",
+                "block_indices",
+                "tail_lengths",
+                "query_offsets",
+                "scale",
+                "params",
+            ],
+            &["out"],
+            TWO_SEGMENT_SPARSE_SDPA_SOURCE,
+            SDPA_HEADER,
+        )
+        .expect("pmetal_qsa_two_segment_sparse_sdpa kernel source has no NUL byte")
         .allow_strided_inputs()
     })
 }
@@ -749,6 +914,178 @@ pub fn qsa_paged_sparse_sdpa(
     )?;
     outputs.pop().ok_or_else(|| {
         RuntimeError::CxxException("qsa_paged_sparse_sdpa missing output".to_string())
+    })
+}
+
+/// Two-segment QSA block-sparse gathered SDPA over an immutable shared prefix
+/// `(k_prefix, v_prefix)` and a per-request mutable tail `(k_tail, v_tail)`
+/// without concatenating buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_two_segment_sparse_sdpa(
+    q: &InlineArray,
+    k_prefix: &InlineArray,
+    v_prefix: &InlineArray,
+    k_tail: &InlineArray,
+    v_tail: &InlineArray,
+    block_indices: &InlineArray,
+    tail_lengths: &InlineArray,
+    query_offsets: &InlineArray,
+    scale: f32,
+    block_size: i32,
+    is_causal: bool,
+) -> RuntimeResult<InlineArray> {
+    if q.ndim() != 4
+        || k_prefix.ndim() != 4
+        || v_prefix.ndim() != 4
+        || k_tail.ndim() != 4
+        || v_tail.ndim() != 4
+        || block_indices.ndim() != 4
+    {
+        return Err(RuntimeError::CxxException(
+            "qsa_two_segment_sparse_sdpa expects 4D q, k/v segments, and block_indices"
+                .to_string(),
+        ));
+    }
+    let b = q.dim(0);
+    let hq = q.dim(1);
+    let q_len = q.dim(2);
+    let d = q.dim(3);
+    let bp = k_prefix.dim(0);
+    let hkv = k_prefix.dim(1);
+    let s_prefix = k_prefix.dim(2);
+    let s_tail = k_tail.dim(2);
+    let hb = block_indices.dim(1);
+    let top_k = block_indices.dim(3);
+
+    if !matches!(q.dtype(), Dtype::Float32 | Dtype::Float16 | Dtype::Bfloat16) {
+        return Err(RuntimeError::CxxException(format!(
+            "qsa_two_segment_sparse_sdpa requires floating-point q, got {:?}",
+            q.dtype()
+        )));
+    }
+    if (bp != 1 && bp != b) || v_prefix.dim(0) != bp {
+        return Err(RuntimeError::CxxException(
+            "qsa_two_segment_sparse_sdpa prefix batch must be 1 or match q".to_string(),
+        ));
+    }
+    if k_tail.dim(0) != b
+        || v_tail.dim(0) != b
+        || block_indices.dim(0) != b
+        || block_indices.dim(2) != q_len
+    {
+        return Err(RuntimeError::CxxException(
+            "qsa_two_segment_sparse_sdpa tail/block_indices batch or query dims mismatch"
+                .to_string(),
+        ));
+    }
+    if v_prefix.dim(1) != hkv
+        || v_prefix.dim(2) != s_prefix
+        || k_prefix.dim(3) != d
+        || v_prefix.dim(3) != d
+        || k_tail.dim(1) != hkv
+        || v_tail.dim(1) != hkv
+        || v_tail.dim(2) != s_tail
+        || k_tail.dim(3) != d
+        || v_tail.dim(3) != d
+    {
+        return Err(RuntimeError::CxxException(
+            "qsa_two_segment_sparse_sdpa k/v shapes mismatch".to_string(),
+        ));
+    }
+    if d <= 0 || hkv <= 0 || hq % hkv != 0 || (hb != 1 && hb != hq) || block_size <= 0 || top_k <= 0
+    {
+        return Err(RuntimeError::CxxException(
+            "qsa_two_segment_sparse_sdpa invalid head, block_size, or top_k dimensions".to_string(),
+        ));
+    }
+    if tail_lengths.ndim() != 1
+        || tail_lengths.dim(0) != b
+        || query_offsets.ndim() != 1
+        || query_offsets.dim(0) != b
+    {
+        return Err(RuntimeError::CxxException(
+            "qsa_two_segment_sparse_sdpa tail_lengths and query_offsets must have shape [B]"
+                .to_string(),
+        ));
+    }
+
+    let out_dtype = q.dtype();
+    if b == 0 || q_len == 0 || (s_prefix == 0 && s_tail == 0) {
+        return Ok(InlineArray::zeros(&[b, hq, q_len, d], out_dtype.as_i32()));
+    }
+    let grid_x = q_len.checked_mul(32).ok_or_else(|| {
+        RuntimeError::CxxException("qsa_two_segment_sparse_sdpa grid overflow".to_string())
+    })?;
+    let kp = if k_prefix.dtype() == out_dtype {
+        k_prefix.clone()
+    } else {
+        k_prefix.as_dtype(out_dtype.as_i32())
+    };
+    let vp = if v_prefix.dtype() == out_dtype {
+        v_prefix.clone()
+    } else {
+        v_prefix.as_dtype(out_dtype.as_i32())
+    };
+    let (kt, vt, tail_len_arg) = if s_tail == 0 {
+        (
+            InlineArray::zeros(&[1, hkv, 1, d], out_dtype.as_i32()),
+            InlineArray::zeros(&[1, hkv, 1, d], out_dtype.as_i32()),
+            InlineArray::from_i32_slice(&vec![0i32; b as usize]),
+        )
+    } else {
+        let kt = if k_tail.dtype() == out_dtype {
+            k_tail.clone()
+        } else {
+            k_tail.as_dtype(out_dtype.as_i32())
+        };
+        let vt = if v_tail.dtype() == out_dtype {
+            v_tail.clone()
+        } else {
+            v_tail.as_dtype(out_dtype.as_i32())
+        };
+        let tl = if tail_lengths.dtype() == Dtype::Int32 {
+            tail_lengths.clone()
+        } else {
+            tail_lengths.as_dtype(Dtype::Int32.as_i32())
+        };
+        (kt, vt, tl)
+    };
+    let block_indices = if block_indices.dtype() == Dtype::Int32 {
+        block_indices.clone()
+    } else {
+        block_indices.as_dtype(Dtype::Int32.as_i32())
+    };
+    let query_offsets = if query_offsets.dtype() == Dtype::Int32 {
+        query_offsets.clone()
+    } else {
+        query_offsets.as_dtype(Dtype::Int32.as_i32())
+    };
+    let scale_arr = InlineArray::from_slice(&[scale], &[1]);
+    let params = InlineArray::from_i32_slice_shaped(&[block_size, i32::from(is_causal)], &[2]);
+
+    let mut outputs = two_segment_sparse_sdpa_kernel().call(
+        &[
+            q,
+            &kp,
+            &vp,
+            &kt,
+            &vt,
+            &block_indices,
+            &tail_len_arg,
+            &query_offsets,
+            &scale_arr,
+            &params,
+        ],
+        &[(&[b, hq, q_len, d], out_dtype)],
+        [grid_x, hq, b],
+        [32, 1, 1],
+        &[
+            ("T", TemplateArg::Dtype(out_dtype)),
+            ("D", TemplateArg::Int(d)),
+        ],
+    )?;
+    outputs.pop().ok_or_else(|| {
+        RuntimeError::CxxException("qsa_two_segment_sparse_sdpa missing output".to_string())
     })
 }
 
@@ -1088,6 +1425,135 @@ mod tests {
                     "paged vs contiguous mismatch for {dtype:?} (q_len={q_len}): max_err={max_err}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn qsa_two_segment_sparse_sdpa_matches_concatenated_with_boundary_and_batch() {
+        // Non-block-aligned shared prefix (S_prefix=25, block_size=16) forces block 1 to
+        // straddle prefix[16..25] and private tail[0..7].
+        let (hq, hkv, d, block_size, s_prefix) = (4i32, 2i32, 64i32, 16i32, 25i32);
+        let scale = (d as f32).powf(-0.5);
+
+        // 1. Suffix prefill (B=1, Q=9, S_tail=9 -> total=34 across blocks 0, 1, 2).
+        let q_pre_data: Vec<f32> = (0..(hq * 9 * d) as usize)
+            .map(|i| ((i as f32 * 0.13).cos()) * 0.4)
+            .collect();
+        let kp_data: Vec<f32> = (0..(hkv * s_prefix * d) as usize)
+            .map(|i| ((i as f32 * 0.17).sin()) * 0.4)
+            .collect();
+        let vp_data: Vec<f32> = (0..(hkv * s_prefix * d) as usize)
+            .map(|i| ((i as f32 * 0.11).cos()) * 0.4)
+            .collect();
+        let kt_data: Vec<f32> = (0..(hkv * 9 * d) as usize)
+            .map(|i| ((i as f32 * 0.19).sin()) * 0.4)
+            .collect();
+        let vt_data: Vec<f32> = (0..(hkv * 9 * d) as usize)
+            .map(|i| ((i as f32 * 0.23).cos()) * 0.4)
+            .collect();
+
+        let q = InlineArray::from_slice(&q_pre_data, &[1, hq, 9, d])
+            .as_dtype(Dtype::Float16.as_i32());
+        let kp = InlineArray::from_slice(&kp_data, &[1, hkv, s_prefix, d])
+            .as_dtype(Dtype::Float16.as_i32());
+        let vp = InlineArray::from_slice(&vp_data, &[1, hkv, s_prefix, d])
+            .as_dtype(Dtype::Float16.as_i32());
+        let kt =
+            InlineArray::from_slice(&kt_data, &[1, hkv, 9, d]).as_dtype(Dtype::Float16.as_i32());
+        let vt =
+            InlineArray::from_slice(&vt_data, &[1, hkv, 9, d]).as_dtype(Dtype::Float16.as_i32());
+        let k_cat = crate::compat::ops::concatenate_axis(&[&kp, &kt], 2);
+        let v_cat = crate::compat::ops::concatenate_axis(&[&vp, &vt], 2);
+
+        let blk_vec: Vec<i32> = (0..9).flat_map(|_| [0, 1, 2]).collect();
+        let blk = InlineArray::from_slice(&blk_vec, &[1, 1, 9, 3]);
+        let tl = InlineArray::from_i32_slice(&[9]);
+        let qo = InlineArray::from_i32_slice(&[s_prefix]);
+
+        let got_pre = qsa_two_segment_sparse_sdpa(
+            &q, &kp, &vp, &kt, &vt, &blk, &tl, &qo, scale, block_size, true,
+        )
+        .unwrap();
+        let ref_pre =
+            qsa_sparse_sdpa(&q, &k_cat, &v_cat, &blk, scale, block_size, s_prefix, true).unwrap();
+        let diff_pre = got_pre
+            .as_dtype(Dtype::Float32.as_i32())
+            .subtract(&ref_pre.as_dtype(Dtype::Float32.as_i32()))
+            .abs()
+            .max_axis(0, false)
+            .max_axis(0, false)
+            .max_axis(0, false)
+            .max_axis(0, false);
+        diff_pre.eval();
+        assert!(diff_pre.item::<f32>() < 5e-3);
+
+        // 2. Batched decode (B=11 concurrent private tails + Bp=1 shared prefix).
+        let b = 11i32;
+        let max_tail = 10i32;
+        let tails: Vec<i32> = (0..b).map(|i| (i % 8) + 2).collect();
+        let q_dec = InlineArray::from_slice(
+            &(0..(b * hq * d) as usize)
+                .map(|i| ((i as f32 * 0.09).cos()) * 0.4)
+                .collect::<Vec<_>>(),
+            &[b, hq, 1, d],
+        )
+        .as_dtype(Dtype::Float16.as_i32());
+        let kt_b = InlineArray::from_slice(
+            &(0..(b * hkv * max_tail * d) as usize)
+                .map(|i| ((i as f32 * 0.14).sin()) * 0.4)
+                .collect::<Vec<_>>(),
+            &[b, hkv, max_tail, d],
+        )
+        .as_dtype(Dtype::Float16.as_i32());
+        let vt_b = InlineArray::from_slice(
+            &(0..(b * hkv * max_tail * d) as usize)
+                .map(|i| ((i as f32 * 0.18).cos()) * 0.4)
+                .collect::<Vec<_>>(),
+            &[b, hkv, max_tail, d],
+        )
+        .as_dtype(Dtype::Float16.as_i32());
+        let blk_b = InlineArray::from_slice(
+            &(0..b).flat_map(|_| [0, 1, 2]).collect::<Vec<_>>(),
+            &[b, 1, 1, 3],
+        );
+        let tl_b = InlineArray::from_i32_slice(&tails);
+        let qo_vec: Vec<i32> = tails.iter().map(|&t| s_prefix + t - 1).collect();
+        let qo_b = InlineArray::from_i32_slice(&qo_vec);
+
+        let got_b = qsa_two_segment_sparse_sdpa(
+            &q_dec, &kp, &vp, &kt_b, &vt_b, &blk_b, &tl_b, &qo_b, scale, block_size, true,
+        )
+        .unwrap();
+        for row in 0..b {
+            let t = tails[row as usize];
+            let qr = q_dec.slice(&[row, 0, 0, 0], &[row + 1, hq, 1, d]);
+            let ktr = kt_b.slice(&[row, 0, 0, 0], &[row + 1, hkv, t, d]);
+            let vtr = vt_b.slice(&[row, 0, 0, 0], &[row + 1, hkv, t, d]);
+            let kcat = crate::compat::ops::concatenate_axis(&[&kp, &ktr], 2);
+            let vcat = crate::compat::ops::concatenate_axis(&[&vp, &vtr], 2);
+            let blkr = blk_b.slice(&[row, 0, 0, 0], &[row + 1, 1, 1, 3]);
+            let refr = qsa_sparse_sdpa(
+                &qr,
+                &kcat,
+                &vcat,
+                &blkr,
+                scale,
+                block_size,
+                s_prefix + t - 1,
+                true,
+            )
+            .unwrap();
+            let gotr = got_b.slice(&[row, 0, 0, 0], &[row + 1, hq, 1, d]);
+            let diff = gotr
+                .as_dtype(Dtype::Float32.as_i32())
+                .subtract(&refr.as_dtype(Dtype::Float32.as_i32()))
+                .abs()
+                .max_axis(0, false)
+                .max_axis(0, false)
+                .max_axis(0, false)
+                .max_axis(0, false);
+            diff.eval();
+            assert!(diff.item::<f32>() < 5e-3, "row {row} diff={}", diff.item::<f32>());
         }
     }
 }

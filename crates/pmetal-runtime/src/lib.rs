@@ -64,6 +64,7 @@ pub mod hadamard;
 pub mod optimizer;
 pub mod qsa_kernel;
 pub(crate) mod softcap_sdpa_kernel;
+pub mod two_segment_sdpa;
 pub use optimizer::{AdamW, ParamClass, ParamSet};
 
 pub mod disk_embedding;
