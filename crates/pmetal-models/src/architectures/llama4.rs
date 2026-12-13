@@ -661,7 +661,7 @@ impl Llama4Attention {
         &mut self,
         x: &Array,
         mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
+        mut cache: Option<(&mut KVCache, usize)>,
         positions: Option<&Array>,
     ) -> Result<Array, Exception> {
         let batch = x.shape()[0];
@@ -715,6 +715,29 @@ impl Llama4Attention {
                 .add(&one)
                 .reshape(&[1, 1, seq_len, 1]);
             q = q.multiply(&scales).as_dtype(x.dtype().as_i32());
+        }
+
+        if mask.is_none()
+            && (!self.uses_rope || self.attention_chunk_size <= 0)
+            && let Some((cache_ref, layer)) = cache.as_mut()
+        {
+            let two_seg_cfg =
+                FusedAttentionConfig::new(self.n_heads, self.n_kv_heads, self.head_dim)
+                    .with_scale(self.scale)
+                    .with_mask_type(AttentionMaskType::Causal);
+            if let Some(output) = (*cache_ref).try_two_segment_attention(
+                *layer,
+                &q,
+                &k,
+                &v,
+                &two_seg_cfg,
+                mask,
+            )? {
+                let output = output
+                    .transpose_axes(&[0, 2, 1, 3])
+                    .reshape(&[batch, seq_len, -1]);
+                return Module::forward(&mut self.o_proj, &output);
+            }
         }
 
         let cached = cache.is_some();
@@ -1079,10 +1102,31 @@ impl Llama4ForCausalLM {
         self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
     }
 
+    /// Serve routed experts from `experts_dir` with explicit slab and LRU cache options.
+    pub fn enable_expert_offloading_with_options(
+        &mut self,
+        experts_dir: &Path,
+        options: crate::expert_offload::ExpertOffloadOptions,
+    ) -> Result<(), Exception> {
+        self.enable_expert_offloading_with_opts_inner(experts_dir, options)
+    }
+
     fn enable_expert_offloading_inner(
         &mut self,
         experts_dir: &Path,
         slab_bytes: Option<usize>,
+    ) -> Result<(), Exception> {
+        let mut opts = crate::expert_offload::ExpertOffloadOptions::default();
+        if let Some(bytes) = slab_bytes {
+            opts.slab_bytes = bytes;
+        }
+        self.enable_expert_offloading_with_opts_inner(experts_dir, opts)
+    }
+
+    fn enable_expert_offloading_with_opts_inner(
+        &mut self,
+        experts_dir: &Path,
+        options: crate::expert_offload::ExpertOffloadOptions,
     ) -> Result<(), Exception> {
         let moe_layers: Vec<(usize, &mut Llama4MoE)> = self
             .model
@@ -1097,7 +1141,7 @@ impl Llama4ForCausalLM {
         if moe_layers.is_empty() {
             return Err(Exception::custom("no MoE layers found to offload"));
         }
-        let experts = OffloadedExperts::open_shared(experts_dir, slab_bytes)?;
+        let experts = OffloadedExperts::open_shared_with_options(experts_dir, options)?;
         let expected = self.config.num_local_experts as usize;
         let count = moe_layers.len();
         for (layer_idx, moe) in moe_layers {

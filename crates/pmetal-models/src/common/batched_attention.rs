@@ -253,6 +253,26 @@ pub fn batched_gqa_attn(
         &positions,
     );
 
+    if let Some(seg) = cache.update_and_fetch_two_segment_batched(layer_idx, active_indices, &keys, &values)? {
+        let output = pmetal_runtime::two_segment_sdpa::two_segment_sdpa(
+            &queries,
+            &seg.prefix_k,
+            &seg.prefix_v,
+            &seg.tail_k,
+            &seg.tail_v,
+            Some(&seg.tail_lengths),
+            Some(&seg.query_offsets),
+            cfg.scale,
+            false,
+            cfg.sliding_window,
+            cfg.logit_softcap,
+        )?;
+        let output = output
+            .transpose_axes(&[0, 2, 1, 3])
+            .reshape(&[n_active, 1, -1]);
+        return Module::forward(o_proj, &output);
+    }
+
     // Write new K/V, fetch T_max-sliced K/V + per-slot padding mask (none when
     // no row is padded).
     let (k_all, v_all, mask) =

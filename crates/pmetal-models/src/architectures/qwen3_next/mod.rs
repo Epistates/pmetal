@@ -821,6 +821,30 @@ impl Qwen3NextAttention {
             .as_ref()
             .map_or(0, |(c, layer)| c.rope_offset_for(*layer));
         let (queries, keys) = self.rotate(&queries, &keys, positions, offset)?;
+        if let Some((kv, layer)) = cache.as_mut()
+            && kv.is_two_segment(*layer)
+        {
+            let seg = kv.append_two_segment(*layer, &keys, &values)?;
+            let tail_lengths = Array::from_i32_slice(&vec![seg.tail_len as i32; b as usize]);
+            let query_offsets = Array::from_i32_slice(&vec![query_offset; b as usize]);
+            let attended = pmetal_runtime::qsa_kernel::qsa_two_segment_sparse_sdpa(
+                &queries,
+                &seg.prefix_k,
+                &seg.prefix_v,
+                &seg.tail_k,
+                &seg.tail_v,
+                block_indices,
+                &tail_lengths,
+                &query_offsets,
+                self.scale,
+                block_size,
+                true,
+            )?;
+            let attended = attended
+                .transpose_axes(&[0, 2, 1, 3])
+                .reshape(&[b, l, width]);
+            return Ok(self.o_proj.forward(&attended.multiply(&nn::sigmoid(&gate))));
+        }
         let (keys, values) = match cache.as_mut() {
             Some((kv, layer)) => kv.update_and_fetch(*layer, &keys, &values)?,
             None => (keys, values),
@@ -993,6 +1017,19 @@ impl Qwen3NextAttention {
                 && let Some((kv, layer)) = cache.as_mut()
                 && let Some(output) =
                     kv.try_compressed_attention(*layer, &queries, &keys, &values, &attn_config)?
+            {
+                return Ok(output);
+            }
+            if mask.is_none()
+                && let Some((kv, layer)) = cache.as_mut()
+                && let Some(output) = kv.try_two_segment_attention(
+                    *layer,
+                    &queries,
+                    &keys,
+                    &values,
+                    &attn_config,
+                    mask,
+                )?
             {
                 return Ok(output);
             }
@@ -1423,16 +1460,22 @@ pub(crate) fn attach_expert_offload(
     blocks: &mut [(usize, &mut Qwen3NextSparseMoeBlock)],
     slab_bytes: Option<usize>,
 ) -> Result<(), Exception> {
+    let mut opts = crate::expert_offload::ExpertOffloadOptions::default();
+    if let Some(bytes) = slab_bytes {
+        opts.slab_bytes = bytes;
+    }
+    attach_expert_offload_with_options(experts_dir, blocks, opts)
+}
+
+pub(crate) fn attach_expert_offload_with_options(
+    experts_dir: &Path,
+    blocks: &mut [(usize, &mut Qwen3NextSparseMoeBlock)],
+    options: crate::expert_offload::ExpertOffloadOptions,
+) -> Result<(), Exception> {
     if blocks.is_empty() {
         return Err(Exception::custom("no MoE layers found to offload"));
     }
-    let experts = Arc::new(
-        match slab_bytes {
-            Some(bytes) => OffloadedExperts::open_with_slab_bytes(experts_dir, bytes),
-            None => OffloadedExperts::open(experts_dir),
-        }
-        .map_err(|e| Exception::custom(format!("expert offload init: {e}")))?,
-    );
+    let experts = OffloadedExperts::open_shared_with_options(experts_dir, options)?;
     for (layer_idx, block) in blocks.iter_mut() {
         if !experts.layout().moe_layer_indices.contains(layer_idx) {
             return Err(Exception::custom(format!(
@@ -1472,7 +1515,9 @@ pub struct Qwen3NextSparseMoeBlock {
     pub shared_expert_gate: nn::Linear,
     pub num_experts: i32,
     pub top_k: i32,
+    pub train_top_k: i32,
     pub norm_topk_prob: bool,
+    pub norm_rescale: bool,
     /// Whether routed expert weights are currently resident in MLX arrays.
     pub routed_experts_loaded: bool,
     /// Which transformer layer this block belongs to (used for expert file lookup).
@@ -1560,7 +1605,9 @@ impl Qwen3NextSparseMoeBlock {
             shared_expert_gate,
             num_experts,
             top_k: config.num_experts_per_tok,
+            train_top_k: config.num_experts_per_tok,
             norm_topk_prob: config.norm_topk_prob,
+            norm_rescale: false,
             routed_experts_loaded,
             layer_idx: 0,
             offloaded: None,
@@ -1663,19 +1710,41 @@ impl Qwen3NextSparseMoeBlock {
         probe.section("moe_resident", || self.forward(x))
     }
 
+    /// Override runtime `top_k` and/or enable Eq. 4 per-token α norm rescaling.
+    pub fn set_routing_override(
+        &mut self,
+        override_cfg: crate::moe_routing::MoeRoutingOverride,
+    ) -> Result<(), Exception> {
+        if let Some(k) = override_cfg.top_k {
+            if k <= 0 || k > self.num_experts {
+                return Err(Exception::custom(format!(
+                    "moe_top_k {k} must be within 1..={} on layer {}",
+                    self.num_experts, self.layer_idx
+                )));
+            }
+            self.top_k = k;
+            self.switch_mlp.top_k = k as usize;
+        }
+        self.norm_rescale = override_cfg.norm_rescale;
+        Ok(())
+    }
+
     /// The router: softmax over the experts in float32, the top `k`, and with
-    /// `norm_topk_prob` their renormalization; then the weights in the
-    /// activations' dtype, which is where transformers casts them. The top-k
-    /// helper is the positive form of `argpartition`: the sign-flipped one
-    /// selects the `k` smallest experts (see
-    /// `moe_routing::tests::sign_flipped_argpartition_is_anti_topk`).
+    /// `norm_topk_prob` their renormalization (or Eq. 4 α rescaling when
+    /// `norm_rescale` is set); then the weights in the activations' dtype,
+    /// which is where transformers casts them.
     ///
     /// Returns `(indices [N, k] as u32, weights [N, k])`.
     fn route(&self, x_flat: &Array) -> Result<(Array, Array), Exception> {
         let logits = self.gate.forward(x_flat).cast(Dtype::Float32);
         let gates = ops::softmax_axis(&logits, -1);
-        let (indices, weights) =
-            crate::moe_routing::topk_normalize(&gates, self.top_k, self.norm_topk_prob)?;
+        let (indices, weights) = crate::moe_routing::topk_normalize_wyn(
+            &gates,
+            self.top_k,
+            self.train_top_k,
+            self.norm_topk_prob,
+            self.norm_rescale,
+        )?;
         Ok((
             indices.cast(Dtype::Uint32),
             weights.as_dtype(x_flat.dtype().as_i32()),
@@ -2642,6 +2711,19 @@ impl Qwen3NextForCausalLM {
         &self.config
     }
 
+    /// Override active MoE experts per token and/or enable Eq. 4 per-token α norm rescaling.
+    pub fn set_moe_routing_override(
+        &mut self,
+        override_cfg: crate::moe_routing::MoeRoutingOverride,
+    ) -> Result<(), Exception> {
+        for layer in &mut self.model.layers {
+            if let Qwen3NextFeedForward::MoE(block) = &mut layer.mlp {
+                block.set_routing_override(override_cfg)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The reader of the offloaded experts, once [`enable_expert_offloading`]
     /// has run.
     ///
@@ -2667,6 +2749,25 @@ impl Qwen3NextForCausalLM {
         slab_bytes: usize,
     ) -> Result<(), Exception> {
         self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
+    }
+
+    /// Enable SSD-offloaded MoE inference with explicit slab and LRU cache options.
+    pub fn enable_expert_offloading_with_options(
+        &mut self,
+        experts_dir: &Path,
+        options: crate::expert_offload::ExpertOffloadOptions,
+    ) -> Result<(), Exception> {
+        let mut blocks: Vec<(usize, &mut Qwen3NextSparseMoeBlock)> = self
+            .model
+            .layers
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(layer_idx, layer)| match &mut layer.mlp {
+                Qwen3NextFeedForward::MoE(block) => Some((layer_idx, block)),
+                Qwen3NextFeedForward::Dense(_) => None,
+            })
+            .collect();
+        attach_expert_offload_with_options(experts_dir, &mut blocks, options)
     }
 
     fn enable_expert_offloading_inner(

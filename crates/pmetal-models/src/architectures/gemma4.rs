@@ -1358,6 +1358,37 @@ impl Gemma4Attention {
         );
         let (q, k, v) = self.project_qkv(x, rope_positions)?;
 
+        // Two-segment fast path (shared immutable prefix + tiny private tail).
+        if mask.is_none()
+            && let Some((cache_ref, layer_idx)) = cache.as_mut()
+        {
+            let mask_type = match self.sliding_window {
+                Some(w) => AttentionMaskType::SlidingWindow(w),
+                None => AttentionMaskType::Causal,
+            };
+            let two_seg_cfg =
+                FusedAttentionConfig::new(self.n_heads, self.n_kv_heads, self.head_dim)
+                    .with_scale(1.0)
+                    .with_mask_type(mask_type);
+            if let Some(output) = (*cache_ref).try_two_segment_attention(
+                *layer_idx,
+                &q,
+                &k,
+                &v,
+                &two_seg_cfg,
+                mask,
+            )? {
+                let b = q.dim(0);
+                let query_len = q.dim(2);
+                let output = output.transpose_axes(&[0, 2, 1, 3]).reshape(&[
+                    b,
+                    query_len,
+                    self.n_heads * self.head_dim,
+                ]);
+                return Ok(self.o_proj.forward(&output));
+            }
+        }
+
         // Update KV cache.
         let (k, v) = if let Some((cache_ref, layer_idx)) = cache.as_mut() {
             (*cache_ref).update_and_fetch(*layer_idx, &k, &v)?
@@ -1994,10 +2025,31 @@ impl Gemma4ForCausalLM {
         self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
     }
 
+    /// Serve routed experts from `experts_dir` with explicit slab and LRU cache options.
+    pub fn enable_expert_offloading_with_options(
+        &mut self,
+        experts_dir: &Path,
+        options: crate::expert_offload::ExpertOffloadOptions,
+    ) -> Result<(), Exception> {
+        self.enable_expert_offloading_with_opts_inner(experts_dir, options)
+    }
+
     fn enable_expert_offloading_inner(
         &mut self,
         experts_dir: &Path,
         slab_bytes: Option<usize>,
+    ) -> Result<(), Exception> {
+        let mut opts = crate::expert_offload::ExpertOffloadOptions::default();
+        if let Some(bytes) = slab_bytes {
+            opts.slab_bytes = bytes;
+        }
+        self.enable_expert_offloading_with_opts_inner(experts_dir, opts)
+    }
+
+    fn enable_expert_offloading_with_opts_inner(
+        &mut self,
+        experts_dir: &Path,
+        options: crate::expert_offload::ExpertOffloadOptions,
     ) -> Result<(), Exception> {
         let moe_layers: Vec<(usize, &mut Gemma4MoeBlock)> = self
             .model
@@ -2010,7 +2062,7 @@ impl Gemma4ForCausalLM {
             return Err(Exception::custom("no MoE layers found to offload"));
         }
         let experts =
-            crate::expert_offload::OffloadedExperts::open_shared(experts_dir, slab_bytes)?;
+            crate::expert_offload::OffloadedExperts::open_shared_with_options(experts_dir, options)?;
         let expected = self.config.num_experts.unwrap_or(0) as usize;
         let count = moe_layers.len();
         for (layer_idx, block) in moe_layers {

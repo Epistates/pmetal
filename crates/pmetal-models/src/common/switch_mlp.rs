@@ -495,11 +495,26 @@ pub(crate) fn attach_switch_mlp_offload<'a>(
     expected_num_experts: usize,
     blocks: impl IntoIterator<Item = (usize, &'a mut SwitchMlp)>,
 ) -> Result<(), Exception> {
+    let mut opts = crate::expert_offload::ExpertOffloadOptions::default();
+    if let Some(bytes) = slab_bytes {
+        opts.slab_bytes = bytes;
+    }
+    attach_switch_mlp_offload_with_options(experts_dir, opts, expected_num_experts, blocks)
+}
+
+/// Shared offload attachment helper for models storing routed experts in
+/// [`SwitchMlp`], with explicit slab and LRU cache options.
+pub(crate) fn attach_switch_mlp_offload_with_options<'a>(
+    experts_dir: &Path,
+    options: crate::expert_offload::ExpertOffloadOptions,
+    expected_num_experts: usize,
+    blocks: impl IntoIterator<Item = (usize, &'a mut SwitchMlp)>,
+) -> Result<(), Exception> {
     let blocks: Vec<(usize, &mut SwitchMlp)> = blocks.into_iter().collect();
     if blocks.is_empty() {
         return Err(Exception::custom("no MoE layers found to offload"));
     }
-    let experts = OffloadedExperts::open_shared(experts_dir, slab_bytes)?;
+    let experts = OffloadedExperts::open_shared_with_options(experts_dir, options)?;
     let layers = blocks.len();
     for (layer_idx, switch_mlp) in blocks {
         experts.validate_layer(
@@ -527,11 +542,26 @@ pub(crate) fn attach_plain_switch_mlp_offload<'a>(
     expected_num_experts: usize,
     blocks: impl IntoIterator<Item = (usize, &'a mut PlainSwitchMlp)>,
 ) -> Result<(), Exception> {
+    let mut opts = crate::expert_offload::ExpertOffloadOptions::default();
+    if let Some(bytes) = slab_bytes {
+        opts.slab_bytes = bytes;
+    }
+    attach_plain_switch_mlp_offload_with_options(experts_dir, opts, expected_num_experts, blocks)
+}
+
+/// Shared offload attachment helper for models storing routed experts in
+/// [`PlainSwitchMlp`], with explicit slab and LRU cache options.
+pub(crate) fn attach_plain_switch_mlp_offload_with_options<'a>(
+    experts_dir: &Path,
+    options: crate::expert_offload::ExpertOffloadOptions,
+    expected_num_experts: usize,
+    blocks: impl IntoIterator<Item = (usize, &'a mut PlainSwitchMlp)>,
+) -> Result<(), Exception> {
     let blocks: Vec<(usize, &mut PlainSwitchMlp)> = blocks.into_iter().collect();
     if blocks.is_empty() {
         return Err(Exception::custom("no MoE layers found to offload"));
     }
-    let experts = OffloadedExperts::open_shared(experts_dir, slab_bytes)?;
+    let experts = OffloadedExperts::open_shared_with_options(experts_dir, options)?;
     let layers = blocks.len();
     for (layer_idx, switch_mlp) in blocks {
         experts.validate_layer(

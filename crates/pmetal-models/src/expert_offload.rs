@@ -55,22 +55,66 @@ const DEFAULT_SLAB_BYTES: usize = 1 << 30;
 /// Environment variable that sets the slab size, in bytes.
 pub const SLAB_BYTES_ENV_VAR: &str = "PMETAL_EXPERT_SLAB_BYTES";
 
+/// Environment variable that sets the in-memory expert LRU cache budget, in MiB.
+pub const EXPERT_CACHE_MB_ENV_VAR: &str = "PMETAL_EXPERT_CACHE_MB";
+
+/// Runtime tuning options for [`OffloadedExperts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpertOffloadOptions {
+    /// Maximum expert bytes per slab window (defaults to `PMETAL_EXPERT_SLAB_BYTES` or 1 GiB).
+    pub slab_bytes: usize,
+    /// In-memory LRU cache capacity in bytes (`0` disables the RAM cache).
+    pub cache_bytes: usize,
+}
+
+impl Default for ExpertOffloadOptions {
+    fn default() -> Self {
+        let slab_bytes = std::env::var(SLAB_BYTES_ENV_VAR)
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_SLAB_BYTES);
+        let cache_bytes = std::env::var(EXPERT_CACHE_MB_ENV_VAR)
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .map(|mb| mb.saturating_mul(1024 * 1024))
+            .unwrap_or(0);
+        Self {
+            slab_bytes,
+            cache_bytes,
+        }
+    }
+}
+
 /// What the expert files have been asked for since the last reset.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ExpertReadStats {
-    /// Experts read (each unique expert of each window of each layer).
+    /// Experts read from disk (each miss unique expert of each window of each layer).
     pub experts: u64,
-    /// Bytes read.
+    /// Bytes read from disk.
     pub bytes: u64,
-    /// Time spent reading, microseconds (the GPU idles through it).
+    /// Time spent reading from disk, microseconds (the GPU idles through it).
     pub read_us: u64,
+    /// Expert lookups satisfied from the in-memory LRU cache.
+    pub cache_hits: u64,
+    /// Expert lookups that missed the in-memory LRU cache and read from disk.
+    pub cache_misses: u64,
 }
 
 impl ExpertReadStats {
     /// Read throughput in bytes per second, if anything was read.
     pub fn bytes_per_second(&self) -> Option<f64> {
         (self.read_us > 0).then(|| self.bytes as f64 / (self.read_us as f64 / 1e6))
+    }
+
+    /// Fraction of expert lookups served from the in-memory LRU cache.
+    pub fn cache_hit_rate(&self) -> f64 {
+        let total = self.cache_hits + self.cache_misses;
+        if total == 0 {
+            0.0
+        } else {
+            self.cache_hits as f64 / total as f64
+        }
     }
 }
 
@@ -79,6 +123,8 @@ struct ReadCounters {
     experts: AtomicU64,
     bytes: AtomicU64,
     read_us: AtomicU64,
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
 }
 
 /// Where the time of one offloaded layer went, for the profile.
@@ -205,8 +251,128 @@ impl SlabPool {
     }
 }
 
+struct LruNode {
+    key: (usize, usize),
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Contiguous-arena O(1) LRU cache of hot packed expert records.
+struct ExpertLruCache {
+    expert_size: usize,
+    capacity_slots: usize,
+    arena: Vec<u8>,
+    nodes: Vec<LruNode>,
+    map: HashMap<(usize, usize), usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl std::fmt::Debug for ExpertLruCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExpertLruCache")
+            .field("expert_size", &self.expert_size)
+            .field("capacity_slots", &self.capacity_slots)
+            .field("entries", &self.map.len())
+            .finish()
+    }
+}
+
+impl ExpertLruCache {
+    fn new(expert_size: usize, cache_bytes: usize) -> Option<Self> {
+        if expert_size == 0 {
+            return None;
+        }
+        let capacity_slots = cache_bytes / expert_size;
+        if capacity_slots == 0 {
+            return None;
+        }
+        Some(Self {
+            expert_size,
+            capacity_slots,
+            arena: Vec::new(),
+            nodes: Vec::with_capacity(capacity_slots.min(1024)),
+            map: HashMap::with_capacity(capacity_slots.min(1024)),
+            head: None,
+            tail: None,
+        })
+    }
+
+    fn detach(&mut self, idx: usize) {
+        let prev = self.nodes[idx].prev;
+        let next = self.nodes[idx].next;
+        match prev {
+            Some(p) => self.nodes[p].next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.nodes[n].prev = prev,
+            None => self.tail = prev,
+        }
+        self.nodes[idx].prev = None;
+        self.nodes[idx].next = None;
+    }
+
+    fn attach_head(&mut self, idx: usize) {
+        self.nodes[idx].prev = None;
+        self.nodes[idx].next = self.head;
+        if let Some(old_head) = self.head {
+            self.nodes[old_head].prev = Some(idx);
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn move_to_head(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.detach(idx);
+        self.attach_head(idx);
+    }
+
+    fn try_copy_into(&mut self, layer: usize, expert: usize, dst: &mut [u8]) -> bool {
+        let Some(&idx) = self.map.get(&(layer, expert)) else {
+            return false;
+        };
+        self.move_to_head(idx);
+        let start = idx * self.expert_size;
+        dst.copy_from_slice(&self.arena[start..start + self.expert_size]);
+        true
+    }
+
+    fn insert(&mut self, layer: usize, expert: usize, src: &[u8]) {
+        debug_assert_eq!(src.len(), self.expert_size);
+        let key = (layer, expert);
+        if let Some(&idx) = self.map.get(&key) {
+            self.move_to_head(idx);
+            return;
+        }
+        if self.nodes.len() < self.capacity_slots {
+            let idx = self.nodes.len();
+            self.arena.extend_from_slice(src);
+            self.nodes.push(LruNode {
+                key,
+                prev: None,
+                next: None,
+            });
+            self.attach_head(idx);
+            self.map.insert(key, idx);
+        } else if let Some(idx) = self.tail {
+            let old_key = self.nodes[idx].key;
+            self.map.remove(&old_key);
+            self.nodes[idx].key = key;
+            let start = idx * self.expert_size;
+            self.arena[start..start + self.expert_size].copy_from_slice(src);
+            self.move_to_head(idx);
+            self.map.insert(key, idx);
+        }
+    }
+}
+
 /// The routed experts of every sparse layer, read from their packed files as
-/// each layer routes.
+/// each layer routes (optionally backed by an in-memory LRU cache).
 #[derive(Debug)]
 pub struct OffloadedExperts {
     ctx: ExpertOffloadContext,
@@ -215,6 +381,7 @@ pub struct OffloadedExperts {
     slab_bytes: usize,
     params: QuantParams,
     counters: ReadCounters,
+    cache: Option<Mutex<ExpertLruCache>>,
 }
 
 impl std::fmt::Debug for SlabPool {
@@ -224,18 +391,25 @@ impl std::fmt::Debug for SlabPool {
 }
 
 impl OffloadedExperts {
-    /// Open the packed experts in `dir`, reading [`SLAB_BYTES_ENV_VAR`] or
-    /// defaulting to `DEFAULT_SLAB_BYTES`.
+    /// Open the packed experts in `dir`, reading [`SLAB_BYTES_ENV_VAR`] and
+    /// [`EXPERT_CACHE_MB_ENV_VAR`] (defaulting to `DEFAULT_SLAB_BYTES` and no RAM cache).
     pub fn open(dir: &Path) -> std::io::Result<Self> {
-        let slab_bytes = std::env::var(SLAB_BYTES_ENV_VAR)
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_SLAB_BYTES);
-        Self::open_with_slab_bytes(dir, slab_bytes)
+        Self::open_with_options(dir, ExpertOffloadOptions::default())
     }
 
     /// Open the packed experts in `dir` with an explicit slab budget in bytes.
     pub fn open_with_slab_bytes(dir: &Path, slab_bytes: usize) -> std::io::Result<Self> {
+        Self::open_with_options(
+            dir,
+            ExpertOffloadOptions {
+                slab_bytes,
+                ..ExpertOffloadOptions::default()
+            },
+        )
+    }
+
+    /// Open the packed experts in `dir` with explicit slab and LRU cache budgets.
+    pub fn open_with_options(dir: &Path, options: ExpertOffloadOptions) -> std::io::Result<Self> {
         let ctx = ExpertOffloadContext::new(dir)?;
         let layout = &ctx.layout;
         let params = QuantParams {
@@ -255,12 +429,14 @@ impl OffloadedExperts {
                 ),
             ));
         }
+        let cache = ExpertLruCache::new(layout.expert_size, options.cache_bytes).map(Mutex::new);
         Ok(Self {
             ctx,
             slabs: Arc::new(SlabPool::default()),
-            slab_bytes,
+            slab_bytes: options.slab_bytes,
             params,
             counters: ReadCounters::default(),
+            cache,
         })
     }
 
@@ -270,6 +446,8 @@ impl OffloadedExperts {
             experts: self.counters.experts.load(Ordering::Relaxed),
             bytes: self.counters.bytes.load(Ordering::Relaxed),
             read_us: self.counters.read_us.load(Ordering::Relaxed),
+            cache_hits: self.counters.cache_hits.load(Ordering::Relaxed),
+            cache_misses: self.counters.cache_misses.load(Ordering::Relaxed),
         }
     }
 
@@ -278,6 +456,8 @@ impl OffloadedExperts {
         self.counters.experts.store(0, Ordering::Relaxed);
         self.counters.bytes.store(0, Ordering::Relaxed);
         self.counters.read_us.store(0, Ordering::Relaxed);
+        self.counters.cache_hits.store(0, Ordering::Relaxed);
+        self.counters.cache_misses.store(0, Ordering::Relaxed);
     }
 
     /// The layout of the packed files.
@@ -295,6 +475,16 @@ impl OffloadedExperts {
             None => Self::open(dir),
         }
         .map_err(|e| Exception::custom(format!("expert offload init: {e}")))?;
+        Ok(Arc::new(experts))
+    }
+
+    /// Open packed experts from `dir` with explicit [`ExpertOffloadOptions`].
+    pub(crate) fn open_shared_with_options(
+        dir: &Path,
+        options: ExpertOffloadOptions,
+    ) -> Result<Arc<Self>, Exception> {
+        let experts = Self::open_with_options(dir, options)
+            .map_err(|e| Exception::custom(format!("expert offload init: {e}")))?;
         Ok(Arc::new(experts))
     }
 
@@ -474,25 +664,80 @@ impl OffloadedExperts {
 
             let slab = Arc::new(self.slabs.acquire(experts.len() * expert_size)?);
             let read_start = Instant::now();
-            let experts_usize: Vec<usize> = experts.iter().map(|&e| e as usize).collect();
-            // SAFETY: the slab holds `experts.len() * expert_size` bytes, and
-            // nothing else has it until the arrays below are built.
-            #[allow(unsafe_code)]
-            unsafe {
-                self.ctx
-                    .read_experts_into(layer_idx, &experts_usize, slab.ptr.as_ptr())
-            }
-            .map_err(|e| Exception::custom(format!("expert pread layer {layer_idx}: {e}")))?;
+            let (hits, misses_len) = if let Some(cache_lock) = &self.cache {
+                let mut misses: Vec<(usize, usize)> = Vec::new();
+                let mut hit_count = 0usize;
+                {
+                    let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    for (slot, &expert) in experts.iter().enumerate() {
+                        // SAFETY: `slab` holds `experts.len() * expert_size` bytes and is unaliased.
+                        #[allow(unsafe_code)]
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                slab.ptr.as_ptr().add(slot * expert_size),
+                                expert_size,
+                            )
+                        };
+                        if cache.try_copy_into(layer_idx, expert as usize, dst) {
+                            hit_count += 1;
+                        } else {
+                            misses.push((slot, expert as usize));
+                        }
+                    }
+                }
+                if !misses.is_empty() {
+                    // SAFETY: `slab` holds `experts.len() * expert_size` bytes, every miss slot is
+                    // distinct and within bounds, and nothing else reads `slab` yet.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        self.ctx
+                            .read_experts_into_slots(layer_idx, &misses, slab.ptr.as_ptr())
+                    }
+                    .map_err(|e| Exception::custom(format!("expert pread layer {layer_idx}: {e}")))?;
+
+                    let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let insert_cap = cache.capacity_slots.min(misses.len());
+                    for &(slot, expert_idx) in misses.iter().take(insert_cap) {
+                        // SAFETY: `read_experts_into_slots` just filled this slot.
+                        #[allow(unsafe_code)]
+                        let src = unsafe {
+                            std::slice::from_raw_parts(
+                                slab.ptr.as_ptr().add(slot * expert_size),
+                                expert_size,
+                            )
+                        };
+                        cache.insert(layer_idx, expert_idx, src);
+                    }
+                }
+                (hit_count, misses.len())
+            } else {
+                let experts_usize: Vec<usize> = experts.iter().map(|&e| e as usize).collect();
+                // SAFETY: the slab holds `experts.len() * expert_size` bytes, and
+                // nothing else has it until the arrays below are built.
+                #[allow(unsafe_code)]
+                unsafe {
+                    self.ctx
+                        .read_experts_into(layer_idx, &experts_usize, slab.ptr.as_ptr())
+                }
+                .map_err(|e| Exception::custom(format!("expert pread layer {layer_idx}: {e}")))?;
+                (0, experts.len())
+            };
             let read_us = read_start.elapsed().as_micros() as u64;
             timings.read_us += read_us;
-            timings.experts_read += experts.len();
+            timings.experts_read += misses_len;
             self.counters
                 .experts
-                .fetch_add(experts.len() as u64, Ordering::Relaxed);
+                .fetch_add(misses_len as u64, Ordering::Relaxed);
             self.counters
                 .bytes
-                .fetch_add((experts.len() * expert_size) as u64, Ordering::Relaxed);
+                .fetch_add((misses_len * expert_size) as u64, Ordering::Relaxed);
             self.counters.read_us.fetch_add(read_us, Ordering::Relaxed);
+            self.counters
+                .cache_hits
+                .fetch_add(hits as u64, Ordering::Relaxed);
+            self.counters
+                .cache_misses
+                .fetch_add(misses_len as u64, Ordering::Relaxed);
 
             let slots: Vec<u32> = window.iter().map(|e| slot_of[e]).collect();
             let slots = Array::from_slice(&slots, &[(end - start) as i32, top_k as i32]);
@@ -727,5 +972,35 @@ mod tests {
         // Still in use, so a second request allocates.
         let other = pool.acquire(10).unwrap();
         assert_ne!(other.ptr, again.ptr);
+    }
+
+    #[test]
+    fn expert_lru_cache_hits_eviction_and_byte_parity() {
+        let expert_size = 16usize;
+        let mut cache = ExpertLruCache::new(expert_size, expert_size * 2).unwrap();
+        let e0: Vec<u8> = (0..16u8).collect();
+        let e1: Vec<u8> = (16..32u8).collect();
+        let e2: Vec<u8> = (32..48u8).collect();
+
+        cache.insert(0, 0, &e0);
+        cache.insert(0, 1, &e1);
+        let mut buf = vec![0u8; expert_size];
+        // Hit on (0, 0) promotes it to MRU, making (0, 1) the LRU victim.
+        assert!(cache.try_copy_into(0, 0, &mut buf));
+        assert_eq!(buf, e0);
+
+        // Inserting (0, 2) must evict (0, 1) and keep (0, 0).
+        cache.insert(0, 2, &e2);
+        assert!(!cache.try_copy_into(0, 1, &mut buf));
+        assert!(cache.try_copy_into(0, 0, &mut buf));
+        assert_eq!(buf, e0);
+        assert!(cache.try_copy_into(0, 2, &mut buf));
+        assert_eq!(buf, e2);
+    }
+
+    #[test]
+    fn expert_lru_cache_zero_budget_is_disabled() {
+        assert!(ExpertLruCache::new(4096, 0).is_none());
+        assert!(ExpertLruCache::new(4096, 2048).is_none());
     }
 }

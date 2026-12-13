@@ -498,6 +498,14 @@ impl NemotronHAttention {
             return Module::forward(&mut self.o_proj, &merge(output));
         }
 
+        if mask.is_none()
+            && let Some((cache_ref, layer_idx)) = cache.as_mut()
+            && let Some(output) =
+                (*cache_ref).try_two_segment_attention(*layer_idx, &q, &k, &v, &attn_config, mask)?
+        {
+            return Module::forward(&mut self.o_proj, &merge(output));
+        }
+
         let (k, v) = match cache {
             Some((cache, layer_idx)) => cache.update_and_fetch(layer_idx, &k, &v)?,
             None => (k, v),
@@ -1114,6 +1122,28 @@ impl NemotronHForCausalLM {
         slab_bytes: usize,
     ) -> Result<(), Exception> {
         self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
+    }
+
+    /// Serve routed experts from `experts_dir` with explicit slab and LRU cache options.
+    pub fn enable_expert_offloading_with_options(
+        &mut self,
+        experts_dir: &std::path::Path,
+        options: crate::expert_offload::ExpertOffloadOptions,
+    ) -> Result<(), Exception> {
+        let expected = self.config().n_routed_experts.unwrap_or(0) as usize;
+        crate::common::switch_mlp::attach_plain_switch_mlp_offload_with_options(
+            experts_dir,
+            options,
+            expected,
+            self.backbone
+                .layers
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(i, l)| match &mut l.mixer {
+                    NemotronHMixer::Moe(b) => Some((i, &mut b.switch_mlp)),
+                    _ => None,
+                }),
+        )
     }
 
     fn enable_expert_offloading_inner(

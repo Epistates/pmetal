@@ -367,7 +367,7 @@ impl MiniCpm5MoeAttention {
         &mut self,
         x: &Array,
         mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
+        mut cache: Option<(&mut KVCache, usize)>,
         positions: Option<&Array>,
     ) -> Result<Array, Exception> {
         let (batch, seq_len) = (x.dim(0), x.dim(1));
@@ -399,6 +399,30 @@ impl MiniCpm5MoeAttention {
         );
         let q = rope_embedding(&q, rope_positions, &self.rotary);
         let k = rope_embedding(&k, rope_positions, &self.rotary);
+
+        if mask.is_none()
+            && let Some((c, layer_idx)) = cache.as_mut()
+        {
+            let two_seg_cfg =
+                FusedAttentionConfig::new(self.n_heads, self.n_kv_heads, self.head_dim)
+                    .with_scale(self.scale)
+                    .with_mask_type(AttentionMaskType::Causal);
+            if let Some(attn_out) = (*c).try_two_segment_attention(
+                *layer_idx,
+                &q,
+                &k,
+                &v,
+                &two_seg_cfg,
+                mask,
+            )? {
+                let attn_out = attn_out
+                    .transpose_axes(&[0, 2, 1, 3])
+                    .reshape(&[batch, seq_len, self.n_heads * self.head_dim]);
+                let gate = nn::sigmoid(&gate).as_dtype(attn_out.dtype_raw());
+                let gated = attn_out.multiply(&gate);
+                return Module::forward(&mut self.o_proj, &gated);
+            }
+        }
 
         let (k, v) = if let Some((c, layer_idx)) = cache {
             c.update_and_fetch(layer_idx, &k, &v)?
@@ -856,6 +880,28 @@ impl MiniCpm5MoeForCausalLM {
         slab_bytes: usize,
     ) -> Result<(), Exception> {
         self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
+    }
+
+    /// Serve routed experts from `experts_dir` with explicit slab and LRU cache options.
+    pub fn enable_expert_offloading_with_options(
+        &mut self,
+        experts_dir: &Path,
+        options: crate::expert_offload::ExpertOffloadOptions,
+    ) -> Result<(), Exception> {
+        let expected = self.model.config.n_routed_experts as usize;
+        crate::common::switch_mlp::attach_switch_mlp_offload_with_options(
+            experts_dir,
+            options,
+            expected,
+            self.model
+                .layers
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(i, l)| match &mut l.mlp {
+                    MiniCpm5MoeFfn::Sparse(b) => Some((i, &mut b.switch_mlp)),
+                    MiniCpm5MoeFfn::Dense(_) => None,
+                }),
+        )
     }
 
     fn enable_expert_offloading_inner(

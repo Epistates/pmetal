@@ -27,6 +27,7 @@
 
 use pmetal_runtime::compat::{Array, Exception};
 use pmetal_runtime::native_moe;
+pub use pmetal_runtime::native_moe::MoeRoutingOverride;
 
 /// Whether a parameter (or layer) path belongs to a MoE router: any segment
 /// is `router`, `gate` or `shared_expert_gate`. Qwen's and DeepSeek's router is
@@ -72,6 +73,32 @@ pub fn topk_normalize(
     // from the gradient (MLX >= 0.32 refuses a gather's VJP with respect to
     // indices) and as the `i32` this module's callers expect.
     let (top_indices, weights) = native_moe::top_k_scores(scores, top_k, norm_topk_prob);
+    Ok((top_indices.as_type::<i32>(), weights))
+}
+
+/// [`topk_normalize`] with runtime `top_k` override and optional Eq. 4
+/// "Watch Your Norms" per-token α rescaling (`α = sum(top-r) / sum(top-k_train)`).
+pub fn topk_normalize_wyn(
+    scores: &Array,
+    top_k: i32,
+    train_top_k: i32,
+    norm_topk_prob: bool,
+    norm_rescale: bool,
+) -> Result<(Array, Array), Exception> {
+    if !norm_rescale || top_k == train_top_k {
+        return topk_normalize(scores, top_k, norm_topk_prob);
+    }
+    let experts = scores.dim(-1);
+    if top_k <= 0 || top_k > experts || train_top_k <= 0 || train_top_k > experts || scores.ndim() != 2
+    {
+        return Err(Exception::custom(format!(
+            "topk_normalize_wyn: top_k ({top_k}) and train_top_k ({train_top_k}) must be within \
+             1..={experts} for scores of shape [N, experts], got {:?}",
+            scores.shape()
+        )));
+    }
+    let (top_indices, weights) =
+        native_moe::top_k_scores_wyn(scores, top_k, train_top_k, norm_topk_prob, norm_rescale);
     Ok((top_indices.as_type::<i32>(), weights))
 }
 
@@ -238,5 +265,16 @@ mod tests {
         let scores = Array::from_slice(&[0.1, 0.2], &[1, 2]);
         assert!(topk_normalize(&scores, 0, false).is_err());
         assert!(topk_normalize(&scores, -1, true).is_err());
+    }
+
+    #[test]
+    fn topk_normalize_wyn_matches_host_reference() {
+        let scores = Array::from_slice(&[0.45, 0.25, 0.15, 0.10, 0.05], &[1, 5]);
+        let (inds, mut weights) = topk_normalize_wyn(&scores, 4, 2, true, true).unwrap();
+        assert_eq!(inds.shape(), &[1, 4]);
+        let vals = weights.to_f32_vec(4).unwrap();
+        // sum_4 = 0.95, sum_2 = 0.70 => total weight sum = 0.95 / 0.70
+        let total: f32 = vals.iter().sum();
+        assert!((total - 0.95 / 0.70).abs() < 1e-5, "total={total}");
     }
 }

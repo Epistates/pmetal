@@ -1140,6 +1140,28 @@ impl DeepSeek {
         self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
     }
 
+    /// Serve routed experts from `experts_dir` with explicit slab and LRU cache options.
+    pub fn enable_expert_offloading_with_options(
+        &mut self,
+        experts_dir: &std::path::Path,
+        options: crate::expert_offload::ExpertOffloadOptions,
+    ) -> Result<()> {
+        let expected = self.config.n_routed_experts.unwrap_or(0) as usize;
+        crate::common::switch_mlp::attach_switch_mlp_offload_with_options(
+            experts_dir,
+            options,
+            expected,
+            self.model
+                .layers
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(i, l)| match &mut l.mlp {
+                    DeepSeekMLPType::MoE(b) => Some((i, &mut b.switch_mlp)),
+                    DeepSeekMLPType::Dense(_) => None,
+                }),
+        )
+    }
+
     fn enable_expert_offloading_inner(
         &mut self,
         experts_dir: &std::path::Path,

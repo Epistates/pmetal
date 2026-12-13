@@ -322,6 +322,13 @@ impl Qwen3MoEAttention {
                     let output = output.reshape(&[batch, seq_len, self.n_heads * self.head_dim]);
                     return Ok(self.o_proj.forward(&output));
                 }
+                if let Some(output) = (*cache_ref)
+                    .try_two_segment_attention(*layer_idx, &q, &k, &v, &attn_config, mask)?
+                {
+                    let output = output.transpose_axes(&[0, 2, 1, 3]);
+                    let output = output.reshape(&[batch, seq_len, self.n_heads * self.head_dim]);
+                    return Ok(self.o_proj.forward(&output));
+                }
             }
         }
 
@@ -418,9 +425,23 @@ impl Qwen3MoERouter {
     /// cast to the activation dtype last
     /// ([`native_moe::route_top_k`](pmetal_runtime::native_moe::route_top_k), the
     /// router the native engine runs too).
-    fn route(&self, x: &Array, top_k: i32, norm_topk_prob: bool) -> (Array, Array) {
+    fn route(
+        &self,
+        x: &Array,
+        top_k: i32,
+        train_top_k: i32,
+        norm_topk_prob: bool,
+        norm_rescale: bool,
+    ) -> (Array, Array) {
         let logits = x.matmul(&self.weight.as_dtype(x.dtype().as_i32()).t());
-        pmetal_runtime::native_moe::route_top_k(&logits, top_k, norm_topk_prob, x.dtype().as_i32())
+        pmetal_runtime::native_moe::route_top_k_wyn(
+            &logits,
+            top_k,
+            train_top_k,
+            norm_topk_prob,
+            norm_rescale,
+            x.dtype().as_i32(),
+        )
     }
 }
 
@@ -435,8 +456,12 @@ impl Qwen3MoERouter {
 pub struct Qwen3MoEBlock {
     /// Top-k experts per token.
     pub top_k: usize,
+    /// Trained top-k experts per token (for WYN α rescaling).
+    pub train_top_k: usize,
     /// Whether to normalize top-k probabilities.
     pub norm_topk_prob: bool,
+    /// Apply Eq. 4 per-token α rescaling when `top_k != train_top_k`.
+    pub norm_rescale: bool,
     /// The router.
     pub gate: Qwen3MoERouter,
     /// The routed experts.
@@ -456,7 +481,9 @@ impl Qwen3MoEBlock {
         }
         Ok(Self {
             top_k: config.num_experts_per_tok as usize,
+            train_top_k: config.num_experts_per_tok as usize,
             norm_topk_prob: config.norm_topk_prob,
+            norm_rescale: false,
             gate: Qwen3MoERouter::new(config.hidden_size, num_experts),
             switch_mlp: SwitchMlp::new(
                 num_experts,
@@ -467,6 +494,25 @@ impl Qwen3MoEBlock {
         })
     }
 
+    /// Override runtime `top_k` and/or enable Eq. 4 per-token α norm rescaling.
+    pub fn set_routing_override(
+        &mut self,
+        override_cfg: crate::moe_routing::MoeRoutingOverride,
+    ) -> Result<(), Exception> {
+        if let Some(k) = override_cfg.top_k {
+            let num_experts = self.gate.weight.dim(0);
+            if k <= 0 || k > num_experts {
+                return Err(Exception::custom(format!(
+                    "moe_top_k {k} must be within 1..={num_experts}"
+                )));
+            }
+            self.top_k = k as usize;
+            self.switch_mlp.top_k = k as usize;
+        }
+        self.norm_rescale = override_cfg.norm_rescale;
+        Ok(())
+    }
+
     /// Every expert over every token, each weighted by the router's weight for
     /// it where the router picked it and zero elsewhere: the routed sum written
     /// out densely, from primitives.
@@ -475,9 +521,13 @@ impl Qwen3MoEBlock {
         let shape = x.shape().to_vec();
         let hidden = shape[shape.len() - 1];
         let flat = x.reshape(&[-1, hidden]);
-        let (indices, weights) = self
-            .gate
-            .route(&flat, self.top_k as i32, self.norm_topk_prob);
+        let (indices, weights) = self.gate.route(
+            &flat,
+            self.top_k as i32,
+            self.train_top_k as i32,
+            self.norm_topk_prob,
+            self.norm_rescale,
+        );
         let mut routed =
             pmetal_runtime::compat::ops::zeros_dtype(&[flat.dim(0), hidden], flat.dtype());
         let expert = |linear: &pmetal_runtime::nn::moe::Linear, e: i32| {
@@ -501,9 +551,13 @@ impl Qwen3MoEBlock {
         let shape = x.shape().to_vec();
         let hidden = shape[shape.len() - 1];
         let flat = x.reshape(&[-1, hidden]);
-        let (indices, weights) = self
-            .gate
-            .route(&flat, self.top_k as i32, self.norm_topk_prob);
+        let (indices, weights) = self.gate.route(
+            &flat,
+            self.top_k as i32,
+            self.train_top_k as i32,
+            self.norm_topk_prob,
+            self.norm_rescale,
+        );
         let routed = self.switch_mlp.forward(&flat, &indices, &weights)?;
         Ok(routed.reshape(&shape))
     }
@@ -891,6 +945,19 @@ impl Qwen3MoE {
         }
     }
 
+    /// Override active MoE experts per token and/or enable Eq. 4 per-token α norm rescaling.
+    pub fn set_moe_routing_override(
+        &mut self,
+        override_cfg: crate::moe_routing::MoeRoutingOverride,
+    ) -> Result<(), Exception> {
+        for layer in &mut self.model.layers {
+            if let Qwen3MoEFeedForward::MoE(block) = &mut layer.mlp {
+                block.set_routing_override(override_cfg)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether any MoE layer holds placeholder routed experts awaiting offload.
     pub fn requires_expert_offloading(&self) -> bool {
         self.model
@@ -924,6 +991,28 @@ impl Qwen3MoE {
         slab_bytes: usize,
     ) -> Result<(), Exception> {
         self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
+    }
+
+    /// Serve routed experts from `experts_dir` with explicit slab and LRU cache options.
+    pub fn enable_expert_offloading_with_options(
+        &mut self,
+        experts_dir: &std::path::Path,
+        options: crate::expert_offload::ExpertOffloadOptions,
+    ) -> Result<(), Exception> {
+        let expected = self.config.num_experts as usize;
+        crate::common::switch_mlp::attach_switch_mlp_offload_with_options(
+            experts_dir,
+            options,
+            expected,
+            self.model
+                .layers
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(i, l)| match &mut l.mlp {
+                    Qwen3MoEFeedForward::MoE(b) => Some((i, &mut b.switch_mlp)),
+                    Qwen3MoEFeedForward::Dense(_) => None,
+                }),
+        )
     }
 
     fn enable_expert_offloading_inner(

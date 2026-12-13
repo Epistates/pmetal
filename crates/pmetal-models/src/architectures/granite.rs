@@ -1219,10 +1219,31 @@ impl GraniteForCausalLM {
         self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
     }
 
+    /// Serve routed experts from `experts_dir` with explicit slab and LRU cache options.
+    pub fn enable_expert_offloading_with_options(
+        &mut self,
+        experts_dir: &std::path::Path,
+        options: crate::expert_offload::ExpertOffloadOptions,
+    ) -> Result<(), Exception> {
+        self.enable_expert_offloading_with_opts_inner(experts_dir, options)
+    }
+
     fn enable_expert_offloading_inner(
         &mut self,
         experts_dir: &std::path::Path,
         slab_bytes: Option<usize>,
+    ) -> Result<(), Exception> {
+        let mut opts = crate::expert_offload::ExpertOffloadOptions::default();
+        if let Some(bytes) = slab_bytes {
+            opts.slab_bytes = bytes;
+        }
+        self.enable_expert_offloading_with_opts_inner(experts_dir, opts)
+    }
+
+    fn enable_expert_offloading_with_opts_inner(
+        &mut self,
+        experts_dir: &std::path::Path,
+        options: crate::expert_offload::ExpertOffloadOptions,
     ) -> Result<(), Exception> {
         let moe_layers: Vec<(usize, &mut GraniteMoe)> = self
             .model
@@ -1235,7 +1256,7 @@ impl GraniteForCausalLM {
             return Err(Exception::custom("no MoE layers found to offload"));
         }
         let experts =
-            crate::expert_offload::OffloadedExperts::open_shared(experts_dir, slab_bytes)?;
+            crate::expert_offload::OffloadedExperts::open_shared_with_options(experts_dir, options)?;
         let expected = self.config.num_experts() as usize;
         let count = moe_layers.len();
         for (layer_idx, moe) in moe_layers {

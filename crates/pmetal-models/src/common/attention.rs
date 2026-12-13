@@ -188,6 +188,23 @@ where
         }
     }
 
+    if mask.is_none()
+        && let Some((cache_ref, layer_idx)) = cache.as_mut()
+        && let Some(output) = (*cache_ref).try_two_segment_attention(
+            *layer_idx,
+            &queries,
+            &keys,
+            &values,
+            &attn_config,
+            mask,
+        )?
+    {
+        let output = output
+            .transpose_axes(&[0, 2, 1, 3])
+            .reshape(&[batch, seq_len, -1]);
+        return Module::forward(o_proj, &output);
+    }
+
     let (keys, values, cache_mask) = if let Some((cache, layer_idx)) = cache {
         let (k, v) = cache.update_and_fetch(layer_idx, &keys, &values)?;
         let wmask = if mask.is_none() {

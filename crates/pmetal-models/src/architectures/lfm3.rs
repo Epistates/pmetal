@@ -543,7 +543,7 @@ impl Lfm3Attention {
         &mut self,
         x: &Array,
         mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
+        mut cache: Option<(&mut KVCache, usize)>,
         positions: Option<&Array>,
     ) -> Result<Array, Exception> {
         let (batch, seq_len) = (x.dim(0), x.dim(1));
@@ -578,6 +578,35 @@ impl Lfm3Attention {
             }
         };
         let (q, k) = self.rotary.apply(&q, &k, pos)?;
+
+        if mask.is_none()
+            && let Some((c, layer_idx)) = cache.as_mut()
+        {
+            let mask_type = match self.sliding_window {
+                Some(w) => AttentionMaskType::SlidingWindow(w),
+                None => AttentionMaskType::Causal,
+            };
+            let two_seg_cfg =
+                FusedAttentionConfig::new(self.n_heads, self.n_kv_heads, self.head_dim)
+                    .with_scale(self.scale)
+                    .with_mask_type(mask_type);
+            if let Some(attn_out) =
+                (*c).try_two_segment_attention(*layer_idx, &q, &k, &v, &two_seg_cfg, mask)?
+            {
+                let attn_out = attn_out.transpose_axes(&[0, 2, 1, 3]);
+                let gate = nn::sigmoid(&Module::forward(&mut self.gate_proj, x)?).reshape(&[
+                    batch,
+                    seq_len,
+                    self.n_heads,
+                    1,
+                ]);
+                let gated =
+                    attn_out
+                        .multiply(&gate)
+                        .reshape(&[batch, seq_len, self.n_heads * self.head_dim]);
+                return Module::forward(&mut self.o_proj, &gated);
+            }
+        }
 
         let (k, v) = if let Some((c, layer_idx)) = cache {
             c.update_and_fetch(layer_idx, &k, &v)?

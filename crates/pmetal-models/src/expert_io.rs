@@ -611,6 +611,51 @@ impl ExpertOffloadContext {
         unsafe { self.io_pool.submit_scatter_reads(&requests) }
     }
 
+    /// Read specific `(slot, expert_idx)` pairs of `layer_idx` into `dst + slot * expert_size`.
+    ///
+    /// # Safety
+    /// Every `slot` must fall within the writable `dst` allocation and all
+    /// `slot` indices in `slot_and_expert` must be distinct.
+    #[allow(unsafe_code)]
+    pub unsafe fn read_experts_into_slots(
+        &self,
+        layer_idx: usize,
+        slot_and_expert: &[(usize, usize)],
+        dst: *mut u8,
+    ) -> std::io::Result<()> {
+        if slot_and_expert.is_empty() {
+            return Ok(());
+        }
+        let file = self.file_manager.file_for_layer(layer_idx).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Layer {} has no MoE expert file", layer_idx),
+            )
+        })?;
+        let expert_size = self.file_manager.expert_size();
+        let mut requests = Vec::with_capacity(slot_and_expert.len());
+        for &(slot, expert_idx) in slot_and_expert {
+            if expert_idx >= self.layout.num_experts {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "expert {expert_idx} out of range for {} experts",
+                        self.layout.num_experts
+                    ),
+                ));
+            }
+            requests.push(IoReadRequest {
+                file: file.clone(),
+                offset: self.file_manager.expert_offset(expert_idx),
+                dst_addr: dst as usize + slot * expert_size,
+                size: expert_size,
+            });
+        }
+        // SAFETY: caller guarantees distinct slots within live writable `dst`.
+        let handle = unsafe { self.io_pool.submit_scatter_reads(&requests) }?;
+        handle.finish()
+    }
+
     /// Read the records of `expert_indices` of `layer_idx` into the memory at
     /// `dst`, expert `i` at `dst + i * expert_size`, in parallel.
     ///
