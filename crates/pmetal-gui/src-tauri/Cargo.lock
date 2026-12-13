@@ -1211,7 +1211,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -4176,7 +4176,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "flate2",
  "half",
@@ -4192,7 +4192,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-core"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "chrono",
  "dirs 7.0.0",
@@ -4209,7 +4209,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-core-derive"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4218,7 +4218,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-data"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "arrow",
  "base64 0.23.1",
@@ -4242,7 +4242,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-gguf"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "byteorder",
  "half",
@@ -4257,7 +4257,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-gui"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "apple-native-keyring-store",
  "chrono",
@@ -4279,7 +4279,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-hub"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "dirs 7.0.0",
  "futures",
@@ -4299,7 +4299,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-metal"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "dirs 7.0.0",
  "dispatch2",
@@ -4316,7 +4316,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-runtime"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "cc",
  "cmake",
@@ -4333,7 +4333,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-supervisor"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anstream",
  "chrono",
@@ -5232,9 +5232,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash",
  "indexmap 2.14.2",
