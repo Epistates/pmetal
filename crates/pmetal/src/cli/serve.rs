@@ -84,6 +84,15 @@ pub struct ServeArgs {
     #[arg(long = "experts-dir")]
     pub experts_dir: Option<String>,
 
+    /// Checkpoint (HF id or local path) supplying higher-precision PLE / n-gram
+    /// weights for Gemma 4 or Qwen4-Exp.
+    #[arg(long = "ple-model")]
+    pub ple_model: Option<String>,
+
+    /// Stream PLE / n-gram tables from NVMe/SSD (auto = offload when > 2 GiB).
+    #[arg(long = "ple-offload", default_value = "auto", value_parser = ["auto", "off", "on"])]
+    pub ple_offload: String,
+
     /// Path to a LoRA adapter directory or safetensors file to serve on top of the base model.
     #[arg(long = "lora")]
     pub lora: Option<String>,
@@ -267,6 +276,8 @@ impl ServeArgs {
             cache_limit: self.cache_limit,
             max_seq_len: self.max_seq_len,
             experts_dir: self.experts_dir,
+            ple_model: self.ple_model,
+            ple_offload: self.ple_offload,
             lora: self.lora,
             fp8: self.fp8,
             kv_quant: self.kv_quant,

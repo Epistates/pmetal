@@ -396,3 +396,24 @@ async fn resolve_model_path(path_or_id: &str, need_tokenizer: bool) -> Result<Pa
     }
     Ok(path)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comparison_speedup_handles_positive_and_zero_baseline() {
+        let cmp = Comparison {
+            tok_per_sec: 10.0,
+            identical: true,
+            divergence: None,
+        };
+        assert!((cmp.speedup(25.0) - 2.5).abs() < 1e-6);
+        let zero = Comparison {
+            tok_per_sec: 0.0,
+            identical: false,
+            divergence: None,
+        };
+        assert_eq!(zero.speedup(25.0), 0.0);
+    }
+}

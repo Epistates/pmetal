@@ -158,3 +158,64 @@ pub fn get_prompt(name: &str, args: Option<Value>) -> McpResult<PromptResult> {
     };
     Ok(PromptResult::user(text))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::JobManager;
+    use crate::policy::PathPolicy;
+
+    fn test_core(dir: &std::path::Path) -> Core {
+        Core::new(
+            JobManager::new(),
+            PathPolicy::new(dir.to_path_buf(), vec![dir.to_path_buf()]),
+        )
+    }
+
+    #[test]
+    fn resources_cover_device_jobs_and_reject_invalid_subpaths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = test_core(tmp.path());
+
+        let dev = read(&core, DEVICE_URI).expect("pmetal://device");
+        assert!(!dev.contents.is_empty());
+
+        let jobs = read(&core, JOBS_URI).expect("pmetal://jobs");
+        assert!(!jobs.contents.is_empty());
+
+        assert!(read(&core, "pmetal://jobs/nonexistent").is_err());
+        assert!(read(&core, "pmetal://jobs/nonexistent/other").is_err());
+        assert!(read(&core, "pmetal://unknown").is_err());
+    }
+
+    #[test]
+    fn prompts_render_and_validate_arguments() {
+        let names: Vec<String> = prompts().into_iter().map(|p| p.name).collect();
+        assert_eq!(names, ["finetune", "evaluate_adapter", "export_for_ollama"]);
+
+        let eval_res = get_prompt(
+            "evaluate_adapter",
+            Some(serde_json::json!({
+                "model": "Qwen/Qwen3-0.6B",
+                "adapter": "/tmp/adapter",
+                "dataset": "/tmp/eval.jsonl"
+            })),
+        )
+        .unwrap();
+        assert!(!eval_res.messages.is_empty());
+
+        let ollama_res = get_prompt(
+            "export_for_ollama",
+            Some(serde_json::json!({
+                "model": "Qwen/Qwen3-0.6B",
+                "adapter": "/tmp/adapter",
+                "output": "/tmp/out"
+            })),
+        )
+        .unwrap();
+        assert!(!ollama_res.messages.is_empty());
+
+        assert!(get_prompt("finetune", Some(serde_json::json!({"model": "a"}))).is_err());
+        assert!(get_prompt("no_such_prompt", None).is_err());
+    }
+}

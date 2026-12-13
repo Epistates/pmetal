@@ -118,6 +118,10 @@ pub struct EngineRequest {
     /// A Gemma 4 draft model (an MTP assistant) proposes tokens the target
     /// verifies.
     pub gemma_draft_model: bool,
+    /// A donor checkpoint overrides PLE / n-gram weights (`--ple-model`).
+    pub ple_model: bool,
+    /// SSD/NVMe PLE / n-gram offload mode (`--ple-offload`).
+    pub ple_offload: pmetal_runtime::disk_embedding::PleOffloadMode,
 }
 
 /// Choose the engine for the checkpoint in `model_path`: the architecture's
@@ -149,7 +153,14 @@ pub fn select_engine(model_path: &Path, request: &EngineRequest) -> EngineChoice
     if request.gemma_draft_model {
         return shared("Gemma 4 draft-model decoding verifies on the shared model");
     }
-    match detect_arch(model_path) {
+    let arch = detect_arch(model_path);
+    if (request.ple_model
+        || request.ple_offload != pmetal_runtime::disk_embedding::PleOffloadMode::Auto)
+        && arch != Some(NativeArch::Gemma4)
+    {
+        return shared("PLE donor override and offload policy run on the shared model");
+    }
+    match arch {
         Some(arch) => EngineChoice {
             engine: Engine::Native,
             reason: format!(
@@ -649,6 +660,30 @@ pub fn run_native_inference_ext(
     params: pmetal_runtime::decode::SamplingParams,
     turboquant: Option<TurboQuantConfig>,
     quant_config: Option<pmetal_runtime::qwen3_native::QuantCacheConfig>,
+    on_token: impl FnMut(u32) -> bool,
+) -> Result<NativeGenerationOutput, String> {
+    run_native_inference_with_ple(
+        model_path,
+        input_ids,
+        max_tokens,
+        params,
+        turboquant,
+        quant_config,
+        pmetal_runtime::gemma4_native::Gemma4NativeLoadOptions::default(),
+        on_token,
+    )
+}
+
+/// Native inference with explicit Gemma 4 PLE donor override and offload options.
+#[allow(clippy::too_many_arguments)]
+pub fn run_native_inference_with_ple(
+    model_path: &Path,
+    input_ids: &[u32],
+    max_tokens: usize,
+    params: pmetal_runtime::decode::SamplingParams,
+    turboquant: Option<TurboQuantConfig>,
+    quant_config: Option<pmetal_runtime::qwen3_native::QuantCacheConfig>,
+    ple_options: pmetal_runtime::gemma4_native::Gemma4NativeLoadOptions,
     mut on_token: impl FnMut(u32) -> bool,
 ) -> Result<NativeGenerationOutput, String> {
     let arch = detect_arch(model_path)
@@ -700,7 +735,14 @@ pub fn run_native_inference_ext(
             quant_config,
             &mut on_token,
         ),
-        NativeArch::Gemma4 => run_gemma4(model_path, input_ids, max_tokens, params, &mut on_token),
+        NativeArch::Gemma4 => run_gemma4(
+            model_path,
+            input_ids,
+            max_tokens,
+            params,
+            ple_options,
+            &mut on_token,
+        ),
     }
 }
 
@@ -1053,6 +1095,7 @@ fn run_gemma4(
     input_ids: &[u32],
     max_tokens: usize,
     params: pmetal_runtime::decode::SamplingParams,
+    ple_options: pmetal_runtime::gemma4_native::Gemma4NativeLoadOptions,
     on_token: &mut dyn FnMut(u32) -> bool,
 ) -> Result<NativeGenerationOutput, String> {
     use pmetal_runtime::gemma4_native;
@@ -1073,7 +1116,7 @@ fn run_gemma4(
                 config.global_head_dim
             )
         },
-        gemma4_native::load_model,
+        move |path, config| gemma4_native::load_model_with_options(path, config, &ple_options),
         gemma4_native::build_cache,
         gemma4_native::prefill_first_token,
         |weights, config, cache, first_tok, remaining, sampler, on_token| {

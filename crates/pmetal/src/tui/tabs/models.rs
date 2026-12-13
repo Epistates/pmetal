@@ -204,6 +204,9 @@ pub struct ModelsTab {
     pub custom_dirs: CustomDirs,
     /// What the GPU reports it can address (queried once at startup).
     pub device_spec: Option<pmetal_hub::DeviceSpec>,
+    /// Optional override for `(output_root, hub_cache)` used by isolated tests.
+    output_root: PathBuf,
+    hub_cache_override: Option<PathBuf>,
 }
 
 impl ModelsTab {
@@ -222,14 +225,33 @@ impl ModelsTab {
             searching: false,
             custom_dirs: CustomDirs::models(),
             device_spec,
+            output_root: PathBuf::from("./output"),
+            hub_cache_override: None,
+        }
+    }
+
+    /// A tab with explicit scan roots (and empty custom dirs) for isolated tests.
+    pub fn with_scan_roots(
+        device_spec: Option<pmetal_hub::DeviceSpec>,
+        output_root: PathBuf,
+        hub_cache: PathBuf,
+    ) -> Self {
+        Self {
+            custom_dirs: CustomDirs::empty(),
+            output_root,
+            hub_cache_override: Some(hub_cache),
+            ..Self::with_device(device_spec)
         }
     }
 
     /// What a scan should look at now.
     pub fn scan_plan(&self) -> ScanPlan {
         ScanPlan {
-            output_root: PathBuf::from("./output"),
-            hub_cache: pmetal_hub::cache_dir(),
+            output_root: self.output_root.clone(),
+            hub_cache: self
+                .hub_cache_override
+                .clone()
+                .unwrap_or_else(pmetal_hub::cache_dir),
             custom_dirs: self.custom_dirs.dirs().to_vec(),
             device: self.device_spec.clone(),
         }

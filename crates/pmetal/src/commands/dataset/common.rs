@@ -144,7 +144,7 @@ pub(super) fn format_name(format: &DatasetFormat) -> &'static str {
         DatasetFormat::Reasoning => "reasoning",
         DatasetFormat::PromptCompletion => "prompt-completion",
         DatasetFormat::Auto => "auto",
-        DatasetFormat::Custom { .. } => "custom",
+        DatasetFormat::Custom { .. } | _ => "custom",
     }
 }
 

@@ -114,10 +114,7 @@ fn serve_returns_reasoning_apart_from_the_answer() {
         let port = pick_free_port();
         tokio::spawn(pmetal_serve::server::run_server(
             engine,
-            ServeConfig {
-                port,
-                ..Default::default()
-            },
+            ServeConfig::builder().port(port).build(),
         ));
         wait_for(port).await;
 

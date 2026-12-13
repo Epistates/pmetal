@@ -233,7 +233,7 @@ impl Tab {
     /// - Training family: Training, EmbedTrain, Pretrain, Distillation, Rlkd, Grpo, Preference,
     ///   TrainMtp, TrainDraft, TrainDiffusion, TrainTts, TrainAsr
     /// - Dashboard (metrics monitor) after training group
-    /// - Inference/serving/audio: Inference, DFlash, Decide, Serve, Speak, Transcribe, Vocode
+    /// - Inference/serving/audio/image: Inference, DFlash, Decide, Serve, Speak, Transcribe, Upscale, Vocode
     /// - Post-processing: Fuse, Quantize, IMatrix, PackExperts, Merge, Bench, Eval
     /// - External exports: Modelfile
     /// - Jobs log last

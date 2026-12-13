@@ -13,8 +13,18 @@ use pmetal_cache::kv_cache::{
 use pmetal_core::jobs::InferSpec;
 use pmetal_data::Tokenizer;
 use pmetal_data::chat_templates::{ChatTemplateKwargs, ChatTemplateType, Message, ToolDefinition};
+use pmetal_data::image_processing::{
+    Gemma4ImageBatch, Gemma4ImageProcessor, expand_gemma4_image_placeholders,
+};
 use pmetal_data::qwen_vl_processing::{ProcessedMedia, QwenVlProcessor};
-use pmetal_models::architectures::qwen3_5_vision::Qwen3_5MultimodalConfig;
+use pmetal_models::architectures::gemma4_vision::{
+    Gemma4MultimodalConfig, Gemma4Vision, merge_gemma4_image_features,
+};
+use pmetal_models::architectures::inkling2::{
+    Inkling2ImageProcessor, Inkling2ProcessedImage, Inkling2VisionModel, expand_image_placeholders,
+    merge_inkling2_image_features,
+};
+use pmetal_models::architectures::qwen3_5_vision::{Qwen3_5MultimodalConfig, Qwen3_5Vision};
 use pmetal_models::architectures::{
     Gemma4AssistantForCausalLM, Qwen3NextConfig, Qwen3NextMtpForCausalLM,
     load_gemma4_assistant_from_dir, load_qwen3_next_mtp_from_dir,
@@ -25,7 +35,7 @@ pub use pmetal_models::cache_policy::{
     explicit_cache_mode_override, log_cache_selection, select_cache_mode_for_model,
     select_cache_mode_with_working_set,
 };
-use pmetal_models::dispatcher::DynamicModel;
+use pmetal_models::dispatcher::{DynamicModel, ModelArchitecture};
 use pmetal_models::generation::GenerationConfig;
 use pmetal_models::{
     Gemma4MtpConfig, GenerationOutput, Qwen3NextMtpConfig, StopReason,
@@ -70,6 +80,10 @@ pub struct InferenceRunnerConfig {
     pub qwen_mtp_draft_tokens: usize,
     /// Optional packed expert weights directory for SSD-offloaded MoE.
     pub experts_dir: Option<String>,
+    /// Optional donor checkpoint path supplying higher-precision PLE / n-gram weights.
+    pub ple_model_path: Option<PathBuf>,
+    /// Policy for streaming large PLE / n-gram tables from SSD/NVMe.
+    pub ple_offload: pmetal_runtime::disk_embedding::PleOffloadMode,
     /// Quantize weights to FP8 E4M3 (~2x memory savings).
     pub fp8: bool,
 
@@ -172,6 +186,8 @@ impl Default for InferenceRunnerConfig {
             qwen_mtp: false,
             qwen_mtp_draft_tokens: Qwen3NextMtpConfig::default().num_draft_tokens,
             experts_dir: None,
+            ple_model_path: None,
+            ple_offload: pmetal_runtime::disk_embedding::PleOffloadMode::Auto,
             fp8: false,
             prompt: String::new(),
             chat_messages: None,
@@ -240,6 +256,7 @@ impl InferenceRunnerConfig {
                     .map_err(|e| format!("kv_turboquant_preset: {e}"))
             })
             .transpose()?;
+        let ple_offload = parse_ple_offload(&spec.ple_offload)?;
         Ok(Self {
             model_path: PathBuf::new(),
             lora_path: spec.lora.clone(),
@@ -248,6 +265,8 @@ impl InferenceRunnerConfig {
             qwen_mtp: spec.mtp,
             qwen_mtp_draft_tokens: spec.mtp_draft_tokens.max(1),
             experts_dir: spec.experts_dir.clone(),
+            ple_model_path: None,
+            ple_offload,
             fp8: spec.fp8,
             prompt: spec.prompt.clone(),
             chat_messages: None,
@@ -299,6 +318,19 @@ impl InferenceRunnerConfig {
     }
 }
 
+fn parse_ple_offload(
+    value: &str,
+) -> Result<pmetal_runtime::disk_embedding::PleOffloadMode, String> {
+    match value {
+        "auto" => Ok(pmetal_runtime::disk_embedding::PleOffloadMode::Auto),
+        "on" => Ok(pmetal_runtime::disk_embedding::PleOffloadMode::On),
+        "off" => Ok(pmetal_runtime::disk_embedding::PleOffloadMode::Off),
+        other => Err(format!(
+            "ple_offload: unsupported mode `{other}` (expected auto, on, or off)"
+        )),
+    }
+}
+
 /// Loaded model — either a standard model or a LoRA-merged model.
 #[allow(clippy::large_enum_variant)]
 enum LoadedModel {
@@ -318,7 +350,7 @@ enum LoadedModel {
 ///
 /// `tokenizer` is a separate public field to enable split-borrowing:
 /// callers can hold `&runner.tokenizer` while calling
-/// `runner.gen.generate_streaming()`.
+/// `runner.state.generate_streaming()`.
 pub struct InferenceRunner {
     /// Tokenizer for encoding/decoding. Public for split-borrow access
     /// during streaming (borrow this before calling `generate_streaming`).
@@ -352,6 +384,10 @@ pub struct InferenceGenState {
     native_quant_config: Option<pmetal_runtime::qwen3_native::QuantCacheConfig>,
     /// Model directory path — used for native InlineArray weight loading.
     model_path: PathBuf,
+    /// Optional donor PLE checkpoint path for native Gemma 4 loading.
+    ple_model_path: Option<PathBuf>,
+    /// PLE offload policy for native Gemma 4 loading.
+    ple_offload: pmetal_runtime::disk_embedding::PleOffloadMode,
     /// Decode throughput metrics from the last native generation run.
     /// `None` on non-native paths or when fewer than 20 steps were measured.
     pub last_decode_metrics: Option<pmetal_runtime::decode::DecodeMetrics>,
@@ -361,6 +397,18 @@ pub struct InferenceGenState {
     images: Vec<ProcessedMedia>,
     /// Preprocessed videos the prompt's video tokens stand for.
     videos: Vec<ProcessedMedia>,
+    /// Preprocessed Inkling 2 images (alongside the processor config).
+    inkling_images: Vec<Inkling2ProcessedImage>,
+    /// Placeholder image token ID for Inkling 2.
+    inkling_image_token_id: u32,
+    /// Preprocessed Gemma 4 images and the prompt's `image_token_id`.
+    gemma4_batch: Option<(Gemma4ImageBatch, u32)>,
+}
+
+enum RunnerMedia {
+    Qwen3_5(Qwen3_5MultimodalConfig),
+    Inkling2(Inkling2ImageProcessor),
+    Gemma4(Box<Gemma4ImageProcessor>, Box<Gemma4MultimodalConfig>),
 }
 
 impl LoadedModel {
@@ -394,10 +442,9 @@ impl InferenceGenState {
         generation_tokens: usize,
     ) -> Result<pmetal_runtime::decode::BenchmarkTrial, Exception> {
         pmetal_runtime::inline_array::reset_peak_memory();
-        let mut cache = KVCache::new(KVCacheConfig {
-            max_seq_len: kv_capacity(prompt_ids.len(), generation_tokens),
-            ..self.cache.config().clone()
-        });
+        let mut kv_cfg = self.cache.config().clone();
+        kv_cfg.max_seq_len = kv_capacity(prompt_ids.len(), generation_tokens);
+        let mut cache = KVCache::new(kv_cfg);
         let mut mamba_cache = self.model.create_mamba_cache();
         let started = Instant::now();
         let mut first_token_at = None;
@@ -488,49 +535,139 @@ impl InferenceRunner {
 
         // 3. Sampling defaults are loaded after template detection (step 6b)
         //    because mode presets depend on the detected model family.
+        let detected_arch = ModelArchitecture::detect(model_path).ok();
         let engine_request = crate::native_inference::EngineRequest {
             lora: config.lora_path.is_some(),
             fp8: config.fp8,
             expert_offload: config.experts_dir.is_some(),
             gemma_draft_model: config.mtp_assistant_path.is_some(),
+            ple_model: config.ple_model_path.is_some(),
+            ple_offload: config.ple_offload,
         };
-        let native_bridge_info =
+        let native_bridge_info = if has_media
+            && matches!(
+                detected_arch,
+                Some(ModelArchitecture::Gemma4 | ModelArchitecture::Qwen4Exp)
+            ) {
+            None
+        } else {
             crate::native_inference::load_native_runtime_info(model_path, &engine_request)
-                .map_err(Exception::custom)?;
+                .map_err(Exception::custom)?
+        };
         let native_bridge_candidate = native_bridge_info.is_some();
         let multimodal = if !has_media {
             None
         } else {
-            if mtp_requested
-                || !native_bridge_info
+            let allow_media_base = !mtp_requested
+                && config.lora_path.is_none()
+                && !config.fp8
+                && config.experts_dir.is_none();
+            if allow_media_base
+                && (native_bridge_info
                     .is_some_and(|info| info.arch == crate::native_inference::NativeArch::Qwen3_5)
+                    || (detected_arch == Some(ModelArchitecture::Qwen4Exp)
+                        && pmetal_models::architectures::qwen3_5_vision::has_vision_tower(
+                            model_path,
+                        )))
             {
+                Some(RunnerMedia::Qwen3_5(
+                    Qwen3_5MultimodalConfig::from_model_dir(model_path)?,
+                ))
+            } else if allow_media_base && detected_arch == Some(ModelArchitecture::Inkling2) {
+                if !videos.is_empty() {
+                    return Err(Exception::custom(
+                        "Inkling 2 supports images (--image), not videos",
+                    ));
+                }
+                let proc = Inkling2ImageProcessor::from_model_dir(model_path)
+                    .map_err(Exception::custom)?;
+                Some(RunnerMedia::Inkling2(proc))
+            } else if allow_media_base
+                && detected_arch == Some(ModelArchitecture::Gemma4)
+                && let Ok(mm_cfg) = Gemma4MultimodalConfig::from_model_dir(model_path)
+            {
+                if !videos.is_empty() {
+                    return Err(Exception::custom(
+                        "Gemma 4 vision supports images (--image), not videos",
+                    ));
+                }
+                let proc = Gemma4ImageProcessor::from_model_dir(model_path)?;
+                Some(RunnerMedia::Gemma4(Box::new(proc), Box::new(mm_cfg)))
+            } else {
                 return Err(Exception::custom(
-                    "images and videos need a Qwen3.5-family vision model on the native engine \
-                     (no LoRA, FP8, expert offload or MTP)",
+                    "images and videos require a Qwen3.5 / Qwen4-MoE, Gemma 4 vision, or \
+                     Inkling 2 vision model (no LoRA, FP8, expert offload or MTP)",
                 ));
             }
-            Some(Qwen3_5MultimodalConfig::from_model_dir(model_path)?)
         };
         // The media are preprocessed before the prompt is tokenized: a
         // video's placeholder expands to text as well as tokens (each frame's
         // timestamp), so placeholders are expanded in the prompt text.
         let prompt_started = Instant::now();
-        let (image_media, video_media) = match &multimodal {
-            None => (Vec::new(), Vec::new()),
-            Some(multimodal) => preprocess_media(model_path, multimodal, &images, &videos)?,
+        let (image_media, video_media, inkling_images, gemma4_batch) = match &multimodal {
+            None => (Vec::new(), Vec::new(), Vec::new(), None),
+            Some(RunnerMedia::Qwen3_5(cfg)) => {
+                let (imgs, vids) = preprocess_media(model_path, cfg, &images, &videos)?;
+                (imgs, vids, Vec::new(), None)
+            }
+            Some(RunnerMedia::Inkling2(proc)) => {
+                let mut processed = Vec::with_capacity(images.len());
+                for path in &images {
+                    let (w, h, channels, bytes) =
+                        pmetal_data::qwen_vl_processing::load_image_pixels(path)
+                            .map_err(|e| Exception::custom(e.to_string()))?;
+                    let item = proc
+                        .process_pixels(w, h, channels, &bytes)
+                        .map_err(Exception::custom)?;
+                    processed.push(item);
+                }
+                (Vec::new(), Vec::new(), processed, None)
+            }
+            Some(RunnerMedia::Gemma4(proc, mm_cfg)) => {
+                let batch = proc.preprocess_paths(&images)?;
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Some((batch, mm_cfg.image_token_id)),
+                )
+            }
+        };
+        let inkling_image_token_id = match &multimodal {
+            Some(RunnerMedia::Inkling2(proc)) => proc.image_token_id,
+            _ => 0,
         };
         let mut prompt_time = prompt_started.elapsed();
         let expand_media = |text: String| -> Result<String, Exception> {
             match &multimodal {
                 None => Ok(text),
-                Some(multimodal) => pmetal_data::qwen_vl_processing::expand_placeholders(
-                    &text,
-                    &image_media,
-                    &video_media,
-                    multimodal.vision.spatial_merge_size,
-                )
-                .map_err(|e| Exception::custom(e.to_string())),
+                Some(RunnerMedia::Qwen3_5(cfg)) => {
+                    pmetal_data::qwen_vl_processing::expand_placeholders(
+                        &text,
+                        &image_media,
+                        &video_media,
+                        cfg.vision.spatial_merge_size,
+                    )
+                    .map_err(|e| Exception::custom(e.to_string()))
+                }
+                Some(RunnerMedia::Inkling2(proc)) => {
+                    let counts: Vec<usize> = inkling_images.iter().map(|i| i.num_tokens).collect();
+                    expand_image_placeholders(&text, &proc.image_token, &counts)
+                        .map_err(Exception::custom)
+                }
+                Some(RunnerMedia::Gemma4(_proc, mm_cfg)) => {
+                    let counts = gemma4_batch
+                        .as_ref()
+                        .map(|(b, _)| b.num_soft_tokens_per_image.as_slice())
+                        .unwrap_or(&[]);
+                    expand_gemma4_image_placeholders(
+                        &text,
+                        counts,
+                        &mm_cfg.boi_token,
+                        &mm_cfg.image_token,
+                        &mm_cfg.eoi_token,
+                    )
+                }
             }
         };
 
@@ -612,11 +749,21 @@ impl InferenceRunner {
         } else {
             // Without a template, the images' and then the videos'
             // placeholders precede the text, as the processor takes them.
-            let prompt = format!(
-                "{}{}",
-                pmetal_data::qwen_vl_processing::media_placeholders(images.len(), videos.len()),
-                config.prompt
-            );
+            let prefix = match &multimodal {
+                Some(RunnerMedia::Inkling2(proc)) => {
+                    format!("<|content_image|>{}<|end_message|>", proc.image_token)
+                        .repeat(images.len())
+                }
+                Some(RunnerMedia::Gemma4(_proc, mm_cfg)) => format!(
+                    "{}{}{}",
+                    mm_cfg.boi_token, mm_cfg.image_token, mm_cfg.eoi_token
+                )
+                .repeat(images.len()),
+                _ => {
+                    pmetal_data::qwen_vl_processing::media_placeholders(images.len(), videos.len())
+                }
+            };
+            let prompt = format!("{}{}", prefix, config.prompt);
             let prompt_text = if config.chat_messages.is_some()
                 || config
                     .system_message
@@ -1004,10 +1151,15 @@ impl InferenceRunner {
                 native_turboquant,
                 native_quant_config,
                 model_path: config.model_path.clone(),
+                ple_model_path: config.ple_model_path.clone(),
+                ple_offload: config.ple_offload,
                 last_decode_metrics: None,
                 detect_repetition: config.detect_repetition,
                 images: image_media,
                 videos: video_media,
+                inkling_images,
+                inkling_image_token_id,
+                gemma4_batch,
             },
             chat_template_type: template_type,
             is_chat: use_chat,
@@ -1092,7 +1244,7 @@ impl InferenceGenState {
     /// continue or `false` to stop (e.g., on cancellation).
     ///
     /// Split from `InferenceRunner` so callers can hold `&runner.tokenizer`
-    /// while calling `runner.gen.generate_streaming(...)`.
+    /// while calling `runner.state.generate_streaming(...)`.
     pub fn generate_streaming<F>(&mut self, on_token: F) -> Result<GenerationOutput, Exception>
     where
         F: FnMut(u32) -> bool,
@@ -1251,13 +1403,18 @@ impl InferenceGenState {
                 go_on
             };
             let output = if self.images.is_empty() && self.videos.is_empty() {
-                crate::native_inference::run_native_inference_ext(
+                let mut ple_options =
+                    pmetal_runtime::gemma4_native::Gemma4NativeLoadOptions::default();
+                ple_options.ple_model_dir = self.ple_model_path.clone();
+                ple_options.ple_offload = self.ple_offload;
+                crate::native_inference::run_native_inference_with_ple(
                     &self.model_path,
                     &self.input_ids,
                     self.gen_config.max_new_tokens,
                     sampling_params,
                     self.native_turboquant,
                     self.native_quant_config,
+                    ple_options,
                     on_native_token,
                 )
             } else {
@@ -1303,6 +1460,210 @@ impl InferenceGenState {
             generated.decode_metrics = output.decode_metrics;
             generated.load_time = output.load_time;
             return Ok(generated);
+        }
+
+        if !self.images.is_empty() || !self.videos.is_empty() {
+            let vision = Qwen3_5Vision::load(&self.model_path)?;
+            let encoded = vision.encode(&self.input_ids, &self.images, &self.videos)?;
+            let mm_cfg = vision.config.clone();
+            drop(vision);
+            let ids_i32: Vec<i32> = self.input_ids.iter().map(|&id| id as i32).collect();
+            let ids_arr = Array::from_i32_slice_shaped(&ids_i32, &[1, ids_i32.len() as i32]);
+            let pos_arr = encoded.positions.array();
+            let next_pos = encoded.positions.next_position;
+            let mut gen_config = self.gen_config.clone();
+            gen_config.prefill_step_size = self.input_ids.len().max(1);
+            let mut prefilled = false;
+            let mut decode_step = 0i32;
+            let mut mamba_ref = self.mamba_cache.as_mut();
+            let output = match self.model {
+                LoadedModel::Standard(DynamicModel::Qwen4Exp(ref mut qwen4)) => {
+                    let text_embeds = pmetal_runtime::compat::Module::forward(
+                        &mut qwen4.model.embed_tokens,
+                        &ids_arr,
+                    )?;
+                    let merged = encoded.merge(&text_embeds, &self.input_ids, &mm_cfg)?;
+                    generate_cached_async_streaming(
+                        |input, cache| {
+                            if !prefilled {
+                                prefilled = true;
+                                let (_hidden, logits) = qwen4.forward_embeddings(
+                                    &ids_arr,
+                                    &merged,
+                                    &pos_arr,
+                                    Some(cache),
+                                    mamba_ref.as_deref_mut(),
+                                )?;
+                                Ok(logits)
+                            } else {
+                                let at = Array::from_i32_slice(&[next_pos + decode_step]);
+                                decode_step += 1;
+                                qwen4.forward_with_cache_at_last(
+                                    input,
+                                    &at,
+                                    Some(cache),
+                                    mamba_ref.as_deref_mut(),
+                                )
+                            }
+                        },
+                        &self.input_ids,
+                        gen_config,
+                        &mut self.cache,
+                        on_token_guarded,
+                    )?
+                }
+                LoadedModel::Standard(DynamicModel::Qwen3Next(ref mut qwen3)) => {
+                    let text_embeds = pmetal_runtime::compat::Module::forward(
+                        &mut qwen3.model.embed_tokens,
+                        &ids_arr,
+                    )?;
+                    let merged = encoded.merge(&text_embeds, &self.input_ids, &mm_cfg)?;
+                    generate_cached_async_streaming(
+                        |input, cache| {
+                            if !prefilled {
+                                prefilled = true;
+                                let (_hidden, logits) = qwen3.forward_embeddings(
+                                    &merged,
+                                    &pos_arr,
+                                    Some(cache),
+                                    mamba_ref.as_deref_mut(),
+                                )?;
+                                Ok(logits)
+                            } else {
+                                let at = Array::from_i32_slice(&[next_pos + decode_step]);
+                                decode_step += 1;
+                                qwen3.forward_with_cache_at(
+                                    input,
+                                    &at,
+                                    Some(cache),
+                                    mamba_ref.as_deref_mut(),
+                                )
+                            }
+                        },
+                        &self.input_ids,
+                        gen_config,
+                        &mut self.cache,
+                        on_token_guarded,
+                    )?
+                }
+                _ => {
+                    return Err(Exception::custom(
+                        "Qwen3.5/Qwen4-MoE multimodal inputs require a Qwen3Next or Qwen4Exp model",
+                    ));
+                }
+            };
+            self.last_decode_metrics = output.decode_metrics;
+            return Ok(output);
+        }
+
+        if let Some((ref batch, image_token_id)) = self.gemma4_batch {
+            let mut vision = Gemma4Vision::load(&self.model_path)?;
+            let feats = vision.encode(batch)?;
+            drop(vision);
+            let LoadedModel::Standard(DynamicModel::Gemma4(ref mut gemma4)) = self.model else {
+                return Err(Exception::custom(
+                    "Gemma 4 vision inputs require a Gemma 4 model",
+                ));
+            };
+            let ids_i32: Vec<i32> = self.input_ids.iter().map(|&id| id as i32).collect();
+            let ids_arr = Array::from_i32_slice_shaped(&ids_i32, &[1, ids_i32.len() as i32]);
+            let image_mask = pmetal_runtime::compat::ops::equal(
+                &ids_arr,
+                &Array::from_i32(image_token_id as i32),
+            );
+            let safe_ids = pmetal_runtime::compat::ops::where_fn(
+                &image_mask,
+                &pmetal_runtime::compat::ops::zeros_like(&ids_arr),
+                &ids_arr,
+            );
+            let text_embeds = gemma4.model.embed_scaled(&safe_ids);
+            let merged =
+                merge_gemma4_image_features(&text_embeds, &self.input_ids, &feats, image_token_id)?;
+            let mut gen_config = self.gen_config.clone();
+            // Single unchunked prefill preserves bidirectional intra-image attention.
+            gen_config.prefill_step_size = self.input_ids.len().max(1);
+            let mut prefilled = false;
+            let output = generate_cached_async_streaming(
+                |input, cache| {
+                    if !prefilled {
+                        prefilled = true;
+                        gemma4.forward_embeddings_with_cache_last(
+                            &ids_arr,
+                            &merged,
+                            image_token_id,
+                            None,
+                            Some(cache),
+                        )
+                    } else {
+                        gemma4.forward_with_cache_last(input, None, Some(cache))
+                    }
+                },
+                &self.input_ids,
+                gen_config,
+                &mut self.cache,
+                on_token_guarded,
+            )?;
+            self.last_decode_metrics = output.decode_metrics;
+            return Ok(output);
+        }
+
+        if !self.inkling_images.is_empty() {
+            let mut vision = Inkling2VisionModel::load(&self.model_path)
+                .map_err(|e| Exception::custom(e.to_string()))?;
+            let feats = vision.encode_images(&self.inkling_images)?;
+            drop(vision);
+            let LoadedModel::Standard(DynamicModel::Inkling2(ref mut inkling)) = self.model else {
+                return Err(Exception::custom(
+                    "Inkling 2 vision inputs require an Inkling 2 model",
+                ));
+            };
+            let ids_i32: Vec<i32> = self.input_ids.iter().map(|&id| id as i32).collect();
+            let ids_arr = Array::from_i32_slice_shaped(&ids_i32, &[1, ids_i32.len() as i32]);
+            let text_embeds = inkling.embed_tokens(&ids_arr)?;
+            let merged = merge_inkling2_image_features(
+                &text_embeds,
+                &self.input_ids,
+                &feats,
+                self.inkling_image_token_id,
+            )?;
+            let prompt_len = merged.dim(1);
+            let mut prefill_offset = 0i32;
+            let mamba_cache = self.mamba_cache.as_mut();
+            let mut mamba_ref = mamba_cache;
+            let output = generate_cached_async_streaming(
+                |input, cache| {
+                    if prefill_offset < prompt_len {
+                        let chunk_len = input.dim(1);
+                        let end = prefill_offset + chunk_len;
+                        let chunk = pmetal_runtime::compat::ops::slice_axis(
+                            &merged,
+                            1,
+                            prefill_offset,
+                            end,
+                        );
+                        prefill_offset = end;
+                        inkling.forward_embeddings_with_cache_last(
+                            chunk,
+                            None,
+                            Some(cache),
+                            mamba_ref.as_deref_mut(),
+                        )
+                    } else {
+                        inkling.forward_with_cache_last(
+                            input,
+                            None,
+                            Some(cache),
+                            mamba_ref.as_deref_mut(),
+                        )
+                    }
+                },
+                &self.input_ids,
+                self.gen_config.clone(),
+                &mut self.cache,
+                on_token_guarded,
+            )?;
+            self.last_decode_metrics = output.decode_metrics;
+            return Ok(output);
         }
 
         let output = generate_on_shared_model(
@@ -1627,6 +1988,8 @@ fn load_standard_model_for_inference(
             // checkpoint stays packed, unless FP8 is asked for on top, which
             // quantizes dense weights.
             keep_quantized: !config.fp8,
+            ple_model_dir: config.ple_model_path.clone(),
+            ple_offload: config.ple_offload,
         },
     )?;
     tracing::info!(arch = %model.architecture(), "Model loaded");

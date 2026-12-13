@@ -18,7 +18,8 @@
 //! | Feature | Crate | Default | Notes |
 //! |---------|-------|---------|-------|
 //! | `cli` | `pmetal` | yes | CLI binary and CLI-only dependencies |
-//! | `dashboard` | `pmetal-supervisor` | yes | TUI control center (enables `cli`, re-exports `supervisor`) |
+//! | `dashboard` | `pmetal-supervisor` | yes | TUI control center (enables `cli` and `supervisor`) |
+//! | `supervisor` | `pmetal-supervisor` | yes* | Supervised `pmetal` subprocess runner and macOS Seatbelt sandbox |
 //! | `core` | `pmetal-core` | yes* | Foundation types, configs, traits, job specs |
 //! | `gguf` | `pmetal-gguf` | yes* | GGUF format reader, writer, quantization |
 //! | `metal` | `pmetal-metal` | yes* | Metal 3/4 GPU kernels & context |
@@ -41,7 +42,7 @@
 //! | `mcp` | `pmetal-mcp` | no | Model Context Protocol server (via `turbomcp`) |
 //! | `japanese-word-timings` | `pmetal-speech` | no | Embeds UniDic dictionary (~190 MB) for Japanese word timings |
 //! | `korean-word-timings` | `pmetal-speech` | no | Embeds mecab-ko-dic (~80 MB) for Korean word timings |
-//! | `full` | (all) | no | All library sub-crates (excludes `cli`, `serve`, `mcp`) |
+//! | `full` | (all) | no | All core/ML library sub-crates (excludes `cli`, `dashboard`, `supervisor`, `serve`, `mcp`, `native-only`, `japanese-word-timings`, `korean-word-timings`) |
 //!
 //! Entries marked `yes*` arrive transitively through the default feature set.
 //! Library consumers who do not want the CLI binary, TUI, or `libp2p` in their

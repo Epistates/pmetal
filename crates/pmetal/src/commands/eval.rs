@@ -401,3 +401,32 @@ async fn run_perplexity(spec: EvalSpec) -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_formatting_and_output_helpers_work() {
+        assert_eq!(
+            samples_path("/tmp/out/eval.json"),
+            Path::new("/tmp/out/eval.samples.jsonl")
+        );
+        let with_se = Metric {
+            value: 0.75,
+            stderr: Some(0.025),
+        };
+        let without_se = Metric {
+            value: 0.5,
+            stderr: None,
+        };
+        assert!(metric_line("acc", &with_se).contains("0.7500 ± 0.0250"));
+        assert!(!metric_line("acc", &without_se).contains('±'));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("nested/results.json");
+        write_results(out.to_str().unwrap(), &json!({"perplexity": 12.5})).unwrap();
+        let read: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(read["perplexity"], 12.5);
+    }
+}

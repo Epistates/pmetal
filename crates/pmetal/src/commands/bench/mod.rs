@@ -2298,52 +2298,56 @@ async fn benchmark_real_training(
     let lora = LoraConfig::default();
 
     let training_start = Instant::now();
+    let mut dispatch = DispatchConfig::builder()
+        .sequence_packing(true)
+        .pack_max_seq_len_opt(None)
+        .gradient_checkpointing(true)
+        .gradient_checkpointing_layers(4)
+        .cut_cross_entropy(true)
+        .auto_fit(false)
+        .ane(false)
+        .loss_scale(1.0)
+        .no_adaptive_lr(true)
+        .build();
+    #[cfg(feature = "distributed")]
+    {
+        dispatch.distributed = None;
+    }
     let result = run_training(
-        TrainingJobConfig {
-            model_id: model_id.to_string(),
-            dataset: dataset_path.display().to_string(),
-            eval_dataset: None,
-            output_dir: bench_dir.join("output").display().to_string(),
-            lora,
-            qlora: None,
-            qat: None,
-            full: None,
-            training: TrainingConfig {
-                batch_size,
-                gradient_accumulation_steps: 1,
-                num_epochs: 1,
-                max_steps: Some(train_steps),
-                warmup_steps: 0,
-                logging_steps: 1,
-                eval_steps: None,
-                save_steps: None,
-                max_seq_len,
-                ..Default::default()
-            },
-            columns: Some(DatasetColumnConfig {
+        TrainingJobConfig::builder()
+            .model_id(model_id.to_string())
+            .dataset(dataset_path.display().to_string())
+            .eval_dataset_opt(None)
+            .output_dir(bench_dir.join("output").display().to_string())
+            .lora(lora)
+            .qlora_opt(None)
+            .qat_opt(None)
+            .full_opt(None)
+            .training(
+                TrainingConfig::builder()
+                    .batch_size(batch_size)
+                    .gradient_accumulation_steps(1)
+                    .num_epochs(1)
+                    .max_steps(train_steps)
+                    .warmup_steps(0)
+                    .logging_steps(1)
+                    .eval_steps_opt(None)
+                    .save_steps_opt(None)
+                    .max_seq_len(max_seq_len)
+                    .build(),
+            )
+            .columns(DatasetColumnConfig {
                 text_column: Some("text".to_string()),
                 prompt_column: Some("prompt".to_string()),
                 ..Default::default()
-            }),
-            dispatch: DispatchConfig {
-                sequence_packing: true,
-                pack_max_seq_len: None,
-                gradient_checkpointing: true,
-                gradient_checkpointing_layers: 4,
-                cut_cross_entropy: true,
-                auto_fit: false,
-                ane: false,
-                loss_scale: 1.0,
-                no_adaptive_lr: true,
-                #[cfg(feature = "distributed")]
-                distributed: None,
-            },
-            config_path: None,
-            explicit: pmetal_core::jobs::Explicit::All,
-            log_metrics: None,
-            resume: false,
-            seed: 42,
-        },
+            })
+            .dispatch(dispatch)
+            .config_path_opt(None)
+            .explicit(pmetal_core::jobs::Explicit::All)
+            .log_metrics_opt(None)
+            .resume(false)
+            .seed(42)
+            .build(),
         None,
         vec![Box::new(callback)],
     )

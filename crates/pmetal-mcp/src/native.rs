@@ -1117,3 +1117,151 @@ pub async fn call(
         _ => return None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::JobManager;
+
+    fn core_and_policy(dir: &std::path::Path) -> (Core, PathPolicy) {
+        let policy = PathPolicy::new(dir.to_path_buf(), vec![dir.to_path_buf()]);
+        let core = Core::new(JobManager::new(), policy.clone());
+        (core, policy)
+    }
+
+    #[tokio::test]
+    async fn inspect_output_reads_manifests_metrics_and_skips_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("run1");
+        std::fs::create_dir_all(out_dir.join("a/b/c")).unwrap();
+        std::fs::write(out_dir.join("a/b/c/too_deep.txt"), b"hidden").unwrap();
+        std::fs::write(
+            out_dir.join("adapter_config.json"),
+            br#"{"r": 8, "lora_alpha": 16}"#,
+        )
+        .unwrap();
+        std::fs::write(out_dir.join("run_manifest.json"), br#"{"status":"ok"}"#).unwrap();
+        std::fs::write(
+            out_dir.join("metrics.jsonl"),
+            b"{\"note\":\"header\"}\n{\"step\":1,\"loss\":1.5}\n{\"step\":2,\"loss\":0.9}\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", out_dir.join("escape_link")).unwrap();
+
+        let (core, policy) = core_and_policy(tmp.path());
+        let ctx = RequestContext::stdio();
+        let res = call(
+            &core,
+            &policy,
+            "inspect_output",
+            json!({"path": out_dir.display().to_string()}),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let structured = res.structured_content.unwrap();
+        assert_eq!(structured["has_adapter"], true);
+        assert_eq!(structured["adapter_config"]["r"], 8);
+        assert_eq!(structured["run_manifest"]["status"], "ok");
+        assert_eq!(structured["last_metrics"]["step"], 2);
+        let paths: Vec<&str> = structured["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["path"].as_str().unwrap())
+            .collect();
+        assert!(!paths.iter().any(|p| p.contains("escape_link")));
+        assert!(!paths.iter().any(|p| p.contains("too_deep")));
+    }
+
+    #[tokio::test]
+    async fn model_info_verify_fit_device_and_delete_local_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model_dir = tmp.path().join("tiny-llama");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(
+            model_dir.join("config.json"),
+            br#"{
+                "model_type": "llama",
+                "hidden_size": 256,
+                "intermediate_size": 512,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "vocab_size": 1000
+            }"#,
+        )
+        .unwrap();
+
+        let (core, policy) = core_and_policy(tmp.path());
+        let ctx = RequestContext::stdio();
+
+        let dev = call(&core, &policy, "device_info", json!({}), &ctx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(dev.structured_content.is_some());
+
+        let info = call(
+            &core,
+            &policy,
+            "model_info",
+            json!({"model": model_dir.display().to_string()}),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(info.structured_content.unwrap()["model_type"], "llama");
+
+        let verify = call(
+            &core,
+            &policy,
+            "verify_model",
+            json!({"model": model_dir.display().to_string()}),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(verify.structured_content.unwrap()["complete"], false);
+
+        let fit = call(
+            &core,
+            &policy,
+            "model_fit",
+            json!({"model": model_dir.display().to_string(), "context_length": 512}),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(fit.structured_content.unwrap()["source"], "local");
+
+        assert!(
+            call(
+                &core,
+                &policy,
+                "delete_local_model",
+                json!({"model_id": model_dir.display().to_string()}),
+                &ctx
+            )
+            .await
+            .unwrap()
+            .is_err()
+        );
+        let evicted = call(
+            &core,
+            &policy,
+            "delete_local_model",
+            json!({"model_id": "nonexistent-owner/nonexistent-repo-xyz"}),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(evicted.structured_content.unwrap()["removed"], false);
+    }
+}

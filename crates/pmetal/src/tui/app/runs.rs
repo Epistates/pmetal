@@ -57,8 +57,12 @@ impl App {
         let Some(tx) = self.tx.clone() else { return };
         let seq = self.next_scan(history_seq);
         self.jobs.begin_scan();
+        let roots = self
+            .history_roots
+            .clone()
+            .unwrap_or_else(tabs::history_roots);
         tokio::task::spawn_blocking(move || {
-            let runs = tabs::scan_history(&tabs::history_roots());
+            let runs = tabs::scan_history(&roots);
             let _ = tx.blocking_send(AppMsg::JobHistoryScanned { seq, runs });
         });
     }

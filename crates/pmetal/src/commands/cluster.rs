@@ -31,14 +31,13 @@ use crate::cli::cluster::{
 };
 
 fn discovery_config(discovery: &ClusterDiscoveryArgs, gradient_port: u16) -> AutoDiscoveryConfig {
-    AutoDiscoveryConfig {
-        gradient_port,
-        discovery_port: discovery.discovery_port,
-        min_peers: discovery.min_peers,
-        peer_timeout: Duration::from_secs(discovery.timeout_secs),
-        profile: NodeProfile::default(),
-        ..AutoDiscoveryConfig::default()
-    }
+    AutoDiscoveryConfig::builder()
+        .gradient_port(gradient_port)
+        .discovery_port(discovery.discovery_port)
+        .min_peers(discovery.min_peers)
+        .peer_timeout(Duration::from_secs(discovery.timeout_secs))
+        .profile(NodeProfile::default())
+        .build()
 }
 
 pub async fn run(cmd: ClusterSubcommand) -> Result<()> {
@@ -211,14 +210,13 @@ async fn run_status(args: StatusArgs) -> Result<()> {
         return Ok(());
     }
 
-    let cfg = AutoDiscoveryConfig {
-        gradient_port: args.gradient_port,
-        discovery_port: args.discovery_port,
-        min_peers: 0,
-        peer_timeout: Duration::from_secs(args.wait_secs),
-        profile: NodeProfile::default(),
-        ..AutoDiscoveryConfig::default()
-    };
+    let cfg = AutoDiscoveryConfig::builder()
+        .gradient_port(args.gradient_port)
+        .discovery_port(args.discovery_port)
+        .min_peers(0)
+        .peer_timeout(Duration::from_secs(args.wait_secs))
+        .profile(NodeProfile::default())
+        .build();
 
     let backend = Arc::new(AutoDiscoveryBackend::with_config(cfg).await?);
     // Wait up to `--wait` seconds for at least one peer to announce itself so
@@ -800,4 +798,26 @@ fn run_preview(args: PreviewArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspect_local_model_dir_reads_nested_text_config_and_weights() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(inspect_local_model_dir(tmp.path()).is_none());
+
+        std::fs::write(
+            tmp.path().join("config.json"),
+            br#"{"text_config":{"num_hidden_layers":12,"num_attention_heads":8,"num_key_value_heads":2}}"#,
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("model.safetensors"), [0u8; 64]).unwrap();
+
+        let (layers, heads, kv_heads, bytes) = inspect_local_model_dir(tmp.path()).unwrap();
+        assert_eq!((layers, heads, kv_heads, bytes), (12, 8, 2, 64));
+        assert!(!local_wire_tag().build_fingerprint().is_empty());
+    }
 }

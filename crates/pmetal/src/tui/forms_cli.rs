@@ -376,6 +376,139 @@ fn what_the_cli_reads_from_each_form_is_the_spec_the_form_built() {
     assert_eq!(parsed["quant"], "mxfp4");
     assert_eq!(parsed["color_fix"], "wavelet");
     assert_eq!(form_spec::<UpscaleSpec>(&f.upscale, &parsed), parsed);
+
+    // Remaining specs: imatrix, fuse, pack_experts, decide, speak, transcribe, vocode,
+    // and trainer-gated embed_train, pretrain, train_mtp, train_draft, train_diffusion, train_tts, train_asr.
+    set(&mut f.imatrix, "Context Size", "256");
+    set(&mut f.imatrix, "Chunks", "20");
+    let Commands::Imatrix(args) = assert_parses(&f.imatrix.plan().unwrap()) else {
+        panic!("not an imatrix command")
+    };
+    let parsed = json_of(ImatrixSpec::from(args));
+    assert_eq!(parsed["ctx_size"], 256);
+    assert_eq!(form_spec::<ImatrixSpec>(&f.imatrix, &parsed), parsed);
+
+    set(&mut f.fuse, "Override Rank", "8");
+    set(&mut f.fuse, "Low-Memory", "Enabled");
+    let Commands::Fuse(args) = assert_parses(&f.fuse.plan().unwrap()) else {
+        panic!("not a fuse command")
+    };
+    let parsed = json_of(FuseSpec::from(args));
+    assert_eq!(parsed["low_memory"], true);
+    assert_eq!(form_spec::<FuseSpec>(&f.fuse, &parsed), parsed);
+
+    set(&mut f.pack_experts, "Bits", "2");
+    let Commands::PackExperts(args) = assert_parses(&f.pack_experts.plan().unwrap()) else {
+        panic!("not a pack-experts command")
+    };
+    let parsed = json_of(PackExpertsSpec::from(args));
+    assert_eq!(parsed["bits"], 2);
+    assert_eq!(
+        form_spec::<PackExpertsSpec>(&f.pack_experts, &parsed),
+        parsed
+    );
+
+    set(&mut f.decide, "Max Prompt Tokens", "1024");
+    set(&mut f.decide, "Compact Output", "Enabled");
+    let Commands::Decide(args) = assert_parses(&f.decide.plan().unwrap()) else {
+        panic!("not a decide command")
+    };
+    let parsed = json_of(DecideSpec::from(args));
+    assert_eq!(parsed["compact"], true);
+    assert_eq!(form_spec::<DecideSpec>(&f.decide, &parsed), parsed);
+
+    set(&mut f.speak, "Max Frames", "32");
+    set(&mut f.speak, "Seed", "7");
+    let Commands::Speak(args) = assert_parses(&f.speak.plan().unwrap()) else {
+        panic!("not a speak command")
+    };
+    let parsed = json_of(SpeakSpec::from(args));
+    assert_eq!(parsed["seed"], 7);
+    assert_eq!(form_spec::<SpeakSpec>(&f.speak, &parsed), parsed);
+
+    set(&mut f.transcribe, "Format", "json");
+    let Commands::Transcribe(args) = assert_parses(&f.transcribe.plan().unwrap()) else {
+        panic!("not a transcribe command")
+    };
+    let parsed = json_of(TranscribeSpec::from(args));
+    assert_eq!(parsed["format"], "json");
+    assert_eq!(form_spec::<TranscribeSpec>(&f.transcribe, &parsed), parsed);
+
+    set(&mut f.vocode, "Chunk Frames", "16");
+    let Commands::Vocode(args) = assert_parses(&f.vocode.plan().unwrap()) else {
+        panic!("not a vocode command")
+    };
+    let parsed = json_of(VocodeSpec::from(args));
+    assert_eq!(parsed["chunk_frames"], 16);
+    assert_eq!(form_spec::<VocodeSpec>(&f.vocode, &parsed), parsed);
+
+    #[cfg(feature = "trainer")]
+    {
+        set(&mut f.embed_train, "Loss", "triplet");
+        set(&mut f.embed_train, "Disable L2 Norm", "Enabled");
+        let Commands::EmbedTrain(args) = assert_parses(&f.embed_train.plan().unwrap()) else {
+            panic!("not an embed-train command")
+        };
+        let parsed = json_of(EmbedTrainSpec::from(args));
+        assert_eq!(parsed["no_normalize"], true);
+        assert_eq!(form_spec::<EmbedTrainSpec>(&f.embed_train, &parsed), parsed);
+
+        set(&mut f.pretrain, "Seq Len", "1024");
+        set(&mut f.pretrain, "Document Mask", "Enabled");
+        let Commands::Pretrain(args) = assert_parses(&f.pretrain.plan().unwrap()) else {
+            panic!("not a pretrain command")
+        };
+        let parsed = json_of(PretrainSpec::from(args));
+        assert_eq!(parsed["document_mask"], true);
+        assert_eq!(form_spec::<PretrainSpec>(&f.pretrain, &parsed), parsed);
+
+        set(&mut f.train_mtp, "Qwen MTP Layers", "2");
+        let Commands::TrainMtp(args) = assert_parses(&f.train_mtp.plan().unwrap()) else {
+            panic!("not a train-mtp command")
+        };
+        let parsed = json_of(TrainMtpSpec::from(args));
+        assert_eq!(parsed["mtp_layers"], 2);
+        assert_eq!(form_spec::<TrainMtpSpec>(&f.train_mtp, &parsed), parsed);
+
+        set(&mut f.train_draft, "Steps", "50");
+        let Commands::TrainDraft(args) = assert_parses(&f.train_draft.plan().unwrap()) else {
+            panic!("not a train-draft command")
+        };
+        let parsed = json_of(TrainDraftSpec::from(args));
+        assert_eq!(parsed["steps"], 50);
+        assert_eq!(form_spec::<TrainDraftSpec>(&f.train_draft, &parsed), parsed);
+
+        set(&mut f.train_diffusion, "Corrupted Only", "Disabled");
+        set(&mut f.train_diffusion, "Steps", "25");
+        let Commands::TrainDiffusion(args) = assert_parses(&f.train_diffusion.plan().unwrap())
+        else {
+            panic!("not a train-diffusion command")
+        };
+        let parsed = json_of(TrainDiffusionSpec::from(args));
+        assert_eq!(parsed["corrupted_only"], false);
+        assert_eq!(
+            form_spec::<TrainDiffusionSpec>(&f.train_diffusion, &parsed),
+            parsed
+        );
+
+        set(&mut f.train_tts, "Epochs", "4");
+        let Commands::TrainTts(args) = assert_parses(&f.train_tts.plan().unwrap()) else {
+            panic!("not a train-tts command")
+        };
+        let parsed = json_of(TrainTtsSpec::from(args));
+        assert_eq!(parsed["epochs"], 4);
+        assert_eq!(form_spec::<TrainTtsSpec>(&f.train_tts, &parsed), parsed);
+
+        f.train_asr
+            .on_pick("Held-out Recordings", Pick::Dataset("eval.jsonl"));
+        set(&mut f.train_asr, "Patience", "3");
+        let Commands::TrainAsr(args) = assert_parses(&f.train_asr.plan().unwrap()) else {
+            panic!("not a train-asr command")
+        };
+        let parsed = json_of(TrainAsrSpec::from(args));
+        assert_eq!(parsed["patience"], 3);
+        assert_eq!(form_spec::<TrainAsrSpec>(&f.train_asr, &parsed), parsed);
+    }
 }
 
 #[test]

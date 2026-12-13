@@ -94,22 +94,26 @@ fn access_config(
             spec.pd_role
         );
     }
-    Ok(pmetal_serve::ServeConfig {
-        port: spec.port,
-        host: spec.host.clone(),
-        max_concurrent: spec.max_concurrent,
-        api_keys,
-        cors_allowed_origins: spec.cors_origin.clone(),
-        max_body_bytes: spec.max_body_bytes,
-        request_timeout: (spec.request_timeout > 0)
-            .then(|| std::time::Duration::from_secs(spec.request_timeout)),
-        max_choices: spec.max_choices,
-        max_adapters: spec.max_adapters,
-        startup_adapters,
-        #[cfg(feature = "distributed")]
-        disaggregated,
-        ..Default::default()
-    })
+    let mut cfg = pmetal_serve::ServeConfig::builder()
+        .port(spec.port)
+        .host(spec.host.clone())
+        .max_concurrent(spec.max_concurrent)
+        .api_keys(api_keys)
+        .cors_allowed_origins(spec.cors_origin.clone())
+        .max_body_bytes(spec.max_body_bytes)
+        .request_timeout_opt(
+            (spec.request_timeout > 0)
+                .then(|| std::time::Duration::from_secs(spec.request_timeout)),
+        )
+        .max_choices(spec.max_choices)
+        .max_adapters(spec.max_adapters)
+        .startup_adapters(startup_adapters)
+        .build();
+    #[cfg(feature = "distributed")]
+    {
+        cfg.disaggregated = disaggregated;
+    }
+    Ok(cfg)
 }
 
 /// The speech model of `--tts-model`, resolved (and downloaded) now and loaded
@@ -147,8 +151,8 @@ async fn speech_load(
     })
 }
 
-/// The speech-to-text model `id` names (a Qwen3-ASR release), with the forced
-/// aligner `aligner` names if any, loaded behind the server.
+/// The speech-to-text model `id` names (Qwen3-ASR or Cohere Transcribe 2.0),
+/// with the forced aligner `aligner` names if any, loaded behind the server.
 async fn transcription_load(
     id: &str,
     aligner: Option<&str>,
@@ -162,7 +166,7 @@ async fn transcription_load(
     Ok(pmetal_serve::server::ModelLoad {
         id: model_id.clone(),
         load: Box::new(move || {
-            pmetal_serve::TranscriptionEngine::load_qwen3_asr(model_id, path, aligner)
+            pmetal_serve::TranscriptionEngine::load_asr(model_id, path, aligner)
         }),
     })
 }
@@ -239,6 +243,8 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         model: ref model_id,
         max_seq_len,
         ref experts_dir,
+        ref ple_model,
+        ref ple_offload,
         ref lora,
         fp8,
         kv_quant,
@@ -270,6 +276,14 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
     } = spec;
     let model_id = model_id.clone();
     let experts_dir = experts_dir.clone();
+    let ple_model = ple_model.clone();
+    let ple_offload_mode: pmetal_runtime::disk_embedding::PleOffloadMode =
+        match ple_offload.as_str() {
+            "auto" => pmetal_runtime::disk_embedding::PleOffloadMode::Auto,
+            "on" => pmetal_runtime::disk_embedding::PleOffloadMode::On,
+            "off" => pmetal_runtime::disk_embedding::PleOffloadMode::Off,
+            other => anyhow::bail!("invalid --ple-offload `{other}`: expected auto, on, or off"),
+        };
     let lora = lora.clone();
     let kv_turboquant_preset = kv_turboquant_preset.clone();
     let draft_model = draft_model.clone();
@@ -286,6 +300,11 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
     // Resolve model path
     tracing::info!("Resolving model: {}", model_id);
     let model_path = pmetal_hub::resolve_model_path(&model_id, None, None).await?;
+    let ple_model_path = if let Some(ref donor) = ple_model {
+        Some(pmetal_hub::resolve_model_path(donor, None, None).await?)
+    } else {
+        None
+    };
     if pmetal_models::decision::is_decision_model(&model_path) {
         if speech.is_some() || transcription.is_some() || image_upscale.is_some() {
             anyhow::bail!(
@@ -405,6 +424,8 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
                 // A decode step reads every weight: a quantized checkpoint
                 // stays packed, unless FP8 is asked for on top.
                 keep_quantized: !fp8,
+                ple_model_dir: ple_model_path.clone(),
+                ple_offload: ple_offload_mode,
             },
         )?;
 
@@ -547,4 +568,64 @@ async fn run_decision_serve(
         started.elapsed().as_secs_f64()
     );
     pmetal_serve::decision::run_decision_server(engine, config).await
+}
+
+#[cfg(all(test, feature = "serve"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_startup_adapters_validates_format() {
+        let ok = parse_startup_adapters(&["lora1=/tmp/a".into(), "lora2=/tmp/b".into()]).unwrap();
+        assert_eq!(ok.len(), 2);
+        assert_eq!(ok[0].0, "lora1");
+        assert!(parse_startup_adapters(&["missing_equals".into()]).is_err());
+        assert!(parse_startup_adapters(&["=/tmp/a".into()]).is_err());
+        assert!(parse_startup_adapters(&["name=".into()]).is_err());
+    }
+
+    #[cfg(feature = "distributed")]
+    #[test]
+    fn parse_disaggregated_role_validates_roles_and_addresses() {
+        let mut spec = ServeSpec::default();
+        assert!(matches!(
+            parse_disaggregated_role(&spec).unwrap(),
+            pmetal_serve::cluster::DisaggregatedServeRole::Standalone
+        ));
+
+        spec.pd_role = "prefill".into();
+        assert!(parse_disaggregated_role(&spec).is_err());
+        spec.prefill_bind = Some("127.0.0.1:9001".into());
+        spec.kv_codec = "symmetric_int8".into();
+        assert!(matches!(
+            parse_disaggregated_role(&spec).unwrap(),
+            pmetal_serve::cluster::DisaggregatedServeRole::Prefill { .. }
+        ));
+
+        spec.pd_role = "decode".into();
+        assert!(parse_disaggregated_role(&spec).is_err());
+        spec.prefill_peer = Some("not-an-addr".into());
+        assert!(parse_disaggregated_role(&spec).is_err());
+
+        spec.pd_role = "bogus".into();
+        assert!(parse_disaggregated_role(&spec).is_err());
+    }
+
+    #[test]
+    fn access_config_populates_port_host_and_adapters() {
+        let spec = ServeSpec {
+            model: "m".into(),
+            port: 9123,
+            request_timeout: 30,
+            adapter: vec!["fast=/tmp/fast".into()],
+            ..Default::default()
+        };
+        let cfg = access_config(&spec, vec!["k1".into()]).unwrap();
+        assert_eq!(cfg.port, 9123);
+        assert_eq!(
+            cfg.request_timeout,
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(cfg.startup_adapters.len(), 1);
+    }
 }

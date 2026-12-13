@@ -499,7 +499,7 @@ pub enum Commands {
     #[cfg(feature = "mcp")]
     Mcp,
 
-    /// Start an OpenAI-compatible inference server
+    /// Start an OpenAI-, Anthropic-, and Ollama-compatible inference server (plus audio and image routes)
     #[cfg(feature = "serve")]
     Serve(crate::cli::serve::ServeArgs),
 

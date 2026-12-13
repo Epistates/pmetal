@@ -82,3 +82,28 @@ pub struct EmbedTrainArgs {
     #[arg(long = "lora-alpha", default_value = "32.0")]
     pub lora_alpha: f32,
 }
+
+impl From<EmbedTrainArgs> for pmetal_core::jobs::EmbedTrainSpec {
+    fn from(a: EmbedTrainArgs) -> Self {
+        pmetal_core::jobs::EmbedTrainSpec {
+            model: a.model,
+            dataset: a.dataset,
+            output_dir: a.output,
+            loss: a.loss,
+            pooling: a.pooling,
+            temperature: a.temperature,
+            margin: a.margin,
+            learning_rate: a.learning_rate,
+            batch_size: a.batch_size,
+            epochs: a.epochs,
+            max_seq_len: a.max_seq_len,
+            weight_decay: a.weight_decay,
+            no_normalize: a.no_normalize,
+            log_every: a.log_every,
+            seed: a.seed,
+            lora: a.lora,
+            lora_r: a.lora_r,
+            lora_alpha: a.lora_alpha,
+        }
+    }
+}

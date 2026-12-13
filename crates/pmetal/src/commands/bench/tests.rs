@@ -67,11 +67,17 @@ fn benchmark_tier_profile_scales_by_tier() {
 
 #[test]
 fn benchmark_corpus_has_expected_categories() {
-    let cases = build_benchmark_corpus_for_profile(DeviceTier::Base, false, true);
-    assert_eq!(cases.len(), 3);
-    assert!(matches!(cases[0], KernelBenchmarkCase::ModelMoe(_)));
-    assert!(matches!(cases[1], KernelBenchmarkCase::ModelMoe(_)));
-    assert!(matches!(cases[2], KernelBenchmarkCase::ModelMoe(_)));
+    for tier in [DeviceTier::Base, DeviceTier::Pro, DeviceTier::Max] {
+        for has_nax in [false, true] {
+            for quick in [false, true] {
+                let cases = build_benchmark_corpus_for_profile(tier, has_nax, quick);
+                assert_eq!(cases.len(), 3, "{tier:?} nax={has_nax} quick={quick}");
+                assert!(matches!(cases[0], KernelBenchmarkCase::ModelMoe(_)));
+                assert!(matches!(cases[1], KernelBenchmarkCase::ModelMoe(_)));
+                assert!(matches!(cases[2], KernelBenchmarkCase::ModelMoe(_)));
+            }
+        }
+    }
 }
 
 #[test]

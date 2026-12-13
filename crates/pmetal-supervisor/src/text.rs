@@ -227,4 +227,14 @@ mod tests {
     fn text_that_reorders_on_screen_is_dropped() {
         assert_eq!(sanitize_line("a\u{202e}b"), "ab");
     }
+
+    #[test]
+    fn sanitize_delta_strips_ansi_and_bidi_while_preserving_newlines() {
+        assert_eq!(sanitize_delta("plain\nnext"), "plain\nnext");
+        assert_eq!(
+            sanitize_delta("\u{1b}[31mred\u{1b}[0m\u{1b}]0;title\u{7}\u{202e}\tline\r\n"),
+            "red\tline\r\n"
+        );
+        assert_eq!(sanitize_delta("bel\u{7}\u{8}ok"), "belok");
+    }
 }

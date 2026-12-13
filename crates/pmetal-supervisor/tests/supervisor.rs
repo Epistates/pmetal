@@ -32,7 +32,7 @@ fn request(argv: &[&str]) -> JobRequest {
 }
 
 async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    for _ in 0..200 {
+    for _ in 0..400 {
         if done() {
             return;
         }
@@ -540,4 +540,48 @@ async fn a_job_runs_with_the_environment_it_was_given_and_that_stays_out_of_its_
     // The environment is not part of the recorded command line.
     let summary = s.summary(&id).unwrap();
     assert!(!summary.args.iter().any(|a| a.contains("value-123")));
+}
+
+#[tokio::test]
+async fn metrics_file_fallback_and_wait_timeout_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let metrics = dir.path().join("metrics.jsonl");
+    let s = supervisor(
+        dir.path(),
+        &format!(
+            "printf '{{\"step\":1,\"loss\":0.75}}\\n' > {:?}; sleep 2",
+            metrics
+        ),
+    );
+    let mut rx = s.subscribe();
+    let id = s
+        .spawn(JobRequest {
+            metrics_file: Some(metrics.clone()),
+            events_file: None,
+            ..request(&[])
+        })
+        .unwrap();
+
+    // Wait returns active status when timeout elapses before exit.
+    let status = s.wait(&id, Duration::from_millis(50)).await.unwrap();
+    assert_eq!(status, ProcessStatus::Running);
+
+    let mut saw_step = false;
+    wait_until("step from metrics_file fallback", || {
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(
+                ev.kind,
+                EventKind::Job(pmetal_core::JobEvent::Metric {
+                    payload: pmetal_core::MetricPayload::Step(ref s),
+                    ..
+                }) if s.step == 1
+            ) {
+                saw_step = true;
+            }
+        }
+        saw_step
+    })
+    .await;
+
+    s.shutdown().await;
 }

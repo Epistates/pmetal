@@ -25,6 +25,7 @@ fn fake_pmetal(dir: &Path, body: &str) -> PathBuf {
 }
 
 fn environment(binary: PathBuf) -> Environment {
+    let empty_root = std::env::temp_dir().join("pmetal-tui-test-nonexistent-scan-root");
     Environment {
         device: None,
         device_spec: None,
@@ -32,6 +33,12 @@ fn environment(binary: PathBuf) -> Environment {
         binary,
         metrics_file: None,
         start_tab: Tab::Device,
+        scan_roots: Some(ScanRoots {
+            hub_cache: empty_root.join("hub"),
+            output_root: empty_root.join("output"),
+            local_dirs: Vec::new(),
+            history_roots: Vec::new(),
+        }),
     }
 }
 

@@ -153,19 +153,18 @@ pub(crate) fn build_shard_training_config(
     output: &str,
     num_assistant_tokens: Option<usize>,
 ) -> MtpTrainingConfig {
-    let mut cfg = MtpTrainingConfig {
-        num_steps: args.steps,
-        learning_rate: args.learning_rate as f32,
-        min_lr: args.min_lr as f32,
-        warmup_steps: args.warmup_steps,
-        lr_schedule: args.lr_schedule,
-        weight_decay: args.weight_decay as f32,
-        max_grad_norm: (args.max_grad_norm > 0.0).then_some(args.max_grad_norm as f32),
-        checkpoint_every: (args.checkpoint_every > 0).then_some(args.checkpoint_every),
-        checkpoint_dir: PathBuf::from(output),
-        log_every: args.log_every,
-        ..Default::default()
-    };
+    let mut cfg = MtpTrainingConfig::builder()
+        .num_steps(args.steps)
+        .learning_rate(args.learning_rate as f32)
+        .min_lr(args.min_lr as f32)
+        .warmup_steps(args.warmup_steps)
+        .lr_schedule(args.lr_schedule)
+        .weight_decay(args.weight_decay as f32)
+        .max_grad_norm_opt((args.max_grad_norm > 0.0).then_some(args.max_grad_norm as f32))
+        .checkpoint_every_opt((args.checkpoint_every > 0).then_some(args.checkpoint_every))
+        .checkpoint_dir(PathBuf::from(output))
+        .log_every(args.log_every)
+        .build();
     if let Some(tokens) = num_assistant_tokens {
         cfg.num_assistant_tokens = tokens;
     }
@@ -193,4 +192,51 @@ pub(crate) fn shard_batches(
     Ok(reader.map(|(tokens, _)| {
         batch_from_tokens(&tokens).expect("streaming shard reader must yield rectangular batches")
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_family_auto_maps_supported_and_rejects_others() {
+        assert!(matches!(
+            resolve_family(TrainMtpFamily::Auto, ModelArchitecture::Qwen3Next).unwrap(),
+            TrainMtpFamily::Qwen3Next
+        ));
+        assert!(matches!(
+            resolve_family(TrainMtpFamily::Auto, ModelArchitecture::Gemma4).unwrap(),
+            TrainMtpFamily::Gemma4
+        ));
+        assert!(resolve_family(TrainMtpFamily::Auto, ModelArchitecture::Llama).is_err());
+    }
+
+    #[test]
+    fn build_shard_training_config_and_validation() {
+        let mut args = ShardTrainingArgs {
+            shards: Vec::new(),
+            seq_len: 16,
+            batch_size: 2,
+            eos_token_id: 1,
+            steps: 100,
+            learning_rate: 1e-4,
+            min_lr: 1e-5,
+            warmup_steps: 5,
+            lr_schedule: pmetal_core::LrSchedulerType::Cosine,
+            weight_decay: 0.01,
+            max_grad_norm: 1.0,
+            checkpoint_every: 25,
+            log_every: 2,
+            seed: 42,
+        };
+        let cfg = build_shard_training_config(&args, "/tmp/mtp", Some(3));
+        assert_eq!(cfg.num_steps, 100);
+        assert_eq!(cfg.num_assistant_tokens, 3);
+        assert_eq!(cfg.checkpoint_every, Some(25));
+
+        assert!(shard_batches(&args).is_err());
+        args.shards.push("/nonexistent/shard.bin".into());
+        args.seq_len = 1;
+        assert!(shard_batches(&args).is_err());
+    }
 }

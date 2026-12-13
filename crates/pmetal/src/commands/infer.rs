@@ -375,6 +375,8 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
         mtp_draft_tokens,
         fp8,
         ref experts_dir,
+        ref ple_model,
+        ref ple_offload,
         ane,
         ane_max_seq_len,
         ref ane_weights,
@@ -389,6 +391,8 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     let draft_model = draft_model.as_deref();
     let mtp_model = mtp_model.as_deref();
     let experts_dir = experts_dir.as_deref();
+    let ple_model = ple_model.as_deref();
+    let _ = ple_offload;
     let profile_output = validated_profile_output.as_deref();
     // With --json, stdout is the one JSON object; everything a person reads
     // (the banner, the statistics) goes to stderr.
@@ -535,11 +539,19 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     } else {
         None
     };
+    let ple_model_path = if let Some(ple_model) = ple_model {
+        let path = pmetal_hub::resolve_model_path(ple_model, None, None).await?;
+        tracing::info!("PLE donor checkpoint ready at {:?}", path);
+        Some(path)
+    } else {
+        None
+    };
 
     // ── Prepare inference via shared runner ──────────────────────────────
     runner_config.model_path = model_path.clone();
     runner_config.mtp_assistant_path = mtp_assistant_path.clone();
     runner_config.qwen_mtp_path = qwen_mtp_path.clone();
+    runner_config.ple_model_path = ple_model_path;
 
     let mut runner = InferenceRunner::prepare(runner_config)?;
     let use_chat = runner.is_chat();

@@ -243,3 +243,41 @@ fn detect_template_from_model(model: &str) -> Option<&'static str> {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ollama_model_name_validation_accepts_tags_and_rejects_injection() {
+        assert!(validate_ollama_model_name("qwen3:8b").is_ok());
+        assert!(validate_ollama_model_name("org/my_model.v1").is_ok());
+        assert!(validate_ollama_model_name("").is_err());
+        assert!(validate_ollama_model_name(".hidden").is_err());
+        assert!(validate_ollama_model_name("-flag").is_err());
+        assert!(validate_ollama_model_name("bad;rm -rf /").is_err());
+    }
+
+    #[test]
+    fn validate_file_path_rejects_traversal_and_resolves_creation() {
+        assert!(validate_file_path("../escape.gguf", true).is_err());
+        assert!(validate_file_path("/nonexistent/pmetal_missing_12345.gguf", false).is_err());
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("Modelfile");
+        let resolved = validate_file_path(target.to_str().unwrap(), true).unwrap();
+        assert!(resolved.ends_with("Modelfile"));
+    }
+
+    #[test]
+    fn template_detection_maps_known_architectures() {
+        assert_eq!(
+            detect_template_from_model("Qwen/Qwen3-8B"),
+            Some(get_ollama_template(OllamaTemplate::Qwen3))
+        );
+        assert_eq!(
+            detect_template_from_model("meta-llama/Llama-3.1-8B"),
+            Some(get_ollama_template(OllamaTemplate::Llama3))
+        );
+        assert_eq!(detect_template_from_model("unknown-arch"), None);
+    }
+}

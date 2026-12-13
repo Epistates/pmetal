@@ -38,3 +38,17 @@ fn signal_group(pid: u32, signal: Signal) -> bool {
     };
     kill_process_group(pid, signal).is_ok() || kill_process(pid, signal).is_ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_pids_return_false_without_signalling() {
+        assert!(!terminate_group(0));
+        assert!(!kill_group(0));
+        assert!(!kill_group_only(0));
+        assert!(!kill_group_only(u32::MAX));
+        assert!(!terminate_group(u32::MAX));
+    }
+}

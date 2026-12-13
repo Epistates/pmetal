@@ -127,53 +127,49 @@ pub(crate) async fn run_merge_command(spec: pmetal_core::jobs::MergeSpec) -> any
         };
 
         let merge_method = parse_method(&spec.method)?;
-        let global_params = MergeParameters {
-            lambda: spec.lambda_scale.map(ParameterSetting::Scalar),
-            epsilon: spec.epsilon,
-            gamma: spec.gamma,
-            tall_lambda: spec.tall_lambda,
-            min_tasks: spec.min_tasks,
-            seed: spec.seed,
-            ..Default::default()
-        };
+        let global_params = MergeParameters::builder()
+            .lambda_opt(spec.lambda_scale.map(ParameterSetting::Scalar))
+            .epsilon_opt(spec.epsilon)
+            .gamma_opt(spec.gamma)
+            .tall_lambda_opt(spec.tall_lambda)
+            .min_tasks_opt(spec.min_tasks)
+            .seed_opt(spec.seed)
+            .build();
 
-        MergeConfig {
-            merge_method,
-            models: vec![
+        MergeConfig::builder()
+            .merge_method(merge_method)
+            .models(vec![
                 MergeModelConfig {
                     model: path_a.to_string_lossy().to_string(),
-                    parameters: MergeParameters {
-                        weight: Some(ParameterSetting::Scalar(spec.weight_a)),
-                        density: Some(ParameterSetting::Scalar(spec.density)),
-                        t: Some(ParameterSetting::Scalar(spec.t)),
-                        ..Default::default()
-                    },
+                    parameters: MergeParameters::builder()
+                        .weight(ParameterSetting::Scalar(spec.weight_a))
+                        .density(ParameterSetting::Scalar(spec.density))
+                        .t(ParameterSetting::Scalar(spec.t))
+                        .build(),
                 },
                 MergeModelConfig {
                     model: path_b.to_string_lossy().to_string(),
-                    parameters: MergeParameters {
-                        weight: Some(ParameterSetting::Scalar(spec.weight_b)),
-                        density: Some(ParameterSetting::Scalar(spec.density)),
-                        t: Some(ParameterSetting::Scalar(1.0 - spec.t)),
-                        ..Default::default()
-                    },
+                    parameters: MergeParameters::builder()
+                        .weight(ParameterSetting::Scalar(spec.weight_b))
+                        .density(ParameterSetting::Scalar(spec.density))
+                        .t(ParameterSetting::Scalar(1.0 - spec.t))
+                        .build(),
                 },
-            ],
-            base_model: base_path,
-            output_path: Some(std::path::PathBuf::from(&spec.output)),
-            dtype: spec.dtype.clone(),
-            parameters: global_params,
-            tokenizer: Some(TokenizerConfig {
+            ])
+            .base_model_opt(base_path)
+            .output_path(std::path::PathBuf::from(&spec.output))
+            .dtype(spec.dtype.clone())
+            .parameters(global_params)
+            .tokenizer(TokenizerConfig {
                 source: "first".to_string(),
-            }),
-            slices: None,
-            allow_mixed_dtype: spec.allow_mixed_dtype,
-            sanity: pmetal_merge::SanityLevel::default(),
-            dry_run: spec.dry_run,
-            align_moe_experts: spec.align_moe_experts,
-            vocab_mismatch: parse_vocab_mismatch(&spec.vocab_mismatch)?,
-            ..Default::default()
-        }
+            })
+            .slices_opt(None)
+            .allow_mixed_dtype(spec.allow_mixed_dtype)
+            .sanity(pmetal_merge::SanityLevel::default())
+            .dry_run(spec.dry_run)
+            .align_moe_experts(spec.align_moe_experts)
+            .vocab_mismatch(parse_vocab_mismatch(&spec.vocab_mismatch)?)
+            .build()
     };
 
     println!("Running merge...");
@@ -203,7 +199,7 @@ mod tests {
     #[test]
     fn every_offered_method_is_a_method_the_command_runs() {
         let names = merge_method_names();
-        assert_eq!(names.len(), 16);
+        assert_eq!(names.len(), 17);
         for name in &names {
             let config = parse_method(name).unwrap_or_else(|e| panic!("{name}: {e}"));
             let library_needs_base =

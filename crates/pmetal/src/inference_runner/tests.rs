@@ -409,7 +409,6 @@ fn instruction_tuned_detection_falls_back_to_name_markers() {
     assert!(model_looks_instruction_tuned(&path));
 }
 
-#[cfg(unix)]
 #[test]
 fn repetition_detector_no_loop_short_stream() {
     let mut det = RepetitionDetector::new(4, 3);

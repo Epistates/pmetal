@@ -41,6 +41,15 @@ const NOTICE_FOR: Duration = Duration::from_secs(5);
 /// keep the screen from updating.
 const EVENTS_PER_FRAME: usize = 512;
 
+/// Optional directory overrides for isolated testing of background scans.
+#[derive(Debug, Clone)]
+pub struct ScanRoots {
+    pub hub_cache: PathBuf,
+    pub output_root: PathBuf,
+    pub local_dirs: Vec<PathBuf>,
+    pub history_roots: Vec<PathBuf>,
+}
+
 /// What the interface needs from the machine and the command line.
 pub struct Environment {
     /// The Metal device's report, if there is a device.
@@ -55,6 +64,8 @@ pub struct Environment {
     pub metrics_file: Option<PathBuf>,
     /// The tab to open on.
     pub start_tab: Tab,
+    /// Optional scan root overrides (used by tests to avoid scanning real caches).
+    pub scan_roots: Option<ScanRoots>,
 }
 
 /// What a dialog is about, so its answer reaches the right place.
@@ -133,6 +144,7 @@ pub struct App {
     /// The width the header was last drawn at, for mouse hit-testing.
     pub(crate) header_width: u16,
     metrics_file: Option<PathBuf>,
+    history_roots: Option<Vec<PathBuf>>,
 }
 
 #[derive(Debug, Default)]
@@ -153,11 +165,28 @@ impl App {
             binary: pmetal_supervisor::resolve_pmetal_binary(),
             metrics_file,
             start_tab,
+            scan_roots: None,
         })
     }
 
     /// An app for the machine `env` describes.
     pub fn with_environment(env: Environment) -> Self {
+        let (models, datasets, history_roots) = match env.scan_roots {
+            Some(roots) => (
+                ModelsTab::with_scan_roots(
+                    env.device_spec,
+                    roots.output_root,
+                    roots.hub_cache.clone(),
+                ),
+                DatasetsTab::with_scan_roots(roots.local_dirs, roots.hub_cache),
+                Some(roots.history_roots),
+            ),
+            None => (
+                ModelsTab::with_device(env.device_spec),
+                DatasetsTab::new(),
+                None,
+            ),
+        };
         Self {
             should_quit: false,
             stopping: false,
@@ -165,8 +194,8 @@ impl App {
             mouse_wanted: true,
             dashboard: DashboardTab::new(),
             device: DeviceTab::with(env.device, env.installed_memory),
-            models: ModelsTab::with_device(env.device_spec),
-            datasets: DatasetsTab::new(),
+            models,
+            datasets,
             inference: InferenceTab::new(),
             jobs: JobsTab::new(),
             forms: Forms::new(),
@@ -182,6 +211,7 @@ impl App {
             dirty: true,
             header_width: 0,
             metrics_file: env.metrics_file,
+            history_roots,
         }
     }
 

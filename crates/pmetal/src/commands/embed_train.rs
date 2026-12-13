@@ -27,8 +27,9 @@ fn parse_pooling(
         "max" => PoolingMode::Max,
         "last_token" | "last" => PoolingMode::LastToken,
         "weighted_mean" | "weighted" => PoolingMode::WeightedMean,
+        "mean_sqrt_len_tokens" => PoolingMode::MeanSqrtLenTokens,
         other => anyhow::bail!(
-            "Unknown pooling mode '{other}'. Choose one of: auto, mean, cls, max, last_token, weighted_mean"
+            "Unknown pooling mode '{other}'. Choose one of: auto, mean, cls, max, last_token, weighted_mean, mean_sqrt_len_tokens"
         ),
     })
 }
@@ -130,26 +131,27 @@ pub(crate) async fn run_embed_train(
         }
     );
 
-    let config = EmbeddingTrainerConfig {
-        training: pmetal_core::TrainingConfig {
-            learning_rate,
-            weight_decay,
-            batch_size,
-            num_epochs: epochs,
-            max_seq_len,
-            output_dir: output_dir.to_string(),
-            ..Default::default()
-        },
-        loss_type,
-        temperature,
-        margin,
-        pooling_mode,
-        normalize,
-        max_seq_len,
-        log_every,
-        seed,
-        shuffle: true,
-    };
+    let config = EmbeddingTrainerConfig::builder()
+        .training(
+            pmetal_core::TrainingConfig::builder()
+                .learning_rate(learning_rate)
+                .weight_decay(weight_decay)
+                .batch_size(batch_size)
+                .num_epochs(epochs)
+                .max_seq_len(max_seq_len)
+                .output_dir(output_dir.to_string())
+                .build(),
+        )
+        .loss_type(loss_type)
+        .temperature(temperature)
+        .margin(margin)
+        .pooling_mode(pooling_mode)
+        .normalize(normalize)
+        .max_seq_len(max_seq_len)
+        .log_every(log_every)
+        .seed(seed)
+        .shuffle(true)
+        .build();
     let mut trainer = EmbeddingTrainer::new(config)?;
     // The run's callbacks carry its events out and include the request to stop
     // (Ctrl-C, SIGTERM), which ends it after the step in flight; what is
@@ -179,11 +181,10 @@ pub(crate) async fn run_embed_train(
     );
 
     if let Some((rank, alpha)) = lora {
-        let lora_config = pmetal_core::LoraConfig {
-            r: rank,
-            alpha,
-            ..Default::default()
-        };
+        let lora_config = pmetal_core::LoraConfig::builder()
+            .r(rank)
+            .alpha(alpha)
+            .build();
         let base = pmetal_models::DynamicModel::load(&encoder_dir)
             .map_err(|e| anyhow::anyhow!("Failed to load the encoder: {}", e))?;
         let mut model = pmetal_lora::AdaptedModel::attach(base, lora_config.clone())?;

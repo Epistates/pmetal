@@ -161,6 +161,16 @@ path = "examples/inference.rs"
 required-features = ["cli", "hub", "data", "models"]
 
 [[example]]
+name = "inference_runner"
+path = "examples/inference_runner.rs"
+required-features = ["cli", "hub", "data", "models"]
+
+[[example]]
+name = "orchestrator_train"
+path = "examples/orchestrator_train.rs"
+required-features = ["cli", "trainer"]
+
+[[example]]
 name = "finetune_manual"
 path = "examples/finetune_manual.rs"
 required-features = ["data", "lora", "trainer"]
@@ -174,6 +184,11 @@ required-features = ["trainer", "ane"]
 name = "sdk_supervisor"
 path = "examples/sdk_supervisor.rs"
 required-features = ["core", "supervisor"]
+
+[[example]]
+name = "grpo_custom_reward"
+path = "examples/grpo_custom_reward.rs"
+required-features = ["runtime", "trainer"]
 
 [lints]
 workspace = true

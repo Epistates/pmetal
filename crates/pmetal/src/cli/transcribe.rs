@@ -3,10 +3,10 @@
 use clap::Args;
 use pmetal_core::jobs::TranscribeSpec;
 
-/// Transcribe a recording with a Qwen3-ASR model, optionally timing each word.
+/// Transcribe a recording with a Qwen3-ASR or Cohere Transcribe 2.0 model, optionally timing each word.
 #[derive(Args, Debug)]
 pub struct TranscribeArgs {
-    /// A Qwen3-ASR model: a Hugging Face id or a local path
+    /// An ASR model (Qwen3-ASR or Cohere Transcribe 2.0): a Hugging Face id or a local path
     #[arg(short, long = "model")]
     pub model: String,
 

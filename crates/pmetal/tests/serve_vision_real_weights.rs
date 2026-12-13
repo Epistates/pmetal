@@ -328,10 +328,7 @@ fn serve_replies_to_media_as_infer_does() {
         let port = common::pick_free_port();
         tokio::spawn(pmetal_serve::server::run_server(
             engine,
-            ServeConfig {
-                port,
-                ..Default::default()
-            },
+            ServeConfig::builder().port(port).build(),
         ));
         common::wait_for(port).await;
         let chat = |stream: bool| {

@@ -59,3 +59,50 @@ pub(crate) async fn run_decide(
     println!("{text}");
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_decide_rejects_missing_malformed_and_non_decision_models() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = run_decide(
+            tmp.path().to_str().unwrap(),
+            tmp.path().join("missing.json").to_str().unwrap(),
+            64,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("cannot read request"), "{err}");
+
+        let bad_json = tmp.path().join("bad.json");
+        std::fs::write(&bad_json, b"{not valid json").unwrap();
+        let err = run_decide(
+            tmp.path().to_str().unwrap(),
+            bad_json.to_str().unwrap(),
+            64,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("request is not JSON"), "{err}");
+
+        let not_decision = tmp.path().join("req.json");
+        std::fs::write(
+            &not_decision,
+            br#"{"model":"m","state":{},"questions":{"q1":{"type":"noul"}}}"#,
+        )
+        .unwrap();
+        let err = run_decide(
+            tmp.path().to_str().unwrap(),
+            not_decision.to_str().unwrap(),
+            64,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not a decision model"), "{err}");
+    }
+}

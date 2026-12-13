@@ -115,12 +115,12 @@ fn resolve_offline_config(
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| output_dir.join("teacher_logits"));
 
-    Ok(Some(pmetal_distill::OfflineConfig {
-        logits_path,
-        compression,
-        top_k: spec.offline_top_k,
-        generate: spec.offline_generate,
-    }))
+    Ok(Some(
+        pmetal_distill::OfflineConfig::new(logits_path)
+            .with_compression(compression)
+            .with_top_k(spec.offline_top_k)
+            .with_generate(spec.offline_generate),
+    ))
 }
 
 fn validate_offline_cache(
@@ -359,81 +359,79 @@ pub(crate) async fn run_distillation(spec: DistillSpec, ctx: RunContext) -> anyh
     }
 
     tracing::info!("Loading student model...");
-    let student_lora_config = LoraConfig {
-        r: lora_r,
-        alpha: lora_alpha,
-        use_dora: dora,
-        use_rslora: rslora,
-        ..Default::default()
-    };
+    let student_lora_config = LoraConfig::builder()
+        .r(lora_r)
+        .alpha(lora_alpha)
+        .use_dora(dora)
+        .use_rslora(rslora)
+        .build();
     let mut student_model =
         DynamicLoraModel::from_pretrained(&student_path, student_lora_config.clone())?;
 
-    let distill_config = DistillConfig {
-        teacher: teacher_id.to_string(),
-        student: student_id.to_string(),
-        method: method.clone(),
-        loss: LossConfig {
-            loss_type,
-            reverse_kl,
-            temperature,
-            alpha,
-            rationale,
-            rationale_weight,
-            ..Default::default()
-        },
-        offline: offline_config.clone(),
-        output_path: Some(validated_distill_output.clone()),
-        training: pmetal_distill::TrainingConfig {
-            batch_size,
-            learning_rate,
-            epochs,
-            max_seq_len,
-            ..Default::default()
-        },
-    };
+    let mut distill_config = DistillConfig::new(teacher_id, student_id)
+        .with_method(method.clone())
+        .with_loss(
+            LossConfig::builder()
+                .loss_type(loss_type)
+                .reverse_kl(reverse_kl)
+                .temperature(temperature)
+                .alpha(alpha)
+                .rationale(rationale)
+                .rationale_weight(rationale_weight)
+                .build(),
+        )
+        .with_output_path(validated_distill_output.clone())
+        .with_training(
+            pmetal_distill::TrainingConfig::builder()
+                .batch_size(batch_size)
+                .learning_rate(learning_rate)
+                .epochs(epochs)
+                .max_seq_len(max_seq_len)
+                .build(),
+        );
+    distill_config.offline = offline_config.clone();
 
     let distiller = Distiller::new(distill_config)?;
 
-    #[allow(clippy::needless_update)]
-    let training_loop_config = TrainingLoopConfig {
-        training: pmetal_core::TrainingConfig {
-            learning_rate: learning_rate as f64,
-            optimizer,
-            lr_scheduler,
-            weight_decay,
-            max_grad_norm,
-            batch_size,
-            num_epochs: epochs,
-            max_seq_len,
-            gradient_accumulation_steps,
-            output_dir: validated_distill_output.display().to_string(),
-            ..Default::default()
-        },
-        dataloader: DataLoaderConfig {
-            batch_size,
-            max_seq_len,
-            shuffle: true,
-            seed,
-            pad_token_id: tokenizer.pad_token_id().unwrap_or(0),
-            drop_last: false,
-            ..Default::default()
-        },
-        log_every: 1,
-        checkpoint_every,
-        eval_every: if eval_dataset.is_some() {
+    let training_loop_config = TrainingLoopConfig::builder()
+        .training(
+            pmetal_core::TrainingConfig::builder()
+                .learning_rate(learning_rate as f64)
+                .optimizer(optimizer)
+                .lr_scheduler(lr_scheduler)
+                .weight_decay(weight_decay)
+                .max_grad_norm(max_grad_norm)
+                .batch_size(batch_size)
+                .num_epochs(epochs)
+                .max_seq_len(max_seq_len)
+                .gradient_accumulation_steps(gradient_accumulation_steps)
+                .output_dir(validated_distill_output.display().to_string())
+                .build(),
+        )
+        .dataloader(
+            DataLoaderConfig::builder()
+                .batch_size(batch_size)
+                .max_seq_len(max_seq_len)
+                .shuffle(true)
+                .seed(seed)
+                .pad_token_id(tokenizer.pad_token_id().unwrap_or(0))
+                .drop_last(false)
+                .build(),
+        )
+        .log_every(1)
+        .checkpoint_every(checkpoint_every)
+        .eval_every(if eval_dataset.is_some() {
             checkpoint_every.max(1)
         } else {
             0
-        },
-        use_sequence_packing: true,
-        gradient_checkpointing: true,
-        gradient_checkpointing_layers: 4,
-        embedding_lr: None,
-        loraplus_lr_ratio: None,
-        use_cut_cross_entropy: false,
-        ..Default::default()
-    };
+        })
+        .use_sequence_packing(true)
+        .gradient_checkpointing(true)
+        .gradient_checkpointing_layers(4)
+        .embedding_lr_opt(None)
+        .loraplus_lr_ratio_opt(None)
+        .use_cut_cross_entropy(false)
+        .build();
 
     let mut trainer = DistillationTrainer::new(distiller, training_loop_config)?;
     if on_policy > 0.0 {
@@ -567,6 +565,7 @@ pub(crate) async fn run_distillation(spec: DistillSpec, ctx: RunContext) -> anyh
             ))
             .map_err(|e| anyhow::anyhow!("Offline distillation failed: {}", e))?;
         }
+        other => anyhow::bail!("Unsupported distillation method: {other:?}"),
     }
 
     tracing::info!(

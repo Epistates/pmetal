@@ -105,3 +105,34 @@ pub struct PretrainArgs {
     #[arg(long = "seed", default_value = "42")]
     pub seed: u64,
 }
+
+impl From<PretrainArgs> for pmetal_core::jobs::PretrainSpec {
+    fn from(a: PretrainArgs) -> Self {
+        pmetal_core::jobs::PretrainSpec {
+            arch: a.arch,
+            shards: (!a.shards.is_empty()).then(|| a.shards.join(",")),
+            eval_shards: (!a.eval_shards.is_empty()).then(|| a.eval_shards.join(",")),
+            seq_len: a.seq_len,
+            batch_size: a.batch_size,
+            steps: a.steps,
+            learning_rate: a.learning_rate,
+            min_lr: a.min_lr,
+            warmup_steps: a.warmup_steps,
+            lr_schedule: a.lr_schedule,
+            weight_decay: a.weight_decay,
+            max_grad_norm: a.max_grad_norm,
+            eos_token_id: a.eos_token_id,
+            output_dir: a.output,
+            checkpoint_every: a.checkpoint_every,
+            resume: a.resume,
+            model_config: a.model_config,
+            z_loss: a.z_loss,
+            document_mask: a.document_mask,
+            gradient_accumulation_steps: a.gradient_accumulation_steps,
+            log_every: a.log_every,
+            eval_every: a.eval_every,
+            eval_batches: a.eval_batches,
+            seed: a.seed,
+        }
+    }
+}

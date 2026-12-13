@@ -139,3 +139,23 @@ pub(crate) async fn run_train_tts(spec: TrainTtsSpec, ctx: RunContext) -> anyhow
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_train_tts_rejects_directory_without_speech_tokenizer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = TrainTtsSpec {
+            model: tmp.path().display().to_string(),
+            dataset: tmp.path().join("lines.jsonl").display().to_string(),
+            speaker: "ada".into(),
+            ..Default::default()
+        };
+        let err = run_train_tts(spec, crate::commands::RunContext::console())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not a Qwen3-TTS model"), "{err}");
+    }
+}

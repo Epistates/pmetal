@@ -75,6 +75,10 @@ pub struct QuantizeArgs {
     /// Group size for MLX-format quantization.
     #[arg(long = "group-size", default_value_t = 64)]
     pub group_size: i32,
+
+    /// Override precision for Per-Layer Embedding (PLE) / n-gram tensors.
+    #[arg(long = "ple-precision", value_parser = ["auto", "bf16", "f16", "q8", "q6", "q5", "q4"])]
+    pub ple_precision: Option<String>,
 }
 
 /// GGUF quantization method for the `quantize` subcommand.
@@ -228,6 +232,7 @@ impl From<QuantizeArgs> for QuantizeSpec {
             format: a.format,
             bits: a.bits,
             group_size: a.group_size,
+            ple_precision: a.ple_precision,
         }
     }
 }

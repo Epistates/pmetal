@@ -99,7 +99,7 @@ pub struct TrainArgs {
     #[arg(long = "resume")]
     pub resume: bool,
 
-    /// Quantization method for QLoRA (none, nf4, fp4, int8)
+    /// Quantization method for QLoRA (none, nf4, fp4, mxfp4, int8)
     #[arg(long = "quantization", value_enum)]
     pub quantization: Option<QuantizationMethod>,
 
@@ -366,6 +366,8 @@ pub enum QuantizationMethod {
     Nf4,
     /// NVFP4: E2M1 values with an E4M3 scale per 16 and an FP32 scale per tensor
     Fp4,
+    /// OCP MXFP4: E2M1 values with an E8M0 scale per 32
+    Mxfp4,
     /// 8-bit affine integers
     Int8,
 }

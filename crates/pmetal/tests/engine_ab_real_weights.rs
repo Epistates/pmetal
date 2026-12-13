@@ -239,6 +239,7 @@ fn the_engine_selection_picks_the_faster_engine_on_a_real_model() {
         DynamicModelLoadOptions {
             prefer_expert_offload: false,
             keep_quantized: true,
+            ..Default::default()
         },
     )
     .expect("shared model");

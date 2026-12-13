@@ -1,9 +1,10 @@
-//! `pmetal transcribe`: a recording transcribed by a Qwen3-ASR model, its
-//! words timed by a Qwen3-ForcedAligner model if one is given.
+//! `pmetal transcribe`: a recording transcribed by a Qwen3-ASR or Cohere
+//! Transcribe 2.0 model, with word timings from Cohere's built-in alignment
+//! heads or a Qwen3-ForcedAligner model if one is given.
 
 use anyhow::Context;
 use pmetal_core::jobs::TranscribeSpec;
-use pmetal_speech::{Qwen3Asr, Qwen3ForcedAligner, TranscribeOptions};
+use pmetal_speech::{Qwen3ForcedAligner, SpeechRecognizer, TranscribeOptions};
 use std::time::Instant;
 
 pub(crate) async fn run_transcribe(spec: TranscribeSpec) -> anyhow::Result<()> {
@@ -18,23 +19,27 @@ pub(crate) async fn run_transcribe(spec: TranscribeSpec) -> anyhow::Result<()> {
         pmetal_speech::stt::clip_from_bytes(&bytes, pmetal_speech::stt::MAX_LOCAL_CLIP_SECONDS)
             .with_context(|| format!("--input: '{}' is not a recording this reads", spec.input))?;
 
-    let mut asr = Qwen3Asr::from_dir(&dir)
+    let mut asr = SpeechRecognizer::from_dir(&dir)
         .with_context(|| format!("could not load the transcription model '{}'", spec.model))?;
     let mut aligner = aligner_dir
         .map(|dir| Qwen3ForcedAligner::from_dir(&dir))
         .transpose()
         .context("could not load the aligner")?;
+    if matches!(asr, SpeechRecognizer::Cohere(_)) && spec.prompt.is_some() {
+        eprintln!("Warning: Cohere Transcribe 2.0 ignores free-form --prompt vocabulary hints");
+    }
     let options = TranscribeOptions {
         language: spec.language.clone(),
         context: spec.prompt.clone(),
     };
+    let want_words =
+        aligner.is_some() || (spec.format == "json" && asr.supports_native_alignment());
     let start = Instant::now();
-    let (transcript, words) = match aligner.as_mut() {
-        Some(aligner) => {
-            let (transcript, words) = asr.transcribe_timed(aligner, &audio, &options)?;
-            (transcript, Some(words))
-        }
-        None => (asr.transcribe(&audio, &options)?, None),
+    let (transcript, words) = if want_words {
+        let (transcript, words) = asr.transcribe_timed(aligner.as_mut(), &audio, &options)?;
+        (transcript, Some(words))
+    } else {
+        (asr.transcribe(&audio, &options)?, None)
     };
     let elapsed = start.elapsed().as_secs_f64();
     let seconds = audio.len() as f64 / 16_000.0;
@@ -68,4 +73,21 @@ pub(crate) async fn run_transcribe(spec: TranscribeSpec) -> anyhow::Result<()> {
         None => print!("{out}"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_transcribe_rejects_unreadable_input_audio() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = TranscribeSpec {
+            model: tmp.path().display().to_string(),
+            input: tmp.path().join("missing.wav").display().to_string(),
+            ..Default::default()
+        };
+        let err = run_transcribe(spec).await.unwrap_err();
+        assert!(err.to_string().contains("--input"), "{err}");
+    }
 }

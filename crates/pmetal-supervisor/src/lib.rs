@@ -22,7 +22,8 @@
 //!   reader.
 //! - **Seatbelt sandboxing.** On macOS, [`sandbox`] runs Python and Bash under
 //!   `/usr/bin/sandbox-exec` with filesystem write confinement and scrubbed
-//!   environments (`SandboxPolicy`, `run_python`, `run_bash`, `wrap_command_args`).
+//!   environments ([`SandboxPolicy`], [`build_sbpl_profile`], [`run_python`],
+//!   [`run_bash`], [`wrap_command_args`], [`SandboxOutput`], [`SandboxError`]).
 //!
 //! ```no_run
 //! # async fn demo() -> Result<(), pmetal_supervisor::Error> {

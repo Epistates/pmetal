@@ -249,3 +249,34 @@ pub(crate) async fn run_upscale(spec: UpscaleSpec) -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_supported_media_and_collect_input_files_filter_directory() {
+        assert!(is_supported_media(Path::new("photo.png")));
+        assert!(is_supported_media(Path::new("PHOTO.JPEG")));
+        assert!(is_supported_media(Path::new("anim.gif")));
+        assert!(!is_supported_media(Path::new("notes.txt")));
+        assert!(!is_supported_media(Path::new("no_ext")));
+
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(collect_input_files(tmp.path()).is_err());
+
+        std::fs::write(tmp.path().join("readme.txt"), b"ignore").unwrap();
+        assert!(collect_input_files(tmp.path()).is_err());
+
+        std::fs::write(tmp.path().join("b.png"), b"").unwrap();
+        std::fs::write(tmp.path().join("a.jpg"), b"").unwrap();
+        let files = collect_input_files(tmp.path()).unwrap();
+        assert_eq!(
+            files,
+            vec![tmp.path().join("a.jpg"), tmp.path().join("b.png")]
+        );
+
+        let single = tmp.path().join("single.webp");
+        assert_eq!(collect_input_files(&single).unwrap(), vec![single]);
+    }
+}

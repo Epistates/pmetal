@@ -26,13 +26,6 @@ fn json<S: serde::Serialize>(spec: &S) -> serde_json::Value {
     serde_json::to_value(spec).expect("a spec serializes")
 }
 
-/// Assert that a spec's `to_argv()` parses cleanly under `subcommand`.
-fn assert_argv_parses<S: JobFields>(subcommand: &str, spec: S) {
-    if let Err(err) = try_parse(subcommand, spec.to_argv()) {
-        panic!("`{subcommand}` argv failed to parse: {err}");
-    }
-}
-
 /// Assert every spec in `specs` survives spec -> argv -> parser -> spec,
 /// field by field.
 fn round_trips<S, A>(
@@ -327,31 +320,6 @@ fn a_schedule_the_trainer_supports_reaches_it_and_a_typo_is_refused() {
     }
 }
 
-#[test]
-fn distill_spec_round_trip() {
-    assert_argv_parses(
-        "distill",
-        DistillSpec {
-            teacher: "Qwen/Qwen3-7B".into(),
-            student: "Qwen/Qwen3-0.6B".into(),
-            dataset: "data.jsonl".into(),
-            ..Default::default()
-        },
-    );
-}
-
-#[test]
-fn grpo_spec_round_trip() {
-    assert_argv_parses(
-        "grpo",
-        GrpoSpec {
-            model: "model".into(),
-            dataset: "data.jsonl".into(),
-            ..Default::default()
-        },
-    );
-}
-
 /// Every field survives spec → argv → clap → spec, defaults included,
 /// so the spec's `default_*` attributes and the CLI's defaults agree.
 #[test]
@@ -397,52 +365,76 @@ fn preference_spec_round_trip() {
     ));
 }
 
-#[test]
-fn rlkd_spec_round_trip() {
-    assert_argv_parses(
-        "rlkd",
-        RlkdSpec {
-            model: "model".into(),
-            teacher_model: "teacher".into(),
-            dataset: "data.jsonl".into(),
-            ..Default::default()
-        },
-    );
-}
-
+#[cfg(feature = "trainer")]
 #[test]
 fn embed_train_spec_round_trip() {
-    assert_argv_parses(
-        "embed-train",
-        EmbedTrainSpec {
-            model: "model".into(),
-            dataset: "data.jsonl".into(),
-            ..Default::default()
-        },
-    );
+    let defaults = EmbedTrainSpec {
+        model: "model".into(),
+        dataset: "data.jsonl".into(),
+        ..Default::default()
+    };
+    let custom = EmbedTrainSpec {
+        output_dir: "out-embed".into(),
+        loss: "triplet".into(),
+        pooling: "cls".into(),
+        temperature: 0.1,
+        margin: 0.4,
+        learning_rate: 5e-5,
+        batch_size: 16,
+        epochs: 5,
+        max_seq_len: 256,
+        weight_decay: 0.02,
+        no_normalize: true,
+        log_every: 25,
+        seed: 9,
+        lora: true,
+        lora_r: 8,
+        lora_alpha: 16.0,
+        ..defaults.clone()
+    };
+    round_trips("embed-train", [defaults, custom], |c| match c {
+        Commands::EmbedTrain(a) => Some(a),
+        _ => None,
+    });
 }
 
+#[cfg(feature = "trainer")]
 #[test]
 fn pretrain_spec_round_trip() {
-    assert_argv_parses(
-        "pretrain",
-        PretrainSpec {
-            arch: "gpt-oss".into(),
-            ..Default::default()
-        },
-    );
-}
-
-#[test]
-fn infer_spec_round_trip() {
-    assert_argv_parses(
-        "infer",
-        InferSpec {
-            model: "model".into(),
-            prompt: "Hello".into(),
-            ..Default::default()
-        },
-    );
+    let defaults = PretrainSpec {
+        arch: "gpt-oss".into(),
+        ..Default::default()
+    };
+    let custom = PretrainSpec {
+        shards: Some("a.bin,b.bin".into()),
+        eval_shards: Some("eval.bin".into()),
+        seq_len: 1024,
+        batch_size: 8,
+        steps: 500,
+        learning_rate: 1e-4,
+        min_lr: 1e-5,
+        warmup_steps: 50,
+        lr_schedule: "wsd".into(),
+        weight_decay: 0.05,
+        max_grad_norm: 0.5,
+        eos_token_id: 2,
+        output_dir: "pretrain-out".into(),
+        checkpoint_every: 250,
+        resume: Some("ckpt".into()),
+        model_config: Some("cfg.json".into()),
+        z_loss: 1e-4,
+        document_mask: true,
+        gradient_accumulation_steps: 4,
+        log_every: 5,
+        eval_every: 100,
+        eval_batches: 8,
+        seed: 7,
+        ..defaults.clone()
+    };
+    round_trips("pretrain", [defaults, custom], |c| match c {
+        Commands::Pretrain(a) => Some(a),
+        _ => None,
+    });
 }
 
 #[test]
@@ -525,164 +517,8 @@ fn infer_backend_is_the_only_path_selector() {
     }
 }
 
-// Commands::Serve is only compiled when `--features serve` is active.
-#[cfg(feature = "serve")]
-#[test]
-fn serve_spec_round_trip() {
-    assert_argv_parses(
-        "serve",
-        ServeSpec {
-            model: "model".into(),
-            ..Default::default()
-        },
-    );
-}
-
-#[test]
-fn bench_spec_round_trip() {
-    assert_argv_parses("bench", BenchSpec::default());
-}
-
-#[test]
-fn eval_spec_round_trip() {
-    assert_argv_parses(
-        "eval",
-        EvalSpec {
-            model: "model".into(),
-            dataset: "data.jsonl".into(),
-            ..Default::default()
-        },
-    );
-}
-
-#[test]
-fn quantize_spec_round_trip() {
-    assert_argv_parses(
-        "quantize",
-        QuantizeSpec {
-            model: "model".into(),
-            output: "out.gguf".into(),
-            ..Default::default()
-        },
-    );
-}
-
-/// `--format` is gguf or mlx: any other word used to quantize to GGUF without
-/// saying so.
-#[test]
-fn quantize_refuses_a_format_it_does_not_have() {
-    let argv = |format: &str| {
-        ["--model", "m", "--output", "o", "--format", format]
-            .map(String::from)
-            .to_vec()
-    };
-    assert!(try_parse("quantize", argv("mlx")).is_ok());
-    for typo in ["MLX", "safetensors", "gguff"] {
-        let error = try_parse("quantize", argv(typo)).unwrap_err();
-        assert!(
-            error.contains(typo) && error.contains("gguf"),
-            "{typo}: {error}"
-        );
-    }
-}
-
-#[test]
-fn quantize_methods_parse_canonical_names() {
-    let methods = [
-        "dynamic", "q1_0", "q2_k", "q3_k_s", "q3_k_m", "q3_k_l", "q4_0", "q4_1", "q4_k_s",
-        "q4_k_m", "q5_0", "q5_1", "q5_k_s", "q5_k_m", "q6_k", "q8_0", "q8_1", "iq4_nl", "iq4_xs",
-        "tq1_0", "tq2_0", "mxfp4", "nvfp4", "bf16", "f16", "f32",
-    ];
-
-    for method in methods {
-        let argv = [
-            "pmetal", "quantize", "--model", "model", "--output", "out.gguf", "--method", method,
-        ];
-        let result = Cli::try_parse_from(argv);
-        if let Err(err) = result {
-            panic!("quantize method {method} failed to parse: {err}");
-        }
-    }
-}
-
 // Commands::Merge requires `feature = "merge"` (a default feature but
 // not implied by trainer alone when building with --no-default-features).
-#[cfg(feature = "merge")]
-#[test]
-fn merge_spec_round_trip() {
-    assert_argv_parses(
-        "merge",
-        MergeSpec {
-            model_a: "a".into(),
-            model_b: "b".into(),
-            output: "out".into(),
-            ..Default::default()
-        },
-    );
-}
-
-#[test]
-fn fuse_spec_round_trip() {
-    assert_argv_parses(
-        "fuse",
-        FuseSpec {
-            model: "model".into(),
-            lora: "adapter".into(),
-            output: "out".into(),
-            ..Default::default()
-        },
-    );
-}
-
-#[test]
-fn dflash_spec_round_trip() {
-    assert_argv_parses(
-        "dflash",
-        DflashSpec {
-            target: "target-model".into(),
-            draft: "draft-model".into(),
-            prompt: "Hello".into(),
-            ..Default::default()
-        },
-    );
-}
-
-#[test]
-fn pack_experts_spec_round_trip() {
-    assert_argv_parses(
-        "pack-experts",
-        PackExpertsSpec {
-            model: "model".into(),
-            ..Default::default()
-        },
-    );
-}
-
-#[test]
-fn decide_spec_round_trip() {
-    assert_argv_parses(
-        "decide",
-        DecideSpec {
-            model: "Cloudflare/clef-flash".into(),
-            request: "request.json".into(),
-            compact: true,
-            ..Default::default()
-        },
-    );
-}
-
-#[test]
-fn tokenize_spec_round_trip() {
-    assert_argv_parses(
-        "tokenize",
-        TokenizeSpec {
-            input: "corpus.jsonl".into(),
-            output: "shards/".into(),
-            tokenizer: "Qwen/Qwen3-0.6B".into(),
-            ..Default::default()
-        },
-    );
-}
 
 #[cfg(feature = "trainer")]
 #[test]
@@ -936,6 +772,8 @@ fn infer_spec_round_trips_every_field() {
         tools: Some("tools.json".into()),
         fp8: true,
         experts_dir: Some("experts".into()),
+        ple_model: Some("donor".into()),
+        ple_offload: "on".into(),
         ane: true,
         ane_max_seq_len: 2048,
         benchmark: true,
@@ -1041,6 +879,7 @@ fn model_commands_round_trip_every_field() {
                 format: "mlx".into(),
                 bits: 8,
                 group_size: 32,
+                ple_precision: Some("bf16".into()),
             },
         ],
         |c| match c {
@@ -1381,6 +1220,11 @@ fn data_and_tool_commands_round_trip_every_field() {
                 output: "packed".into(),
                 bits: Some(4),
             },
+            PackExpertsSpec {
+                model: "m".into(),
+                output: "packed8".into(),
+                bits: Some(8),
+            },
         ],
         |c| match c {
             Commands::PackExperts(a) => Some(a),
@@ -1507,6 +1351,8 @@ fn serve_spec_round_trips_every_field_but_the_keys() {
         cache_limit: 64,
         max_seq_len: Some(8192),
         experts_dir: Some("experts".into()),
+        ple_model: Some("donor".into()),
+        ple_offload: "on".into(),
         lora: Some("adapter".into()),
         fp8: true,
         kv_quant: Some(4),

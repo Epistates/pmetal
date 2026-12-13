@@ -130,11 +130,7 @@ fn write_checkpoint(dir: &Path, tensors: &HashMap<Rc<str>, Array>) {
 fn adapted_logits(dir: &Path) -> Array {
     random::seed(61);
     let base = DynamicModel::from_config(CONFIG).expect("build");
-    let config = LoraConfig {
-        r: 8,
-        alpha: 16.0,
-        ..Default::default()
-    };
+    let config = LoraConfig::builder().r(8).alpha(16.0).build();
     let mut model = AdaptedModel::attach(base, config).expect("attach");
     random::seed(9);
     let set: FlattenedModuleParam = model

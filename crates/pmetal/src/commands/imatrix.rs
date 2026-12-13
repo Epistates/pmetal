@@ -171,3 +171,25 @@ pub(crate) async fn measure_imatrix(
     }
     Ok(run)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_imatrix_selects_dat_or_gguf_by_extension() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut imatrix = IMatrix::new();
+        imatrix.insert("blk.0.attn_q.weight".into(), vec![1.0, 4.0, 9.0, 16.0], 2);
+
+        let dat_path = tmp.path().join("calib.dat");
+        write_imatrix(&imatrix, &dat_path).unwrap();
+        let loaded_dat = IMatrix::load(&dat_path).unwrap();
+        assert_eq!(loaded_dat.len(), 1);
+
+        let gguf_path = tmp.path().join("calib.imatrix.gguf");
+        write_imatrix(&imatrix, &gguf_path).unwrap();
+        let loaded_gguf = IMatrix::load_gguf(&gguf_path).unwrap();
+        assert_eq!(loaded_gguf.len(), 1);
+    }
+}

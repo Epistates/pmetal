@@ -308,4 +308,15 @@ mod tests {
         assert_eq!(stream.push(b"x\xe2\x82"), "x");
         assert_eq!(stream.push(b"\xacy"), "€y");
     }
+
+    #[test]
+    fn last_nonblank_ignores_whitespace_and_filters_stream() {
+        let mut buf = LogBuffer::default();
+        buf.push(Stream::Stdout, "out-line".into());
+        buf.push(Stream::Stderr, "real-err".into());
+        buf.push(Stream::Stderr, "   \t  ".into());
+        buf.push(Stream::Stdout, "".into());
+        assert_eq!(buf.last_nonblank(Stream::Stderr).unwrap().text, "real-err");
+        assert_eq!(buf.last_nonblank(Stream::Stdout).unwrap().text, "out-line");
+    }
 }

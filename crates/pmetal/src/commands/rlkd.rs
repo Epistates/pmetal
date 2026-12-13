@@ -122,11 +122,7 @@ pub(crate) async fn run_rlkd(spec: RlkdSpec, ctx: RunContext) -> anyhow::Result<
 
     // 5. Load policy model with LoRA
     tracing::info!("Loading policy model with LoRA...");
-    let lora_config = LoraConfig {
-        r: lora_r,
-        alpha: lora_alpha,
-        ..Default::default()
-    };
+    let lora_config = LoraConfig::builder().r(lora_r).alpha(lora_alpha).build();
     let mut policy_model = DynamicLoraModel::from_pretrained(&model_path, lora_config.clone())?;
 
     // 6. Load teacher model (frozen, no LoRA)
@@ -155,28 +151,27 @@ pub(crate) async fn run_rlkd(spec: RlkdSpec, ctx: RunContext) -> anyhow::Result<
     grpo_config.num_iterations = num_iterations.max(1);
 
     // 8. Setup RLKD config
-    let training_config = TrainingConfig {
-        learning_rate,
-        optimizer: optimizer_type,
-        lr_scheduler,
-        weight_decay,
-        max_grad_norm,
-        batch_size: 1,
-        num_epochs: epochs,
-        max_seq_len,
-        output_dir: output_dir.to_string(),
-        ..Default::default()
-    };
+    let training_config = TrainingConfig::builder()
+        .learning_rate(learning_rate)
+        .optimizer(optimizer_type)
+        .lr_scheduler(lr_scheduler)
+        .weight_decay(weight_decay)
+        .max_grad_norm(max_grad_norm)
+        .batch_size(1)
+        .num_epochs(epochs)
+        .max_seq_len(max_seq_len)
+        .output_dir(output_dir.to_string())
+        .build();
 
-    let rlkd_config = RlkdConfig {
-        grpo: grpo_config,
-        training: training_config,
-        distill_alpha,
-        distill_temperature,
-        reverse_kl,
-        anneal_alpha,
-        final_alpha,
-    };
+    let rlkd_config = RlkdConfig::builder()
+        .grpo(grpo_config)
+        .training(training_config)
+        .distill_alpha(distill_alpha)
+        .distill_temperature(distill_temperature)
+        .reverse_kl(reverse_kl)
+        .anneal_alpha(anneal_alpha)
+        .final_alpha(final_alpha)
+        .build();
 
     // 9. Rewards: the reasoning rewards, which add the accuracy of the final
     // answer when every prompt has a reference answer; or the accuracy alone.

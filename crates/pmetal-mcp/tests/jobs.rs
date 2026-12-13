@@ -69,13 +69,16 @@ async fn logs_can_be_read_incrementally() {
     let h = Harness::new("echo a; echo b; sleep 0.3; echo c; echo d; sleep 5");
     let id = start(&h).await;
     h.wait_for_job(&id, |_| true).await;
+    let mut saw_all_lines = false;
     for _ in 0..100 {
         let logs = h.call_ok("job_logs", json!({"job_id": id})).await;
         if logs["total_lines"] == 4 {
+            saw_all_lines = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert!(saw_all_lines, "timed out waiting for all 4 log lines");
     let first = h
         .call_ok("job_logs", json!({"job_id": id, "tail": 2}))
         .await;
@@ -163,6 +166,7 @@ async fn stopping_a_job_ends_what_it_started_too() {
     let h = Harness::new("sleep 300 &\necho $! > \"$(dirname \"$0\")/grandchild.pid\"\nwait");
     let id = start(&h).await;
     let pid_file = h.dir.join("grandchild.pid");
+    let mut grandchild_started = false;
     for _ in 0..100 {
         if pid_file.exists()
             && !std::fs::read_to_string(&pid_file)
@@ -170,10 +174,15 @@ async fn stopping_a_job_ends_what_it_started_too() {
                 .trim()
                 .is_empty()
         {
+            grandchild_started = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert!(
+        grandchild_started,
+        "timed out waiting for grandchild pid file"
+    );
     let grandchild = std::fs::read_to_string(&pid_file).unwrap();
     assert!(process_alive(&grandchild), "the helper never started");
 
@@ -189,11 +198,31 @@ async fn a_job_that_ignores_sigterm_is_killed_after_the_grace_period() {
         stop_grace: Duration::from_millis(300),
         ..JobLimits::default()
     };
-    let h = Harness::with_limits("trap '' TERM\nwhile true; do sleep 1; done", limits);
+    let h = Harness::with_limits(
+        "trap '' TERM\ntouch \"$(dirname \"$0\")/ready\"\nwhile true; do sleep 1; done",
+        limits,
+    );
     let id = start(&h).await;
+    let ready = h.dir.join("ready");
+    let mut is_ready = false;
+    for _ in 0..100 {
+        if ready.exists() {
+            is_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        is_ready,
+        "timed out waiting for job to install SIGTERM trap"
+    );
     h.call_ok("stop_job", json!({"job_id": id})).await;
     let status = h.wait_for_job(&id, |s| state(s) == "stopped").await;
-    assert!(status["elapsed_seconds"].as_f64().unwrap() < 20.0);
+    let elapsed = status["elapsed_seconds"].as_f64().unwrap();
+    assert!(
+        (0.25..5.0).contains(&elapsed),
+        "expected stop after ~300ms grace period, got elapsed_seconds={elapsed}"
+    );
 }
 
 #[tokio::test]
@@ -266,6 +295,7 @@ async fn shutting_the_server_down_stops_every_running_job() {
     let h = Harness::new("sleep 300 &\necho $! > \"$(dirname \"$0\")/helper.pid\"\nwait");
     let id = start(&h).await;
     let pid_file = h.dir.join("helper.pid");
+    let mut helper_started = false;
     for _ in 0..100 {
         if pid_file.exists()
             && !std::fs::read_to_string(&pid_file)
@@ -273,19 +303,16 @@ async fn shutting_the_server_down_stops_every_running_job() {
                 .trim()
                 .is_empty()
         {
+            helper_started = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert!(helper_started, "timed out waiting for helper pid file");
     let helper = std::fs::read_to_string(&pid_file).unwrap();
     h.server.shutdown().await;
     let status = h.call_ok("job_status", json!({"job_id": id})).await;
-    assert!(
-        !status["status"]["state"]
-            .as_str()
-            .unwrap()
-            .starts_with("running")
-    );
+    assert_eq!(status["status"]["state"], "stopped");
     assert!(gone(&helper).await, "a helper outlived the server");
 }
 
@@ -330,6 +357,19 @@ async fn learning_rate_control_reaches_a_training_job_and_only_that() {
             .contains("lr")
     );
     assert!(!out.join(".lr_control.json").exists());
+
+    // reset_lr and graceful_stop also emit control commands cleanly.
+    h.call_ok("job_reset_lr", json!({"job_id": id})).await;
+    let reset_cmd: Value =
+        serde_json::from_slice(&std::fs::read(out.join(".lr_control.json")).unwrap()).unwrap();
+    assert_eq!(reset_cmd, json!({"action": "reset_lr"}));
+    std::fs::remove_file(out.join(".lr_control.json")).unwrap();
+
+    h.call_ok("job_graceful_stop", json!({"job_id": id})).await;
+    let stop_cmd: Value =
+        serde_json::from_slice(&std::fs::read(out.join(".lr_control.json")).unwrap()).unwrap();
+    assert_eq!(stop_cmd, json!({"action": "graceful_stop"}));
+
     h.call_ok("stop_job", json!({"job_id": id})).await;
 
     // A job that does not read the control file is told so.

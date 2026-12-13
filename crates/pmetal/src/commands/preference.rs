@@ -31,38 +31,41 @@ fn objective(spec: &PreferenceSpec) -> anyhow::Result<Objective> {
             gamma_beta_ratio: spec.simpo_gamma_ratio,
         }),
         "orpo" => Objective::Paired(PreferenceLoss::Orpo { beta }),
-        "kto" => Objective::Kto(KtoConfig {
-            beta,
-            desirable_weight: spec.desirable_weight,
-            undesirable_weight: spec.undesirable_weight,
-        }),
+        "kto" => Objective::Kto(
+            KtoConfig::builder()
+                .beta(beta)
+                .desirable_weight(spec.desirable_weight)
+                .undesirable_weight(spec.undesirable_weight)
+                .build(),
+        ),
         other => anyhow::bail!("unknown --loss '{other}'"),
     })
 }
 
 /// The trainer settings a spec describes.
 fn training_config(spec: &PreferenceSpec) -> anyhow::Result<TrainingConfig> {
-    Ok(TrainingConfig {
-        learning_rate: spec.learning_rate,
-        batch_size: spec.batch_size,
-        gradient_accumulation_steps: spec.gradient_accumulation_steps,
-        num_epochs: spec.epochs,
-        max_steps: spec.max_steps,
-        warmup_ratio: Some(spec.warmup_ratio),
-        weight_decay: spec.weight_decay,
-        optimizer: pmetal_core::jobs::parse_optimizer(&spec.optimizer)
-            .map_err(|e| anyhow::anyhow!(e))?,
-        lr_scheduler: spec
-            .lr_schedule
-            .parse()
-            .map_err(|e: String| anyhow::anyhow!(e))?,
-        max_grad_norm: spec.max_grad_norm,
-        seed: spec.seed,
-        logging_steps: 1,
-        output_dir: spec.output_dir.clone(),
-        max_seq_len: spec.max_length,
-        ..Default::default()
-    })
+    Ok(TrainingConfig::builder()
+        .learning_rate(spec.learning_rate)
+        .batch_size(spec.batch_size)
+        .gradient_accumulation_steps(spec.gradient_accumulation_steps)
+        .num_epochs(spec.epochs)
+        .max_steps_opt(spec.max_steps)
+        .warmup_ratio(spec.warmup_ratio)
+        .weight_decay(spec.weight_decay)
+        .optimizer(
+            pmetal_core::jobs::parse_optimizer(&spec.optimizer).map_err(|e| anyhow::anyhow!(e))?,
+        )
+        .lr_scheduler(
+            spec.lr_schedule
+                .parse()
+                .map_err(|e: String| anyhow::anyhow!(e))?,
+        )
+        .max_grad_norm(spec.max_grad_norm)
+        .seed(spec.seed)
+        .logging_steps(1)
+        .output_dir(spec.output_dir.clone())
+        .max_seq_len(spec.max_length)
+        .build())
 }
 
 /// The steps a run took. A run a stop request ended has no history (the
@@ -121,14 +124,13 @@ pub(crate) async fn run_preference(spec: PreferenceSpec, ctx: RunContext) -> any
     let tokenizer = Tokenizer::from_model_dir(&model_path)?;
     let template = pmetal_data::chat_templates::detect_chat_template(&model_path, &spec.model);
 
-    let lora_config = LoraConfig {
-        r: spec.lora_r,
-        alpha: spec.lora_alpha,
-        dropout: spec.lora_dropout,
-        use_dora: spec.dora,
-        use_rslora: spec.rslora,
-        ..Default::default()
-    };
+    let lora_config = LoraConfig::builder()
+        .r(spec.lora_r)
+        .alpha(spec.lora_alpha)
+        .dropout(spec.lora_dropout)
+        .use_dora(spec.dora)
+        .use_rslora(spec.rslora)
+        .build();
     let training = training_config(&spec)?;
 
     // A full fine-tune trains every weight: the reference is the model as it

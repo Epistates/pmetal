@@ -39,6 +39,9 @@ pub(crate) struct Recipe {
     /// full-attention layers take their values from their keys (Gemma 4) is
     /// promoted by position among the layers that have one.
     value_layers: Vec<usize>,
+    /// Optional precision override for Per-Layer Embedding (PLE) / n-gram
+    /// matrix tensors.
+    ple_override: Option<GgmlType>,
 }
 
 impl Recipe {
@@ -77,7 +80,16 @@ impl Recipe {
             has_imatrix,
             has_output,
             value_layers,
+            ple_override: None,
         }
+    }
+
+    /// Override the GGUF storage type for Per-Layer Embedding (PLE) and n-gram
+    /// matrix tensors (e.g. keep PLE in `Bf16` or `Q8_0` while quantizing the
+    /// rest of the model at lower bit-width).
+    pub(crate) fn with_ple_override(mut self, ple_override: Option<GgmlType>) -> Self {
+        self.ple_override = ple_override;
+        self
     }
 
     /// Query heads per key/value head.
@@ -106,6 +118,11 @@ impl Recipe {
         // is a negligible share of the bytes.
         if shape.len() <= 1 {
             return T::F32;
+        }
+        if let Some(ple_ty) = self.ple_override
+            && is_gguf_ple_tensor(gguf_name)
+        {
+            return ple_ty;
         }
         if matches!(method, M::F32 | M::F16 | M::Bf16) {
             return default_type(method);
@@ -265,6 +282,16 @@ fn is_quantizable(gguf_name: &str, shape: &[u64]) -> bool {
         || name.contains(".rel_pos")
         || name.contains(".patch_embd")
         || name.contains(".patch_merger"))
+}
+
+/// Whether a GGUF tensor belongs to Per-Layer Embeddings (PLE) or n-gram tables.
+pub(crate) fn is_gguf_ple_tensor(gguf_name: &str) -> bool {
+    let lower = gguf_name.to_ascii_lowercase();
+    lower.contains("per_layer_token_embd")
+        || lower.contains("per_layer_model_proj")
+        || lower.contains("per_layer_inp_gate")
+        || lower.contains("per_layer_proj")
+        || lower.contains(".ple.")
 }
 
 #[cfg(test)]
@@ -575,5 +602,42 @@ mod tests {
             [0, 1, 2, 3, 6, 9, 12, 15, 18, 21, 24, 27, 28, 29, 30, 31]
         );
         assert!(!use_more_bits(0, 0));
+    }
+
+    #[test]
+    fn ple_override_promotes_ple_tensors_only() {
+        for (target, want) in [
+            (GgmlType::Bf16, GgmlType::Bf16),
+            (GgmlType::Q8_0, GgmlType::Q8_0),
+        ] {
+            let r = recipe(QuantizeMethod::Q4KM, "llama", (28, 8, 4, 0, true), false)
+                .with_ple_override(Some(target));
+            assert_eq!(
+                r.tensor_type("per_layer_token_embd.weight", &[262144, 256], GgmlType::Q4K),
+                want
+            );
+            assert_eq!(
+                r.tensor_type(
+                    "blk.0.per_layer_inp_gate.weight",
+                    &[256, 256],
+                    GgmlType::Q4K
+                ),
+                want
+            );
+            // 1D norms still stay F32.
+            assert_eq!(
+                r.tensor_type(
+                    "blk.0.post_per_layer_input_norm.weight",
+                    &[256],
+                    GgmlType::Q4K
+                ),
+                GgmlType::F32
+            );
+            // Regular weights stay on the base recipe.
+            assert_eq!(
+                r.tensor_type("blk.10.ffn_up.weight", &[512, 256], GgmlType::Q4K),
+                GgmlType::Q4K
+            );
+        }
     }
 }

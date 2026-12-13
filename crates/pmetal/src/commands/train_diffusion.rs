@@ -87,12 +87,11 @@ pub(crate) async fn run_train_diffusion(args: TrainDiffusionSpec, ctx: RunContex
             packed.packed_bytes as f64 / 1e6,
         );
     }
-    let lora_cfg = LoraConfig {
-        r: args.lora_r,
-        alpha: args.lora_alpha,
-        target_modules: args.lora_targets.clone(),
-        ..Default::default()
-    };
+    let lora_cfg = LoraConfig::builder()
+        .r(args.lora_r)
+        .alpha(args.lora_alpha)
+        .target_modules(args.lora_targets.clone())
+        .build();
     // Seeded here so the adapters' initialisation is reproducible too.
     pmetal_runtime::compat::random::seed(args.seed);
     let mut model = AdaptedModel::attach(base, lora_cfg.clone()).map_err(|e| {
@@ -106,14 +105,13 @@ pub(crate) async fn run_train_diffusion(args: TrainDiffusionSpec, ctx: RunContex
     anyhow::ensure!(!examples.is_empty(), "dataset {} is empty", args.dataset);
 
     // 5. Trainer.
-    let train_cfg = DiffusionGemmaTrainConfig {
-        learning_rate: args.learning_rate,
-        weight_decay: args.weight_decay,
-        max_grad_norm: args.max_grad_norm,
-        corrupted_only: args.corrupted_only,
-        seed: args.seed,
-        ..Default::default()
-    };
+    let train_cfg = DiffusionGemmaTrainConfig::builder()
+        .learning_rate(args.learning_rate)
+        .weight_decay(args.weight_decay)
+        .max_grad_norm(args.max_grad_norm)
+        .corrupted_only(args.corrupted_only)
+        .seed(args.seed)
+        .build();
     let mut trainer = DiffusionGemmaTrainer::new(train_cfg, vocab)?;
 
     tracing::info!(

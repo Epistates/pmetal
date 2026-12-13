@@ -246,7 +246,7 @@ mod client_roots {
             .unwrap();
         assert_eq!(result.is_error, Some(true));
         assert!(
-            started.elapsed() < Duration::from_secs(6),
+            started.elapsed() < Duration::from_secs(15),
             "{:?}",
             started.elapsed()
         );

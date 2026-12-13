@@ -69,36 +69,36 @@ pub(crate) async fn run_pretrain(args: PretrainArgs, ctx: RunContext) -> anyhow:
         model.num_parameters()
     );
 
-    let config = PretrainConfig {
-        num_steps: steps,
-        learning_rate,
-        min_lr,
-        warmup_steps,
-        lr_schedule: lr_sched,
-        weight_decay,
-        betas: (0.9, 0.95),
-        eps: 1e-8,
-        max_grad_norm: if max_grad_norm > 0.0 {
+    let config = PretrainConfig::builder()
+        .num_steps(steps)
+        .learning_rate(learning_rate)
+        .min_lr(min_lr)
+        .warmup_steps(warmup_steps)
+        .lr_schedule(lr_sched)
+        .weight_decay(weight_decay)
+        .betas((0.9, 0.95))
+        .eps(1e-8)
+        .max_grad_norm_opt(if max_grad_norm > 0.0 {
             Some(max_grad_norm)
         } else {
             None
-        },
-        ignore_index: None,
-        z_loss_coef: if z_loss > 0.0 { Some(z_loss) } else { None },
-        n_layers,
-        apply_init: resume.is_none(),
-        checkpoint_every: if checkpoint_every > 0 {
+        })
+        .ignore_index_opt(None)
+        .z_loss_coef_opt(if z_loss > 0.0 { Some(z_loss) } else { None })
+        .n_layers(n_layers)
+        .apply_init(resume.is_none())
+        .checkpoint_every_opt(if checkpoint_every > 0 {
             Some(checkpoint_every)
         } else {
             None
-        },
-        checkpoint_dir: Some(output_dir),
-        gradient_accumulation_steps,
-        log_every,
-        eval_every,
-        eval_batches,
-        stop: None,
-    };
+        })
+        .checkpoint_dir(output_dir)
+        .gradient_accumulation_steps(gradient_accumulation_steps)
+        .log_every(log_every)
+        .eval_every(eval_every)
+        .eval_batches(eval_batches)
+        .stop_opt(None)
+        .build();
 
     let mut optimizer = pmetal_runtime::compat::optimizers::AdamWBuilder::new(learning_rate)
         .weight_decay(weight_decay)

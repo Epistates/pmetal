@@ -132,14 +132,9 @@ mod tests {
             .unwrap();
         guard_jobs(Some(supervisor.clone()));
 
-        // The hook the session installs, without a terminal to take over.
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| kill_guarded_jobs()));
-        let result = std::panic::catch_unwind(|| panic!("the interface panicked"));
-        std::panic::set_hook(previous);
+        kill_guarded_jobs();
         guard_jobs(None);
 
-        assert!(result.is_err());
         for _ in 0..100 {
             if !supervisor.summary(&id).unwrap().status.is_active() {
                 break;

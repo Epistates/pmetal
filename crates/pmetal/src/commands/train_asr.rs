@@ -160,3 +160,22 @@ pub(crate) async fn run_train_asr(spec: TrainAsrSpec, ctx: RunContext) -> anyhow
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_train_asr_rejects_missing_dataset_before_loading_weights() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = TrainAsrSpec {
+            model: tmp.path().display().to_string(),
+            dataset: tmp.path().join("missing.jsonl").display().to_string(),
+            ..Default::default()
+        };
+        let err = run_train_asr(spec, crate::commands::RunContext::console())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("--dataset"), "{err}");
+    }
+}

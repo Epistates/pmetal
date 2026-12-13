@@ -35,14 +35,14 @@ pub struct InferArgs {
     pub messages_file: Option<String>,
 
     /// Image file to show the model, before the prompt text (repeatable, in
-    /// order). Qwen3.5-family vision models (Qwen3.5 / 3.6 / 3.8).
+    /// order). Qwen3.5-family / Qwen4-MoE, Gemma 4 vision, and Inkling 2 models.
     #[arg(long = "image")]
     pub image: Vec<String>,
 
     /// Directory of a video's frames to show the model, after the images
     /// (repeatable, in order). Its image files are the frames, in natural
     /// file-name order; video files are not decoded, so extract the frames
-    /// first. Qwen3.5-family vision models.
+    /// first. Qwen3.5-family / Qwen4-MoE vision models.
     #[arg(long = "video", value_name = "FRAMES_DIR")]
     pub video: Vec<String>,
 
@@ -176,6 +176,15 @@ pub struct InferArgs {
     /// Path to packed expert weights directory for SSD-offloaded MoE inference.
     #[arg(long = "experts-dir")]
     pub experts_dir: Option<String>,
+
+    /// Checkpoint (HF id or local path) supplying higher-precision PLE / n-gram
+    /// weights for Gemma 4 or Qwen4-Exp.
+    #[arg(long = "ple-model")]
+    pub ple_model: Option<String>,
+
+    /// Stream PLE / n-gram tables from NVMe/SSD (auto = offload when > 2 GiB).
+    #[arg(long = "ple-offload", default_value = "auto", value_parser = ["auto", "off", "on"])]
+    pub ple_offload: String,
 
     /// Enable ANE (Apple Neural Engine) for inference (experimental).
     #[arg(long = "ane")]
@@ -319,6 +328,8 @@ impl From<InferArgs> for InferSpec {
             tools: a.tools,
             fp8: a.fp8,
             experts_dir: a.experts_dir,
+            ple_model: a.ple_model,
+            ple_offload: a.ple_offload,
             ane: a.ane,
             ane_max_seq_len: a.ane_max_seq_len,
             benchmark: a.benchmark,

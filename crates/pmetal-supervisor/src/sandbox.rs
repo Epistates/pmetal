@@ -366,6 +366,18 @@ mod tests {
         bad_backslash.read_paths.push(PathBuf::from("/tmp/evil\\"));
         let err = build_sbpl_profile(&bad_backslash, dir.path()).unwrap_err();
         assert!(matches!(err, SandboxError::InvalidPath { .. }));
+
+        for rejected in ["/tmp/a\nb", "/tmp/a\rb", "/tmp/a\0b", "/tmp/a)b"] {
+            let mut p = SandboxPolicy::default();
+            p.write_paths.push(PathBuf::from(rejected));
+            assert!(
+                matches!(
+                    build_sbpl_profile(&p, dir.path()),
+                    Err(SandboxError::InvalidPath { .. })
+                ),
+                "expected InvalidPath for {rejected:?}"
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -435,5 +447,18 @@ mod tests {
         .unwrap();
         assert!(slow.timed_out);
         assert!(slow.exit_code.is_none());
+
+        // Large output is truncated cleanly and sets `truncated = true`.
+        let capped = run_bash(
+            "head -c 2048 /dev/zero | tr '\\0' a",
+            &SandboxPolicy {
+                max_output_bytes: 128,
+                ..SandboxPolicy::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(capped.exit_code, Some(0));
+        assert!(capped.truncated);
+        assert_eq!(capped.stdout.len(), 1024);
     }
 }

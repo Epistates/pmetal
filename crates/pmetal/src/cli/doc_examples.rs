@@ -11,8 +11,8 @@
 //! in it is not a command and is skipped.
 
 use super::Cli;
-use clap::Parser;
 use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -252,9 +252,7 @@ fn command_is_built(argv: &[String]) -> bool {
 
 #[test]
 fn the_commands_in_the_docs_and_examples_parse() {
-    let Some(root) = repo_root() else {
-        return;
-    };
+    let root = repo_root().expect("repository root with docs/cli must exist");
     let mut failures = Vec::new();
     let mut parsed = 0;
     for file in doc_files(&root) {
@@ -322,4 +320,33 @@ fn the_extractor_reads_commands_the_way_a_shell_does() {
     // Synopses and other programs are not commands.
     assert!(argv("pmetal train --model <MODEL> [OPTIONS]").is_empty());
     assert!(argv("cargo run -p pmetal -- train").is_empty());
+}
+
+#[test]
+fn every_subcommand_has_a_cli_doc_page() {
+    let root = repo_root().expect("repository root with docs/cli must exist");
+    let docs_cli = root.join("docs/cli");
+    let bench_doc =
+        std::fs::read_to_string(docs_cli.join("bench.md")).expect("docs/cli/bench.md must exist");
+    let cmd = Cli::command();
+    let mut missing = Vec::new();
+    for sub in cmd.get_subcommands() {
+        let name = sub.get_name();
+        if sub.is_hide_set() || name == "help" {
+            continue;
+        }
+        // `bench-gen`, `bench-corpus`, `bench-workload`, and `bench-gdn` share `docs/cli/bench.md`.
+        if name.starts_with("bench-") && bench_doc.contains(&format!("## pmetal {name}")) {
+            continue;
+        }
+        let page = docs_cli.join(format!("{name}.md"));
+        if !page.is_file() {
+            missing.push(format!("{name} -> {}", page.display()));
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "CLI subcommands missing docs/cli/<name>.md pages:\n{}",
+        missing.join("\n")
+    );
 }

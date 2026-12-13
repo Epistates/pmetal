@@ -10,6 +10,14 @@ pub struct CustomDirs {
 }
 
 impl CustomDirs {
+    /// An in-memory empty list (used when tests isolate directory scans).
+    pub fn empty() -> Self {
+        Self {
+            file: PathBuf::new(),
+            dirs: Vec::new(),
+        }
+    }
+
     /// The list in `file`; empty if there is none or it cannot be read.
     pub fn load(file: PathBuf) -> Self {
         let dirs = std::fs::read_to_string(&file)

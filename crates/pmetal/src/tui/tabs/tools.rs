@@ -556,7 +556,97 @@ mod tests {
                 architecture: None,
             },
         );
-        for tab in [&quantize, &merge, &eval, &dflash, &tokenize] {
+        let mut imatrix = ToolTab::imatrix();
+        imatrix.on_pick(
+            "Model",
+            Pick::Model {
+                id: "m",
+                architecture: None,
+            },
+        );
+        imatrix.on_pick("Calibration Data", Pick::Dataset("calib.txt"));
+        let mut fuse = ToolTab::fuse();
+        fuse.on_pick(
+            "Base Model",
+            Pick::Model {
+                id: "m",
+                architecture: None,
+            },
+        );
+        fuse.panel.form.set_value("LoRA Adapter", "adapter");
+        fuse.panel.form.set_value("Output Dir", "fused");
+        let mut pack_experts = ToolTab::pack_experts();
+        pack_experts.on_pick(
+            "Model",
+            Pick::Model {
+                id: "m",
+                architecture: None,
+            },
+        );
+        let mut decide = ToolTab::decide();
+        decide.on_pick(
+            "Model",
+            Pick::Model {
+                id: "m",
+                architecture: None,
+            },
+        );
+        decide.panel.form.set_value("Request JSON", "req.json");
+        let mut speak = ToolTab::speak();
+        speak.on_pick(
+            "Speech Model",
+            Pick::Model {
+                id: "m",
+                architecture: None,
+            },
+        );
+        speak.panel.form.set_value("Text", "Hello.");
+        speak.panel.form.set_value("Output WAV", "out.wav");
+        let mut transcribe = ToolTab::transcribe();
+        transcribe.on_pick(
+            "Transcription Model",
+            Pick::Model {
+                id: "m",
+                architecture: None,
+            },
+        );
+        transcribe.panel.form.set_value("Recording", "clip.wav");
+        let mut upscale = ToolTab::upscale();
+        upscale.on_pick(
+            "Model",
+            Pick::Model {
+                id: "m",
+                architecture: None,
+            },
+        );
+        upscale.panel.form.set_value("Input", "in.png");
+        upscale.panel.form.set_value("Output", "out.png");
+        let mut vocode = ToolTab::vocode();
+        vocode.on_pick(
+            "Vocoder",
+            Pick::Model {
+                id: "m",
+                architecture: None,
+            },
+        );
+        vocode.panel.form.set_value("Input", "in.wav");
+        vocode.panel.form.set_value("Output WAV", "out.wav");
+
+        for tab in [
+            &quantize,
+            &merge,
+            &eval,
+            &dflash,
+            &tokenize,
+            &imatrix,
+            &fuse,
+            &pack_experts,
+            &decide,
+            &speak,
+            &transcribe,
+            &upscale,
+            &vocode,
+        ] {
             let plan = tab
                 .plan()
                 .unwrap_or_else(|e| panic!("{}: {e:?}", tab.panel.title));

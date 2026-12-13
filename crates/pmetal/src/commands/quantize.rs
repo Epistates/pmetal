@@ -186,16 +186,19 @@ pub(crate) async fn run_quantize(spec: pmetal_core::jobs::QuantizeSpec) -> anyho
             spec.bits,
             spec.group_size,
             spec.target_bpw,
+            spec.ple_precision.as_deref(),
         )
         .await;
     }
 
     let method = crate::cli::quantize::QuantizeMethod::from_str(&spec.method, true)
         .map_err(|e| anyhow::anyhow!("--method: {e}"))?;
+    let ple_override = parse_gguf_ple_override(spec.ple_precision.as_deref())?;
     let dynamic_opts = DynamicOptions {
         importance_percentile: spec.importance_percentile,
         attention_high_precision: spec.attention_high_precision,
         edge_layers_high_precision: spec.edge_layers_high_precision,
+        ple_override,
     };
     let Some(lora) = spec.lora.as_deref() else {
         return run_quantization(
@@ -262,6 +265,7 @@ pub(crate) struct DynamicOptions {
     pub importance_percentile: f32,
     pub attention_high_precision: bool,
     pub edge_layers_high_precision: usize,
+    pub ple_override: Option<pmetal_gguf::GgmlType>,
 }
 
 impl Default for DynamicOptions {
@@ -270,7 +274,42 @@ impl Default for DynamicOptions {
             importance_percentile: 0.2,
             attention_high_precision: false,
             edge_layers_high_precision: 0,
+            ple_override: None,
         }
+    }
+}
+
+fn parse_gguf_ple_override(raw: Option<&str>) -> anyhow::Result<Option<pmetal_gguf::GgmlType>> {
+    use pmetal_gguf::GgmlType;
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("auto") => Ok(None),
+        Some("bf16") => Ok(Some(GgmlType::Bf16)),
+        Some("f16") => Ok(Some(GgmlType::F16)),
+        Some("q8") => Ok(Some(GgmlType::Q8_0)),
+        Some("q6") => Ok(Some(GgmlType::Q6K)),
+        Some("q5") => Ok(Some(GgmlType::Q5K)),
+        Some("q4") => Ok(Some(GgmlType::Q4K)),
+        Some(other) => anyhow::bail!(
+            "invalid --ple-precision {other:?}; expected auto, bf16, f16, q8, q6, q5, or q4"
+        ),
+    }
+}
+
+fn parse_mlx_ple_mode(
+    raw: Option<&str>,
+) -> anyhow::Result<pmetal_runtime::mlx_quant::PleQuantMode> {
+    use pmetal_runtime::mlx_quant::PleQuantMode;
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("auto") => Ok(PleQuantMode::Auto),
+        Some("bf16") => Ok(PleQuantMode::Bf16),
+        Some("f16") => Ok(PleQuantMode::F16),
+        Some("q8") => Ok(PleQuantMode::Bits(8)),
+        Some("q6") => Ok(PleQuantMode::Bits(6)),
+        Some("q5") => Ok(PleQuantMode::Bits(5)),
+        Some("q4") => Ok(PleQuantMode::Bits(4)),
+        Some(other) => anyhow::bail!(
+            "invalid --ple-precision {other:?}; expected auto, bf16, f16, q8, q6, q5, or q4"
+        ),
     }
 }
 
@@ -541,7 +580,8 @@ pub(crate) async fn run_quantization(
         model_config.as_ref(),
         has_imatrix,
         entries.iter().map(|e| e.gguf_name.as_str()),
-    );
+    )
+    .with_ple_override(dynamic_opts.ple_override);
     let choose_type = |gguf_name: &str, shape_u64: &[u64]| {
         let proposed = if calibration_map.is_empty() {
             quantizer.get_tensor_type(gguf_name, shape_u64)
@@ -748,8 +788,11 @@ pub(crate) async fn run_quantization_mlx(
     default_bits: i32,
     group_size: i32,
     target_bpw: Option<f32>,
+    ple_precision: Option<&str>,
 ) -> anyhow::Result<()> {
     use pmetal_runtime::mlx_quant;
+
+    let ple_mode = parse_mlx_ple_mode(ple_precision)?;
 
     println!("========================================");
     println!("  PMetal MLX Safetensors Quantization");
@@ -758,6 +801,9 @@ pub(crate) async fn run_quantization_mlx(
     println!("Output:     {}", output_path);
     println!("Bits:       {}", default_bits);
     println!("Group size: {}", group_size);
+    if let Some(ple) = ple_precision {
+        println!("PLE prec:   {}", ple);
+    }
     match importance {
         ImportanceSource::None => {}
         ImportanceSource::File(path) => println!("IMatrix:    {path}"),
@@ -824,7 +870,7 @@ pub(crate) async fn run_quantization_mlx(
         effective_bpw
     );
 
-    let assignments = mlx_quant::quantize_model_calibrated(
+    let assignments = mlx_quant::quantize_model_with_ple(
         &weights,
         &source_config,
         &output_dir,
@@ -833,6 +879,7 @@ pub(crate) async fn run_quantization_mlx(
         mlx_quant::DEFAULT_BITS_CANDIDATES,
         &[], // no extra critical tensor patterns
         importance_map.as_ref(),
+        ple_mode,
     )
     .map_err(|e| anyhow::anyhow!("Quantization failed: {}", e))?;
 
@@ -1539,5 +1586,115 @@ mod tests {
         .await;
         assert!(result.is_err());
         assert!(!out.exists());
+    }
+
+    #[tokio::test]
+    async fn mlx_quantize_honors_ple_precision_bf16_and_q8() {
+        use safetensors::tensor::{Dtype as StDtype, TensorView, serialize};
+
+        let dir = tempfile::tempdir().unwrap();
+        let model_dir = dir.path().join("gemma4_ple_src");
+        std::fs::create_dir_all(&model_dir).unwrap();
+
+        let tensors_spec: &[(&str, &[usize])] = &[
+            ("model.embed_tokens.weight", &[32, 64]),
+            ("model.embed_tokens_per_layer.weight", &[32, 64]),
+            ("model.per_layer_model_projection.weight", &[64, 64]),
+            ("model.per_layer_projection_norm.weight", &[64]),
+            ("model.norm.weight", &[64]),
+            ("model.layers.0.self_attn.q_proj.weight", &[64, 64]),
+            ("model.layers.0.mlp.gate_proj.weight", &[128, 64]),
+            ("model.layers.0.mlp.up_proj.weight", &[128, 64]),
+            ("model.layers.0.mlp.down_proj.weight", &[64, 128]),
+        ];
+        let raw_vecs: Vec<(String, Vec<usize>, Vec<u8>)> = tensors_spec
+            .iter()
+            .enumerate()
+            .map(|(seed, (name, shape))| {
+                let n: usize = shape.iter().product();
+                let vals = as_stored(&pattern(seed, n));
+                let bytes = vals
+                    .into_iter()
+                    .flat_map(|v| half::bf16::from_f32(v).to_le_bytes())
+                    .collect();
+                ((*name).to_string(), shape.to_vec(), bytes)
+            })
+            .collect();
+        let views: Vec<(String, TensorView<'_>)> = raw_vecs
+            .iter()
+            .map(|(name, shape, data)| {
+                (
+                    name.clone(),
+                    TensorView::new(StDtype::BF16, shape.clone(), data).unwrap(),
+                )
+            })
+            .collect();
+        std::fs::write(
+            model_dir.join("model.safetensors"),
+            serialize(views, None).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            model_dir.join("config.json"),
+            r#"{"model_type":"gemma4_text","hidden_size":64,"hidden_size_per_layer_input":64,"num_hidden_layers":1,"vocab_size":32}"#,
+        )
+        .unwrap();
+
+        // 1. --ple-precision bf16
+        let bf16_out = dir.path().join("out_ple_bf16");
+        let spec_bf16 = pmetal_core::jobs::QuantizeSpec {
+            model: model_dir.to_string_lossy().into_owned(),
+            output: bf16_out.to_string_lossy().into_owned(),
+            format: "mlx".into(),
+            bits: 4,
+            group_size: 64,
+            ple_precision: Some("bf16".into()),
+            ..Default::default()
+        };
+        run_quantize(spec_bf16).await.unwrap();
+        let cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(bf16_out.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            cfg["quantization"]["model.embed_tokens_per_layer"],
+            serde_json::Value::Bool(false)
+        );
+        assert_eq!(
+            cfg["quantization"]["model.per_layer_model_projection"],
+            serde_json::Value::Bool(false)
+        );
+        let idx: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(bf16_out.join("model.safetensors.index.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            idx["weight_map"]
+                .get("model.embed_tokens_per_layer.scales")
+                .is_none()
+        );
+
+        // 2. --ple-precision q8
+        let q8_out = dir.path().join("out_ple_q8");
+        let spec_q8 = pmetal_core::jobs::QuantizeSpec {
+            model: model_dir.to_string_lossy().into_owned(),
+            output: q8_out.to_string_lossy().into_owned(),
+            format: "mlx".into(),
+            bits: 4,
+            group_size: 64,
+            ple_precision: Some("q8".into()),
+            ..Default::default()
+        };
+        run_quantize(spec_q8).await.unwrap();
+        let cfg_q8: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(q8_out.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            cfg_q8["quantization"]["model.embed_tokens_per_layer"]["bits"],
+            8
+        );
+        assert_eq!(
+            cfg_q8["quantization"]["model.per_layer_model_projection"]["bits"],
+            8
+        );
     }
 }

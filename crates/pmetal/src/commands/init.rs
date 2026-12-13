@@ -5,31 +5,28 @@ use pmetal_trainer::orchestrator::FullTrainingConfig;
 
 /// Generate a sample configuration file.
 pub(crate) fn generate_sample_config(output: &str) -> anyhow::Result<()> {
-    let config = FullTrainingConfig {
-        model: ModelConfig {
-            model_id: "Qwen/Qwen3-0.6B".to_string(),
-        },
-        lora: LoraConfig {
-            r: 16,
-            alpha: 32.0,
-            ..Default::default()
-        },
-        training: TrainingConfig {
-            learning_rate: 2e-4,
-            batch_size: 4,
-            num_epochs: 3,
-            warmup_steps: 100,
-            max_seq_len: 2048,
-            output_dir: "./output".to_string(),
-            logging_steps: 10,
-            save_steps: Some(500),
-            ..Default::default()
-        },
-        dataset: DatasetConfig {
-            dataset_id: "./data/train.jsonl".to_string(),
-            shuffle: true,
-        },
-    };
+    let config = FullTrainingConfig::builder()
+        .model(ModelConfig::builder().model_id("Qwen/Qwen3-0.6B").build())
+        .lora(LoraConfig::builder().r(16).alpha(32.0).build())
+        .training(
+            TrainingConfig::builder()
+                .learning_rate(2e-4)
+                .batch_size(4)
+                .num_epochs(3)
+                .warmup_steps(100)
+                .max_seq_len(2048)
+                .output_dir("./output")
+                .logging_steps(10)
+                .save_steps(500)
+                .build(),
+        )
+        .dataset(
+            DatasetConfig::builder()
+                .dataset_id("./data/train.jsonl")
+                .shuffle(true)
+                .build(),
+        )
+        .build();
 
     let yaml = serde_saphyr::to_string(&config)?;
     std::fs::write(output, yaml)?;

@@ -58,7 +58,7 @@ fn format_name(format: &DatasetFormat) -> &'static str {
         DatasetFormat::OpenAi => "messages",
         DatasetFormat::Reasoning => "reasoning",
         DatasetFormat::PromptCompletion => "prompt/completion",
-        DatasetFormat::Auto | DatasetFormat::Custom { .. } => "custom",
+        DatasetFormat::Auto | DatasetFormat::Custom { .. } | _ => "custom",
     }
 }
 
@@ -359,6 +359,7 @@ pub struct DatasetsTab {
     pub custom_dirs: CustomDirs,
     /// A scan is running.
     pub loading: bool,
+    hub_cache_override: Option<PathBuf>,
 }
 
 impl DatasetsTab {
@@ -374,6 +375,17 @@ impl DatasetsTab {
             ],
             custom_dirs: CustomDirs::datasets(),
             loading: true,
+            hub_cache_override: None,
+        }
+    }
+
+    /// A tab with explicit scan roots (and empty custom dirs) for isolated tests.
+    pub fn with_scan_roots(local_dirs: Vec<PathBuf>, hub_cache: PathBuf) -> Self {
+        Self {
+            local_dirs,
+            custom_dirs: CustomDirs::empty(),
+            hub_cache_override: Some(hub_cache),
+            ..Self::new()
         }
     }
 
@@ -381,7 +393,10 @@ impl DatasetsTab {
     pub fn scan_plan(&self) -> ScanPlan {
         ScanPlan {
             local_dirs: self.local_dirs.clone(),
-            hub_cache: pmetal_hub::cache_dir(),
+            hub_cache: self
+                .hub_cache_override
+                .clone()
+                .unwrap_or_else(pmetal_hub::cache_dir),
             custom_dirs: self.custom_dirs.dirs().to_vec(),
         }
     }

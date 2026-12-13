@@ -122,3 +122,20 @@ pub(crate) async fn run_speak(spec: SpeakSpec) -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_speak_rejects_directory_without_speech_tokenizer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = SpeakSpec {
+            model: tmp.path().display().to_string(),
+            text: "Hello".into(),
+            ..Default::default()
+        };
+        let err = run_speak(spec).await.unwrap_err();
+        assert!(err.to_string().contains("not a Qwen3-TTS model"), "{err}");
+    }
+}
