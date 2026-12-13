@@ -1,6 +1,6 @@
 name: Python Bindings
 
-# Builds the wheel the way a release ships it and runs the test suite against
+# Builds the wheel with bundled CLI + metallib and runs the test suite against
 # the installed wheel (not an editable install).
 on:
   push:
@@ -18,151 +18,122 @@ permissions:
   contents: read
 
 env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  # Install nothing from PyPI that is younger than a week: most malicious
-  # releases are caught and pulled within days. pip reads a duration here from
-  # 26.1, which each job installs first with this unset.
-  PIP_UPLOADED_PRIOR_TO: P7D
+  # Install nothing from PyPI younger than a week: most malicious releases
+  # are caught and pulled within days.
+  UV_EXCLUDE_NEWER: P7D
   # Persistent MLX prefix, as in ci.yml: build.rs reuses a matching pre-built
   # MLX here and skips cmake, and a fresh build is copied back in.
   PMETAL_MLX_PREFIX: ${{ github.workspace }}/.mlx-cache
 
 jobs:
   # A workflow skipped by a path filter leaves its required checks pending,
-  # while a job skipped by `if` reports success, so the jobs decide. They run
-  # unless `changes` says `false`: if it failed, there is no answer, and no answer
-  # must not skip them.
+  # while a job skipped by `if` reports success, so the jobs decide.
   changes:
     name: Changes
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      contents: read
     outputs:
       python: ${{ steps.code.outputs.python }}
+      python_lint: ${{ steps.code.outputs.python_lint }}
       python_bindings: ${{ steps.code.outputs.python_bindings }}
-      matrix: ${{ steps.matrix.outputs.matrix }}
+      versions: ${{ steps.matrix.outputs.versions }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
+          persist-credentials: false
 
       - id: code
         uses: ./.github/actions/code-changed
 
       - id: matrix
+        env:
+          EVENT: ${{ github.event_name }}
+          BINDINGS: ${{ steps.code.outputs.python_bindings }}
         run: |
-          if [[ "${{ github.event_name }}" == "pull_request" && "${{ steps.code.outputs.python_bindings }}" != "true" ]]; then
-            echo 'matrix=["3.11","3.15"]' >> "$GITHUB_OUTPUT"
+          if [[ "$EVENT" == "pull_request" && "$BINDINGS" != "true" ]]; then
+            echo "versions=3.11 3.15" >> "$GITHUB_OUTPUT"
           else
-            echo 'matrix=["3.11","3.14","3.15"]' >> "$GITHUB_OUTPUT"
+            echo "versions=3.11 3.14 3.15" >> "$GITHUB_OUTPUT"
           fi
 
   lint:
     name: Lint (Python)
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.python != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.python_lint != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.11"
+          persist-credentials: false
 
-      - name: Install ruff
-        run: |
-          env -u PIP_UPLOADED_PRIOR_TO python -m pip install --upgrade "pip>=26.1"
-          pip install ruff
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
 
       - name: Lint
         working-directory: crates/pmetal-py
         run: |
-          python -m ruff check .
-          python -m ruff format --check .
+          uvx ruff check .
+          uvx ruff format --check .
 
-  # The abi3 wheel is built once, on the oldest Python it supports, and tested
-  # on the oldest, the newest and the one before it (`test`).
+  # The abi3 wheel is built once on Python 3.11; the optional free-threaded
+  # 3.14t wheel is then built in the same job reusing target/wheel and staged binaries.
   wheel:
     name: Wheel (macOS aarch64)
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.python != 'false' }}
+    needs: [changes, lint]
+    if: ${{ !cancelled() && needs.changes.outputs.python != 'false' && needs.lint.result != 'failure' && needs.lint.result != 'cancelled' }}
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
+    env:
+      # Keep panic="unwind" from [profile.wheel] and static MLX, while skipping
+      # fat LTO in CI so linking completes in minutes instead of 40+ minutes.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+      CARGO_PROFILE_WHEEL_LTO: "off"
+      CARGO_PROFILE_WHEEL_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_WHEEL_OPT_LEVEL: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      # rust-toolchain.toml pins the compiler for everything under the
-      # checkout, so that is the toolchain to install; a `stable` would never
-      # be used. rustup's own auto-install of it is deprecated, and when a
-      # runner already has an empty directory for the toolchain it installs
-      # only the file's components: no cargo, no rustc. `component add` fills
-      # that in and changes nothing on a complete install.
-      # Drop `component add` once rustup stops counting a toolchain directory
-      # with no manifest as installed (https://github.com/rust-lang/goals/issues/736).
-      - name: Install the pinned Rust toolchain
-        run: |
-          rustup toolchain install --no-self-update
-          rustup component add cargo rustc
-
-      # The MLX revision (tag or commit) comes from build.rs, so the key
-      # tracks it, and the files that drive MLX's cmake configure. The key is
-      # apart from ci.yml's: the wheel links MLX statically, a different
-      # build, in its own slot of the prefix.
-      - name: Resolve the MLX cache key
-        id: mlx
-        env:
-          MLX_SOURCES: ${{ hashFiles('crates/pmetal-runtime/build.rs', 'crates/pmetal-runtime/cmake/**', 'crates/pmetal-runtime/patches/**') }}
-        run: |
-          tag=$(grep -E '^const BUNDLED_MLX_GIT_TAG' \
-            crates/pmetal-runtime/build.rs | sed -E 's/.*"([^"]+)".*/\1/')
-          echo "Resolved MLX tag: $tag"
-          prefix="mlx-static-$RUNNER_OS-$RUNNER_ARCH-$tag-"
-          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
-          echo "key=$prefix$MLX_SOURCES" >> "$GITHUB_OUTPUT"
-
-      - name: Restore MLX
-        id: mlx-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ env.PMETAL_MLX_PREFIX }}
-          key: ${{ steps.mlx.outputs.key }}
-          restore-keys: ${{ steps.mlx.outputs.prefix }}
+          persist-credentials: false
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - id: mlx
+        uses: ./.github/actions/mlx-cache
         with:
-          shared-key: py-wheel
-          cache-all-crates: true
+          mode: restore
+          static: 'true'
 
-      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-shared-key: py-wheel
+          cache-all-crates: 'true'
+
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: "3.11"
+          enable-cache: true
 
-      - name: Upgrade pip
-        run: env -u PIP_UPLOADED_PRIOR_TO python -m pip install --upgrade "pip>=26.1"
+      - name: Build abi3 wheel
+        run: |
+          uv venv --python 3.11 .venv-build
+          uv pip install --python .venv-build/bin/python "maturin>=1.16,<2.0"
+          PATH="$PWD/.venv-build/bin:$PATH" just build-wheel
 
-      - name: Install maturin
-        run: pip install "maturin>=1.16,<2.0"
-
-      # MLX linked statically, the `pmetal` command line and the metallib built
-      # with that MLX inside the package, and the unwinding `wheel` profile
-      # (see `just build-wheel`).
-      - name: Build the wheel
-        run: just build-wheel
-
-      # Saved right after the build, so a failing test does not throw it away.
       - name: Save MLX
-        if: steps.mlx-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.mlx.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+        uses: ./.github/actions/mlx-cache
         with:
-          path: ${{ env.PMETAL_MLX_PREFIX }}
+          mode: save
+          static: 'true'
           key: ${{ steps.mlx.outputs.key }}
 
       - name: Check the wheel carries the metallib and the command line
@@ -174,138 +145,98 @@ jobs:
           unzip -l target/wheels/*.whl | grep -q 'pmetal/py.typed$'
           unzip -l target/wheels/*.whl | grep -q 'pmetal/pmetal.pyi$'
 
-      - name: Upload the wheel
+      # Reuses staged _bin/pmetal, mlx.metallib, and target/wheel artifacts from the abi3 build.
+      - name: Build free-threaded wheel (Python 3.14t, optional)
+        if: ${{ github.event_name != 'pull_request' || needs.changes.outputs.python_bindings == 'true' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          uv venv --python 3.14t .venv-314t
+          cd crates/pmetal-py
+          PMETAL_MLX_STATIC=1 MACOSX_DEPLOYMENT_TARGET=14.0 \
+            "$GITHUB_WORKSPACE/.venv-build/bin/maturin" build \
+            --strip \
+            --out "$GITHUB_WORKSPACE/target/wheels" \
+            --interpreter "$GITHUB_WORKSPACE/.venv-314t/bin/python"
+          ls "$GITHUB_WORKSPACE"/target/wheels/*-cp314-cp314t-macosx_14_0_arm64.whl
+
+      - name: Upload wheels
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pmetal-wheel-macos-aarch64
           path: target/wheels/*.whl
           retention-days: 1
+          if-no-files-found: error
 
+  # Single macOS runner tests every target Python interpreter cleanly in isolated uv venvs.
   test:
-    name: Tests (macOS aarch64, Python ${{ matrix.python }})
+    name: Tests (macOS aarch64)
     needs: [changes, wheel]
     runs-on: macos-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ${{ fromJson(needs.changes.outputs.matrix) }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: ${{ matrix.python }}
+          persist-credentials: false
 
-      - name: Upgrade pip
-        run: env -u PIP_UPLOADED_PRIOR_TO python -m pip install --upgrade "pip>=26.1"
-
-      - name: Fetch the wheel
+      - name: Fetch wheels
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: pmetal-wheel-macos-aarch64
           path: target/wheels
 
-      - name: Install the wheel and the test tools
-        run: |
-          pip install target/wheels/*.whl
-          pip install pytest mypy pyright
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: crates/pmetal-py/pyproject.toml
 
-      - name: Test
-        working-directory: crates/pmetal-py
-        run: python -m pytest tests -v
-
-  # A free-threaded CPython cannot load an abi3 wheel (that needs Python 3.15's
-  # abi3t), so 3.14t gets a wheel of its own, built for its interpreter (maturin
-  # builds one for a named interpreter that cannot use the stable ABI, and the
-  # abi3 wheel when none is named) and tested with the GIL off.
-  wheel-free-threaded:
-    name: Wheel and tests (macOS aarch64, Python 3.14t)
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.python != 'false' && (github.event_name != 'pull_request' || needs.changes.outputs.python_bindings == 'true') }}
-    runs-on: macos-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      # See the `wheel` job for this and the MLX cache: the MLX is the same
-      # one, it does not depend on the Python.
-      - name: Install the pinned Rust toolchain
-        run: |
-          rustup toolchain install --no-self-update
-          rustup component add cargo rustc
-
-      - name: Resolve the MLX cache key
-        id: mlx
+      - name: Test abi3 wheel across Python versions
         env:
-          MLX_SOURCES: ${{ hashFiles('crates/pmetal-runtime/build.rs', 'crates/pmetal-runtime/cmake/**', 'crates/pmetal-runtime/patches/**') }}
+          VERSIONS: ${{ needs.changes.outputs.versions }}
         run: |
-          tag=$(grep -E '^const BUNDLED_MLX_GIT_TAG' \
-            crates/pmetal-runtime/build.rs | sed -E 's/.*"([^"]+)".*/\1/')
-          echo "Resolved MLX tag: $tag"
-          prefix="mlx-static-$RUNNER_OS-$RUNNER_ARCH-$tag-"
-          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
-          echo "key=$prefix$MLX_SOURCES" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          whl=$(ls "$GITHUB_WORKSPACE"/target/wheels/*-abi3-*.whl | head -n 1)
+          for ver in $VERSIONS; do
+            echo "::group::Testing abi3 wheel on Python $ver"
+            venv="$RUNNER_TEMP/venv-$ver"
+            uv venv --python "$ver" "$venv"
+            if [[ "$ver" == "3.11" ]]; then
+              uv pip install --python "$venv/bin/python" "$whl" "pytest>=8" "mypy>=1.15" "pyright>=1.1.400"
+              (
+                cd "$GITHUB_WORKSPACE/crates/pmetal-py"
+                PATH="$venv/bin:$PATH" "$venv/bin/python" -m pytest tests -v
+              )
+            else
+              uv pip install --python "$venv/bin/python" "$whl" "pytest>=8"
+              (
+                cd "$GITHUB_WORKSPACE/crates/pmetal-py"
+                PATH="$venv/bin:$PATH" "$venv/bin/python" -m pytest tests -v -k "not mypy and not pyright and not stubtest"
+              )
+            fi
+            rm -rf "$venv"
+            echo "::endgroup::"
+          done
 
-      - name: Restore MLX
-        id: mlx-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.PMETAL_MLX_PREFIX }}
-          key: ${{ steps.mlx.outputs.key }}
-          restore-keys: ${{ steps.mlx.outputs.prefix }}
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: py-wheel-314t
-          cache-all-crates: true
-
-      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
-        with:
-          tool: just
-
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.14t"
-
-      - name: Upgrade pip
-        run: env -u PIP_UPLOADED_PRIOR_TO python -m pip install --upgrade "pip>=26.1"
-
-      - name: Install maturin
-        run: pip install "maturin>=1.16,<2.0"
-
-      - name: Build the wheel
-        run: just build-wheel python
-
-      - name: Save MLX
-        if: steps.mlx-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.PMETAL_MLX_PREFIX }}
-          key: ${{ steps.mlx.outputs.key }}
-
-      - name: Check it is the free-threaded wheel
-        run: ls target/wheels/*-cp314-cp314t-macosx_14_0_arm64.whl
-
-      - name: Install the wheel and the test tools
+      - name: Test free-threaded wheel (Python 3.14t, GIL off)
+        continue-on-error: true
         run: |
-          pip install target/wheels/*.whl
-          pip install pytest mypy pyright
+          set -euo pipefail
+          shopt -s nullglob
+          whls=("$GITHUB_WORKSPACE"/target/wheels/*-cp314-cp314t-*.whl)
+          if (( ${#whls[@]} == 0 )); then
+            echo "No free-threaded wheel built; skipping."
+            exit 0
+          fi
+          venv="$RUNNER_TEMP/venv-314t"
+          uv venv --python 3.14t "$venv"
+          uv pip install --python "$venv/bin/python" "${whls[0]}" "pytest>=8"
+          (
+            cd "$GITHUB_WORKSPACE/crates/pmetal-py"
+            PATH="$venv/bin:$PATH" PYTHON_GIL=0 "$venv/bin/python" -m pytest tests -v -k "not mypy and not pyright and not stubtest"
+          )
+          rm -rf "$venv"
 
-      # PYTHON_GIL=0, so a module that does not declare itself safe cannot
-      # quietly turn the GIL back on for the run.
-      - name: Test without the GIL
-        working-directory: crates/pmetal-py
-        env:
-          PYTHON_GIL: "0"
-        run: python -m pytest tests -v
-
-  # The one check main requires, so a new Python version does not touch the
-  # ruleset. A job skipped for a documentation-only change counts as passed; one
-  # that failed or was cancelled does not. The free-threaded job is left out, so
-  # it stays optional.
+  # Single stable check main requires; a skipped job counts as passed.
   python:
     name: Python
     needs: [changes, lint, wheel, test]

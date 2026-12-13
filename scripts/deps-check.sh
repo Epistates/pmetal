@@ -87,7 +87,7 @@ latest=$(curl -fsSL https://pypi.org/pypi/maturin/json | jq -r .info.version)
 echo "pyproject floor: $floor, latest: $latest"
 
 section "GitHub Actions (pinned by commit; the comment names the release)"
-grep -rhoE 'uses: *[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40} # [A-Za-z0-9_.-]+' .github/workflows |
+grep -rhoE 'uses: *[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40} # [A-Za-z0-9_.-]+' .github/workflows .github/actions |
     sed -E 's/uses: *//; s/ # / /' | sort -u | while read -r pinned version; do
     action=${pinned%@*}
     sha=${pinned#*@}

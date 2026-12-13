@@ -72,9 +72,7 @@ native engines:
 ```python
 from pmetal import FastLanguageModel, SFTConfig, SFTTrainer
 
-model, tokenizer = FastLanguageModel.from_pretrained(
-    "Qwen/Qwen3-0.6B", max_seq_length=2048, load_in_4bit=True
-)
+model, tokenizer = FastLanguageModel.from_pretrained("Qwen/Qwen3-0.6B", max_seq_length=2048, load_in_4bit=True)
 model = FastLanguageModel.get_peft_model(model, r=16, lora_alpha=32, use_rslora=True)
 result = SFTTrainer(
     model=model,

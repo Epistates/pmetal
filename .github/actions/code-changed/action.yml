@@ -1,9 +1,9 @@
 name: Code changed
 description: >-
   Classifies changed files into repository areas (`code`, `rust`, `gui`,
-  `python`, `python_bindings`, `fuzz`) so workflows skip unaffected runners
-  while keeping required checks reporting success. Run after a checkout with
-  `fetch-depth: 2`.
+  `gui_frontend`, `gui_rust`, `python`, `python_lint`, `python_bindings`,
+  `fuzz`) so workflows skip unaffected runners while keeping required checks
+  reporting success. Run after a checkout with `fetch-depth: 2`.
 
 outputs:
   code:
@@ -18,14 +18,27 @@ outputs:
     value: ${{ steps.detect.outputs.rust }}
   gui:
     description: >-
-      `true` when `crates/pmetal-gui`, shared Rust crates, Cargo manifests,
-      or GUI CI files changed.
+      `true` when either GUI frontend or GUI Rust checks need to run.
     value: ${{ steps.detect.outputs.gui }}
+  gui_frontend:
+    description: >-
+      `true` when GUI frontend files, scripts, or CI configuration changed.
+    value: ${{ steps.detect.outputs.gui_frontend }}
+  gui_rust:
+    description: >-
+      `true` when `crates/pmetal-gui/src-tauri`, its direct/transitive
+      workspace crate dependencies, manifests, or core CI files changed.
+    value: ${{ steps.detect.outputs.gui_rust }}
   python:
     description: >-
       `true` when `crates/pmetal-py`, underlying Rust libraries, Cargo
       manifests, or Python CI files changed.
     value: ${{ steps.detect.outputs.python }}
+  python_lint:
+    description: >-
+      `true` when any Python package file (including `crates/pmetal-py/*.md`
+      checked by ruff) or underlying workspace crate changed.
+    value: ${{ steps.detect.outputs.python_lint }}
   python_bindings:
     description: >-
       `true` when Python native extension bindings (`crates/pmetal-py/src`,
@@ -33,8 +46,8 @@ outputs:
     value: ${{ steps.detect.outputs.python_bindings }}
   fuzz:
     description: >-
-      `true` when `fuzz/`, parser/hub/data/gguf/model crates, Cargo manifests,
-      or `fuzz.yml` changed.
+      `true` when `fuzz/`, `pmetal-data`, `pmetal-gguf`, `pmetal-hub`, Cargo
+      manifests, or `fuzz.yml` changed.
     value: ${{ steps.detect.outputs.fuzz }}
 
 runs:
@@ -51,7 +64,10 @@ runs:
         code=true
         rust=true
         gui=true
+        gui_frontend=true
+        gui_rust=true
         python=true
+        python_lint=true
         python_bindings=true
         fuzz=true
         changed="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/changed-files"
@@ -81,18 +97,28 @@ runs:
           code=false
           rust=false
           gui=false
+          gui_frontend=false
+          gui_rust=false
           python=false
+          python_lint=false
           python_bindings=false
           fuzz=false
           while IFS= read -r -d '' file; do
             echo "$file"
             case "$file" in
+              # Ruff checks Python code fences inside crates/pmetal-py Markdown
+              # files, so lint Python without triggering macOS builds.
+              crates/pmetal-py/*.md)
+                python_lint=true
+                continue
+                ;;
               *.md | docs/* | LICENSE*)
                 # Documentation and root licence files (note `*` does not stop
                 # at `/` inside `LICENSE*`, so handle subdirs below).
                 case "$file" in
                   LICENSE*/*)
-                    code=true; rust=true; gui=true; python=true; python_bindings=true; fuzz=true
+                    code=true; rust=true; gui=true; gui_frontend=true; gui_rust=true
+                    python=true; python_lint=true; python_bindings=true; fuzz=true
                     ;;
                 esac
                 continue
@@ -101,56 +127,73 @@ runs:
 
             code=true
             case "$file" in
-              # Workspace manifests / toolchain / shared CI affect everything.
-              Cargo.toml | Cargo.lock | rust-toolchain.toml | deny.toml | justfile | .github/actions/code-changed/*)
-                rust=true; gui=true; python=true; python_bindings=true; fuzz=true
+              # Workspace manifests / toolchain / Cargo config / shared actions affect everything.
+              Cargo.toml | Cargo.lock | rust-toolchain.toml | deny.toml | justfile | .cargo/* | .github/actions/*)
+                rust=true; gui=true; gui_frontend=true; gui_rust=true
+                python=true; python_lint=true; python_bindings=true; fuzz=true
                 ;;
               .github/workflows/ci.yml | scripts/*)
-                rust=true; gui=true
+                rust=true; gui=true; gui_frontend=true; gui_rust=true
                 ;;
               .github/workflows/python.yml)
-                python=true; python_bindings=true
+                python=true; python_lint=true; python_bindings=true
                 ;;
               .github/workflows/fuzz.yml)
                 fuzz=true
                 ;;
-              # GUI frontend-only vs GUI Tauri Rust.
+              .github/workflows/*)
+                # Other workflow files (release, docs, dependencies, nightly) only
+                # need the Linux validation/deny job, not macOS builds.
+                ;;
+              # GUI Tauri Rust vs GUI build/manifest vs frontend-only.
               crates/pmetal-gui/src-tauri/*)
-                gui=true; rust=true
+                gui=true; gui_rust=true
+                ;;
+              crates/pmetal-gui/package.json | crates/pmetal-gui/bun.lock)
+                gui=true; gui_frontend=true; gui_rust=true
                 ;;
               crates/pmetal-gui/*)
-                gui=true
+                gui=true; gui_frontend=true
                 ;;
               # Python bindings native vs Python package/tests.
               crates/pmetal-py/src/* | crates/pmetal-py/Cargo.toml | crates/pmetal-py/pyproject.toml)
-                python=true; python_bindings=true
+                python=true; python_lint=true; python_bindings=true
                 ;;
               crates/pmetal-py/*)
-                python=true
+                python=true; python_lint=true
                 ;;
               # Fuzz targets & crates covered by fuzz harnesses.
               fuzz/*)
                 fuzz=true
                 ;;
-              crates/pmetal-gguf/* | crates/pmetal-data/* | crates/pmetal-hub/* | crates/pmetal-models/*)
-                rust=true; gui=true; python=true; fuzz=true
+              # Crates that both GUI (transitively) and fuzz depend on.
+              crates/pmetal-data/* | crates/pmetal-gguf/* | crates/pmetal-hub/*)
+                rust=true; gui=true; gui_rust=true; python=true; python_lint=true; fuzz=true
+                ;;
+              # Crates that GUI depends on (excluding pmetal-models/trainer/serve/etc.).
+              crates/pmetal/* | crates/pmetal-core/* | crates/pmetal-core-derive/* | crates/pmetal-metal/* | crates/pmetal-runtime/* | crates/pmetal-supervisor/*)
+                rust=true; gui=true; gui_rust=true; python=true; python_lint=true
                 ;;
               crates/*)
-                rust=true; gui=true; python=true
+                rust=true; python=true; python_lint=true
                 ;;
               *)
-                rust=true; gui=true; python=true; fuzz=true
+                rust=true; gui=true; gui_frontend=true; gui_rust=true
+                python=true; python_lint=true; python_bindings=true; fuzz=true
                 ;;
             esac
           done <"$changed"
         fi
 
-        echo "code=$code rust=$rust gui=$gui python=$python python_bindings=$python_bindings fuzz=$fuzz"
+        echo "code=$code rust=$rust gui=$gui gui_frontend=$gui_frontend gui_rust=$gui_rust python=$python python_lint=$python_lint python_bindings=$python_bindings fuzz=$fuzz"
         {
           echo "code=$code"
           echo "rust=$rust"
           echo "gui=$gui"
+          echo "gui_frontend=$gui_frontend"
+          echo "gui_rust=$gui_rust"
           echo "python=$python"
+          echo "python_lint=$python_lint"
           echo "python_bindings=$python_bindings"
           echo "fuzz=$fuzz"
         } >>"$GITHUB_OUTPUT"

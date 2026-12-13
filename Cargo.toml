@@ -256,12 +256,23 @@ strip = true
 opt-level = 2
 codegen-units = 16
 
-# CI: release-quality but faster compilation (thin LTO, parallel codegen)
+# CI: fast compilation & linking for workspace clippy/doc/test (~96 test
+# binaries), while keeping dependencies at opt-level 3 so math/tokenizer/
+# parquet tests stay fast and debug/overflow assertions remain active.
 [profile.ci]
-inherits = "release"
-lto = "thin"
-codegen-units = 4
-strip = false
+inherits = "dev"
+opt-level = 1
+debug = "line-tables-only"
+lto = false
+codegen-units = 16
+incremental = false
+
+[profile.ci.package."*"]
+opt-level = 3
+
+[profile.ci.build-override]
+opt-level = 0
+codegen-units = 16
 
 # The Python wheel: release, but a panic unwinds. `release` aborts, and an
 # abort in an extension module kills the interpreter with SIGABRT instead of

@@ -1,0 +1,72 @@
+name: Setup Rust
+description: >-
+  Installs the pinned Rust toolchain from rust-toolchain.toml (or nightly for
+  fuzzing) and configures Swatinem/rust-cache with branch-safe save rules.
+
+inputs:
+  toolchain:
+    description: Toolchain selector (empty uses rust-toolchain.toml; 'nightly' installs nightly)
+    required: false
+    default: ''
+  use-cache:
+    description: Whether to restore/save target and Cargo caches via Swatinem/rust-cache
+    required: false
+    default: 'true'
+  cache-shared-key:
+    description: Optional shared-key passed to Swatinem/rust-cache
+    required: false
+    default: ''
+  cache-key:
+    description: Optional exact cache key prefix passed to Swatinem/rust-cache
+    required: false
+    default: ''
+  cache-workspaces:
+    description: Optional workspaces mapping passed to Swatinem/rust-cache
+    required: false
+    default: ''
+  cache-all-crates:
+    description: Whether to set cache-all-crates on Swatinem/rust-cache
+    required: false
+    default: 'false'
+  cache-on-failure:
+    description: Whether to save the Rust cache when a job fails
+    required: false
+    default: 'false'
+  save-cache:
+    description: >-
+      Whether to save the Rust cache ('auto' saves on main and tags only;
+      'true' always saves; 'false' never saves)
+    required: false
+    default: 'auto'
+
+runs:
+  using: composite
+  steps:
+    # rust-toolchain.toml pins the compiler for everything under the checkout,
+    # so that is the toolchain to install; a `stable` would never be used.
+    # When a runner already has an empty directory for the toolchain, rustup
+    # installs only the file's components (no cargo/rustc), so `component add`
+    # fills that in and is a no-op on a complete install.
+    - name: Install pinned Rust toolchain
+      if: inputs.toolchain == ''
+      shell: bash
+      run: |
+        rustup toolchain install --no-self-update
+        rustup component add cargo rustc
+
+    - name: Install nightly Rust toolchain
+      if: inputs.toolchain == 'nightly'
+      uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+      with:
+        toolchain: nightly
+
+    - name: Configure Rust cache
+      if: inputs.use-cache == 'true'
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        shared-key: ${{ inputs.cache-shared-key }}
+        key: ${{ inputs.cache-key }}
+        workspaces: ${{ inputs.cache-workspaces }}
+        cache-all-crates: ${{ inputs.cache-all-crates }}
+        cache-on-failure: ${{ inputs.cache-on-failure }}
+        save-if: ${{ inputs.save-cache == 'true' || (inputs.save-cache == 'auto' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))) }}

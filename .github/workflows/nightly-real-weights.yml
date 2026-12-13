@@ -15,6 +15,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   PMETAL_MLX_PREFIX: ${{ github.workspace }}/.mlx-cache
   CHECKPOINT_ROOT: ${{ inputs.checkpoint_root || '/var/cache/pmetal-checkpoints' }}
@@ -31,11 +32,12 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Install the pinned Rust toolchain
-        run: |
-          rustup toolchain install --no-self-update
-          rustup component add cargo rustc
+      - uses: ./.github/actions/setup-rust
+        with:
+          use-cache: 'false'
 
       - name: Hardware & Toolchain Info
         run: |

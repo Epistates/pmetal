@@ -1,22 +1,20 @@
 name: Dependencies
 
-# Watches the dependencies without changing them: a weekly report of
-# everything behind upstream (`just deps-check`) on the run's summary page,
-# and a daily check of the lockfiles against the RustSec advisory database
-# (deny.toml's reviewed ignores applied) and of every pinned crate and npm
-# package against OSV's malware records. Neither opens issues or pull
-# requests; a failed advisory run is the signal.
+# Watches the dependencies without changing them: a weekly Monday run
+# reporting everything behind upstream (`just deps-check`) and checking the
+# lockfiles against RustSec (deny.toml's reviewed ignores applied) and OSV's
+# malware records. Neither opens issues or pull requests; a failed advisory run
+# is the signal.
 on:
   schedule:
-    - cron: '23 6 * * 1'   # deps-check, Mondays
-    - cron: '41 5 * * *'   # advisories, daily
+    - cron: '23 6 * * 1'   # weekly, Mondays
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}
+  group: ${{ github.workflow }}-${{ github.event.schedule || github.run_id }}
   cancel-in-progress: false
 
 env:
@@ -26,7 +24,6 @@ env:
 jobs:
   deps-check:
     name: Outdated dependencies
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '23 6 * * 1'
     # Metadata/lockfile/registry checks + `cargo tree --target aarch64-apple-darwin`
     # need no Apple Silicon runner and invoke scripts/deps-check.sh directly (bash).
     runs-on: ubuntu-latest
@@ -34,14 +31,15 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Install the pinned Rust toolchain
-        run: |
-          rustup toolchain install --no-self-update
-          rustup component add cargo rustc
+      - uses: ./.github/actions/setup-rust
+        with:
+          use-cache: 'false'
 
       # `cargo upgrade` comes from cargo-edit.
-      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-edit
 
@@ -75,13 +73,14 @@ jobs:
 
   advisories:
     name: Security advisories
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '41 5 * * *'
     # Reads manifests and lockfiles only, like the Deny job in ci.yml.
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:

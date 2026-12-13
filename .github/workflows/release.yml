@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to release (e.g., v0.3.6)'
+        description: 'Version to release (e.g., v0.9.0)'
         required: true
         type: string
 
@@ -19,13 +19,40 @@ env:
   RUST_BACKTRACE: 1
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  # ============================================================
+  # Fast Tag & Version Pre-flight (Linux, ~10s)
+  # ============================================================
+  verify:
+    name: Verify version & tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check workspace and tag versions
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ "$EVENT" == "workflow_dispatch" && -n "$INPUT_VERSION" ]]; then
+            scripts/check-version.sh --tag "$INPUT_VERSION"
+          elif [[ "$REF" == refs/tags/v* ]]; then
+            scripts/check-version.sh --tag "$REF_NAME"
+          else
+            scripts/check-version.sh
+          fi
+
   # ============================================================
   # CLI Binary (aarch64-apple-darwin)
   # ============================================================
@@ -34,43 +61,26 @@ jobs:
   # passes, so re-running tests would waste ~15 minutes of CI time.
   build-cli:
     name: Build CLI (aarch64-apple-darwin)
+    needs: verify
     runs-on: macos-latest
     timeout-minutes: 60
-    permissions:
-      contents: read
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install the pinned Rust toolchain
-        run: |
-          rustup toolchain install --no-self-update
-          rustup component add cargo rustc
-
-      - name: Resolve the MLX cache key
-        id: mlx
-        env:
-          MLX_SOURCES: ${{ hashFiles('crates/pmetal-runtime/build.rs', 'crates/pmetal-runtime/cmake/**', 'crates/pmetal-runtime/patches/**') }}
-        run: |
-          tag=$(grep -E '^const BUNDLED_MLX_GIT_TAG' \
-            crates/pmetal-runtime/build.rs | sed -E 's/.*"([^"]+)".*/\1/')
-          echo "Resolved MLX tag: $tag"
-          prefix="mlx-static-$RUNNER_OS-$RUNNER_ARCH-$tag-"
-          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
-          echo "key=$prefix$MLX_SOURCES" >> "$GITHUB_OUTPUT"
-
-      - name: Restore MLX
-        id: mlx-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ env.PMETAL_MLX_PREFIX }}
-          key: ${{ steps.mlx.outputs.key }}
-          restore-keys: ${{ steps.mlx.outputs.prefix }}
+          persist-credentials: false
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - id: mlx
+        uses: ./.github/actions/mlx-cache
         with:
-          key: cli-aarch64-apple-darwin-${{ hashFiles('**/Cargo.lock') }}
-          shared-key: cli-aarch64-apple-darwin
+          mode: restore
+          static: 'true'
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: cli-aarch64-apple-darwin-${{ hashFiles('**/Cargo.lock') }}
+          cache-shared-key: cli-aarch64-apple-darwin
+          save-cache: 'true'
 
       # `serve` and `mcp` are not in the default feature set so that library
       # consumers don't inherit axum/rmcp, but a shipped binary is expected to
@@ -88,10 +98,11 @@ jobs:
         run: cargo build --release --target aarch64-apple-darwin -p pmetal --features serve,mcp
 
       - name: Save MLX
-        if: steps.mlx-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.mlx.outputs.cache-hit != 'true'
+        uses: ./.github/actions/mlx-cache
         with:
-          path: ${{ env.PMETAL_MLX_PREFIX }}
+          mode: save
+          static: 'true'
           key: ${{ steps.mlx.outputs.key }}
 
       - name: Verify CLI is self-contained
@@ -137,6 +148,11 @@ jobs:
           p12-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
 
       - name: Code sign and notarize CLI binary
+        env:
+          APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           BINARY="target/aarch64-apple-darwin/release/pmetal"
           METALLIB="target/aarch64-apple-darwin/release/mlx.metallib"
@@ -150,11 +166,11 @@ jobs:
             echo "Signing with Developer ID..."
             codesign --force --verify --verbose \
               --timestamp --options runtime \
-              --sign "${{ secrets.APPLE_DEVELOPER_ID }}" \
+              --sign "$APPLE_DEVELOPER_ID" \
               "$METALLIB"
             codesign --deep --force --verify --verbose \
               --timestamp --options runtime \
-              --sign "${{ secrets.APPLE_DEVELOPER_ID }}" \
+              --sign "$APPLE_DEVELOPER_ID" \
               "$BINARY"
 
             codesign -v "$BINARY"
@@ -167,9 +183,9 @@ jobs:
             rm -rf notarize_staging
 
             xcrun notarytool submit pmetal-notarize.zip \
-              --apple-id "${{ secrets.APPLE_ID }}" \
-              --password "${{ secrets.APPLE_ID_PASSWORD }}" \
-              --team-id "${{ secrets.APPLE_TEAM_ID }}" \
+              --apple-id "$APPLE_ID" \
+              --password "$APPLE_ID_PASSWORD" \
+              --team-id "$APPLE_TEAM_ID" \
               --wait \
               --timeout 30m
 
@@ -186,9 +202,12 @@ jobs:
 
       - name: Determine version
         id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            VERSION="${{ github.event.inputs.version }}"
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            VERSION="$INPUT_VERSION"
           elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/}"
           else
@@ -238,8 +257,6 @@ jobs:
     # ~/.cargo/bin. Reusing build-cli's artifact also guarantees the two halves of
     # a release are the same binary.
     needs: build-cli
-    permissions:
-      contents: read
     env:
       # .cargo/config.toml shares one target dir across the repo's workspaces,
       # which only saves anything locally. This job builds the GUI alone, and
@@ -248,10 +265,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          persist-credentials: false
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -266,17 +281,19 @@ jobs:
           restore-keys: |
             bun-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Install the pinned Rust toolchain
-        run: |
-          rustup toolchain install --no-self-update
-          rustup component add cargo rustc
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - id: mlx
+        uses: ./.github/actions/mlx-cache
         with:
-          workspaces: './crates/pmetal-gui/src-tauri -> target'
-          key: gui-aarch64-apple-darwin-${{ hashFiles('**/Cargo.lock') }}
-          shared-key: gui-aarch64-apple-darwin
-          cache-on-failure: true
+          mode: restore
+          static: 'true'
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-workspaces: './crates/pmetal-gui/src-tauri -> target'
+          cache-key: gui-aarch64-apple-darwin-${{ hashFiles('**/Cargo.lock') }}
+          cache-shared-key: gui-aarch64-apple-darwin
+          cache-on-failure: 'true'
+          save-cache: 'true'
 
       - name: Download CLI artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -323,10 +340,10 @@ jobs:
       - name: Verify certificate import
         run: |
           if security find-identity -v -p codesigning | grep -q "Developer ID Application"; then
-            echo "APPLE_CERT_IMPORTED=true" >> $GITHUB_ENV
+            echo "APPLE_CERT_IMPORTED=true" >> "$GITHUB_ENV"
             echo "Apple Developer ID certificate found"
           else
-            echo "APPLE_CERT_IMPORTED=false" >> $GITHUB_ENV
+            echo "APPLE_CERT_IMPORTED=false" >> "$GITHUB_ENV"
             echo "No Developer ID certificate - will use ad-hoc signing"
           fi
 
@@ -355,6 +372,14 @@ jobs:
           # only here, so `bun tauri dev` still works without a staged sidecar.
           args: --target aarch64-apple-darwin -c src-tauri/tauri.bundle.conf.json
 
+      - name: Save MLX
+        if: steps.mlx.outputs.cache-hit != 'true'
+        uses: ./.github/actions/mlx-cache
+        with:
+          mode: save
+          static: 'true'
+          key: ${{ steps.mlx.outputs.key }}
+
       - name: Verify app is self-contained
         run: |
           APP_PATH=$(find crates/pmetal-gui/src-tauri/target/aarch64-apple-darwin/release/bundle/macos -name "*.app" -type d | head -n 1)
@@ -377,6 +402,10 @@ jobs:
       # Post-build notarization
       - name: Notarize macOS app
         if: env.APPLE_CERT_IMPORTED == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           APP_PATH=$(find crates/pmetal-gui/src-tauri/target/aarch64-apple-darwin/release/bundle/macos -name "*.app" -type d | head -n 1)
 
@@ -399,9 +428,9 @@ jobs:
 
             echo "Submitting for notarization..."
             xcrun notarytool submit "$APP_DIR/${APP_NAME%.app}-notarize.zip" \
-              --apple-id "${{ secrets.APPLE_ID }}" \
-              --password "${{ secrets.APPLE_ID_PASSWORD }}" \
-              --team-id "${{ secrets.APPLE_TEAM_ID }}" \
+              --apple-id "$APPLE_ID" \
+              --password "$APPLE_ID_PASSWORD" \
+              --team-id "$APPLE_TEAM_ID" \
               --wait \
               --timeout 30m
 
@@ -423,9 +452,12 @@ jobs:
 
       - name: Determine version
         id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            VERSION="${{ github.event.inputs.version }}"
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            VERSION="$INPUT_VERSION"
           elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/}"
           else
@@ -442,7 +474,7 @@ jobs:
           BUNDLE_DIR="crates/pmetal-gui/src-tauri/target/aarch64-apple-darwin/release/bundle"
 
           # DMG (for direct download)
-          find "$BUNDLE_DIR" -type f -name "*.dmg" | while read file; do
+          find "$BUNDLE_DIR" -type f -name "*.dmg" | while read -r file; do
             filename=$(basename "$file")
             destname="PMetal-${VERSION}-aarch64-apple-darwin-${filename}"
             cp "$file" "artifacts/$destname"
@@ -451,11 +483,11 @@ jobs:
           done
 
           # Updater artifacts (.tar.gz + .sig generated by createUpdaterArtifacts)
-          find "$BUNDLE_DIR" -name "*.app.tar.gz" -type f | while read file; do
+          find "$BUNDLE_DIR" -name "*.app.tar.gz" -type f | while read -r file; do
             cp "$file" "artifacts/"
             echo "Updater artifact: $(basename "$file")"
           done
-          find "$BUNDLE_DIR" -name "*.app.tar.gz.sig" -type f | while read file; do
+          find "$BUNDLE_DIR" -name "*.app.tar.gz.sig" -type f | while read -r file; do
             cp "$file" "artifacts/"
             echo "Updater signature: $(basename "$file")"
           done
@@ -502,6 +534,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download all artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -531,13 +565,16 @@ jobs:
 
       - name: Get version
         id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            VERSION="${{ github.event.inputs.version }}"
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            VERSION="$INPUT_VERSION"
           else
             VERSION="${GITHUB_REF#refs/tags/}"
           fi
-          echo "version=${VERSION}" >> $GITHUB_OUTPUT
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Generate updater manifest (latest.json)
         env:
@@ -574,7 +611,7 @@ jobs:
           fi
 
       - name: Create Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ steps.version.outputs.version }}
           name: 'PMetal ${{ steps.version.outputs.version }}'

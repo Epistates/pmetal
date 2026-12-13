@@ -225,44 +225,9 @@ test-name name:
 
 # ─── Version & Release ──────────────────────────────────────────────
 
-# Verify all workspace crate versions are consistent
+# Verify all workspace crate versions are consistent (CI: deny & release verify jobs)
 check-version:
-    #!/usr/bin/env zsh
-    set -euo pipefail
-    WS_VER="{{ version }}"
-    echo "Workspace version: $WS_VER"
-    ERRORS=0
-    # Check pmetal-py uses the workspace version
-    if ! grep -q '^version.workspace = true$' crates/pmetal-py/Cargo.toml; then
-        echo "FAIL: pmetal-py does not use version.workspace = true"
-        ERRORS=$((ERRORS + 1))
-    fi
-    # Check GUI versions
-    GUI_VER=$(grep '^version = ' crates/pmetal-gui/src-tauri/Cargo.toml | sed 's/version = "//;s/"//')
-    if [[ "$GUI_VER" != "$WS_VER" ]]; then
-        echo "FAIL: pmetal-gui Cargo.toml version = \"$GUI_VER\" (expected \"$WS_VER\")"
-        ERRORS=$((ERRORS + 1))
-    fi
-    GUI_PACKAGE_VER=$(grep '"version":' crates/pmetal-gui/package.json | sed 's/.*"version": "//;s/".*//')
-    if [[ "$GUI_PACKAGE_VER" != "$WS_VER" ]]; then
-        echo "FAIL: pmetal-gui package.json version = \"$GUI_PACKAGE_VER\" (expected \"$WS_VER\")"
-        ERRORS=$((ERRORS + 1))
-    fi
-    GUI_TAURI_CONF_VER=$(grep '"version":' crates/pmetal-gui/src-tauri/tauri.conf.json | sed 's/.*"version": "//;s/".*//')
-    if [[ "$GUI_TAURI_CONF_VER" != "$WS_VER" ]]; then
-        echo "FAIL: pmetal-gui tauri.conf.json version = \"$GUI_TAURI_CONF_VER\" (expected \"$WS_VER\")"
-        ERRORS=$((ERRORS + 1))
-    fi
-    # Check CHANGELOG has entry
-    if ! grep -q "\[$WS_VER\]" CHANGELOG.md; then
-        echo "FAIL: CHANGELOG.md missing entry for [$WS_VER]"
-        ERRORS=$((ERRORS + 1))
-    fi
-    if [[ $ERRORS -gt 0 ]]; then
-        echo "FAIL: $ERRORS version inconsistencies found"
-        exit 1
-    fi
-    echo "All versions consistent"
+    scripts/check-version.sh
 
 # Verify Cargo.lock satisfies the manifests without needing changes.
 #
@@ -353,7 +318,7 @@ audit:
     cargo deny check advisories
     cargo deny --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml check advisories
 
-# CI: Dependencies, daily. Before a release, run it with --fail-on-young.
+# CI: Dependencies, weekly (Mondays). Before a release, run it with --fail-on-young.
 # Malware and advisories (OSV) for every pinned crate and npm package, and versions younger than a week
 audit-deps *ARGS:
     python3 scripts/audit-lockfiles.py {{ARGS}}

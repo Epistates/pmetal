@@ -16,10 +16,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   # Persistent MLX prefix. build.rs reuses a matching pre-built MLX here and
-  # skips cmake entirely; if the cache miss happens, the fresh build is
-  # copied back in and uploaded by actions/cache at job end.
+  # skips cmake entirely; on a miss, the fresh build is copied in and cached.
   PMETAL_MLX_PREFIX: ${{ github.workspace }}/.mlx-cache
 
 jobs:
@@ -31,140 +31,73 @@ jobs:
     name: Changes
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      contents: read
     outputs:
       code: ${{ steps.code.outputs.code }}
       rust: ${{ steps.code.outputs.rust }}
-      gui: ${{ steps.code.outputs.gui }}
+      gui_frontend: ${{ steps.code.outputs.gui_frontend }}
+      gui_rust: ${{ steps.code.outputs.gui_rust }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
+          persist-credentials: false
 
       - id: code
         uses: ./.github/actions/code-changed
 
-  check:
-    name: Check
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
-    runs-on: macos-latest
-    timeout-minutes: 90
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      # rust-toolchain.toml pins the compiler for everything under the checkout,
-      # so that is the toolchain to install; a `stable` would never be used.
-      # rustup's own auto-install of it is deprecated, and when a runner already
-      # has an empty directory for the toolchain it installs only the file's
-      # components: no cargo, no rustc. `component add` fills that in and changes
-      # nothing on a complete install.
-      # Drop `component add` once rustup stops counting a toolchain directory
-      # with no manifest as installed (https://github.com/rust-lang/goals/issues/736).
-      - name: Install the pinned Rust toolchain
-        run: |
-          rustup toolchain install --no-self-update
-          rustup component add cargo rustc
-
-      # Extract the pinned MLX revision (tag or commit) from build.rs so the
-      # cache key tracks it.
-      - name: Resolve MLX tag
-        id: mlx
-        env:
-          MLX_SOURCES: ${{ hashFiles('crates/pmetal-runtime/build.rs', 'crates/pmetal-runtime/cmake/**', 'crates/pmetal-runtime/patches/**') }}
-        run: |
-          tag=$(grep -E '^const BUNDLED_MLX_GIT_TAG' \
-            crates/pmetal-runtime/build.rs | sed -E 's/.*"([^"]+)".*/\1/')
-          echo "Resolved MLX tag: $tag"
-          prefix="mlx-$RUNNER_OS-$RUNNER_ARCH-$tag-"
-          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
-          echo "key=$prefix$MLX_SOURCES" >> "$GITHUB_OUTPUT"
-
-      # Per-tag MLX cache, shared across all runners on the repo. The key is
-      # keyed on the tag plus the files that drive MLX's cmake configure so
-      # any edit to them triggers a rebuild, but Cargo.lock churn does not.
-      - name: Restore MLX
-        id: mlx-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.PMETAL_MLX_PREFIX }}
-          key: ${{ steps.mlx.outputs.key }}
-          restore-keys: ${{ steps.mlx.outputs.prefix }}
-
-      # Standard Rust target/ cache (separate from the MLX prefix above).
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: ci-mlx
-          cache-all-crates: true
-
-      # Clippy first — triggers the bridge build. If the MLX prefix cache
-      # hit, cmake is skipped and only the bridge C++ sources compile.
-      - name: Clippy (default, all-features, minimal-features)
-        run: |
-          cargo clippy --workspace --all-targets --profile ci -- -D warnings
-          cargo clippy --workspace --all-targets --all-features --profile ci -- -D warnings
-          cargo clippy -p pmetal --all-targets --no-default-features --features cli --profile ci -- -D warnings
-          cargo clippy -p pmetal-trainer --all-targets --profile ci -- -D warnings
-
-      # Saved right after the first build so a failing test does not throw away MLX.
-      - name: Save MLX
-        if: steps.mlx-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.PMETAL_MLX_PREFIX }}
-          key: ${{ steps.mlx.outputs.key }}
-
-      # Broken or private intra-doc links and stray HTML in doc comments.
-      - name: Docs
-        run: cargo doc --workspace --exclude pmetal-py --no-deps --profile ci
-        env:
-          RUSTDOCFLAGS: -D warnings
-
-      # Single-threaded to avoid Metal/GPU conflicts.
-      - name: Run tests
-        # --no-fail-fast: a run costs two hours of building, so one failing
-        # test binary must not hide what the rest would report.
-        run: cargo test --workspace --exclude pmetal-py --profile ci --no-fail-fast -- --test-threads=1
-
-  # License, advisory, ban and source policy from deny.toml (`just deny`).
-  # It reads manifests and lockfiles, never builds, so it runs on Linux.
+  # Fast Linux gate: formatting, lockfiles, versions, crates.io limits, policy,
+  # and workflow/script syntax fail in ~60s before spending macOS minutes.
   deny:
-    name: Deny
+    name: Deny & Policy
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Install the pinned Rust toolchain
-        run: |
-          rustup toolchain install --no-self-update
-          rustup component add cargo rustc
+      - uses: ./.github/actions/setup-rust
+        with:
+          use-cache: 'false'
 
       - name: Check formatting
         run: |
           cargo fmt --all -- --check
           cargo fmt --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml -- --check
 
-      # One version per dependency (`just check-workspace-deps`): reads
-      # manifests only, like the deny checks.
+      - name: Check lockfiles
+        run: |
+          cargo metadata --locked --format-version 1 > /dev/null
+          cargo metadata --locked --format-version 1 --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml > /dev/null
+          cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null
+
+      - name: Version consistency
+        run: scripts/check-version.sh
+
+      # One version per dependency (`just check-workspace-deps`): manifests only.
       - name: Workspace dependencies
         run: scripts/check-workspace-deps.sh
 
       # The crate publish order covers every publishable crate, dependencies
-      # first (`just check-publish-order`); also manifests only.
+      # first (`just check-publish-order`); manifests only.
       - name: Publish order
         run: scripts/check-publish-order.sh
 
-      # Every published crate is one crates.io accepts (`just
-      # check-crates-io`): manifests, crates.io's category list, and the
-      # packages cargo builds for upload, which needs no compiling.
+      # Every published crate meets crates.io rules (`just check-crates-io`).
       - name: crates.io limits
         run: scripts/check-crates-io.sh
+
+      - name: Validate workflow YAML and shell scripts
+        run: |
+          ruby -ryaml -e '
+            files = (Dir[".github/workflows/*.yml"] + Dir[".github/actions/*/action.yml"]).sort
+            files.each { |f| YAML.safe_load(File.read(f)) }
+            puts "Validated #{files.size} GitHub Actions YAML files"
+          '
+          bash -n scripts/*.sh
 
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
@@ -173,15 +106,17 @@ jobs:
         with:
           manifest-path: crates/pmetal-gui/src-tauri/Cargo.toml
 
-  gui:
-    name: GUI (Frontend & Tauri)
+  gui-frontend:
+    name: GUI (Frontend)
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.gui != 'false' }}
-    runs-on: macos-latest
-    timeout-minutes: 45
+    if: ${{ !cancelled() && (needs.changes.outputs.gui_frontend == 'true' || needs.changes.outputs.gui_rust == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -205,17 +140,124 @@ jobs:
           bun test
           bun run build
 
-      - name: Install the pinned Rust toolchain
-        run: |
-          rustup toolchain install --no-self-update
-          rustup component add cargo rustc
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Upload frontend bundle for Tauri check
+        if: needs.changes.outputs.gui_rust == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          workspaces: './crates/pmetal-gui/src-tauri -> target'
-          shared-key: ci-gui
+          name: gui-frontend-dist
+          path: crates/pmetal-gui/build
+          retention-days: 1
+          if-no-files-found: error
 
-      - name: Check GUI Rust crate
+  check:
+    name: Check
+    needs: [changes, deny]
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.deny.result != 'failure' && needs.deny.result != 'cancelled' }}
+    runs-on: macos-latest
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: mlx
+        uses: ./.github/actions/mlx-cache
+        with:
+          mode: restore
+          static: 'false'
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-shared-key: ci-mlx
+          cache-all-crates: 'true'
+
+      # Clippy first — triggers the bridge build. If the MLX prefix cache
+      # hit, cmake is skipped and only the bridge C++ sources compile.
+      - name: Clippy (default, all-features, minimal-features)
         run: |
-          cargo clippy --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml --all-targets -- -D warnings
-          cargo test --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml -- --test-threads=1
+          cargo clippy --workspace --all-targets --profile ci -- -D warnings
+          cargo clippy --workspace --all-targets --all-features --profile ci -- -D warnings
+          cargo clippy -p pmetal --all-targets --no-default-features --features cli --profile ci -- -D warnings
+          cargo clippy -p pmetal-trainer --all-targets --profile ci -- -D warnings
+
+      # Saved right after the first build on main/tags so a failing test does not discard MLX.
+      - name: Save MLX
+        if: steps.mlx.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+        uses: ./.github/actions/mlx-cache
+        with:
+          mode: save
+          static: 'false'
+          key: ${{ steps.mlx.outputs.key }}
+
+      # Broken or private intra-doc links and stray HTML in doc comments.
+      - name: Docs
+        run: cargo doc --workspace --exclude pmetal-py --no-deps --profile ci
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+      # Single-threaded to avoid Metal/GPU conflicts.
+      - name: Run tests
+        run: cargo test --workspace --exclude pmetal-py --profile ci --no-fail-fast -- --test-threads=1
+
+  gui-rust:
+    name: GUI (Tauri)
+    needs: [changes, deny, gui-frontend]
+    if: ${{ !cancelled() && needs.changes.outputs.gui_rust == 'true' && needs.deny.result != 'failure' && needs.deny.result != 'cancelled' && needs.gui-frontend.result != 'failure' && needs.gui-frontend.result != 'cancelled' }}
+    runs-on: macos-latest
+    timeout-minutes: 25
+    env:
+      # .cargo/config.toml sets target-dir = "target", which differs from the GUI
+      # cache workspace below unless CARGO_TARGET_DIR is pinned here.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/crates/pmetal-gui/src-tauri/target
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download frontend bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gui-frontend-dist
+          path: crates/pmetal-gui/build
+
+      - id: mlx
+        uses: ./.github/actions/mlx-cache
+        with:
+          mode: restore
+          static: 'false'
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-workspaces: './crates/pmetal-gui/src-tauri -> target'
+          cache-shared-key: ci-gui
+
+      - name: Clippy GUI Rust crate
+        run: cargo clippy --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Save MLX
+        if: steps.mlx.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+        uses: ./.github/actions/mlx-cache
+        with:
+          mode: save
+          static: 'false'
+          key: ${{ steps.mlx.outputs.key }}
+
+      - name: Test GUI Rust crate
+        run: cargo test --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml -- --test-threads=1
+
+  # Stable summary check: a skipped job counts as passed, a failed/cancelled job fails the gate.
+  ci:
+    name: CI
+    needs: [changes, deny, gui-frontend, check, gui-rust]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed or was skipped
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e 'all(.[]; .result == "success" or .result == "skipped")' >/dev/null

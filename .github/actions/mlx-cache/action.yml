@@ -1,0 +1,63 @@
+name: MLX cache
+description: >-
+  Restores or saves the pre-built MLX prefix keyed on BUNDLED_MLX_GIT_TAG and
+  the runtime CMake/patch inputs so build.rs skips CMake rebuilds on cache hits.
+
+inputs:
+  mode:
+    description: Cache operation ('restore' or 'save')
+    required: true
+  static:
+    description: Whether MLX is built statically (PMETAL_MLX_STATIC=1)
+    required: false
+    default: 'false'
+  key:
+    description: Optional precomputed cache key (used with mode 'save')
+    required: false
+    default: ''
+
+outputs:
+  key:
+    description: Computed MLX cache key
+    value: ${{ steps.mlx.outputs.key }}
+  prefix:
+    description: Computed MLX restore-keys prefix
+    value: ${{ steps.mlx.outputs.prefix }}
+  cache-hit:
+    description: Whether the restore matched the exact key
+    value: ${{ steps.restore.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - id: mlx
+      if: inputs.mode == 'restore' || inputs.key == ''
+      shell: bash
+      env:
+        MLX_SOURCES: ${{ hashFiles('crates/pmetal-runtime/build.rs', 'crates/pmetal-runtime/cmake/**', 'crates/pmetal-runtime/patches/**') }}
+        STATIC: ${{ inputs.static }}
+      run: |
+        tag=$(grep -E '^const BUNDLED_MLX_GIT_TAG' \
+          crates/pmetal-runtime/build.rs | sed -E 's/.*"([^"]+)".*/\1/')
+        echo "Resolved MLX tag: $tag"
+        if [[ "$STATIC" == "true" ]]; then
+          prefix="mlx-static-$RUNNER_OS-$RUNNER_ARCH-$tag-"
+        else
+          prefix="mlx-$RUNNER_OS-$RUNNER_ARCH-$tag-"
+        fi
+        echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+        echo "key=$prefix$MLX_SOURCES" >> "$GITHUB_OUTPUT"
+
+    - id: restore
+      if: inputs.mode == 'restore'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ env.PMETAL_MLX_PREFIX }}
+        key: ${{ steps.mlx.outputs.key }}
+        restore-keys: ${{ steps.mlx.outputs.prefix }}
+
+    - if: inputs.mode == 'save'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ env.PMETAL_MLX_PREFIX }}
+        key: ${{ inputs.key || steps.mlx.outputs.key }}
