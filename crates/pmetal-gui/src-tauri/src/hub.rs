@@ -518,18 +518,28 @@ mod tests {
     async fn a_cancelled_download_stops_and_stays_cancelled() {
         let (downloads, _) = downloads(2);
         let finished = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_task = entered.clone();
         let flag = finished.clone();
         let view = downloads
             .start("model", "acme/m", move |_| async move {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                entered_task.notify_one();
+                std::future::pending::<()>().await;
                 flag.fetch_add(1, Ordering::SeqCst);
                 Ok(PathBuf::from("/late"))
             })
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        entered.notified().await;
         downloads.cancel(&view.id).unwrap();
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        assert_eq!(downloads.list()[0].state, DownloadState::Cancelled);
+        let mut cancelled = false;
+        for _ in 0..100 {
+            if downloads.list()[0].state == DownloadState::Cancelled {
+                cancelled = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(cancelled, "download never transitioned to Cancelled");
         assert!(downloads.list()[0].path.is_none());
         assert_eq!(
             finished.load(Ordering::SeqCst),

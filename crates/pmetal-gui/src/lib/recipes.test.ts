@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import type { FieldInfo, FormInfo, JobKey } from './api';
 import { applyRecipe, recipesFor } from './recipes';
+import { JOB_FIELD_NAMES } from './specs.generated';
 
 function field(name: string, def = ''): FieldInfo {
   return {
@@ -35,28 +36,12 @@ describe('recipesFor', () => {
   });
 
   test('only targets documented fields on each recipe', () => {
-    const trainAllowed = new Set<string>([
-      'auto_fit',
-      'cut_cross_entropy',
-      'lora_r',
-      'lora_alpha',
-      'quantization',
-      'double_quant',
-      'no_gradient_checkpointing',
-      'optimizer',
-      'learning_rate',
-      'epochs',
-      'no_sequence_packing',
-      'full_finetune',
-      'batch_size',
-      'gradient_accumulation_steps',
-      'dora',
-      'rslora',
-      'loraplus_lr_ratio',
-    ]);
-    for (const r of recipesFor('train')) {
-      for (const k of Object.keys(r.values)) {
-        expect(trainAllowed.has(k)).toBe(true);
+    for (const job of ['train', 'grpo', 'preference'] as const satisfies readonly JobKey[]) {
+      const allowed = new Set<string>(JOB_FIELD_NAMES[job]);
+      for (const r of recipesFor(job)) {
+        for (const k of Object.keys(r.values)) {
+          expect(allowed.has(k)).toBe(true);
+        }
       }
     }
   });

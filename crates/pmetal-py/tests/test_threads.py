@@ -32,10 +32,10 @@ def run_threads(target, count: int) -> list[BaseException]:
 
 
 def test_the_module_does_not_turn_the_gil_back_on():
-    if hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled():
-        # A free-threaded interpreter that started without the GIL still has none.
-        assert pmetal.TrainSpec(model="m").model == "m"
-        assert not sys._is_gil_enabled()
+    if not (hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()):
+        pytest.skip("requires free-threaded Python (--disable-gil)")
+    assert pmetal.TrainSpec(model="m").model == "m"
+    assert not sys._is_gil_enabled()
 
 
 def test_threads_with_their_own_specs_do_not_interfere():

@@ -77,7 +77,7 @@ export const SECTIONS: NavSection[] = [
     title: 'Run',
     items: [
       { path: '/inference', label: 'Chat', sublabel: 'Talk to a model', icon: icons.chat },
-      job('serve', 'Serve', 'OpenAI-compatible API', icons.server),
+      job('serve', 'Serve', 'OpenAI / Anthropic / Ollama API', icons.server),
       job('dflash', 'DFlash', 'Speculative decoding', icons.bolt),
       job('speak', 'Speak', 'Text to speech', icons.speaker),
       job('transcribe', 'Transcribe', 'Speech to text', icons.mic),

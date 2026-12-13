@@ -206,7 +206,7 @@ class TrainOptions(TypedDict, total=False):
     lora_targets: list[str]
     lora_init: Literal['standard', 'pissa', 'olora', 'loftq']
     loraplus_lr_ratio: float | None
-    quantization: Literal['none', 'nf4', 'fp4', 'int8'] | None
+    quantization: Literal['none', 'nf4', 'fp4', 'mxfp4', 'int8'] | None
     quant_block_size: int
     double_quant: bool
     qat: Literal['int4', 'int4-sym', 'int8', 'nf4', 'nf4-dq', 'nvfp4', 'mxfp4'] | None
@@ -336,8 +336,8 @@ class TrainSpec(_Spec):
     """LoRA Init. How LoRA A/B weights are initialized (standard, pissa, olora, loftq). Flag: ``--lora-init``. One of: ``standard``, ``pissa``, ``olora``, ``loftq``. Default: ``'standard'``."""
     loraplus_lr_ratio: float | None
     """LoRA+ LR Ratio. LoRA+ learning-rate multiplier for B matrices relative to A matrices (e.g. 16.0). Flag: ``--loraplus-lr-ratio``. From 1 to 100. Default: ``None``."""
-    quantization: Literal['none', 'nf4', 'fp4', 'int8'] | None
-    """Quantization. Flag: ``--quantization``. One of: ``none``, ``nf4``, ``fp4``, ``int8``. Default: ``None``."""
+    quantization: Literal['none', 'nf4', 'fp4', 'mxfp4', 'int8'] | None
+    """Quantization. Flag: ``--quantization``. One of: ``none``, ``nf4``, ``fp4``, ``mxfp4``, ``int8``. Default: ``None``."""
     quant_block_size: int
     """Quant Block Size. Flag: ``--quant-block-size``. From 1 to 4096. Default: ``64``."""
     double_quant: bool
@@ -435,6 +435,8 @@ class InferOptions(TypedDict, total=False):
     tools: str | None
     fp8: bool
     experts_dir: str | None
+    ple_model: str | None
+    ple_offload: Literal['auto', 'off', 'on']
     ane: bool
     ane_max_seq_len: int
     benchmark: bool
@@ -537,6 +539,10 @@ class InferSpec(_Spec):
     """FP8 Weights. Flag: ``--fp8``. Default: ``False``."""
     experts_dir: str | None
     """Experts Dir. Flag: ``--experts-dir``. Default: ``None``."""
+    ple_model: str | None
+    """PLE Donor Model. Checkpoint (HF id or local path) supplying higher-precision PLE / n-gram weights for Gemma 4 or Qwen4-Exp. Flag: ``--ple-model``. Default: ``None``."""
+    ple_offload: Literal['auto', 'off', 'on']
+    """PLE Offload. Stream PLE / n-gram tables from NVMe/SSD (auto = offload when > 2 GiB). Flag: ``--ple-offload``. One of: ``auto``, ``off``, ``on``. Default: ``'auto'``."""
     ane: bool
     """Use ANE. Flag: ``--ane``. Default: ``False``."""
     ane_max_seq_len: int
@@ -596,6 +602,8 @@ class ServeOptions(TypedDict, total=False):
     cache_limit: int
     max_seq_len: int | None
     experts_dir: str | None
+    ple_model: str | None
+    ple_offload: Literal['auto', 'off', 'on']
     lora: str | None
     adapter: list[str]
     max_adapters: int
@@ -674,6 +682,10 @@ class ServeSpec(_Spec):
     """Max Seq Len. Default: the model's context window, capped by device memory. Flag: ``--max-seq-len``. From 256 to 4.1943e+06. Default: ``None``."""
     experts_dir: str | None
     """Experts Dir. Flag: ``--experts-dir``. Default: ``None``."""
+    ple_model: str | None
+    """PLE Donor Model. Checkpoint (HF id or local path) supplying higher-precision PLE / n-gram weights for Gemma 4 or Qwen4-Exp. Flag: ``--ple-model``. Default: ``None``."""
+    ple_offload: Literal['auto', 'off', 'on']
+    """PLE Offload. Stream PLE / n-gram tables from NVMe/SSD (auto = offload when > 2 GiB). Flag: ``--ple-offload``. One of: ``auto``, ``off``, ``on``. Default: ``'auto'``."""
     lora: str | None
     """LoRA Adapter. LoRA adapter directory or weights file to serve on top of the base model. Flag: ``--lora``. Default: ``None``."""
     adapter: list[str]
@@ -1293,7 +1305,7 @@ class EmbedTrainOptions(TypedDict, total=False):
     dataset: str
     output_dir: str
     loss: Literal['info_nce', 'mnrl', 'triplet', 'cosent', 'cosine_similarity']
-    pooling: Literal['auto', 'mean', 'cls', 'max', 'last_token', 'weighted_mean']
+    pooling: Literal['auto', 'mean', 'cls', 'max', 'last_token', 'weighted_mean', 'mean_sqrt_len_tokens']
     temperature: float
     margin: float
     learning_rate: float
@@ -1329,8 +1341,8 @@ class EmbedTrainSpec(_Spec):
     """Output Dir. Flag: ``--output``. Default: ``'./output-embed'``."""
     loss: Literal['info_nce', 'mnrl', 'triplet', 'cosent', 'cosine_similarity']
     """Loss. Flag: ``--loss``. One of: ``info_nce``, ``mnrl``, ``triplet``, ``cosent``, ``cosine_similarity``. Default: ``'info_nce'``."""
-    pooling: Literal['auto', 'mean', 'cls', 'max', 'last_token', 'weighted_mean']
-    """Pooling. auto reads the pooling the model was trained with (its sentence-transformers configuration), mean without one. Flag: ``--pooling``. One of: ``auto``, ``mean``, ``cls``, ``max``, ``last_token``, ``weighted_mean``. Default: ``'auto'``."""
+    pooling: Literal['auto', 'mean', 'cls', 'max', 'last_token', 'weighted_mean', 'mean_sqrt_len_tokens']
+    """Pooling. auto reads the pooling the model was trained with (its sentence-transformers configuration), mean without one. Flag: ``--pooling``. One of: ``auto``, ``mean``, ``cls``, ``max``, ``last_token``, ``weighted_mean``, ``mean_sqrt_len_tokens``. Default: ``'auto'``."""
     temperature: float
     """Temperature. Flag: ``--temperature``. From 0.001 to 10. Default: ``0.05``."""
     margin: float
@@ -1470,6 +1482,7 @@ class QuantizeOptions(TypedDict, total=False):
     format: Literal['gguf', 'mlx']
     bits: int
     group_size: int
+    ple_precision: Literal['auto', 'bf16', 'f16', 'q8', 'q6', 'q5', 'q4'] | None
 
 @final
 class QuantizeSpec(_Spec):
@@ -1518,6 +1531,8 @@ class QuantizeSpec(_Spec):
     """MLX Bits. Flag: ``--bits``. From -2.14748e+09 to 2.14748e+09. Default: ``4``."""
     group_size: int
     """MLX Group Size. Flag: ``--group-size``. From -2.14748e+09 to 2.14748e+09. Default: ``64``."""
+    ple_precision: Literal['auto', 'bf16', 'f16', 'q8', 'q6', 'q5', 'q4'] | None
+    """PLE Precision. Override precision for Per-Layer Embedding (PLE) / n-gram tensors (bf16, f16, q8, q6, q5, q4). Flag: ``--ple-precision``. One of: ``auto``, ``bf16``, ``f16``, ``q8``, ``q6``, ``q5``, ``q4``. Default: ``None``."""
 
 @type_check_only
 class ImatrixOptions(TypedDict, total=False):
@@ -1564,7 +1579,7 @@ class MergeOptions(TypedDict, total=False):
     model_a: str
     model_b: str
     output: str
-    method: Literal['linear', 'slerp', 'ties', 'dare_ties', 'dare_linear', 'task_arithmetic', 'della', 'della_linear', 'breadcrumbs', 'model_stock', 'consensus', 'multislerp', 'nearswap', 'ram', 'ram_plus', 'passthrough']
+    method: Literal['linear', 'slerp', 'ties', 'dare_ties', 'dare_linear', 'task_arithmetic', 'della', 'della_linear', 'breadcrumbs', 'breadcrumbs_ties', 'model_stock', 'consensus', 'multislerp', 'nearswap', 'ram', 'ram_plus', 'passthrough']
     base: str | None
     t: float
     weight_a: float
@@ -1603,8 +1618,8 @@ class MergeSpec(_Spec):
     """Model B. Second model (required unless --config is given). Flag: ``--model-b``. Default: ``''``."""
     output: str
     """Output Dir. Output directory for the merged model (required unless --config sets output_path). Flag: ``--output``. Default: ``''``."""
-    method: Literal['linear', 'slerp', 'ties', 'dare_ties', 'dare_linear', 'task_arithmetic', 'della', 'della_linear', 'breadcrumbs', 'model_stock', 'consensus', 'multislerp', 'nearswap', 'ram', 'ram_plus', 'passthrough']
-    """Method. Every method but linear, slerp, multislerp and passthrough merges what each model changed from a base model, which it then needs. Flag: ``--method``. One of: ``linear``, ``slerp``, ``ties``, ``dare_ties``, ``dare_linear``, ``task_arithmetic``, ``della``, ``della_linear``, ``breadcrumbs``, ``model_stock``, ``consensus``, ``multislerp``, ``nearswap``, ``ram``, ``ram_plus``, ``passthrough``. Default: ``'slerp'``."""
+    method: Literal['linear', 'slerp', 'ties', 'dare_ties', 'dare_linear', 'task_arithmetic', 'della', 'della_linear', 'breadcrumbs', 'breadcrumbs_ties', 'model_stock', 'consensus', 'multislerp', 'nearswap', 'ram', 'ram_plus', 'passthrough']
+    """Method. Every method but linear, slerp, multislerp and passthrough merges what each model changed from a base model, which it then needs. Flag: ``--method``. One of: ``linear``, ``slerp``, ``ties``, ``dare_ties``, ``dare_linear``, ``task_arithmetic``, ``della``, ``della_linear``, ``breadcrumbs``, ``breadcrumbs_ties``, ``model_stock``, ``consensus``, ``multislerp``, ``nearswap``, ``ram``, ``ram_plus``, ``passthrough``. Default: ``'slerp'``."""
     base: str | None
     """Base Model. Flag: ``--base``. Default: ``None``."""
     t: float
@@ -1985,7 +2000,7 @@ class TrainDiffusionOptions(TypedDict, total=False):
     lora_alpha: float
     lora_targets: list[str]
     corrupted_only: bool
-    quantization: Literal['none', 'nf4', 'fp4', 'int8']
+    quantization: Literal['none', 'nf4', 'fp4', 'mxfp4', 'int8']
     quant_block_size: int
     double_quant: bool
     steps: int
@@ -2024,8 +2039,8 @@ class TrainDiffusionSpec(_Spec):
     """LoRA Targets (csv). Projections to adapt in the encoder and decoder; empty adapts every linear layer. MoE routers and experts never are. Flag: ``--lora-targets``. Default: ``[]``."""
     corrupted_only: bool
     """Corrupted Only. Restrict the denoising loss to corrupted canvas positions (the ELBO reconstruction term); false averages over the whole canvas. Flag: ``--corrupted-only``. Default: ``True``."""
-    quantization: Literal['none', 'nf4', 'fp4', 'int8']
-    """Quantization. QLoRA: pack every projection but the routers, and the experts. Flag: ``--quantization``. One of: ``none``, ``nf4``, ``fp4``, ``int8``. Default: ``'none'``."""
+    quantization: Literal['none', 'nf4', 'fp4', 'mxfp4', 'int8']
+    """Quantization. QLoRA: pack every projection but the routers, and the experts. Flag: ``--quantization``. One of: ``none``, ``nf4``, ``fp4``, ``mxfp4``, ``int8``. Default: ``'none'``."""
     quant_block_size: int
     """Quant Block Size. Flag: ``--quant-block-size``. From 1 to 4096. Default: ``64``."""
     double_quant: bool
@@ -2233,7 +2248,7 @@ class TranscribeSpec(_Spec):
         """A copy with the given fields replaced."""
 
     model: str
-    """Transcription Model. A Qwen3-ASR model (mlx-community/Qwen3-ASR-1.7B-8bit, Qwen/Qwen3-ASR-1.7B, ...). Flag: ``--model``. Default: ``''``."""
+    """Transcription Model. An ASR model (CohereLabs/cohere-transcribe-2.0-nano, mlx-community/Qwen3-ASR-1.7B-8bit, ...). Flag: ``--model``. Default: ``''``."""
     input: str
     """Recording. The recording: WAV, FLAC, MP3, AAC or ALAC in M4A or MP4, Opus in Ogg, AIFF or CAF, at any rate. Flag: ``--input``. Default: ``''``."""
     language: str | None
@@ -2550,7 +2565,7 @@ class TrainCallOptions(TypedDict, total=False):
     lora_targets: list[str]
     lora_init: Literal['standard', 'pissa', 'olora', 'loftq']
     loraplus_lr_ratio: float | None
-    quantization: Literal['none', 'nf4', 'fp4', 'int8'] | None
+    quantization: Literal['none', 'nf4', 'fp4', 'mxfp4', 'int8'] | None
     quant_block_size: int
     double_quant: bool
     qat: Literal['int4', 'int4-sym', 'int8', 'nf4', 'nf4-dq', 'nvfp4', 'mxfp4'] | None
@@ -2887,6 +2902,10 @@ class ModelArchitecture:
     DiffusionGemma: ClassVar[ModelArchitecture]
     Mllama: ClassVar[ModelArchitecture]
     Qwen4Exp: ClassVar[ModelArchitecture]
+    Inkling2: ClassVar[ModelArchitecture]
+    Nanbeige: ClassVar[ModelArchitecture]
+    Lfm3: ClassVar[ModelArchitecture]
+    MiniCpm5MoE: ClassVar[ModelArchitecture]
 
 @final
 class Tokenizer:
@@ -3176,6 +3195,8 @@ class InferCallOptions(TypedDict, total=False):
     mtp_draft_tokens: int
     fp8: bool
     experts_dir: str | None
+    ple_model: str | None
+    ple_offload: Literal['auto', 'off', 'on']
     kv_quant: int | None
     kv_k_bits: int | None
     kv_v_bits: int | None

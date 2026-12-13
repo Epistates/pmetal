@@ -416,6 +416,10 @@ class ModelArchitecture:
     DiffusionGemma: ClassVar[ModelArchitecture]
     Mllama: ClassVar[ModelArchitecture]
     Qwen4Exp: ClassVar[ModelArchitecture]
+    Inkling2: ClassVar[ModelArchitecture]
+    Nanbeige: ClassVar[ModelArchitecture]
+    Lfm3: ClassVar[ModelArchitecture]
+    MiniCpm5MoE: ClassVar[ModelArchitecture]
 
 @final
 class Tokenizer:

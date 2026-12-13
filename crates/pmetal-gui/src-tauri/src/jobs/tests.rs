@@ -213,14 +213,15 @@ async fn stopping_a_job_ends_it_as_stopped_and_it_is_asked_nicely_first() {
     // Saves its work on SIGTERM, as `pmetal train` does.
     let hub = hub(
         &dir,
-        r#"dir=$(dirname "$0"); trap 'echo saved > "$dir/saved.txt"; exit 130' TERM; while true; do sleep 0.05; done"#,
+        r#"dir=$(dirname "$0"); trap 'echo saved > "$dir/saved.txt"; exit 130' TERM; echo ready > "$dir/ready.txt"; while true; do sleep 0.05; done"#,
     );
     let job = hub.start("train", &train_values(), None).unwrap();
-    until("the script to be running", || {
-        hub.output(&job.id, 10, None).is_ok() && hub.running() == 1
+    until("the script to arm its trap", || {
+        hub.output(&job.id, 10, None).is_ok()
+            && hub.running() == 1
+            && dir.path().join("ready.txt").exists()
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
     hub.stop(&job.id).unwrap();
     let done = ended(&hub, &job.id).await;

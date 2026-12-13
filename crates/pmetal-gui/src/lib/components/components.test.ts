@@ -4,7 +4,7 @@
  * at all (a field read off something that is not there, a missing prop).
  */
 
-import { describe, expect, mock, test } from 'bun:test';
+import { beforeEach, describe, expect, mock, test } from 'bun:test';
 import { render } from 'svelte/server';
 import type { FieldInfo, FormInfo, JobView } from '../api';
 import Field from './Field.svelte';
@@ -20,6 +20,11 @@ mock.module('$app/state', () => ({
 }));
 
 const { default: JobPage } = await import('./JobPage.svelte');
+
+beforeEach(() => {
+  formsStore.forms = [];
+  formsStore.loaded = false;
+});
 
 function field(name: string, over: Partial<FieldInfo> = {}): FieldInfo {
   return {

@@ -274,6 +274,10 @@ pub enum PyModelArchitecture {
     DiffusionGemma,
     Mllama,
     Qwen4Exp,
+    Inkling2,
+    Nanbeige,
+    Lfm3,
+    MiniCpm5MoE,
 }
 
 impl From<pmetal_models::ModelArchitecture> for PyModelArchitecture {
@@ -300,6 +304,10 @@ impl From<pmetal_models::ModelArchitecture> for PyModelArchitecture {
             A::DiffusionGemma => Self::DiffusionGemma,
             A::Mllama => Self::Mllama,
             A::Qwen4Exp => Self::Qwen4Exp,
+            A::Inkling2 => Self::Inkling2,
+            A::Nanbeige => Self::Nanbeige,
+            A::Lfm3 => Self::Lfm3,
+            A::MiniCpm5MoE => Self::MiniCpm5MoE,
             other => unreachable!("unhandled ModelArchitecture variant: {other:?}"),
         }
     }

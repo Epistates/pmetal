@@ -297,9 +297,10 @@ async fn a_hub_model_is_removed_from_the_cache_folder_it_was_found_in() {
 
 #[tokio::test]
 async fn a_model_a_running_job_uses_is_not_deleted_from_under_it() {
+    let script_dir = tempfile::tempdir().unwrap();
     let f = fixture_with(Ok({
         use std::os::unix::fs::PermissionsExt;
-        let script = f_script();
+        let script = f_script(script_dir.path());
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         script
     }));
@@ -318,10 +319,8 @@ async fn a_model_a_running_job_uses_is_not_deleted_from_under_it() {
     f.state.jobs.shutdown().await;
 }
 
-/// A `pmetal` that runs until stopped, in a directory that outlives the test.
-fn f_script() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("pmetal-gui-state-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+/// A `pmetal` that runs until stopped, inside the caller's `TempDir`.
+fn f_script(dir: &std::path::Path) -> PathBuf {
     let path = dir.join("pmetal");
     std::fs::write(&path, "#!/bin/sh\nsleep 300\n").unwrap();
     path

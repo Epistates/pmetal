@@ -301,10 +301,7 @@ impl<S: Spec> Kind for SpecKind<S> {
             {
                 match paths::resolve_output(given, &ctx.output_root) {
                     Ok(path) => {
-                        json.insert(
-                            aux_field.into(),
-                            Value::String(path.display().to_string()),
-                        );
+                        json.insert(aux_field.into(), Value::String(path.display().to_string()));
                     }
                     Err(message) => issues.push(FieldIssue::new(aux_field, message)),
                 }
@@ -858,18 +855,11 @@ mod tests {
         let issues = find("grpo")
             .unwrap()
             .prepare(
-                &values(&[
-                    ("model", "m"),
-                    ("dataset", "d"),
-                    ("reward_cmd", "echo ok"),
-                ]),
+                &values(&[("model", "m"), ("dataset", "d"), ("reward_cmd", "echo ok")]),
                 &ctx(root.path()),
             )
             .unwrap_err();
-        assert!(
-            issues.iter().any(|i| i.field == "reward_cmd"),
-            "{issues:?}"
-        );
+        assert!(issues.iter().any(|i| i.field == "reward_cmd"), "{issues:?}");
 
         let issues = find("grpo")
             .unwrap()

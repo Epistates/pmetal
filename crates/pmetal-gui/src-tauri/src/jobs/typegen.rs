@@ -79,6 +79,14 @@ pub fn render() -> String {
     out.push_str("}\n\n");
     out.push_str("export type JobKey = keyof JobFields;\n\n");
 
+    out.push_str("/** Runtime field-name lists matching `JobFields`. */\n");
+    out.push_str("export const JOB_FIELD_NAMES: Record<JobKey, readonly string[]> = {\n");
+    for kind in kinds::all() {
+        let fields: Vec<String> = kind.form().fields.iter().map(|f| quote(&f.name)).collect();
+        let _ = writeln!(out, "  {}: [{}],", kind.key(), fields.join(", "));
+    }
+    out.push_str("};\n\n");
+
     out.push_str(
         "/** `pmetal infer`'s spec, as the chat sends it. Every field may be left out. */\n",
     );

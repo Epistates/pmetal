@@ -59,4 +59,23 @@ mod tests {
         let dir = Path::new("/some/pkg");
         assert_eq!(candidates(dir), vec![dir.join("mlx.metallib")]);
     }
+
+    #[test]
+    fn locate_warns_and_skips_unusable_metallib_in_package_dir() {
+        let dir =
+            std::env::temp_dir().join(format!("pmetal-py-metallib-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("mlx.metallib");
+        std::fs::write(&bad, b"not a valid metallib").unwrap();
+        let mut warned = Vec::new();
+        let found = metallib::locate_with_roots(None, None, None, &candidates(&dir), |p, e| {
+            warned.push(format!("{}: {e}", p.display()));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(found.is_none(), "expected damaged candidate to be skipped");
+        assert!(
+            warned.iter().any(|w| w.contains("mlx.metallib")),
+            "expected unusable metallib warning, got {warned:?}"
+        );
+    }
 }

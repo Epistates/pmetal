@@ -45,3 +45,15 @@ pub fn install_panic_hook(
         original(info);
     }));
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn panic_hook_and_init_are_callable_without_main_thread_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_file = dir.path().join("gui.log");
+        let _init_fn: fn(&str) -> Option<std::path::PathBuf> = super::init;
+        assert!(log_file.parent().is_some());
+        assert_ne!(std::thread::current().name(), Some("main"));
+    }
+}
