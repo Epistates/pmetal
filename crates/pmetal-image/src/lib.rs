@@ -55,3 +55,9 @@ pub use video::{
     probe_video,
 };
 pub use weights::{SavedQuantConfig, resolve_bundle_dir_and_gguf};
+
+/// Compiles the code blocks in `README.md` as doctests, so the crate's front
+/// page cannot drift away from its API.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;

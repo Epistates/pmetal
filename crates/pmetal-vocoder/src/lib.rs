@@ -20,8 +20,8 @@
 //!
 //! The crate also encodes and decodes neural codec tokens ([`codec`]): the
 //! Qwen3-TTS 12 Hz codec, decoding streamed frame by frame as a text-to-speech
-//! model generates them (`Qwen3TtsCodec`, `Qwen3TtsCodecStream`) and encoding
-//! reference audio for voice cloning (`Qwen3TtsCodecEncoder`).
+//! model generates them ([`codec::Qwen3TtsCodec`], [`codec::Qwen3TtsCodecStream`])
+//! and encoding reference audio for voice cloning ([`codec::Qwen3TtsCodecEncoder`]).
 //!
 //! # Example
 //!

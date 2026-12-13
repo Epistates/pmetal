@@ -23,11 +23,7 @@ fn tiny_discriminator() -> BigVGANDiscriminator {
     .unwrap()
 }
 
-/// Build with the global random seed set: the seed is shared by every test
-/// thread, so seeding and drawing the initial weights happen under one lock.
 fn seeded<T>(seed: u64, build: impl FnOnce() -> T) -> T {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     random::seed(seed);
     build()
 }

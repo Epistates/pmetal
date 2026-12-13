@@ -30,5 +30,9 @@ fn encoder_codes_match_reference() {
     // Fewer codebooks: a prefix of the same codes.
     let two = encoder.encode(fx.values("audio"), 2).expect("encode");
     assert!(two.iter().zip(&expected).all(|(a, b)| a[..] == b[..2]));
+    assert!(
+        encoder.encode(&[], 4).expect("empty audio").is_empty(),
+        "empty audio should produce zero frames"
+    );
     assert_runtime_ok();
 }

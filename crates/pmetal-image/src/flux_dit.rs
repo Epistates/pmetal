@@ -1015,8 +1015,23 @@ pub(crate) mod tests {
         let dim = cfg.inner_dim() as i32;
         let hd = cfg.attention_head_dim as i32;
         let add_lin = |m: &mut HashMap<String, Array>, p: &str, o: i32, i: i32| {
-            m.insert(format!("{p}.weight"), Array::zeros_f32(&[o, i]));
-            m.insert(format!("{p}.bias"), Array::zeros_f32(&[o]));
+            let seed = p
+                .bytes()
+                .fold(13usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize));
+            let w: Vec<f32> = (0..(o * i) as usize)
+                .map(|idx| {
+                    let n = idx.wrapping_mul(11).wrapping_add(seed) % 23;
+                    (n as f32 - 11.0) * 0.015
+                })
+                .collect();
+            let b: Vec<f32> = (0..o as usize)
+                .map(|idx| {
+                    let n = idx.wrapping_mul(7).wrapping_add(seed) % 17;
+                    (n as f32 - 8.0) * 0.01
+                })
+                .collect();
+            m.insert(format!("{p}.weight"), Array::from_f32_slice(&w, &[o, i]));
+            m.insert(format!("{p}.bias"), Array::from_f32_slice(&b, &[o]));
         };
 
         add_lin(&mut map, "x_embedder", dim, cfg.in_channels as i32);
@@ -1115,31 +1130,77 @@ pub(crate) mod tests {
     #[test]
     fn flux_dev_and_schnell_forward_and_quantization_work() {
         for guidance in [false, true] {
-            for quant in [QuantizationMode::None, QuantizationMode::Q8] {
-                let cfg = FluxTransformerConfig {
-                    in_channels: 8,
-                    out_channels: Some(8),
-                    num_layers: 1,
-                    num_single_layers: 1,
-                    attention_head_dim: 16,
-                    num_attention_heads: 4,
-                    joint_attention_dim: 32,
-                    pooled_projection_dim: 16,
-                    guidance_embeds: guidance,
-                    patch_size: 1,
-                    axes_dims_rope: [4, 6, 6],
-                    pmetal_quantization: None,
-                };
-                let weights = synthetic_tiny_flux_weights(&cfg);
-                let flux =
-                    FluxTransformer2D::from_weights(cfg, weights, Dtype::Bfloat16, quant).unwrap();
-                let x = Array::from_f32_slice(&[0.1f32; 4 * 8], &[1, 4, 8]);
-                let txt = Array::from_f32_slice(&[0.2f32; 3 * 32], &[1, 3, 32]);
-                let pool = Array::from_f32_slice(&[0.3f32; 16], &[1, 16]);
-                let out = flux.forward(&x, &txt, &pool, 0.5, 3.5, 2, 2).unwrap();
-                out.eval();
-                assert_eq!(out.shape(), &[1, 4, 8]);
-            }
+            let cfg = FluxTransformerConfig {
+                in_channels: 8,
+                out_channels: Some(8),
+                num_layers: 1,
+                num_single_layers: 1,
+                attention_head_dim: 16,
+                num_attention_heads: 4,
+                joint_attention_dim: 32,
+                pooled_projection_dim: 16,
+                guidance_embeds: guidance,
+                patch_size: 1,
+                axes_dims_rope: [4, 6, 6],
+                pmetal_quantization: None,
+            };
+            let x = Array::from_f32_slice(
+                &(0..32)
+                    .map(|i| (i as f32 - 15.0) * 0.05)
+                    .collect::<Vec<_>>(),
+                &[1, 4, 8],
+            );
+            let txt = Array::from_f32_slice(
+                &(0..96)
+                    .map(|i| ((i % 19) as f32 - 9.0) * 0.04)
+                    .collect::<Vec<_>>(),
+                &[1, 3, 32],
+            );
+            let pool = Array::from_f32_slice(
+                &(0..16).map(|i| (i as f32 - 7.5) * 0.05).collect::<Vec<_>>(),
+                &[1, 16],
+            );
+
+            let base_flux = FluxTransformer2D::from_weights(
+                cfg.clone(),
+                synthetic_tiny_flux_weights(&cfg),
+                Dtype::Bfloat16,
+                QuantizationMode::None,
+            )
+            .unwrap();
+            let base_out = base_flux.forward(&x, &txt, &pool, 0.5, 3.5, 2, 2).unwrap();
+            let base_f32 = base_out.as_dtype(Dtype::Float32.as_i32());
+            base_f32.eval();
+            assert_eq!(base_f32.shape(), &[1, 4, 8]);
+            let base_vals = base_f32.as_slice::<f32>();
+            assert!(base_vals.iter().all(|v| v.is_finite()));
+            assert!(
+                base_vals.iter().any(|v| v.abs() > 1e-4),
+                "flux output should be non-zero"
+            );
+
+            let q8_flux = FluxTransformer2D::from_weights(
+                cfg.clone(),
+                synthetic_tiny_flux_weights(&cfg),
+                Dtype::Bfloat16,
+                QuantizationMode::Q8,
+            )
+            .unwrap();
+            let q8_out = q8_flux.forward(&x, &txt, &pool, 0.5, 3.5, 2, 2).unwrap();
+            let q8_f32 = q8_out.as_dtype(Dtype::Float32.as_i32());
+            q8_f32.eval();
+            let q8_vals = q8_f32.as_slice::<f32>();
+            assert!(q8_vals.iter().all(|v| v.is_finite()));
+            let max_diff = base_vals
+                .iter()
+                .zip(q8_vals)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let max_abs = base_vals.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            assert!(
+                max_diff < 0.1 * max_abs.max(1.0),
+                "Q8 flux output drifted from baseline: {max_diff} (scale {max_abs})"
+            );
         }
     }
 }

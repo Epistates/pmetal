@@ -1,7 +1,8 @@
 //! Speech for PMetal: text to speech and speech to text on Apple Silicon.
 //!
-//! - [`tts`]: Qwen3-TTS, named speakers directed in plain words, streamed as
-//!   it is generated.
+//! - [`tts`]: Qwen3-TTS, named speakers (CustomVoice), voice descriptions
+//!   (VoiceDesign), or voices cloned from a short reference clip (Base),
+//!   streamed as audio is generated.
 //! - [`stt`]: Qwen3-ASR, steered toward the words a clip is likely to hold,
 //!   and its words timed by Qwen3-ForcedAligner.
 //! - [`finetune`]: Qwen3-TTS speaker fine-tuning (`Qwen3Tts::finetune_speaker`)
@@ -18,8 +19,9 @@ pub mod tts;
 pub use error::{Result, SpeechError};
 pub use finetune::{FinetuneOptions, FinetuneReport};
 pub use stt::{
-    Qwen3Asr, Qwen3ForcedAligner, StreamOptions, TranscribeOptions, TranscriptStream,
-    Transcription, WordTiming,
+    AlignmentResult, AsrModelKind, CohereAsr, CohereTranscribeOptions, Qwen3Asr,
+    Qwen3ForcedAligner, SpeechRecognizer, StreamOptions, TranscribeOptions, TranscriptMode,
+    TranscriptStream, Transcription, UnalignedWord, WordTiming, detect_asr_kind,
 };
 pub use tts::{
     AudioChunking, ClonedVoice, Qwen3Tts, SpeechRequest, SpeechSampling, SynthesisOptions,

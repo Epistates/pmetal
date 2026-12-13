@@ -102,17 +102,27 @@ fn rejects_codes_of_the_wrong_shape() {
 }
 
 #[test]
+fn stream_rejects_mismatched_batch_and_accepts_zero_frames() {
+    let (model, fx) = load_synthetic();
+    let codes = fx.array("codes");
+    let mut stream = model.stream(2);
+    assert!(stream.push(&codes).is_err());
+    let empty = ops::slice_axis(&codes, 2, 0, 0);
+    let mut s1 = model.stream(1);
+    let out = s1.push(&empty).expect("empty push");
+    assert_eq!(out.shape(), &[1, 0]);
+    assert_eq!(s1.frames(), 0);
+}
+
+#[test]
 #[ignore = "needs the released decoder and its reference output"]
 fn released_decoder_matches_reference() {
     // QWEN3_TTS_CODEC_DIR: the release's `speech_tokenizer/` directory.
     // QWEN3_TTS_CODEC_REF: `codes` and `audio` from the reference decoder.
-    let (Some(dir), Some(reference)) = (
-        std::env::var_os("QWEN3_TTS_CODEC_DIR"),
-        std::env::var_os("QWEN3_TTS_CODEC_REF"),
-    ) else {
-        eprintln!("QWEN3_TTS_CODEC_DIR / QWEN3_TTS_CODEC_REF not set; skipping");
-        return;
-    };
+    let dir = std::env::var_os("QWEN3_TTS_CODEC_DIR")
+        .expect("set QWEN3_TTS_CODEC_DIR and QWEN3_TTS_CODEC_REF to run this #[ignore] test");
+    let reference = std::env::var_os("QWEN3_TTS_CODEC_REF")
+        .expect("set QWEN3_TTS_CODEC_DIR and QWEN3_TTS_CODEC_REF to run this #[ignore] test");
     let model = Qwen3TtsCodec::from_dir(std::path::Path::new(&dir)).expect("load the release");
     let fx = Fixture::load_path(std::path::Path::new(&reference));
     let codes = fx.array("codes");

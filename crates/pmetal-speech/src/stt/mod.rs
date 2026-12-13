@@ -4,17 +4,144 @@
 //! - [`features`]: the Whisper log-mel front end.
 //! - [`qwen3_asr`]: Qwen3-ASR, which takes a vocabulary hint as its context,
 //!   and Qwen3-ForcedAligner, which times the words of a transcript.
+//! - [`cohere_asr`]: Cohere Transcribe 2.0 (`cohere-transcribe-2.0` and
+//!   `cohere-transcribe-2.0-nano`), with built-in 10 ms word alignment.
 
 pub mod audio;
+pub mod cohere_asr;
 pub mod features;
 pub mod qwen3_asr;
 
 pub use audio::{MAX_LOCAL_CLIP_SECONDS, clip_from_bytes, to_model_rate};
+pub use cohere_asr::{
+    AlignmentResult, CohereAsr, CohereTranscribeOptions, TranscriptMode, UnalignedWord,
+};
 pub use features::LogMel;
 pub use qwen3_asr::{
     Qwen3Asr, Qwen3ForcedAligner, StreamOptions, TranscribeOptions, TranscriptData,
     TranscriptSample, TranscriptSets, TranscriptStream, Transcription, WordTiming,
 };
+
+use crate::error::{Result, SpeechError};
+use pmetal_runtime::compat::Dtype;
+use std::path::Path;
+
+/// Supported speech-to-text model families.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsrModelKind {
+    /// Qwen3-ASR (`model_type: "qwen3_asr"`).
+    Qwen3Asr,
+    /// Cohere Transcribe 2.0 (`model_type: "cohere_asr_v2"`).
+    CohereAsrV2,
+}
+
+/// Detect the ASR architecture from `dir/config.json`.
+pub fn detect_asr_kind(dir: &Path) -> Result<AsrModelKind> {
+    let config_path = dir.join("config.json");
+    let raw = std::fs::read_to_string(&config_path)
+        .map_err(|e| SpeechError::Config(format!("{}: {e}", config_path.display())))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| SpeechError::Config(format!("{}: {e}", config_path.display())))?;
+    let model_type = val
+        .get("model_type")
+        .and_then(|v| v.as_str())
+        .map(str::to_lowercase);
+    if matches!(model_type.as_deref(), Some("cohere_asr_v2" | "cohere_asr")) {
+        return Ok(AsrModelKind::CohereAsrV2);
+    }
+    if let Some(archs) = val.get("architectures").and_then(|v| v.as_array()) {
+        for arch in archs {
+            if let Some(name) = arch.as_str()
+                && name.eq_ignore_ascii_case("CohereAsrV2ForConditionalGeneration")
+            {
+                return Ok(AsrModelKind::CohereAsrV2);
+            }
+        }
+    }
+    Ok(AsrModelKind::Qwen3Asr)
+}
+
+/// Unified speech-to-text recognizer dispatching between Qwen3-ASR and Cohere Transcribe 2.0.
+pub enum SpeechRecognizer {
+    /// Qwen3-ASR recognizer.
+    Qwen3(Box<Qwen3Asr>),
+    /// Cohere Transcribe 2.0 recognizer with built-in alignment heads.
+    Cohere(Box<CohereAsr>),
+}
+
+impl SpeechRecognizer {
+    /// Load either Qwen3-ASR or Cohere Transcribe 2.0 from `dir`.
+    pub fn from_dir(dir: &Path) -> Result<Self> {
+        match detect_asr_kind(dir)? {
+            AsrModelKind::Qwen3Asr => Ok(Self::Qwen3(Box::new(Qwen3Asr::from_dir(dir)?))),
+            AsrModelKind::CohereAsrV2 => Ok(Self::Cohere(Box::new(CohereAsr::from_dir(dir)?))),
+        }
+    }
+
+    /// Load either Qwen3-ASR or Cohere Transcribe 2.0 from `dir`, cast to `dtype`.
+    pub fn from_dir_as(dir: &Path, dtype: Dtype) -> Result<Self> {
+        match detect_asr_kind(dir)? {
+            AsrModelKind::Qwen3Asr => Ok(Self::Qwen3(Box::new(Qwen3Asr::from_dir_as(dir, dtype)?))),
+            AsrModelKind::CohereAsrV2 => {
+                Ok(Self::Cohere(Box::new(CohereAsr::from_dir_as(dir, dtype)?)))
+            }
+        }
+    }
+
+    /// Whether this model provides word-level timestamps without an external aligner.
+    pub fn supports_native_alignment(&self) -> bool {
+        match self {
+            Self::Qwen3(_) => false,
+            Self::Cohere(asr) => asr.supports_alignment(),
+        }
+    }
+
+    /// Transcribe mono 16 kHz `audio`.
+    pub fn transcribe(
+        &mut self,
+        audio: &[f32],
+        options: &TranscribeOptions,
+    ) -> Result<Transcription> {
+        match self {
+            Self::Qwen3(asr) => asr.transcribe(audio, options),
+            Self::Cohere(asr) => {
+                let cohere_opts = CohereTranscribeOptions {
+                    language: options.language.clone(),
+                    ..CohereTranscribeOptions::default()
+                };
+                asr.transcribe(audio, &cohere_opts)
+            }
+        }
+    }
+
+    /// Transcribe mono 16 kHz `audio` with word-level timestamps, using the
+    /// built-in alignment heads for Cohere Transcribe 2.0 or the provided
+    /// `aligner` for Qwen3-ASR.
+    pub fn transcribe_timed(
+        &mut self,
+        aligner: Option<&mut Qwen3ForcedAligner>,
+        audio: &[f32],
+        options: &TranscribeOptions,
+    ) -> Result<(Transcription, Vec<WordTiming>)> {
+        match self {
+            Self::Qwen3(asr) => {
+                let aligner = aligner.ok_or_else(|| {
+                    SpeechError::Request(
+                        "word timestamps for Qwen3-ASR require a Qwen3-ForcedAligner".to_owned(),
+                    )
+                })?;
+                asr.transcribe_timed(aligner, audio, options)
+            }
+            Self::Cohere(asr) => {
+                let cohere_opts = CohereTranscribeOptions {
+                    language: options.language.clone(),
+                    ..CohereTranscribeOptions::default()
+                };
+                asr.transcribe_timed(audio, &cohere_opts)
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

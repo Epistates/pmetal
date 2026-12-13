@@ -1272,36 +1272,50 @@ pub(crate) mod tests {
         let in_dim = patch_prod * cfg.visual_embed_dim() as i32;
         let out_dim = patch_prod * cfg.out_visual_dim as i32;
 
+        let pattern = |key: &str, shape: &[i32], scale: f32| -> Array {
+            let len: usize = shape.iter().map(|&d| d as usize).product();
+            let seed = key
+                .bytes()
+                .fold(19usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize));
+            let data: Vec<f32> = (0..len)
+                .map(|i| {
+                    let n = i.wrapping_mul(11).wrapping_add(seed) % 23;
+                    (n as f32 - 11.0) * scale
+                })
+                .collect();
+            Array::from_f32_slice(&data, shape)
+        };
+
         if num_t > 0 {
             map.insert(
                 "time_embed_table".to_string(),
-                Array::zeros_f32(&[num_t, td]),
+                pattern("time_embed_table", &[num_t, td], 0.01),
             );
         } else {
             map.insert(
                 "time_embeddings.in_layer.weight".to_string(),
-                Array::zeros_f32(&[td, 16]),
+                pattern("time_embeddings.in_layer.weight", &[td, 16], 0.015),
             );
             map.insert(
                 "time_embeddings.in_layer.bias".to_string(),
-                Array::zeros_f32(&[td]),
+                pattern("time_embeddings.in_layer.bias", &[td], 0.01),
             );
             map.insert(
                 "time_embeddings.out_layer.weight".to_string(),
-                Array::zeros_f32(&[td, td]),
+                pattern("time_embeddings.out_layer.weight", &[td, td], 0.015),
             );
             map.insert(
                 "time_embeddings.out_layer.bias".to_string(),
-                Array::zeros_f32(&[td]),
+                pattern("time_embeddings.out_layer.bias", &[td], 0.01),
             );
         }
         map.insert(
             "visual_embeddings.in_layer.weight".to_string(),
-            Array::zeros_f32(&[md, in_dim]),
+            pattern("visual_embeddings.in_layer.weight", &[md, in_dim], 0.02),
         );
         map.insert(
             "visual_embeddings.in_layer.bias".to_string(),
-            Array::zeros_f32(&[md]),
+            pattern("visual_embeddings.in_layer.bias", &[md], 0.01),
         );
 
         for i in 0..cfg.num_visual_blocks {
@@ -1309,27 +1323,35 @@ pub(crate) mod tests {
             if include_baked_table {
                 map.insert(
                     format!("{p}.visual_modulation_table"),
-                    Array::zeros_f32(&[num_t, 6 * md]),
+                    pattern(
+                        &format!("{p}.visual_modulation_table"),
+                        &[num_t, 6 * md],
+                        0.01,
+                    ),
                 );
             } else {
                 map.insert(
                     format!("{p}.visual_modulation.out_layer.weight"),
-                    Array::zeros_f32(&[9 * md, td]),
+                    pattern(
+                        &format!("{p}.visual_modulation.out_layer.weight"),
+                        &[9 * md, td],
+                        0.015,
+                    ),
                 );
                 map.insert(
                     format!("{p}.visual_modulation.out_layer.bias"),
-                    Array::zeros_f32(&[9 * md]),
+                    pattern(
+                        &format!("{p}.visual_modulation.out_layer.bias"),
+                        &[9 * md],
+                        0.01,
+                    ),
                 );
             }
             for proj in ["to_query", "to_key", "to_value", "out_layer"] {
-                map.insert(
-                    format!("{p}.self_attention.{proj}.weight"),
-                    Array::zeros_f32(&[md, md]),
-                );
-                map.insert(
-                    format!("{p}.self_attention.{proj}.bias"),
-                    Array::zeros_f32(&[md]),
-                );
+                let wk = format!("{p}.self_attention.{proj}.weight");
+                let bk = format!("{p}.self_attention.{proj}.bias");
+                map.insert(wk.clone(), pattern(&wk, &[md, md], 0.015));
+                map.insert(bk.clone(), pattern(&bk, &[md], 0.01));
             }
             map.insert(
                 format!("{p}.self_attention.query_norm.weight"),
@@ -1339,44 +1361,47 @@ pub(crate) mod tests {
                 format!("{p}.self_attention.key_norm.weight"),
                 Array::ones_f32(&[hd]),
             );
-            map.insert(
-                format!("{p}.feed_forward.in_layer.weight"),
-                Array::zeros_f32(&[ff, md]),
-            );
-            map.insert(
-                format!("{p}.feed_forward.out_layer.weight"),
-                Array::zeros_f32(&[md, ff]),
-            );
+            let fk_in = format!("{p}.feed_forward.in_layer.weight");
+            let fk_out = format!("{p}.feed_forward.out_layer.weight");
+            map.insert(fk_in.clone(), pattern(&fk_in, &[ff, md], 0.015));
+            map.insert(fk_out.clone(), pattern(&fk_out, &[md, ff], 0.015));
             if num_t > 0 {
-                map.insert(
-                    format!("{p}.xattn_bias_table"),
-                    Array::zeros_f32(&[num_t, md]),
-                );
+                let xk = format!("{p}.xattn_bias_table");
+                map.insert(xk.clone(), pattern(&xk, &[num_t, md], 0.01));
             }
         }
 
         map.insert(
             "out_layer.modulation.out_layer.weight".to_string(),
-            Array::zeros_f32(&[2 * md, td]),
+            pattern(
+                "out_layer.modulation.out_layer.weight",
+                &[2 * md, td],
+                0.015,
+            ),
         );
         map.insert(
             "out_layer.modulation.out_layer.bias".to_string(),
-            Array::zeros_f32(&[2 * md]),
+            pattern("out_layer.modulation.out_layer.bias", &[2 * md], 0.01),
         );
         map.insert(
             "out_layer.out_layer.weight".to_string(),
-            Array::zeros_f32(&[out_dim, md]),
+            pattern("out_layer.out_layer.weight", &[out_dim, md], 0.02),
         );
         map.insert(
             "out_layer.out_layer.bias".to_string(),
-            Array::zeros_f32(&[out_dim]),
+            pattern("out_layer.out_layer.bias", &[out_dim], 0.01),
         );
         map
     }
 
     #[test]
     fn forward_baked_and_unbaked_and_all_quant_modes() {
+        let x_data: Vec<f32> = (0..(4 * 4 * 2))
+            .map(|i| (((i % 11) as f32) - 5.0) * 0.05)
+            .collect();
+        let x = Array::from_f32_slice(&x_data, &[1, 1, 4, 4, 2]);
         for (baked_cfg, has_table) in [(Some(true), true), (None, true), (Some(false), false)] {
+            let mut baseline: Option<Vec<f32>> = None;
             for quant in [
                 QuantizationMode::None,
                 QuantizationMode::Q8,
@@ -1390,16 +1415,35 @@ pub(crate) mod tests {
                     KandinskyImageSrTransformer::from_weights(cfg, weights, Dtype::Bfloat16, quant)
                         .unwrap();
 
-                let x = Array::from_f32_slice(&[0.1f32; 4 * 4 * 2], &[1, 1, 4, 4, 2]);
                 let out = dit.forward(&x, 0.2, [1.0, 1.0, 1.0]).unwrap();
-                out.eval();
-                assert_eq!(out.shape(), &[1, 1, 4, 4, 2]);
+                let f32_out = out.as_dtype(Dtype::Float32.as_i32());
+                f32_out.eval();
+                assert_eq!(f32_out.shape(), &[1, 1, 4, 4, 2]);
+                let vals = f32_out.as_slice::<f32>().to_vec();
+                assert!(vals.iter().all(|v| v.is_finite()));
                 assert!(
-                    out.as_dtype(Dtype::Float32.as_i32())
-                        .as_slice::<f32>()
-                        .iter()
-                        .all(|v| v.is_finite())
+                    vals.iter().any(|v| v.abs() > 1e-4),
+                    "expected non-zero Kandinsky output for {quant:?}"
                 );
+                if let Some(ref base) = baseline {
+                    let max_err = base
+                        .iter()
+                        .zip(&vals)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    let tol = match quant {
+                        QuantizationMode::Q8 => 0.15,
+                        QuantizationMode::Q4 | QuantizationMode::Nvfp4 => 0.9,
+                        QuantizationMode::Mxfp4 => 1.5,
+                        QuantizationMode::None => 1e-5,
+                    };
+                    assert!(
+                        max_err < tol,
+                        "quantized {quant:?} diverged from unquantized baseline: {max_err} (limit {tol})"
+                    );
+                } else {
+                    baseline = Some(vals);
+                }
             }
         }
     }
@@ -1502,6 +1546,10 @@ pub(crate) mod tests {
             pmetal_quantization: None,
         };
         let mut weights = synthetic_tiny_transformer_weights(&cfg, true);
+        weights.insert(
+            "out_layer.out_layer.weight".to_string(),
+            Array::zeros_f32(&[8, 8]),
+        );
         weights.insert(
             "out_layer.out_layer.bias".to_string(),
             Array::from_f32_slice(&[0.0, 1.0, 2.0, 3.0, 10.0, 11.0, 12.0, 13.0], &[8]),

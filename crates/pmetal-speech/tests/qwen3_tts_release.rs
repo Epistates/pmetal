@@ -31,13 +31,10 @@ fn reference_codes(path: &Path, case: usize) -> (Vec<u32>, usize) {
 #[test]
 #[ignore = "needs a released model and the reference's codes"]
 fn release_generates_the_reference_codes() {
-    let (Some(dir), Some(reference)) = (
-        std::env::var_os("QWEN3_TTS_DIR"),
-        std::env::var_os("QWEN3_TTS_TALKER_REF"),
-    ) else {
-        eprintln!("QWEN3_TTS_DIR / QWEN3_TTS_TALKER_REF not set; skipping");
-        return;
-    };
+    let dir = std::env::var_os("QWEN3_TTS_DIR")
+        .expect("set QWEN3_TTS_DIR and QWEN3_TTS_TALKER_REF to run this #[ignore] test");
+    let reference = std::env::var_os("QWEN3_TTS_TALKER_REF")
+        .expect("set QWEN3_TTS_DIR and QWEN3_TTS_TALKER_REF to run this #[ignore] test");
     let mut tts = Qwen3Tts::from_dir_as(Path::new(&dir), Dtype::Float32).expect("load");
     let requests = [
         SpeechRequest {
@@ -89,10 +86,8 @@ fn release_generates_the_reference_codes() {
 #[test]
 #[ignore = "needs a released model"]
 fn a_batch_in_float32_gives_each_line_its_codes_alone() {
-    let Some(dir) = std::env::var_os("QWEN3_TTS_DIR") else {
-        eprintln!("QWEN3_TTS_DIR not set; skipping");
-        return;
-    };
+    let dir =
+        std::env::var_os("QWEN3_TTS_DIR").expect("set QWEN3_TTS_DIR to run this #[ignore] test");
     let mut tts = Qwen3Tts::from_dir_as(Path::new(&dir), Dtype::Float32).expect("load");
     let options = SynthesisOptions {
         sampling: SpeechSampling {
@@ -131,10 +126,8 @@ fn a_batch_in_float32_gives_each_line_its_codes_alone() {
 #[test]
 #[ignore = "needs a released model"]
 fn streamed_audio_is_the_clip_decoded_whole_and_a_seed_repeats_it() {
-    let Some(dir) = std::env::var_os("QWEN3_TTS_DIR") else {
-        eprintln!("QWEN3_TTS_DIR not set; skipping");
-        return;
-    };
+    let dir =
+        std::env::var_os("QWEN3_TTS_DIR").expect("set QWEN3_TTS_DIR to run this #[ignore] test");
     let mut tts = Qwen3Tts::from_dir(Path::new(&dir)).expect("load");
     let request = SpeechRequest {
         text: "Streaming should not change a single sample.",
@@ -204,13 +197,10 @@ fn streamed_audio_is_the_clip_decoded_whole_and_a_seed_repeats_it() {
 #[test]
 #[ignore = "needs a released Base model and the reference's speaker vector"]
 fn release_clones_the_reference_speaker_vector() {
-    let (Some(dir), Some(reference)) = (
-        std::env::var_os("QWEN3_TTS_BASE_DIR"),
-        std::env::var_os("QWEN3_TTS_SPEAKER_REF"),
-    ) else {
-        eprintln!("QWEN3_TTS_BASE_DIR / QWEN3_TTS_SPEAKER_REF not set; skipping");
-        return;
-    };
+    let dir = std::env::var_os("QWEN3_TTS_BASE_DIR")
+        .expect("set QWEN3_TTS_BASE_DIR and QWEN3_TTS_SPEAKER_REF to run this #[ignore] test");
+    let reference = std::env::var_os("QWEN3_TTS_SPEAKER_REF")
+        .expect("set QWEN3_TTS_BASE_DIR and QWEN3_TTS_SPEAKER_REF to run this #[ignore] test");
     let bytes = std::fs::read(&reference).expect("reference");
     let st = safetensors::SafeTensors::deserialize(&bytes).expect("safetensors");
     let read = |key: &str| -> Vec<f32> {
@@ -258,14 +248,16 @@ fn release_variants_generate_the_reference_codes() {
         "QWEN3_TTS_SPEAKER_REF",
         "QWEN3_TTS_VARIANTS_REF",
     ];
-    let Ok(values) = vars
+    let values = vars
         .iter()
         .map(std::env::var)
         .collect::<Result<Vec<_>, _>>()
-    else {
-        eprintln!("{} not all set; skipping", vars.join(" / "));
-        return;
-    };
+        .unwrap_or_else(|e| {
+            panic!(
+                "set all of {} to run this #[ignore] test: {e}",
+                vars.join(", ")
+            )
+        });
     let [custom, design, base, speaker_ref, variants_ref] = &values[..] else {
         unreachable!()
     };
@@ -392,13 +384,10 @@ fn release_variants_generate_the_reference_codes() {
 #[ignore = "needs a released CustomVoice model and a Base model"]
 fn a_base_model_fine_tuned_on_a_speaker_speaks_as_them_by_name() {
     use pmetal_speech::tts::{FinetuneOptions, SpeakerSample};
-    let (Some(voice_dir), Some(base_dir)) = (
-        std::env::var_os("QWEN3_TTS_DIR"),
-        std::env::var_os("QWEN3_TTS_BASE_DIR"),
-    ) else {
-        eprintln!("QWEN3_TTS_DIR / QWEN3_TTS_BASE_DIR not set; skipping");
-        return;
-    };
+    let voice_dir = std::env::var_os("QWEN3_TTS_DIR")
+        .expect("set QWEN3_TTS_DIR and QWEN3_TTS_BASE_DIR to run this #[ignore] test");
+    let base_dir = std::env::var_os("QWEN3_TTS_BASE_DIR")
+        .expect("set QWEN3_TTS_DIR and QWEN3_TTS_BASE_DIR to run this #[ignore] test");
     let lines = [
         "The library opens at nine on weekdays.",
         "Please leave your umbrella by the door.",
@@ -488,12 +477,16 @@ fn a_base_model_fine_tuned_on_a_speaker_speaks_as_them_by_name() {
 #[test]
 #[ignore = "needs a released model"]
 fn lines_of_every_length_leave_the_buffer_cache_bounded() {
-    let Some(dir) = std::env::var_os("QWEN3_TTS_DIR") else {
-        eprintln!("QWEN3_TTS_DIR not set; skipping");
-        return;
-    };
+    struct RestoreLimit(usize);
+    impl Drop for RestoreLimit {
+        fn drop(&mut self) {
+            pmetal_runtime::memory::set_buffer_cache_limit(self.0);
+        }
+    }
+    let dir =
+        std::env::var_os("QWEN3_TTS_DIR").expect("set QWEN3_TTS_DIR to run this #[ignore] test");
     let limit = 256 << 20;
-    pmetal_runtime::memory::set_buffer_cache_limit(limit);
+    let _restore = RestoreLimit(pmetal_runtime::memory::set_buffer_cache_limit(limit));
     let mut tts = Qwen3Tts::from_dir(Path::new(&dir)).expect("load");
     let words = "Every line here runs a little longer than the one before it, so the buffers each frees fit nothing that follows";
     let words: Vec<&str> = words.split(' ').collect();

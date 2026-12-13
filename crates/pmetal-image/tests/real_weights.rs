@@ -4,7 +4,7 @@
 //! ```text
 //! PMETAL_KANDINSKY_BAKED_DIR=<baked-snapshot> \
 //! PMETAL_KANDINSKY_DIFFUSERS_DIR=<diffusers-snapshot> \
-//!     cargo test --release -p pmetal-image --test integration -- real_weights --ignored --nocapture
+//!     cargo test --release -p pmetal-image --test real_weights -- --ignored --nocapture
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -57,7 +57,12 @@ fn load_test_crop(baked_snapshot: &Path, snapshot: &Path) -> image::DynamicImage
     img.crop_imm((w - cw) / 2, (h - ch) / 2, cw, ch)
 }
 
-fn verify_snapshot(baked_snapshot: &Path, snapshot: &Path, quant: QuantizationMode, label: &str) {
+fn verify_snapshot(
+    baked_snapshot: &Path,
+    snapshot: &Path,
+    quant: QuantizationMode,
+    label: &str,
+) -> RgbImage {
     assert!(
         snapshot.is_dir(),
         "snapshot not present at {}",
@@ -97,6 +102,7 @@ fn verify_snapshot(baked_snapshot: &Path, snapshot: &Path, quant: QuantizationMo
         psnr > 20.0,
         "[{label}] unexpectedly low PSNR ({psnr:.2} dB) — check VAE/DiT alignment"
     );
+    out_rgb
 }
 
 #[test]
@@ -104,7 +110,18 @@ fn verify_snapshot(baked_snapshot: &Path, snapshot: &Path, quant: QuantizationMo
 fn real_weights_baked_and_diffusers_x1_parity() {
     let baked = snapshot_dir("PMETAL_KANDINSKY_BAKED_DIR");
     let diffusers = snapshot_dir("PMETAL_KANDINSKY_DIFFUSERS_DIR");
-    verify_snapshot(&baked, &baked, QuantizationMode::None, "baked-bf16");
-    verify_snapshot(&baked, &baked, QuantizationMode::Q8, "baked-q8");
-    verify_snapshot(&baked, &diffusers, QuantizationMode::None, "diffusers-bf16");
+    let baked_out = verify_snapshot(&baked, &baked, QuantizationMode::None, "baked-bf16");
+    let q8_out = verify_snapshot(&baked, &baked, QuantizationMode::Q8, "baked-q8");
+    let diffusers_out =
+        verify_snapshot(&baked, &diffusers, QuantizationMode::None, "diffusers-bf16");
+    let baked_vs_diffusers = psnr_db(&baked_out, &diffusers_out);
+    assert!(
+        baked_vs_diffusers > 30.0,
+        "baked vs diffusers parity too low: {baked_vs_diffusers:.2} dB"
+    );
+    let baked_vs_q8 = psnr_db(&baked_out, &q8_out);
+    assert!(
+        baked_vs_q8 > 25.0,
+        "baked vs q8 parity too low: {baked_vs_q8:.2} dB"
+    );
 }

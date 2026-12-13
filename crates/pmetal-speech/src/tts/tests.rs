@@ -497,3 +497,51 @@ fn a_callback_stops_a_fine_tune_after_its_step() {
     assert_eq!(report.losses.len(), 3);
     assert!(report.stopped);
 }
+
+#[test]
+fn interleaved_and_speaker_slot_variants_build_expected_prompts() {
+    let (model, _, cases) = load();
+    let case = &cases[0];
+    let hidden = model.config.talker_config.hidden_size as usize;
+
+    // Empty speaker slot (VoiceDesign style).
+    let mut empty_parts = parts(case);
+    empty_parts.speaker = SpeakerSlot::Empty;
+    let empty_prompt =
+        prompt::build(&model.weights.talker, &model.config, &empty_parts).expect("empty");
+    assert!(empty_prompt.trailing.is_none());
+
+    // Cloned vector speaker slot.
+    let speaker_vec = Array::from_f32_slice(&vec![0.1f32; hidden], &[hidden as i32]);
+    let mut vec_parts = parts(case);
+    vec_parts.speaker = SpeakerSlot::Vector(&speaker_vec);
+    let vec_prompt =
+        prompt::build(&model.weights.talker, &model.config, &vec_parts).expect("vector");
+    assert_eq!(vec_prompt.embeds.dim(2) as usize, hidden);
+
+    // TextInput::Interleaved without reference moves remaining text tokens to trailing.
+    let mut interleaved = parts(case);
+    interleaved.text_input = TextInput::Interleaved;
+    let prompt_mode =
+        prompt::build(&model.weights.talker, &model.config, &parts(case)).expect("prompt mode");
+    let inter_prompt =
+        prompt::build(&model.weights.talker, &model.config, &interleaved).expect("interleaved");
+    let trailing = inter_prompt
+        .trailing
+        .as_ref()
+        .expect("interleaved leaves trailing text track");
+    assert!(inter_prompt.embeds.dim(1) < prompt_mode.embeds.dim(1));
+    assert!(trailing.dim(1) >= 1);
+
+    // TextInput::Interleaved with a longer reference pads the shorter text track to codec length.
+    let groups = model.config.talker_config.num_code_groups as usize;
+    let ref_codes = vec![vec![1u32; groups]; 12];
+    let mut inter_ref = interleaved;
+    inter_ref.reference = Some(super::prompt::Reference {
+        text_ids: &[1, 2],
+        codes: &ref_codes,
+    });
+    let padded_ref = prompt::build(&model.weights.talker, &model.config, &inter_ref)
+        .expect("interleaved with reference");
+    assert!(padded_ref.trailing.is_none());
+}

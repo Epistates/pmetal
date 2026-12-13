@@ -403,3 +403,85 @@ impl TranscriptStream {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_stream(chunk_seconds: f64, segment_seconds: Option<f64>) -> TranscriptStream {
+        let empty = Transcription {
+            text: String::new(),
+            language: Some("English".into()),
+        };
+        TranscriptStream {
+            options: StreamOptions {
+                chunk_seconds,
+                segment_seconds,
+                ..StreamOptions::default()
+            },
+            language: Some("English".into()),
+            chunk_samples: (chunk_seconds * f64::from(SAMPLE_RATE)).round() as usize,
+            pending: Vec::new(),
+            heard: Vec::new(),
+            updates: 0,
+            tokens: Vec::new(),
+            transcript: empty.clone(),
+            settled: Settled::default(),
+            segments: Vec::new(),
+            cut_samples: 0,
+            current: empty,
+            last_level: 0.0,
+        }
+    }
+
+    #[test]
+    fn stream_options_defaults_and_seconds_tracking() {
+        let opts = StreamOptions::default();
+        assert_eq!(opts.chunk_seconds, 2.0);
+        assert_eq!(opts.unfixed_chunks, 2);
+        assert_eq!(opts.unfixed_tokens, 5);
+        assert_eq!(opts.segment_seconds, Some(60.0));
+
+        let mut stream = empty_stream(2.0, Some(60.0));
+        assert_eq!(stream.seconds(), 0.0);
+        stream.cut_samples = SAMPLE_RATE as usize * 3;
+        stream.heard = vec![0.1; SAMPLE_RATE as usize / 2];
+        assert!((stream.seconds() - 3.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ends_quietly_distinguishes_trailing_pause_from_speech() {
+        let rate = SAMPLE_RATE as usize;
+        let mut quiet_tail = empty_stream(2.0, Some(60.0));
+        quiet_tail.heard = vec![0.5; 5 * rate];
+        quiet_tail.heard[5 * rate - 3 * rate / 10..].fill(0.0);
+        assert!(quiet_tail.ends_quietly());
+
+        let mut loud_tail = empty_stream(2.0, Some(60.0));
+        loud_tail.heard = vec![0.05; 5 * rate];
+        loud_tail.heard[4 * rate..].fill(0.8);
+        assert!(!loud_tail.ends_quietly());
+    }
+
+    #[test]
+    fn close_segment_archives_transcript_and_resets_cursor() {
+        let mut stream = empty_stream(2.0, Some(60.0));
+        stream.heard = vec![0.25; SAMPLE_RATE as usize * 2];
+        stream.current = Transcription {
+            text: "First sentence.".into(),
+            language: Some("English".into()),
+        };
+        stream.tokens = vec![1, 2, 3];
+        stream.updates = 2;
+
+        stream.close_segment();
+
+        assert_eq!(stream.segments.len(), 1);
+        assert_eq!(stream.segments[0].text, "First sentence.");
+        assert_eq!(stream.cut_samples, SAMPLE_RATE as usize * 2);
+        assert!(stream.heard.is_empty());
+        assert!(stream.tokens.is_empty());
+        assert_eq!(stream.updates, 0);
+        assert_eq!(stream.transcript().text, "First sentence.");
+    }
+}

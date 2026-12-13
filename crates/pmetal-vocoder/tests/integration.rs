@@ -19,8 +19,6 @@ mod generator;
 mod layers;
 #[cfg(feature = "train")]
 mod loss;
-#[cfg(feature = "train")]
-mod memory;
 mod qwen3_tts_codec;
 mod qwen3_tts_codec_encoder;
 #[cfg(feature = "train")]

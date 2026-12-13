@@ -409,8 +409,16 @@ mod tests {
     #[test]
     fn flux_t2i_and_img2img_roundtrip_shapes() {
         let pipe = tiny_flux_pipeline();
-        let prompt = Array::zeros_f32(&[1, 3, 16]);
-        let pooled = Array::zeros_f32(&[1, 8]);
+        let prompt = Array::from_f32_slice(
+            &(0..48)
+                .map(|i| ((i % 13) as f32 - 6.0) * 0.05)
+                .collect::<Vec<_>>(),
+            &[1, 3, 16],
+        );
+        let pooled = Array::from_f32_slice(
+            &(0..8).map(|i| (i as f32 - 3.5) * 0.06).collect::<Vec<_>>(),
+            &[1, 8],
+        );
         let opts = FluxGenerationOptions {
             width: 8,
             height: 8,
@@ -422,11 +430,22 @@ mod tests {
             .generate_from_embeddings(&prompt, &pooled, &opts)
             .unwrap();
         assert_eq!(out.dimensions(), (8, 8));
+        let min_px = *out.as_raw().iter().min().unwrap();
+        let max_px = *out.as_raw().iter().max().unwrap();
+        assert!(
+            max_px > min_px,
+            "flux t2i generated a flat constant image ({min_px}..={max_px})"
+        );
 
-        let init = DynamicImage::ImageRgb8(out);
+        let init = DynamicImage::ImageRgb8(out.clone());
         let edited = pipe
             .img2img_from_embeddings(&init, &prompt, &pooled, 0.5, &opts)
             .unwrap();
         assert_eq!(edited.dimensions(), (8, 8));
+        assert_ne!(
+            edited.as_raw(),
+            out.as_raw(),
+            "img2img should produce a distinct output from t2i"
+        );
     }
 }

@@ -1281,6 +1281,19 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!(out_sync.dimensions(), (12, 10));
+        let dyn_rgba = out_dyn.as_rgba16().expect("16-bit RGBA dynamic output");
+        let sync_rgba = out_sync.as_rgba16().expect("16-bit RGBA sync output");
+        assert_eq!(
+            dyn_rgba.as_raw(),
+            sync_rgba.as_raw(),
+            "staged and synchronous paths must produce identical pixels and alpha"
+        );
+        assert!(
+            dyn_rgba
+                .pixels()
+                .all(|p| ((p[3] as f32 / 65535.0) - (128.0 / 255.0)).abs() < 1e-2),
+            "upscaled alpha channel must preserve input alpha"
+        );
 
         let tmp = tempfile::tempdir().unwrap();
         pipe.save_quantized(tmp.path()).unwrap();

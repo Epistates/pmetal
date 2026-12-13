@@ -26,10 +26,9 @@ fn check(name: &str, max_diff: f32, min_snr_db: f32) {
 /// Synthesise with the model cast to `dtype` (float32 when `None`) and compare
 /// with the reference's float32 waveform.
 fn check_dtype(name: &str, dtype: Option<Dtype>, max_diff: f32, min_snr_db: f32) {
-    let Some(dir) = model_dir(name) else {
-        eprintln!("BIGVGAN_CHECKPOINT_DIR/{name} not found; skipping");
-        return;
-    };
+    let dir = model_dir(name).unwrap_or_else(|| {
+        panic!("set BIGVGAN_CHECKPOINT_DIR with {name}/ subdirectory to run this #[ignore] test")
+    });
     // `from_dir` loads weights and prepares the fused inference path.
     let mut model = BigVGAN::from_dir(&dir).expect("load the released checkpoint");
     let fx = Fixture::load_path(&dir.join("ref.safetensors"));
@@ -78,15 +77,15 @@ fn check_discriminators(name: &str) {
     use pmetal_runtime::compat::Array;
     use pmetal_vocoder::discriminator::{BigVGANDiscriminator, DiscriminatorConfig};
 
-    let Some(dir) = model_dir(name) else {
-        eprintln!("BIGVGAN_CHECKPOINT_DIR/{name} not found; skipping");
-        return;
-    };
+    let dir = model_dir(name).unwrap_or_else(|| {
+        panic!("set BIGVGAN_CHECKPOINT_DIR with {name}/ subdirectory to run this #[ignore] test")
+    });
     let checkpoint = dir.join("bigvgan_discriminator_optimizer.pt");
-    if !checkpoint.is_file() {
-        eprintln!("{} not found; skipping", checkpoint.display());
-        return;
-    }
+    assert!(
+        checkpoint.is_file(),
+        "missing discriminator checkpoint {}",
+        checkpoint.display()
+    );
     let config = DiscriminatorConfig::from_json(
         &std::fs::read_to_string(dir.join("config.json")).expect("config.json"),
     )
@@ -131,15 +130,15 @@ fn fine_tune_smoke(name: &str) {
     use pmetal_vocoder::discriminator::{BigVGANDiscriminator, DiscriminatorConfig};
     use pmetal_vocoder::train::{GanTrainer, TrainingConfig};
 
-    let Some(dir) = model_dir(name) else {
-        eprintln!("BIGVGAN_CHECKPOINT_DIR/{name} not found; skipping");
-        return;
-    };
+    let dir = model_dir(name).unwrap_or_else(|| {
+        panic!("set BIGVGAN_CHECKPOINT_DIR with {name}/ subdirectory to run this #[ignore] test")
+    });
     let discriminator_checkpoint = dir.join("bigvgan_discriminator_optimizer.pt");
-    if !discriminator_checkpoint.is_file() {
-        eprintln!("{} not found; skipping", discriminator_checkpoint.display());
-        return;
-    }
+    assert!(
+        discriminator_checkpoint.is_file(),
+        "missing discriminator checkpoint {}",
+        discriminator_checkpoint.display()
+    );
     let json = std::fs::read_to_string(dir.join("config.json")).expect("config.json");
     let model_config = BigVGANConfig::from_json(&json).unwrap();
     let mut training = TrainingConfig::from_json(&json).unwrap();
@@ -216,10 +215,9 @@ fn bigvgan_v2_fine_tunes_with_its_released_discriminators() {
 #[ignore = "downloads a 56 MB model from the Hugging Face Hub"]
 fn from_pretrained_downloads_and_loads_a_release() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let Some(dir) = model_dir("base24") else {
-        eprintln!("BIGVGAN_CHECKPOINT_DIR/base24 not found; skipping");
-        return;
-    };
+    let dir = model_dir("base24").expect(
+        "set BIGVGAN_CHECKPOINT_DIR with base24/ref.safetensors to run this #[ignore] test",
+    );
     let model = runtime
         .block_on(BigVGAN::from_pretrained(
             "nvidia/bigvgan_base_24khz_100band",
@@ -238,10 +236,11 @@ fn from_pretrained_downloads_and_loads_a_release() {
 #[ignore = "needs a downloaded checkpoint (see the module docs)"]
 fn released_models_stream_exactly() {
     for name in ["base24", "v2_24"] {
-        let Some(dir) = model_dir(name) else {
-            eprintln!("BIGVGAN_CHECKPOINT_DIR/{name} not found; skipping");
-            continue;
-        };
+        let dir = model_dir(name).unwrap_or_else(|| {
+            panic!(
+                "set BIGVGAN_CHECKPOINT_DIR with {name}/ subdirectory to run this #[ignore] test"
+            )
+        });
         let model = BigVGAN::from_dir(&dir).unwrap();
         let fx = Fixture::load_path(&dir.join("ref.safetensors"));
         let mel = fx.array("mel");

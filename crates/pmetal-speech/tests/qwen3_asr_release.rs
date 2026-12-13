@@ -43,22 +43,18 @@ impl Reference {
     }
 }
 
-fn paths(dir: &str, reference: &str) -> Option<(String, String)> {
-    match (std::env::var(dir), std::env::var(reference)) {
-        (Ok(dir), Ok(reference)) => Some((dir, reference)),
-        _ => {
-            eprintln!("{dir} / {reference} not set; skipping");
-            None
-        }
-    }
+fn paths(dir: &str, reference: &str) -> (String, String) {
+    let dir_val = std::env::var(dir)
+        .unwrap_or_else(|e| panic!("set {dir} and {reference} to run this #[ignore] test: {e}"));
+    let ref_val = std::env::var(reference)
+        .unwrap_or_else(|e| panic!("set {dir} and {reference} to run this #[ignore] test: {e}"));
+    (dir_val, ref_val)
 }
 
 #[test]
 #[ignore = "needs a released recognizer and the reference's transcript"]
 fn release_writes_the_reference_transcript() {
-    let Some((dir, reference)) = paths("QWEN3_ASR_DIR", "QWEN3_ASR_REF") else {
-        return;
-    };
+    let (dir, reference) = paths("QWEN3_ASR_DIR", "QWEN3_ASR_REF");
     let reference = Reference::load(Path::new(&reference));
     let mut asr = Qwen3Asr::from_dir_as(Path::new(&dir), Dtype::Float32).expect("load");
     let options = TranscribeOptions {
@@ -78,9 +74,7 @@ fn release_writes_the_reference_transcript() {
 #[test]
 #[ignore = "needs a released recognizer and the reference's transcript"]
 fn a_stream_ends_on_the_recording_s_transcript() {
-    let Some((dir, reference)) = paths("QWEN3_ASR_DIR", "QWEN3_ASR_REF") else {
-        return;
-    };
+    let (dir, reference) = paths("QWEN3_ASR_DIR", "QWEN3_ASR_REF");
     let reference = Reference::load(Path::new(&reference));
     let audio = &reference.tensors["audio"];
     let mut asr = Qwen3Asr::from_dir(Path::new(&dir)).expect("load");
@@ -155,9 +149,7 @@ fn a_stream_ends_on_the_recording_s_transcript() {
 #[test]
 #[ignore = "needs a released aligner and the reference's word timings"]
 fn release_times_words_as_the_reference_does() {
-    let Some((dir, reference)) = paths("QWEN3_ALIGNER_DIR", "QWEN3_ALIGNER_REF") else {
-        return;
-    };
+    let (dir, reference) = paths("QWEN3_ALIGNER_DIR", "QWEN3_ALIGNER_REF");
     let reference = Reference::load(Path::new(&reference));
     let mut aligner =
         Qwen3ForcedAligner::from_dir_as(Path::new(&dir), Dtype::Float32).expect("load");
@@ -186,12 +178,16 @@ fn release_times_words_as_the_reference_does() {
 #[test]
 #[ignore = "needs a released recognizer and the reference's transcript"]
 fn recordings_of_every_length_leave_the_buffer_cache_bounded() {
-    let Some((dir, reference)) = paths("QWEN3_ASR_DIR", "QWEN3_ASR_REF") else {
-        return;
-    };
+    struct RestoreLimit(usize);
+    impl Drop for RestoreLimit {
+        fn drop(&mut self) {
+            pmetal_runtime::memory::set_buffer_cache_limit(self.0);
+        }
+    }
+    let (dir, reference) = paths("QWEN3_ASR_DIR", "QWEN3_ASR_REF");
     let audio = &Reference::load(Path::new(&reference)).tensors["audio"];
     let limit = 256 << 20;
-    pmetal_runtime::memory::set_buffer_cache_limit(limit);
+    let _restore = RestoreLimit(pmetal_runtime::memory::set_buffer_cache_limit(limit));
     let mut asr = Qwen3Asr::from_dir(Path::new(&dir)).expect("load");
     let options = TranscribeOptions {
         language: Some("en".into()),

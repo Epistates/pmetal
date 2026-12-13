@@ -43,6 +43,11 @@ workspace = true
 name = "integration"
 path = "tests/integration.rs"
 
+[[test]]
+name = "memory"
+path = "tests/memory.rs"
+required-features = ["train"]
+
 [package.metadata.docs.rs]
 # Apple Silicon only: document the platform the crate runs on.
 targets = ["aarch64-apple-darwin"]

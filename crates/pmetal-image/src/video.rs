@@ -786,16 +786,35 @@ mod tests {
         assert_eq!(out_frames[0].buffer().dimensions(), (24, 20));
         assert_eq!(out_frames[0].delay().numer_denom_ms(), (80, 1));
         assert_eq!(out_frames[1].delay().numer_denom_ms(), (120, 1));
+        let f0 = out_frames[0].buffer();
+        let f1 = out_frames[1].buffer();
+        assert!(f0.pixels().all(|p| p[3] == 255));
+        assert!(f1.pixels().all(|p| p[3] == 255));
+        let f0_energy: u64 = f0
+            .pixels()
+            .map(|p| u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2]))
+            .sum();
+        let f1_energy: u64 = f1
+            .pixels()
+            .map(|p| u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2]))
+            .sum();
+        assert!(
+            f0_energy > 0 && f1_energy > 0,
+            "GIF frames should have non-zero pixel energy"
+        );
+        assert_ne!(
+            out_frames[0].buffer().as_raw(),
+            out_frames[1].buffer().as_raw()
+        );
     }
 
     #[test]
     fn ffmpeg_video_streaming_round_trip_with_audio() {
-        let Ok(ver) = Command::new("ffmpeg").arg("-version").output() else {
-            return;
-        };
-        if !ver.status.success() {
-            return;
-        }
+        let ver = Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .expect("ffmpeg must be installed to run video streaming test");
+        assert!(ver.status.success(), "ffmpeg -version failed");
 
         let pipe = tiny_pipeline();
         let tmp = tempfile::tempdir().unwrap();

@@ -426,4 +426,23 @@ mod tests {
         let png = encode_image_bytes(&img, ImageFormat::Png, 92, None).unwrap();
         assert!(png.starts_with(b"\x89PNG"));
     }
+
+    #[test]
+    fn color_fix_none_preserves_pixels_and_jpeg_tiff_webp_encode() {
+        let orig = vec![
+            0.1, 0.4, 0.7, 0.2, 0.5, 0.8, 0.3, 0.6, 0.9, 0.15, 0.25, 0.35,
+        ];
+        let mut target = orig.clone();
+        let reference = vec![0.9; orig.len()];
+        apply_color_fix(&mut target, &reference, 2, 2, ColorFix::None);
+        assert_eq!(target, orig);
+
+        let rgb = assemble_dynamic_image(&orig, None, 2, 2, BitDepth::Bits8).unwrap();
+        let jpg = encode_image_bytes(&rgb, ImageFormat::Jpeg, 85, None).unwrap();
+        assert!(jpg.starts_with(&[0xFF, 0xD8, 0xFF]));
+        let tiff = encode_image_bytes(&rgb, ImageFormat::Tiff, 90, None).unwrap();
+        assert!(!tiff.is_empty());
+        let webp = encode_image_bytes(&rgb, ImageFormat::WebP, 90, None).unwrap();
+        assert!(webp.starts_with(b"RIFF"));
+    }
 }

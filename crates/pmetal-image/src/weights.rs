@@ -468,3 +468,96 @@ pub(crate) fn ensure_all_consumed(tensors: &HashMap<String, Array>, scope: &str)
         if keys.len() > 8 { ", ..." } else { "" }
     )))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_and_load_sharded_safetensors_strips_diffusion_model_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard1 = dir.path().join("shard-00001-of-00002.safetensors");
+        let shard2 = dir.path().join("shard-00002-of-00002.safetensors");
+
+        let w1 = Array::from_f32_slice(&[1.0f32, 2.0, 3.0, 4.0], &[2, 2]);
+        let w2 = Array::from_f32_slice(&[0.5f32, -0.5], &[2]);
+        InlineArray::save_safetensors(
+            shard1.to_str().unwrap(),
+            &[("model.diffusion_model.layer.weight", &w1)],
+        )
+        .unwrap();
+        InlineArray::save_safetensors(
+            shard2.to_str().unwrap(),
+            &[("diffusion_model.layer.bias", &w2)],
+        )
+        .unwrap();
+
+        let index = serde_json::json!({
+            "weight_map": {
+                "model.diffusion_model.layer.weight": "shard-00001-of-00002.safetensors",
+                "diffusion_model.layer.bias": "shard-00002-of-00002.safetensors"
+            }
+        });
+        std::fs::write(
+            dir.path()
+                .join("diffusion_pytorch_model.safetensors.index.json"),
+            index.to_string(),
+        )
+        .unwrap();
+
+        let files = resolve_safetensors_files(dir.path()).unwrap();
+        assert_eq!(files.len(), 2);
+
+        let loaded = load_component_tensors(dir.path(), Dtype::Float32).unwrap();
+        assert!(loaded.contains_key("layer.weight"));
+        assert!(loaded.contains_key("layer.bias"));
+        assert_eq!(loaded.len(), 2);
+    }
+
+    #[test]
+    fn load_fused_qkv_linear_combines_separate_projections_and_checks_leftovers() {
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "attn.to_q.weight".into(),
+            Array::from_f32_slice(&[1.0f32, 0.0, 0.0, 1.0], &[2, 2]),
+        );
+        tensors.insert(
+            "attn.to_k.weight".into(),
+            Array::from_f32_slice(&[2.0f32, 0.0, 0.0, 2.0], &[2, 2]),
+        );
+        tensors.insert(
+            "attn.to_v.weight".into(),
+            Array::from_f32_slice(&[3.0f32, 0.0, 0.0, 3.0], &[2, 2]),
+        );
+        tensors.insert(
+            "attn.to_q.bias".into(),
+            Array::from_f32_slice(&[0.1f32, 0.2], &[2]),
+        );
+        tensors.insert(
+            "attn.to_k.bias".into(),
+            Array::from_f32_slice(&[0.3f32, 0.4], &[2]),
+        );
+        tensors.insert(
+            "attn.to_v.bias".into(),
+            Array::from_f32_slice(&[0.5f32, 0.6], &[2]),
+        );
+
+        let linear = load_fused_qkv_linear(
+            &mut tensors,
+            "attn",
+            ("to_q", "to_k", "to_v"),
+            2,
+            true,
+            Dtype::Float32,
+            None,
+        )
+        .unwrap();
+        assert_eq!(linear.weight.value.shape(), &[6, 2]);
+        assert_eq!(linear.bias.value.as_ref().unwrap().shape(), &[6]);
+        ensure_all_consumed(&tensors, "qkv").unwrap();
+
+        tensors.insert("stray.weight".into(), Array::zeros_f32(&[1]));
+        let err = ensure_all_consumed(&tensors, "qkv").unwrap_err();
+        assert!(err.to_string().contains("unexpected tensor"));
+    }
+}

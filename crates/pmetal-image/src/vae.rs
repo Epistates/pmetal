@@ -1212,6 +1212,17 @@ impl AutoencoderKl {
 pub(crate) mod tests {
     use super::*;
 
+    fn patterned_f32(shape: &[i32], seed: usize, scale: f32) -> Array {
+        let len: usize = shape.iter().map(|&d| d as usize).product();
+        let data: Vec<f32> = (0..len)
+            .map(|i| {
+                let n = i.wrapping_mul(13).wrapping_add(seed.wrapping_mul(7)) % 29;
+                (n as f32 - 14.0) * scale
+            })
+            .collect();
+        Array::from_f32_slice(&data, shape)
+    }
+
     fn add_conv(
         map: &mut HashMap<String, Array>,
         prefix: &str,
@@ -1219,11 +1230,21 @@ pub(crate) mod tests {
         in_ch: usize,
         k: usize,
     ) {
+        let seed = prefix
+            .bytes()
+            .fold(17usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize));
         map.insert(
             format!("{prefix}.weight"),
-            Array::zeros_f32(&[out_ch as i32, in_ch as i32, k as i32, k as i32]),
+            patterned_f32(
+                &[out_ch as i32, in_ch as i32, k as i32, k as i32],
+                seed,
+                0.015,
+            ),
         );
-        map.insert(format!("{prefix}.bias"), Array::zeros_f32(&[out_ch as i32]));
+        map.insert(
+            format!("{prefix}.bias"),
+            patterned_f32(&[out_ch as i32], seed + 3, 0.01),
+        );
     }
 
     fn add_norm(map: &mut HashMap<String, Array>, prefix: &str, ch: usize) {
@@ -1232,11 +1253,17 @@ pub(crate) mod tests {
     }
 
     fn add_linear(map: &mut HashMap<String, Array>, prefix: &str, out_ch: usize, in_ch: usize) {
+        let seed = prefix
+            .bytes()
+            .fold(23usize, |a, b| a.wrapping_mul(37).wrapping_add(b as usize));
         map.insert(
             format!("{prefix}.weight"),
-            Array::zeros_f32(&[out_ch as i32, in_ch as i32]),
+            patterned_f32(&[out_ch as i32, in_ch as i32], seed, 0.02),
         );
-        map.insert(format!("{prefix}.bias"), Array::zeros_f32(&[out_ch as i32]));
+        map.insert(
+            format!("{prefix}.bias"),
+            patterned_f32(&[out_ch as i32], seed + 5, 0.01),
+        );
     }
 
     fn add_resnet(map: &mut HashMap<String, Array>, prefix: &str, in_ch: usize, out_ch: usize) {
@@ -1401,18 +1428,56 @@ pub(crate) mod tests {
         let weights = synthetic_tiny_vae_weights(&cfg);
         let vae = AutoencoderKl::from_weights(cfg, weights, Dtype::Float32).unwrap();
 
-        let input = Array::from_f32_slice(&vec![0.25f32; 16 * 16 * 3], &[1, 16, 16, 3]);
+        let input_data: Vec<f32> = (0..(16 * 16 * 3))
+            .map(|i| (((i % 19) as f32) - 9.0) * 0.04)
+            .collect();
+        let input = Array::from_f32_slice(&input_data, &[1, 16, 16, 3]);
         let z = vae.encode_mode(&input).unwrap();
         z.eval();
         assert_eq!(z.shape(), &[1, 8, 8, 4]);
         let z_vals = z.as_slice::<f32>();
         assert!(z_vals.iter().all(|v| v.is_finite()));
+        assert!(
+            z_vals.iter().any(|v| v.abs() > 1e-4),
+            "latent output should be non-zero"
+        );
 
         let recon = vae.decode(&z).unwrap();
         recon.eval();
         assert_eq!(recon.shape(), &[1, 16, 16, 3]);
         let r_vals = recon.as_slice::<f32>();
         assert!(r_vals.iter().all(|v| v.is_finite()));
+        assert!(
+            r_vals.iter().any(|v| v.abs() > 1e-4),
+            "decoded output should be non-zero"
+        );
+
+        // Quant-conv + post-quant-conv + shift_factor config path.
+        let qcfg = AutoencoderKlConfig {
+            in_channels: 3,
+            out_channels: 3,
+            latent_channels: 4,
+            block_out_channels: vec![8, 16],
+            layers_per_block: 1,
+            norm_num_groups: 4,
+            scaling_factor: 0.5,
+            shift_factor: Some(0.1),
+            mid_block_add_attention: true,
+            use_quant_conv: true,
+            use_post_quant_conv: true,
+            act_fn: "silu".to_string(),
+        };
+        let mut qweights = synthetic_tiny_vae_weights(&qcfg);
+        add_conv(&mut qweights, "quant_conv", 8, 8, 1);
+        add_conv(&mut qweights, "post_quant_conv", 4, 4, 1);
+        let qvae = AutoencoderKl::from_weights(qcfg, qweights, Dtype::Float32).unwrap();
+        assert_eq!(qvae.config().shift_factor, Some(0.1));
+        let qz = qvae.encode_mode(&input).unwrap();
+        qz.eval();
+        assert_eq!(qz.shape(), &[1, 8, 8, 4]);
+        let qrecon = qvae.decode(&qz).unwrap();
+        qrecon.eval();
+        assert!(qrecon.as_slice::<f32>().iter().any(|v| v.abs() > 1e-4));
     }
 
     #[test]
@@ -1467,23 +1532,50 @@ pub(crate) mod tests {
         let x = Array::from_f32_slice(&x_data, &[1, 16, 16, 3]);
 
         let z_full = vae.encode_mode(&x).unwrap();
+        let z_single_tile = vae.encode_mode_tiled(&x, 16, 0).unwrap();
         let z_tiled = vae.encode_mode_tiled(&x, 8, 4).unwrap();
         z_full.eval();
+        z_single_tile.eval();
         z_tiled.eval();
         assert_eq!(z_full.shape(), z_tiled.shape());
         assert!(z_tiled.as_slice::<f32>().iter().all(|v| v.is_finite()));
+        assert!(z_tiled.as_slice::<f32>().iter().any(|v| v.abs() > 1e-4));
+        let z_exact_diff = z_full
+            .as_slice::<f32>()
+            .iter()
+            .zip(z_single_tile.as_slice::<f32>().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            z_exact_diff < 1e-4,
+            "single-tile encode must match untiled encode: {z_exact_diff}"
+        );
 
         let d_full = vae.decode(&z_full).unwrap();
+        let d_single_tile = vae.decode_tiled(&z_full, 8, 0).unwrap();
         let d_tiled = vae.decode_tiled(&z_full, 4, 2).unwrap();
         d_full.eval();
+        d_single_tile.eval();
         d_tiled.eval();
         assert_eq!(d_full.shape(), d_tiled.shape());
+        assert!(d_tiled.as_slice::<f32>().iter().any(|v| v.abs() > 1e-4));
+        let d_exact_diff = d_full
+            .as_slice::<f32>()
+            .iter()
+            .zip(d_single_tile.as_slice::<f32>().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            d_exact_diff < 1e-4,
+            "single-tile decode must match untiled decode: {d_exact_diff}"
+        );
 
         let tmp = tempfile::tempdir().unwrap();
         vae.save_to_dir(tmp.path()).unwrap();
         let reloaded = AutoencoderKl::from_dir(tmp.path(), Dtype::Float32).unwrap();
         let d_reloaded = reloaded.decode(&z_full).unwrap();
         d_reloaded.eval();
+        assert!(d_reloaded.as_slice::<f32>().iter().any(|v| v.abs() > 1e-4));
         let max_err = d_full
             .as_slice::<f32>()
             .iter()
