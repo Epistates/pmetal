@@ -435,7 +435,7 @@ pub struct TrainSpec {
         group = "LoRA",
         argv = "--quantization",
         kind = "enum",
-        enum_options = ["none", "nf4", "fp4", "int8"]
+        enum_options = ["none", "nf4", "fp4", "mxfp4", "int8"]
     )]
     #[serde(default)]
     pub quantization: Option<String>,
@@ -1264,12 +1264,6 @@ mod tests {
         assert!(errs.iter().any(|e| e.field == "learning_rate"));
     }
 
-    #[test]
-    fn subcommand_and_kind() {
-        assert_eq!(TrainSpec::subcommand(), "train");
-        assert_eq!(TrainSpec::job_kind(), crate::JobKind::Train);
-    }
-
     fn enum_options(field: &str) -> Vec<&'static str> {
         let descriptor = TrainSpec::field_descriptors()
             .iter()
@@ -1393,17 +1387,21 @@ mod tests {
     }
 
     #[test]
-    fn argv_round_trip_via_serde() {
+    fn yaml_serde_round_trip() {
         let spec = TrainSpec {
             model: "m".into(),
             dataset: "d".into(),
+            learning_rate: 1e-4,
+            lora_r: 32,
+            no_gradient_checkpointing: true,
             ..Default::default()
         };
         let yaml = serde_saphyr::to_string(&spec).expect("serialize");
         let back: TrainSpec = serde_saphyr::from_str(&yaml).expect("deserialize");
-        assert_eq!(back.model, spec.model);
-        assert_eq!(back.dataset, spec.dataset);
-        assert_eq!(back.learning_rate, spec.learning_rate);
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&spec).unwrap()
+        );
     }
 
     /// A value for `descriptor`'s field that is not the spec's default, to see

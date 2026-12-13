@@ -268,3 +268,66 @@ pub struct CheckpointMetadata {
     /// PMetal version.
     pub version: String,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dtype_size_bytes_matches_element_width() {
+        assert_eq!(Dtype::Float32.size_bytes(), 4);
+        assert_eq!(Dtype::Int32.size_bytes(), 4);
+        assert_eq!(Dtype::Float16.size_bytes(), 2);
+        assert_eq!(Dtype::BFloat16.size_bytes(), 2);
+        assert_eq!(Dtype::Float8E4M3.size_bytes(), 1);
+        assert_eq!(Dtype::Float8E5M2.size_bytes(), 1);
+        assert_eq!(Dtype::UInt8.size_bytes(), 1);
+        assert_eq!(Dtype::Bool.size_bytes(), 1);
+        assert_eq!(Dtype::Int64.size_bytes(), 8);
+    }
+
+    #[test]
+    fn training_state_updates_steps_epochs_and_throughput() {
+        let mut state = TrainingState::new();
+        assert_eq!(state.step, 0);
+        assert_eq!(state.epoch, 0);
+        assert_eq!(state.tokens_per_sec(), 0.0);
+
+        state.update_step(1.5, 2e-4, 250);
+        assert_eq!(state.step, 1);
+        assert_eq!(state.loss, 1.5);
+        assert_eq!(state.learning_rate, 2e-4);
+        assert_eq!(state.tokens_processed, 250);
+        assert_eq!(state.epoch_samples, 1);
+
+        state.elapsed_secs = 0.5;
+        assert!((state.tokens_per_sec() - 500.0).abs() < 1e-12);
+
+        state.next_epoch();
+        assert_eq!(state.epoch, 1);
+        assert_eq!(state.epoch_samples, 0);
+        assert_eq!(state.step, 1);
+    }
+
+    #[test]
+    fn lenient_f64_reads_null_back_as_nan() {
+        let step_json = r#"{"step":3,"loss":null,"lr":0.001}"#;
+        let step: StepMetrics = serde_json::from_str(step_json).unwrap();
+        assert_eq!(step.step, 3);
+        assert!(step.loss.is_nan());
+        assert_eq!(step.lr, 0.001);
+
+        let eval_json = r#"{"loss":null,"perplexity":1.5,"custom":{"acc":null,"f1":0.9}}"#;
+        let eval: EvalMetrics = serde_json::from_str(eval_json).unwrap();
+        assert!(eval.loss.is_nan());
+        assert_eq!(eval.perplexity, 1.5);
+        assert!(eval.custom["acc"].is_nan());
+        assert_eq!(eval.custom["f1"], 0.9);
+
+        let state_json = r#"{"step":2,"loss":null,"learning_rate":null}"#;
+        let state: TrainingState = serde_json::from_str(state_json).unwrap();
+        assert_eq!(state.step, 2);
+        assert!(state.loss.is_nan());
+        assert!(state.learning_rate.is_nan());
+    }
+}

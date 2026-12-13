@@ -311,10 +311,4 @@ mod tests {
         spec.draft_config = None;
         spec.normalize().unwrap();
     }
-
-    #[test]
-    fn subcommand_and_kind() {
-        assert_eq!(TrainDraftSpec::subcommand(), "train-draft");
-        assert_eq!(TrainDraftSpec::job_kind(), crate::JobKind::TrainDraft);
-    }
 }

@@ -51,7 +51,15 @@ impl Default for PackExpertsSpec {
 
 impl PackExpertsSpec {
     pub fn normalize(&mut self) -> Result<(), Vec<FieldError>> {
-        let errs = self.validate_descriptors();
+        let mut errs = self.validate_descriptors();
+        if let Some(bits) = self.bits
+            && !matches!(bits, 2 | 4 | 8)
+        {
+            errs.push(FieldError::new(
+                "bits",
+                format!("unsupported bit width {bits}; expected 2, 4, or 8"),
+            ));
+        }
         if errs.is_empty() { Ok(()) } else { Err(errs) }
     }
 }
@@ -65,14 +73,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn argv_round_trip() {
-        let spec = PackExpertsSpec {
-            model: "m".into(),
-            output: "packed".into(),
-            ..Default::default()
-        };
-        let argv = spec.to_argv();
-        assert!(argv.contains(&"--model".to_string()));
-        assert!(argv.contains(&"--output".to_string()));
+    fn bits_only_allows_two_four_or_eight() {
+        for bits in [None, Some(2), Some(4), Some(8)] {
+            let mut spec = PackExpertsSpec {
+                model: "m".into(),
+                bits,
+                ..Default::default()
+            };
+            assert!(spec.normalize().is_ok(), "bits={bits:?}");
+        }
+        for bits in [Some(3), Some(5), Some(6)] {
+            let mut spec = PackExpertsSpec {
+                model: "m".into(),
+                bits,
+                ..Default::default()
+            };
+            let errs = spec.normalize().expect_err("invalid bits must fail");
+            assert!(errs.iter().any(|e| e.field == "bits"), "{errs:?}");
+        }
     }
 }

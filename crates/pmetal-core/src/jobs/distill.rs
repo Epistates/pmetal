@@ -579,20 +579,6 @@ fn default_grad_accum() -> usize {
 mod tests {
     use super::*;
 
-    #[test]
-    fn argv_round_trip() {
-        let spec = DistillSpec {
-            teacher: "t".into(),
-            student: "s".into(),
-            dataset: "d".into(),
-            ..Default::default()
-        };
-        let argv = spec.to_argv();
-        assert!(argv.contains(&"--teacher".to_string()));
-        assert!(argv.contains(&"--student".to_string()));
-        assert!(argv.contains(&"--dataset".to_string()));
-    }
-
     fn spec() -> DistillSpec {
         DistillSpec {
             teacher: "t".into(),

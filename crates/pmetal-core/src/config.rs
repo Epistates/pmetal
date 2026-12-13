@@ -8,13 +8,15 @@
 //! combinations) that cannot work. See [`crate::FullTrainingConfig`] for the
 //! file loader, which also keeps files written by earlier releases readable.
 
+use crate::ConfigBuilder;
 use crate::defaults;
 use crate::jobs::{default_lora_alpha, default_lora_r, default_seed};
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Model loading configuration.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ConfigBuilder)]
+#[non_exhaustive]
 #[serde(deny_unknown_fields)]
 pub struct ModelConfig {
     /// Model identifier (HuggingFace repo ID or local path).
@@ -24,6 +26,7 @@ pub struct ModelConfig {
 
 /// Bias handling mode for LoRA layers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum LoraBias {
     /// Do not train any bias parameters (recommended default).
@@ -43,6 +46,7 @@ pub enum LoraBias {
 /// [`Standard`](Self::Standard) move part of the base weight into the adapter
 /// to do it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum LoraInit {
     /// `A` Kaiming-uniform, `B` zero: the adapter starts as the identity
     /// (Hu et al., 2021).
@@ -148,7 +152,8 @@ impl<'de> Deserialize<'de> for LoraInit {
 }
 
 /// LoRA configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ConfigBuilder)]
+#[non_exhaustive]
 #[serde(deny_unknown_fields)]
 pub struct LoraConfig {
     /// LoRA rank (r).
@@ -253,7 +258,8 @@ impl LoraConfig {
 }
 
 /// Training configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ConfigBuilder)]
+#[non_exhaustive]
 #[serde(deny_unknown_fields)]
 pub struct TrainingConfig {
     /// Learning rate.
@@ -416,6 +422,7 @@ impl Default for TrainingConfig {
 
 /// Learning rate scheduler type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum LrSchedulerType {
     /// Constant learning rate.
@@ -487,6 +494,7 @@ impl std::str::FromStr for LrSchedulerType {
 /// linear ones at equal length; `Linear` stays the default so existing runs
 /// keep their curve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum WsdDecayStyle {
     /// `1 - p`.
@@ -562,6 +570,7 @@ impl std::str::FromStr for WsdDecayStyle {
 /// AdamW's RMS; schedule-free AdamW wants a constant rate after warmup, as its
 /// iterate averaging takes the place of a decaying schedule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum OptimizerType {
     /// AdamW (decoupled weight decay).
@@ -647,6 +656,7 @@ fn normalized_name(name: &str) -> String {
 
 /// Compression strategy for distributed gradient synchronization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum DistributedCompression {
     /// No compression (full f32 gradients).
@@ -701,7 +711,8 @@ impl std::str::FromStr for DistributedCompression {
 }
 
 /// Configuration for distributed training across multiple Apple Silicon devices.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ConfigBuilder)]
+#[non_exhaustive]
 #[serde(deny_unknown_fields)]
 pub struct DistributedTrainingConfig {
     /// Manual peer addresses (ip:port). If empty, uses auto-discovery.
@@ -782,7 +793,8 @@ fn default_topk_ratio() -> f32 {
 }
 
 /// Dataset configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ConfigBuilder)]
+#[non_exhaustive]
 #[serde(deny_unknown_fields)]
 pub struct DatasetConfig {
     /// Dataset identifier (HuggingFace or local path).

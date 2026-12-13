@@ -76,21 +76,3 @@ impl FuseSpec {
         if errs.is_empty() { Ok(()) } else { Err(errs) }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn argv_round_trip() {
-        let spec = FuseSpec {
-            model: "m".into(),
-            lora: "l".into(),
-            output: "o".into(),
-            ..Default::default()
-        };
-        let argv = spec.to_argv();
-        assert!(argv.contains(&"--model".to_string()));
-        assert!(argv.contains(&"--lora".to_string()));
-    }
-}

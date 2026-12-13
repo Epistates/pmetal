@@ -269,10 +269,4 @@ mod tests {
         spec.normalize().expect("valid");
         assert_eq!(spec.speaker, "ada");
     }
-
-    #[test]
-    fn subcommand_and_kind() {
-        assert_eq!(TrainTtsSpec::subcommand(), "train-tts");
-        assert_eq!(TrainTtsSpec::job_kind(), crate::JobKind::TrainTts);
-    }
 }

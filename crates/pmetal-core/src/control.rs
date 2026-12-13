@@ -171,4 +171,27 @@ mod tests {
         std::fs::remove_file(lr_control_path(dir)).unwrap();
         write_lr_control(dir, &LrControlCommand::GracefulStop).unwrap();
     }
+
+    #[test]
+    fn non_positive_and_non_finite_lr_commands_are_rejected_without_touching_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for bad in [
+            LrControlCommand::SetLr { value: 0.0 },
+            LrControlCommand::SetLr { value: -1e-4 },
+            LrControlCommand::SetLr { value: f64::NAN },
+            LrControlCommand::SetLr {
+                value: f64::INFINITY,
+            },
+            LrControlCommand::ReduceLr { factor: 0.0 },
+            LrControlCommand::ReduceLr { factor: -0.5 },
+            LrControlCommand::ReduceLr {
+                factor: f64::NEG_INFINITY,
+            },
+        ] {
+            let err = write_lr_control(dir, &bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}: {err}");
+        }
+        assert!(!lr_control_path(dir).exists());
+    }
 }

@@ -45,7 +45,7 @@ pub struct EmbedTrainSpec {
     pub loss: String,
 
     #[job(label = "Pooling", group = "Model", argv = "--pooling", kind = "enum",
-          enum_options = ["auto", "mean", "cls", "max", "last_token", "weighted_mean"], default = "auto",
+          enum_options = ["auto", "mean", "cls", "max", "last_token", "weighted_mean", "mean_sqrt_len_tokens"], default = "auto",
           help = "auto reads the pooling the model was trained with (its sentence-transformers configuration), mean without one")]
     #[serde(default = "default_pooling")]
     pub pooling: String,
@@ -248,22 +248,4 @@ fn default_weight_decay() -> f64 {
 }
 fn default_log_every() -> usize {
     10
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn argv_round_trip() {
-        let spec = EmbedTrainSpec {
-            model: "m".into(),
-            dataset: "d".into(),
-            loss: "triplet".into(),
-            ..Default::default()
-        };
-        let argv = spec.to_argv();
-        assert!(argv.contains(&"--model".to_string()));
-        assert!(argv.contains(&"--loss".to_string()));
-    }
 }

@@ -14,7 +14,7 @@ pub struct TranscribeSpec {
         group = "Model",
         argv = "--model",
         kind = "model_picker",
-        help = "A Qwen3-ASR model (mlx-community/Qwen3-ASR-1.7B-8bit, Qwen/Qwen3-ASR-1.7B, ...)",
+        help = "An ASR model (CohereLabs/cohere-transcribe-2.0-nano, mlx-community/Qwen3-ASR-1.7B-8bit, ...)",
         required
     )]
     #[serde(default)]

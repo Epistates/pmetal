@@ -303,20 +303,3 @@ fn default_log_every() -> usize {
 fn default_eval_batches() -> usize {
     10
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn argv_round_trip() {
-        let spec = PretrainSpec {
-            arch: "gpt-oss".into(),
-            steps: 7,
-            ..Default::default()
-        };
-        let argv = spec.to_argv();
-        assert!(argv.contains(&"--arch".to_string()));
-        assert!(argv.contains(&"--steps".to_string()));
-    }
-}

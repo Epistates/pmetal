@@ -709,18 +709,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn argv_round_trip() {
-        let spec = GrpoSpec {
-            model: "m".into(),
-            dataset: "d".into(),
-            ..Default::default()
-        };
-        let argv = spec.to_argv();
-        assert!(argv.contains(&"--model".to_string()));
-        assert!(argv.contains(&"--dataset".to_string()));
-    }
-
-    #[test]
     fn reward_commands_are_repeated_flags_with_their_weights_in_order() {
         let mut spec = GrpoSpec {
             model: "m".into(),

@@ -302,7 +302,16 @@ mod tests {
         assert_eq!(read.metadata["total_size"], 1234);
         // No partial file is left behind, and the text is the same on every
         // write.
-        assert!(!dir.path().join(format!("{INDEX_FILE}.partial")).exists());
+        let has_partial = || {
+            std::fs::read_dir(dir.path()).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".partial")
+            })
+        };
+        assert!(!has_partial());
         let first = std::fs::read(&path).unwrap();
         written.write(&path).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), first);
@@ -314,12 +323,31 @@ mod tests {
         let path = dir.path().join(INDEX_FILE);
         index().write(&path).unwrap();
         let before = std::fs::read(&path).unwrap();
-        // The target is a directory: the rename fails.
+
+        // A failing overwrite on `path` itself leaves the previous file intact.
+        let mut escaping = index();
+        escaping
+            .weight_map
+            .insert("bad".into(), "../escape.safetensors".into());
+        assert!(matches!(
+            escaping.write(&path),
+            Err(IndexError::ShardEscapes(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // The target is a directory: creation of the partial file succeeds, then rename fails.
         let blocked = dir.path().join("blocked");
         std::fs::create_dir(&blocked).unwrap();
         let err = index().write(&blocked).unwrap_err();
         assert!(matches!(err, IndexError::Io { .. }), "{err}");
-        assert!(!dir.path().join("blocked.partial").exists());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !leftovers.iter().any(|name| name.contains(".partial")),
+            "leftover partial files: {leftovers:?}"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 

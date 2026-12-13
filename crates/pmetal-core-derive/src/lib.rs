@@ -84,6 +84,206 @@ pub fn derive_job_spec(input: TokenStream) -> TokenStream {
     }
 }
 
+/// Derive a fluent `<Struct>Builder` for a configuration struct implementing `Default`.
+///
+/// Generates:
+/// - `impl <Struct> { pub fn builder() -> <Struct>Builder }`
+/// - `pub struct <Struct>Builder` implementing `Debug`, `Clone`, `Default`, `build(self) -> <Struct>`,
+///   and `From<<Struct>Builder> for <Struct>`
+/// - One fluent setter method per `pub` field (`impl Into<_>` for `String` and `PathBuf`),
+///   plus `<field>_opt(Option<T>)` alongside `<field>(T)` for `Option<T>` fields.
+#[proc_macro_derive(ConfigBuilder)]
+pub fn derive_config_builder(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match expand_config_builder(&input) {
+        Ok(ts) => ts.into(),
+        Err(errs) => errs
+            .into_iter()
+            .map(|e| e.into_compile_error())
+            .collect::<TokenStream2>()
+            .into(),
+    }
+}
+
+fn config_builder_option_inner(ty: &Type) -> Option<&Type> {
+    let Type::Path(tp) = ty else { return None };
+    let seg = tp.path.segments.last()?;
+    if seg.ident != "Option" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &seg.arguments else {
+        return None;
+    };
+    if args.args.len() != 1 {
+        return None;
+    }
+    match args.args.first()? {
+        syn::GenericArgument::Type(inner) => Some(inner),
+        _ => None,
+    }
+}
+
+fn is_string_or_pathbuf(ty: &Type) -> bool {
+    let Type::Path(tp) = ty else { return false };
+    let Some(seg) = tp.path.segments.last() else {
+        return false;
+    };
+    if !matches!(seg.arguments, syn::PathArguments::None) {
+        return false;
+    }
+    seg.ident == "String" || seg.ident == "PathBuf"
+}
+
+fn expand_config_builder(input: &DeriveInput) -> Result<TokenStream2, Vec<syn::Error>> {
+    let Data::Struct(data) = &input.data else {
+        return Err(vec![syn::Error::new(
+            input.ident.span(),
+            "#[derive(ConfigBuilder)] only supports structs",
+        )]);
+    };
+    let Fields::Named(fields) = &data.fields else {
+        return Err(vec![syn::Error::new(
+            input.ident.span(),
+            "#[derive(ConfigBuilder)] requires a struct with named fields",
+        )]);
+    };
+
+    let vis = &input.vis;
+    let ident = &input.ident;
+    let builder_ident = syn::Ident::new(&format!("{ident}Builder"), ident.span());
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+
+    let builder_doc = format!("Fluent builder for [`{ident}`].");
+    let builder_fn_doc =
+        format!("Create a [`{builder_ident}`] initialized from `Self::default()`.");
+    let build_doc = format!("Finish building [`{ident}`].");
+
+    let mut setters = Vec::new();
+    for field in &fields.named {
+        if !matches!(field.vis, syn::Visibility::Public(_)) {
+            continue;
+        }
+        let Some(fname) = &field.ident else { continue };
+        let fty = &field.ty;
+        let cfg_attrs: Vec<&Attribute> = field
+            .attrs
+            .iter()
+            .filter(|a| a.path().is_ident("cfg"))
+            .collect();
+
+        if let Some(inner) = config_builder_option_inner(fty) {
+            let doc_some = format!("Set `{fname}`.");
+            let doc_opt = format!("Set `{fname}` from an [`Option`].");
+            let opt_fn = syn::Ident::new(&format!("{fname}_opt"), fname.span());
+            if is_string_or_pathbuf(inner) {
+                setters.push(quote! {
+                    #(#cfg_attrs)*
+                    #[doc = #doc_some]
+                    #[must_use]
+                    #vis fn #fname(mut self, value: impl ::std::convert::Into<#inner>) -> Self {
+                        self.inner.#fname = ::std::option::Option::Some(value.into());
+                        self
+                    }
+
+                    #(#cfg_attrs)*
+                    #[doc = #doc_opt]
+                    #[must_use]
+                    #vis fn #opt_fn(mut self, value: ::std::option::Option<#inner>) -> Self {
+                        self.inner.#fname = value;
+                        self
+                    }
+                });
+            } else {
+                setters.push(quote! {
+                    #(#cfg_attrs)*
+                    #[doc = #doc_some]
+                    #[must_use]
+                    #vis fn #fname(mut self, value: #inner) -> Self {
+                        self.inner.#fname = ::std::option::Option::Some(value);
+                        self
+                    }
+
+                    #(#cfg_attrs)*
+                    #[doc = #doc_opt]
+                    #[must_use]
+                    #vis fn #opt_fn(mut self, value: ::std::option::Option<#inner>) -> Self {
+                        self.inner.#fname = value;
+                        self
+                    }
+                });
+            }
+        } else {
+            let doc_set = format!("Set `{fname}`.");
+            if is_string_or_pathbuf(fty) {
+                setters.push(quote! {
+                    #(#cfg_attrs)*
+                    #[doc = #doc_set]
+                    #[must_use]
+                    #vis fn #fname(mut self, value: impl ::std::convert::Into<#fty>) -> Self {
+                        self.inner.#fname = value.into();
+                        self
+                    }
+                });
+            } else {
+                setters.push(quote! {
+                    #(#cfg_attrs)*
+                    #[doc = #doc_set]
+                    #[must_use]
+                    #vis fn #fname(mut self, value: #fty) -> Self {
+                        self.inner.#fname = value;
+                        self
+                    }
+                });
+            }
+        }
+    }
+
+    Ok(quote! {
+        #[automatically_derived]
+        impl #impl_generics #ident #ty_generics #where_clause {
+            #[doc = #builder_fn_doc]
+            #[must_use]
+            #vis fn builder() -> #builder_ident #ty_generics {
+                #builder_ident::default()
+            }
+        }
+
+        #[doc = #builder_doc]
+        #[automatically_derived]
+        #[derive(::std::fmt::Debug, ::std::clone::Clone)]
+        #vis struct #builder_ident #ty_generics #where_clause {
+            inner: #ident #ty_generics,
+        }
+
+        #[automatically_derived]
+        impl #impl_generics ::std::default::Default for #builder_ident #ty_generics #where_clause {
+            fn default() -> Self {
+                Self {
+                    inner: <#ident #ty_generics as ::std::default::Default>::default(),
+                }
+            }
+        }
+
+        #[automatically_derived]
+        impl #impl_generics #builder_ident #ty_generics #where_clause {
+            #(#setters)*
+
+            #[doc = #build_doc]
+            #[must_use]
+            #vis fn build(self) -> #ident #ty_generics {
+                self.inner
+            }
+        }
+
+        #[automatically_derived]
+        impl #impl_generics ::std::convert::From<#builder_ident #ty_generics> for #ident #ty_generics #where_clause {
+            fn from(builder: #builder_ident #ty_generics) -> Self {
+                builder.build()
+            }
+        }
+    })
+}
+
 fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let ident = &input.ident;
 
@@ -1492,6 +1692,49 @@ mod tests {
             &with_field(&format!(r#"{l}, kind = "nope""#), "String"),
             "unknown kind override",
         );
+        expect_err(
+            &with_field(&format!(r#"{l}, repeat, argv = "--r""#), "String"),
+            "`repeat` may only be applied to `Vec<String>` fields",
+        );
+        expect_err(
+            &with_field(&format!("{l}, repeat"), "Vec<String>"),
+            "`repeat` needs `argv",
+        );
+        expect_err(
+            &with_field(&format!(r#"{l}, repeat, csv, argv = "--r""#), "Vec<String>"),
+            "`repeat` and `csv` cannot be combined",
+        );
+        expect_err(
+            &with_field(&format!(r#"{l}, valued, argv = "--v""#), "String"),
+            "`valued` may only be applied to `bool` fields",
+        );
+        expect_err(
+            &with_field(&format!("{l}, valued"), "bool"),
+            "`valued` needs `argv",
+        );
+        expect_err(
+            &with_field(&format!(r#"{l}, valued, flag, argv = "--v""#), "bool"),
+            "`valued` cannot be combined",
+        );
+        expect_err(
+            &with_field(&format!("{l}, always"), "String"),
+            "`always` needs `argv",
+        );
+        expect_err(
+            &with_field(&format!(r#"{l}, always, argv = "--a""#), "Option<String>"),
+            "`always` cannot be combined",
+        );
+    }
+
+    #[test]
+    fn duplicate_argv_flags_are_rejected() {
+        let src = format!(
+            r#"{SPEC} struct S {{
+                #[job({LG}, argv = "--dup")] a: String,
+                #[job({LG}, argv = "--dup")] b: String,
+            }}"#
+        );
+        expect_err(&src, "duplicate argv flag `--dup`");
     }
 
     #[test]
@@ -1528,5 +1771,41 @@ mod tests {
             out.contains("impl < T > :: pmetal_core :: JobFields for G < T > where T : Clone"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn config_builder_handles_options_into_and_cfg() {
+        let src = r#"
+            pub struct SampleCfg {
+                pub name: String,
+                pub dir: Option<std::path::PathBuf>,
+                pub count: Option<usize>,
+                #[cfg(feature = "extra")]
+                pub flag: bool,
+                private_field: u8,
+            }
+        "#;
+        let input: DeriveInput = syn::parse_str(src).unwrap();
+        let out = expand_config_builder(&input).unwrap().to_string();
+        assert!(out.contains("pub struct SampleCfgBuilder"), "{out}");
+        assert!(
+            out.contains("pub fn builder () -> SampleCfgBuilder"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "pub fn name (mut self , value : impl :: std :: convert :: Into < String >)"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("pub fn dir (mut self , value : impl :: std :: convert :: Into < std :: path :: PathBuf >)"), "{out}");
+        assert!(out.contains("pub fn dir_opt (mut self , value : :: std :: option :: Option < std :: path :: PathBuf >)"), "{out}");
+        assert!(
+            out.contains("pub fn count (mut self , value : usize)"),
+            "{out}"
+        );
+        assert!(out.contains("pub fn count_opt"), "{out}");
+        assert!(out.contains("# [cfg (feature = \"extra\")]"), "{out}");
+        assert!(!out.contains("private_field"), "{out}");
     }
 }

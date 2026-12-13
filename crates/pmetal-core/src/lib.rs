@@ -61,9 +61,9 @@ pub use training_info::{TRAINING_INFO_FILE, TrainingInfo};
 pub use traits::*;
 pub use types::*;
 
-/// Re-export of `#[derive(JobSpec)]` from the companion proc-macro crate, so
-/// users only ever import from `pmetal_core`.
-pub use pmetal_core_derive::JobSpec;
+/// Re-export of `#[derive(ConfigBuilder)]` and `#[derive(JobSpec)]` from the
+/// companion proc-macro crate, so users only ever import from `pmetal_core`.
+pub use pmetal_core_derive::{ConfigBuilder, JobSpec};
 
 /// Prelude module for convenient imports.
 pub mod prelude {

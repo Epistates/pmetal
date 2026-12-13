@@ -195,6 +195,17 @@ pub struct QuantizeSpec {
     )]
     #[serde(default = "default_group_size")]
     pub group_size: i32,
+
+    #[job(
+        label = "PLE Precision",
+        group = "Method",
+        argv = "--ple-precision",
+        kind = "enum",
+        enum_options = ["auto", "bf16", "f16", "q8", "q6", "q5", "q4"],
+        help = "Override precision for Per-Layer Embedding (PLE) / n-gram tensors (bf16, f16, q8, q6, q5, q4)"
+    )]
+    #[serde(default)]
+    pub ple_precision: Option<String>,
 }
 
 impl Default for QuantizeSpec {
@@ -217,6 +228,7 @@ impl Default for QuantizeSpec {
             format: default_format(),
             bits: default_bits(),
             group_size: default_group_size(),
+            ple_precision: None,
         }
     }
 }
@@ -261,18 +273,6 @@ fn default_group_size() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn argv_round_trip() {
-        let spec = QuantizeSpec {
-            model: "m".into(),
-            output: "out.gguf".into(),
-            ..Default::default()
-        };
-        let argv = spec.to_argv();
-        assert!(argv.contains(&"--model".to_string()));
-        assert!(argv.contains(&"--output".to_string()));
-    }
 
     /// A matrix is read or measured, not both.
     #[test]

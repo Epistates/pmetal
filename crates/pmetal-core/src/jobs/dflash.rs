@@ -144,21 +144,3 @@ impl DflashSpec {
 fn default_max_new_tokens() -> usize {
     128
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn argv_round_trip() {
-        let spec = DflashSpec {
-            target: "t".into(),
-            draft: "d".into(),
-            prompt: "hi".into(),
-            ..Default::default()
-        };
-        let argv = spec.to_argv();
-        assert!(argv.contains(&"--target".to_string()));
-        assert!(argv.contains(&"--draft".to_string()));
-    }
-}

@@ -22,6 +22,7 @@ pub const LOG_FILE_ENV: &str = "PMETAL_LOG_FILE";
 
 /// Where a program's log lines go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LogOutput {
     /// Standard error only.
     Stderr,

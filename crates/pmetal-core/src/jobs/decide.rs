@@ -73,22 +73,3 @@ impl DecideSpec {
 fn default_max_length() -> usize {
     16384
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn argv_round_trip() {
-        let spec = DecideSpec {
-            model: "Cloudflare/clef-flash".into(),
-            request: "request.json".into(),
-            compact: true,
-            ..Default::default()
-        };
-        let argv = spec.to_argv();
-        assert!(argv.contains(&"--model".to_string()));
-        assert!(argv.contains(&"--request".to_string()));
-        assert!(argv.contains(&"--compact".to_string()));
-    }
-}

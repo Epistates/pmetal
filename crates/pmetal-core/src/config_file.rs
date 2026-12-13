@@ -19,7 +19,8 @@ use serde_json::{Map, Value};
 use std::path::Path;
 
 /// The sections of a training config file.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, crate::ConfigBuilder)]
+#[non_exhaustive]
 #[serde(deny_unknown_fields)]
 pub struct FullTrainingConfig {
     /// `model`: which checkpoint to train.

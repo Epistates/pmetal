@@ -323,6 +323,28 @@ pub struct InferSpec {
     pub experts_dir: Option<String>,
 
     #[job(
+        label = "PLE Donor Model",
+        group = "Model",
+        argv = "--ple-model",
+        kind = "model_picker",
+        help = "Checkpoint (HF id or local path) supplying higher-precision PLE / n-gram weights for Gemma 4 or Qwen4-Exp"
+    )]
+    #[serde(default)]
+    pub ple_model: Option<String>,
+
+    #[job(
+        label = "PLE Offload",
+        group = "Model",
+        argv = "--ple-offload",
+        kind = "enum",
+        enum_options = ["auto", "off", "on"],
+        default = "auto",
+        help = "Stream PLE / n-gram tables from NVMe/SSD (auto = offload when > 2 GiB)"
+    )]
+    #[serde(default = "default_ple_offload")]
+    pub ple_offload: String,
+
+    #[job(
         label = "Use ANE",
         group = "Compute",
         argv = "--ane",
@@ -530,6 +552,8 @@ impl Default for InferSpec {
             tools: None,
             fp8: false,
             experts_dir: None,
+            ple_model: None,
+            ple_offload: default_ple_offload(),
             ane: false,
             ane_max_seq_len: default_ane_max_seq_len(),
             benchmark: false,
@@ -746,6 +770,9 @@ fn default_ane_weights() -> String {
 fn default_prefill_step_size() -> usize {
     2048
 }
+fn default_ple_offload() -> String {
+    "auto".to_string()
+}
 
 #[cfg(test)]
 mod tests {
@@ -815,18 +842,6 @@ mod tests {
             parse_messages(&serde_json::to_string(&one).unwrap()).unwrap(),
             one
         );
-    }
-
-    #[test]
-    fn argv_round_trip() {
-        let spec = InferSpec {
-            model: "m".into(),
-            prompt: "hi".into(),
-            ..Default::default()
-        };
-        let argv = spec.to_argv();
-        assert!(argv.contains(&"--model".to_string()));
-        assert!(argv.contains(&"--prompt".to_string()));
     }
 
     #[test]

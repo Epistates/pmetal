@@ -172,6 +172,28 @@ pub struct ServeSpec {
     pub experts_dir: Option<String>,
 
     #[job(
+        label = "PLE Donor Model",
+        group = "Model",
+        argv = "--ple-model",
+        kind = "model_picker",
+        help = "Checkpoint (HF id or local path) supplying higher-precision PLE / n-gram weights for Gemma 4 or Qwen4-Exp"
+    )]
+    #[serde(default)]
+    pub ple_model: Option<String>,
+
+    #[job(
+        label = "PLE Offload",
+        group = "Model",
+        argv = "--ple-offload",
+        kind = "enum",
+        enum_options = ["auto", "off", "on"],
+        default = "auto",
+        help = "Stream PLE / n-gram tables from NVMe/SSD (auto = offload when > 2 GiB)"
+    )]
+    #[serde(default = "default_ple_offload")]
+    pub ple_offload: String,
+
+    #[job(
         label = "LoRA Adapter",
         group = "Model",
         argv = "--lora",
@@ -554,6 +576,8 @@ impl Default for ServeSpec {
             cache_limit: default_cache_limit(),
             max_seq_len: None,
             experts_dir: None,
+            ple_model: None,
+            ple_offload: default_ple_offload(),
             lora: None,
             adapter: Vec::new(),
             max_adapters: default_max_adapters(),
@@ -607,6 +631,7 @@ impl ServeSpec {
             &mut self.draft_model,
             &mut self.mtp_model,
             &mut self.experts_dir,
+            &mut self.ple_model,
             &mut self.prefix_cache_disk,
             &mut self.prefill_bind,
             &mut self.prefill_peer,
@@ -654,6 +679,8 @@ impl ServeSpec {
                 ("continuous_batch", self.continuous_batch),
                 ("ane", self.ane),
                 ("experts_dir", self.experts_dir.is_some()),
+                ("ple_model", self.ple_model.is_some()),
+                ("ple_offload", self.ple_offload != "auto"),
                 ("lora", self.lora.is_some()),
                 ("adapter", !self.adapter.is_empty()),
                 ("fp8", self.fp8),
@@ -802,6 +829,9 @@ fn default_cb_queue() -> usize {
 }
 fn default_cb_block_size() -> usize {
     32
+}
+fn default_ple_offload() -> String {
+    "auto".to_string()
 }
 
 #[cfg(test)]
@@ -1030,12 +1060,6 @@ mod tests {
             }),
             ["prefix_cache_disk_mb"]
         );
-    }
-
-    #[test]
-    fn subcommand_and_kind() {
-        assert_eq!(ServeSpec::subcommand(), "serve");
-        assert_eq!(ServeSpec::job_kind(), crate::JobKind::Serve);
     }
 
     #[test]

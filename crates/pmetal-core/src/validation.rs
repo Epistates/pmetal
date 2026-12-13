@@ -462,4 +462,68 @@ mod tests {
             assert!(message(config.validate()).contains("topk_ratio"));
         }
     }
+
+    #[test]
+    fn distributed_config_rejects_invalid_ports_peers_zero_and_diloco_fields() {
+        let cfg = DistributedTrainingConfig {
+            gradient_port: 0,
+            ..Default::default()
+        };
+        assert!(message(cfg.validate()).contains("distributed.gradient_port"));
+
+        let cfg = DistributedTrainingConfig {
+            peers: vec!["127.0.0.1:9000".into(), "   ".into()],
+            ..Default::default()
+        };
+        assert!(message(cfg.validate()).contains("distributed.peers"));
+
+        let cfg = DistributedTrainingConfig {
+            zero_stage: 3,
+            ..Default::default()
+        };
+        assert!(message(cfg.validate()).contains("distributed.zero_stage"));
+
+        let cfg = DistributedTrainingConfig {
+            diloco_sync_every: Some(0),
+            ..Default::default()
+        };
+        assert!(message(cfg.validate()).contains("distributed.diloco_sync_every"));
+
+        let cfg = DistributedTrainingConfig {
+            diloco_sync_every: Some(10),
+            diloco_outer_lr: 0.0,
+            diloco_outer_momentum: 1.0,
+            ..Default::default()
+        };
+        let msg = message(cfg.validate());
+        assert!(msg.contains("distributed.diloco_outer_lr"), "{msg}");
+        assert!(msg.contains("distributed.diloco_outer_momentum"), "{msg}");
+
+        let cfg = DistributedTrainingConfig {
+            zero_stage: 1,
+            diloco_sync_every: Some(10),
+            ..Default::default()
+        };
+        assert!(message(cfg.validate()).contains("distributed.zero_stage"));
+    }
+
+    #[test]
+    fn lora_config_checks_loraplus_ratio_and_all_linear_exclusivity() {
+        for bad in [0.0_f32, -1.0, f32::NAN] {
+            let cfg = LoraConfig {
+                loraplus_lr_ratio: Some(bad),
+                ..Default::default()
+            };
+            assert!(
+                message(cfg.validate()).contains("lora.loraplus_lr_ratio"),
+                "ratio={bad}"
+            );
+        }
+
+        let cfg = LoraConfig {
+            target_modules: vec![LoraConfig::ALL_LINEAR.into(), "q_proj".into()],
+            ..Default::default()
+        };
+        assert!(message(cfg.validate()).contains("lora.target_modules"));
+    }
 }

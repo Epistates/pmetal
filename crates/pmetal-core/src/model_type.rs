@@ -176,15 +176,23 @@ const REFUSALS: &[Refusal] = &[
     // Mistral.
     Refusal {
         family: "Mistral3 / Ministral / Mistral 4",
-        reason: "it is the Mistral3 multimodal wrapper (a Pixtral vision tower and a projector \
-                 around a Mistral, Ministral or Mistral 4 decoder), whose language weights sit \
-                 under a different prefix; none of that is implemented",
-        model_types: &["mistral3", "ministral", "ministral3", "mistral4"],
+        reason: "it is the Mistral3 / Mistral 4 multimodal wrapper (a Pixtral vision tower and a \
+                 projector around a Mistral, Ministral or Mistral 4 decoder), whose language \
+                 weights sit under a different prefix or use a sparse indexer; none of that is \
+                 implemented",
+        model_types: &[
+            "mistral3",
+            "ministral",
+            "ministral3",
+            "mistral4",
+            "mistral_large4",
+        ],
         classes: &[
             "mistral3forconditionalgeneration",
             "mistral3model",
             "ministral3forcausallm",
             "mistral4forcausallm",
+            "mistrallarge4forconditionalgeneration",
             "lightonocrforconditionalgeneration",
         ],
     },
@@ -301,13 +309,14 @@ const REFUSALS: &[Refusal] = &[
     },
     // Kimi.
     Refusal {
-        family: "Kimi K2",
+        family: "Kimi K2 / K3",
         reason: "its checkpoints are a vision-language wrapper or a trillion-parameter \
                  mixture-of-experts that pmetal has not validated; it is not wired up",
-        model_types: &["kimi_k2", "kimi_k25", "kimi_k3", "kimi_vl"],
+        model_types: &["kimi_k2", "kimi_k25", "kimi_k3", "kimi_k31", "kimi_vl"],
         classes: &[
             "kimik25forconditionalgeneration",
             "kimik3forconditionalgeneration",
+            "kimik31forconditionalgeneration",
             "kimivlforconditionalgeneration",
         ],
     },
@@ -345,8 +354,11 @@ const REFUSALS: &[Refusal] = &[
         family: "Gemma 4 assistant (MTP drafter)",
         reason: "it is a drafter for speculative decoding and loads through `--draft-model`, \
                  not as a standalone model",
-        model_types: &["gemma4_assistant"],
-        classes: &["gemma4assistantforcausallm"],
+        model_types: &["gemma4_assistant", "gemma4_unified_assistant"],
+        classes: &[
+            "gemma4assistantforcausallm",
+            "gemma4unifiedassistantforcausallm",
+        ],
     },
     Refusal {
         family: "Gemma embedding and PaliGemma",
@@ -396,6 +408,15 @@ const REFUSALS: &[Refusal] = &[
             "cohere2visionforconditionalgeneration",
         ],
     },
+    Refusal {
+        family: "Cohere Transcribe",
+        reason: "it is a speech recognition model, not a causal text decoder; use `pmetal transcribe` or `pmetal serve --stt-model`",
+        model_types: &["cohere_asr", "cohere_asr_v2"],
+        classes: &[
+            "cohereasrforconditionalgeneration",
+            "cohereasrv2forconditionalgeneration",
+        ],
+    },
     // Granite beside the four text families.
     Refusal {
         family: "Granite sliding-window",
@@ -412,8 +433,13 @@ const REFUSALS: &[Refusal] = &[
     Refusal {
         family: "Granite vision",
         reason: "it is a vision-language wrapper; pmetal runs Granite text models only",
-        model_types: &["granite4_vision", "granite_vision"],
-        classes: &[],
+        model_types: &[
+            "granite4_vision",
+            "granite_vision",
+            "granite_docling",
+            "granite_docling_text",
+        ],
+        classes: &["granitedoclingforconditionalgeneration"],
     },
     Refusal {
         family: "Granite speech",
@@ -437,13 +463,23 @@ const REFUSALS: &[Refusal] = &[
     },
     // The rest of what the Hub's trending list carries.
     Refusal {
-        family: "LFM2",
-        reason: "its gated short-convolution hybrid decoder is not implemented",
-        model_types: &["lfm2", "lfm2_moe", "lfm2_vl"],
+        family: "LFM2 / LFM3 multimodal",
+        reason: "its gated short-convolution / multimodal hybrid decoder is not implemented",
+        model_types: &[
+            "lfm2",
+            "lfm2_moe",
+            "lfm2_vl",
+            "lfm3_vl",
+            "lfm3_omni",
+            "lfm3_audio",
+        ],
         classes: &[
             "lfm2forcausallm",
             "lfm2moeforcausallm",
             "lfm2vlforconditionalgeneration",
+            "lfm3vlforconditionalgeneration",
+            "lfm3omniforconditionalgeneration",
+            "lfm3audioforconditionalgeneration",
         ],
     },
     Refusal {
@@ -472,11 +508,13 @@ const REFUSALS: &[Refusal] = &[
             "bailing_moe_v2",
             "bailing_hybrid",
             "bailing_moe_v3_audio",
+            "bailing_moe_v3_vl",
         ],
         classes: &[
             "bailingmoeforcausallm",
             "bailingmoev2forcausallm",
             "bailingmoev3forcausallm",
+            "bailingmoev3vlforconditionalgeneration",
         ],
     },
     Refusal {
@@ -544,6 +582,24 @@ const REFUSALS: &[Refusal] = &[
             "optforcausallm",
             "bloomforcausallm",
         ],
+    },
+    Refusal {
+        family: "Amazon Ergo",
+        reason: "the Ergo MoE architecture is not implemented",
+        model_types: &["ergo"],
+        classes: &["ergoforcausallm"],
+    },
+    Refusal {
+        family: "Molmo 3",
+        reason: VISION_WRAPPER,
+        model_types: &["molmo3"],
+        classes: &["molmo3forconditionalgeneration"],
+    },
+    Refusal {
+        family: "Mistral Multimodal Embed",
+        reason: "multimodal contrastive embedding models are not implemented",
+        model_types: &["mistral_contrastive"],
+        classes: &["mistralcontrastivemodel"],
     },
     Refusal {
         family: "Encoder-decoder and speech models",
@@ -698,8 +754,34 @@ mod tests {
             unsupported_family("kimi_k2", &["DeepseekV3ForCausalLM".to_string()])
                 .expect("refused")
                 .family,
-            "Kimi K2"
+            "Kimi K2 / K3"
         );
+    }
+
+    #[test]
+    fn trending_2026_refusals_report_exact_family_names() {
+        let cases = [
+            ("lfm3_vl", "LFM2 / LFM3 multimodal"),
+            ("lfm3_omni", "LFM2 / LFM3 multimodal"),
+            ("lfm3_audio", "LFM2 / LFM3 multimodal"),
+            ("kimi_k31", "Kimi K2 / K3"),
+            ("mistral_large4", "Mistral3 / Ministral / Mistral 4"),
+            ("granite_docling", "Granite vision"),
+            ("granite_docling_text", "Granite vision"),
+            ("bailing_moe_v3_vl", "Ling / Ring (Bailing)"),
+            (
+                "gemma4_unified_assistant",
+                "Gemma 4 assistant (MTP drafter)",
+            ),
+            ("ergo", "Amazon Ergo"),
+            ("molmo3", "Molmo 3"),
+            ("mistral_contrastive", "Mistral Multimodal Embed"),
+        ];
+        for (model_type, want_family) in cases {
+            let got = unsupported_family(model_type, &[])
+                .unwrap_or_else(|| panic!("{model_type} should be refused"));
+            assert_eq!(got.family, want_family, "model_type={model_type}");
+        }
     }
 
     #[test]

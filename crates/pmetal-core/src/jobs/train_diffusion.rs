@@ -90,7 +90,7 @@ pub struct TrainDiffusionSpec {
         group = "LoRA",
         argv = "--quantization",
         kind = "enum",
-        enum_options = ["none", "nf4", "fp4", "int8"],
+        enum_options = ["none", "nf4", "fp4", "mxfp4", "int8"],
         help = "QLoRA: pack every projection but the routers, and the experts",
         default = "none"
     )]
@@ -295,14 +295,5 @@ mod tests {
         assert!(spec.normalize().is_err());
         spec.quantization = "nf4".into();
         spec.normalize().unwrap();
-    }
-
-    #[test]
-    fn subcommand_and_kind() {
-        assert_eq!(TrainDiffusionSpec::subcommand(), "train-diffusion");
-        assert_eq!(
-            TrainDiffusionSpec::job_kind(),
-            crate::JobKind::TrainDiffusion
-        );
     }
 }

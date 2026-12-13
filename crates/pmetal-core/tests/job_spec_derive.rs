@@ -107,6 +107,14 @@ struct Ranges {
     mode: String,
     #[job(label = "Name", group = "G", argv = "--name", required)]
     name: Option<String>,
+    #[job(
+        label = "OptMode",
+        group = "G",
+        argv = "--opt-mode",
+        kind = "enum",
+        enum_options = ["a", "b"]
+    )]
+    opt_mode: Option<String>,
 }
 
 fn ranges() -> Ranges {
@@ -117,6 +125,7 @@ fn ranges() -> Ranges {
         maybe: None,
         mode: "a".into(),
         name: Some("n".into()),
+        opt_mode: None,
     }
 }
 
@@ -363,5 +372,74 @@ fn argv_flags_are_every_flag_the_spec_can_spell() {
     assert_eq!(
         Argv::argv_flags(),
         ["--a", "--no-b", "--c", "--d", "--e", "--v", "--cli-only"]
+    );
+}
+
+#[test]
+fn inclusive_bounds_and_optional_empty_enum_validate_clean() {
+    let min_edge = Ranges {
+        lr: 0.0,
+        steps: 1,
+        maybe: Some(2),
+        opt_mode: Some(String::new()),
+        ..ranges()
+    };
+    assert!(
+        error_fields(&min_edge).is_empty(),
+        "{:?}",
+        error_fields(&min_edge)
+    );
+
+    let max_edge = Ranges {
+        lr: 1.0,
+        steps: 10,
+        maybe: Some(4),
+        opt_mode: Some("b".into()),
+        ..ranges()
+    };
+    assert!(
+        error_fields(&max_edge).is_empty(),
+        "{:?}",
+        error_fields(&max_edge)
+    );
+
+    let bad_opt = Ranges {
+        opt_mode: Some("c".into()),
+        ..ranges()
+    };
+    assert_eq!(error_fields(&bad_opt), vec!["opt_mode"]);
+}
+
+#[derive(JobSpec, Default)]
+#[spec(kind = "Train", subcommand = "hyphen")]
+struct HyphenArgv {
+    #[job(label = "Str", group = "G", argv = "--str")]
+    s: String,
+    #[job(label = "OptStr", group = "G", argv = "--opt-str")]
+    opt_s: Option<String>,
+    #[job(label = "Csv", group = "G", argv = "--csv", csv)]
+    csv: Vec<String>,
+    #[job(label = "Rep", group = "G", argv = "--rep", repeat)]
+    rep: Vec<String>,
+}
+
+#[test]
+fn hyphen_prefixed_values_use_equals_across_string_and_list_forms() {
+    let h = HyphenArgv {
+        s: "-foo".into(),
+        opt_s: Some("-bar".into()),
+        csv: vec!["-first".into(), "second".into()],
+        rep: vec!["-x".into(), "y".into()],
+    };
+    assert_eq!(
+        h.to_argv(),
+        [
+            "--str=-foo",
+            "--opt-str=-bar",
+            "--csv=-first,second",
+            "--rep=-x",
+            "--rep",
+            "y",
+        ]
     );
 }

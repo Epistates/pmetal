@@ -232,18 +232,6 @@ mod tests {
     }
 
     #[test]
-    fn argv_round_trip() {
-        let spec = EvalSpec {
-            model: "m".into(),
-            dataset: "d".into(),
-            ..Default::default()
-        };
-        let argv = spec.to_argv();
-        assert!(argv.contains(&"--model".to_string()));
-        assert!(argv.contains(&"--dataset".to_string()));
-    }
-
-    #[test]
     fn perplexity_needs_a_dataset_and_a_task_does_not() {
         let base = EvalSpec {
             model: "m".into(),

@@ -58,8 +58,8 @@ pub struct MergeSpec {
           help = "Every method but linear, slerp, multislerp and passthrough merges what each model changed from a base model, which it then needs",
           enum_options = ["linear", "slerp", "ties", "dare_ties", "dare_linear",
                           "task_arithmetic", "della", "della_linear", "breadcrumbs",
-                          "model_stock", "consensus", "multislerp", "nearswap", "ram",
-                          "ram_plus", "passthrough"],
+                          "breadcrumbs_ties", "model_stock", "consensus", "multislerp",
+                          "nearswap", "ram", "ram_plus", "passthrough"],
           default = "slerp")]
     #[serde(default = "default_method")]
     pub method: String,
@@ -338,7 +338,7 @@ mod tests {
             Some(crate::FieldKind::Enum { options }) => options,
             other => panic!("method is not an enum: {other:?}"),
         };
-        assert_eq!(options.len(), 16);
+        assert_eq!(options.len(), 17);
         for method in METHODS_WITHOUT_BASE {
             assert!(options.contains(method), "{method}");
         }
@@ -360,19 +360,5 @@ mod tests {
             spec.base = Some("ancestor".into());
             assert!(spec.normalize().is_ok(), "{method}");
         }
-    }
-
-    #[test]
-    fn argv_round_trip() {
-        let spec = MergeSpec {
-            model_a: "a".into(),
-            model_b: "b".into(),
-            output: "o".into(),
-            ..Default::default()
-        };
-        let argv = spec.to_argv();
-        assert!(argv.contains(&"--model-a".to_string()));
-        assert!(argv.contains(&"--model-b".to_string()));
-        assert!(argv.contains(&"--output".to_string()));
     }
 }

@@ -384,22 +384,3 @@ fn default_weight_decay() -> f64 {
 fn default_max_grad_norm() -> f64 {
     1.0
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn argv_round_trip() {
-        let spec = RlkdSpec {
-            model: "m".into(),
-            teacher_model: "t".into(),
-            dataset: "d".into(),
-            ..Default::default()
-        };
-        let argv = spec.to_argv();
-        assert!(argv.contains(&"--model".to_string()));
-        assert!(argv.contains(&"--teacher-model".to_string()));
-        assert!(argv.contains(&"--dataset".to_string()));
-    }
-}

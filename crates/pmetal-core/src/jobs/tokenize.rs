@@ -84,21 +84,3 @@ fn default_text_column() -> String {
 fn default_docs_per_shard() -> usize {
     10000
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn argv_round_trip() {
-        let spec = TokenizeSpec {
-            input: "i".into(),
-            output: "o".into(),
-            tokenizer: "t".into(),
-            ..Default::default()
-        };
-        let argv = spec.to_argv();
-        assert!(argv.contains(&"--input".to_string()));
-        assert!(argv.contains(&"--tokenizer".to_string()));
-    }
-}

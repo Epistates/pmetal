@@ -256,5 +256,43 @@ mod tests {
             err.contains("config output") && err.contains("empty"),
             "{err}"
         );
+        let err = output_path("/", "config output").unwrap_err().to_string();
+        assert!(err.contains("filesystem root"), "{err}");
+    }
+
+    #[test]
+    fn adapter_helpers_resolve_weights_directories_and_base_models() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        assert_eq!(find_adapter_weights(root), None);
+        let legacy = root.join(LEGACY_ADAPTER_WEIGHTS);
+        std::fs::write(&legacy, b"legacy").unwrap();
+        assert_eq!(find_adapter_weights(root), Some(legacy.clone()));
+        assert_eq!(find_adapter_weights(&legacy), Some(legacy.clone()));
+
+        let peft = root.join(ADAPTER_WEIGHTS);
+        std::fs::write(&peft, b"peft").unwrap();
+        assert_eq!(find_adapter_weights(root), Some(peft.clone()));
+
+        assert_eq!(adapter_dir(root), root);
+        assert_eq!(adapter_dir(&peft), root);
+        assert_eq!(adapter_dir("adapter_model.safetensors"), PathBuf::from("."));
+
+        assert_eq!(
+            adapter_base_model(&serde_json::json!({
+                "base_model_name_or_path": "org/peft-base",
+                "base_model": "org/legacy-base"
+            })),
+            Some("org/peft-base".into())
+        );
+        assert_eq!(
+            adapter_base_model(&serde_json::json!({
+                "base_model_name_or_path": "",
+                "base_model": "org/legacy-base"
+            })),
+            Some("org/legacy-base".into())
+        );
+        assert_eq!(adapter_base_model(&serde_json::json!({})), None);
     }
 }

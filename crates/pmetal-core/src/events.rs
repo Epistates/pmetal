@@ -1070,13 +1070,6 @@ mod tests {
     }
 
     #[test]
-    fn null_sink_drops() {
-        let sink = NullSink;
-        sink.emit(JobEvent::started("j", JobKind::Train));
-        assert!(!sink.is_cancelled());
-    }
-
-    #[test]
     fn jsonl_sink_keeps_the_first_write_error() {
         struct Failing(u32);
         impl Write for Failing {
@@ -1107,5 +1100,213 @@ mod tests {
         let line = std::str::from_utf8(&inner).unwrap();
         let back = parse_event(line).unwrap();
         assert_eq!(back.job_id(), "j");
+    }
+
+    #[test]
+    fn broadcast_sink_fans_out_and_aggregates_cancellation() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        struct RecordingSink {
+            events: Mutex<Vec<JobEvent>>,
+            cancelled: AtomicBool,
+        }
+        impl JobEventSink for RecordingSink {
+            fn emit(&self, event: JobEvent) {
+                self.events.lock().unwrap().push(event);
+            }
+            fn is_cancelled(&self) -> bool {
+                self.cancelled.load(Ordering::Relaxed)
+            }
+        }
+
+        let a = Arc::new(RecordingSink {
+            events: Mutex::new(Vec::new()),
+            cancelled: AtomicBool::new(false),
+        });
+        let b = Arc::new(RecordingSink {
+            events: Mutex::new(Vec::new()),
+            cancelled: AtomicBool::new(false),
+        });
+        let broadcast = BroadcastSink::new(vec![a.clone(), b.clone()]);
+        assert!(!broadcast.is_cancelled());
+
+        broadcast.emit(JobEvent::started("j1", JobKind::Distill));
+        assert_eq!(a.events.lock().unwrap().len(), 1);
+        assert_eq!(b.events.lock().unwrap().len(), 1);
+
+        b.cancelled.store(true, Ordering::Relaxed);
+        assert!(broadcast.is_cancelled());
+    }
+
+    #[test]
+    fn training_callback_to_sink_forwards_events_and_cancellation() {
+        use crate::TrainingCallback;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        #[derive(Default)]
+        struct Capture {
+            events: Mutex<Vec<JobEvent>>,
+            cancelled: AtomicBool,
+        }
+        impl JobEventSink for Capture {
+            fn emit(&self, event: JobEvent) {
+                self.events.lock().unwrap().push(event);
+            }
+            fn is_cancelled(&self) -> bool {
+                self.cancelled.load(Ordering::Relaxed)
+            }
+        }
+
+        let sink = Arc::new(Capture::default());
+        let mut cb = TrainingCallbackToSink::with_kind("job-42", JobKind::Grpo, sink.clone());
+        cb.on_train_start();
+        cb.on_step_end(3, 1.25);
+        cb.on_step_end_with_metrics(&StepMetrics {
+            step: 4,
+            loss: 0.75,
+            ..StepMetrics::default()
+        });
+        cb.on_epoch_end(
+            0,
+            &EvalMetrics {
+                loss: 0.5,
+                perplexity: 1.65,
+                ..EvalMetrics::default()
+            },
+        );
+        cb.on_save(std::path::Path::new("/tmp/ckpt"));
+        cb.on_lr_event("reduced to 1e-5");
+        cb.on_train_end();
+
+        assert!(!cb.should_stop());
+        sink.cancelled.store(true, Ordering::Relaxed);
+        assert!(cb.should_stop());
+
+        let events = sink.events.lock().unwrap();
+        assert_eq!(events.len(), 8);
+        assert!(events.iter().all(|e| e.job_id() == "job-42"));
+        assert!(matches!(
+            events[0],
+            JobEvent::Started {
+                kind: JobKind::Grpo,
+                ..
+            }
+        ));
+        assert!(matches!(
+            events[7],
+            JobEvent::Phase {
+                phase: Phase::Complete,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn job_status_apply_event_state_transitions_and_set_job_id() {
+        let mut ev = JobEvent::started("old-id", JobKind::Train);
+        assert_eq!(ev.job_id(), "old-id");
+        ev.set_job_id("new-id");
+        assert_eq!(ev.job_id(), "new-id");
+
+        let mut status: JobStatus<()> = JobStatus::Idle;
+        status.apply_event(&ev);
+        assert!(matches!(
+            status,
+            JobStatus::Starting {
+                phase: Phase::ResolvingModel
+            }
+        ));
+
+        status.apply_event(&JobEvent::Phase {
+            job_id: "new-id".into(),
+            phase: Phase::Training,
+        });
+        assert!(matches!(
+            status,
+            JobStatus::Starting {
+                phase: Phase::Training
+            }
+        ));
+
+        status.apply_event(&JobEvent::Progress {
+            job_id: "new-id".into(),
+            progress: Progress {
+                current: 5,
+                total: Some(10),
+                label: "steps".into(),
+            },
+        });
+        assert!(matches!(
+            &status,
+            JobStatus::Running {
+                progress: Some(p),
+                last_metric: None,
+            } if p.current == 5 && p.total == Some(10)
+        ));
+
+        // Mid-run phase must not regress Running back to Starting.
+        status.apply_event(&JobEvent::Phase {
+            job_id: "new-id".into(),
+            phase: Phase::SavingWeights,
+        });
+        assert!(matches!(status, JobStatus::Running { .. }));
+
+        status.apply_event(&JobEvent::Metric {
+            job_id: "new-id".into(),
+            payload: MetricPayload::Step(StepMetrics {
+                step: 5,
+                loss: 0.25,
+                ..StepMetrics::default()
+            }),
+        });
+        assert!(matches!(
+            &status,
+            JobStatus::Running {
+                progress: Some(_),
+                last_metric: Some(_),
+            }
+        ));
+
+        status.apply_event(&JobEvent::Cancelled {
+            job_id: "new-id".into(),
+            ts: 0,
+        });
+        assert!(matches!(status, JobStatus::Cancelled));
+
+        // Terminal state absorbs subsequent events.
+        status.apply_event(&JobEvent::failed("new-id", "late error"));
+        assert!(matches!(status, JobStatus::Cancelled));
+    }
+
+    #[test]
+    fn phase_messages_match_variants() {
+        assert_eq!(Phase::ResolvingModel.message(), "Resolving model…");
+        assert_eq!(
+            Phase::ServerReady {
+                address: "127.0.0.1:8080".into()
+            }
+            .message(),
+            "Listening on 127.0.0.1:8080"
+        );
+        assert_eq!(
+            Phase::Failed {
+                reason: "oom".into()
+            }
+            .message(),
+            "Failed: oom"
+        );
+        assert_eq!(
+            Phase::Custom {
+                name: "warm_up".into()
+            }
+            .message(),
+            "warm_up"
+        );
     }
 }

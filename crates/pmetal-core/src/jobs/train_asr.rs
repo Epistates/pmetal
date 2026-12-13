@@ -298,10 +298,4 @@ mod tests {
         spec.eval_dataset = Some("held-out.jsonl".into());
         spec.normalize().expect("valid");
     }
-
-    #[test]
-    fn subcommand_and_kind() {
-        assert_eq!(TrainAsrSpec::subcommand(), "train-asr");
-        assert_eq!(TrainAsrSpec::job_kind(), crate::JobKind::TrainAsr);
-    }
 }

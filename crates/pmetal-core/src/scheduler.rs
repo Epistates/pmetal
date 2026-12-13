@@ -542,4 +542,22 @@ mod tests {
         assert!(lr > 0.0);
         assert!(lr < 1e-4);
     }
+
+    #[test]
+    fn step_state_tracking_matches_get_lr_and_completion() {
+        let mut s = LearningRateScheduler::new(1e-3, 4, 0, LrSchedulerType::Linear);
+        assert_eq!(s.current_step(), 0);
+        assert!(!s.is_complete());
+        assert!((s.current_lr() - s.get_lr(0)).abs() < 1e-12);
+
+        s.step();
+        assert_eq!(s.current_step(), 1);
+        assert!((s.current_lr() - s.get_lr(1)).abs() < 1e-12);
+        assert!(!s.is_complete());
+
+        s.set_step(4);
+        assert_eq!(s.current_step(), 4);
+        assert!(s.is_complete());
+        assert!((s.current_lr() - s.get_lr(4)).abs() < 1e-12);
+    }
 }
