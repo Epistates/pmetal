@@ -20,10 +20,12 @@ class JobsStore {
   error = $state<string | null>(null);
   /** Output of jobs somebody looked at, by job id. */
   logs = $state<Record<string, OutputLine[]>>({});
-  /** Steps of jobs somebody looked at, for the chart. */
+  /** Steps of jobs somebody looked at, cached by job id. */
   steps = $state<Record<string, StepPoint[]>>({});
   #stepsNext: Record<string, number> = {};
+  #following = new Set<string>();
   #stepsBusy = new Set<string>();
+  #stepsDirty = new Set<string>();
 
   get active(): JobView[] {
     return this.jobs.filter((j) => j.state === 'running' || j.state === 'stopping');
@@ -44,7 +46,7 @@ class JobsStore {
       this.error = null;
       // What was being looked at is read again, in case events were missed.
       for (const id of Object.keys(this.logs)) void this.loadLogs(id);
-      for (const id of Object.keys(this.#stepsNext)) void this.pullSteps(id);
+      for (const id of this.#following) void this.pullSteps(id);
     } catch (e) {
       this.error = api.errorMessage(e);
     } finally {
@@ -61,7 +63,7 @@ class JobsStore {
     } else {
       this.jobs = [job, ...this.jobs];
     }
-    if (job.id in this.#stepsNext && before?.step !== job.step) {
+    if (this.#following.has(job.id) && before?.step !== job.step) {
       void this.pullSteps(job.id);
     }
   }
@@ -89,24 +91,39 @@ class JobsStore {
 
   /** Read a job's steps so they can be charted and followed. */
   async loadSteps(id: string) {
+    this.#following.add(id);
     if (!(id in this.#stepsNext)) {
       this.#stepsNext[id] = 0;
-      this.steps[id] = [];
+      this.steps[id] ??= [];
     }
     await this.pullSteps(id);
   }
 
   async pullSteps(id: string) {
-    if (this.#stepsBusy.has(id)) return;
+    if (this.#stepsBusy.has(id)) {
+      this.#stepsDirty.add(id);
+      return;
+    }
     this.#stepsBusy.add(id);
     try {
-      const page = await api.jobSteps(id, this.#stepsNext[id] ?? 0);
-      this.#stepsNext[id] = page.next_since;
-      if (page.steps.length) this.steps[id] = (this.steps[id] ?? []).concat(page.steps);
+      do {
+        this.#stepsDirty.delete(id);
+        const since = (this.#stepsNext[id] ??= 0);
+        const page = await api.jobSteps(id, since);
+        // Stop if the job was forgotten while this request was in flight.
+        if (!(id in this.#stepsNext)) break;
+        this.#stepsNext[id] = page.next_since;
+        if (since === 0) {
+          this.steps[id] = page.steps;
+        } else if (page.steps.length) {
+          this.steps[id] = (this.steps[id] ?? []).concat(page.steps);
+        }
+      } while (this.#stepsDirty.has(id));
     } catch {
       // The job was removed.
     } finally {
       this.#stepsBusy.delete(id);
+      this.#stepsDirty.delete(id);
     }
   }
 
@@ -128,13 +145,14 @@ class JobsStore {
     delete this.logs[id];
     delete this.steps[id];
     delete this.#stepsNext[id];
+    this.#following.delete(id);
+    this.#stepsDirty.delete(id);
   }
 
   /** Stop looking at a job's output and steps (they stop being followed). */
   release(id: string) {
     delete this.logs[id];
-    delete this.steps[id];
-    delete this.#stepsNext[id];
+    this.#following.delete(id);
   }
 }
 

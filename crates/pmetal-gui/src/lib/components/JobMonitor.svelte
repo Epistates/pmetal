@@ -15,9 +15,10 @@
 
   let { job, onremoved }: Props = $props();
 
+  const jobId = $derived(job.id);
   const active = $derived(job.state === 'running' || job.state === 'stopping');
-  const lines = $derived(jobsStore.logs[job.id] ?? []);
-  const points = $derived(jobsStore.steps[job.id] ?? []);
+  const lines = $derived(jobsStore.logs[jobId] ?? []);
+  const points = $derived(jobsStore.steps[jobId] ?? []);
 
   let logEl = $state<HTMLElement | null>(null);
   let follow = $state(true);
@@ -66,8 +67,10 @@
   }
 
   // Follow this job's output and steps while it is shown.
+  // Keyed on `jobId` (a derived primitive string) so job updates that replace
+  // the `job` object reference with the same id do not trigger cleanup.
   $effect(() => {
-    const id = job.id;
+    const id = jobId;
     void jobsStore.loadLogs(id);
     void jobsStore.loadSteps(id);
     return () => jobsStore.release(id);
