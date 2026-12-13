@@ -27,12 +27,11 @@ use pmetal::trainer::orchestrator::{TrainingJobConfig, run_training};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = TrainingJobConfig {
-        model_id: "Qwen/Qwen3-0.6B".to_string(),
-        dataset: "data.jsonl".to_string(),
-        output_dir: "./output".to_string(),
-        ..Default::default()
-    };
+    let config = TrainingJobConfig::builder()
+        .model_id("Qwen/Qwen3-0.6B")
+        .dataset("data.jsonl")
+        .output_dir("./output")
+        .build();
 
     // No phase callback, no training callbacks.
     let result = run_training(config, None, Vec::new()).await?;
@@ -109,7 +108,7 @@ rest come in transitively.
 | `korean-word-timings` | `pmetal-speech` | no | Embeds Korean dictionary for Qwen3-ForcedAligner word timings |
 | `serve` | `pmetal-serve` | no | OpenAI-, Anthropic-, and Ollama-compatible inference server (`pmetal serve`) |
 | `mcp` | `pmetal-mcp` | no | MCP server over stdio (`pmetal mcp`) |
-| `full` | sub-crates | no | Every sub-crate feature (not `cli`, `serve` or `mcp`) |
+| `full` | sub-crates | no | Every core/ML sub-crate (`core`, `gguf`, `metal`, `hub`, `distributed`, `runtime`, `cache`, `models`, `lora`, `data`, `trainer`, `distill`, `merge`, `vocoder`, `speech`, `image`, `ane`; excludes `cli`, `dashboard`, `supervisor`, `serve`, `mcp`, `native-only`, `japanese-word-timings`, `korean-word-timings`) |
 
 `serve` and `mcp` stay opt-in so library consumers don't inherit axum and turbomcp. The prebuilt
 release binary and the Homebrew formula both enable them; a build from source does with
@@ -131,9 +130,17 @@ PMetal auto-detects Apple Silicon capabilities and tunes kernel parameters per d
 # Device info
 cargo run -p pmetal --example device_info
 
-# Inference
+# Inference (low-level DynamicModel + generate_cached_async)
 cargo run -p pmetal --example inference -- \
     --model ./path/to/model --prompt "What is 2+2?"
+
+# Inference (high-level InferenceRunner pipeline)
+cargo run -p pmetal --example inference_runner -- \
+    --model Qwen/Qwen3-0.6B --prompt "What is 2+2?"
+
+# Fine-tuning with the high-level orchestrator (same pipeline as `pmetal train`)
+cargo run -p pmetal --example orchestrator_train -- \
+    --model Qwen/Qwen3-0.6B --dataset examples/sample_dataset.jsonl
 
 # Fine-tuning with direct sub-crate orchestration
 cargo run -p pmetal --example finetune_manual -- \
@@ -172,6 +179,7 @@ use pmetal::trainer; // pmetal-trainer
 use pmetal::vocoder; // pmetal-vocoder
 ```
 
+Plus top-level library modules: `pmetal::inference_runner` (`InferenceRunner`, `InferenceRunnerConfig`), `pmetal::native_inference`, and `pmetal::version` (`device_info`, `banner`).
 With the `serve` and `mcp` features enabled, `pmetal::serve` (`pmetal-serve`) and `pmetal::mcp` (`pmetal-mcp`) are also re-exported.
 
 ## License

@@ -77,6 +77,73 @@ fn main() -> pmetal_image::Result<()> {
 }
 ```
 
+### GGUF override, LoRA adapters, and animated GIFs
+
+```rust,no_run
+use std::path::Path;
+use pmetal_image::{KandinskyImageSrPipeline, LoraSpec, QuantizationMode, VideoUpscaleOptions};
+
+fn upscale_gif_with_lora() -> pmetal_image::Result<()> {
+    let lora = LoraSpec::parse("./detail.safetensors:0.75")?;
+    let pipe = KandinskyImageSrPipeline::from_dir_with_options(
+        Path::new("./Kandinsky-ImageSR-2.0"),
+        QuantizationMode::Q8,
+        Some(Path::new("./kandinsky-q4_k_m.gguf")),
+        &[lora],
+    )?;
+    let _report = pipe.upscale_gif_file(
+        Path::new("anim.gif"),
+        Path::new("anim_2x.gif"),
+        &VideoUpscaleOptions::default(),
+        None,
+    )?;
+    Ok(())
+}
+```
+
+### FLUX latent diffusion primitives
+
+```rust,no_run
+use std::path::Path;
+use pmetal_image::{FluxGenerationOptions, FluxPipeline, QuantizationMode};
+use pmetal_runtime::compat::Array;
+
+fn generate_flux(prompt_embeds: &Array, pooled: &Array) -> pmetal_image::Result<()> {
+    let pipe = FluxPipeline::from_dir(
+        Path::new("./FLUX.1-dev"),
+        QuantizationMode::Q8,
+        None,
+        &[],
+    )?;
+    let img = pipe.generate_from_embeddings(prompt_embeds, pooled, &FluxGenerationOptions::default())?;
+    img.save("flux.png")?;
+    Ok(())
+}
+```
+
+## Modules
+
+| Module | Description |
+|--------|-------------|
+| `pipeline` | `KandinskyImageSrPipeline`, `UpscaleOptions`, `UpscaleReport`, `StageProfile`, `TileProgress` |
+| `kandinsky_dit` | `KandinskyImageSrTransformer` 3D DiT and `QuantizationMode` |
+| `vae` | `AutoencoderKl` 2D NHWC VAE with tiled encode/decode |
+| `scheduler` | `FlowMatchEulerDiscreteScheduler` and `calculate_dynamic_shift` |
+| `tiling` | Overlapping tile grids and rolling row-band blending |
+| `postprocess` | `BitDepth`, `ColorFix` (`Adain`, `Wavelet`), ICC and JPEG quality handling |
+| `video` | Pure-Rust GIF (`upscale_gif_file`) and `ffmpeg` video (`upscale_video_file`, `probe_video`) |
+| `lora` | `LoraSpec` and Diffusers/Kohya `DiffusionLora` loading |
+| `gguf`, `weights` | GGUF transformer reading and pre-quantized bundle saving/loading |
+| `kernels` | Custom Metal NHWC GroupNorm+SiLU and interleaved 3D RoPE kernels |
+| `flux_dit`, `flux_pipeline` | `FluxTransformer2D` and `FluxPipeline` |
+| `error` | `ImageError` and `Result` |
+
+## Requirements
+
+- Rust 1.95 or later
+- macOS 14 or later on Apple Silicon
+- `ffmpeg` and `ffprobe` on `PATH` for video container upscaling (`upscale_video_file`, `probe_video`)
+
 ## License
 
 MIT OR Apache-2.0

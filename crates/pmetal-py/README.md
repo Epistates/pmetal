@@ -65,7 +65,26 @@ print(result.final_loss, result.weights_path)
 ```
 
 `pmetal.finetune("Qwen/Qwen3-0.6B", "train.jsonl", epochs=1)` is the one-line
-form. Callbacks are any object with some of these methods:
+form. For Unsloth / TRL-style workflows, `FastLanguageModel`, `SFTConfig`,
+`SFTTrainer`, `GRPOConfig`, and `GRPOTrainer` wrap the same Rust specs and
+native engines:
+
+```python
+from pmetal import FastLanguageModel, SFTConfig, SFTTrainer
+
+model, tokenizer = FastLanguageModel.from_pretrained(
+    "Qwen/Qwen3-0.6B", max_seq_length=2048, load_in_4bit=True
+)
+model = FastLanguageModel.get_peft_model(model, r=16, lora_alpha=32, use_rslora=True)
+result = SFTTrainer(
+    model=model,
+    train_dataset="train.jsonl",
+    args=SFTConfig(output_dir="./out", num_train_epochs=1, auto_fit=True),
+).train()
+model.save_pretrained_gguf("./out/model.gguf", quantization_method="q4_k_m")
+```
+
+Callbacks are any object with some of these methods:
 
 | Method | Called |
 |---|---|
@@ -131,7 +150,8 @@ seconds (30 by default); `pmetal train` finishes its step and saves the adapter.
 The job inherits the environment and working directory of the program.
 `job.logs()` is the last lines it printed, `job.metrics` what it reported of its
 progress, and `JobResult.stdout` its whole standard output (a `--json` result is
-not cut at a log line's limit). The command line is found from `cli=`,
+not cut at a log line's limit). You can also invoke the bundled CLI via
+`python -m pmetal <args>`. The command line is found from `cli=`,
 `PMETAL_BIN`, the one shipped in the package, then `PATH`. Failures are
 `JobFailedError`; a stopped job is `CancelledError`.
 
@@ -216,8 +236,8 @@ aborts the interpreter on a Rust panic instead of raising `PanicException`
 `wheel` profile is release optimization with `panic = "unwind"`. MLX is linked
 statically (`PMETAL_MLX_STATIC=1`) so the wheel runs where it was not built, the
 deployment target gives the wheel its `macosx_14_0` tag, and the `mlx.metallib`
-built with that MLX and the `pmetal` command line go in `py_src/pmetal/` before
-the build, which `just build-wheel` does.
+built with that MLX goes in `py_src/pmetal/` while the `pmetal` command line
+goes in `py_src/pmetal/_bin/pmetal` before the build, which `just build-wheel` does.
 
 ## License
 

@@ -16,7 +16,7 @@ HuggingFace Hub integration for PMetal: download, verify, search, size for this 
 - **Verified.** Every file is checked against the size the Hub lists (optionally its SHA-256), and
   the result must pass `verify_model_dir`, which reads headers only: safetensors files exactly as
   long as their headers say, GGUF sets complete.
-- **Offline and flaky networks.** `HF_HUB_OFFLINE` (or `HubOptions::offline`) never touches the
+- **Offline and flaky networks.** `HF_HUB_OFFLINE` (or `HubOptions { offline: Some(true), .. }`, queried via `is_offline()`) never touches the
   network; a named branch falls back to the copy last cached for it when the Hub is unreachable.
   Requests have connect and stall timeouts and a bounded retry count.
 - **Search that knows your Mac.** Results carry the real weight size (from tensor dtypes) and can be
@@ -191,6 +191,26 @@ for problem in &report.problems {
 }
 ```
 
+Inspecting safetensors headers and offline `HubOptions`:
+
+```rust
+use pmetal_hub::{HubOptions, tensors::summarize_safetensors};
+use safetensors::tensor::{Dtype, TensorView, serialize_to_file};
+
+let opts = HubOptions { offline: Some(true), ..Default::default() };
+assert!(opts.is_offline());
+
+let dir = tempfile::tempdir().unwrap();
+let path = dir.path().join("model.safetensors");
+let data = [0u8; 8];
+let view = TensorView::new(Dtype::F32, vec![2], &data).unwrap();
+serialize_to_file([("weight", view)], None, &path).unwrap();
+
+let summary = summarize_safetensors(&path).unwrap();
+assert_eq!(summary.tensors, 1);
+assert_eq!(summary.elements(), 2);
+```
+
 ### Publish a Model
 
 `upload_model` creates the repository if it is missing and writes the directory in one commit.
@@ -240,8 +260,11 @@ fn manage() -> Result<(), Box<dyn std::error::Error>> {
 | `HF_HUB_DISABLE_IMPLICIT_TOKEN` | Ignore every token source but an explicit one |
 | `HF_ENDPOINT` | Hub base URL (a mirror, a private deployment) |
 | `HF_HOME` | Hugging Face home (default: `~/.cache/huggingface`) |
-| `HF_HUB_CACHE` | Hub cache directory (default: `$HF_HOME/hub`) |
+| `XDG_CACHE_HOME` | Fallback cache base when `HF_HOME` is unset |
+| `HF_HUB_CACHE` / `HUGGINGFACE_HUB_CACHE` | Hub cache directory (default: `$HF_HOME/hub`) |
+| `HF_DATASETS_CACHE` | Datasets cache directory |
 | `HF_HUB_OFFLINE` | `1` to use only the local cache |
+| `HF_HUB_USER_AGENT_ORIGIN` | Optional origin tag appended to Hub HTTP `User-Agent` headers |
 
 ## Modules
 
@@ -252,10 +275,10 @@ fn manage() -> Result<(), Box<dyn std::error::Error>> {
 | `resolve` | `resolve_model_path`, `is_hf_id` and the `org/repo:QUANT` selector: a repository id or a local path to a directory on disk |
 | `search` | Model search, metadata, model cards, GGUF variants |
 | `select` | Which files a model needs (weight formats, GGUF quantizations, shards) |
-| `tensors` | Safetensors header summaries |
+| `tensors` | Safetensors header summaries (`summarize_safetensors`, `SafetensorsSummary`) |
 | `torch` | Memory-mapped, restricted reading of PyTorch checkpoints; conversion to safetensors |
 | `web_search` | Private web search and SSRF-guarded page reader |
-| *(re-exported)* | Model downloads (`download_model`, `download_file`, `DownloadPlan`), dataset downloads (`download_dataset`), directory verification (`verify_model`), local cache management (`list_cached_models`, `clear_cache`), and publishing (`upload_model`, `create_repo`) |
+| *(re-exported)* | Model downloads (`download_model`, `download_file`, `DownloadPlan`), dataset downloads (`download_dataset`), directory verification (`verify_model_dir`, `ModelDirReport`), local cache management (`list_cached_models`, `clear_cache`), auth (`resolve_token`), client/progress (`HubOptions`, `ProgressCallback`, `TransferProgress`), index helpers (`safetensors_index`), and publishing (`upload_model`, which creates the repo when needed) |
 
 ## Feature flags
 

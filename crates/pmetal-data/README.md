@@ -18,9 +18,11 @@ named explicitly; custom columns override both.
 | **Messages** | Chat format (content parts, tool calls, `tools`, per-message `weight`) | `{"messages": [...]}` |
 | **ShareGPT** | Conversation format | `{"conversations": [...]}` |
 | **Alpaca** | Instruction format | `{"instruction": ..., "input": ..., "output": ...}` |
-| **Prompt/completion** | Strings or message lists; only the completion trains | `{"prompt": ..., "completion": ...}` |
+| **Prompt/completion** | Strings or message lists (`prompt`/`question`/`query`/`input` + `completion`/`response`/`output`/`answer`); only the completion trains | `{"prompt": ..., "completion": ...}` |
 | **Reasoning** | Problem, thinking, solution | `{"problem": ..., "thinking": ..., "solution": ...}` |
-| **Text** | Raw text, trained whole | `{"text": "..."}` |
+| **Text** | Raw text (`text` or `content`), trained whole | `{"text": "..."}` |
+| **Custom** | Explicit column mapping (`DatasetFormat::Custom`) | `text_column`, `text_columns`, `prompt_column`, `response_column` |
+| **Embedding** | Contrastive pairs or triplets (`EmbeddingDataset`) | `{"text_a": ..., "text_b": ..., "label": 0.9}` or `{"anchor": ..., "positive": ..., "negative": ...}` |
 
 Rows come from JSONL, JSON, Parquet, Arrow (IPC file or stream) and CSV/TSV
 files, or from a directory: a Hugging Face dataset repository's `train` split,
@@ -32,6 +34,7 @@ every shard in order (`rows::RowReader`).
 - **Response Masking**: The loss covers the assistant's turns (or the completion) only, cut from token offsets
 - **Resumable Loading**: Epoch order is a function of the seed; `state()` / `restore()` resume mid-epoch; ranks shard equally
 - **Length-Grouped Batching, Mixing, Deduplication**: `DataLoader::with_length_grouping`, `TrainingDataset::mix`, `dedup`
+- **Embedding Datasets**: `EmbeddingDataset` auto-detects pair (`text_a`/`text_b`, `sentence1`/`sentence2`, `query`/`positive`) and triplet (`anchor`/`positive`/`negative`) JSONL files for `EmbeddingTrainer`
 - **Streaming Corpora**: `streaming::tokenize_corpus` and a resumable shard reader for pretraining
 - **Tokenizer Integration**: HuggingFace tokenizers, including the tokenizer a GGUF-only checkpoint carries in its metadata (`gguf_tokenizer::build_tokenizer`)
 - **Chat templates**: a model's own Jinja template, executed as shipped (`jinja_chat`), with built-in renderings for base models; `ReasoningSplitter` and `StreamFormatter` separate a thinking model's reasoning from its answer in a token stream
@@ -65,12 +68,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(rows.len() < dataset.len());
     assert_eq!(stats.num_sequences, 8);
 
-    let config = DataLoaderConfig {
-        batch_size: 4,
-        max_seq_len: 1024,
-        shuffle: false,
-        ..Default::default()
-    };
+    let config = DataLoaderConfig::builder()
+        .batch_size(4)
+        .max_seq_len(1024)
+        .shuffle(false)
+        .build();
     let mut loader = DataLoader::new(dataset, config, None);
     let mut batches = 0;
     while let Some(batch) = loader.next_batch() {
@@ -99,13 +101,12 @@ fn load(model_dir: &str) -> Result<(), Box<dyn std::error::Error>> {
         None, // custom column config
     )?;
 
-    let config = DataLoaderConfig {
-        batch_size: 4,
-        max_seq_len: 2048,
-        shuffle: true,
-        pad_token_id: tokenizer.pad_token_id().unwrap_or(0),
-        ..Default::default()
-    };
+    let config = DataLoaderConfig::builder()
+        .batch_size(4)
+        .max_seq_len(2048)
+        .shuffle(true)
+        .pad_token_id(tokenizer.pad_token_id().unwrap_or(0))
+        .build();
 
     let mut loader = DataLoader::new(dataset, config, None);
     while let Some(batch) = loader.next_batch() {
@@ -144,14 +145,34 @@ use pmetal_data::{PackerConfig, SequencePacker, TrainingDataset};
 
 fn pack(dataset: &TrainingDataset) -> Result<(), Box<dyn std::error::Error>> {
     let packer = SequencePacker::new(PackerConfig::with_max_length(2048));
-    let (batches, stats) = packer.pack_with_stats(dataset.samples())?;
+    let (rows, stats) = packer.pack_with_stats(dataset.samples())?;
     println!(
-        "{} sequences -> {} batches, {:.1}% efficiency",
+        "{} sequences -> {} packed rows, {:.1}% efficiency",
         stats.num_sequences,
-        batches.len(),
+        rows.len(),
         stats.efficiency * 100.0
     );
     Ok(())
+}
+```
+
+### Embedding Pair & Triplet Datasets
+
+```rust
+use pmetal_data::EmbeddingDataset;
+use std::io::Write;
+
+let dir = tempfile::tempdir().unwrap();
+let path = dir.path().join("pairs.jsonl");
+let mut f = std::fs::File::create(&path).unwrap();
+writeln!(f, r#"{{"text_a": "rust metal gpu", "text_b": "apple silicon metal compute", "label": 0.9}}"#).unwrap();
+
+match EmbeddingDataset::from_jsonl(&path).unwrap() {
+    EmbeddingDataset::Pairs(pairs) => {
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].label, Some(0.9));
+    }
+    EmbeddingDataset::Triplets(_) => unreachable!(),
 }
 ```
 
@@ -220,7 +241,7 @@ A tokenizer also reports the span of the text each token covers
 
 | Module | Description |
 |--------|-------------|
-| `dataset` | Dataset abstractions, loading, mixing and deduplication |
+| `dataset` | Dataset abstractions (`TrainingDataset`, `EmbeddingDataset`), loading, mixing and deduplication |
 | `rows` | Rows of any dataset container (JSONL, JSON, Parquet, Arrow, CSV, shard directories) |
 | `dataloader` | Batching, sharding, resumable epochs |
 | `doc_ingest` | Raw document ingestion (`.txt`, `.md`, `.pdf`, `.html`, `.csv`, `.json`, `.yaml`, `.docx`/`.rtf`) into fine-tuning/pretraining JSONL |

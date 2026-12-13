@@ -47,10 +47,10 @@ pmetal train \
 | `--loraplus-lr-ratio` | none | LoRA+ learning-rate multiplier for `B` matrices relative to `A` matrices (e.g. `16.0`) |
 | `--dora` | `false` | Train DoRA (weight-decomposed LoRA) adapters: slower per step, usually better at low rank |
 | `--rslora` | `false` | Rank-stabilized scaling (`alpha/sqrt(r)` instead of `alpha/r`), which keeps the update magnitude steady as rank grows |
-| `--quantization` | `none` | QLoRA base format: `none`, `nf4`, `fp4` (NVFP4) or `int8` |
+| `--quantization` | `none` | QLoRA base format: `none`, `nf4`, `fp4` (NVFP4), `mxfp4` or `int8` |
 | `--quant-block-size` | `64` | Weights per scale for `nf4` and `int8` (32, 64 or 128; `fp4`'s block is 16) |
 | `--double-quant` | `false` | Pack `nf4`'s absmax values to 8 bits as well |
-| `--qat` | none | Quantization-Aware Training target scheme (STE fake quantization during training) |
+| `--qat` | none | Quantization-Aware Training target scheme (STE fake quantization during training): `int4`, `int4-sym`, `int8`, `nf4`, `nf4-dq`, `nvfp4` or `mxfp4` |
 | `--qat-delay` | `0.0` | Fraction of steps to warm up before enabling QAT fake quantization (`0.0`..`0.95`, e.g. `0.8`) |
 
 ### Full-parameter fine-tuning

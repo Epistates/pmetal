@@ -76,16 +76,20 @@ Most examples can be customized with environment variables:
 | `PROMPT` | Inference prompt |
 | `MAX_TOKENS` | Generated token budget |
 | `LORA_PATH` | Adapter directory for `inference_lora.sh` (the `OUTPUT` of a training script) |
-| `LORA_SPEC` | Startup adapter `name=path` spec for `serve_multilora_ollama.sh` |
+| `LORA_SPEC` | Startup adapter `name=path` spec (`--adapter`) for `serve_multilora_ollama.sh` |
 | `HOST` | Server bind host |
 | `PORT` | Server port |
 | `DATASET` | Training JSONL file or workload dataset |
+| `LORA_R`, `LORA_ALPHA` | LoRA rank and alpha for `lora_finetune.sh` and `qlora_finetune.sh` |
+| `BATCH_SIZE`, `LEARNING_RATE`, `EPOCHS`, `MAX_SEQ_LEN` | Training hyperparameters for `lora_finetune.sh` and `qlora_finetune.sh` |
+| `TEMPERATURE`, `TOP_P` | Sampling temperature and nucleus threshold for `inference.sh` and `inference_lora.sh` |
 | `INPUT` | Input JSONL corpus for `tokenize_corpus.sh` |
 | `TEXT_COLUMN` | Text column name for `tokenize_corpus.sh` |
 | `DOCS_PER_SHARD` | Documents per shard for `tokenize_corpus.sh` |
 | `TOKENIZER` | Tokenizer model ID or local path |
 | `METHOD` | GGUF quantization method |
 | `PRESET` | Workload benchmark preset |
+| `PROMPT_SAMPLES`, `TRAIN_SAMPLES` | Prompt and training sample counts for `bench_workload.sh` |
 | `LAYERS` | Transformer layer count for `cluster_preview.sh` |
 | `WEIGHT_GB` | Model weight size (GiB) for `cluster_preview.sh` |
 | `KV_GB` | KV cache budget (GiB) for `cluster_preview.sh` |

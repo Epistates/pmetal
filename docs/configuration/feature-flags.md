@@ -16,6 +16,7 @@ Entries marked `Yes*` are not listed in `default` but arrive through one of thos
 | `gguf` | Yes* | `pmetal-gguf` | GGUF format support |
 | `metal` | Yes* | `pmetal-metal` | Metal GPU kernels |
 | `hub` | Yes* | `pmetal-hub` | HuggingFace Hub integration |
+| `supervisor` | Yes* | `pmetal-supervisor` | Supervised child job runner, log tailing, and sandboxed tool runner (via `dashboard`) |
 | `runtime` | Yes* | `pmetal-runtime` | Tensor runtime: arrays, ops, native engines |
 | `cache` | Yes* | `pmetal-cache` | KV caches, prefix reuse, speculative-decoding state |
 | `models` | Yes* | `pmetal-models` | LLM architectures |
@@ -33,7 +34,7 @@ Entries marked `Yes*` are not listed in `default` but arrive through one of thos
 | `image` | Yes | `pmetal-image` | Image, animated GIF, and video super-resolution (`pmetal upscale`, Kandinsky ImageSR 2.0) and FLUX primitives |
 | `serve` | **No** | `pmetal-serve` | OpenAI-compatible inference server (`pmetal serve`) |
 | `mcp` | **No** | `pmetal-mcp` | MCP server for Claude Desktop (`pmetal mcp`) |
-| `full` | **No** | — | Every sub-crate feature (not `cli`, `serve` or `mcp`) |
+| `full` | **No** | — | Every core/ML sub-crate (`core`, `gguf`, `metal`, `hub`, `distributed`, `runtime`, `cache`, `models`, `lora`, `data`, `trainer`, `distill`, `merge`, `vocoder`, `speech`, `image`, `ane`; excludes `cli`, `dashboard`, `supervisor`, `serve`, `mcp`, `native-only`, `japanese-word-timings`, `korean-word-timings`) |
 | `japanese-word-timings` | **No** | `pmetal-speech` | Word timings for Japanese (`pmetal transcribe --aligner`, and the server's transcription route); embeds the UniDic dictionary (about 190 MB), downloaded when the crate builds. Turns on `speech` |
 | `korean-word-timings` | **No** | `pmetal-speech` | Word timings for Korean (`pmetal transcribe --aligner`, and the server's transcription route); embeds the mecab-ko-dic dictionary (about 80 MB), downloaded when the crate builds. Turns on `speech` |
 
@@ -70,6 +71,9 @@ pmetal = { version = "0.8", features = ["full"] } # every sub-crate
 
 # Minimal library usage without CLI, TUI, or libp2p:
 pmetal = { version = "0.8", default-features = false, features = ["hub", "data", "models"] }
+
+# Native-only inference through pmetal-runtime without pmetal-cache or pmetal-models:
+pmetal = { version = "0.8", default-features = false, features = ["native-only"] }
 
 # Or depend on the crates you need directly
 pmetal-models = "0.8"

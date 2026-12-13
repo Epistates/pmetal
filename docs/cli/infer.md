@@ -35,9 +35,9 @@ pmetal infer \
 | `--top-k` | model default | Top-k sampling; `0` disables |
 | `--top-p` | model default | Nucleus sampling (0.0 to 1.0) |
 | `--min-p` | model default | Min-p dynamic sampling; `0` disables |
-| `--repetition-penalty` | `1.0` | Penalty on tokens of the prompt and output; `1.0` disables |
-| `--frequency-penalty` | `0.0` | Penalty proportional to a token's count; `0` disables |
-| `--presence-penalty` | `0.0` | Penalty for any token that has appeared; `0` disables |
+| `--repetition-penalty` | model default | Penalty on tokens of the prompt and output (`1.0` disables; defaults to `generation_config.json` or family preset) |
+| `--frequency-penalty` | model default | Penalty proportional to a token's count (`0.0` disables; defaults to `generation_config.json` or family preset) |
+| `--presence-penalty` | model default | Penalty for any token that has appeared (`0.0` disables; defaults to `generation_config.json` or family preset) |
 | `--seed` | random | Random seed for reproducible generation |
 | `--mode` | `auto` | Sampling preset with the model card's parameters: `auto`, `thinking-general`, `thinking-coding`, `instruct-general` or `instruct-reasoning` (see [Sampling Defaults](#sampling-defaults)) |
 | `--no-thinking` | `false` | Turn thinking off (the chat template's `enable_thinking`) |

@@ -37,7 +37,7 @@ Gradually reduces the teacher's influence over the run.
 `--on-policy <share>` (0 to 1) makes that share of the batches use responses the student samples itself, scored by the teacher (GKD); pair it with `--loss-type jsd_skewed`. It applies to online and progressive runs.
 
 ### TAID (Temporally Adaptive Interpolated Distillation)
-ICLR 2025 method: a logit-space intermediate target whose interpolation adapts to the student's progress. Available as `TaidDistiller` in the library; there is no command for it yet.
+ICLR 2025 method: a logit-space intermediate target whose interpolation adapts to the student's progress. Available both on the command line (`pmetal distill --loss-type taid`) and directly as `pmetal_distill::TaidDistiller`.
 
 ## Loss Functions
 
@@ -53,8 +53,9 @@ ICLR 2025 method: a logit-space intermediate target whose interpolation adapts t
 | `jsd_skewed` | Generalized JSD of GKD; `--skew-alpha` (default 0.5, the symmetric JSD) |
 | `skew_kl`, `skew_reverse_kl` | DistiLLM's skew KL and its reverse; `--skew-alpha` (default 0.1) |
 | `universal_logit` | Universal Logit Distillation for a teacher and student with different tokenizers; `--universal-logit-top-k` |
+| `taid` | Temporally Adaptive Interpolated Distillation (`TaidDistiller`) |
 
-The library adds TVD, hinge and logistic ranking losses, hidden-state alignment (MSE, cosine, L1), attention transfer, MiniLLM's policy-gradient objective and a sparse KL against an offline top-k cache; see [`pmetal-distill`](https://github.com/Epistates/pmetal/tree/main/crates/pmetal-distill).
+The library adds hidden-state alignment (`HiddenStateLoss`: MSE, cosine, L1), sparse KL against an offline top-k cache (`SparseKlLoss`), unbiased sampled-token KL against an offline `sampled` cache (`SampledTokenKl`), full on-policy GKD blending (`GkdLoss`), and reasoning-span rationale losses (`RationaleLoss`, `OutcomeSupervisedRationaleLoss`, `generate_reasoning_mask`); see [`pmetal-distill`](https://github.com/Epistates/pmetal/tree/main/crates/pmetal-distill).
 
 ## Reasoning-Aware Distillation
 

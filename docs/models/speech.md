@@ -1,6 +1,6 @@
 # Speech Models
 
-PMetal speaks text with Qwen3-TTS and transcribes speech with Qwen3-ASR, natively on the GPU. Both run from the command line ([`pmetal speak`](/cli/speak/), [`pmetal transcribe`](/cli/transcribe/)), from `pmetal serve` on OpenAI's `/v1/audio/speech` and `/v1/audio/transcriptions` routes (see [Text to speech](/cli/serve/#text-to-speech) and [Speech to text](/cli/serve/#speech-to-text)), from the terminal UI, the desktop app, the MCP server and Python, and from the Rust SDK (`pmetal-speech`).
+PMetal speaks text with Qwen3-TTS and transcribes speech with Qwen3-ASR and Cohere Transcribe 2.0, natively on the GPU. All run from the command line ([`pmetal speak`](/cli/speak/), [`pmetal transcribe`](/cli/transcribe/)), from `pmetal serve` on OpenAI's `/v1/audio/speech` and `/v1/audio/transcriptions` routes (see [Text to speech](/cli/serve/#text-to-speech) and [Speech to text](/cli/serve/#speech-to-text)), from the terminal UI, the desktop app, the MCP server and Python, and from the Rust SDK (`pmetal-speech`).
 
 | Model | Releases | What it does |
 |-------|----------|--------------|
@@ -9,6 +9,7 @@ PMetal speaks text with Qwen3-TTS and transcribes speech with Qwen3-ASR, nativel
 | Qwen3-TTS Base | `Qwen3-TTS-12Hz-1.7B-Base`, `-0.6B-Base` | clones a voice from a few seconds of a recording |
 | Qwen3-ASR | `Qwen3-ASR-1.7B`, `Qwen3-ASR-0.6B` | transcribes 30 languages and tells which is spoken |
 | Qwen3-ForcedAligner | `Qwen3-ForcedAligner-0.6B` | times each word of a transcript |
+| Cohere Transcribe 2.0 | `CohereLabs/cohere-transcribe-2.0`, `cohere-transcribe-2.0-nano` (`cohere_asr_v2`) | FastConformer + Transformer decoder; transcribes 14 languages with verbatim/clean mode and built-in word alignment heads |
 
 The releases load from the Hub or a local directory, in their own precision or as MLX-quantized checkpoints, which run packed (`mlx-community/Qwen3-ASR-1.7B-8bit`).
 
@@ -42,7 +43,7 @@ Each feature of the reference below is marked **Matched**, **Missing** (not yet 
 | A reference recording in a compressed format (FLAC, MP3, M4A, Opus in Ogg, AIFF, CAF) | Matched | Decoded by macOS; WebM and Vorbis, which it does not decode, are refused |
 | A reference recording fetched from a URL, or sent as base64 | Different | The caller fetches it; a server that fetched URLs it was handed could be pointed at the network behind it |
 | Memory held between requests | Different | The GPU buffers freed by one line and kept for the next are bounded: `pmetal serve` keeps 256 MB, everything else a tenth of the device's recommended working set. Unbounded, MLX's cache keeps what lines of every length free; under the limit, seven lines of different lengths left 256 MB |
-| Fine-tuning a Base model on one speaker | Different | `Qwen3Tts::finetune_speaker`, saved as a CustomVoice model whose speaker is called by name, as the reference saves it. The reference's script trains an objective its own inference does not run: it leaves out the text projection, so the 0.6B models fail ([#39](https://github.com/QwenLM/Qwen3-TTS/issues/39)); it shifts the talker's labels twice, so each frame learns the code after next and speech speeds up with each epoch ([#179](https://github.com/QwenLM/Qwen3-TTS/issues/179), [#178](https://github.com/QwenLM/Qwen3-TTS/pull/178)); it gives the code predictor the state of the frame itself, which has already read the frame's codes, rather than the state before it; and it shifts the code predictor's labels twice too ([#278](https://github.com/QwenLM/Qwen3-TTS/pull/278)). PMetal trains what inference runs: the loss on a recording is the negative log-likelihood generation gives it. The weights train in float32; a bfloat16 model is refused, since at these learning rates most steps would round away. On the 0.6B model and 10 minutes of a speaker, the fine-tuned model reads at close to the speaker's pace, where a clone of them reads a fifth faster ([`pmetal train-tts`](/cli/train-tts/#what-to-expect)) |
+| Fine-tuning a Base model on one speaker | Different | `Qwen3Tts::finetune_speaker`, saved as a CustomVoice model whose speaker is called by name, as the reference saves it. The reference's script trains an objective its own inference does not run: it leaves out the text projection, so the 0.6B models fail ([#39](https://github.com/QwenLM/Qwen3-TTS/issues/39)); it shifts the talker's labels twice, so each frame learns the code after next and speech speeds up with each epoch ([#179](https://github.com/QwenLM/Qwen3-TTS/issues/179), [#178](https://github.com/QwenLM/Qwen3-TTS/pull/178)); it gives the code predictor the state of the frame itself, which has already read the frame's codes, rather than the state before it; and it shifts the code predictor's labels twice too ([#278](https://github.com/QwenLM/Qwen3-TTS/pull/278)). PMetal trains what inference runs: the loss on a recording is the negative log-likelihood generation gives it. Full fine-tuning (`lora_rank == 0`, the default for `FinetuneOptions::speaker()`) trains in float32 and refuses a bfloat16 model since at these learning rates most steps would round away; setting `lora_rank > 0` allows f32 LoRA adapters over a bfloat16 base. On the 0.6B model and 10 minutes of a speaker, the fine-tuned model reads at close to the speaker's pace, where a clone of them reads a fifth faster ([`pmetal train-tts`](/cli/train-tts/#what-to-expect)) |
 
 ### Speech to text
 
@@ -73,6 +74,15 @@ Each feature of the reference below is marked **Matched**, **Missing** (not yet 
 | Audio fetched from a URL, or sent as base64 | Different | The caller fetches it; a server that fetched URLs it was handed could be pointed at the network behind it |
 | Memory held between requests | Different | The GPU buffers freed by one recording and kept for the next are bounded, as for speech: 256 MB in `pmetal serve`; twenty recordings of different lengths left 197 MB |
 | Fine-tuning | Different | `Qwen3Asr::finetune`, [`pmetal train-asr`](/cli/train-asr/): the reference script's data format and objective (the transcript's tokens after the prompt). Different on purpose: the defaults resist forgetting. At the reference's settings (every weight at 2e-5), a model taught a few hundred sentences of new names tripled its word error rate on general speech; `train-asr` trains low-rank adapters at 1e-4 by default, draws half of each batch from general recordings given `--replay-dataset`, and can stop on a held-out set (`--eval-dataset`, `--patience`), which the reference's `eval_file` only reports. With replay the word error rate stayed at the release's, the new names learned as well. The weights train in float32 |
+
+### Cohere Transcribe 2.0 (`cohere_asr_v2`)
+
+PMetal runs `CohereLabs/cohere-transcribe-2.0` and `CohereLabs/cohere-transcribe-2.0-nano` natively via `pmetal-speech::stt::cohere_asr::CohereAsr`, the CLI (`pmetal transcribe`), and `pmetal serve --stt-model`:
+
+- **Architecture**: FastConformer acoustic encoder (8x Conv2d subsampling, RoPE + QK RMSNorm, Macaron SwiGLU FFNs, depthwise Conv1d + BatchNorm1d), Transformer decoder (GQA self-attention with RoPE + QK RMSNorm, MHA cross-attention with QK RMSNorm, tied output projection), and built-in Float32 dual alignment heads (80 ms CTC word-timestamp head and 10 ms dilated-Conv1d word-boundary head).
+- **Languages (14)**: Arabic (`ar`), German (`de`), Greek (`el`), English (`en`), Spanish (`es`), French (`fr`), Italian (`it`), Japanese (`ja`), Korean (`ko`), Dutch (`nl`), Polish (`pl`), Portuguese (`pt`), Vietnamese (`vi`), and Chinese (`zh`), plus automatic language detection (`language = None`).
+- **Modes**: `TranscriptMode::Verbatim` (keeps fillers/repetitions; `<|verbatim|>`, default) and `TranscriptMode::Clean` (dictation mode; `<|clean|>`), with punctuation/capitalization control (`<|pnc|>` / `<|nopnc|>`).
+- **CLI & server**: auto-detected from `model_type = "cohere_asr_v2"` in `pmetal transcribe -m CohereLabs/cohere-transcribe-2.0 -i audio.wav` and `pmetal serve --stt-model CohereLabs/cohere-transcribe-2.0`.
 
 ## See Also
 

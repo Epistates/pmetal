@@ -86,7 +86,7 @@ read as `training.max_seq_len` when the training section leaves it out.
 | `use_dora` | bool | `false` | Weight-decomposed LoRA |
 | `loraplus_lr_ratio` | float | unset | LoRA+ learning-rate ratio for the `B` matrices (the paper uses 16) |
 | `bias` | string | `none` | Only `none` is implemented |
-| `init_lora_weights` | `true` or name | `true` | Initialisation of `A` and `B`: `true` or `standard` (`A` random, `B` zero), `pissa` (principal singular components), `olora` (QR factors), `loftq` (fitted to a quantizer; needs QLoRA, `pmetal train --quantization`). Config file only: there is no command-line option |
+| `init_lora_weights` | `true` or name | `true` | Initialisation of `A` and `B`: `true` or `standard` (`A` random, `B` zero), `pissa` (principal singular components), `olora` (QR factors), `loftq` (fitted to a quantizer; needs QLoRA, `pmetal train --quantization`). CLI: `--lora-init standard\|pissa\|olora\|loftq` |
 
 ### training
 

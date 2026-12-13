@@ -114,6 +114,22 @@ fn stream(vocoder: &BigVGAN, chunks: &[Array]) -> Result<Vec<Array>> {
 }
 ```
 
+Streaming neural codec decoding (`Qwen3TtsCodec` + `Qwen3TtsCodecStream`):
+
+```rust,no_run
+use pmetal_runtime::compat::Array;
+use pmetal_vocoder::codec::Qwen3TtsCodec;
+
+fn decode_codec(codes: &[Array]) -> pmetal_vocoder::Result<()> {
+    let codec = Qwen3TtsCodec::from_dir("Qwen3-TTS-12Hz-1.7B-CustomVoice/speech_tokenizer".as_ref())?;
+    let mut stream = codec.stream(1);
+    for frames in codes {
+        let _audio = stream.push(frames)?;
+    }
+    Ok(())
+}
+```
+
 ### Fine-tuning
 
 Requires the `train` feature (`pmetal-vocoder = { version = "0.8", features = ["train"] }`).
@@ -146,6 +162,7 @@ fn fine_tune(dir: &Path, batches: &[(Array, Array)]) -> Result<()> {
 | Module | Contents |
 |--------|----------|
 | `generator` | `BigVGAN`: forward, `generate`, streaming and chunked synthesis, receptive field, loading and saving |
+| `config` | `BigVGANConfig` presets (`v2_24khz_100band`, `v2_44khz_128band_512x`, ...), `ResBlockKind`, `ActivationType` |
 | `codec` | `Qwen3TtsCodec`, `Qwen3TtsCodecStream`, and `Qwen3TtsCodecEncoder` (Qwen3-TTS 12 Hz codec decoding & voice-cloning encoding) |
 | `nn` | `Conv1d` / `ConvTranspose1d` / `Conv2d` with weight norm, Snake and SnakeBeta, anti-aliased `Activation1d` with its fused kernel, `AMPBlock` (both layouts), Kaiser-sinc and `firwin2` filters |
 | `discriminator` | Multi-period, multi-resolution, multi-band and multi-scale sub-band CQT discriminators (`train` feature) |
@@ -153,6 +170,7 @@ fn fine_tune(dir: &Path, batches: &[(Array, Array)]) -> Result<()> {
 | `audio` | STFT and iSTFT, mel filterbank and BigVGAN front end, WAV & AudioToolbox I/O (`read_wav`, `write_wav_pcm16`, `read_audio`), sample-rate conversion, CQT (`train` feature) |
 | `checkpoint` | `.pt` (restricted unpickler) and safetensors readers into a strict `StateDict` |
 | `train` | `GanTrainer`: the adversarial training loop, learning-rate schedule, gradient clipping, checkpoints (`train` feature) |
+| `error` | `VocoderError` and `Result` |
 
 ## Correctness
 

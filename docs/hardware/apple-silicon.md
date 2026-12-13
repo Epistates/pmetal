@@ -47,7 +47,7 @@ MLX keeps the GPU buffers it frees for reuse, a cache it fills up to its whole m
 
 ## M5: NAX & Metal 4 / MPP
 
-M5-generation GPUs (Apple10) have neural accelerator units in each GPU core, reached through Metal 4 / Metal Performance Primitives (`Metal 4.0`, macOS 26.2+). PMetal compiles dedicated Metal 4 / MPP shaders alongside MLX's NAX kernels for matrix multiplication, quantized matmul, fused RMSNorm+SwiGLU, and FlashAttention. Detection (`MetalContext::supports_mpp()`) and the runtime apply the same gate, so both agree on which device takes the NAX / Metal 4 path.
+M5-generation GPUs (Apple10) have neural accelerator units in each GPU core, reached through Metal 4 / Metal Performance Primitives (`Metal 4.0`, macOS 26.2+). PMetal's runtime uses MLX's NAX kernels for matrix multiplication, quantized matmul, and attention on M5+, alongside PMetal's Metal 4 / MPP `dw_gemm_accum_metal4` kernel in `pmetal-metal` for ANE weight-gradient accumulation. Detection (`MetalContext::supports_mpp()`) and the runtime apply the same gate, so both agree on which device takes the NAX / Metal 4 path.
 
 ## ANE (Apple Neural Engine)
 

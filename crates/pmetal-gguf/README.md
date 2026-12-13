@@ -174,6 +174,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### KL-calibrated dynamic quantization and architecture config extraction
+
+```rust
+use pmetal_gguf::{
+    GgmlType, GgufBuilder, GgufContent, MetadataValue,
+    config::GgufArchConfig,
+    dynamic::{DynamicQuantizationConfig, DynamicQuantizer, KlCalibrationConfig},
+};
+use std::io::Cursor;
+
+let quantizer = DynamicQuantizer::new(DynamicQuantizationConfig::default(), None);
+let weights: Vec<f32> = (0..128).map(|i| (i as f32 * 0.03).sin()).collect();
+let cal = quantizer.calibrate_tensor(
+    "blk.0.attn_q.weight",
+    &weights,
+    &[4, 32],
+    &KlCalibrationConfig::default(),
+);
+assert!(matches!(cal.quant_type, GgmlType::Q8K | GgmlType::Q6K | GgmlType::Q5K | GgmlType::Q4K | GgmlType::Q3K | GgmlType::Q2K));
+
+let mut builder = GgufBuilder::with_model("llama", "tiny");
+builder.add_metadata("llama.context_length", MetadataValue::Uint32(4096));
+let mut cursor = Cursor::new(builder.build_to_bytes().unwrap());
+let content = GgufContent::read(&mut cursor).unwrap();
+let arch = GgufArchConfig::from_gguf(&content).unwrap();
+assert_eq!(arch.max_position_embeddings, Some(4096));
+```
+
 ## Tensor types
 
 All types decode. "Encode" lists what `quantize::quantize_tensor` writes; the rest are read-only
@@ -204,7 +232,7 @@ decoded.
 | `k_quants`, `iq_quants` | Block formats |
 | `tokenizer` | Tokenizer metadata extraction |
 | `config` | `GgufArchConfig`: architecture parameters, RoPE scaling and per-layer facts, as a typed value or a `config.json` |
-| *(re-exported)* | `GgufModel` (memory-mapped model, split sets) and GGUF writers (`GgufBuilder`, `GgufFileWriter`, `GgufStreamWriter`) |
+| *(re-exported)* | `GgufModel` (memory-mapped model, split sets), `first_shard_path`, `GgufContent`, `GgufReadError`, `GgufVersion`, `MAX_*` format limits, `types::*` (`GgmlType`, `MetadataValue`, `MetadataValueType`, `TensorInfo`, `TensorSizeError`, `FileType`, `keys`), and GGUF writers (`GgufBuilder`, `GgufFileWriter`, `GgufStreamWriter`) |
 
 ## Feature flags
 

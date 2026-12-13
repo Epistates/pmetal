@@ -101,7 +101,7 @@ pmetal infer --model Qwen/Qwen3.6-35B-A3B --mtp --mtp-model ./qwen-mtp --prompt 
 | `dataset`, `tokenize` | Dataset analysis, conversion and preparation; pretraining shards |
 | `vocode` | Mel spectrogram to waveform with a BigVGAN vocoder |
 | `speak` | Text to speech with a Qwen3-TTS model: named speakers, a voice described in words, or a cloned voice |
-| `transcribe` | Speech to text with a Qwen3-ASR model, with each word timed by a Qwen3-ForcedAligner |
+| `transcribe` | Speech to text with Qwen3-ASR (word timings via Qwen3-ForcedAligner) or Cohere Transcribe 2.0 (built-in alignment heads, verbatim/clean modes) |
 | `upscale` | Image, GIF, and video super-resolution with Kandinsky ImageSR 2.0 |
 | `train-tts` | Fine-tune a Qwen3-TTS Base model on one speaker into a CustomVoice model that speaks as them by name |
 | `train-asr` | Fine-tune a Qwen3-ASR model on recordings and their transcripts |
@@ -131,12 +131,12 @@ pmetal tui
 | **Models** | Cached and local models with a fit estimate for this Mac; Hub search (`S`), download, fuse |
 | **Datasets** | Local datasets (JSONL, Parquet, Arrow, CSV) with format readiness and a preview; convert to pmetal JSONL |
 | **Tokenize**, **Pretrain** | Build pretraining shards; pretrain from scratch |
-| **Training**, **EmbedTrain**, **Distill**, **RLKD**, **GRPO**, **Preference**, **TrainMTP**, **TrainDraft**, **TrainDiffusion**, **TrainTTS**, **TrainASR** | Every training command (`L` changes the learning rate of a running job) |
+| **Training**, **EmbedTrain**, **Distill**, **RLKD**, **GRPO**, **Preference**, **TrainMTP**, **TrainDraft**, **Diffusion**, **TrainTTS**, **TrainASR** | Every training command (`L` changes the learning rate of a running `Training`, `Distill`, `GRPO`, or `RLKD` job) |
 | **Monitor** | Live loss, learning rate, throughput and timing of a running or recorded run |
 | **Inference** | Chat with a generation-settings sidebar (sampling, KV cache, thinking, backend, ANE weights, MTP) |
 | **DFlash**, **Decide**, **Serve** | Speculative decoding; Clef decision models; the OpenAI/Anthropic/Ollama/Audio HTTP server |
-| **Speak**, **Transcribe**, **Upscale**, **Vocode** | Qwen3-TTS synthesis, Qwen3-ASR transcription + alignment, Kandinsky ImageSR 2.0 super-resolution, BigVGAN vocoding |
-| **Fuse**, **Quantize**, **Imatrix**, **PackExperts**, **Merge**, **Bench**, **Eval**, **Modelfile** | Adapter fusing, quantization & importance matrices, MoE packing, merging, benchmarks, evaluation, Ollama Modelfiles |
+| **Speak**, **Transcribe**, **Upscale**, **Vocode** | Qwen3-TTS synthesis, Qwen3-ASR & Cohere Transcribe 2.0 transcription + alignment, Kandinsky ImageSR 2.0 super-resolution, BigVGAN vocoding |
+| **Fuse**, **Quantize**, **IMatrix**, **PackExp**, **Merge**, **Bench**, **Eval**, **Modelfile** | Adapter fusing, quantization & importance matrices, MoE packing, merging, benchmarks, evaluation, Ollama Modelfiles |
 | **Jobs** | Jobs from this session and finished runs found on disk, with logs |
 
 `Ctrl+P` jumps to any tab, `Tab`/`Shift+Tab` cycle, `Alt+1`..`Alt+9` pick one of the first nine, `?` lists the keys of the current tab. See [`docs/cli/tui.md`](docs/cli/tui.md).
@@ -187,12 +187,11 @@ See [`crates/pmetal-py/README.md`](crates/pmetal-py/README.md) and [`docs/python
 ```rust
 use pmetal::trainer::orchestrator::{TrainingJobConfig, run_training};
 
-let config = TrainingJobConfig {
-    model_id: "Qwen/Qwen3-0.6B".to_string(),
-    dataset: "train.jsonl".to_string(),
-    output_dir: "./output".to_string(),
-    ..Default::default()
-};
+let config = TrainingJobConfig::builder()
+    .model_id("Qwen/Qwen3-0.6B")
+    .dataset("train.jsonl")
+    .output_dir("./output")
+    .build();
 
 let result = run_training(config, None, Vec::new()).await?;
 println!("final loss {:.4} over {} steps", result.final_loss, result.total_steps);
@@ -234,24 +233,24 @@ Loaded from the Hugging Face Hub or a local directory; the architecture is detec
 | Qwen 3 | dense | `qwen3` |
 | Qwen 3 MoE | e.g. Qwen3-30B-A3B | `qwen3_moe` |
 | Qwen 3.5 / 3.6 / 3.8 | hybrid Gated DeltaNet, dense and MoE (image and video input) | `qwen3_next`, `qwen3_5`, `qwen3_5_moe`, `qwen3_6`, `qwen3_6_moe` |
-| Qwen 3.8 Flash Next | text tower | `qwen4_exp` |
+| Qwen 4 / Qwen 3.8 Flash Next | sparse attention + hybrid Gated DeltaNet + PLE n-gram tables (image and video input; packed MLX / NVFP4) | `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text` |
 | DeepSeek | V2, V3, R1 (V3.2 and V4 are refused by name: the sparse-attention indexer is not implemented) | `deepseek_v2`, `deepseek_v3` |
 | Mistral | 7B and the other dense Mistral decoders (Mixtral and the Mistral3 vision wrapper are refused by name) | `mistral` |
 | Gemma | 1, 2, 3 | `gemma`, `gemma2`, `gemma3` |
-| Gemma 4 | dense and MoE | `gemma4`, `gemma4_text` |
+| Gemma 4 | dense and MoE (image input on vision checkpoints) | `gemma4`, `gemma4_text`, `gemma4_unified`, `gemma4_unified_text` |
 | DiffusionGemma | dense, MoE | `diffusion_gemma`, `diffusion_gemma_text` |
 | Phi | Phi-3, Phi-3.5, Phi-4 | `phi3`, `phi4` |
 | Cohere | Command R | `cohere`, `cohere2`, `command_r` |
 | Granite | 3.x (including MoE), 4.0, 4.0-H | `granite`, `granitemoe`, `granitemoeshared`, `granitemoehybrid` |
 | Nemotron-H, Nemotron 3 | hybrid Mamba-2 and attention (Nemotron 3 Nano and Super, Nemotron-H 4B to 12B) | `nemotron_h` |
 | GPT-OSS | 20B, 120B (MXFP4 checkpoints run packed) | `gpt_oss` |
-| Clef | decision models (`pmetal decide`, `/v1/systemone`) | Qwen3.5-family backbones |
+| Clef | decision models (`pmetal decide`, `/v1/systemone`) | Qwen3.5 and Qwen4-MoE backbones |
 
 Quantized checkpoints load packed: MLX-quantized (affine, mxfp4, nvfp4, mxfp8), NVIDIA ModelOpt NVFP4 and FP8, and gpt-oss MXFP4.
 
 **Encoders**: BERT, RoBERTa, XLM-RoBERTa, CamemBERT, DistilBERT and ModernBERT (`bert`, `roberta`, `xlm-roberta`, `xlm_roberta`, `camembert`, `distilbert`, `modernbert`) run for embeddings (`/v1/embeddings`) and train with `pmetal embed-train`.
 
-**Speech**: Qwen3-TTS (CustomVoice, VoiceDesign and Base, with voice cloning) speaks on `/v1/audio/speech`, and Qwen3-ASR with the Qwen3-ForcedAligner transcribes on `/v1/audio/transcriptions`, with word timings. See [`docs/models/speech.md`](docs/models/speech.md).
+**Speech**: Qwen3-TTS (CustomVoice, VoiceDesign and Base, with voice cloning) speaks on `/v1/audio/speech`; Qwen3-ASR (with Qwen3-ForcedAligner word timings) and Cohere Transcribe 2.0 (`CohereLabs/cohere-transcribe-2.0`, `-nano`, `cohere_asr_v2`, 14 languages, verbatim/clean mode, built-in dual 80 ms CTC / 10 ms boundary alignment heads) transcribe on `/v1/audio/transcriptions` and `pmetal transcribe`. See [`docs/models/speech.md`](docs/models/speech.md).
 
 **Image & video**: Kandinsky ImageSR 2.0 upscales images, GIFs, and videos via `pmetal upscale` and `/v1/images/upscale`, alongside FLUX.1 diffusion primitives in `pmetal-image`. See [`docs/models/image.md`](docs/models/image.md).
 
@@ -278,7 +277,7 @@ Every method below is a command with the same form in the CLI, TUI, GUI, MCP ser
 | GRPO, DAPO | `grpo` (`--dapo`, `--loss-type`) | `GrpoTrainer` |
 | Dr. GRPO, GSPO | `grpo --loss-type dr_grpo\|gspo` | `GrpoConfig::for_dr_grpo`, `for_gspo` |
 | Knowledge distillation | `distill` | `Distiller` |
-| TAID | not wired to a command | `TaidDistiller` |
+| TAID | `distill --loss-type taid` | `TaidDistiller` |
 | RLKD (GRPO plus distillation) | `rlkd` | `RlkdTrainer` |
 | Embedding models | `embed-train` | `EmbeddingTrainer` |
 | Pretraining | `pretrain` (with `--document-mask`) | `pmetal_trainer` |
@@ -293,7 +292,7 @@ Common to the training commands: optimizers `adamw`, `sgd`, `lion`, `adafactor`,
 - **Own tensor runtime** (`pmetal-runtime`): arrays, autodiff, compiled graphs, native inference engines and custom Metal kernels, with MLX as the backend. Dense attention, RoPE, SwiGLU, LoRA and GEMM run as runtime ops; custom kernels cover what the runtime has no op for (fused Gated DeltaNet recurrence, fused AdamW, the Neural Engine's weight-gradient GEMM).
 - **TurboQuant KV cache** (`infer --kv-turboquant`, native Qwen3, Qwen3.5 and Llama 4 engines): rotated, Lloyd-Max-quantized keys and values stored bit-packed, 1 to 8 bits per coordinate, with decode attending straight from the packed cache. At head dimension 128 that is 3.8x smaller than bf16 at 4 bits, 4.9x at 3 bits and 7.1x at 2 bits. Sinks and a recent window stay exact; each KV head's keys are centred and scaled from the first tokens the cache sees. On Qwen3-0.6B text this keeps 4-bit keys and values within 0.3% perplexity of bf16 and 3-bit within 2.3%.
 - **Neural Engine**: training kernels compiled once, with weights packed beside activations in IOSurfaces; inference with the whole model on the ANE, several layers per program over a KV cache in IOSurfaces, int8 weights by default (`infer --ane`, `serve --ane`).
-- **Server**: OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/images/upscale`), Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), native Ollama (`/api/*`, `/ollama/api/*`), live multi-LoRA adapters (`/v1/adapters`), and cluster diagnostics (`/v1/cluster/*`), with streaming, tool calls parsed per model family, JSON-schema and `tool_choice` enforced by constrained decoding, `logit_bias`, logprobs (including prompt logprobs with `echo`), `reasoning_content`, images and videos (Qwen3.5 family, Llama 3.2 Vision), prefix caching, `--continuous-batch`, adaptive speculative decoding on the GPU (`--mtp`, `--draft-model`), Prometheus metrics at `/metrics`, optional API keys and CORS origins. See [`crates/pmetal-serve/README.md`](crates/pmetal-serve/README.md).
+- **Server**: OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/images/upscale`), Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), native Ollama (`/api/*`, `/ollama/api/*`), live multi-LoRA adapters (`/v1/adapters`), and cluster diagnostics (`/v1/cluster/*`), with streaming, tool calls parsed per model family, JSON-schema and `tool_choice` enforced by constrained decoding, `logit_bias`, logprobs (including prompt logprobs with `echo`), `reasoning_content`, images and videos (Qwen3.5/Qwen4-MoE family, Gemma 4 images, Llama 3.2 Vision, Inkling 2 images), prefix caching, `--continuous-batch`, adaptive speculative decoding on the GPU (`--mtp`, `--draft-model`), Prometheus metrics at `/metrics`, optional API keys and CORS origins. See [`crates/pmetal-serve/README.md`](crates/pmetal-serve/README.md).
 - **Datasets**: JSONL, JSON, Parquet, Arrow and CSV, or a directory of shards; messages, ShareGPT, Alpaca, prompt/completion, reasoning and plain-text rows are detected automatically. `pmetal dataset` analyzes, converts, filters, splits and prepares them.
 - **Merging**: 18 strategies in the library (16 on the command line: linear, SLERP, TIES, DARE-TIES, DARE-Linear, DELLA, DELLA-Linear, task arithmetic, Breadcrumbs, Model Stock, consensus, Multi-SLERP, nearswap, passthrough, RAM, RAM+, plus `--config` YAML recipes), streamed tensor by tensor from memory-mapped checkpoints, with FP8 inputs, layer slices, MoE expert alignment, and reproducible masks. See [`docs/models/merging.md`](docs/models/merging.md).
 - **Quantization**: GGUF (26 methods including K-quants, IQ4_NL and IQ4_XS, ternary, MXFP4 and NVFP4, with importance matrices measured by `pmetal imatrix` or on the fly with `--calibration-dataset`, and KL-calibrated `--kl-calibrate --target-bpw`) and MLX-format output. See [`docs/models/quantization.md`](docs/models/quantization.md).

@@ -51,19 +51,17 @@ use pmetal_core::jobs::ServeSpec;
 use pmetal_core::prelude::*;
 
 // Configuration, checked: every problem is reported with its key.
-let lora_config = LoraConfig {
-    r: 16,
-    alpha: 16.0,
-    dropout: 0.0,
-    target_modules: vec!["q_proj".to_string(), "v_proj".to_string()],
-    ..Default::default()
-};
-let training_config = TrainingConfig {
-    batch_size: 4,
-    learning_rate: 2e-4,
-    num_epochs: 1,
-    ..Default::default()
-};
+let lora_config = LoraConfig::builder()
+    .r(16)
+    .alpha(16.0)
+    .dropout(0.0)
+    .target_modules(vec!["q_proj".to_string(), "v_proj".to_string()])
+    .build();
+let training_config = TrainingConfig::builder()
+    .batch_size(4)
+    .learning_rate(2e-4)
+    .num_epochs(1)
+    .build();
 lora_config.validate().unwrap();
 training_config.validate().unwrap();
 
@@ -92,6 +90,35 @@ let event = pmetal_core::parse_event(std::str::from_utf8(&line).unwrap()).unwrap
 assert_eq!(event.job_id(), "job-1");
 ```
 
+### Schedules, secrets, and size formatting
+
+```rust
+use pmetal_core::{
+    LearningRateScheduler, LrSchedulerType, SecretString, TrainingConfig, WsdDecayStyle,
+    format::{human_memory, human_size},
+    total_training_steps, warmup_steps_for,
+};
+
+let cfg = TrainingConfig::builder()
+    .learning_rate(3e-4)
+    .lr_scheduler(LrSchedulerType::Wsd)
+    .wsd_stable_ratio(0.6)
+    .wsd_decay_style(WsdDecayStyle::OneMinusSqrt)
+    .warmup_ratio(0.1)
+    .build();
+let total = total_training_steps(&cfg, 400, 4, false);
+let warmup = warmup_steps_for(&cfg, total);
+let sched = LearningRateScheduler::for_training(&cfg, total);
+assert!(sched.get_lr(warmup) > sched.get_lr(total - 1));
+
+let token = SecretString::new("hf_example_token");
+assert_eq!(format!("{token}"), "[REDACTED]");
+assert_eq!(token.expose_secret(), "hf_example_token");
+
+assert_eq!(human_size(1_500_000_000), "1.5 GB");
+assert_eq!(human_memory(16 << 30), "16.0 GB");
+```
+
 ## Modules
 
 | Module | Description |
@@ -105,12 +132,12 @@ assert_eq!(event.job_id(), "job-1");
 | `defaults` | Canonical defaults shared across CLI, TUI, GUI, MCP, and trainers |
 | `scheduler` | `LearningRateScheduler` schedules (constant, linear, cosine, cosine with restarts, polynomial, WSD) |
 | `adamw` | Host-side AdamW optimizer primitives |
-| `format` | Human-readable byte / duration / throughput formatting |
+| `format` | Human-readable file size (`human_size`) and memory (`human_memory`) formatting |
 | `logging` | Unified `tracing` subscriber initialisation and private owner-only log rotation |
 | `model_type` | Canonical model architecture identifiers and classification |
 | `safetensors_index` | Safe, atomic `model.safetensors.index.json` parsing and writing |
 | `sync` | Poison-safe mutex helpers |
-| *(re-exported)* | `ModelConfig`, `LoraConfig`, `TrainingConfig`, `FullTrainingConfig`, `LearningRateScheduler`, `TrainingCallback`, `TrainingInfo`, `StepMetrics`, `EvalMetrics`, `PMetalError`, `SecretString` |
+| *(re-exported)* | `ModelConfig`, `LoraConfig`, `LoraBias`, `LoraInit`, `TrainingConfig`, `DatasetConfig`, `DistributedCompression`, `DistributedTrainingConfig`, `FullTrainingConfig`, `LoadedConfig`, `ConfigValidator`, `Dtype`, `Quantization`, `OptimizerType`, `LrSchedulerType`, `WsdDecayStyle`, `LearningRateScheduler`, `total_training_steps`, `warmup_steps_for`, `TrainingCallback`, `TrainingInfo`, `TrainingState`, `CheckpointMetadata`, `TRAINING_INFO_FILE`, `StepMetrics`, `EvalMetrics`, `LrControlCommand`, `LR_CONTROL_FILE`, `lr_control_path`, `write_lr_control`, `JobFields`, `FieldDescriptor`, `FieldKind`, `FieldShape`, `FieldError`, `DefaultValue`, `default_text`, `spec_from_text`, `JobSpec`, `JobEvent`, `JobKind`, `JobStatus`, `Phase`, `Progress`, `JobEventSink`, `JsonlSink`, `BroadcastSink`, `NullSink`, `write_event`, `parse_event`, `PMetalError`, `SecretString` |
 
 ## Feature flags
 

@@ -106,20 +106,18 @@ use pmetal_merge::{
 fn weighted(path: &str, weight: f32) -> ModelConfig {
     ModelConfig {
         model: path.to_string(),
-        parameters: MergeParameters {
-            weight: Some(ParameterSetting::Scalar(weight)),
-            ..Default::default()
-        },
+        parameters: MergeParameters::builder()
+            .weight(ParameterSetting::Scalar(weight))
+            .build(),
     }
 }
 
 fn linear() -> Result<(), Box<dyn std::error::Error>> {
-    let config = MergeConfig {
-        merge_method: MergeMethodConfig::Linear,
-        models: vec![weighted("model_a", 0.7), weighted("model_b", 0.3)],
-        output_path: Some(PathBuf::from("merged_model")),
-        ..Default::default()
-    };
+    let config = MergeConfig::builder()
+        .merge_method(MergeMethodConfig::Linear)
+        .models(vec![weighted("model_a", 0.7), weighted("model_b", 0.3)])
+        .output_path(PathBuf::from("merged_model"))
+        .build();
 
     run_merge(&config)?;
     Ok(())
@@ -143,16 +141,16 @@ fn model(path: &str) -> ModelConfig {
 }
 
 fn slerp() -> MergeConfig {
-    MergeConfig {
-        merge_method: MergeMethodConfig::Slerp,
-        models: vec![model("model_a"), model("model_b")],
-        parameters: MergeParameters {
-            t: Some(ParameterSetting::Scalar(0.5)),
-            ..Default::default()
-        },
-        output_path: Some(PathBuf::from("merged_model")),
-        ..Default::default()
-    }
+    MergeConfig::builder()
+        .merge_method(MergeMethodConfig::Slerp)
+        .models(vec![model("model_a"), model("model_b")])
+        .parameters(
+            MergeParameters::builder()
+                .t(ParameterSetting::Scalar(0.5))
+                .build(),
+        )
+        .output_path(PathBuf::from("merged_model"))
+        .build()
 }
 ```
 
@@ -172,18 +170,18 @@ fn model(path: &str) -> ModelConfig {
 }
 
 fn ties() -> MergeConfig {
-    MergeConfig {
-        merge_method: MergeMethodConfig::Ties,
-        models: vec![model("task_a"), model("task_b"), model("task_c")],
-        base_model: Some("base_model".to_string()),
-        parameters: MergeParameters {
-            // Keep the top 50% of each task vector by magnitude.
-            density: Some(ParameterSetting::Scalar(0.5)),
-            ..Default::default()
-        },
-        output_path: Some(PathBuf::from("merged_model")),
-        ..Default::default()
-    }
+    MergeConfig::builder()
+        .merge_method(MergeMethodConfig::Ties)
+        .models(vec![model("task_a"), model("task_b"), model("task_c")])
+        .base_model("base_model")
+        .parameters(
+            MergeParameters::builder()
+                // Keep the top 50% of each task vector by magnitude.
+                .density(ParameterSetting::Scalar(0.5))
+                .build(),
+        )
+        .output_path(PathBuf::from("merged_model"))
+        .build()
 }
 ```
 
@@ -214,7 +212,8 @@ keep probability.
 
 ### Breadcrumbs
 Per layer, removes the smallest `1 − density` fraction of a task vector and the largest `gamma`
-fraction (outliers), without rescaling.
+fraction (outliers), without rescaling (`BreadcrumbsMerge::with_ties()` adds TIES sign
+election on top).
 
 ### Consensus
 TALL masks mark where a task's own update dominates (`|τₜ| ≥ tall_lambda·|τ_MTL − τₜ|`); only

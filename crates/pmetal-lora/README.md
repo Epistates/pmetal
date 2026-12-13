@@ -12,8 +12,8 @@ This crate provides Low-Rank Adaptation (LoRA) and Quantized LoRA (QLoRA) traini
 
 - **LoRA, rsLoRA and DoRA**: configurable rank, alpha and target modules; the default adapts every linear layer (attention and MLP)
 - **Initializations**: standard, PiSSA, OLoRA and LoftQ, each tested against its paper's definition
-- **Routed experts**: one adapter per expert on Qwen3-MoE, DeepSeek and Nemotron-H
-- **QLoRA**: base weights packed to NF4, NVFP4 or 8-bit integers, adapters in full precision; a checkpoint already packed (NVIDIA ModelOpt NVFP4 or FP8) trains with no dense copy of its base
+- **Routed experts**: one adapter per expert on Qwen3-MoE, Qwen3Next (Qwen 3.5 / 3.6 MoE), DeepSeek and Nemotron-H
+- **QLoRA**: base weights packed to NF4, NVFP4, MXFP4 or 8-bit integers, adapters in full precision; a checkpoint already packed (NVIDIA ModelOpt NVFP4 or FP8) trains with no dense copy of its base
 - **QAT (Quantization-Aware Training)**: STE fake quantization during training (`QatConfig`, `attach_qat_to_model`, `detach_qat_from_model`, `set_model_qat_enabled`) with optional warmup delay
 - **Any architecture the dispatcher loads**, encoders included (the embedding trainer takes an adapted BERT-family model)
 - **PEFT layout**: adapters are written and read as `adapter_config.json` and `adapter_model.safetensors`, in both directions
@@ -36,13 +36,12 @@ use pmetal_core::LoraConfig;
 use pmetal_lora::peft::{adapter_base_model, lora_config_from_peft, peft_config};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = LoraConfig {
-        r: 8,
-        alpha: 16.0,
-        use_rslora: true,
-        target_modules: vec!["q_proj".into(), "v_proj".into()],
-        ..Default::default()
-    };
+    let config = LoraConfig::builder()
+        .r(8)
+        .alpha(16.0)
+        .use_rslora(true)
+        .target_modules(vec!["q_proj".into(), "v_proj".into()])
+        .build();
 
     // What goes in `adapter_config.json`...
     let json = peft_config(&config, &config.target_modules, Some("Qwen/Qwen3-0.6B"));
@@ -56,6 +55,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Configuring Quantization-Aware Training (QAT)
+
+`QatConfig::from_name` wires any built-in `QuantScheme` (`int4`, `int4-sym`, `int8`, `nf4`, `nf4-dq`, `nvfp4`, `mxfp4`) for STE fake quantization during fine-tuning:
+
+```rust
+use pmetal_lora::qat::QatConfig;
+
+let qat = QatConfig::from_name("mxfp4", 32, 0.5).unwrap();
+assert_eq!(qat.scheme.name(), "mxfp4");
+assert_eq!(qat.scheme.group_size(), 32);
+assert_eq!(qat.delay_fraction, 0.5);
+```
+
 ### Basic LoRA Training
 
 `from_pretrained` takes a **local directory**; resolve HuggingFace ids with
@@ -67,12 +79,11 @@ use pmetal_core::LoraConfig;
 use pmetal_lora::{DynamicLoraModel, TrainableModel};
 
 fn train(model_dir: &str, batches: &[Array]) -> Result<(), Box<dyn std::error::Error>> {
-    let config = LoraConfig {
-        r: 16,
-        alpha: 16.0,
-        dropout: 0.0,
-        ..Default::default()
-    };
+    let config = LoraConfig::builder()
+        .r(16)
+        .alpha(16.0)
+        .dropout(0.0)
+        .build();
 
     let mut model = DynamicLoraModel::from_pretrained(model_dir, config)?;
 
@@ -89,8 +100,8 @@ fn train(model_dir: &str, batches: &[Array]) -> Result<(), Box<dyn std::error::E
 
 ### QLoRA
 
-Pack the base before the adapters go on. NF4 is the QLoRA paper's data type; `fp4` (NVFP4)
-and `int8` run MLX's fused quantized matmul.
+Pack the base before the adapters go on. NF4 is the QLoRA paper's data type; `Fp4` (NVFP4),
+`Mxfp4` (OCP MXFP4) and `Int8` run MLX's fused quantized matmul.
 
 ```rust,no_run
 use pmetal_core::LoraConfig;
@@ -148,8 +159,8 @@ already packed (NVIDIA ModelOpt NVFP4 or FP8) keeps its projections packed on lo
 on one is QLoRA with no dense copy of the base.
 
 The default adapts every linear layer (attention and MLP), and the routed experts of Qwen3-MoE,
-DeepSeek and Nemotron-H with one adapter per expert at rank `r / top_k`. MoE routers and the LM head
-are left alone.
+Qwen3Next (Qwen 3.5 / 3.6 MoE), DeepSeek and Nemotron-H with one adapter per expert at rank
+`r / top_k`. MoE routers and the LM head are left alone.
 
 ## Configuration
 
@@ -170,7 +181,7 @@ are left alone.
 | `adapted` | `AdaptedModel`: LoRA adapters attached to a `DynamicModel` |
 | `peft` | The PEFT adapter layout: `adapter_config.json`, tensor names, `lora_config_from_peft` |
 | `qat` | Quantization-Aware Training (`QatConfig`, `QatReport`, `attach_qat_to_model`, `detach_qat_from_model`, `set_model_qat_enabled`) |
-| *(re-exported)* | `DynamicLoraModel`, `TrainableModel`, `LoraError`, `QLoraConfig`, `QLoraScheme`, `quantize_base`, `QuantScheme` |
+| *(re-exported)* | `DynamicLoraModel`, `FullFineTune`, `TrainableModel`, `LoraError`, `QLoraConfig`, `QLoraScheme`, `PackedBase`, `NF4_CODEBOOK`, `quantize_base`, `QatConfig`, `QatReport`, `QuantScheme`, `Nf4QuantScheme`, `Nvfp4QuantScheme`, `Mxfp4QuantScheme`, `AffineQuantScheme`, `CodebookQuantScheme`, `Int4SymmetricScheme`, `QatState`, `builtin_quant_scheme` |
 
 ## Feature flags
 

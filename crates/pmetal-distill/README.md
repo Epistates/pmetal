@@ -74,6 +74,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### TAID and offline top-k logit caching
+
+```rust
+use pmetal_distill::{CompressionMethod, LogitCache, TaidConfig, TaidDistiller};
+use pmetal_runtime::compat::Array;
+
+let teacher = Array::from_f32_slice(&[2.0, 0.5, 0.1, 0.1, 0.1, 2.0, 0.5, 0.1], &[1, 2, 4]);
+let student = Array::from_f32_slice(&[0.0; 8], &[1, 2, 4]);
+
+// Temporally Adaptive Interpolated Distillation (TAID).
+let mut taid = TaidDistiller::new(TaidConfig::default()).unwrap();
+let out = taid.compute_loss(&teacher, &student, None, None).unwrap();
+let obj: f32 = out.distillation.item();
+taid.observe(f64::from(obj), 0, 100);
+
+// Offline top-k logit cache round-trip.
+let dir = tempfile::tempdir().unwrap();
+let mut cache = LogitCache::new(dir.path(), CompressionMethod::TopK, 2).unwrap();
+cache.cache_sequence(0, &teacher).unwrap();
+let sparse = cache.load_sequence_sparse(0).unwrap();
+assert_eq!(sparse.shape(), [1, 2, 2]);
+assert_eq!(sparse.k(), 2);
+assert_eq!(sparse.vocab_size(), 4);
+```
+
 For end-to-end model training, use the `pmetal distill` CLI or
 `pmetal_trainer::DistillationTrainer`.
 
@@ -81,10 +106,10 @@ For end-to-end model training, use the `pmetal distill` CLI or
 
 | Module | Description |
 |--------|-------------|
-| `losses` | Loss function implementations (KL, JS, skew KL, ULD, GKD, sparse KL, Soft CE, MSE, Cosine, L1) |
-| `taid` | Temporally Adaptive Interpolated Distillation |
-| `reasoning` | Rationale distillation for reasoning models |
-| Config/Builder | `DistillConfig`, `OfflineConfig`, `DistillerBuilder`, distillation method types |
+| `losses` | Loss function implementations (`KlDivergenceLoss`, `JensenShannonLoss`, `JsdSkewedLoss`, `SkewKlLoss`, `SoftCrossEntropyLoss`, `MseLoss`, `SampledTokenKl`, `UniversalLogitLoss`, `GkdLoss`, `SparseKlLoss`, `HiddenStateLoss`) |
+| `taid` | Temporally Adaptive Interpolated Distillation (`TaidDistiller`, `TaidConfig`) |
+| `reasoning` | Rationale distillation for reasoning models (`RationaleLoss`, `OutcomeSupervisedRationaleLoss`, `generate_reasoning_mask`) |
+| *(re-exported)* | `DistillConfig`, `OfflineConfig`, `DistillerBuilder`, `LogitCache`, `LogitCompressor`, `CacheMetadata`, `CompressedLogits`, `SparseLogits`, `SparseTargets`, `DistillError` |
 
 ## Configuration
 

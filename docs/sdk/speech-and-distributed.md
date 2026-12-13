@@ -21,10 +21,13 @@ fn speak_streaming(model_dir: &Path) -> pmetal_speech::Result<()> {
         language: "english",
         delivery: Some("warm and unhurried"),
     };
-    let opts = SynthesisOptions::default();
+    let opts = SynthesisOptions {
+        chunking: AudioChunking::default(),
+        ..SynthesisOptions::default()
+    };
 
     // Stream 24 kHz mono f32 PCM chunks as soon as frames are synthesized:
-    tts.synthesize(&request, &opts, AudioChunking::default(), |pcm_chunk| {
+    tts.synthesize(&request, &opts, |pcm_chunk| {
         let _samples: &[f32] = pcm_chunk;
         ControlFlow::Continue(())
     })?;
@@ -99,24 +102,26 @@ fn inspect_rdma() {
 `pmetal-merge` supports 18 merging strategies (Linear, SLERP, TIES, DARE-TIES, DARE-Linear, DELLA, DELLA-Linear, Task Arithmetic, Breadcrumbs, Model Stock, Consensus, Multi-SLERP, Nearswap, Passthrough, RAM, RAM+, and more) with tensor-by-tensor memory-mapped streaming:
 
 ```rust,no_run
-use pmetal_merge::{MergeConfig, MergeMethod, ModelConfig, MergeParameters, run_merge};
+use pmetal_merge::{MergeConfig, MergeMethodConfig, MergeParameters, ModelConfig, run_merge};
 
 fn merge_models() -> pmetal_merge::Result<()> {
-    let config = MergeConfig {
-        merge_method: MergeMethod::Slerp,
-        models: vec![
-            ModelConfig::new("./model-a"),
-            ModelConfig::new("./model-b"),
-        ],
-        parameters: MergeParameters {
-            t: Some(0.5.into()),
-            ..Default::default()
-        },
-        output_path: Some("./merged".into()),
-        ..Default::default()
-    };
-    let report = run_merge(&config)?;
-    println!("Merged {} tensors into {}", report.tensors_written, report.output_dir.display());
+    let config = MergeConfig::builder()
+        .merge_method(MergeMethodConfig::Slerp)
+        .models(vec![
+            ModelConfig {
+                model: "./model-a".into(),
+                parameters: MergeParameters::default(),
+            },
+            ModelConfig {
+                model: "./model-b".into(),
+                parameters: MergeParameters::default(),
+            },
+        ])
+        .parameters(MergeParameters::builder().t(0.5.into()).build())
+        .output_path("./merged")
+        .build();
+    let output_dir = run_merge(&config)?;
+    println!("Merged model written to {}", output_dir.display());
     Ok(())
 }
 ```

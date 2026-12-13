@@ -108,7 +108,7 @@ as does an exception in the function, which is the error's `__cause__`. See
 
 `pmetal.run(spec)` runs the `pmetal` command a spec stands for under the job supervisor the TUI, MCP
 server and GUI share (its own process group, credentials redacted from its output, a stop that reaches
-what the job spawned), so everything the command line does is reachable:
+what the job spawned), so everything the command line does is reachable (and `python -m pmetal <args>` invokes the bundled CLI directly):
 
 ```python
 pmetal.run(pmetal.MergeSpec(model_a="a", model_b="b", output="merged"))
@@ -126,15 +126,42 @@ result = job.wait()        # JobFailedError if the command fails; job.cancel() t
 `pmetal train` finishes its step and saves the adapter first. The command line is found from `cli=`,
 then `PMETAL_BIN`, then the copy shipped in the package, then `PATH`.
 
+## Unsloth / TRL Facade
+
+`FastLanguageModel`, `SFTConfig`, `SFTTrainer`, `GRPOConfig`, and `GRPOTrainer` wrap the same Rust
+specs and native engines with an Unsloth/TRL-compatible API:
+
+```python
+from pmetal import FastLanguageModel, SFTConfig, SFTTrainer
+
+model, tokenizer = FastLanguageModel.from_pretrained(
+    "Qwen/Qwen3-0.6B",
+    max_seq_length=2048,
+    load_in_4bit=True,
+)
+model = FastLanguageModel.get_peft_model(
+    model, r=16, lora_alpha=32, use_rslora=True,
+)
+result = SFTTrainer(
+    model=model,
+    train_dataset="train.jsonl",
+    args=SFTConfig(output_dir="./out", num_train_epochs=1, auto_fit=True),
+).train()
+model.save_pretrained_gguf("./out/model.gguf", quantization_method="q4_k_m")
+```
+
 ## Model loading, streaming, and metrics
 
 ```python
+tokenizer = pmetal.Tokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+ban_id = tokenizer.encode("ban")[0]
+
 model = pmetal.Model.load("Qwen/Qwen3-0.6B")
 output = model.generate(
     "Hello world",
     temperature=0.7,
     seed=42,
-    logit_bias={tokenizer_id: -100.0},
+    logit_bias={ban_id: -100.0},
 )
 # Token-by-token streaming iterator (TextStream)
 for chunk in model.stream("Hello world", max_tokens=64):
@@ -182,9 +209,11 @@ text = tokenizer.decode(ids)
 ## Errors
 
 Everything pmetal raises is a `pmetal.PMetalError`: `ConfigError` (a `ValueError`),
-`SpecValidationError`, `HubError`, `ModelLoadError`, `TokenizerError`, `TrainingError`,
-`BackendError`, `OutOfMemoryError` (a `MemoryError`), `CancelledError`, and `JobError`. I/O failures
-are the matching `OSError` subclass.
+`SerializationError` (a `ValueError`), `SpecValidationError`, `HubError`, `ModelLoadError`,
+`UnsupportedArchitectureError` (a `ModelLoadError`), `TokenizerError`, `TrainingError`,
+`RewardError` (a `TrainingError`), `QuantizationError`, `BackendError`,
+`OutOfMemoryError` (a `MemoryError`), `CancelledError`, and `JobError`
+(`JobFailedError`, `CliNotFoundError`). I/O failures are the matching `OSError` subclass.
 
 ## See Also
 

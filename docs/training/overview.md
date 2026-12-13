@@ -12,7 +12,9 @@ Every command is a job spec shared by the CLI, TUI, GUI, MCP server and Python b
 |--------|---------|---------|
 | SFT (Supervised Fine-Tuning) | `train` | `orchestrator::run_training()` |
 | LoRA | `train` | `orchestrator::run_training()` |
-| QLoRA (NF4, NVFP4 or int8 base) | `train --quantization nf4\|fp4\|int8` | `orchestrator::run_training()` |
+| QLoRA (NF4, NVFP4, MXFP4, int8) | `train --quantization nf4\|fp4\|mxfp4\|int8` | `orchestrator::run_training()` (`QLoraScheme`) |
+| QAT (STE fake quantization) | `train --qat int4\|int4-sym\|int8\|nf4\|nf4-dq\|nvfp4\|mxfp4` | `QatOrchConfig`, `pmetal_lora::qat` |
+| Streamed LoRA (SSD/layer streaming) | — | `pmetal_trainer::streamed_lora::StreamedLoraTrainer` |
 | DoRA, rsLoRA | `train --dora`, `train --rslora` | `LoraConfig { use_dora, use_rslora }` |
 | Full-parameter fine-tuning | `train --full` | `orchestrator::run_training()` (`TrainingJobConfig::full`) |
 | DPO / Robust DPO, IPO, hinge | `preference --loss dpo\|ipo\|hinge` | `PreferenceTrainer` |
@@ -24,13 +26,13 @@ Every command is a job spec shared by the CLI, TUI, GUI, MCP server and Python b
 | Dr. GRPO | `grpo --loss-type dr_grpo` | `GrpoConfig::for_dr_grpo` |
 | GSPO | `grpo --loss-type gspo --num-iterations 2` | `GrpoConfig::for_gspo` |
 | Knowledge Distillation | `distill` | `Distiller` |
-| TAID | not wired to a command | `TaidDistiller` |
+| TAID | `distill --loss-type taid` | `TaidDistiller` |
 | RLKD (RL + Distillation) | `rlkd` | `RlkdTrainer` |
 | Embedding training | `embed-train` | `EmbeddingTrainer` |
 | Pretraining | `pretrain` | `pmetal_trainer` |
 | Block diffusion (DiffusionGemma) | `train-diffusion` | `DiffusionGemmaTrainer` |
 | MTP predictor and assistant training | `train-mtp` | `pmetal_trainer::mtp_training` |
-| DFlash draft training | `train-draft` | `pmetal_trainer::mtp_training` |
+| DFlash draft training | `train-draft` | `pmetal_trainer::mtp_training`, `pmetal_trainer::dflash_training` |
 | ANE training (experimental) | `train --ane` | `AneTrainingLoop` |
 
 ## Training Infrastructure
@@ -88,11 +90,13 @@ Auto-detected from a row's columns, structured layouts first:
 | OpenAI/Messages | `{"messages": [{"role": "user", "content": "..."}]}` (content parts, `tool_calls`, `tools`, per-message `weight`) |
 | ShareGPT | `{"conversations": [{"from": "human", "value": "..."}]}` |
 | Alpaca | `{"instruction": "...", "input": "...", "output": "..."}` |
-| Prompt/completion | `{"prompt": "...", "completion": "..."}` (strings or message lists; only the completion trains) |
+| Prompt/completion | `{"prompt": "...", "completion": "..."}` (`question`/`query`/`input` + `response`/`output`/`answer`; strings or message lists; only the completion trains) |
 | Reasoning | `{"problem": "...", "thinking": "...", "solution": "..."}` |
-| Simple | `{"text": "..."}` |
+| Simple | `{"text": "..."}` or `{"content": "..."}` |
+| Custom columns | Explicit `--text-column`, `--text-columns`, `--prompt-column`, `--response-column` |
+| Embedding pairs / triplets (`embed-train`) | `{"text_a": "...", "text_b": "...", "label": 0.9}` (`sentence1`/`sentence2`, `query`/`positive`) or `{"anchor": "...", "positive": "...", "negative": "..."}` |
 
-Any of these can be in JSONL, JSON, Parquet, Arrow or CSV files, or in a
+Any of these can be in JSONL (`.jsonl`, `.ndjson`), JSON, Parquet, Arrow (`.arrow`, `.ipc`, `.feather`), CSV or TSV files, or in a
 directory (a Hugging Face dataset's `train` split, every shard). Every
 assistant turn of a conversation trains; plain-text completions end in an EOS.
 

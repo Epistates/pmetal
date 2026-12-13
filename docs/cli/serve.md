@@ -21,7 +21,7 @@ The server listens as soon as it starts and loads its models behind it. `/health
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `-m`, `--model` | none | The language model: a model ID or local path; a `.gguf` file serves with its tokenizer read from the file (see [GGUF Checkpoints](/models/supported/#gguf-checkpoints)). May be left out when `--tts-model` or `--stt-model` is given |
+| `-m`, `--model` | none | The language model: a model ID or local path; a `.gguf` file serves with its tokenizer read from the file (see [GGUF Checkpoints](/models/supported/#gguf-checkpoints)). May be left out when `--tts-model`, `--stt-model`, or `--image-model` is given |
 | `--tts-model` | none | A Qwen3-TTS model to serve on `/v1/audio/speech` (see [Text to speech](#text-to-speech)), beside the language model or alone |
 | `--tts-voice` | none | A voice for a Qwen3-TTS Base model to clone at load, as `NAME=RECORDING.wav` (or FLAC, MP3, M4A and the other formats the transcription route reads); repeat for several. A transcript beside the recording (`RECORDING.txt`) is read with it |
 | `--stt-model` | none | A Qwen3-ASR model to serve on `/v1/audio/transcriptions` (see [Speech to text](#speech-to-text)), beside the other models or alone |
@@ -58,7 +58,8 @@ The server listens as soon as it starts and loads its models behind it. `/health
 | `--cb-block-size` | `32` | Tokens per block that admission counts KV memory in |
 | `--cb-max-blocks` | `0` | KV blocks that may be reserved at once (`0` is what the device can hold beside the model) |
 | `--cb-exact` | `false` | One forward per request, bit for bit the single-request reply |
-| `--adapter`, `--lora` | none | Pre-load one or more LoRA adapters as `NAME=PATH` (or bare `PATH`); repeatable. Adapters are also hot-swappable at runtime via `/v1/adapters` |
+| `--adapter` | none | Pre-load a named LoRA adapter at startup as `NAME=PATH`; repeatable. Adapters are also hot-swappable at runtime via `/v1/adapters` |
+| `--lora` | none | Pre-load a single LoRA adapter from a bare filesystem `PATH` (directory or safetensors file) |
 | `--max-adapters` | `32` | Maximum number of hot-loaded LoRA adapters kept in memory |
 | `--max-concurrent` | `16` | Maximum concurrent requests admitted before returning 429 |
 | `--max-body-bytes` | `67108864` | Maximum HTTP request body size in bytes (64 MiB default) |
@@ -71,6 +72,8 @@ The server listens as soon as it starts and loads its models behind it. `/health
 | `--prefill-bind` | none | Listen address for disaggregated prefill KV streaming (`--pd-role prefill`) |
 | `--prefill-peer` | none | Prefill worker address to pull KV chunks from (`--pd-role decode`) |
 | `--kv-codec` | `raw` | Wire codec for disaggregated KV transfer: `raw` or `symmetric_int8` |
+
+`PMETAL_CLUSTER_NAME` overrides the default cluster discovery name (`pmetal-default`) when compiled with `distributed`.
 
 ## Examples
 
@@ -129,12 +132,14 @@ Request bodies are capped at 64 MiB, room for base64-encoded images and video fr
 
 ## Images and Videos
 
-Two families read media in chat messages, on both chat endpoints, streaming or not:
+Four families read media in chat messages, on both chat endpoints, streaming or not:
 
 | Family | Reads | Checked against |
 |--------|-------|-----------------|
-| Qwen3.5, 3.6, 3.8 (checkpoints that ship a vision tower) | images and videos | [`pmetal infer --image`](/cli/infer/): the same prompt tokens and the same greedy reply, token for token |
+| Qwen3.5, 3.6, 3.8, 4 (`qwen4_moe`) (checkpoints that ship a vision tower) | images and videos | [`pmetal infer --image`](/cli/infer/): the same prompt tokens and the same greedy reply, token for token |
+| Gemma 4 (`gemma4`, `gemma4_unified` with `vision_config`) | images | Gemma 4 vision tower + multimodal embedder |
 | Llama 3.2 Vision (Mllama) | images | transformers' processor and `generate`: the same prompt tokens and the same greedy reply, token for token |
+| Inkling 2 (`inkling2`, `inkling2_loop`) | images | Inkling 2 vision encoder |
 
 On `/v1/chat/completions`, a message's `content` is a list of parts:
 
@@ -187,6 +192,7 @@ put it among the text, so its placeholder lands exactly where the reference proc
   560×560 tiles, and the text model's cross-attention layers read them. Text after an image
   attends to that image, up to the next one. The model's template refuses a system message
   alongside images, and the 400 says so. Videos are refused.
+- **Gemma 4 vision:** the patch-budget processor resizes images keeping aspect ratio into up to 280 soft tokens (default; divisible by `3 × 16`), embeds them via `Gemma4VisionModel` + `Gemma4MultimodalEmbedder`, and pre-fills with bidirectional intra-image attention. Videos are refused.
 
 Refused with a 400 that says why:
 
@@ -195,9 +201,7 @@ Refused with a 400 that says why:
 - a `video_url` part, audio, and any other part type
 - `mm_processor_kwargs`: media are preprocessed with the checkpoint's settings, and an override
   ignored silently would change what the model sees
-- images or videos sent to a model that cannot read them; the error names the model. Gemma 4
-  checkpoints are among these for now: their vision tower is ported, but the Gemma 4 text model
-  does not load or run it
+- images or videos sent to a model that cannot read them; the error names the model.
 
 A prompt with media runs on the single-request path even with `--continuous-batch`, and never
 touches the prefix cache: both key a prompt by its token ids, and every image's tokens are the
@@ -208,14 +212,10 @@ different router: `POST /v1/systemone` answers typed questions about a state, ne
 `GET /v1/models` and `GET /health`. A decision model never generates, so the generation flags do
 not apply. See [pmetal decide](/cli/decide/) for the request and response bodies.
 
-# Audio and image super-resolution in one process, or image super-resolution alone
-pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```bash
 curl http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model": "Qwen/Qwen3-0.6B", "messages": [{"role": "user", "content": "Hello"}]}'
-# Audio and image super-resolution in one process, or image super-resolution alone
-pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```
 
 ### Continuous batching
@@ -292,16 +292,12 @@ them (a value inside `chat_template_kwargs` wins). Qwen3.8 reads
 `preserve_thinking`; gpt-oss reads `reasoning_effort` (`low`, `medium`,
 `high`). A level the model refuses is a 400.
 
-# Audio and image super-resolution in one process, or image super-resolution alone
-pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```bash
 curl http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model": "Qwen/Qwen3.8-27B", "reasoning_effort": "low",
        "chat_template_kwargs": {"preserve_thinking": false},
        "messages": [{"role": "user", "content": "Hello"}]}'
-# Audio and image super-resolution in one process, or image super-resolution alone
-pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```
 
 For multi-turn conversations, send an assistant turn's thinking back as
@@ -352,13 +348,9 @@ without a drafter.
 | `--draft-model <id or path>` | a Gemma 4 assistant, or a DFlash draft model | Gemma 4; Qwen, Llama, Mistral, Gemma, Phi, DeepSeek and GPT-OSS for DFlash |
 | `--draft-tokens <n>` | tokens a round proposes (default 3 for MTP, the assistant's own setting, the DFlash block size) | |
 
-# Audio and image super-resolution in one process, or image super-resolution alone
-pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```bash
 pmetal serve --model Qwen/Qwen3.5-0.8B --mtp
 pmetal serve --model Qwen/Qwen3-4B --draft-model z-lab/Qwen3-4B-DFlash-b16
-# Audio and image super-resolution in one process, or image super-resolution alone
-pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```
 
 The drafter is loaded and checked against the model at startup: one for another
@@ -459,15 +451,11 @@ The fields:
 `flac`) are refused by name. With `pcm` the first audio arrives as soon as two 80 ms frames are
 decoded, before the line is finished; a client that disconnects stops the synthesis.
 
-# Audio and image super-resolution in one process, or image super-resolution alone
-pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```bash
 curl -s http://127.0.0.1:8080/v1/audio/speech -H 'content-type: application/json' \
   -d '{"model": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "input": "Your build finished.",
        "voice": "aiden", "instructions": "warm and unhurried", "response_format": "pcm"}' \
   | play -t raw -r 24000 -e signed -b 16 -c 1 -
-# Audio and image super-resolution in one process, or image super-resolution alone
-pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```
 
 On an M4 Max the first audio of a sentence reaches the client in about 55–60 ms, and a clip is
@@ -508,15 +496,11 @@ Segment timestamps, `srt` and `vtt`, `stream` and a `temperature` other than 0 a
 name: the transcript is decoded greedily and sent whole. WebM and Vorbis, which macOS does not
 decode, are refused too.
 
-# Audio and image super-resolution in one process, or image super-resolution alone
-pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```bash
 curl -s http://127.0.0.1:8080/v1/audio/transcriptions \
   -F file=@note.wav -F model=mlx-community/Qwen3-ASR-1.7B-8bit -F language=en \
   -F prompt="TurboClipboard mcpotion pmetal" \
   -F response_format=verbose_json -F 'timestamp_granularities[]=word'
-# Audio and image super-resolution in one process, or image super-resolution alone
-pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 --port 8080
 ```
 
 The 8-bit 1.7B model is the one to start with: across 203 LibriSpeech utterances its word error

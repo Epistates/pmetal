@@ -43,16 +43,38 @@ fn main() -> pmetal_speech::Result<()> {
         language: "english",
         delivery: Some("warm and unhurried"),
     };
-    let frames = tts.generate_codes(&request, &SynthesisOptions::default(), |_frame| {
+    // Stream 24 kHz PCM audio chunks as the codec decodes them:
+    let mut pcm = Vec::new();
+    let _report = tts.synthesize(&request, &SynthesisOptions::default(), |chunk| {
+        pcm.extend_from_slice(chunk);
         ControlFlow::Continue(())
     })?;
-    let _ = frames;
     Ok(())
 }
 ```
 
+Voice cloning with a Base model (`Voice::Cloned`) and voice design (`Voice::Designed`):
+
 ```rust,no_run
-use pmetal_speech::{Qwen3Asr, Qwen3ForcedAligner, TranscribeOptions};
+use pmetal_speech::{Qwen3Tts, SpeechRequest, SynthesisOptions, Voice};
+
+fn clone_and_speak(reference_pcm_24khz: &[f32]) -> pmetal_speech::Result<Vec<f32>> {
+    let mut tts = Qwen3Tts::from_dir("Qwen3-TTS-12Hz-1.7B-Base".as_ref())?;
+    let cloned = tts.clone_voice(reference_pcm_24khz, 24_000)?;
+    let request = SpeechRequest {
+        text: "Cloning a voice from a short reference clip.",
+        voice: Voice::Cloned(&cloned),
+        language: "english",
+        delivery: None,
+    };
+    tts.speak(&request, &SynthesisOptions::default())
+}
+```
+
+Speech-to-text, streaming ASR, and forced word alignment:
+
+```rust,no_run
+use pmetal_speech::{Qwen3Asr, Qwen3ForcedAligner, StreamOptions, TranscribeOptions};
 
 fn main() -> pmetal_speech::Result<()> {
     let mut asr = Qwen3Asr::from_dir("Qwen3-ASR-1.7B".as_ref())?;
@@ -66,9 +88,43 @@ fn main() -> pmetal_speech::Result<()> {
     for word in aligner.align(&audio, &transcript.text, transcript.language.as_deref())? {
         println!("{:.2} {:.2} {}", word.start, word.end, word.word);
     }
+
+    // Streaming ASR:
+    let mut stream = asr.stream(StreamOptions::default())?;
+    stream.push(&mut asr, &audio[..8_000])?;
+    stream.push(&mut asr, &audio[8_000..])?;
+    let final_transcript = stream.finish(&mut asr)?;
+    println!("{}", final_transcript.text);
     Ok(())
 }
 ```
+
+## Modules
+
+| Module | Description |
+|--------|-------------|
+| `tts` | `Qwen3Tts`, `SpeechRequest`, `Voice` (`Speaker`, `Designed`, `Cloned`), `SynthesisOptions`, `ClonedVoice` |
+| `stt` | `Qwen3Asr`, `Qwen3ForcedAligner`, `TranscribeOptions`, `TranscriptStream`, `WordTiming` |
+| `finetune` | `FinetuneOptions` / `FinetuneReport`, `Qwen3Tts::finetune_speaker`, `Qwen3Asr::finetune` |
+| `error` | `SpeechError` and `Result` |
+
+## Feature flags
+
+| Feature | Default | Description |
+|---------|---------|-------------|
+| `japanese-word-timings` | no | Embeds the UniDic dictionary (~190 MB) so `Qwen3ForcedAligner` can split Japanese words |
+| `korean-word-timings` | no | Embeds the mecab-ko-dic dictionary (~80 MB) so `Qwen3ForcedAligner` can split Korean words |
+
+Japanese and Korean word alignment fail with a clear feature error unless the matching flag is enabled.
+
+## Examples
+
+Runnable binaries in `crates/pmetal-speech/examples/`:
+
+- `speak`: Synthesize speech with CustomVoice, VoiceDesign, or Base voice cloning
+- `transcribe`: Transcribe audio with Qwen3-ASR (and streaming mode)
+- `align`: Force-align transcripts to word timings with Qwen3-ForcedAligner
+- `voice_similarity`: Compare speaker embeddings across cloned/synthesized clips
 
 Licensed under MIT or Apache-2.0, at your option. The Qwen3-TTS, Qwen3-ASR
 and Qwen3-ForcedAligner weights are Apache-2.0 (Alibaba Cloud); see

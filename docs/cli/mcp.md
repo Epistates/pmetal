@@ -67,10 +67,11 @@ background job and returns a job ID. Poll it with `job_status` (state, step, los
 learning rate, tokens per second) and read output with `job_logs`, passing the
 `next_since` of the last call to get only what is new. The adaptive-LR tools let a
 client steer a run that is already going, and `inspect_output` shows what a finished
-run wrote. `generate`, `eval_perplexity`, `bench_train`, `bench_gen`, `bench_corpus`,
-`decide` and the `dataset_*` tools run to completion and return their output; while one
-runs, a client that asked for progress gets a heartbeat, and cancelling the request stops
-the command.
+run wrote. `generate`, `chat`, `speak`, `transcribe`, `upscale`, `vocode`,
+`eval_perplexity`, `bench_train`, `bench_gen`, `bench_corpus`, `decide` and the
+`dataset_*` tools run to completion and return their output; while one runs, a
+client that asked for progress gets a heartbeat, and cancelling the request
+stops the command.
 
 ### Parameters
 
@@ -119,9 +120,11 @@ lists no roots starts the server in `/`, set `PMETAL_MCP_ROOTS` in the server's 
 |----------|--------|
 | `PMETAL_MCP_ROOTS` | Directories tools may read and write, besides the defaults above |
 | `PMETAL_MCP_MAX_JOBS` | Jobs that may run at once (default 4); starting another is refused |
+| `PMETAL_MCP_MAX_BLOCKING` | Blocking tool calls that may run at once |
 | `PMETAL_MCP_TIMEOUT_SECS` | Longest a command that runs to completion may take (default 3600) |
 | `PMETAL_MCP_CHAT_TIMEOUT_SECS` | Longest a `chat` or `decide` request to a server may take (default 600) |
 | `PMETAL_MCP_ALLOW_REMOTE_BIND` | Set to `1` to let `start_serve` bind to an address other than this machine's own |
+| `PMETAL_MCP_ALLOW_REWARD_CMD` | Set to `1` to allow `grpo` external `reward_cmd` / `env_cmd` shell commands |
 | `PMETAL_BIN` | The `pmetal` binary to run (default: the one next to the server, else on `PATH`) |
 
 Jobs run in their own process group, under the same supervisor the TUI uses. Stopping a

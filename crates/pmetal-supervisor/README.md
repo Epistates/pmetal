@@ -26,14 +26,16 @@ process group. This crate does it once, so all of them behave the same:
   up from the supervisor's state; a job never waits for a reader.
 - **Limits.** `Limits` caps the jobs running at once and the finished jobs kept
   for inspection.
-- **Seatbelt sandboxing (`sandbox`).** On macOS, `SandboxPolicy`, `run_python`,
-  `run_bash`, and `wrap_command_args` execute model-generated Python/Bash
-  tool calls or RLVR verifiers under `/usr/bin/sandbox-exec` with filesystem
-  write confinement, scrubbed environments, and optional network denial.
+- **Seatbelt sandboxing (`sandbox`).** On macOS, `SandboxPolicy`, `build_sbpl_profile`,
+  `run_python`, `run_bash`, `wrap_command_args`, `SandboxOutput`, and `SandboxError`
+  execute model-generated Python/Bash tool calls or RLVR verifiers under
+  `/usr/bin/sandbox-exec` with filesystem write confinement, scrubbed
+  environments, and optional network denial.
 
-It depends only on `pmetal-core` (the `JobEvent` and `JobSpec` types). `pmetal-mcp`, the `pmetal`
-CLI's terminal UI (its `dashboard` feature), the Python bindings' job API and the
-desktop app run their jobs through it.
+Among workspace crates it depends only on `pmetal-core` (for `JobEvent`,
+`pmetal_core::jobs::Spec` derived via `JobSpec`, and related types). `pmetal-mcp`,
+the `pmetal` CLI's terminal UI (its `dashboard` feature), the Python bindings'
+job API and the desktop app run their jobs through it.
 
 ## Installation
 
@@ -74,6 +76,29 @@ async fn main() -> Result<(), pmetal_supervisor::Error> {
     Ok(())
 }
 ```
+
+Building an Apple Seatbelt profile for sandboxed tool execution:
+
+```rust
+use pmetal_supervisor::{SandboxPolicy, build_sbpl_profile};
+
+let scratch = tempfile::tempdir().unwrap();
+let policy = SandboxPolicy::default();
+let profile = build_sbpl_profile(&policy, scratch.path()).unwrap();
+assert!(profile.contains("(deny default)"));
+assert!(!policy.allow_network);
+```
+
+## Public API
+
+| Surface | Key Exports |
+|---------|-------------|
+| Process supervisor | `Supervisor` (`spawn`, `wait`, `stop`, `forget`, `list`, `summary`, `logs`, `steps`, `completion`, `running`, `running_output`, `subscribe`, `shutdown`, `kill_all_now`, `stop_deadline`), `Limits`, `JobRequest`, `JobSummary`, `JobId`, `ProcessStatus`, `StepPage`, `Event`, `EventKind`, `Error` |
+| Launch plans | `LaunchPlan::for_spec`, `into_request_with_env`, `LaunchOptions`, `EventsFile`, `EVENTS_FILE`, `METRICS_FILE` |
+| Log & metrics | `LogPage`, `LogLine`, `Stream`, `Tail`, `JobMetrics`, `parse_record`, `MAX_LINE_BYTES`, `MAX_LOG_BYTES`, `MAX_LOG_LINES` |
+| Text & process groups | `redact_secrets`, `redact_argv`, `sanitize_line`, `kill_group` |
+| Binary discovery | `BINARY_ENV`, `resolve_pmetal_binary`, `locate_pmetal_binary` |
+| Seatbelt sandbox (`sandbox`) | `SandboxPolicy`, `SandboxOutput`, `SandboxError`, `build_sbpl_profile`, `run_python`, `run_bash`, `wrap_command_args` |
 
 From a job spec, the way every surface does it: a `LaunchPlan` is the command the
 spec stands for, the files the job is asked to write (`--log-events` for a
@@ -123,6 +148,29 @@ async fn follow() -> Result<(), pmetal_supervisor::Error> {
     Ok(())
 }
 ```
+
+Building an Apple Seatbelt profile for sandboxed tool execution:
+
+```rust
+use pmetal_supervisor::{SandboxPolicy, build_sbpl_profile};
+
+let scratch = tempfile::tempdir().unwrap();
+let policy = SandboxPolicy::default();
+let profile = build_sbpl_profile(&policy, scratch.path()).unwrap();
+assert!(profile.contains("(deny default)"));
+assert!(!policy.allow_network);
+```
+
+## Public API
+
+| Surface | Key Exports |
+|---------|-------------|
+| Process supervisor | `Supervisor` (`spawn`, `wait`, `stop`, `forget`, `list`, `summary`, `logs`, `steps`, `completion`, `running`, `running_output`, `subscribe`, `shutdown`, `kill_all_now`, `stop_deadline`), `Limits`, `JobRequest`, `JobSummary`, `JobId`, `ProcessStatus`, `StepPage`, `Event`, `EventKind`, `Error` |
+| Launch plans | `LaunchPlan::for_spec`, `into_request_with_env`, `LaunchOptions`, `EventsFile`, `EVENTS_FILE`, `METRICS_FILE` |
+| Log & metrics | `LogPage`, `LogLine`, `Stream`, `Tail`, `JobMetrics`, `parse_record`, `MAX_LINE_BYTES`, `MAX_LOG_BYTES`, `MAX_LOG_LINES` |
+| Text & process groups | `redact_secrets`, `redact_argv`, `sanitize_line`, `kill_group` |
+| Binary discovery | `BINARY_ENV`, `resolve_pmetal_binary`, `locate_pmetal_binary` |
+| Seatbelt sandbox (`sandbox`) | `SandboxPolicy`, `SandboxOutput`, `SandboxError`, `build_sbpl_profile`, `run_python`, `run_bash`, `wrap_command_args` |
 
 ## Feature flags
 

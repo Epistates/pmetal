@@ -52,6 +52,27 @@ assert_eq!(cache.seq_len(), 6);
 assert_eq!(fork.seq_len(), 10);
 ```
 
+### Asymmetric quantized KV cache and prefix reuse
+
+```rust
+use pmetal_cache::{KVCache, KVCacheConfig, PrefixCache};
+use pmetal_runtime::compat::{Dtype, ops};
+
+// 4-bit keys, 2-bit values with group size 64.
+let kv_cfg = KVCacheConfig::new(1, 64, 2, 64).with_asymmetric_quantized(4, 2, 64);
+let mut qcache = KVCache::new(kv_cfg.clone());
+let k = ops::zeros(&[1, 2, 4, 64], Dtype::Float32);
+let v = ops::zeros(&[1, 2, 4, 64], Dtype::Float32);
+let _ = qcache.update_and_fetch(0, &k, &v).unwrap();
+
+// Store a prompt prefix and match a later continuation that shares its leading tokens.
+let mut prefixes = PrefixCache::new(16, 64 * 1024 * 1024);
+prefixes.insert(&[10, 20, 30, 40], &qcache);
+let hit = prefixes.find_longest_prefix(&[10, 20, 30, 99], &kv_cfg).unwrap().unwrap();
+assert_eq!(hit.prefix_len, 3);
+assert_eq!(hit.restored_cache.seq_len(), 3);
+```
+
 ## Modules
 
 | Module | Description |

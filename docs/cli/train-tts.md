@@ -11,8 +11,9 @@ Each recording is laid out as inference reads a CustomVoice request, so training
 ```bash
 pmetal train-tts --model <BASE MODEL> --dataset <LINES.jsonl> --speaker <NAME> \
   [--reference <RECORDING>] [--language <LANGUAGE>] [--output <DIR>] \
-  [--epochs <N>] [--batch-size <N>] [--learning-rate <LR>] [--warmup-steps <N>] \
-  [--weight-decay <W>] [--max-grad-norm <N>] [--seed <N>]
+  [--lora-r <R>] [--epochs <N>] [--batch-size <N>] [--learning-rate <LR>] \
+  [--lr-schedule <SCHED>] [--warmup-steps <N>] [--weight-decay <W>] \
+  [--max-grad-norm <N>] [--seed <N>]
 ```
 
 ## The dataset

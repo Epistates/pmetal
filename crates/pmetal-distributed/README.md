@@ -178,6 +178,15 @@ async fn compressed(ctx: &DistributedContext, gradients: &mut [f32]) -> anyhow::
 }
 ```
 
+### Probing Thunderbolt 5 RDMA Capabilities
+
+```rust
+use pmetal_distributed::LocalRdmaCapabilities;
+
+let caps = LocalRdmaCapabilities::probe();
+println!("RDMA ready={}, interfaces={:?}", caps.is_ready(), caps.rdma_interfaces);
+```
+
 ## Compression Strategies
 
 | Strategy | Description | Ratio |
@@ -201,12 +210,15 @@ and the planners are always built. `full` turns on every flag below.
 | `zero` | ZeRO stage 1/2: optimizer state and update sharded across ranks (`ZeroOptimizer`) |
 | `diloco` | DiLoCo: one synchronisation per H inner steps (`DiLoCo`) |
 | `mlx-collectives` | MLX's collectives (ring, JACCL over Thunderbolt RDMA) as a backend (`MlxDistributedBackend`); pulls in `pmetal-runtime` |
-| `tensor-parallel` | Weight sharding and column/row-parallel linear layers |
+| `tensor-parallel` | Weight sharding and column/row-parallel linear layers; implies `mlx-collectives` (pulls in `pmetal-runtime`) |
+| `full` | Enables `mlx-collectives`, `tensor-parallel`, `zero`, and `diloco` |
 
 The MLX-based features run as separate processes joined by MLX's own
 environment (`MLX_RANK`, `MLX_HOSTFILE`, ...); the TCP ring does not need it.
 
 ## Configuration
+
+### `AutoDiscoveryConfig` (`auto`)
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
@@ -214,9 +226,20 @@ environment (`MLX_RANK`, `MLX_HOSTFILE`, ...); the TCP ring does not need it.
 | `discovery_port` | 52415 | mDNS discovery port |
 | `min_peers` | 1 | Minimum peers before ring formation |
 | `peer_timeout` | 60s | Discovery timeout |
+| `profile` | `None` | Optional `NodeProfile` advertised during discovery |
+| `secret` | `None` | Cluster secret override (`None` resolves `PMETAL_CLUSTER_SECRET` / `~/.pmetal/cluster_secret` unless `allow_plaintext` is set) |
+| `allow_plaintext` | `false` | Unauthenticated links, for tests only |
+
+### `DistributedConfig` (`config`)
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `nodes` | `[]` | Ordered list of `SocketAddr`s, one per rank |
+| `fallback_addrs` | `[]` | Secondary addresses per rank tried after primary |
+| `rank` | `0` | This node's rank in `nodes` |
 | `connection_timeout_ms` | 30000 | Ring connection timeout |
 | `max_retries` | 50 | Connection attempts, across all of a peer's addresses |
-| `secret` | resolved | The cluster secret (environment, then file) |
+| `secret` | `None` | Cluster secret override (`None` resolves `PMETAL_CLUSTER_SECRET` / `~/.pmetal/cluster_secret` unless `allow_plaintext` is set) |
 | `allow_plaintext` | `false` | Unauthenticated links, for tests only |
 
 ## Modules
@@ -247,6 +270,10 @@ environment (`MLX_RANK`, `MLX_HOSTFILE`, ...); the TCP ring does not need it.
 | `shard_plan` | Cluster sharding planner and placement preview |
 | `prelude` | Convenience re-export prelude |
 | `config`, `error` | `DistributedConfig`, `DistributedError` |
+| `mlx_dist` | MLX distributed backend over ring / JACCL RDMA (feature `mlx-collectives`) |
+| `tensor_parallel` | Column/row-parallel layers and weight sharding (feature `tensor-parallel`) |
+| `zero` | ZeRO-1/2 optimizer state and gradient sharding (`ZeroOptimizer`, feature `zero`) |
+| `diloco` | Distributed Low-Communication (`DiLoCo`, `DiLoCoConfig`, feature `diloco`) |
 
 ## Requirements
 

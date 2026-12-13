@@ -1,10 +1,10 @@
 # pmetal-serve
 
-OpenAI-compatible inference server for PMetal.
+OpenAI-, Anthropic-, and Ollama-compatible inference server for PMetal.
 
 ## Overview
 
-This crate provides a drop-in local inference backend compatible with the OpenAI API. Built on Axum, it serves PMetal models via standard OpenAI-format HTTP endpoints with streaming SSE support.
+This crate provides a drop-in local inference backend compatible with the OpenAI, Anthropic Messages, and native Ollama APIs. Built on Axum, it serves PMetal models via standard HTTP endpoints with SSE/NDJSON streaming, multi-LoRA adapter hot-swapping, grammar-constrained decoding, speech synthesis/transcription, and image super-resolution.
 
 It builds on `pmetal-models`, `pmetal-data`, `pmetal-cache`, `pmetal-hub` and `pmetal-runtime` (plus optional `pmetal-speech`, `pmetal-vocoder`, `pmetal-image`, and `pmetal-distributed`), and the `pmetal` CLI (`pmetal serve`, behind that crate's `serve` feature) is its main user. The `pmetal serve` flags that shape the engine (ANE, a DFlash draft model, quantized and TurboQuant KV caches, the continuous-batching knobs) are fields of `pmetal_core::jobs::ServeSpec`.
 
@@ -30,6 +30,7 @@ pmetal-serve = "0.8"
 | `/v1/images/upscale` | POST | Image super-resolution (Kandinsky ImageSR 2.0, `image` feature) |
 | `/v1/models`, `/v1/models/{id}` | GET | List loaded models and LoRA adapters; fetch one |
 | `/v1/adapters`, `/v1/adapters/{name}` | GET/POST/DELETE | List, hot-load, and unload LoRA adapters with bit-exact base restoration |
+| `/v1/systemone` | POST | Typed decision inference for Clef models (via `build_decision_router` / `run_decision_server`) |
 | `/api/*`, `/ollama/api/*` | GET/POST | Native Ollama API (`version`, `tags`, `ps`, `show`, `chat`, `generate`) |
 | `/v1/cluster/*` | GET/POST | Cluster RDMA probe, ranked placement previews, incompatible peers, election (`distributed`) |
 | `/v1/metrics` | GET | Rolling serving metrics as JSON (tok/s, latencies, memory, prefix cache, batcher, adapters) |
@@ -133,17 +134,37 @@ async fn serve(model_dir: &str) -> anyhow::Result<()> {
 
     // `continuous_batching: Some(BatcherConfig { .. })` opts into the
     // continuous-batching engine instead of one-request-at-a-time decode.
-    let config = ServeConfig {
-        port: 8080,
-        host: "127.0.0.1".to_string(),
-        max_concurrent: 16,
+    let config = ServeConfig::builder()
+        .port(8080)
+        .host("127.0.0.1")
+        .max_concurrent(16)
         // Required as `Authorization: Bearer <key>` or `x-api-key: <key>`
         // when not empty.
-        api_keys: vec![],
-        ..ServeConfig::default()
-    };
+        .api_keys(vec![])
+        .build();
 
     run_server(engine, config).await
+}
+```
+
+Embedding the Axum router in an existing server with startup LoRA adapters or a Clef decision engine:
+
+```rust,no_run
+use std::path::PathBuf;
+use pmetal_serve::{
+    InferenceEngine, ServeConfig,
+    decision::{DecisionEngine, build_decision_router_with},
+    models::{ModelSlot, ServedModels},
+    server::build_router_for,
+};
+
+fn mount_routers(llm: ModelSlot<InferenceEngine>, decision: DecisionEngine) -> (axum::Router, axum::Router) {
+    let config = ServeConfig::builder()
+        .startup_adapters(vec![("coder".into(), PathBuf::from("./output/coder"))])
+        .build();
+    let llm_router = build_router_for(ServedModels::with_llm(llm), &config);
+    let decision_router = build_decision_router_with(decision, &config);
+    (llm_router, decision_router)
 }
 ```
 
@@ -244,6 +265,9 @@ frees a request's slot the moment its client hangs up.
 - **tower-http**: CORS and tracing middleware
 - **tokio**: async runtime
 - **futures**: async stream combinators for SSE streaming
+- **llguidance**: grammar-constrained JSON-schema and tool decoding
+- **jsonschema**, **json5**: structured output validation and tolerant tool-call parsing
+- **image**, **sha2**, **base64**: multimodal image decoding and hashing
 - **prometheus-client**: the metrics registry and OpenMetrics encoding
 
 ## Feature flags

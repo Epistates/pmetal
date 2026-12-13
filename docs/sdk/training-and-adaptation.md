@@ -41,7 +41,7 @@ async fn run_sft() -> anyhow::Result<()> {
         "Finished {} steps, final loss {:.4}, saved to {}",
         result.total_steps,
         result.final_loss,
-        result.weights_path.display()
+        result.lora_weights_path.display()
     );
     Ok(())
 }
@@ -54,8 +54,8 @@ You can also derive `LoraConfig` and `TrainingConfig` directly from a validated 
 When you need custom dataloading, custom loss schedules, or direct access to model parameters between epochs, compose `DynamicLoraModel` (`pmetal-lora`) and `TrainingLoop` (`pmetal-trainer`). See [Advanced SDK Usage](/sdk/advanced/) and [`crates/pmetal/examples/finetune_manual.rs`](https://github.com/Epistates/pmetal/blob/main/crates/pmetal/examples/finetune_manual.rs) for the complete walkthrough.
 
 Key adapter capabilities in `pmetal-lora`:
-- **Unified architecture coverage**: `DynamicLoraModel::from_pretrained` attaches adapters directly to `DynamicModel`'s `Linear` layers (including per-expert LoRA on Qwen3-MoE, DeepSeek, and Nemotron-H).
-- **QLoRA**: Pack base weights on-GPU (`NF4`, `FP4`, `Int8`, or native `NVFP4` checkpoints kept packed).
+- **Unified architecture coverage**: `DynamicLoraModel::from_pretrained` attaches adapters directly to `DynamicModel`'s `Linear` layers (including per-expert LoRA on Qwen3-MoE, Qwen3Next, DeepSeek, and Nemotron-H).
+- **QLoRA**: Pack base weights on-GPU (`NF4`, `FP4`, `Mxfp4`, `Int8`, or native `NVFP4`/`FP8` checkpoints kept packed).
 - **Initialization methods**: Standard Kaiming/zero, `PiSSA`, `OLoRA`, and `LoftQ` (`LoraInit`).
 - **PEFT interoperability**: `orchestrator::save_adapter` writes standard `adapter_model.safetensors` + `adapter_config.json`.
 
@@ -65,7 +65,7 @@ Run GRPO, DAPO, Dr. GRPO, or GSPO programmatically from a `GrpoSpec` (including 
 
 ```rust,no_run
 use pmetal_core::jobs::GrpoSpec;
-use pmetal_trainer::grpo::job::run_grpo_job;
+use pmetal_trainer::grpo::{GrpoJobOptions, run_grpo_job};
 
 async fn train_reasoning() -> anyhow::Result<()> {
     let spec = GrpoSpec {
@@ -82,8 +82,8 @@ async fn train_reasoning() -> anyhow::Result<()> {
         ..GrpoSpec::default()
     };
 
-    let result = run_grpo_job(&spec, Vec::new(), Vec::new(), None).await?;
-    println!("GRPO complete: {} steps -> {}", result.total_steps, result.output_dir.display());
+    let result = run_grpo_job(spec, GrpoJobOptions::default()).await?;
+    println!("GRPO complete: {} steps (stopped={})", result.steps, result.stopped);
     Ok(())
 }
 ```
@@ -94,7 +94,7 @@ Each post-training method has a dedicated trainer struct in `pmetal-trainer` (an
 
 | Method | Primary Types | Notes |
 |--------|---------------|-------|
-| **DPO / IPO / Hinge / SimPO / ORPO** | `PreferenceTrainer`, `PreferenceConfig`, `PreferenceLossType` | Supports LoRA (`dora`, `rslora`, `lora_dropout`) and `--full` fine-tuning |
+| **DPO / IPO / Hinge / SimPO / ORPO** | `PreferenceTrainer`, `PreferenceLoss` | Supports LoRA (`dora`, `rslora`, `lora_dropout`) and `--full` fine-tuning |
 | **KTO** | `KtoTrainer`, `KtoConfig` | Unpaired binary feedback (`desirable` / `undesirable`) |
 | **Knowledge Distillation** | `DistillationTrainer`, `pmetal_distill::Distiller`, `TaidDistiller` | Online, offline compressed logit cache, progressive, on-policy sampling, KL / reverse KL / JS / skew KL / ULD |
 | **RLKD** | `RlkdTrainer`, `RlkdConfig` | Combines GRPO/DAPO policy updates with teacher logit distillation |

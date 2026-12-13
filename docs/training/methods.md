@@ -13,9 +13,15 @@ Low-Rank Adaptation: trains small adapter matrices instead of full weights. Para
 - **alpha** (`--lora-alpha`): Scaling factor (default: 32; the adapter output is scaled by alpha / rank)
 
 ### QLoRA
-LoRA over a packed base: the projections are stored in NF4, NVFP4 or 8-bit integers and unpacked
+LoRA over a packed base: the projections are stored in NF4, NVFP4, 8-bit integers (and MXFP4 via `pmetal-lora::QLoraScheme::Mxfp4` / `pmetal-trainer`) and unpacked
 inside the forward pass, and the adapters train in full precision. It is the same model LoRA trains,
 with the same architectures; the LM head, MoE routers and routed experts stay as loaded.
+
+### QAT (Quantization-Aware Training)
+`--qat <scheme>` simulates quantization during the forward pass using a Straight-Through Estimator (STE) so LoRA, QLoRA, or `--full` weights adapt to the target export format (`int4`, `int4-sym`, `int8`, `nf4`, `nf4-dq`, `nvfp4`, `mxfp4`), with `--qat-delay <0..=0.95>` delaying activation until after initial warmup.
+```bash
+pmetal train --model Qwen/Qwen3-0.6B --dataset train.jsonl --qat mxfp4 --qat-delay 0.8
+```
 ```bash
 pmetal train --model Qwen/Qwen3-0.6B --dataset train.jsonl --quantization nf4 --double-quant
 ```
@@ -92,13 +98,16 @@ From Rust, `PreferenceTrainer` and `KtoTrainer` run the same loops:
 
 ```rust
 use pmetal_core::TrainingConfig;
-use pmetal_trainer::{PreferenceLoss, PreferenceTrainer};
+use pmetal_trainer::{KtoConfig, KtoTrainer, PreferenceLoss, PreferenceTrainer};
 
 let mut trainer = PreferenceTrainer::new(
     PreferenceLoss::Dpo { beta: 0.1, label_smoothing: 0.0 },
     TrainingConfig::default(),
 )?;
 // trainer.train(&mut model, &pairs, &mut optimizer, |opt, lr| { /* set lr */ })?;
+
+let mut kto = KtoTrainer::new(KtoConfig::default(), TrainingConfig::default())?;
+// kto.train(&mut model, &samples, &mut optimizer, |opt, lr| { /* set lr */ })?;
 ```
 
 ## Reasoning Training

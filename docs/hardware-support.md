@@ -25,8 +25,8 @@ At startup PMetal asks the device what it is; nothing is derived from the amount
 | M1 / Pro / Max / Ultra | Apple7 | 13 | 68.25 / 200 / 400 / 800 | No |
 | M2 / Pro / Max / Ultra | Apple8 | 14 | 102.4 / 200 / 400 / 800 | No |
 | M3 / Pro / Max / Ultra | Apple9 | 15 | 102.4 / 150 / 300 or 400 / 819.2 | No |
-| M4 / Pro / Max | Apple9 | 16 | 120 / 273 / 409.6 or 546 | No |
-| M5 / Pro / Max | Apple10 | 17 | 153.6 / 307 / 460 or 614 | Yes |
+| M4 / Pro / Max / Ultra | Apple9 | 16 | 120 / 273 / 409.6 or 546 / 1092 | No |
+| M5 / Pro / Max / Ultra | Apple10 | 17 | 153.6 / 307 / 460 or 614 / 1228 | Yes |
 
 Where two figures are given for a Max, the lower one is the binned part. An M4 or M5 Ultra is reported as twice the bandwidth of its Max die, and a chip the table does not know gets a figure by tier alone (100, 200, 400 or 800 GB/s for Base, Pro, Max and Ultra). These are published peaks, not measurements; `pmetal info` says whether the figure it shows was measured or taken from this table.
 

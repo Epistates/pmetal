@@ -88,8 +88,67 @@ let bad = MySpec { learning_rate: 5.0, ..spec };
 assert_eq!(bad.validate_descriptors()[0].field, "learning_rate");
 ```
 
-The attribute reference (every `#[spec(...)]` and `#[job(...)]` key) is in this
-crate's rustdoc.
+### Enums, inverted flags, valued booleans, CSV lists, and `--log-events`
+
+```rust
+use pmetal_core::{JobFields, JobSpec};
+
+#[derive(JobSpec)]
+#[spec(kind = "Infer", subcommand = "infer", events)]
+struct AdvancedSpec {
+    #[job(label = "Model", group = "Model", argv = "--model", required)]
+    model: String,
+
+    #[job(
+        label = "Backend",
+        group = "Runtime",
+        argv = "--backend",
+        kind = "enum",
+        enum_options = ["auto", "mlx", "ane"]
+    )]
+    backend: String,
+
+    #[job(label = "KV Quant", group = "Runtime", argv = "--no-kv-quant", flag, invert)]
+    kv_quant: bool,
+
+    #[job(label = "Thinking", group = "Runtime", argv = "--thinking", valued)]
+    thinking: bool,
+
+    #[job(label = "Stop Sequences", group = "Sampling", argv = "--stop", csv)]
+    stop: Vec<String>,
+}
+
+impl Default for AdvancedSpec {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            backend: "auto".into(),
+            kv_quant: true,
+            thinking: true,
+            stop: Vec::new(),
+        }
+    }
+}
+
+let spec = AdvancedSpec {
+    model: "Qwen/Qwen3-0.6B".into(),
+    backend: "ane".into(),
+    kv_quant: false,
+    thinking: false,
+    stop: vec!["<|end|>".into(), "DONE".into()],
+};
+
+assert!(AdvancedSpec::REPORTS_EVENTS);
+assert_eq!(
+    spec.to_argv(),
+    ["--model", "Qwen/Qwen3-0.6B", "--backend", "ane", "--no-kv-quant", "--thinking", "false", "--stop", "<|end|>,DONE"]
+);
+```
+
+## Attributes
+
+- **`#[spec(...)]`**: `kind` (`JobKind` variant), `subcommand` (CLI name), and optional `events` (sets `JobFields::REPORTS_EVENTS` for `--log-events`).
+- **`#[job(...)]`**: `label`, `group`, `help`, `argv`, `default` / `default_int` / `default_float` / `default_bool`, `kind`, `enum_options`, `min`, `max`, `flag`, `invert`, `valued`, `always`, `csv`, `repeat`, `required`, `skip_descriptor`, `skip_argv`. Full descriptions live in this crate's rustdoc.
 
 ## Requirements
 

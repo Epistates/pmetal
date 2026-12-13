@@ -19,6 +19,7 @@ PMetal streams merges tensor by tensor from memory-mapped checkpoints (peak memo
 | `della` | Adaptive magnitude-based pruning |
 | `della_linear` | Adaptive magnitude pruning (linear variant) |
 | `breadcrumbs` | Breadcrumbs merge strategy |
+| `breadcrumbs_ties` | Breadcrumbs with TIES sign consensus |
 | `model_stock` | Interpolation toward the pre-trained weights by task-vector angle |
 | `consensus` | TALL-mask consensus merging |
 | `multislerp` | Weighted spherical (Karcher) mean of 3+ models |
@@ -59,7 +60,9 @@ pmetal merge --model-a ft-1 --model-b ft-2 --base base --method dare_ties --dens
 - **Reproducibility**: `seed` fixes the DARE and DELLA masks; each tensor and model draws its own
 - **FP8 checkpoints**: E4M3 weights with `weight_scale_inv` block scales are dequantized on load
 - **Vocabulary mismatches**: `vocab_mismatch: truncate | extend`
-- **LoRA Fusing**: PEFT and `pmetal train` adapters, rsLoRA, DoRA, MLX-quantized bases
+- **MoE routing caveat & alignment**: `pmetal_merge::moe_align` aligns expert permutations (`align_experts`), while full-model tensor-name merges combine expert `i` with expert `i` across checkpoints (`moe_merge_caveat` recommends base-relative task-vector methods or adapter merging for cross-run MoE checkpoints)
+- **Breadcrumbs TIES consensus**: Available via `--method breadcrumbs_ties` or `BreadcrumbsMerge::with_ties()` in `pmetal-merge::methods`
+- **LoRA Fusing**: PEFT and `pmetal train` adapters, rsLoRA, DoRA, MLX-quantized bases (`streaming_lora_merge` accumulates adapter deltas in `f64`)
 
 ## See Also
 

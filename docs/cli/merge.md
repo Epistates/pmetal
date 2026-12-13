@@ -56,6 +56,7 @@ pmetal merge --config recipe.yaml [--output <OUTPUT>] [--dry-run]
 | `della` | Adaptive magnitude-based pruning |
 | `della_linear` | Adaptive magnitude pruning (linear variant) |
 | `breadcrumbs` | Breadcrumbs merge strategy |
+| `breadcrumbs_ties` | Breadcrumbs with TIES sign consensus |
 | `model_stock` | Interpolation toward the pre-trained weights by task-vector angle |
 | `consensus` | TALL-mask consensus merging |
 | `multislerp` | Weighted spherical mean of the models |

@@ -7,19 +7,27 @@ Embed PMetal's generation engines, speculative decoders, Neural Engine inference
 `pmetal::inference_runner::InferenceRunner` is the exact pipeline used by `pmetal infer`, the TUI, and the GUI. It handles Hub resolution, chat-template detection, thinking-tag splitting, sampling defaults from `generation_config.json`, stop tokens, KV cache quantization / TurboQuant, LoRA adapters, ANE weights, and speculative decoding.
 
 ```rust,no_run
+use pmetal::hub::resolve_model_path;
 use pmetal::inference_runner::{InferenceRunner, InferenceRunnerConfig};
 
 async fn ask_model() -> anyhow::Result<()> {
-    let mut cfg = InferenceRunnerConfig::new("Qwen/Qwen3-0.6B");
-    cfg.chat = true;
-    cfg.max_tokens = Some(512);
-    cfg.temperature = Some(0.7);
-    cfg.prefill_step_size = 2048;
-    cfg.extra_stop_tokens = vec![];
+    let model_path = resolve_model_path("Qwen/Qwen3-0.6B", None, None).await?;
+    let cfg = InferenceRunnerConfig {
+        model_path,
+        prompt: "Explain Metal 4 MPP in two sentences.".into(),
+        chat: true,
+        max_tokens: Some(512),
+        temperature: Some(0.7),
+        prefill_step_size: 2048,
+        ..Default::default()
+    };
 
-    let mut runner = InferenceRunner::prepare(cfg).await?;
-    let reply = runner.generate_streaming("Explain Metal 4 MPP in two sentences.", |token| {
-        print!("{token}");
+    let mut runner = InferenceRunner::prepare(cfg)?;
+    let tokenizer = &runner.tokenizer;
+    let reply = runner.state.generate_streaming(|token_id| {
+        if let Ok(piece) = tokenizer.decode(&[token_id]) {
+            print!("{piece}");
+        }
         true // return false to interrupt generation cleanly
     })?;
     println!("\nStop reason: {}", reply.stop_reason);
@@ -81,12 +89,13 @@ use pmetal_models::generation::{GenerationConfig, generate_cached_ane_streaming_
 fn run_on_ane(
     model_dir: &std::path::Path,
     input_ids: &[u32],
-) -> pmetal_runtime::compat::ExceptionResult<()> {
+) -> pmetal_metal::Result<()> {
     let config = GenerationConfig::greedy(256);
     let output = generate_cached_ane_streaming_with_weights(
         model_dir,
+        None,               // optional DFlash draft model path
         input_ids,
-        config,
+        &config,
         4096,               // max_seq_len compiled on ANE
         WeightFormat::Lut6, // fp16 | int8 | lut6 | lut4
         |_token_id| true,
@@ -134,8 +143,8 @@ async fn embed_server(model_dir: &str) -> anyhow::Result<()> {
         ..ServeConfig::default()
     };
 
-    // Callers can now target "qwen3-0.6b" or "qwen3-0.6b:coder", or hot-swap
-    // adapters at runtime via POST/DELETE /v1/adapters.
+    // Callers can now target "qwen3-0.6b" or the registered adapter name "coder",
+    // or hot-swap adapters at runtime via POST/DELETE /v1/adapters.
     run_server(engine, config).await
 }
 ```
@@ -146,7 +155,7 @@ Use `pmetal_serve::server::run_server_loading` to bind the TCP socket immediatel
 
 ### Composing with Your Own Axum App
 
-Use `pmetal_serve::routes::build_router_for_with_state` (or `build_router`) to nest PMetal's endpoints inside an existing Axum service alongside your own middleware and authentication.
+Use `pmetal_serve::server::build_router_for` (or `build_router`) to nest PMetal's endpoints inside an existing Axum service alongside your own middleware and authentication.
 
 ## 6. Supervising `pmetal` Subprocesses (`pmetal-supervisor`)
 
@@ -168,7 +177,7 @@ async fn run_supervised_job() -> Result<(), Box<dyn std::error::Error>> {
     };
     let plan = LaunchPlan::for_spec(&spec, &LaunchOptions::default())?;
     let mut events = supervisor.subscribe();
-    let job_id = supervisor.spawn(plan.into_request())?;
+    let job_id = supervisor.spawn(plan.into())?;
 
     while let Ok(ev) = events.recv().await {
         if ev.job == job_id {

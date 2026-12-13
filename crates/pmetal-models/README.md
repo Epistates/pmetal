@@ -18,24 +18,24 @@ These are the `ModelArchitecture` variants. Each is detected from `config.json` 
 |-------------|--------------|--------|
 | `Llama` | `llama`, `llama3` | Llama 2, 3, 3.1, 3.2, 3.3 |
 | `Llama4` | `llama4`, `llama4_text` | Llama 4 Scout, Maverick |
-| `Mllama` | `mllama` | Llama 3.2 Vision |
+| `Mllama` | `mllama`, `mllama_text_model` | Llama 3.2 Vision |
 | `Qwen2` | `qwen2`, `qwen2_5` | Qwen 2, 2.5 |
 | `Qwen3` | `qwen3` | Qwen 3 |
 | `Qwen3MoE` | `qwen3_moe` | Qwen 3 MoE |
-| `Qwen3Next` | `qwen3_next`, `qwen3_5`, `qwen3_5_moe`, `qwen3_6`, `qwen3_6_moe` | Qwen 3.5, 3.6, 3.8 (hybrid Gated DeltaNet and attention) |
-| `Qwen4Exp` | `qwen4_exp` | Qwen3.8-Flash-Next |
-| `Gemma` | `gemma`, `gemma2`, `gemma3` | Gemma, Gemma 2, Gemma 3 |
-| `Gemma4` | `gemma4`, `gemma4_text`, `gemma4_unified` | Gemma 4, dense and MoE |
-| `DiffusionGemma` | `diffusion_gemma` | DiffusionGemma (block-autoregressive diffusion) |
+| `Qwen3Next` | `qwen3_next`, `qwen3_5`, `qwen3.5`, `qwen3_5_text`, `qwen3_5_moe`, `qwen3_5_moe_text`, `qwen3_6`, `qwen3.6`, `qwen3_6_text`, `qwen3_6_moe`, `qwen3_6_moe_text` | Qwen 3.5, 3.6, 3.8 (hybrid Gated DeltaNet and attention) |
+| `Qwen4Exp` | `qwen4_exp`, `qwen4_exp_text` | Qwen3.8-Flash-Next |
+| `Gemma` | `gemma`, `gemma2`, `gemma3`, `gemma3_text` | Gemma, Gemma 2, Gemma 3 |
+| `Gemma4` | `gemma4`, `gemma4_text`, `gemma4_unified`, `gemma4_unified_text` | Gemma 4, dense and MoE |
+| `DiffusionGemma` | `diffusion_gemma`, `diffusion_gemma_text` | DiffusionGemma (block-autoregressive diffusion) |
 | `Mistral` | `mistral` | Mistral 7B and the other dense Mistral decoders |
 | `Phi` | `phi3` | Phi 3, 3.5 |
 | `Phi4` | `phi4` | Phi 4 |
-| `DeepSeek` | `deepseek_v2`, `deepseek_v3` | DeepSeek V2, V3, R1 |
-| `Cohere` | `cohere`, `cohere2`, `command_r` | Command R |
+| `DeepSeek` | `deepseek_v2`, `deepseek_v3`, `deepseek2` | DeepSeek V2, V3, R1 |
+| `Cohere` | `cohere`, `cohere2`, `command_r`, `command-r` | Command R |
 | `Granite` | `granite`, `granitemoe`, `granitemoeshared`, `granitemoehybrid` | Granite 3.x dense and MoE, 4.0 / 4.0-H (Mamba-2 hybrid), 4.1, 4.2 |
-| `NemotronH` | `nemotron_h` | Nemotron-H (hybrid Mamba and attention) |
-| `GptOss` | `gpt_oss` | GPT-OSS 20B, 120B (MoE) |
-| `Bert` | `bert`, `roberta`, `xlm-roberta`, `camembert`, `distilbert`, `modernbert` | BERT, RoBERTa, XLM-RoBERTa, CamemBERT, DistilBERT, ModernBERT (encoders; hidden states for pooling) |
+| `NemotronH` | `nemotron_h`, `nemotronh`, `nemotron-h` | Nemotron-H (hybrid Mamba and attention) |
+| `GptOss` | `gpt_oss`, `gptoss`, `gpt-oss` | GPT-OSS 20B, 120B (MoE) |
+| `Bert` | `bert`, `roberta`, `xlm-roberta`, `xlm_roberta`, `camembert`, `distilbert`, `modernbert` | BERT, RoBERTa, XLM-RoBERTa, CamemBERT, DistilBERT, ModernBERT (encoders; hidden states for pooling) |
 
 ## Features
 
@@ -147,11 +147,13 @@ fn detect(model_dir: &str) -> Result<ModelArchitecture, Exception> {
 |-------|-------------|---------|
 | `max_new_tokens` | Maximum tokens to generate | 256 |
 | `temperature` | Sampling temperature (0 = greedy) | 0.7 |
+| `do_sample` | Enable stochastic sampling (false forces greedy) | true |
 | `top_k` | Top-k sampling (0 = disabled) | 40 |
 | `top_p` | Nucleus sampling threshold (1.0 = disabled) | 0.95 |
 | `min_p` | Drop tokens below `min_p` times the top token's probability (0 = disabled) | 0.05 |
 | `repetition_penalty` | Penalty for repeated tokens (1.0 = disabled) | 1.1 |
 | `frequency_penalty`, `presence_penalty` | OpenAI-style penalties (0 = disabled) | 0.0 |
+| `prefill_step_size` | Tokens processed per prefill chunk | 2048 |
 | `logit_bias` | `(token, bias)` pairs added to the logits | none |
 | `stop_tokens` | Tokens that stop generation | none |
 | `seed` | Seed for reproducible draws | unseeded |
@@ -161,13 +163,17 @@ fn detect(model_dir: &str) -> Result<ModelArchitecture, Exception> {
 | Module | Description |
 |--------|-------------|
 | `architectures/` | Model implementations (Llama, Qwen, etc.) |
+| `common` | Shared transformer primitives (norms, embeddings, attention helpers) |
+| `decoder_layer` | Generic `DecoderLayer` trait for layer-wise streaming and inspection |
 | `cache_policy` | Per-model KV cache layout and memory sizing policy |
 | `calibration` | Layer sensitivity and activation calibration helpers |
 | `decision` | Decision models (Clef): record encoding, the joint schema head, `/v1/systemone` |
 | `dispatcher` | Dynamic model loading and dispatch |
+| `fp8_utils` | FP8 weight unpacking and block-scale dequantization helpers |
 | `generation` | Token generation with sampling |
 | `layer_stream` | SSD-streamed layer execution (`SafetensorsLayerStreamer`) for models larger than memory |
 | `loader` | Reading checkpoints, unpacking quantization, assigning and auditing weights |
+| `moe_routing` | Shared MoE router dispatch and expert-load utilities |
 | `native` | Bridges to `pmetal-runtime` native decode engines |
 | `pack_experts` | Offline packing of MoE routed experts for SSD offload |
 | `pld` | Prompt Lookup Decoding (n-gram speculative drafting) |

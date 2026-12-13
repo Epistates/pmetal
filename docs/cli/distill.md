@@ -86,6 +86,7 @@ pmetal distill \
 | `jsd_skewed` | The generalized JSD of GKD (Agarwal et al., 2024), mixing weight `--skew-alpha` (default 0.5, the symmetric JSD) |
 | `skew_kl` / `skew_reverse_kl` | DistiLLM's skew KL (Ko et al., 2024), mixing weight `--skew-alpha` (default 0.1) |
 | `universal_logit` | Universal logit distillation (Boizard et al., 2024) for a teacher with another tokenizer; `--universal-logit-top-k` truncates before sorting |
+| `taid` | Temporally Adaptive Interpolated Distillation (Shing et al., ICLR 2025): intermediate target interpolated from student to teacher |
 
 GKD is `--on-policy 0.5` with `--loss-type jsd_skewed`: that share of the batches are the student's
 own samples, scored by the teacher.
@@ -121,5 +122,5 @@ pmetal infer --model Qwen/Qwen3-0.6B --lora ./output/distilled --prompt "Hello"
 ## See Also
 
 - [Training Overview](/training/overview/): All training methods
-- [TAID Distillation](/training/distillation/): Advanced TAID method (library only)
+- [Distillation Guide](/training/distillation/): Online, offline, progressive, GKD, and TAID distillation
 - [pmetal grpo](/cli/grpo/) and [pmetal rlkd](/cli/rlkd/): Reinforcement learning with and without a teacher

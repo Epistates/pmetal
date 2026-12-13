@@ -53,6 +53,8 @@ These are the values `--method` accepts.
 | `q5_0` / `q5_1` | Legacy 5-bit symmetric / affine |
 | `q4_k_m` | 4-bit K-quant medium (recommended 4-bit) |
 | `q4_k_s` | 4-bit K-quant small |
+| `iq4_nl` | Non-linear 4-bit lookup (~4.5 bpw) |
+| `iq4_xs` | Non-linear 4-bit lookup with super-block scales (~4.25 bpw) |
 | `q4_0` / `q4_1` | Legacy 4-bit symmetric / affine |
 | `q3_k_l` / `q3_k_m` / `q3_k_s` | 3-bit K-quant large / medium / small |
 | `q2_k` | 2-bit K-quant, lowest quality |

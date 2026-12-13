@@ -72,7 +72,7 @@ Layer 3 (Training, Serving & Surfaces):
   pmetal-serve   (InferenceEngine, AdapterRegistry, SpeechEngine, ImageUpscaleEngine, Axum router)
   pmetal-mcp     (62-tool MCP stdio server via turbomcp)
   pmetal-py      (PyO3 / abi3 Python extension module)
-  pmetal         (Umbrella facade, CLI binary, 34-tab TUI)
+  pmetal         (Umbrella facade, inference_runner / native_inference, CLI binary, 34-tab TUI)
 ```
 
 ## Single Source of Truth: `pmetal-core` Job Specs

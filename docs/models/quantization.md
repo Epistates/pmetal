@@ -39,11 +39,13 @@ pmetal imatrix --model ./output --dataset calibration.txt --output imatrix.gguf
 pmetal quantize --model ./output --output model.gguf --method q4_k_m --imatrix imatrix.gguf
 ```
 
-The calibration data is a text file (one document), or a JSONL or Parquet dataset (local or a Hub id), rendered as for training: conversations through the model's chat template. Use a few hundred chunks of text like what the model will run on. For a one-off quantization, `--calibration-dataset` does the same measurement in the same run, on the model being quantized:
+The calibration data is a text file (one document), or a JSONL or Parquet dataset (local or a Hub id), rendered as for training: conversations through the model's chat template. Use a few hundred chunks of text like what the model will run on. For a one-off quantization, `--calibration-dataset` does the same measurement in the same run, on the model being quantized (with `--calibration-ctx-size` defaulting to `512` and `--calibration-chunks` defaulting to `0` for all chunks):
 
 ```bash
 pmetal quantize --model ./output --output model.gguf --method iq4_xs --calibration-dataset calibration.txt
 ```
+
+When `--method dynamic` is active without `--kl-calibrate`, `--importance-percentile` (default `0.2`), `--attention-high-precision`, and `--edge-layers-high-precision` tune which tensors are promoted to higher precision.
 
 A measured matrix is reusable: it depends on the model and the data, not on the quantization method, so one file serves every quantization of that model. `--imatrix` also reads the files other tools write, in either format. Mixture-of-experts layers are measured per expert, counting only the tokens routed to each. A weight matrix the measurement could not reach is reported and quantized without importance.
 
@@ -57,7 +59,7 @@ pmetal quantize --model ./output --output model.gguf --kl-calibrate --target-bpw
 
 ## MLX Format
 
-`--format mlx` writes an MLX-layout quantized checkpoint (`model.safetensors`, `config.json` with a `quantization_config`, and the tokenizer files) into the `--output` directory, at `--bits` (3, 4, 5, 6 or 8; default 4) and `--group-size` (default 64); `--target-bpw` sets a per-tensor bit allocation budget. It takes no `--lora`: fuse the adapter first with `pmetal fuse`.
+`--format mlx` writes an MLX-layout quantized checkpoint (`model.safetensors`, `config.json` with both `quantization` and `quantization_config`, and the tokenizer files) into the `--output` directory, at `--bits` (3, 4, 5, 6 or 8; default 4) and `--group-size` (default 64); `--target-bpw` sets a per-tensor bit allocation budget. It takes no `--lora`: fuse the adapter first with `pmetal fuse`.
 
 ```bash
 pmetal quantize --model ./output --output ./model-mlx --format mlx --bits 4
@@ -69,7 +71,7 @@ pmetal quantize --model ./output --output ./model-mlx --format mlx --bits 4
 
 ## Quantized Checkpoints as Input
 
-PMetal also loads already-quantized checkpoints packed, without dequantizing them: MLX-quantized (affine, mxfp4, nvfp4, mxfp8), NVIDIA ModelOpt NVFP4 and FP8, and gpt-oss MXFP4. QLoRA (`pmetal train --quantization nf4|fp4|int8`) packs the base of the model it trains.
+PMetal also loads already-quantized checkpoints packed, without dequantizing them: MLX-quantized (affine, mxfp4, nvfp4, mxfp8), NVIDIA ModelOpt NVFP4 and FP8, and gpt-oss MXFP4. QLoRA (`pmetal train --quantization nf4|fp4|mxfp4|int8`) packs the base of the model it trains.
 
 ## FP8 Runtime Quantization
 
@@ -83,7 +85,7 @@ Converts to FP8 (E4M3) at load time for approximately 2x memory reduction.
 
 ## KV Cache Quantization
 
-Separately from weights, `pmetal infer` and `pmetal serve` can compress the KV cache: `--kv-quant 8|4` (affine, with `--kv-group-size`), or `--kv-turboquant` (rotated, bit-packed keys and values; native Qwen3, Qwen3.5 and Llama 4 engines) with the `--kv-turboquant-preset q2_5|q3_5` mixed-bit presets. `--no-kv-quant` keeps the cache in fp16.
+Separately from weights, `pmetal infer` and `pmetal serve` can compress the KV cache: `--kv-quant 8|4|0` (affine, with `--kv-group-size` and optional asymmetric `--kv-k-bits` / `--kv-v-bits`, plus `--kv-qjl` and `--kv-quant-preset q2_5|q3_5`), or `--kv-turboquant` (rotated, bit-packed keys and values; native Qwen3, Qwen3.5 and Llama 4 engines) with the `--kv-turboquant-preset q2_5|q3_5` mixed-bit presets. `--no-kv-quant` (or `--kv-quant 0`) keeps the cache in fp16.
 
 ## See Also
 

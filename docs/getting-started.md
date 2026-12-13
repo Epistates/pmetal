@@ -63,7 +63,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model": "Qwen/Qwen3-0.6B", "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
-The server speaks the OpenAI Chat Completions, Completions, Responses, Embeddings, Audio Speech/Transcriptions APIs, the Anthropic Messages API, and the native Ollama API (`/api/*`), with hot-swappable multi-LoRA adapters (`/v1/adapters`), and listens on loopback unless you pass `--host`.
+The server speaks the OpenAI Chat Completions, Completions, Responses, Embeddings, Audio Speech/Transcriptions, and Image Upscale (`/v1/images/upscale`) APIs, the Anthropic Messages API, `/v1/systemone` for Clef decision models, and the native Ollama API (`/api/*`), with hot-swappable multi-LoRA adapters (`/v1/adapters`), and listens on loopback unless you pass `--host`.
 
 ## Use the SDK
 
@@ -72,12 +72,11 @@ Integrate PMetal into your own Rust applications:
 ```rust
 use pmetal::trainer::orchestrator::{TrainingJobConfig, run_training};
 
-let config = TrainingJobConfig {
-    model_id: "Qwen/Qwen3-0.6B".to_string(),
-    dataset: "train.jsonl".to_string(),
-    output_dir: "./output".to_string(),
-    ..Default::default()
-};
+let config = TrainingJobConfig::builder()
+    .model_id("Qwen/Qwen3-0.6B")
+    .dataset("train.jsonl")
+    .output_dir("./output")
+    .build();
 
 let result = run_training(config, None, Vec::new()).await?;
 println!("final loss {:.4}", result.final_loss);

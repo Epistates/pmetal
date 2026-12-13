@@ -20,7 +20,9 @@ pmetal-trainer = "0.8"
 | Method | Description | Use Case |
 |--------|-------------|----------|
 | **SFT** | Supervised Fine-Tuning | General instruction tuning |
-| **LoRA** | Low-Rank Adaptation | Parameter-efficient fine-tuning |
+| **LoRA / QLoRA / DoRA / rsLoRA** | Low-Rank Adaptation (`NF4`, `FP4`/`NVFP4`, `MXFP4`, `Int8` QLoRA) | Parameter-efficient fine-tuning |
+| **QAT** | Quantization-Aware Training (`QatOrchConfig`, `pmetal_lora::qat`) | STE fake-quantized LoRA, QLoRA, and full fine-tuning |
+| **Streamed LoRA** | Layer-streamed LoRA (`StreamedLoraTrainer`) | Fine-tuning models larger than unified memory |
 | **Full fine-tune** | Every weight trains; saves a whole model | Memory-checked up front (`full_finetune`) |
 | **DPO / Robust DPO / IPO / hinge** | Preference optimization against a reference | Pairwise preference data |
 | **GRPO** | Group Relative Policy Optimization | Efficient PPO alternative |
@@ -30,10 +32,10 @@ pmetal-trainer = "0.8"
 | **ORPO** | Odds Ratio Preference Optimization | Reference-free, SFT and alignment in one stage |
 | **SimPO** | Simple Preference Optimization | Reference-free, length-normalized |
 | **KTO** | Kahneman-Tversky Optimization | Unpaired good/bad feedback |
-| **Distillation** | Knowledge distillation | Teacher→student transfer |
+| **Distillation** | Online, offline, progressive, TAID (`TaidDistiller`), and on-policy GKD | Teacher→student transfer |
 | **ANE** | Apple Neural Engine training | Power-efficient on-device training |
 | **RLKD** | RL with Knowledge Distillation | GRPO + teacher distillation |
-| **Embedding** | Sentence-transformer training | InfoNCE, Triplet, CoSENT contrastive |
+| **Embedding** | Sentence-transformer training | InfoNCE, MNRL, Triplet, CoSENT, CosineSimilarity |
 | **Pretraining** | Full-parameter pretraining over streamed shards | Document-masked packed rows, resumable |
 | **Draft training** | DFlash block-diffusion drafters and MTP heads | Speculative decoding drafters for a frozen target |
 | **DiffusionGemma** | Block-diffusion objective, LoRA and QLoRA | Denoising and encoder losses for DiffusionGemma |
@@ -81,19 +83,19 @@ fn train(
     mut model: DynamicLoraModel,
     train_dataset: TrainingDataset,
 ) -> anyhow::Result<DynamicLoraModel> {
-    let loop_config = TrainingLoopConfig {
-        training: TrainingConfig {
-            batch_size: 4,
-            gradient_accumulation_steps: 4,
-            learning_rate: 2e-4,
-            num_epochs: 1,
-            max_grad_norm: 1.0,
-            ..Default::default()
-        },
-        dataloader: DataLoaderConfig { batch_size: 4, ..Default::default() },
-        use_sequence_packing: true,
-        ..Default::default()
-    };
+    let loop_config = TrainingLoopConfig::builder()
+        .training(
+            TrainingConfig::builder()
+                .batch_size(4)
+                .gradient_accumulation_steps(4)
+                .learning_rate(2e-4)
+                .num_epochs(1)
+                .max_grad_norm(1.0)
+                .build(),
+        )
+        .dataloader(DataLoaderConfig::builder().batch_size(4).build())
+        .use_sequence_packing(true)
+        .build();
 
     let mut training_loop = TrainingLoop::new(loop_config)?;
     training_loop.add_callback(Box::new(ProgressCallback::new(1_000)));
@@ -115,12 +117,35 @@ A configuration that cannot work is refused when the loop is built, not partway 
 use pmetal_core::TrainingConfig;
 use pmetal_trainer::{TrainingLoop, TrainingLoopConfig};
 
-let zero_batch = TrainingLoopConfig {
-    training: TrainingConfig { batch_size: 0, ..Default::default() },
-    ..Default::default()
-};
+let zero_batch = TrainingLoopConfig::builder()
+    .training(TrainingConfig::builder().batch_size(0).build())
+    .build();
 assert!(TrainingLoop::new(zero_batch).is_err());
 assert!(TrainingLoop::new(TrainingLoopConfig::default()).is_ok());
+```
+
+### Preference, GRPO presets, and optimizers
+
+```rust
+use pmetal_core::{OptimizerType, TrainingConfig};
+use pmetal_trainer::{
+    GrpoConfig, ImportanceSampling, PreferenceLoss, PreferenceTrainer, TrainOptimizer,
+};
+
+// DPO / SimPO / ORPO / KTO preference trainer construction.
+let pref = PreferenceTrainer::new(
+    PreferenceLoss::Dpo { beta: 0.1, label_smoothing: 0.0 },
+    TrainingConfig::default(),
+).unwrap();
+drop(pref);
+
+// DAPO and GSPO presets over `GrpoConfig`.
+let gspo = GrpoConfig::default().for_gspo();
+assert_eq!(gspo.importance_sampling, ImportanceSampling::Sequence);
+
+// Any optimizer family (`AdamW`, `Muon`, `AdamW8bit`, `ScheduleFree`, ...).
+let opt = TrainOptimizer::new(OptimizerType::Muon, 2e-4, 0.01);
+assert!(matches!(opt, TrainOptimizer::Muon(_)));
 ```
 
 ### With Checkpointing
@@ -269,14 +294,14 @@ fn score(model: DynamicModel, tokenizer: &Tokenizer, data: &TaskData) -> Result<
 | `training_loop` | Main training orchestration |
 | `full_finetune` | Full-parameter fine-tuning save/load and weight plans |
 | `streamed_lora` | Layer-streamed LoRA memory budgeting, boundary checkpoints, and exact VJP |
-| `sft` | Supervised fine-tuning trainer |
+| `sft` | Shared `SftError` and `Result` types used across trainers (the SFT training loop is `training_loop::TrainingLoop`) |
 | `preference` | DPO, Robust DPO, IPO, hinge, SimPO, ORPO (`PreferenceTrainer`) and KTO (`KtoTrainer`) |
 | `grpo` | Group Relative Policy Optimization |
 | `ane_training` | ANE training loop (feature-gated: `ane`) |
 | `distillation` | Knowledge distillation orchestration |
 | `rlkd` | Reinforcement Learning with Knowledge Distillation |
 | `embedding_trainer` | Sentence-transformer fine-tuning |
-| `contrastive_loss` | InfoNCE, Triplet, CoSENT loss functions |
+| `contrastive_loss` | InfoNCE, MNRL, Triplet, CoSENT, and CosineSimilarity loss functions |
 | `eval` | Perplexity and benchmark harnesses (GSM8K, MMLU, ARC, HellaSwag, IFEval) |
 | `orchestrator` | `run_training`, the one pipeline behind the CLI, TUI, GUI, MCP server and Python bindings |
 | `pretrain` | Full-parameter pretraining |

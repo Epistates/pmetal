@@ -58,7 +58,7 @@ Listed in tab order, which is also the `Alt+N` order. The tab bar scrolls when t
 | **PackExp** | Pack MoE routed experts for SSD-offloaded inference |
 | **Merge** | Model merging across all 16 CLI strategies or a YAML `--config` recipe |
 | **Bench** | Training and inference benchmarks, and the workload mode |
-| **Eval** | Perplexity and benchmark task (`gsm8k`, `mmlu`, `arc_challenge`, `hellaswag`, `ifeval-lite`) evaluation |
+| **Eval** | Perplexity and benchmark task (`gsm8k`, `mmlu`, `arc_challenge`, `hellaswag`, `ifeval-lite`, `custom`) evaluation |
 | **Modelfile** | Modelfile generation for Ollama |
 | **Jobs** | Jobs started in this session, and finished runs found on disk, each with its log |
 
@@ -68,9 +68,9 @@ Listed in tab order, which is also the `Alt+N` order. The tab bar scrolls when t
 
 | Key | Action |
 |-----|--------|
-| `Tab` / `Shift+Tab` | Next / previous tab |
+| `Tab` / `Shift+Tab`, `Shift+Left` / `Shift+Right` | Next / previous tab |
 | `Ctrl+P` | Go to any tab, type to filter |
-| `Alt+1`-`Alt+9` | Jump to one of the first nine tabs |
+| `Alt+1`-`Alt+9`, `Ctrl+1`-`Ctrl+9` | Jump to one of the first nine tabs |
 | `?` | Show / hide help |
 | `q` | Quit; asks first when jobs are running, and stops them |
 | `Ctrl+C` (always) | Cancel an edit, else stop this tab's running job (on Monitor, the job being followed), else ask to quit |
@@ -81,11 +81,11 @@ Listed in tab order, which is also the `Alt+N` order. The tab bar scrolls when t
 | `Left` / `Right` | Cycle an option backwards / forwards |
 | `S` | Review the command and start the job |
 | `x` | Stop the running job |
-| `L` | Change the learning rate of a running training job |
+| `L` | Change the learning rate of a running `Training`, `Distill`, `GRPO`, or `RLKD` job |
 | `PgUp` / `PgDn`, `End` | Scroll a log; `End` follows it again |
 | `Ctrl+U`, `Ctrl+A`, `Ctrl+E` | While editing: clear, start of line, end of line |
 
-On Inference, `Enter` sends, `Ctrl+P` picks a model, `Ctrl+S` focuses the settings, `Ctrl+H` hides them, `Ctrl+B` browses messages (`y` copies one), `Esc` stops a generation and `Ctrl+Q` quits. The Models, Datasets and Jobs tabs add `/` (filter), `R` (rescan), `t`/`s`/`i`/`f` (train, distill, chat, fuse with the selected model), `a` (add a directory) and `c` (convert a dataset).
+On Inference, `Enter` sends, `Ctrl+P` picks a model, `Ctrl+S` focuses the settings, `Ctrl+H` hides them, `Ctrl+B` browses messages (`y` copies one), `Esc` stops a generation and `Ctrl+Q` quits. The Models, Datasets and Jobs tabs add `/` (filter; `Esc` clears the Models filter), `R` (rescan), `t`/`s`/`i`/`f` (train, distill, chat, fuse with the selected model), `d` (download model on Models), `a` (add a directory) and `c` (convert a dataset). Set `PMETAL_LOG_FILE` to override the TUI's log file path.
 
 ## Terminal behaviour
 

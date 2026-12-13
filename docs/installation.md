@@ -89,7 +89,7 @@ just test
 
 The compiled binary will be at `target/release/pmetal`.
 
-In a checkout, `.cargo/config.toml` links MLX as a shared library (`PMETAL_MLX_STATIC=0`) to keep the many test binaries small. A binary you will move or install needs `PMETAL_MLX_STATIC=1`, which `just build-cli` sets.
+In a checkout, `.cargo/config.toml` links MLX as a shared library (`PMETAL_MLX_STATIC=0`) to keep the many test binaries small. A binary you will move or install needs `PMETAL_MLX_STATIC=1`, which `just build-cli` sets. Set `PMETAL_METALLIB_PATH` to point any PMetal binary at a specific `mlx.metallib` ahead of the embedded copy and cache search paths.
 
 ## GUI Installation
 

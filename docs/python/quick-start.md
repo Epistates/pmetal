@@ -54,7 +54,7 @@ text = pmetal.infer(
 text = pmetal.infer("Qwen/Qwen3-0.6B", "Tell me a story", temperature=0.8, max_tokens=512, seed=1)
 # Inspect Apple Silicon chip, Metal 4 / NAX / ANE, and memory
 info = pmetal.system_info()
-print(info["gpu_name"], info["total_memory_gb"], "GB")
+print(info["gpu_name"], info["total_memory_bytes"] / (1024**3), "GB")
 
 # One prompt with decode throughput and stop metrics
 res = pmetal.infer_with_metrics("Qwen/Qwen3-0.6B", "What is 2+2?", chat=True, no_thinking=True)
@@ -69,6 +69,8 @@ print(model.generate("The capital of France is", max_tokens=16, temperature=0.0)
 for piece in model.stream("Once upon a time", max_tokens=64):
     print(piece, end="", flush=True)
 ```
+
+For an Unsloth / TRL-style workflow (`FastLanguageModel`, `SFTConfig`, `SFTTrainer`, `GRPOConfig`, `GRPOTrainer`), see [Full Control](/python/full-control/#unsloth-trl-facade).
 
 ## See Also
 

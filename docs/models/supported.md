@@ -16,21 +16,25 @@ Loaded from the Hugging Face Hub or a local directory; the architecture is detec
 | Qwen 2 | `Qwen2` | 2, 2.5 | `qwen2`, `qwen2_5` |
 | Qwen 3 | `Qwen3` | dense | `qwen3` |
 | Qwen 3 MoE | `Qwen3MoE` | e.g. Qwen3-30B-A3B | `qwen3_moe` |
-| Qwen 3.5 / 3.6 / 3.8 | `Qwen3Next` | hybrid Gated DeltaNet, dense and MoE; image and video input | `qwen3_next`, `qwen3_5`, `qwen3_5_moe`, `qwen3_6`, `qwen3_6_moe` (and their `_text` forms) |
-| Qwen 3.8 Flash Next | `Qwen4Exp` | text tower | `qwen4_exp`, `qwen4_exp_text` |
+| Qwen 3.5 / 3.6 / 3.8 | `Qwen3Next` | hybrid Gated DeltaNet, dense and MoE; image and video input | `qwen3_next`, `qwen3_5`, `qwen3.5`, `qwen3_5_moe`, `qwen3_6`, `qwen3.6`, `qwen3_6_moe` (and their `_text` forms) |
+| Qwen 4 / Qwen 3.8 Flash Next | `Qwen4Exp` | sparse attention + hybrid Gated DeltaNet + PLE n-gram tables; image and video input; packed MLX / NVFP4 | `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text` |
 | DeepSeek | `DeepSeek` | V2, V3, R1 (dense multi-head latent attention) | `deepseek_v2`, `deepseek_v3`, `deepseek2` |
 | Mistral | `Mistral` | 7B and the other dense Mistral decoders | `mistral` |
 | Gemma | `Gemma` | 1, 2, 3 | `gemma`, `gemma2`, `gemma3`, `gemma3_text` |
-| Gemma 4 | `Gemma4` | dense and MoE | `gemma4`, `gemma4_text` |
+| Gemma 4 | `Gemma4` | dense and MoE; image input on vision checkpoints | `gemma4`, `gemma4_text`, `gemma4_unified`, `gemma4_unified_text` |
 | DiffusionGemma | `DiffusionGemma` | dense, MoE | `diffusion_gemma`, `diffusion_gemma_text` |
 | Phi 3 | `Phi` | 3, 3.5 | `phi3` |
 | Phi 4 | `Phi4` | 4 | `phi4` |
-| Cohere | `Cohere` | Command R, R+, R7B, Command A | `cohere`, `cohere2`, `command_r` |
+| Cohere | `Cohere` | Command R, R+, R7B, Command A | `cohere`, `cohere2`, `command_r`, `command-r` |
 | Granite | `Granite` | 3.x (including MoE), 4.0, 4.0-H | `granite`, `granitemoe`, `granitemoeshared`, `granitemoehybrid` |
-| Nemotron-H, Nemotron 3 | `NemotronH` | hybrid Mamba-2 and attention (Nemotron 3 Nano and Super, Nemotron-H 4B to 12B) | `nemotron_h` |
-| GPT-OSS | `GptOss` | 20B, 120B | `gpt_oss`, `gpt-oss` |
+| Nemotron-H, Nemotron 3 | `NemotronH` | hybrid Mamba-2 and attention (Nemotron 3 Nano and Super, Nemotron-H 4B to 12B) | `nemotron_h`, `nemotronh`, `nemotron-h` |
+| GPT-OSS | `GptOss` | 20B, 120B | `gpt_oss`, `gptoss`, `gpt-oss` |
+| Inkling 2 | `Inkling2` | 2-Mini, 2-Mini-Base; image input | `inkling2`, `inkling2_text`, `inkling2_loop`, `inkling2_loop_text` |
+| Nanbeige | `Nanbeige` | looped decoder (`Nanbeige4.3-3B`) | `nanbeige` |
+| LFM3 | `Lfm3` | hybrid short-conv + sliding/full attention (`LFM3-1.7B`) | `lfm3` |
+| MiniCPM5 MoE | `MiniCpm5MoE` | gated-attention sparse MoE (`MiniCPM5-15B-A2.5B`, MLX & HF) | `minicpm5_moe` |
 
-The Clef decision models (`pmetal decide`, `POST /v1/systemone`) run on Qwen3.5-family backbones.
+The Clef decision models (`pmetal decide`, `POST /v1/systemone`) run natively on Qwen3 and Qwen3.5 backbones (and Qwen4-MoE via `DynamicModel::forward_hidden_media`), and fall back to `DynamicModel::forward_hidden` for other architectures.
 
 ### Not supported yet
 
@@ -40,25 +44,28 @@ A `model_type` maps to exactly one architecture above or to none, so a family th
 |--------|--------------------|-----|
 | Qwen3-VL, Qwen2-VL, Qwen2.5-VL, Qwen Omni | `qwen3_vl`, `qwen3_vl_moe`, `qwen2_vl`, `qwen2_5_vl`, `qwen3_omni_moe` | vision and audio towers are not implemented (the Qwen3.5 family runs its own image and video input) |
 | Qwen2-MoE | `qwen2_moe` | the shared-expert layout differs from Qwen3-MoE |
-| Mistral3, Ministral, Mistral 4, Pixtral, LLaVA | `mistral3`, `ministral3`, `mistral4`, `pixtral`, `llava` | a vision wrapper around the decoder |
+| Mistral3, Ministral, Mistral 4, Pixtral, LLaVA | `mistral3`, `ministral3`, `mistral4`, `mistral_large4`, `pixtral`, `llava` | a vision wrapper around the decoder |
+| Mistral Multimodal Embed | `mistral_contrastive` | multimodal contrastive embedding models are not implemented |
 | Mixtral | `mixtral` | the sparse expert layers are not implemented |
 | DeepSeek V3.2 | `deepseek_v32`, and `deepseek_v3` with `index_topk` | the sparse-attention indexer is not implemented |
 | DeepSeek V4, V4.1 | `deepseek_v4`, `deepseek_v41` | not implemented |
 | DeepSeek V1 | `deepseek` | plain attention, not multi-head latent attention |
 | GLM | `glm4`, `glm4_moe`, `glm4_moe_lite`, `glm_moe_dsa`, `glm5_next` | not implemented |
-| Kimi | `kimi_k2`, `kimi_k25`, `kimi_k3`, `kimi_linear`, `kimi_vl` | not implemented |
-| MiniMax | `minimax_m2`, `minimax_m3` | not implemented |
-| Gemma 3n, PaliGemma, embedding Gemma | `gemma3n`, `paligemma`, `embedding_gemma2` | different architectures |
-| Phi-1, Phi-2, Phi-3.5-MoE, Phi multimodal | `phi`, `phimoe`, `phi4mm` | different architectures |
-| Granite variants | `granite_swa`, `granite_switch`, `granite_speech`, `granite4_vision` | sliding-window, speech and vision variants |
+| Kimi | `kimi_k2`, `kimi_k25`, `kimi_k3`, `kimi_k31`, `kimi_linear`, `kimi_vl` | not implemented |
+| MiniMax | `minimax`, `minimax_m2`, `minimax_m25`, `minimax_m3`, `minimax_m3_vl`, `minimax_text_01` | not implemented |
+| Gemma 3n, Gemma 4 assistant, PaliGemma, embedding Gemma | `gemma3n`, `gemma4_assistant`, `gemma4_unified_assistant`, `paligemma`, `embedding_gemma2` | different architectures or speculative drafters (`--draft-model`) |
+| Phi-1, Phi-2, Phi-3.5-MoE, Phi multimodal | `phi`, `phimoe`, `phi3small`, `phi3_v`, `phi4mm`, `phi4_multimodal` | different architectures |
+| Granite variants | `granite_swa`, `granitemoe_swa`, `granite_switch`, `granite_speech`, `granite4_vision`, `granite_vision`, `granite_docling`, `granite_docling_text` | sliding-window, speech and vision variants |
 | Nemotron-H Omni and Puzzle, Nemotron | `nemotron_h_omni`, `nemotron_h_puzzle`, `nemotron` | different architectures |
+| LFM2 / LFM3 multimodal, Ling / Ring (Bailing), Molmo 3, Amazon Ergo | `lfm2*`, `lfm3_vl`, `lfm3_omni`, `lfm3_audio`, `bailing_moe*`, `bailing_hybrid`, `molmo3`, `ergo` | not implemented (LFM2, LFM3 vision/omni/audio, vision wrappers, or alternate MoE decoders) |
 
-The same is true of the rest of the Hub's trending families (LFM2, MiMo, Hunyuan, Ling, OLMo, SmolLM3, Falcon and others): a `model_type` outside the tables above is refused, not guessed.
+The same is true of the rest of the Hub's trending families (MiMo, Hunyuan, Step, OLMo, SmolLM3, EXAONE, Apertus, Falcon, ERNIE 4.5, Mamba/Jamba and others): a `model_type` outside the tables above is refused, not guessed.
 
 Quantized checkpoints load packed: MLX-quantized checkpoints (affine, mxfp4, nvfp4, mxfp8), NVIDIA ModelOpt NVFP4 and FP8, and gpt-oss MXFP4.
 
-Gemma 4 MTP assistant checkpoints (`model_type = "gemma4_assistant"`) are supported as
-draft assistants via `pmetal infer --draft-model <assistant>`. Greedy and sampling
+Gemma 4 MTP assistant checkpoints (`model_type = "gemma4_assistant"` and
+`gemma4_unified_assistant`) are supported as draft assistants via
+`pmetal infer --draft-model <assistant>`. Greedy and sampling
 generation both use exact speculative verification, and the standard sampling controls
 (`--temperature`, `--top-k`, `--top-p`, `--min-p`, the penalties) carry through it.
 
@@ -87,12 +94,12 @@ to export DFlash draft checkpoints for the dedicated `pmetal dflash` runtime.
 
 ## LoRA / QLoRA Training Support
 
-LoRA and QLoRA apply to every architecture the dispatcher loads (the table above). QLoRA (`--quantization nf4|fp4|int8`) packs the same model LoRA trains and attaches the adapters to it, with sequence packing, gradient checkpointing and the fused optimizer. The LM head, MoE routers and routed experts stay as loaded; LoRA adapts the routed experts of Qwen3-MoE, DeepSeek and Nemotron-H, one adapter per expert. Adapters are written as a PEFT directory (`adapter_model.safetensors` and `adapter_config.json`).
+LoRA and QLoRA apply to every architecture the dispatcher loads (the table above). QLoRA (`--quantization nf4|fp4|mxfp4|int8` on the CLI and in `pmetal-lora` / `pmetal-trainer`) packs the same model LoRA trains and attaches the adapters to it, with sequence packing, gradient checkpointing and the fused optimizer. The LM head, MoE routers and routed experts stay as loaded; LoRA adapts the routed experts of Qwen3-MoE, Qwen3Next (Qwen 3.5 / 3.6 MoE), DeepSeek and Nemotron-H, one adapter per expert. Adapters are written as a PEFT directory (`adapter_model.safetensors` and `adapter_config.json`).
 
 | Model kind | Command |
 |------------|---------|
 | Decoder language models | `pmetal train` (and `preference`, `grpo`, `rlkd`, `distill`) |
-| DiffusionGemma | `pmetal train-diffusion` (`--quantization nf4` for QLoRA) |
+| DiffusionGemma | `pmetal train-diffusion` (`--quantization nf4\|fp4\|mxfp4\|int8` for QLoRA) |
 | BERT-family encoders | `pmetal embed-train` (`--lora`) |
 
 ## GGUF Checkpoints

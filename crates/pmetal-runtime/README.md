@@ -33,7 +33,8 @@ workspace's `unsafe_code = "deny"` lint: only the FFI boundary modules opt into
 - **Model-building API** (`compat`): `Array`, `Dtype`, `Module` and
   `ModuleParameters`, `Linear` (with a LoRA adapter and a packed `LinearQuant`
   as properties of the layer), embeddings, norms and activations, and the
-  optimizers (`AdamW`, `Sgd`, `MomentumSgd`, `Lion`, `Adafactor`, `Muon`)
+  optimizers (`AdamW`, `AdamW8bit`, `Sgd`, `MomentumSgd`, `Lion`, `Adafactor`,
+  `Muon`, `MuonAdamW`, `ScheduleFreeAdamW`)
 - **Operations a model is built from** (`nn`): scaled dot-product attention with
   masks, sinks and softcapping, the gated delta rule, the cut cross-entropy
   loss, rotary embeddings at explicit positions and the mixture-of-experts combine
@@ -101,12 +102,31 @@ assert_eq!(values[0], 0.0);
 assert!((values[1] - 1.4621172).abs() < 1e-5);
 ```
 
+Checked (`try_*`) and dtype-preserving scalar ops (`scalar`, `try_ops`):
+
+```rust
+use pmetal_runtime::{InlineArray, compat::Dtype};
+
+let a = InlineArray::from_f32_slice(&[1.0, 2.0, 3.0, 4.0], &[2, 2]).as_dtype(Dtype::Bfloat16.as_i32());
+// `mul_scalar` constructs a peer-dtype scalar so bf16 arrays don't promote to fp32.
+let scaled = a.mul_scalar(0.5);
+assert_eq!(scaled.dtype(), Dtype::Bfloat16);
+
+// `try_*` ops capture C++ exceptions in `RuntimeResult<InlineArray>`.
+let bad_reshape = a.try_reshape(&[3, 3]);
+assert!(bad_reshape.is_err());
+
+let b = InlineArray::from_f32_slice(&[1.0, 0.0, 0.0, 1.0], &[2, 2]).as_dtype(Dtype::Bfloat16.as_i32());
+let prod = scaled.try_matmul(&b).unwrap();
+assert_eq!(prod.shape(), &[2, 2]);
+```
+
 ## Modules
 
 | Module | Description |
 |--------|-------------|
-| `inline_array` | `InlineArray`, its ops, autodiff, safetensors I/O, `MetalKernel`, allocator controls |
-| `compat` | The model-building API: `Array`, `Dtype`, `Module`, layers, LoRA, optimizers, checkpointing |
+| `inline_array` | `InlineArray`, its ops, autodiff, safetensors I/O, `MetalKernel`, allocator controls, `QuantizedMode`, `TemplateArg` |
+| `compat` | The model-building API: `Array`, `Dtype`, `Module`, layers, LoRA, optimizers (`AdamW`, `AdamW8bit`, `Muon`, `ScheduleFreeAdamW`, ...), checkpointing |
 | `nn` | Attention, gated delta rule, cut cross-entropy, rotary embeddings, MoE combine |
 | `rope` | Rotary frequencies for every `rope_type` and the one rotation that applies them |
 | `compile` | `CompiledFn`, a Rust closure compiled into one fused graph |
@@ -115,13 +135,27 @@ assert!((values[1] - 1.4621172).abs() < 1e-5);
 | `turboquant`, `turboquant_dispatch` | The TurboQuant KV cache and its attention dispatch |
 | `mlx_quant` | MLX-format weight quantization |
 | `native` | Unified facade over the 5 native inference engines (`qwen3`, `gemma4`, `deepseek`, `gpt_oss`, `llama4`) and shared native plumbing (gated behind `native-models`) |
+| `qwen3_native`, `gemma4_native`, `deepseek_native`, `gpt_oss_native`, `llama4_native` | Direct crate-root native engine modules (`native-models`) |
+| `native_checkpoint`, `native_common`, `native_loader`, `native_moe` | Shared native checkpointing, helpers, safetensors/quant loader, and MoE routing (`native-models`) |
 | `native_weight` | Core quantized/dense weight abstractions (`LayerWeight`, `QuantParams`, `EmbeddingWeight`) |
 | `gdn_chunk_kernel`, `hadamard`, `qsa_kernel` | Custom Metal/CPU kernel helpers (chunked Gated DeltaNet recurrence, Walsh-Hadamard transform, quantized self-attention) |
-| `optimizer`, `training` | `AdamW` and parameter groups over `InlineArray`s; the language-model loss and gradient clipping |
+| `optimizer`, `training` | `AdamW`, `ParamClass`, `ParamSet`, and parameter groups over `InlineArray`s; language-model loss and gradient clipping |
 | `distributed` | Process groups and collectives |
 | `memory` | Allocator counters, system memory and the estimates the trainers size a run with |
 | `metallib` | Locating and caching the `mlx.metallib` the runtime loads |
-| `error`, `try_ops`, `scalar`, `dtype`, `activation_stats` | The error channel, checked ops, dtype utilities, and activation telemetry |
+| `error`, `try_ops`, `scalar`, `dtype`, `activation_stats` | The error channel (`checked`, `check_last_error`, `clear_last_error`, `expect_runtime_errors`), `try_*` ops, dtype-safe scalar helpers, and activation telemetry |
+
+## Examples
+
+Runnable binaries in `crates/pmetal-runtime/examples/`:
+
+- `native_generate`: Standalone text generation through the native inference engines
+- `native_prefill_bench`: Prefill throughput benchmark on native architectures
+- `native_qwen35`: Native Qwen3.5 hybrid Gated DeltaNet + attention generation
+
+```bash
+cargo run --release -p pmetal-runtime --example native_generate -- --help
+```
 
 ## Feature flags
 

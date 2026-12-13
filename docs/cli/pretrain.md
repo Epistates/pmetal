@@ -30,7 +30,7 @@ pmetal pretrain \
 | `--learning-rate` | `3e-4` | Peak learning rate |
 | `--min-lr` | `1e-5` | Minimum learning rate (the cosine floor) |
 | `--warmup-steps` | `1000` | Linear warmup steps |
-| `--lr-schedule` | `cosine` | `constant`, `linear` or `cosine` |
+| `--lr-schedule` | `cosine` | `constant`, `linear`, `cosine`, `cosine_with_restarts`, `polynomial` or `wsd` |
 | `--weight-decay` | `0.1` | AdamW weight decay |
 | `--max-grad-norm` | `1.0` | Gradient clipping norm; `0` disables |
 | `--z-loss` | `0.0` | MoE router z-loss coefficient; `0` disables |

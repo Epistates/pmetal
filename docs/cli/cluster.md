@@ -4,7 +4,7 @@ Multi-machine operations: discover peers, form a ring (Thunderbolt links preferr
 
 Machines find each other over mDNS and libp2p. Every link between ranks is authenticated and encrypted with keys derived from one shared secret, so create it once with `pmetal cluster keygen` and copy it to every machine, the way an SSH key is. A machine reads its secret from the `PMETAL_CLUSTER_SECRET` environment variable (64 hex characters), else from `~/.pmetal/cluster_secret` (readable by its owner only).
 
-`pmetal train` joins a cluster with `--distributed-auto` (discover peers over mDNS) or `--distributed-peers` (explicit `ip:port` addresses), and `--compression-strategy` for the gradient exchange. The command is part of the default build (the `distributed` feature).
+`pmetal train` joins a cluster with `--distributed-auto` (discover peers over mDNS) or `--distributed-peers` (explicit `ip:port` addresses), and `--compression-strategy` for the gradient exchange. The command is part of the default build (the `distributed` feature). `PMETAL_CLUSTER_NAME` (default `pmetal-default`) and `PMETAL_NAMESPACE` customize discovery isolation.
 
 ## Usage
 

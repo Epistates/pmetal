@@ -36,6 +36,8 @@ PMetal is a Rust workspace of 22 crates, plus the desktop app (`pmetal-gui`, its
 
 ## Model Loading
 
+Note that `pmetal::prelude::*` brings in `pmetal_core::Result<T>`, a one-parameter alias. Spell `std::result::Result<T, E>` when calling functions that return another error type, such as `DynamicModel::load` (`Exception`).
+
 `DynamicModel::load` detects the architecture from `config.json` and dispatches to the right
 implementation. It is synchronous and takes a **local directory**; resolve HuggingFace ids first
 with `pmetal_hub::resolve_model_path`.
@@ -54,7 +56,7 @@ let model = DynamicModel::load(&model_dir)?;
 For LoRA training, load through `DynamicLoraModel::from_pretrained`, which attaches adapters to the same model the dispatcher loads:
 
 ```rust
-let lora_config = pmetal::core::LoraConfig { r: 16, alpha: 32.0, ..Default::default() };
+let lora_config = pmetal::core::LoraConfig::builder().r(16).alpha(32.0).build();
 let model = DynamicLoraModel::from_pretrained(&model_dir, lora_config.clone())?;
 ```
 
@@ -83,24 +85,25 @@ let dataset = TrainingDataset::from_jsonl_tokenized(
     None,
 )?;
 
-let loop_config = TrainingLoopConfig {
-    training: pmetal::core::TrainingConfig {
-        learning_rate: 2e-4,
-        batch_size: 1,
-        num_epochs: 3,
-        max_seq_len: 2048,
-        output_dir: "./output".to_string(),
-        ..Default::default()
-    },
-    dataloader: DataLoaderConfig {
-        batch_size: 1,
-        max_seq_len: 2048,
-        pad_token_id: tokenizer.pad_token_id().unwrap_or(0),
-        ..Default::default()
-    },
-    use_sequence_packing: true,
-    ..Default::default()
-};
+let loop_config = TrainingLoopConfig::builder()
+    .training(
+        pmetal::core::TrainingConfig::builder()
+            .learning_rate(2e-4)
+            .batch_size(1)
+            .num_epochs(3)
+            .max_seq_len(2048)
+            .output_dir("./output")
+            .build(),
+    )
+    .dataloader(
+        DataLoaderConfig::builder()
+            .batch_size(1)
+            .max_seq_len(2048)
+            .pad_token_id(tokenizer.pad_token_id().unwrap_or(0))
+            .build(),
+    )
+    .use_sequence_packing(true)
+    .build();
 
 let checkpoints = CheckpointManager::new("./output/checkpoints")?.with_max_checkpoints(3);
 

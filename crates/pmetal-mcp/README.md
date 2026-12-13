@@ -62,7 +62,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 ```
 
-## Safety
+## Safety & Environment
 
 Every path a client gives is made absolute and checked against an allow-list
 (the working directory, the temporary directory, the model cache,
@@ -71,6 +71,14 @@ out. Jobs run in their own process group and the server stops every one it
 started when it exits; output is bounded and tokens in it are redacted;
 `start_serve` binds to loopback unless `PMETAL_MCP_ALLOW_REMOTE_BIND=1`;
 `grpo` external `reward_cmd`/`env_cmd` execution is blocked unless `PMETAL_MCP_ALLOW_REWARD_CMD=1`.
+
+Additional server limits and timeouts: `PMETAL_MCP_MAX_JOBS` (concurrent background jobs),
+`PMETAL_MCP_MAX_BLOCKING` (concurrent blocking tool calls), `PMETAL_MCP_TIMEOUT_SECS`
+(per-call blocking timeout), and `PMETAL_MCP_CHAT_TIMEOUT_SECS` (`chat` timeout).
+
+MCP resources and prompts exposed alongside the 62 tools:
+- **Resources**: `pmetal://device`, `pmetal://jobs`, `pmetal://jobs/{job_id}`, `pmetal://jobs/{job_id}/logs`
+- **Prompts**: `finetune`, `evaluate_adapter`, `export_for_ollama`
 
 ## Feature flags
 
@@ -120,7 +128,7 @@ supervisor the terminal UI and the GUI run their jobs under as well. It starts a
 `pmetal` subcommand in its own process group and owns it until it ends. Output
 is one ordered sequence, bounded by lines, bytes and line length, with tokens
 redacted and terminal escape sequences removed. Metrics come from the
-`--log-metrics` file the server asks the command to write and from `JobEvent`
+`--log-events` (`events.jsonl`) or `--log-metrics` file the server asks the command to write and from `JobEvent`
 lines on standard output. The manager caps running jobs and kept finished jobs,
 `stop_job` returns once the job is gone, and `shutdown` stops what is left;
 `run_stdio` calls it however the server ends.

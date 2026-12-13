@@ -35,7 +35,7 @@ ARGS=(
     --continuous-batch
 )
 if [[ -n "$LORA_SPEC" ]]; then
-    ARGS+=(--lora "$LORA_SPEC")
+    ARGS+=(--adapter "$LORA_SPEC")
 fi
 
 exec "$PMETAL_BIN" "${ARGS[@]}"

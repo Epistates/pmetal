@@ -17,7 +17,8 @@ pmetal speak --model <MODEL> --text <TEXT> --output <OUT.wav> \
   [--voice <SPEAKER>] [--instructions <TEXT>] \
   [--reference <RECORDING> [--reference-text <TEXT>]] \
   [--language <LANGUAGE>] [--seed <N>] \
-  [--temperature <T>] [--top-k <K>] [--top-p <P>] [--repetition-penalty <R>]
+  [--temperature <T>] [--top-k <K>] [--top-p <P>] [--repetition-penalty <R>] \
+  [--max-frames <N>] [--text-input prompt|interleaved]
 ```
 
 ## Options

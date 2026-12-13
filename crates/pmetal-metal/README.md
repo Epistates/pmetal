@@ -13,21 +13,25 @@ It sits under the training and inference crates: `pmetal-trainer`, `pmetal-model
 - **dW GEMM**: the f32 weight-gradient GEMM the ANE trainer batches into one command buffer
 - **Apple Neural Engine**: MIL program generation, IOSurface transfer, a compile-once training loop and the `AneLm` inference engine (prefill, decode and speculative verification on one set of kernels)
 - **CPU helpers**: vDSP and cblas wrappers (`accelerate`) and NEON f16/f32 bulk conversion (`neon_convert`)
-- **Device management**: a thread-safe `MetalContext` with a pipeline cache and typed `MetalBuffer`s over unified memory
+- **Device management**: a thread-safe `MetalContext` with a pipeline cache, typed `MetalBuffer`s over unified memory, `DeviceProperties` (`AppleGPUFamily`, `DeviceTier`, `MemoryBandwidthSource`, `supports_mpp()`, `batch_size_multiplier()`), and `CommandQueueExt`
 
 ## Architecture
 
 ```text
 pmetal-metal/
 ├── src/
-│   ├── context.rs        # Thread-safe Metal device management
+│   ├── lib.rs            # Public modules and prelude
+│   ├── context.rs        # Thread-safe Metal device management, DeviceProperties, CommandQueueExt
+│   ├── chip.rs           # Apple Silicon chip topology, bandwidth, and ANE core table (internal)
 │   ├── buffer.rs         # Type-safe GPU buffer abstraction
 │   ├── pipeline.rs       # Compute pipeline management
+│   ├── error.rs          # MetalError and Result
+│   ├── msl_layout.rs     # Metal shading language layout helpers (internal)
 │   ├── accelerate.rs     # vDSP/cblas wrappers (RMSNorm, GEMM, etc.)
 │   ├── neon_convert.rs   # NEON f16 <-> f32 bulk conversion
 │   ├── kernels/
 │   │   ├── metal/        # .metal shader source files
-│   │   ├── metal4/       # Metal 4 / MPP shader source files
+│   │   ├── metal4/       # Metal 4 / MPP shader source files (dw_gemm_metal4.metal)
 │   │   └── *.rs          # Rust wrappers for each kernel
 │   └── ane/              # Apple Neural Engine (feature-gated: `ane`)
 │       ├── mod.rs            # Module root and architecture diagram
@@ -40,6 +44,7 @@ pmetal-metal/
 │       ├── palettize.rs      # LUT4/LUT6 weight palettization
 │       ├── dynamic_kernel.rs # Dynamic weight kernel generators (training)
 │       ├── dynamic_trainer/  # Compile-once training loop
+│       ├── checkpoint.rs     # ANE training checkpoint persistence (internal)
 │       ├── loss.rs           # Composable loss functions for the trainer
 │       ├── scratch.rs        # Pre-allocated scratch pool for the backward pass
 │       ├── extend.rs         # Multi-layer prefill/decode/verify kernels over an IOSurface KV cache
@@ -92,6 +97,40 @@ fn weight_gradient() -> Result<()> {
     batch.execute()
 }
 ```
+
+Inspecting chip properties and running CPU Accelerate / NEON helpers:
+
+```rust,no_run
+use pmetal_metal::{MetalContext, Result, accelerate};
+
+fn inspect_and_norm() -> Result<()> {
+    let ctx = MetalContext::global()?;
+    let props = ctx.properties();
+    println!(
+        "{:?} {:?}: {:.0} GB/s (MPP={}, batch_mult={})",
+        props.gpu_family,
+        props.device_tier,
+        props.memory_bandwidth_gbps,
+        ctx.supports_mpp(),
+        props.batch_size_multiplier(),
+    );
+
+    // Channel-first [D, S] RMSNorm via vDSP.
+    let (dim, seq) = (4, 2);
+    let x = vec![1.0f32; dim * seq];
+    let w = vec![1.0f32; dim];
+    let mut out = vec![0.0f32; dim * seq];
+    accelerate::rmsnorm(&mut out, &x, &w, dim, seq, 1e-5);
+    Ok(())
+}
+```
+
+## Benchmarks
+
+Criterion benchmarks under `crates/pmetal-metal/benches/`:
+
+- `ane_kernels`: ANE MIL kernel execution throughput
+- `vs_runtime`: Metal kernel vs. runtime comparison
 
 ## Kernels
 

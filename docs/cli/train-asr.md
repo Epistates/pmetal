@@ -15,8 +15,8 @@ pmetal train-asr --model <MODEL> --dataset <LINES.jsonl> \
   [--replay-dataset <GENERAL.jsonl>] [--replay-share <S>] \
   [--eval-dataset <HELD-OUT.jsonl>] [--eval-every <N>] [--patience <N>] \
   [--language <LANGUAGE>] [--output <DIR>] [--lora-r <R>] \
-  [--epochs <N>] [--batch-size <N>] [--learning-rate <LR>] [--warmup-steps <N>] \
-  [--weight-decay <W>] [--max-grad-norm <N>] [--seed <N>]
+  [--epochs <N>] [--batch-size <N>] [--learning-rate <LR>] [--lr-schedule <SCHED>] \
+  [--warmup-steps <N>] [--weight-decay <W>] [--max-grad-norm <N>] [--seed <N>]
 ```
 
 ## The dataset

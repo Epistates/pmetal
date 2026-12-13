@@ -75,7 +75,8 @@ pmetal-gui/
 ├── src-tauri/              # Rust backend (its own Cargo workspace)
 │   ├── src/
 │   │   ├── lib.rs          # Builder, start-up, orderly exit
-│   │   ├── commands.rs     # Tauri commands, thin wrappers
+│   │   ├── commands.rs     # Tauri commands, thin wrappers (including run_sandboxed_tool)
+│   │   ├── error.rs        # Typed GUI error responses
 │   │   ├── state.rs        # AppState: settings, token, models, jobs, downloads
 │   │   ├── jobs/           # kinds (spec to LaunchPlan), JobHub over the supervisor
 │   │   ├── models.rs       # Hub cache + trained + added folders
@@ -131,10 +132,7 @@ is not listed as a job, takes none of the jobs' slots and is not stopped with th
   never sent to the window after it is entered, never logged, and given to jobs through their
   environment (`HF_TOKEN`), not their arguments. A token an earlier version wrote to the settings
   file is moved to the Keychain at first start.
-- Each command is listed in `build.rs`, and the window's capability allows it by name. The window
-  has no file system, shell, opener or updater access; folders are chosen through backend commands.
-  Tests (`src-tauri/src/tests.rs`) tie the capability file, the handler list, the CSP and the
-  updater state to the code.
+- Each `#[tauri::command]` in `src/commands.rs` is parsed by `build.rs` into the generated permissions, and the window's capability allows it by name. The window has no file system, shell, opener or updater access; folders are chosen through backend commands (with `run_sandboxed_tool` executing tools under Seatbelt confinement). Tests (`src-tauri/src/tests.rs`) tie the capability file, the handler list, the CSP and the updater state to the code.
 - The CSP is `default-src 'none'`, scripts from the app only, connections to the app's IPC only.
 - Paths are checked in the backend: outputs cannot climb out with `..` or name a system folder,
   and deleting a model is limited to the folders the app manages.
