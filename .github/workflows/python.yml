@@ -35,10 +35,13 @@ jobs:
   changes:
     name: Changes
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
     outputs:
-      code: ${{ steps.code.outputs.code }}
+      python: ${{ steps.code.outputs.python }}
+      python_bindings: ${{ steps.code.outputs.python_bindings }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,13 +50,47 @@ jobs:
       - id: code
         uses: ./.github/actions/code-changed
 
+      - id: matrix
+        run: |
+          if [[ "${{ github.event_name }}" == "pull_request" && "${{ steps.code.outputs.python_bindings }}" != "true" ]]; then
+            echo 'matrix=["3.11","3.15"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'matrix=["3.11","3.14","3.15"]' >> "$GITHUB_OUTPUT"
+          fi
+
+  lint:
+    name: Lint (Python)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.python != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install ruff
+        run: |
+          env -u PIP_UPLOADED_PRIOR_TO python -m pip install --upgrade "pip>=26.1"
+          pip install ruff
+
+      - name: Lint
+        working-directory: crates/pmetal-py
+        run: |
+          python -m ruff check .
+          python -m ruff format --check .
+
   # The abi3 wheel is built once, on the oldest Python it supports, and tested
   # on the oldest, the newest and the one before it (`test`).
   wheel:
     name: Wheel (macOS aarch64)
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.python != 'false' }}
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -93,6 +130,11 @@ jobs:
           path: ${{ env.PMETAL_MLX_PREFIX }}
           key: ${{ steps.mlx.outputs.key }}
           restore-keys: ${{ steps.mlx.outputs.prefix }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: py-wheel
+          cache-all-crates: true
 
       - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
@@ -137,15 +179,17 @@ jobs:
         with:
           name: pmetal-wheel-macos-aarch64
           path: target/wheels/*.whl
+          retention-days: 1
 
   test:
     name: Tests (macOS aarch64, Python ${{ matrix.python }})
-    needs: wheel
+    needs: [changes, wheel]
     runs-on: macos-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.11", "3.14", "3.15"]
+        python: ${{ fromJson(needs.changes.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -166,15 +210,7 @@ jobs:
       - name: Install the wheel and the test tools
         run: |
           pip install target/wheels/*.whl
-          pip install pytest mypy pyright ruff
-
-      # The package is imported from the installed wheel: the checkout keeps its
-      # sources in py_src, which is not on the import path.
-      - name: Lint
-        working-directory: crates/pmetal-py
-        run: |
-          python -m ruff check .
-          python -m ruff format --check .
+          pip install pytest mypy pyright
 
       - name: Test
         working-directory: crates/pmetal-py
@@ -187,8 +223,9 @@ jobs:
   wheel-free-threaded:
     name: Wheel and tests (macOS aarch64, Python 3.14t)
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.python != 'false' && (github.event_name != 'pull_request' || needs.changes.outputs.python_bindings == 'true') }}
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -218,6 +255,11 @@ jobs:
           path: ${{ env.PMETAL_MLX_PREFIX }}
           key: ${{ steps.mlx.outputs.key }}
           restore-keys: ${{ steps.mlx.outputs.prefix }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: py-wheel-314t
+          cache-all-crates: true
 
       - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
@@ -266,9 +308,10 @@ jobs:
   # it stays optional.
   python:
     name: Python
-    needs: [changes, wheel, test]
+    needs: [changes, lint, wheel, test]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Every job passed or was skipped
         env:

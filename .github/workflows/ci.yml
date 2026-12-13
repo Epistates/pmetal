@@ -30,10 +30,13 @@ jobs:
   changes:
     name: Changes
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
     outputs:
       code: ${{ steps.code.outputs.code }}
+      rust: ${{ steps.code.outputs.rust }}
+      gui: ${{ steps.code.outputs.gui }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,8 +48,9 @@ jobs:
   check:
     name: Check
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     runs-on: macos-latest
+    timeout-minutes: 90
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,32 +72,32 @@ jobs:
       # cache key tracks it.
       - name: Resolve MLX tag
         id: mlx
+        env:
+          MLX_SOURCES: ${{ hashFiles('crates/pmetal-runtime/build.rs', 'crates/pmetal-runtime/cmake/**', 'crates/pmetal-runtime/patches/**') }}
         run: |
           tag=$(grep -E '^const BUNDLED_MLX_GIT_TAG' \
             crates/pmetal-runtime/build.rs | sed -E 's/.*"([^"]+)".*/\1/')
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "Resolved MLX tag: $tag"
+          prefix="mlx-$RUNNER_OS-$RUNNER_ARCH-$tag-"
+          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+          echo "key=$prefix$MLX_SOURCES" >> "$GITHUB_OUTPUT"
 
       # Per-tag MLX cache, shared across all runners on the repo. The key is
       # keyed on the tag plus the files that drive MLX's cmake configure so
       # any edit to them triggers a rebuild, but Cargo.lock churn does not.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore MLX
+        id: mlx-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.PMETAL_MLX_PREFIX }}
-          key: mlx-${{ runner.os }}-${{ runner.arch }}-${{ steps.mlx.outputs.tag }}-${{ hashFiles('crates/pmetal-runtime/build.rs', 'crates/pmetal-runtime/cmake/**', 'crates/pmetal-runtime/patches/**') }}
-          restore-keys: |
-            mlx-${{ runner.os }}-${{ runner.arch }}-${{ steps.mlx.outputs.tag }}-
+          key: ${{ steps.mlx.outputs.key }}
+          restore-keys: ${{ steps.mlx.outputs.prefix }}
 
       # Standard Rust target/ cache (separate from the MLX prefix above).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-mlx
           cache-all-crates: true
-
-      - name: Check formatting
-        run: |
-          cargo fmt --all -- --check
-          cargo fmt --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml -- --check
 
       # Clippy first — triggers the bridge build. If the MLX prefix cache
       # hit, cmake is skipped and only the bridge C++ sources compile.
@@ -102,6 +106,15 @@ jobs:
           cargo clippy --workspace --all-targets --profile ci -- -D warnings
           cargo clippy --workspace --all-targets --all-features --profile ci -- -D warnings
           cargo clippy -p pmetal --all-targets --no-default-features --features cli --profile ci -- -D warnings
+          cargo clippy -p pmetal-trainer --all-targets --profile ci -- -D warnings
+
+      # Saved right after the first build so a failing test does not throw away MLX.
+      - name: Save MLX
+        if: steps.mlx-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.PMETAL_MLX_PREFIX }}
+          key: ${{ steps.mlx.outputs.key }}
 
       # Broken or private intra-doc links and stray HTML in doc comments.
       - name: Docs
@@ -122,9 +135,20 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install --no-self-update
+          rustup component add cargo rustc
+
+      - name: Check formatting
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml -- --check
 
       # One version per dependency (`just check-workspace-deps`): reads
       # manifests only, like the deny checks.
@@ -151,7 +175,10 @@ jobs:
 
   gui:
     name: GUI (Frontend & Tauri)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.gui != 'false' }}
     runs-on: macos-latest
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -159,6 +186,13 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version-file: crates/pmetal-gui/package.json
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/pmetal-gui/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install frontend dependencies
         working-directory: crates/pmetal-gui
@@ -171,7 +205,10 @@ jobs:
           bun test
           bun run build
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install --no-self-update
+          rustup component add cargo rustc
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

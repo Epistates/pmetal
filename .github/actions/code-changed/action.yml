@@ -1,15 +1,41 @@
 name: Code changed
 description: >-
-  Whether a change touches anything beyond documentation and licences: `**.md`,
-  `docs/**` and `LICENSE*` at the repository root. Run it after a checkout with
+  Classifies changed files into repository areas (`code`, `rust`, `gui`,
+  `python`, `python_bindings`, `fuzz`) so workflows skip unaffected runners
+  while keeping required checks reporting success. Run after a checkout with
   `fetch-depth: 2`.
 
 outputs:
   code:
     description: >-
       `false` when every changed file is documentation or a licence, otherwise
-      `true`. It is `true` whenever the change cannot be worked out.
+      `true`. Always `true` when the diff cannot be computed cleanly.
     value: ${{ steps.detect.outputs.code }}
+  rust:
+    description: >-
+      `true` when workspace Rust crates, Cargo manifests/lockfiles, build
+      scripts, or core CI files changed.
+    value: ${{ steps.detect.outputs.rust }}
+  gui:
+    description: >-
+      `true` when `crates/pmetal-gui`, shared Rust crates, Cargo manifests,
+      or GUI CI files changed.
+    value: ${{ steps.detect.outputs.gui }}
+  python:
+    description: >-
+      `true` when `crates/pmetal-py`, underlying Rust libraries, Cargo
+      manifests, or Python CI files changed.
+    value: ${{ steps.detect.outputs.python }}
+  python_bindings:
+    description: >-
+      `true` when Python native extension bindings (`crates/pmetal-py/src`,
+      `Cargo.toml`, `pyproject.toml`) or `python.yml` changed.
+    value: ${{ steps.detect.outputs.python_bindings }}
+  fuzz:
+    description: >-
+      `true` when `fuzz/`, parser/hub/data/gguf/model crates, Cargo manifests,
+      or `fuzz.yml` changed.
+    value: ${{ steps.detect.outputs.fuzz }}
 
 runs:
   using: composite
@@ -20,9 +46,14 @@ runs:
         EVENT: ${{ github.event_name }}
         BEFORE: ${{ github.event.before }}
       run: |
-        # A wrong skip is the only dangerous answer, so every path that cannot
-        # tell says `true`.
+        # A wrong skip is the only dangerous answer, so every uncertainty
+        # defaults all outputs to `true`.
         code=true
+        rust=true
+        gui=true
+        python=true
+        python_bindings=true
+        fuzz=true
         changed="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/changed-files"
         base=""
         case "$EVENT" in
@@ -43,20 +74,83 @@ runs:
         esac
 
         # No renames: a file moved out of `docs/` is a change to code, so both
-        # its old and its new path are listed.
+        # its old and its new path are listed. Scan all files (no early exit)
+        # so every area flag is accurate.
         if [[ -n "$base" ]] && git diff -z --name-only --no-renames "$base" HEAD >"$changed" 2>/dev/null \
           && [[ -s "$changed" ]]; then
           code=false
+          rust=false
+          gui=false
+          python=false
+          python_bindings=false
+          fuzz=false
           while IFS= read -r -d '' file; do
-            case "$file" in
-              *.md | docs/*) ;;          # `**.md` and `docs/**`
-              LICENSE*/*) code=true ;;   # `*` in a path filter does not cross a slash
-              LICENSE*) ;;
-              *) code=true ;;
-            esac
             echo "$file"
-            [[ "$code" == true ]] && break
+            case "$file" in
+              *.md | docs/* | LICENSE*)
+                # Documentation and root licence files (note `*` does not stop
+                # at `/` inside `LICENSE*`, so handle subdirs below).
+                case "$file" in
+                  LICENSE*/*)
+                    code=true; rust=true; gui=true; python=true; python_bindings=true; fuzz=true
+                    ;;
+                esac
+                continue
+                ;;
+            esac
+
+            code=true
+            case "$file" in
+              # Workspace manifests / toolchain / shared CI affect everything.
+              Cargo.toml | Cargo.lock | rust-toolchain.toml | deny.toml | justfile | .github/actions/code-changed/*)
+                rust=true; gui=true; python=true; python_bindings=true; fuzz=true
+                ;;
+              .github/workflows/ci.yml | scripts/*)
+                rust=true; gui=true
+                ;;
+              .github/workflows/python.yml)
+                python=true; python_bindings=true
+                ;;
+              .github/workflows/fuzz.yml)
+                fuzz=true
+                ;;
+              # GUI frontend-only vs GUI Tauri Rust.
+              crates/pmetal-gui/src-tauri/*)
+                gui=true; rust=true
+                ;;
+              crates/pmetal-gui/*)
+                gui=true
+                ;;
+              # Python bindings native vs Python package/tests.
+              crates/pmetal-py/src/* | crates/pmetal-py/Cargo.toml | crates/pmetal-py/pyproject.toml)
+                python=true; python_bindings=true
+                ;;
+              crates/pmetal-py/*)
+                python=true
+                ;;
+              # Fuzz targets & crates covered by fuzz harnesses.
+              fuzz/*)
+                fuzz=true
+                ;;
+              crates/pmetal-gguf/* | crates/pmetal-data/* | crates/pmetal-hub/* | crates/pmetal-models/*)
+                rust=true; gui=true; python=true; fuzz=true
+                ;;
+              crates/*)
+                rust=true; gui=true; python=true
+                ;;
+              *)
+                rust=true; gui=true; python=true; fuzz=true
+                ;;
+            esac
           done <"$changed"
         fi
-        echo "code=$code"
-        echo "code=$code" >>"$GITHUB_OUTPUT"
+
+        echo "code=$code rust=$rust gui=$gui python=$python python_bindings=$python_bindings fuzz=$fuzz"
+        {
+          echo "code=$code"
+          echo "rust=$rust"
+          echo "gui=$gui"
+          echo "python=$python"
+          echo "python_bindings=$python_bindings"
+          echo "fuzz=$fuzz"
+        } >>"$GITHUB_OUTPUT"

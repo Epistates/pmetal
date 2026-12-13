@@ -15,6 +15,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -23,26 +27,34 @@ jobs:
   deps-check:
     name: Outdated dependencies
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '23 6 * * 1'
-    # macOS: the duplicate count reads the build graph this project builds
-    # (aarch64-apple-darwin, build scripts and proc macros included), and the
-    # justfile runs its recipes under zsh.
-    runs-on: macos-latest
+    # Metadata/lockfile/registry checks + `cargo tree --target aarch64-apple-darwin`
+    # need no Apple Silicon runner and invoke scripts/deps-check.sh directly (bash).
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # rust-toolchain.toml's pinned toolchain, which `cargo` would otherwise
-      # install on first use.
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install --no-self-update
+          rustup component add cargo rustc
 
       # `cargo upgrade` comes from cargo-edit.
       - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
-          tool: just,cargo-edit
+          tool: cargo-edit
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version-file: crates/pmetal-gui/package.json
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/pmetal-gui/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
 
       # `bun outdated` compares against the installed packages.
       - name: Install GUI dependencies
@@ -52,7 +64,7 @@ jobs:
       - name: Report
         run: |
           set -o pipefail
-          just deps-check 2>&1 | tee deps-report.txt
+          scripts/deps-check.sh 2>&1 | tee deps-report.txt
           {
             echo "## Dependencies behind upstream"
             echo
@@ -66,6 +78,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '41 5 * * *'
     # Reads manifests and lockfiles only, like the Deny job in ci.yml.
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -15,8 +15,13 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   PMETAL_MLX_PREFIX: ${{ github.workspace }}/.mlx-cache
   CHECKPOINT_ROOT: ${{ inputs.checkpoint_root || '/var/cache/pmetal-checkpoints' }}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
   real-weights:
@@ -27,7 +32,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install --no-self-update
+          rustup component add cargo rustc
 
       - name: Hardware & Toolchain Info
         run: |
@@ -38,7 +46,7 @@ jobs:
       - name: Metal 4 / MPP & ANE Hardware Suite
         run: |
           cargo test --release -p pmetal-metal -- --test-threads=1
-          cargo test --release -p pmetal-metal -- --ignored --test-threads=1 ane::
+          cargo test --release -p pmetal-metal -- --ignored --test-threads=1 ane
 
       - name: Qwen3 Structured Output, Tools & Continuous Batching Parity
         if: ${{ hashFiles(format('{0}/qwen3-0.6b/config.json', env.CHECKPOINT_ROOT)) != '' || env.PMETAL_QWEN3_DIR != '' }}
