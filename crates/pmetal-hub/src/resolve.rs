@@ -58,6 +58,22 @@ pub async fn resolve_model_path_with(
     resolve_model_path_in(None, model_id, options).await
 }
 
+/// Resolve a HuggingFace Hub cache repository root (`models--org--name/` with a
+/// `snapshots/` subdirectory and no top-level `config.json`) to its snapshot
+/// directory.
+fn resolve_hf_cache_repo_dir(repo_dir: &Path, revision: Option<&str>) -> Option<PathBuf> {
+    if !repo_dir.is_dir()
+        || repo_dir.join("config.json").exists()
+        || !repo_dir.join("snapshots").is_dir()
+    {
+        return None;
+    }
+    crate::cache::find_snapshot_in_repo(repo_dir, revision, |p| {
+        crate::verify::verify_model_dir(p).is_complete()
+    })
+    .or_else(|| crate::cache::find_snapshot_in_repo(repo_dir, revision, |_| true))
+}
+
 async fn resolve_model_path_in(
     base: Option<&Path>,
     model_id: &str,
@@ -65,6 +81,14 @@ async fn resolve_model_path_in(
 ) -> pmetal_core::Result<PathBuf> {
     let local = base.map_or_else(|| PathBuf::from(model_id), |b| b.join(model_id));
     if local.exists() {
+        if let Some(snapshot) = resolve_hf_cache_repo_dir(&local, options.revision.as_deref()) {
+            tracing::info!(
+                repo_dir = %local.display(),
+                snapshot = %snapshot.display(),
+                "Resolved HuggingFace cache repository directory to snapshot"
+            );
+            return Ok(snapshot);
+        }
         return Ok(local);
     }
     let (id, quant) = split_quant_selector(model_id);
@@ -117,5 +141,55 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(resolved, nested);
+    }
+
+    #[tokio::test]
+    async fn resolves_hf_cache_repo_root_via_refs_main() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("models--Qwen--Qwen4-35B-A3B");
+        let sha_a = "1111111111111111111111111111111111111111";
+        let sha_b = "2222222222222222222222222222222222222222";
+        let snap_a = repo.join("snapshots").join(sha_a);
+        let snap_b = repo.join("snapshots").join(sha_b);
+        std::fs::create_dir_all(&snap_a).unwrap();
+        std::fs::create_dir_all(&snap_b).unwrap();
+        std::fs::create_dir_all(repo.join("refs")).unwrap();
+        std::fs::write(repo.join("refs").join("main"), sha_a).unwrap();
+
+        let resolved =
+            resolve_model_path_in(None, repo.to_str().unwrap(), &DownloadOptions::default())
+                .await
+                .unwrap();
+        assert_eq!(resolved, snap_a);
+    }
+
+    #[tokio::test]
+    async fn resolves_hf_cache_repo_root_without_refs_main_to_newest_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("models--org--model");
+        let snap = repo
+            .join("snapshots")
+            .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        std::fs::create_dir_all(&snap).unwrap();
+
+        let resolved =
+            resolve_model_path_in(None, repo.to_str().unwrap(), &DownloadOptions::default())
+                .await
+                .unwrap();
+        assert_eq!(resolved, snap);
+    }
+
+    #[tokio::test]
+    async fn leaves_regular_model_dir_with_config_unchanged_even_with_snapshots_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("my-model");
+        std::fs::create_dir_all(model.join("snapshots").join("sub")).unwrap();
+        std::fs::write(model.join("config.json"), "{}").unwrap();
+
+        let resolved =
+            resolve_model_path_in(None, model.to_str().unwrap(), &DownloadOptions::default())
+                .await
+                .unwrap();
+        assert_eq!(resolved, model);
     }
 }

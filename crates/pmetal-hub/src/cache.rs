@@ -88,14 +88,20 @@ pub(crate) fn is_commit_sha(revision: &str) -> bool {
     revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// The commit a cached revision name points at (`refs/<name>`).
-pub(crate) fn read_ref(cache_root: &Path, folder: &str, revision: &str) -> Option<String> {
+/// The commit a cached revision name points at (`refs/<name>` in `repo_dir`).
+fn read_ref_in_repo(repo_dir: &Path, revision: &str) -> Option<String> {
     if !crate::select::is_safe_relative_path(revision) {
         return None;
     }
-    let sha = std::fs::read_to_string(cache_root.join(folder).join("refs").join(revision)).ok()?;
+    let sha = std::fs::read_to_string(repo_dir.join("refs").join(revision)).ok()?;
     let sha = sha.trim();
     is_commit_sha(sha).then(|| sha.to_owned())
+}
+
+/// The commit a cached revision name points at (`refs/<name>`).
+#[cfg(test)]
+pub(crate) fn read_ref(cache_root: &Path, folder: &str, revision: &str) -> Option<String> {
+    read_ref_in_repo(&cache_root.join(folder), revision)
 }
 
 /// Record that `revision` currently points at `sha` (`refs/<revision>`), as
@@ -178,19 +184,30 @@ pub(crate) fn find_snapshot(
     accept: impl Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
     let folder = repo_folder(kind, repo_id);
+    find_snapshot_in_repo(&cache_root.join(folder), revision, accept)
+}
+
+/// Pick a snapshot inside a Hub cache repository root (`models--org--name`)
+/// that `accept`s. A snapshot a download has not finished is never accepted.
+pub(crate) fn find_snapshot_in_repo(
+    repo_dir: &Path,
+    revision: Option<&str>,
+    accept: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let snapshots_root = repo_dir.join("snapshots");
     let mut candidates: Vec<PathBuf> = Vec::new();
     match revision {
-        Some(rev) if is_commit_sha(rev) => candidates.push(snapshot_dir(cache_root, &folder, rev)),
+        Some(rev) if is_commit_sha(rev) => candidates.push(snapshots_root.join(rev)),
         Some(rev) => {
-            if let Some(sha) = read_ref(cache_root, &folder, rev) {
-                candidates.push(snapshot_dir(cache_root, &folder, &sha));
+            if let Some(sha) = read_ref_in_repo(repo_dir, rev) {
+                candidates.push(snapshots_root.join(&sha));
             }
         }
         None => {
-            if let Some(sha) = read_ref(cache_root, &folder, "main") {
-                candidates.push(snapshot_dir(cache_root, &folder, &sha));
+            if let Some(sha) = read_ref_in_repo(repo_dir, "main") {
+                candidates.push(snapshots_root.join(&sha));
             }
-            let mut others: Vec<_> = std::fs::read_dir(cache_root.join(&folder).join("snapshots"))
+            let mut others: Vec<_> = std::fs::read_dir(&snapshots_root)
                 .ok()?
                 .flatten()
                 .filter(|e| e.path().is_dir())
