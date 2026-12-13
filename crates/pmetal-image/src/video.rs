@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -139,6 +140,12 @@ pub struct VideoUpscaleReport {
 struct FfprobeOutput {
     #[serde(default)]
     streams: Vec<FfprobeStream>,
+    format: Option<FfprobeFormat>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeFormat {
+    duration: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -149,6 +156,7 @@ struct FfprobeStream {
     r_frame_rate: Option<String>,
     avg_frame_rate: Option<String>,
     nb_frames: Option<serde_json::Value>,
+    duration: Option<String>,
 }
 
 fn parse_rational(raw: Option<&str>) -> Option<(u32, u32)> {
@@ -170,14 +178,37 @@ fn parse_nb_frames(val: Option<&serde_json::Value>) -> Option<usize> {
     }
 }
 
-/// Inspect a video file's dimensions, frame rate, frame count, and audio presence using `ffprobe`.
-pub fn probe_video(path: &Path) -> Result<VideoProbe> {
+fn parse_duration(raw: Option<&str>) -> Option<f64> {
+    let val = raw?.trim().parse::<f64>().ok()?;
+    (val.is_finite() && val > 0.0).then_some(val)
+}
+
+fn ffmpeg_passthrough_args() -> &'static [&'static str] {
+    static HAS_FPS_MODE: OnceLock<bool> = OnceLock::new();
+    let supported = *HAS_FPS_MODE.get_or_init(|| {
+        Command::new("ffmpeg")
+            .args(["-v", "error", "-h", "long"])
+            .output()
+            .is_ok_and(|out| {
+                String::from_utf8_lossy(&out.stdout).contains("-fps_mode")
+                    || String::from_utf8_lossy(&out.stderr).contains("-fps_mode")
+            })
+    });
+    if supported {
+        &["-fps_mode", "passthrough"]
+    } else {
+        // Fallback for ffmpeg < 5.1 before -fps_mode replaced -vsync.
+        &["-vsync", "0"]
+    }
+}
+
+fn probe_video_with_duration(path: &Path) -> Result<(VideoProbe, Option<f64>)> {
     let out = Command::new("ffprobe")
         .args([
             "-v",
             "error",
             "-show_entries",
-            "stream=codec_type,width,height,r_frame_rate,avg_frame_rate,nb_frames",
+            "stream=codec_type,width,height,r_frame_rate,avg_frame_rate,nb_frames,duration:format=duration",
             "-of",
             "json",
         ])
@@ -240,14 +271,29 @@ pub fn probe_video(path: &Path) -> Result<VideoProbe> {
         .or_else(|| parse_rational(vs.r_frame_rate.as_deref()))
         .unwrap_or((24, 1));
 
-    Ok(VideoProbe {
-        width,
-        height,
-        fps_num,
-        fps_den,
-        nb_frames: parse_nb_frames(vs.nb_frames.as_ref()),
-        has_audio,
-    })
+    let duration_secs = parse_duration(vs.duration.as_deref()).or_else(|| {
+        parsed
+            .format
+            .as_ref()
+            .and_then(|f| parse_duration(f.duration.as_deref()))
+    });
+
+    Ok((
+        VideoProbe {
+            width,
+            height,
+            fps_num,
+            fps_den,
+            nb_frames: parse_nb_frames(vs.nb_frames.as_ref()),
+            has_audio,
+        },
+        duration_secs,
+    ))
+}
+
+/// Inspect a video file's dimensions, frame rate, frame count, and audio presence using `ffprobe`.
+pub fn probe_video(path: &Path) -> Result<VideoProbe> {
+    probe_video_with_duration(path).map(|(probe, _)| probe)
 }
 
 fn spawn_stderr_drain(stderr: Option<std::process::ChildStderr>) -> JoinHandle<String> {
@@ -556,7 +602,14 @@ impl KandinskyImageSrPipeline {
         mut progress: Option<&mut dyn FnMut(FrameProgress)>,
     ) -> Result<VideoUpscaleReport> {
         let start = Instant::now();
-        let probe = probe_video(input)?;
+        if let Some(fps) = options.fps
+            && (!fps.is_finite() || fps <= 0.0)
+        {
+            return Err(ImageError::InvalidInput(format!(
+                "invalid video fps override {fps}; expected a positive finite value"
+            )));
+        }
+        let (probe, duration_secs) = probe_video_with_duration(input)?;
         ensure_parent_dir(output)?;
 
         let out_fps = options.fps.map(f64::from).unwrap_or_else(|| probe.fps());
@@ -570,6 +623,9 @@ impl KandinskyImageSrPipeline {
         dec_cmd.args(["-v", "error", "-i"]).arg(input);
         if let Some(fps) = options.fps {
             dec_cmd.args(["-vf", &format!("fps={fps}")]);
+        } else {
+            // Decode coded frames 1:1 without CFR duplication/dropping on VFR inputs.
+            dec_cmd.args(ffmpeg_passthrough_args());
         }
         dec_cmd
             .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
@@ -596,7 +652,16 @@ impl KandinskyImageSrPipeline {
 
         let frame_bytes = (probe.width as usize) * (probe.height as usize) * 3;
         let mut frame_buf = vec![0u8; frame_bytes];
-        let total_expected = match (probe.nb_frames, options.max_frames) {
+        let stream_expected = if let Some(fps) = options.fps {
+            let est_dur = duration_secs.or_else(|| {
+                let src_fps = probe.fps();
+                (src_fps > 0.0).then(|| probe.nb_frames.map(|n| n as f64 / src_fps))?
+            });
+            est_dur.map(|d| (d * f64::from(fps)).round().max(1.0) as usize)
+        } else {
+            probe.nb_frames
+        };
+        let total_expected = match (stream_expected, options.max_frames) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, b) => b,
@@ -808,13 +873,26 @@ mod tests {
         );
     }
 
+    fn ffmpeg_and_ffprobe_available(test_name: &str) -> bool {
+        for bin in ["ffmpeg", "ffprobe"] {
+            let ver = match Command::new(bin).arg("-version").output() {
+                Ok(out) => out,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    eprintln!("skipping {test_name}: {bin} not found on PATH");
+                    return false;
+                }
+                Err(e) => panic!("failed to run {bin} -version: {e}"),
+            };
+            assert!(ver.status.success(), "{bin} -version failed");
+        }
+        true
+    }
+
     #[test]
     fn ffmpeg_video_streaming_round_trip_with_audio() {
-        let ver = Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .expect("ffmpeg must be installed to run video streaming test");
-        assert!(ver.status.success(), "ffmpeg -version failed");
+        if !ffmpeg_and_ffprobe_available("ffmpeg_video_streaming_round_trip_with_audio") {
+            return;
+        }
 
         let pipe = tiny_pipeline();
         let tmp = tempfile::tempdir().unwrap();
@@ -871,5 +949,129 @@ mod tests {
         assert_eq!((out_probe.width, out_probe.height), (32, 32));
         assert_eq!(out_probe.nb_frames, Some(3));
         assert!(out_probe.has_audio);
+    }
+
+    #[test]
+    fn ffmpeg_vfr_video_does_not_duplicate_frames() {
+        if !ffmpeg_and_ffprobe_available("ffmpeg_vfr_video_does_not_duplicate_frames") {
+            return;
+        }
+
+        let pipe = tiny_pipeline();
+        let tmp = tempfile::tempdir().unwrap();
+        let in_mp4 = tmp.path().join("vfr.mp4");
+        let out_mp4 = tmp.path().join("out_vfr.mp4");
+
+        // Create an 11-frame VFR MP4 (frame 0 held for 0.5s, frames 1..10 at 100fps),
+        // which causes ffmpeg to report r_frame_rate >> avg_frame_rate and duplicate frames
+        // to ~60 frames unless passthrough mode is used during decode.
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=16x16:rate=100:duration=0.11",
+            "-vf",
+            "settb=1/1000,setpts=if(eq(N\\,0)\\,0\\,500+(N-1)*10)",
+        ])
+        .args(ffmpeg_passthrough_args())
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-y"])
+        .arg(&in_mp4);
+        let status = cmd.status().unwrap();
+        assert!(status.success(), "ffmpeg VFR clip creation failed");
+
+        let in_probe = probe_video(&in_mp4).unwrap();
+        assert_eq!(in_probe.nb_frames, Some(11));
+
+        let mut progress_log = Vec::new();
+        let mut cb = |p: FrameProgress| progress_log.push((p.frame_index, p.total_frames));
+
+        let opts = VideoUpscaleOptions {
+            upscale: UpscaleOptions {
+                upscale_factor: 1,
+                creativity: Some(4),
+                ..UpscaleOptions::default()
+            },
+            video_codec: "libx264".to_string(),
+            video_crf: 18,
+            keep_audio: false,
+            ..VideoUpscaleOptions::default()
+        };
+        let rep = pipe
+            .upscale_video_file(&in_mp4, &out_mp4, &opts, Some(&mut cb))
+            .unwrap();
+        assert_eq!(rep.frames, 11);
+        assert_eq!(progress_log.len(), 11);
+        assert!(
+            progress_log
+                .iter()
+                .enumerate()
+                .all(|(i, &(idx, tot))| idx == i + 1 && tot == Some(11))
+        );
+
+        let out_probe = probe_video(&out_mp4).unwrap();
+        assert_eq!(out_probe.nb_frames, Some(11));
+    }
+
+    #[test]
+    fn ffmpeg_video_fps_override_progress_matches_decoded_frames() {
+        if !ffmpeg_and_ffprobe_available("ffmpeg_video_fps_override_progress_matches_decoded_frames")
+        {
+            return;
+        }
+
+        let pipe = tiny_pipeline();
+        let tmp = tempfile::tempdir().unwrap();
+        let in_mp4 = tmp.path().join("in_10fps.mp4");
+        let out_mp4 = tmp.path().join("out_20fps.mp4");
+
+        // 5 frames at 10 fps (0.5s), resampled to 20 fps -> 10 frames.
+        let status = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=16x16:rate=10:duration=0.5",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&in_mp4)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ffmpeg synthetic clip creation failed");
+
+        let mut progress_log = Vec::new();
+        let mut cb = |p: FrameProgress| progress_log.push((p.frame_index, p.total_frames));
+
+        let opts = VideoUpscaleOptions {
+            upscale: UpscaleOptions {
+                upscale_factor: 1,
+                creativity: Some(4),
+                ..UpscaleOptions::default()
+            },
+            video_codec: "libx264".to_string(),
+            video_crf: 18,
+            fps: Some(20.0),
+            keep_audio: false,
+            ..VideoUpscaleOptions::default()
+        };
+        let rep = pipe
+            .upscale_video_file(&in_mp4, &out_mp4, &opts, Some(&mut cb))
+            .unwrap();
+        assert_eq!(rep.frames, 10);
+        assert_eq!(progress_log.len(), 10);
+        assert!(
+            progress_log
+                .iter()
+                .enumerate()
+                .all(|(i, &(idx, tot))| idx == i + 1 && tot == Some(10))
+        );
     }
 }
