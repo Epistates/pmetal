@@ -56,11 +56,10 @@ fn main() -> BoxResult<()> {
     println!("Loaded {} samples", train_dataset.len());
 
     // 4. Create LoRA config
-    let lora_config = pmetal::core::LoraConfig {
-        r: 16,
-        alpha: 32.0,
-        ..Default::default()
-    };
+    let lora_config = pmetal::core::LoraConfig::builder()
+        .r(16)
+        .alpha(32.0)
+        .build();
 
     // 5. Load model with LoRA adapters
     println!("Loading model with LoRA...");
@@ -68,31 +67,28 @@ fn main() -> BoxResult<()> {
         .map_err(|e| format!("Failed to load LoRA model: {e}"))?;
 
     // 6. Configure training
-    let training_config = pmetal::core::TrainingConfig {
-        learning_rate: 2e-4,
-        batch_size: 1,
-        num_epochs: 3,
-        max_seq_len: 2048,
-        output_dir: output_dir.to_string_lossy().to_string(),
-        ..Default::default()
-    };
+    let training_config = pmetal::core::TrainingConfig::builder()
+        .learning_rate(2e-4)
+        .batch_size(1)
+        .num_epochs(3)
+        .max_seq_len(2048)
+        .output_dir(output_dir.to_string_lossy().to_string())
+        .build();
 
-    let dataloader_config = DataLoaderConfig {
-        batch_size: 1,
-        max_seq_len: 2048,
-        shuffle: true,
-        seed: 42,
-        pad_token_id: tokenizer.pad_token_id().unwrap_or(0),
-        drop_last: false,
-        ..Default::default()
-    };
+    let dataloader_config = DataLoaderConfig::builder()
+        .batch_size(1)
+        .max_seq_len(2048)
+        .shuffle(true)
+        .seed(42)
+        .pad_token_id(tokenizer.pad_token_id().unwrap_or(0))
+        .drop_last(false)
+        .build();
 
-    let loop_config = TrainingLoopConfig {
-        training: training_config,
-        dataloader: dataloader_config,
-        use_sequence_packing: true,
-        ..Default::default()
-    };
+    let loop_config = TrainingLoopConfig::builder()
+        .training(training_config)
+        .dataloader(dataloader_config)
+        .use_sequence_packing(true)
+        .build();
 
     // 7. Set up checkpoint manager
     std::fs::create_dir_all(&output_dir)?;
