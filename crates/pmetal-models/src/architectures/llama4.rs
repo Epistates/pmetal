@@ -28,7 +28,11 @@ use pmetal_runtime::rope::{RopeConfig, RotaryEmbedding};
 use serde::{Deserialize, Serialize};
 
 use crate::checkpointing::checkpointed_layer;
+use crate::expert_layout::ExpertPackKind;
+use crate::expert_offload::OffloadedExperts;
 use crate::traits::ModelConfig;
+use std::path::Path;
+use std::sync::Arc;
 
 /// Llama 4 text configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -289,6 +293,8 @@ pub struct Llama4Experts {
     pub gate_up_proj: Array,
     /// `[experts, expert_hidden, hidden]`.
     pub down_proj: Array,
+    placeholder: bool,
+    offloaded: Option<(usize, Arc<OffloadedExperts>)>,
 }
 impl_module_params!(Llama4Experts; gate_up_proj, down_proj);
 
@@ -309,7 +315,29 @@ impl Llama4Experts {
                 &[num_experts, intermediate_size, hidden_size],
                 intermediate_size,
             ),
+            placeholder: false,
+            offloaded: None,
         }
+    }
+
+    /// Shrink routed experts to `[1, 1, 1]` placeholders before loading with
+    /// `prefer_expert_offload = true`.
+    pub fn set_placeholder(&mut self) {
+        self.gate_up_proj = Array::zeros_f32(&[1, 1, 1]);
+        self.down_proj = Array::zeros_f32(&[1, 1, 1]);
+        self.placeholder = true;
+    }
+
+    /// Attach an SSD/NVMe expert reader for `layer_idx` and free resident arrays.
+    pub fn attach_offload(&mut self, layer_idx: usize, experts: Arc<OffloadedExperts>) {
+        self.offloaded = Some((layer_idx, experts));
+        self.placeholder = false;
+        self.gate_up_proj = Array::zeros_f32(&[1, 1, 1]);
+        self.down_proj = Array::zeros_f32(&[1, 1, 1]);
+    }
+
+    pub fn is_placeholder(&self) -> bool {
+        self.placeholder && self.offloaded.is_none()
     }
 }
 
@@ -361,20 +389,27 @@ impl Llama4MoE {
         let router_logits = Module::forward(&mut self.router, &flat_x)?;
         let (expert_indices, gates) = route_logits(&router_logits, self.top_k, x.dtype().as_i32());
 
-        // Llama4 scales the expert *input* by the gate (`experts(x * scores)`),
-        // not the output: the expert MLP is SwiGLU (nonlinear), so the two
-        // are not equivalent. `switch_glu_gated_input` is that, as grouped
-        // gather matmuls with no host readback, shared with the native engine.
-        let gate_up = LayerWeight::Dense(self.experts.gate_up_proj.clone());
-        let down = LayerWeight::Dense(self.experts.down_proj.clone());
-        let routed = native_moe::switch_glu_gated_input(
-            &flat_x,
-            native_moe::GateUp::Fused(&gate_up),
-            &down,
-            &expert_indices,
-            &gates,
-            |gate, up| nn::silu(gate).multiply(up),
-        );
+        let routed = if let Some((layer_idx, ref experts)) = self.experts.offloaded {
+            let (out, _) = experts.routed_gated_input_with(
+                layer_idx,
+                &flat_x,
+                &expert_indices,
+                &gates,
+                |gate, up| nn::silu(gate).multiply(up),
+            )?;
+            out
+        } else {
+            let gate_up = LayerWeight::Dense(self.experts.gate_up_proj.clone());
+            let down = LayerWeight::Dense(self.experts.down_proj.clone());
+            native_moe::switch_glu_gated_input(
+                &flat_x,
+                native_moe::GateUp::Fused(&gate_up),
+                &down,
+                &expert_indices,
+                &gates,
+                |gate, up| nn::silu(gate).multiply(up),
+            )
+        };
 
         // Add the shared expert's contribution (applied to every token).
         let shared_out = self.shared_expert.forward(&flat_x)?;
@@ -1001,6 +1036,82 @@ impl Llama4ForCausalLM {
             .forward_with_cache(input_ids, mask, cache, None)?;
         self.lm_head_forward(&last_token_hidden(&hidden_states))
     }
+
+    /// Replace routed expert tensors with `[1, 1, 1]` placeholders before
+    /// loading a checkpoint with `prefer_expert_offload = true`.
+    pub fn use_placeholder_experts(&mut self) {
+        for layer in &mut self.model.layers {
+            if let Llama4FeedForward::Moe(ref mut moe) = layer.feed_forward {
+                moe.experts.set_placeholder();
+            }
+        }
+    }
+
+    /// Whether any MoE layer holds placeholder routed experts awaiting offload.
+    pub fn requires_expert_offloading(&self) -> bool {
+        self.model.layers.iter().any(
+            |l| matches!(&l.feed_forward, Llama4FeedForward::Moe(m) if m.experts.is_placeholder()),
+        )
+    }
+
+    /// The shared SSD/NVMe expert reader, once [`Self::enable_expert_offloading`] has run.
+    pub fn offloaded_experts(&self) -> Option<&Arc<OffloadedExperts>> {
+        self.model
+            .layers
+            .iter()
+            .find_map(|l| match &l.feed_forward {
+                Llama4FeedForward::Moe(m) => m.experts.offloaded.as_ref().map(|(_, e)| e),
+                Llama4FeedForward::Dense(_) => None,
+            })
+    }
+
+    /// Serve routed experts from `experts_dir` on SSD/NVMe instead of RAM.
+    pub fn enable_expert_offloading(&mut self, experts_dir: &Path) -> Result<(), Exception> {
+        self.enable_expert_offloading_inner(experts_dir, None)
+    }
+
+    /// Serve routed experts from `experts_dir` with an explicit slab budget in bytes.
+    pub fn enable_expert_offloading_with_slab_bytes(
+        &mut self,
+        experts_dir: &Path,
+        slab_bytes: usize,
+    ) -> Result<(), Exception> {
+        self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
+    }
+
+    fn enable_expert_offloading_inner(
+        &mut self,
+        experts_dir: &Path,
+        slab_bytes: Option<usize>,
+    ) -> Result<(), Exception> {
+        let moe_layers: Vec<(usize, &mut Llama4MoE)> = self
+            .model
+            .layers
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, l)| match &mut l.feed_forward {
+                Llama4FeedForward::Moe(m) => Some((i, m)),
+                Llama4FeedForward::Dense(_) => None,
+            })
+            .collect();
+        if moe_layers.is_empty() {
+            return Err(Exception::custom("no MoE layers found to offload"));
+        }
+        let experts = OffloadedExperts::open_shared(experts_dir, slab_bytes)?;
+        let expected = self.config.num_local_experts as usize;
+        let count = moe_layers.len();
+        for (layer_idx, moe) in moe_layers {
+            experts.validate_layer(layer_idx, expected, ExpertPackKind::Gated, experts_dir)?;
+            moe.experts.attach_offload(layer_idx, experts.clone());
+        }
+        tracing::info!(
+            moe_layers = count,
+            expert_size_mb = experts.layout().expert_size as f64 / 1e6,
+            dir = %experts_dir.display(),
+            "SSD expert offloading enabled (Llama 4)"
+        );
+        Ok(())
+    }
 }
 
 // =============================================================================
@@ -1115,6 +1226,9 @@ mod tests {
         out.eval().unwrap();
 
         assert_eq!(out.shape(), &[1, 10, 64]);
+        let vals = out.as_slice::<f32>().to_vec();
+        assert!(vals.iter().all(|v| v.is_finite()));
+        assert!(vals.iter().any(|&v| v != 0.0));
     }
 
     fn host(a: &Array) -> Vec<f64> {
@@ -1372,6 +1486,9 @@ mod tests {
         };
 
         let mut moe = Llama4MoE::new(&config).unwrap();
+        for (_, param) in moe.flatten_params_mut() {
+            *param = param.as_dtype(pmetal_runtime::compat::Dtype::Float16.as_i32());
+        }
         let x = pmetal_runtime::compat::random::normal(
             &[1, 4, config.hidden_size],
             pmetal_runtime::compat::Dtype::Float32,
@@ -1382,10 +1499,17 @@ mod tests {
         let output = moe.forward(&x).unwrap();
         output.eval().unwrap();
 
+        assert_eq!(output.dtype(), pmetal_runtime::compat::Dtype::Float16);
         assert_eq!(output.shape(), &[1, 4, config.hidden_size]);
-        for value in output.as_slice::<f32>().to_vec() {
-            assert!(value.is_finite(), "non-finite Llama4 MoE output");
-        }
+        let vals = output
+            .as_dtype(pmetal_runtime::compat::Dtype::Float32.as_i32())
+            .as_slice::<f32>()
+            .to_vec();
+        assert!(
+            vals.iter().all(|v| v.is_finite()),
+            "non-finite Llama4 MoE output"
+        );
+        assert!(vals.iter().any(|&v| v != 0.0), "all-zero Llama4 MoE output");
     }
 
     /// A config that ties the head to the embedding builds no head, and the

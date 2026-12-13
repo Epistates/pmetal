@@ -15,6 +15,8 @@ pub enum PoolingMode {
     LastToken,
     /// Weighted mean with linearly increasing position weights.
     WeightedMean,
+    /// Mean sum divided by square root of attended sequence length.
+    MeanSqrtLenTokens,
 }
 
 impl std::fmt::Display for PoolingMode {
@@ -25,6 +27,7 @@ impl std::fmt::Display for PoolingMode {
             Self::Max => write!(f, "max"),
             Self::LastToken => write!(f, "last_token"),
             Self::WeightedMean => write!(f, "weighted_mean"),
+            Self::MeanSqrtLenTokens => write!(f, "mean_sqrt_len_tokens"),
         }
     }
 }
@@ -56,9 +59,9 @@ impl SentenceTransformerConfig {
     /// directory that is not a sentence-transformers model.
     ///
     /// A pipeline this crate cannot reproduce is an error naming the module,
-    /// not a partial reading: a `Dense` projection after the pooling, several
-    /// poolings concatenated, or `mean_sqrt_len_tokens` pooling would each
-    /// give embeddings that differ from the published model's.
+    /// not a partial reading: a `Dense` projection after the pooling or
+    /// several poolings concatenated would give embeddings that differ from
+    /// the published model's.
     pub fn from_dir(dir: &std::path::Path) -> Result<Option<Self>, Exception> {
         let read = |path: std::path::PathBuf| -> Result<Option<serde_json::Value>, Exception> {
             match std::fs::read_to_string(&path) {
@@ -117,11 +120,6 @@ impl SentenceTransformerConfig {
     /// The one pooling a pooling module's flags select.
     fn pooling_mode(config: &serde_json::Value) -> Result<PoolingMode, Exception> {
         let flag = |key: &str| config[key].as_bool().unwrap_or(false);
-        if flag("pooling_mode_mean_sqrt_len_tokens") {
-            return Err(Exception::custom(
-                "sentence-transformers pooling `mean_sqrt_len_tokens` is not implemented",
-            ));
-        }
         let selected: Vec<PoolingMode> = [
             ("pooling_mode_cls_token", PoolingMode::Cls),
             ("pooling_mode_mean_tokens", PoolingMode::Mean),
@@ -130,6 +128,10 @@ impl SentenceTransformerConfig {
             (
                 "pooling_mode_weightedmean_tokens",
                 PoolingMode::WeightedMean,
+            ),
+            (
+                "pooling_mode_mean_sqrt_len_tokens",
+                PoolingMode::MeanSqrtLenTokens,
             ),
         ]
         .into_iter()
@@ -221,6 +223,11 @@ pub fn pool(
                 .sum_axes(&[1], false);
             let weight_sum = ops::maximum(&weights.multiply(&mask).sum_axes(&[1], false), &tiny);
             sum.divide(&weight_sum)
+        }
+        PoolingMode::MeanSqrtLenTokens => {
+            let sum = hidden.multiply(&mask).sum_axes(&[1], false);
+            let denom = ops::maximum(&mask.sum_axes(&[1], false), &tiny).sqrt();
+            sum.divide(&denom)
         }
     };
     Ok(pooled.as_dtype(out_dtype))
@@ -479,10 +486,6 @@ mod tests {
                 r#"{"pooling_mode_mean_tokens": true, "pooling_mode_cls_token": true}"#,
                 "concatenates",
             ),
-            (
-                r#"{"pooling_mode_mean_sqrt_len_tokens": true}"#,
-                "mean_sqrt_len_tokens",
-            ),
             (r#"{"pooling_mode_mean_tokens": false}"#, "no pooling mode"),
         ] {
             let dir = st_dir(MINILM_MODULES, flags, None);
@@ -492,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn last_token_and_weighted_mean_pooling_are_read() {
+    fn last_token_weighted_mean_and_mean_sqrt_len_pooling_are_read() {
         for (flag, want) in [
             ("pooling_mode_lasttoken", PoolingMode::LastToken),
             (
@@ -500,6 +503,10 @@ mod tests {
                 PoolingMode::WeightedMean,
             ),
             ("pooling_mode_max_tokens", PoolingMode::Max),
+            (
+                "pooling_mode_mean_sqrt_len_tokens",
+                PoolingMode::MeanSqrtLenTokens,
+            ),
         ] {
             let dir = st_dir(MINILM_MODULES, &format!(r#"{{"{flag}": true}}"#), None);
             let config = SentenceTransformerConfig::from_dir(dir.path())
@@ -507,6 +514,25 @@ mod tests {
                 .unwrap();
             assert_eq!(config.pooling, want, "{flag}");
         }
+    }
+
+    #[test]
+    fn mean_sqrt_len_tokens_matches_reference() {
+        let hidden = Array::from_slice(&[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 99.0, 99.0], &[1, 4, 2]);
+        let mask = Array::from_slice(&[1i32, 1, 1, 0], &[1, 4]);
+        let pooled = pool(&hidden, &mask, PoolingMode::MeanSqrtLenTokens).unwrap();
+        let got = values(&pooled);
+        let sqrt3 = 3.0f64.sqrt();
+        let expected = [(1.0 + 3.0 + 5.0) / sqrt3, (2.0 + 4.0 + 6.0) / sqrt3];
+        for (g, e) in got.iter().zip(expected.iter()) {
+            assert!(((*g as f64) - e).abs() < 1e-5, "got={g}, expected={e}");
+        }
+
+        // All-zero mask stays finite rather than dividing by zero.
+        let zero_mask = Array::from_slice(&[0i32, 0, 0, 0], &[1, 4]);
+        let zero_pooled = pool(&hidden, &zero_mask, PoolingMode::MeanSqrtLenTokens).unwrap();
+        let zero_vals = values(&zero_pooled);
+        assert!(zero_vals.iter().all(|v| v.is_finite() && *v == 0.0));
     }
 
     #[test]

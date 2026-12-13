@@ -36,10 +36,9 @@ fn host(a: &Array) -> Vec<f32> {
 #[test]
 #[ignore = "needs PMETAL_LAST_REAL_DIR"]
 fn greedy_decode_is_the_same_through_the_last_position_head() {
-    let Some(dir) = std::env::var_os("PMETAL_LAST_REAL_DIR").map(PathBuf::from) else {
-        eprintln!("PMETAL_LAST_REAL_DIR is not set; nothing to load");
-        return;
-    };
+    let dir = PathBuf::from(
+        std::env::var_os("PMETAL_LAST_REAL_DIR").expect("PMETAL_LAST_REAL_DIR must be set"),
+    );
     let mut model = DynamicModel::load(&dir).expect("checkpoint loads");
     let vocab = model.vocab_size();
     let ids: Vec<i32> = (0..PROMPT_TOKENS as i32)

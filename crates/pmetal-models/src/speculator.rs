@@ -341,6 +341,7 @@ impl Speculator {
             | DynamicModel::Granite(_)
             | DynamicModel::NemotronH(_)
             | DynamicModel::Qwen4Exp(_)
+            | DynamicModel::Inkling2(_)
             | DynamicModel::Mllama(_)
             | DynamicModel::Bert(_)
             | DynamicModel::DiffusionGemma(_) => Err(mismatch(

@@ -132,7 +132,7 @@ pub fn load_bert_weights(
             "a pooler or task head, which is not part of the encoder",
         )
     };
-    let policy = LoadPolicy::strict().allowing_unused_tensors(&[
+    let mut policy = LoadPolicy::strict().allowing_unused_tensors(&[
         head("*pooler.*"),
         head("cls.*"),
         head("lm_head.*"),
@@ -144,6 +144,12 @@ pub fn load_bert_weights(
         head("pre_classifier.*"),
         head("*predictions.*"),
     ]);
+    if model.config.sinusoidal_pos_embds {
+        policy = policy.allowing_unloaded_params(&[Exemption::new(
+            "embeddings.position_embeddings.weight",
+            "sinusoidal position embeddings are initialized deterministically from config when omitted",
+        )]);
+    }
     assign_renamed(
         model,
         weights,

@@ -67,7 +67,7 @@ fn rewinding_a_verify_matches_running_the_kept_prefix() {
     let prompt = slice_axis(&ck.ids, 1, 0, PROMPT);
     let block = slice_axis(&ck.ids, 1, PROMPT, PROMPT + BLOCK);
 
-    for kept in [1, 3, 7, BLOCK] {
+    for kept in [0, 1, 3, 7, BLOCK] {
         let next = slice_axis(&ck.ids, 1, PROMPT + kept, PROMPT + kept + 1);
 
         // Prompt, verify the block, keep `kept` of it, then one more token.

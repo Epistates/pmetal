@@ -42,7 +42,7 @@
 //! parity-verified; the optional image backbone attaches through
 //! [`DiffusionGemmaForBlockDiffusion::attach_vision`].
 
-use pmetal_runtime::compat::{Array, Dtype, Exception, Param, nn, ops};
+use pmetal_runtime::compat::{Array, Exception, Param, nn, ops};
 use pmetal_runtime::impl_module_params;
 use pmetal_runtime::nn::rope::RopePositions;
 use serde::{Deserialize, Serialize};
@@ -54,7 +54,8 @@ use super::gemma4::{
     Gemma4RopeLayerConfig, LoadReport, rms_norm_noscale,
 };
 use super::gemma4_vision::{
-    Gemma4MultimodalEmbedder, Gemma4VisionConfig, Gemma4VisionModel, load_gemma4_vision_weights,
+    Gemma4MultimodalEmbedder, Gemma4VisionConfig, Gemma4VisionModel, build_multimodal_masks,
+    derive_image_block_ids, load_gemma4_vision_weights,
 };
 use super::utils::gelu_tanh;
 
@@ -305,6 +306,7 @@ impl DiffusionGemmaTextConfig {
             num_experts: Some(self.num_experts),
             top_k_experts: Some(self.top_k_experts),
             moe_intermediate_size: Some(self.moe_intermediate_size),
+            use_bidirectional_attention: None,
         }
     }
 
@@ -724,63 +726,6 @@ impl DiffusionGemmaEncoderModel {
             self.forward_from_embeds(&merged, None)
         }
     }
-}
-
-/// Per-token image block ids (`get_block_sequence_ids_for_mask`): each
-/// contiguous run of image tokens gets an increasing id (0, 1, …); text tokens
-/// get −1. Two tokens attend bidirectionally iff they share a non-negative id.
-fn derive_image_block_ids(image_mask: &Array) -> Array {
-    let seq = image_mask.dim(1);
-    let is_vision = image_mask.as_type::<f32>(); // [B, seq], 0/1
-    // prev = is_vision shifted right by one (first column zeroed).
-    let zeros_col = ops::slice_axis(&is_vision, 1, 0, 1).multiply(&Array::from_f32(0.0));
-    let head = ops::slice_axis(&is_vision, 1, 0, seq - 1);
-    let prev = ops::concatenate_axis(&[&zeros_col, &head], 1); // [B, seq]
-    // new run start = is_vision AND NOT prev.
-    let new_start = is_vision.multiply(&Array::from_f32(1.0).subtract(&prev));
-    let group = ops::cumsum(&new_start, 1).subtract(&Array::from_f32(1.0)); // [B, seq]
-    ops::where_fn(image_mask, &group, &Array::from_f32(-1.0))
-}
-
-/// Additive attention masks for a merged multimodal sequence: causal
-/// (respecting the sliding window on sliding layers) OR bidirectional within an
-/// image block. Returns `(full_layer_mask, sliding_layer_mask)`, each
-/// `[B, 1, seq, seq]` in `dtype`. The sliding-window term is a no-op when
-/// `seq <= sliding_window` (as in the parity fixture); it mirrors Gemma 4's
-/// `q − k < sliding_window` convention for longer sequences.
-fn build_multimodal_masks(block_ids: &Array, sliding_window: i32, dtype: Dtype) -> (Array, Array) {
-    let b = block_ids.dim(0);
-    let seq = block_ids.dim(1);
-
-    // Bidirectional band: same block id and not text (−1).
-    let bi = block_ids.reshape(&[b, seq, 1]);
-    let bj = block_ids.reshape(&[b, 1, seq]);
-    let same = ops::equal(&bi, &bj)
-        .as_type::<f32>()
-        .multiply(&ops::greater(&bi, &Array::from_f32(-0.5)).as_type::<f32>()); // [B, seq, seq]
-
-    // Causal + window terms (in {0, 1}).
-    let idx = ops::arange(seq, Dtype::Float32);
-    let qi = idx.reshape(&[seq, 1]);
-    let kj = idx.reshape(&[1, seq]);
-    let causal = ops::less_equal(&kj, &qi).as_type::<f32>(); // [seq, seq]
-    let within =
-        ops::greater(&Array::from_f32(sliding_window as f32), &qi.subtract(&kj)).as_type::<f32>();
-
-    let full_ok = ops::maximum(&causal, &same); // OR
-    let sliding_ok = ops::maximum(&causal.multiply(&within), &same);
-
-    // Additive mask: 0 where allowed, −inf where blocked (matching MLX's own
-    // `create_sliding_window_mask`; a finite fill can leak through the masked
-    // softmax fast path for non-triangular masks).
-    let zero = Array::from_f32(0.0);
-    let neg_inf = Array::from_f32(f32::NEG_INFINITY);
-    let to_additive = |ok: &Array| {
-        ops::where_fn(&ops::greater(ok, &Array::from_f32(0.5)), &zero, &neg_inf)
-            .reshape(&[b, 1, seq, seq])
-            .as_dtype(dtype.as_i32())
-    };
-    (to_additive(&full_ok), to_additive(&sliding_ok))
 }
 
 /// Scatter `image_features` `[n_img, hidden]` into the `image_mask`-true slots

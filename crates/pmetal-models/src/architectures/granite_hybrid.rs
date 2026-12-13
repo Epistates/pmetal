@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use pmetal_runtime::compat::{Array, Exception, Module, ModuleParametersExt, Param, nn, ops};
 use pmetal_runtime::impl_module_params;
@@ -22,6 +23,7 @@ use pmetal_runtime::native_moe;
 use pmetal_runtime::native_weight::LayerWeight;
 
 use super::granite::GraniteForCausalLM;
+use crate::expert_offload::OffloadedExperts;
 use crate::fp8_utils::dequantize_fp8_weight_for_compute;
 
 // =============================================================================
@@ -90,6 +92,8 @@ pub struct GraniteMoe {
     pub num_experts: i32,
     pub top_k: i32,
     pub intermediate: i32,
+    placeholder: bool,
+    offloaded: Option<(usize, Arc<OffloadedExperts>)>,
 }
 impl_module_params!(GraniteMoe; router, input_linear, output_linear);
 
@@ -120,7 +124,30 @@ impl GraniteMoe {
             num_experts,
             top_k,
             intermediate,
+            placeholder: false,
+            offloaded: None,
         })
+    }
+
+    pub fn set_placeholder(&mut self) {
+        self.input_linear.weight = Param::new(Array::zeros_f32(&[1, 1, 1]));
+        self.output_linear.weight = Param::new(Array::zeros_f32(&[1, 1, 1]));
+        self.placeholder = true;
+    }
+
+    pub fn is_placeholder(&self) -> bool {
+        self.placeholder && self.offloaded.is_none()
+    }
+
+    pub fn attach_offload(&mut self, layer_idx: usize, experts: Arc<OffloadedExperts>) {
+        self.offloaded = Some((layer_idx, experts));
+        self.placeholder = false;
+        self.input_linear.weight = Param::new(Array::zeros_f32(&[1, 1, 1]));
+        self.output_linear.weight = Param::new(Array::zeros_f32(&[1, 1, 1]));
+    }
+
+    pub fn offloaded_experts(&self) -> Option<&Arc<OffloadedExperts>> {
+        self.offloaded.as_ref().map(|(_, e)| e)
     }
 
     pub fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
@@ -133,6 +160,11 @@ impl GraniteMoe {
         let logits = Module::forward(&mut self.router.layer, &flat)?.as_type::<f32>();
         let (indices, top_logits) = crate::moe_routing::topk_normalize(&logits, self.top_k, false)?;
         let weights = ops::softmax_axis(&top_logits, -1).as_dtype(x.dtype().as_i32());
+
+        if let Some((layer_idx, ref experts)) = self.offloaded {
+            let (mixed, _) = experts.routed(layer_idx, &flat, &indices, &weights)?;
+            return Ok(mixed.reshape(&shape));
+        }
 
         // The experts through the grouped gather matmuls every routed layer
         // runs (`native_moe::switch_glu_fused`): `input_linear` is `[E, 2I, H]`,
@@ -204,10 +236,35 @@ pub fn load_granite_weights_with(
     model_dir: &Path,
     keep_quantized: bool,
 ) -> Result<GraniteLoadReport, Exception> {
-    let paths = keep_quantized.then(|| crate::loader::packable_paths(model));
+    load_granite_weights_with_options(model, model_dir, keep_quantized, false)
+}
+
+/// [`load_granite_weights_with`] with optional routed-expert skip for SSD offload.
+pub fn load_granite_weights_with_options(
+    model: &mut GraniteForCausalLM,
+    model_dir: &Path,
+    keep_quantized: bool,
+    skip_routed_experts: bool,
+) -> Result<GraniteLoadReport, Exception> {
+    let paths = keep_quantized.then(|| {
+        crate::loader::packable_paths(model)
+            .into_iter()
+            .filter(|p| {
+                !(skip_routed_experts
+                    && (p.contains(".block_sparse_moe.input_linear")
+                        || p.contains(".block_sparse_moe.output_linear")
+                        || p.contains(".block_sparse_moe.switch_mlp")))
+            })
+            .collect::<Vec<_>>()
+    });
     let (mut loaded, packed) =
-        crate::loader::load_weights_keeping_packed(model_dir, paths.as_deref())
-            .map_err(|e| Exception::custom(format!("Granite: reading weights: {e:?}")))?;
+        crate::loader::load_weights_keeping_packed_filtered(model_dir, paths.as_deref(), |key| {
+            !(skip_routed_experts
+                && (key.contains(".block_sparse_moe.input_linear.")
+                    || key.contains(".block_sparse_moe.output_linear.")
+                    || key.contains(".block_sparse_moe.switch_mlp.")))
+        })
+        .map_err(|e| Exception::custom(format!("Granite: reading weights: {e:?}")))?;
     loaded.extend(packed.words());
     if !packed.is_empty() {
         let count = packed
@@ -215,13 +272,21 @@ pub fn load_granite_weights_with(
             .map_err(|e| Exception::custom(format!("Granite: {e}")))?;
         tracing::info!("{count} Granite projections and tables stay packed");
     }
-    assign_granite_weights(model, loaded)
+    assign_granite_weights_inner(model, loaded, skip_routed_experts)
 }
 
 /// [`load_granite_weights`] on tensors already in memory.
 pub fn assign_granite_weights(
     model: &mut GraniteForCausalLM,
     loaded: HashMap<String, Array>,
+) -> Result<GraniteLoadReport, Exception> {
+    assign_granite_weights_inner(model, loaded, false)
+}
+
+fn assign_granite_weights_inner(
+    model: &mut GraniteForCausalLM,
+    loaded: HashMap<String, Array>,
+    skip_routed_experts: bool,
 ) -> Result<GraniteLoadReport, Exception> {
     let tied = model.lm_head.is_none();
     let dense_family = model.config.family()? == super::granite::GraniteFamily::Dense;
@@ -255,7 +320,13 @@ pub fn assign_granite_weights(
     };
     let mut missing: Vec<String> = params
         .keys()
-        .filter(|k| !assigned.contains(k.as_str()) && !packed_aux(k))
+        .filter(|k| {
+            !assigned.contains(k.as_str())
+                && !packed_aux(k)
+                && !(skip_routed_experts
+                    && (k.contains(".block_sparse_moe.input_linear.")
+                        || k.contains(".block_sparse_moe.output_linear.")))
+        })
         .cloned()
         .collect();
 

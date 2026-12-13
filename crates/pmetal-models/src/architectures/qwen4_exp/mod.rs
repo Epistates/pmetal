@@ -511,8 +511,10 @@ impl Qwen4ExpConfig {
             norm_topk_prob: self.norm_topk_prob,
             partial_rotary_factor: rope.partial_rotary_factor,
             attention_bias: self.attention_bias,
-            rope_scaling: None,
-            rope_parameters: None,
+            rope_parameters: self
+                .rope_scaling
+                .clone()
+                .or_else(|| self.rope_parameters.clone()),
             layer_types: Some(
                 self.layer_types()
                     .into_iter()
@@ -757,8 +759,8 @@ impl Qwen4ExpIndexer {
     }
 
     /// Pool `n` complete blocks of raw keys `[B, n·c, D]` into block keys
-    /// `[B, n, D]`, the first of which is block number `first`.
-    fn compress(&self, raw: &Array, first: i32, n: i32) -> Result<Array, Exception> {
+    /// `[B, n, D]`, rotating each block with the first token position in `starts`.
+    fn compress_at(&self, raw: &Array, starts: &[i32], n: i32) -> Result<Array, Exception> {
         let b = raw.dim(0);
         let c = self.geometry.compress_ratio;
         let d = self.geometry.head_dim;
@@ -768,8 +770,7 @@ impl Qwen4ExpIndexer {
             .mean_axis(2, false)
             .as_dtype(raw.dtype().as_i32());
         let normed = self.k_layernorm.forward(&pooled);
-        let starts: Vec<i32> = (first..first + n).map(|j| j * c).collect();
-        let starts = Array::from_i32_slice(&starts);
+        let starts = Array::from_i32_slice(starts);
         let rotated = rope(
             &normed.reshape(&[b, 1, n, d]),
             RopePositions::Explicit(&starts),
@@ -785,7 +786,7 @@ impl Qwen4ExpIndexer {
     /// attention mask `[B, 1, L, offset + L]`, or `None` when every query still
     /// sees few enough blocks to keep all of them (plain causal attention).
     ///
-    /// `offset` is the absolute position of the chunk's first token. `state`
+    /// `offset` is the cache token count at the start of this chunk. `state`
     /// is the layer's indexer entry (see the module docs); `None` for an
     /// uncached forward.
     pub fn select(
@@ -794,7 +795,7 @@ impl Qwen4ExpIndexer {
         offset: i32,
         state: Option<&mut MambaCacheEntry>,
     ) -> Result<Option<Array>, Exception> {
-        match self.select_dispatch(x, offset, state, false)? {
+        match self.select_dispatch(x, offset, None, state, false)? {
             IndexerSelection::DenseCausal => Ok(None),
             IndexerSelection::DenseMask(mask) => Ok(Some(mask)),
             IndexerSelection::SparseBlocks { .. } => {
@@ -807,6 +808,7 @@ impl Qwen4ExpIndexer {
         &self,
         x: &Array,
         offset: i32,
+        positions: Option<&Array>,
         state: Option<&mut MambaCacheEntry>,
         prefer_sparse: bool,
     ) -> Result<IndexerSelection, Exception> {
@@ -823,12 +825,26 @@ impl Qwen4ExpIndexer {
         let q = slice_last_to(&qk, n_heads * d).reshape(&[b, l, n_heads, d]);
         let raw_keys = slice_last_from(&qk, n_heads * d);
 
+        let pos_1d: Option<(Array, Vec<i32>)> = positions.map(|pos| {
+            let flat = if pos.ndim() == 2 {
+                slice_axis(pos, 0, 0, 1).reshape(&[-1])
+            } else {
+                pos.reshape(&[-1])
+            };
+            let contiguous = flat
+                .as_dtype(Dtype::Int32.as_i32())
+                .add(&Array::from_i32(0));
+            contiguous.eval();
+            let vec = contiguous.as_slice::<i32>().to_vec();
+            (contiguous, vec)
+        });
+
         let (pending, mut blocks) = match &state {
             Some(entry) => (entry.conv_state.clone(), entry.ssm_state.clone()),
             None => (None, None),
         };
-        let seen =
-            blocks.as_ref().map_or(0, |k| k.dim(1)) * c + pending.as_ref().map_or(0, |p| p.dim(1));
+        let prev_pending_len = pending.as_ref().map_or(0, |p| p.dim(1));
+        let seen = blocks.as_ref().map_or(0, |k| k.dim(1)) * c + prev_pending_len;
         if seen != offset {
             return Err(Exception::custom(format!(
                 "QSA indexer cache holds {seen} tokens but the chunk starts at {offset}"
@@ -842,7 +858,21 @@ impl Qwen4ExpIndexer {
         let completed = pending.dim(1) / c;
         if completed > 0 {
             let full = slice_axis(&pending, 1, 0, completed * c);
-            let new_blocks = self.compress(&full, first, completed)?;
+            let starts: Vec<i32> = match &pos_1d {
+                Some((_, pos_vec)) if !pos_vec.is_empty() => (0..completed)
+                    .map(|j| {
+                        let tok_idx = j * c;
+                        if tok_idx >= prev_pending_len {
+                            let idx = (tok_idx - prev_pending_len) as usize;
+                            pos_vec[idx.min(pos_vec.len() - 1)]
+                        } else {
+                            pos_vec[0] - (prev_pending_len - tok_idx)
+                        }
+                    })
+                    .collect(),
+                _ => (first..first + completed).map(|j| j * c).collect(),
+            };
+            let new_blocks = self.compress_at(&full, &starts, completed)?;
             blocks = Some(match blocks {
                 Some(old) => ops::concatenate_axis(&[&old, &new_blocks], 1),
                 None => new_blocks,
@@ -865,14 +895,11 @@ impl Qwen4ExpIndexer {
 
         // Scores [B, L, nb], f32 like the reference.
         let q = self.q_layernorm.forward(&q).transpose_axes(&[0, 2, 1, 3]);
-        let q = rope(
-            &q,
-            RopePositions::Offset(offset),
-            self.rope_dims,
-            false,
-            self.rope_base,
-            1.0,
-        )?;
+        let rope_pos = match &pos_1d {
+            Some((arr, _)) => RopePositions::Explicit(arr),
+            None => RopePositions::Offset(offset),
+        };
+        let q = rope(&q, rope_pos, self.rope_dims, false, self.rope_base, 1.0)?;
         let keys_t = blocks
             .cast(Dtype::Float32)
             .reshape(&[b, 1, nb, d])
@@ -1171,50 +1198,33 @@ impl NgramHash {
 }
 
 /// How a disk-served table's rows are encoded.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum NgramRowEncoding {
-    Bf16,
-    F16,
-    F32,
-    /// E4M3 bytes times a per-tensor scale.
-    Fp8E4m3 {
-        scale: f32,
-    },
-}
+pub type NgramRowEncoding = pmetal_runtime::disk_embedding::RowEncoding;
 
-impl NgramRowEncoding {
-    fn bytes_per_value(self) -> usize {
-        match self {
-            Self::Bf16 | Self::F16 => 2,
-            Self::F32 => 4,
-            Self::Fp8E4m3 { .. } => 1,
-        }
-    }
-}
+/// Companion tensor location for an MLX-quantized n-gram shard (`scales` or `biases`).
+pub type NgramAuxSource = pmetal_runtime::disk_embedding::AuxRowSource;
 
 /// One file region holding consecutive table rows.
-#[derive(Debug)]
-pub struct NgramRowRange {
-    pub file: Arc<std::fs::File>,
-    /// Absolute byte offset of the range's first row.
-    pub start: u64,
-    pub rows: u64,
+pub type NgramRowRange = pmetal_runtime::disk_embedding::DiskRowRange;
+
+fn dtype_byte_width(dtype: &str) -> Result<usize, LoadError> {
+    pmetal_runtime::disk_embedding::dtype_byte_width(dtype)
+        .map_err(|e| LoadError::SafeTensors(e.to_string()))
 }
 
 /// An n-gram table read row by row from the checkpoint's own safetensors
 /// shards, so the 51B-parameter table never has to be resident.
 ///
-/// Each lookup reads `heads` rows of `dim` values per token with positional
-/// reads (the OS page cache keeps hot rows warm); nothing is mapped or loaded
-/// up front.
+/// Delegates to [`pmetal_runtime::disk_embedding::DiskEmbeddingTable`] for
+/// deduplicated, parallel positional reads across dense, FP8, and MLX-quantized
+/// shards.
 #[derive(Debug)]
 pub struct DiskNgramRows {
+    inner: pmetal_runtime::disk_embedding::DiskEmbeddingTable,
     pub ranges: Vec<NgramRowRange>,
     pub dim: usize,
     pub encoding: NgramRowEncoding,
     /// Dtype rows are returned in.
     pub out_dtype: Dtype,
-    row_starts: Vec<u64>,
 }
 
 impl DiskNgramRows {
@@ -1224,82 +1234,30 @@ impl DiskNgramRows {
         encoding: NgramRowEncoding,
         out_dtype: Dtype,
     ) -> Self {
-        let mut row_starts = Vec::with_capacity(ranges.len());
-        let mut total = 0;
-        for range in &ranges {
-            row_starts.push(total);
-            total += range.rows;
-        }
+        let inner = pmetal_runtime::disk_embedding::DiskEmbeddingTable::new(
+            ranges.clone(),
+            dim,
+            encoding,
+            out_dtype,
+        );
         Self {
+            inner,
             ranges,
             dim,
             encoding,
             out_dtype,
-            row_starts,
         }
     }
 
     pub fn rows(&self) -> u64 {
-        self.ranges.iter().map(|r| r.rows).sum()
+        self.inner.rows()
     }
 
     /// Rows `ids` as `[ids.len(), dim]`.
     pub fn gather(&self, ids: &[i32]) -> Result<Array, Exception> {
-        let width = self.dim * self.encoding.bytes_per_value();
-        let mut bytes = vec![0u8; ids.len() * width];
-        for (slot, &id) in ids.iter().enumerate() {
-            let id = id as u64;
-            let range_idx = self.row_starts.partition_point(|&s| s <= id) - 1;
-            let range = &self.ranges[range_idx];
-            let local = id - self.row_starts[range_idx];
-            if local >= range.rows {
-                return Err(Exception::custom(format!(
-                    "n-gram row {id} is past the table's {} rows",
-                    self.rows()
-                )));
-            }
-            range
-                .file
-                .read_exact_at(
-                    &mut bytes[slot * width..(slot + 1) * width],
-                    range.start + local * width as u64,
-                )
-                .map_err(|e| Exception::custom(format!("n-gram row {id}: {e}")))?;
-        }
-        let shape = [ids.len() as i32, self.dim as i32];
-        let rows = match self.encoding {
-            NgramRowEncoding::Bf16 | NgramRowEncoding::F16 => {
-                let bits: Vec<u16> = bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| u16::from_le_bytes(*b))
-                    .collect();
-                let dtype = if self.encoding == NgramRowEncoding::Bf16 {
-                    Dtype::Bfloat16
-                } else {
-                    Dtype::Float16
-                };
-                Array::from_u16_bits_slice(&bits, &shape, dtype.as_i32())
-            }
-            NgramRowEncoding::F32 => {
-                let values: Vec<f32> = bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| f32::from_le_bytes(*b))
-                    .collect();
-                Array::from_f32_slice(&values, &shape)
-            }
-            NgramRowEncoding::Fp8E4m3 { scale } => Array::from_u8_slice(&bytes, &shape)
-                .from_fp8(Dtype::Float32.as_i32())
-                .mul_scalar(scale),
-        };
-        Ok(if rows.dtype() == self.out_dtype {
-            rows
-        } else {
-            rows.as_dtype(self.out_dtype.as_i32())
-        })
+        self.inner
+            .gather(ids)
+            .map_err(|e| Exception::custom(e.to_string()))
     }
 }
 
@@ -1584,6 +1542,7 @@ impl Qwen4ExpDecoderLayer {
         tokens: &[Vec<i64>],
         kv_cache: Option<&mut KVCache>,
         mamba_cache: Option<&mut MambaCache>,
+        positions: Option<&Array>,
         layer_idx: usize,
         layout: Qwen4ExpCacheLayout,
     ) -> Result<Array, Exception> {
@@ -1592,6 +1551,7 @@ impl Qwen4ExpDecoderLayer {
             tokens,
             Qwen4AttentionBackend::Cache(kv_cache),
             mamba_cache,
+            positions,
             layer_idx,
             layout,
         )
@@ -1604,6 +1564,7 @@ impl Qwen4ExpDecoderLayer {
         tokens: &[Vec<i64>],
         backend: Qwen4AttentionBackend<'_>,
         mut mamba_cache: Option<&mut MambaCache>,
+        positions: Option<&Array>,
         layer_idx: usize,
         layout: Qwen4ExpCacheLayout,
     ) -> Result<Array, Exception> {
@@ -1653,26 +1614,28 @@ impl Qwen4ExpDecoderLayer {
                     let selection = attention.indexer.select_dispatch(
                         &mixed,
                         offset,
+                        positions,
                         index_state,
                         is_standard_cache && !mixed.is_tracer(),
                     )?;
                     let kv = kv_cache.map(|c| (c, layer_idx));
                     match selection {
                         IndexerSelection::DenseCausal => {
-                            attention.attn.forward(&mixed, None, kv, None)?
+                            attention.attn.forward(&mixed, None, kv, positions)?
                         }
                         IndexerSelection::DenseMask(mask) => {
-                            attention.attn.forward(&mixed, Some(&mask), kv, None)?
+                            attention.attn.forward(&mixed, Some(&mask), kv, positions)?
                         }
                         IndexerSelection::SparseBlocks {
                             block_indices,
                             block_size,
-                        } => attention.attn.forward_sparse_qsa(
+                        } => attention.attn.forward_sparse_qsa_with_positions(
                             &mixed,
                             &block_indices,
                             block_size,
                             offset,
                             kv,
+                            positions,
                         )?,
                     }
                 }
@@ -1682,6 +1645,7 @@ impl Qwen4ExpDecoderLayer {
                     let selection = attention.indexer.select_dispatch(
                         &mixed,
                         offset,
+                        positions,
                         index_state,
                         !mixed.is_tracer(),
                     )?;
@@ -1783,8 +1747,73 @@ impl Qwen4ExpModel {
         mamba_cache: Option<&mut MambaCache>,
         capture: Option<&mut SpecCapture>,
     ) -> Result<Array, Exception> {
-        let streams = self.forward_streams(input_ids, mask, kv_cache, mamba_cache, capture)?;
+        let streams =
+            self.forward_streams(input_ids, mask, kv_cache, None, mamba_cache, capture)?;
         Ok(self.hyper_connection_mixer.mix(&streams).0)
+    }
+
+    /// Multimodal prefill from merged `embeddings` `[B, L, H]` and `[3, L]`
+    /// mRoPE `positions`, still reading `input_ids` for PLE n-gram hashing.
+    pub fn forward_embeddings(
+        &mut self,
+        input_ids: &Array,
+        embeddings: &Array,
+        positions: &Array,
+        kv_cache: Option<&mut KVCache>,
+        mamba_cache: Option<&mut MambaCache>,
+    ) -> Result<Array, Exception> {
+        let streams = self.forward_streams_from_embeddings(
+            input_ids,
+            embeddings,
+            None,
+            kv_cache,
+            Some(positions),
+            mamba_cache,
+            None,
+        )?;
+        Ok(self.hyper_connection_mixer.mix(&streams).0)
+    }
+
+    /// Cached forward of token ids at explicit `[L]` positions: decoding after
+    /// a prompt with media, where positions run from one past the prompt's
+    /// largest position.
+    pub fn forward_with_cache_at(
+        &mut self,
+        input_ids: &Array,
+        positions: &Array,
+        kv_cache: Option<&mut KVCache>,
+        mamba_cache: Option<&mut MambaCache>,
+    ) -> Result<Array, Exception> {
+        let streams = self.forward_streams(
+            input_ids,
+            None,
+            kv_cache,
+            Some(positions),
+            mamba_cache,
+            None,
+        )?;
+        Ok(self.hyper_connection_mixer.mix(&streams).0)
+    }
+
+    /// [`forward_with_cache_at`](Self::forward_with_cache_at) for the last
+    /// position alone, `[B, 1, H]`.
+    pub fn forward_with_cache_at_last(
+        &mut self,
+        input_ids: &Array,
+        positions: &Array,
+        kv_cache: Option<&mut KVCache>,
+        mamba_cache: Option<&mut MambaCache>,
+    ) -> Result<Array, Exception> {
+        let streams = self.forward_streams(
+            input_ids,
+            None,
+            kv_cache,
+            Some(positions),
+            mamba_cache,
+            None,
+        )?;
+        let last = pmetal_runtime::decode::last_token_hidden(&streams);
+        Ok(self.hyper_connection_mixer.mix(&last).0)
     }
 
     /// [`forward_with_cache`](Self::forward_with_cache) for the last position
@@ -1797,7 +1826,7 @@ impl Qwen4ExpModel {
         kv_cache: Option<&mut KVCache>,
         mamba_cache: Option<&mut MambaCache>,
     ) -> Result<Array, Exception> {
-        let streams = self.forward_streams(input_ids, mask, kv_cache, mamba_cache, None)?;
+        let streams = self.forward_streams(input_ids, mask, kv_cache, None, mamba_cache, None)?;
         let last = pmetal_runtime::decode::last_token_hidden(&streams);
         Ok(self.hyper_connection_mixer.mix(&last).0)
     }
@@ -1867,6 +1896,7 @@ impl Qwen4ExpModel {
                 &tokens,
                 Qwen4AttentionBackend::SparseOffload { store, history_id },
                 Some(mamba_cache),
+                None,
                 layer_idx,
                 layout,
             )?;
@@ -1880,7 +1910,36 @@ impl Qwen4ExpModel {
         &mut self,
         input_ids: &Array,
         mask: Option<&Array>,
+        kv_cache: Option<&mut KVCache>,
+        positions: Option<&Array>,
+        mamba_cache: Option<&mut MambaCache>,
+        mut capture: Option<&mut SpecCapture>,
+    ) -> Result<Array, Exception> {
+        let embedded = self.embed_tokens.forward(input_ids);
+        if let Some(buf) = capture.as_deref_mut()
+            && buf.wants_embedding()
+        {
+            buf.record_embedding(embedded.clone());
+        }
+        self.forward_streams_from_embeddings(
+            input_ids,
+            &embedded,
+            mask,
+            kv_cache,
+            positions,
+            mamba_cache,
+            capture,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_streams_from_embeddings(
+        &mut self,
+        input_ids: &Array,
+        embedded: &Array,
+        mask: Option<&Array>,
         mut kv_cache: Option<&mut KVCache>,
+        positions: Option<&Array>,
         mut mamba_cache: Option<&mut MambaCache>,
         mut capture: Option<&mut SpecCapture>,
     ) -> Result<Array, Exception> {
@@ -1903,12 +1962,6 @@ impl Qwen4ExpModel {
         } else {
             Vec::new()
         };
-        let embedded = self.embed_tokens.forward(input_ids);
-        if let Some(buf) = capture.as_deref_mut()
-            && buf.wants_embedding()
-        {
-            buf.record_embedding(embedded.clone());
-        }
         let mut h = embedded.tile(&[1, 1, self.hc_count]);
         let layout = self.layout;
         for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
@@ -1917,6 +1970,7 @@ impl Qwen4ExpModel {
                 &tokens,
                 kv_cache.as_deref_mut(),
                 mamba_cache.as_deref_mut(),
+                positions,
                 layer_idx,
                 layout,
             )?;
@@ -2094,6 +2148,57 @@ impl Qwen4ExpForCausalLM {
             .map_err(|e| Exception::custom(format!("open sparse KV offload store: {e}")))
     }
 
+    /// Multimodal prefill from merged `embeddings` `[B, L, H]` and `[3, L]`
+    /// mRoPE `positions`, still reading `input_ids` for PLE n-gram hashing.
+    /// Returns `(hidden, logits)`.
+    pub fn forward_embeddings(
+        &mut self,
+        input_ids: &Array,
+        embeddings: &Array,
+        positions: &Array,
+        kv_cache: Option<&mut KVCache>,
+        mamba_cache: Option<&mut MambaCache>,
+    ) -> Result<(Array, Array), Exception> {
+        let h = self.model.forward_embeddings(
+            input_ids,
+            embeddings,
+            positions,
+            kv_cache,
+            mamba_cache,
+        )?;
+        let logits = self.lm_head_forward(&h);
+        Ok((h, logits))
+    }
+
+    /// Cached forward of token ids at explicit `[L]` positions.
+    pub fn forward_with_cache_at(
+        &mut self,
+        input_ids: &Array,
+        positions: &Array,
+        kv_cache: Option<&mut KVCache>,
+        mamba_cache: Option<&mut MambaCache>,
+    ) -> Result<Array, Exception> {
+        let h = self
+            .model
+            .forward_with_cache_at(input_ids, positions, kv_cache, mamba_cache)?;
+        Ok(self.lm_head_forward(&h))
+    }
+
+    /// [`forward_with_cache_at`](Self::forward_with_cache_at) returning the last
+    /// position's logits, `[B, 1, vocab]`.
+    pub fn forward_with_cache_at_last(
+        &mut self,
+        input_ids: &Array,
+        positions: &Array,
+        kv_cache: Option<&mut KVCache>,
+        mamba_cache: Option<&mut MambaCache>,
+    ) -> Result<Array, Exception> {
+        let h =
+            self.model
+                .forward_with_cache_at_last(input_ids, positions, kv_cache, mamba_cache)?;
+        Ok(self.lm_head_forward(&h))
+    }
+
     /// [`forward_with_cache`](Self::forward_with_cache) returning the last
     /// position's logits, `[B, 1, vocab]`: the final mix and the LM head run
     /// on one position per sequence instead of every prompt token's.
@@ -2145,6 +2250,23 @@ impl Qwen4ExpForCausalLM {
     /// Serve routed experts from `experts_dir` (written by
     /// `pmetal pack-experts`) instead of memory, as for Qwen 3.5.
     pub fn enable_expert_offloading(&mut self, experts_dir: &Path) -> Result<(), Exception> {
+        self.enable_expert_offloading_inner(experts_dir, None)
+    }
+
+    /// Serve routed experts from `experts_dir` with an explicit slab budget in bytes.
+    pub fn enable_expert_offloading_with_slab_bytes(
+        &mut self,
+        experts_dir: &Path,
+        slab_bytes: usize,
+    ) -> Result<(), Exception> {
+        self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
+    }
+
+    fn enable_expert_offloading_inner(
+        &mut self,
+        experts_dir: &Path,
+        slab_bytes: Option<usize>,
+    ) -> Result<(), Exception> {
         let mut blocks: Vec<(usize, &mut Qwen3NextSparseMoeBlock)> = self
             .model
             .layers
@@ -2152,7 +2274,7 @@ impl Qwen4ExpForCausalLM {
             .enumerate()
             .map(|(layer_idx, layer)| (layer_idx, &mut layer.mlp))
             .collect();
-        attach_expert_offload(experts_dir, &mut blocks)
+        attach_expert_offload(experts_dir, &mut blocks, slab_bytes)
     }
 }
 
@@ -2209,7 +2331,7 @@ pub fn checkpoint_key_role(key: &str) -> CheckpointKeyRole {
 }
 
 /// Options for [`load_qwen4_exp_weights`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Qwen4ExpLoadOptions {
     /// Leave routed experts out (they will be offloaded with `--experts-dir`).
     pub skip_routed_experts: bool,
@@ -2220,6 +2342,23 @@ pub struct Qwen4ExpLoadOptions {
     /// kernels. Dense is 3.6x the memory (241 GB in bf16 for the release
     /// against 68 GB packed); it exists to check the packed path against.
     pub unpack_quantized_experts: bool,
+    /// Keep an MLX-quantized checkpoint's projections, embedding table and
+    /// routed experts packed on their layers instead of unpacking to dense.
+    pub keep_quantized: bool,
+    /// Optional donor checkpoint directory supplying higher-precision or BF16
+    /// PLE n-gram tables and PLE projections/norms.
+    pub ple_dir: Option<PathBuf>,
+    /// Optional override for PLE n-gram SSD/NVMe offload policy (`Auto`, `On`, `Off`).
+    pub ple_offload: Option<pmetal_runtime::disk_embedding::PleOffloadMode>,
+}
+
+fn is_qwen4_ple_proj_key(key: &str) -> bool {
+    key.contains(".ple.key_proj.")
+        || key.contains(".ple.value_proj.")
+        || key.contains(".ple.conv1d.")
+        || key.contains(".ple.norm_key.")
+        || key.contains(".ple.norm_query.")
+        || key.contains(".ple.norm_conv.")
 }
 
 impl Qwen4ExpLoadOptions {
@@ -2409,20 +2548,38 @@ fn ngram_row_source(
     let has = |files: &CheckpointFiles, k: &str| files.key_to_file.contains_key(k);
     let base = candidates
         .iter()
-        .find(|b| has(files, &format!("{b}.shard_0.weight")) || has(files, &format!("{b}.weight")))
+        .find(|b| {
+            has(files, &format!("{b}.shard_0.weight"))
+                || has(files, &format!("{b}.shards.0.weight"))
+                || has(files, &format!("{b}.weight"))
+        })
         .cloned()
         .unwrap_or_else(|| candidates[2].clone());
+    let is_mlx_shards = has(files, &format!("{base}.shards.0.weight"));
     let mut keys: Vec<String> = if has(files, &format!("{base}.weight")) {
         vec![format!("{base}.weight")]
+    } else if is_mlx_shards {
+        (0..config.split_ngram_parts)
+            .map(|k| format!("{base}.shards.{k}.weight"))
+            .collect()
     } else {
         (0..config.split_ngram_parts)
             .map(|k| format!("{base}.shard_{k}.weight"))
             .collect()
     };
-    let shard_count = files
-        .keys()
-        .filter(|k| k.starts_with(&format!("{base}.shard_")))
-        .count();
+    let shard_count = if has(files, &format!("{base}.weight")) {
+        1
+    } else if is_mlx_shards {
+        files
+            .keys()
+            .filter(|k| k.starts_with(&format!("{base}.shards.")) && k.ends_with(".weight"))
+            .count()
+    } else {
+        files
+            .keys()
+            .filter(|k| k.starts_with(&format!("{base}.shard_")) && k.ends_with(".weight"))
+            .count()
+    };
     if keys.len() > 1 && shard_count != keys.len() {
         return Err(LoadError::SafeTensors(format!(
             "{base}: config says {} shards, checkpoint has {shard_count}",
@@ -2435,32 +2592,137 @@ fn ngram_row_source(
     } else {
         None
     };
+    let mut quant_config: Option<crate::loader::QuantConfig> = None;
+    let mut quant_config_loaded = false;
 
     let dim = (config.ple_embed_dim() / config.ngram_heads()) as u64;
     let mut ranges = Vec::with_capacity(keys.len());
     let mut encoding = None;
     let mut opened: HashMap<PathBuf, Arc<std::fs::File>> = HashMap::new();
+    let mut open_file = |path: &PathBuf| -> Result<Arc<std::fs::File>, LoadError> {
+        match opened.get(path) {
+            Some(file) => Ok(file.clone()),
+            None => {
+                let file = Arc::new(std::fs::File::open(path)?);
+                opened.insert(path.clone(), file.clone());
+                Ok(file)
+            }
+        }
+    };
     for key in keys.drain(..) {
+        let prefix = key.strip_suffix(".weight").unwrap_or(&key);
+        let scales_key = format!("{prefix}.scales");
+        let biases_key = format!("{prefix}.biases");
+        let has_scales = has(files, &scales_key);
         let (path, start, header) = files.locate(&key)?;
-        let this = ngram_shard_encoding(config, &key, &header.dtype, &header.shape, scale)?;
+        let (this, scales_src, biases_src) = if has_scales {
+            let has_biases = has(files, &biases_key);
+            if !quant_config_loaded {
+                quant_config = crate::loader::QuantConfig::read(&files.dir)?;
+                quant_config_loaded = true;
+            }
+            let qcfg = quant_config.as_ref().ok_or_else(|| {
+                LoadError::SafeTensors(format!(
+                    "{scales_key} is a quantized n-gram shard, but config.json has no quantization block"
+                ))
+            })?;
+            let params = qcfg
+                .params_for(&key)
+                .or_else(|| {
+                    let suffix = key.split(".ple.ple_embedding.").nth(1)?;
+                    [
+                        format!("model.language_model.layers.{layer}.ple.ple_embedding.{suffix}"),
+                        format!("language_model.model.layers.{layer}.ple.ple_embedding.{suffix}"),
+                        format!("model.layers.{layer}.ple.ple_embedding.{suffix}"),
+                    ]
+                    .into_iter()
+                    .find_map(|alt| qcfg.params_for(&alt))
+                })
+                .ok_or_else(|| {
+                    LoadError::SafeTensors(format!(
+                        "{key} is marked dense in config.json despite having .scales"
+                    ))
+                })?
+                .for_tensors(&key, has_biases)
+                .map_err(|e| LoadError::SafeTensors(e.to_string()))?;
+
+            if header.dtype != "U32" {
+                return Err(LoadError::SafeTensors(format!(
+                    "{key}: expected U32 packed MLX n-gram shard, got {}",
+                    header.dtype
+                )));
+            }
+            let expected_cols = dim * params.bits as u64 / 32;
+            if header.shape.len() != 2 || header.shape[1] != expected_cols {
+                return Err(LoadError::ShapeMismatch {
+                    key: key.clone(),
+                    expected: vec![-1, expected_cols as i32],
+                    actual: header.shape.iter().map(|&d| d as i32).collect(),
+                });
+            }
+            let (s_path, s_start, s_header) = files.locate(&scales_key)?;
+            let expected_scale_cols = dim / params.group_size as u64;
+            if s_header.shape != [header.shape[0], expected_scale_cols] {
+                return Err(LoadError::ShapeMismatch {
+                    key: scales_key,
+                    expected: vec![header.shape[0] as i32, expected_scale_cols as i32],
+                    actual: s_header.shape.iter().map(|&d| d as i32).collect(),
+                });
+            }
+            let _ = dtype_byte_width(&s_header.dtype)?;
+            let s_file = open_file(&s_path)?;
+            let scales_src = Some(NgramAuxSource {
+                file: s_file,
+                start: s_start,
+                cols: expected_scale_cols as usize,
+                dtype: s_header.dtype,
+            });
+            let biases_src = if has_biases {
+                let (b_path, b_start, b_header) = files.locate(&biases_key)?;
+                if b_header.shape != [header.shape[0], expected_scale_cols] {
+                    return Err(LoadError::ShapeMismatch {
+                        key: biases_key,
+                        expected: vec![header.shape[0] as i32, expected_scale_cols as i32],
+                        actual: b_header.shape.iter().map(|&d| d as i32).collect(),
+                    });
+                }
+                let _ = dtype_byte_width(&b_header.dtype)?;
+                let b_file = open_file(&b_path)?;
+                Some(NgramAuxSource {
+                    file: b_file,
+                    start: b_start,
+                    cols: expected_scale_cols as usize,
+                    dtype: b_header.dtype,
+                })
+            } else {
+                None
+            };
+            (
+                NgramRowEncoding::MlxQuantized {
+                    bits: params.bits,
+                    group_size: params.group_size,
+                    mode: params.mode,
+                },
+                scales_src,
+                biases_src,
+            )
+        } else {
+            let enc = ngram_shard_encoding(config, &key, &header.dtype, &header.shape, scale)?;
+            (enc, None, None)
+        };
         if encoding.is_some_and(|e| e != this) {
             return Err(LoadError::SafeTensors(format!(
                 "{base}: shards disagree on their encoding"
             )));
         }
         encoding = Some(this);
-        let file = match opened.get(&path) {
-            Some(file) => file.clone(),
-            None => {
-                let file = Arc::new(std::fs::File::open(&path)?);
-                opened.insert(path.clone(), file.clone());
-                file
-            }
-        };
+        let file = open_file(&path)?;
         ranges.push(NgramRowRange {
             file,
             start,
             rows: header.shape[0],
+            scales: scales_src,
+            biases: biases_src,
         });
     }
     let encoding = encoding.ok_or_else(|| LoadError::MissingWeight(format!("{base}.*")))?;
@@ -2488,8 +2750,17 @@ fn ngram_row_source(
 /// safetensors headers alone, with lazy placeholders standing in for the data.
 pub fn assign_qwen4_exp_tensors(
     model: &mut Qwen4ExpForCausalLM,
+    weights: HashMap<String, Array>,
+    options: Qwen4ExpLoadOptions,
+) -> Result<usize, LoadError> {
+    assign_qwen4_exp_tensors_inner(model, weights, options, &[])
+}
+
+fn assign_qwen4_exp_tensors_inner(
+    model: &mut Qwen4ExpForCausalLM,
     mut weights: HashMap<String, Array>,
     options: Qwen4ExpLoadOptions,
+    packed_modules: &[String],
 ) -> Result<usize, LoadError> {
     let skip_routed_experts = options.skip_routed_experts;
     let packed = if options.unpack_quantized_experts {
@@ -2515,7 +2786,7 @@ pub fn assign_qwen4_exp_tensors(
     // plain RMSNorms) and promotes them to f32 doing it; keep the checkpoint's
     // dtype so a bf16 model's attention stays bf16.
     for (key, dtype) in dtypes {
-        let renamed = key.replacen("model.language_model.", "model.", 1);
+        let renamed = pmetal_runtime::qwen3_native::family::canonical_checkpoint_key(&key);
         if let Some(w) = weights.get_mut(&renamed) {
             *w = w.as_dtype(dtype);
         }
@@ -2567,11 +2838,19 @@ pub fn assign_qwen4_exp_tensors(
             &unmatched[..unmatched.len().min(10)]
         )));
     }
+    let is_packed_weight = |key: &str| {
+        key.strip_suffix(".weight").is_some_and(|path| {
+            packed_modules
+                .iter()
+                .any(|m| path == m || path.ends_with(&format!(".{m}")))
+        })
+    };
     let mut missing: Vec<&String> = expected
         .iter()
         .filter(|k| !loaded.contains(*k))
         .filter(|k| !k.contains(".ngram_embedding."))
         .filter(|k| !(skip_routed_experts && k.contains(".mlp.switch_mlp.")))
+        .filter(|k| !is_packed_weight(k))
         .filter(|k| !packed_prefixes.iter().any(|p| k.starts_with(p.as_str())))
         .collect();
     if !missing.is_empty() {
@@ -2618,16 +2897,142 @@ pub fn load_qwen4_exp_weights(
     }
 
     let skip_routed = options.skip_routed_experts;
-    // Raw, so NVFP4 experts arrive still packed; the assignment decides what
-    // to unpack.
+    // Raw, so quantized weights arrive still packed; the assignment decides
+    // what to keep packed vs unpack.
     let mut weights = crate::loader::load_weights_filtered_raw(model_dir, |key| {
         checkpoint_key_role(key) == CheckpointKeyRole::Weight
-            && !(skip_routed && key.contains(".mlp.experts."))
+            && !(skip_routed && (key.contains(".mlp.experts.") || key.contains(".mlp.switch_mlp.")))
     })?;
-    crate::loader::unpack_mlx_quantized_weights(model_dir, &mut weights)?;
-    report.loaded += assign_qwen4_exp_tensors(model, weights, options)?;
+    let mut mlx_packed = if options.keep_quantized {
+        let mut paths = crate::loader::packable_paths(model);
+        if skip_routed {
+            paths.retain(|p| !p.contains(".mlp.switch_mlp."));
+        } else {
+            for layer in 0..config.num_hidden_layers.max(0) as usize {
+                for projection in ["gate_proj", "up_proj", "down_proj"] {
+                    for prefix in ["language_model.model.", "model.language_model."] {
+                        paths.push(format!(
+                            "{prefix}layers.{layer}.mlp.switch_mlp.{projection}"
+                        ));
+                    }
+                }
+            }
+        }
+        crate::loader::lift_packed_mlx(&mut weights, model_dir, &paths)?
+    } else {
+        crate::loader::PackedLinears::default()
+    };
+    let unpacked = crate::loader::unpack_mlx_quantized_weights(model_dir, &mut weights)?;
+    if options.keep_quantized {
+        crate::loader::report_unpacked(&unpacked);
+    }
+    let mut packed_linears = if options.unpack_quantized_experts {
+        crate::loader::PackedLinears::default()
+    } else {
+        crate::loader::take_packed_linears(&mut weights)?
+    };
+    packed_linears.absorb(&mut mlx_packed);
 
-    let dtype = model.model.embed_tokens.weight.as_ref().dtype();
+    let canonical_module = |module: &str| {
+        let key = pmetal_runtime::qwen3_native::family::canonical_checkpoint_key(&format!(
+            "{module}.weight"
+        ));
+        key.strip_suffix(".weight").unwrap_or(&key).to_string()
+    };
+    packed_linears.rename(canonical_module);
+
+    let mut donor_files = if let Some(ref donor_dir) = options.ple_dir {
+        let donor_files = CheckpointFiles::open(donor_dir)?;
+        let mut donor_ngram_layers = HashSet::new();
+        let mut donor_hash_layers = HashSet::new();
+        for key in donor_files.keys() {
+            match checkpoint_key_role(key) {
+                CheckpointKeyRole::NgramTable { layer }
+                | CheckpointKeyRole::NgramScale { layer } => {
+                    donor_ngram_layers.insert(layer);
+                }
+                CheckpointKeyRole::HashBuffer { layer } => {
+                    donor_hash_layers.insert(layer);
+                }
+                _ => {}
+            }
+        }
+        ngram_layers = donor_ngram_layers;
+        hash_layers = donor_hash_layers;
+
+        let mut donor_weights = crate::loader::load_weights_filtered_raw(donor_dir, |key| {
+            checkpoint_key_role(key) == CheckpointKeyRole::Weight && is_qwen4_ple_proj_key(key)
+        })?;
+        if !donor_weights.is_empty() {
+            let mut donor_mlx = if options.keep_quantized {
+                let mut paths = crate::loader::packable_paths(model);
+                paths.retain(|p| is_qwen4_ple_proj_key(&format!("{p}.weight")));
+                crate::loader::lift_packed_mlx(&mut donor_weights, donor_dir, &paths)?
+            } else {
+                crate::loader::PackedLinears::default()
+            };
+            let _ = crate::loader::unpack_mlx_quantized_weights(donor_dir, &mut donor_weights)?;
+            let mut donor_packed = if options.unpack_quantized_experts {
+                crate::loader::PackedLinears::default()
+            } else {
+                crate::loader::take_packed_linears(&mut donor_weights)?
+            };
+            donor_packed.absorb(&mut donor_mlx);
+            donor_packed.rename(canonical_module);
+
+            // Normalize donor keys onto `model.layers.*` matching canonical base keys
+            // so overridden PLE weights and packed modules replace the base checkpoint.
+            let mut canon_donor: HashMap<String, Array> =
+                HashMap::with_capacity(donor_weights.len());
+            for (k, v) in donor_weights {
+                let ck = pmetal_runtime::qwen3_native::family::canonical_checkpoint_key(&k);
+                canon_donor.insert(ck, v);
+            }
+            let mut overridden_modules: HashSet<String> =
+                donor_packed.modules().map(str::to_owned).collect();
+            for k in canon_donor.keys() {
+                if let Some(m) = k.strip_suffix(".weight") {
+                    overridden_modules.insert(m.to_string());
+                }
+            }
+            packed_linears.retain_modules(|m| !overridden_modules.contains(m));
+            weights.retain(|k, _| {
+                let ck = pmetal_runtime::qwen3_native::family::canonical_checkpoint_key(k);
+                !canon_donor.contains_key(&ck)
+                    && !ck
+                        .strip_suffix(".weight")
+                        .is_some_and(|m| overridden_modules.contains(m))
+            });
+            weights.extend(canon_donor);
+            packed_linears.absorb(&mut donor_packed);
+        }
+        Some(donor_files)
+    } else {
+        None
+    };
+
+    let packed_modules: Vec<String> = packed_linears.modules().map(str::to_owned).collect();
+    report.loaded +=
+        assign_qwen4_exp_tensors_inner(model, weights, options.clone(), &packed_modules)?;
+    if !packed_linears.is_empty() {
+        let count = packed_linears.install(model)?;
+        tracing::info!("Qwen4-Exp: {count} projections and tables stay packed");
+        report.loaded += count;
+    }
+
+    let dtype = model
+        .model
+        .layers
+        .iter()
+        .map(|l| l.attn_hyper_connection.hc_norm.weight.as_ref().dtype())
+        .next()
+        .unwrap_or(Dtype::Bfloat16);
+    let on_disk = match options.ple_offload {
+        Some(pmetal_runtime::disk_embedding::PleOffloadMode::On) => true,
+        Some(pmetal_runtime::disk_embedding::PleOffloadMode::Off) => false,
+        _ => options.ngram_rows_on_disk,
+    };
+    let ple_files = donor_files.as_mut().unwrap_or(&mut files);
     for (layer_idx, layer) in model.model.layers.iter_mut().enumerate() {
         let Some(ple) = layer.ple.as_mut() else {
             if ngram_layers.contains(&layer_idx) || hash_layers.contains(&layer_idx) {
@@ -2638,9 +3043,9 @@ pub fn load_qwen4_exp_weights(
             }
             continue;
         };
-        verify_hash_buffers(&mut files, layer_idx, &ple.ple_embedding.hash)?;
+        verify_hash_buffers(ple_files, layer_idx, &ple.ple_embedding.hash)?;
         report.loaded += 3;
-        let rows = ngram_row_source(&mut files, &config, layer_idx, dtype)?;
+        let rows = ngram_row_source(ple_files, &config, layer_idx, dtype)?;
         if rows.rows() as i64 != ple.ple_embedding.hash.rows {
             return Err(LoadError::SafeTensors(format!(
                 "layer {layer_idx}: n-gram table has {} rows, the config's hash needs {}",
@@ -2650,7 +3055,7 @@ pub fn load_qwen4_exp_weights(
         }
         report.loaded += rows.ranges.len();
         let table = &mut ple.ple_embedding.ngram_embedding;
-        if options.ngram_rows_on_disk {
+        if on_disk {
             table.weight = Param::new(None);
             table.disk = Some(Arc::new(rows));
         } else {

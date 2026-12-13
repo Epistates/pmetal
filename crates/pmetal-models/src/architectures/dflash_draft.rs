@@ -864,7 +864,12 @@ mod tests {
         );
 
         let out = model.forward(&noise, &target_hidden, None).unwrap();
+        out.eval();
         assert_eq!(out.shape(), &[1, block, hidden]);
+        let vals = out.as_slice::<f32>().to_vec();
+        assert!(vals.iter().all(|v| v.is_finite()));
+        assert!(vals.iter().any(|&v| v != 0.0));
+        pmetal_runtime::check_unobserved_error().expect("no runtime error");
     }
 
     /// Drafting against context A, then against B through the cache, is

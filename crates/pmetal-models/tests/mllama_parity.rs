@@ -223,13 +223,9 @@ fn text_only_forward_skips_cross_attention() {
 fn real_checkpoint_loads_and_runs() {
     use pmetal_models::dispatcher::{DynamicModel, ModelArchitecture};
 
-    let dir = match std::env::var("PMETAL_MLLAMA_CHECKPOINT") {
-        Ok(v) => std::path::PathBuf::from(v),
-        Err(_) => {
-            eprintln!("PMETAL_MLLAMA_CHECKPOINT not set — skipping");
-            return;
-        }
-    };
+    let dir = std::path::PathBuf::from(
+        std::env::var("PMETAL_MLLAMA_CHECKPOINT").expect("PMETAL_MLLAMA_CHECKPOINT must be set"),
+    );
     assert!(
         dir.exists(),
         "PMETAL_MLLAMA_CHECKPOINT points at {dir:?}, which does not exist"

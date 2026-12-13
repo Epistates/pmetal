@@ -26,10 +26,14 @@ use serial_test::serial;
 const PACKED: DynamicModelLoadOptions = DynamicModelLoadOptions {
     prefer_expert_offload: false,
     keep_quantized: true,
+    ple_model_dir: None,
+    ple_offload: pmetal_runtime::disk_embedding::PleOffloadMode::Auto,
 };
 const UNPACKED: DynamicModelLoadOptions = DynamicModelLoadOptions {
     prefer_expert_offload: false,
     keep_quantized: false,
+    ple_model_dir: None,
+    ple_offload: pmetal_runtime::disk_embedding::PleOffloadMode::Auto,
 };
 
 /// `vocab_size` of a config, at the top level or under `text_config`.

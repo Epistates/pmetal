@@ -18,9 +18,14 @@ use pmetal_runtime::nn::restrict_to_sliding_window;
 /// past its window inside every sequence longer than the window: a different
 /// model from the one served. Use as
 ///
-/// ```ignore
-/// let windowed = windowed_mask(mask, self.local_window(), q_len, keys.dim(2))?;
-/// let mask = windowed.as_ref().or(mask);
+/// ```
+/// use pmetal_models::common::local_attention::windowed_mask;
+/// use pmetal_runtime::compat::{Array, Dtype, ops};
+///
+/// let mask = ops::zeros(&[1, 1, 4, 4], Dtype::Float32);
+/// let windowed = windowed_mask(Some(&mask), Some(2), 4, 4).unwrap();
+/// let active = windowed.as_ref().or(Some(&mask)).unwrap();
+/// assert_eq!(active.shape(), &[1, 1, 4, 4]);
 /// ```
 pub fn windowed_mask(
     mask: Option<&Array>,

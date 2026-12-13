@@ -256,14 +256,27 @@ const GEMMA4_SPELLINGS: [(&str, &str); 5] = [
 /// filled the rest. Each packed module's words stand in the tensors under the
 /// name the loader looks for, so the loader's account of what the checkpoint
 /// holds stays whole.
-pub(crate) fn read_gemma4_checkpoint(
+fn is_gemma4_ple_norm_key(norm: &str) -> bool {
+    norm.starts_with("model.embed_tokens_per_layer.")
+        || norm.starts_with("model.per_layer_model_projection.")
+        || norm.starts_with("model.per_layer_projection_norm.")
+        || norm.contains(".per_layer_input_gate.")
+        || norm.contains(".per_layer_projection.")
+        || norm.contains(".post_per_layer_input_norm.")
+}
+
+pub(crate) fn read_gemma4_checkpoint_with(
     model: &mut crate::architectures::gemma4::Gemma4ForCausalLM,
     model_dir: &Path,
     keep_quantized: bool,
+    ple_model_dir: Option<&Path>,
+    stream_ple_from_disk: bool,
+    skip_routed_experts: bool,
 ) -> Result<(HashMap<String, Array>, super::PackedLinears), LoadError> {
     let paths = keep_quantized.then(|| {
         let mut paths: Vec<String> = packable_paths(model)
             .into_iter()
+            .filter(|p| !(stream_ple_from_disk && p.contains("per_layer_inputs.embed_tokens")))
             .map(|path| {
                 GEMMA4_SPELLINGS
                     .iter()
@@ -272,23 +285,91 @@ pub(crate) fn read_gemma4_checkpoint(
                     })
             })
             .collect();
-        for (layer, block) in model.model.layers.iter().enumerate() {
-            if block.moe.is_some() {
-                for projection in ["gate_proj", "up_proj", "down_proj"] {
-                    paths.push(format!(
-                        "model.layers.{layer}.experts.switch_glu.{projection}"
-                    ));
+        if !skip_routed_experts {
+            for (layer, block) in model.model.layers.iter().enumerate() {
+                if block.moe.is_some() {
+                    for projection in ["gate_proj", "up_proj", "down_proj"] {
+                        paths.push(format!(
+                            "model.layers.{layer}.experts.switch_glu.{projection}"
+                        ));
+                    }
                 }
             }
         }
         paths
     });
-    let (mut weights, packed) = super::load_weights_keeping_packed(model_dir, paths.as_deref())?;
+    let drop_base_ple_embed = stream_ple_from_disk || ple_model_dir.is_some();
+    let (mut weights, mut packed) =
+        super::load_weights_keeping_packed_filtered(model_dir, paths.as_deref(), |key| {
+            let Some(norm) = pmetal_runtime::gemma4_native::normalize_checkpoint_key(key) else {
+                return true;
+            };
+            if drop_base_ple_embed && norm.starts_with("model.embed_tokens_per_layer.") {
+                return false;
+            }
+            if skip_routed_experts && norm.contains(".experts.") {
+                return false;
+            }
+            true
+        })?;
+
+    if let Some(donor_dir) = ple_model_dir {
+        let (donor_raw, mut donor_packed) =
+            super::load_weights_keeping_packed_filtered(donor_dir, paths.as_deref(), |key| {
+                let Some(norm) = pmetal_runtime::gemma4_native::normalize_checkpoint_key(key)
+                else {
+                    return false;
+                };
+                if stream_ple_from_disk && norm.starts_with("model.embed_tokens_per_layer.") {
+                    return false;
+                }
+                is_gemma4_ple_norm_key(&norm)
+            })?;
+
+        // Normalize both base and donor weights/packed modules to `model.*` so
+        // prefixes (`model.language_model.`, `language_model.model.`) merge cleanly.
+        let normalize_map = |map: HashMap<String, Array>| -> HashMap<String, Array> {
+            let mut out = HashMap::with_capacity(map.len());
+            for (k, v) in map {
+                if let Some(norm) = pmetal_runtime::gemma4_native::normalize_checkpoint_key(&k) {
+                    out.insert(norm, v);
+                }
+            }
+            out
+        };
+        weights = normalize_map(weights);
+        let donor_weights = normalize_map(donor_raw);
+        let normalize_module = |m: &str| {
+            pmetal_runtime::gemma4_native::normalize_checkpoint_key(m)
+                .unwrap_or_else(|| m.to_string())
+        };
+        packed.rename(normalize_module);
+        donor_packed.rename(normalize_module);
+
+        let mut overridden_modules: std::collections::HashSet<String> =
+            donor_packed.modules().map(str::to_owned).collect();
+        for key in donor_weights.keys() {
+            if let Some(module) = key.strip_suffix(".weight") {
+                overridden_modules.insert(module.to_string());
+            }
+        }
+        packed.retain_modules(|m| !overridden_modules.contains(m));
+        weights.retain(|k, _| {
+            !donor_weights.contains_key(k)
+                && !k
+                    .strip_suffix(".weight")
+                    .is_some_and(|m| overridden_modules.contains(m))
+        });
+
+        weights.extend(donor_weights);
+        packed.absorb(&mut donor_packed);
+    }
+
     weights.extend(packed.words());
     Ok((weights, packed))
 }
 
-/// Put the packed modules [`read_gemma4_checkpoint`] lifted on the model: the
+/// Put the packed modules [`read_gemma4_checkpoint_with`] lifted on the model: the
 /// routed experts on their block, everything else on the `Linear` or
 /// `Embedding` at its path.
 pub(crate) fn install_gemma4_packed(

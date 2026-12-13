@@ -351,6 +351,7 @@ fn tp_test_gemma4_config(moe: bool) -> Gemma4Config {
         num_experts: moe.then_some(4),
         top_k_experts: moe.then_some(2),
         moe_intermediate_size: moe.then_some(64),
+        use_bidirectional_attention: None,
     }
 }
 
@@ -467,4 +468,96 @@ fn shard_for_tensor_parallel_preserves_dense_and_quantized_logits_and_cache_head
         .unwrap(),
     );
     assert!(!unsupported.shard_for_tensor_parallel(group).unwrap());
+}
+
+#[test]
+fn qwen4_moe_resolves_to_qwen4_exp_and_keeps_quantized_packed() {
+    assert_eq!(
+        ModelArchitecture::from_model_type("qwen4_moe"),
+        Some(ModelArchitecture::Qwen4Exp)
+    );
+    assert_eq!(
+        ModelArchitecture::from_model_type("qwen4_moe_text"),
+        Some(ModelArchitecture::Qwen4Exp)
+    );
+    assert!(ModelArchitecture::Qwen4Exp.keeps_quantized_packed());
+
+    for class in ["Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({"architectures": [class]}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            ModelArchitecture::detect(dir.path()).unwrap(),
+            ModelArchitecture::Qwen4Exp,
+            "class {class} should resolve to Qwen4Exp"
+        );
+    }
+}
+
+#[test]
+fn nanbeige_lfm3_and_minicpm5_moe_resolve_and_construct_from_config() {
+    let cases = [
+        (
+            ModelArchitecture::Nanbeige,
+            r#"{
+                "architectures": ["NanbeigeForCausalLM"],
+                "model_type": "nanbeige",
+                "vocab_size": 32,
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 8,
+                "num_loops": 2
+            }"#,
+        ),
+        (
+            ModelArchitecture::Lfm3,
+            r#"{
+                "architectures": ["Lfm3ForCausalLM"],
+                "model_type": "lfm3",
+                "vocab_size": 32,
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_hidden_layers": 3,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 8,
+                "layer_types": ["conv", "sliding_attention", "full_attention"]
+            }"#,
+        ),
+        (
+            ModelArchitecture::MiniCpm5MoE,
+            r#"{
+                "architectures": ["MiniCPM5MoEForCausalLM"],
+                "model_type": "minicpm5_moe",
+                "vocab_size": 32,
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "moe_intermediate_size": 16,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 8,
+                "n_routed_experts": 4,
+                "num_experts_per_tok": 2,
+                "first_k_dense_replace": 1,
+                "use_gated_attention": true
+            }"#,
+        ),
+    ];
+
+    for (expected_arch, cfg_json) in cases {
+        assert!(expected_arch.keeps_quantized_packed());
+        let parsed = expected_arch.parse_config_json(cfg_json).unwrap();
+        assert!(parsed.is_object());
+        let model = DynamicModel::from_config(cfg_json).unwrap();
+        assert_eq!(model.architecture(), expected_arch);
+        assert_eq!(model.vocab_size(), 32);
+        assert_eq!(model.hidden_size(), 16);
+    }
 }

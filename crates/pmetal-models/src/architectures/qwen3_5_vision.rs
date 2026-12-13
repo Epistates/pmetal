@@ -296,11 +296,11 @@ impl Qwen3_5MultimodalConfig {
     }
 }
 
-/// Whether a `model_type` belongs to the Qwen 3.5 / 3.6 / 3.8 vision-language family.
+/// Whether a `model_type` belongs to the Qwen 3.5 / 3.6 / 3.8 / 4 vision-language family.
 pub fn is_qwen3_5_vision_model_type(model_type: &str) -> bool {
     matches!(
         model_type,
-        "qwen3_5" | "qwen3_5_moe" | "qwen3_6" | "qwen3_6_moe" | "qwen4_exp"
+        "qwen3_5" | "qwen3_5_moe" | "qwen3_6" | "qwen3_6_moe" | "qwen4_exp" | "qwen4_moe"
     )
 }
 

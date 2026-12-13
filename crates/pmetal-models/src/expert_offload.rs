@@ -37,11 +37,11 @@ use std::time::Instant;
 use pmetal_runtime::QuantizedMode;
 use pmetal_runtime::compat::ops::slice_axis;
 use pmetal_runtime::compat::{Array, Dtype, Exception, nn, ops};
-use pmetal_runtime::native_moe::switch_glu;
+use pmetal_runtime::native_moe::{GateUp, switch_glu, switch_glu_gated_input, switch_mlp};
 use pmetal_runtime::native_weight::{LayerWeight, QuantParams};
 
 use crate::expert_io::ExpertOffloadContext;
-use crate::expert_layout::{ExpertComponent, ExpertPackLayout};
+use crate::expert_layout::{ExpertComponent, ExpertPackKind, ExpertPackLayout};
 
 /// Apple Silicon's page size: slabs are aligned to it and a whole number of
 /// pages long, which is what lets MLX wrap them without a copy.
@@ -224,8 +224,18 @@ impl std::fmt::Debug for SlabPool {
 }
 
 impl OffloadedExperts {
-    /// Open the packed experts in `dir`.
+    /// Open the packed experts in `dir`, reading [`SLAB_BYTES_ENV_VAR`] or
+    /// defaulting to `DEFAULT_SLAB_BYTES`.
     pub fn open(dir: &Path) -> std::io::Result<Self> {
+        let slab_bytes = std::env::var(SLAB_BYTES_ENV_VAR)
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_SLAB_BYTES);
+        Self::open_with_slab_bytes(dir, slab_bytes)
+    }
+
+    /// Open the packed experts in `dir` with an explicit slab budget in bytes.
+    pub fn open_with_slab_bytes(dir: &Path, slab_bytes: usize) -> std::io::Result<Self> {
         let ctx = ExpertOffloadContext::new(dir)?;
         let layout = &ctx.layout;
         let params = QuantParams {
@@ -245,10 +255,6 @@ impl OffloadedExperts {
                 ),
             ));
         }
-        let slab_bytes = std::env::var(SLAB_BYTES_ENV_VAR)
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_SLAB_BYTES);
         Ok(Self {
             ctx,
             slabs: Arc::new(SlabPool::default()),
@@ -279,6 +285,53 @@ impl OffloadedExperts {
         &self.ctx.layout
     }
 
+    /// Open packed experts from `dir`, honoring `slab_bytes` or `SLAB_BYTES_ENV_VAR`.
+    pub(crate) fn open_shared(
+        dir: &Path,
+        slab_bytes: Option<usize>,
+    ) -> Result<Arc<Self>, Exception> {
+        let experts = match slab_bytes {
+            Some(bytes) => Self::open_with_slab_bytes(dir, bytes),
+            None => Self::open(dir),
+        }
+        .map_err(|e| Exception::custom(format!("expert offload init: {e}")))?;
+        Ok(Arc::new(experts))
+    }
+
+    /// Verify that layer `layer_idx` in `dir` matches `expected_experts` and
+    /// `expected_kind`.
+    pub(crate) fn validate_layer(
+        &self,
+        layer_idx: usize,
+        expected_experts: usize,
+        expected_kind: ExpertPackKind,
+        dir: &Path,
+    ) -> Result<(), Exception> {
+        if self.ctx.layout.kind != expected_kind {
+            return Err(Exception::custom(format!(
+                "packed experts in {} have kind {:?}, model expects {:?}",
+                dir.display(),
+                self.ctx.layout.kind,
+                expected_kind
+            )));
+        }
+        if !self.ctx.layout.moe_layer_indices.contains(&layer_idx) {
+            return Err(Exception::custom(format!(
+                "layer {layer_idx} is a sparse layer, but packed experts in {} have none for it",
+                dir.display()
+            )));
+        }
+        if self.ctx.layout.num_experts != expected_experts {
+            return Err(Exception::custom(format!(
+                "packed experts in {} hold {} experts per layer, model has {}",
+                dir.display(),
+                self.ctx.layout.num_experts,
+                expected_experts
+            )));
+        }
+        Ok(())
+    }
+
     /// `Σ_k weights[s, k] · down(silu(gate(x_s)) · up(x_s))` over each token's
     /// routed experts of layer `layer_idx`: `x_flat` is `[S, hidden]`, `inds`
     /// and `weights` are `[S, top_k]`. The result is `[S, hidden]`, lazy.
@@ -288,6 +341,117 @@ impl OffloadedExperts {
         x_flat: &Array,
         inds: &Array,
         weights: &Array,
+    ) -> Result<(Array, OffloadTimings), Exception> {
+        self.routed_with(layer_idx, x_flat, inds, weights, |g, u| {
+            nn::silu(g).multiply(u)
+        })
+    }
+
+    /// Gated-MLP routed forward with a custom `(gate, up) -> hidden` activation
+    /// (e.g. Gemma 4 GeGLU or Inkling 2 softcapped SwiGLU).
+    pub(crate) fn routed_with<F>(
+        &self,
+        layer_idx: usize,
+        x_flat: &Array,
+        inds: &Array,
+        weights: &Array,
+        activate: F,
+    ) -> Result<(Array, OffloadTimings), Exception>
+    where
+        F: Fn(&Array, &Array) -> Array,
+    {
+        if self.ctx.layout.kind != ExpertPackKind::Gated {
+            return Err(Exception::custom(
+                "routed_with requires a gated 3-projection expert pack (kind = Gated)",
+            ));
+        }
+        self.run_windows(
+            layer_idx,
+            x_flat,
+            inds,
+            weights,
+            |slab, n, x_w, slots, w_w| {
+                let (gate, up, down) = self.views(slab, n);
+                switch_glu(x_w, &gate, &up, &down, slots, w_w, &activate)
+            },
+        )
+    }
+
+    /// Input-gated routed forward (`experts(x * score)`), as Llama 4 uses.
+    pub(crate) fn routed_gated_input_with<F>(
+        &self,
+        layer_idx: usize,
+        x_flat: &Array,
+        inds: &Array,
+        weights: &Array,
+        activate: F,
+    ) -> Result<(Array, OffloadTimings), Exception>
+    where
+        F: Fn(&Array, &Array) -> Array,
+    {
+        if self.ctx.layout.kind != ExpertPackKind::Gated {
+            return Err(Exception::custom(
+                "routed_gated_input_with requires a gated 3-projection expert pack (kind = Gated)",
+            ));
+        }
+        self.run_windows(
+            layer_idx,
+            x_flat,
+            inds,
+            weights,
+            |slab, n, x_w, slots, w_w| {
+                let (gate, up, down) = self.views(slab, n);
+                switch_glu_gated_input(
+                    x_w,
+                    GateUp::Split {
+                        gate: &gate,
+                        up: &up,
+                    },
+                    &down,
+                    slots,
+                    w_w,
+                    &activate,
+                )
+            },
+        )
+    }
+
+    /// Plain 2-projection (`fc1 -> act -> fc2`) routed forward, as Nemotron-H uses.
+    pub(crate) fn routed_plain_with<F>(
+        &self,
+        layer_idx: usize,
+        x_flat: &Array,
+        inds: &Array,
+        weights: &Array,
+        activate: F,
+    ) -> Result<(Array, OffloadTimings), Exception>
+    where
+        F: Fn(&Array) -> Array,
+    {
+        if self.ctx.layout.kind != ExpertPackKind::Plain {
+            return Err(Exception::custom(
+                "routed_plain_with requires a plain 2-projection expert pack (kind = Plain); repack with updated pmetal pack-experts",
+            ));
+        }
+        self.run_windows(
+            layer_idx,
+            x_flat,
+            inds,
+            weights,
+            |slab, n, x_w, slots, w_w| {
+                let (fc1, fc2) = self.views_plain(slab, n);
+                switch_mlp(x_w, &fc1, &fc2, slots, w_w, &activate)
+            },
+        )
+    }
+
+    fn run_windows(
+        &self,
+        layer_idx: usize,
+        x_flat: &Array,
+        inds: &Array,
+        weights: &Array,
+        mut eval_window: impl FnMut(&Arc<Slab>, usize, &Array, &Array, &Array) -> Array,
     ) -> Result<(Array, OffloadTimings), Exception> {
         let (tokens, top_k) = (x_flat.dim(0) as usize, inds.dim(1) as usize);
         let inds_u32 = inds.as_dtype(Dtype::Uint32.as_i32());
@@ -330,7 +494,6 @@ impl OffloadedExperts {
                 .fetch_add((experts.len() * expert_size) as u64, Ordering::Relaxed);
             self.counters.read_us.fetch_add(read_us, Ordering::Relaxed);
 
-            let (gate, up, down) = self.views(&slab, experts.len());
             let slots: Vec<u32> = window.iter().map(|e| slot_of[e]).collect();
             let slots = Array::from_slice(&slots, &[(end - start) as i32, top_k as i32]);
             let (x_w, w_w) = if end - start == tokens {
@@ -341,9 +504,7 @@ impl OffloadedExperts {
                     slice_axis(weights, 0, start as i32, end as i32),
                 )
             };
-            outputs.push(switch_glu(&x_w, &gate, &up, &down, &slots, &w_w, |g, u| {
-                nn::silu(g).multiply(u)
-            }));
+            outputs.push(eval_window(&slab, experts.len(), &x_w, &slots, &w_w));
         }
         let routed = match outputs.len() {
             1 => outputs.remove(0),
@@ -352,62 +513,102 @@ impl OffloadedExperts {
         Ok((routed, timings))
     }
 
-    /// The gate, up and down projections of the `slots` experts in `slab`, as
-    /// stacked quantized weights `[slots, out, in / pack]`: views of the slab's
-    /// bytes, no copy.
-    fn views(&self, slab: &Arc<Slab>, slots: usize) -> (LayerWeight, LayerWeight, LayerWeight) {
+    fn projection_view(
+        &self,
+        slab: &Arc<Slab>,
+        slots: usize,
+        components: [&ExpertComponent; 3],
+        rows: i32,
+        cols: i32,
+    ) -> LayerWeight {
+        let [w, sc, b] = components;
         let layout = &self.ctx.layout;
-        let record = &layout.record;
         let stride = layout.expert_size;
-        let (hidden, inter) = (layout.hidden_dim as i32, layout.intermediate_dim as i32);
         let pack = layout.bits.pack_factor() as i32;
         let group = layout.group_size as i32;
         let s = slots as i32;
-
-        // One owner, two typed views of the same bytes: the weights are words,
-        // the scales and biases bf16.
         let words = external(slab, Dtype::Uint32, 4);
         let halves = external(slab, Dtype::Bfloat16, 2);
-        // `component` of every slot's record, `[slots, rows, cols]`.
-        let part = |source: &Array, unit: usize, c: &ExpertComponent, rows: i32, cols: i32| {
+        let part = |source: &Array, unit: usize, c: &ExpertComponent, r: i32, c_dim: i32| {
             let per_record = (stride / unit) as i32;
             let records = source
                 .slice(&[0], &[s * per_record])
                 .reshape(&[s, per_record]);
             let from = (c.offset / unit) as i32;
             let to = ((c.offset + c.size) / unit) as i32;
-            slice_axis(&records, 1, from, to).reshape(&[s, rows, cols])
+            slice_axis(&records, 1, from, to).reshape(&[s, r, c_dim])
         };
-        let projection = |w: &ExpertComponent,
-                          sc: &ExpertComponent,
-                          b: &ExpertComponent,
-                          rows: i32,
-                          cols: i32| LayerWeight::Quantized {
+        LayerWeight::Quantized {
             weight: part(&words, 4, w, rows, cols / pack),
             scales: part(&halves, 2, sc, rows, cols / group),
             biases: Some(part(&halves, 2, b, rows, cols / group)),
             tensor_scale: None,
             params: self.params,
-        };
+        }
+    }
+
+    /// The gate, up and down projections of the `slots` experts in `slab`, as
+    /// stacked quantized weights `[slots, out, in / pack]`: views of the slab's
+    /// bytes, no copy.
+    fn views(&self, slab: &Arc<Slab>, slots: usize) -> (LayerWeight, LayerWeight, LayerWeight) {
+        let layout = &self.ctx.layout;
+        let record = &layout.record;
+        let (hidden, inter) = (layout.hidden_dim as i32, layout.intermediate_dim as i32);
         (
-            projection(
-                &record.gate_weight,
-                &record.gate_scales,
-                &record.gate_biases,
+            self.projection_view(
+                slab,
+                slots,
+                [
+                    &record.gate_weight,
+                    &record.gate_scales,
+                    &record.gate_biases,
+                ],
                 inter,
                 hidden,
             ),
-            projection(
-                &record.up_weight,
-                &record.up_scales,
-                &record.up_biases,
+            self.projection_view(
+                slab,
+                slots,
+                [&record.up_weight, &record.up_scales, &record.up_biases],
                 inter,
                 hidden,
             ),
-            projection(
-                &record.down_weight,
-                &record.down_scales,
-                &record.down_biases,
+            self.projection_view(
+                slab,
+                slots,
+                [
+                    &record.down_weight,
+                    &record.down_scales,
+                    &record.down_biases,
+                ],
+                hidden,
+                inter,
+            ),
+        )
+    }
+
+    /// The `fc1` (up) and `fc2` (down) projections of the `slots` plain
+    /// experts in `slab`, as stacked quantized weights `[slots, out, in / pack]`.
+    fn views_plain(&self, slab: &Arc<Slab>, slots: usize) -> (LayerWeight, LayerWeight) {
+        let layout = &self.ctx.layout;
+        let record = &layout.record;
+        let (hidden, inter) = (layout.hidden_dim as i32, layout.intermediate_dim as i32);
+        (
+            self.projection_view(
+                slab,
+                slots,
+                [&record.up_weight, &record.up_scales, &record.up_biases],
+                inter,
+                hidden,
+            ),
+            self.projection_view(
+                slab,
+                slots,
+                [
+                    &record.down_weight,
+                    &record.down_scales,
+                    &record.down_biases,
+                ],
                 hidden,
                 inter,
             ),

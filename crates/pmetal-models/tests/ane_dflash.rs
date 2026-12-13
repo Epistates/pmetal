@@ -53,10 +53,8 @@ fn dirs() -> Option<(PathBuf, PathBuf)> {
 #[test]
 #[ignore = "requires ANE hardware, PMETAL_TEST_QWEN3_4B and PMETAL_TEST_QWEN3_4B_DFLASH"]
 fn dflash_keeps_greedy_output_on_the_ane() {
-    let Some((target, draft)) = dirs() else {
-        eprintln!("PMETAL_TEST_QWEN3_4B / PMETAL_TEST_QWEN3_4B_DFLASH not set; skipping");
-        return;
-    };
+    let (target, draft) =
+        dirs().expect("PMETAL_TEST_QWEN3_4B and PMETAL_TEST_QWEN3_4B_DFLASH must be set");
     let capacity = 1024;
     let eight_bit = QuantParams {
         group_size: 64,
@@ -131,10 +129,8 @@ fn dflash_keeps_greedy_output_on_the_ane() {
 #[test]
 #[ignore = "requires ANE hardware, PMETAL_TEST_QWEN3_4B and PMETAL_TEST_QWEN3_4B_DFLASH"]
 fn dflash_keeps_penalized_and_sampled_output_on_the_ane() {
-    let Some((target, draft)) = dirs() else {
-        eprintln!("PMETAL_TEST_QWEN3_4B / PMETAL_TEST_QWEN3_4B_DFLASH not set; skipping");
-        return;
-    };
+    let (target, draft) =
+        dirs().expect("PMETAL_TEST_QWEN3_4B and PMETAL_TEST_QWEN3_4B_DFLASH must be set");
     let capacity = 1024;
     let eight_bit = QuantParams {
         group_size: 64,

@@ -455,8 +455,6 @@ pub fn load_gemma4_assistant_weights(
         for suffix in [
             "input_layernorm.weight",
             "self_attn.q_proj.weight",
-            "self_attn.k_proj.weight",
-            "self_attn.v_proj.weight",
             "self_attn.o_proj.weight",
             "mlp.gate_proj.weight",
             "mlp.up_proj.weight",
@@ -532,6 +530,7 @@ mod tests {
             num_experts: None,
             top_k_experts: None,
             moe_intermediate_size: None,
+            use_bidirectional_attention: None,
         }
     }
 
@@ -583,5 +582,100 @@ mod tests {
         let values: &[f32] = logits.as_slice();
         assert!((values[6] - 0.9).abs() < 1e-6);
         assert!(values[0].is_infinite() && values[0].is_sign_negative());
+    }
+
+    #[test]
+    fn unified_assistant_q_only_weights_load_without_kv_projections() {
+        let json = r#"{
+            "architectures": ["Gemma4UnifiedAssistantForCausalLM"],
+            "backbone_hidden_size": 4,
+            "model_type": "gemma4_unified_assistant",
+            "tie_word_embeddings": true,
+            "use_ordered_embeddings": false,
+            "text_config": {
+                "model_type": "gemma4_unified_text",
+                "vocab_size": 8,
+                "hidden_size": 2,
+                "intermediate_size": 4,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 1,
+                "num_key_value_heads": 1,
+                "head_dim": 2,
+                "global_head_dim": 2,
+                "num_global_key_value_heads": 1,
+                "max_position_embeddings": 16,
+                "rms_norm_eps": 1e-6,
+                "attention_k_eq_v": true,
+                "sliding_window": 8,
+                "layer_types": ["sliding_attention"],
+                "num_kv_shared_layers": 1,
+                "use_bidirectional_attention": "vision"
+            }
+        }"#;
+        let config: Gemma4AssistantConfig = json5::from_str(json).unwrap();
+        let mut assistant = Gemma4AssistantForCausalLM::new(config).unwrap();
+
+        let mut weights = HashMap::new();
+        weights.insert(
+            "model.embed_tokens.weight".to_string(),
+            Array::ones_f32(&[8, 2]),
+        );
+        weights.insert("model.norm.weight".to_string(), Array::ones_f32(&[2]));
+        weights.insert(
+            "pre_projection.weight".to_string(),
+            Array::ones_f32(&[2, 8]),
+        );
+        weights.insert(
+            "post_projection.weight".to_string(),
+            Array::ones_f32(&[4, 2]),
+        );
+        weights.insert(
+            "model.layers.0.input_layernorm.weight".to_string(),
+            Array::ones_f32(&[2]),
+        );
+        weights.insert(
+            "model.layers.0.post_attention_layernorm.weight".to_string(),
+            Array::ones_f32(&[2]),
+        );
+        weights.insert(
+            "model.layers.0.pre_feedforward_layernorm.weight".to_string(),
+            Array::ones_f32(&[2]),
+        );
+        weights.insert(
+            "model.layers.0.post_feedforward_layernorm.weight".to_string(),
+            Array::ones_f32(&[2]),
+        );
+        weights.insert(
+            "model.layers.0.layer_scalar".to_string(),
+            Array::ones_f32(&[1]),
+        );
+        weights.insert(
+            "model.layers.0.self_attn.q_norm.weight".to_string(),
+            Array::ones_f32(&[2]),
+        );
+        weights.insert(
+            "model.layers.0.self_attn.q_proj.weight".to_string(),
+            Array::ones_f32(&[2, 2]),
+        );
+        weights.insert(
+            "model.layers.0.self_attn.o_proj.weight".to_string(),
+            Array::ones_f32(&[2, 2]),
+        );
+        weights.insert(
+            "model.layers.0.mlp.gate_proj.weight".to_string(),
+            Array::ones_f32(&[4, 2]),
+        );
+        weights.insert(
+            "model.layers.0.mlp.up_proj.weight".to_string(),
+            Array::ones_f32(&[4, 2]),
+        );
+        weights.insert(
+            "model.layers.0.mlp.down_proj.weight".to_string(),
+            Array::ones_f32(&[2, 4]),
+        );
+
+        let report = load_gemma4_assistant_weights(&mut assistant, &weights)
+            .expect("Q-only unified assistant checkpoint should load without k_proj/v_proj");
+        assert!(report.loaded >= 16);
     }
 }

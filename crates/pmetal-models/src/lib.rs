@@ -8,13 +8,13 @@
 //! - Qwen (2, 2.5, 3, 3-MoE, 3.5 / 3.6 / 3.8 hybrids, Qwen4-Exp)
 //! - DeepSeek (V2, V3)
 //! - Mistral
-//! - Gemma (2, 3, 4), DiffusionGemma
+//! - Gemma (1, 2, 3, 4), DiffusionGemma
 //! - Phi (3, 4)
 //! - Cohere (Command R)
 //! - Granite (3.x dense and MoE, 4.0 and 4.0-H Mamba+Attention hybrids, 4.1, 4.2)
 //! - NemotronH (Mamba+Attention hybrid)
 //! - GPT-OSS
-//! - BERT (encoder, for embeddings)
+//! - Encoders (BERT, RoBERTa, XLM-RoBERTa, CamemBERT, DistilBERT, ModernBERT, for embeddings)
 //!
 //! Checkpoints load through [`loader`], which fails unless the checkpoint and the
 //! model account for each other.

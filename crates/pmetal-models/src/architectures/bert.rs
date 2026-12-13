@@ -186,11 +186,6 @@ impl BertConfig {
 
     fn validate(&self) -> Result<EncoderFamily, Exception> {
         let family = self.family()?;
-        if self.sinusoidal_pos_embds {
-            return Err(Exception::custom(
-                "bert: sinusoidal position embeddings (DistilBERT `sinusoidal_pos_embds`) are not implemented",
-            ));
-        }
         if let Some(kind) = self
             .position_embedding_type
             .as_deref()
@@ -258,9 +253,15 @@ impl BertEmbeddings {
         let family = config.validate()?;
         let h = config.hidden_size as i32;
         let token_types = config.token_types();
+        let mut position_embeddings = nn::Embedding::new(config.max_position_embeddings as i32, h)?;
+        if config.sinusoidal_pos_embds {
+            position_embeddings.weight = pmetal_runtime::compat::Param::new(
+                sinusoidal_position_table(config.max_position_embeddings, config.hidden_size),
+            );
+        }
         Ok(Self {
             word_embeddings: nn::Embedding::new(config.vocab_size as i32, h)?,
-            position_embeddings: nn::Embedding::new(config.max_position_embeddings as i32, h)?,
+            position_embeddings,
             token_type_embeddings: (token_types > 0)
                 .then(|| nn::Embedding::new(token_types as i32, h))
                 .transpose()?,
@@ -334,6 +335,23 @@ impl BertEmbeddings {
 // ---------------------------------------------------------------------------
 // Self-attention
 // ---------------------------------------------------------------------------
+
+/// Deterministic Vaswani / DistilBERT sinusoidal position embedding table `[n_pos, dim]`.
+fn sinusoidal_position_table(n_pos: usize, dim: usize) -> Array {
+    let mut data = vec![0.0f32; n_pos * dim];
+    for pos in 0..n_pos {
+        for j in 0..dim {
+            let exp = 2.0 * ((j / 2) as f64) / (dim as f64);
+            let angle = (pos as f64) / 10_000.0_f64.powf(exp);
+            data[pos * dim + j] = if j % 2 == 0 {
+                angle.sin() as f32
+            } else {
+                angle.cos() as f32
+            };
+        }
+    }
+    Array::from_slice(&data, &[n_pos as i32, dim as i32])
+}
 
 /// BERT multi-head self-attention.
 #[derive(Debug)]

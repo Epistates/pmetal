@@ -39,7 +39,7 @@ fn model_dir() -> Option<PathBuf> {
 #[test]
 #[ignore = "requires ANE hardware and PMETAL_TEST_QWEN3_0_6B"]
 fn sequential_greedy_requests_are_identical() {
-    let Some(model) = model_dir() else { return };
+    let model = model_dir().expect("PMETAL_TEST_QWEN3_0_6B must be set");
     let first = generate(&model);
     eprintln!("greedy: {first:?}");
     assert_eq!(first.len(), PROMPT.len() + 8);
@@ -66,7 +66,7 @@ fn ane_greedy_agrees_with_the_gpu_up_to_a_near_tie() {
     use pmetal_models::DynamicModel;
     use pmetal_runtime::compat::{Array, Dtype};
 
-    let Some(dir) = model_dir() else { return };
+    let dir = model_dir().expect("PMETAL_TEST_QWEN3_0_6B must be set");
     let ane = generate(&dir);
 
     let mut gpu = DynamicModel::load(&dir).expect("load on the GPU");
@@ -112,12 +112,13 @@ fn ane_greedy_agrees_with_the_gpu_up_to_a_near_tie() {
 #[test]
 #[ignore = "requires ANE hardware and PMETAL_TEST_QWEN3_0_6B"]
 fn seeded_sampled_requests_reproduce() {
-    let Some(model) = model_dir() else { return };
-    let sampled = || GenerationConfig {
-        max_new_tokens: 8,
-        temperature: 0.8,
-        seed: Some(1234),
-        ..GenerationConfig::default()
+    let model = model_dir().expect("PMETAL_TEST_QWEN3_0_6B must be set");
+    let sampled = || {
+        GenerationConfig::builder()
+            .max_new_tokens(8)
+            .temperature(0.8)
+            .seed(1234)
+            .build()
     };
     let first = generate_with(&model, sampled());
     for i in 1..4 {
@@ -135,10 +136,9 @@ fn seeded_sampled_requests_reproduce() {
 #[test]
 #[ignore = "requires ANE hardware and PMETAL_TEST_QWEN3_0_6B"]
 fn every_thread_shares_one_loaded_model() {
-    let Some(model) = std::env::var_os("PMETAL_TEST_QWEN3_0_6B").map(PathBuf::from) else {
-        eprintln!("PMETAL_TEST_QWEN3_0_6B not set; skipping");
-        return;
-    };
+    let model = PathBuf::from(
+        std::env::var_os("PMETAL_TEST_QWEN3_0_6B").expect("PMETAL_TEST_QWEN3_0_6B must be set"),
+    );
     let started = Instant::now();
     let first = generate(&model);
     let with_load = started.elapsed();

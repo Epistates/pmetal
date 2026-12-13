@@ -235,7 +235,7 @@ const REFUSED_RELEASED: &[Refused] = &[
         "DeepseekV3ForCausalLM",
         None,
         None,
-        "Kimi K2",
+        "Kimi K2 / K3",
     ),
     (
         "Kimi-K2.5",
@@ -243,7 +243,7 @@ const REFUSED_RELEASED: &[Refused] = &[
         "KimiK25ForConditionalGeneration",
         Some("kimi_k2"),
         None,
-        "Kimi K2",
+        "Kimi K2 / K3",
     ),
     (
         "Kimi-VL-A3B-Instruct",
@@ -251,7 +251,7 @@ const REFUSED_RELEASED: &[Refused] = &[
         "KimiVLForConditionalGeneration",
         None,
         None,
-        "Kimi K2",
+        "Kimi K2 / K3",
     ),
     (
         "Kimi-Linear-48B-A3B-Instruct",
@@ -663,6 +663,27 @@ const SUPPORTED_RELEASED: &[Supported] = &[
         "ModernBertForMaskedLM",
         None,
         ModelArchitecture::Bert,
+    ),
+    (
+        "Nanbeige4.3-3B",
+        "nanbeige",
+        "NanbeigeForCausalLM",
+        None,
+        ModelArchitecture::Nanbeige,
+    ),
+    (
+        "LFM3-1.7B",
+        "lfm3",
+        "Lfm3ForCausalLM",
+        None,
+        ModelArchitecture::Lfm3,
+    ),
+    (
+        "MiniCPM5-15B-A2.5B",
+        "minicpm5_moe",
+        "MiniCPM5MoEForCausalLM",
+        None,
+        ModelArchitecture::MiniCpm5MoE,
     ),
 ];
 

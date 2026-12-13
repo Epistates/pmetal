@@ -85,7 +85,7 @@ impl QuantConfig {
 
     /// How to unpack the packed tensor `weight_key`, or `None` when the
     /// checkpoint says it was left dense.
-    fn params_for(&self, weight_key: &str) -> Option<QuantParams> {
+    pub(crate) fn params_for(&self, weight_key: &str) -> Option<QuantParams> {
         let module = weight_key.strip_suffix(".weight").unwrap_or(weight_key);
         let from_block = self.mlx.params_for(module);
         match (self.per_tensor_bits.get(weight_key), from_block) {
@@ -369,6 +369,11 @@ impl PackedLinears {
     /// The module paths, for a loader to account for their `weight`s.
     pub(crate) fn modules(&self) -> impl Iterator<Item = &str> {
         self.modules.keys().map(String::as_str)
+    }
+
+    /// Keep only packed modules matching `predicate`.
+    pub(crate) fn retain_modules(&mut self, mut predicate: impl FnMut(&str) -> bool) {
+        self.modules.retain(|k, _| predicate(k));
     }
 
     /// The dtype the model computes in.

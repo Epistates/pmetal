@@ -34,15 +34,16 @@ pub use families::*;
 /// The shard index of a checkpoint (`model.safetensors.index.json`).
 pub use pmetal_core::safetensors_index::ShardIndex as WeightIndex;
 
-pub(crate) use assign::{load_prepared, load_prepared_with, packable_paths};
+pub(crate) use assign::{
+    load_prepared, load_prepared_filtered, load_prepared_with, packable_paths,
+};
 pub(crate) use checkpoint::validate_shard_path;
-pub(crate) use families::{install_gemma4_packed, read_gemma4_checkpoint};
+pub(crate) use families::{install_gemma4_packed, read_gemma4_checkpoint_with};
 pub(crate) use quant::{
-    PackedLinears, dequantize_sidecar_weights, report_unpacked, take_packed_linears,
+    PackedLinears, QuantConfig, dequantize_sidecar_weights, report_unpacked, take_packed_linears,
 };
 
 use checkpoint::Checkpoint;
-use quant::QuantConfig;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -255,7 +256,16 @@ pub(crate) fn load_weights_keeping_packed(
     model_dir: &Path,
     mlx_linears: Option<&[String]>,
 ) -> Result<(HashMap<String, Array>, quant::PackedLinears), LoadError> {
-    let mut weights = load_weights_filtered_raw(model_dir, |_| true)?;
+    load_weights_keeping_packed_filtered(model_dir, mlx_linears, |_| true)
+}
+
+/// [`load_weights_keeping_packed`] reading only keys accepted by `keep`.
+pub(crate) fn load_weights_keeping_packed_filtered(
+    model_dir: &Path,
+    mlx_linears: Option<&[String]>,
+    keep: impl FnMut(&str) -> bool,
+) -> Result<(HashMap<String, Array>, quant::PackedLinears), LoadError> {
+    let mut weights = load_weights_filtered_raw(model_dir, keep)?;
     let mut mlx_packed = match mlx_linears {
         Some(paths) => quant::take_packed_mlx_linears(
             &mut weights,

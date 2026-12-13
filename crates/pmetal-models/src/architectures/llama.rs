@@ -502,51 +502,6 @@ mod tests {
         }
     }
 
-    #[test]
-    #[serial]
-    fn test_llama_attention() {
-        let config = small_config();
-        let mut attn = LlamaAttention::new(&config, 0).unwrap();
-
-        let x = pmetal_runtime::compat::random::normal(
-            &[1, 4, 64],
-            pmetal_runtime::compat::Dtype::Float32,
-        );
-        let output = attn.forward(&x, None).unwrap();
-
-        assert_eq!(output.shape(), &[1, 4, 64]);
-    }
-
-    #[test]
-    #[serial]
-    fn test_llama_mlp() {
-        let config = small_config();
-        let mut mlp = LlamaMLP::new(&config).unwrap();
-
-        let x = pmetal_runtime::compat::random::normal(
-            &[1, 4, 64],
-            pmetal_runtime::compat::Dtype::Float32,
-        );
-        let output = mlp.forward(&x).unwrap();
-
-        assert_eq!(output.shape(), &[1, 4, 64]);
-    }
-
-    #[test]
-    #[serial]
-    fn test_llama_decoder_layer() {
-        let config = small_config();
-        let mut layer = LlamaDecoderLayer::new(&config, 0).unwrap();
-
-        let x = pmetal_runtime::compat::random::normal(
-            &[1, 4, 64],
-            pmetal_runtime::compat::Dtype::Float32,
-        );
-        let output = layer.forward(&x, None).unwrap();
-
-        assert_eq!(output.shape(), &[1, 4, 64]);
-    }
-
     /// Canary: `LlamaDecoderLayer` must work through the shared
     /// [`crate::decoder_layer::DecoderLayer`] trait — not just via its
     /// inherent `forward_with_cache`. Dispatching through `dyn DecoderLayer`
@@ -573,25 +528,17 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_llama_model() {
-        let config = small_config();
-        let mut model = LlamaModel::new(config).unwrap();
-
-        let input_ids = pmetal_runtime::compat::Array::from_slice(&[1_i32, 2, 3, 4], &[1, 4]);
-        let output = model.forward(&input_ids, None).unwrap();
-
-        assert_eq!(output.shape(), &[1, 4, 64]);
-    }
-
-    #[test]
-    #[serial]
     fn test_llama_causal_lm() {
         let config = small_config();
         let mut model = LlamaForCausalLM::new(config).unwrap();
 
         let input_ids = pmetal_runtime::compat::Array::from_slice(&[1_i32, 2, 3, 4], &[1, 4]);
         let logits = model.forward(&input_ids, None).unwrap();
+        logits.eval().unwrap();
 
         assert_eq!(logits.shape(), &[1, 4, 1000]); // [batch, seq, vocab]
+        let vals = logits.as_slice::<f32>().to_vec();
+        assert!(vals.iter().all(|v| v.is_finite()));
+        assert!(vals.iter().any(|&v| v != 0.0));
     }
 }

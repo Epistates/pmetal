@@ -881,6 +881,72 @@ impl Qwen3MoE {
         })
     }
 
+    /// Replace routed expert stacks with `[1, 1, 1]` placeholders before
+    /// loading a checkpoint with `prefer_expert_offload = true`.
+    pub fn use_placeholder_experts(&mut self) {
+        for layer in &mut self.model.layers {
+            if let Qwen3MoEFeedForward::MoE(block) = &mut layer.mlp {
+                block.switch_mlp = SwitchMlp::new_placeholder(block.top_k);
+            }
+        }
+    }
+
+    /// Whether any MoE layer holds placeholder routed experts awaiting offload.
+    pub fn requires_expert_offloading(&self) -> bool {
+        self.model
+            .layers
+            .iter()
+            .any(|l| matches!(&l.mlp, Qwen3MoEFeedForward::MoE(b) if b.switch_mlp.is_placeholder()))
+    }
+
+    /// The shared SSD/NVMe expert reader, once [`Self::enable_expert_offloading`] has run.
+    pub fn offloaded_experts(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::expert_offload::OffloadedExperts>> {
+        self.model.layers.iter().find_map(|l| match &l.mlp {
+            Qwen3MoEFeedForward::MoE(b) => b.switch_mlp.offloaded_experts(),
+            Qwen3MoEFeedForward::Dense(_) => None,
+        })
+    }
+
+    /// Serve routed experts from `experts_dir` on SSD/NVMe instead of RAM.
+    pub fn enable_expert_offloading(
+        &mut self,
+        experts_dir: &std::path::Path,
+    ) -> Result<(), Exception> {
+        self.enable_expert_offloading_inner(experts_dir, None)
+    }
+
+    /// Serve routed experts from `experts_dir` with an explicit slab budget in bytes.
+    pub fn enable_expert_offloading_with_slab_bytes(
+        &mut self,
+        experts_dir: &std::path::Path,
+        slab_bytes: usize,
+    ) -> Result<(), Exception> {
+        self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
+    }
+
+    fn enable_expert_offloading_inner(
+        &mut self,
+        experts_dir: &std::path::Path,
+        slab_bytes: Option<usize>,
+    ) -> Result<(), Exception> {
+        let expected = self.config.num_experts as usize;
+        crate::common::switch_mlp::attach_switch_mlp_offload(
+            experts_dir,
+            slab_bytes,
+            expected,
+            self.model
+                .layers
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(i, l)| match &mut l.mlp {
+                    Qwen3MoEFeedForward::MoE(b) => Some((i, &mut b.switch_mlp)),
+                    Qwen3MoEFeedForward::Dense(_) => None,
+                }),
+        )
+    }
+
     /// Forward pass through full model, with an optional KV cache.
     pub fn forward_with_cache(
         &mut self,
@@ -1065,38 +1131,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_feed_forward_dense_dispatch() {
-        let config = tiny_moe_config();
-        let mut mlp = Qwen3MoEFeedForward::Dense(
-            Qwen3MoEDenseMLP::new(config.hidden_size, config.intermediate_size).unwrap(),
-        );
-        let x = pmetal_runtime::compat::random::uniform_range(
-            -1.0,
-            1.0,
-            &[1, 4, config.hidden_size],
-            pmetal_runtime::compat::Dtype::Float32,
-        );
-        let out = mlp.forward(&x).unwrap();
-        assert_eq!(out.shape(), &[1, 4, config.hidden_size]);
-    }
-
-    #[test]
-    #[serial]
-    fn test_feed_forward_moe_dispatch() {
-        let config = tiny_moe_config();
-        let mut mlp = Qwen3MoEFeedForward::MoE(Qwen3MoEBlock::new(&config).unwrap());
-        let x = pmetal_runtime::compat::random::uniform_range(
-            -1.0,
-            1.0,
-            &[1, 4, config.hidden_size],
-            pmetal_runtime::compat::Dtype::Float32,
-        );
-        let out = mlp.forward(&x).unwrap();
-        assert_eq!(out.shape(), &[1, 4, config.hidden_size]);
-    }
-
-    #[test]
-    #[serial]
     fn test_tie_word_embeddings_none_lm_head() {
         let mut config = tiny_moe_config();
         config.tie_word_embeddings = true;
@@ -1155,21 +1189,6 @@ mod tests {
             ffn_moe.num_parameters() > ffn_dense.num_parameters(),
             "MoE should have more parameters than Dense"
         );
-    }
-
-    #[test]
-    #[serial]
-    fn test_moe_block_forward_shape() {
-        let config = tiny_moe_config();
-        let mut block = Qwen3MoEBlock::new(&config).unwrap();
-        let x = pmetal_runtime::compat::random::uniform_range(
-            -1.0,
-            1.0,
-            &[2, 5, config.hidden_size],
-            pmetal_runtime::compat::Dtype::Float32,
-        );
-        let out = block.forward(&x).unwrap();
-        assert_eq!(out.shape(), &[2, 5, config.hidden_size]);
     }
 
     fn max_diff(a: &Array, b: &Array) -> f32 {
@@ -1440,7 +1459,11 @@ mod tests {
         let mut model = Qwen3MoE::new(config.clone()).unwrap();
         let input_ids = Array::from_slice(&[1i32, 2, 3, 4], &[1, 4]);
         let out = model.forward(&input_ids, None, None).unwrap();
+        out.eval().unwrap();
         assert_eq!(out.shape(), &[1, 4, config.vocab_size]);
+        let vals = out.as_slice::<f32>().to_vec();
+        assert!(vals.iter().all(|v| v.is_finite()));
+        assert!(vals.iter().any(|&v| v != 0.0));
     }
 
     #[test]

@@ -620,6 +620,7 @@ fn gemma_config(layer_types: &[&str], hidden: i32, shared: i32) -> Gemma4Config 
         num_experts: None,
         top_k_experts: None,
         moe_intermediate_size: None,
+        use_bidirectional_attention: None,
     }
 }
 
@@ -835,12 +836,11 @@ impl<'v> MtpDrafter<Gemma4MtpVerifier<'v>> for CheckedGemmaHead<'_> {
 /// Greedy decoding with the repetition, frequency and presence penalties on,
 /// as `GenerationConfig::default()` and model-card presets turn them on.
 fn penalized_config() -> GenerationConfig {
-    GenerationConfig {
-        repetition_penalty: 1.3,
-        frequency_penalty: 0.5,
-        presence_penalty: 1.5,
-        ..greedy_config()
-    }
+    let mut cfg = greedy_config();
+    cfg.repetition_penalty = 1.3;
+    cfg.frequency_penalty = 0.5;
+    cfg.presence_penalty = 1.5;
+    cfg
 }
 
 /// Plain greedy decoding through the `DecodeSampler`, which applies the

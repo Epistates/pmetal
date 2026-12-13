@@ -822,12 +822,10 @@ fn gemma4_31b_parity() {
     // var.
     let model_path = PathBuf::from(&model_id);
     if !model_path.exists() {
-        eprintln!(
+        panic!(
             "Real-weights path {model_path:?} does not exist locally. \
-             Set the sidecar's `model_id` to an absolute path to a local \
-             clone. Skipping."
+             Set the sidecar's `model_id` to an absolute path to a local clone."
         );
-        return;
     }
     let dyn_model = pmetal_models::dispatcher::DynamicModel::load(&model_path)
         .expect("dispatcher loads gemma4 model");

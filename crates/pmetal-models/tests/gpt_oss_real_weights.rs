@@ -130,10 +130,7 @@ fn report(engine: &str, how: &str, got: &Array, r: &Reference) {
 fn native_gpt_oss_20b_decodes_as_transformers() {
     use pmetal_runtime::gpt_oss_native::{NativeCache, forward_step, load_config, load_model};
 
-    let Some(r) = reference() else {
-        eprintln!("PMETAL_GPT_OSS_DIR / PMETAL_GPT_OSS_REFERENCE not set; skipping");
-        return;
-    };
+    let r = reference().expect("PMETAL_GPT_OSS_DIR and PMETAL_GPT_OSS_REFERENCE must be set");
     let config = load_config(&r.dir).expect("config");
     let weights = load_model(&r.dir, &config).expect("weights");
     drain_bridge("native load");
@@ -167,10 +164,7 @@ fn native_gpt_oss_20b_decodes_as_transformers() {
 fn dynamic_gpt_oss_20b_decodes_as_transformers() {
     use pmetal_models::DynamicModel;
 
-    let Some(r) = reference() else {
-        eprintln!("PMETAL_GPT_OSS_DIR / PMETAL_GPT_OSS_REFERENCE not set; skipping");
-        return;
-    };
+    let r = reference().expect("PMETAL_GPT_OSS_DIR and PMETAL_GPT_OSS_REFERENCE must be set");
     let mut model = DynamicModel::load(&r.dir).expect("checkpoint loads");
     drain_bridge("dynamic load");
 

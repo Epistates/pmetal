@@ -18,12 +18,9 @@ use pmetal_models::pooling::{PoolingMode, SentenceTransformerConfig, normalize_e
 use pmetal_models::{DynamicModel, ModelArchitecture};
 
 fn check(tolerance: Tolerance, min_cosine: f32) {
-    let Ok(dir) = std::env::var("PMETAL_MINILM_DIR") else {
-        eprintln!(
-            "SKIPPED: set PMETAL_MINILM_DIR to a sentence-transformers/all-MiniLM-L6-v2 snapshot"
-        );
-        return;
-    };
+    let dir = std::env::var("PMETAL_MINILM_DIR").expect(
+        "PMETAL_MINILM_DIR must be set to a sentence-transformers/all-MiniLM-L6-v2 snapshot",
+    );
     let dir = std::path::Path::new(&dir);
 
     let pipeline = SentenceTransformerConfig::from_dir(dir)
@@ -70,6 +67,7 @@ fn check(tolerance: Tolerance, min_cosine: f32) {
 }
 
 #[test]
+#[ignore = "requires PMETAL_MINILM_DIR (~90 MB)"]
 fn the_released_minilm_reproduces_its_sentence_embeddings() {
     check(Tolerance::new(1e-4, 1e-5), 0.99999);
 }

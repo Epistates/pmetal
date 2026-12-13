@@ -1070,6 +1070,72 @@ impl NemotronHForCausalLM {
     pub fn eval(&self) -> Result<(), Exception> {
         pmetal_runtime::compat::ModuleParametersExt::eval(self)
     }
+
+    /// Replace routed expert stacks with `[1, 1, 1]` placeholders before
+    /// loading a checkpoint with `prefer_expert_offload = true`.
+    pub fn use_placeholder_experts(&mut self) {
+        for layer in &mut self.backbone.layers {
+            if let NemotronHMixer::Moe(block) = &mut layer.mixer {
+                block.switch_mlp = PlainSwitchMlp::new_placeholder(block.switch_mlp.top_k);
+            }
+        }
+    }
+
+    /// Whether any MoE layer holds placeholder routed experts awaiting offload.
+    pub fn requires_expert_offloading(&self) -> bool {
+        self.backbone
+            .layers
+            .iter()
+            .any(|l| matches!(&l.mixer, NemotronHMixer::Moe(b) if b.switch_mlp.is_placeholder()))
+    }
+
+    /// The shared SSD/NVMe expert reader, once [`Self::enable_expert_offloading`] has run.
+    pub fn offloaded_experts(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::expert_offload::OffloadedExperts>> {
+        self.backbone.layers.iter().find_map(|l| match &l.mixer {
+            NemotronHMixer::Moe(b) => b.switch_mlp.offloaded_experts(),
+            _ => None,
+        })
+    }
+
+    /// Serve routed experts from `experts_dir` on SSD/NVMe instead of RAM.
+    pub fn enable_expert_offloading(
+        &mut self,
+        experts_dir: &std::path::Path,
+    ) -> Result<(), Exception> {
+        self.enable_expert_offloading_inner(experts_dir, None)
+    }
+
+    /// Serve routed experts from `experts_dir` with an explicit slab budget in bytes.
+    pub fn enable_expert_offloading_with_slab_bytes(
+        &mut self,
+        experts_dir: &std::path::Path,
+        slab_bytes: usize,
+    ) -> Result<(), Exception> {
+        self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
+    }
+
+    fn enable_expert_offloading_inner(
+        &mut self,
+        experts_dir: &std::path::Path,
+        slab_bytes: Option<usize>,
+    ) -> Result<(), Exception> {
+        let expected = self.config().n_routed_experts.unwrap_or(0) as usize;
+        crate::common::switch_mlp::attach_plain_switch_mlp_offload(
+            experts_dir,
+            slab_bytes,
+            expected,
+            self.backbone
+                .layers
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(i, l)| match &mut l.mixer {
+                    NemotronHMixer::Moe(b) => Some((i, &mut b.switch_mlp)),
+                    _ => None,
+                }),
+        )
+    }
 }
 
 /// Bring a released Nemotron-H checkpoint to the layout the model holds: each
@@ -1112,10 +1178,30 @@ pub fn load_nemotron_h_weights(
     model_dir: &std::path::Path,
     policy: &crate::loader::LoadPolicy,
 ) -> Result<(), crate::loader::LoadError> {
-    crate::loader::load_prepared(model, model_dir, policy, |weights, _| {
-        sanitize_nemotron_h_checkpoint(weights)
-            .map_err(|e| crate::loader::LoadError::SafeTensors(e.to_string()))
-    })
+    load_nemotron_h_weights_with_options(model, model_dir, policy, false)
+}
+
+/// [`load_nemotron_h_weights`] with optional routed-expert skip for SSD offload.
+pub fn load_nemotron_h_weights_with_options(
+    model: &mut NemotronHForCausalLM,
+    model_dir: &std::path::Path,
+    policy: &crate::loader::LoadPolicy,
+    skip_routed_experts: bool,
+) -> Result<(), crate::loader::LoadError> {
+    crate::loader::load_prepared_filtered(
+        model,
+        model_dir,
+        policy,
+        &[],
+        |key| {
+            !(skip_routed_experts
+                && (key.contains(".mixer.experts.") || key.contains(".mixer.switch_mlp.")))
+        },
+        |weights, _| {
+            sanitize_nemotron_h_checkpoint(weights)
+                .map_err(|e| crate::loader::LoadError::SafeTensors(e.to_string()))
+        },
+    )
 }
 
 #[cfg(test)]

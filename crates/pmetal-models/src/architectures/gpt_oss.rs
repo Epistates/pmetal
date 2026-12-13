@@ -1532,10 +1532,17 @@ mod tests {
             config.router_aux_loss_coef,
         )
         .unwrap();
-        let x = Array::zeros_f32(&[2, 5, config.hidden_size]);
+        let x = pmetal_runtime::compat::random::normal(
+            &[2, 5, config.hidden_size],
+            pmetal_runtime::compat::Dtype::Float32,
+        );
         let out = moe.forward(&x).unwrap();
+        out.eval().unwrap();
         assert_eq!(out.shape(), &[2, 5, config.hidden_size]);
         assert!(moe.has_stacked_moe());
+        let vals = out.as_slice::<f32>().to_vec();
+        assert!(vals.iter().all(|v| v.is_finite()));
+        assert!(vals.iter().any(|&v| v != 0.0));
     }
 
     #[test]

@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 const PARAM_EVAL_BATCH_SIZE: usize = 128;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DynamicModelLoadOptions {
     pub prefer_expert_offload: bool,
     /// Keep a quantized (MLX) checkpoint's projections, embedding tables and
@@ -41,6 +41,12 @@ pub struct DynamicModelLoadOptions {
     /// ([`ModelArchitecture::keeps_quantized_packed`]); those unpack, and log
     /// that they did.
     pub keep_quantized: bool,
+    /// Optional donor checkpoint directory supplying higher-precision or BF16
+    /// Per-Layer Embedding (PLE) / n-gram weights (`--ple-model`).
+    pub ple_model_dir: Option<std::path::PathBuf>,
+    /// Policy for streaming large PLE / n-gram embedding tables from SSD/NVMe
+    /// (`auto`, `on`, `off`).
+    pub ple_offload: pmetal_runtime::disk_embedding::PleOffloadMode,
 }
 
 fn is_quantized_gguf_linear(proj_path: &str, quantized_tensors: &HashSet<String>) -> bool {
@@ -105,16 +111,27 @@ fn load_checked<M: ModuleParametersExt, T>(
 /// With `policy.keep_quantized`, the experts of an MLX-quantized checkpoint
 /// (already stacked, as a conversion stores them) stay packed for the gather
 /// matmuls, as do its projections.
-fn load_with_stacked_experts<M: ModuleParametersExt + VisitLinears>(
+fn load_with_stacked_experts_filtered<M: ModuleParametersExt + VisitLinears>(
     family: &str,
     model: &mut M,
     model_dir: &Path,
     policy: &LoadPolicy,
+    skip_routed_experts: bool,
 ) -> Result<(), Exception> {
-    crate::loader::load_prepared(model, model_dir, policy, |weights, _| {
-        crate::loader::experts::stack_experts(family, weights)
-            .map_err(|e| crate::loader::LoadError::SafeTensors(e.to_string()))
-    })
+    crate::loader::load_prepared_filtered(
+        model,
+        model_dir,
+        policy,
+        &[],
+        |key| {
+            !(skip_routed_experts
+                && (key.contains(".mlp.experts.") || key.contains(".mlp.switch_mlp.")))
+        },
+        |weights, _| {
+            crate::loader::experts::stack_experts(family, weights)
+                .map_err(|e| crate::loader::LoadError::SafeTensors(e.to_string()))
+        },
+    )
     .map_err(|e| Exception::custom(e.to_string()))
 }
 
@@ -274,6 +291,14 @@ pub enum ModelArchitecture {
     /// Qwen4-Exp (Qwen3.8-Flash-Next): hybrid GDN / indexed attention with
     /// hyper-connections and PLE n-gram embeddings. Text tower.
     Qwen4Exp,
+    /// Thinking Machines Inkling 2 / Inkling 2 Loop (`inkling2`, `inkling2_loop`).
+    Inkling2,
+    /// Nanbeige looped GQA decoder (`nanbeige`).
+    Nanbeige,
+    /// Liquid AI LFM3 hybrid short-convolution and sliding/full attention (`lfm3`).
+    Lfm3,
+    /// OpenBMB MiniCPM5-MoE gated-attention sparse MoE decoder (`minicpm5_moe`).
+    MiniCpm5MoE,
 }
 
 impl std::fmt::Display for ModelArchitecture {
@@ -298,7 +323,11 @@ impl std::fmt::Display for ModelArchitecture {
             Self::Bert => write!(f, "BERT"),
             Self::DiffusionGemma => write!(f, "DiffusionGemma"),
             Self::Mllama => write!(f, "Llama 3.2 Vision (Mllama)"),
-            Self::Qwen4Exp => write!(f, "Qwen4-Exp (Qwen3.8-Flash-Next)"),
+            Self::Qwen4Exp => write!(f, "Qwen4 (Qwen4-MoE / Qwen3.8-Flash-Next)"),
+            Self::Inkling2 => write!(f, "Inkling 2"),
+            Self::Nanbeige => write!(f, "Nanbeige"),
+            Self::Lfm3 => write!(f, "LFM3"),
+            Self::MiniCpm5MoE => write!(f, "MiniCPM5 MoE"),
         }
     }
 }
@@ -328,10 +357,7 @@ impl ModelArchitecture {
     /// checkpoint's weights packed. The others unpack every quantized tensor to
     /// dense, and say so when they were asked not to.
     pub fn keeps_quantized_packed(self) -> bool {
-        !matches!(
-            self,
-            Self::Bert | Self::DiffusionGemma | Self::Mllama | Self::Qwen4Exp
-        )
+        !matches!(self, Self::Bert | Self::DiffusionGemma | Self::Mllama)
     }
 
     /// The variant's name as a bare identifier, with no spacing or branding.
@@ -361,6 +387,10 @@ impl ModelArchitecture {
             Self::DiffusionGemma => "DiffusionGemma",
             Self::Mllama => "Mllama",
             Self::Qwen4Exp => "Qwen4Exp",
+            Self::Inkling2 => "Inkling2",
+            Self::Nanbeige => "Nanbeige",
+            Self::Lfm3 => "Lfm3",
+            Self::MiniCpm5MoE => "MiniCpm5MoE",
         }
     }
 
@@ -437,6 +467,14 @@ impl ModelArchitecture {
                 let parsed = Qwen4ExpConfig::from_json(&nested)?;
                 serde_json::to_value(&parsed).map_err(|e| Exception::custom(e.to_string()))
             }
+            Self::Inkling2 => {
+                let parsed = Inkling2Config::from_config_json(config_content)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                serde_json::to_value(&parsed).map_err(|e| Exception::custom(e.to_string()))
+            }
+            Self::Nanbeige => round_trip!(NanbeigeConfig, config_content),
+            Self::Lfm3 => round_trip!(Lfm3Config, config_content),
+            Self::MiniCpm5MoE => round_trip!(MiniCpm5MoeConfig, config_content),
         }
     }
 
@@ -454,7 +492,7 @@ impl ModelArchitecture {
     }
 }
 
-/// Dispatch an expression uniformly across all 20 `DynamicModel` variants,
+/// Dispatch an expression uniformly across all 24 `DynamicModel` variants,
 /// binding the inner model to `$m`.
 macro_rules! dispatch_all {
     ($self:expr, |$m:ident| $body:expr) => {
@@ -479,6 +517,10 @@ macro_rules! dispatch_all {
             Self::DiffusionGemma($m) => $body,
             Self::Mllama($m) => $body,
             Self::Qwen4Exp($m) => $body,
+            Self::Inkling2($m) => $body,
+            Self::Nanbeige($m) => $body,
+            Self::Lfm3($m) => $body,
+            Self::MiniCpm5MoE($m) => $body,
         }
     };
 }
@@ -531,6 +573,10 @@ macro_rules! dispatch_architecture {
             Self::DiffusionGemma(_) => ModelArchitecture::DiffusionGemma,
             Self::Mllama(_) => ModelArchitecture::Mllama,
             Self::Qwen4Exp(_) => ModelArchitecture::Qwen4Exp,
+            Self::Inkling2(_) => ModelArchitecture::Inkling2,
+            Self::Nanbeige(_) => ModelArchitecture::Nanbeige,
+            Self::Lfm3(_) => ModelArchitecture::Lfm3,
+            Self::MiniCpm5MoE(_) => ModelArchitecture::MiniCpm5MoE,
         }
     };
 }
@@ -914,6 +960,10 @@ pub enum DynamicModel {
     DiffusionGemma(DiffusionGemmaForBlockDiffusion),
     Mllama(MllamaForConditionalGeneration),
     Qwen4Exp(Qwen4ExpForCausalLM),
+    Inkling2(Inkling2ForCausalLM),
+    Nanbeige(NanbeigeForCausalLM),
+    Lfm3(Lfm3ForCausalLM),
+    MiniCpm5MoE(MiniCpm5MoeForCausalLM),
 }
 
 impl std::fmt::Debug for DynamicModel {
@@ -1045,6 +1095,31 @@ impl DynamicModel {
                 let config = Qwen4ExpConfig::from_json(&unwrap_text_config(config_content)?)?;
                 Ok(Self::Qwen4Exp(Qwen4ExpForCausalLM::new(config)?))
             }
+            ModelArchitecture::Inkling2 => {
+                let cfg = Inkling2Config::from_config_json(config_content)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let text_cfg = cfg.text_config.unwrap_or_default();
+                Ok(Self::Inkling2(Inkling2ForCausalLM::new(text_cfg)?))
+            }
+            ModelArchitecture::Nanbeige => {
+                simple_new!(
+                    NanbeigeConfig,
+                    NanbeigeForCausalLM::new,
+                    config_content,
+                    Nanbeige
+                )
+            }
+            ModelArchitecture::Lfm3 => {
+                simple_new!(Lfm3Config, Lfm3ForCausalLM::new, config_content, Lfm3)
+            }
+            ModelArchitecture::MiniCpm5MoE => {
+                simple_new!(
+                    MiniCpm5MoeConfig,
+                    MiniCpm5MoeForCausalLM::new,
+                    config_content,
+                    MiniCpm5MoE
+                )
+            }
         }
     }
 
@@ -1098,16 +1173,28 @@ impl DynamicModel {
                 let effective = unwrap_text_config(&config_content)?;
                 let config: Llama4TextConfig =
                     json5::from_str(&effective).map_err(|e| Exception::custom(e.to_string()))?;
+                let skip_routed_experts =
+                    options.prefer_expert_offload && config.num_local_experts > 0;
                 let mut model = Llama4ForCausalLM::new(config)?;
+                let mut policy = ModelArchitecture::Llama4
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.feed_forward.experts.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
                 // The fused experts are in transformers' layout, which an MLX
                 // conversion does not use, so they are dense either way; the
                 // projections and tables of a quantized checkpoint stay packed.
-                crate::loader::load_prepared(
+                crate::loader::load_prepared_filtered(
                     &mut model,
                     model_dir,
-                    &ModelArchitecture::Llama4
-                        .load_policy()
-                        .keeping_quantized(options.keep_quantized),
+                    &policy,
+                    &[],
+                    |key| !(skip_routed_experts && key.contains(".feed_forward.experts.")),
                     |weights, packed| {
                         packed.rename(|module| {
                             crate::architectures::llama4::sanitize_key(&format!("{module}.weight"))
@@ -1144,14 +1231,24 @@ impl DynamicModel {
             ModelArchitecture::Qwen3MoE => {
                 let config: Qwen3MoEConfig = json5::from_str(&config_content)
                     .map_err(|e| Exception::custom(e.to_string()))?;
+                let skip_routed_experts = options.prefer_expert_offload && config.num_experts > 0;
                 let mut model = Qwen3MoE::new(config)?;
-                load_with_stacked_experts(
+                let mut policy = ModelArchitecture::Qwen3MoE
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.mlp.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                load_with_stacked_experts_filtered(
                     "qwen3_moe",
                     &mut model,
                     model_dir,
-                    &ModelArchitecture::Qwen3MoE
-                        .load_policy()
-                        .keeping_quantized(options.keep_quantized),
+                    &policy,
+                    skip_routed_experts,
                 )?;
                 eval_module_parameters_batched(&model)?;
                 Ok(Self::Qwen3MoE(model))
@@ -1266,8 +1363,23 @@ impl DynamicModel {
                         "this routing method selects experts on the scores alone, with no bias",
                     ));
                 }
+                let skip_routed_experts =
+                    options.prefer_expert_offload && config.n_routed_experts.unwrap_or(0) > 0;
                 let mut model = DeepSeek::new(config)?;
-                load_with_stacked_experts("deepseek", &mut model, model_dir, &policy)?;
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.mlp.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                load_with_stacked_experts_filtered(
+                    "deepseek",
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    skip_routed_experts,
+                )?;
                 eval_module_parameters_batched(&model)?;
                 Ok(Self::DeepSeek(model))
             }
@@ -1281,13 +1393,19 @@ impl DynamicModel {
             ),
             // All of the checkpoint or none of it: see `load_granite_weights`.
             ModelArchitecture::Granite => {
-                let mut model =
-                    GraniteForCausalLM::new(GraniteConfig::from_config_json(&config_content)?)?;
-                let report = crate::architectures::granite_hybrid::load_granite_weights_with(
-                    &mut model,
-                    model_dir,
-                    options.keep_quantized,
-                )?;
+                let config = GraniteConfig::from_config_json(&config_content)?;
+                let skip_routed_experts = options.prefer_expert_offload && config.num_experts() > 0;
+                let mut model = GraniteForCausalLM::new(config)?;
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                }
+                let report =
+                    crate::architectures::granite_hybrid::load_granite_weights_with_options(
+                        &mut model,
+                        model_dir,
+                        options.keep_quantized,
+                        skip_routed_experts,
+                    )?;
                 tracing::debug!(
                     "Granite weight load: {} loaded, {} ignored by design",
                     report.loaded,
@@ -1302,13 +1420,24 @@ impl DynamicModel {
             ModelArchitecture::NemotronH => {
                 let config: NemotronHConfig = json5::from_str(&config_content)
                     .map_err(|e| Exception::custom(e.to_string()))?;
+                let skip_routed_experts =
+                    options.prefer_expert_offload && config.n_routed_experts.unwrap_or(0) > 0;
                 let mut model = NemotronHForCausalLM::new(config)?;
-                crate::architectures::nemotron_h::load_nemotron_h_weights(
+                let mut policy = ModelArchitecture::NemotronH
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.mixer.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                crate::architectures::nemotron_h::load_nemotron_h_weights_with_options(
                     &mut model,
                     model_dir,
-                    &ModelArchitecture::NemotronH
-                        .load_policy()
-                        .keeping_quantized(options.keep_quantized),
+                    &policy,
+                    skip_routed_experts,
                 )
                 .map_err(|e| Exception::custom(e.to_string()))?;
                 eval_module_parameters_batched(&model)?;
@@ -1347,23 +1476,94 @@ impl DynamicModel {
                         Qwen3NextRoutedExpertMode::Resident
                     },
                 )?;
+                let ngram_rows_on_disk = match options.ple_offload {
+                    pmetal_runtime::disk_embedding::PleOffloadMode::On => true,
+                    pmetal_runtime::disk_embedding::PleOffloadMode::Off => false,
+                    pmetal_runtime::disk_embedding::PleOffloadMode::Auto | _ => {
+                        model.config.ngram_table_bytes()
+                            > Qwen4ExpLoadOptions::RESIDENT_NGRAM_LIMIT_BYTES
+                    }
+                };
                 let load_options = Qwen4ExpLoadOptions {
                     skip_routed_experts,
-                    ngram_rows_on_disk: model.config.ngram_table_bytes()
-                        > Qwen4ExpLoadOptions::RESIDENT_NGRAM_LIMIT_BYTES,
+                    ngram_rows_on_disk,
                     // NVFP4 experts stay packed.
                     unpack_quantized_experts: false,
+                    keep_quantized: options.keep_quantized,
+                    ple_dir: options.ple_model_dir,
+                    ple_offload: Some(options.ple_offload),
                 };
                 let report = load_qwen4_exp_weights(&mut model, model_dir, load_options)
                     .map_err(|e| Exception::custom(e.to_string()))?;
                 tracing::info!(
-                    ngram_rows_on_disk = load_options.ngram_rows_on_disk,
+                    ngram_rows_on_disk = ngram_rows_on_disk,
                     "Qwen4-Exp weight load: {} loaded, {} skipped by design (vision tower, MTP)",
                     report.loaded,
                     report.skipped.len()
                 );
                 eval_module_parameters_batched(&model)?;
                 Ok(Self::Qwen4Exp(model))
+            }
+            ModelArchitecture::Inkling2 => {
+                let cfg = Inkling2Config::from_config_json(&config_content)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let text_cfg = cfg.text_config.unwrap_or_default();
+                let mut model = Inkling2ForCausalLM::new(text_cfg)?;
+                load_inkling2_weights_with_options(
+                    &mut model,
+                    model_dir,
+                    options.prefer_expert_offload,
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                eval_module_parameters_batched(&model)?;
+                model.eval()?;
+                Ok(Self::Inkling2(model))
+            }
+            ModelArchitecture::Nanbeige => simple_load!(
+                NanbeigeConfig,
+                NanbeigeForCausalLM::new,
+                &config_content,
+                model_dir,
+                Nanbeige,
+                options
+            ),
+            ModelArchitecture::Lfm3 => {
+                let config: Lfm3Config = json5::from_str(&config_content)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let mut model = Lfm3ForCausalLM::new(config)?;
+                let policy = ModelArchitecture::Lfm3
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                load_lfm3_weights(&mut model, model_dir, &policy)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Lfm3(model))
+            }
+            ModelArchitecture::MiniCpm5MoE => {
+                let config: MiniCpm5MoeConfig = json5::from_str(&config_content)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let skip_routed_experts =
+                    options.prefer_expert_offload && config.n_routed_experts > 0;
+                let mut model = MiniCpm5MoeForCausalLM::new(config)?;
+                let mut policy = ModelArchitecture::MiniCpm5MoE
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.mlp.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                load_minicpm5_moe_weights_with_options(
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    skip_routed_experts,
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::MiniCpm5MoE(model))
             }
             ModelArchitecture::GptOss => {
                 let config: GptOssConfig = json5::from_str(&config_content)
@@ -1407,15 +1607,88 @@ impl DynamicModel {
                         ));
                     }
                 }
+                let ple_dir = options.ple_model_dir.as_deref().unwrap_or(model_dir);
+                let ple_candidates = [
+                    "model.embed_tokens_per_layer".to_string(),
+                    "model.language_model.embed_tokens_per_layer".to_string(),
+                    "language_model.model.embed_tokens_per_layer".to_string(),
+                ];
+                let stream_ple_from_disk = if config.uses_per_layer_inputs() {
+                    match options.ple_offload {
+                        pmetal_runtime::disk_embedding::PleOffloadMode::On => true,
+                        pmetal_runtime::disk_embedding::PleOffloadMode::Off => false,
+                        pmetal_runtime::disk_embedding::PleOffloadMode::Auto | _ => {
+                            pmetal_runtime::disk_embedding::DiskEmbeddingTable::estimate_safetensors_single_bytes(
+                                ple_dir,
+                                &ple_candidates,
+                            )
+                            .map_err(|e| Exception::custom(e.to_string()))?
+                            .unwrap_or(0)
+                                > pmetal_runtime::disk_embedding::DEFAULT_PLE_OFFLOAD_LIMIT_BYTES
+                        }
+                    }
+                } else {
+                    false
+                };
+                if stream_ple_from_disk {
+                    policy.unloaded_params.push(Exemption::new(
+                        "model.per_layer_inputs.embed_tokens.weight",
+                        "PLE embedding table is streamed from NVMe/SSD",
+                    ));
+                }
+                let skip_routed_experts =
+                    options.prefer_expert_offload && config.enable_moe_block.unwrap_or(false);
+                if skip_routed_experts {
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.moe.experts.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
                 let mut model = crate::architectures::gemma4::Gemma4ForCausalLM::new(config)?;
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                }
                 // With `keep_quantized`, an MLX-quantized checkpoint's
                 // projections, tables and experts come back still packed.
-                let (weights, packed) = crate::loader::read_gemma4_checkpoint(
+                let (weights, packed) = crate::loader::read_gemma4_checkpoint_with(
                     &mut model,
                     model_dir,
                     options.keep_quantized,
+                    options.ple_model_dir.as_deref(),
+                    stream_ple_from_disk,
+                    skip_routed_experts,
                 )
                 .map_err(|e| Exception::custom(e.to_string()))?;
+                if stream_ple_from_disk
+                    && let Some(ref mut per_layer) = model.model.per_layer_inputs
+                {
+                    let out_dtype = weights
+                        .iter()
+                        .find(|(k, _)| k.ends_with(".norm.weight") && !k.contains("layers."))
+                        .map(|(_, w)| w.dtype())
+                        .unwrap_or_else(|| model.model.norm.weight.as_ref().dtype());
+                    let table = pmetal_runtime::disk_embedding::DiskEmbeddingTable::open_safetensors_single(
+                        ple_dir,
+                        &ple_candidates,
+                        out_dtype,
+                        pmetal_runtime::gemma4_native::normalize_checkpoint_key,
+                    )
+                    .map_err(|e| Exception::custom(e.to_string()))?
+                    .ok_or_else(|| {
+                        Exception::custom(format!(
+                            "Gemma 4: missing model.embed_tokens_per_layer.weight in {}",
+                            ple_dir.display()
+                        ))
+                    })?;
+                    tracing::info!(
+                        rows = table.rows(),
+                        dim = table.dim,
+                        encoding = ?table.encoding,
+                        source = %ple_dir.display(),
+                        "Gemma 4: streaming embed_tokens_per_layer from NVMe/SSD"
+                    );
+                    per_layer.set_disk_embed_tokens(Arc::new(table));
+                }
                 let report = load_checked(&mut model, model_dir, &policy, |model| {
                     let report = crate::architectures::gemma4::load_gemma4_weights(model, &weights)
                         .map_err(|e| Exception::custom(e.to_string()))?;
@@ -1792,7 +2065,7 @@ impl DynamicModel {
 
     pub fn forward(&mut self, input_ids: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
         dispatch_groups!(self;
-            [Llama, Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Qwen4Exp, Gemma4]
+            [Llama, Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Qwen4Exp, Gemma4, Inkling2, Nanbeige, Lfm3, MiniCpm5MoE]
                 => |m| m.forward(input_ids, mask),
             [Llama4, Qwen3MoE, DeepSeek, Cohere, Granite, GptOss]
                 => |m| m.forward(input_ids, mask, None);
@@ -1836,7 +2109,8 @@ impl DynamicModel {
         dispatch_groups!(self;
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Qwen3Next, Gemma, Gemma4,
-                Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, NemotronH, GptOss, Mllama
+                Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, NemotronH, GptOss, Mllama,
+                Nanbeige, Lfm3, MiniCpm5MoE
             ] => |m| m.forward_with_positions(input_ids, mask, positions);
             // BERT / DiffusionGemma / Qwen4Exp are not packed-position causal LMs.
             other => Err(Exception::custom(format!(
@@ -1950,6 +2224,8 @@ impl DynamicModel {
                 | Self::Cohere(_)
                 | Self::GptOss(_)
                 | Self::Mllama(_)
+                | Self::Nanbeige(_)
+                | Self::MiniCpm5MoE(_)
                 // Its Mamba layers reset where the positions restart.
                 | Self::NemotronH(_)
         )
@@ -1996,7 +2272,7 @@ impl DynamicModel {
         mask: Option<&Array>,
     ) -> Result<Array, Exception> {
         dispatch_groups!(self;
-            [Llama, Qwen2, Qwen3Next, Qwen4Exp, Mistral, Gemma]
+            [Llama, Qwen2, Qwen3Next, Qwen4Exp, Mistral, Gemma, Nanbeige, Lfm3, MiniCpm5MoE]
                 => |m| m.model.forward(input_ids, mask),
             [Llama4, Qwen3, Qwen3MoE, DeepSeek, Cohere, Granite, GptOss]
                 => |m| m.model.forward(input_ids, mask, None),
@@ -2008,6 +2284,7 @@ impl DynamicModel {
             Self::DiffusionGemma(m) => m.encode_hidden(input_ids),
             // Text-only trunk, as for `forward`.
             Self::Mllama(m) => m.forward_hidden(input_ids, mask),
+            Self::Inkling2(m) => m.forward_hidden(input_ids, mask, None, None),
         )
     }
 
@@ -2035,7 +2312,8 @@ impl DynamicModel {
         dispatch_groups!(self;
             [
                 Llama, Qwen2, Qwen3, Qwen3MoE, Qwen3Next, Gemma, Gemma4,
-                Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss
+                Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss,
+                Nanbeige, Lfm3, MiniCpm5MoE
             ] => |m| m.model.forward_with_positions(input_ids, mask, p);
             Self::Llama4(m) => m.model.forward(input_ids, mask, p),
             Self::NemotronH(m) => m.backbone.forward_with_positions(input_ids, mask, p),
@@ -2069,11 +2347,13 @@ impl DynamicModel {
         dispatch_groups!(self;
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Gemma, Mistral, Phi, Phi4,
-                DeepSeek, Cohere, Granite, GptOss, Gemma4, Mllama
+                DeepSeek, Cohere, Granite, GptOss, Gemma4, Mllama, Nanbeige, MiniCpm5MoE
             ] => |m| m.forward_with_cache_last(input_ids, mask, cache);
             Self::NemotronH(_)
             | Self::Qwen3Next(_)
             | Self::Qwen4Exp(_)
+            | Self::Inkling2(_)
+            | Self::Lfm3(_)
             | Self::Bert(_)
             | Self::DiffusionGemma(_) => Ok(last_token_hidden(
                 &self.forward_with_cache(input_ids, mask, cache)?,
@@ -2090,15 +2370,21 @@ impl DynamicModel {
         dispatch_groups!(self;
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Gemma, Mistral, Phi, Phi4,
-                DeepSeek, Cohere, Granite, GptOss, Gemma4, Mllama
+                DeepSeek, Cohere, Granite, GptOss, Gemma4, Mllama, Nanbeige, MiniCpm5MoE
             ] => |m| m.forward_with_cache(input_ids, mask, cache);
             // Hybrid recurrent+attention models require both a KV cache and a
             // Mamba/GDN state cache. Use `forward_with_hybrid_cache` instead.
-            Self::NemotronH(_) | Self::Qwen3Next(_) | Self::Qwen4Exp(_) => Err(Exception::custom(
-                "Hybrid architecture requires both KV and Mamba caches. \
-                 Use DynamicModel::forward_with_hybrid_cache with both \
-                 create_cache() and create_mamba_cache().",
-            )),
+            Self::NemotronH(_)
+            | Self::Qwen3Next(_)
+            | Self::Qwen4Exp(_)
+            | Self::Inkling2(_)
+            | Self::Lfm3(_) => {
+                Err(Exception::custom(
+                    "Hybrid architecture requires both KV and Mamba caches. \
+                     Use DynamicModel::forward_with_hybrid_cache with both \
+                     create_cache() and create_mamba_cache().",
+                ))
+            }
             // BERT is encoder-only (no autoregressive cache) — delegate to standard forward.
             Self::Bert(m) => EncoderModel::forward(m, input_ids, mask),
             // DiffusionGemma's KV cache is internal to its encoder–decoder
@@ -2154,7 +2440,7 @@ impl DynamicModel {
         dispatch_groups!(self;
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Qwen3Next, Gemma, Mistral,
-                Phi, Phi4, DeepSeek, Cohere, Granite, GptOss
+                Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, Nanbeige, Lfm3, MiniCpm5MoE
             ] => |m| Some(&mut m.model.grad_checkpoint);
             Self::NemotronH(m) => Some(&mut m.backbone.grad_checkpoint),
             // Gemma 4 (cross-layer KV sharing) and Mllama have cross-layer state
@@ -2167,7 +2453,7 @@ impl DynamicModel {
         dispatch_groups!(self;
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Qwen3Next, Gemma, Mistral,
-                Phi, Phi4, DeepSeek, Cohere, Granite, GptOss
+                Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, Nanbeige, Lfm3, MiniCpm5MoE
             ] => |m| Some(m.model.grad_checkpoint);
             Self::NemotronH(m) => Some(m.backbone.grad_checkpoint),
             _ => None,
@@ -2183,7 +2469,8 @@ impl DynamicModel {
         dispatch_groups!(self;
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Qwen3Next, Qwen4Exp, Gemma,
-                Gemma4, Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss
+                Gemma4, Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, Inkling2,
+                Nanbeige, Lfm3, MiniCpm5MoE
             ] => |m| Some(&mut m.model.embed_tokens);
             Self::NemotronH(m) => Some(&mut m.backbone.embeddings),
             Self::Mllama(m) => Some(&mut m.language_model.embed_tokens),
@@ -2196,9 +2483,11 @@ impl DynamicModel {
         dispatch_groups!(self;
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Qwen3Next, Qwen4Exp,
-                Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, NemotronH
+                Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, NemotronH,
+                Nanbeige, Lfm3, MiniCpm5MoE
             ] => |m| m.lm_head.as_ref();
             Self::Mllama(m) => Some(&m.lm_head),
+            Self::Inkling2(m) => Some(&m.lm_head),
             Self::Gemma(_)
             | Self::Gemma4(_)
             | Self::Bert(_)
@@ -2246,6 +2535,7 @@ impl DynamicModel {
             // `cap · tanh(logits / cap)`.
             Self::Gemma(m) => (1.0, m.model.config.final_logit_softcapping),
             Self::Gemma4(m) => (1.0, m.config.final_logit_softcapping),
+            Self::Inkling2(m) => (1.0, Some(m.config.final_logit_softcapping)),
             Self::Bert(_) | Self::DiffusionGemma(_) => return None,
             _ => (1.0, None),
         };
@@ -2334,7 +2624,7 @@ impl DynamicModel {
 
     fn create_cache_layout(&self, max_seq_len: usize) -> KVCache {
         dispatch_groups!(self;
-            [Llama, Gemma, Mistral, Phi, Phi4, DeepSeek, Granite, Qwen4Exp]
+            [Llama, Gemma, Mistral, Phi, Phi4, DeepSeek, Granite, Qwen4Exp, Inkling2, Nanbeige, Lfm3, MiniCpm5MoE]
                 => |m| m.create_cache(max_seq_len),
             [Qwen2, Qwen3, NemotronH, Qwen3Next] => |m| KVCache::new(KVCacheConfig::new(
                 m.config().num_hidden_layers() as usize,
@@ -2412,6 +2702,9 @@ impl DynamicModel {
             Self::Qwen3Next(m) => Some(MambaCache::new(m.config().num_hidden_layers() as usize)),
             // GDN state plus the indexer and PLE states; see `Qwen4ExpCacheLayout`.
             Self::Qwen4Exp(m) => Some(m.create_mamba_cache()),
+            // 4 short-conv slots per logical layer execution (kv + post_attn + post_mlp).
+            Self::Inkling2(m) => Some(m.create_mamba_cache()),
+            Self::Lfm3(m) => Some(m.create_mamba_cache()),
             // Only a Granite with Mamba layers; plain and MoE Granite are
             // attention-only.
             Self::Granite(m) => m.create_mamba_cache(),
@@ -2430,6 +2723,8 @@ impl DynamicModel {
             Self::NemotronH(m) => m.forward_with_cache(input_ids, mask, kv_cache, mamba_cache),
             Self::Qwen3Next(m) => m.forward_with_cache(input_ids, mask, kv_cache, mamba_cache),
             Self::Qwen4Exp(m) => m.forward_with_cache(input_ids, mask, kv_cache, mamba_cache),
+            Self::Inkling2(m) => m.forward_with_cache(input_ids, mask, kv_cache, mamba_cache),
+            Self::Lfm3(m) => m.forward_with_cache(input_ids, mask, kv_cache, mamba_cache),
             Self::Granite(m) => m.forward_with_hybrid_cache(input_ids, mask, kv_cache, mamba_cache),
             _ => self.forward_with_cache(input_ids, mask, kv_cache),
         }
@@ -2455,6 +2750,8 @@ impl DynamicModel {
             }
             Self::NemotronH(m) => m.forward_with_cache_last(input_ids, mask, kv_cache, mamba_cache),
             Self::Qwen4Exp(m) => m.forward_with_cache_last(input_ids, mask, kv_cache, mamba_cache),
+            Self::Inkling2(m) => m.forward_with_cache_last(input_ids, mask, kv_cache, mamba_cache),
+            Self::Lfm3(m) => m.forward_with_cache_last(input_ids, mask, kv_cache, mamba_cache),
             _ => self.forward_with_cache_last(input_ids, mask, kv_cache),
         }
     }
@@ -2605,6 +2902,30 @@ impl DynamicModel {
         }
     }
 
+    /// Access the underlying Qwen4ExpForCausalLM if this is a Qwen4 / Qwen4-Exp model.
+    pub fn as_qwen4_exp_mut(&mut self) -> Option<&mut Qwen4ExpForCausalLM> {
+        match self {
+            Self::Qwen4Exp(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Access the underlying Gemma4ForCausalLM if this is a Gemma 4 model.
+    pub fn as_gemma4_mut(&mut self) -> Option<&mut Gemma4ForCausalLM> {
+        match self {
+            Self::Gemma4(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Access the underlying Inkling2ForCausalLM if this is an Inkling 2 model.
+    pub fn as_inkling2_mut(&mut self) -> Option<&mut Inkling2ForCausalLM> {
+        match self {
+            Self::Inkling2(m) => Some(m),
+            _ => None,
+        }
+    }
+
     /// Access the underlying [`DiffusionGemmaForBlockDiffusion`] for
     /// block-autoregressive discrete-diffusion generation (`generate(...)`),
     /// which is not expressible through the standard causal `forward` path.
@@ -2628,7 +2949,7 @@ impl DynamicModel {
 
     pub fn vocab_size(&self) -> i32 {
         dispatch_groups!(self;
-            [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next]
+            [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Inkling2, Nanbeige, Lfm3, MiniCpm5MoE]
                 => |m| m.config().vocab_size(),
             [Llama4, Qwen3MoE, DeepSeek, Cohere, Granite, Gemma4, Qwen4Exp]
                 => |m| m.config.vocab_size;
@@ -2642,7 +2963,7 @@ impl DynamicModel {
 
     pub fn hidden_size(&self) -> i32 {
         dispatch_groups!(self;
-            [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next]
+            [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Inkling2, Nanbeige, Lfm3, MiniCpm5MoE]
                 => |m| m.config().hidden_size(),
             [Llama4, Qwen3MoE, DeepSeek, Cohere, Granite, Gemma4, Qwen4Exp]
                 => |m| m.config.hidden_size;
@@ -2655,22 +2976,87 @@ impl DynamicModel {
     }
 
     pub fn eval(&self) -> Result<(), Exception> {
+        if let Self::Inkling2(m) = self {
+            return m.eval();
+        }
         dispatch_all!(self, |m| eval_module_parameters_batched(m))
     }
 
     /// Enable SSD-offloaded MoE inference: each sparse layer reads the experts
     /// its tokens route to from `experts_dir`.
     ///
-    /// Only supported for architectures built on the Qwen 3.5 MoE block
-    /// (Qwen3Next, Qwen4Exp).
+    /// Supported across all 10 MoE architectures: Qwen3Next, Qwen4Exp,
+    /// Qwen3MoE, DeepSeek, MiniCPM5-MoE, Gemma 4 MoE, Llama 4, Granite MoE,
+    /// Nemotron-H MoE, and Inkling 2 MoE.
     /// The `experts_dir` should contain packed expert files from `pmetal pack-experts`.
     pub fn enable_expert_offloading(&mut self, experts_dir: &Path) -> Result<(), Exception> {
         match self {
             Self::Qwen3Next(m) => m.enable_expert_offloading(experts_dir),
             Self::Qwen4Exp(m) => m.enable_expert_offloading(experts_dir),
+            Self::Qwen3MoE(m) => m.enable_expert_offloading(experts_dir),
+            Self::DeepSeek(m) => m.enable_expert_offloading(experts_dir),
+            Self::MiniCpm5MoE(m) => m.enable_expert_offloading(experts_dir),
+            Self::Gemma4(m) => m.enable_expert_offloading(experts_dir),
+            Self::Llama4(m) => m.enable_expert_offloading(experts_dir),
+            Self::Granite(m) => m.enable_expert_offloading(experts_dir),
+            Self::NemotronH(m) => m.enable_expert_offloading(experts_dir),
+            Self::Inkling2(m) => m.enable_expert_offloading(experts_dir),
             _ => Err(Exception::custom(
-                "expert offloading is only supported for the qwen3_next and qwen4_exp architectures",
+                "expert offloading is only supported for MoE architectures (qwen3_next, qwen4_exp, qwen3_moe, deepseek, minicpm5_moe, gemma4, llama4, granite, nemotron_h, inkling2)",
             )),
+        }
+    }
+
+    /// Enable SSD-offloaded MoE inference with an explicit slab budget in bytes.
+    pub fn enable_expert_offloading_with_slab_bytes(
+        &mut self,
+        experts_dir: &Path,
+        slab_bytes: usize,
+    ) -> Result<(), Exception> {
+        match self {
+            Self::Qwen3Next(m) => {
+                m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes)
+            }
+            Self::Qwen4Exp(m) => {
+                m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes)
+            }
+            Self::Qwen3MoE(m) => {
+                m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes)
+            }
+            Self::DeepSeek(m) => {
+                m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes)
+            }
+            Self::MiniCpm5MoE(m) => {
+                m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes)
+            }
+            Self::Gemma4(m) => m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes),
+            Self::Llama4(m) => m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes),
+            Self::Granite(m) => m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes),
+            Self::NemotronH(m) => {
+                m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes)
+            }
+            Self::Inkling2(m) => {
+                m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes)
+            }
+            _ => Err(Exception::custom(
+                "expert offloading is only supported for MoE architectures (qwen3_next, qwen4_exp, qwen3_moe, deepseek, minicpm5_moe, gemma4, llama4, granite, nemotron_h, inkling2)",
+            )),
+        }
+    }
+
+    fn offloaded_experts(&self) -> Option<&Arc<crate::expert_offload::OffloadedExperts>> {
+        match self {
+            Self::Qwen3Next(m) => m.offloaded_experts(),
+            Self::Qwen4Exp(m) => m.offloaded_experts(),
+            Self::Qwen3MoE(m) => m.offloaded_experts(),
+            Self::DeepSeek(m) => m.offloaded_experts(),
+            Self::MiniCpm5MoE(m) => m.offloaded_experts(),
+            Self::Gemma4(m) => m.offloaded_experts(),
+            Self::Llama4(m) => m.offloaded_experts(),
+            Self::Granite(m) => m.offloaded_experts(),
+            Self::NemotronH(m) => m.offloaded_experts(),
+            Self::Inkling2(m) => m.offloaded_experts(),
+            _ => None,
         }
     }
 
@@ -2678,21 +3064,12 @@ impl DynamicModel {
     /// [`reset_expert_read_stats`](Self::reset_expert_read_stats), if expert
     /// offloading is enabled.
     pub fn expert_read_stats(&self) -> Option<crate::expert_offload::ExpertReadStats> {
-        match self {
-            Self::Qwen3Next(m) => m.offloaded_experts().map(|e| e.stats()),
-            Self::Qwen4Exp(m) => m.offloaded_experts().map(|e| e.stats()),
-            _ => None,
-        }
+        self.offloaded_experts().map(|e| e.stats())
     }
 
     /// Zero the expert read counters (if expert offloading is enabled).
     pub fn reset_expert_read_stats(&self) {
-        let experts = match self {
-            Self::Qwen3Next(m) => m.offloaded_experts(),
-            Self::Qwen4Exp(m) => m.offloaded_experts(),
-            _ => None,
-        };
-        if let Some(experts) = experts {
+        if let Some(experts) = self.offloaded_experts() {
             experts.reset_stats();
         }
     }
@@ -2701,6 +3078,14 @@ impl DynamicModel {
         match self {
             Self::Qwen3Next(m) => m.requires_expert_offloading(),
             Self::Qwen4Exp(m) => m.requires_expert_offloading(),
+            Self::Qwen3MoE(m) => m.requires_expert_offloading(),
+            Self::DeepSeek(m) => m.requires_expert_offloading(),
+            Self::MiniCpm5MoE(m) => m.requires_expert_offloading(),
+            Self::Gemma4(m) => m.requires_expert_offloading(),
+            Self::Llama4(m) => m.requires_expert_offloading(),
+            Self::Granite(m) => m.requires_expert_offloading(),
+            Self::NemotronH(m) => m.requires_expert_offloading(),
+            Self::Inkling2(m) => m.requires_expert_offloading(),
             _ => false,
         }
     }

@@ -18,9 +18,6 @@
 //! applied to the wrong group or an expert read from the wrong slot moves the
 //! logits by O(1).
 
-// `set_var` is `unsafe`; the tests that set the slab size run one at a time.
-#![allow(unsafe_code)]
-
 use crate::common;
 
 use std::collections::HashMap;
@@ -31,9 +28,7 @@ use pmetal_cache::test_utils::{ParityReport, Tolerance};
 use pmetal_models::architectures::qwen3_next::Qwen3NextFeedForward;
 use pmetal_models::dispatcher::{DynamicModel, DynamicModelLoadOptions};
 use pmetal_models::expert_layout::{ExpertPackLayout, PackedBits};
-use pmetal_models::expert_offload::SLAB_BYTES_ENV_VAR;
 use pmetal_runtime::compat::{Array, Dtype, ops, ops::slice_axis};
-use serial_test::serial;
 
 const GROUP_SIZE: i32 = 32;
 const BITS: i32 = 4;
@@ -190,7 +185,7 @@ struct Models {
     _experts: tempfile::TempDir,
 }
 
-fn models() -> Models {
+fn models(slab_bytes: Option<usize>) -> Models {
     let checkpoint = tempfile::tempdir().expect("tempdir");
     std::fs::copy(
         fixture_path("qwen3_5_moe_config.json"),
@@ -234,9 +229,11 @@ fn models() -> Models {
     )
     .expect("offloaded loads");
     assert!(offloaded.requires_expert_offloading());
-    offloaded
-        .enable_expert_offloading(experts.path())
-        .expect("offloading enables");
+    match slab_bytes {
+        Some(bytes) => offloaded.enable_expert_offloading_with_slab_bytes(experts.path(), bytes),
+        None => offloaded.enable_expert_offloading(experts.path()),
+    }
+    .expect("offloading enables");
     assert!(!offloaded.requires_expert_offloading());
     drain("load");
 
@@ -264,22 +261,13 @@ fn step(
 
 /// Prefill, decode and a continuation of the offloaded model against the
 /// resident one, with the slab at `slab_bytes` (the default when `None`).
-fn compare(slab_bytes: Option<&str>) {
-    // SAFETY: serial tests; nothing else reads the environment meanwhile.
-    unsafe {
-        match slab_bytes {
-            Some(bytes) => std::env::set_var(SLAB_BYTES_ENV_VAR, bytes),
-            None => std::env::remove_var(SLAB_BYTES_ENV_VAR),
-        }
-    }
+fn compare(slab_bytes: Option<usize>) {
     let Models {
         mut resident,
         mut offloaded,
         ids,
         ..
-    } = models();
-    // SAFETY: as above; the reader has read it by now.
-    unsafe { std::env::remove_var(SLAB_BYTES_ENV_VAR) };
+    } = models(slab_bytes);
     let t = ids.dim(1);
     let caches = |model: &DynamicModel| {
         (
@@ -316,7 +304,6 @@ fn compare(slab_bytes: Option<&str>) {
 }
 
 #[test]
-#[serial]
 fn offloaded_experts_match_resident_experts() {
     compare(None);
 }
@@ -325,7 +312,6 @@ fn offloaded_experts_match_resident_experts() {
 /// small token windows, each reading its own experts, and the windows' outputs
 /// join to the same result.
 #[test]
-#[serial]
 fn offloaded_experts_in_small_slabs_match_resident_experts() {
-    compare(Some("1"));
+    compare(Some(1));
 }

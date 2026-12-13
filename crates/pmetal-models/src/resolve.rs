@@ -108,6 +108,15 @@ const MODEL_TYPES: &[(&str, ModelArchitecture)] = &[
     ("qwen3_6_moe_text", ModelArchitecture::Qwen3Next),
     ("qwen4_exp", ModelArchitecture::Qwen4Exp),
     ("qwen4_exp_text", ModelArchitecture::Qwen4Exp),
+    ("qwen4_moe", ModelArchitecture::Qwen4Exp),
+    ("qwen4_moe_text", ModelArchitecture::Qwen4Exp),
+    ("inkling2", ModelArchitecture::Inkling2),
+    ("inkling2_text", ModelArchitecture::Inkling2),
+    ("inkling2_loop", ModelArchitecture::Inkling2),
+    ("inkling2_loop_text", ModelArchitecture::Inkling2),
+    ("nanbeige", ModelArchitecture::Nanbeige),
+    ("lfm3", ModelArchitecture::Lfm3),
+    ("minicpm5_moe", ModelArchitecture::MiniCpm5MoE),
     ("qwen3", ModelArchitecture::Qwen3),
     ("qwen2", ModelArchitecture::Qwen2),
     ("qwen2_5", ModelArchitecture::Qwen2),
@@ -158,6 +167,12 @@ const MODEL_TYPES: &[(&str, ModelArchitecture)] = &[
     ("modernbert", ModelArchitecture::Bert),
 ];
 
+/// Every canonical `model_type` string supported by [`ModelArchitecture`] and
+/// the architecture it resolves to.
+pub fn supported_model_types() -> &'static [(&'static str, ModelArchitecture)] {
+    MODEL_TYPES
+}
+
 /// Every class name that selects an architecture, lower case, whole.
 const CLASSES: &[(&str, ModelArchitecture)] = &[
     ("llamaforcausallm", ModelArchitecture::Llama),
@@ -195,6 +210,11 @@ const CLASSES: &[(&str, ModelArchitecture)] = &[
         ModelArchitecture::Qwen4Exp,
     ),
     ("qwen4expforcausallm", ModelArchitecture::Qwen4Exp),
+    (
+        "qwen4moeforconditionalgeneration",
+        ModelArchitecture::Qwen4Exp,
+    ),
+    ("qwen4moeforcausallm", ModelArchitecture::Qwen4Exp),
     ("gemmaforcausallm", ModelArchitecture::Gemma),
     ("gemma2forcausallm", ModelArchitecture::Gemma),
     ("gemma3forcausallm", ModelArchitecture::Gemma),
@@ -221,6 +241,21 @@ const CLASSES: &[(&str, ModelArchitecture)] = &[
     ("granitemoehybridforcausallm", ModelArchitecture::Granite),
     ("gptossforcausallm", ModelArchitecture::GptOss),
     ("nemotronhforcausallm", ModelArchitecture::NemotronH),
+    ("inkling2forcausallm", ModelArchitecture::Inkling2),
+    (
+        "inkling2forconditionalgeneration",
+        ModelArchitecture::Inkling2,
+    ),
+    ("inkling2loopforcausallm", ModelArchitecture::Inkling2),
+    (
+        "inkling2loopforconditionalgeneration",
+        ModelArchitecture::Inkling2,
+    ),
+    ("inkling2model", ModelArchitecture::Inkling2),
+    ("inkling2loopmodel", ModelArchitecture::Inkling2),
+    ("nanbeigeforcausallm", ModelArchitecture::Nanbeige),
+    ("lfm3forcausallm", ModelArchitecture::Lfm3),
+    ("minicpm5moeforcausallm", ModelArchitecture::MiniCpm5MoE),
 ];
 
 /// The encoder class names: a family prefix and a task head, which the Hub
@@ -257,7 +292,7 @@ fn is_encoder_class(lower: &str) -> bool {
 
 impl ModelArchitecture {
     /// Every architecture the dispatcher routes to.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 24] = [
         Self::Llama,
         Self::Llama4,
         Self::Qwen2,
@@ -278,6 +313,10 @@ impl ModelArchitecture {
         Self::DiffusionGemma,
         Self::Mllama,
         Self::Qwen4Exp,
+        Self::Inkling2,
+        Self::Nanbeige,
+        Self::Lfm3,
+        Self::MiniCpm5MoE,
     ];
 
     /// The architecture a `model_type` names, or `None`. Exact: the type is
@@ -427,7 +466,11 @@ mod tests {
                 | ModelArchitecture::Bert
                 | ModelArchitecture::DiffusionGemma
                 | ModelArchitecture::Mllama
-                | ModelArchitecture::Qwen4Exp => {}
+                | ModelArchitecture::Qwen4Exp
+                | ModelArchitecture::Inkling2
+                | ModelArchitecture::Nanbeige
+                | ModelArchitecture::Lfm3
+                | ModelArchitecture::MiniCpm5MoE => {}
             }
         }
         let distinct: std::collections::HashSet<_> = ModelArchitecture::ALL
@@ -567,7 +610,7 @@ mod tests {
         // Kimi K2 declares the DeepSeek-V3 class and is not DeepSeek-V3.
         let kimi = json!({"model_type": "kimi_k2", "architectures": ["DeepseekV3ForCausalLM"]});
         let err = ModelArchitecture::resolve_config(&kimi).expect_err("refused");
-        assert_eq!(err.family, Some("Kimi K2"));
+        assert_eq!(err.family, Some("Kimi K2 / K3"));
         // A wrapper is its own type, not the tower inside it.
         let wrapped = json!({
             "model_type": "kimi_k25",

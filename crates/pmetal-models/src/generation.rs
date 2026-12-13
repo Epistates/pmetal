@@ -119,7 +119,8 @@ where
 ///
 /// Default values are tuned for balanced quality and diversity.
 /// For specific models like Qwen3, use the preset methods.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, pmetal_core::ConfigBuilder)]
+#[non_exhaustive]
 pub struct GenerationConfig {
     /// Maximum number of new tokens to generate.
     pub max_new_tokens: usize,
@@ -1737,13 +1738,14 @@ mod tests {
         let input_ids = vec![1, 2, 3, 4];
         let mut seen_chunks = Vec::new();
 
-        let _ = run_cached_prefill_chunks(&input_ids, 0, |chunk_input| {
+        let logits = run_cached_prefill_chunks(&input_ids, 0, |chunk_input| {
             seen_chunks.push(chunk_input.dim(1));
             Ok(Array::zeros_f32(&[1, chunk_input.dim(1), 8]))
         })
         .unwrap();
 
         assert_eq!(seen_chunks, vec![4]);
+        assert_eq!(logits.shape(), &[1, 4, 8]);
     }
 
     #[test]
@@ -1772,13 +1774,14 @@ mod tests {
     fn deep_prefill_counts_the_restored_prefix_and_covers_every_token() {
         let input_ids: Vec<u32> = (0..3000).collect();
         let mut seen = Vec::new();
-        let _ = run_cached_prefill_chunks_at(&input_ids, 255_000, 2048, |chunk| {
+        let logits = run_cached_prefill_chunks_at(&input_ids, 255_000, 2048, |chunk| {
             seen.push(chunk.dim(1) as usize);
             Ok(Array::zeros_f32(&[1, chunk.dim(1), 8]))
         })
         .unwrap();
         assert!(seen[..seen.len() - 1].iter().all(|&len| len == 512));
         assert_eq!(seen.iter().sum::<usize>(), 3000);
+        assert_eq!(logits.shape(), &[1, *seen.last().unwrap() as i32, 8]);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use super::*;
+use pmetal_runtime::compat::Dtype;
 
 const GOLDEN_TOKENS: [i32; 21] = [
     1, 2, 3, 4, 5, 44, 58, 12, 25, 3, 9, 52, 41, 43, 52, 37, 24, 48, 2, 37, 43,
@@ -300,8 +301,16 @@ fn router_shapes() {
         pmetal_runtime::compat::Dtype::Float32,
     );
     let (idx, w) = router.route(&x).unwrap();
+    idx.eval();
+    w.eval();
     assert_eq!(idx.shape(), &[6, cfg.top_k_experts]);
     assert_eq!(w.shape(), &[6, cfg.top_k_experts]);
+    let weights = w.as_slice::<f32>().to_vec();
+    assert!(weights.iter().all(|v| v.is_finite() && *v >= 0.0));
+    for row in weights.chunks_exact(cfg.top_k_experts as usize) {
+        let sum: f32 = row.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-4, "router weights row sum={sum}");
+    }
 }
 
 #[test]
@@ -318,6 +327,18 @@ fn experts_shapes() {
     let mut experts =
         DiffusionGemmaExperts::new(cfg.num_experts, cfg.moe_intermediate_size, cfg.hidden_size)
             .unwrap();
+    experts.gate_up_proj = Param::new(pmetal_runtime::compat::random::uniform_range(
+        -0.1,
+        0.1,
+        experts.gate_up_proj.value.shape(),
+        pmetal_runtime::compat::Dtype::Float32,
+    ));
+    experts.down_proj = Param::new(pmetal_runtime::compat::random::uniform_range(
+        -0.1,
+        0.1,
+        experts.down_proj.value.shape(),
+        pmetal_runtime::compat::Dtype::Float32,
+    ));
     let x = pmetal_runtime::compat::random::uniform_range(
         -1.0,
         1.0,
@@ -326,7 +347,11 @@ fn experts_shapes() {
     );
     let (idx, w) = router.route(&x).unwrap();
     let out = experts.forward(&x, &idx, &w).unwrap();
+    out.eval();
     assert_eq!(out.shape(), &[6, cfg.hidden_size]);
+    let vals = out.as_slice::<f32>().to_vec();
+    assert!(vals.iter().all(|v| v.is_finite()));
+    assert!(vals.iter().any(|&v| v != 0.0));
 }
 
 #[test]
@@ -337,10 +362,14 @@ fn encoder_forward_shape_and_kv() {
     let mut model = DiffusionGemmaEncoderModel::new(cfg.clone()).unwrap();
     let input_ids = Array::from_slice(&[1i32, 2, 3, 4, 5], &[1, 5]);
     let (hidden, kvs) = model.forward(&input_ids).unwrap();
+    hidden.eval();
     assert_eq!(hidden.shape(), &[1, 5, cfg.hidden_size]);
     assert_eq!(kvs.len(), cfg.num_hidden_layers as usize);
     // Layer 0 is sliding: [B, n_kv_heads, seq, head_dim].
     assert_eq!(kvs[0].0.shape(), &[1, kv_layer_0, 5, cfg.head_dim]);
+    let vals = hidden.as_slice::<f32>().to_vec();
+    assert!(vals.iter().all(|v| v.is_finite()));
+    assert!(vals.iter().any(|&v| v != 0.0));
 }
 
 #[test]
@@ -356,6 +385,7 @@ fn decoder_forward_shape() {
     let canvas_ids = Array::from_slice(&[7i32, 8, 9, 10], &[1, 4]);
     // Step 0: no self-conditioning signal.
     let out = decoder.forward(&canvas_ids, &kvs, None).unwrap();
+    out.eval();
     assert_eq!(out.shape(), &[1, 4, cfg.hidden_size]);
 
     // Step >0: with self-conditioning logits over the vocab.
@@ -368,7 +398,15 @@ fn decoder_forward_shape() {
     let out2 = decoder
         .forward(&canvas_ids, &kvs, Some(&sc_logits))
         .unwrap();
+    out2.eval();
     assert_eq!(out2.shape(), &[1, 4, cfg.hidden_size]);
+    let v1 = out.as_slice::<f32>().to_vec();
+    let v2 = out2.as_slice::<f32>().to_vec();
+    assert!(v1.iter().all(|v| v.is_finite()) && v2.iter().all(|v| v.is_finite()));
+    assert!(
+        v1.iter().zip(&v2).any(|(a, b)| (a - b).abs() > 1e-6),
+        "self-conditioning logits had no effect on decoder output"
+    );
 }
 
 #[test]

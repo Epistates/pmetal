@@ -266,15 +266,43 @@ fn rope_settings_read_either_spelling_and_odd_ones_are_refused() {
     assert_eq!(released.rope_theta(Local).unwrap(), 10_000.0);
 
     let scaled: ModernBertConfig = serde_json::from_str(
-        r#"{"rope_parameters": {"full_attention": {"rope_type": "yarn", "rope_theta": 5.0}}}"#,
+        r#"{"hidden_size": 16, "num_attention_heads": 2, "intermediate_size": 32,
+            "num_hidden_layers": 2, "vocab_size": 32,
+            "rope_parameters": {"full_attention": {"rope_type": "linear", "factor": 2.0, "rope_theta": 5.0}}}"#,
+    )
+    .unwrap();
+    assert_eq!(scaled.rope_theta(Global).unwrap(), 5.0);
+    let mut scaled_model = ModernBertModel::new(scaled.clone()).unwrap();
+    let base_cfg = ModernBertConfig {
+        rope_parameters: Some(serde_json::json!({
+            "full_attention": {"rope_type": "default", "rope_theta": 5.0}
+        })),
+        ..scaled
+    };
+    let mut base_model = ModernBertModel::new(base_cfg).unwrap();
+    let ids = pmetal_runtime::compat::Array::from_slice(&[1i32, 2, 3, 4], &[1, 4]);
+    let out_scaled = scaled_model.forward(&ids, None).unwrap();
+    let out_base = base_model.forward(&ids, None).unwrap();
+    out_scaled.eval().unwrap();
+    out_base.eval().unwrap();
+    let s_vals = out_scaled.as_slice::<f32>();
+    let b_vals = out_base.as_slice::<f32>();
+    assert!(s_vals.iter().all(|v| v.is_finite()));
+    assert_ne!(
+        s_vals, b_vals,
+        "linear RoPE scaling should affect ModernBERT output"
+    );
+
+    let unknown: ModernBertConfig = serde_json::from_str(
+        r#"{"rope_parameters": {"full_attention": {"rope_type": "bogus_rope", "rope_theta": 5.0}}}"#,
     )
     .unwrap();
     assert!(
-        scaled
+        unknown
             .rope_theta(Global)
             .unwrap_err()
             .to_string()
-            .contains("yarn")
+            .contains("bogus_rope")
     );
 
     // Layer types default to every third layer global, and can be given.

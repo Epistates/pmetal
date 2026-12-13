@@ -1941,6 +1941,14 @@ mod tests {
     fn full_model_forward_with_and_without_images() {
         let config = tiny_config();
         let mut model = MllamaForConditionalGeneration::new(config.clone()).unwrap();
+        // Cross-attention layers start with zero gates (`tanh(0) == 0`); open them
+        // so vision features contribute to the forward pass.
+        for layer in &mut model.language_model.layers {
+            if layer.is_cross_attention() {
+                layer.cross_attn_attn_gate = Param::new(Some(Array::from_slice(&[0.5f32], &[1])));
+                layer.cross_attn_mlp_gate = Param::new(Some(Array::from_slice(&[0.5f32], &[1])));
+            }
+        }
         let input_ids = Array::from_slice(&[1_i32, 2, 3, 4], &[1, 4]);
         let (pixels, ids, mask) = vision_inputs(&config, 1);
 
@@ -1955,11 +1963,20 @@ mod tests {
                 None,
             )
             .unwrap();
+        logits.eval();
         assert_eq!(logits.shape(), &[1, 4, VOCAB]);
 
         // Text-only: the cross-attention layer is skipped, not run with zeros.
         let text_only = model.forward(&input_ids, None, None).unwrap();
+        text_only.eval();
         assert_eq!(text_only.shape(), &[1, 4, VOCAB]);
+        let img_v = logits.as_slice::<f32>().to_vec();
+        let txt_v = text_only.as_slice::<f32>().to_vec();
+        assert!(img_v.iter().all(|v| v.is_finite()) && txt_v.iter().all(|v| v.is_finite()));
+        assert!(
+            img_v.iter().zip(&txt_v).any(|(a, b)| (a - b).abs() > 1e-6),
+            "vision cross-attention had no effect on full_model_forward_with_and_without_images"
+        );
     }
 
     /// A cross-attention mask row that sees no tile must be zeroed rather than

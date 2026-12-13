@@ -71,6 +71,7 @@ fn a_real_checkpoint_packed_agrees_with_the_same_bytes_unpacked() {
             DynamicModelLoadOptions {
                 prefer_expert_offload: false,
                 keep_quantized,
+                ..Default::default()
             },
         )
         .expect("checkpoint loads")

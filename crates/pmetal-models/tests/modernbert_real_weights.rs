@@ -17,10 +17,8 @@ use pmetal_models::{DynamicModel, ModelArchitecture};
 use pmetal_runtime::compat::{Array, Dtype};
 
 fn check(tolerance: Tolerance, min_cosine: f32) {
-    let Ok(dir) = std::env::var("PMETAL_MODERNBERT_DIR") else {
-        eprintln!("SKIPPED: set PMETAL_MODERNBERT_DIR to an answerdotai/ModernBERT-base snapshot");
-        return;
-    };
+    let dir = std::env::var("PMETAL_MODERNBERT_DIR")
+        .expect("PMETAL_MODERNBERT_DIR must be set to an answerdotai/ModernBERT-base snapshot");
     let dir = std::path::Path::new(&dir);
     assert_eq!(
         ModelArchitecture::detect(dir).expect("detects"),
@@ -69,6 +67,7 @@ fn check(tolerance: Tolerance, min_cosine: f32) {
 }
 
 #[test]
+#[ignore = "requires PMETAL_MODERNBERT_DIR (~600 MB)"]
 fn the_released_modernbert_base_matches_transformers_in_float32() {
     check(Tolerance::new(2e-3, 2e-4), 0.99999);
 }

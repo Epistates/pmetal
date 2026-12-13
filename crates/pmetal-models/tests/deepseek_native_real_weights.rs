@@ -68,13 +68,10 @@ fn worst(cosines: &[f32]) -> f32 {
 #[ignore = "needs the 9 GB MLX 4-bit DeepSeek-V2-Lite-Chat checkpoint and its MLX reference"]
 #[serial]
 fn native_deepseek_runs_the_mlx_4bit_conversion_as_mlx_does() {
-    let (Some(dir), Some(file)) = (
-        std::env::var_os("PMETAL_DEEPSEEK_MLX_DIR"),
-        std::env::var_os("PMETAL_DEEPSEEK_MLX_REFERENCE"),
-    ) else {
-        eprintln!("PMETAL_DEEPSEEK_MLX_DIR / _REFERENCE not set; nothing to check");
-        return;
-    };
+    let dir =
+        std::env::var_os("PMETAL_DEEPSEEK_MLX_DIR").expect("PMETAL_DEEPSEEK_MLX_DIR must be set");
+    let file = std::env::var_os("PMETAL_DEEPSEEK_MLX_REFERENCE")
+        .expect("PMETAL_DEEPSEEK_MLX_REFERENCE must be set");
     let dir = PathBuf::from(dir);
     let reference = load_shard(&PathBuf::from(file));
     let ints = |key: &str| -> Vec<i32> {
@@ -128,13 +125,10 @@ fn native_deepseek_runs_the_mlx_4bit_conversion_as_mlx_does() {
 #[ignore = "needs the 31 GB DeepSeek-V2-Lite checkpoint and its transformers reference"]
 #[serial]
 fn native_deepseek_v2_lite_is_as_close_to_fp32_as_transformers_bf16() {
-    let (Some(dir), Some(file)) = (
-        std::env::var_os("PMETAL_DEEPSEEK_V2_LITE_DIR"),
-        std::env::var_os("PMETAL_DEEPSEEK_V2_LITE_REFERENCE"),
-    ) else {
-        eprintln!("PMETAL_DEEPSEEK_V2_LITE_DIR / _REFERENCE not set; nothing to check");
-        return;
-    };
+    let dir = std::env::var_os("PMETAL_DEEPSEEK_V2_LITE_DIR")
+        .expect("PMETAL_DEEPSEEK_V2_LITE_DIR must be set");
+    let file = std::env::var_os("PMETAL_DEEPSEEK_V2_LITE_REFERENCE")
+        .expect("PMETAL_DEEPSEEK_V2_LITE_REFERENCE must be set");
     let dir = PathBuf::from(dir);
     let reference = load_shard(&PathBuf::from(file));
     let ids = ref_tensor(&reference, "input_ids").clone();

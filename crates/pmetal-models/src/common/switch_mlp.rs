@@ -15,6 +15,9 @@
 //! low-rank adapter ([`pmetal_runtime::nn::moe::ExpertLora`]), and the gather
 //! kernels add it beside the weight.
 
+use std::path::Path;
+use std::sync::Arc;
+
 use pmetal_runtime::activation_stats::{observe_experts_per_slot, observe_experts_per_token};
 use pmetal_runtime::compat::{
     Array, Dtype, Exception, ModuleParamMut, ModuleParamRef, ModuleParameters, NestedValue, nn,
@@ -23,6 +26,8 @@ use pmetal_runtime::native_moe::{self, ExpertAdapters};
 use pmetal_runtime::native_weight::LayerWeight;
 use pmetal_runtime::nn::moe::{ExpertLora, Linear as MoeLinear};
 
+use crate::expert_layout::ExpertPackKind;
+use crate::expert_offload::OffloadedExperts;
 use crate::fp8_utils::dequantize_fp8_weight_for_compute;
 
 /// A randomly initialised stack of `experts` projections `[out, in]`
@@ -122,6 +127,11 @@ pub struct SwitchMlp {
     /// How many experts a token is routed to: what sizes a per-expert adapter
     /// (the rank a token sees is the per-expert rank times this).
     pub top_k: usize,
+    /// Resident expert weights were skipped (`prefer_expert_offload`) and await
+    /// `attach_offload`.
+    placeholder: bool,
+    /// Attached SSD/NVMe offloaded expert reader (`(layer_idx, reader)`).
+    offloaded: Option<(usize, Arc<OffloadedExperts>)>,
 }
 
 impl ModuleParameters for SwitchMlp {
@@ -213,12 +223,56 @@ impl SwitchMlp {
             up_proj: init_stack(num_experts, hidden_size, intermediate_size),
             down_proj: init_stack(num_experts, intermediate_size, hidden_size),
             top_k,
+            placeholder: false,
+            offloaded: None,
         }
+    }
+
+    /// Minimal `[1, 1, 1]` placeholder experts when `prefer_expert_offload`
+    /// skips resident routed experts at load time.
+    pub fn new_placeholder(top_k: usize) -> Self {
+        let tiny = || MoeLinear::stacked(Array::zeros_f32(&[1, 1, 1]));
+        Self {
+            gate_proj: tiny(),
+            up_proj: tiny(),
+            down_proj: tiny(),
+            top_k,
+            placeholder: true,
+            offloaded: None,
+        }
+    }
+
+    /// Attach an SSD/NVMe expert reader for `layer_idx` and free resident arrays.
+    pub fn attach_offload(&mut self, layer_idx: usize, experts: Arc<OffloadedExperts>) {
+        self.offloaded = Some((layer_idx, experts));
+        self.placeholder = false;
+        for proj in [&mut self.gate_proj, &mut self.up_proj, &mut self.down_proj] {
+            proj.weight = Array::zeros_f32(&[1, 1, 1]);
+            proj.quant = None;
+        }
+    }
+
+    /// Whether routed experts are served from SSD/NVMe offload.
+    pub fn is_offloaded(&self) -> bool {
+        self.offloaded.is_some()
+    }
+
+    /// Whether routed experts are placeholders awaiting `attach_offload`.
+    pub fn is_placeholder(&self) -> bool {
+        self.placeholder && self.offloaded.is_none()
+    }
+
+    /// The attached SSD/NVMe expert reader, if offloaded.
+    pub fn offloaded_experts(&self) -> Option<&Arc<OffloadedExperts>> {
+        self.offloaded.as_ref().map(|(_, e)| e)
     }
 
     /// How many experts the layer holds.
     pub fn num_experts(&self) -> i32 {
-        self.gate_proj.weight.dim(0)
+        match &self.offloaded {
+            Some((_, ex)) => ex.layout().num_experts as i32,
+            None => self.gate_proj.weight.dim(0),
+        }
     }
 
     /// `Σ_k scores[s, k] · down(silu(gate(x_s)) · up(x_s))` over each row's
@@ -234,6 +288,10 @@ impl SwitchMlp {
         inds: &Array,
         scores: &Array,
     ) -> Result<Array, Exception> {
+        if let Some((layer_idx, ref experts)) = self.offloaded {
+            let (routed, _) = experts.routed(layer_idx, x_flat, inds, scores)?;
+            return Ok(routed);
+        }
         let (gate_w, gate_lora) = gather_weight_and_adapter(&self.gate_proj)?;
         let (up_w, up_lora) = gather_weight_and_adapter(&self.up_proj)?;
         let (down_w, down_lora) = gather_weight_and_adapter(&self.down_proj)?;
@@ -275,6 +333,8 @@ pub struct PlainSwitchMlp {
     pub fc2: MoeLinear,
     /// How many experts a token is routed to; see [`SwitchMlp::top_k`].
     pub top_k: usize,
+    placeholder: bool,
+    offloaded: Option<(usize, Arc<OffloadedExperts>)>,
 }
 
 impl ModuleParameters for PlainSwitchMlp {
@@ -337,12 +397,55 @@ impl PlainSwitchMlp {
             fc1: init_stack(num_experts, in_features, intermediate_size),
             fc2: init_stack(num_experts, intermediate_size, in_features),
             top_k,
+            placeholder: false,
+            offloaded: None,
         }
+    }
+
+    /// Minimal `[1, 1, 1]` placeholder experts when `prefer_expert_offload`
+    /// skips resident routed experts at load time.
+    pub fn new_placeholder(top_k: usize) -> Self {
+        let tiny = || MoeLinear::stacked(Array::zeros_f32(&[1, 1, 1]));
+        Self {
+            fc1: tiny(),
+            fc2: tiny(),
+            top_k,
+            placeholder: true,
+            offloaded: None,
+        }
+    }
+
+    /// Attach an SSD/NVMe expert reader for `layer_idx` and free resident arrays.
+    pub fn attach_offload(&mut self, layer_idx: usize, experts: Arc<OffloadedExperts>) {
+        self.offloaded = Some((layer_idx, experts));
+        self.placeholder = false;
+        for proj in [&mut self.fc1, &mut self.fc2] {
+            proj.weight = Array::zeros_f32(&[1, 1, 1]);
+            proj.quant = None;
+        }
+    }
+
+    /// Whether routed experts are served from SSD/NVMe offload.
+    pub fn is_offloaded(&self) -> bool {
+        self.offloaded.is_some()
+    }
+
+    /// Whether routed experts are placeholders awaiting `attach_offload`.
+    pub fn is_placeholder(&self) -> bool {
+        self.placeholder && self.offloaded.is_none()
+    }
+
+    /// The attached SSD/NVMe expert reader, if offloaded.
+    pub fn offloaded_experts(&self) -> Option<&Arc<OffloadedExperts>> {
+        self.offloaded.as_ref().map(|(_, e)| e)
     }
 
     /// How many experts the layer holds.
     pub fn num_experts(&self) -> i32 {
-        self.fc1.weight.dim(0)
+        match &self.offloaded {
+            Some((_, ex)) => ex.layout().num_experts as i32,
+            None => self.fc1.weight.dim(0),
+        }
     }
 
     /// `Σ_k scores[s, k] · fc2(act(fc1(x_s)))` over each row's experts
@@ -355,6 +458,11 @@ impl PlainSwitchMlp {
         scores: &Array,
         activation: impl Fn(&Array) -> Array,
     ) -> Result<Array, Exception> {
+        if let Some((layer_idx, ref experts)) = self.offloaded {
+            let (routed, _) =
+                experts.routed_plain_with(layer_idx, x_flat, inds, scores, activation)?;
+            return Ok(routed);
+        }
         let (fc1_w, fc1_lora) = gather_weight_and_adapter(&self.fc1)?;
         let (fc2_w, fc2_lora) = gather_weight_and_adapter(&self.fc2)?;
         let adapters = ExpertAdapters {
@@ -377,6 +485,70 @@ impl PlainSwitchMlp {
             },
         ))
     }
+}
+
+/// Shared offload attachment helper for models storing routed experts in
+/// [`SwitchMlp`].
+pub(crate) fn attach_switch_mlp_offload<'a>(
+    experts_dir: &Path,
+    slab_bytes: Option<usize>,
+    expected_num_experts: usize,
+    blocks: impl IntoIterator<Item = (usize, &'a mut SwitchMlp)>,
+) -> Result<(), Exception> {
+    let blocks: Vec<(usize, &mut SwitchMlp)> = blocks.into_iter().collect();
+    if blocks.is_empty() {
+        return Err(Exception::custom("no MoE layers found to offload"));
+    }
+    let experts = OffloadedExperts::open_shared(experts_dir, slab_bytes)?;
+    let layers = blocks.len();
+    for (layer_idx, switch_mlp) in blocks {
+        experts.validate_layer(
+            layer_idx,
+            expected_num_experts,
+            ExpertPackKind::Gated,
+            experts_dir,
+        )?;
+        switch_mlp.attach_offload(layer_idx, experts.clone());
+    }
+    tracing::info!(
+        moe_layers = layers,
+        expert_size_mb = experts.layout().expert_size as f64 / 1e6,
+        dir = %experts_dir.display(),
+        "SSD expert offloading enabled (SwitchMlp)"
+    );
+    Ok(())
+}
+
+/// Shared offload attachment helper for models storing routed experts in
+/// [`PlainSwitchMlp`].
+pub(crate) fn attach_plain_switch_mlp_offload<'a>(
+    experts_dir: &Path,
+    slab_bytes: Option<usize>,
+    expected_num_experts: usize,
+    blocks: impl IntoIterator<Item = (usize, &'a mut PlainSwitchMlp)>,
+) -> Result<(), Exception> {
+    let blocks: Vec<(usize, &mut PlainSwitchMlp)> = blocks.into_iter().collect();
+    if blocks.is_empty() {
+        return Err(Exception::custom("no MoE layers found to offload"));
+    }
+    let experts = OffloadedExperts::open_shared(experts_dir, slab_bytes)?;
+    let layers = blocks.len();
+    for (layer_idx, switch_mlp) in blocks {
+        experts.validate_layer(
+            layer_idx,
+            expected_num_experts,
+            ExpertPackKind::Plain,
+            experts_dir,
+        )?;
+        switch_mlp.attach_offload(layer_idx, experts.clone());
+    }
+    tracing::info!(
+        moe_layers = layers,
+        expert_size_mb = experts.layout().expert_size as f64 / 1e6,
+        dir = %experts_dir.display(),
+        "SSD expert offloading enabled (PlainSwitchMlp)"
+    );
+    Ok(())
 }
 
 #[cfg(test)]

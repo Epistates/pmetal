@@ -791,7 +791,28 @@ impl Qwen3NextAttention {
         block_indices: &Array,
         block_size: i32,
         query_offset: i32,
+        cache: Option<(&mut KVCache, usize)>,
+    ) -> Result<Array, Exception> {
+        self.forward_sparse_qsa_with_positions(
+            x,
+            block_indices,
+            block_size,
+            query_offset,
+            cache,
+            None,
+        )
+    }
+
+    /// Gated sparse attention for QSA layers with optional explicit positions
+    /// (1-D `[L]` or 3-D `[3, L]` mRoPE).
+    pub fn forward_sparse_qsa_with_positions(
+        &mut self,
+        x: &Array,
+        block_indices: &Array,
+        block_size: i32,
+        query_offset: i32,
         mut cache: Option<(&mut KVCache, usize)>,
+        positions: Option<&Array>,
     ) -> Result<Array, Exception> {
         let (b, l) = (x.dim(0), x.dim(1));
         let width = self.n_heads * self.head_dim;
@@ -799,7 +820,7 @@ impl Qwen3NextAttention {
         let offset = cache
             .as_ref()
             .map_or(0, |(c, layer)| c.rope_offset_for(*layer));
-        let (queries, keys) = self.rotate(&queries, &keys, None, offset)?;
+        let (queries, keys) = self.rotate(&queries, &keys, positions, offset)?;
         let (keys, values) = match cache.as_mut() {
             Some((kv, layer)) => kv.update_and_fetch(*layer, &keys, &values)?,
             None => (keys, values),
@@ -1400,13 +1421,17 @@ impl Qwen3NextGatedDeltaNet {
 pub(crate) fn attach_expert_offload(
     experts_dir: &Path,
     blocks: &mut [(usize, &mut Qwen3NextSparseMoeBlock)],
+    slab_bytes: Option<usize>,
 ) -> Result<(), Exception> {
     if blocks.is_empty() {
         return Err(Exception::custom("no MoE layers found to offload"));
     }
     let experts = Arc::new(
-        OffloadedExperts::open(experts_dir)
-            .map_err(|e| Exception::custom(format!("expert offload init: {e}")))?,
+        match slab_bytes {
+            Some(bytes) => OffloadedExperts::open_with_slab_bytes(experts_dir, bytes),
+            None => OffloadedExperts::open(experts_dir),
+        }
+        .map_err(|e| Exception::custom(format!("expert offload init: {e}")))?,
     );
     for (layer_idx, block) in blocks.iter_mut() {
         if !experts.layout().moe_layer_indices.contains(layer_idx) {
@@ -1521,13 +1546,7 @@ impl Qwen3NextSparseMoeBlock {
         let switch_mlp = if routed_experts_loaded {
             crate::common::switch_mlp::SwitchMlp::new(num_experts, dim, intermediate_size, top_k)
         } else {
-            use pmetal_runtime::nn::moe::Linear as MoeLinear;
-            crate::common::switch_mlp::SwitchMlp {
-                gate_proj: MoeLinear::stacked(Array::zeros_f32(&[1])),
-                up_proj: MoeLinear::stacked(Array::zeros_f32(&[1])),
-                down_proj: MoeLinear::stacked(Array::zeros_f32(&[1])),
-                top_k,
-            }
+            crate::common::switch_mlp::SwitchMlp::new_placeholder(top_k)
         };
 
         let shared_expert = Qwen3NextMLP::new(dim, config.shared_expert_intermediate_size)?;
@@ -2638,6 +2657,23 @@ impl Qwen3NextForCausalLM {
     /// its tokens route to from the packed files in `experts_dir` (written by
     /// `pmetal pack-experts`), and the stacked expert arrays are freed.
     pub fn enable_expert_offloading(&mut self, experts_dir: &Path) -> Result<(), Exception> {
+        self.enable_expert_offloading_inner(experts_dir, None)
+    }
+
+    /// Enable SSD-offloaded MoE inference with an explicit slab budget in bytes.
+    pub fn enable_expert_offloading_with_slab_bytes(
+        &mut self,
+        experts_dir: &Path,
+        slab_bytes: usize,
+    ) -> Result<(), Exception> {
+        self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
+    }
+
+    fn enable_expert_offloading_inner(
+        &mut self,
+        experts_dir: &Path,
+        slab_bytes: Option<usize>,
+    ) -> Result<(), Exception> {
         let mut blocks: Vec<(usize, &mut Qwen3NextSparseMoeBlock)> = self
             .model
             .layers
@@ -2648,7 +2684,7 @@ impl Qwen3NextForCausalLM {
                 Qwen3NextFeedForward::Dense(_) => None,
             })
             .collect();
-        attach_expert_offload(experts_dir, &mut blocks)
+        attach_expert_offload(experts_dir, &mut blocks, slab_bytes)
     }
 }
 

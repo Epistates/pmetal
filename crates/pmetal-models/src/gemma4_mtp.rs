@@ -308,6 +308,7 @@ mod tests {
             num_experts: None,
             top_k_experts: None,
             moe_intermediate_size: None,
+            use_bidirectional_attention: None,
         }
     }
 

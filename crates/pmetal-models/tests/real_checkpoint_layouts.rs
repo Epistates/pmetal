@@ -101,10 +101,8 @@ fn label(dir: &Path) -> String {
 #[test]
 #[ignore = "needs PMETAL_REAL_CHECKPOINTS"]
 fn real_checkpoints_load_with_every_tensor_accounted_for() {
-    let Ok(roots) = std::env::var("PMETAL_REAL_CHECKPOINTS") else {
-        eprintln!("PMETAL_REAL_CHECKPOINTS is not set; nothing to load");
-        return;
-    };
+    let roots =
+        std::env::var("PMETAL_REAL_CHECKPOINTS").expect("PMETAL_REAL_CHECKPOINTS must be set");
     let dirs: Vec<PathBuf> = roots
         .split(':')
         .filter(|root| !root.is_empty())

@@ -19,7 +19,16 @@ fn model_in(dtype: Dtype) -> DynamicModel {
 #[test]
 fn the_compute_dtype_is_the_parameters_dtype() {
     for dtype in [Dtype::Float32, Dtype::Float16, Dtype::Bfloat16] {
-        assert_eq!(model_in(dtype).compute_dtype(), dtype);
+        let mut model = model_in(dtype);
+        assert_eq!(model.compute_dtype(), dtype);
+        let mut cache = model.create_cache(16);
+        let ids = pmetal_runtime::compat::Array::from_i32_slice_shaped(&[1, 2, 3], &[1, 3]);
+        let logits = model
+            .forward_with_cache(&ids, None, Some(&mut cache))
+            .expect("forward_with_cache");
+        logits.eval();
+        assert_eq!(logits.dtype(), dtype);
+        assert_eq!(cache.config().dtype, dtype);
     }
 }
 

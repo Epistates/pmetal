@@ -129,16 +129,6 @@ fn test_model_config_trait() {
 
 #[test]
 #[serial]
-fn test_mlp_forward_shape() {
-    let mut mlp = Qwen3NextMLP::new(32, 64).unwrap();
-    let x =
-        pmetal_runtime::compat::random::normal(&[1, 4, 32], pmetal_runtime::compat::Dtype::Float32);
-    let output = mlp.forward(&x).unwrap();
-    assert_eq!(output.shape(), &[1, 4, 32]);
-}
-
-#[test]
-#[serial]
 fn test_mlp_forward_matches_manual_swiglu() {
     let mut mlp = Qwen3NextMLP::new(32, 64).unwrap();
     let x =
@@ -163,35 +153,6 @@ fn test_mlp_forward_matches_manual_swiglu() {
 }
 
 #[test]
-#[serial]
-fn test_gated_rms_norm() {
-    let norm = Qwen3NextRMSNormGated::new(32, 1e-6).unwrap();
-    let x =
-        pmetal_runtime::compat::random::normal(&[1, 4, 32], pmetal_runtime::compat::Dtype::Float32);
-
-    // Without gate
-    let out1 = norm.forward(&x, None).unwrap();
-    assert_eq!(out1.shape(), &[1, 4, 32]);
-
-    // With gate
-    let gate =
-        pmetal_runtime::compat::random::normal(&[1, 4, 32], pmetal_runtime::compat::Dtype::Float32);
-    let out2 = norm.forward(&x, Some(&gate)).unwrap();
-    assert_eq!(out2.shape(), &[1, 4, 32]);
-}
-
-#[test]
-#[serial]
-fn test_attention_output_shape() {
-    let config = tiny_config();
-    let mut attn = Qwen3NextAttention::new(&config).unwrap();
-    let x =
-        pmetal_runtime::compat::random::normal(&[1, 4, 32], pmetal_runtime::compat::Dtype::Float32);
-    let output = attn.forward(&x, None, None, None).unwrap();
-    assert_eq!(output.shape(), &[1, 4, 32]);
-}
-
-#[test]
 fn test_attention_mask_type_selection() {
     assert_eq!(
         Qwen3NextAttention::mask_type(None),
@@ -203,17 +164,6 @@ fn test_attention_mask_type_selection() {
         Qwen3NextAttention::mask_type(Some(&custom_mask)),
         AttentionMaskType::None
     );
-}
-
-#[test]
-#[serial]
-fn test_gdn_output_shape() {
-    let config = tiny_config();
-    let mut gdn = Qwen3NextGatedDeltaNet::new(&config).unwrap();
-    let x =
-        pmetal_runtime::compat::random::normal(&[1, 4, 32], pmetal_runtime::compat::Dtype::Float32);
-    let output = gdn.forward(&x, None, None).unwrap();
-    assert_eq!(output.shape(), &[1, 4, 32]);
 }
 
 /// ⚠️ An uncached forward is what training differentiates. It used the
@@ -814,26 +764,6 @@ fn test_profiled_forward_collects_layer_sections() {
 
 #[test]
 #[serial]
-fn test_decoder_layer_shapes() {
-    let config = tiny_config();
-
-    // Linear (GDN) layer
-    let mut layer0 = Qwen3NextDecoderLayer::new(&config, 0).unwrap();
-    assert!(layer0.is_linear);
-    let x =
-        pmetal_runtime::compat::random::normal(&[1, 4, 32], pmetal_runtime::compat::Dtype::Float32);
-    let out0 = layer0.forward(&x, None, None, None, None).unwrap();
-    assert_eq!(out0.shape(), &[1, 4, 32]);
-
-    // Full attention layer
-    let mut layer3 = Qwen3NextDecoderLayer::new(&config, 3).unwrap();
-    assert!(!layer3.is_linear);
-    let out3 = layer3.forward(&x, None, None, None, None).unwrap();
-    assert_eq!(out3.shape(), &[1, 4, 32]);
-}
-
-#[test]
-#[serial]
 fn test_causal_lm_forward_shape() {
     let config = tiny_config();
     let vocab_size = config.vocab_size;
@@ -841,7 +771,11 @@ fn test_causal_lm_forward_shape() {
 
     let input_ids = Array::from_slice(&[1_i32, 2, 3, 4], &[1, 4]);
     let logits = model.forward(&input_ids, None).unwrap();
+    logits.eval().unwrap();
     assert_eq!(logits.shape(), &[1, 4, vocab_size]);
+    let vals = logits.as_slice::<f32>().to_vec();
+    assert!(vals.iter().all(|v| v.is_finite()));
+    assert!(vals.iter().any(|&v| v != 0.0));
 }
 
 #[test]

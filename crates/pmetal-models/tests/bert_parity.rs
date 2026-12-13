@@ -399,7 +399,6 @@ fn unimplemented_variants_are_refused_by_name() {
             r#""position_embedding_type": "relative_key""#,
             "relative_key",
         ),
-        (r#""sinusoidal_pos_embds": true"#, "sinusoidal"),
         (r#""model_type": "albert""#, "albert"),
     ] {
         let raw = format!(
@@ -409,4 +408,53 @@ fn unimplemented_variants_are_refused_by_name() {
         let err = BertModel::from_config_str(&raw).expect_err(patch);
         assert!(err.to_string().contains(needle), "{err}");
     }
+}
+
+#[test]
+fn sinusoidal_position_embeddings_initialize_and_run_forward() {
+    let raw = r#"{
+        "model_type": "distilbert",
+        "vocab_size": 16,
+        "dim": 4,
+        "n_layers": 1,
+        "n_heads": 2,
+        "hidden_dim": 8,
+        "max_position_embeddings": 6,
+        "sinusoidal_pos_embds": true
+    }"#;
+    let model = BertModel::from_config_str(raw).unwrap();
+    let pos_w = model.embeddings.position_embeddings.weight.value.clone();
+    pos_w.eval().unwrap();
+    let vals = pos_w.as_slice::<f32>().to_vec();
+    assert_eq!(pos_w.shape(), &[6, 4]);
+    // pos=0: sin(0)=0, cos(0)=1, sin(0)=0, cos(0)=1
+    for (got, want) in vals[0..4].iter().zip([0.0f32, 1.0, 0.0, 1.0]) {
+        assert!((got - want).abs() < 1e-6, "pos=0 got={got} want={want}");
+    }
+    // pos=1: angle_0 = 1.0, angle_1 = 1.0 / 10000^(2/4) = 0.01
+    let expected_pos1 = [1.0f32.sin(), 1.0f32.cos(), (0.01f32).sin(), (0.01f32).cos()];
+    for (got, want) in vals[4..8].iter().zip(expected_pos1) {
+        assert!((got - want).abs() < 1e-6, "pos=1 got={got} want={want}");
+    }
+
+    // Loading weights into a fresh model with embeddings.position_embeddings.weight
+    // omitted succeeds and keeps the deterministic sinusoidal table.
+    let mut ckpt_map = HashMap::new();
+    for (k, v) in bert_checkpoint_tensors(&model).unwrap() {
+        if k != "embeddings.position_embeddings.weight" {
+            ckpt_map.insert(k, v);
+        }
+    }
+    let mut reloaded = BertModel::from_config_str(raw).unwrap();
+    load_bert_weights(&mut reloaded, ckpt_map).unwrap();
+
+    let reloaded_pos = reloaded.embeddings.position_embeddings.weight.value.clone();
+    reloaded_pos.eval().unwrap();
+    assert_eq!(reloaded_pos.as_slice::<f32>(), vals.as_slice());
+
+    let ids = Array::from_slice(&[1i32, 2, 3], &[1, 3]);
+    let out = reloaded.forward(&ids, None).unwrap();
+    out.eval().unwrap();
+    assert_eq!(out.shape(), &[1, 3, 4]);
+    assert!(out.as_slice::<f32>().iter().all(|v| v.is_finite()));
 }

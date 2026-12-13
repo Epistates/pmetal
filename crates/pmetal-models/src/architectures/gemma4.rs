@@ -47,6 +47,7 @@
 
 use crate::common::{shard_gqa_projections, validate_gqa_projections};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use pmetal_runtime::compat::{Array, Exception, Param, nn, ops};
@@ -307,6 +308,9 @@ pub struct Gemma4Config {
     /// Per-expert FFN intermediate size.
     #[serde(default)]
     pub moe_intermediate_size: Option<i32>,
+    /// Bidirectional attention mode (`"vision"` allows intra-image bidirectional attention).
+    #[serde(default)]
+    pub use_bidirectional_attention: Option<String>,
 }
 
 fn default_model_type() -> String {
@@ -503,6 +507,7 @@ pub struct Gemma4PerLayerInputs {
     pub embed_tokens: nn::Embedding,
     pub model_projection: nn::Linear,
     pub projection_norm: Gemma4RmsNorm,
+    pub disk_embed_tokens: Option<Arc<pmetal_runtime::disk_embedding::DiskEmbeddingTable>>,
     pub embed_scale: f32,
     pub projection_scale: f32,
     pub input_scale: f32,
@@ -522,6 +527,7 @@ impl Gemma4PerLayerInputs {
                 .bias(false)
                 .build()?,
             projection_norm: Gemma4RmsNorm::new(per_layer_dim, config.rms_norm_eps),
+            disk_embed_tokens: None,
             embed_scale: (per_layer_dim as f32).sqrt(),
             projection_scale: (config.hidden_size as f32).powf(-0.5),
             input_scale: 2.0f32.powf(-0.5),
@@ -531,22 +537,35 @@ impl Gemma4PerLayerInputs {
         })
     }
 
+    /// Serve `embed_tokens_per_layer` rows from `table` on SSD/NVMe and free
+    /// the resident embedding table weight.
+    pub fn set_disk_embed_tokens(
+        &mut self,
+        table: Arc<pmetal_runtime::disk_embedding::DiskEmbeddingTable>,
+    ) {
+        self.disk_embed_tokens = Some(table);
+        self.embed_tokens.weight = Param::new(Array::zeros_f32(&[1, 1]));
+    }
+
     pub fn compute(&self, input_ids: &Array, inputs_embeds: &Array) -> Array {
         let ge_zero = ops::greater_equal(input_ids, &Array::from_i32(0));
         let lt_vocab = ops::less(input_ids, &Array::from_i32(self.vocab_size));
         let mask = ops::logical_and(&ge_zero, &lt_vocab);
         let safe_input_ids = mask.where_cond(input_ids, &ops::zeros_like(input_ids));
 
-        let per_layer_embeds = self
-            .embed_tokens
-            .forward(&safe_input_ids)
-            .multiply(&Array::from_f32(self.embed_scale))
-            .reshape(&[
-                input_ids.dim(0),
-                input_ids.dim(1),
-                self.num_layers,
-                self.per_layer_dim,
-            ]);
+        let per_layer_embeds = match &self.disk_embed_tokens {
+            Some(disk) => disk
+                .gather_array(&safe_input_ids)
+                .unwrap_or_else(|e| panic!("Gemma 4 disk PLE lookup failed: {e}")),
+            None => self.embed_tokens.forward(&safe_input_ids),
+        }
+        .multiply(&Array::from_f32(self.embed_scale))
+        .reshape(&[
+            input_ids.dim(0),
+            input_ids.dim(1),
+            self.num_layers,
+            self.per_layer_dim,
+        ]);
         let projection = self
             .model_projection
             .forward(inputs_embeds)
@@ -756,6 +775,8 @@ pub struct Gemma4Experts {
     /// Populated by [`Gemma4Experts::quantize`]; kept outside the
     /// module-parameter tree.
     quant: Option<Gemma4ExpertsQuant>,
+    placeholder: bool,
+    offloaded: Option<(usize, Arc<crate::expert_offload::OffloadedExperts>)>,
 }
 impl_module_params!(Gemma4Experts; gate_up_proj, down_proj);
 
@@ -780,7 +801,41 @@ impl Gemma4Experts {
             moe_intermediate_size,
             hidden_size,
             quant: None,
+            placeholder: false,
+            offloaded: None,
         })
+    }
+
+    /// Shrink routed expert weights to `[1, 1, 1]` placeholders before loading
+    /// a checkpoint with `prefer_expert_offload = true`.
+    pub fn set_placeholder(&mut self) {
+        self.gate_up_proj = Param::new(Array::zeros_f32(&[1, 1, 1]));
+        self.down_proj = Param::new(Array::zeros_f32(&[1, 1, 1]));
+        self.quant = None;
+        self.placeholder = true;
+    }
+
+    /// Whether routed experts are placeholders awaiting `attach_offload`.
+    pub fn is_placeholder(&self) -> bool {
+        self.placeholder && self.offloaded.is_none()
+    }
+
+    /// Whether routed experts are served from SSD/NVMe offload.
+    pub fn is_offloaded(&self) -> bool {
+        self.offloaded.is_some()
+    }
+
+    /// Attach an SSD/NVMe expert reader for `layer_idx` and free resident arrays.
+    pub fn attach_offload(
+        &mut self,
+        layer_idx: usize,
+        experts: Arc<crate::expert_offload::OffloadedExperts>,
+    ) {
+        self.offloaded = Some((layer_idx, experts));
+        self.placeholder = false;
+        self.quant = None;
+        self.gate_up_proj = Param::new(Array::zeros_f32(&[1, 1, 1]));
+        self.down_proj = Param::new(Array::zeros_f32(&[1, 1, 1]));
     }
 
     /// Quantize the fused expert weights to `bits`-bit affine (group size
@@ -935,6 +990,12 @@ impl Gemma4Experts {
         top_indices: &Array,
         top_weights: &Array,
     ) -> Result<Array, Exception> {
+        if let Some((layer_idx, ref experts)) = self.offloaded {
+            let weights_cast = top_weights.as_dtype(hidden_flat.dtype_raw());
+            let (routed, _) =
+                experts.routed_with(layer_idx, hidden_flat, top_indices, &weights_cast, geglu)?;
+            return Ok(routed);
+        }
         if self.quant.is_some() {
             return self.forward_quantized(hidden_flat, top_indices, top_weights);
         }
@@ -1584,20 +1645,15 @@ impl Gemma4Model {
         &mut self,
         input_ids: &Array,
         mask: Option<&Array>,
-        mut cache: Option<&mut KVCache>,
+        cache: Option<&mut KVCache>,
         positions: Option<&Array>,
         mut capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
     ) -> Result<Array, Exception> {
-        let mut h = self.embed_scaled(input_ids);
+        let h = self.embed_scaled(input_ids);
         let per_layer_inputs = self
             .per_layer_inputs
             .as_ref()
             .map(|inputs| inputs.compute(input_ids, &h));
-        let mut local_shared_kv = if cache.is_none() && self.config.num_kv_shared_layers() > 0 {
-            Some((0..self.layers.len()).map(|_| None).collect::<Vec<_>>())
-        } else {
-            None
-        };
         if let Some(buf) = capture.as_deref_mut()
             && buf.wants_embedding()
         {
@@ -1608,24 +1664,118 @@ impl Gemma4Model {
         // back a local layer reaches. Without the window a sliding layer
         // attends to its whole sequence, and the model trained under that mask
         // is not the model served without it.
+        let seq_len = input_ids.dim(1);
         let sliding_mask = match mask {
             Some(mask) => Some(restrict_to_sliding_window(
                 mask,
-                input_ids.dim(1),
+                seq_len,
                 mask.dim(mask.ndim() - 1),
                 self.config.sliding_window,
             )?),
             None => None,
         };
+        self.forward_layers(
+            h,
+            seq_len,
+            per_layer_inputs.as_ref(),
+            mask,
+            sliding_mask.as_ref(),
+            cache,
+            positions,
+            capture,
+        )
+    }
+
+    /// Forward pass from pre-merged multimodal embeddings `[1, seq, hidden]`.
+    ///
+    /// Uses `input_ids` with `image_token_id` slots zeroed for
+    /// `per_layer_inputs` (E2B/E4B) and builds `(full_mask, sliding_mask)` with
+    /// bidirectional intra-image attention when `mask` is `None` and
+    /// `use_bidirectional_attention` is `"vision"` or `"all"`.
+    pub fn forward_embeddings_with_cache(
+        &mut self,
+        input_ids: &Array,
+        inputs_embeds: &Array,
+        image_token_id: u32,
+        mask: Option<&Array>,
+        cache: Option<&mut KVCache>,
+    ) -> Result<Array, Exception> {
+        let seq_len = inputs_embeds.dim(1);
+        let image_mask = ops::equal(input_ids, &Array::from_i32(image_token_id as i32));
+        let per_layer_inputs = self.per_layer_inputs.as_ref().map(|inputs| {
+            let safe_ids = ops::where_fn(&image_mask, &ops::zeros_like(input_ids), input_ids);
+            inputs.compute(&safe_ids, inputs_embeds)
+        });
+
+        let (auto_full, auto_sliding) = if mask.is_none()
+            && matches!(
+                self.config.use_bidirectional_attention.as_deref(),
+                Some("vision" | "all")
+            )
+            && image_mask.as_type::<f32>().sum_all().item_f32() > 0.0
+        {
+            if cache.as_ref().is_some_and(|c| c.seq_len() > 0) {
+                return Err(Exception::custom(
+                    "Gemma 4 multimodal bidirectional prefill requires a fresh KV cache (offset == 0)",
+                ));
+            }
+            let block_ids = super::gemma4_vision::derive_image_block_ids(&image_mask);
+            let (full_m, sliding_m) = super::gemma4_vision::build_multimodal_masks(
+                &block_ids,
+                self.config.sliding_window,
+                inputs_embeds.dtype(),
+            );
+            (Some(full_m), Some(sliding_m))
+        } else {
+            (None, None)
+        };
+
+        let sliding_override = match mask {
+            Some(m) => Some(restrict_to_sliding_window(
+                m,
+                seq_len,
+                m.dim(m.ndim() - 1),
+                self.config.sliding_window,
+            )?),
+            None => None,
+        };
+
+        self.forward_layers(
+            inputs_embeds.clone(),
+            seq_len,
+            per_layer_inputs.as_ref(),
+            mask.or(auto_full.as_ref()),
+            sliding_override.as_ref().or(auto_sliding.as_ref()),
+            cache,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_layers(
+        &mut self,
+        mut h: Array,
+        seq_len: i32,
+        per_layer_inputs: Option<&Array>,
+        full_mask: Option<&Array>,
+        sliding_mask: Option<&Array>,
+        mut cache: Option<&mut KVCache>,
+        positions: Option<&Array>,
+        mut capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
+    ) -> Result<Array, Exception> {
+        let mut local_shared_kv = if cache.is_none() && self.config.num_kv_shared_layers() > 0 {
+            Some((0..self.layers.len()).map(|_| None).collect::<Vec<_>>())
+        } else {
+            None
+        };
         for (i, layer) in self.layers.iter_mut().enumerate() {
             let layer_mask = if layer.self_attn.sliding_window.is_some() {
-                sliding_mask.as_ref()
+                sliding_mask
             } else {
-                mask
+                full_mask
             };
-            let layer_input = per_layer_inputs
-                .as_ref()
-                .map(|inputs| layer_per_input(inputs, i));
+            let layer_input = per_layer_inputs.map(|inputs| layer_per_input(inputs, i));
             let layer_input_ref = layer_input.as_ref();
             if let Some(shared_source) = layer.kv_shared_source_layer {
                 // A shared layer has no cache of its own to count positions
@@ -1635,7 +1785,7 @@ impl Gemma4Model {
                     positions,
                     cache
                         .as_ref()
-                        .map_or(0, |c| c.rope_offset_for(shared_source) - input_ids.dim(1)),
+                        .map_or(0, |c| c.rope_offset_for(shared_source) - seq_len),
                 );
                 if let Some(cache_ref) = cache.as_ref() {
                     let (source_keys, source_values) = cache_ref.get(shared_source).ok_or_else(|| {
@@ -1746,6 +1896,42 @@ impl Gemma4ForCausalLM {
         Ok(self.project_logits(&last_token_hidden(&hidden)))
     }
 
+    pub fn forward_embeddings_with_cache(
+        &mut self,
+        input_ids: &Array,
+        inputs_embeds: &Array,
+        image_token_id: u32,
+        mask: Option<&Array>,
+        cache: Option<&mut KVCache>,
+    ) -> Result<Array, Exception> {
+        let hidden = self.model.forward_embeddings_with_cache(
+            input_ids,
+            inputs_embeds,
+            image_token_id,
+            mask,
+            cache,
+        )?;
+        Ok(self.project_logits(&hidden))
+    }
+
+    pub fn forward_embeddings_with_cache_last(
+        &mut self,
+        input_ids: &Array,
+        inputs_embeds: &Array,
+        image_token_id: u32,
+        mask: Option<&Array>,
+        cache: Option<&mut KVCache>,
+    ) -> Result<Array, Exception> {
+        let hidden = self.model.forward_embeddings_with_cache(
+            input_ids,
+            inputs_embeds,
+            image_token_id,
+            mask,
+            cache,
+        )?;
+        Ok(self.project_logits(&last_token_hidden(&hidden)))
+    }
+
     /// Forward pass with one rotary position per token; see
     /// [`Gemma4Model::forward_with_positions`].
     pub fn forward_with_positions(
@@ -1765,6 +1951,84 @@ impl Gemma4ForCausalLM {
     fn project_logits(&mut self, hidden: &Array) -> Array {
         let logits = self.model.embed_tokens.as_linear(hidden);
         self.logit_softcap(&logits)
+    }
+
+    /// Replace routed expert tensors with `[1, 1, 1]` placeholders before
+    /// loading a checkpoint with `prefer_expert_offload = true`.
+    pub fn use_placeholder_experts(&mut self) {
+        for layer in &mut self.model.layers {
+            if let Some(ref mut moe) = layer.moe {
+                moe.experts.set_placeholder();
+            }
+        }
+    }
+
+    /// Whether any MoE layer holds placeholder routed experts awaiting offload.
+    pub fn requires_expert_offloading(&self) -> bool {
+        self.model
+            .layers
+            .iter()
+            .any(|l| l.moe.as_ref().is_some_and(|m| m.experts.is_placeholder()))
+    }
+
+    /// The shared SSD/NVMe expert reader, once [`Self::enable_expert_offloading`] has run.
+    pub fn offloaded_experts(&self) -> Option<&Arc<crate::expert_offload::OffloadedExperts>> {
+        self.model.layers.iter().find_map(|l| {
+            l.moe
+                .as_ref()
+                .and_then(|m| m.experts.offloaded.as_ref().map(|(_, e)| e))
+        })
+    }
+
+    /// Serve routed experts from `experts_dir` on SSD/NVMe instead of RAM.
+    pub fn enable_expert_offloading(&mut self, experts_dir: &Path) -> Result<(), Exception> {
+        self.enable_expert_offloading_inner(experts_dir, None)
+    }
+
+    /// Serve routed experts from `experts_dir` with an explicit slab budget in bytes.
+    pub fn enable_expert_offloading_with_slab_bytes(
+        &mut self,
+        experts_dir: &Path,
+        slab_bytes: usize,
+    ) -> Result<(), Exception> {
+        self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
+    }
+
+    fn enable_expert_offloading_inner(
+        &mut self,
+        experts_dir: &Path,
+        slab_bytes: Option<usize>,
+    ) -> Result<(), Exception> {
+        let moe_layers: Vec<(usize, &mut Gemma4MoeBlock)> = self
+            .model
+            .layers
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, l)| l.moe.as_mut().map(|m| (i, m)))
+            .collect();
+        if moe_layers.is_empty() {
+            return Err(Exception::custom("no MoE layers found to offload"));
+        }
+        let experts =
+            crate::expert_offload::OffloadedExperts::open_shared(experts_dir, slab_bytes)?;
+        let expected = self.config.num_experts.unwrap_or(0) as usize;
+        let count = moe_layers.len();
+        for (layer_idx, block) in moe_layers {
+            experts.validate_layer(
+                layer_idx,
+                expected,
+                crate::expert_layout::ExpertPackKind::Gated,
+                experts_dir,
+            )?;
+            block.experts.attach_offload(layer_idx, experts.clone());
+        }
+        tracing::info!(
+            moe_layers = count,
+            expert_size_mb = experts.layout().expert_size as f64 / 1e6,
+            dir = %experts_dir.display(),
+            "SSD expert offloading enabled (Gemma 4)"
+        );
+        Ok(())
     }
 
     pub fn forward_with_capture(
@@ -1976,7 +2240,10 @@ pub fn load_gemma4_weights(
         &mut report,
     );
     if let Some(ref mut per_layer_inputs) = model.model.per_layer_inputs {
-        if let Some(w) = weights.get("model.embed_tokens_per_layer.weight") {
+        if per_layer_inputs.disk_embed_tokens.is_some() {
+            optional.insert("model.embed_tokens_per_layer.weight".to_string());
+            let _ = weights.get("model.embed_tokens_per_layer.weight");
+        } else if let Some(w) = weights.get("model.embed_tokens_per_layer.weight") {
             per_layer_inputs.embed_tokens.weight = Param::new(w.clone());
             report.loaded += 1;
         } else {
@@ -2137,18 +2404,25 @@ pub fn load_gemma4_weights(
                 &format!("{prefix}.router.per_expert_scale"),
                 &mut report,
             );
-            load_norm(
-                &mut moe.experts.gate_up_proj,
-                &weights,
-                &format!("{prefix}.experts.gate_up_proj"),
-                &mut report,
-            );
-            load_norm(
-                &mut moe.experts.down_proj,
-                &weights,
-                &format!("{prefix}.experts.down_proj"),
-                &mut report,
-            );
+            if moe.experts.is_placeholder() || moe.experts.is_offloaded() {
+                optional.insert(format!("{prefix}.experts.gate_up_proj"));
+                optional.insert(format!("{prefix}.experts.down_proj"));
+                let _ = weights.get(&format!("{prefix}.experts.gate_up_proj"));
+                let _ = weights.get(&format!("{prefix}.experts.down_proj"));
+            } else {
+                load_norm(
+                    &mut moe.experts.gate_up_proj,
+                    &weights,
+                    &format!("{prefix}.experts.gate_up_proj"),
+                    &mut report,
+                );
+                load_norm(
+                    &mut moe.experts.down_proj,
+                    &weights,
+                    &format!("{prefix}.experts.down_proj"),
+                    &mut report,
+                );
+            }
             load_norm(
                 &mut moe.post_feedforward_layernorm_1.weight,
                 &weights,
@@ -2291,6 +2565,7 @@ mod moe_tests {
             num_experts: moe.then_some(NUM_EXPERTS),
             top_k_experts: moe.then_some(TOP_K),
             moe_intermediate_size: moe.then_some(MOE_INTER),
+            use_bidirectional_attention: None,
         }
     }
 
@@ -2805,5 +3080,122 @@ mod moe_tests {
             .down_proj
             .as_ref();
         assert_eq!(max_abs_diff(down_loaded, &down, (e * h * i) as usize), 0.0);
+    }
+
+    #[test]
+    #[serial]
+    fn dynamic_model_gemma4_ple_offload_and_donor_override() {
+        use crate::dispatcher::{DynamicModel, DynamicModelLoadOptions};
+        use pmetal_runtime::disk_embedding::PleOffloadMode;
+
+        random::seed(7);
+        let mut config = tiny_config(false);
+        config.hidden_size_per_layer_input = Some(8);
+        config.vocab_size_per_layer_input = Some(VOCAB);
+
+        let src = Gemma4ForCausalLM::new(config.clone()).unwrap();
+        let to_ckpt_key = |k: &str| {
+            k.replace(".moe.", ".")
+                .replace(".per_layer_input_block.gate_proj", ".per_layer_input_gate")
+                .replace(".per_layer_input_block.projection", ".per_layer_projection")
+                .replace(
+                    ".per_layer_input_block.post_norm",
+                    ".post_per_layer_input_norm",
+                )
+                .replace(
+                    "model.per_layer_inputs.model_projection",
+                    "model.per_layer_model_projection",
+                )
+                .replace(
+                    "model.per_layer_inputs.embed_tokens",
+                    "model.embed_tokens_per_layer",
+                )
+                .replace(
+                    "model.per_layer_inputs.projection_norm",
+                    "model.per_layer_projection_norm",
+                )
+        };
+
+        let mut donor_entries: Vec<(String, Array)> = Vec::new();
+        let mut base_entries: Vec<(String, Array)> = Vec::new();
+        for (k, v) in src.flatten_params() {
+            let arr = v.as_dtype(Dtype::Bfloat16.as_i32());
+            arr.eval();
+            let ck = to_ckpt_key(&k);
+            let is_ple = ck.starts_with("model.embed_tokens_per_layer.")
+                || ck.starts_with("model.per_layer_model_projection.")
+                || ck.starts_with("model.per_layer_projection_norm.")
+                || ck.contains(".per_layer_input_gate.")
+                || ck.contains(".per_layer_projection.")
+                || ck.contains(".post_per_layer_input_norm.");
+            donor_entries.push((ck.clone(), arr.clone()));
+            if is_ple {
+                let z = pmetal_runtime::compat::ops::zeros_dtype(arr.shape(), Dtype::Bfloat16);
+                z.eval();
+                base_entries.push((ck, z));
+            } else {
+                base_entries.push((ck, arr));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let base_dir = dir.path().join("base");
+        let donor_dir = dir.path().join("donor");
+        std::fs::create_dir_all(&base_dir).unwrap();
+        std::fs::create_dir_all(&donor_dir).unwrap();
+        let cfg_json = serde_json::json!({
+            "architectures": ["Gemma4ForConditionalGeneration"],
+            "model_type": "gemma4_text",
+            "vocab_size": config.vocab_size,
+            "hidden_size": config.hidden_size,
+            "intermediate_size": config.intermediate_size,
+            "num_hidden_layers": config.num_hidden_layers,
+            "num_attention_heads": config.num_attention_heads,
+            "num_key_value_heads": config.num_key_value_heads,
+            "head_dim": config.head_dim,
+            "global_head_dim": config.global_head_dim,
+            "num_global_key_value_heads": config.num_global_key_value_heads,
+            "max_position_embeddings": config.max_position_embeddings,
+            "rms_norm_eps": config.rms_norm_eps,
+            "attention_k_eq_v": config.attention_k_eq_v,
+            "tie_word_embeddings": config.tie_word_embeddings,
+            "sliding_window": config.sliding_window,
+            "final_logit_softcapping": config.final_logit_softcapping,
+            "layer_types": config.layer_types,
+            "hidden_size_per_layer_input": config.hidden_size_per_layer_input,
+            "vocab_size_per_layer_input": config.vocab_size_per_layer_input,
+            "hidden_activation": config.hidden_activation,
+            "use_double_wide_mlp": config.use_double_wide_mlp,
+            "enable_moe_block": config.enable_moe_block,
+        });
+        std::fs::write(base_dir.join("config.json"), cfg_json.to_string()).unwrap();
+        std::fs::write(donor_dir.join("config.json"), cfg_json.to_string()).unwrap();
+
+        let save = |p: &std::path::Path, items: &[(String, Array)]| {
+            let refs: Vec<(&str, &Array)> = items.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            Array::save_safetensors(p.join("model.safetensors").to_str().unwrap(), &refs).unwrap();
+        };
+        save(&base_dir, &base_entries);
+        save(&donor_dir, &donor_entries);
+
+        let mut ref_model =
+            DynamicModel::load_with_options(&donor_dir, DynamicModelLoadOptions::default())
+                .unwrap();
+        let mut swapped = DynamicModel::load_with_options(
+            &base_dir,
+            DynamicModelLoadOptions {
+                ple_model_dir: Some(donor_dir),
+                ple_offload: PleOffloadMode::On,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let ids = Array::from_slice(&[2i32, 5, 9, 12], &[1, 4]);
+        let ref_logits = ref_model.forward(&ids, None).unwrap();
+        let got_logits = swapped.forward(&ids, None).unwrap();
+        let len = (4 * VOCAB) as usize;
+        let diff = max_abs_diff(&ref_logits, &got_logits, len);
+        assert!(diff < 1e-3, "gemma4 PLE offload + donor diff = {diff}");
     }
 }

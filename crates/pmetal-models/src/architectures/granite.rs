@@ -24,6 +24,7 @@ use pmetal_cache::kv_cache::{KVCache, MambaCache};
 use pmetal_runtime::compat::{Array, Exception, Module, ModuleParameters, ModuleParametersExt, nn};
 use pmetal_runtime::decode::last_token_hidden;
 use pmetal_runtime::impl_module_params;
+use pmetal_runtime::rope::RotaryEmbedding;
 use serde::{Deserialize, Serialize};
 
 use super::granite_hybrid::{GraniteMoe, GraniteSharedMlp};
@@ -141,7 +142,7 @@ pub struct GraniteConfig {
     /// wins over the top-level one, as it does in the reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rope_parameters: Option<serde_json::Value>,
-    /// Any value but `null` is refused: no released Granite scales RoPE.
+    /// Optional RoPE scaling dictionary (linear, yarn, llama3, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rope_scaling: Option<serde_json::Value>,
     pub rms_norm_eps: f32,
@@ -348,21 +349,12 @@ impl GraniteConfig {
             ));
         }
         if self.uses_rope() {
-            if self.rope_scaling.as_ref().is_some_and(|v| !v.is_null()) {
-                return refuse("rope_scaling is set; scaled RoPE is not implemented".into());
-            }
-            if let Some(params) = &self.rope_parameters {
-                let rope_type = params.get("rope_type").and_then(|v| v.as_str());
-                if !matches!(rope_type, None | Some("default")) {
-                    return refuse(format!(
-                        "rope_parameters.rope_type {rope_type:?}; only default RoPE is implemented"
-                    ));
-                }
-                let partial = params.get("partial_rotary_factor").and_then(|v| v.as_f64());
-                if partial.is_some_and(|p| p != 1.0) {
-                    return refuse("partial rotary embeddings are not implemented".into());
-                }
-            }
+            crate::common::rotary::standard_rotary_embedding(
+                self,
+                self.rope_scaling.as_ref(),
+                self.rope_parameters.as_ref(),
+                false,
+            )?;
         }
         if family == GraniteFamily::MoeHybrid {
             match self.position_embedding_type.as_deref() {
@@ -648,10 +640,9 @@ pub struct GraniteAttention {
     pub n_kv_heads: i32,
     pub head_dim: i32,
     pub scale: f32,
-    pub rope_theta: f32,
-    /// `false` for a `granitemoehybrid` NoPE config: the Mamba layers carry
+    /// `None` for a `granitemoehybrid` NoPE config: the Mamba layers carry
     /// position and the attention layers do not rotate at all.
-    pub use_rope: bool,
+    pub rope: Option<RotaryEmbedding>,
 
     pub q_proj: nn::Linear,
     pub k_proj: nn::Linear,
@@ -673,14 +664,23 @@ impl GraniteAttention {
             config.attention_bias,
             config.attention_bias,
         )?;
+        let rope = if config.uses_rope() {
+            Some(crate::common::rotary::standard_rotary_embedding(
+                config,
+                config.rope_scaling.as_ref(),
+                config.rope_parameters.as_ref(),
+                false,
+            )?)
+        } else {
+            None
+        };
 
         Ok(Self {
             n_heads,
             n_kv_heads,
             head_dim,
             scale: config.attention_scale(),
-            rope_theta: config.resolved_rope_theta(),
-            use_rope: config.uses_rope(),
+            rope,
             q_proj,
             k_proj,
             v_proj,
@@ -716,15 +716,9 @@ impl GraniteAttention {
                 n_kv_heads: self.n_kv_heads,
                 head_dim: self.head_dim,
                 scale: self.scale,
-                rope: if self.use_rope {
-                    RopeMode::Plain {
-                        dims: self.head_dim,
-                        base: self.rope_theta,
-                        scale: 1.0,
-                        traditional: false,
-                    }
-                } else {
-                    RopeMode::None
+                rope: match self.rope.as_ref() {
+                    Some(rope) => RopeMode::Embedding(rope),
+                    None => RopeMode::None,
                 },
                 sliding_window: None,
                 logit_softcap: None,
@@ -1178,6 +1172,90 @@ impl GraniteForCausalLM {
         Ok(logits.div_scalar(self.config.logits_scaling))
     }
 
+    /// Replace routed expert tensors with `[1, 1, 1]` placeholders before
+    /// loading a checkpoint with `prefer_expert_offload = true`.
+    pub fn use_placeholder_experts(&mut self) {
+        for layer in &mut self.model.layers {
+            if let Some(ref mut moe) = layer.block_sparse_moe {
+                moe.set_placeholder();
+            }
+        }
+    }
+
+    /// Whether any MoE layer holds placeholder routed experts awaiting offload.
+    pub fn requires_expert_offloading(&self) -> bool {
+        self.model.layers.iter().any(|l| {
+            l.block_sparse_moe
+                .as_ref()
+                .is_some_and(|m| m.is_placeholder())
+        })
+    }
+
+    /// The shared SSD/NVMe expert reader, once [`Self::enable_expert_offloading`] has run.
+    pub fn offloaded_experts(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::expert_offload::OffloadedExperts>> {
+        self.model.layers.iter().find_map(|l| {
+            l.block_sparse_moe
+                .as_ref()
+                .and_then(|m| m.offloaded_experts())
+        })
+    }
+
+    /// Serve routed experts from `experts_dir` on SSD/NVMe instead of RAM.
+    pub fn enable_expert_offloading(
+        &mut self,
+        experts_dir: &std::path::Path,
+    ) -> Result<(), Exception> {
+        self.enable_expert_offloading_inner(experts_dir, None)
+    }
+
+    /// Serve routed experts from `experts_dir` with an explicit slab budget in bytes.
+    pub fn enable_expert_offloading_with_slab_bytes(
+        &mut self,
+        experts_dir: &std::path::Path,
+        slab_bytes: usize,
+    ) -> Result<(), Exception> {
+        self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
+    }
+
+    fn enable_expert_offloading_inner(
+        &mut self,
+        experts_dir: &std::path::Path,
+        slab_bytes: Option<usize>,
+    ) -> Result<(), Exception> {
+        let moe_layers: Vec<(usize, &mut GraniteMoe)> = self
+            .model
+            .layers
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, l)| l.block_sparse_moe.as_mut().map(|m| (i, m)))
+            .collect();
+        if moe_layers.is_empty() {
+            return Err(Exception::custom("no MoE layers found to offload"));
+        }
+        let experts =
+            crate::expert_offload::OffloadedExperts::open_shared(experts_dir, slab_bytes)?;
+        let expected = self.config.num_experts() as usize;
+        let count = moe_layers.len();
+        for (layer_idx, moe) in moe_layers {
+            experts.validate_layer(
+                layer_idx,
+                expected,
+                crate::expert_layout::ExpertPackKind::Gated,
+                experts_dir,
+            )?;
+            moe.attach_offload(layer_idx, experts.clone());
+        }
+        tracing::info!(
+            moe_layers = count,
+            expert_size_mb = experts.layout().expert_size as f64 / 1e6,
+            dir = %experts_dir.display(),
+            "SSD expert offloading enabled (Granite)"
+        );
+        Ok(())
+    }
+
     /// Create a fresh KV cache sized for this model. Mamba layers leave their
     /// slots empty, which keeps slot indices equal to layer indices.
     pub fn create_cache(&self, max_seq_len: usize) -> KVCache {
@@ -1378,9 +1456,9 @@ mod tests {
                 },
             ),
             (
-                "rope_scaling",
+                "unknown rope_type",
                 GraniteConfig {
-                    rope_scaling: Some(serde_json::json!({"type": "linear", "factor": 2.0})),
+                    rope_scaling: Some(serde_json::json!({"rope_type": "unknown_scaling"})),
                     ..Default::default()
                 },
             ),
@@ -1503,22 +1581,6 @@ mod tests {
         );
     }
 
-    #[test]
-    #[serial]
-    fn test_granite_mlp() {
-        let mlp = GraniteMLP::new(64, 256).unwrap();
-        let x = pmetal_runtime::compat::random::normal(
-            &[1, 10, 64],
-            pmetal_runtime::compat::Dtype::Float32,
-        );
-
-        let mut mlp = mlp;
-        let out = mlp.forward(&x).unwrap();
-        out.eval().unwrap();
-
-        assert_eq!(out.shape(), &[1, 10, 64]);
-    }
-
     /// A config shaped like `ibm-granite/granite-3.1-2b-instruct` — same
     /// derived head_dim and the same four multipliers, at toy width.
     fn multiplier_config() -> GraniteConfig {
@@ -1636,22 +1698,61 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_granite_model_instantiation() {
-        let config = GraniteConfig {
-            hidden_size: 64,
-            intermediate_size: 256,
-            num_hidden_layers: 2,
-            num_attention_heads: 4,
-            num_key_value_heads: 2,
-            head_dim: Some(16),
-            vocab_size: 1000,
-            tie_word_embeddings: true,
-            ..Default::default()
+    fn granite_supports_scaled_rope_and_partial_rotary() {
+        use pmetal_runtime::compat::transforms;
+
+        let input = Array::from_i32_slice(&[1_i32, 4, 7, 11]).reshape(&[1, 4]);
+        let run = |cfg: GraniteConfig| {
+            cfg.validate().unwrap();
+            random::seed(99);
+            let mut model = GraniteForCausalLM::new(cfg).unwrap();
+            let out = model.forward(&input, None, None).unwrap();
+            transforms::eval([&out]).unwrap();
+            out.as_slice::<f32>().to_vec()
         };
 
-        let model = GraniteForCausalLM::new(config).unwrap();
+        let base = GraniteConfig {
+            attention_multiplier: None,
+            logits_scaling: 1.0,
+            rope_theta: 10.0,
+            ..multiplier_config()
+        };
+        let linear_scaled = GraniteConfig {
+            rope_scaling: Some(serde_json::json!({"rope_type": "linear", "factor": 4.0})),
+            ..base.clone()
+        };
+        let partial_rotary = GraniteConfig {
+            rope_parameters: Some(serde_json::json!({
+                "rope_type": "default",
+                "rope_theta": 10.0,
+                "partial_rotary_factor": 0.5
+            })),
+            ..base.clone()
+        };
 
-        let params = model.flatten_params();
-        assert!(!params.is_empty());
+        let out_base = run(base);
+        let out_scaled = run(linear_scaled);
+        let out_partial = run(partial_rotary);
+        assert!(out_scaled.iter().all(|v| v.is_finite()));
+        assert!(out_partial.iter().all(|v| v.is_finite()));
+
+        let diff_scaled = out_base
+            .iter()
+            .zip(&out_scaled)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let diff_partial = out_base
+            .iter()
+            .zip(&out_partial)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff_scaled > 1e-4,
+            "scaled RoPE had no effect: {diff_scaled}"
+        );
+        assert!(
+            diff_partial > 1e-4,
+            "partial rotary had no effect: {diff_partial}"
+        );
     }
 }

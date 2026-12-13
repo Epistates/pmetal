@@ -208,20 +208,51 @@ impl ModernBertConfig {
             ),
         };
         let params = self.rope_parameters.as_ref().and_then(|p| p.get(key));
-        if let Some(rope_type) = params
-            .and_then(|p| p.get("rope_type"))
-            .and_then(Value::as_str)
-            .filter(|t| *t != "default")
-        {
-            return Err(Exception::custom(format!(
-                "modernbert: rope_type {rope_type:?} is not implemented; only \"default\" is"
-            )));
-        }
+        self.rotary_embedding(layer_type)?;
         Ok(params
             .and_then(|p| p.get("rope_theta"))
             .and_then(Value::as_f64)
             .or(flat)
             .unwrap_or(default))
+    }
+
+    /// Build the rotary embedding for `layer_type` using `rope_parameters`.
+    pub fn rotary_embedding(
+        &self,
+        layer_type: ModernBertLayerType,
+    ) -> Result<RotaryEmbedding, Exception> {
+        let (key, flat, default) = match layer_type {
+            ModernBertLayerType::Global => (
+                "full_attention",
+                self.global_rope_theta,
+                DEFAULT_GLOBAL_ROPE_THETA,
+            ),
+            ModernBertLayerType::Local => (
+                "sliding_attention",
+                self.local_rope_theta,
+                DEFAULT_LOCAL_ROPE_THETA,
+            ),
+        };
+        let params = self.rope_parameters.as_ref().and_then(|p| p.get(key));
+        let theta = params
+            .and_then(|p| p.get("rope_theta"))
+            .and_then(Value::as_f64)
+            .or(flat)
+            .unwrap_or(default);
+        crate::common::rotary::rotary_embedding(
+            "modernbert",
+            self.head_dim() as i32,
+            pmetal_runtime::rope::RopeConfig {
+                rope_theta: Some(theta),
+                rope_scaling: None,
+                rope_parameters: params,
+                partial_rotary_factor: None,
+                max_position_embeddings: Some(self.max_position_embeddings as f64),
+                original_max_position_embeddings: None,
+            },
+            1.0,
+            false,
+        )
     }
 
     fn validate(&self) -> Result<(), Exception> {
@@ -243,6 +274,8 @@ impl ModernBertConfig {
                 "modernbert: the head width must be even for rotary positions",
             ));
         }
+        self.rotary_embedding(ModernBertLayerType::Global)?;
+        self.rotary_embedding(ModernBertLayerType::Local)?;
         Ok(())
     }
 }
@@ -308,7 +341,7 @@ impl ModernBertAttention {
             Wo: linear(hidden, hidden, config.attention_bias)?,
             num_heads: config.num_attention_heads as i32,
             head_dim,
-            rope: RotaryEmbedding::plain(head_dim, head_dim, config.rope_theta(layer_type)?, false),
+            rope: config.rotary_embedding(layer_type)?,
         })
     }
 

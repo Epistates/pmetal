@@ -789,7 +789,6 @@ impl CohereForCausalLM {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pmetal_runtime::compat::ModuleParametersExt;
     use serial_test::serial;
 
     /// A released Command-R config states no `head_dim` and, in transformers 5's
@@ -854,23 +853,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_cohere_mlp() {
-        let mlp = CohereMLP::new(64, 256).unwrap();
-        let x = pmetal_runtime::compat::random::normal(
-            &[1, 10, 64],
-            pmetal_runtime::compat::Dtype::Float32,
-        );
-
-        let mut mlp = mlp;
-        let out = mlp.forward(&x).unwrap();
-        out.eval().unwrap();
-
-        assert_eq!(out.shape(), &[1, 10, 64]);
-    }
-
-    #[test]
-    #[serial]
-    fn test_cohere_model_instantiation() {
+    fn test_cohere_model_forward() {
         let config = CohereConfig {
             hidden_size: 64,
             intermediate_size: 256,
@@ -882,9 +865,13 @@ mod tests {
             ..Default::default()
         };
 
-        let model = CohereForCausalLM::new(config).unwrap();
-
-        let params = model.flatten_params();
-        assert!(!params.is_empty());
+        let mut model = CohereForCausalLM::new(config).unwrap();
+        let input_ids = Array::from_slice(&[1_i32, 2, 3, 4], &[1, 4]);
+        let logits = model.forward(&input_ids, None, None).unwrap();
+        logits.eval().unwrap();
+        assert_eq!(logits.shape(), &[1, 4, 1000]);
+        let vals = logits.as_slice::<f32>().to_vec();
+        assert!(vals.iter().all(|v| v.is_finite()));
+        assert!(vals.iter().any(|&v| v != 0.0));
     }
 }

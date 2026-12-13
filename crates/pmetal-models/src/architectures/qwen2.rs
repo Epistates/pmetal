@@ -588,71 +588,18 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_qwen2_attention() {
-        let config = small_config();
-        let mut attn = Qwen2Attention::new(&config, 0).unwrap();
-
-        let x = pmetal_runtime::compat::random::normal(
-            &[1, 4, 128],
-            pmetal_runtime::compat::Dtype::Float32,
-        );
-        let output = attn.forward(&x, None).unwrap();
-
-        assert_eq!(output.shape(), &[1, 4, 128]);
-    }
-
-    #[test]
-    #[serial]
-    fn test_qwen2_mlp() {
-        let config = small_config();
-        let mut mlp = Qwen2MLP::new(&config).unwrap();
-
-        let x = pmetal_runtime::compat::random::normal(
-            &[1, 4, 128],
-            pmetal_runtime::compat::Dtype::Float32,
-        );
-        let output = mlp.forward(&x).unwrap();
-
-        assert_eq!(output.shape(), &[1, 4, 128]);
-    }
-
-    #[test]
-    #[serial]
-    fn test_qwen2_decoder_layer() {
-        let config = small_config();
-        let mut layer = Qwen2DecoderLayer::new(&config, 0).unwrap();
-
-        let x = pmetal_runtime::compat::random::normal(
-            &[1, 4, 128],
-            pmetal_runtime::compat::Dtype::Float32,
-        );
-        let output = layer.forward(&x, None).unwrap();
-
-        assert_eq!(output.shape(), &[1, 4, 128]);
-    }
-
-    #[test]
-    #[serial]
-    fn test_qwen2_model() {
-        let config = small_config();
-        let mut model = Qwen2Model::new(config).unwrap();
-
-        let input_ids = pmetal_runtime::compat::Array::from_slice(&[1_i32, 2, 3, 4], &[1, 4]);
-        let output = model.forward(&input_ids, None).unwrap();
-
-        assert_eq!(output.shape(), &[1, 4, 128]);
-    }
-
-    #[test]
-    #[serial]
     fn test_qwen2_causal_lm() {
         let config = small_config();
         let mut model = Qwen2ForCausalLM::new(config).unwrap();
 
         let input_ids = pmetal_runtime::compat::Array::from_slice(&[1_i32, 2, 3, 4], &[1, 4]);
         let logits = model.forward(&input_ids, None).unwrap();
+        logits.eval().unwrap();
 
         assert_eq!(logits.shape(), &[1, 4, 1000]); // [batch, seq, vocab]
+        let vals = logits.as_slice::<f32>().to_vec();
+        assert!(vals.iter().all(|v| v.is_finite()));
+        assert!(vals.iter().any(|&v| v != 0.0));
     }
 
     #[test]

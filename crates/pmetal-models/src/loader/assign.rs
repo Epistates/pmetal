@@ -269,6 +269,24 @@ pub(crate) fn load_prepared_with<
         &mut super::PackedLinears,
     ) -> Result<HashMap<String, Array>, LoadError>,
 ) -> Result<(), LoadError> {
+    load_prepared_filtered(model, model_dir, policy, extra_paths, |_| true, prepare)
+}
+
+/// [`load_prepared_with`] filtering checkpoint keys through `keep` before
+/// reading them from shards (e.g., skipping routed experts when offloaded).
+pub(crate) fn load_prepared_filtered<
+    M: ModuleParameters + ModuleParametersExt + pmetal_runtime::compat::VisitLinears,
+>(
+    model: &mut M,
+    model_dir: impl AsRef<Path>,
+    policy: &LoadPolicy,
+    extra_paths: &[String],
+    keep: impl FnMut(&str) -> bool,
+    prepare: impl FnOnce(
+        HashMap<String, Array>,
+        &mut super::PackedLinears,
+    ) -> Result<HashMap<String, Array>, LoadError>,
+) -> Result<(), LoadError> {
     let model_dir = model_dir.as_ref();
     let snapshot = ParamSnapshot::of(model);
     // The layers a quantized tensor may stay packed on: projections, embedding
@@ -279,7 +297,7 @@ pub(crate) fn load_prepared_with<
         paths
     });
     let (loaded, mut packed) =
-        super::load_weights_keeping_packed(model_dir, linear_paths.as_deref())?;
+        super::load_weights_keeping_packed_filtered(model_dir, linear_paths.as_deref(), keep)?;
     let loaded = prepare(loaded, &mut packed)?;
     let report = assign_checked_with_packed(model, loaded, packed, policy, &snapshot)
         .map_err(|e| e.with_quantization_hint(model_dir))?;

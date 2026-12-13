@@ -25,6 +25,8 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum PackedBits {
+    /// 8-bit affine quantization (4 values per uint32).
+    Eight,
     /// 4-bit affine quantization (8 values per uint32).
     Four,
     /// 2-bit affine quantization (16 values per uint32).
@@ -35,6 +37,7 @@ impl PackedBits {
     /// Bit width of each packed value.
     pub fn bit_width(self) -> u32 {
         match self {
+            Self::Eight => 8,
             Self::Four => 4,
             Self::Two => 2,
         }
@@ -43,10 +46,22 @@ impl PackedBits {
     /// Values packed per uint32.
     pub fn pack_factor(self) -> usize {
         match self {
+            Self::Eight => 4,
             Self::Four => 8,
             Self::Two => 16,
         }
     }
+}
+
+/// Expert architecture family in a packed expert directory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ExpertPackKind {
+    /// Standard 3-projection SwiGLU/GeGLU experts (`gate`, `up`, `down`).
+    #[default]
+    Gated,
+    /// Plain 2-projection MLP experts (`fc1`, `fc2`), e.g. Nemotron-H squared-ReLU.
+    Plain,
 }
 
 /// A single component (weight/scales/biases) within an expert.
@@ -91,12 +106,29 @@ impl ExpertRecord {
         self.down_biases.offset + self.down_biases.size
     }
 
-    /// Compute layout for given dimensions and quantization.
+    /// Compute layout for given dimensions and quantization (gated 3-projection experts).
     pub fn compute(
         hidden_dim: usize,
         intermediate_dim: usize,
         group_size: usize,
         bits: PackedBits,
+    ) -> Self {
+        Self::compute_for_kind(
+            hidden_dim,
+            intermediate_dim,
+            group_size,
+            bits,
+            ExpertPackKind::Gated,
+        )
+    }
+
+    /// Compute layout for given dimensions, quantization, and expert kind.
+    pub fn compute_for_kind(
+        hidden_dim: usize,
+        intermediate_dim: usize,
+        group_size: usize,
+        bits: PackedBits,
+        kind: ExpertPackKind,
     ) -> Self {
         let pf = bits.pack_factor();
         let num_groups_hidden = hidden_dim / group_size;
@@ -104,17 +136,12 @@ impl ExpertRecord {
         let packed_cols_hidden = hidden_dim / pf;
         let packed_cols_intermediate = intermediate_dim / pf;
 
-        // Gate: [intermediate, hidden/pf] weights + [intermediate, hidden/gs] scales/biases
-        let gate_w_size = intermediate_dim * packed_cols_hidden * 4; // uint32
-        let gate_s_size = intermediate_dim * num_groups_hidden * 2; // bf16
-        let gate_b_size = gate_s_size;
+        // Up/fc1: [intermediate, hidden/pf] weights + [intermediate, hidden/gs] scales/biases
+        let up_w_size = intermediate_dim * packed_cols_hidden * 4; // uint32
+        let up_s_size = intermediate_dim * num_groups_hidden * 2; // bf16
+        let up_b_size = up_s_size;
 
-        // Up: same as gate
-        let up_w_size = gate_w_size;
-        let up_s_size = gate_s_size;
-        let up_b_size = gate_b_size;
-
-        // Down: [hidden, intermediate/pf] weights + [hidden, intermediate/gs] scales/biases
+        // Down/fc2: [hidden, intermediate/pf] weights + [hidden, intermediate/gs] scales/biases
         let down_w_size = hidden_dim * packed_cols_intermediate * 4;
         let down_s_size = hidden_dim * num_groups_intermediate * 2;
         let down_b_size = down_s_size;
@@ -129,11 +156,25 @@ impl ExpertRecord {
             offset += size;
             comp
         };
+        let empty = || ExpertComponent {
+            offset: 0,
+            size: 0,
+            shape: Vec::new(),
+        };
+
+        let (gate_weight, gate_scales, gate_biases) = match kind {
+            ExpertPackKind::Gated => (
+                next(up_w_size, vec![intermediate_dim, packed_cols_hidden]),
+                next(up_s_size, vec![intermediate_dim, num_groups_hidden]),
+                next(up_b_size, vec![intermediate_dim, num_groups_hidden]),
+            ),
+            ExpertPackKind::Plain => (empty(), empty(), empty()),
+        };
 
         ExpertRecord {
-            gate_weight: next(gate_w_size, vec![intermediate_dim, packed_cols_hidden]),
-            gate_scales: next(gate_s_size, vec![intermediate_dim, num_groups_hidden]),
-            gate_biases: next(gate_b_size, vec![intermediate_dim, num_groups_hidden]),
+            gate_weight,
+            gate_scales,
+            gate_biases,
             up_weight: next(up_w_size, vec![intermediate_dim, packed_cols_hidden]),
             up_scales: next(up_s_size, vec![intermediate_dim, num_groups_hidden]),
             up_biases: next(up_b_size, vec![intermediate_dim, num_groups_hidden]),
@@ -166,12 +207,15 @@ pub struct ExpertPackLayout {
     pub expert_size: usize,
     /// Which layer indices have MoE (indices into transformer layers).
     pub moe_layer_indices: Vec<usize>,
+    /// Expert projection layout family (`Gated` 3-proj vs `Plain` 2-proj).
+    #[serde(default)]
+    pub kind: ExpertPackKind,
     /// Expert record layout (same for all experts).
     pub record: ExpertRecord,
 }
 
 impl ExpertPackLayout {
-    /// Compute layout from model config parameters.
+    /// Compute layout from model config parameters (gated 3-projection experts).
     #[expect(clippy::too_many_arguments, reason = "one argument per config field")]
     pub fn new(
         model_name: String,
@@ -183,7 +227,34 @@ impl ExpertPackLayout {
         bits: PackedBits,
         moe_layer_indices: Vec<usize>,
     ) -> Self {
-        let record = ExpertRecord::compute(hidden_dim, intermediate_dim, group_size, bits);
+        Self::new_with_kind(
+            model_name,
+            num_layers,
+            num_experts,
+            hidden_dim,
+            intermediate_dim,
+            group_size,
+            bits,
+            moe_layer_indices,
+            ExpertPackKind::Gated,
+        )
+    }
+
+    /// Compute layout from model config parameters and expert kind.
+    #[expect(clippy::too_many_arguments, reason = "one argument per config field")]
+    pub fn new_with_kind(
+        model_name: String,
+        num_layers: usize,
+        num_experts: usize,
+        hidden_dim: usize,
+        intermediate_dim: usize,
+        group_size: usize,
+        bits: PackedBits,
+        moe_layer_indices: Vec<usize>,
+        kind: ExpertPackKind,
+    ) -> Self {
+        let record =
+            ExpertRecord::compute_for_kind(hidden_dim, intermediate_dim, group_size, bits, kind);
         let expert_size = record.total_size();
 
         Self {
@@ -196,6 +267,7 @@ impl ExpertPackLayout {
             bits,
             expert_size,
             moe_layer_indices,
+            kind,
             record,
         }
     }
@@ -282,5 +354,27 @@ mod tests {
         let recovered: ExpertPackLayout = serde_json::from_str(&json).unwrap();
         assert_eq!(recovered.num_experts, 512);
         assert_eq!(recovered.expert_size, layout.expert_size);
+        assert_eq!(recovered.kind, ExpertPackKind::Gated);
+
+        // Backwards compatibility: existing `layout.json` files without `"kind"`
+        // must default to `ExpertPackKind::Gated`.
+        let legacy_json = json.replace(",\"kind\":\"Gated\"", "");
+        assert!(!legacy_json.contains("\"kind\""));
+        let legacy: ExpertPackLayout = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(legacy.kind, ExpertPackKind::Gated);
+    }
+
+    #[test]
+    fn test_expert_record_8bit_and_plain() {
+        let gated8 = ExpertRecord::compute(256, 128, 64, PackedBits::Eight);
+        assert_eq!(gated8.gate_weight.size, 128 * (256 / 4) * 4);
+        assert_eq!(PackedBits::Eight.bit_width(), 8);
+        assert_eq!(PackedBits::Eight.pack_factor(), 4);
+
+        let plain4 =
+            ExpertRecord::compute_for_kind(256, 128, 64, PackedBits::Four, ExpertPackKind::Plain);
+        assert_eq!(plain4.gate_weight.size, 0);
+        assert_eq!(plain4.up_weight.offset, 0);
+        assert!(plain4.total_size() < gated8.total_size());
     }
 }

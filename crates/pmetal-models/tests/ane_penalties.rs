@@ -14,12 +14,9 @@
 #![cfg(all(target_os = "macos", feature = "ane"))]
 
 use std::path::PathBuf;
-use std::time::Instant;
 
 use pmetal_metal::ane::extend::WeightFormat;
-use pmetal_metal::ane::lm::{
-    AneLm, AneLmOptions, GenerateOptions, Greedy, NoDraft, PromptLookup, TokenSampler,
-};
+use pmetal_metal::ane::lm::{AneLm, AneLmOptions, GenerateOptions, Greedy, NoDraft, PromptLookup};
 use pmetal_models::DynamicModel;
 use pmetal_models::generation::{GenerationConfig, HostLogitsSampler, generate_cached};
 
@@ -64,10 +61,7 @@ fn load_fp16(dir: &std::path::Path) -> AneLm {
 #[test]
 #[ignore = "requires ANE hardware and PMETAL_TEST_QWEN3_0_6B"]
 fn penalized_greedy_decoding_matches_the_gpu() {
-    let Some(dir) = qwen3_0_6b() else {
-        eprintln!("PMETAL_TEST_QWEN3_0_6B not set; skipping");
-        return;
-    };
+    let dir = qwen3_0_6b().expect("PMETAL_TEST_QWEN3_0_6B must be set");
     let config = penalized(NEW_TOKENS);
     let mut model = DynamicModel::load(&dir).expect("load on the GPU");
     let mut cache = model.create_cache(PROMPT.len() + NEW_TOKENS + 8);
@@ -99,10 +93,7 @@ fn penalized_greedy_decoding_matches_the_gpu() {
 #[test]
 #[ignore = "requires ANE hardware and PMETAL_TEST_QWEN3_0_6B"]
 fn speculation_keeps_penalized_output() {
-    let Some(dir) = qwen3_0_6b() else {
-        eprintln!("PMETAL_TEST_QWEN3_0_6B not set; skipping");
-        return;
-    };
+    let dir = qwen3_0_6b().expect("PMETAL_TEST_QWEN3_0_6B must be set");
     let mut lm = load_fp16(&dir);
     // "def fibonacci(n):\n    " and its body twice over, then its start
     // again: prompt lookup guesses the body.
@@ -148,101 +139,4 @@ fn speculation_keeps_penalized_output() {
     );
     assert_eq!(spec, plain);
     assert!(stats.accepted_tokens > 0, "no guess was kept");
-}
-
-/// Times a sampler's calls.
-struct Timed<S> {
-    inner: S,
-    secs: f64,
-    calls: usize,
-}
-
-impl<S: TokenSampler> TokenSampler for Timed<S> {
-    fn sample(&mut self, logits: &[f32]) -> pmetal_metal::error::Result<u32> {
-        let started = Instant::now();
-        let token = self.inner.sample(logits);
-        self.secs += started.elapsed().as_secs_f64();
-        self.calls += 1;
-        token
-    }
-}
-
-/// What sampling through the GPU sampler costs per token on Qwen3-4B
-/// (`PMETAL_TEST_QWEN3_4B`, int8), against a host argmax. Prints.
-#[test]
-#[ignore = "requires ANE hardware and PMETAL_TEST_QWEN3_4B; benchmark"]
-fn sampling_overhead_on_qwen3_4b() {
-    let Some(dir) = std::env::var_os("PMETAL_TEST_QWEN3_4B").map(PathBuf::from) else {
-        eprintln!("PMETAL_TEST_QWEN3_4B not set; skipping");
-        return;
-    };
-    let mut lm = AneLm::load(
-        &dir,
-        &AneLmOptions {
-            capacity: 1024,
-            ..AneLmOptions::default()
-        },
-    )
-    .expect("load");
-    // "<|im_start|>user\nWrite a Python function that returns the nth
-    // Fibonacci number.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-    let prompt = [
-        151644, 872, 198, 7985, 264, 13027, 729, 429, 4675, 279, 55129, 79683, 1372, 13, 151645,
-        198, 151644, 77091, 198, 151667, 271, 151668, 271,
-    ];
-    let opts = GenerateOptions {
-        max_new: 128,
-        stop: vec![151645],
-    };
-    let sampled = GenerationConfig::sampling(128, 0.7)
-        .with_top_k(20)
-        .with_top_p(0.8)
-        .with_repetition_penalty(1.1)
-        .with_presence_penalty(0.5)
-        .with_seed(1);
-    let configs: [(&str, Option<GenerationConfig>); 4] = [
-        ("host argmax", None),
-        ("greedy", Some(GenerationConfig::greedy(128))),
-        ("greedy + penalties", Some(penalized(128))),
-        ("top-k/top-p + penalties", Some(sampled)),
-    ];
-    // Warm up the compiled programs and the GPU.
-    let _ = lm.generate(&prompt, &opts, &mut Greedy, &mut NoDraft, |_| true);
-    for round in 0..2 {
-        for (name, config) in &configs {
-            let (secs, calls, stats) = match config {
-                None => {
-                    let mut timed = Timed {
-                        inner: Greedy,
-                        secs: 0.0,
-                        calls: 0,
-                    };
-                    let (_, stats) = lm
-                        .generate(&prompt, &opts, &mut timed, &mut NoDraft, |_| true)
-                        .expect("generate");
-                    (timed.secs, timed.calls, stats)
-                }
-                Some(config) => {
-                    let mut timed = Timed {
-                        inner: HostLogitsSampler::new(config, &prompt),
-                        secs: 0.0,
-                        calls: 0,
-                    };
-                    let (_, stats) = lm
-                        .generate(&prompt, &opts, &mut timed, &mut NoDraft, |_| true)
-                        .expect("generate");
-                    (timed.secs, timed.calls, stats)
-                }
-            };
-            if round == 1 {
-                eprintln!(
-                    "{name}: {:.3} ms/token sampling of {:.2} ms/token decode ({} tokens, {:.1} tok/s)",
-                    secs * 1e3 / calls as f64,
-                    stats.decode_secs * 1e3 / stats.generated_tokens as f64,
-                    stats.generated_tokens,
-                    stats.generated_tokens as f64 / stats.decode_secs,
-                );
-            }
-        }
-    }
 }

@@ -1374,9 +1374,13 @@ impl DFlashTarget for DynamicModel {
             Self::Granite(_) => Err(dflash_architecture_unsupported("Granite")),
             Self::NemotronH(_) => Err(dflash_architecture_unsupported("NemotronH")),
             Self::Qwen4Exp(m) => Ok(m.model.embed_tokens.forward(input_ids)),
+            Self::Nanbeige(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
+            Self::Lfm3(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
+            Self::MiniCpm5MoE(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
             // Mllama's decoder interleaves cross-attention layers whose KV
             // comes from images, so a text-only draft model cannot mirror it.
             Self::Mllama(_) => Err(dflash_architecture_unsupported("Mllama")),
+            Self::Inkling2(_) => Err(dflash_architecture_unsupported("Inkling2")),
             Self::Bert(_) | Self::DiffusionGemma(_) => Err(Exception::custom(
                 "DFlashTarget: BERT / DiffusionGemma are not causal LMs and cannot serve as DFlash targets",
             )),
@@ -1466,7 +1470,19 @@ impl DFlashTarget for DynamicModel {
                     None => Ok(m.model.embed_tokens.as_linear(&hidden)),
                 }
             }
+            Self::Nanbeige(m) => {
+                let _ = mamba_cache;
+                m.forward_with_capture(input_ids, mask, kv_cache, capture)
+            }
+            Self::Lfm3(m) => {
+                m.forward_with_capture(input_ids, mask, kv_cache, mamba_cache, capture)
+            }
+            Self::MiniCpm5MoE(m) => {
+                let _ = mamba_cache;
+                m.forward_with_capture(input_ids, mask, kv_cache, capture)
+            }
             Self::Mllama(_) => Err(dflash_architecture_unsupported("Mllama")),
+            Self::Inkling2(_) => Err(dflash_architecture_unsupported("Inkling2")),
             Self::Bert(_) | Self::DiffusionGemma(_) => Err(Exception::custom(
                 "DFlashTarget: BERT / DiffusionGemma are not causal LMs",
             )),
@@ -1523,6 +1539,9 @@ impl DFlashTarget for DynamicModel {
                 Some(lm) => Ok(Module::forward(lm, hidden)?),
                 None => Ok(m.model.embed_tokens.as_linear(hidden)),
             },
+            Self::Nanbeige(m) => m.project_logits(hidden),
+            Self::Lfm3(m) => m.project_logits(hidden),
+            Self::MiniCpm5MoE(m) => m.project_logits(hidden),
             _ => Err(dflash_architecture_unsupported("lm_head_project")),
         }
     }
@@ -1571,7 +1590,12 @@ impl DFlashTarget for DynamicModel {
             Self::Qwen2(m) => !m.config().use_sliding_window,
             Self::Qwen3MoE(_) => true,
             Self::Mistral(m) => m.config().sliding_window.is_none(),
-            Self::Llama(_) | Self::DeepSeek(_) | Self::Phi(_) | Self::Phi4(_) => true,
+            Self::Llama(_)
+            | Self::DeepSeek(_)
+            | Self::Phi(_)
+            | Self::Phi4(_)
+            | Self::Nanbeige(_)
+            | Self::MiniCpm5MoE(_) => true,
             _ => false,
         }
     }
@@ -1640,6 +1664,20 @@ impl DFlashTarget for DynamicModel {
                 Some(capture),
             )?,
             Self::Phi(m) | Self::Phi4(m) => m.model.forward_with_capture(
+                input_ids,
+                Some(attention_mask),
+                kv_cache,
+                Some(&pos_1d),
+                Some(capture),
+            )?,
+            Self::Nanbeige(m) => m.model.forward_with_capture(
+                input_ids,
+                Some(attention_mask),
+                kv_cache,
+                Some(&pos_1d),
+                Some(capture),
+            )?,
+            Self::MiniCpm5MoE(m) => m.model.forward_with_capture(
                 input_ids,
                 Some(attention_mask),
                 kv_cache,

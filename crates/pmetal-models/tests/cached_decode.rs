@@ -174,6 +174,35 @@ const CASES: &[(&str, &str)] = &[
             "num_kv_shared_layers": 4
         }"#,
     ),
+    (
+        "qwen3_moe",
+        r#"{
+            "model_type": "qwen3_moe",
+            "vocab_size": 64, "hidden_size": 32, "intermediate_size": 64,
+            "moe_intermediate_size": 16,
+            "num_hidden_layers": 2, "num_attention_heads": 4,
+            "num_key_value_heads": 2, "head_dim": 8,
+            "num_experts": 4, "num_experts_per_tok": 2,
+            "decoder_sparse_step": 1, "tie_word_embeddings": true,
+            "max_position_embeddings": 256, "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0
+        }"#,
+    ),
+    (
+        "qwen3_next",
+        r#"{
+            "model_type": "qwen3_next",
+            "vocab_size": 64, "hidden_size": 64, "intermediate_size": 128,
+            "num_hidden_layers": 4, "num_attention_heads": 4,
+            "num_key_value_heads": 2, "head_dim": 16,
+            "linear_num_value_heads": 4, "linear_num_key_heads": 2,
+            "linear_key_head_dim": 32, "linear_value_head_dim": 32,
+            "linear_conv_kernel_dim": 4, "full_attention_interval": 4,
+            "num_experts": 0, "num_experts_per_tok": 0,
+            "decoder_sparse_step": 1, "moe_intermediate_size": 16,
+            "shared_expert_intermediate_size": 64, "tie_word_embeddings": true
+        }"#,
+    ),
 ];
 
 fn ids(tokens: &[i32]) -> Array {
@@ -286,10 +315,11 @@ fn a_cached_decode_reproduces_the_uncached_prefix() {
     for (name, config_json) in CASES {
         let mut model = DynamicModel::from_config(config_json).expect("architecture should build");
         let mut cache = model.create_cache(PROMPT.len() + STEPS + 1);
+        let mut mamba_cache = model.create_mamba_cache();
 
         let mut prefix = PROMPT.to_vec();
         let prefill = model
-            .forward_with_cache(&ids(&prefix), None, Some(&mut cache))
+            .forward_with_hybrid_cache(&ids(&prefix), None, Some(&mut cache), mamba_cache.as_mut())
             .expect("prefill");
         let mut cached_row = last_row(&prefill);
 
@@ -320,7 +350,12 @@ fn a_cached_decode_reproduces_the_uncached_prefix() {
             let next = argmax(&cached_row) as i32;
             prefix.push(next);
             let stepped = model
-                .forward_with_cache(&ids(&[next]), None, Some(&mut cache))
+                .forward_with_hybrid_cache(
+                    &ids(&[next]),
+                    None,
+                    Some(&mut cache),
+                    mamba_cache.as_mut(),
+                )
                 .expect("decode step");
             cached_row = last_row(&stepped);
         }
@@ -342,7 +377,7 @@ fn a_cached_decode_reproduces_the_uncached_prefix() {
 fn a_compressed_cache_decodes_what_it_recomputes() {
     use pmetal_cache::kv_cache::{CacheMode, TurboQuantConfig};
 
-    let modes: [(&str, CacheMode, f32); 3] = [
+    let modes: [(&str, CacheMode, f32); 4] = [
         (
             "turboquant 8-bit",
             CacheMode::TurboQuant {
@@ -358,6 +393,15 @@ fn a_compressed_cache_decodes_what_it_recomputes() {
             1e-3,
         ),
         (
+            "turboquant 4-bit evicted past window",
+            CacheMode::TurboQuant {
+                config: TurboQuantConfig::uniform(4, 4)
+                    .with_recent_window(Some(2))
+                    .with_sink_tokens(1),
+            },
+            0.35,
+        ),
+        (
             "affine 8-bit",
             CacheMode::Quantized {
                 bits: 8,
@@ -371,10 +415,16 @@ fn a_compressed_cache_decodes_what_it_recomputes() {
             let mut model =
                 DynamicModel::from_config(config_json).expect("architecture should build");
             let mut cache = model.create_cache_with_mode(PROMPT.len() + STEPS + 1, mode);
+            let mut mamba_cache = model.create_mamba_cache();
 
             let mut prefix = PROMPT.to_vec();
             let prefill = model
-                .forward_with_cache(&ids(&prefix), None, Some(&mut cache))
+                .forward_with_hybrid_cache(
+                    &ids(&prefix),
+                    None,
+                    Some(&mut cache),
+                    mamba_cache.as_mut(),
+                )
                 .unwrap_or_else(|e| panic!("{name} / {mode_name}: prefill failed: {e}"));
             let mut cached_row = last_row(&prefill);
 
@@ -395,7 +445,12 @@ fn a_compressed_cache_decodes_what_it_recomputes() {
                 let next = argmax(&fresh_row) as i32;
                 prefix.push(next);
                 let stepped = model
-                    .forward_with_cache(&ids(&[next]), None, Some(&mut cache))
+                    .forward_with_hybrid_cache(
+                        &ids(&[next]),
+                        None,
+                        Some(&mut cache),
+                        mamba_cache.as_mut(),
+                    )
                     .unwrap_or_else(|e| panic!("{name} / {mode_name}: decode step failed: {e}"));
                 cached_row = last_row(&stepped);
             }

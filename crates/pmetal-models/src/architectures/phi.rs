@@ -701,46 +701,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_phi_rms_norm() {
-        let mut norm = PhiRMSNorm::new(64, 1e-5);
-        let x = pmetal_runtime::compat::random::normal(
-            &[2, 4, 64],
-            pmetal_runtime::compat::Dtype::Float32,
-        );
-
-        let out = norm.forward(&x).unwrap();
-        out.eval().unwrap();
-
-        assert_eq!(out.shape(), x.shape());
-    }
-
-    #[test]
-    #[serial]
-    fn test_phi_attention() {
-        let config = PhiConfig {
-            hidden_size: 64,
-            num_attention_heads: 4,
-            num_key_value_heads: 4,
-            rope_theta: 10000.0,
-            partial_rotary_factor: 0.5,
-            qkv_bias: false,
-            ..PhiConfig::phi3_mini()
-        };
-
-        let mut attn = PhiAttention::new(&config).unwrap();
-        let x = pmetal_runtime::compat::random::normal(
-            &[2, 4, 64],
-            pmetal_runtime::compat::Dtype::Float32,
-        );
-
-        let out = attn.forward(&x, None).unwrap();
-        out.eval().unwrap();
-
-        assert_eq!(out.shape(), &[2, 4, 64]);
-    }
-
-    #[test]
-    #[serial]
     fn test_phi_mlp_swiglu() {
         let config = PhiConfig {
             hidden_size: 64,
@@ -759,53 +719,9 @@ mod tests {
         out.eval().unwrap();
 
         assert_eq!(out.shape(), &[2, 4, 64]);
-    }
-
-    #[test]
-    #[serial]
-    fn test_phi_decoder_layer() {
-        let config = PhiConfig {
-            hidden_size: 64,
-            intermediate_size: 128,
-            num_attention_heads: 4,
-            num_key_value_heads: 4,
-            partial_rotary_factor: 0.5,
-            ..PhiConfig::phi3_mini()
-        };
-
-        let mut layer = PhiDecoderLayer::new(&config).unwrap();
-        let x = pmetal_runtime::compat::random::normal(
-            &[2, 4, 64],
-            pmetal_runtime::compat::Dtype::Float32,
-        );
-
-        let out = layer.forward(&x, None).unwrap();
-        out.eval().unwrap();
-
-        assert_eq!(out.shape(), &[2, 4, 64]);
-    }
-
-    #[test]
-    #[serial]
-    fn test_phi_model() {
-        let config = PhiConfig {
-            vocab_size: 1000,
-            hidden_size: 64,
-            intermediate_size: 128,
-            num_hidden_layers: 2,
-            num_attention_heads: 4,
-            num_key_value_heads: 4,
-            partial_rotary_factor: 0.5,
-            ..PhiConfig::phi3_mini()
-        };
-
-        let mut model = PhiModel::new(config).unwrap();
-        let input_ids = Array::from_slice(&[1i32, 2, 3, 4, 5, 6, 7, 8], &[2, 4]);
-
-        let out = model.forward(&input_ids, None).unwrap();
-        out.eval().unwrap();
-
-        assert_eq!(out.shape(), &[2, 4, 64]);
+        let vals = out.as_slice::<f32>().to_vec();
+        assert!(vals.iter().all(|v| v.is_finite()));
+        assert!(vals.iter().any(|&v| v != 0.0));
     }
 
     #[test]
@@ -829,6 +745,9 @@ mod tests {
         logits.eval().unwrap();
 
         assert_eq!(logits.shape(), &[2, 4, config.vocab_size]);
+        let vals = logits.as_slice::<f32>().to_vec();
+        assert!(vals.iter().all(|v| v.is_finite()));
+        assert!(vals.iter().any(|&v| v != 0.0));
     }
 
     #[test]
@@ -873,13 +792,24 @@ mod tests {
 
         assert_eq!(logits.shape(), &[1, 4, 1000]);
 
-        // Second forward (incremental)
+        // Second forward (incremental) matches uncached recompute on final token.
         let next_token = Array::from_slice(&[5_i32], &[1, 1]);
-        let logits = model
+        let cached = model
             .forward_with_cache(&next_token, None, Some(&mut cache))
             .unwrap();
-        logits.eval().unwrap();
+        cached.eval().unwrap();
 
-        assert_eq!(logits.shape(), &[1, 1, 1000]);
+        let full = model
+            .forward(&Array::from_slice(&[1_i32, 2, 3, 4, 5], &[1, 5]), None)
+            .unwrap();
+        full.eval().unwrap();
+        let full_last = &full.as_slice::<f32>()[4 * 1000..5 * 1000];
+        let diff = cached
+            .as_slice::<f32>()
+            .iter()
+            .zip(full_last)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(diff < 1e-4, "phi cached decode diff={diff}");
     }
 }

@@ -403,6 +403,7 @@ fn gemma_config(layer_types: &[&str], hidden: i32, shared: i32) -> Gemma4Config 
         num_experts: None,
         top_k_experts: None,
         moe_intermediate_size: None,
+        use_bidirectional_attention: None,
     }
 }
 

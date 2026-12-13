@@ -489,33 +489,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_mistral_rms_norm() {
-        let mut norm = nn::RmsNorm::new(64).unwrap();
-        let x = pmetal_runtime::compat::random::normal(
-            &[1, 4, 64],
-            pmetal_runtime::compat::Dtype::Float32,
-        );
-        let output = Module::forward(&mut norm, &x).unwrap();
-        assert_eq!(output.shape(), &[1, 4, 64]);
-    }
-
-    #[test]
-    #[serial]
-    fn test_mistral_attention() {
-        let config = small_config();
-        let mut attn = MistralAttention::new(&config).unwrap();
-
-        let x = pmetal_runtime::compat::random::normal(
-            &[1, 4, 64],
-            pmetal_runtime::compat::Dtype::Float32,
-        );
-        let output = attn.forward(&x, None).unwrap();
-
-        assert_eq!(output.shape(), &[1, 4, 64]);
-    }
-
-    #[test]
-    #[serial]
     fn test_mistral_attention_with_sliding_window() {
         let mut config = small_config();
         config.sliding_window = Some(2);
@@ -527,50 +500,12 @@ mod tests {
             pmetal_runtime::compat::Dtype::Float32,
         );
         let output = attn.forward(&x, None).unwrap();
+        output.eval().unwrap();
 
         assert_eq!(output.shape(), &[1, 4, 64]);
-    }
-
-    #[test]
-    #[serial]
-    fn test_mistral_mlp() {
-        let config = small_config();
-        let mut mlp = MistralMLP::new(&config).unwrap();
-
-        let x = pmetal_runtime::compat::random::normal(
-            &[1, 4, 64],
-            pmetal_runtime::compat::Dtype::Float32,
-        );
-        let output = mlp.forward(&x).unwrap();
-
-        assert_eq!(output.shape(), &[1, 4, 64]);
-    }
-
-    #[test]
-    #[serial]
-    fn test_mistral_decoder_layer() {
-        let config = small_config();
-        let mut layer = MistralDecoderLayer::new(&config).unwrap();
-
-        let x = pmetal_runtime::compat::random::normal(
-            &[1, 4, 64],
-            pmetal_runtime::compat::Dtype::Float32,
-        );
-        let output = layer.forward(&x, None).unwrap();
-
-        assert_eq!(output.shape(), &[1, 4, 64]);
-    }
-
-    #[test]
-    #[serial]
-    fn test_mistral_model() {
-        let config = small_config();
-        let mut model = MistralModel::new(config).unwrap();
-
-        let input_ids = pmetal_runtime::compat::Array::from_slice(&[1_i32, 2, 3, 4], &[1, 4]);
-        let output = model.forward(&input_ids, None).unwrap();
-
-        assert_eq!(output.shape(), &[1, 4, 64]);
+        let vals = output.as_slice::<f32>().to_vec();
+        assert!(vals.iter().all(|v| v.is_finite()));
+        assert!(vals.iter().any(|&v| v != 0.0));
     }
 
     #[test]
@@ -581,8 +516,12 @@ mod tests {
 
         let input_ids = pmetal_runtime::compat::Array::from_slice(&[1_i32, 2, 3, 4], &[1, 4]);
         let logits = model.forward(&input_ids, None).unwrap();
+        logits.eval().unwrap();
 
         assert_eq!(logits.shape(), &[1, 4, config.vocab_size]); // [batch, seq, vocab]
+        let vals = logits.as_slice::<f32>().to_vec();
+        assert!(vals.iter().all(|v| v.is_finite()));
+        assert!(vals.iter().any(|&v| v != 0.0));
     }
 
     #[test]
@@ -603,13 +542,28 @@ mod tests {
 
         assert_eq!(logits.shape(), &[1, 4, 1000]);
 
-        // Second forward (incremental)
+        // Second forward (incremental) matches uncached recompute on the final token.
         let next_token = pmetal_runtime::compat::Array::from_slice(&[5_i32], &[1, 1]);
-        let logits = model
+        let cached = model
             .forward_with_cache(&next_token, None, Some(&mut cache))
             .unwrap();
-        logits.eval().unwrap();
+        cached.eval().unwrap();
 
-        assert_eq!(logits.shape(), &[1, 1, 1000]);
+        let full = model
+            .forward(
+                &pmetal_runtime::compat::Array::from_slice(&[1_i32, 2, 3, 4, 5], &[1, 5]),
+                None,
+            )
+            .unwrap();
+        full.eval().unwrap();
+        let full_last = full.as_slice::<f32>()[4 * 1000..5 * 1000].to_vec();
+        let cached_vals = cached.as_slice::<f32>().to_vec();
+        assert_eq!(cached_vals.len(), 1000);
+        let diff = cached_vals
+            .iter()
+            .zip(&full_last)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(diff < 1e-4, "mistral cached decode diff={diff}");
     }
 }

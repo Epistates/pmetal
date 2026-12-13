@@ -492,7 +492,7 @@ mod tests {
 
         let mut ref_cache = model.create_cache(64);
         let mut ref_tokens = Vec::new();
-        let _ = generate_cached_async_streaming(
+        let ref_out = generate_cached_async_streaming(
             |input, cache| model.forward_with_hybrid_cache_last(input, None, Some(cache), None),
             &prompt,
             cfg.clone(),
@@ -503,17 +503,19 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(ref_out.token_ids[prompt.len()..], ref_tokens[..]);
 
         // Pre-populate KV cache with the first 4 tokens, then run PLD from offset 4.
         let mut hit_cache = model.create_cache(64);
         let prefix_arr = prompt_tokens_to_input(&prompt[..4]);
-        let _ = model
+        let prefill_logits = model
             .forward_with_hybrid_cache_last(&prefix_arr, None, Some(&mut hit_cache), None)
             .unwrap();
+        assert_eq!(prefill_logits.dim(0), 1);
 
         let mut pld_tokens = Vec::new();
         let sampler = cfg.sampler(&prompt);
-        let _ = generate_pld_streaming_with(
+        let pld_out = generate_pld_streaming_with(
             &mut model,
             &mut hit_cache,
             None,
@@ -530,5 +532,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(pld_tokens, ref_tokens);
+        assert_eq!(pld_out.token_ids, ref_out.token_ids);
+        assert_eq!(pld_out.num_generated, ref_out.num_generated);
     }
 }

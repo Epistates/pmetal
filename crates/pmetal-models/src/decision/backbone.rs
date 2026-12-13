@@ -103,16 +103,25 @@ impl Backbone {
                 );
                 Ok(hidden)
             }
-            Self::Dynamic(model) => {
-                let qwen = model.as_qwen3_next_mut().ok_or_else(|| {
-                    Exception::custom("images and videos need a Qwen3.5-family backbone")
-                })?;
-                let text = Module::forward(&mut qwen.model.embed_tokens, &ids)?;
-                let embeddings = media.merge(&text, input_ids, multimodal)?;
-                let (hidden, _logits) =
-                    qwen.forward_embeddings(&embeddings, &positions, None, None)?;
-                Ok(hidden)
-            }
+            Self::Dynamic(model) => match model.as_mut() {
+                DynamicModel::Qwen3Next(qwen) => {
+                    let text = Module::forward(&mut qwen.model.embed_tokens, &ids)?;
+                    let embeddings = media.merge(&text, input_ids, multimodal)?;
+                    let (hidden, _logits) =
+                        qwen.forward_embeddings(&embeddings, &positions, None, None)?;
+                    Ok(hidden)
+                }
+                DynamicModel::Qwen4Exp(qwen4) => {
+                    let text = Module::forward(&mut qwen4.model.embed_tokens, &ids)?;
+                    let embeddings = media.merge(&text, input_ids, multimodal)?;
+                    let (hidden, _logits) =
+                        qwen4.forward_embeddings(&ids, &embeddings, &positions, None, None)?;
+                    Ok(hidden)
+                }
+                _ => Err(Exception::custom(
+                    "images and videos need a Qwen3.5- or Qwen4-family backbone",
+                )),
+            },
         }
     }
 }

@@ -387,7 +387,7 @@ fn qsa_sparse_dispatch_matches_dense_when_visible_lt_keep_blocks() {
         .expect("nb = 8 > keep_blocks = 3 must emit dense mask");
     let dense_out = fast::scaled_dot_product_attention_masked(&q, &k, &v, scale, Some(&dense_mask));
 
-    let selection = indexer.select_dispatch(&x, 0, None, true).unwrap();
+    let selection = indexer.select_dispatch(&x, 0, None, None, true).unwrap();
     let IndexerSelection::SparseBlocks {
         block_indices,
         block_size,
@@ -521,5 +521,486 @@ fn qwen4_exp_sparse_ssd_offload_matches_full_ram_kv_cache() {
     assert!(
         stats.ssd_reads > 0,
         "expected cold blocks reloaded from SSD"
+    );
+}
+
+#[test]
+fn qwen4_moe_text_config_parses_real_schema() {
+    let layer_types: Vec<&str> = (0..40)
+        .map(|i| {
+            if (i + 1) % 4 == 0 {
+                "full_attention"
+            } else {
+                "linear_attention"
+            }
+        })
+        .collect();
+    let json = serde_json::json!({
+        "model_type": "qwen4_moe_text",
+        "vocab_size": 248_320,
+        "hidden_size": 2048,
+        "num_hidden_layers": 40,
+        "full_attention_interval": 4,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "hidden_act": "silu",
+        "output_gate_type": "sigmoid",
+        "rms_norm_eps": 1e-6,
+        "max_position_embeddings": 1_048_576,
+        "partial_rotary_factor": 0.25,
+        "rope_parameters": {
+            "mrope_interleaved": true,
+            "mrope_section": [11, 11, 10],
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10_000_000,
+            "rope_type": "default"
+        },
+        "layer_types": layer_types,
+        "linear_conv_kernel_dim": 4,
+        "linear_key_head_dim": 128,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_value_head_dim": 128,
+        "moe_intermediate_size": 512,
+        "shared_expert_intermediate_size": 512,
+        "num_experts": 256,
+        "num_experts_per_tok": 8,
+        "hc_count": 4,
+        "hc_lowrank": 256,
+        "ple_layer_ids": [2],
+        "ple_embed_dim": 2048,
+        "ple_conv_kernel_size": 4,
+        "ngram_size": 3,
+        "heads_per_ngram": 8,
+        "ngram_vocab_size_base": 10_000_000,
+        "make_ngram_vocab_size_divisible_by": 512,
+        "split_ngram_parts": 128,
+        "indexer_n_heads": 4,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 128,
+        "indexer_budget": 2048,
+        "indexer_compress_ratio": 4,
+        "eos_token_id": 248_044,
+        "tie_word_embeddings": false
+    });
+    let cfg = Qwen4ExpConfig::from_json(&json.to_string()).expect("qwen4_moe_text parses");
+    assert_eq!(cfg.hc_lowrank, 256);
+    assert_eq!(cfg.split_ngram_parts, 128);
+    assert_eq!(cfg.qwen3_next_view().mrope_section(), [11, 11, 10]);
+    let resolved_types = cfg.layer_types();
+    assert_eq!(resolved_types.len(), 40);
+    assert_eq!(
+        &resolved_types[..4],
+        &[
+            "linear_attention",
+            "linear_attention",
+            "linear_attention",
+            "indexed_attention",
+        ]
+    );
+}
+
+#[test]
+fn mlx_quantized_ngram_shards_decode_and_ignore_extraneous_weight_scale() {
+    use pmetal_runtime::QuantizedMode;
+
+    let mut config = released_config();
+    let dim = 32i32;
+    config.ple_embed_dim = Some(dim * 2); // 2 heads (bigram+trigram, heads_per_ngram=1) => row width 32
+    config.ngram_size = 3;
+    config.heads_per_ngram = 1;
+    config.split_ngram_parts = 2;
+
+    let rows_per_shard = 6i32;
+    let total_rows = rows_per_shard * 2;
+    let vals: Vec<f32> = (0..(total_rows * dim) as usize)
+        .map(|i| ((i % 29) as f32 - 14.0) * 0.05)
+        .collect();
+    let dense = Array::from_slice(&vals, &[total_rows, dim]);
+    let shard0_ref = pmetal_runtime::compat::ops::slice_axis(&dense, 0, 0, rows_per_shard);
+    let shard1_ref = pmetal_runtime::compat::ops::slice_axis(&dense, 0, rows_per_shard, total_rows);
+
+    let (w0, s0, b0) = shard0_ref.quantize_weights(32, 4);
+    let (w1, s1, b1) = shard1_ref.quantize_weights(32, 4);
+    let deq0 = w0
+        .dequantize_mode(&s0, Some(&b0), 32, 4, QuantizedMode::Affine)
+        .as_dtype(Dtype::Float32.as_i32());
+    let deq1 = w1
+        .dequantize_mode(&s1, Some(&b1), 32, 4, QuantizedMode::Affine)
+        .as_dtype(Dtype::Float32.as_i32());
+    let full_deq = pmetal_runtime::compat::ops::concatenate_axis(&[&deq0, &deq1], 0);
+    full_deq.eval();
+    let expected_all: Vec<f32> = full_deq.as_slice::<f32>().to_vec();
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding";
+    let scalar_scale = Array::from_slice(&[1.0f32], &[1]);
+    let entries = [
+        (format!("{base}.shards.0.weight"), &w0),
+        (format!("{base}.shards.0.scales"), &s0),
+        (format!("{base}.shards.0.biases"), &b0),
+        (format!("{base}.shards.1.weight"), &w1),
+        (format!("{base}.shards.1.scales"), &s1),
+        (format!("{base}.shards.1.biases"), &b1),
+        (format!("{base}.weight_scale"), &scalar_scale),
+    ];
+    let refs: Vec<(&str, &Array)> = entries.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    Array::save_safetensors(
+        dir.path()
+            .join("model.safetensors")
+            .to_string_lossy()
+            .as_ref(),
+        &refs,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        serde_json::json!({
+            "model_type": "qwen4_moe",
+            "quantization": { "bits": 4, "group_size": 32, "mode": "affine" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut files = CheckpointFiles::open(dir.path()).unwrap();
+    let rows = ngram_row_source(&mut files, &config, 1, Dtype::Float32).unwrap();
+    assert_eq!(
+        rows.encoding,
+        NgramRowEncoding::MlxQuantized {
+            bits: 4,
+            group_size: 32,
+            mode: QuantizedMode::Affine
+        }
+    );
+
+    let ids = [11i32, 0, 6, 5, 7];
+    let got = rows.gather(&ids).unwrap();
+    got.eval();
+    let got_vals: Vec<f32> = got.as_slice::<f32>().to_vec();
+    let expected: Vec<f32> = ids
+        .iter()
+        .flat_map(|&r| {
+            let r = r as usize;
+            expected_all[r * dim as usize..(r + 1) * dim as usize].to_vec()
+        })
+        .collect();
+    assert_eq!(got_vals.len(), expected.len());
+    for (i, (a, b)) in got_vals.iter().zip(&expected).enumerate() {
+        assert!((a - b).abs() < 1e-5, "idx {i}: got {a} vs want {b}");
+    }
+}
+
+#[test]
+fn forward_embeddings_and_cache_at_last_run_multimodal_prefill_and_decode() {
+    pmetal_runtime::compat::random::seed(7);
+    let mut config = released_config();
+    config.vocab_size = 64;
+    config.hidden_size = 32;
+    config.num_hidden_layers = 2;
+    config.full_attention_interval = 2;
+    config.layer_types = Some(vec![
+        "linear_attention".to_string(),
+        "indexed_attention".to_string(),
+    ]);
+    config.num_attention_heads = 2;
+    config.num_key_value_heads = 1;
+    config.head_dim = 64;
+    config.linear_conv_kernel_dim = 2;
+    config.linear_key_head_dim = 16;
+    config.linear_value_head_dim = 16;
+    config.linear_num_key_heads = 2;
+    config.linear_num_value_heads = 2;
+    config.num_experts = 4;
+    config.num_experts_per_tok = 2;
+    config.moe_intermediate_size = 32;
+    config.shared_expert_intermediate_size = 32;
+    config.hc_count = 2;
+    config.hc_lowrank = 16;
+    config.ple_layer_ids = vec![1];
+    config.ple_embed_dim = Some(16);
+    config.ple_conv_kernel_size = 2;
+    config.ngram_size = 3;
+    config.heads_per_ngram = 1;
+    config.ngram_vocab_size_base = 17;
+    config.make_ngram_vocab_size_divisible_by = 8;
+    config.indexer_n_heads = Some(2);
+    config.indexer_kv_heads = Some(1);
+    config.indexer_head_dim = Some(32);
+    config.indexer_compress_ratio = Some(4);
+    config.indexer_budget = Some(8);
+    config.tie_word_embeddings = true;
+
+    let mut model = Qwen4ExpForCausalLM::new(config.clone()).unwrap();
+    let prompt = [3i32, 10, 10, 10, 10, 7];
+    let seq = prompt.len() as i32;
+    let ids = Array::from_slice(&prompt, &[1, seq]);
+    let embeds =
+        pmetal_runtime::compat::Module::forward(&mut model.model.embed_tokens, &ids).unwrap();
+    // 3-D mRoPE positions `[3, seq]`: text at 0, 2x2 image at (0, {1..2}, {1..2}), text at 3
+    let pos_vals = [
+        0i32, 1, 1, 1, 1, 3, // T
+        0i32, 1, 1, 2, 2, 3, // H
+        0i32, 1, 2, 1, 2, 3, // W
+    ];
+    let positions = Array::from_slice(&pos_vals, &[3, seq]);
+
+    let mut kv = model.create_cache(32);
+    let mut mamba = model.create_mamba_cache();
+    let (_hidden, prefill_logits) = model
+        .forward_embeddings(&ids, &embeds, &positions, Some(&mut kv), Some(&mut mamba))
+        .unwrap();
+    assert_eq!(prefill_logits.shape(), &[1, seq, config.vocab_size]);
+
+    let next_id = Array::from_slice(&[9i32], &[1, 1]);
+    let next_pos = Array::from_slice(&[4i32], &[1]);
+    let mut decode_logits = model
+        .forward_with_cache_at_last(&next_id, &next_pos, Some(&mut kv), Some(&mut mamba))
+        .unwrap();
+    assert_eq!(decode_logits.shape(), &[1, 1, config.vocab_size]);
+    decode_logits.eval();
+    let vals = decode_logits
+        .to_f32_vec(config.vocab_size as usize)
+        .unwrap();
+    assert!(vals.iter().all(|x| x.is_finite()));
+}
+
+#[test]
+fn mlx_shards_bf16_and_single_quantized_ngram_sources_load() {
+    let mut config = released_config();
+    let dim = 32i32;
+    config.ple_embed_dim = Some(dim * 2);
+    config.ngram_size = 3;
+    config.heads_per_ngram = 1;
+    config.split_ngram_parts = 2;
+
+    let rows_per_shard = 6i32;
+    let total_rows = rows_per_shard * 2;
+    let vals: Vec<f32> = (0..(total_rows * dim) as usize)
+        .map(|i| ((i % 29) as f32 - 14.0) * 0.05)
+        .collect();
+    let dense = Array::from_slice(&vals, &[total_rows, dim]).as_dtype(Dtype::Bfloat16.as_i32());
+    let s0 = pmetal_runtime::compat::ops::slice_axis(&dense, 0, 0, rows_per_shard);
+    let s1 = pmetal_runtime::compat::ops::slice_axis(&dense, 0, rows_per_shard, total_rows);
+
+    // 1. `.shards.k.weight` stored in BF16 (no `.scales`) inside an MLX quantized checkpoint.
+    let dir_bf16 = tempfile::tempdir().unwrap();
+    let base = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
+    let entries = [
+        (format!("{base}.shards.0.weight"), &s0),
+        (format!("{base}.shards.1.weight"), &s1),
+    ];
+    let refs: Vec<(&str, &Array)> = entries.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    Array::save_safetensors(
+        dir_bf16
+            .path()
+            .join("model.safetensors")
+            .to_string_lossy()
+            .as_ref(),
+        &refs,
+    )
+    .unwrap();
+    std::fs::write(
+        dir_bf16.path().join("config.json"),
+        serde_json::json!({
+            "model_type": "qwen4_exp",
+            "quantization": { "bits": 4, "group_size": 32, "mode": "affine" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut files = CheckpointFiles::open(dir_bf16.path()).unwrap();
+    let rows = ngram_row_source(&mut files, &config, 1, Dtype::Bfloat16).unwrap();
+    assert_eq!(rows.encoding, NgramRowEncoding::Bf16);
+    let got = rows.gather(&[0, 7, 11]).unwrap();
+    let want = dense.take_axis(&Array::from_slice(&[0i32, 7, 11], &[3]), 0);
+    let diff = got
+        .subtract(&want)
+        .abs()
+        .as_dtype(Dtype::Float32.as_i32())
+        .reshape(&[-1])
+        .max_axis(0, false);
+    diff.eval();
+    assert!(diff.item::<f32>() < 1e-4);
+
+    // 2. Single unsharded `.weight` + `.scales` + `.biases` in 8-bit MLX format.
+    let dir_single_q8 = tempfile::tempdir().unwrap();
+    let (wq, sq, bq) = dense.quantize_weights(32, 8);
+    let q_entries = [
+        (format!("{base}.weight"), &wq),
+        (format!("{base}.scales"), &sq),
+        (format!("{base}.biases"), &bq),
+    ];
+    let q_refs: Vec<(&str, &Array)> = q_entries.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    Array::save_safetensors(
+        dir_single_q8
+            .path()
+            .join("model.safetensors")
+            .to_string_lossy()
+            .as_ref(),
+        &q_refs,
+    )
+    .unwrap();
+    std::fs::write(
+        dir_single_q8.path().join("config.json"),
+        serde_json::json!({
+            "model_type": "qwen4_exp",
+            "quantization": { "bits": 8, "group_size": 32, "mode": "affine" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut q_files = CheckpointFiles::open(dir_single_q8.path()).unwrap();
+    let q_rows = ngram_row_source(&mut q_files, &config, 1, Dtype::Bfloat16).unwrap();
+    assert_eq!(
+        q_rows.encoding,
+        NgramRowEncoding::MlxQuantized {
+            bits: 8,
+            group_size: 32,
+            mode: pmetal_runtime::QuantizedMode::Affine,
+        }
+    );
+    let got_q = q_rows.gather(&[1, 8]).unwrap();
+    let want_q = wq
+        .dequantize_mode(&sq, Some(&bq), 32, 8, pmetal_runtime::QuantizedMode::Affine)
+        .take_axis(&Array::from_slice(&[1i32, 8], &[2]), 0);
+    let diff_q = got_q
+        .subtract(&want_q)
+        .abs()
+        .as_dtype(Dtype::Float32.as_i32())
+        .reshape(&[-1])
+        .max_axis(0, false);
+    diff_q.eval();
+    assert!(diff_q.item::<f32>() < 1e-4);
+}
+
+#[test]
+fn ple_dir_donor_overrides_ngram_and_ple_projections() {
+    use pmetal_runtime::compat::ModuleParametersExt;
+
+    pmetal_runtime::compat::random::seed(11);
+    let mut config = released_config();
+    config.vocab_size = 64;
+    config.hidden_size = 32;
+    config.num_hidden_layers = 2;
+    config.full_attention_interval = 2;
+    config.layer_types = Some(vec![
+        "linear_attention".to_string(),
+        "indexed_attention".to_string(),
+    ]);
+    config.num_attention_heads = 2;
+    config.num_key_value_heads = 1;
+    config.head_dim = 64;
+    config.linear_conv_kernel_dim = 2;
+    config.linear_key_head_dim = 16;
+    config.linear_value_head_dim = 16;
+    config.linear_num_key_heads = 2;
+    config.linear_num_value_heads = 2;
+    config.num_experts = 4;
+    config.num_experts_per_tok = 2;
+    config.moe_intermediate_size = 32;
+    config.shared_expert_intermediate_size = 32;
+    config.hc_count = 2;
+    config.hc_lowrank = 16;
+    config.ple_layer_ids = vec![1];
+    config.ple_embed_dim = Some(32);
+    config.ple_conv_kernel_size = 2;
+    config.ngram_size = 3;
+    config.heads_per_ngram = 1;
+    config.ngram_vocab_size_base = 17;
+    config.make_ngram_vocab_size_divisible_by = 8;
+    config.split_ngram_parts = 1;
+    config.indexer_n_heads = Some(2);
+    config.indexer_kv_heads = Some(1);
+    config.indexer_head_dim = Some(32);
+    config.indexer_compress_ratio = Some(4);
+    config.indexer_budget = Some(8);
+    config.tie_word_embeddings = true;
+
+    let src_model = Qwen4ExpForCausalLM::new(config.clone()).unwrap();
+    let params = src_model.flatten_params();
+    let mut base_entries: Vec<(String, Array)> = Vec::new();
+    let mut donor_entries: Vec<(String, Array)> = Vec::new();
+    for (k, v) in &params {
+        let arr = v.as_dtype(Dtype::Bfloat16.as_i32());
+        arr.eval();
+        if k.ends_with(".ngram_embedding.weight") {
+            let donor_k = k
+                .replace("model.layers.", "model.language_model.layers.")
+                .replace(
+                    ".ngram_embedding.weight",
+                    ".ngram_embedding.shards.0.weight",
+                );
+            donor_entries.push((donor_k.clone(), arr.clone()));
+            let z = pmetal_runtime::compat::ops::zeros_dtype(arr.shape(), Dtype::Bfloat16);
+            base_entries.push((donor_k, z));
+        } else if k.contains(".ple.") {
+            let donor_k = k.replace("model.layers.", "model.language_model.layers.");
+            donor_entries.push((donor_k.clone(), arr.clone()));
+            let z = pmetal_runtime::compat::ops::zeros_dtype(arr.shape(), Dtype::Bfloat16);
+            base_entries.push((donor_k, z));
+        } else {
+            let saved_k = k.replace("model.layers.", "model.language_model.layers.");
+            base_entries.push((saved_k.clone(), arr.clone()));
+            donor_entries.push((saved_k, arr));
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let base_dir = dir.path().join("base");
+    let donor_dir = dir.path().join("donor");
+    std::fs::create_dir_all(&base_dir).unwrap();
+    std::fs::create_dir_all(&donor_dir).unwrap();
+    std::fs::write(
+        base_dir.join("config.json"),
+        serde_json::to_string(&config).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        donor_dir.join("config.json"),
+        serde_json::to_string(&config).unwrap(),
+    )
+    .unwrap();
+
+    let save = |p: &Path, items: &[(String, Array)]| {
+        let refs: Vec<(&str, &Array)> = items.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        Array::save_safetensors(p.join("model.safetensors").to_str().unwrap(), &refs).unwrap();
+    };
+    save(&base_dir, &base_entries);
+    save(&donor_dir, &donor_entries);
+
+    let mut ref_model = Qwen4ExpForCausalLM::new(config.clone()).unwrap();
+    load_qwen4_exp_weights(&mut ref_model, &donor_dir, Qwen4ExpLoadOptions::default()).unwrap();
+
+    let mut swapped_model = Qwen4ExpForCausalLM::new(config).unwrap();
+    load_qwen4_exp_weights(
+        &mut swapped_model,
+        &base_dir,
+        Qwen4ExpLoadOptions {
+            ngram_rows_on_disk: true,
+            ple_dir: Some(donor_dir),
+            ple_offload: Some(pmetal_runtime::disk_embedding::PleOffloadMode::On),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let ids = Array::from_slice(&[3i32, 10, 7, 15], &[1, 4]);
+    let ref_logits = ref_model.forward(&ids, None).unwrap();
+    let got_logits = swapped_model.forward(&ids, None).unwrap();
+    let diff = ref_logits
+        .subtract(&got_logits)
+        .abs()
+        .as_dtype(Dtype::Float32.as_i32())
+        .reshape(&[-1])
+        .max_axis(0, false);
+    diff.eval();
+    assert!(
+        diff.item::<f32>() < 1e-4,
+        "donor PLE logits diff: {}",
+        diff.item::<f32>()
     );
 }

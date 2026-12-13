@@ -1098,6 +1098,69 @@ impl DeepSeek {
         })
     }
 
+    /// Replace routed expert stacks with `[1, 1, 1]` placeholders before
+    /// loading a checkpoint with `prefer_expert_offload = true`.
+    pub fn use_placeholder_experts(&mut self) {
+        for layer in &mut self.model.layers {
+            if let DeepSeekMLPType::MoE(block) = &mut layer.mlp {
+                block.switch_mlp = SwitchMlp::new_placeholder(block.switch_mlp.top_k);
+            }
+        }
+    }
+
+    /// Whether any MoE layer holds placeholder routed experts awaiting offload.
+    pub fn requires_expert_offloading(&self) -> bool {
+        self.model
+            .layers
+            .iter()
+            .any(|l| matches!(&l.mlp, DeepSeekMLPType::MoE(b) if b.switch_mlp.is_placeholder()))
+    }
+
+    /// The shared SSD/NVMe expert reader, once [`Self::enable_expert_offloading`] has run.
+    pub fn offloaded_experts(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::expert_offload::OffloadedExperts>> {
+        self.model.layers.iter().find_map(|l| match &l.mlp {
+            DeepSeekMLPType::MoE(b) => b.switch_mlp.offloaded_experts(),
+            DeepSeekMLPType::Dense(_) => None,
+        })
+    }
+
+    /// Serve routed experts from `experts_dir` on SSD/NVMe instead of RAM.
+    pub fn enable_expert_offloading(&mut self, experts_dir: &std::path::Path) -> Result<()> {
+        self.enable_expert_offloading_inner(experts_dir, None)
+    }
+
+    /// Serve routed experts from `experts_dir` with an explicit slab budget in bytes.
+    pub fn enable_expert_offloading_with_slab_bytes(
+        &mut self,
+        experts_dir: &std::path::Path,
+        slab_bytes: usize,
+    ) -> Result<()> {
+        self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
+    }
+
+    fn enable_expert_offloading_inner(
+        &mut self,
+        experts_dir: &std::path::Path,
+        slab_bytes: Option<usize>,
+    ) -> Result<()> {
+        let expected = self.config.n_routed_experts.unwrap_or(0) as usize;
+        crate::common::switch_mlp::attach_switch_mlp_offload(
+            experts_dir,
+            slab_bytes,
+            expected,
+            self.model
+                .layers
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(i, l)| match &mut l.mlp {
+                    DeepSeekMLPType::MoE(b) => Some((i, &mut b.switch_mlp)),
+                    DeepSeekMLPType::Dense(_) => None,
+                }),
+        )
+    }
+
     /// Project hidden states to vocabulary logits, through the LM head when
     /// the checkpoint has one and the tied embedding otherwise.
     pub fn lm_head_forward(&self, hidden: &Array) -> Array {
@@ -1408,6 +1471,7 @@ mod tests {
         let second_logits = model.forward(&second, None, Some(&mut cache)).unwrap();
         first_logits.eval().unwrap();
         second_logits.eval().unwrap();
+        pmetal_runtime::check_unobserved_error().expect("no runtime error");
 
         assert_eq!(cache.seq_len(), 2);
         assert_eq!(cache.config().num_kv_heads, 1);
@@ -1421,5 +1485,13 @@ mod tests {
         );
         assert_eq!(first_logits.dim(0), 1);
         assert_eq!(second_logits.dim(0), 1);
+        for (label, t) in [("first", &first_logits), ("second", &second_logits)] {
+            let vals = t.as_slice::<f32>().to_vec();
+            assert!(
+                vals.iter().all(|v| v.is_finite()),
+                "{label} logits non-finite"
+            );
+            assert!(vals.iter().any(|&v| v != 0.0), "{label} logits all zero");
+        }
     }
 }

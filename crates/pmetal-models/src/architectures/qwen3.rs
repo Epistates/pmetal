@@ -869,51 +869,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_qwen3_mlp_forward_shape() {
-        let config = tiny_config();
-        let mut mlp = Qwen3MLP::new(&config).unwrap();
-
-        let x = pmetal_runtime::compat::random::normal(
-            &[1, 4, 32],
-            pmetal_runtime::compat::Dtype::Float32,
-        );
-        let output = Module::forward(&mut mlp, x).unwrap();
-
-        assert_eq!(output.shape(), &[1, 4, 32]);
-    }
-
-    #[test]
-    #[serial]
-    fn test_qwen3_attention_output_shape() {
-        let config = tiny_config();
-        let mut attn = Qwen3Attention::new(&config, false).unwrap();
-
-        let x = pmetal_runtime::compat::random::normal(
-            &[1, 4, 32],
-            pmetal_runtime::compat::Dtype::Float32,
-        );
-        let output = attn.forward(&x, None, None, None).unwrap();
-
-        assert_eq!(output.shape(), &[1, 4, 32]);
-    }
-
-    #[test]
-    #[serial]
-    fn test_qwen3_layer_forward_shape() {
-        let config = tiny_config();
-        let mut layer = Qwen3Layer::new(&config, false).unwrap();
-
-        let x = pmetal_runtime::compat::random::normal(
-            &[1, 4, 32],
-            pmetal_runtime::compat::Dtype::Float32,
-        );
-        let output = layer.forward(&x, None, None, None).unwrap();
-
-        assert_eq!(output.shape(), &[1, 4, 32]);
-    }
-
-    #[test]
-    #[serial]
     fn test_qwen3_causal_lm_forward_shape() {
         let config = tiny_config();
         let vocab_size = config.vocab_size;
@@ -921,8 +876,12 @@ mod tests {
 
         let input_ids = Array::from_slice(&[1_i32, 2, 3, 4], &[1, 4]);
         let logits = model.forward(&input_ids, None).unwrap();
+        logits.eval().unwrap();
 
         assert_eq!(logits.shape(), &[1, 4, vocab_size]);
+        let vals = logits.as_slice::<f32>().to_vec();
+        assert!(vals.iter().all(|v| v.is_finite()));
+        assert!(vals.iter().any(|&v| v != 0.0));
     }
 
     #[test]
@@ -934,8 +893,10 @@ mod tests {
 
         let input_ids = Array::from_slice(&[1_i32, 2, 3, 4], &[1, 4]);
         let logits = model.forward(&input_ids, None).unwrap();
+        logits.eval().unwrap();
 
         assert_eq!(logits.shape(), &[1, 4, vocab_size]);
+        assert!(logits.as_slice::<f32>().iter().all(|&v| v == 0.0));
     }
 
     #[test]
