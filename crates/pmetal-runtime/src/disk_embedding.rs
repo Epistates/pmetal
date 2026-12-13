@@ -53,17 +53,21 @@ pub enum PleOffloadMode {
     On,
     /// Always load PLE / n-gram embedding tables into memory.
     Off,
+    /// Disable PLE / n-gram table loading and evaluation (for table-free distilled checkpoints
+    /// or saving RAM/SSD I/O at the cost of pure factual recall).
+    Disable,
 }
 
 impl PleOffloadMode {
-    /// Parse a CLI / config string (`"auto"`, `"on"`, `"off"`).
+    /// Parse a CLI / config string (`"auto"`, `"on"`, `"off"`, `"disable"`).
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
             "on" => Ok(Self::On),
             "off" => Ok(Self::Off),
+            "disable" | "none" => Ok(Self::Disable),
             other => Err(format!(
-                "invalid PLE offload mode {other:?}; expected one of: auto, on, off"
+                "invalid PLE offload mode {other:?}; expected one of: auto, on, off, disable"
             )),
         }
     }
@@ -74,6 +78,7 @@ impl PleOffloadMode {
             Self::Auto => "auto",
             Self::On => "on",
             Self::Off => "off",
+            Self::Disable => "disable",
         }
     }
 }

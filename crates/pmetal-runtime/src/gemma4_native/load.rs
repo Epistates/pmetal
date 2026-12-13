@@ -195,7 +195,7 @@ pub fn load_model_with_options(
     let stream_ple_from_disk = if config.uses_per_layer_inputs() {
         match options.ple_offload {
             PleOffloadMode::On => true,
-            PleOffloadMode::Off => false,
+            PleOffloadMode::Off | PleOffloadMode::Disable => false,
             PleOffloadMode::Auto => {
                 DiskEmbeddingTable::estimate_safetensors_single_bytes(
                     ple_dir,
