@@ -199,6 +199,34 @@ pub trait DFlashTarget {
         Ok(())
     }
 
+    /// Rollback both KV cache and hybrid recurrent/indexer/PLE state after
+    /// verifying `block` and accepting `accepted_inputs` leading tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn rollback_hybrid_rejected(
+        &mut self,
+        kv_cache: &mut KVCache,
+        mamba_cache: Option<&mut MambaCache>,
+        mamba_snapshots: Option<&[pmetal_cache::kv_cache::MambaSnapshot]>,
+        capture: &mut SpecCapture,
+        block: &[u32],
+        accepted_inputs: usize,
+    ) -> Result<(), Exception> {
+        let rejected = block.len().saturating_sub(accepted_inputs);
+        if rejected > 0 {
+            self.rollback_rejected(kv_cache, rejected)?;
+            if let (Some(mamba), Some(snaps)) = (mamba_cache, mamba_snapshots) {
+                let num_layers = mamba.num_layers();
+                let mut per_layer: Vec<Option<pmetal_cache::kv_cache::GdnVerifyInputs>> =
+                    Vec::with_capacity(num_layers);
+                for layer_idx in 0..num_layers {
+                    per_layer.push(capture.gdn_inputs.remove(&layer_idx));
+                }
+                mamba.rewind_from_snapshots(snaps, &per_layer, accepted_inputs)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether this target supports tree-verify — per-position RoPE +
     /// custom additive attention mask on the forward pass. The default
     /// is `false`; the [`crate::dflash_native_target::NativeQwen3Target`]
@@ -340,6 +368,25 @@ impl<T: DFlashTarget + ?Sized> DFlashTarget for &mut T {
         (**self).rollback_rejected(kv_cache, n)
     }
 
+    fn rollback_hybrid_rejected(
+        &mut self,
+        kv_cache: &mut KVCache,
+        mamba_cache: Option<&mut MambaCache>,
+        mamba_snapshots: Option<&[pmetal_cache::kv_cache::MambaSnapshot]>,
+        capture: &mut SpecCapture,
+        block: &[u32],
+        accepted_inputs: usize,
+    ) -> Result<(), Exception> {
+        (**self).rollback_hybrid_rejected(
+            kv_cache,
+            mamba_cache,
+            mamba_snapshots,
+            capture,
+            block,
+            accepted_inputs,
+        )
+    }
+
     fn supports_tree_verify(&self) -> bool {
         (**self).supports_tree_verify()
     }
@@ -396,6 +443,9 @@ pub struct DFlashConfig {
     /// shrinks its tree while the draft keeps winning. It never grows past
     /// the budget it is given.
     pub adaptive_tree_budget: bool,
+    /// Whether linear DFlash rounds dynamically adapt the draft verify width
+    /// using [`crate::speculative::AdaptiveDraftBudget`].
+    pub adaptive_draft_width: bool,
     /// KV cache mode for target attention caches (e.g., `Standard`, `Quantized`, `TurboQuant`).
     pub cache_mode: pmetal_cache::kv_cache::CacheMode,
     /// Set from another thread to end the generation after the step in
@@ -411,9 +461,17 @@ impl DFlashConfig {
             generation,
             speculative_tokens: None,
             adaptive_tree_budget: true,
+            adaptive_draft_width: false,
             cache_mode: pmetal_cache::kv_cache::CacheMode::Standard,
             cancel: None,
         }
+    }
+
+    /// Enable or disable adaptive verify width selection for linear DFlash decoding.
+    #[must_use]
+    pub fn with_adaptive_draft_width(mut self, enabled: bool) -> Self {
+        self.adaptive_draft_width = enabled;
+        self
     }
 }
 
@@ -718,42 +776,55 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
         sampler: DecodeSampler,
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<DFlashOutput, Exception> {
-        let block_size = self.block_size(config);
-        if block_size < 2 {
+        let max_block_size = self.block_size(config);
+        if max_block_size < 2 {
             // A block of one has nothing to guess.
             return self.plain_with(prompt, config, sampler, on_token);
         }
-        let mut run = self.begin(prompt, config, block_size, sampler)?;
+        let mut run = self.begin(prompt, config, max_block_size, sampler)?;
         run.deliver(on_token);
 
+        let mut adaptive_budget = config
+            .adaptive_draft_width
+            .then(|| crate::speculative::AdaptiveDraftBudget::new(max_block_size - 1, 0.25));
+
         while !run.finished {
+            let remaining = run.total_max.saturating_sub(run.tokens.len());
+            let draft_len = match adaptive_budget.as_ref() {
+                Some(budget) => budget.next_depth(remaining.saturating_sub(1)),
+                None => max_block_size - 1,
+            };
+            let block_size = draft_len + 1;
+
             // Draft: start with the latest accepted token, fill the rest
             // with mask-token noise.
             let seed_token = *run.tokens.last().expect("the prompt is not empty");
             let mut block = Vec::with_capacity(block_size);
             block.push(seed_token);
-            block.resize(block_size, self.draft.mask_token_id() as u32);
+            if draft_len > 0 {
+                block.resize(block_size, self.draft.mask_token_id() as u32);
 
-            // noise_embedding is the target's token embedding of the block.
-            let noise_embedding = self.target.embed_tokens(&array_from_row(&block))?;
+                // noise_embedding is the target's token embedding of the block.
+                let noise_embedding = self.target.embed_tokens(&array_from_row(&block))?;
 
-            // `target_hidden` holds only the positions since the last draft;
-            // the draft cache holds the rest of the context.
-            let target = &mut self.target;
-            let drafted = self.draft.propose(
-                &noise_embedding,
-                seed_token as i32,
-                &run.target_hidden,
-                &mut run.draft_cache,
-                &mut |hidden| target.lm_head_project(hidden),
-                block_size - 1,
-            )?;
-            for (slot, token) in block[1..].iter_mut().zip(read_tokens(&drafted)?) {
-                *slot = token;
+                // `target_hidden` holds only the positions since the last draft;
+                // the draft cache holds the rest of the context.
+                let target = &mut self.target;
+                let drafted = self.draft.propose(
+                    &noise_embedding,
+                    seed_token as i32,
+                    &run.target_hidden,
+                    &mut run.draft_cache,
+                    &mut |hidden| target.lm_head_project(hidden),
+                    draft_len,
+                )?;
+                for (slot, token) in block[1..].iter_mut().zip(read_tokens(&drafted)?) {
+                    *slot = token;
+                }
             }
 
             // Snapshot the Mamba cache BEFORE verify so a partial-accept
-            // rollback can replay the GDN recurrence through only the
+            // rollback can replay the GDN/Indexer/PLE state through only the
             // accepted prefix. Pure-attention targets (Qwen3) have no
             // mamba_cache and this is a no-op.
             let mamba_snapshot: Option<Vec<pmetal_cache::kv_cache::MambaSnapshot>> =
@@ -778,7 +849,11 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
 
             // Accept the longest prefix of the drafts the target drew too,
             // plus the token it drew where they part (or after the last).
-            let matched = longest_prefix_match(&block[1..], &drawn[..block_size - 1]);
+            let matched = if draft_len > 0 {
+                longest_prefix_match(&block[1..], &drawn[..draft_len])
+            } else {
+                0
+            };
             let accepted_inputs = matched + 1;
             tracing::trace!(
                 drafted = ?&block[1..],
@@ -790,26 +865,19 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
             run.metrics.acceptance_lengths.push(accepted_inputs);
             run.metrics.total_drafted += block_size;
             run.metrics.total_accepted += matched;
-
-            // Rollback rejected positions in the target's KV cache.
-            let rejected = block_size - accepted_inputs;
-            if rejected > 0 {
-                self.target.rollback_rejected(&mut run.kv_cache, rejected)?;
-                if let (Some(mamba), Some(snaps)) =
-                    (run.mamba_cache.as_mut(), mamba_snapshot.as_ref())
-                {
-                    // Build per-layer verify inputs in cache layer order so
-                    // `rewind_from_snapshots` can replay each GDN layer
-                    // forward through the accepted prefix.
-                    let num_layers = mamba.num_layers();
-                    let mut per_layer: Vec<Option<pmetal_cache::kv_cache::GdnVerifyInputs>> =
-                        Vec::with_capacity(num_layers);
-                    for layer_idx in 0..num_layers {
-                        per_layer.push(run.capture.gdn_inputs.remove(&layer_idx));
-                    }
-                    mamba.rewind_from_snapshots(snaps, &per_layer, accepted_inputs)?;
-                }
+            if let Some(budget) = adaptive_budget.as_mut() {
+                budget.observe(draft_len, matched);
             }
+
+            // Rollback rejected positions in the target's KV & hybrid caches.
+            self.target.rollback_hybrid_rejected(
+                &mut run.kv_cache,
+                run.mamba_cache.as_mut(),
+                mamba_snapshot.as_deref(),
+                &mut run.capture,
+                &block,
+                accepted_inputs,
+            )?;
 
             // Commit: the accepted drafts equal the target's first `matched`
             // draws, and the draw where they part comes after them.
@@ -819,8 +887,13 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
             run.deliver(on_token);
 
             // The next draft step conditions on the tapped hidden states of
-            // the accepted positions.
-            run.target_hidden = slice_axis_1(&verifier_hidden_all, 0, accepted_inputs as i32);
+            // the accepted positions (accumulate unconsumed states if draft_len == 0).
+            if draft_len == 0 {
+                run.target_hidden =
+                    ops::concatenate_axis(&[&run.target_hidden, &verifier_hidden_all], 1);
+            } else {
+                run.target_hidden = slice_axis_1(&verifier_hidden_all, 0, accepted_inputs as i32);
+            }
         }
         Ok(run.finish())
     }
@@ -1465,6 +1538,12 @@ impl DFlashTarget for DynamicModel {
                     mamba_cache,
                     Some(capture),
                 )?;
+                let hc_width = m.config.hc_count * m.config.hidden_size;
+                for h in capture.hidden_states.values_mut() {
+                    if h.ndim() == 3 && h.dim(2) == hc_width {
+                        *h = m.model.hyper_connection_mixer.mix(h).0;
+                    }
+                }
                 match &mut m.lm_head {
                     Some(lm) => Module::forward(lm, &hidden),
                     None => Ok(m.model.embed_tokens.as_linear(&hidden)),
@@ -1687,6 +1766,57 @@ impl DFlashTarget for DynamicModel {
             _ => unreachable!("guarded by supports_tree_verify"),
         };
         self.lm_head_project(&hidden)
+    }
+
+    fn rollback_hybrid_rejected(
+        &mut self,
+        kv_cache: &mut KVCache,
+        mut mamba_cache: Option<&mut MambaCache>,
+        mamba_snapshots: Option<&[pmetal_cache::kv_cache::MambaSnapshot]>,
+        capture: &mut SpecCapture,
+        block: &[u32],
+        accepted_inputs: usize,
+    ) -> Result<(), Exception> {
+        let rejected = block.len().saturating_sub(accepted_inputs);
+        if rejected == 0 {
+            return Ok(());
+        }
+        if let Self::Qwen4Exp(model) = self {
+            if let (Some(mamba), Some(snaps)) = (mamba_cache.as_deref_mut(), mamba_snapshots) {
+                for (layer_idx, entry_snap) in snaps.iter().enumerate() {
+                    if let Some(entry) = mamba.get_mut(layer_idx) {
+                        entry.restore(entry_snap);
+                    }
+                }
+                let removed = kv_cache.rollback(block.len());
+                if removed != block.len() {
+                    return Err(Exception::custom(format!(
+                        "DFlash Qwen4Exp rollback expected {} tokens, got {removed}",
+                        block.len()
+                    )));
+                }
+                if accepted_inputs > 0 {
+                    let _ = model.forward_with_cache_last(
+                        &array_from_row(&block[..accepted_inputs]),
+                        None,
+                        Some(kv_cache),
+                        Some(mamba),
+                    )?;
+                }
+                return Ok(());
+            }
+        }
+        self.rollback_rejected(kv_cache, rejected)?;
+        if let (Some(mamba), Some(snaps)) = (mamba_cache, mamba_snapshots) {
+            let num_layers = mamba.num_layers();
+            let mut per_layer: Vec<Option<pmetal_cache::kv_cache::GdnVerifyInputs>> =
+                Vec::with_capacity(num_layers);
+            for layer_idx in 0..num_layers {
+                per_layer.push(capture.gdn_inputs.remove(&layer_idx));
+            }
+            mamba.rewind_from_snapshots(snaps, &per_layer, accepted_inputs)?;
+        }
+        Ok(())
     }
 }
 

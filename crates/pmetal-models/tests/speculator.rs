@@ -237,7 +237,7 @@ fn a_drafter_for_another_family_is_refused_at_load() {
     ) else {
         panic!("an MTP head cannot draft for Llama");
     };
-    assert!(err.to_string().contains("Qwen 3.5"), "{err}");
+    assert!(err.to_string().contains("Qwen"), "{err}");
     // A directory that is neither a DFlash draft nor (for a Llama) usable.
     let Err(err) = Speculator::load(
         &llama,
@@ -245,6 +245,7 @@ fn a_drafter_for_another_family_is_refused_at_load() {
             path: dir.path().to_path_buf(),
             tokens: None,
             tree_budget: None,
+            adaptive_draft_width: false,
         },
         64,
     ) else {

@@ -47,7 +47,7 @@ use crate::generation::{GenerationConfig, StopReason};
 use crate::mtp::generate_mtp_streaming_with;
 use crate::pld::{PldConfig, generate_pld_streaming_with_prefill_hook};
 use crate::qwen3_next_mtp::{
-    Qwen3NextMtpDrafter, Qwen3NextMtpVerifier, validate_qwen3_next_mtp_pair,
+    Qwen3NextMtpDrafter, Qwen3NextMtpVerifier, Qwen4ExpMtpVerifier, validate_qwen3_next_mtp_pair,
 };
 
 /// Which drafter to load for a target.
@@ -70,6 +70,8 @@ pub enum SpeculatorSpec {
         tokens: Option<usize>,
         /// Optional DDTree verification node budget for DFlash tree decoding.
         tree_budget: Option<usize>,
+        /// Dynamically adjust draft verify width per round via [`AdaptiveDraftBudget`].
+        adaptive_draft_width: bool,
     },
     /// Zero-config Prompt Lookup Decoding (n-gram matching over prompt + output).
     PromptLookup { max_draft_tokens: usize },
@@ -118,6 +120,7 @@ enum Drafter {
         draft: Option<Box<DFlashDraft>>,
         block: Option<usize>,
         tree_budget: Option<usize>,
+        adaptive_draft_width: bool,
     },
     /// Zero-config host-side n-gram prompt lookup drafter.
     PromptLookup(PldConfig),
@@ -156,14 +159,18 @@ impl Speculator {
                 checkpoint,
                 draft_tokens,
             } => {
-                let DynamicModel::Qwen3Next(model) = target else {
-                    return Err(mismatch(
-                        "MTP drafting is for Qwen 3.5-family models (Qwen3.5, 3.6, 3.8)",
-                        target,
-                    ));
+                let target_view = match target {
+                    DynamicModel::Qwen3Next(model) => model.config.clone(),
+                    DynamicModel::Qwen4Exp(model) => model.config.qwen3_next_view(),
+                    _ => {
+                        return Err(mismatch(
+                            "MTP drafting is for Qwen 3.5-family and Qwen4-Exp models",
+                            target,
+                        ));
+                    }
                 };
-                let head = load_qwen3_next_mtp_from_dir(checkpoint, &model.config)?;
-                validate_qwen3_next_mtp_pair(&model.config, &head)?;
+                let head = load_qwen3_next_mtp_from_dir(checkpoint, &target_view)?;
+                validate_qwen3_next_mtp_pair(&target_view, &head)?;
                 let cache = head.create_cache(max_seq_len);
                 Drafter::QwenMtp {
                     head: Box::new(head),
@@ -175,6 +182,7 @@ impl Speculator {
                 path,
                 tokens,
                 tree_budget,
+                adaptive_draft_width,
             } => {
                 if is_dflash_draft(path) {
                     let draft = load_dflash_draft(path, DFlashDraftQuant::None)?;
@@ -196,6 +204,7 @@ impl Speculator {
                         draft: Some(Box::new(draft)),
                         block: *tokens,
                         tree_budget: *tree_budget,
+                        adaptive_draft_width: *adaptive_draft_width,
                     }
                 } else {
                     if tree_budget.is_some_and(|b| b > 0) {
@@ -243,13 +252,17 @@ impl Speculator {
         draft_tokens: usize,
         max_seq_len: usize,
     ) -> Result<Self, Exception> {
-        let DynamicModel::Qwen3Next(model) = target else {
-            return Err(mismatch(
-                "MTP drafting is for Qwen 3.5-family models (Qwen3.5, 3.6, 3.8)",
-                target,
-            ));
+        let target_view = match target {
+            DynamicModel::Qwen3Next(model) => model.config.clone(),
+            DynamicModel::Qwen4Exp(model) => model.config.qwen3_next_view(),
+            _ => {
+                return Err(mismatch(
+                    "MTP drafting is for Qwen 3.5-family and Qwen4-Exp models",
+                    target,
+                ));
+            }
         };
-        validate_qwen3_next_mtp_pair(&model.config, &head)?;
+        validate_qwen3_next_mtp_pair(&target_view, &head)?;
         let cache = head.create_cache(max_seq_len);
         Ok(Self {
             drafter: Drafter::QwenMtp {
@@ -301,6 +314,7 @@ impl Speculator {
                 draft: Some(Box::new(draft)),
                 block,
                 tree_budget: None,
+                adaptive_draft_width: false,
             },
             max_seq_len,
         })
@@ -340,7 +354,6 @@ impl Speculator {
             | DynamicModel::Cohere(_)
             | DynamicModel::Granite(_)
             | DynamicModel::NemotronH(_)
-            | DynamicModel::Qwen4Exp(_)
             | DynamicModel::Inkling2(_)
             | DynamicModel::Mllama(_)
             | DynamicModel::Bert(_)
@@ -428,20 +441,39 @@ impl Speculator {
                 let mut mamba = target.create_mamba_cache().ok_or_else(|| {
                     Exception::custom("Qwen MTP needs the target's GDN state; it has none")
                 })?;
-                let DynamicModel::Qwen3Next(model) = target else {
-                    return Err(mismatch("this speculator drafts for Qwen 3.5", target));
-                };
-                let mut verifier = Qwen3NextMtpVerifier::new(model, &mut kv, &mut mamba);
                 let mut drafter = Qwen3NextMtpDrafter::new(head, cache);
-                let out = generate_mtp_streaming_with(
-                    &mut verifier,
-                    &mut drafter,
-                    input_ids,
-                    gen_config,
-                    sampler,
-                    *draft_tokens,
-                    &mut on_token,
-                )?;
+                let out = match target {
+                    DynamicModel::Qwen3Next(model) => {
+                        let mut verifier = Qwen3NextMtpVerifier::new(model, &mut kv, &mut mamba);
+                        generate_mtp_streaming_with(
+                            &mut verifier,
+                            &mut drafter,
+                            input_ids,
+                            gen_config,
+                            sampler,
+                            *draft_tokens,
+                            &mut on_token,
+                        )?
+                    }
+                    DynamicModel::Qwen4Exp(model) => {
+                        let mut verifier = Qwen4ExpMtpVerifier::new(model, &mut kv, &mut mamba);
+                        generate_mtp_streaming_with(
+                            &mut verifier,
+                            &mut drafter,
+                            input_ids,
+                            gen_config,
+                            sampler,
+                            *draft_tokens,
+                            &mut on_token,
+                        )?
+                    }
+                    _ => {
+                        return Err(mismatch(
+                            "this speculator drafts for Qwen 3.5 / Qwen4-Exp",
+                            target,
+                        ));
+                    }
+                };
                 Ok(Self::mtp_run(&out))
             }
             Drafter::Gemma4 { assistant, config } => {
@@ -466,6 +498,7 @@ impl Speculator {
                 draft,
                 block,
                 tree_budget,
+                adaptive_draft_width,
             } => {
                 let lent = draft
                     .take()
@@ -473,6 +506,7 @@ impl Speculator {
                 let mut decoder = DFlashDecoder::new(&mut *target, *lent);
                 let config = DFlashConfig {
                     speculative_tokens: *block,
+                    adaptive_draft_width: *adaptive_draft_width,
                     cache_mode,
                     ..DFlashConfig::new(gen_config.clone())
                 };

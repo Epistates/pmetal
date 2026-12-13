@@ -19,7 +19,9 @@ use pmetal_runtime::decode::{last_token_hidden, last_token_logits, prompt_tokens
 use pmetal_runtime::qwen3_native::{self, GdnReplay, NativeCache, NativeWeights};
 
 use crate::{
-    architectures::{Qwen3NextConfig, Qwen3NextForCausalLM, Qwen3NextMtpForCausalLM},
+    architectures::{
+        Qwen3NextConfig, Qwen3NextForCausalLM, Qwen3NextMtpForCausalLM, Qwen4ExpForCausalLM,
+    },
     generation::{GenerationConfig, GenerationOutput},
     mtp::{MtpDrafter, MtpTarget, generate_mtp_streaming},
 };
@@ -259,6 +261,118 @@ impl MtpTarget for Qwen3NextMtpVerifier<'_> {
                 .collect();
             self.mamba
                 .rewind_from_snapshots(&self.snapshot, &per_layer, kept)?;
+        }
+        Ok(())
+    }
+}
+
+/// MTP decode of a dynamic Qwen4-Exp (`Qwen4ExpForCausalLM`) target.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_qwen4_exp_mtp_streaming<F>(
+    target: &mut Qwen4ExpForCausalLM,
+    mtp: &mut Qwen3NextMtpForCausalLM,
+    input_ids: &[u32],
+    gen_config: GenerationConfig,
+    target_cache: &mut KVCache,
+    target_mamba_cache: &mut MambaCache,
+    mtp_cache: &mut KVCache,
+    mtp_config: Qwen3NextMtpConfig,
+    on_token: F,
+) -> Result<GenerationOutput, Exception>
+where
+    F: FnMut(u32) -> bool,
+{
+    let target_view = target.config.qwen3_next_view();
+    validate_qwen3_next_mtp_pair(&target_view, mtp)?;
+    let mut target = Qwen4ExpMtpVerifier::new(target, target_cache, target_mamba_cache);
+    let mut drafter = Qwen3NextMtpDrafter::new(mtp, mtp_cache);
+    generate_mtp_streaming(
+        &mut target,
+        &mut drafter,
+        input_ids,
+        &gen_config,
+        mtp_config.num_draft_tokens,
+        on_token,
+    )
+}
+
+/// A dynamic Qwen4-Exp model as an [`MtpTarget`]. On partial draft accept,
+/// restores the pre-verify `MambaCache` snapshot (covering GDN, QSA indexer,
+/// and PLE conv/token states), rolls back `KVCache` for the full verify block,
+/// and replays only the kept tokens through the model.
+pub struct Qwen4ExpMtpVerifier<'a> {
+    model: &'a mut Qwen4ExpForCausalLM,
+    cache: &'a mut KVCache,
+    mamba: &'a mut MambaCache,
+    snapshot: Vec<MambaSnapshot>,
+    last_tokens: Vec<u32>,
+}
+
+impl<'a> Qwen4ExpMtpVerifier<'a> {
+    pub fn new(
+        model: &'a mut Qwen4ExpForCausalLM,
+        cache: &'a mut KVCache,
+        mamba: &'a mut MambaCache,
+    ) -> Self {
+        Self {
+            model,
+            cache,
+            mamba,
+            snapshot: Vec::new(),
+            last_tokens: Vec::new(),
+        }
+    }
+}
+
+impl MtpTarget for Qwen4ExpMtpVerifier<'_> {
+    fn reset(&mut self) -> Result<(), Exception> {
+        self.cache.reset();
+        self.mamba.reset();
+        Ok(())
+    }
+
+    fn forward(&mut self, tokens: &[u32]) -> Result<(Array, Array), Exception> {
+        let input = prompt_tokens_to_input(tokens);
+        let hidden = self.model.model.forward_with_cache(
+            &input,
+            None,
+            Some(self.cache),
+            Some(self.mamba),
+        )?;
+        let logits = self.model.lm_head_forward(&hidden);
+        Ok((hidden, logits))
+    }
+
+    fn verify(&mut self, tokens: &[u32]) -> Result<(Array, Array), Exception> {
+        self.snapshot = self.mamba.snapshot();
+        self.last_tokens.clear();
+        self.last_tokens.extend_from_slice(tokens);
+        self.forward(tokens)
+    }
+
+    fn keep(&mut self, kept: usize) -> Result<(), Exception> {
+        let verified = self.last_tokens.len();
+        if kept < verified {
+            for (layer_idx, entry_snap) in self.snapshot.iter().enumerate() {
+                if let Some(entry) = self.mamba.get_mut(layer_idx) {
+                    entry.restore(entry_snap);
+                }
+            }
+            let removed = self.cache.rollback(verified);
+            if removed != verified {
+                return Err(Exception::custom(format!(
+                    "Qwen4Exp MTP rollback expected {verified} tokens, got {removed}"
+                )));
+            }
+            if kept > 0 {
+                let kept_input = prompt_tokens_to_input(&self.last_tokens[..kept]);
+                let _ = self.model.model.forward_with_cache_last(
+                    &kept_input,
+                    None,
+                    Some(self.cache),
+                    Some(self.mamba),
+                )?;
+            }
         }
         Ok(())
     }
