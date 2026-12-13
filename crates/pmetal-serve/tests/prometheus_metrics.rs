@@ -182,10 +182,9 @@ async fn the_prefix_cache_shows_in_the_scrape() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn metrics_need_the_api_key_like_every_route_but_health() {
-    let keyed = ServeConfig {
-        api_keys: vec!["sk-test".into()],
-        ..ServeConfig::default()
-    };
+    let keyed = ServeConfig::builder()
+        .api_keys(vec!["sk-test".into()])
+        .build();
     let (router, _dir) = tiny(256).router(&keyed);
     let refused = get(&router, "/metrics").await;
     assert_eq!(refused.status, StatusCode::UNAUTHORIZED);

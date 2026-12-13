@@ -744,6 +744,7 @@ pub fn parse_pooling_mode(s: Option<&str>) -> Option<Option<pmetal_models::pooli
         "max" => Some(Some(PoolingMode::Max)),
         "last_token" | "last" => Some(Some(PoolingMode::LastToken)),
         "weighted_mean" | "weighted" => Some(Some(PoolingMode::WeightedMean)),
+        "mean_sqrt_len_tokens" => Some(Some(PoolingMode::MeanSqrtLenTokens)),
         _ => None,
     }
 }
@@ -816,6 +817,10 @@ mod tests {
         assert_eq!(
             parse_pooling_mode(Some("weighted")),
             Some(Some(PoolingMode::WeightedMean))
+        );
+        assert_eq!(
+            parse_pooling_mode(Some("mean_sqrt_len_tokens")),
+            Some(Some(PoolingMode::MeanSqrtLenTokens))
         );
         assert_eq!(parse_pooling_mode(Some("unknown")), None);
     }

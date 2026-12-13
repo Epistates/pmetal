@@ -7,10 +7,18 @@ use pmetal_cache::kv_cache::{KVCache, KVCacheConfig, MambaCache};
 use pmetal_cache::prefix_cache::PrefixCache;
 use pmetal_data::chat_templates::{ChatTemplate, ChatTemplateType, detect_chat_template};
 use pmetal_data::image_processing::{
-    MllamaImageProcessor, MllamaImageProcessorConfig, mllama_cross_attention_mask,
+    Gemma4ImageProcessor, MllamaImageProcessor, MllamaImageProcessorConfig,
+    expand_gemma4_image_placeholders, mllama_cross_attention_mask,
 };
 use pmetal_data::inference_config::collect_all_stop_tokens;
 use pmetal_data::qwen_vl_processing::{ProcessedMedia, QwenVlProcessor, RgbImage};
+use pmetal_models::architectures::gemma4_vision::{
+    Gemma4MultimodalConfig, Gemma4Vision, merge_gemma4_image_features,
+};
+use pmetal_models::architectures::inkling2::{
+    Inkling2ImageProcessor, Inkling2ProcessedImage, Inkling2VisionModel, expand_image_placeholders,
+    merge_inkling2_image_features,
+};
 use pmetal_models::architectures::mllama::{CrossAttentionInputs, MllamaVisionInputs};
 use pmetal_models::architectures::qwen3_5_vision::{Qwen3_5MultimodalConfig, Qwen3_5Vision};
 use pmetal_models::cache_policy::{
@@ -210,14 +218,13 @@ fn build_generation_config_from_parts(
     stop_tokens.dedup();
 
     let mut config = if do_sample {
-        GenerationConfig {
-            max_new_tokens: max_tokens,
-            temperature,
-            do_sample: true,
-            stop_tokens,
-            seed: params.seed,
-            ..GenerationConfig::default()
-        }
+        GenerationConfig::builder()
+            .max_new_tokens(max_tokens)
+            .temperature(temperature)
+            .do_sample(true)
+            .stop_tokens(stop_tokens)
+            .seed_opt(params.seed)
+            .build()
     } else {
         GenerationConfig::greedy(max_tokens).with_stop_tokens(stop_tokens)
     };
@@ -548,6 +555,10 @@ struct EngineState {
     /// A Qwen 3.5-family vision tower, loaded by the first request with
     /// media and kept.
     qwen_vision: Option<Qwen3_5Vision>,
+    /// An Inkling 2 vision tower, loaded lazily by the first image request.
+    inkling_vision: Option<Inkling2VisionModel>,
+    /// A Gemma 4 vision tower + multimodal embedder, loaded lazily by the first image request.
+    gemma4_vision: Option<Gemma4Vision>,
     /// The drafter that speeds single-request decoding up, once enabled (see
     /// [`InferenceEngine::enable_speculation`]).
     speculator: Option<Speculator>,
@@ -615,6 +626,15 @@ enum Vision {
         processor: Box<MllamaImageProcessor>,
         image_token_id: u32,
     },
+    /// Inkling 2 multimodal vision-language checkpoint (`inkling2` / `inkling2_loop`).
+    Inkling2 {
+        processor: Box<Inkling2ImageProcessor>,
+    },
+    /// Gemma 4 multimodal checkpoint (`gemma4` / `gemma4_unified` with a vision tower).
+    Gemma4 {
+        processor: Box<Gemma4ImageProcessor>,
+        config: Box<Gemma4MultimodalConfig>,
+    },
     /// It can't; the reason goes into the 400.
     Unsupported(String),
 }
@@ -663,6 +683,24 @@ impl Vision {
                 },
                 Err(e) => Self::Unsupported(e.to_string()),
             };
+        }
+        if matches!(model_type, "inkling2" | "inkling2_loop") && has_tower {
+            return match Inkling2ImageProcessor::from_model_dir(model_path) {
+                Ok(processor) => Self::Inkling2 {
+                    processor: Box::new(processor),
+                },
+                Err(e) => Self::Unsupported(e),
+            };
+        }
+        if matches!(model_type, "gemma4" | "gemma4_unified") && has_tower {
+            let vision = Gemma4MultimodalConfig::from_model_dir(model_path).and_then(|config| {
+                let processor = Gemma4ImageProcessor::from_model_dir(model_path)?;
+                Ok(Self::Gemma4 {
+                    processor: Box::new(processor),
+                    config: Box::new(config),
+                })
+            });
+            return vision.unwrap_or_else(|e| Self::Unsupported(e.to_string()));
         }
         if has_tower {
             return Self::Unsupported(format!(
@@ -718,6 +756,17 @@ enum PromptMedia {
         images: Vec<RgbImage>,
         cross_attention_mask: Vec<f32>,
     },
+    /// Inkling 2 preprocessed image tiles ready to encode on the model thread.
+    Inkling2 {
+        images: Vec<Inkling2ProcessedImage>,
+        image_token_id: u32,
+    },
+    /// Gemma 4 decoded images (preprocessed into arrays on the model thread).
+    Gemma4 {
+        processor: Box<Gemma4ImageProcessor>,
+        images: Vec<RgbImage>,
+        image_token_id: u32,
+    },
 }
 
 /// A prompt's media, encoded on the model thread: what its prefill and decode
@@ -727,6 +776,7 @@ enum MediaForward {
     /// features, at 3-D positions; decoding continues from `next_position`,
     /// one past the prompt's largest position.
     Qwen3_5 {
+        input_ids: Array,
         embeddings: Array,
         positions: Array,
         next_position: i32,
@@ -738,6 +788,14 @@ enum MediaForward {
         input_ids: Array,
         prefill: Box<CrossAttentionInputs>,
         decode: Box<CrossAttentionInputs>,
+    },
+    /// Prompt embeddings with image placeholder spans replaced by Inkling 2 vision features.
+    Inkling2 { embeddings: Array },
+    /// Prompt embeddings with image spans replaced by Gemma 4 vision features.
+    Gemma4 {
+        input_ids: Array,
+        embeddings: Array,
+        image_token_id: u32,
     },
 }
 
@@ -1104,6 +1162,8 @@ impl InferenceEngine {
                         continuous: None,
                         continuous_depth: continuous_depth_thread,
                         qwen_vision: None,
+                        inkling_vision: None,
+                        gemma4_vision: None,
                         speculator: None,
                         adapters: crate::adapters::AdapterRuntime::new(),
                     })
@@ -2084,6 +2144,94 @@ impl InferenceEngine {
                 .await
                 .map_err(|e| ServeError::Internal(e.to_string()))??
             }
+            Vision::Inkling2 { processor } => {
+                if sources
+                    .iter()
+                    .any(|s| matches!(s, crate::media::MediaSource::Video { .. }))
+                {
+                    return Err(ServeError::BadRequest(format!(
+                        "model '{}' reads images, not videos",
+                        self.model_id
+                    )));
+                }
+                let processor = processor.clone();
+                let (text, images, image_token_id) = tokio::task::spawn_blocking(move || {
+                    let mut processed = Vec::new();
+                    for media in crate::media::decode_media(&sources)? {
+                        if let crate::media::DecodedMedia::Image(image) = media {
+                            let item = processor
+                                .process_rgb(
+                                    image.width() as usize,
+                                    image.height() as usize,
+                                    image.as_raw(),
+                                )
+                                .map_err(|e| ServeError::BadRequest(format!("image: {e}")))?;
+                            processed.push(item);
+                        }
+                    }
+                    let counts: Vec<usize> = processed.iter().map(|i| i.num_tokens).collect();
+                    let expanded =
+                        expand_image_placeholders(&text, &processor.image_token, &counts)
+                            .map_err(ServeError::BadRequest)?;
+                    Ok::<_, ServeError>((expanded, processed, processor.image_token_id))
+                })
+                .await
+                .map_err(|e| ServeError::Internal(e.to_string()))??;
+                (
+                    self.tokenize(&text)?,
+                    PromptMedia::Inkling2 {
+                        images,
+                        image_token_id,
+                    },
+                )
+            }
+            Vision::Gemma4 { processor, config } => {
+                if sources
+                    .iter()
+                    .any(|s| matches!(s, crate::media::MediaSource::Video { .. }))
+                {
+                    return Err(ServeError::BadRequest(format!(
+                        "model '{}' reads images, not videos",
+                        self.model_id
+                    )));
+                }
+                let processor = processor.clone();
+                let image_token_id = config.image_token_id;
+                let config = config.clone();
+                let (text, images, processor) = tokio::task::spawn_blocking(move || {
+                    let images: Vec<RgbImage> = crate::media::decode_media(&sources)?
+                        .into_iter()
+                        .filter_map(|media| match media {
+                            crate::media::DecodedMedia::Image(image) => Some(image),
+                            crate::media::DecodedMedia::Video(_) => None,
+                        })
+                        .collect();
+                    let counts = images
+                        .iter()
+                        .map(|image| processor.soft_token_count(image.height(), image.width()))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| ServeError::BadRequest(format!("image: {e}")))?;
+                    let expanded = expand_gemma4_image_placeholders(
+                        &text,
+                        &counts,
+                        &config.boi_token,
+                        &config.image_token,
+                        &config.eoi_token,
+                    )
+                    .map_err(|e| ServeError::BadRequest(e.to_string()))?;
+                    Ok::<_, ServeError>((expanded, images, processor))
+                })
+                .await
+                .map_err(|e| ServeError::Internal(e.to_string()))??;
+                (
+                    self.tokenize(&text)?,
+                    PromptMedia::Gemma4 {
+                        processor,
+                        images,
+                        image_token_id,
+                    },
+                )
+            }
             Vision::Unsupported(_) => unreachable!("refused above"),
         };
         if input_ids.len() >= self.max_seq_len {
@@ -2306,15 +2454,20 @@ impl InferenceEngine {
                 } = state;
                 let vision = qwen_vision.as_ref().expect("loaded above");
                 let encoded = vision.encode(input_ids, images, videos)?;
-                let qwen = model.as_qwen3_next_mut().ok_or_else(|| {
-                    ServeError::Internal("a Qwen 3.5 vision checkpoint loaded another model".into())
-                })?;
                 let ids: Vec<i32> = input_ids.iter().map(|&id| id as i32).collect();
                 let ids = Array::from_i32_slice_shaped(&ids, &[1, ids.len() as i32]);
-                let text =
-                    pmetal_runtime::compat::Module::forward(&mut qwen.model.embed_tokens, &ids)?;
+                let text = if let Some(qwen) = model.as_qwen3_next_mut() {
+                    pmetal_runtime::compat::Module::forward(&mut qwen.model.embed_tokens, &ids)?
+                } else if let Some(qwen4) = model.as_qwen4_exp_mut() {
+                    pmetal_runtime::compat::Module::forward(&mut qwen4.model.embed_tokens, &ids)?
+                } else {
+                    return Err(ServeError::Internal(
+                        "a Qwen 3.5 / Qwen 4 vision checkpoint loaded another model".into(),
+                    ));
+                };
                 Ok(MediaForward::Qwen3_5 {
                     embeddings: encoded.merge(&text, input_ids, &vision.config)?,
+                    input_ids: ids,
                     positions: encoded.positions.array(),
                     next_position: encoded.positions.next_position,
                 })
@@ -2369,6 +2522,88 @@ impl InferenceEngine {
                     decode: Box::new(decode),
                 })
             }
+            PromptMedia::Inkling2 {
+                images,
+                image_token_id,
+            } => {
+                if state.inkling_vision.is_none() {
+                    let started = Instant::now();
+                    state.inkling_vision = Some(
+                        Inkling2VisionModel::load(model_path)
+                            .map_err(|e| ServeError::Internal(e.to_string()))?,
+                    );
+                    tracing::info!(
+                        elapsed_s = format!("{:.1}", started.elapsed().as_secs_f64()),
+                        "Inkling 2 vision tower loaded"
+                    );
+                }
+                let EngineState {
+                    model,
+                    inkling_vision,
+                    ..
+                } = state;
+                let vision = inkling_vision.as_mut().expect("loaded above");
+                let feats = vision.encode_images(images)?;
+                let inkling = model.as_inkling2_mut().ok_or_else(|| {
+                    ServeError::Internal(
+                        "an Inkling 2 vision checkpoint loaded another model".into(),
+                    )
+                })?;
+                let ids: Vec<i32> = input_ids.iter().map(|&id| id as i32).collect();
+                let ids_arr = Array::from_i32_slice_shaped(&ids, &[1, ids.len() as i32]);
+                let text = inkling.embed_tokens(&ids_arr)?;
+                let embeddings =
+                    merge_inkling2_image_features(&text, input_ids, &feats, *image_token_id)?;
+                Ok(MediaForward::Inkling2 { embeddings })
+            }
+            PromptMedia::Gemma4 {
+                processor,
+                images,
+                image_token_id,
+            } => {
+                if state.gemma4_vision.is_none() {
+                    let started = Instant::now();
+                    state.gemma4_vision = Some(Gemma4Vision::load(model_path)?);
+                    tracing::info!(
+                        elapsed_s = format!("{:.1}", started.elapsed().as_secs_f64()),
+                        "Gemma 4 vision tower loaded"
+                    );
+                }
+                let dyn_images: Vec<image::DynamicImage> = images
+                    .iter()
+                    .map(|image| image::DynamicImage::ImageRgb8(image.clone()))
+                    .collect();
+                let batch = processor.preprocess(&dyn_images)?;
+                let EngineState {
+                    model,
+                    gemma4_vision,
+                    ..
+                } = state;
+                let vision = gemma4_vision.as_mut().expect("loaded above");
+                let feats = vision.encode(&batch)?;
+                let gemma4 = model.as_gemma4_mut().ok_or_else(|| {
+                    ServeError::Internal("a Gemma 4 vision checkpoint loaded another model".into())
+                })?;
+                let ids: Vec<i32> = input_ids.iter().map(|&id| id as i32).collect();
+                let ids_arr = Array::from_i32_slice_shaped(&ids, &[1, ids.len() as i32]);
+                let image_mask = pmetal_runtime::compat::ops::equal(
+                    &ids_arr,
+                    &Array::from_i32(*image_token_id as i32),
+                );
+                let safe_ids = pmetal_runtime::compat::ops::where_fn(
+                    &image_mask,
+                    &pmetal_runtime::compat::ops::zeros_like(&ids_arr),
+                    &ids_arr,
+                );
+                let text = gemma4.model.embed_scaled(&safe_ids);
+                let embeddings =
+                    merge_gemma4_image_features(&text, input_ids, &feats, *image_token_id)?;
+                Ok(MediaForward::Gemma4 {
+                    input_ids: ids_arr,
+                    embeddings,
+                    image_token_id: *image_token_id,
+                })
+            }
         }
     }
 
@@ -2382,20 +2617,60 @@ impl InferenceEngine {
     ) -> Result<Array, pmetal_runtime::compat::Exception> {
         match media {
             MediaForward::Qwen3_5 {
+                input_ids,
                 embeddings,
                 positions,
                 ..
             } => {
-                let qwen = model.as_qwen3_next_mut().ok_or_else(|| {
-                    pmetal_runtime::compat::Exception::custom("not a Qwen 3.5-family model")
-                })?;
-                let (_hidden, logits) =
-                    qwen.forward_embeddings(embeddings, positions, Some(cache), mamba_cache)?;
-                Ok(logits)
+                if let Some(qwen) = model.as_qwen3_next_mut() {
+                    let (_hidden, logits) =
+                        qwen.forward_embeddings(embeddings, positions, Some(cache), mamba_cache)?;
+                    Ok(logits)
+                } else if let Some(qwen4) = model.as_qwen4_exp_mut() {
+                    let (_hidden, logits) = qwen4.forward_embeddings(
+                        input_ids,
+                        embeddings,
+                        positions,
+                        Some(cache),
+                        mamba_cache,
+                    )?;
+                    Ok(logits)
+                } else {
+                    Err(pmetal_runtime::compat::Exception::custom(
+                        "not a Qwen 3.5 / Qwen 4 model",
+                    ))
+                }
             }
             MediaForward::Mllama {
                 input_ids, prefill, ..
             } => mllama(model)?.forward_full(input_ids, Some(prefill.as_ref()), None, Some(cache)),
+            MediaForward::Inkling2 { embeddings } => {
+                let inkling = model.as_inkling2_mut().ok_or_else(|| {
+                    pmetal_runtime::compat::Exception::custom("not an Inkling 2 model")
+                })?;
+                inkling.forward_embeddings_with_cache(
+                    embeddings.clone(),
+                    None,
+                    Some(cache),
+                    mamba_cache,
+                )
+            }
+            MediaForward::Gemma4 {
+                input_ids,
+                embeddings,
+                image_token_id,
+            } => {
+                let gemma4 = model.as_gemma4_mut().ok_or_else(|| {
+                    pmetal_runtime::compat::Exception::custom("not a Gemma 4 model")
+                })?;
+                gemma4.forward_embeddings_with_cache_last(
+                    input_ids,
+                    embeddings,
+                    *image_token_id,
+                    None,
+                    Some(cache),
+                )
+            }
         }
     }
 
@@ -2411,13 +2686,20 @@ impl InferenceEngine {
         mamba_cache: Option<&mut MambaCache>,
     ) -> Result<Array, pmetal_runtime::compat::Exception> {
         match media {
-            None => model.forward_with_hybrid_cache_last(input, None, Some(cache), mamba_cache),
+            None | Some(MediaForward::Inkling2 { .. } | MediaForward::Gemma4 { .. }) => {
+                model.forward_with_hybrid_cache_last(input, None, Some(cache), mamba_cache)
+            }
             Some(MediaForward::Qwen3_5 { next_position, .. }) => {
-                let qwen = model.as_qwen3_next_mut().ok_or_else(|| {
-                    pmetal_runtime::compat::Exception::custom("not a Qwen 3.5-family model")
-                })?;
                 let at = Array::from_i32_slice(&[next_position + step as i32]);
-                qwen.forward_with_cache_at(input, &at, Some(cache), mamba_cache)
+                if let Some(qwen) = model.as_qwen3_next_mut() {
+                    qwen.forward_with_cache_at(input, &at, Some(cache), mamba_cache)
+                } else if let Some(qwen4) = model.as_qwen4_exp_mut() {
+                    qwen4.forward_with_cache_at_last(input, &at, Some(cache), mamba_cache)
+                } else {
+                    Err(pmetal_runtime::compat::Exception::custom(
+                        "not a Qwen 3.5 / Qwen 4 model",
+                    ))
+                }
             }
             Some(MediaForward::Mllama { decode, .. }) => {
                 mllama(model)?.forward_full(input, Some(decode.as_ref()), None, Some(cache))
@@ -3441,6 +3723,11 @@ impl InferenceEngine {
                                     );
                                 (kq, vq, ks, vs)
                             }
+                            other => {
+                                return Err(ServeError::BadRequest(format!(
+                                    "unsupported KV wire codec: {other:?}"
+                                )));
+                            }
                         };
                         chunks.push(pmetal_distributed::KvLayerChunk {
                             layer_idx: layer_idx as u32,
@@ -3623,7 +3910,7 @@ impl InferenceEngine {
                     let mut cache = state.model.create_cache(ctx.max_seq_len);
                     let mut seed_ok = true;
                     for chunk in &chunks {
-                        let decode_floats = |raw: &[u8], scales: &[f32]| -> Vec<f32> {
+                        let mut decode_floats = |raw: &[u8], scales: &[f32]| -> Vec<f32> {
                             match header.codec {
                                 pmetal_distributed::KvWireCodec::Raw => raw
                                     .as_chunks::<4>()
@@ -3637,6 +3924,11 @@ impl InferenceEngine {
                                         scales,
                                         (group_size as usize).max(1),
                                     )
+                                }
+                                other => {
+                                    tracing::error!(?other, "unsupported KV wire codec");
+                                    seed_ok = false;
+                                    Vec::new()
                                 }
                             }
                         };

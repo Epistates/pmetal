@@ -82,7 +82,10 @@ fn vision_is_detected_from_the_checkpoint() {
         std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
         match Vision::detect(dir.path()) {
             Vision::Unsupported(why) => why,
-            Vision::Qwen3_5 { .. } | Vision::Mllama { .. } => "reads images".into(),
+            Vision::Qwen3_5 { .. }
+            | Vision::Mllama { .. }
+            | Vision::Inkling2 { .. }
+            | Vision::Gemma4 { .. } => "reads images".into(),
         }
     };
     assert_eq!(
@@ -90,8 +93,12 @@ fn vision_is_detected_from_the_checkpoint() {
         "it is a text-only model"
     );
     assert_eq!(
-        why(serde_json::json!({"model_type": "gemma4", "vision_config": {}})),
-        "pmetal does not run the vision tower of gemma4 checkpoints in generation"
+        why(serde_json::json!({"model_type": "gemma4", "hidden_size": 256, "vision_config": {}})),
+        "reads images"
+    );
+    assert_eq!(
+        why(serde_json::json!({"model_type": "llava", "vision_config": {}})),
+        "pmetal does not run the vision tower of llava checkpoints in generation"
     );
     assert_eq!(
         why(serde_json::json!({"model_type": "mllama", "vision_config": {}})),

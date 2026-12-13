@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! PMETAL_BATCH_CHECKPOINT=<model dir> \
-//!     cargo test --release -p pmetal-serve --test batching_real_weights -- --nocapture
+//!     cargo test --release -p pmetal-serve --test integration -- batching_real_weights:: --ignored --nocapture
 //! ```
 //!
 //! Four properties are checked, each against the reply the same request gets

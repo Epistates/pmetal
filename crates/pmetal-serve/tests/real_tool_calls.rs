@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! PMETAL_TOOL_MODEL_DIR=<snapshot> cargo test --release -p pmetal-serve \
-//!     --test real_tool_calls -- --nocapture
+//!     --test integration -- real_tool_calls:: --ignored --nocapture
 //! ```
 //!
 //! Checked, greedy, with thinking off where the template has the switch:

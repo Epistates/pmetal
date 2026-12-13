@@ -1461,6 +1461,21 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_before_prefill_drops_request() {
+        struct Recording {
+            inner: Stub,
+            seen_tokens: Vec<u32>,
+        }
+        impl SlotForward for Recording {
+            fn forward(
+                &mut self,
+                tokens: &[u32],
+                cache: &mut KVCache,
+                recurrent: Option<&mut MambaCache>,
+            ) -> Result<Array, Exception> {
+                self.seen_tokens.extend_from_slice(tokens);
+                self.inner.forward(tokens, cache, recurrent)
+            }
+        }
         let mut pump = ContinuousPump::new(
             BatcherConfig {
                 max_slots: 1,
@@ -1470,26 +1485,41 @@ mod tests {
             cache_cfg(),
             None,
         );
-        let mut stub = Stub {
-            vocab: 4,
-            next: HashMap::new(),
+        let mut stub = Recording {
+            inner: Stub {
+                vocab: 8,
+                next: HashMap::from([(1, 3), (3, 4)]),
+            },
+            seen_tokens: Vec::new(),
         };
 
-        let (_a, _rx_a) = pump
-            .enqueue(vec![1], params(4, vec![]), GenerationConfig::default(), 16)
+        let (_a, mut rx_a) = pump
+            .enqueue(vec![1], params(2, vec![]), GenerationConfig::default(), 8)
             .unwrap();
-        let (b, rx_b) = pump
-            .enqueue(vec![2], params(4, vec![]), GenerationConfig::default(), 16)
+        let (b, mut rx_b) = pump
+            .enqueue(vec![2], params(4, vec![]), GenerationConfig::default(), 8)
             .unwrap();
-        drop(rx_b);
+        assert_eq!(pump.pending_depth(), 2);
         assert!(pump.cancel(b));
-
-        // The queue should still show `a` as pending or active; `b` is gone.
-        assert!(pump.pending_depth() <= 1);
-        // A single tick against the empty forward: since b was cancelled
-        // and never admitted, there's nothing special to verify beyond
-        // not panicking.
-        let _ = pump.tick(&mut stub);
+        assert_eq!(pump.pending_depth(), 1);
+        for _ in 0..4 {
+            pump.tick(&mut stub).unwrap();
+        }
+        assert_eq!(pump.pending_depth(), 0);
+        assert_eq!(pump.tick(&mut stub).unwrap(), Tick::Idle);
+        assert!(
+            !stub.seen_tokens.contains(&2),
+            "cancelled request token should never reach forward: {:?}",
+            stub.seen_tokens
+        );
+        let a_events = drain(&mut rx_a);
+        assert!(
+            a_events
+                .iter()
+                .any(|ev| matches!(ev, TokenEvent::Done { .. })),
+            "un-cancelled request must complete"
+        );
+        assert!(drain(&mut rx_b).is_empty());
     }
 
     #[tokio::test]

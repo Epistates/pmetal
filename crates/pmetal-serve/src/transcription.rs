@@ -19,7 +19,10 @@ use axum::extract::{Multipart, State};
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use pmetal_models::model_thread::{ModelThread, ModelThreadStartError};
-use pmetal_speech::{Qwen3Asr, Qwen3ForcedAligner, TranscribeOptions, Transcription, WordTiming};
+use pmetal_speech::{
+    AsrModelKind, CohereAsr, CohereTranscribeOptions, Qwen3Asr, Qwen3ForcedAligner,
+    TranscribeOptions, Transcription, WordTiming, detect_asr_kind,
+};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -54,6 +57,41 @@ pub struct Qwen3Transcriber {
     pub asr: Qwen3Asr,
     /// The aligner, for word timestamps.
     pub aligner: Option<Qwen3ForcedAligner>,
+}
+
+/// Cohere Transcribe 2.0, with built-in 10 ms word-level timestamps.
+pub struct CohereTranscriber {
+    /// The recognizer.
+    pub asr: CohereAsr,
+}
+
+impl Transcriber for CohereTranscriber {
+    fn aligns(&self) -> bool {
+        self.asr.supports_alignment()
+    }
+
+    fn transcribe(
+        &mut self,
+        audio: &[f32],
+        sample_rate: u32,
+        options: &TranscribeOptions,
+        words: bool,
+    ) -> pmetal_speech::Result<(Transcription, Option<Vec<WordTiming>>)> {
+        let audio = pmetal_speech::stt::to_model_rate(audio, sample_rate)?;
+        if options.context.is_some() {
+            tracing::warn!("Cohere Transcribe 2.0 ignores free-form prompt hints");
+        }
+        let cohere_opts = CohereTranscribeOptions {
+            language: options.language.clone(),
+            ..CohereTranscribeOptions::default()
+        };
+        if words {
+            let (transcription, timed) = self.asr.transcribe_timed(&audio, &cohere_opts)?;
+            Ok((transcription, Some(timed)))
+        } else {
+            Ok((self.asr.transcribe(&audio, &cohere_opts)?, None))
+        }
+    }
 }
 
 impl Transcriber for Qwen3Transcriber {
@@ -124,6 +162,32 @@ impl TranscriptionEngine {
             created_at: chrono::Utc::now().timestamp(),
             model,
         })
+    }
+
+    /// Load either a Qwen3-ASR or Cohere Transcribe 2.0 release from `path`
+    /// (with an optional Qwen3-ForcedAligner from `aligner` for Qwen3-ASR) and
+    /// warm it up.
+    pub fn load_asr(
+        model_id: impl Into<String>,
+        path: PathBuf,
+        aligner: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
+        match detect_asr_kind(&path)? {
+            AsrModelKind::CohereAsrV2 => Self::spawn(model_id, move || {
+                let mut transcriber = CohereTranscriber {
+                    asr: CohereAsr::from_dir(&path)?,
+                };
+                let second = vec![0.0f32; 16_000];
+                let options = TranscribeOptions {
+                    language: Some("en".into()),
+                    context: None,
+                };
+                let align = transcriber.aligns();
+                transcriber.transcribe(&second, 16_000, &options, align)?;
+                Ok(Box::new(transcriber) as Box<dyn Transcriber>)
+            }),
+            AsrModelKind::Qwen3Asr => Self::load_qwen3_asr(model_id, path, aligner),
+        }
     }
 
     /// Load a Qwen3-ASR release from `path`, and a Qwen3-ForcedAligner from

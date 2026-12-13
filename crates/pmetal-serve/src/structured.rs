@@ -940,6 +940,18 @@ pub fn tool_call_grammar(
                 rules.join("\n")
             ))
         }
+        ToolFormat::Inkling2 => {
+            let block = format!(
+                "{} call {}",
+                marker("<|content_invoke_tool_json|>"),
+                marker("<|end_message|>")
+            );
+            Some(format!(
+                "start: {}\ncall: {}\nblock: {block}\n",
+                repeat("block"),
+                json(call_schema(tools, "args"))
+            ))
+        }
     }
 }
 
@@ -1017,6 +1029,17 @@ pub fn tool_call_auto_grammar(
             ))
         }
         ToolFormat::Harmony => None,
+        ToolFormat::Inkling2 => {
+            let trigger = special("<|content_invoke_tool_json|>")?;
+            let end = marker("<|end_message|>");
+            Some((
+                trigger,
+                format!(
+                    "start: call {end}\ncall: {}\n",
+                    json(call_schema(tools, "args"))
+                ),
+            ))
+        }
     }
 }
 

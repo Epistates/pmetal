@@ -159,3 +159,45 @@ pub async fn run_decision_server(
     axum::serve(listener, router).await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serve_error_maps_decision_variants_to_expected_http_statuses() {
+        use axum::http::StatusCode;
+        assert_eq!(
+            serve_error(DecisionError::Request("bad field".into()))
+                .describe()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            serve_error(DecisionError::Unsupported("bad mode".into()))
+                .describe()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            serve_error(DecisionError::Load("missing weights".into()))
+                .describe()
+                .status,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            serve_error(DecisionError::Tokenizer("encode failed".into()))
+                .describe()
+                .status,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[tokio::test]
+    async fn not_a_decision_model_returns_bad_request() {
+        let err = not_a_decision_model().await;
+        let desc = err.describe();
+        assert_eq!(desc.status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(desc.message.contains("/v1/systemone"));
+    }
+}

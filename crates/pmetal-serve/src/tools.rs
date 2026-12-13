@@ -37,6 +37,8 @@ pub enum ToolFormat {
     Gemma4,
     /// Harmony messages addressed to `functions.NAME`.
     Harmony,
+    /// Thinking Machines Inkling 2: `<|content_invoke_tool_json|>{"name":...,"args":{...}}<|end_message|>`.
+    Inkling2,
 }
 
 impl ToolFormat {
@@ -48,6 +50,9 @@ impl ToolFormat {
         if let Some(source) = template.jinja_source.as_deref() {
             if source.contains("<|tool_call>") {
                 return Some(Self::Gemma4);
+            }
+            if source.contains("<|content_invoke_tool_json|>") {
+                return Some(Self::Inkling2);
             }
             if source.contains("<|channel|>") && source.contains("functions.") {
                 return Some(Self::Harmony);
@@ -68,6 +73,7 @@ impl ToolFormat {
         match template.template_type {
             ChatTemplateType::Gemma4 => Some(Self::Gemma4),
             ChatTemplateType::GptOss => Some(Self::Harmony),
+            ChatTemplateType::Inkling2 => Some(Self::Inkling2),
             ChatTemplateType::Mistral => Some(Self::Mistral),
             ChatTemplateType::Llama3 | ChatTemplateType::Llama4 => Some(Self::Llama3),
             ChatTemplateType::ChatMl | ChatTemplateType::Qwen => Some(Self::Hermes),
@@ -83,6 +89,7 @@ impl ToolFormat {
             Self::Mistral => Some("[TOOL_CALLS]"),
             Self::Gemma4 => Some("<|tool_call>"),
             Self::Harmony => Some("<|channel|>commentary to=functions."),
+            Self::Inkling2 => Some("<|content_invoke_tool_json|>"),
         }
     }
 
@@ -93,6 +100,7 @@ impl ToolFormat {
             Self::Hermes | Self::QwenXml => Some("</tool_call>"),
             Self::Gemma4 => Some("<tool_call|>"),
             Self::Harmony => Some("<|call|>"),
+            Self::Inkling2 => Some("<|end_message|>"),
             Self::Llama3 | Self::Mistral => None,
         }
     }
@@ -489,7 +497,7 @@ impl ToolStream {
 
     fn parse_format(&self, body: &str, bare: bool) -> Option<(Vec<ParsedCall>, bool)> {
         match self.format {
-            ToolFormat::Hermes | ToolFormat::QwenXml => {
+            ToolFormat::Hermes | ToolFormat::QwenXml | ToolFormat::Inkling2 => {
                 let body = body.trim();
                 if body.starts_with("<function=") {
                     parse_qwen_xml(body, &self.tools).map(|c| (vec![c], false))
@@ -728,6 +736,7 @@ fn call_from_object(value: &Value) -> Option<(ParsedCall, bool)> {
     let arguments = inner
         .get("arguments")
         .or_else(|| inner.get("parameters"))
+        .or_else(|| inner.get("args"))
         .cloned()
         .unwrap_or(Value::Null);
     let (arguments, repaired) = arguments_text(arguments)?;

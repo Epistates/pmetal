@@ -92,6 +92,23 @@ async fn register_execute_restore_and_delete_real_lora_adapter_over_http() {
         .map(|v| v.as_f64().unwrap())
         .collect();
 
+    let base_chat = post(
+        &router,
+        "/v1/chat/completions",
+        &json!({
+            "model": MODEL_ID,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "max_tokens": 4,
+            "temperature": 0.0
+        }),
+    )
+    .await;
+    assert_eq!(base_chat.status, StatusCode::OK, "{}", base_chat.text());
+    let base_chat_text = base_chat.json()["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
     // 3. Register a real LoRA adapter with non-zero weights.
     let adapter_dir = tempfile::tempdir().unwrap();
     write_real_lora_adapter(adapter_dir.path(), 1.5);
@@ -108,6 +125,16 @@ async fn register_execute_restore_and_delete_real_lora_adapter_over_http() {
     assert_eq!(created_json["rank"], 4);
     assert_eq!(created_json["matched_tensors"], 2);
     assert_eq!(created_json["base_model"], MODEL_ID);
+
+    // Duplicate adapter name registration must be rejected.
+    let dup = post(
+        &router,
+        "/v1/adapters",
+        &json!({ "name": "code-lora", "path": adapter_dir.path() }),
+    )
+    .await;
+    assert_eq!(dup.status, StatusCode::BAD_REQUEST, "{}", dup.text());
+    assert!(dup.text().contains("already registered"), "{}", dup.text());
 
     // Appears in /v1/models and /v1/models/code-lora.
     let models = get(&router, "/v1/models").await.json();
@@ -168,7 +195,15 @@ async fn register_execute_restore_and_delete_real_lora_adapter_over_http() {
     )
     .await;
     assert_eq!(chat_resp.status, StatusCode::OK, "{}", chat_resp.text());
-    assert_eq!(chat_resp.json()["model"], "code-lora");
+    let chat_json = chat_resp.json();
+    assert_eq!(chat_json["model"], "code-lora");
+    let adapted_chat_text = chat_json["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap();
+    assert_ne!(
+        adapted_chat_text, base_chat_text,
+        "LoRA adapter should change chat output as well as embeddings"
+    );
 
     let ollama_resp = post(
         &router,
@@ -182,7 +217,14 @@ async fn register_execute_restore_and_delete_real_lora_adapter_over_http() {
     )
     .await;
     assert_eq!(ollama_resp.status, StatusCode::OK, "{}", ollama_resp.text());
-    assert_eq!(ollama_resp.json()["model"], "code-lora");
+    let ollama_json = ollama_resp.json();
+    assert_eq!(ollama_json["model"], "code-lora");
+    assert!(
+        !ollama_json["message"]["content"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
 
     // Reported in /v1/metrics with active_adapter == "code-lora".
     let metrics = get(&router, "/v1/metrics").await.json();
@@ -227,4 +269,15 @@ async fn register_execute_restore_and_delete_real_lora_adapter_over_http() {
 
     let after = get(&router, "/v1/models/code-lora").await;
     assert_eq!(after.status, StatusCode::NOT_FOUND);
+
+    // Deleting a non-existent adapter returns 404.
+    let missing_del = axum::http::Request::builder()
+        .method("DELETE")
+        .uri("/v1/adapters/missing-lora")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let missing_resp = tower::ServiceExt::oneshot(router, missing_del)
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
 }

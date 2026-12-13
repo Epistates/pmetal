@@ -13,14 +13,23 @@ use std::sync::Arc;
 ///
 /// Typical use:
 ///
-/// ```ignore
-/// let mut dec = IncrementalDecoder::new(tokenizer);
-/// // on each TokenEvent::Token:
-/// let delta = dec.push(token_id);
-/// if !delta.is_empty() { emit_content_delta(delta); }
-/// // on TokenEvent::Done:
+/// ```text
+/// use std::sync::Arc;
+/// use pmetal_serve::sse::IncrementalDecoder;
+///
+/// // On each TokenEvent::Token:
+/// let mut dec: IncrementalDecoder<()> = IncrementalDecoder::new(tokenizer);
+/// for &token_id in tokens {
+///     let delta = dec.push(token_id);
+///     if !delta.is_empty() {
+///         emit_content_delta(delta);
+///     }
+/// }
+/// // On TokenEvent::Done:
 /// let tail = dec.flush();
-/// if !tail.is_empty() { emit_content_delta(tail); }
+/// if !tail.is_empty() {
+///     emit_content_delta(tail);
+/// }
 /// ```
 ///
 /// Each step decodes a window of the newest tokens, not the whole

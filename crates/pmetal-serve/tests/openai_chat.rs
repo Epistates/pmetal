@@ -463,10 +463,9 @@ async fn tool_history_reaches_the_template() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_past_the_time_limit_ends_with_a_timeout() {
-    let config = ServeConfig {
-        request_timeout: Some(std::time::Duration::from_millis(1)),
-        ..ServeConfig::default()
-    };
+    let config = ServeConfig::builder()
+        .request_timeout(std::time::Duration::from_millis(1))
+        .build();
     let (router, _dir) = tiny(512).router(&config);
     let reply = post(
         &router,

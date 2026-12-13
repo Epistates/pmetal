@@ -494,3 +494,75 @@ pub async fn spawn_disaggregated_prefill_server(
     });
     Ok((local_addr, handle))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_req() -> PlacementPreviewRequest {
+        PlacementPreviewRequest {
+            model_id: "test-model".to_string(),
+            num_layers: 32,
+            num_heads: 32,
+            num_kv_heads: 8,
+            param_bytes: 14_000_000_000,
+            non_layer_bytes: 0,
+            kv_cache_bytes: 512 << 20,
+            limiting_fabric: None,
+            nodes: Vec::new(),
+            rdma_links: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn placement_previews_rejects_invalid_inputs() {
+        let mut zero_layers = sample_req();
+        zero_layers.num_layers = 0;
+        let err = placement_previews(ApiJson(zero_layers))
+            .await
+            .err()
+            .expect("zero num_layers must fail");
+        assert_eq!(err.describe().status, axum::http::StatusCode::BAD_REQUEST);
+
+        let mut zero_bytes = sample_req();
+        zero_bytes.param_bytes = 0;
+        let err = placement_previews(ApiJson(zero_bytes))
+            .await
+            .err()
+            .expect("zero param_bytes must fail");
+        assert_eq!(err.describe().status, axum::http::StatusCode::BAD_REQUEST);
+
+        let mut too_many_nodes = sample_req();
+        let base_node = local_placement_node_state();
+        too_many_nodes.nodes = (0..=MAX_PREVIEW_NODES)
+            .map(|i| PlacementNodeState {
+                node_id: format!("node-{i}"),
+                profile: base_node.profile.clone(),
+                ..base_node
+            })
+            .collect();
+        let err = placement_previews(ApiJson(too_many_nodes))
+            .await
+            .err()
+            .expect("excessive nodes must fail");
+        assert_eq!(err.describe().status, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn placement_previews_returns_ranked_strategies_for_local_host() {
+        let resp = placement_previews(ApiJson(sample_req()))
+            .await
+            .expect("valid placement preview request")
+            .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["node_count"], 1);
+        let previews = json["previews"]
+            .as_array()
+            .expect("previews array in placement preview response");
+        assert!(!previews.is_empty());
+    }
+}

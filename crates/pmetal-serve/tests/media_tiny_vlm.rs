@@ -473,16 +473,26 @@ async fn media_prompts_decode_like_an_uncached_recompute() {
 // Over HTTP
 // ────────────────────────────────────────────────────────────────────────────
 
-/// Serve `engine` on the first free port of the test range.
-async fn serve(engine: InferenceEngine) -> u16 {
-    for port in 18760..18800 {
-        if let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
-            let router = pmetal_serve::server::build_router(engine, 4);
-            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-            return port;
-        }
+struct TestServer {
+    port: u16,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.task.abort();
     }
-    panic!("no free port in 18760..18800");
+}
+
+/// Serve `engine` on an ephemeral `127.0.0.1:0` port and abort when dropped.
+async fn serve(engine: InferenceEngine) -> TestServer {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind ephemeral port");
+    let port = listener.local_addr().expect("local_addr").port();
+    let router = pmetal_serve::server::build_router(engine, 4);
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    TestServer { port, task }
 }
 
 /// POST `body` to `path`; the status and the (de-chunked) body.
@@ -558,7 +568,8 @@ async fn images_over_http() {
         .await
         .unwrap();
     let want = recompute_greedy(dir.path(), &prompt.input_ids, &[picture], &[], STEPS);
-    let port = serve(engine).await;
+    let server = serve(engine).await;
+    let port = server.port;
 
     let request = |stream: bool| {
         json!({
@@ -754,7 +765,8 @@ async fn a_text_only_model_refuses_images_by_name() {
     )
     .unwrap();
     assert!(!engine.accepts_media());
-    let port = serve(engine).await;
+    let server = serve(engine).await;
+    let port = server.port;
     let png = data_uri(&image(8, 8, 1));
     let (status, body) = post(
         port,

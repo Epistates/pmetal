@@ -9,7 +9,6 @@ mod adapters_http;
 mod anthropic_messages;
 mod api_errors;
 mod batching_real_weights;
-mod buffer_cache;
 mod cancellation;
 mod cluster_http;
 mod completions_echo;

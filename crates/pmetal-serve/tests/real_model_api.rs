@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! PMETAL_QWEN3_DIR=<snapshot> cargo test --release -p pmetal-serve \
-//!     --test real_model_api -- --nocapture --test-threads=1
+//!     --test integration -- real_model_api:: --ignored --nocapture --test-threads=1
 //! ```
 //!
 //! Checked:

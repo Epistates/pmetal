@@ -135,10 +135,7 @@ async fn an_unknown_route_is_a_json_404() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_body_past_the_limit_is_a_413_error_object() {
-    let config = ServeConfig {
-        max_body_bytes: 256,
-        ..ServeConfig::default()
-    };
+    let config = ServeConfig::builder().max_body_bytes(256).build();
     let (router, _dir) = tiny(64).router(&config);
     let long = "x".repeat(1024);
     let reply = post(
@@ -181,10 +178,9 @@ async fn anthropic_errors_use_anthropic_s_object() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_api_key_gates_every_route_but_health() {
-    let config = ServeConfig {
-        api_keys: vec!["sk-test-1".into(), "sk-test-2".into()],
-        ..ServeConfig::default()
-    };
+    let config = ServeConfig::builder()
+        .api_keys(vec!["sk-test-1".into(), "sk-test-2".into()])
+        .build();
     let (router, _dir) = tiny(64).router(&config);
 
     let health = get(&router, "/health").await;
@@ -237,10 +233,7 @@ async fn the_api_key_gates_every_route_but_health() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_server_says_when_to_retry() {
-    let config = ServeConfig {
-        max_concurrent: 1,
-        ..ServeConfig::default()
-    };
+    let config = ServeConfig::builder().max_concurrent(1).build();
     let (router, _dir) = tiny(512).router(&config);
     // A stream nobody reads holds the only request slot.
     let held = router
@@ -288,10 +281,9 @@ async fn cors_is_off_unless_an_origin_is_allowed() {
     let reply = get_with_headers(&router, "/v1/models", &[origin]).await;
     assert!(!reply.headers.contains_key("access-control-allow-origin"));
 
-    let config = ServeConfig {
-        cors_allowed_origins: vec!["https://app.example".into()],
-        ..ServeConfig::default()
-    };
+    let config = ServeConfig::builder()
+        .cors_allowed_origins(vec!["https://app.example".into()])
+        .build();
     let (router, _dir) = tiny(64).router(&config);
     let reply = get_with_headers(&router, "/v1/models", &[origin]).await;
     assert_eq!(

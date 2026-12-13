@@ -19,7 +19,8 @@ use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 
 /// Server configuration.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, pmetal_core_derive::ConfigBuilder)]
+#[non_exhaustive]
 pub struct ServeConfig {
     /// Port to listen on.
     pub port: u16,

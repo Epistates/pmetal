@@ -91,7 +91,7 @@ pub use server::ServeConfig;
 #[cfg(feature = "speech")]
 pub use speech::{DESIGNED_VOICE, Qwen3Voices, SpeechEngine, SpokenLine, Synthesizer};
 #[cfg(feature = "speech")]
-pub use transcription::{Qwen3Transcriber, Transcriber, TranscriptionEngine};
+pub use transcription::{CohereTranscriber, Qwen3Transcriber, Transcriber, TranscriptionEngine};
 
 /// Compiles the code blocks in `README.md` as doctests, so the crate's front
 /// page cannot drift away from its API. `cfg(doctest)` keeps the item out of

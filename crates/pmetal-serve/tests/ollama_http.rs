@@ -85,6 +85,15 @@ async fn ollama_chat_non_streaming_and_ndjson_streaming() {
         lines.len() >= 2,
         "expected content chunks + terminal done frame"
     );
+    let stream_text: String = lines
+        .iter()
+        .map(|l| l["message"]["content"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        stream_text,
+        body["message"]["content"].as_str().unwrap_or(""),
+        "streamed NDJSON content did not match non-streaming /api/chat"
+    );
     assert_eq!(lines.last().unwrap()["done"], true);
     assert!(lines.last().unwrap()["eval_count"].as_u64().unwrap() > 0);
 }
@@ -131,5 +140,27 @@ async fn ollama_generate_raw_and_streaming() {
         .map(|l| serde_json::from_str(l).expect("valid ndjson line"))
         .collect();
     assert!(lines.len() >= 2);
+    let stream_text: String = lines
+        .iter()
+        .map(|l| l["response"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        stream_text,
+        body["response"].as_str().unwrap_or(""),
+        "streamed NDJSON /api/generate did not match non-streaming response"
+    );
     assert_eq!(lines.last().unwrap()["done"], true);
+
+    // Unknown model returns 404.
+    let missing = post(
+        &router,
+        "/api/chat",
+        &json!({
+            "model": "no-such-model",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "stream": false
+        }),
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.text());
 }

@@ -4,7 +4,7 @@
 //! ```text
 //! python mllama_ref.py <checkpoint> <dir> mps [float32]   # writes shapes.png + reference.json
 //! PMETAL_MLLAMA_CHECKPOINT=<checkpoint> PMETAL_MLLAMA_SERVE_REFERENCE=<dir> \
-//!     cargo test --release -p pmetal-serve --test mllama_real_weights -- --nocapture
+//!     cargo test --release -p pmetal-serve --test integration -- mllama_real_weights:: --ignored --nocapture
 //! ```
 //!
 //! The reference is `MllamaProcessor.apply_chat_template` plus

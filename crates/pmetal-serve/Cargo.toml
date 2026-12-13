@@ -27,6 +27,7 @@ japanese-word-timings = ["speech", "pmetal-speech/japanese-word-timings"]
 korean-word-timings = ["speech", "pmetal-speech/korean-word-timings"]
 
 [dependencies]
+pmetal-core-derive = { workspace = true }
 pmetal-models = { workspace = true }
 pmetal-data = { workspace = true }
 pmetal-cache = { workspace = true }
@@ -78,6 +79,10 @@ workspace = true
 [[test]]
 name = "integration"
 path = "tests/integration.rs"
+
+[[test]]
+name = "buffer_cache"
+path = "tests/buffer_cache.rs"
 
 [package.metadata.docs.rs]
 # Apple Silicon only: document the platform the crate runs on.
