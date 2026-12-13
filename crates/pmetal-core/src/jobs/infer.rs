@@ -337,9 +337,9 @@ pub struct InferSpec {
         group = "Model",
         argv = "--ple-offload",
         kind = "enum",
-        enum_options = ["auto", "off", "on"],
+        enum_options = ["auto", "off", "on", "disable"],
         default = "auto",
-        help = "Stream PLE / n-gram tables from NVMe/SSD (auto = offload when > 2 GiB)"
+        help = "Stream or drop PLE / n-gram tables (auto = offload when > 2 GiB, disable = drop)"
     )]
     #[serde(default = "default_ple_offload")]
     pub ple_offload: String,
@@ -513,6 +513,93 @@ pub struct InferSpec {
     )]
     #[serde(default)]
     pub stop_token: Vec<String>,
+
+    #[job(
+        label = "MoE Top-k Override",
+        group = "Model",
+        argv = "--moe-top-k",
+        min = 1,
+        max = 256,
+        help = "Override active MoE experts per token (e.g. 16 to expand Qwen4-35B-A3B from k=8)"
+    )]
+    #[serde(default)]
+    pub moe_top_k: Option<usize>,
+
+    #[job(
+        label = "MoE Norm Rescale (WYN)",
+        group = "Model",
+        argv = "--moe-norm-rescale",
+        flag,
+        default_bool = false,
+        help = "Scale MoE routing weights by sum(top-r)/sum(top-k_train) (Watch Your Norms Eq. 4)"
+    )]
+    #[serde(default)]
+    pub moe_norm_rescale: bool,
+
+    #[job(
+        label = "Looped Depth Layers",
+        group = "Model",
+        argv = "--loop-layers",
+        help = "Loop middle decoder layers START-END:PASSES[@THRESHOLD] (e.g. 12-27:2 or 12-27:3@0.15) or path to a loop adapter"
+    )]
+    #[serde(default)]
+    pub loop_layers: Option<String>,
+
+    #[job(
+        label = "Expert LRU Cache (MB)",
+        group = "Model",
+        argv = "--expert-cache-mb",
+        min = 0,
+        max = 1_048_576,
+        help = "Host RAM LRU cache budget in MiB for offloaded MoE experts (auto-planned if unset)"
+    )]
+    #[serde(default)]
+    pub expert_cache_mb: Option<usize>,
+
+    #[job(
+        label = "Prompt Lookup Drafting",
+        group = "Inference",
+        argv = "--pld",
+        flag,
+        default_bool = false,
+        help = "Use n-gram Prompt Lookup Decoding speculative drafting"
+    )]
+    #[serde(default)]
+    pub pld: bool,
+
+    #[job(
+        label = "PLD Draft Tokens",
+        group = "Inference",
+        argv = "--pld-draft-tokens",
+        min = 1,
+        max = 64,
+        default_int = 6,
+        help = "Maximum speculative tokens per step for --pld"
+    )]
+    #[serde(default = "default_pld_draft_tokens")]
+    pub pld_draft_tokens: usize,
+
+    #[job(
+        label = "Adaptive Verify Width",
+        group = "Inference",
+        argv = "--adaptive-verify",
+        flag,
+        default_bool = false,
+        help = "Dynamically adjust DFlash speculative draft width from acceptance rate"
+    )]
+    #[serde(default)]
+    pub adaptive_verify: bool,
+
+    #[job(
+        label = "Thinking Token Budget",
+        group = "Sampling",
+        argv = "--thinking-budget",
+        min = 1,
+        max = 1_048_576,
+        help = "Cap tokens spent inside <think>...</think> before steering toward </think>"
+    )]
+    #[serde(default)]
+    pub thinking_budget: Option<usize>,
 }
 
 impl Default for InferSpec {
@@ -574,6 +661,14 @@ impl Default for InferSpec {
             ane_weights: default_ane_weights(),
             prefill_step_size: default_prefill_step_size(),
             stop_token: Vec::new(),
+            moe_top_k: None,
+            moe_norm_rescale: false,
+            loop_layers: None,
+            expert_cache_mb: None,
+            pld: false,
+            pld_draft_tokens: default_pld_draft_tokens(),
+            adaptive_verify: false,
+            thinking_budget: None,
         }
     }
 }
@@ -620,6 +715,18 @@ impl InferSpec {
                 "draft_model",
                 "use either --mtp (bundled Qwen MTP) or --draft-model (Gemma 4 MTP), not both",
             ));
+        }
+        if self.pld && (self.mtp || self.draft_model.is_some()) {
+            errs.push(FieldError::new(
+                "pld",
+                "use one drafter at a time: --pld, --mtp, or --draft-model",
+            ));
+        }
+        if self.pld_draft_tokens == 0 {
+            errs.push(FieldError::new("pld_draft_tokens", "must be at least 1"));
+        }
+        if self.moe_norm_rescale && self.moe_top_k.is_none() {
+            errs.push(FieldError::new("moe_norm_rescale", "needs --moe-top-k"));
         }
         if self.ane && self.backend == "standard" {
             errs.push(FieldError::new(
@@ -772,6 +879,9 @@ fn default_prefill_step_size() -> usize {
 }
 fn default_ple_offload() -> String {
     "auto".to_string()
+}
+fn default_pld_draft_tokens() -> usize {
+    6
 }
 
 #[cfg(test)]

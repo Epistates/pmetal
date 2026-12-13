@@ -186,9 +186,9 @@ pub struct ServeSpec {
         group = "Model",
         argv = "--ple-offload",
         kind = "enum",
-        enum_options = ["auto", "off", "on"],
+        enum_options = ["auto", "off", "on", "disable"],
         default = "auto",
-        help = "Stream PLE / n-gram tables from NVMe/SSD (auto = offload when > 2 GiB)"
+        help = "Stream or drop PLE / n-gram tables (auto = offload when > 2 GiB, disable = drop)"
     )]
     #[serde(default = "default_ple_offload")]
     pub ple_offload: String,
@@ -557,6 +557,59 @@ pub struct ServeSpec {
     )]
     #[serde(default = "default_kv_codec")]
     pub kv_codec: String,
+
+    #[job(
+        label = "MoE Top-k Override",
+        group = "Model",
+        argv = "--moe-top-k",
+        min = 1,
+        max = 256,
+        help = "Override active MoE experts per token (e.g. 16 to expand Qwen4-35B-A3B from k=8)"
+    )]
+    #[serde(default)]
+    pub moe_top_k: Option<usize>,
+
+    #[job(
+        label = "MoE Norm Rescale (WYN)",
+        group = "Model",
+        argv = "--moe-norm-rescale",
+        flag,
+        default_bool = false,
+        help = "Scale MoE routing weights by sum(top-r)/sum(top-k_train) (Watch Your Norms Eq. 4)"
+    )]
+    #[serde(default)]
+    pub moe_norm_rescale: bool,
+
+    #[job(
+        label = "Looped Depth Layers",
+        group = "Model",
+        argv = "--loop-layers",
+        help = "Loop middle decoder layers START-END:PASSES[@THRESHOLD] (e.g. 12-27:2 or 12-27:3@0.15) or path to a loop adapter"
+    )]
+    #[serde(default)]
+    pub loop_layers: Option<String>,
+
+    #[job(
+        label = "Expert LRU Cache (MB)",
+        group = "Model",
+        argv = "--expert-cache-mb",
+        min = 0,
+        max = 1_048_576,
+        help = "Host RAM LRU cache budget in MiB for offloaded MoE experts (auto-planned if unset)"
+    )]
+    #[serde(default)]
+    pub expert_cache_mb: Option<usize>,
+
+    #[job(
+        label = "Adaptive Verify Width",
+        group = "Speculative",
+        argv = "--adaptive-verify",
+        flag,
+        default_bool = false,
+        help = "Dynamically adjust DFlash speculative draft width from acceptance rate"
+    )]
+    #[serde(default)]
+    pub adaptive_verify: bool,
 }
 
 impl Default for ServeSpec {
@@ -614,6 +667,11 @@ impl Default for ServeSpec {
             prefill_bind: None,
             prefill_peer: None,
             kv_codec: default_kv_codec(),
+            moe_top_k: None,
+            moe_norm_rescale: false,
+            loop_layers: None,
+            expert_cache_mb: None,
+            adaptive_verify: false,
         }
     }
 }
@@ -688,6 +746,11 @@ impl ServeSpec {
                 ("prefix_cache_mb", self.prefix_cache_mb.is_some()),
                 ("prefix_cache_disk", self.prefix_cache_disk.is_some()),
                 ("prefix_cache_disk_mb", self.prefix_cache_disk_mb.is_some()),
+                ("moe_top_k", self.moe_top_k.is_some()),
+                ("moe_norm_rescale", self.moe_norm_rescale),
+                ("loop_layers", self.loop_layers.is_some()),
+                ("expert_cache_mb", self.expert_cache_mb.is_some()),
+                ("adaptive_verify", self.adaptive_verify),
             ] {
                 if set {
                     errs.push(FieldError::new(
@@ -745,6 +808,9 @@ impl ServeSpec {
                 "pld",
                 "prompt lookup runs on the GPU; the ANE engine drafts with a DFlash --draft-model",
             ));
+        }
+        if self.moe_norm_rescale && self.moe_top_k.is_none() {
+            errs.push(FieldError::new("moe_norm_rescale", "needs --moe-top-k"));
         }
         if let Some(bad) = self.adapter.iter().find(|a| {
             a.split_once('=')
