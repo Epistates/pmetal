@@ -27,6 +27,7 @@ const MAX_PDF_STREAM_BYTES: usize = 16 * 1024 * 1024;
 
 /// Detected container format of an input document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum DocFormat {
     /// Plain UTF-8 text (`.txt`, `.log`, `.rst`).
@@ -67,6 +68,7 @@ impl DocFormat {
 
 /// Output JSONL row format generated from extracted document chunks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum DatasetRecipeMode {
     /// Chat Q&A pairs (`{"messages": [{"role":"user",...}, {"role":"assistant",...}]}`).
@@ -799,8 +801,29 @@ mod tests {
         let para_c = "Gamma ".repeat(40);
         let body = format!("{para_a}\n\n{para_b}\n\n{para_c}");
         let chunks = chunk_text(&body, 300, 60);
-        assert!(chunks.len() >= 3, "got {} chunks", chunks.len());
+        assert_eq!(chunks.len(), 3, "got {} chunks", chunks.len());
+        for chunk in &chunks {
+            assert!(
+                chunk.text.len() <= 300,
+                "chunk exceeded cap: {}",
+                chunk.text.len()
+            );
+        }
         assert!(chunks[1].text.contains("Beta"));
+        let overlap_ab = chunks[1].text.split("\n\n").next().unwrap();
+        assert!(
+            !overlap_ab.is_empty()
+                && overlap_ab.len() <= 60
+                && chunks[0].text.ends_with(overlap_ab),
+            "expected chunk 1 to start with <=60-byte suffix of chunk 0, got {overlap_ab:?}"
+        );
+        let overlap_bc = chunks[2].text.split("\n\n").next().unwrap();
+        assert!(
+            !overlap_bc.is_empty()
+                && overlap_bc.len() <= 60
+                && chunks[1].text.ends_with(overlap_bc),
+            "expected chunk 2 to start with <=60-byte suffix of chunk 1, got {overlap_bc:?}"
+        );
 
         let html = "<html><head><style>.x{}</style><script>bad()</script></head><body><h1>Title</h1><p>Hello &amp; welcome.</p></body></html>";
         let stripped = strip_html_basic(html);

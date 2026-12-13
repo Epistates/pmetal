@@ -772,6 +772,86 @@ impl Gemma4ImageProcessor {
         Ok(Self { config })
     }
 
+    /// Load processor configuration from a Gemma 4 checkpoint directory.
+    ///
+    /// Reads `processor_config.json` (`"image_processor"` or top-level),
+    /// falling back to `preprocessor_config.json`, then `config.json`
+    /// (`"vision_config"`), and finally [`Gemma4ImageProcessorConfig::default`].
+    pub fn from_model_dir(dir: &Path) -> Result<Self, Exception> {
+        let proc_path = dir.join("processor_config.json");
+        if proc_path.is_file() {
+            let text = std::fs::read_to_string(&proc_path).map_err(|e| {
+                Exception::custom(format!("Failed to read {}: {e}", proc_path.display()))
+            })?;
+            let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+                Exception::custom(format!("Failed to parse {}: {e}", proc_path.display()))
+            })?;
+            if let Some(img_proc) = value.get("image_processor").filter(|v| v.is_object()) {
+                let config: Gemma4ImageProcessorConfig = serde_json::from_value(img_proc.clone())
+                    .map_err(|e| {
+                    Exception::custom(format!(
+                        "Invalid image_processor config in {}: {e}",
+                        proc_path.display()
+                    ))
+                })?;
+                return Self::new(config);
+            }
+            if value.get("patch_size").is_some() || value.get("max_soft_tokens").is_some() {
+                let config: Gemma4ImageProcessorConfig =
+                    serde_json::from_value(value).map_err(|e| {
+                        Exception::custom(format!(
+                            "Invalid Gemma 4 image config in {}: {e}",
+                            proc_path.display()
+                        ))
+                    })?;
+                return Self::new(config);
+            }
+        }
+
+        let pre_path = dir.join("preprocessor_config.json");
+        if pre_path.is_file() {
+            let text = std::fs::read_to_string(&pre_path).map_err(|e| {
+                Exception::custom(format!("Failed to read {}: {e}", pre_path.display()))
+            })?;
+            let config: Gemma4ImageProcessorConfig = serde_json::from_str(&text).map_err(|e| {
+                Exception::custom(format!("Failed to parse {}: {e}", pre_path.display()))
+            })?;
+            return Self::new(config);
+        }
+
+        let cfg_path = dir.join("config.json");
+        if cfg_path.is_file() {
+            let text = std::fs::read_to_string(&cfg_path).map_err(|e| {
+                Exception::custom(format!("Failed to read {}: {e}", cfg_path.display()))
+            })?;
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                let mut config = Gemma4ImageProcessorConfig::default();
+                if let Some(vision) = value.get("vision_config").filter(|v| v.is_object()) {
+                    if let Some(p) = vision.get("patch_size").and_then(|v| v.as_u64()) {
+                        config.patch_size = p as usize;
+                    }
+                    if let Some(k) = vision.get("pooling_kernel_size").and_then(|v| v.as_u64()) {
+                        config.pooling_kernel_size = k as usize;
+                    }
+                    if let Some(n) = vision
+                        .get("default_output_length")
+                        .and_then(|v| v.as_u64())
+                        .or_else(|| {
+                            value
+                                .get("vision_soft_tokens_per_image")
+                                .and_then(|v| v.as_u64())
+                        })
+                    {
+                        config.max_soft_tokens = n as usize;
+                    }
+                }
+                return Self::new(config);
+            }
+        }
+
+        Self::new(Gemma4ImageProcessorConfig::default())
+    }
+
     /// Get the config.
     pub fn config(&self) -> &Gemma4ImageProcessorConfig {
         &self.config
@@ -834,6 +914,44 @@ impl Gemma4ImageProcessor {
         Ok((target_h as u32, target_w as u32))
     }
 
+    fn resolve_grid(&self, height: u32, width: u32) -> Result<(u32, u32, usize, usize), Exception> {
+        let (target_h, target_w) = if self.config.do_resize {
+            self.target_size(height, width)?
+        } else {
+            (height, width)
+        };
+        let patch = self.config.patch_size;
+        if target_h as usize % patch != 0 || target_w as usize % patch != 0 {
+            return Err(Exception::custom(format!(
+                "image {target_h}x{target_w} is not divisible by patch_size {patch}; enable \
+                 `do_resize` so the aspect-ratio-preserving resize can align it"
+            )));
+        }
+        let (rows, cols) = (target_h as usize / patch, target_w as usize / patch);
+        let kernel = self.config.pooling_kernel_size;
+        if rows % kernel != 0 || cols % kernel != 0 {
+            return Err(Exception::custom(format!(
+                "patch grid {rows}x{cols} is not divisible by pooling_kernel_size {kernel}, so \
+                 the tower's pooling blocks would be partial; enable `do_resize`"
+            )));
+        }
+        let num_patches = rows * cols;
+        let max_patches = self.max_patches();
+        if num_patches > max_patches {
+            return Err(Exception::custom(format!(
+                "image {target_h}x{target_w} yields {num_patches} patches, over the \
+                 {max_patches} budget"
+            )));
+        }
+        Ok((target_h, target_w, rows, cols))
+    }
+
+    /// Number of pooled soft tokens an image of `height` x `width` produces.
+    pub fn soft_token_count(&self, height: u32, width: u32) -> Result<usize, Exception> {
+        let (_target_h, _target_w, rows, cols) = self.resolve_grid(height, width)?;
+        Ok((rows * cols) / self.config.pooling_kernel_size.pow(2))
+    }
+
     /// The reference's rescale/normalise chain for this config.
     ///
     /// Gemma 4 ships `do_normalize = false` with `rescale_factor = 1/255`, so in
@@ -862,11 +980,7 @@ impl Gemma4ImageProcessor {
         // PIL's `convert("RGB")`.
         let rgb = img.to_rgb8();
         let (height, width) = (rgb.height(), rgb.width());
-        let (target_h, target_w) = if self.config.do_resize {
-            self.target_size(height, width)?
-        } else {
-            (height, width)
-        };
+        let (target_h, target_w, rows, cols) = self.resolve_grid(height, width)?;
         let resized: RgbImage = if (target_h, target_w) == (height, width) {
             rgb
         } else {
@@ -874,28 +988,9 @@ impl Gemma4ImageProcessor {
         };
 
         let patch = self.config.patch_size;
-        if target_h as usize % patch != 0 || target_w as usize % patch != 0 {
-            return Err(Exception::custom(format!(
-                "image {target_h}x{target_w} is not divisible by patch_size {patch}; enable \
-                 `do_resize` so the aspect-ratio-preserving resize can align it"
-            )));
-        }
-        let (rows, cols) = (target_h as usize / patch, target_w as usize / patch);
         let kernel = self.config.pooling_kernel_size;
-        if rows % kernel != 0 || cols % kernel != 0 {
-            return Err(Exception::custom(format!(
-                "patch grid {rows}x{cols} is not divisible by pooling_kernel_size {kernel}, so \
-                 the tower's pooling blocks would be partial; enable `do_resize`"
-            )));
-        }
         let num_patches = rows * cols;
         let max_patches = self.max_patches();
-        if num_patches > max_patches {
-            return Err(Exception::custom(format!(
-                "image {target_h}x{target_w} yields {num_patches} patches, over the \
-                 {max_patches} budget"
-            )));
-        }
 
         let normalizer = self.normalizer();
         let raw = resized.as_raw();
@@ -967,6 +1062,58 @@ impl Gemma4ImageProcessor {
             .collect();
         self.preprocess(&images?)
     }
+}
+
+/// Expand each `image_token` placeholder in `text` to `soft_token_counts[i]`
+/// copies of `image_token`, wrapped in `boi_token` / `eoi_token` unless already
+/// flanked by those delimiter tokens.
+pub fn expand_gemma4_image_placeholders(
+    text: &str,
+    soft_token_counts: &[usize],
+    boi_token: &str,
+    image_token: &str,
+    eoi_token: &str,
+) -> Result<String, Exception> {
+    if image_token.is_empty() {
+        return Err(Exception::custom("Gemma 4 image_token cannot be empty"));
+    }
+    let matches: Vec<(usize, &str)> = text.match_indices(image_token).collect();
+    if matches.len() != soft_token_counts.len() {
+        return Err(Exception::custom(format!(
+            "expected {} `{image_token}` placeholder(s) in prompt, found {}",
+            soft_token_counts.len(),
+            matches.len()
+        )));
+    }
+    if matches.is_empty() {
+        return Ok(text.to_string());
+    }
+
+    let extra_tokens: usize = soft_token_counts.iter().sum();
+    let extra_cap =
+        extra_tokens * image_token.len() + matches.len() * (boi_token.len() + eoi_token.len());
+    let mut out = String::with_capacity(text.len() + extra_cap);
+    let mut cursor = 0usize;
+    for ((start, matched), &count) in matches.into_iter().zip(soft_token_counts) {
+        out.push_str(&text[cursor..start]);
+        let end = start + matched.len();
+        let already_wrapped = !boi_token.is_empty()
+            && !eoi_token.is_empty()
+            && text[..start].ends_with(boi_token)
+            && text[end..].starts_with(eoi_token);
+        if !already_wrapped {
+            out.push_str(boi_token);
+        }
+        for _ in 0..count {
+            out.push_str(image_token);
+        }
+        if !already_wrapped {
+            out.push_str(eoi_token);
+        }
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1250,5 +1397,92 @@ mod tests {
         // Neither step: a straight widening.
         let raw_only = PixelNormalizer::new(false, 1.0 / 255.0, false, [0.0; 3], [1.0; 3]);
         assert_eq!(raw_only.apply(200, 1), 200.0);
+    }
+
+    #[test]
+    fn gemma4_image_processor_loads_from_model_dir() {
+        // 1. From processor_config.json ("image_processor" wrapper)
+        let dir1 = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir1.path().join("processor_config.json"),
+            serde_json::json!({
+                "image_processor": {
+                    "patch_size": 16,
+                    "max_soft_tokens": 560,
+                    "pooling_kernel_size": 3,
+                    "do_normalize": false,
+                    "rescale_factor": 1.0 / 255.0
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let p1 = Gemma4ImageProcessor::from_model_dir(dir1.path()).unwrap();
+        assert_eq!(p1.config().max_soft_tokens, 560);
+
+        // 2. Fallback to config.json vision_config
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir2.path().join("config.json"),
+            serde_json::json!({
+                "model_type": "gemma4",
+                "vision_config": {
+                    "patch_size": 16,
+                    "pooling_kernel_size": 3,
+                    "default_output_length": 140
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let p2 = Gemma4ImageProcessor::from_model_dir(dir2.path()).unwrap();
+        assert_eq!(p2.config().max_soft_tokens, 140);
+
+        // 3. Empty directory -> default
+        let dir3 = tempfile::tempdir().unwrap();
+        let p3 = Gemma4ImageProcessor::from_model_dir(dir3.path()).unwrap();
+        assert_eq!(p3.config().max_soft_tokens, 280);
+    }
+
+    #[test]
+    fn gemma4_expand_placeholders_avoids_double_wrapping_and_checks_counts() {
+        let expanded = expand_gemma4_image_placeholders(
+            "before <|image|> after",
+            &[3],
+            "<|image>",
+            "<|image|>",
+            "<image|>",
+        )
+        .unwrap();
+        assert_eq!(
+            expanded,
+            "before <|image><|image|><|image|><|image|><image|> after"
+        );
+
+        // Already flanked by boi/eoi delimiters must not double-wrap.
+        let already = expand_gemma4_image_placeholders(
+            "<|image><|image|><image|> hi <|image><|image|><image|>",
+            &[2, 1],
+            "<|image>",
+            "<|image|>",
+            "<image|>",
+        )
+        .unwrap();
+        assert_eq!(
+            already,
+            "<|image><|image|><|image|><image|> hi <|image><|image|><image|>"
+        );
+
+        // Mismatch between placeholder occurrences and soft_token_counts fails.
+        assert!(
+            expand_gemma4_image_placeholders(
+                "<|image|> <|image|>",
+                &[4],
+                "<|image>",
+                "<|image|>",
+                "<image|>"
+            )
+            .is_err()
+        );
     }
 }

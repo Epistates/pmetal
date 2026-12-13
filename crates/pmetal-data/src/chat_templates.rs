@@ -451,6 +451,8 @@ pub enum ChatTemplateType {
     DeepSeek,
     /// Cohere Command R format: <|START_OF_TURN_TOKEN|><|USER_TOKEN|>content<|END_OF_TURN_TOKEN|>
     Cohere,
+    /// Thinking Machines Inkling 2 format: `<|message_user|><|content_text|>...<|end_message|>`
+    Inkling2,
     /// Custom template defined by user
     Custom,
 }
@@ -473,6 +475,7 @@ impl ChatTemplateType {
             Self::Llama4 => "<|eot|>",
             Self::DeepSeek => "<｜end▁of▁sentence｜>",
             Self::Cohere => "<|END_OF_TURN_TOKEN|>",
+            Self::Inkling2 => "<|content_model_end_sampling|>",
             Self::Custom => "</s>",
         }
     }
@@ -644,6 +647,11 @@ impl ChatTemplate {
     /// Create a Cohere Command R template.
     pub fn cohere() -> Self {
         Self::new(ChatTemplateType::Cohere)
+    }
+
+    /// Create an Inkling 2 template.
+    pub fn inkling2() -> Self {
+        Self::new(ChatTemplateType::Inkling2)
     }
 
     /// The chat template a model ships, from its Jinja `source` and the
@@ -1307,6 +1315,7 @@ impl ChatTemplate {
             bos_token: self.bos_token.clone(),
             eos_token: Some(self.eos_token.clone()),
             template_kwargs: kwargs.as_map().clone(),
+            frozen_date: None,
         };
 
         crate::jinja_chat::render_chat_template(src, &jinja_messages, &options)
@@ -1546,6 +1555,12 @@ fn detect_template_from_jinja(jinja: &str) -> Option<ChatTemplate> {
     if jinja.contains("｜") || jinja.contains("<｜") {
         return Some(ChatTemplate::deepseek());
     }
+    // Inkling 2: <|content_model_end_sampling|> / <|message_model|>
+    if jinja.contains("<|content_model_end_sampling|>")
+        || (jinja.contains("<|message_user|>") && jinja.contains("<|end_message|>"))
+    {
+        return Some(ChatTemplate::inkling2());
+    }
     // Cohere Command R: <|START_OF_TURN_TOKEN|>
     if jinja.contains("<|START_OF_TURN_TOKEN|>") || jinja.contains("<|CHATBOT_TOKEN|>") {
         return Some(ChatTemplate::cohere());
@@ -1658,6 +1673,8 @@ pub fn detect_template_from_model(model_name: &str) -> ChatTemplate {
         ChatTemplate::phi3()
     } else if name_lower.contains("qwen") {
         ChatTemplate::qwen()
+    } else if name_lower.contains("inkling") {
+        ChatTemplate::inkling2()
     } else if name_lower.contains("vicuna") {
         ChatTemplate::new(ChatTemplateType::Vicuna)
     } else if name_lower.contains("zephyr") {

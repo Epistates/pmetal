@@ -1,5 +1,5 @@
 //! Decode and quantize throughput. Ignored by default; run in release mode:
-//! `cargo test --release -p pmetal-gguf --test throughput -- --ignored --nocapture`.
+//! `cargo test --release -p pmetal-gguf --test integration -- throughput:: --ignored --nocapture`.
 
 use std::time::Instant;
 

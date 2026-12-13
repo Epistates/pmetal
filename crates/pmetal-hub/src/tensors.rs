@@ -239,13 +239,14 @@ mod tests {
     fn non_safetensors_input_is_an_error_not_a_panic() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("m.safetensors");
-        for junk in [&b""[..], b"short", &[0xff; 64][..], b"\x02\0\0\0\0\0\0\0{}"] {
+        for junk in [&b""[..], b"short", &[0xff; 64][..]] {
             std::fs::write(&path, junk).unwrap();
-            // "{}" is a valid empty header: an empty file with no tensors.
-            let _ = summarize_safetensors(&path);
+            assert!(summarize_safetensors(&path).is_err());
         }
-        std::fs::write(&path, [0xff; 64]).unwrap();
-        assert!(summarize_safetensors(&path).is_err());
+        // "{}" is a valid empty header: an empty file with no tensors.
+        std::fs::write(&path, b"\x02\0\0\0\0\0\0\0{}").unwrap();
+        let summary = summarize_safetensors(&path).unwrap();
+        assert_eq!(summary.tensors, 0);
     }
 
     #[test]

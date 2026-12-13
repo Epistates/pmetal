@@ -422,6 +422,25 @@ const COHERE: &str = concat!(
 {%- endif %}"#
 );
 
+/// Inkling 2: `<|message_role|><|content_text|>...<|end_message|>`.
+const INKLING2: &str = concat!(
+    system_message!(),
+    no_tools!(),
+    r#"
+{%- if system_message %}
+    {{- '<|message_system|><|content_text|>' + system_message + '<|end_message|>' }}
+{%- endif %}
+{%- for message in loop_messages %}
+    {%- if message.role == 'assistant' %}
+        {{- '<|message_model|><|content_text|>' + message.content + '<|end_message|><|content_model_end_sampling|>' }}
+    {%- elif message.role == 'tool' %}
+        {{- '<|message_tool|><|content_text|>' + message.content + '<|end_message|>' }}
+    {%- else %}
+        {{- '<|message_user|><|content_text|>' + message.content + '<|end_message|>' }}
+    {%- endif %}
+{%- endfor %}"#
+);
+
 /// The Jinja template for a checkpoint of this family that ships none.
 pub(super) fn source(template: ChatTemplateType) -> &'static str {
     match template {
@@ -441,5 +460,6 @@ pub(super) fn source(template: ChatTemplateType) -> &'static str {
         ChatTemplateType::GptOss => GPT_OSS,
         ChatTemplateType::DeepSeek => DEEPSEEK,
         ChatTemplateType::Cohere => COHERE,
+        ChatTemplateType::Inkling2 => INKLING2,
     }
 }

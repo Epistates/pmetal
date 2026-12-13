@@ -2,7 +2,7 @@
 //!
 //! Ignored by default. Set `PMETAL_GGUF_FILES` to a path-separated list of
 //! GGUF files (any shard of a split set opens the set) and run
-//! `cargo test -p pmetal-gguf --test real_files -- --ignored --nocapture`.
+//! `cargo test -p pmetal-gguf --test integration -- real_files:: --ignored --nocapture`.
 //!
 //! For every file this opens the whole model, checks that each tensor maps
 //! inside its shard, decodes the first rows of one tensor of every distinct

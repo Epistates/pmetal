@@ -46,6 +46,9 @@ const TURN_START_NAMES: &[&str] = &[
     "<|start_header_id|>",
     "<｜User｜>",
     "<｜Assistant｜>",
+    "<|message_user|>",
+    "<|message_system|>",
+    "<|message_tool|>",
 ];
 
 /// The label [`StreamFormatter`] puts before the reasoning body, when it
@@ -79,10 +82,14 @@ enum Header {
         after_channel: bool,
         name: Option<u32>,
     },
+    /// Inkling 2 `<|message_model|>[recipient]<|content_...|>` header.
+    Inkling { len: usize },
 }
 
 /// Longest Gemma 4 channel header read before giving up on its newline.
 const GEMMA_HEADER_MAX_TOKENS: usize = 4;
+/// Longest Inkling 2 message recipient name before giving up on `<|content_...|>`
+const INKLING_HEADER_MAX_TOKENS: usize = 16;
 
 /// Sorts a chat model's tokens into reasoning, answer and markup.
 #[derive(Debug, Clone)]
@@ -99,7 +106,16 @@ pub struct ReasoningSplitter {
     harmony_message: Option<u32>,
     harmony_end: Option<u32>,
     harmony_analysis: Option<u32>,
+    inkling_model: Option<u32>,
+    inkling_thinking: Option<u32>,
+    inkling_text: Option<u32>,
+    inkling_tool_json: Option<u32>,
+    inkling_tool_text: Option<u32>,
+    inkling_tool_error: Option<u32>,
+    inkling_end: Option<u32>,
+    inkling_eos: Option<u32>,
     in_reasoning: bool,
+    in_inkling_tool_json: bool,
     header: Option<Header>,
 }
 
@@ -111,6 +127,9 @@ impl ReasoningSplitter {
         let ids = |names: &[&str]| names.iter().filter_map(|n| id(n)).collect::<Vec<_>>();
         let gemma_open = id("<|channel>");
         let harmony_channel = id("<|channel|>");
+        let inkling_thinking = id("<|content_thinking|>");
+        let inkling_end = id("<|end_message|>");
+        let inkling_active = inkling_thinking.is_some() && inkling_end.is_some();
         let splitter = Self {
             think_open: ids(THINK_OPEN_NAMES),
             think_close: ids(THINK_CLOSE_NAMES),
@@ -124,7 +143,24 @@ impl ReasoningSplitter {
             harmony_message: harmony_channel.and_then(|_| id("<|message|>")),
             harmony_end: harmony_channel.and_then(|_| id("<|end|>")),
             harmony_analysis: harmony_channel.and_then(|_| id("analysis")),
+            inkling_model: inkling_active.then(|| id("<|message_model|>")).flatten(),
+            inkling_thinking: inkling_active.then_some(inkling_thinking).flatten(),
+            inkling_text: inkling_active.then(|| id("<|content_text|>")).flatten(),
+            inkling_tool_json: inkling_active
+                .then(|| id("<|content_invoke_tool_json|>"))
+                .flatten(),
+            inkling_tool_text: inkling_active
+                .then(|| id("<|content_invoke_tool_text|>"))
+                .flatten(),
+            inkling_tool_error: inkling_active
+                .then(|| id("<|content_tool_error|>"))
+                .flatten(),
+            inkling_end: inkling_active.then_some(inkling_end).flatten(),
+            inkling_eos: inkling_active
+                .then(|| id("<|content_model_end_sampling|>"))
+                .flatten(),
             in_reasoning: false,
+            in_inkling_tool_json: false,
             header: None,
         };
         tracing::debug!(
@@ -180,12 +216,78 @@ impl ReasoningSplitter {
                         *name = Some(token);
                     }
                 }
+                Header::Inkling { len } => {
+                    if Some(token) == self.inkling_thinking {
+                        self.in_reasoning = true;
+                        self.in_inkling_tool_json = false;
+                        self.header = None;
+                    } else if Some(token) == self.inkling_text
+                        || Some(token) == self.inkling_tool_text
+                        || Some(token) == self.inkling_tool_error
+                    {
+                        self.in_reasoning = false;
+                        self.in_inkling_tool_json = false;
+                        self.header = None;
+                    } else if Some(token) == self.inkling_tool_json {
+                        self.in_reasoning = false;
+                        self.in_inkling_tool_json = true;
+                        self.header = None;
+                        return Route::Answer;
+                    } else if Some(token) == self.inkling_end || Some(token) == self.inkling_eos {
+                        self.in_reasoning = false;
+                        self.in_inkling_tool_json = false;
+                        self.header = None;
+                    } else {
+                        *len += 1;
+                        if *len >= INKLING_HEADER_MAX_TOKENS {
+                            self.header = None;
+                        }
+                    }
+                }
             }
             return Route::Markup;
         }
 
         if self.turn_starts.contains(&token) {
             self.in_reasoning = false;
+            self.in_inkling_tool_json = false;
+            return Route::Markup;
+        }
+        if Some(token) == self.inkling_model {
+            self.in_reasoning = false;
+            self.in_inkling_tool_json = false;
+            self.header = Some(Header::Inkling { len: 0 });
+            return Route::Markup;
+        }
+        if Some(token) == self.inkling_thinking {
+            self.in_reasoning = true;
+            self.in_inkling_tool_json = false;
+            return Route::Markup;
+        }
+        if Some(token) == self.inkling_text
+            || Some(token) == self.inkling_tool_text
+            || Some(token) == self.inkling_tool_error
+        {
+            self.in_reasoning = false;
+            self.in_inkling_tool_json = false;
+            return Route::Markup;
+        }
+        if Some(token) == self.inkling_tool_json {
+            self.in_reasoning = false;
+            self.in_inkling_tool_json = true;
+            return Route::Answer;
+        }
+        if Some(token) == self.inkling_end {
+            self.in_reasoning = false;
+            if self.in_inkling_tool_json {
+                self.in_inkling_tool_json = false;
+                return Route::Answer;
+            }
+            return Route::Markup;
+        }
+        if Some(token) == self.inkling_eos {
+            self.in_reasoning = false;
+            self.in_inkling_tool_json = false;
             return Route::Markup;
         }
         if Some(token) == self.harmony_start || Some(token) == self.harmony_channel {

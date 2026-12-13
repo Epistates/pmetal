@@ -55,8 +55,17 @@ pub async fn resolve_model_path_with(
     model_id: &str,
     options: &DownloadOptions,
 ) -> pmetal_core::Result<PathBuf> {
-    if Path::new(model_id).exists() {
-        return Ok(PathBuf::from(model_id));
+    resolve_model_path_in(None, model_id, options).await
+}
+
+async fn resolve_model_path_in(
+    base: Option<&Path>,
+    model_id: &str,
+    options: &DownloadOptions,
+) -> pmetal_core::Result<PathBuf> {
+    let local = base.map_or_else(|| PathBuf::from(model_id), |b| b.join(model_id));
+    if local.exists() {
+        return Ok(local);
     }
     let (id, quant) = split_quant_selector(model_id);
     if !is_hf_id(id) {
@@ -103,9 +112,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let nested = dir.path().join("org").join("model");
         std::fs::create_dir_all(&nested).unwrap();
-        let resolved = resolve_model_path(nested.to_str().unwrap(), None, None)
-            .await
-            .unwrap();
+        let resolved =
+            resolve_model_path_in(Some(dir.path()), "org/model", &DownloadOptions::default())
+                .await
+                .unwrap();
         assert_eq!(resolved, nested);
     }
 }

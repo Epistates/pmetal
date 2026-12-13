@@ -180,3 +180,85 @@ impl EmbeddingDataset {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_pairs_with_flexible_keys_and_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pairs.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"text_a":"q1","text_b":"p1","label":0.9}"#,
+                "\n",
+                "\n",
+                r#"{"sentence1":"s1","sentence2":"s2","score":0.25}"#,
+                "\n",
+                r#"{"query":"q3","positive":"p3"}"#,
+                "\n",
+                r#"{"premise":"pr","hypothesis":"hy","label":1.0}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let ds = EmbeddingDataset::from_jsonl(&path).unwrap();
+        assert_eq!(ds.len(), 4);
+        assert!(!ds.is_empty());
+        let EmbeddingDataset::Pairs(pairs) = ds else {
+            panic!("expected Pairs");
+        };
+        assert_eq!(pairs[0].text_a, "q1");
+        assert_eq!(pairs[0].text_b, "p1");
+        assert!((pairs[0].label.unwrap() - 0.9).abs() < 1e-6);
+        assert_eq!(pairs[1].text_a, "s1");
+        assert_eq!(pairs[1].text_b, "s2");
+        assert!((pairs[1].label.unwrap() - 0.25).abs() < 1e-6);
+        assert_eq!(pairs[2].label, None);
+        assert_eq!(pairs[3].text_a, "pr");
+        assert_eq!(pairs[3].text_b, "hy");
+    }
+
+    #[test]
+    fn loads_triplets_shuffles_deterministically_and_handles_empty_or_bad_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let triplet_path = dir.path().join("triplets.jsonl");
+        std::fs::write(
+            &triplet_path,
+            concat!(
+                r#"{"anchor":"a0","positive":"p0","negative":"n0"}"#,
+                "\n",
+                r#"{"anchor":"a1","positive":"p1","negative":"n1"}"#,
+                "\n",
+                r#"{"anchor":"a2","positive":"p2","negative":"n2"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let mut ds1 = EmbeddingDataset::from_jsonl(&triplet_path).unwrap();
+        let mut ds2 = ds1.clone();
+        assert_eq!(ds1.len(), 3);
+        ds1.shuffle(42);
+        ds2.shuffle(42);
+        let (EmbeddingDataset::Triplets(t1), EmbeddingDataset::Triplets(t2)) = (ds1, ds2) else {
+            panic!("expected Triplets");
+        };
+        assert_eq!(
+            t1.iter().map(|t| t.anchor.as_str()).collect::<Vec<_>>(),
+            t2.iter().map(|t| t.anchor.as_str()).collect::<Vec<_>>()
+        );
+
+        let empty_path = dir.path().join("empty.jsonl");
+        std::fs::write(&empty_path, "   \n\n").unwrap();
+        let empty = EmbeddingDataset::from_jsonl(&empty_path).unwrap();
+        assert!(empty.is_empty());
+
+        let bad_path = dir.path().join("bad.jsonl");
+        std::fs::write(&bad_path, r#"{"unknown":"x"}"#).unwrap();
+        assert!(EmbeddingDataset::from_jsonl(&bad_path).is_err());
+    }
+}

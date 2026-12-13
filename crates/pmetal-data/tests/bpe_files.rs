@@ -91,12 +91,9 @@ fn an_unknown_tokenizer_class_is_refused() {
 #[test]
 #[ignore = "needs a release's vocab.json/merges.txt and the reference ids"]
 fn full_release_matches_transformers() {
-    let (Some(dir), Some(expected)) = (
-        std::env::var_os("QWEN2_BPE_DIR"),
-        std::env::var_os("QWEN2_BPE_EXPECTED"),
-    ) else {
-        eprintln!("QWEN2_BPE_DIR / QWEN2_BPE_EXPECTED not set; skipping");
-        return;
-    };
+    let dir = std::env::var_os("QWEN2_BPE_DIR")
+        .expect("QWEN2_BPE_DIR must be set when running ignored BPE parity test");
+    let expected = std::env::var_os("QWEN2_BPE_EXPECTED")
+        .expect("QWEN2_BPE_EXPECTED must be set when running ignored BPE parity test");
     check(Path::new(&dir), Path::new(&expected));
 }

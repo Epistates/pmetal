@@ -50,6 +50,14 @@ workspace = true
 name = "integration"
 path = "tests/integration.rs"
 
+[[test]]
+name = "download_fake_hub"
+path = "tests/download_fake_hub.rs"
+
+[[test]]
+name = "real_hub"
+path = "tests/real_hub.rs"
+
 [package.metadata.docs.rs]
 # Apple Silicon only: document the platform the crate runs on.
 targets = ["aarch64-apple-darwin"]

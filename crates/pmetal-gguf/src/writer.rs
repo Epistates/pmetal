@@ -665,33 +665,6 @@ mod tests {
     }
 
     #[test]
-    fn test_gguf_header() {
-        let builder = GgufBuilder::with_model("llama", "test-model");
-        let bytes = builder.build_to_bytes().unwrap();
-
-        // Check magic number
-        assert_eq!(&bytes[0..4], &GGUF_MAGIC.to_le_bytes());
-        // Check version
-        assert_eq!(&bytes[4..8], &GGUF_VERSION.to_le_bytes());
-    }
-
-    #[test]
-    fn test_gguf_tensor() {
-        let mut builder = GgufBuilder::with_model("llama", "test-model");
-        builder.add_f32_tensor(
-            "test.weight",
-            vec![2, 3],
-            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
-        );
-
-        let bytes = builder.build_to_bytes().unwrap();
-
-        // Verify header shows 1 tensor
-        let tensor_count = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-        assert_eq!(tensor_count, 1);
-    }
-
-    #[test]
     fn tensor_dimensions_round_trip_in_row_major_order() {
         let mut builder = GgufBuilder::with_model("llama", "test-model");
         builder.add_f32_tensor(

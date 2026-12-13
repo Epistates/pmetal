@@ -1,15 +1,6 @@
 //! Cross-model chat-template audit.
 //!
-//! # Safety note
-//!
-//! This file contains a single `unsafe` block inside the test body — the
-//! env-var setter `std::env::set_var` was marked unsafe in Rust 2024
-//! because another thread could read while we write. Our test is
-//! single-threaded (no other code runs concurrently) and the env var is
-//! read-only from the chat-template renderer, so the usage is sound.
-//!
 //! This test walks every subdirectory of `$PMETAL_CHAT_AUDIT_DIR` and, for
-#![allow(unsafe_code)]
 //! each model, verifies that pmetal's chat-template stack matches the real
 //! upstream Jinja template. Each subdirectory holds one model's tokenizer and
 //! config files as published on the Hugging Face Hub (`tokenizer.json`,
@@ -42,7 +33,7 @@
 //!
 //! ```bash
 //! PMETAL_CHAT_AUDIT_DIR=<dir of model config dirs> \
-//!     cargo test -p pmetal-data --test chat_template_audit -- --nocapture
+//!     cargo test -p pmetal-data --test integration -- chat_template_audit --ignored --nocapture
 //! ```
 //!
 //! `PMETAL_CHAT_AUDIT_VERBOSE=1` adds the rendered text and tokens of every
@@ -68,6 +59,7 @@ use pmetal_data::chat_templates::{ChatTemplateType, Message, detect_chat_templat
 use pmetal_data::inference_config::{
     collect_all_stop_tokens, load_sampling_from_generation_config,
 };
+use pmetal_data::jinja_chat::with_frozen_date;
 use pmetal_data::tokenizer::Tokenizer;
 use serde_json::Value;
 
@@ -345,23 +337,7 @@ fn fmt_row(r: &ModelReport) -> String {
 
 #[test]
 #[ignore = "requires PMETAL_CHAT_AUDIT_DIR"]
-#[allow(unsafe_code)]
 fn chat_template_audit() {
-    // Freeze the clock that Llama 3 / gpt-oss chat templates see through
-    // `strftime_now`. The references are rendered on 2026-04-14 and encode
-    // `Today Date: 14 Apr 2026` (or the gpt-oss equivalent) directly into
-    // the expected prompt ids. Without this override the test flips from
-    // green to red every UTC midnight as the rendered `now()` moves past
-    // the fixture's date. The override is a no-op for every code path
-    // outside the audit because `PMETAL_CHAT_TEMPLATE_FROZEN_DATE` is
-    // normally unset.
-    //
-    // SAFETY: single-threaded test context; no other code reads or sets
-    // this env var concurrently. See the module-level safety note.
-    unsafe {
-        std::env::set_var("PMETAL_CHAT_TEMPLATE_FROZEN_DATE", "2026-04-14");
-    }
-
     let audit_root = audit_dir().expect(
         "PMETAL_CHAT_AUDIT_DIR must be set to a directory of model config dirs, \
          each with an expected.json (see the module docs)",
@@ -381,7 +357,13 @@ fn chat_template_audit() {
         .collect();
     entries.sort();
 
-    let reports: Vec<ModelReport> = entries.iter().map(|d| run_audit_on(d)).collect();
+    // Freeze the clock that Llama 3 / gpt-oss chat templates see through
+    // `strftime_now`. The references are rendered on 2026-04-14 and encode
+    // `Today Date: 14 Apr 2026` (or the gpt-oss equivalent) directly into
+    // the expected prompt ids.
+    let reports: Vec<ModelReport> = with_frozen_date("2026-04-14", || {
+        entries.iter().map(|d| run_audit_on(d)).collect()
+    });
 
     println!(
         "\n{:50} | {:10} | {:18} | {:10} | sampling",

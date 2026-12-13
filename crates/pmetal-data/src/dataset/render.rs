@@ -22,6 +22,7 @@ use super::IGNORE_INDEX;
 
 /// Which assistant turns of a conversation the loss covers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AssistantLoss {
     /// Every assistant turn (the default): a conversation is several
     /// examples of the assistant answering, and training on one throws the

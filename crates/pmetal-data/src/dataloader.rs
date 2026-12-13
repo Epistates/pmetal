@@ -202,7 +202,8 @@ pub struct TrainingBatch {
 }
 
 /// Configuration for the DataLoader.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, pmetal_core::ConfigBuilder)]
+#[non_exhaustive]
 pub struct DataLoaderConfig {
     /// Batch size.
     pub batch_size: usize,
@@ -984,6 +985,19 @@ mod tests {
 
         let loader = DataLoader::new(dataset, config, None);
         assert_eq!(loader.num_batches(), 3);
+
+        let batches: Vec<_> = loader.collect();
+        assert_eq!(batches.len(), 3);
+        for (idx, batch) in batches.iter().enumerate() {
+            assert_eq!(batch.batch_size, 2);
+            assert_eq!(batch.seq_len, 2);
+            assert_eq!(batch.input_ids.shape(), &[2, 2]);
+            let a = (idx * 2) as i32;
+            let b = (idx * 2 + 1) as i32;
+            assert_eq!(batch.sample_indices, vec![a as usize, b as usize]);
+            batch.input_ids.eval();
+            assert_eq!(batch.input_ids.as_slice::<i32>(), &[a, a + 10, b, b + 10]);
+        }
     }
 
     #[test]
@@ -1050,5 +1064,20 @@ mod tests {
         );
 
         assert_eq!(loader.num_batches(), 4);
+
+        let batches: Vec<_> = loader.collect();
+        assert_eq!(batches.len(), 4);
+        for (idx, batch) in batches.iter().enumerate() {
+            assert_eq!(batch.batch_size, 2);
+            assert_eq!(batch.seq_len, 1);
+            assert_eq!(batch.input_ids.shape(), &[2, 1]);
+            assert_eq!(batch.attention_mask.shape(), &[2, 1]);
+            batch.input_ids.eval();
+            batch.attention_mask.eval();
+            let a = (idx * 2) as i32;
+            let b = (idx * 2 + 1) as i32;
+            assert_eq!(batch.input_ids.as_slice::<i32>(), &[a, b]);
+            assert_eq!(batch.attention_mask.as_slice::<i32>(), &[1, 1]);
+        }
     }
 }

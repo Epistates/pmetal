@@ -1066,6 +1066,7 @@ mod tests {
             (GgmlType::Q8K, 0.002),
             (GgmlType::Iq4Nl, 0.002),
             (GgmlType::Iq4Xs, 0.002),
+            (GgmlType::Q1_0, 0.02),
             (GgmlType::Tq1_0, 0.01),
             (GgmlType::Tq2_0, 0.01),
             (GgmlType::Mxfp4, 0.0030),
@@ -1349,7 +1350,8 @@ mod tests {
 
     #[test]
     fn non_finite_input_does_not_panic() {
-        let mut data = reference_signal(512);
+        let clean = reference_signal(512);
+        let mut data = clean.clone();
         data[3] = f32::NAN;
         data[100] = f32::INFINITY;
         data[200] = f32::NEG_INFINITY;
@@ -1374,7 +1376,26 @@ mod tests {
             GgmlType::Mxfp4,
             GgmlType::Nvfp4,
         ] {
-            let _ = quantize(&data, dtype).unwrap();
+            let bytes = quantize(&data, dtype).unwrap();
+            assert_eq!(
+                bytes.len(),
+                dtype.tensor_size(data.len()),
+                "{dtype:?}: unexpected quantized byte length"
+            );
+            let back = dequantize(&bytes, dtype, &[data.len() as i32]).unwrap();
+            assert_eq!(back.len(), data.len());
+            // Blocks in [256..512] have only finite inputs and must remain completely unaffected.
+            let clean_tail = quantize(&clean[256..], dtype).unwrap();
+            let half_bytes = bytes.len() / 2;
+            assert_eq!(
+                &bytes[half_bytes..],
+                &clean_tail[..],
+                "{dtype:?}: non-finite values in first half corrupted second half"
+            );
+            assert!(
+                back[256..].iter().all(|v| v.is_finite()),
+                "{dtype:?}: second-half dequantization produced non-finite values"
+            );
         }
     }
 }

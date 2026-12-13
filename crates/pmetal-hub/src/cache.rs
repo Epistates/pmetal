@@ -491,8 +491,17 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         // `o/m`: two snapshots, `main` on the older.
         let wanted = put_model(root.path(), SHA_A, true);
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        put_model(root.path(), SHA_B, true);
+        let newer = put_model(root.path(), SHA_B, true);
+        let base_time =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::open(&wanted)
+            .unwrap()
+            .set_modified(base_time)
+            .unwrap();
+        std::fs::File::open(&newer)
+            .unwrap()
+            .set_modified(base_time + std::time::Duration::from_secs(60))
+            .unwrap();
         write_ref(root.path(), "models--o--m", "main", SHA_A).unwrap();
         // A repository whose download is still going, one with nothing in it,
         // a dataset, and a file that is not a repository.
@@ -552,8 +561,17 @@ mod tests {
     fn main_wins_over_a_newer_snapshot_of_another_commit() {
         let root = tempfile::tempdir().unwrap();
         let wanted = put_model(root.path(), SHA_A, true);
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        put_model(root.path(), SHA_B, true); // newer on disk
+        let newer = put_model(root.path(), SHA_B, true); // newer on disk
+        let base_time =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::open(&wanted)
+            .unwrap()
+            .set_modified(base_time)
+            .unwrap();
+        std::fs::File::open(&newer)
+            .unwrap()
+            .set_modified(base_time + std::time::Duration::from_secs(60))
+            .unwrap();
         write_ref(root.path(), "models--o--m", "main", SHA_A).unwrap();
         assert_eq!(find_cached_model_in(root.path(), "o/m", None), Some(wanted));
     }

@@ -11,12 +11,12 @@
 //! template refused (an unsupported `reasoning_effort`) must be refused here
 //! too. The renders come from transformers 5.19 with `strftime_now` frozen at
 //! the fixture's `frozen_date`; both are recorded in the fixture.
-#![allow(unsafe_code)]
 
 use pmetal_data::chat_templates::{
     ChatTemplate, ChatTemplateKwargs, ChatTemplateType, FunctionCall, Message, ToolCall,
     ToolDefinition,
 };
+use pmetal_data::jinja_chat::with_frozen_date;
 use serde_json::Value;
 
 const FIXTURE: &str = concat!(
@@ -93,51 +93,43 @@ fn render_case(
         .map(|f| f.text)
 }
 
-fn set_frozen_date(fixture: &Value) {
-    // SAFETY: set before any rendering, and only this test binary reads it.
-    unsafe {
-        std::env::set_var(
-            "PMETAL_CHAT_TEMPLATE_FROZEN_DATE",
-            fixture["frozen_date"].as_str().unwrap(),
-        );
-    }
-}
-
 #[test]
 fn template_kwargs_render_like_transformers() {
     let fixture = load_fixture();
-    set_frozen_date(&fixture);
-    let cases = fixture["cases"].as_array().unwrap();
-    assert!(cases.len() >= 28, "fixture has {} cases", cases.len());
+    let frozen_date = fixture["frozen_date"].as_str().unwrap().to_owned();
+    with_frozen_date(&frozen_date, || {
+        let cases = fixture["cases"].as_array().unwrap();
+        assert!(cases.len() >= 28, "fixture has {} cases", cases.len());
 
-    let mut failures = Vec::new();
-    for case in cases {
-        let name = case["name"].as_str().unwrap();
-        let rendered = render_case(&fixture, case);
-        match (case["expected"].as_str(), rendered) {
-            (Some(expected), Ok(text)) if text == expected => {}
-            (Some(expected), Ok(text)) => {
-                let at = expected
-                    .bytes()
-                    .zip(text.bytes())
-                    .position(|(a, b)| a != b)
-                    .unwrap_or(expected.len().min(text.len()));
-                let lo = at.saturating_sub(60);
-                failures.push(format!(
-                    "{name}: diverges at byte {at}\n  expected …{:?}\n  pmetal   …{:?}",
-                    &expected[lo..(at + 60).min(expected.len())],
-                    &text[lo..(at + 60).min(text.len())],
-                ));
+        let mut failures = Vec::new();
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let rendered = render_case(&fixture, case);
+            match (case["expected"].as_str(), rendered) {
+                (Some(expected), Ok(text)) if text == expected => {}
+                (Some(expected), Ok(text)) => {
+                    let at = expected
+                        .bytes()
+                        .zip(text.bytes())
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(expected.len().min(text.len()));
+                    let lo = at.saturating_sub(60);
+                    failures.push(format!(
+                        "{name}: diverges at byte {at}\n  expected …{:?}\n  pmetal   …{:?}",
+                        &expected[lo..(at + 60).min(expected.len())],
+                        &text[lo..(at + 60).min(text.len())],
+                    ));
+                }
+                (Some(_), Err(e)) => failures.push(format!("{name}: render failed: {e}")),
+                (None, Ok(_)) => failures.push(format!(
+                    "{name}: transformers refused ({}), pmetal rendered",
+                    case["error"]
+                )),
+                (None, Err(_)) => {}
             }
-            (Some(_), Err(e)) => failures.push(format!("{name}: render failed: {e}")),
-            (None, Ok(_)) => failures.push(format!(
-                "{name}: transformers refused ({}), pmetal rendered",
-                case["error"]
-            )),
-            (None, Err(_)) => {}
         }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    });
 }
 
 /// The rendering must depend on every kwarg the fixture varies: a renderer

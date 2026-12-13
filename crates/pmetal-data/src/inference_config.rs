@@ -81,6 +81,7 @@ pub fn collect_all_stop_tokens(
         "<turn|>", // Gemma 4 — distinct from Gemma 2/3's <end_of_turn>.
         "<|end|>",
         "<|return|>",
+        "<|content_model_end_sampling|>",
         "<|END_OF_TURN_TOKEN|>",
         "<｜end▁of▁sentence｜>",
         "</s>",
@@ -361,6 +362,7 @@ impl ModelFamily {
         if model_type.starts_with("qwen3_5")
             || model_type.starts_with("qwen3_6")
             || model_type.starts_with("qwen4_exp")
+            || model_type.starts_with("qwen4_moe")
             || model_type == "qwen3_next"
         {
             return Some(if has("qwen3-next") || model_type == "qwen3_next" {
@@ -962,6 +964,8 @@ mod tests {
             f("qwen4_exp_text", "qwen/qwen3.8-flash-next"),
             Some(Qwen3_8)
         );
+        assert_eq!(f("qwen4_moe_text", "qwen/qwen4-35b-a3b"), Some(Qwen3_8));
+        assert_eq!(f("qwen4_moe", "qwen/qwen4-35b-a3b"), Some(Qwen3_8));
         assert_eq!(
             f("qwen3_next", "qwen/qwen3-next-80b-a3b-thinking"),
             Some(Qwen3Thinking2507)

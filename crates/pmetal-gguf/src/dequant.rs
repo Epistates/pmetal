@@ -112,11 +112,17 @@ const PARALLEL_MIN_BLOCKS: usize = 64;
 ///
 /// # Example
 ///
-/// ```ignore
-/// let data = content.read_tensor_data(&mut file, "blk.0.attn_q.weight")?;
-/// let info = content.get_tensor_info("blk.0.attn_q.weight").unwrap();
-/// let shape: Vec<i32> = info.dimensions.iter().map(|&d| d as i32).collect();
-/// let floats = dequantize(&data, info.dtype, &shape)?;
+/// ```
+/// use pmetal_gguf::dequant::{DequantError, dequantize};
+/// use pmetal_gguf::GgmlType;
+///
+/// let raw: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+///     .into_iter()
+///     .flat_map(f32::to_le_bytes)
+///     .collect();
+/// let floats = dequantize(&raw, GgmlType::F32, &[2, 2])?;
+/// assert_eq!(floats, [1.0, 2.0, 3.0, 4.0]);
+/// # Ok::<(), DequantError>(())
 /// ```
 pub fn dequantize(data: &[u8], dtype: GgmlType, shape: &[i32]) -> Result<Vec<f32>, DequantError> {
     let n_elements = checked_element_count(dtype, shape)?;

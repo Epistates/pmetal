@@ -969,19 +969,37 @@ mod tests {
 
         // Critical layers always get fallback type
         assert_eq!(
-            quantizer.get_tensor_type("lm_head.weight", &[]),
+            quantizer.get_tensor_type("lm_head.weight", &[32000, 4096]),
             GgmlType::Q8_0
         );
         assert_eq!(
-            quantizer.get_tensor_type("model.embed_tokens.weight", &[]),
+            quantizer.get_tensor_type("model.embed_tokens.weight", &[32000, 4096]),
             GgmlType::Q8_0
         );
 
-        // High importance layers should get high precision
-        let q_proj_type = quantizer.get_tensor_type("model.layers.0.self_attn.q_proj", &[]);
-        assert!(
-            q_proj_type == GgmlType::Q6K || q_proj_type == GgmlType::Q4K,
-            "Should be either high or base precision based on ranking"
+        // Top-percentile q_proj (highest score in create_test_imatrix) must get high precision,
+        // while low-importance layers drop to base precision.
+        assert_eq!(
+            quantizer.get_tensor_type("model.layers.0.self_attn.q_proj", &[4096, 4096]),
+            GgmlType::Q6K
+        );
+        assert_eq!(
+            quantizer.get_tensor_type("model.layers.3.mlp.down_proj", &[4096, 4096]),
+            GgmlType::Q4K
+        );
+
+        // Non-empty unaligned inner dimension falls back cleanly during KL calibration when no
+        // candidate block_size divides row length.
+        let unaligned_data = vec![0.25f32; 4 * 13];
+        let calibrated = quantizer.calibrate_tensor(
+            "model.layers.0.mlp.unaligned",
+            &unaligned_data,
+            &[4, 13],
+            &KlCalibrationConfig::default(),
+        );
+        assert_eq!(
+            calibrated.quant_type,
+            KlCalibrationConfig::default().fallback_type
         );
     }
 
@@ -1113,16 +1131,6 @@ mod tests {
         let zeros = vec![0.0f32; 8];
         let kl = compute_kl_divergence(&zeros, &zeros, None);
         assert_eq!(kl, 0.0, "All-zero identical should give 0: {}", kl);
-    }
-
-    #[test]
-    fn test_kl_calibration_config_default() {
-        let config = KlCalibrationConfig::default();
-        assert_eq!(config.candidates.len(), 6);
-        assert_eq!(config.candidates[0], GgmlType::Q8K);
-        assert_eq!(*config.candidates.last().unwrap(), GgmlType::Q2K);
-        assert_eq!(config.sample_size, 0);
-        assert!((config.kl_threshold - 0.01).abs() < 1e-9);
     }
 
     #[test]

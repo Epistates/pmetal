@@ -5,8 +5,6 @@
 
 mod support;
 
-mod download_fake_hub;
 mod download_options;
-mod real_hub;
 mod search_fake_hub;
 mod upload_fake_hub;

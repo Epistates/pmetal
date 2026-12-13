@@ -1115,12 +1115,22 @@ mod tests {
         std::fs::create_dir_all(&blobs).unwrap();
         let old_blob = write(&blobs, "1111", "{\"v\": \"old\"}\n");
         let new_blob = write(&blobs, "2222", "{\"v\": \"new\"}\n");
-        for (rev, blob) in [("aaa", old_blob), ("bbb", new_blob)] {
-            let snap = dir.path().join("snapshots").join(rev).join("data");
+        let base_time =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for (i, (rev, blob)) in [("aaa", old_blob), ("bbb", new_blob)]
+            .into_iter()
+            .enumerate()
+        {
+            let snap_rev = dir.path().join("snapshots").join(rev);
+            let snap = snap_rev.join("data");
             std::fs::create_dir_all(&snap).unwrap();
             symlink(&blob, snap.join("train-00000-of-00001.jsonl")).unwrap();
-            // Distinct modification times for the two snapshot directories.
-            std::thread::sleep(std::time::Duration::from_millis(1100));
+            // Deterministic modification times for the two snapshot directories.
+            let mtime = base_time + std::time::Duration::from_secs((i as u64 + 1) * 10);
+            std::fs::File::open(&snap_rev)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
         }
         let rows = rows_of(dir.path());
         assert_eq!(rows.len(), 1);

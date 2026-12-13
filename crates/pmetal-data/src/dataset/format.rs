@@ -16,6 +16,7 @@ use serde_json::Value;
 
 /// Dataset format variants.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DatasetFormat {
     /// Simple format: `{"text": "..."}` (or `{"content": "..."}`), trained whole.
     Simple,

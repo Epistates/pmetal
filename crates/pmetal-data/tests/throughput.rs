@@ -1,5 +1,5 @@
 //! Throughput of reading, tokenizing and packing a dataset. Ignored by default;
-//! run with `cargo test --release -p pmetal-data --test throughput -- --ignored
+//! run with `cargo test --release -p pmetal-data --test integration -- throughput:: --ignored
 //! --nocapture`. Set `PMETAL_BENCH_TOKENIZER` to a model directory to include a
 //! real tokenizer in the loading figures.
 
@@ -153,10 +153,8 @@ fn reading_and_loading_throughput() {
         );
     }
 
-    let Some(dir_env) = std::env::var_os("PMETAL_BENCH_TOKENIZER") else {
-        println!("PMETAL_BENCH_TOKENIZER not set: skipping tokenized loading");
-        return;
-    };
+    let dir_env = std::env::var_os("PMETAL_BENCH_TOKENIZER")
+        .expect("PMETAL_BENCH_TOKENIZER must be set when running ignored throughput test");
     let tokenizer = Tokenizer::from_model_dir(dir_env).expect("a tokenizer");
     let template = pmetal_data::chat_templates::ChatTemplate::chatml();
     for (name, path) in [("jsonl", &jsonl), ("parquet", &parquet)] {

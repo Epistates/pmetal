@@ -125,6 +125,10 @@ pub struct JinjaRenderOptions {
     /// `eos_token` and `enable_thinking` of the same name; the names in
     /// [`RESERVED_TEMPLATE_KWARGS`] are refused.
     pub template_kwargs: serde_json::Map<String, serde_json::Value>,
+    /// Optional `YYYY-MM-DD` override for `strftime_now(...)` (midnight UTC)
+    /// during this render. Avoids mutating `PMETAL_CHAT_TEMPLATE_FROZEN_DATE`
+    /// in concurrent code.
+    pub frozen_date: Option<String>,
 }
 
 /// The name a chat template is registered under in its environment.
@@ -135,6 +139,35 @@ thread_local! {
     /// Rayon dataset workers never contend on a global lock.
     static ENVIRONMENTS: RefCell<HashMap<Arc<str>, Arc<Environment<'static>>>> =
         RefCell::new(HashMap::new());
+    /// Thread-local `YYYY-MM-DD` override for `strftime_now` so tests can
+    /// freeze dates without mutating process-global environment variables.
+    static FROZEN_DATE: RefCell<Option<jiff::civil::Date>> = const { RefCell::new(None) };
+}
+
+struct FrozenDateGuard {
+    prev: Option<jiff::civil::Date>,
+}
+
+impl FrozenDateGuard {
+    fn set(date: Option<jiff::civil::Date>) -> Self {
+        let prev = FROZEN_DATE.with(|cell| cell.replace(date));
+        Self { prev }
+    }
+}
+
+impl Drop for FrozenDateGuard {
+    fn drop(&mut self) {
+        FROZEN_DATE.with(|cell| cell.replace(self.prev));
+    }
+}
+
+/// Run `f` on the current thread with `strftime_now` frozen at `date` (`YYYY-MM-DD`, UTC midnight).
+pub fn with_frozen_date<R>(date: &str, f: impl FnOnce() -> R) -> R {
+    let parsed = date
+        .parse::<jiff::civil::Date>()
+        .unwrap_or_else(|e| panic!("invalid frozen_date {date:?}: {e}"));
+    let _guard = FrozenDateGuard::set(Some(parsed));
+    f()
 }
 
 /// Most distinct templates kept compiled per thread; a thread that renders
@@ -200,9 +233,124 @@ fn build_environment(jinja_src: &str) -> Result<Environment<'static>, String> {
         now_strftime(&fmt).map_err(|e| Error::new(ErrorKind::InvalidOperation, e))
     });
 
-    env.add_template_owned(TEMPLATE_NAME, jinja_src.to_owned())
+    env.add_filter("dictsort", py_dictsort);
+
+    let preprocessed = strip_generation_tags(jinja_src);
+    env.add_template_owned(TEMPLATE_NAME, preprocessed.into_owned())
         .map_err(|e| format!("compile: {e}"))?;
     Ok(env)
+}
+
+/// Strip Hugging Face's `{% generation %}` / `{% endgeneration %}` block tags.
+///
+/// Transformers uses those tags solely to track which output tokens came from
+/// assistant turns for training loss masking; during string rendering they are
+/// transparent wrappers. `minijinja` rejects unknown tags at compile time, so
+/// removing the tags (along with whitespace trimmed by `-` modifiers) produces
+/// the exact string Transformers renders.
+fn strip_generation_tags(src: &str) -> std::borrow::Cow<'_, str> {
+    if !src.contains("generation") {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    let mut changed = false;
+    while let Some(open) = rest.find("{%") {
+        let after_open = &rest[open + 2..];
+        let Some(close) = after_open.find("%}") else {
+            break;
+        };
+        let tag_inner = &after_open[..close];
+        let trim_left = tag_inner.starts_with('-');
+        let trim_right = tag_inner.ends_with('-');
+        let keyword = tag_inner.trim_matches(|c: char| c == '-' || c.is_whitespace());
+        if keyword == "generation" || keyword == "endgeneration" {
+            changed = true;
+            let before = if trim_left {
+                rest[..open].trim_end()
+            } else {
+                &rest[..open]
+            };
+            out.push_str(before);
+            rest = &after_open[close + 2..];
+            if trim_right {
+                rest = rest.trim_start();
+            }
+        } else {
+            let tag_end = open + 2 + close + 2;
+            out.push_str(&rest[..tag_end]);
+            rest = &rest[tag_end..];
+        }
+    }
+    if !changed {
+        std::borrow::Cow::Borrowed(src)
+    } else {
+        out.push_str(rest);
+        std::borrow::Cow::Owned(out)
+    }
+}
+
+/// Jinja2 `dictsort(value, case_sensitive=false, by='key', reverse=false)` filter.
+fn py_dictsort(value: &Value, kwargs: Kwargs) -> Result<Value, Error> {
+    let case_sensitive: Option<bool> = kwargs.get("case_sensitive")?;
+    let by: Option<String> = kwargs.get("by")?;
+    let reverse: Option<bool> = kwargs.get("reverse")?;
+    kwargs.assert_all_used()?;
+
+    let case_sensitive = case_sensitive.unwrap_or(false);
+    let by_value = match by.as_deref().unwrap_or("key") {
+        "key" => false,
+        "value" => true,
+        other => {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                format!("dictsort: invalid `by` argument {other:?}, expected 'key' or 'value'"),
+            ));
+        }
+    };
+    let reverse = reverse.unwrap_or(false);
+
+    let mut pairs: Vec<(Value, Value)> = Vec::new();
+    for key in value.try_iter()? {
+        let val = value.get_item(&key)?;
+        pairs.push((key, val));
+    }
+
+    let cmp_key = |pair: &(Value, Value)| -> (bool, String) {
+        let target = if by_value { &pair.1 } else { &pair.0 };
+        let s = target.to_string();
+        if case_sensitive {
+            (false, s)
+        } else {
+            (false, s.to_lowercase())
+        }
+    };
+
+    pairs.sort_by(|a, b| {
+        let ord = if by_value {
+            let (ta, tb) = (&a.1, &b.1);
+            if !case_sensitive && ta.kind() == ValueKind::String && tb.kind() == ValueKind::String {
+                cmp_key(a).1.cmp(&cmp_key(b).1)
+            } else {
+                ta.cmp(tb)
+            }
+        } else {
+            let (ta, tb) = (&a.0, &b.0);
+            if !case_sensitive && ta.kind() == ValueKind::String && tb.kind() == ValueKind::String {
+                cmp_key(a).1.cmp(&cmp_key(b).1)
+            } else {
+                ta.cmp(tb)
+            }
+        };
+        if reverse { ord.reverse() } else { ord }
+    });
+
+    Ok(Value::from(
+        pairs
+            .into_iter()
+            .map(|(k, v)| Value::from(vec![k, v]))
+            .collect::<Vec<_>>(),
+    ))
 }
 
 /// Render a HuggingFace chat-template Jinja string into a prompt.
@@ -265,6 +413,12 @@ pub fn render_chat_template(
             Value::from(options.add_generation_prompt),
         ),
     ]);
+
+    let _frozen_guard = options
+        .frozen_date
+        .as_deref()
+        .and_then(|v| v.parse::<jiff::civil::Date>().ok())
+        .map(|d| FrozenDateGuard::set(Some(d)));
 
     tmpl.render(Value::from_pairs(ctx))
         .map_err(|e| format!("render: {e}"))
@@ -516,9 +670,13 @@ fn py_float_repr(f: f64) -> String {
 fn now_strftime(fmt: &str) -> Result<String, String> {
     use jiff::tz::TimeZone;
 
-    let frozen = std::env::var("PMETAL_CHAT_TEMPLATE_FROZEN_DATE")
-        .ok()
-        .and_then(|v| v.parse::<jiff::civil::Date>().ok())
+    let frozen = FROZEN_DATE
+        .with(|cell| *cell.borrow())
+        .or_else(|| {
+            std::env::var("PMETAL_CHAT_TEMPLATE_FROZEN_DATE")
+                .ok()
+                .and_then(|v| v.parse::<jiff::civil::Date>().ok())
+        })
         .and_then(|d| d.to_zoned(TimeZone::UTC).ok());
     let now = frozen.unwrap_or_else(|| jiff::Timestamp::now().to_zoned(TimeZone::UTC));
     jiff::fmt::strtime::format(fmt, &now)
@@ -676,5 +834,60 @@ mod tests {
         let out = render_chat_template(src, &[], &JinjaRenderOptions::default()).unwrap();
         assert_eq!(out.len(), 4);
         assert!(out.chars().all(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn with_frozen_date_is_deterministic_and_restores_previous_state() {
+        let src = r#"{{ strftime_now('%Y-%m-%d') }}"#;
+        let before = render_chat_template(src, &[], &JinjaRenderOptions::default()).unwrap();
+
+        let (a, b, inner) = with_frozen_date("2025-01-15", || {
+            let first = render_chat_template(src, &[], &JinjaRenderOptions::default()).unwrap();
+            let second = render_chat_template(src, &[], &JinjaRenderOptions::default()).unwrap();
+            let nested = with_frozen_date("2030-12-31", || {
+                render_chat_template(src, &[], &JinjaRenderOptions::default()).unwrap()
+            });
+            let after_nested =
+                render_chat_template(src, &[], &JinjaRenderOptions::default()).unwrap();
+            assert_eq!(after_nested, "2025-01-15");
+            (first, second, nested)
+        });
+        assert_eq!(a, "2025-01-15");
+        assert_eq!(b, "2025-01-15");
+        assert_eq!(inner, "2030-12-31");
+
+        // Unwinding from a panic restores the previous thread-local override.
+        let panicked = std::panic::catch_unwind(|| {
+            with_frozen_date("1999-09-09", || -> () {
+                panic!("boom");
+            });
+        });
+        assert!(panicked.is_err());
+
+        let after = render_chat_template(src, &[], &JinjaRenderOptions::default()).unwrap();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn strip_generation_tags_and_dictsort_case_sensitive() {
+        let src = r#"{%- for m in messages -%}
+{%- set r = m.role ~ ":" ~ m.content -%}
+{%- if m.role == "assistant" -%}{%- generation -%}{{- r -}}{%- endgeneration -%}{%- else -%}{{- r -}}{%- endif -%}
+{%- endfor -%}"#;
+        let out = render_chat_template(
+            src,
+            &[JinjaMessage::user("hi"), JinjaMessage::assistant("ok")],
+            &JinjaRenderOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(out, "user:hiassistant:ok");
+
+        let dict_src = r#"{%- for k, v in d | dictsort(case_sensitive=true) -%}{{ k }}={{ v }};{%- endfor -%}"#;
+        let dict_out = render_with_kwargs(
+            dict_src,
+            serde_json::json!({ "d": { "b": 1, "A": 2, "a": 3 } }),
+        )
+        .unwrap();
+        assert_eq!(dict_out, "A=2;a=3;b=1;");
     }
 }

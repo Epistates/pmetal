@@ -169,3 +169,89 @@ impl GgufContent {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GgufBuilder;
+    use std::io::Cursor;
+
+    fn round_trip_content(builder: GgufBuilder) -> GgufContent {
+        let bytes = builder.build_to_bytes().unwrap();
+        GgufContent::read(&mut Cursor::new(bytes)).unwrap()
+    }
+
+    #[test]
+    fn missing_tokens_returns_none_and_empty_is_unusable() {
+        let empty = GgufTokenizerData::default();
+        assert!(!empty.is_usable());
+        assert!(empty.special_token_ids().is_empty());
+
+        let builder = GgufBuilder::with_model("llama", "no-tok");
+        let content = round_trip_content(builder);
+        assert!(content.tokenizer_data().is_none());
+    }
+
+    #[test]
+    fn extracts_bpe_and_spm_fields_and_special_tokens() {
+        let mut builder = GgufBuilder::with_model("qwen2", "tok-test");
+        builder
+            .add_string(keys::TOKENIZER_MODEL, "gpt2")
+            .add_string(keys::TOKENIZER_PRE, "qwen2")
+            .add_string_array(
+                keys::TOKENIZER_TOKENS,
+                vec![
+                    "<unk>".into(),
+                    "<s>".into(),
+                    "hello".into(),
+                    "<|im_end|>".into(),
+                    "<custom>".into(),
+                ],
+            )
+            .add_i32_array(
+                keys::TOKENIZER_TOKEN_TYPE,
+                vec![
+                    token_type::UNKNOWN,
+                    token_type::CONTROL,
+                    token_type::NORMAL,
+                    token_type::CONTROL,
+                    token_type::USER_DEFINED,
+                ],
+            )
+            .add_f32_array(keys::TOKENIZER_SCORES, vec![0.0, 0.0, -1.5, 0.0, 0.0])
+            .add_string_array(keys::TOKENIZER_MERGES, vec!["h e".into(), "he llo".into()])
+            .add_u32(keys::TOKENIZER_BOS_TOKEN_ID, 1)
+            .add_u32(keys::TOKENIZER_EOS_TOKEN_ID, 3)
+            .add_u32(keys::TOKENIZER_UNK_TOKEN_ID, 0)
+            .add_u32(keys::TOKENIZER_PAD_TOKEN_ID, 0)
+            .add_u32(keys::TOKENIZER_EOT_TOKEN_ID, 3)
+            .add_u32(keys::TOKENIZER_EOM_TOKEN_ID, 4)
+            .add_bool(keys::TOKENIZER_ADD_BOS, false)
+            .add_bool(keys::TOKENIZER_ADD_EOS, true)
+            .add_bool(keys::TOKENIZER_ADD_SPACE_PREFIX, false)
+            .add_string(keys::TOKENIZER_CHAT_TEMPLATE, "{{ messages }}");
+
+        let content = round_trip_content(builder);
+        let tok = content
+            .tokenizer_data()
+            .expect("tokenizer metadata present");
+        assert!(tok.is_usable());
+        assert_eq!(tok.model, "gpt2");
+        assert_eq!(tok.pre.as_deref(), Some("qwen2"));
+        assert_eq!(tok.tokens.len(), 5);
+        assert_eq!(tok.scores.len(), 5);
+        assert_eq!(tok.merges, vec!["h e", "he llo"]);
+        assert_eq!(tok.bos_id, Some(1));
+        assert_eq!(tok.eos_id, Some(3));
+        assert_eq!(tok.unk_id, Some(0));
+        assert_eq!(tok.pad_id, Some(0));
+        assert_eq!(tok.eot_id, Some(3));
+        assert_eq!(tok.eom_id, Some(4));
+        assert_eq!(tok.add_bos, Some(false));
+        assert_eq!(tok.add_eos, Some(true));
+        assert_eq!(tok.add_space_prefix, Some(false));
+        assert_eq!(tok.chat_template.as_deref(), Some("{{ messages }}"));
+        // CONTROL (1, 3) and USER_DEFINED (4) are preserved verbatim.
+        assert_eq!(tok.special_token_ids(), vec![1, 3, 4]);
+    }
+}

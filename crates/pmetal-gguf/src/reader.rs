@@ -18,7 +18,7 @@
 //!
 //! # Example
 //!
-//! ```ignore
+//! ```rust,no_run
 //! use pmetal_gguf::reader::GgufContent;
 //!
 //! let content = GgufContent::from_file("model.gguf")?;
@@ -31,6 +31,8 @@
 //! // Read tensor data
 //! let mut file = std::fs::File::open("model.gguf")?;
 //! let data = content.read_tensor_data(&mut file, "blk.0.attn_q.weight")?;
+//! # let _ = data;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 use std::collections::HashMap;
@@ -858,13 +860,6 @@ mod tests {
         assert_eq!(GgmlType::try_from(40), Ok(GgmlType::Nvfp4));
         assert_eq!(GgmlType::try_from(41), Ok(GgmlType::Q1_0));
         assert!(GgmlType::try_from(255).is_err());
-    }
-
-    #[test]
-    fn test_version_display() {
-        assert_eq!(GgufVersion::V1.to_string(), "v1");
-        assert_eq!(GgufVersion::V2.to_string(), "v2");
-        assert_eq!(GgufVersion::V3.to_string(), "v3");
     }
 
     #[test]

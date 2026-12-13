@@ -78,3 +78,54 @@ reference_tests! {
     tq2_0 => GgmlType::Tq2_0,
     mxfp4 => GgmlType::Mxfp4,
 }
+
+#[test]
+fn remaining_formats_hold_block_invariants_and_round_trip_bounds() {
+    use pmetal_gguf::dequant::dequantize;
+
+    let n = 512usize;
+    let signal: Vec<f32> = (0..n).map(|i| 0.1 + 2.0 * (i as f32).cos()).collect();
+    let zeros = vec![0.0f32; n];
+
+    let formats: &[(GgmlType, f32)] = &[
+        (GgmlType::Q2K, 0.025),
+        (GgmlType::Q3K, 0.015),
+        (GgmlType::Q4K, 0.008),
+        (GgmlType::Q5K, 0.004),
+        (GgmlType::Q6K, 0.002),
+        (GgmlType::Q8K, 0.001),
+        (GgmlType::Iq4Nl, 0.008),
+        (GgmlType::Iq4Xs, 0.008),
+        (GgmlType::Nvfp4, 0.01),
+        (GgmlType::Q1_0, 0.05),
+    ];
+
+    for &(dtype, max_err) in formats {
+        // Row-cut invariance: cutting a 512-element tensor into 1x512 or 2x256 produces the exact same bytes.
+        let single_row = quantize::quantize_tensor(&signal, dtype, n, None).unwrap();
+        let two_rows = quantize::quantize_tensor(&signal, dtype, 256, None).unwrap();
+        assert_eq!(single_row.len(), dtype.tensor_size(n), "{dtype:?}");
+        assert_eq!(single_row, two_rows, "{dtype:?}: row cut altered bytes");
+
+        // Round-trip error stays within bound on decoded finite floats.
+        let back = dequantize(&single_row, dtype, &[n as i32]).unwrap();
+        assert_eq!(back.len(), n);
+        assert!(back.iter().all(|v| v.is_finite()), "{dtype:?}");
+        let err = (signal
+            .iter()
+            .zip(&back)
+            .map(|(a, b)| f64::from(a - b).powi(2))
+            .sum::<f64>()
+            .sqrt()
+            / n as f64) as f32;
+        assert!(err < max_err, "{dtype:?}: err={err} >= {max_err}");
+
+        // Zero block invariant: all-zero input dequantizes back to exact zero.
+        let zero_bytes = quantize::quantize_tensor(&zeros, dtype, 256, None).unwrap();
+        let zero_back = dequantize(&zero_bytes, dtype, &[n as i32]).unwrap();
+        assert!(
+            zero_back.iter().all(|&v| v == 0.0),
+            "{dtype:?}: zero input produced non-zero reconstruction"
+        );
+    }
+}

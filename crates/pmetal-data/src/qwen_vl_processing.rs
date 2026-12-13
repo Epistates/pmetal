@@ -820,6 +820,28 @@ pub fn decode_image(bytes: &[u8]) -> Result<RgbImage> {
         .map_err(|e| invalid(format!("could not decode image: {e}")))
 }
 
+/// Load an image file as packed RGB (`channels == 3`) or RGBA (`channels == 4`) bytes.
+pub fn load_image_pixels(path: &Path) -> Result<(usize, usize, usize, Vec<u8>)> {
+    let img = image::open(path).map_err(|e| invalid(format!("{}: {e}", path.display())))?;
+    if img.color().has_alpha() {
+        let rgba = img.to_rgba8();
+        Ok((
+            rgba.width() as usize,
+            rgba.height() as usize,
+            4,
+            rgba.into_raw(),
+        ))
+    } else {
+        let rgb = img.to_rgb8();
+        Ok((
+            rgb.width() as usize,
+            rgb.height() as usize,
+            3,
+            rgb.into_raw(),
+        ))
+    }
+}
+
 /// Python's `base64.decodebytes`: whitespace is skipped.
 fn decode_base64(data: &str) -> Option<Vec<u8>> {
     let compact: String = data.chars().filter(|c| !c.is_whitespace()).collect();

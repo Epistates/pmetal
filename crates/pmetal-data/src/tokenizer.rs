@@ -788,13 +788,18 @@ mod tests {
         assert_eq!(enc.ids, tk.encode(text).unwrap());
         // Every token's span is a valid slice of the input, the spans never
         // go backwards, and together they cover the whole text.
+        let mut prev_s = 0;
         let mut end = 0;
         for &(s, e) in &enc.offsets {
             assert!(
                 text.is_char_boundary(s) && text.is_char_boundary(e),
                 "{s}..{e}"
             );
-            assert!(s >= end.min(s) && e >= s);
+            assert!(
+                s >= prev_s && e >= s,
+                "non-monotonic span ({s}, {e}) after prev_s={prev_s}"
+            );
+            prev_s = s;
             end = end.max(e);
         }
         assert_eq!(end, text.len());
