@@ -89,7 +89,11 @@ pub fn topk_normalize_wyn(
         return topk_normalize(scores, top_k, norm_topk_prob);
     }
     let experts = scores.dim(-1);
-    if top_k <= 0 || top_k > experts || train_top_k <= 0 || train_top_k > experts || scores.ndim() != 2
+    if top_k <= 0
+        || top_k > experts
+        || train_top_k <= 0
+        || train_top_k > experts
+        || scores.ndim() != 2
     {
         return Err(Exception::custom(format!(
             "topk_normalize_wyn: top_k ({top_k}) and train_top_k ({train_top_k}) must be within \

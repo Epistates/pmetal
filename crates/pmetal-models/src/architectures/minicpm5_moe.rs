@@ -407,17 +407,14 @@ impl MiniCpm5MoeAttention {
                 FusedAttentionConfig::new(self.n_heads, self.n_kv_heads, self.head_dim)
                     .with_scale(self.scale)
                     .with_mask_type(AttentionMaskType::Causal);
-            if let Some(attn_out) = (*c).try_two_segment_attention(
-                *layer_idx,
-                &q,
-                &k,
-                &v,
-                &two_seg_cfg,
-                mask,
-            )? {
-                let attn_out = attn_out
-                    .transpose_axes(&[0, 2, 1, 3])
-                    .reshape(&[batch, seq_len, self.n_heads * self.head_dim]);
+            if let Some(attn_out) =
+                (*c).try_two_segment_attention(*layer_idx, &q, &k, &v, &two_seg_cfg, mask)?
+            {
+                let attn_out = attn_out.transpose_axes(&[0, 2, 1, 3]).reshape(&[
+                    batch,
+                    seq_len,
+                    self.n_heads * self.head_dim,
+                ]);
                 let gate = nn::sigmoid(&gate).as_dtype(attn_out.dtype_raw());
                 let gated = attn_out.multiply(&gate);
                 return Module::forward(&mut self.o_proj, &gated);

@@ -436,7 +436,7 @@ class InferOptions(TypedDict, total=False):
     fp8: bool
     experts_dir: str | None
     ple_model: str | None
-    ple_offload: Literal['auto', 'off', 'on']
+    ple_offload: Literal['auto', 'off', 'on', 'disable']
     ane: bool
     ane_max_seq_len: int
     benchmark: bool
@@ -457,6 +457,14 @@ class InferOptions(TypedDict, total=False):
     ane_weights: Literal['fp16', 'int8', 'lut6', 'lut4']
     prefill_step_size: int
     stop_token: list[str]
+    moe_top_k: int | None
+    moe_norm_rescale: bool
+    loop_layers: str | None
+    expert_cache_mb: int | None
+    pld: bool
+    pld_draft_tokens: int
+    adaptive_verify: bool
+    thinking_budget: int | None
 
 @final
 class InferSpec(_Spec):
@@ -541,8 +549,8 @@ class InferSpec(_Spec):
     """Experts Dir. Flag: ``--experts-dir``. Default: ``None``."""
     ple_model: str | None
     """PLE Donor Model. Checkpoint (HF id or local path) supplying higher-precision PLE / n-gram weights for Gemma 4 or Qwen4-Exp. Flag: ``--ple-model``. Default: ``None``."""
-    ple_offload: Literal['auto', 'off', 'on']
-    """PLE Offload. Stream PLE / n-gram tables from NVMe/SSD (auto = offload when > 2 GiB). Flag: ``--ple-offload``. One of: ``auto``, ``off``, ``on``. Default: ``'auto'``."""
+    ple_offload: Literal['auto', 'off', 'on', 'disable']
+    """PLE Offload. Stream or drop PLE / n-gram tables (auto = offload when > 2 GiB, disable = drop). Flag: ``--ple-offload``. One of: ``auto``, ``off``, ``on``, ``disable``. Default: ``'auto'``."""
     ane: bool
     """Use ANE. Flag: ``--ane``. Default: ``False``."""
     ane_max_seq_len: int
@@ -583,6 +591,22 @@ class InferSpec(_Spec):
     """Prefill Step Size. Tokens per prefill chunk (smaller uses less peak memory). Flag: ``--prefill-step-size``. From 64 to 65536. Default: ``2048``."""
     stop_token: list[str]
     """Extra Stop Tokens. Additional stop token IDs to halt generation on. Flag: ``--stop-token``. Default: ``[]``."""
+    moe_top_k: int | None
+    """MoE Top-k Override. Override active MoE experts per token (e.g. 16 to expand Qwen4-35B-A3B from k=8). Flag: ``--moe-top-k``. From 1 to 256. Default: ``None``."""
+    moe_norm_rescale: bool
+    """MoE Norm Rescale (WYN). Scale MoE routing weights by sum(top-r)/sum(top-k_train) (Watch Your Norms Eq. 4). Flag: ``--moe-norm-rescale``. Default: ``False``."""
+    loop_layers: str | None
+    """Looped Depth Layers. Loop middle decoder layers START-END:PASSES[@THRESHOLD] (e.g. 12-27:2 or 12-27:3@0.15) or path to a loop adapter. Flag: ``--loop-layers``. Default: ``None``."""
+    expert_cache_mb: int | None
+    """Expert LRU Cache (MB). Host RAM LRU cache budget in MiB for offloaded MoE experts (auto-planned if unset). Flag: ``--expert-cache-mb``. From 0 to 1.04858e+06. Default: ``None``."""
+    pld: bool
+    """Prompt Lookup Drafting. Use n-gram Prompt Lookup Decoding speculative drafting. Flag: ``--pld``. Default: ``False``."""
+    pld_draft_tokens: int
+    """PLD Draft Tokens. Maximum speculative tokens per step for --pld. Flag: ``--pld-draft-tokens``. From 1 to 64. Default: ``6``."""
+    adaptive_verify: bool
+    """Adaptive Verify Width. Dynamically adjust DFlash speculative draft width from acceptance rate. Flag: ``--adaptive-verify``. Default: ``False``."""
+    thinking_budget: int | None
+    """Thinking Token Budget. Cap tokens spent inside <think>...</think> before steering toward </think>. Flag: ``--thinking-budget``. From 1 to 1.04858e+06. Default: ``None``."""
 
 @type_check_only
 class ServeOptions(TypedDict, total=False):
@@ -603,7 +627,7 @@ class ServeOptions(TypedDict, total=False):
     max_seq_len: int | None
     experts_dir: str | None
     ple_model: str | None
-    ple_offload: Literal['auto', 'off', 'on']
+    ple_offload: Literal['auto', 'off', 'on', 'disable']
     lora: str | None
     adapter: list[str]
     max_adapters: int
@@ -640,6 +664,11 @@ class ServeOptions(TypedDict, total=False):
     prefill_bind: str | None
     prefill_peer: str | None
     kv_codec: Literal['raw', 'symmetric_int8']
+    moe_top_k: int | None
+    moe_norm_rescale: bool
+    loop_layers: str | None
+    expert_cache_mb: int | None
+    adaptive_verify: bool
 
 @final
 class ServeSpec(_Spec):
@@ -684,8 +713,8 @@ class ServeSpec(_Spec):
     """Experts Dir. Flag: ``--experts-dir``. Default: ``None``."""
     ple_model: str | None
     """PLE Donor Model. Checkpoint (HF id or local path) supplying higher-precision PLE / n-gram weights for Gemma 4 or Qwen4-Exp. Flag: ``--ple-model``. Default: ``None``."""
-    ple_offload: Literal['auto', 'off', 'on']
-    """PLE Offload. Stream PLE / n-gram tables from NVMe/SSD (auto = offload when > 2 GiB). Flag: ``--ple-offload``. One of: ``auto``, ``off``, ``on``. Default: ``'auto'``."""
+    ple_offload: Literal['auto', 'off', 'on', 'disable']
+    """PLE Offload. Stream or drop PLE / n-gram tables (auto = offload when > 2 GiB, disable = drop). Flag: ``--ple-offload``. One of: ``auto``, ``off``, ``on``, ``disable``. Default: ``'auto'``."""
     lora: str | None
     """LoRA Adapter. LoRA adapter directory or weights file to serve on top of the base model. Flag: ``--lora``. Default: ``None``."""
     adapter: list[str]
@@ -758,6 +787,16 @@ class ServeSpec(_Spec):
     """Prefill Peer Addr. Prefill server address to pull KV caches from (e.g. 192.168.1.10:9090; used with --pd-role decode). Flag: ``--prefill-peer``. Default: ``None``."""
     kv_codec: Literal['raw', 'symmetric_int8']
     """KV Wire Codec. Wire codec for disaggregated KV transfers (raw or symmetric_int8). Flag: ``--kv-codec``. One of: ``raw``, ``symmetric_int8``. Default: ``'raw'``."""
+    moe_top_k: int | None
+    """MoE Top-k Override. Override active MoE experts per token (e.g. 16 to expand Qwen4-35B-A3B from k=8). Flag: ``--moe-top-k``. From 1 to 256. Default: ``None``."""
+    moe_norm_rescale: bool
+    """MoE Norm Rescale (WYN). Scale MoE routing weights by sum(top-r)/sum(top-k_train) (Watch Your Norms Eq. 4). Flag: ``--moe-norm-rescale``. Default: ``False``."""
+    loop_layers: str | None
+    """Looped Depth Layers. Loop middle decoder layers START-END:PASSES[@THRESHOLD] (e.g. 12-27:2 or 12-27:3@0.15) or path to a loop adapter. Flag: ``--loop-layers``. Default: ``None``."""
+    expert_cache_mb: int | None
+    """Expert LRU Cache (MB). Host RAM LRU cache budget in MiB for offloaded MoE experts (auto-planned if unset). Flag: ``--expert-cache-mb``. From 0 to 1.04858e+06. Default: ``None``."""
+    adaptive_verify: bool
+    """Adaptive Verify Width. Dynamically adjust DFlash speculative draft width from acceptance rate. Flag: ``--adaptive-verify``. Default: ``False``."""
 
 @type_check_only
 class GrpoOptions(TypedDict, total=False):
@@ -3196,7 +3235,7 @@ class InferCallOptions(TypedDict, total=False):
     fp8: bool
     experts_dir: str | None
     ple_model: str | None
-    ple_offload: Literal['auto', 'off', 'on']
+    ple_offload: Literal['auto', 'off', 'on', 'disable']
     kv_quant: int | None
     kv_k_bits: int | None
     kv_v_bits: int | None
@@ -3209,6 +3248,14 @@ class InferCallOptions(TypedDict, total=False):
     detect_repetition: bool
     prefill_step_size: int
     stop_token: list[str]
+    moe_top_k: int | None
+    moe_norm_rescale: bool
+    loop_layers: str | None
+    expert_cache_mb: int | None
+    pld: bool
+    pld_draft_tokens: int
+    adaptive_verify: bool
+    thinking_budget: int | None
 
 INFER_COMMAND_LINE_ONLY: tuple[str, ...]
 """The ``InferSpec`` fields only the command line honours: ``infer`` raises ``ConfigError`` for one that is set. Run the spec with ``pmetal.run``."""

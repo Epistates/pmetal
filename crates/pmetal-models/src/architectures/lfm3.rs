@@ -600,10 +600,11 @@ impl Lfm3Attention {
                     self.n_heads,
                     1,
                 ]);
-                let gated =
-                    attn_out
-                        .multiply(&gate)
-                        .reshape(&[batch, seq_len, self.n_heads * self.head_dim]);
+                let gated = attn_out.multiply(&gate).reshape(&[
+                    batch,
+                    seq_len,
+                    self.n_heads * self.head_dim,
+                ]);
                 return Module::forward(&mut self.o_proj, &gated);
             }
         }

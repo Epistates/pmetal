@@ -16,7 +16,7 @@ export interface JobFields {
   train_draft: 'target' | 'draft' | 'draft_config' | 'shards' | 'eos_token_id' | 'output' | 'seq_len' | 'batch_size' | 'steps' | 'learning_rate' | 'min_lr' | 'warmup_steps' | 'lr_schedule' | 'weight_decay' | 'max_grad_norm' | 'checkpoint_every' | 'log_every' | 'resume' | 'seed';
   train_diffusion: 'model' | 'dataset' | 'output' | 'lora_r' | 'lora_alpha' | 'lora_targets' | 'corrupted_only' | 'quantization' | 'quant_block_size' | 'double_quant' | 'steps' | 'learning_rate' | 'weight_decay' | 'max_grad_norm' | 'max_context_len' | 'checkpoint_every' | 'log_every' | 'seed';
   dflash: 'target' | 'draft' | 'prompt' | 'max_new_tokens' | 'temperature' | 'speculative_tokens' | 'draft_fp8' | 'json' | 'no_chat' | 'tree_budget' | 'compare_greedy';
-  serve: 'model' | 'tts_model' | 'tts_voice' | 'stt_model' | 'stt_aligner' | 'image_model' | 'image_quant' | 'host' | 'port' | 'cors_origin' | 'request_timeout' | 'cache_limit' | 'max_seq_len' | 'experts_dir' | 'ple_model' | 'ple_offload' | 'lora' | 'adapter' | 'max_adapters' | 'fp8' | 'kv_quant' | 'kv_k_bits' | 'kv_v_bits' | 'no_kv_quant' | 'kv_group_size' | 'kv_turboquant' | 'kv_turboquant_preset' | 'ane' | 'ane_max_seq_len' | 'draft_model' | 'mtp' | 'mtp_model' | 'draft_tokens' | 'pld' | 'draft_tree_budget' | 'continuous_batch' | 'cb_max_slots' | 'cb_max_queue_depth' | 'cb_block_size' | 'cb_max_blocks' | 'cb_exact' | 'max_concurrent' | 'max_body_bytes' | 'max_choices' | 'prefix_cache_entries' | 'prefix_cache_mb' | 'prefix_cache_disk' | 'prefix_cache_disk_mb' | 'pd_role' | 'prefill_bind' | 'prefill_peer' | 'kv_codec';
+  serve: 'model' | 'tts_model' | 'tts_voice' | 'stt_model' | 'stt_aligner' | 'image_model' | 'image_quant' | 'host' | 'port' | 'cors_origin' | 'request_timeout' | 'cache_limit' | 'max_seq_len' | 'experts_dir' | 'ple_model' | 'ple_offload' | 'lora' | 'adapter' | 'max_adapters' | 'fp8' | 'kv_quant' | 'kv_k_bits' | 'kv_v_bits' | 'no_kv_quant' | 'kv_group_size' | 'kv_turboquant' | 'kv_turboquant_preset' | 'ane' | 'ane_max_seq_len' | 'draft_model' | 'mtp' | 'mtp_model' | 'draft_tokens' | 'pld' | 'draft_tree_budget' | 'continuous_batch' | 'cb_max_slots' | 'cb_max_queue_depth' | 'cb_block_size' | 'cb_max_blocks' | 'cb_exact' | 'max_concurrent' | 'max_body_bytes' | 'max_choices' | 'prefix_cache_entries' | 'prefix_cache_mb' | 'prefix_cache_disk' | 'prefix_cache_disk_mb' | 'pd_role' | 'prefill_bind' | 'prefill_peer' | 'kv_codec' | 'moe_top_k' | 'moe_norm_rescale' | 'loop_layers' | 'expert_cache_mb' | 'adaptive_verify';
   bench: 'model' | 'batch_size' | 'seq_len';
   bench_workload: 'preset' | 'model' | 'dataset' | 'experts_dir' | 'inference_context' | 'prompt_samples' | 'max_prompt_tokens' | 'decode_steps' | 'inference_warmup_passes' | 'inference_session_repeats' | 'inference_repeats' | 'train_samples' | 'train_steps' | 'batch_size' | 'max_seq_len' | 'json' | 'output';
   eval: 'model' | 'dataset' | 'task' | 'fewshot' | 'lora' | 'max_seq_len' | 'num_samples' | 'seed' | 'batch_size' | 'max_gen_tokens' | 'output' | 'log_samples' | 'json';
@@ -51,7 +51,7 @@ export const JOB_FIELD_NAMES: Record<JobKey, readonly string[]> = {
   train_draft: ['target', 'draft', 'draft_config', 'shards', 'eos_token_id', 'output', 'seq_len', 'batch_size', 'steps', 'learning_rate', 'min_lr', 'warmup_steps', 'lr_schedule', 'weight_decay', 'max_grad_norm', 'checkpoint_every', 'log_every', 'resume', 'seed'],
   train_diffusion: ['model', 'dataset', 'output', 'lora_r', 'lora_alpha', 'lora_targets', 'corrupted_only', 'quantization', 'quant_block_size', 'double_quant', 'steps', 'learning_rate', 'weight_decay', 'max_grad_norm', 'max_context_len', 'checkpoint_every', 'log_every', 'seed'],
   dflash: ['target', 'draft', 'prompt', 'max_new_tokens', 'temperature', 'speculative_tokens', 'draft_fp8', 'json', 'no_chat', 'tree_budget', 'compare_greedy'],
-  serve: ['model', 'tts_model', 'tts_voice', 'stt_model', 'stt_aligner', 'image_model', 'image_quant', 'host', 'port', 'cors_origin', 'request_timeout', 'cache_limit', 'max_seq_len', 'experts_dir', 'ple_model', 'ple_offload', 'lora', 'adapter', 'max_adapters', 'fp8', 'kv_quant', 'kv_k_bits', 'kv_v_bits', 'no_kv_quant', 'kv_group_size', 'kv_turboquant', 'kv_turboquant_preset', 'ane', 'ane_max_seq_len', 'draft_model', 'mtp', 'mtp_model', 'draft_tokens', 'pld', 'draft_tree_budget', 'continuous_batch', 'cb_max_slots', 'cb_max_queue_depth', 'cb_block_size', 'cb_max_blocks', 'cb_exact', 'max_concurrent', 'max_body_bytes', 'max_choices', 'prefix_cache_entries', 'prefix_cache_mb', 'prefix_cache_disk', 'prefix_cache_disk_mb', 'pd_role', 'prefill_bind', 'prefill_peer', 'kv_codec'],
+  serve: ['model', 'tts_model', 'tts_voice', 'stt_model', 'stt_aligner', 'image_model', 'image_quant', 'host', 'port', 'cors_origin', 'request_timeout', 'cache_limit', 'max_seq_len', 'experts_dir', 'ple_model', 'ple_offload', 'lora', 'adapter', 'max_adapters', 'fp8', 'kv_quant', 'kv_k_bits', 'kv_v_bits', 'no_kv_quant', 'kv_group_size', 'kv_turboquant', 'kv_turboquant_preset', 'ane', 'ane_max_seq_len', 'draft_model', 'mtp', 'mtp_model', 'draft_tokens', 'pld', 'draft_tree_budget', 'continuous_batch', 'cb_max_slots', 'cb_max_queue_depth', 'cb_block_size', 'cb_max_blocks', 'cb_exact', 'max_concurrent', 'max_body_bytes', 'max_choices', 'prefix_cache_entries', 'prefix_cache_mb', 'prefix_cache_disk', 'prefix_cache_disk_mb', 'pd_role', 'prefill_bind', 'prefill_peer', 'kv_codec', 'moe_top_k', 'moe_norm_rescale', 'loop_layers', 'expert_cache_mb', 'adaptive_verify'],
   bench: ['model', 'batch_size', 'seq_len'],
   bench_workload: ['preset', 'model', 'dataset', 'experts_dir', 'inference_context', 'prompt_samples', 'max_prompt_tokens', 'decode_steps', 'inference_warmup_passes', 'inference_session_repeats', 'inference_repeats', 'train_samples', 'train_steps', 'batch_size', 'max_seq_len', 'json', 'output'],
   eval: ['model', 'dataset', 'task', 'fewshot', 'lora', 'max_seq_len', 'num_samples', 'seed', 'batch_size', 'max_gen_tokens', 'output', 'log_samples', 'json'],
@@ -73,6 +73,7 @@ export const JOB_FIELD_NAMES: Record<JobKey, readonly string[]> = {
 
 /** `pmetal infer`'s spec, as the chat sends it. Every field may be left out. */
 export interface InferSpec {
+  adaptive_verify?: boolean;
   ane?: boolean;
   ane_max_seq_len?: number;
   ane_weights?: 'fp16' | 'int8' | 'lut6' | 'lut4';
@@ -84,6 +85,7 @@ export interface InferSpec {
   chat_template_kwargs?: string | null;
   detect_repetition?: boolean;
   draft_model?: string | null;
+  expert_cache_mb?: number | null;
   experts_dir?: string | null;
   fp8?: boolean;
   frequency_penalty?: number | null;
@@ -98,20 +100,25 @@ export interface InferSpec {
   kv_turboquant?: boolean;
   kv_turboquant_preset?: 'q2_5' | 'q3_5' | null;
   kv_v_bits?: number | null;
+  loop_layers?: string | null;
   lora?: string | null;
   max_tokens?: number | null;
   messages_file?: string | null;
   min_p?: number | null;
   mode?: 'auto' | 'thinking-general' | 'thinking-coding' | 'instruct-general' | 'instruct-reasoning';
   model?: string;
+  moe_norm_rescale?: boolean;
+  moe_top_k?: number | null;
   mtp?: boolean;
   mtp_draft_tokens?: number;
   mtp_model?: string | null;
   no_kv_quant?: boolean;
   no_preserve_thinking?: boolean;
   no_thinking?: boolean;
+  pld?: boolean;
+  pld_draft_tokens?: number;
   ple_model?: string | null;
-  ple_offload?: 'auto' | 'off' | 'on';
+  ple_offload?: 'auto' | 'off' | 'on' | 'disable';
   prefill_step_size?: number;
   presence_penalty?: number | null;
   profile_layers?: boolean;
@@ -123,6 +130,7 @@ export interface InferSpec {
   stop_token?: string[];
   system?: string | null;
   temperature?: number | null;
+  thinking_budget?: number | null;
   tools?: string | null;
   top_k?: number | null;
   top_logits?: number | null;

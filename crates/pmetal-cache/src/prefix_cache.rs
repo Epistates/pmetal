@@ -428,40 +428,40 @@ impl PrefixCache {
                     expected_mamba_layers,
                 )
             {
-                    let mut restored = loaded.cache.fork();
-                    let restored_state = if loaded.recurrent_marks.is_empty() {
-                        None
-                    } else {
-                        loaded
-                            .recurrent_marks
-                            .binary_search_by_key(&loaded.usable_len, |(p, _)| *p)
-                            .ok()
-                            .map(|idx| loaded.recurrent_marks[idx].1.clone())
-                    };
-                    let cut = loaded.tokens.len().saturating_sub(loaded.usable_len);
-                    let rollback_ok = if cut == 0 {
-                        true
-                    } else {
-                        restored.rollback(cut) == cut
-                    };
-                    let state_ok = loaded.recurrent_marks.is_empty() || restored_state.is_some();
-                    if rollback_ok && state_ok {
-                        let preserved_marks: Vec<(usize, MambaCache)> = loaded
-                            .recurrent_marks
-                            .iter()
-                            .filter(|(pos, _)| *pos <= loaded.usable_len)
-                            .map(|(pos, mc)| (*pos, mc.clone()))
-                            .collect();
-                        self.insert_with_marks_internal(
-                            &loaded.tokens,
-                            &loaded.cache,
-                            loaded.recurrent_marks,
-                            false,
-                        );
-                        // Guarantee promoted cache also uses a frozen shared prefix.
-                        let id = self.next_id.saturating_sub(1);
-                        restored.freeze_shared_prefix(id);
-                        self.hits = self.hits.saturating_add(1);
+                let mut restored = loaded.cache.fork();
+                let restored_state = if loaded.recurrent_marks.is_empty() {
+                    None
+                } else {
+                    loaded
+                        .recurrent_marks
+                        .binary_search_by_key(&loaded.usable_len, |(p, _)| *p)
+                        .ok()
+                        .map(|idx| loaded.recurrent_marks[idx].1.clone())
+                };
+                let cut = loaded.tokens.len().saturating_sub(loaded.usable_len);
+                let rollback_ok = if cut == 0 {
+                    true
+                } else {
+                    restored.rollback(cut) == cut
+                };
+                let state_ok = loaded.recurrent_marks.is_empty() || restored_state.is_some();
+                if rollback_ok && state_ok {
+                    let preserved_marks: Vec<(usize, MambaCache)> = loaded
+                        .recurrent_marks
+                        .iter()
+                        .filter(|(pos, _)| *pos <= loaded.usable_len)
+                        .map(|(pos, mc)| (*pos, mc.clone()))
+                        .collect();
+                    self.insert_with_marks_internal(
+                        &loaded.tokens,
+                        &loaded.cache,
+                        loaded.recurrent_marks,
+                        false,
+                    );
+                    // Guarantee promoted cache also uses a frozen shared prefix.
+                    let id = self.next_id.saturating_sub(1);
+                    restored.freeze_shared_prefix(id);
+                    self.hits = self.hits.saturating_add(1);
                     return Ok(Some(PrefixHit {
                         prefix_len: loaded.usable_len,
                         restored_cache: restored,

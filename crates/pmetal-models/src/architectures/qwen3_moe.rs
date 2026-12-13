@@ -322,9 +322,14 @@ impl Qwen3MoEAttention {
                     let output = output.reshape(&[batch, seq_len, self.n_heads * self.head_dim]);
                     return Ok(self.o_proj.forward(&output));
                 }
-                if let Some(output) = (*cache_ref)
-                    .try_two_segment_attention(*layer_idx, &q, &k, &v, &attn_config, mask)?
-                {
+                if let Some(output) = (*cache_ref).try_two_segment_attention(
+                    *layer_idx,
+                    &q,
+                    &k,
+                    &v,
+                    &attn_config,
+                    mask,
+                )? {
                     let output = output.transpose_axes(&[0, 2, 1, 3]);
                     let output = output.reshape(&[batch, seq_len, self.n_heads * self.head_dim]);
                     return Ok(self.o_proj.forward(&output));

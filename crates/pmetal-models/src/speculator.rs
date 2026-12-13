@@ -70,7 +70,7 @@ pub enum SpeculatorSpec {
         tokens: Option<usize>,
         /// Optional DDTree verification node budget for DFlash tree decoding.
         tree_budget: Option<usize>,
-        /// Dynamically adjust draft verify width per round via [`AdaptiveDraftBudget`].
+        /// Dynamically adjust draft verify width per round via [`AdaptiveDraftBudget`](crate::speculative::AdaptiveDraftBudget).
         adaptive_draft_width: bool,
     },
     /// Zero-config Prompt Lookup Decoding (n-gram matching over prompt + output).

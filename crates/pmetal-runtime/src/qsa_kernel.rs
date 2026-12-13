@@ -942,8 +942,7 @@ pub fn qsa_two_segment_sparse_sdpa(
         || block_indices.ndim() != 4
     {
         return Err(RuntimeError::CxxException(
-            "qsa_two_segment_sparse_sdpa expects 4D q, k/v segments, and block_indices"
-                .to_string(),
+            "qsa_two_segment_sparse_sdpa expects 4D q, k/v segments, and block_indices".to_string(),
         ));
     }
     let b = q.dim(0);
@@ -1452,8 +1451,8 @@ mod tests {
             .map(|i| ((i as f32 * 0.23).cos()) * 0.4)
             .collect();
 
-        let q = InlineArray::from_slice(&q_pre_data, &[1, hq, 9, d])
-            .as_dtype(Dtype::Float16.as_i32());
+        let q =
+            InlineArray::from_slice(&q_pre_data, &[1, hq, 9, d]).as_dtype(Dtype::Float16.as_i32());
         let kp = InlineArray::from_slice(&kp_data, &[1, hkv, s_prefix, d])
             .as_dtype(Dtype::Float16.as_i32());
         let vp = InlineArray::from_slice(&vp_data, &[1, hkv, s_prefix, d])
@@ -1553,7 +1552,11 @@ mod tests {
                 .max_axis(0, false)
                 .max_axis(0, false);
             diff.eval();
-            assert!(diff.item::<f32>() < 5e-3, "row {row} diff={}", diff.item::<f32>());
+            assert!(
+                diff.item::<f32>() < 5e-3,
+                "row {row} diff={}",
+                diff.item::<f32>()
+            );
         }
     }
 }

@@ -253,7 +253,9 @@ pub fn batched_gqa_attn(
         &positions,
     );
 
-    if let Some(seg) = cache.update_and_fetch_two_segment_batched(layer_idx, active_indices, &keys, &values)? {
+    if let Some(seg) =
+        cache.update_and_fetch_two_segment_batched(layer_idx, active_indices, &keys, &values)?
+    {
         let output = pmetal_runtime::two_segment_sdpa::two_segment_sdpa(
             &queries,
             &seg.prefix_k,

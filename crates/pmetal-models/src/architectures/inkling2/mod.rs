@@ -896,8 +896,10 @@ impl Inkling2ForCausalLM {
         if count == 0 {
             return Err(Exception::custom("no MoE layers found to offload"));
         }
-        let experts =
-            crate::expert_offload::OffloadedExperts::open_shared_with_options(experts_dir, options)?;
+        let experts = crate::expert_offload::OffloadedExperts::open_shared_with_options(
+            experts_dir,
+            options,
+        )?;
         let expected = self.config.n_routed_experts as usize;
         for (layer_idx, layer) in self.model.layers.iter_mut().enumerate() {
             experts.validate_layer(

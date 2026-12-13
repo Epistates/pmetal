@@ -119,13 +119,17 @@ impl LoopedDepthConfig {
         })?;
 
         let start_layer: usize = start_str.parse().map_err(|_| {
-            Exception::custom(format!("invalid start layer {start_str:?} in --loop-layers"))
+            Exception::custom(format!(
+                "invalid start layer {start_str:?} in --loop-layers"
+            ))
         })?;
         let end_layer: usize = end_str.parse().map_err(|_| {
             Exception::custom(format!("invalid end layer {end_str:?} in --loop-layers"))
         })?;
         let max_passes: usize = passes_str.parse().map_err(|_| {
-            Exception::custom(format!("invalid pass count {passes_str:?} in --loop-layers"))
+            Exception::custom(format!(
+                "invalid pass count {passes_str:?} in --loop-layers"
+            ))
         })?;
 
         if max_passes == 0 {
@@ -152,24 +156,39 @@ impl LoopedDepthConfig {
     pub fn from_adapter_path(path: &Path) -> Result<Self, Exception> {
         let mut cfg = Self::default();
         let (dir, json_path, weights_path) = if path.is_dir() {
-            let json = ["ckpt_final.json", "loop_config.json", "adapter_config.json", "config.json"]
-                .into_iter()
-                .map(|name| path.join(name))
-                .find(|p| p.exists());
-            let weights = ["ckpt_final.safetensors", "adapter_model.safetensors", "model.safetensors"]
-                .into_iter()
-                .map(|name| path.join(name))
-                .find(|p| p.exists());
+            let json = [
+                "ckpt_final.json",
+                "loop_config.json",
+                "adapter_config.json",
+                "config.json",
+            ]
+            .into_iter()
+            .map(|name| path.join(name))
+            .find(|p| p.exists());
+            let weights = [
+                "ckpt_final.safetensors",
+                "adapter_model.safetensors",
+                "model.safetensors",
+            ]
+            .into_iter()
+            .map(|name| path.join(name))
+            .find(|p| p.exists());
             (path.to_path_buf(), json, weights)
         } else if path.extension().and_then(|e| e.to_str()) == Some("json") {
-            let parent = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+            let parent = path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
             let weights = ["ckpt_final.safetensors", "adapter_model.safetensors"]
                 .into_iter()
                 .map(|name| parent.join(name))
                 .find(|p| p.exists());
             (parent, Some(path.to_path_buf()), weights)
         } else {
-            let parent = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+            let parent = path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
             let stem_json = path.with_extension("json");
             let json = if stem_json.exists() {
                 Some(stem_json)
@@ -210,14 +229,16 @@ impl LoopedDepthConfig {
                 cfg.run_ple_on_repeat = ple;
             }
         }
-        cfg.adapter_path = weights_path.or_else(|| Some(dir));
+        cfg.adapter_path = weights_path.or(Some(dir));
         Ok(cfg)
     }
 
     /// Validate layer bounds against `num_layers`.
     pub fn validate(&self, num_layers: usize) -> Result<(), Exception> {
         if self.max_passes == 0 {
-            return Err(Exception::custom("LoopedDepthConfig::max_passes must be >= 1"));
+            return Err(Exception::custom(
+                "LoopedDepthConfig::max_passes must be >= 1",
+            ));
         }
         if num_layers == 0 {
             return Err(Exception::custom("model has 0 layers"));
@@ -292,15 +313,20 @@ impl LoopedDepthBridge {
     /// Returns `Ok(None)` if `path` is a directory with no safetensors file (pure recurrence).
     pub fn load_optional(path: &Path, extra_passes: usize) -> Result<Option<Self>, Exception> {
         let file_path = if path.is_dir() {
-            let found = ["ckpt_final.safetensors", "adapter_model.safetensors", "model.safetensors"]
-                .into_iter()
-                .map(|name| path.join(name))
-                .find(|p| p.exists());
+            let found = [
+                "ckpt_final.safetensors",
+                "adapter_model.safetensors",
+                "model.safetensors",
+            ]
+            .into_iter()
+            .map(|name| path.join(name))
+            .find(|p| p.exists());
             match found {
                 Some(p) => p,
                 None => return Ok(None),
             }
-        } else if path.extension().and_then(|e| e.to_str()) == Some("safetensors") && path.exists() {
+        } else if path.extension().and_then(|e| e.to_str()) == Some("safetensors") && path.exists()
+        {
             path.to_path_buf()
         } else {
             return Ok(None);
@@ -352,13 +378,7 @@ impl LoopedDepthBridge {
     }
 
     /// Transform `h_out` before re-entering the looped core for `pass` (`pass >= 1`).
-    pub fn apply(
-        &self,
-        pass: usize,
-        h_entry: &Array,
-        h_out: &Array,
-        fallback_blend: f32,
-    ) -> Array {
+    pub fn apply(&self, pass: usize, h_entry: &Array, h_out: &Array, fallback_blend: f32) -> Array {
         let idx = pass.saturating_sub(1);
         let mut state = h_out.clone();
         if let Some(Some((down, up))) = self.mixers.get(idx) {
@@ -536,12 +556,20 @@ mod tests {
 
     #[test]
     fn syndrome_is_zero_for_identical_streams_and_positive_for_divergent() {
-        let identical = Array::from_f32_slice(&[1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0], &[1, 1, 8]);
+        let identical =
+            Array::from_f32_slice(&[1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0], &[1, 1, 8]);
         let s_same = hc_stream_syndrome(&identical, 4, 2);
-        assert!(s_same < 1e-5, "identical streams should have ~0 syndrome, got {s_same}");
+        assert!(
+            s_same < 1e-5,
+            "identical streams should have ~0 syndrome, got {s_same}"
+        );
 
-        let divergent = Array::from_f32_slice(&[1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, -1.0], &[1, 1, 8]);
+        let divergent =
+            Array::from_f32_slice(&[1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, -1.0], &[1, 1, 8]);
         let s_diff = hc_stream_syndrome(&divergent, 4, 2);
-        assert!(s_diff > 1.0, "orthogonal/opposite streams should have large syndrome, got {s_diff}");
+        assert!(
+            s_diff > 1.0,
+            "orthogonal/opposite streams should have large syndrome, got {s_diff}"
+        );
     }
 }

@@ -950,7 +950,10 @@ fn prefix_cache_freezes_shared_segment_and_avoids_cow_on_suffix_append() {
     // Hit shares 128 tokens and leaves at least 1 token for the caller.
     let mut incoming = prompt.clone();
     incoming.extend_from_slice(&[999, 1000, 1001]);
-    let hit = prefix_cache.find_longest_prefix(&incoming, &cfg).unwrap().unwrap();
+    let hit = prefix_cache
+        .find_longest_prefix(&incoming, &cfg)
+        .unwrap()
+        .unwrap();
     let mut req = hit.restored_cache;
     assert_eq!(req.shared_prefix_len(), 128);
     assert!(req.is_two_segment(0));

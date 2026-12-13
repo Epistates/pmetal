@@ -284,7 +284,9 @@ impl DenseLayer {
             )));
         }
 
-        let tail_max = max_seq_len.saturating_sub(self.prefix_len).max(self.filled + s);
+        let tail_max = max_seq_len
+            .saturating_sub(self.prefix_len)
+            .max(self.filled + s);
         let capacity = self.keys.as_ref().map_or(0, |k| k.dim(2) as usize);
         if self.keys.is_none() || self.filled + s > capacity {
             let (b, h) = (new_keys.dim(0), new_keys.dim(1));
@@ -340,14 +342,22 @@ impl DenseLayer {
             let seg = self.append_two_segment(new_keys, new_values, max_seq_len)?;
             let b = seg.tail_k.dim(0);
             let pk = if seg.prefix_k.dim(0) == 1 && b > 1 {
-                seg.prefix_k
-                    .broadcast_to(&[b, seg.prefix_k.dim(1), seg.prefix_k.dim(2), seg.prefix_k.dim(3)])
+                seg.prefix_k.broadcast_to(&[
+                    b,
+                    seg.prefix_k.dim(1),
+                    seg.prefix_k.dim(2),
+                    seg.prefix_k.dim(3),
+                ])
             } else {
                 seg.prefix_k
             };
             let pv = if seg.prefix_v.dim(0) == 1 && b > 1 {
-                seg.prefix_v
-                    .broadcast_to(&[b, seg.prefix_v.dim(1), seg.prefix_v.dim(2), seg.prefix_v.dim(3)])
+                seg.prefix_v.broadcast_to(&[
+                    b,
+                    seg.prefix_v.dim(1),
+                    seg.prefix_v.dim(2),
+                    seg.prefix_v.dim(3),
+                ])
             } else {
                 seg.prefix_v
             };

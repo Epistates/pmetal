@@ -412,7 +412,8 @@ impl FusedBatchKVCache {
         let old_cap = self.capacity;
         let rows = self.rows.max(1);
         self.rows = rows;
-        let new_cap = round_up((max_total + 1).max(plen), CAPACITY_STEP).min(self.config.max_seq_len);
+        let new_cap =
+            round_up((max_total + 1).max(plen), CAPACITY_STEP).min(self.config.max_seq_len);
         self.capacity = new_cap;
         let dtype = self.config.dtype;
 
@@ -495,8 +496,8 @@ impl FusedBatchKVCache {
             self.config.value_head_dim as i32,
         );
 
-        let other_occupied = (0..self.max_slots)
-            .any(|idx| idx != batch_idx && self.is_slot_occupied(idx));
+        let other_occupied =
+            (0..self.max_slots).any(|idx| idx != batch_idx && self.is_slot_occupied(idx));
 
         if let Some(pid) = source.shared_prefix_id()
             && source.shared_prefix_len() > 0
@@ -508,7 +509,8 @@ impl FusedBatchKVCache {
                 let mut two_seg_layers = Vec::with_capacity(self.config.num_layers);
                 let mut all_valid = true;
                 for layer in 0..self.config.num_layers {
-                    let Some((pk, pv, layer_plen, tail)) = source.layer_prefix_and_tail(layer) else {
+                    let Some((pk, pv, layer_plen, tail)) = source.layer_prefix_and_tail(layer)
+                    else {
                         all_valid = false;
                         break;
                     };

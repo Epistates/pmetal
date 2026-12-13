@@ -465,19 +465,6 @@ impl OffloadedExperts {
         &self.ctx.layout
     }
 
-    /// Open packed experts from `dir`, honoring `slab_bytes` or `SLAB_BYTES_ENV_VAR`.
-    pub(crate) fn open_shared(
-        dir: &Path,
-        slab_bytes: Option<usize>,
-    ) -> Result<Arc<Self>, Exception> {
-        let experts = match slab_bytes {
-            Some(bytes) => Self::open_with_slab_bytes(dir, bytes),
-            None => Self::open(dir),
-        }
-        .map_err(|e| Exception::custom(format!("expert offload init: {e}")))?;
-        Ok(Arc::new(experts))
-    }
-
     /// Open packed experts from `dir` with explicit [`ExpertOffloadOptions`].
     pub(crate) fn open_shared_with_options(
         dir: &Path,
@@ -693,7 +680,9 @@ impl OffloadedExperts {
                         self.ctx
                             .read_experts_into_slots(layer_idx, &misses, slab.ptr.as_ptr())
                     }
-                    .map_err(|e| Exception::custom(format!("expert pread layer {layer_idx}: {e}")))?;
+                    .map_err(|e| {
+                        Exception::custom(format!("expert pread layer {layer_idx}: {e}"))
+                    })?;
 
                     let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
                     let insert_cap = cache.capacity_slots.min(misses.len());

@@ -725,14 +725,9 @@ impl Llama4Attention {
                 FusedAttentionConfig::new(self.n_heads, self.n_kv_heads, self.head_dim)
                     .with_scale(self.scale)
                     .with_mask_type(AttentionMaskType::Causal);
-            if let Some(output) = (*cache_ref).try_two_segment_attention(
-                *layer,
-                &q,
-                &k,
-                &v,
-                &two_seg_cfg,
-                mask,
-            )? {
+            if let Some(output) =
+                (*cache_ref).try_two_segment_attention(*layer, &q, &k, &v, &two_seg_cfg, mask)?
+            {
                 let output = output
                     .transpose_axes(&[0, 2, 1, 3])
                     .reshape(&[batch, seq_len, -1]);

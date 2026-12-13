@@ -357,7 +357,12 @@ pub struct Qwen3_5VisionModel {
 }
 
 /// The prefix the vision tower's tensors carry in a released checkpoint.
-const PREFIXES: [&str; 2] = ["model.visual.", "visual."];
+const PREFIXES: [&str; 4] = [
+    "model.visual.",
+    "visual.",
+    "vision_tower.",
+    "model.vision_tower.",
+];
 
 const LAYER_NORM_EPS: f32 = 1e-6;
 

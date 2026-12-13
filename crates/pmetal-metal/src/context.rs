@@ -843,10 +843,11 @@ impl MetalContext {
 
         debug!("Device properties: {:?}", properties);
         info!(
-            "GPU: {:?} {:?} (gen {}), {} cores{}, {:.0} GB/s [{:?}], NAX: {}, ANE: {} cores",
+            "GPU: {} (Metal family {:?}, gen {}, tier {:?}), {} cores{}, {:.0} GB/s [{:?}], NAX: {}, ANE: {} cores",
+            properties.name,
             properties.gpu_family,
-            properties.device_tier,
             properties.architecture_gen,
+            properties.device_tier,
             properties.gpu_core_count,
             if properties.is_ultra_fusion {
                 format!(" ({} dies, UltraFusion)", properties.die_count)

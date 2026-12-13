@@ -75,7 +75,8 @@ pub fn route_top_k_wyn(
     let probs = router_logits
         .as_dtype(crate::compat::Dtype::Float32.as_i32())
         .softmax_precise(-1);
-    let (inds, weights) = top_k_scores_wyn(&probs, top_k, train_top_k, norm_topk_prob, norm_rescale);
+    let (inds, weights) =
+        top_k_scores_wyn(&probs, top_k, train_top_k, norm_topk_prob, norm_rescale);
     (inds, weights.as_dtype(out_dtype))
 }
 
@@ -1309,7 +1310,10 @@ mod dispatch_tests {
         let logits = array(&[3, 12], 41);
         let (inds_stock, w_stock) = route_top_k(&logits, 4, true, crate::dtype::F32);
         let (inds_wyn, w_wyn) = route_top_k_wyn(&logits, 4, 4, true, true, crate::dtype::F32);
-        assert_eq!(to_vec(&inds_stock.as_dtype(crate::dtype::F32)), to_vec(&inds_wyn.as_dtype(crate::dtype::F32)));
+        assert_eq!(
+            to_vec(&inds_stock.as_dtype(crate::dtype::F32)),
+            to_vec(&inds_wyn.as_dtype(crate::dtype::F32))
+        );
         assert_eq!(to_vec(&w_stock), to_vec(&w_wyn));
     }
 
@@ -1318,8 +1322,10 @@ mod dispatch_tests {
         // Construct probabilities with clear ordering over 6 experts.
         let scores = InlineArray::from_f32_slice(
             &[
-                0.40, 0.25, 0.15, 0.10, 0.06, 0.04, // row 0: top-2=0.65, top-4=0.90, top-1=0.40
-                0.05, 0.30, 0.10, 0.35, 0.12, 0.08, // row 1: top-2=0.65, top-4=0.87, top-1=0.35
+                0.40, 0.25, 0.15, 0.10, 0.06,
+                0.04, // row 0: top-2=0.65, top-4=0.90, top-1=0.40
+                0.05, 0.30, 0.10, 0.35, 0.12,
+                0.08, // row 1: top-2=0.65, top-4=0.87, top-1=0.35
             ],
             &[2, 6],
         );

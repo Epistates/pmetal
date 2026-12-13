@@ -12,6 +12,12 @@ use super::dense::{DenseLayer, Window};
 use super::turbo::{TurboLayer, TurboShared};
 use super::{CacheMode, KVCacheConfig};
 
+/// Keys, values, and valid token count for one KV cache segment.
+pub type KvSegmentSlices = (Array, Array, usize);
+
+/// A layer's frozen shared prefix segment and optional private tail segment.
+pub type LayerPrefixAndTail = (Array, Array, usize, Option<KvSegmentSlices>);
+
 /// Two-segment KV tensors returned by [`KVCache::append_two_segment`]: an
 /// immutable read-only shared prefix alongside a tiny mutable private tail.
 #[derive(Debug)]
@@ -369,10 +375,7 @@ impl KVCache {
 
     /// Inspect a layer's frozen shared prefix and optional private tail without
     /// concatenating them.
-    pub fn layer_prefix_and_tail(
-        &self,
-        layer_idx: usize,
-    ) -> Option<(Array, Array, usize, Option<(Array, Array, usize)>)> {
+    pub fn layer_prefix_and_tail(&self, layer_idx: usize) -> Option<LayerPrefixAndTail> {
         let layer = self.layer_caches.get(layer_idx)?;
         let (pk, pv, plen) = layer.prefix_slices()?;
         Some((pk, pv, plen, layer.tail_slices()))

@@ -134,7 +134,7 @@ pub fn plan_moe_offload_from_sizes(
     let activation_headroom = if working_set <= 24 * GIB {
         512 * MIB
     } else if working_set <= 48 * GIB {
-        1 * GIB
+        GIB
     } else {
         2 * GIB
     };
@@ -174,7 +174,10 @@ pub fn plan_moe_offload_from_sizes(
     };
 
     let effective_expert_size = expert_size.max(64 * 1024);
-    let slab_min = top_k.max(16).saturating_mul(effective_expert_size).saturating_mul(4);
+    let slab_min = top_k
+        .max(16)
+        .saturating_mul(effective_expert_size)
+        .saturating_mul(4);
     let slab_cap = if working_set <= 24 * GIB {
         128 * MIB as usize
     } else if working_set <= 48 * GIB {
@@ -264,6 +267,8 @@ fn inspect_checkpoint_sizes(model_dir: &Path, experts_dir: Option<&Path>) -> Che
                     }
                 } else if !name.starts_with("model.visual.")
                     && !name.starts_with("visual.")
+                    && !name.starts_with("vision_tower.")
+                    && !name.starts_with("model.vision_tower.")
                     && !name.starts_with("mtp.")
                     && !name.contains(".mtp.")
                 {
@@ -349,10 +354,7 @@ fn estimate_kv_bytes(model_dir: &Path, context_len: usize) -> u64 {
         .get("num_key_value_heads")
         .and_then(|v| v.as_u64())
         .unwrap_or(2);
-    let head_dim = cfg
-        .get("head_dim")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(128);
+    let head_dim = cfg.get("head_dim").and_then(|v| v.as_u64()).unwrap_or(128);
     // 2 tensors (K+V) * 2 bytes (bf16/fp16) per token per attention layer.
     attn_layers
         .saturating_mul(kv_heads)
@@ -428,16 +430,8 @@ mod tests {
             bandwidth_gbps: 800.0,
             ssd_read_gbps: Some(7.0),
         };
-        let plan = plan_moe_offload_from_sizes(
-            8 * GIB,
-            2 * GIB,
-            18 * GIB,
-            1024 * 1024,
-            1 * GIB,
-            true,
-            8,
-            &hw,
-        );
+        let plan =
+            plan_moe_offload_from_sizes(8 * GIB, 2 * GIB, 18 * GIB, 1024 * 1024, GIB, true, 8, &hw);
         assert!(plan.offload_experts);
         assert_eq!(plan.recommended_prefill_step_size, 2048);
         assert_eq!(plan.expert_cache_bytes, 18 * GIB as usize);

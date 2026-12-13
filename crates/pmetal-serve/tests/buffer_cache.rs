@@ -15,11 +15,16 @@ use serde_json::json;
 use support::*;
 
 /// Forty chat requests, each prompt and answer a different length.
+/// A distinct prefix per request ensures two-segment shared-prefix KV caching
+/// does not deduplicate prompts into a single prefix entry, while keeping
+/// prompt length below `prefill_step_size` (`2048`) so inter-chunk
+/// `clear_cache()` does not reset the unbounded cache measurement.
 async fn varied_requests(router: &axum::Router) {
     for n in 0..40usize {
+        let prompt = format!("r{n} {}", "the thin hit ".repeat(1 + n * 5));
         let body = json!({
             "model": MODEL_ID,
-            "messages": [{"role": "user", "content": "the thin hit ".repeat(1 + n * 9)}],
+            "messages": [{"role": "user", "content": prompt}],
             "max_tokens": 1 + n % 11,
             "temperature": 0,
         });

@@ -500,8 +500,14 @@ impl NemotronHAttention {
 
         if mask.is_none()
             && let Some((cache_ref, layer_idx)) = cache.as_mut()
-            && let Some(output) =
-                (*cache_ref).try_two_segment_attention(*layer_idx, &q, &k, &v, &attn_config, mask)?
+            && let Some(output) = (*cache_ref).try_two_segment_attention(
+                *layer_idx,
+                &q,
+                &k,
+                &v,
+                &attn_config,
+                mask,
+            )?
         {
             return Module::forward(&mut self.o_proj, &merge(output));
         }

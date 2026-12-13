@@ -650,7 +650,11 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
         say!(
             "MoE router:  top_k={}{}",
             k,
-            if moe_norm_rescale { " + WYN norm rescale" } else { "" }
+            if moe_norm_rescale {
+                " + WYN norm rescale"
+            } else {
+                ""
+            }
         );
     }
     if let Some(spec) = loop_layers {

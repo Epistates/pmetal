@@ -911,7 +911,13 @@ fn clamp_batch_tile(b: i32, max_dim: i32, tuning: AppleGpuTuning) -> i32 {
     b.min(dim_cap).max(1)
 }
 
-fn choose_splits(s_prefix: i32, batch_or_tiles: i32, hq: i32, q_len: i32, tuning: AppleGpuTuning) -> i32 {
+fn choose_splits(
+    s_prefix: i32,
+    batch_or_tiles: i32,
+    hq: i32,
+    q_len: i32,
+    tuning: AppleGpuTuning,
+) -> i32 {
     let target_splits = (s_prefix / 256).clamp(1, tuning.max_splits);
     // Keep total workgroups well bounded while saturating high-core Ultra/Max dies.
     let active_heads = (batch_or_tiles * hq * q_len).max(1);
@@ -1084,10 +1090,8 @@ pub fn two_segment_sdpa(
         Some(c) if c > 0.0 && c.is_finite() => (1i32, c),
         _ => (0i32, 1.0f32),
     };
-    let iparams = InlineArray::from_i32_slice_shaped(
-        &[i32::from(is_causal), window, has_softcap],
-        &[3],
-    );
+    let iparams =
+        InlineArray::from_i32_slice_shaped(&[i32::from(is_causal), window, has_softcap], &[3]);
     let fparams = InlineArray::from_slice(&[scale, cap], &[2]);
 
     let tuning = AppleGpuTuning::detect();
@@ -1355,14 +1359,26 @@ mod tests {
     #[test]
     fn two_segment_sdpa_single_decode_and_suffix_prefill_match_concat() {
         let (b, hq, hkv, s_prefix, s_tail, d, dv) = (1, 4, 2, 48, 17, 64, 48);
-        let kp = InlineArray::from_slice(&synth((hkv * s_prefix * d) as usize, 0.1), &[1, hkv, s_prefix, d])
-            .as_dtype(Dtype::Bfloat16.as_i32());
-        let vp = InlineArray::from_slice(&synth((hkv * s_prefix * dv) as usize, 0.2), &[1, hkv, s_prefix, dv])
-            .as_dtype(Dtype::Bfloat16.as_i32());
-        let kt = InlineArray::from_slice(&synth((hkv * s_tail * d) as usize, 0.3), &[b, hkv, s_tail, d])
-            .as_dtype(Dtype::Bfloat16.as_i32());
-        let vt = InlineArray::from_slice(&synth((hkv * s_tail * dv) as usize, 0.4), &[b, hkv, s_tail, dv])
-            .as_dtype(Dtype::Bfloat16.as_i32());
+        let kp = InlineArray::from_slice(
+            &synth((hkv * s_prefix * d) as usize, 0.1),
+            &[1, hkv, s_prefix, d],
+        )
+        .as_dtype(Dtype::Bfloat16.as_i32());
+        let vp = InlineArray::from_slice(
+            &synth((hkv * s_prefix * dv) as usize, 0.2),
+            &[1, hkv, s_prefix, dv],
+        )
+        .as_dtype(Dtype::Bfloat16.as_i32());
+        let kt = InlineArray::from_slice(
+            &synth((hkv * s_tail * d) as usize, 0.3),
+            &[b, hkv, s_tail, d],
+        )
+        .as_dtype(Dtype::Bfloat16.as_i32());
+        let vt = InlineArray::from_slice(
+            &synth((hkv * s_tail * dv) as usize, 0.4),
+            &[b, hkv, s_tail, dv],
+        )
+        .as_dtype(Dtype::Bfloat16.as_i32());
 
         let k_cat = ops::concatenate_axis(&[&kp, &kt], 2);
         let v_cat = ops::concatenate_axis(&[&vp, &vt], 2);
@@ -1371,18 +1387,21 @@ mod tests {
         // 1. Single-token decode
         let q_dec = InlineArray::from_slice(&synth((hq * d) as usize, 0.5), &[b, hq, 1, d])
             .as_dtype(Dtype::Bfloat16.as_i32());
-        let got_dec =
-            two_segment_sdpa(&q_dec, &kp, &vp, &kt, &vt, None, None, scale, true, None, None)
-                .unwrap();
+        let got_dec = two_segment_sdpa(
+            &q_dec, &kp, &vp, &kt, &vt, None, None, scale, true, None, None,
+        )
+        .unwrap();
         let ref_dec = dense_sdpa_ref(&q_dec, &k_cat, &v_cat, scale, true, s_prefix + s_tail - 1);
         assert!(max_abs_diff(&got_dec, &ref_dec) < 1e-2);
 
         // 2. Suffix prefill (Q = 17)
-        let q_pre = InlineArray::from_slice(&synth((hq * s_tail * d) as usize, 0.6), &[b, hq, s_tail, d])
-            .as_dtype(Dtype::Bfloat16.as_i32());
-        let got_pre =
-            two_segment_sdpa(&q_pre, &kp, &vp, &kt, &vt, None, None, scale, true, None, None)
-                .unwrap();
+        let q_pre =
+            InlineArray::from_slice(&synth((hq * s_tail * d) as usize, 0.6), &[b, hq, s_tail, d])
+                .as_dtype(Dtype::Bfloat16.as_i32());
+        let got_pre = two_segment_sdpa(
+            &q_pre, &kp, &vp, &kt, &vt, None, None, scale, true, None, None,
+        )
+        .unwrap();
         let ref_pre = dense_sdpa_ref(&q_pre, &k_cat, &v_cat, scale, true, s_prefix);
         assert!(max_abs_diff(&got_pre, &ref_pre) < 1e-2);
     }
@@ -1395,14 +1414,26 @@ mod tests {
         for s_prefix in [64i32, 1280i32] {
             let max_tail = 9i32;
             let tail_lens: Vec<i32> = (0..b).map(|i| (i % 7) + 1).collect();
-            let kp = InlineArray::from_slice(&synth((hkv * s_prefix * d) as usize, 0.1), &[1, hkv, s_prefix, d])
-                .as_dtype(Dtype::Float16.as_i32());
-            let vp = InlineArray::from_slice(&synth((hkv * s_prefix * dv) as usize, 0.2), &[1, hkv, s_prefix, dv])
-                .as_dtype(Dtype::Float16.as_i32());
-            let kt = InlineArray::from_slice(&synth((b * hkv * max_tail * d) as usize, 0.3), &[b, hkv, max_tail, d])
-                .as_dtype(Dtype::Float16.as_i32());
-            let vt = InlineArray::from_slice(&synth((b * hkv * max_tail * dv) as usize, 0.4), &[b, hkv, max_tail, dv])
-                .as_dtype(Dtype::Float16.as_i32());
+            let kp = InlineArray::from_slice(
+                &synth((hkv * s_prefix * d) as usize, 0.1),
+                &[1, hkv, s_prefix, d],
+            )
+            .as_dtype(Dtype::Float16.as_i32());
+            let vp = InlineArray::from_slice(
+                &synth((hkv * s_prefix * dv) as usize, 0.2),
+                &[1, hkv, s_prefix, dv],
+            )
+            .as_dtype(Dtype::Float16.as_i32());
+            let kt = InlineArray::from_slice(
+                &synth((b * hkv * max_tail * d) as usize, 0.3),
+                &[b, hkv, max_tail, d],
+            )
+            .as_dtype(Dtype::Float16.as_i32());
+            let vt = InlineArray::from_slice(
+                &synth((b * hkv * max_tail * dv) as usize, 0.4),
+                &[b, hkv, max_tail, dv],
+            )
+            .as_dtype(Dtype::Float16.as_i32());
             let q = InlineArray::from_slice(&synth((b * hq * d) as usize, 0.5), &[b, hq, 1, d])
                 .as_dtype(Dtype::Float16.as_i32());
 
@@ -1412,7 +1443,8 @@ mod tests {
             let scale = (d as f32).powf(-0.5);
 
             // Check both standard causal and sliding window + softcap.
-            for (window, softcap, tol) in [(None, None, 5e-3f32), (Some(512), Some(30.0), 5e-3f32)] {
+            for (window, softcap, tol) in [(None, None, 5e-3f32), (Some(512), Some(30.0), 5e-3f32)]
+            {
                 let got = two_segment_sdpa(
                     &q,
                     &kp,
@@ -1435,16 +1467,7 @@ mod tests {
                     let kt_row = kt.slice(&[row, 0, 0, 0], &[row + 1, hkv, tl, d]);
                     let vt_row = vt.slice(&[row, 0, 0, 0], &[row + 1, hkv, tl, dv]);
                     let ref_row = two_segment_sdpa(
-                        &q_row,
-                        &kp,
-                        &vp,
-                        &kt_row,
-                        &vt_row,
-                        None,
-                        None,
-                        scale,
-                        true,
-                        window,
+                        &q_row, &kp, &vp, &kt_row, &vt_row, None, None, scale, true, window,
                         softcap,
                     )
                     .unwrap();

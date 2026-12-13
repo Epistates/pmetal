@@ -2061,8 +2061,10 @@ impl Gemma4ForCausalLM {
         if moe_layers.is_empty() {
             return Err(Exception::custom("no MoE layers found to offload"));
         }
-        let experts =
-            crate::expert_offload::OffloadedExperts::open_shared_with_options(experts_dir, options)?;
+        let experts = crate::expert_offload::OffloadedExperts::open_shared_with_options(
+            experts_dir,
+            options,
+        )?;
         let expected = self.config.num_experts.unwrap_or(0) as usize;
         let count = moe_layers.len();
         for (layer_idx, block) in moe_layers {
