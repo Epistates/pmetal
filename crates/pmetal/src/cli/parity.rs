@@ -195,6 +195,7 @@ parity!(vocode, VocodeSpec, feature = "vocoder");
 parity!(speak, SpeakSpec, feature = "speech");
 parity!(transcribe, TranscribeSpec, feature = "speech");
 parity!(upscale, UpscaleSpec, feature = "image");
+parity!(compose, ComposeSpec, feature = "music");
 parity!(
     train_tts,
     TrainTtsSpec,

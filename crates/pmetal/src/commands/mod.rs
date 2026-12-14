@@ -3,6 +3,8 @@ pub(crate) mod bench;
 #[cfg(feature = "distributed")]
 pub(crate) mod cluster;
 pub(crate) mod completions;
+#[cfg(feature = "music")]
+pub(crate) mod compose;
 pub(crate) mod dataset;
 pub(crate) mod decide;
 pub(crate) mod dflash;

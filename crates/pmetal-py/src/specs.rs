@@ -4,10 +4,11 @@
 //! `pmetal_core::jobs` type; this file only names them.
 
 use pmetal_core::jobs::{
-    BenchSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec,
-    ImatrixSpec, InferSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec,
-    RlkdSpec, ServeSpec, SpeakSpec, TokenizeSpec, TrainAsrSpec, TrainDiffusionSpec, TrainDraftSpec,
-    TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec, UpscaleSpec, VocodeSpec,
+    BenchSpec, ComposeSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec,
+    FuseSpec, GrpoSpec, ImatrixSpec, InferSpec, MergeSpec, PackExpertsSpec, PreferenceSpec,
+    PretrainSpec, QuantizeSpec, RlkdSpec, ServeSpec, SpeakSpec, TokenizeSpec, TrainAsrSpec,
+    TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec,
+    UpscaleSpec, VocodeSpec,
 };
 use pyo3::prelude::*;
 
@@ -174,6 +175,12 @@ py_spec!(
     "Image super-resolution and enhancement with Kandinsky ImageSR 2.0 (`pmetal upscale`)."
 );
 py_spec!(
+    PyComposeSpec,
+    "ComposeSpec",
+    ComposeSpec,
+    "Text-to-song music generation with ACE-Music-V1-Flash (`pmetal compose`)."
+);
+py_spec!(
     PyTranscribeSpec,
     "TranscribeSpec",
     TranscribeSpec,
@@ -226,6 +233,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySpeakSpec>()?;
     m.add_class::<PyTranscribeSpec>()?;
     m.add_class::<PyUpscaleSpec>()?;
+    m.add_class::<PyComposeSpec>()?;
     m.add_class::<PyTrainTtsSpec>()?;
     m.add_class::<PyTrainAsrSpec>()?;
     m.add_class::<PyPackExpertsSpec>()?;

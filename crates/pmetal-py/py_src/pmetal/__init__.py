@@ -48,6 +48,7 @@ from .pmetal import (
     BackendError as BackendError,
     BenchSpec as BenchSpec,
     CancelledError as CancelledError,
+    ComposeSpec as ComposeSpec,
     ConfigError as ConfigError,
     DecideSpec as DecideSpec,
     DFlashGenerator as DFlashGenerator,

@@ -42,6 +42,19 @@ pub struct ServeArgs {
     #[arg(long = "image-quant", default_value = "none", value_parser = ["none", "q8", "q4", "mxfp4", "nvfp4"])]
     pub image_quant: String,
 
+    /// An ACE-Music-V1-Flash bundle (Hugging Face id or local path) to serve
+    /// warm on /v1/audio/music.
+    #[arg(long = "music-model")]
+    pub music_model: Option<String>,
+
+    /// Weight precision applied when loading --music-model: 4bit, 8bit, or bf16
+    #[arg(long = "music-precision", default_value = "4bit", value_parser = ["4bit", "8bit", "bf16"])]
+    pub music_precision: String,
+
+    /// Unload ACE-Music stages sequentially instead of keeping LM+DiT+Decoder resident
+    #[arg(long = "music-staged")]
+    pub music_staged: bool,
+
     /// Port to listen on
     #[arg(short, long = "port", default_value_t = 8080)]
     pub port: u16,
@@ -305,6 +318,9 @@ impl ServeArgs {
             stt_aligner: self.stt_aligner,
             image_model: self.image_model,
             image_quant: self.image_quant,
+            music_model: self.music_model,
+            music_precision: self.music_precision,
+            music_staged: self.music_staged,
             host: self.host,
             port: self.port,
             cors_origin: self.cors_origin,

@@ -15,10 +15,11 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use pmetal::core::jobs::{
-    BenchSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec,
-    ImatrixSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec, RlkdSpec,
-    ServeSpec, SpeakSpec, Spec, TokenizeSpec, TrainAsrSpec, TrainDiffusionSpec, TrainDraftSpec,
-    TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec, UpscaleSpec, VocodeSpec,
+    BenchSpec, ComposeSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec,
+    FuseSpec, GrpoSpec, ImatrixSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec,
+    QuantizeSpec, RlkdSpec, ServeSpec, SpeakSpec, Spec, TokenizeSpec, TrainAsrSpec,
+    TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec,
+    UpscaleSpec, VocodeSpec,
 };
 use pmetal::core::{FieldKind, JobFields, default_text, spec_from_text};
 use pmetal_supervisor::{LaunchOptions, LaunchPlan};
@@ -509,6 +510,11 @@ pub fn all() -> &'static [Box<dyn Kind>] {
                 "Upscale",
                 "Super-resolve and enhance images with Kandinsky ImageSR 2.0",
             ),
+            spec_kind::<ComposeSpec>(
+                "compose",
+                "Compose",
+                "Compose 48 kHz stereo music from captions and lyrics with ACE-Music-V1-Flash",
+            ),
             spec_kind::<TrainTtsSpec>(
                 "train_tts",
                 "Voice",
@@ -589,6 +595,7 @@ mod tests {
             JobKind::Speak,
             JobKind::Transcribe,
             JobKind::Upscale,
+            JobKind::Compose,
             JobKind::TrainTts,
             JobKind::TrainAsr,
         ] {

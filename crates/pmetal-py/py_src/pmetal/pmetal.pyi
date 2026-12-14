@@ -2438,6 +2438,100 @@ class UpscaleSpec(_Spec):
     """Strip Audio. Do not copy the source audio stream into output video files. Flag: ``--no-audio``. Default: ``False``."""
 
 @type_check_only
+class ComposeOptions(TypedDict, total=False):
+    """The fields of ``ComposeSpec``, as keyword arguments."""
+
+    model: str
+    caption: str
+    lyrics: str
+    output: str
+    duration: float | None
+    max_duration: float | None
+    bpm: float | None
+    keyscale: str | None
+    timesignature: str | None
+    score: str | None
+    no_abc: bool
+    no_music: bool
+    seed: int
+    precision: Literal['4bit', '8bit', 'bf16']
+    loop_depth: int | None
+    no_drafter: bool
+    sampler: Literal['midpoint', 'ab3', 'euler']
+    steps: int | None
+    redo: int
+    cfg_scale: float
+    full_context: bool
+    fixed_window: bool
+    resident_text_encoders: bool
+    staged: bool
+    decoder_fp32: bool
+
+@final
+class ComposeSpec(_Spec):
+    """Text-to-song music generation with ACE-Music-V1-Flash (`pmetal compose`)."""
+    def __new__(cls, **options: Unpack[ComposeOptions]) -> Self:
+        """Args:
+            **options: Any field of the spec; the rest keep their defaults.
+
+        Raises:
+            TypeError: An unknown field, or a value of the wrong type.
+        """
+    def copy(self, **changes: Unpack[ComposeOptions]) -> Self:
+        """A copy with the given fields replaced."""
+
+    model: str
+    """Model. Hugging Face repo ID or local ACE-Music bundle directory. Flag: ``--model``. Default: ``'ACE-Music/ACE-Music-V1-Flash'``."""
+    caption: str
+    """Caption. Musical style, instrumentation, genre, vocals, and mood description. Flag: ``--caption``. Default: ``''``."""
+    lyrics: str
+    """Lyrics. Song lyrics with section tags (e.g. [Verse] ...); blank produces instrumental. Flag: ``--lyrics``. Default: ``''``."""
+    output: str
+    """Output WAV. Destination 48 kHz stereo 16-bit WAV file. Flag: ``--output``. Default: ``'./music.wav'``."""
+    duration: float | None
+    """Duration. Target song duration in seconds (0.08..=600.0); omit to let the LM choose. Flag: ``--duration``. From 0.08 to 600. Default: ``None``."""
+    max_duration: float | None
+    """Max Duration. Maximum duration ceiling in seconds (<= 600.0). Flag: ``--max-duration``. From 0.08 to 600. Default: ``None``."""
+    bpm: float | None
+    """BPM. Optional tempo override in beats per minute. Flag: ``--bpm``. From 0.08 to 300. Default: ``None``."""
+    keyscale: str | None
+    """Key / Scale. Optional key and scale override (e.g. 'C major', 'F# minor'). Flag: ``--keyscale``. Default: ``None``."""
+    timesignature: str | None
+    """Time Signature. Optional time signature numerator override (e.g. '4', '3', '6'). Flag: ``--timesignature``. Default: ``None``."""
+    score: str | None
+    """ABC Score. Optional ABC score text or path to an .abc file (cover mode). Flag: ``--score``. Default: ``None``."""
+    no_abc: bool
+    """Skip ABC Score. Skip intermediate ABC musical score generation in the LM. Flag: ``--no-abc``. Default: ``False``."""
+    no_music: bool
+    """Plan Only. Stop after YAML plan and ABC score generation without rendering audio. Flag: ``--no-music``. Default: ``False``."""
+    seed: int
+    """Seed. Random seed for reproducible LM and DiT synthesis. Flag: ``--seed``. Default: ``42``."""
+    precision: Literal['4bit', '8bit', 'bf16']
+    """Precision. Weight precision for the ACE-Music LM and DiT text encoders. Flag: ``--precision``. One of: ``4bit``, ``8bit``, ``bf16``. Default: ``'4bit'``."""
+    loop_depth: int | None
+    """Loop Depth. Looped LM depth (1, 2, or 3; defaults to bundle loop/config.json). Flag: ``--loop-depth``. From 1 to 3. Default: ``None``."""
+    no_drafter: bool
+    """Disable Drafter. Disable Qwen3DSpark speculative decoding in the LM. Flag: ``--no-drafter``. Default: ``False``."""
+    sampler: Literal['midpoint', 'ab3', 'euler']
+    """DiT Sampler. Flow-matching ODE solver for the DiT. Flag: ``--sampler``. One of: ``midpoint``, ``ab3``, ``euler``. Default: ``'midpoint'``."""
+    steps: int | None
+    """DiT Steps. DiT ODE step count (1..=100; defaults to solver default: 16 midpoint, 15 ab3, 50 euler). Flag: ``--steps``. From 1 to 100. Default: ``None``."""
+    redo: int
+    """Redo Frames. Overlap crossfade frames per streaming DiT window (12, 16, or 32). Flag: ``--redo``. From 12 to 32. Default: ``16``."""
+    cfg_scale: float
+    """CFG Scale. Guidance scale (1.0 disables unconditional pass; >1.0 enables APG/CFG). Flag: ``--cfg-scale``. From 1 to 20. Default: ``1.0``."""
+    full_context: bool
+    """Full Context. Synthesize the full song in one DiT pass instead of streaming 768-frame windows. Flag: ``--full-context``. Default: ``False``."""
+    fixed_window: bool
+    """Fixed Window. Pad every streaming DiT window to 768 frames. Flag: ``--fixed-window``. Default: ``False``."""
+    resident_text_encoders: bool
+    """Resident Encoders. Keep DiT prompt/lyrics text encoders resident in memory instead of loading on demand. Flag: ``--resident-text-encoders``. Default: ``False``."""
+    staged: bool
+    """Staged Execution. Unload LM before loading DiT and unload DiT before loading the audio decoder. Flag: ``--staged``. Default: ``False``."""
+    decoder_fp32: bool
+    """Decoder FP32. Run the 48 kHz spectral audio decoder in FP32 instead of FP16. Flag: ``--decoder-fp32``. Default: ``False``."""
+
+@type_check_only
 class TrainTtsOptions(TypedDict, total=False):
     """The fields of ``TrainTtsSpec``, as keyword arguments."""
 

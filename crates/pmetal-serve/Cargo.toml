@@ -13,7 +13,7 @@ keywords = ["llm", "inference", "openai", "server", "apple-silicon"]
 categories = ["web-programming::http-server", "science"]
 
 [features]
-default = ["distributed", "speech", "image"]
+default = ["distributed", "speech", "image", "music"]
 # Cluster RDMA probing, placement previews, version-mismatch diagnostics, and
 # disaggregated prefill/decode KV streaming.
 distributed = ["dep:pmetal-distributed"]
@@ -21,6 +21,8 @@ distributed = ["dep:pmetal-distributed"]
 speech = ["dep:pmetal-speech", "dep:pmetal-vocoder"]
 # Image super-resolution (`/v1/images/upscale`) via Kandinsky ImageSR 2.0.
 image = ["dep:pmetal-image"]
+# Text-to-song music synthesis (`/v1/audio/music`) via ACE-Music-V1-Flash.
+music = ["dep:pmetal-music", "dep:pmetal-vocoder"]
 # Word timings for Japanese and Korean (pmetal-speech's features of the same
 # names, which embed a dictionary each).
 japanese-word-timings = ["speech", "pmetal-speech/japanese-word-timings"]
@@ -36,6 +38,7 @@ pmetal-hub = { workspace = true }
 pmetal-speech = { workspace = true, optional = true }
 pmetal-vocoder = { workspace = true, optional = true }
 pmetal-image = { workspace = true, optional = true }
+pmetal-music = { workspace = true, optional = true }
 pmetal-distributed = { workspace = true, optional = true }
 tokenizers = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "signal", "sync", "time", "macros"] }

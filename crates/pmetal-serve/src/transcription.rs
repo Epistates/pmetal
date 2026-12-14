@@ -20,8 +20,8 @@ use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use pmetal_models::model_thread::{ModelThread, ModelThreadStartError};
 use pmetal_speech::{
-    AsrModelKind, CohereAsr, CohereTranscribeOptions, Qwen3Asr, Qwen3ForcedAligner,
-    TranscribeOptions, Transcription, WordTiming, detect_asr_kind,
+    AsrModelKind, CohereAsr, CohereTranscribeOptions, FishOmniThinker, Qwen3Asr,
+    Qwen3ForcedAligner, TranscribeOptions, Transcription, WordTiming, detect_asr_kind,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -63,6 +63,38 @@ pub struct Qwen3Transcriber {
 pub struct CohereTranscriber {
     /// The recognizer.
     pub asr: CohereAsr,
+}
+
+/// Fish Audio Realtime1-Mini-Thinker (`fish_omni`).
+pub struct FishOmniTranscriber {
+    /// The multimodal audio-to-text thinker.
+    pub thinker: FishOmniThinker,
+}
+
+impl Transcriber for FishOmniTranscriber {
+    fn aligns(&self) -> bool {
+        false
+    }
+
+    fn transcribe(
+        &mut self,
+        audio: &[f32],
+        sample_rate: u32,
+        options: &TranscribeOptions,
+        words: bool,
+    ) -> pmetal_speech::Result<(Transcription, Option<Vec<WordTiming>>)> {
+        if words {
+            return Err(pmetal_speech::SpeechError::Request(
+                "word timestamps are not supported for FishOmni models".to_owned(),
+            ));
+        }
+        let audio = pmetal_speech::stt::to_model_rate(audio, sample_rate)?;
+        Ok((
+            self.thinker
+                .transcribe(&audio, options.context.as_deref())?,
+            None,
+        ))
+    }
 }
 
 impl Transcriber for CohereTranscriber {
@@ -187,6 +219,15 @@ impl TranscriptionEngine {
                 Ok(Box::new(transcriber) as Box<dyn Transcriber>)
             }),
             AsrModelKind::Qwen3Asr => Self::load_qwen3_asr(model_id, path, aligner),
+            AsrModelKind::FishOmni => Self::spawn(model_id, move || {
+                let mut transcriber = FishOmniTranscriber {
+                    thinker: FishOmniThinker::from_dir(&path)?,
+                };
+                let second = vec![0.0f32; 16_000];
+                let options = TranscribeOptions::default();
+                transcriber.transcribe(&second, 16_000, &options, false)?;
+                Ok(Box::new(transcriber) as Box<dyn Transcriber>)
+            }),
         }
     }
 

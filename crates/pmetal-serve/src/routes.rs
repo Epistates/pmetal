@@ -188,6 +188,9 @@ pub struct AppState {
     /// The image super-resolution model, if the server serves one.
     #[cfg(feature = "image")]
     pub image_upscale: Option<ModelSlot<crate::image_upscale::ImageUpscaleEngine>>,
+    /// The text-to-song music model, if the server serves one.
+    #[cfg(feature = "music")]
+    pub music: Option<ModelSlot<crate::music::MusicEngine>>,
     /// Registered LoRA adapters advertised alongside the base model.
     pub adapters: crate::adapters::AdapterRegistry,
     /// Serializes adapter register/unregister operations to prevent TOCTOU races
@@ -230,7 +233,7 @@ impl AppState {
         Ok((engine, resolved))
     }
 
-    #[cfg(any(feature = "speech", feature = "image"))]
+    #[cfg(any(feature = "speech", feature = "image", feature = "music"))]
     fn resolve_slot<'a, T>(
         slot: &'a Option<ModelSlot<T>>,
         requested: &str,
@@ -282,6 +285,16 @@ impl AppState {
             requested,
             "This server serves no image upscale model.",
         )
+    }
+
+    /// The text-to-song music model a request names: `404` when the server
+    /// serves none or another, `503` while it loads.
+    #[cfg(feature = "music")]
+    pub fn music_model(
+        &self,
+        requested: &str,
+    ) -> Result<&Arc<crate::music::MusicEngine>, ServeError> {
+        Self::resolve_slot(&self.music, requested, "This server serves no music model.")
     }
 
     pub(crate) fn try_acquire_request_permit(
@@ -362,6 +375,10 @@ fn ready_models(state: &AppState) -> Vec<ModelInfo> {
     }
     #[cfg(feature = "image")]
     if let Some(Ok(engine)) = state.image_upscale.as_ref().map(ModelSlot::get) {
+        models.push(model_info(engine.model_id(), engine.created_at()));
+    }
+    #[cfg(feature = "music")]
+    if let Some(Ok(engine)) = state.music.as_ref().map(ModelSlot::get) {
         models.push(model_info(engine.model_id(), engine.created_at()));
     }
     models

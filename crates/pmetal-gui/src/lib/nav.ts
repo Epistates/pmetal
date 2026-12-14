@@ -81,6 +81,7 @@ export const SECTIONS: NavSection[] = [
       job('dflash', 'DFlash', 'Speculative decoding', icons.bolt),
       job('speak', 'Speak', 'Text to speech', icons.speaker),
       job('transcribe', 'Transcribe', 'Speech to text', icons.mic),
+      job('compose', 'Compose', 'Music generation', icons.music),
       job('upscale', 'Upscale', 'Image super-resolution', icons.image),
     ],
   },

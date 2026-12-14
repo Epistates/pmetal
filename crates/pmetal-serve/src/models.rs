@@ -86,6 +86,9 @@ pub struct ServedModels {
     /// The image super-resolution model (`/v1/images/upscale`).
     #[cfg(feature = "image")]
     pub image_upscale: Option<ModelSlot<crate::image_upscale::ImageUpscaleEngine>>,
+    /// The text-to-song music model (`/v1/audio/music`).
+    #[cfg(feature = "music")]
+    pub music: Option<ModelSlot<crate::music::MusicEngine>>,
 }
 
 impl ServedModels {
@@ -99,6 +102,8 @@ impl ServedModels {
             transcription: None,
             #[cfg(feature = "image")]
             image_upscale: None,
+            #[cfg(feature = "music")]
+            music: None,
         }
     }
 }

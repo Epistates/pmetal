@@ -17,6 +17,7 @@
 //! `From<*Spec> for *OrchConfig`.
 
 pub mod bench;
+pub mod compose;
 pub mod decide;
 pub mod dflash;
 pub mod distill;
@@ -46,6 +47,7 @@ pub mod upscale;
 pub mod vocode;
 
 pub use bench::BenchSpec;
+pub use compose::ComposeSpec;
 pub use decide::DecideSpec;
 pub use dflash::DflashSpec;
 pub use distill::DistillSpec;
@@ -164,6 +166,7 @@ macro_rules! impl_spec {
 
 impl_spec!(
     BenchSpec,
+    ComposeSpec,
     DecideSpec,
     DflashSpec,
     DistillSpec,

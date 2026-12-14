@@ -19,6 +19,8 @@ mod embeddings;
 mod image_upscale_route;
 mod media_tiny_vlm;
 mod mllama_real_weights;
+#[cfg(feature = "music")]
+mod music_route;
 mod ollama_http;
 mod openai_chat;
 mod prometheus_metrics;

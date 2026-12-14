@@ -7,8 +7,9 @@
 //! verbatim); a line that matches nothing is simply left in the log.
 
 use pmetal_core::jobs::{
-    DecideSpec, DflashSpec, EvalSpec, FuseSpec, ImatrixSpec, MergeSpec, PackExpertsSpec,
-    QuantizeSpec, SpeakSpec, TokenizeSpec, TranscribeSpec, UpscaleSpec, VocodeSpec,
+    ComposeSpec, DecideSpec, DflashSpec, EvalSpec, FuseSpec, ImatrixSpec, MergeSpec,
+    PackExpertsSpec, QuantizeSpec, SpeakSpec, TokenizeSpec, TranscribeSpec, UpscaleSpec,
+    VocodeSpec,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -37,6 +38,7 @@ enum Tool {
     Speak,
     Transcribe,
     Upscale,
+    Compose,
     Vocode,
 }
 
@@ -148,6 +150,10 @@ impl ToolTab {
         Self::build::<UpscaleSpec>("Upscale", Tool::Upscale, None)
     }
 
+    pub fn compose() -> Self {
+        Self::build::<ComposeSpec>("Compose", Tool::Compose, None)
+    }
+
     pub fn vocode() -> Self {
         Self::build::<VocodeSpec>("Vocode", Tool::Vocode, None)
     }
@@ -218,6 +224,7 @@ impl ToolTab {
             | Tool::Speak
             | Tool::Transcribe
             | Tool::Upscale
+            | Tool::Compose
             | Tool::Vocode => {
                 if matches!(self.panel.run, RunState::Completed { .. }) {
                     // The commands print their result as the last lines.

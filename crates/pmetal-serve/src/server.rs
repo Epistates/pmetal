@@ -119,6 +119,8 @@ fn build_router_for_with_state(
         .or_else(|| models.transcription.as_ref().map(ModelSlot::id));
     #[cfg(feature = "image")]
     let label = label.or_else(|| models.image_upscale.as_ref().map(ModelSlot::id));
+    #[cfg(feature = "music")]
+    let label = label.or_else(|| models.music.as_ref().map(ModelSlot::id));
     let label = label.unwrap_or("none").to_owned();
     let state = Arc::new(AppState {
         telemetry: crate::telemetry::Telemetry::new(&label),
@@ -129,6 +131,8 @@ fn build_router_for_with_state(
         transcription: models.transcription,
         #[cfg(feature = "image")]
         image_upscale: models.image_upscale,
+        #[cfg(feature = "music")]
+        music: models.music,
         adapters: crate::adapters::AdapterRegistry::with_max_loaded(config.max_adapters),
         adapter_ops: tokio::sync::Mutex::new(()),
         #[cfg(feature = "distributed")]
@@ -188,6 +192,8 @@ fn build_router_for_with_state(
         "/v1/images/upscale",
         axum::routing::post(crate::image_upscale::upscale),
     );
+    #[cfg(feature = "music")]
+    let router = router.route("/v1/audio/music", axum::routing::post(crate::music::music));
     let router = router
         // Native Ollama API compatibility (both `/api/*` for Ollama clients
         // and `/ollama/api/*` for OpenWebUI / exo-compatible clients).
@@ -515,6 +521,9 @@ pub struct ModelLoads {
     /// The image super-resolution model.
     #[cfg(feature = "image")]
     pub image_upscale: Option<ModelLoad<crate::image_upscale::ImageUpscaleEngine>>,
+    /// The text-to-song music model.
+    #[cfg(feature = "music")]
+    pub music: Option<ModelLoad<crate::music::MusicEngine>>,
 }
 
 /// Start the server at once and load `loads` behind it. `/health` answers from
@@ -538,6 +547,11 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
         .image_upscale
         .as_ref()
         .map(|l| ModelSlot::loading(l.id.clone()));
+    #[cfg(feature = "music")]
+    let music = loads
+        .music
+        .as_ref()
+        .map(|l| ModelSlot::loading(l.id.clone()));
     let (router, state) = build_router_for_with_state(
         ServedModels {
             llm: llm.clone(),
@@ -547,6 +561,8 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
             transcription: transcription.clone(),
             #[cfg(feature = "image")]
             image_upscale: image_upscale.clone(),
+            #[cfg(feature = "music")]
+            music: music.clone(),
         },
         &config,
     );
@@ -613,6 +629,10 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
             "image upscale model",
             failed.clone(),
         );
+    }
+    #[cfg(feature = "music")]
+    {
+        load_into(loads.music, music, "music model", failed.clone());
     }
     drop(failed);
 

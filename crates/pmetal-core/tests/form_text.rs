@@ -78,6 +78,7 @@ where
 macro_rules! for_every_spec {
     ($callback:ident) => {{
         $callback!(BenchSpec);
+        $callback!(ComposeSpec);
         $callback!(DecideSpec);
         $callback!(DflashSpec);
         $callback!(DistillSpec);

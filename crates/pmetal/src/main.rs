@@ -566,6 +566,15 @@ async fn tokio_main(
             commands::upscale::run_upscale(spec).await?;
         }
 
+        #[cfg(feature = "music")]
+        Commands::Compose(args) => {
+            use pmetal_core::jobs::ComposeSpec;
+            let mut spec = ComposeSpec::from(args);
+            spec.normalize()
+                .map_err(|errors| commands::invalid_spec::<ComposeSpec>(&errors))?;
+            commands::compose::run_compose(spec).await?;
+        }
+
         #[cfg(feature = "lora")]
         Commands::Fuse(args) => {
             use pmetal_core::jobs::FuseSpec;

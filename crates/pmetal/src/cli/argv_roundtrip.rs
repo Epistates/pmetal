@@ -1123,6 +1123,54 @@ fn upscale_command_round_trips_every_field() {
     );
 }
 
+#[cfg(feature = "music")]
+#[test]
+fn compose_command_round_trips_every_field() {
+    use pmetal_core::jobs::ComposeSpec;
+    round_trips(
+        "compose",
+        [
+            ComposeSpec {
+                model: "m".into(),
+                caption: "warm ambient".into(),
+                output: "out.wav".into(),
+                ..Default::default()
+            },
+            ComposeSpec {
+                model: "m".into(),
+                caption: "synthwave".into(),
+                lyrics: "[Verse]\nhello".into(),
+                output: "song.wav".into(),
+                duration: Some(45.0),
+                max_duration: Some(120.0),
+                bpm: Some(128.0),
+                keyscale: Some("A minor".into()),
+                timesignature: Some("4".into()),
+                score: Some("score.abc".into()),
+                no_abc: true,
+                no_music: true,
+                seed: 99,
+                precision: "8bit".into(),
+                loop_depth: Some(3),
+                no_drafter: true,
+                sampler: "ab3".into(),
+                steps: Some(15),
+                redo: 32,
+                cfg_scale: 2.0,
+                full_context: true,
+                fixed_window: true,
+                resident_text_encoders: true,
+                staged: true,
+                decoder_fp32: true,
+            },
+        ],
+        |c| match c {
+            Commands::Compose(a) => Some(a),
+            _ => None,
+        },
+    );
+}
+
 #[cfg(all(feature = "speech", feature = "trainer"))]
 #[test]
 fn train_tts_round_trips_every_field() {
@@ -1361,6 +1409,9 @@ fn serve_spec_round_trips_every_field_but_the_keys() {
         stt_aligner: Some("aligner".into()),
         image_model: Some("image".into()),
         image_quant: "q8".into(),
+        music_model: Some("music".into()),
+        music_precision: "8bit".into(),
+        music_staged: true,
         host: "0.0.0.0".into(),
         port: 9000,
         cors_origin: vec!["https://a.example".into(), "*".into()],
@@ -1433,7 +1484,18 @@ fn serve_spec_round_trips_every_field_but_the_keys() {
         image_model: Some("image".into()),
         ..Default::default()
     };
-    for spec in [plain, busy, speech_only, transcription_only, image_only] {
+    let music_only = ServeSpec {
+        music_model: Some("music".into()),
+        ..Default::default()
+    };
+    for spec in [
+        plain,
+        busy,
+        speech_only,
+        transcription_only,
+        image_only,
+        music_only,
+    ] {
         let Ok(Commands::Serve(args)) = try_parse("serve", spec.to_argv()) else {
             panic!("serve argv failed to parse")
         };

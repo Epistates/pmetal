@@ -155,6 +155,7 @@ pub fn tab_bindings(tab: Tab) -> &'static [Binding] {
         | Tab::Speak
         | Tab::Transcribe
         | Tab::Upscale
+        | Tab::Compose
         | Tab::Vocode
         | Tab::Fuse
         | Tab::Quantize

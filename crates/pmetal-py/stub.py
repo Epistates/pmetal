@@ -50,6 +50,7 @@ SPEC_ORDER = [
     "SpeakSpec",
     "TranscribeSpec",
     "UpscaleSpec",
+    "ComposeSpec",
     "TrainTtsSpec",
     "TrainAsrSpec",
     "PackExpertsSpec",

@@ -94,6 +94,41 @@ pub struct ServeSpec {
     #[serde(default = "default_image_quant")]
     pub image_quant: String,
 
+    /// A text-to-song music model (ACE-Music-V1-Flash) served on `/v1/audio/music`.
+    #[job(
+        label = "Music Model",
+        group = "Model",
+        argv = "--music-model",
+        kind = "model_picker",
+        help = "An ACE-Music bundle to serve warm on /v1/audio/music"
+    )]
+    #[serde(default)]
+    pub music_model: Option<String>,
+
+    /// Weight precision applied when loading `--music-model`.
+    #[job(
+        label = "Music Precision",
+        group = "Model",
+        argv = "--music-precision",
+        kind = "enum",
+        enum_options = ["4bit", "8bit", "bf16"],
+        default = "4bit",
+        help = "LM and DiT text encoder precision for --music-model (4bit, 8bit, bf16)"
+    )]
+    #[serde(default = "default_music_precision")]
+    pub music_precision: String,
+
+    /// Unload LM between stages when running `--music-model`.
+    #[job(
+        label = "Music Staged",
+        group = "Model",
+        argv = "--music-staged",
+        flag,
+        help = "Unload ACE-Music stages sequentially instead of keeping all components resident"
+    )]
+    #[serde(default)]
+    pub music_staged: bool,
+
     #[job(
         label = "Host",
         group = "Server",
@@ -666,6 +701,9 @@ impl Default for ServeSpec {
             stt_aligner: None,
             image_model: None,
             image_quant: default_image_quant(),
+            music_model: None,
+            music_precision: default_music_precision(),
+            music_staged: false,
             host: default_host(),
             port: default_port(),
             cors_origin: Vec::new(),
@@ -900,6 +938,9 @@ fn default_host() -> String {
 }
 fn default_image_quant() -> String {
     "none".to_string()
+}
+fn default_music_precision() -> String {
+    "4bit".to_string()
 }
 fn default_port() -> u16 {
     8080

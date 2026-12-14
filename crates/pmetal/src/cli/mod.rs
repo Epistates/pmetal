@@ -138,6 +138,8 @@ use self::ollama::OllamaAction;
 pub mod bench;
 #[cfg(feature = "distributed")]
 pub mod cluster;
+#[cfg(feature = "music")]
+pub mod compose;
 pub mod dataset;
 pub mod decide;
 pub mod dflash;
@@ -553,6 +555,11 @@ pub enum Commands {
     /// Super-resolve or enhance an image with Kandinsky ImageSR 2.0
     #[cfg(feature = "image")]
     Upscale(crate::cli::upscale::UpscaleArgs),
+
+    /// Compose stereo music from text captions and lyrics with ACE-Music-V1-Flash
+    #[command(visible_alias = "music")]
+    #[cfg(feature = "music")]
+    Compose(crate::cli::compose::ComposeArgs),
 
     /// Fine-tune a Qwen3-TTS Base model on one speaker into a CustomVoice model
     #[command(name = "train-tts")]

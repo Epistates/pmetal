@@ -47,6 +47,8 @@ pub(crate) mod generate;
 pub mod image_upscale;
 pub mod media;
 pub mod models;
+#[cfg(feature = "music")]
+pub mod music;
 pub mod ollama;
 pub mod request;
 pub mod responses;
@@ -85,6 +87,8 @@ pub use engine::{
 #[cfg(feature = "image")]
 pub use image_upscale::{ImageUpscaleEngine, ImageUpscaler, KandinskyUpscaler};
 pub use models::{ModelSlot, ServedModels};
+#[cfg(feature = "music")]
+pub use music::{AceMusicGenerator, MusicEngine, MusicGenerator};
 pub use pmetal_hub::web_search;
 pub use routes::ServingMetrics;
 pub use server::ServeConfig;

@@ -206,6 +206,35 @@ async fn image_upscale_load(
     })
 }
 
+#[cfg(feature = "serve")]
+async fn music_load(
+    id: &str,
+    precision_str: &str,
+    staged: bool,
+) -> anyhow::Result<pmetal_serve::server::ModelLoad<pmetal_serve::MusicEngine>> {
+    use pmetal_serve::MusicEngine;
+    use pmetal_serve::server::ModelLoad;
+
+    let prec = pmetal_serve::music::parse_precision(precision_str)?;
+    tracing::info!("Resolving ACE-Music model: {id}");
+    let p = std::path::Path::new(id);
+    let path = if p.is_dir() && p.join("dit").join("weights.safetensors").is_file() {
+        p.to_path_buf()
+    } else {
+        let dl_opts = pmetal_hub::DownloadOptions::default();
+        pmetal_hub::download_ace_music_model(id, Some(prec.lm_subdir()), true, &dl_opts).await?
+    };
+    let id_owned = id.to_owned();
+    let label = id.to_owned();
+    let precision_owned = precision_str.to_owned();
+    Ok(ModelLoad {
+        id: id_owned,
+        load: Box::new(move || {
+            MusicEngine::load_ace_music_with_options(label, path, &precision_owned, staged)
+        }),
+    })
+}
+
 /// Start the OpenAI-compatible inference server.
 ///
 /// The server listens at once and loads its models behind it: `/health`
@@ -230,12 +259,17 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         Some(id) => Some(image_upscale_load(id, &spec.image_quant).await?),
         None => None,
     };
+    let music = match spec.music_model.as_deref() {
+        Some(id) => Some(music_load(id, &spec.music_precision, spec.music_staged).await?),
+        None => None,
+    };
     if spec.model.trim().is_empty() {
         let loads = ModelLoads {
             llm: None,
             speech,
             transcription,
             image_upscale,
+            music,
         };
         return run_server_loading(loads, access_config(&spec, api_keys)?).await;
     }
@@ -606,6 +640,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         speech,
         transcription,
         image_upscale,
+        music,
     };
     run_server_loading(loads, access_config(&spec, api_keys)?).await
 }

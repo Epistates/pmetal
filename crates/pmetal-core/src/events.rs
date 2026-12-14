@@ -82,6 +82,8 @@ pub enum JobKind {
     Speak,
     /// Super-resolve an image (Kandinsky ImageSR).
     Upscale,
+    /// Compose stereo music from text captions and lyrics (ACE-Music).
+    Compose,
     /// Transcribe a recording (speech to text).
     Transcribe,
     /// Fine-tune a text-to-speech model on one speaker.

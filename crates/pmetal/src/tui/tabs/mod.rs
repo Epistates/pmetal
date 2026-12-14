@@ -213,6 +213,7 @@ pub enum Tab {
     Speak,
     Transcribe,
     Upscale,
+    Compose,
     Vocode,
     Fuse,
     Quantize,
@@ -233,7 +234,7 @@ impl Tab {
     /// - Training family: Training, EmbedTrain, Pretrain, Distillation, Rlkd, Grpo, Preference,
     ///   TrainMtp, TrainDraft, TrainDiffusion, TrainTts, TrainAsr
     /// - Dashboard (metrics monitor) after training group
-    /// - Inference/serving/audio/image: Inference, DFlash, Decide, Serve, Speak, Transcribe, Upscale, Vocode
+    /// - Inference/serving/audio/image: Inference, DFlash, Decide, Serve, Speak, Transcribe, Upscale, Compose, Vocode
     /// - Post-processing: Fuse, Quantize, IMatrix, PackExperts, Merge, Bench, Eval
     /// - External exports: Modelfile
     /// - Jobs log last
@@ -262,6 +263,7 @@ impl Tab {
         Tab::Speak,
         Tab::Transcribe,
         Tab::Upscale,
+        Tab::Compose,
         Tab::Vocode,
         Tab::Fuse,
         Tab::Quantize,
@@ -301,6 +303,7 @@ impl Tab {
             Tab::Speak => "s",
             Tab::Transcribe => "t",
             Tab::Upscale => "u",
+            Tab::Compose => "m",
             Tab::Vocode => "v",
             Tab::Fuse => "f",
             Tab::Quantize => "=",
@@ -364,6 +367,7 @@ impl std::fmt::Display for Tab {
             Tab::Speak => write!(f, "Speak"),
             Tab::Transcribe => write!(f, "Transcribe"),
             Tab::Upscale => write!(f, "Upscale"),
+            Tab::Compose => write!(f, "Compose"),
             Tab::Vocode => write!(f, "Vocode"),
             Tab::Fuse => write!(f, "Fuse"),
             Tab::Quantize => write!(f, "Quantize"),

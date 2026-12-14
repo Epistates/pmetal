@@ -9,10 +9,11 @@
 
 use pmetal_core::JobFields;
 use pmetal_core::jobs::{
-    BenchSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec,
-    ImatrixSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec, RlkdSpec,
-    ServeSpec, SpeakSpec, Spec, TokenizeSpec, TrainAsrSpec, TrainDiffusionSpec, TrainDraftSpec,
-    TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec, UpscaleSpec, VocodeSpec,
+    BenchSpec, ComposeSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec,
+    FuseSpec, GrpoSpec, ImatrixSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec,
+    QuantizeSpec, RlkdSpec, ServeSpec, SpeakSpec, Spec, TokenizeSpec, TrainAsrSpec,
+    TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec,
+    UpscaleSpec, VocodeSpec,
 };
 use serde_json::{Value, json};
 
@@ -90,6 +91,10 @@ fn filled() -> Forms {
         .on_pick("Model", model("kandinskylab/Kandinsky-ImageSR-2.0"));
     set(&mut f.upscale, "Input", "in.png");
     set(&mut f.upscale, "Output", "out.png");
+    f.compose
+        .on_pick("Model", model("ACE-Music/ACE-Music-V1-Flash"));
+    set(&mut f.compose, "Caption", "upbeat synthwave");
+    set(&mut f.compose, "Output WAV", "song.wav");
     f.vocode.on_pick("Vocoder", model("nvidia/bigvgan"));
     set(&mut f.vocode, "Input", "in.wav");
     set(&mut f.vocode, "Output WAV", "out.wav");
@@ -376,6 +381,22 @@ fn what_the_cli_reads_from_each_form_is_the_spec_the_form_built() {
     assert_eq!(parsed["quant"], "mxfp4");
     assert_eq!(parsed["color_fix"], "wavelet");
     assert_eq!(form_spec::<UpscaleSpec>(&f.upscale, &parsed), parsed);
+
+    set(&mut f.compose, "Duration", "30");
+    set(&mut f.compose, "BPM", "124");
+    set(&mut f.compose, "Precision", "8bit");
+    set(&mut f.compose, "DiT Sampler", "ab3");
+    set(&mut f.compose, "DiT Steps", "15");
+    set(&mut f.compose, "Staged Execution", "Enabled");
+    let plan = f.compose.plan().unwrap();
+    let Commands::Compose(args) = assert_parses(&plan) else {
+        panic!("not a compose command")
+    };
+    let parsed = json_of(ComposeSpec::from(args));
+    assert_eq!(parsed["precision"], "8bit");
+    assert_eq!(parsed["sampler"], "ab3");
+    assert_eq!(parsed["staged"], true);
+    assert_eq!(form_spec::<ComposeSpec>(&f.compose, &parsed), parsed);
 
     // Remaining specs: imatrix, fuse, pack_experts, decide, speak, transcribe, vocode,
     // and trainer-gated embed_train, pretrain, train_mtp, train_draft, train_diffusion, train_tts, train_asr.
