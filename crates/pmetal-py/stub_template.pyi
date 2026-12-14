@@ -420,6 +420,9 @@ class ModelArchitecture:
     Nanbeige: ClassVar[ModelArchitecture]
     Lfm3: ClassVar[ModelArchitecture]
     MiniCpm5MoE: ClassVar[ModelArchitecture]
+    Mixtral: ClassVar[ModelArchitecture]
+    Olmoe: ClassVar[ModelArchitecture]
+    Glm4Moe: ClassVar[ModelArchitecture]
 
 @final
 class Tokenizer:

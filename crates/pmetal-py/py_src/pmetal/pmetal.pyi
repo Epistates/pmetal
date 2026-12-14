@@ -221,6 +221,10 @@ class TrainOptions(TypedDict, total=False):
     auto_fit: bool
     no_adaptive_lr: bool
     ane: bool
+    stream_layers: bool
+    tune_vision: bool
+    tune_projector: bool
+    tune_language: bool
     full_finetune: bool
     freeze_embeddings: bool
     no_memory_check: bool
@@ -366,6 +370,14 @@ class TrainSpec(_Spec):
     """Disable Adaptive LR. Flag: ``--no-adaptive-lr``. Default: ``False``."""
     ane: bool
     """Use ANE. Flag: ``--ane``. Default: ``False``."""
+    stream_layers: bool
+    """Layer-Streamed LoRA. Stream frozen transformer layers directly from safetensors shards to train models larger than GPU memory. Flag: ``--stream-layers``. Default: ``False``."""
+    tune_vision: bool
+    """Tune Vision Encoder. Attach LoRA adapters to VLM vision encoder projections. Flag: ``--tune-vision``. Default: ``True``."""
+    tune_projector: bool
+    """Tune Multimodal Projector. Attach LoRA adapters to VLM multimodal projector / merger layers. Flag: ``--tune-projector``. Default: ``True``."""
+    tune_language: bool
+    """Tune Language Decoder. Attach LoRA adapters to language decoder projections. Flag: ``--tune-language``. Default: ``True``."""
     full_finetune: bool
     """Full Fine-Tune. Train every weight instead of LoRA adapters, and save a whole model that `infer` and `serve` load. Needs several times the model's size in memory (weights, gradients and optimizer state): refused up front when it will not fit. Pass a learning rate of 1e-5 to 5e-5. Flag: ``--full``. Default: ``False``."""
     freeze_embeddings: bool
@@ -461,6 +473,10 @@ class InferOptions(TypedDict, total=False):
     moe_norm_rescale: bool
     loop_layers: str | None
     expert_cache_mb: int | None
+    target_ram_gb: float | None
+    pin_expert_cache: bool
+    expert_cache_policy: Literal['lfu', 'lru'] | None
+    residency_bias: float | None
     pld: bool
     pld_draft_tokens: int
     adaptive_verify: bool
@@ -598,7 +614,15 @@ class InferSpec(_Spec):
     loop_layers: str | None
     """Looped Depth Layers. Loop middle decoder layers START-END:PASSES[@THRESHOLD] (e.g. 12-27:2 or 12-27:3@0.15) or path to a loop adapter. Flag: ``--loop-layers``. Default: ``None``."""
     expert_cache_mb: int | None
-    """Expert LRU Cache (MB). Host RAM LRU cache budget in MiB for offloaded MoE experts (auto-planned if unset). Flag: ``--expert-cache-mb``. From 0 to 1.04858e+06. Default: ``None``."""
+    """Expert Cache (MB). Host RAM cache budget in MiB for offloaded MoE experts (auto-planned if unset). Flag: ``--expert-cache-mb``. From 0 to 1.04858e+06. Default: ``None``."""
+    target_ram_gb: float | None
+    """Target RAM Ceiling (GB). Explicit unified memory ceiling in GiB for adaptive MoE offloading. Flag: ``--target-ram-gb``. From 4 to 2048. Default: ``None``."""
+    pin_expert_cache: bool
+    """Pin Expert Cache. Lock the host RAM expert cache arena with mlock to prevent swap eviction. Flag: ``--pin-expert-cache``. Default: ``False``."""
+    expert_cache_policy: Literal['lfu', 'lru'] | None
+    """Expert Cache Policy. Eviction policy for the offloaded expert cache (lfu or lru; default lfu). Flag: ``--expert-cache-policy``. One of: ``lfu``, ``lru``. Default: ``None``."""
+    residency_bias: float | None
+    """MoE Residency Bias. Additive router logit bonus for RAM-cached experts during selection (0 disables). Flag: ``--residency-bias``. From 0 to 10. Default: ``None``."""
     pld: bool
     """Prompt Lookup Drafting. Use n-gram Prompt Lookup Decoding speculative drafting. Flag: ``--pld``. Default: ``False``."""
     pld_draft_tokens: int
@@ -668,6 +692,10 @@ class ServeOptions(TypedDict, total=False):
     moe_norm_rescale: bool
     loop_layers: str | None
     expert_cache_mb: int | None
+    target_ram_gb: float | None
+    pin_expert_cache: bool
+    expert_cache_policy: Literal['lfu', 'lru'] | None
+    residency_bias: float | None
     adaptive_verify: bool
 
 @final
@@ -794,7 +822,15 @@ class ServeSpec(_Spec):
     loop_layers: str | None
     """Looped Depth Layers. Loop middle decoder layers START-END:PASSES[@THRESHOLD] (e.g. 12-27:2 or 12-27:3@0.15) or path to a loop adapter. Flag: ``--loop-layers``. Default: ``None``."""
     expert_cache_mb: int | None
-    """Expert LRU Cache (MB). Host RAM LRU cache budget in MiB for offloaded MoE experts (auto-planned if unset). Flag: ``--expert-cache-mb``. From 0 to 1.04858e+06. Default: ``None``."""
+    """Expert Cache (MB). Host RAM cache budget in MiB for offloaded MoE experts (auto-planned if unset). Flag: ``--expert-cache-mb``. From 0 to 1.04858e+06. Default: ``None``."""
+    target_ram_gb: float | None
+    """Target RAM Ceiling (GB). Explicit unified memory ceiling in GiB for adaptive MoE offloading. Flag: ``--target-ram-gb``. From 4 to 2048. Default: ``None``."""
+    pin_expert_cache: bool
+    """Pin Expert Cache. Lock the host RAM expert cache arena with mlock to prevent swap eviction. Flag: ``--pin-expert-cache``. Default: ``False``."""
+    expert_cache_policy: Literal['lfu', 'lru'] | None
+    """Expert Cache Policy. Eviction policy for the offloaded expert cache (lfu or lru; default lfu). Flag: ``--expert-cache-policy``. One of: ``lfu``, ``lru``. Default: ``None``."""
+    residency_bias: float | None
+    """MoE Residency Bias. Additive router logit bonus for RAM-cached experts during selection (0 disables). Flag: ``--residency-bias``. From 0 to 10. Default: ``None``."""
     adaptive_verify: bool
     """Adaptive Verify Width. Dynamically adjust DFlash speculative draft width from acceptance rate. Flag: ``--adaptive-verify``. Default: ``False``."""
 
@@ -1513,6 +1549,7 @@ class QuantizeOptions(TypedDict, total=False):
     method: Literal['dynamic', 'q1_0', 'q2_k', 'q3_k_s', 'q3_k_m', 'q3_k_l', 'q4_0', 'q4_1', 'q4_k_s', 'q4_k_m', 'q5_0', 'q5_1', 'q5_k_s', 'q5_k_m', 'q6_k', 'q8_0', 'q8_1', 'iq4_nl', 'iq4_xs', 'tq1_0', 'tq2_0', 'mxfp4', 'nvfp4', 'bf16', 'f16', 'f32']
     lora: str | None
     kl_calibrate: bool
+    kl_validate: bool
     target_bpw: float | None
     kl_threshold: float
     importance_percentile: float
@@ -1554,6 +1591,8 @@ class QuantizeSpec(_Spec):
     """LoRA Adapter. Flag: ``--lora``. Default: ``None``."""
     kl_calibrate: bool
     """KL Calibration. Flag: ``--kl-calibrate``. Default: ``False``."""
+    kl_validate: bool
+    """Post-Quant KL Validation. Evaluate true logit-space KL divergence and top-1 flip rate after quantization. Flag: ``--kl-validate``. Default: ``False``."""
     target_bpw: float | None
     """Target BPW. Flag: ``--target-bpw``. From 1 to 16. Default: ``None``."""
     kl_threshold: float
@@ -2619,6 +2658,10 @@ class TrainCallOptions(TypedDict, total=False):
     auto_fit: bool
     no_adaptive_lr: bool
     ane: bool
+    stream_layers: bool
+    tune_vision: bool
+    tune_projector: bool
+    tune_language: bool
     full_finetune: bool
     freeze_embeddings: bool
     no_memory_check: bool
@@ -2945,6 +2988,9 @@ class ModelArchitecture:
     Nanbeige: ClassVar[ModelArchitecture]
     Lfm3: ClassVar[ModelArchitecture]
     MiniCpm5MoE: ClassVar[ModelArchitecture]
+    Mixtral: ClassVar[ModelArchitecture]
+    Olmoe: ClassVar[ModelArchitecture]
+    Glm4Moe: ClassVar[ModelArchitecture]
 
 @final
 class Tokenizer:
@@ -3252,6 +3298,10 @@ class InferCallOptions(TypedDict, total=False):
     moe_norm_rescale: bool
     loop_layers: str | None
     expert_cache_mb: int | None
+    target_ram_gb: float | None
+    pin_expert_cache: bool
+    expert_cache_policy: Literal['lfu', 'lru'] | None
+    residency_bias: float | None
     pld: bool
     pld_draft_tokens: int
     adaptive_verify: bool

@@ -12,14 +12,28 @@ can do here with the same fields, defaults and checks.
 
 ## Install
 
-The package is not published to PyPI yet, so build it from a checkout with
-[maturin](https://www.maturin.rs):
+When released on PyPI:
+
+```bash
+pip install pmetal
+```
+
+Or build from a checkout with [maturin](https://www.maturin.rs):
 
 ```bash
 cd crates/pmetal-py
 pip install maturin
 maturin develop --profile wheel
 ```
+
+### Switch from Unsloth on Apple Silicon in 1 import
+
+```python
+# Replace: from unsloth import FastLanguageModel
+from pmetal import FastLanguageModel, FastVisionModel, SFTConfig, SFTTrainer
+```
+
+`FastLanguageModel`, `FastVisionModel`, `FastModel`, `SFTTrainer`, and `GRPOTrainer` accept local paths, `list[dict]`, or Hugging Face `Dataset` objects directly.
 
 `just build-wheel` builds the wheel the way a release ships it (MLX linked
 statically, the command line and the metallib inside the package) into

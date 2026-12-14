@@ -35,6 +35,8 @@ from ._jobs import (
 )
 from .fast import (
     FastLanguageModel as FastLanguageModel,
+    FastModel as FastModel,
+    FastVisionModel as FastVisionModel,
     GRPOConfig as GRPOConfig,
     GRPOTrainer as GRPOTrainer,
     SFTConfig as SFTConfig,

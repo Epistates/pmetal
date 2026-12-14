@@ -25,8 +25,9 @@ specs and native Apple Silicon engines::
 from __future__ import annotations
 
 import contextlib
+import json
 import shutil
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -93,6 +94,35 @@ def _resolve_gradient_checkpointing(value: bool | str) -> bool:
     if isinstance(value, str):
         return value.strip().lower() not in ("", "false", "0", "none", "off")
     return bool(value)
+
+
+def _stage_dataset(dataset: str | Path | Iterable[Mapping[str, Any]] | Any, output_dir: str | Path, name: str) -> str:
+    """Normalize a dataset path, HF ``Dataset``, or in-memory rows to a JSONL file path."""
+    if isinstance(dataset, (str, Path)):
+        return str(dataset)
+
+    out_root = Path(output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    staged = out_root / f".pmetal_{name}.jsonl"
+
+    # Duck-typed Hugging Face datasets.Dataset (has .to_json(path, orient=...))
+    to_json = getattr(dataset, "to_json", None)
+    if callable(to_json):
+        to_json(str(staged))
+        return str(staged)
+
+    if isinstance(dataset, Iterable):
+        with staged.open("w", encoding="utf-8") as fh:
+            for row in dataset:
+                if not isinstance(row, Mapping):
+                    raise TypeError(f"Expected mapping rows in {name} dataset, got {type(row).__name__}")
+                fh.write(json.dumps(dict(row), ensure_ascii=False) + "\n")
+        return str(staged)
+
+    raise TypeError(
+        f"Unsupported {name} dataset type {type(dataset).__name__}: expected str, Path, "
+        "HuggingFace Dataset (.to_json), or iterable of dicts"
+    )
 
 
 class FastLanguageModel:
@@ -308,13 +338,17 @@ class FastLanguageModel:
 
     def train(
         self,
-        dataset: str,
+        dataset: str | Path | Iterable[Mapping[str, Any]] | Any,
         *,
         callbacks: Sequence[object] | None = None,
         **overrides: Any,
     ) -> TrainResult:
         """Run SFT / LoRA / QLoRA / QAT fine-tuning in-process."""
-        spec = self.to_train_spec(dataset, **overrides)
+        out_dir = overrides.get("output_dir", "./output")
+        staged = _stage_dataset(dataset, out_dir, "train")
+        if "eval_dataset" in overrides and overrides["eval_dataset"] is not None:
+            overrides["eval_dataset"] = _stage_dataset(overrides["eval_dataset"], out_dir, "eval")
+        spec = self.to_train_spec(staged, **overrides)
         trainer = Trainer(spec)
         if callbacks:
             for cb in callbacks:
@@ -326,7 +360,7 @@ class FastLanguageModel:
 
     def grpo(
         self,
-        dataset: str,
+        dataset: str | Path | Iterable[Mapping[str, Any]] | Any,
         *,
         reward_funcs: Sequence[Callable[..., Sequence[float]]] | None = None,
         reward_weights: Sequence[float] | None = None,
@@ -334,7 +368,9 @@ class FastLanguageModel:
         **overrides: Any,
     ) -> GrpoResult:
         """Run GRPO / DAPO / GSPO reasoning reinforcement learning in-process."""
-        spec = self.to_grpo_spec(dataset, **overrides)
+        out_dir = overrides.get("output_dir", "./output/grpo")
+        staged = _stage_dataset(dataset, out_dir, "grpo_train")
+        spec = self.to_grpo_spec(staged, **overrides)
         result = GrpoTrainer(spec, reward_funcs, reward_weights, callbacks).train()
         self.adapter_path = _resolve_adapter_path(spec.output_dir)
         self._loaded_model = None
@@ -446,6 +482,10 @@ class SFTConfig:
     zero_stage: int = 0
     distributed_auto: bool = False
     distributed_peers: str | Sequence[str] | None = None
+    stream_layers: bool = False
+    tune_vision: bool = False
+    tune_projector: bool = True
+    tune_language: bool = True
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_train_overrides(self) -> dict[str, Any]:
@@ -488,6 +528,14 @@ class SFTConfig:
             )
             if peers:
                 overrides["distributed_peers"] = peers
+        if self.stream_layers:
+            overrides["stream_layers"] = True
+        if self.tune_vision:
+            overrides["tune_vision"] = True
+        if not self.tune_projector:
+            overrides["tune_projector"] = False
+        if not self.tune_language:
+            overrides["tune_language"] = False
         overrides.update(self.extra)
         return overrides
 
@@ -499,8 +547,8 @@ class SFTTrainer:
         self,
         *,
         model: FastLanguageModel,
-        train_dataset: str,
-        eval_dataset: str | None = None,
+        train_dataset: str | Path | Iterable[Mapping[str, Any]] | Any,
+        eval_dataset: str | Path | Iterable[Mapping[str, Any]] | Any | None = None,
         args: SFTConfig | None = None,
         callbacks: Sequence[object] | None = None,
     ) -> None:
@@ -512,15 +560,62 @@ class SFTTrainer:
 
     def to_spec(self) -> TrainSpec:
         overrides = self.args.to_train_overrides()
+        staged_train = _stage_dataset(self.train_dataset, self.args.output_dir, "train")
         if self.eval_dataset is not None:
-            overrides["eval_dataset"] = self.eval_dataset
-        return self.model.to_train_spec(self.train_dataset, **overrides)
+            overrides["eval_dataset"] = _stage_dataset(self.eval_dataset, self.args.output_dir, "eval")
+        return self.model.to_train_spec(staged_train, **overrides)
 
     def train(self) -> TrainResult:
         overrides = self.args.to_train_overrides()
         if self.eval_dataset is not None:
             overrides["eval_dataset"] = self.eval_dataset
         return self.model.train(self.train_dataset, callbacks=self.callbacks, **overrides)
+
+
+class FastVisionModel(FastLanguageModel):
+    """Unsloth ``FastVisionModel``-compatible handle for VLM LoRA/QLoRA fine-tuning."""
+
+    @classmethod
+    def get_peft_model(
+        cls,
+        model: FastLanguageModel,
+        *,
+        r: int = 16,
+        lora_alpha: float = 16.0,
+        lora_dropout: float = 0.0,
+        use_rslora: bool = False,
+        use_dora: bool = False,
+        use_gradient_checkpointing: bool | str = "unsloth",
+        random_state: int = 42,
+        target_modules: Sequence[str] | None = None,
+        finetune_vision_layers: bool = True,
+        finetune_language_layers: bool = True,
+        finetune_attention_modules: bool = True,
+        finetune_mlp_modules: bool = True,
+        **extra_train_options: Any,
+    ) -> FastLanguageModel:
+        """Attach VLM LoRA hyperparameters matching ``unsloth.FastVisionModel.get_peft_model``."""
+        _ = (finetune_attention_modules, finetune_mlp_modules)
+        extra_train_options = dict(extra_train_options)
+        if finetune_vision_layers:
+            extra_train_options.setdefault("tune_vision", True)
+        if not finetune_language_layers:
+            extra_train_options.setdefault("tune_language", False)
+        return super().get_peft_model(
+            model,
+            r=r,
+            lora_alpha=lora_alpha,
+            lora_dropout=lora_dropout,
+            use_rslora=use_rslora,
+            use_dora=use_dora,
+            use_gradient_checkpointing=use_gradient_checkpointing,
+            random_state=random_state,
+            target_modules=target_modules,
+            **extra_train_options,
+        )
+
+
+FastModel = FastLanguageModel
 
 
 @dataclass
@@ -570,7 +665,7 @@ class GRPOTrainer:
         self,
         *,
         model: FastLanguageModel,
-        train_dataset: str,
+        train_dataset: str | Path | Iterable[Mapping[str, Any]] | Any,
         reward_funcs: Sequence[Callable[..., Sequence[float]]] | None = None,
         reward_weights: Sequence[float] | None = None,
         args: GRPOConfig | None = None,
@@ -584,7 +679,8 @@ class GRPOTrainer:
         self.callbacks = callbacks
 
     def to_spec(self) -> GrpoSpec:
-        return self.model.to_grpo_spec(self.train_dataset, **self.args.to_grpo_overrides())
+        staged = _stage_dataset(self.train_dataset, self.args.output_dir, "grpo_train")
+        return self.model.to_grpo_spec(staged, **self.args.to_grpo_overrides())
 
     def train(self) -> GrpoResult:
         return self.model.grpo(

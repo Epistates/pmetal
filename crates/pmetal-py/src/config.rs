@@ -278,6 +278,9 @@ pub enum PyModelArchitecture {
     Nanbeige,
     Lfm3,
     MiniCpm5MoE,
+    Mixtral,
+    Olmoe,
+    Glm4Moe,
 }
 
 impl From<pmetal_models::ModelArchitecture> for PyModelArchitecture {
@@ -308,6 +311,9 @@ impl From<pmetal_models::ModelArchitecture> for PyModelArchitecture {
             A::Nanbeige => Self::Nanbeige,
             A::Lfm3 => Self::Lfm3,
             A::MiniCpm5MoE => Self::MiniCpm5MoE,
+            A::Mixtral => Self::Mixtral,
+            A::Olmoe => Self::Olmoe,
+            A::Glm4Moe => Self::Glm4Moe,
             other => unreachable!("unhandled ModelArchitecture variant: {other:?}"),
         }
     }

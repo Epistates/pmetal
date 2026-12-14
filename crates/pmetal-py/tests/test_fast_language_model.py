@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest import mock
 
 import pmetal
 import pytest
-from pmetal import FastLanguageModel, GRPOConfig, GRPOTrainer, SFTConfig, SFTTrainer
+from pmetal import (
+    FastLanguageModel,
+    FastModel,
+    FastVisionModel,
+    GRPOConfig,
+    GRPOTrainer,
+    SFTConfig,
+    SFTTrainer,
+)
 
 
 def test_fast_language_model_qlora_and_peft_to_train_spec() -> None:
@@ -180,3 +189,68 @@ def test_generate_uses_model_load_or_infer_for_adapter(tmp_path: Path) -> None:
             top_k=20,
             seed=3,
         )
+
+
+def test_fast_vision_model_and_in_memory_dataset_staging(tmp_path: Path) -> None:
+    assert FastModel is FastLanguageModel
+
+    model, _ = FastVisionModel.from_pretrained(
+        "Qwen/Qwen3.5-4B",
+        max_seq_length=1024,
+        load_in_4bit=True,
+        load_tokenizer=False,
+    )
+    model = FastVisionModel.get_peft_model(
+        model,
+        r=8,
+        lora_alpha=16,
+        finetune_vision_layers=True,
+        finetune_language_layers=False,
+    )
+    assert model.extra_train_options["tune_vision"] is True
+    assert model.extra_train_options["tune_language"] is False
+
+    # list[dict] staging
+    rows = [{"text": "hello world"}, {"text": "apple silicon"}]
+    out_dir = tmp_path / "staged_list"
+    trainer = SFTTrainer(
+        model=model,
+        train_dataset=rows,
+        args=SFTConfig(
+            output_dir=str(out_dir),
+            stream_layers=True,
+            tune_vision=True,
+            tune_projector=False,
+            tune_language=False,
+        ),
+    )
+    overrides = trainer.args.to_train_overrides()
+    assert overrides["stream_layers"] is True
+    assert overrides["tune_vision"] is True
+    assert overrides["tune_projector"] is False
+    assert overrides["tune_language"] is False
+
+    # Duck-typed HuggingFace Dataset (.to_json) staging for GRPO
+    class FakeHFDataset:
+        def to_json(self, path: str) -> None:
+            Path(path).write_text(json.dumps({"prompt": "2+2?"}) + "\n", encoding="utf-8")
+
+    grpo_out = tmp_path / "staged_hf"
+    grpo_spec = GRPOTrainer(
+        model=model,
+        train_dataset=FakeHFDataset(),
+        args=GRPOConfig(output_dir=str(grpo_out)),
+    ).to_spec()
+    assert Path(grpo_spec.dataset).is_file()
+    assert "2+2?" in Path(grpo_spec.dataset).read_text(encoding="utf-8")
+
+    # Verify list[dict] staging works when calling SFTTrainer.to_spec() cleanly
+    plain_model, _ = FastLanguageModel.from_pretrained("Qwen/Qwen3-0.6B", load_tokenizer=False)
+    sft_spec = SFTTrainer(
+        model=plain_model,
+        train_dataset=rows,
+        args=SFTConfig(output_dir=str(out_dir)),
+    ).to_spec()
+    staged_lines = Path(sft_spec.dataset).read_text(encoding="utf-8").splitlines()
+    assert len(staged_lines) == 2
+    assert json.loads(staged_lines[0]) == {"text": "hello world"}
