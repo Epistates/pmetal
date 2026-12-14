@@ -291,6 +291,9 @@ pub enum ModelArchitecture {
     Qwen2,
     Qwen3,
     Qwen3MoE,
+    Mixtral,
+    Olmoe,
+    Glm4Moe,
     Gemma,
     Mistral,
     Phi,
@@ -329,6 +332,9 @@ impl std::fmt::Display for ModelArchitecture {
             Self::Qwen2 => write!(f, "Qwen 2"),
             Self::Qwen3 => write!(f, "Qwen 3"),
             Self::Qwen3MoE => write!(f, "Qwen 3 MoE"),
+            Self::Mixtral => write!(f, "Mixtral"),
+            Self::Olmoe => write!(f, "OLMoE"),
+            Self::Glm4Moe => write!(f, "GLM-4.5 MoE"),
             Self::Gemma => write!(f, "Gemma"),
             Self::Mistral => write!(f, "Mistral"),
             Self::Phi => write!(f, "Phi"),
@@ -392,6 +398,9 @@ impl ModelArchitecture {
             Self::Qwen2 => "Qwen2",
             Self::Qwen3 => "Qwen3",
             Self::Qwen3MoE => "Qwen3MoE",
+            Self::Mixtral => "Mixtral",
+            Self::Olmoe => "Olmoe",
+            Self::Glm4Moe => "Glm4Moe",
             Self::Gemma => "Gemma",
             Self::Mistral => "Mistral",
             Self::Phi => "Phi",
@@ -450,6 +459,9 @@ impl ModelArchitecture {
             Self::Qwen2 => round_trip!(Qwen2Config, config_content),
             Self::Qwen3 => round_trip!(Qwen3Config, config_content),
             Self::Qwen3MoE => round_trip!(Qwen3MoEConfig, config_content),
+            Self::Mixtral => round_trip!(MixtralConfig, config_content),
+            Self::Olmoe => round_trip!(OlmoeConfig, config_content),
+            Self::Glm4Moe => round_trip!(Glm4MoeConfig, config_content),
             Self::Gemma => {
                 let parsed = parse_gemma_config(&nested)?;
                 serde_json::to_value(&parsed).map_err(|e| Exception::custom(e.to_string()))
@@ -530,6 +542,9 @@ macro_rules! dispatch_all {
             Self::Qwen2($m) => $body,
             Self::Qwen3($m) => $body,
             Self::Qwen3MoE($m) => $body,
+            Self::Mixtral($m) => $body,
+            Self::Olmoe($m) => $body,
+            Self::Glm4Moe($m) => $body,
             Self::Gemma($m) => $body,
             Self::Mistral($m) => $body,
             Self::Phi($m) => $body,
@@ -586,6 +601,9 @@ macro_rules! dispatch_architecture {
             Self::Qwen2(_) => ModelArchitecture::Qwen2,
             Self::Qwen3(_) => ModelArchitecture::Qwen3,
             Self::Qwen3MoE(_) => ModelArchitecture::Qwen3MoE,
+            Self::Mixtral(_) => ModelArchitecture::Mixtral,
+            Self::Olmoe(_) => ModelArchitecture::Olmoe,
+            Self::Glm4Moe(_) => ModelArchitecture::Glm4Moe,
             Self::Gemma(_) => ModelArchitecture::Gemma,
             Self::Mistral(_) => ModelArchitecture::Mistral,
             Self::Phi(_) => ModelArchitecture::Phi,
@@ -973,6 +991,9 @@ pub enum DynamicModel {
     Qwen2(Qwen2ForCausalLM),
     Qwen3(Qwen3ForCausalLM),
     Qwen3MoE(Qwen3MoE),
+    Mixtral(MixtralForCausalLM),
+    Olmoe(OlmoeForCausalLM),
+    Glm4Moe(Glm4MoeForCausalLM),
     Gemma(GemmaForCausalLM),
     Mistral(MistralForCausalLM),
     Phi(PhiForCausalLM),
@@ -1050,6 +1071,25 @@ impl DynamicModel {
             }
             ModelArchitecture::Qwen3MoE => {
                 simple_new!(Qwen3MoEConfig, Qwen3MoE::new, config_content, Qwen3MoE)
+            }
+            ModelArchitecture::Mixtral => {
+                simple_new!(
+                    MixtralConfig,
+                    MixtralForCausalLM::new,
+                    config_content,
+                    Mixtral
+                )
+            }
+            ModelArchitecture::Olmoe => {
+                simple_new!(OlmoeConfig, OlmoeForCausalLM::new, config_content, Olmoe)
+            }
+            ModelArchitecture::Glm4Moe => {
+                simple_new!(
+                    Glm4MoeConfig,
+                    Glm4MoeForCausalLM::new,
+                    config_content,
+                    Glm4Moe
+                )
             }
             ModelArchitecture::Gemma => Ok(Self::Gemma(GemmaForCausalLM::new(
                 parse_gemma_config(config_content)?,
@@ -1282,6 +1322,82 @@ impl DynamicModel {
                 )?;
                 eval_module_parameters_batched(&model)?;
                 Ok(Self::Qwen3MoE(model))
+            }
+            ModelArchitecture::Mixtral => {
+                let config: MixtralConfig = json5::from_str(&config_content)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let skip_routed_experts =
+                    options.prefer_expert_offload && config.num_local_experts > 0;
+                let mut model = MixtralForCausalLM::new(config)?;
+                let mut policy = ModelArchitecture::Mixtral
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.block_sparse_moe.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                load_with_stacked_experts_filtered(
+                    "mixtral",
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    skip_routed_experts,
+                )?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Mixtral(model))
+            }
+            ModelArchitecture::Olmoe => {
+                let config: OlmoeConfig = json5::from_str(&config_content)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let skip_routed_experts = options.prefer_expert_offload && config.num_experts > 0;
+                let mut model = OlmoeForCausalLM::new(config)?;
+                let mut policy = ModelArchitecture::Olmoe
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.mlp.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                load_with_stacked_experts_filtered(
+                    "olmoe",
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    skip_routed_experts,
+                )?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Olmoe(model))
+            }
+            ModelArchitecture::Glm4Moe => {
+                let config: Glm4MoeConfig = json5::from_str(&config_content)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let skip_routed_experts = options.prefer_expert_offload && config.num_experts() > 0;
+                let mut model = Glm4MoeForCausalLM::new(config)?;
+                let mut policy = ModelArchitecture::Glm4Moe
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.mlp.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                load_with_stacked_experts_filtered(
+                    "glm4_moe",
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    skip_routed_experts,
+                )?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Glm4Moe(model))
             }
             ModelArchitecture::Gemma => {
                 let config = parse_gemma_config(&config_content)?;
@@ -2155,7 +2271,7 @@ impl DynamicModel {
         dispatch_groups!(self;
             [Llama, Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Qwen4Exp, Gemma4, Inkling2, Nanbeige, Lfm3, MiniCpm5MoE]
                 => |m| m.forward(input_ids, mask),
-            [Llama4, Qwen3MoE, DeepSeek, Cohere, Granite, GptOss]
+            [Llama4, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, DeepSeek, Cohere, Granite, GptOss]
                 => |m| m.forward(input_ids, mask, None);
             // Text-only: this signature carries no images, so the cross-attention
             // layers are skipped. Image conditioning goes through `as_mllama_mut()`.
@@ -2196,7 +2312,7 @@ impl DynamicModel {
     ) -> Result<Array, Exception> {
         dispatch_groups!(self;
             [
-                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Qwen3Next, Gemma, Gemma4,
+                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Qwen3Next, Gemma, Gemma4,
                 Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, NemotronH, GptOss, Mllama,
                 Nanbeige, Lfm3, MiniCpm5MoE
             ] => |m| m.forward_with_positions(input_ids, mask, positions);
@@ -2302,6 +2418,9 @@ impl DynamicModel {
                 | Self::Qwen2(_)
                 | Self::Qwen3(_)
                 | Self::Qwen3MoE(_)
+                | Self::Mixtral(_)
+                | Self::Olmoe(_)
+                | Self::Glm4Moe(_)
                 | Self::Qwen3Next(_)
                 | Self::Gemma(_)
                 | Self::Gemma4(_)
@@ -2366,6 +2485,9 @@ impl DynamicModel {
                 => |m| m.model.forward(input_ids, mask, None),
             [Gemma4, Phi, Phi4]
                 => |m| m.model.forward_with_cache(input_ids, mask, None);
+            Self::Mixtral(m) => m.model.forward_with_capture(input_ids, mask, None, None, None),
+            Self::Olmoe(m) => m.model.forward_with_capture(input_ids, mask, None, None, None),
+            Self::Glm4Moe(m) => m.model.forward_with_capture(input_ids, mask, None, None, None),
             Self::NemotronH(m) => m.backbone.forward(input_ids, mask),
             Self::Bert(m) => EncoderModel::forward(m, input_ids, mask),
             // DiffusionGemma: the causal encoder trunk is the pre-LM-head representation.
@@ -2403,6 +2525,9 @@ impl DynamicModel {
                 Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss,
                 Nanbeige, Lfm3, MiniCpm5MoE
             ] => |m| m.model.forward_with_positions(input_ids, mask, p);
+            Self::Mixtral(m) => m.model.forward_with_capture(input_ids, mask, None, p, None),
+            Self::Olmoe(m) => m.model.forward_with_capture(input_ids, mask, None, p, None),
+            Self::Glm4Moe(m) => m.model.forward_with_capture(input_ids, mask, None, p, None),
             Self::Llama4(m) => m.model.forward(input_ids, mask, p),
             Self::NemotronH(m) => m.backbone.forward_with_positions(input_ids, mask, p),
             Self::Mllama(m) => m
@@ -2434,7 +2559,7 @@ impl DynamicModel {
     ) -> Result<Array, Exception> {
         dispatch_groups!(self;
             [
-                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Gemma, Mistral, Phi, Phi4,
+                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Gemma, Mistral, Phi, Phi4,
                 DeepSeek, Cohere, Granite, GptOss, Gemma4, Mllama, Nanbeige, MiniCpm5MoE
             ] => |m| m.forward_with_cache_last(input_ids, mask, cache);
             Self::NemotronH(_)
@@ -2457,7 +2582,7 @@ impl DynamicModel {
     ) -> Result<Array, Exception> {
         dispatch_groups!(self;
             [
-                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Gemma, Mistral, Phi, Phi4,
+                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Gemma, Mistral, Phi, Phi4,
                 DeepSeek, Cohere, Granite, GptOss, Gemma4, Mllama, Nanbeige, MiniCpm5MoE
             ] => |m| m.forward_with_cache(input_ids, mask, cache);
             // Hybrid recurrent+attention models require both a KV cache and a
@@ -2527,7 +2652,7 @@ impl DynamicModel {
     fn grad_checkpoint_flag_mut(&mut self) -> Option<&mut bool> {
         dispatch_groups!(self;
             [
-                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Qwen3Next, Gemma, Mistral,
+                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Qwen3Next, Gemma, Mistral,
                 Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, Nanbeige, Lfm3, MiniCpm5MoE
             ] => |m| Some(&mut m.model.grad_checkpoint);
             Self::NemotronH(m) => Some(&mut m.backbone.grad_checkpoint),
@@ -2556,7 +2681,7 @@ impl DynamicModel {
     pub fn token_embedding_mut(&mut self) -> Option<&mut nn::Embedding> {
         dispatch_groups!(self;
             [
-                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Qwen3Next, Qwen4Exp, Gemma,
+                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Qwen3Next, Qwen4Exp, Gemma,
                 Gemma4, Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, Inkling2,
                 Nanbeige, Lfm3, MiniCpm5MoE
             ] => |m| Some(&mut m.model.embed_tokens);
@@ -2570,7 +2695,7 @@ impl DynamicModel {
     fn lm_head_layer(&self) -> Option<&nn::Linear> {
         dispatch_groups!(self;
             [
-                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Qwen3Next, Qwen4Exp,
+                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Qwen3Next, Qwen4Exp,
                 Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, NemotronH,
                 Nanbeige, Lfm3, MiniCpm5MoE
             ] => |m| m.lm_head.as_ref();
@@ -2731,6 +2856,24 @@ impl DynamicModel {
                 max_seq_len,
                 m.config.num_kv_heads() as usize,
                 m.config.head_dim as usize,
+            )),
+            Self::Mixtral(m) => KVCache::new(KVCacheConfig::new(
+                m.config.num_hidden_layers as usize,
+                max_seq_len,
+                m.config.num_kv_heads() as usize,
+                m.config.head_dim() as usize,
+            )),
+            Self::Olmoe(m) => KVCache::new(KVCacheConfig::new(
+                m.config.num_hidden_layers as usize,
+                max_seq_len,
+                m.config.num_kv_heads() as usize,
+                m.config.head_dim() as usize,
+            )),
+            Self::Glm4Moe(m) => KVCache::new(KVCacheConfig::new(
+                m.config.num_hidden_layers as usize,
+                max_seq_len,
+                m.config.num_kv_heads() as usize,
+                m.config.head_dim() as usize,
             )),
             Self::Cohere(m) => KVCache::new(KVCacheConfig::new(
                 m.config.num_hidden_layers as usize,
@@ -3011,6 +3154,9 @@ impl DynamicModel {
             Self::Qwen4Exp(m) => m.set_moe_routing_override(override_cfg),
             Self::Qwen3Next(m) => m.set_moe_routing_override(override_cfg),
             Self::Qwen3MoE(m) => m.set_moe_routing_override(override_cfg),
+            Self::Mixtral(m) => m.set_moe_routing_override(override_cfg),
+            Self::Olmoe(m) => m.set_moe_routing_override(override_cfg),
+            Self::Glm4Moe(m) => m.set_moe_routing_override(override_cfg),
             other => Err(Exception::custom(format!(
                 "MoE routing override (--moe-top-k / --moe-norm-rescale) is not supported for architecture {:?}",
                 other.architecture()
@@ -3074,7 +3220,7 @@ impl DynamicModel {
         dispatch_groups!(self;
             [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Inkling2, Nanbeige, Lfm3, MiniCpm5MoE]
                 => |m| m.config().vocab_size(),
-            [Llama4, Qwen3MoE, DeepSeek, Cohere, Granite, Gemma4, Qwen4Exp]
+            [Llama4, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, DeepSeek, Cohere, Granite, Gemma4, Qwen4Exp]
                 => |m| m.config.vocab_size;
             Self::Llama(m) => m.model.config.vocab_size,
             Self::GptOss(m) => m.config().vocab_size,
@@ -3088,7 +3234,7 @@ impl DynamicModel {
         dispatch_groups!(self;
             [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Inkling2, Nanbeige, Lfm3, MiniCpm5MoE]
                 => |m| m.config().hidden_size(),
-            [Llama4, Qwen3MoE, DeepSeek, Cohere, Granite, Gemma4, Qwen4Exp]
+            [Llama4, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, DeepSeek, Cohere, Granite, Gemma4, Qwen4Exp]
                 => |m| m.config.hidden_size;
             Self::Llama(m) => m.model.config.hidden_size,
             Self::GptOss(m) => m.config().hidden_size,
@@ -3117,6 +3263,9 @@ impl DynamicModel {
             Self::Qwen3Next(m) => m.enable_expert_offloading(experts_dir),
             Self::Qwen4Exp(m) => m.enable_expert_offloading(experts_dir),
             Self::Qwen3MoE(m) => m.enable_expert_offloading(experts_dir),
+            Self::Mixtral(m) => m.enable_expert_offloading(experts_dir),
+            Self::Olmoe(m) => m.enable_expert_offloading(experts_dir),
+            Self::Glm4Moe(m) => m.enable_expert_offloading(experts_dir),
             Self::DeepSeek(m) => m.enable_expert_offloading(experts_dir),
             Self::MiniCpm5MoE(m) => m.enable_expert_offloading(experts_dir),
             Self::Gemma4(m) => m.enable_expert_offloading(experts_dir),
@@ -3146,6 +3295,9 @@ impl DynamicModel {
             Self::Qwen3MoE(m) => {
                 m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes)
             }
+            Self::Mixtral(m) => m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes),
+            Self::Olmoe(m) => m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes),
+            Self::Glm4Moe(m) => m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes),
             Self::DeepSeek(m) => {
                 m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes)
             }
@@ -3177,6 +3329,9 @@ impl DynamicModel {
             Self::Qwen3Next(m) => m.enable_expert_offloading_with_options(experts_dir, options),
             Self::Qwen4Exp(m) => m.enable_expert_offloading_with_options(experts_dir, options),
             Self::Qwen3MoE(m) => m.enable_expert_offloading_with_options(experts_dir, options),
+            Self::Mixtral(m) => m.enable_expert_offloading_with_options(experts_dir, options),
+            Self::Olmoe(m) => m.enable_expert_offloading_with_options(experts_dir, options),
+            Self::Glm4Moe(m) => m.enable_expert_offloading_with_options(experts_dir, options),
             Self::DeepSeek(m) => m.enable_expert_offloading_with_options(experts_dir, options),
             Self::MiniCpm5MoE(m) => m.enable_expert_offloading_with_options(experts_dir, options),
             Self::Gemma4(m) => m.enable_expert_offloading_with_options(experts_dir, options),
@@ -3195,6 +3350,9 @@ impl DynamicModel {
             Self::Qwen3Next(m) => m.offloaded_experts(),
             Self::Qwen4Exp(m) => m.offloaded_experts(),
             Self::Qwen3MoE(m) => m.offloaded_experts(),
+            Self::Mixtral(m) => m.offloaded_experts(),
+            Self::Olmoe(m) => m.offloaded_experts(),
+            Self::Glm4Moe(m) => m.offloaded_experts(),
             Self::DeepSeek(m) => m.offloaded_experts(),
             Self::MiniCpm5MoE(m) => m.offloaded_experts(),
             Self::Gemma4(m) => m.offloaded_experts(),
@@ -3225,6 +3383,9 @@ impl DynamicModel {
             Self::Qwen3Next(m) => m.requires_expert_offloading(),
             Self::Qwen4Exp(m) => m.requires_expert_offloading(),
             Self::Qwen3MoE(m) => m.requires_expert_offloading(),
+            Self::Mixtral(m) => m.requires_expert_offloading(),
+            Self::Olmoe(m) => m.requires_expert_offloading(),
+            Self::Glm4Moe(m) => m.requires_expert_offloading(),
             Self::DeepSeek(m) => m.requires_expert_offloading(),
             Self::MiniCpm5MoE(m) => m.requires_expert_offloading(),
             Self::Gemma4(m) => m.requires_expert_offloading(),

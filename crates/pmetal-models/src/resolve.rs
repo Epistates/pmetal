@@ -136,6 +136,10 @@ const MODEL_TYPES: &[(&str, ModelArchitecture)] = &[
     ("diffusion_gemma", ModelArchitecture::DiffusionGemma),
     ("diffusion_gemma_text", ModelArchitecture::DiffusionGemma),
     ("mistral", ModelArchitecture::Mistral),
+    ("mixtral", ModelArchitecture::Mixtral),
+    ("olmoe", ModelArchitecture::Olmoe),
+    ("glm4_moe", ModelArchitecture::Glm4Moe),
+    ("glm4_moe_lite", ModelArchitecture::Glm4Moe),
     ("phi4", ModelArchitecture::Phi4),
     // `ModelArchitecture::Phi` is a Phi-3 implementation. `model_type: "phi"`
     // is Phi-1 / Phi-1.5 / Phi-2, which share none of it (parallel block,
@@ -232,6 +236,10 @@ const CLASSES: &[(&str, ModelArchitecture)] = &[
         ModelArchitecture::DiffusionGemma,
     ),
     ("mistralforcausallm", ModelArchitecture::Mistral),
+    ("mixtralforcausallm", ModelArchitecture::Mixtral),
+    ("olmoeforcausallm", ModelArchitecture::Olmoe),
+    ("glm4moeforcausallm", ModelArchitecture::Glm4Moe),
+    ("glm4moeliteforcausallm", ModelArchitecture::Glm4Moe),
     ("phi3forcausallm", ModelArchitecture::Phi),
     ("deepseekv2forcausallm", ModelArchitecture::DeepSeek),
     ("deepseekv3forcausallm", ModelArchitecture::DeepSeek),
@@ -294,12 +302,15 @@ fn is_encoder_class(lower: &str) -> bool {
 
 impl ModelArchitecture {
     /// Every architecture the dispatcher routes to.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 27] = [
         Self::Llama,
         Self::Llama4,
         Self::Qwen2,
         Self::Qwen3,
         Self::Qwen3MoE,
+        Self::Mixtral,
+        Self::Olmoe,
+        Self::Glm4Moe,
         Self::Gemma,
         Self::Mistral,
         Self::Phi,
@@ -454,6 +465,9 @@ mod tests {
                 | ModelArchitecture::Qwen2
                 | ModelArchitecture::Qwen3
                 | ModelArchitecture::Qwen3MoE
+                | ModelArchitecture::Mixtral
+                | ModelArchitecture::Olmoe
+                | ModelArchitecture::Glm4Moe
                 | ModelArchitecture::Gemma
                 | ModelArchitecture::Mistral
                 | ModelArchitecture::Phi

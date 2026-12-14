@@ -549,6 +549,54 @@ fn nanbeige_lfm3_and_minicpm5_moe_resolve_and_construct_from_config() {
                 "use_gated_attention": true
             }"#,
         ),
+        (
+            ModelArchitecture::Mixtral,
+            r#"{
+                "architectures": ["MixtralForCausalLM"],
+                "model_type": "mixtral",
+                "vocab_size": 32,
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "num_local_experts": 4,
+                "num_experts_per_tok": 2
+            }"#,
+        ),
+        (
+            ModelArchitecture::Olmoe,
+            r#"{
+                "architectures": ["OlmoeForCausalLM"],
+                "model_type": "olmoe",
+                "vocab_size": 32,
+                "hidden_size": 16,
+                "intermediate_size": 24,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "num_experts": 4,
+                "num_experts_per_tok": 2
+            }"#,
+        ),
+        (
+            ModelArchitecture::Glm4Moe,
+            r#"{
+                "architectures": ["Glm4MoeForCausalLM"],
+                "model_type": "glm4_moe",
+                "vocab_size": 32,
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "moe_intermediate_size": 16,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "n_routed_experts": 4,
+                "num_experts_per_tok": 2,
+                "n_shared_experts": 1,
+                "first_k_dense_replace": 1
+            }"#,
+        ),
     ];
 
     for (expected_arch, cfg_json) in cases {

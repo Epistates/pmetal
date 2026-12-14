@@ -29,6 +29,10 @@ enum ExpertTensorLayout {
         layer_prefix: String,
         sub_prefix: String,
     },
+    SplitW1W2W3PerExpert {
+        layer_prefix: String,
+        sub_prefix: String,
+    },
     SplitPlainPerExpert {
         layer_prefix: String,
     },
@@ -70,6 +74,14 @@ enum ProjectionKind {
 }
 
 impl ProjectionKind {
+    fn w_name(self) -> &'static str {
+        match self {
+            Self::Gate => "w1",
+            Self::Up => "w3",
+            Self::Down => "w2",
+        }
+    }
+
     fn split_name(self) -> &'static str {
         match self {
             Self::Gate => "gate_proj",
@@ -451,6 +463,17 @@ impl ExpertTensorLayout {
                     });
                 }
             }
+            let block_sparse_sub = ".block_sparse_moe.experts.";
+            if names.iter().any(|n| {
+                n.starts_with(&dot_prefix)
+                    && n.contains(block_sparse_sub)
+                    && n.ends_with(".w1.weight")
+            }) {
+                return Ok(Self::SplitW1W2W3PerExpert {
+                    layer_prefix: prefix.to_string(),
+                    sub_prefix: block_sparse_sub.to_string(),
+                });
+            }
         }
 
         bail!("Could not detect expert tensor layout from checkpoint tensor names")
@@ -459,6 +482,7 @@ impl ExpertTensorLayout {
     fn layer_prefix(&self) -> &str {
         match self {
             Self::SplitPerExpert { layer_prefix, .. }
+            | Self::SplitW1W2W3PerExpert { layer_prefix, .. }
             | Self::SplitPlainPerExpert { layer_prefix }
             | Self::StackedSwitchMlp { layer_prefix, .. }
             | Self::StackedPlainSwitchMlp { layer_prefix }
@@ -472,6 +496,10 @@ impl ExpertTensorLayout {
             Self::SplitPerExpert { sub_prefix, .. } => {
                 rest_after_layer_idx.starts_with(sub_prefix)
                     && rest_after_layer_idx.ends_with(".up_proj.weight")
+            }
+            Self::SplitW1W2W3PerExpert { sub_prefix, .. } => {
+                rest_after_layer_idx.starts_with(sub_prefix)
+                    && rest_after_layer_idx.ends_with(".w3.weight")
             }
             Self::SplitPlainPerExpert { .. } => {
                 rest_after_layer_idx.starts_with(".mixer.experts.")
@@ -509,6 +537,7 @@ impl ExpertTensorLayout {
     fn describe(&self) -> &'static str {
         match self {
             Self::SplitPerExpert { .. } => "split-per-expert",
+            Self::SplitW1W2W3PerExpert { .. } => "split-w1w2w3-per-expert",
             Self::SplitPlainPerExpert { .. } => "split-plain-per-expert",
             Self::StackedSwitchMlp { .. } => "stacked-switch-mlp",
             Self::StackedPlainSwitchMlp { .. } => "stacked-plain-switch-mlp",
@@ -540,6 +569,17 @@ impl ExpertTensorLayout {
                 key: format!(
                     "{layer_prefix}.{layer_idx}{sub_prefix}{expert_idx}.{}.{}",
                     projection.split_name(),
+                    field.suffix()
+                ),
+                slice: None,
+            },
+            Self::SplitW1W2W3PerExpert {
+                layer_prefix,
+                sub_prefix,
+            } => TensorSource {
+                key: format!(
+                    "{layer_prefix}.{layer_idx}{sub_prefix}{expert_idx}.{}.{}",
+                    projection.w_name(),
                     field.suffix()
                 ),
                 slice: None,

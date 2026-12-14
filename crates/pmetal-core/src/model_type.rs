@@ -214,13 +214,6 @@ const REFUSALS: &[Refusal] = &[
         ],
     },
     Refusal {
-        family: "Mixtral",
-        reason: "the sparse mixture-of-experts layers (`block_sparse_moe`) are not implemented; \
-                 the Mistral decoder is dense",
-        model_types: &["mixtral"],
-        classes: &["mixtralforcausallm"],
-    },
-    Refusal {
         family: "Voxtral",
         reason: AUDIO_MODEL,
         model_types: &["voxtral", "voxtral_realtime"],
@@ -277,12 +270,6 @@ const REFUSALS: &[Refusal] = &[
         reason: "the GLM-4 decoder is not implemented",
         model_types: &["glm", "glm4", "chatglm"],
         classes: &["glmforcausallm", "glm4forcausallm", "chatglmmodel"],
-    },
-    Refusal {
-        family: "GLM-4.5 / GLM-4.6 / GLM-4.7 MoE",
-        reason: "the GLM mixture-of-experts decoder is not implemented",
-        model_types: &["glm4_moe", "glm4_moe_lite"],
-        classes: &["glm4moeforcausallm", "glm4moeliteforcausallm"],
     },
     Refusal {
         family: "GLM-5",
@@ -525,14 +512,9 @@ const REFUSALS: &[Refusal] = &[
     },
     Refusal {
         family: "OLMo",
-        reason: "the OLMo decoders are not implemented",
-        model_types: &["olmo", "olmo2", "olmo3", "olmoe"],
-        classes: &[
-            "olmoforcausallm",
-            "olmo2forcausallm",
-            "olmo3forcausallm",
-            "olmoeforcausallm",
-        ],
+        reason: "the OLMo dense decoders are not implemented (OLMoE is supported)",
+        model_types: &["olmo", "olmo2", "olmo3"],
+        classes: &["olmoforcausallm", "olmo2forcausallm", "olmo3forcausallm"],
     },
     Refusal {
         family: "SmolLM3",

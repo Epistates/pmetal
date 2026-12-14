@@ -1435,6 +1435,9 @@ impl DFlashTarget for DynamicModel {
             Self::Phi4(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
             Self::DeepSeek(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
             Self::Qwen3MoE(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
+            Self::Mixtral(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
+            Self::Olmoe(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
+            Self::Glm4Moe(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
             Self::Gemma4(m) => Ok(m.model.embed_tokens.forward(input_ids)),
             Self::GptOss(m) => {
                 // GptOss's `Embedding` forward is `&self` only; use the
@@ -1560,6 +1563,18 @@ impl DFlashTarget for DynamicModel {
                 let _ = mamba_cache;
                 m.forward_with_capture(input_ids, mask, kv_cache, capture)
             }
+            Self::Mixtral(m) => {
+                let _ = mamba_cache;
+                m.forward_with_capture(input_ids, mask, kv_cache, capture)
+            }
+            Self::Olmoe(m) => {
+                let _ = mamba_cache;
+                m.forward_with_capture(input_ids, mask, kv_cache, capture)
+            }
+            Self::Glm4Moe(m) => {
+                let _ = mamba_cache;
+                m.forward_with_capture(input_ids, mask, kv_cache, capture)
+            }
             Self::Mllama(_) => Err(dflash_architecture_unsupported("Mllama")),
             Self::Inkling2(_) => Err(dflash_architecture_unsupported("Inkling2")),
             Self::Bert(_) | Self::DiffusionGemma(_) => Err(Exception::custom(
@@ -1621,6 +1636,9 @@ impl DFlashTarget for DynamicModel {
             Self::Nanbeige(m) => m.project_logits(hidden),
             Self::Lfm3(m) => m.project_logits(hidden),
             Self::MiniCpm5MoE(m) => m.project_logits(hidden),
+            Self::Mixtral(m) => m.project_logits(hidden),
+            Self::Olmoe(m) => m.project_logits(hidden),
+            Self::Glm4Moe(m) => m.project_logits(hidden),
             _ => Err(dflash_architecture_unsupported("lm_head_project")),
         }
     }
@@ -1674,7 +1692,10 @@ impl DFlashTarget for DynamicModel {
             | Self::Phi(_)
             | Self::Phi4(_)
             | Self::Nanbeige(_)
-            | Self::MiniCpm5MoE(_) => true,
+            | Self::MiniCpm5MoE(_)
+            | Self::Mixtral(_)
+            | Self::Olmoe(_)
+            | Self::Glm4Moe(_) => true,
             _ => false,
         }
     }

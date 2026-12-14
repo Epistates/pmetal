@@ -75,17 +75,36 @@ pub fn stack_experts(
             )?;
             continue;
         }
-        let parsed = key.split_once(".mlp.experts.").and_then(|(layer, rest)| {
-            let (index, member) = rest.split_once('.')?;
-            let proj = member.strip_suffix(".weight")?;
-            PROJECTIONS.contains(&proj).then(|| {
-                Some((
-                    format!("{layer}.mlp"),
-                    proj.to_string(),
-                    index.parse::<usize>().ok()?,
-                ))
-            })?
-        });
+        let parsed = key
+            .split_once(".mlp.experts.")
+            .and_then(|(layer, rest)| {
+                let (index, member) = rest.split_once('.')?;
+                let proj = member.strip_suffix(".weight")?;
+                PROJECTIONS.contains(&proj).then(|| {
+                    Some((
+                        format!("{layer}.mlp"),
+                        proj.to_string(),
+                        index.parse::<usize>().ok()?,
+                    ))
+                })?
+            })
+            .or_else(|| {
+                key.split_once(".block_sparse_moe.experts.")
+                    .and_then(|(layer, rest)| {
+                        let (index, member) = rest.split_once('.')?;
+                        let mapped = match member.strip_suffix(".weight")? {
+                            "w1" | "gate_proj" => "gate_proj",
+                            "w3" | "up_proj" => "up_proj",
+                            "w2" | "down_proj" => "down_proj",
+                            _ => return None,
+                        };
+                        Some((
+                            format!("{layer}.block_sparse_moe"),
+                            mapped.to_string(),
+                            index.parse::<usize>().ok()?,
+                        ))
+                    })
+            });
         match parsed {
             Some((layer, proj, index)) => {
                 per_expert
