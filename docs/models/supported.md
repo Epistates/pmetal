@@ -16,10 +16,13 @@ Loaded from the Hugging Face Hub or a local directory; the architecture is detec
 | Qwen 2 | `Qwen2` | 2, 2.5 | `qwen2`, `qwen2_5` |
 | Qwen 3 | `Qwen3` | dense | `qwen3` |
 | Qwen 3 MoE | `Qwen3MoE` | e.g. Qwen3-30B-A3B | `qwen3_moe` |
-| Qwen 3.5 / 3.6 / 3.8 | `Qwen3Next` | hybrid Gated DeltaNet, dense and MoE; image and video input | `qwen3_next`, `qwen3_5`, `qwen3.5`, `qwen3_5_moe`, `qwen3_6`, `qwen3.6`, `qwen3_6_moe` (and their `_text` forms) |
+| Qwen 3.5 / 3.6 / 3.8 | `Qwen3Next` | hybrid Gated DeltaNet, dense and MoE; image, video, and causal audio (`fish_omni`) input | `qwen3_next`, `qwen3_5`, `qwen3.5`, `qwen3_5_moe`, `qwen3_6`, `qwen3.6`, `qwen3_6_moe`, `fish_omni` (and their `_text` forms) |
 | Qwen 4 / Qwen 3.8 Flash Next | `Qwen4Exp` | sparse attention + hybrid Gated DeltaNet + PLE n-gram tables; image and video input; packed MLX / NVFP4 / GGUF | `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text`, `qwen4exp`, `qwen4moe` |
 | DeepSeek | `DeepSeek` | V2, V3, R1 (dense multi-head latent attention) | `deepseek_v2`, `deepseek_v3`, `deepseek2` |
 | Mistral | `Mistral` | 7B and the other dense Mistral decoders | `mistral` |
+| Mixtral | `Mixtral` | 8x7B, 8x22B sparse MoE; optional SSD/NVMe expert offloading | `mixtral` |
+| OLMoE | `Olmoe` | AllenAI sparse MoE (`OLMoE-1B-7B`); optional SSD/NVMe expert offloading | `olmoe` |
+| GLM-4.5 / 4.6 / 4.7 MoE | `Glm4Moe` | sparse MoE with shared experts; optional SSD/NVMe expert offloading | `glm4_moe`, `glm4_moe_lite` |
 | Gemma | `Gemma` | 1, 2, 3 | `gemma`, `gemma2`, `gemma3`, `gemma3_text` |
 | Gemma 4 | `Gemma4` | dense and MoE; image input on vision checkpoints | `gemma4`, `gemma4_text`, `gemma4_unified`, `gemma4_unified_text` |
 | DiffusionGemma | `DiffusionGemma` | dense, MoE | `diffusion_gemma`, `diffusion_gemma_text` |
@@ -46,11 +49,10 @@ A `model_type` maps to exactly one architecture above or to none, so a family th
 | Qwen2-MoE | `qwen2_moe` | the shared-expert layout differs from Qwen3-MoE |
 | Mistral3, Ministral, Mistral 4, Pixtral, LLaVA | `mistral3`, `ministral3`, `mistral4`, `mistral_large4`, `pixtral`, `llava` | a vision wrapper around the decoder |
 | Mistral Multimodal Embed | `mistral_contrastive` | multimodal contrastive embedding models are not implemented |
-| Mixtral | `mixtral` | the sparse expert layers are not implemented |
 | DeepSeek V3.2 | `deepseek_v32`, and `deepseek_v3` with `index_topk` | the sparse-attention indexer is not implemented |
 | DeepSeek V4, V4.1 | `deepseek_v4`, `deepseek_v41` | not implemented |
 | DeepSeek V1 | `deepseek` | plain attention, not multi-head latent attention |
-| GLM | `glm4`, `glm4_moe`, `glm4_moe_lite`, `glm_moe_dsa`, `glm5_next` | not implemented |
+| GLM | `glm4`, `glm_moe_dsa`, `glm5_next` | not implemented |
 | Kimi | `kimi_k2`, `kimi_k25`, `kimi_k3`, `kimi_k31`, `kimi_linear`, `kimi_vl` | not implemented |
 | MiniMax | `minimax`, `minimax_m2`, `minimax_m25`, `minimax_m3`, `minimax_m3_vl`, `minimax_text_01` | not implemented |
 | Gemma 3n, Gemma 4 assistant, PaliGemma, embedding Gemma | `gemma3n`, `gemma4_assistant`, `gemma4_unified_assistant`, `paligemma`, `embedding_gemma2` | different architectures or speculative drafters (`--draft-model`) |
@@ -110,6 +112,6 @@ For Gemma the file's conventions are undone on load: the norm weights of Gemma 1
 
 ## See Also
 
-- [Speech Models](/models/speech/): Qwen3-TTS and Qwen3-ASR, and their parity with the reference
+- [Speech Models](/models/speech/): Qwen3-TTS, Qwen3-ASR, Cohere Transcribe 2.0, and Fish Audio Realtime1-Mini-Thinker (`fish_omni`), and their parity with the reference
 - [Model Merging](/models/merging/): Merge strategies
 - [Quantization](/models/quantization/): GGUF quantization

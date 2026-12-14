@@ -932,9 +932,9 @@ mod tests {
             "num_key_value_heads": 8, "vocab_size": 128256});
         for (model_type, family) in [
             ("qwen3_vl", "Qwen3-VL"),
-            ("mixtral", "Mixtral"),
+            ("mistral3", "Mistral3"),
             ("deepseek_v41", "DeepSeek V4 / V4.1"),
-            ("glm4_moe", "GLM-4.5"),
+            ("glm_moe_dsa", "GLM-5"),
         ] {
             let mut config = layout.clone();
             config["model_type"] = json!(model_type);

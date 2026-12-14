@@ -124,22 +124,6 @@ impl Default for KlCalibrationConfig {
 // KL-divergence (quality-loss) metric
 // ---------------------------------------------------------------------------
 
-/// Compute a quality-loss metric between original and dequantized weight tensors.
-///
-/// We combine two complementary signals:
-///
-/// 1. **Normalised RMSE** – measures raw magnitude reconstruction error, independent of scale.
-/// 2. **Cosine distance** – measures whether the weight *direction* (which affects dot-products
-///    in the forward pass) is preserved.
-///
-/// Both terms are in [0, ∞), with 0 meaning perfect reconstruction.  Using the sum means a
-/// tensor with poor direction preservation OR large absolute error will be penalised, which maps
-/// well to the activations a model layer sees in practice.
-///
-/// With `importance` (one weight per input channel, see [`Importance`]) both terms are taken
-/// under that weighting: the expected squared error of the layer's *output* for the calibration
-/// activations is `sum_j E[a_j^2] * sum_i dW_ij^2`, so channels the activations excite count for
-/// more, and the score measures the error the model would actually see.
 /// True logit-space KL divergence and top-1 argmax flip rate comparing a quantized
 /// model's next-token logits against an unquantized reference model.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -240,6 +224,22 @@ pub fn compute_logit_kld_metrics(
     })
 }
 
+/// Compute a quality-loss metric between original and dequantized weight tensors.
+///
+/// We combine two complementary signals:
+///
+/// 1. **Normalised RMSE** – measures raw magnitude reconstruction error, independent of scale.
+/// 2. **Cosine distance** – measures whether the weight *direction* (which affects dot-products
+///    in the forward pass) is preserved.
+///
+/// Both terms are in [0, ∞), with 0 meaning perfect reconstruction.  Using the sum means a
+/// tensor with poor direction preservation OR large absolute error will be penalised, which maps
+/// well to the activations a model layer sees in practice.
+///
+/// With `importance` (one weight per input channel, see [`Importance`]) both terms are taken
+/// under that weighting: the expected squared error of the layer's *output* for the calibration
+/// activations is `sum_j E[a_j^2] * sum_i dW_ij^2`, so channels the activations excite count for
+/// more, and the score measures the error the model would actually see.
 fn compute_kl_divergence(
     original: &[f32],
     dequantized: &[f32],
