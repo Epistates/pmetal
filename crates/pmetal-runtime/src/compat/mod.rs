@@ -36,8 +36,10 @@ pub use checkpoint::{checkpointed, checkpointed_owned};
 pub use layers::{Embedding, Linear, LinearQuant};
 pub use lora::LoraAdapter;
 pub use quant_scheme::{
-    AffineQuantScheme, CodebookQuantScheme, Int4SymmetricScheme, Mxfp4QuantScheme, NF4_CODEBOOK,
-    Nf4QuantScheme, Nvfp4QuantScheme, QatState, QuantScheme, builtin_quant_scheme,
+    APPLE_SILICON_PAGE_BYTES, AffineQuantScheme, CodebookQuantScheme, Int4SymmetricScheme,
+    LLOYD_MAX_2BIT, LLOYD_MAX_3BIT, Mxfp4QuantScheme, NF4_CODEBOOK, Nf4QuantScheme,
+    Nvfp4QuantScheme, QatState, QuantScheme, RotatedLloydMaxScheme, WeightContainer,
+    WeightTensorInfo, builtin_quant_scheme,
 };
 
 // ── Dtype ────────────────────────────────────────────────────────────────────

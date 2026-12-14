@@ -48,6 +48,187 @@ pub const NF4_CODEBOOK: [f32; 16] = [
     1.0,
 ];
 
+/// Apple Silicon virtual-memory page alignment (16 KiB) required for
+/// zero-copy `Array::from_external` / Metal buffer mapping.
+pub const APPLE_SILICON_PAGE_BYTES: usize = 16_384;
+
+/// Metadata descriptor for a tensor stored inside a [`WeightContainer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeightTensorInfo {
+    /// Canonical tensor name (e.g. `"model.layers.0.self_attn.q_proj.weight"`).
+    pub name: String,
+    /// Tensor dimensions.
+    pub shape: Vec<i32>,
+    /// Absolute byte offset inside the underlying backing file/blob.
+    pub byte_offset: u64,
+    /// Payload size in bytes.
+    pub byte_len: usize,
+    /// Byte alignment guaranteed for this tensor's payload start.
+    pub alignment: usize,
+}
+
+/// Canonical container abstraction unifying Safetensors shards, GGUF archives,
+/// and 16 KB page-aligned packed expert slabs (`APPLE_SILICON_PAGE_BYTES`).
+pub trait WeightContainer: Send + Sync {
+    /// Human-readable container format identifier (e.g. `"safetensors"`, `"gguf"`, `"pmetal-experts"`).
+    fn format_name(&self) -> &'static str;
+
+    /// Base data alignment guarantee in bytes.
+    fn alignment(&self) -> usize;
+
+    /// Returns `true` when tensor payloads meet Apple Silicon 16 KB page alignment
+    /// for zero-copy Metal / `Array::from_external` attachment.
+    fn is_page_aligned(&self) -> bool {
+        let align = self.alignment();
+        align >= APPLE_SILICON_PAGE_BYTES && align.is_multiple_of(APPLE_SILICON_PAGE_BYTES)
+    }
+
+    /// Look up tensor storage metadata by name.
+    fn tensor_info(&self, name: &str) -> Option<&WeightTensorInfo>;
+
+    /// List all indexed tensor names in deterministic order.
+    fn tensor_names(&self) -> Vec<&str>;
+
+    /// Read raw tensor payload bytes for `name`.
+    fn read_tensor_bytes(&self, name: &str) -> Result<Vec<u8>, Exception>;
+}
+
+/// Optimal 8-level Lloyd-Max centroids for unit Gaussian $\mathcal{N}(0, 1)$ (3-bit).
+pub const LLOYD_MAX_3BIT: [f32; 8] = [
+    -2.151_945_8,
+    -1.343_909_3,
+    -0.756_005_3,
+    -0.245_094_2,
+    0.245_094_2,
+    0.756_005_3,
+    1.343_909_3,
+    2.151_945_8,
+];
+
+/// Optimal 4-level Lloyd-Max centroids for unit Gaussian $\mathcal{N}(0, 1)$ (2-bit).
+pub const LLOYD_MAX_2BIT: [f32; 4] = [-1.510_417_6, -0.452_78, 0.452_78, 1.510_417_6];
+
+/// Hadamard-rotated sub-4-bit weight quantization scheme (`"rot3"` = 3.0 bpw,
+/// `"rot2.5"` = mixed 2.5 bpw alternating 3-bit / 2-bit blocks).
+///
+/// Applies an orthonormal Walsh-Hadamard block rotation ($H H^T = I$) along
+/// each quantization block to disperse channel outliers into approximately
+/// $\mathcal{N}(0, 1)$ coordinates before scalar Lloyd-Max centroid lookup, then
+/// applies the inverse Walsh-Hadamard transform on dequantization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RotatedLloydMaxScheme {
+    /// Power-of-two rotation / normalization block size (e.g. `32` or `64`).
+    pub group_size: i32,
+    /// When `true`, alternates 3-bit and 2-bit blocks for 2.5 bpw average rate.
+    pub mixed_2_5: bool,
+}
+
+impl RotatedLloydMaxScheme {
+    /// Construct a Hadamard-rotated 3-bit (`mixed_2_5 = false`) or 2.5-bit
+    /// (`mixed_2_5 = true`) Lloyd-Max scheme for a power-of-two `group_size`.
+    pub fn new(group_size: i32, mixed_2_5: bool) -> Result<Self, Exception> {
+        let valid = group_size >= 8 && (group_size as u32).is_power_of_two() && group_size <= 256;
+        if !valid {
+            return Err(Exception::custom(format!(
+                "RotatedLloydMaxScheme group_size must be a power of two in 8..=256, got {group_size}"
+            )));
+        }
+        Ok(Self {
+            group_size,
+            mixed_2_5,
+        })
+    }
+}
+
+/// Build an orthonormal `n x n` symmetric Walsh-Hadamard matrix (`n` power of two).
+fn walsh_hadamard_matrix(n: i32) -> Array {
+    let n_u = n as usize;
+    let inv_sqrt = (n_u as f32).sqrt().recip();
+    let mut data = vec![0.0_f32; n_u * n_u];
+    for i in 0..n_u {
+        for j in 0..n_u {
+            let parity = (i & j).count_ones() & 1;
+            data[i * n_u + j] = if parity == 0 { inv_sqrt } else { -inv_sqrt };
+        }
+    }
+    Array::from_f32_slice(&data, &[n, n])
+}
+
+/// Vectorized Gaussian Lloyd-Max quantize/dequantize over already-normalized tensor blocks.
+fn lloyd_max_quant_normalized(normalized: &Array, codebook: &[f32]) -> Array {
+    let shape = normalized.shape().to_vec();
+    let mut codes = ops::zeros(&shape, Dtype::Uint32);
+    let u32_ = Dtype::Uint32.as_i32();
+    for pair in codebook.windows(2) {
+        let midpoint = Array::from_f32(0.5 * (pair[0] + pair[1]));
+        codes = codes.add(&normalized.greater(&midpoint).as_dtype(u32_));
+    }
+    let table = Array::from_f32_slice(codebook, &[codebook.len() as i32]);
+    table.take_axis(&codes, 0)
+}
+
+impl QuantScheme for RotatedLloydMaxScheme {
+    fn name(&self) -> &str {
+        if self.mixed_2_5 { "rot2.5" } else { "rot3" }
+    }
+
+    fn bits_per_weight(&self) -> f32 {
+        if self.mixed_2_5 { 2.5 } else { 3.0 }
+    }
+
+    fn group_size(&self) -> i32 {
+        self.group_size
+    }
+
+    fn pack_linear(&self, linear: &mut Linear) -> Result<(), Exception> {
+        linear.quantize(QuantParams {
+            group_size: self.group_size.max(32),
+            bits: 3,
+            mode: QuantizedMode::Affine,
+        })
+    }
+
+    fn fake_quant(&self, weight: &Array) -> Array {
+        let orig_dtype = weight.dtype();
+        let (out, inp) = (weight.dim(0), weight.dim(1));
+        if inp % self.group_size != 0 {
+            return weight.clone();
+        }
+        let groups = inp / self.group_size;
+        let h = walsh_hadamard_matrix(self.group_size);
+        let w_blocks =
+            weight
+                .as_dtype(Dtype::Float32.as_i32())
+                .reshape(&[out, groups, self.group_size]);
+        // Orthogonal Walsh-Hadamard transform: y = w @ H.
+        let y = w_blocks.matmul(&h);
+        let sigma = y
+            .square()
+            .mean_axis(-1, true)
+            .add(&Array::from_f32(1e-12))
+            .sqrt();
+        let z = y.divide(&sigma);
+
+        let z_hat = if self.mixed_2_5 && groups > 1 {
+            let q3 = lloyd_max_quant_normalized(&z, &LLOYD_MAX_3BIT);
+            let q2 = lloyd_max_quant_normalized(&z, &LLOYD_MAX_2BIT);
+            let even_mask_vals: Vec<f32> = (0..groups)
+                .map(|g| if g % 2 == 0 { 1.0 } else { 0.0 })
+                .collect();
+            let even_mask = Array::from_f32_slice(&even_mask_vals, &[1, groups, 1]);
+            let odd_mask = Array::from_f32(1.0).subtract(&even_mask);
+            q3.multiply(&even_mask).add(&q2.multiply(&odd_mask))
+        } else {
+            lloyd_max_quant_normalized(&z, &LLOYD_MAX_3BIT)
+        };
+
+        // Inverse Walsh-Hadamard transform: y_hat @ H (since H^T = H^{-1} = H).
+        let y_hat = z_hat.multiply(&sigma);
+        let w_hat = y_hat.matmul(&h).reshape(&[out, inp]);
+        cast_if_needed(w_hat, orig_dtype)
+    }
+}
+
 /// Pluggable weight quantization format supporting both packed storage and
 /// Straight-Through Estimator (STE) Quantization-Aware Training.
 pub trait QuantScheme: Send + Sync + std::fmt::Debug {
@@ -430,6 +611,8 @@ impl QuantScheme for CodebookQuantScheme {
 /// - `"nf4-dq"` — 4-bit NormalFloat with 8-bit double quantization
 /// - `"nvfp4"` / `"fp4"` — NVIDIA E2M1 + E4M3(16) + FP32 tensor scale
 /// - `"mxfp4"` — OCP Microscaling E2M1 + E8M0(32)
+/// - `"rot3"` — Hadamard-rotated 3-bit Gaussian Lloyd-Max quantization
+/// - `"rot2.5"` — Hadamard-rotated 2.5-bit mixed 3/2-bit Lloyd-Max quantization
 pub fn builtin_quant_scheme(
     name: &str,
     group_size: i32,
@@ -442,9 +625,11 @@ pub fn builtin_quant_scheme(
         "nf4-dq" | "nf4_dq" => Ok(Arc::new(Nf4QuantScheme::new(group_size, true)?)),
         "nvfp4" | "fp4" => Ok(Arc::new(Nvfp4QuantScheme)),
         "mxfp4" => Ok(Arc::new(Mxfp4QuantScheme)),
+        "rot3" => Ok(Arc::new(RotatedLloydMaxScheme::new(group_size, false)?)),
+        "rot2.5" | "rot2_5" => Ok(Arc::new(RotatedLloydMaxScheme::new(group_size, true)?)),
         other => Err(Exception::custom(format!(
             "unknown quantization scheme `{other}`; expected one of: \
-             int4, int4-sym, int8, nf4, nf4-dq, nvfp4, mxfp4"
+             int4, int4-sym, int8, nf4, nf4-dq, nvfp4, mxfp4, rot3, rot2.5"
         ))),
     }
 }
@@ -635,5 +820,89 @@ mod tests {
             gb_norm.is_finite() && gb_norm > 1e-4,
             "lora_b STE grad={gb_norm}"
         );
+    }
+
+    #[test]
+    fn rotated_lloyd_max_beats_uniform_3bit_on_outlier_weights() {
+        // Construct Gaussian weights with 1 strong outlier column per 64-element block.
+        let (out_dim, in_dim) = (16, 64);
+        let mut base = random::normal(&[out_dim, in_dim], Dtype::Float32);
+        base.eval();
+        let mut vals = base.to_f32_vec((out_dim * in_dim) as usize).unwrap();
+        for row in 0..out_dim as usize {
+            // Spike column 0 by 12x to mimic LLM activation/weight outlier channels.
+            vals[row * in_dim as usize] *= 12.0;
+        }
+        let w = Array::from_f32_slice(&vals, &[out_dim, in_dim]);
+
+        let rot3 = builtin_quant_scheme("rot3", 64).unwrap();
+        let rot25 = builtin_quant_scheme("rot2.5", 64).unwrap();
+        assert_eq!(rot3.name(), "rot3");
+        assert_eq!(rot3.bits_per_weight(), 3.0);
+        assert_eq!(rot25.name(), "rot2.5");
+        assert_eq!(rot25.bits_per_weight(), 2.5);
+
+        let w_rot3 = rot3.fake_quant(&w);
+        let w_rot25 = rot25.fake_quant(&w);
+        w_rot3.eval();
+        w_rot25.eval();
+        assert_eq!(w_rot3.shape(), w.shape());
+        assert_eq!(w_rot25.shape(), w.shape());
+
+        // Compare against uniform 3-bit affine quantization on the exact same outlier tensor.
+        let unif3 = AffineQuantScheme::new(3, 64).unwrap();
+        let w_unif3 = unif3.fake_quant(&w);
+        w_unif3.eval();
+
+        let mse_rot3 = w.subtract(&w_rot3).square().mean(None);
+        let mse_unif3 = w.subtract(&w_unif3).square().mean(None);
+        mse_rot3.eval();
+        mse_unif3.eval();
+        assert!(
+            mse_rot3.item_f32() < mse_unif3.item_f32(),
+            "rot3 MSE ({}) should be lower than uniform 3-bit MSE ({})",
+            mse_rot3.item_f32(),
+            mse_unif3.item_f32()
+        );
+    }
+
+    #[test]
+    fn weight_container_checks_apple_silicon_16k_page_alignment() {
+        struct MockContainer {
+            align: usize,
+            info: WeightTensorInfo,
+        }
+        impl WeightContainer for MockContainer {
+            fn format_name(&self) -> &'static str {
+                "mock-16k"
+            }
+            fn alignment(&self) -> usize {
+                self.align
+            }
+            fn tensor_info(&self, name: &str) -> Option<&WeightTensorInfo> {
+                (name == self.info.name).then_some(&self.info)
+            }
+            fn tensor_names(&self) -> Vec<&str> {
+                vec![self.info.name.as_str()]
+            }
+            fn read_tensor_bytes(&self, _name: &str) -> Result<Vec<u8>, Exception> {
+                Ok(vec![0u8; self.info.byte_len])
+            }
+        }
+        let info = WeightTensorInfo {
+            name: "w".to_string(),
+            shape: vec![4, 4],
+            byte_offset: APPLE_SILICON_PAGE_BYTES as u64,
+            byte_len: 32,
+            alignment: APPLE_SILICON_PAGE_BYTES,
+        };
+        let aligned = MockContainer {
+            align: APPLE_SILICON_PAGE_BYTES,
+            info: info.clone(),
+        };
+        let unaligned = MockContainer { align: 64, info };
+        assert!(aligned.is_page_aligned());
+        assert!(!unaligned.is_page_aligned());
+        assert_eq!(aligned.tensor_names(), vec!["w"]);
     }
 }
