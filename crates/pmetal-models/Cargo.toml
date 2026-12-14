@@ -34,6 +34,7 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 safetensors = { workspace = true }
 json5 = { workspace = true }
+libc = { workspace = true }
 
 [dev-dependencies]
 # PyTorch checkpoint builders for the loader's tests.

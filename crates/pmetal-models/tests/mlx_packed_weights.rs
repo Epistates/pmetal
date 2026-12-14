@@ -31,6 +31,7 @@ const PACKED: DynamicModelLoadOptions = DynamicModelLoadOptions {
     moe_routing: pmetal_models::moe_routing::MoeRoutingOverride {
         top_k: None,
         norm_rescale: false,
+        residency_bias: 0.0,
     },
     looped_depth: None,
 };
@@ -42,6 +43,7 @@ const UNPACKED: DynamicModelLoadOptions = DynamicModelLoadOptions {
     moe_routing: pmetal_models::moe_routing::MoeRoutingOverride {
         top_k: None,
         norm_rescale: false,
+        residency_bias: 0.0,
     },
     looped_depth: None,
 };

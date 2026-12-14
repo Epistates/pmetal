@@ -106,6 +106,58 @@ pub fn topk_normalize_wyn(
     Ok((top_indices.as_type::<i32>(), weights))
 }
 
+/// [`topk_normalize_wyn`] with optional residency-bias routing toward experts
+/// already cached in host RAM (`resident_mask`, `[experts]` float32 0/1).
+///
+/// Indices are selected from `logits + residency_bias * resident_mask` (or
+/// `scores + residency_bias * resident_mask` when `logits` is `None`), while
+/// routing weights are always gathered from the **unbiased** `scores`.
+#[allow(clippy::too_many_arguments)]
+pub fn topk_normalize_residency(
+    scores: &Array,
+    logits: Option<&Array>,
+    resident_mask: Option<&Array>,
+    top_k: i32,
+    train_top_k: i32,
+    norm_topk_prob: bool,
+    norm_rescale: bool,
+    residency_bias: f32,
+) -> Result<(Array, Array), Exception> {
+    if residency_bias <= 0.0 || resident_mask.is_none() {
+        return topk_normalize_wyn(scores, top_k, train_top_k, norm_topk_prob, norm_rescale);
+    }
+    let experts = scores.dim(-1);
+    if top_k <= 0
+        || top_k > experts
+        || train_top_k <= 0
+        || train_top_k > experts
+        || scores.ndim() != 2
+    {
+        return Err(Exception::custom(format!(
+            "topk_normalize_residency: top_k ({top_k}) and train_top_k ({train_top_k}) must be \
+             within 1..={experts} for scores of shape [N, experts], got {:?}",
+            scores.shape()
+        )));
+    }
+    let mask = resident_mask
+        .expect("checked is_some above")
+        .as_dtype(pmetal_runtime::compat::Dtype::Float32.as_i32());
+    let bonus = mask.mul_scalar(residency_bias);
+    let base = logits.unwrap_or(scores);
+    let selection = base
+        .as_dtype(pmetal_runtime::compat::Dtype::Float32.as_i32())
+        .add(&bonus);
+    let (top_indices, weights) = native_moe::top_k_scores_residency(
+        scores,
+        &selection,
+        top_k,
+        train_top_k,
+        norm_topk_prob,
+        norm_rescale,
+    );
+    Ok((top_indices.as_type::<i32>(), weights))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,5 +332,32 @@ mod tests {
         // sum_4 = 0.95, sum_2 = 0.70 => total weight sum = 0.95 / 0.70
         let total: f32 = vals.iter().sum();
         assert!((total - 0.95 / 0.70).abs() < 1e-5, "total={total}");
+    }
+
+    #[test]
+    fn topk_normalize_residency_nudges_selection_with_unbiased_weights() {
+        // Logits favor experts 0 and 1, with expert 2 close behind.
+        let logits = Array::from_slice(&[2.0f32, 1.5, 1.3, -1.0], &[1, 4]);
+        let scores = pmetal_runtime::compat::ops::softmax_axis(&logits, -1);
+        let mask = Array::from_slice(&[0.0f32, 0.0, 1.0, 0.0], &[4]);
+
+        // Bias +0.5 pushes expert 2 (1.3 + 0.5 = 1.8) ahead of expert 1 (1.5).
+        let (inds, mut weights) =
+            topk_normalize_residency(&scores, Some(&logits), Some(&mask), 2, 2, true, false, 0.5)
+                .unwrap();
+        let chosen: Vec<i32> = inds
+            .as_type::<f32>()
+            .to_f32_vec(2)
+            .unwrap()
+            .into_iter()
+            .map(|v| v as i32)
+            .collect();
+        assert!(chosen.contains(&0), "chosen={chosen:?}");
+        assert!(chosen.contains(&2), "chosen={chosen:?}");
+
+        // Weights must come from unbiased scores and normalize to 1.0.
+        let w = weights.to_f32_vec(2).unwrap();
+        let sum: f32 = w.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5, "sum={sum}");
     }
 }

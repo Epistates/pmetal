@@ -55,16 +55,61 @@ const DEFAULT_SLAB_BYTES: usize = 1 << 30;
 /// Environment variable that sets the slab size, in bytes.
 pub const SLAB_BYTES_ENV_VAR: &str = "PMETAL_EXPERT_SLAB_BYTES";
 
-/// Environment variable that sets the in-memory expert LRU cache budget, in MiB.
+/// Environment variable that sets the in-memory expert cache budget, in MiB.
 pub const EXPERT_CACHE_MB_ENV_VAR: &str = "PMETAL_EXPERT_CACHE_MB";
+
+/// Environment variable that selects the expert cache eviction policy (`lfu` or `lru`).
+pub const EXPERT_CACHE_POLICY_ENV_VAR: &str = "PMETAL_EXPERT_CACHE_POLICY";
+
+/// Environment variable that enables `mlock` memory pinning for the expert cache (`1` / `true`).
+pub const EXPERT_CACHE_PIN_ENV_VAR: &str = "PMETAL_EXPERT_CACHE_PIN";
+
+/// Eviction policy for the host-RAM packed expert cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ExpertCachePolicy {
+    /// Least Recently Used eviction.
+    Lru,
+    /// Bounded Least Frequently Used eviction with recency tie-breaking (default).
+    #[default]
+    Lfu,
+}
+
+impl std::fmt::Display for ExpertCachePolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Lru => "lru",
+            Self::Lfu => "lfu",
+        })
+    }
+}
+
+impl std::str::FromStr for ExpertCachePolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "lfu" => Ok(Self::Lfu),
+            "lru" => Ok(Self::Lru),
+            other => Err(format!(
+                "unknown expert cache policy '{other}': expected 'lfu' or 'lru'"
+            )),
+        }
+    }
+}
 
 /// Runtime tuning options for [`OffloadedExperts`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpertOffloadOptions {
     /// Maximum expert bytes per slab window (defaults to `PMETAL_EXPERT_SLAB_BYTES` or 1 GiB).
     pub slab_bytes: usize,
-    /// In-memory LRU cache capacity in bytes (`0` disables the RAM cache).
+    /// In-memory expert cache capacity in bytes (`0` disables the RAM cache).
     pub cache_bytes: usize,
+    /// Eviction policy for the in-memory expert cache (`lfu` by default).
+    pub policy: ExpertCachePolicy,
+    /// Pin the expert cache arena in physical RAM via `mlock` to prevent macOS swap eviction.
+    pub pin_memory: bool,
 }
 
 impl Default for ExpertOffloadOptions {
@@ -78,9 +123,20 @@ impl Default for ExpertOffloadOptions {
             .and_then(|value| value.parse::<usize>().ok())
             .map(|mb| mb.saturating_mul(1024 * 1024))
             .unwrap_or(0);
+        let policy = std::env::var(EXPERT_CACHE_POLICY_ENV_VAR)
+            .ok()
+            .and_then(|value| value.parse::<ExpertCachePolicy>().ok())
+            .unwrap_or_default();
+        let pin_memory = std::env::var(EXPERT_CACHE_PIN_ENV_VAR)
+            .ok()
+            .is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            });
         Self {
             slab_bytes,
             cache_bytes,
+            policy,
+            pin_memory,
         }
     }
 }
@@ -95,10 +151,12 @@ pub struct ExpertReadStats {
     pub bytes: u64,
     /// Time spent reading from disk, microseconds (the GPU idles through it).
     pub read_us: u64,
-    /// Expert lookups satisfied from the in-memory LRU cache.
+    /// Expert lookups satisfied from the in-memory cache.
     pub cache_hits: u64,
-    /// Expert lookups that missed the in-memory LRU cache and read from disk.
+    /// Expert lookups that missed the in-memory cache and read from disk.
     pub cache_misses: u64,
+    /// Physical RAM bytes pinned with `mlock` for the expert cache arena (`0` if unpinned).
+    pub pinned_bytes: u64,
 }
 
 impl ExpertReadStats {
@@ -251,35 +309,130 @@ impl SlabPool {
     }
 }
 
-struct LruNode {
+struct CacheNode {
     key: (usize, usize),
     prev: Option<usize>,
     next: Option<usize>,
+    freq: u32,
 }
 
-/// Contiguous-arena O(1) LRU cache of hot packed expert records.
-struct ExpertLruCache {
+const MAX_LFU_FREQ: u32 = 1024;
+
+/// Page-aligned contiguous arena for cached experts, optionally `mlock`-pinned.
+struct RawArena {
+    ptr: NonNull<u8>,
+    capacity: usize,
+    pinned_bytes: usize,
+}
+
+// SAFETY: `RawArena` owns a disjoint heap allocation guarded by the cache `Mutex`.
+#[allow(unsafe_code)]
+unsafe impl Send for RawArena {}
+
+impl RawArena {
+    fn allocate(bytes: usize, pin_memory: bool) -> Option<Self> {
+        let capacity = bytes.max(1).div_ceil(PAGE) * PAGE;
+        let layout = Layout::from_size_align(capacity, PAGE).ok()?;
+        // SAFETY: `capacity > 0` and `PAGE` is a power of two. Zero-init prevents reading uninit bytes.
+        #[allow(unsafe_code)]
+        let ptr = NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) })?;
+        let mut pinned_bytes = 0usize;
+        if pin_memory {
+            // SAFETY: `ptr` is valid, page-aligned, and spans `capacity` allocated bytes.
+            #[allow(unsafe_code)]
+            let rc = unsafe { libc::mlock(ptr.as_ptr().cast(), capacity) };
+            if rc == 0 {
+                pinned_bytes = capacity;
+            } else {
+                let err = std::io::Error::last_os_error();
+                tracing::warn!(
+                    capacity_bytes = capacity,
+                    error = %err,
+                    "mlock failed for expert cache arena; continuing unpinned"
+                );
+            }
+        }
+        Some(Self {
+            ptr,
+            capacity,
+            pinned_bytes,
+        })
+    }
+
+    fn slot_slice(&self, idx: usize, expert_size: usize) -> &[u8] {
+        let off = idx * expert_size;
+        debug_assert!(off + expert_size <= self.capacity);
+        // SAFETY: `off + expert_size <= self.capacity` and `self.ptr` stays valid until `Drop`.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::slice::from_raw_parts(self.ptr.as_ptr().add(off), expert_size)
+        }
+    }
+
+    fn slot_slice_mut(&mut self, idx: usize, expert_size: usize) -> &mut [u8] {
+        let off = idx * expert_size;
+        debug_assert!(off + expert_size <= self.capacity);
+        // SAFETY: `off + expert_size <= self.capacity` and `&mut self` guarantees exclusivity.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(off), expert_size)
+        }
+    }
+}
+
+impl Drop for RawArena {
+    fn drop(&mut self) {
+        if self.pinned_bytes > 0 {
+            // SAFETY: matches the successful `mlock` over `[ptr, ptr + pinned_bytes)`.
+            #[allow(unsafe_code)]
+            unsafe {
+                let _ = libc::munlock(self.ptr.as_ptr().cast(), self.pinned_bytes);
+            }
+        }
+        let layout = Layout::from_size_align(self.capacity, PAGE).expect("valid arena layout");
+        // SAFETY: allocated by `alloc_zeroed` with the same `layout`.
+        #[allow(unsafe_code)]
+        unsafe {
+            dealloc(self.ptr.as_ptr(), layout);
+        }
+    }
+}
+
+/// Contiguous-arena O(1) cache of hot packed expert records supporting LRU and bounded LFU.
+struct ExpertCache {
     expert_size: usize,
     capacity_slots: usize,
-    arena: Vec<u8>,
-    nodes: Vec<LruNode>,
+    policy: ExpertCachePolicy,
+    arena: RawArena,
+    nodes: Vec<CacheNode>,
     map: HashMap<(usize, usize), usize>,
+    // LRU pointers
     head: Option<usize>,
     tail: Option<usize>,
+    // LFU frequency buckets: freq -> (head_mru, tail_lru)
+    freq_lists: HashMap<u32, (usize, usize)>,
+    min_freq: u32,
 }
 
-impl std::fmt::Debug for ExpertLruCache {
+impl std::fmt::Debug for ExpertCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ExpertLruCache")
+        f.debug_struct("ExpertCache")
+            .field("policy", &self.policy)
             .field("expert_size", &self.expert_size)
             .field("capacity_slots", &self.capacity_slots)
             .field("entries", &self.map.len())
+            .field("pinned_bytes", &self.arena.pinned_bytes)
             .finish()
     }
 }
 
-impl ExpertLruCache {
-    fn new(expert_size: usize, cache_bytes: usize) -> Option<Self> {
+impl ExpertCache {
+    fn new(
+        expert_size: usize,
+        cache_bytes: usize,
+        policy: ExpertCachePolicy,
+        pin_memory: bool,
+    ) -> Option<Self> {
         if expert_size == 0 {
             return None;
         }
@@ -287,18 +440,26 @@ impl ExpertLruCache {
         if capacity_slots == 0 {
             return None;
         }
+        let arena = RawArena::allocate(capacity_slots * expert_size, pin_memory)?;
         Some(Self {
             expert_size,
             capacity_slots,
-            arena: Vec::new(),
+            policy,
+            arena,
             nodes: Vec::with_capacity(capacity_slots.min(1024)),
             map: HashMap::with_capacity(capacity_slots.min(1024)),
             head: None,
             tail: None,
+            freq_lists: HashMap::new(),
+            min_freq: 1,
         })
     }
 
-    fn detach(&mut self, idx: usize) {
+    fn pinned_bytes(&self) -> u64 {
+        self.arena.pinned_bytes as u64
+    }
+
+    fn detach_lru(&mut self, idx: usize) {
         let prev = self.nodes[idx].prev;
         let next = self.nodes[idx].next;
         match prev {
@@ -313,7 +474,7 @@ impl ExpertLruCache {
         self.nodes[idx].next = None;
     }
 
-    fn attach_head(&mut self, idx: usize) {
+    fn attach_head_lru(&mut self, idx: usize) {
         self.nodes[idx].prev = None;
         self.nodes[idx].next = self.head;
         if let Some(old_head) = self.head {
@@ -324,21 +485,74 @@ impl ExpertLruCache {
         self.head = Some(idx);
     }
 
-    fn move_to_head(&mut self, idx: usize) {
-        if self.head == Some(idx) {
-            return;
+    fn detach_from_bucket(&mut self, idx: usize, freq: u32) {
+        let prev = self.nodes[idx].prev;
+        let next = self.nodes[idx].next;
+        if let Some(p) = prev {
+            self.nodes[p].next = next;
         }
-        self.detach(idx);
-        self.attach_head(idx);
+        if let Some(n) = next {
+            self.nodes[n].prev = prev;
+        }
+        match (prev, next) {
+            (None, None) => {
+                self.freq_lists.remove(&freq);
+            }
+            (None, Some(new_head)) => {
+                if let Some((_, tail)) = self.freq_lists.get(&freq).copied() {
+                    self.freq_lists.insert(freq, (new_head, tail));
+                }
+            }
+            (Some(new_tail), None) => {
+                if let Some((head, _)) = self.freq_lists.get(&freq).copied() {
+                    self.freq_lists.insert(freq, (head, new_tail));
+                }
+            }
+            (Some(_), Some(_)) => {}
+        }
+        self.nodes[idx].prev = None;
+        self.nodes[idx].next = None;
+    }
+
+    fn attach_head_to_bucket(&mut self, idx: usize, freq: u32) {
+        self.nodes[idx].prev = None;
+        if let Some((old_head, tail)) = self.freq_lists.get(&freq).copied() {
+            self.nodes[idx].next = Some(old_head);
+            self.nodes[old_head].prev = Some(idx);
+            self.freq_lists.insert(freq, (idx, tail));
+        } else {
+            self.nodes[idx].next = None;
+            self.freq_lists.insert(freq, (idx, idx));
+        }
+    }
+
+    fn touch(&mut self, idx: usize) {
+        match self.policy {
+            ExpertCachePolicy::Lru => {
+                if self.head != Some(idx) {
+                    self.detach_lru(idx);
+                    self.attach_head_lru(idx);
+                }
+            }
+            ExpertCachePolicy::Lfu => {
+                let old_freq = self.nodes[idx].freq;
+                let new_freq = (old_freq + 1).min(MAX_LFU_FREQ);
+                self.detach_from_bucket(idx, old_freq);
+                if old_freq == self.min_freq && !self.freq_lists.contains_key(&old_freq) {
+                    self.min_freq = new_freq;
+                }
+                self.nodes[idx].freq = new_freq;
+                self.attach_head_to_bucket(idx, new_freq);
+            }
+        }
     }
 
     fn try_copy_into(&mut self, layer: usize, expert: usize, dst: &mut [u8]) -> bool {
         let Some(&idx) = self.map.get(&(layer, expert)) else {
             return false;
         };
-        self.move_to_head(idx);
-        let start = idx * self.expert_size;
-        dst.copy_from_slice(&self.arena[start..start + self.expert_size]);
+        self.touch(idx);
+        dst.copy_from_slice(self.arena.slot_slice(idx, self.expert_size));
         true
     }
 
@@ -346,33 +560,79 @@ impl ExpertLruCache {
         debug_assert_eq!(src.len(), self.expert_size);
         let key = (layer, expert);
         if let Some(&idx) = self.map.get(&key) {
-            self.move_to_head(idx);
+            self.touch(idx);
             return;
         }
         if self.nodes.len() < self.capacity_slots {
             let idx = self.nodes.len();
-            self.arena.extend_from_slice(src);
-            self.nodes.push(LruNode {
+            self.arena
+                .slot_slice_mut(idx, self.expert_size)
+                .copy_from_slice(src);
+            self.nodes.push(CacheNode {
                 key,
                 prev: None,
                 next: None,
+                freq: 1,
             });
-            self.attach_head(idx);
+            match self.policy {
+                ExpertCachePolicy::Lru => self.attach_head_lru(idx),
+                ExpertCachePolicy::Lfu => {
+                    self.attach_head_to_bucket(idx, 1);
+                    self.min_freq = 1;
+                }
+            }
             self.map.insert(key, idx);
-        } else if let Some(idx) = self.tail {
+        } else {
+            let victim = match self.policy {
+                ExpertCachePolicy::Lru => self.tail,
+                ExpertCachePolicy::Lfu => {
+                    let v = self.freq_lists.get(&self.min_freq).map(|&(_, tail)| tail);
+                    if let Some(idx) = v {
+                        let f = self.nodes[idx].freq;
+                        self.detach_from_bucket(idx, f);
+                    }
+                    v
+                }
+            };
+            let Some(idx) = victim else {
+                return;
+            };
             let old_key = self.nodes[idx].key;
             self.map.remove(&old_key);
             self.nodes[idx].key = key;
-            let start = idx * self.expert_size;
-            self.arena[start..start + self.expert_size].copy_from_slice(src);
-            self.move_to_head(idx);
+            self.nodes[idx].freq = 1;
+            self.arena
+                .slot_slice_mut(idx, self.expert_size)
+                .copy_from_slice(src);
+            match self.policy {
+                ExpertCachePolicy::Lru => {
+                    if self.head != Some(idx) {
+                        self.detach_lru(idx);
+                        self.attach_head_lru(idx);
+                    }
+                }
+                ExpertCachePolicy::Lfu => {
+                    self.attach_head_to_bucket(idx, 1);
+                    self.min_freq = 1;
+                }
+            }
             self.map.insert(key, idx);
         }
+    }
+
+    fn resident_mask_for_layer(&self, layer: usize, num_experts: usize) -> Vec<bool> {
+        let mut mask = vec![false; num_experts];
+        for &(l, e) in self.map.keys() {
+            if l == layer && e < num_experts {
+                mask[e] = true;
+            }
+        }
+        mask
     }
 }
 
 /// The routed experts of every sparse layer, read from their packed files as
-/// each layer routes (optionally backed by an in-memory LRU cache).
+/// each layer routes (optionally backed by an in-memory LRU/LFU cache).
 #[derive(Debug)]
 pub struct OffloadedExperts {
     ctx: ExpertOffloadContext,
@@ -381,7 +641,7 @@ pub struct OffloadedExperts {
     slab_bytes: usize,
     params: QuantParams,
     counters: ReadCounters,
-    cache: Option<Mutex<ExpertLruCache>>,
+    cache: Option<Mutex<ExpertCache>>,
 }
 
 impl std::fmt::Debug for SlabPool {
@@ -429,7 +689,13 @@ impl OffloadedExperts {
                 ),
             ));
         }
-        let cache = ExpertLruCache::new(layout.expert_size, options.cache_bytes).map(Mutex::new);
+        let cache = ExpertCache::new(
+            layout.expert_size,
+            options.cache_bytes,
+            options.policy,
+            options.pin_memory,
+        )
+        .map(Mutex::new);
         Ok(Self {
             ctx,
             slabs: Arc::new(SlabPool::default()),
@@ -442,13 +708,39 @@ impl OffloadedExperts {
 
     /// What has been read since the last [`reset_stats`](Self::reset_stats).
     pub fn stats(&self) -> ExpertReadStats {
+        let pinned_bytes = self.cache.as_ref().map_or(0, |c| {
+            c.lock().unwrap_or_else(|e| e.into_inner()).pinned_bytes()
+        });
         ExpertReadStats {
             experts: self.counters.experts.load(Ordering::Relaxed),
             bytes: self.counters.bytes.load(Ordering::Relaxed),
             read_us: self.counters.read_us.load(Ordering::Relaxed),
             cache_hits: self.counters.cache_hits.load(Ordering::Relaxed),
             cache_misses: self.counters.cache_misses.load(Ordering::Relaxed),
+            pinned_bytes,
         }
+    }
+
+    /// Boolean residency mask for `layer` across `0..num_experts`, when the RAM
+    /// cache is active. Used by residency-bias MoE routing.
+    pub fn resident_expert_mask(&self, layer: usize, num_experts: usize) -> Option<Vec<bool>> {
+        let cache = self
+            .cache
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Some(cache.resident_mask_for_layer(layer, num_experts))
+    }
+
+    /// `[num_experts]` float32 array (`1.0` where expert is cached in RAM,
+    /// `0.0` otherwise), or `None` when the cache is disabled.
+    pub fn resident_expert_array(&self, layer: usize, num_experts: usize) -> Option<Array> {
+        let mask = self.resident_expert_mask(layer, num_experts)?;
+        let vals: Vec<f32> = mask
+            .into_iter()
+            .map(|b| if b { 1.0 } else { 0.0 })
+            .collect();
+        Some(Array::from_slice(&vals, &[num_experts as i32]))
     }
 
     /// Zero the read counters.
@@ -966,7 +1258,8 @@ mod tests {
     #[test]
     fn expert_lru_cache_hits_eviction_and_byte_parity() {
         let expert_size = 16usize;
-        let mut cache = ExpertLruCache::new(expert_size, expert_size * 2).unwrap();
+        let mut cache =
+            ExpertCache::new(expert_size, expert_size * 2, ExpertCachePolicy::Lru, false).unwrap();
         let e0: Vec<u8> = (0..16u8).collect();
         let e1: Vec<u8> = (16..32u8).collect();
         let e2: Vec<u8> = (32..48u8).collect();
@@ -989,7 +1282,75 @@ mod tests {
 
     #[test]
     fn expert_lru_cache_zero_budget_is_disabled() {
-        assert!(ExpertLruCache::new(4096, 0).is_none());
-        assert!(ExpertLruCache::new(4096, 2048).is_none());
+        assert!(ExpertCache::new(4096, 0, ExpertCachePolicy::Lfu, false).is_none());
+        assert!(ExpertCache::new(4096, 2048, ExpertCachePolicy::Lru, false).is_none());
+    }
+
+    #[test]
+    fn expert_lfu_cache_beats_lru_on_zipfian_trace() {
+        let expert_size = 16usize;
+        let slots = 3usize;
+        let mut lfu = ExpertCache::new(
+            expert_size,
+            expert_size * slots,
+            ExpertCachePolicy::Lfu,
+            false,
+        )
+        .unwrap();
+        let mut lru = ExpertCache::new(
+            expert_size,
+            expert_size * slots,
+            ExpertCachePolicy::Lru,
+            false,
+        )
+        .unwrap();
+
+        // Hot experts 0, 1, 2 accessed repeatedly; cold experts 3, 4, 5 scan past once.
+        let mut trace = Vec::new();
+        for _ in 0..4 {
+            trace.extend([0usize, 1, 2]);
+        }
+        // Scan 3 cold items then return to hot 0, 1, 2.
+        for _ in 0..4 {
+            trace.extend([3, 4, 5, 0, 1, 2, 0, 1, 2]);
+        }
+
+        let run_trace = |cache: &mut ExpertCache| -> usize {
+            let mut hits = 0usize;
+            let mut buf = vec![0u8; expert_size];
+            for &e in &trace {
+                if cache.try_copy_into(0, e, &mut buf) {
+                    hits += 1;
+                } else {
+                    let payload = vec![e as u8; expert_size];
+                    cache.insert(0, e, &payload);
+                }
+            }
+            hits
+        };
+
+        let lfu_hits = run_trace(&mut lfu);
+        let lru_hits = run_trace(&mut lru);
+        assert!(
+            lfu_hits > lru_hits,
+            "LFU ({lfu_hits}) should beat LRU ({lru_hits}) on skewed Zipfian trace"
+        );
+    }
+
+    #[test]
+    fn expert_cache_pin_memory_and_resident_mask() {
+        let expert_size = 64usize;
+        let mut cache =
+            ExpertCache::new(expert_size, expert_size * 4, ExpertCachePolicy::Lfu, true).unwrap();
+        cache.insert(2, 1, &[1u8; 64]);
+        cache.insert(2, 5, &[5u8; 64]);
+        cache.insert(3, 0, &[9u8; 64]);
+        let mask = cache.resident_mask_for_layer(2, 8);
+        assert_eq!(
+            mask,
+            vec![false, true, false, false, false, true, false, false]
+        );
+        // Either pinned cleanly or gracefully fell back to 0 under strict RLIMIT_MEMLOCK.
+        assert!(cache.pinned_bytes() == 0 || cache.pinned_bytes() >= PAGE as u64);
     }
 }

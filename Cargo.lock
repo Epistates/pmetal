@@ -5935,6 +5935,7 @@ dependencies = [
  "base64 0.23.1",
  "image",
  "json5",
+ "libc",
  "pmetal-cache",
  "pmetal-core",
  "pmetal-data",

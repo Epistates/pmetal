@@ -430,21 +430,26 @@ impl Qwen3MoERouter {
     /// cast to the activation dtype last
     /// ([`native_moe::route_top_k`](pmetal_runtime::native_moe::route_top_k), the
     /// router the native engine runs too).
+    #[allow(clippy::too_many_arguments)]
     fn route(
         &self,
         x: &Array,
+        resident_mask: Option<&Array>,
         top_k: i32,
         train_top_k: i32,
         norm_topk_prob: bool,
         norm_rescale: bool,
+        residency_bias: f32,
     ) -> (Array, Array) {
         let logits = x.matmul(&self.weight.as_dtype(x.dtype().as_i32()).t());
-        pmetal_runtime::native_moe::route_top_k_wyn(
+        pmetal_runtime::native_moe::route_top_k_residency(
             &logits,
+            resident_mask,
             top_k,
             train_top_k,
             norm_topk_prob,
             norm_rescale,
+            residency_bias,
             x.dtype().as_i32(),
         )
     }
@@ -467,6 +472,8 @@ pub struct Qwen3MoEBlock {
     pub norm_topk_prob: bool,
     /// Apply Eq. 4 per-token α rescaling when `top_k != train_top_k`.
     pub norm_rescale: bool,
+    /// Additive logit bias toward RAM-resident experts during offloaded routing.
+    pub residency_bias: f32,
     /// The router.
     pub gate: Qwen3MoERouter,
     /// The routed experts.
@@ -489,6 +496,7 @@ impl Qwen3MoEBlock {
             train_top_k: config.num_experts_per_tok as usize,
             norm_topk_prob: config.norm_topk_prob,
             norm_rescale: false,
+            residency_bias: 0.0,
             gate: Qwen3MoERouter::new(config.hidden_size, num_experts),
             switch_mlp: SwitchMlp::new(
                 num_experts,
@@ -515,6 +523,7 @@ impl Qwen3MoEBlock {
             self.switch_mlp.top_k = k as usize;
         }
         self.norm_rescale = override_cfg.norm_rescale;
+        self.residency_bias = override_cfg.residency_bias.max(0.0);
         Ok(())
     }
 
@@ -528,10 +537,12 @@ impl Qwen3MoEBlock {
         let flat = x.reshape(&[-1, hidden]);
         let (indices, weights) = self.gate.route(
             &flat,
+            None,
             self.top_k as i32,
             self.train_top_k as i32,
             self.norm_topk_prob,
             self.norm_rescale,
+            0.0,
         );
         let mut routed =
             pmetal_runtime::compat::ops::zeros_dtype(&[flat.dim(0), hidden], flat.dtype());
@@ -556,12 +567,25 @@ impl Qwen3MoEBlock {
         let shape = x.shape().to_vec();
         let hidden = shape[shape.len() - 1];
         let flat = x.reshape(&[-1, hidden]);
+        let resident_mask = if self.residency_bias > 0.0 {
+            let layer_idx = self.switch_mlp.offload_layer_index();
+            let num_experts = self.gate.weight.dim(0) as usize;
+            layer_idx.and_then(|li| {
+                self.switch_mlp
+                    .offloaded_experts()
+                    .and_then(|o| o.resident_expert_array(li, num_experts))
+            })
+        } else {
+            None
+        };
         let (indices, weights) = self.gate.route(
             &flat,
+            resident_mask.as_ref(),
             self.top_k as i32,
             self.train_top_k as i32,
             self.norm_topk_prob,
             self.norm_rescale,
+            self.residency_bias,
         );
         let routed = self.switch_mlp.forward(&flat, &indices, &weights)?;
         Ok(routed.reshape(&shape))

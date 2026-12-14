@@ -15,19 +15,24 @@ use crate::nn::moe::ExpertLora;
 /// Supports changing the number of active experts per token at inference time
 /// (e.g. `k=8 → k=16` for reasoning/coding or `k=8 → k=4` for memory/bandwidth
 /// savings) with optional per-token α norm rescaling (Eq. 4 of "Watch Your
-/// Norms," Ebing & Glavaš, EMNLP 2026).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Norms," Ebing & Glavaš, EMNLP 2026) and residency-bias routing toward
+/// RAM-cached experts during SSD offloading.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct MoeRoutingOverride {
     /// Override active experts per token (`None` keeps the model's `num_experts_per_tok`).
     pub top_k: Option<i32>,
     /// Apply Eq. 4 per-token α rescaling when `top_k` differs from `train_top_k`.
     pub norm_rescale: bool,
+    /// Additive logit bonus applied during top-k index selection for experts
+    /// resident in RAM (`0.0` disables residency bias). Routing weights are
+    /// always gathered from unbiased probabilities.
+    pub residency_bias: f32,
 }
 
 impl MoeRoutingOverride {
     /// Whether this override changes runtime routing behavior.
     pub fn is_active(&self) -> bool {
-        self.top_k.is_some() || self.norm_rescale
+        self.top_k.is_some() || self.norm_rescale || self.residency_bias > 0.0
     }
 }
 
@@ -72,11 +77,53 @@ pub fn route_top_k_wyn(
     norm_rescale: bool,
     out_dtype: i32,
 ) -> (InlineArray, InlineArray) {
-    let probs = router_logits
-        .as_dtype(crate::compat::Dtype::Float32.as_i32())
-        .softmax_precise(-1);
-    let (inds, weights) =
-        top_k_scores_wyn(&probs, top_k, train_top_k, norm_topk_prob, norm_rescale);
+    route_top_k_residency(
+        router_logits,
+        None,
+        top_k,
+        train_top_k,
+        norm_topk_prob,
+        norm_rescale,
+        0.0,
+        out_dtype,
+    )
+}
+
+/// [`route_top_k_wyn`] with optional residency-bias routing: when
+/// `residency_bias > 0.0` and `resident_mask` (`[experts]`, 0/1 float32) is
+/// provided, expert selection uses `router_logits + residency_bias * mask`
+/// while routing weights are gathered strictly from the unbiased `softmax`
+/// probabilities.
+#[allow(clippy::too_many_arguments)]
+pub fn route_top_k_residency(
+    router_logits: &InlineArray,
+    resident_mask: Option<&InlineArray>,
+    top_k: i32,
+    train_top_k: i32,
+    norm_topk_prob: bool,
+    norm_rescale: bool,
+    residency_bias: f32,
+    out_dtype: i32,
+) -> (InlineArray, InlineArray) {
+    let logits_f32 = router_logits.as_dtype(crate::compat::Dtype::Float32.as_i32());
+    let probs = logits_f32.softmax_precise(-1);
+    let (inds, weights) = match resident_mask {
+        Some(mask) if residency_bias > 0.0 => {
+            let bonus = mask
+                .as_dtype(crate::compat::Dtype::Float32.as_i32())
+                .mul_scalar(residency_bias);
+            let biased_logits = logits_f32.add(&bonus);
+            top_k_scores_residency(
+                &probs,
+                &biased_logits,
+                top_k,
+                train_top_k,
+                norm_topk_prob,
+                norm_rescale,
+            )
+        }
+        _ => top_k_scores_wyn(&probs, top_k, train_top_k, norm_topk_prob, norm_rescale),
+    };
     (inds, weights.as_dtype(out_dtype))
 }
 
@@ -183,6 +230,58 @@ pub fn top_k_scores_wyn(
         let floor = InlineArray::scalar_like(1e-8, &sum_r);
         let scale = sum_train.divide(&crate::compat::ops::maximum(&sum_r, &floor));
         top_r_weights.multiply(&scale)
+    };
+    (inds, weights)
+}
+
+/// Select top-`k` indices from `selection_scores` (`[S, experts]`), then gather
+/// and normalize weights from the **unbiased** `scores` (`[S, experts]`),
+/// optionally applying Eq. 4 WYN α rescaling.
+pub fn top_k_scores_residency(
+    scores: &InlineArray,
+    selection_scores: &InlineArray,
+    top_k: i32,
+    train_top_k: i32,
+    norm_topk_prob: bool,
+    norm_rescale: bool,
+) -> (InlineArray, InlineArray) {
+    let (rows, experts) = (scores.dim(0), scores.dim(1));
+    assert!(
+        (1..=experts).contains(&top_k),
+        "top_k {top_k} is not within the {experts} experts"
+    );
+    assert!(
+        (1..=experts).contains(&train_top_k),
+        "train_top_k {train_top_k} is not within the {experts} experts"
+    );
+
+    let inds = selection_scores
+        .argpartition(-top_k, -1)
+        .slice(&[0, experts - top_k], &[rows, experts])
+        .stop_gradient();
+    let chosen_weights = scores.take_along_axis(&inds, -1);
+
+    let weights = if norm_rescale && top_k != train_top_k {
+        let train_inds = scores
+            .argpartition(-train_top_k, -1)
+            .slice(&[0, experts - train_top_k], &[rows, experts])
+            .stop_gradient();
+        let sum_train = scores.take_along_axis(&train_inds, -1).sum_axis(-1, true);
+        if norm_topk_prob {
+            let floor = InlineArray::scalar_like(1e-8, &sum_train);
+            chosen_weights.divide(&crate::compat::ops::maximum(&sum_train, &floor))
+        } else {
+            let sum_r = chosen_weights.sum_axis(-1, true);
+            let floor = InlineArray::scalar_like(1e-8, &sum_r);
+            let scale = sum_train.divide(&crate::compat::ops::maximum(&sum_r, &floor));
+            chosen_weights.multiply(&scale)
+        }
+    } else if norm_topk_prob {
+        let total = chosen_weights.sum_axis(-1, true);
+        let floor = InlineArray::scalar_like(1e-8, &total);
+        chosen_weights.divide(&crate::compat::ops::maximum(&total, &floor))
+    } else {
+        chosen_weights
     };
     (inds, weights)
 }

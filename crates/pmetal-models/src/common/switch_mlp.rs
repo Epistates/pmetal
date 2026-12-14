@@ -267,6 +267,11 @@ impl SwitchMlp {
         self.offloaded.as_ref().map(|(_, e)| e)
     }
 
+    /// Layer index passed to `OffloadedExperts::routed` when offloaded.
+    pub fn offload_layer_index(&self) -> Option<usize> {
+        self.offloaded.as_ref().map(|(idx, _)| *idx)
+    }
+
     /// How many experts the layer holds.
     pub fn num_experts(&self) -> i32 {
         match &self.offloaded {
@@ -438,6 +443,11 @@ impl PlainSwitchMlp {
     /// The attached SSD/NVMe expert reader, if offloaded.
     pub fn offloaded_experts(&self) -> Option<&Arc<OffloadedExperts>> {
         self.offloaded.as_ref().map(|(_, e)| e)
+    }
+
+    /// Layer index passed to `OffloadedExperts::routed` when offloaded.
+    pub fn offload_layer_index(&self) -> Option<usize> {
+        self.offloaded.as_ref().map(|(idx, _)| *idx)
     }
 
     /// How many experts the layer holds.

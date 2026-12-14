@@ -54,6 +54,152 @@ impl HardwareProfile {
             ssd_read_gbps,
         }
     }
+
+    /// Cap the effective working set to an explicit RAM ceiling in GiB
+    /// (matching `--target-ram-gb`).
+    pub fn with_target_ram_gb(mut self, target_ram_gb: f64) -> Self {
+        if target_ram_gb.is_finite() && target_ram_gb > 0.0 {
+            let cap = ((target_ram_gb * GIB as f64) as u64).max(4 * GIB);
+            self.working_set_bytes = self.working_set_bytes.min(cap);
+        }
+        self
+    }
+}
+
+/// Calibrated MoE offloading & residency-bias routing policy.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct OffloadPolicy {
+    /// Selected logit bonus for RAM-resident experts (`0.0` = exact routing).
+    pub residency_bias: f32,
+    /// Recommended host RAM cache budget in MiB.
+    pub expert_cache_mb: usize,
+    /// Cache eviction policy (`lfu` or `lru`).
+    pub policy: crate::expert_offload::ExpertCachePolicy,
+    /// Whether to `mlock`-pin the expert cache arena.
+    pub pin_memory: bool,
+    /// Simulated expert cache hit rate (`0.0..=1.0`) under this policy.
+    pub estimated_hit_rate: f64,
+    /// Mean per-token routing probability-mass KL divergence vs. unbiased top-k.
+    pub estimated_kl_delta: f64,
+}
+
+/// Three-phase workload calibration (`Profile -> Calibrate -> Tournament`) for
+/// residency-bias MoE routing under an explicit routing KL quality budget.
+///
+/// Given per-token router logits (`router_traces`), an expert RAM slot budget
+/// (`resident_slots`), active `top_k`, and `quality_budget_kl`, sweeps candidate
+/// biases `[0.0, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0]` on an LFU simulator and picks
+/// the highest-hit-rate policy within `quality_budget_kl`.
+pub fn calibrate_residency_bias(
+    router_traces: &[Vec<f32>],
+    resident_slots: usize,
+    top_k: usize,
+    quality_budget_kl: f64,
+) -> OffloadPolicy {
+    use std::collections::HashMap;
+
+    const CANDIDATE_BIASES: [f32; 7] = [0.0, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0];
+    let fallback = OffloadPolicy {
+        residency_bias: 0.0,
+        expert_cache_mb: 0,
+        policy: crate::expert_offload::ExpertCachePolicy::Lfu,
+        pin_memory: true,
+        estimated_hit_rate: 0.0,
+        estimated_kl_delta: 0.0,
+    };
+    if router_traces.is_empty() || resident_slots == 0 || top_k == 0 {
+        return fallback;
+    }
+
+    let mut best: Option<OffloadPolicy> = None;
+    for &bias in &CANDIDATE_BIASES {
+        // Simple LFU residency simulator over `router_traces`.
+        let mut counts: HashMap<usize, u64> = HashMap::new();
+        let mut resident: Vec<usize> = Vec::with_capacity(resident_slots);
+        let mut hits = 0u64;
+        let mut lookups = 0u64;
+        let mut kl_sum = 0.0f64;
+
+        for logits in router_traces {
+            if logits.is_empty() {
+                continue;
+            }
+            let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f64> = logits
+                .iter()
+                .map(|&l| f64::from((l - max_l).exp()))
+                .collect();
+            let sum_e: f64 = exps.iter().sum::<f64>().max(1e-12);
+            let probs: Vec<f64> = exps.into_iter().map(|e| e / sum_e).collect();
+
+            // Unbiased top-k mass
+            let mut exact_order: Vec<usize> = (0..logits.len()).collect();
+            exact_order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+            let k = top_k.min(logits.len());
+            let exact_mass: f64 = exact_order[..k]
+                .iter()
+                .map(|&i| probs[i])
+                .sum::<f64>()
+                .max(1e-12);
+
+            // Biased top-k selection
+            let mut biased_order: Vec<usize> = (0..logits.len()).collect();
+            biased_order.sort_by(|&a, &b| {
+                let la = logits[a] + if resident.contains(&a) { bias } else { 0.0 };
+                let lb = logits[b] + if resident.contains(&b) { bias } else { 0.0 };
+                lb.total_cmp(&la)
+            });
+            let chosen_mass: f64 = biased_order[..k]
+                .iter()
+                .map(|&i| probs[i])
+                .sum::<f64>()
+                .max(1e-12);
+
+            // Routing mass KL surrogate: log(exact_mass / chosen_mass) >= 0
+            kl_sum += (exact_mass / chosen_mass).ln().max(0.0);
+
+            for &e in &biased_order[..k] {
+                lookups += 1;
+                if resident.contains(&e) {
+                    hits += 1;
+                } else if resident.len() < resident_slots {
+                    resident.push(e);
+                } else if let Some((pos, _)) = resident
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(_, id)| counts.get(id).copied().unwrap_or(0))
+                {
+                    resident[pos] = e;
+                }
+                *counts.entry(e).or_insert(0) += 1;
+            }
+        }
+
+        let hit_rate = if lookups > 0 {
+            hits as f64 / lookups as f64
+        } else {
+            0.0
+        };
+        let kl_delta = kl_sum / (router_traces.len().max(1) as f64);
+        if kl_delta <= quality_budget_kl {
+            let cand = OffloadPolicy {
+                residency_bias: bias,
+                expert_cache_mb: 0,
+                policy: crate::expert_offload::ExpertCachePolicy::Lfu,
+                pin_memory: true,
+                estimated_hit_rate: hit_rate,
+                estimated_kl_delta: kl_delta,
+            };
+            if best
+                .as_ref()
+                .is_none_or(|b| cand.estimated_hit_rate > b.estimated_hit_rate + 1e-9)
+            {
+                best = Some(cand);
+            }
+        }
+    }
+
+    best.unwrap_or(fallback)
 }
 
 /// Adaptive memory/offload plan for a Mixture-of-Experts checkpoint.
@@ -468,5 +614,31 @@ mod tests {
             &hw,
         );
         assert!(overflows.offload_experts);
+    }
+
+    #[test]
+    fn with_target_ram_gb_caps_working_set_and_calibrates_residency_bias() {
+        let hw = HardwareProfile {
+            working_set_bytes: 128 * GIB,
+            bandwidth_gbps: 800.0,
+            ssd_read_gbps: Some(7.0),
+        }
+        .with_target_ram_gb(16.0);
+        assert_eq!(hw.working_set_bytes, 16 * GIB);
+
+        // Traces where expert 0 is persistently warm and experts 2/3 fluctuate closely.
+        let mut traces = Vec::new();
+        for i in 0..24 {
+            let alt = if i % 2 == 0 { 1.5 } else { 1.2 };
+            let other = if i % 2 == 0 { 1.2 } else { 1.5 };
+            traces.push(vec![2.5, alt, other, -1.0]);
+        }
+        let policy = calibrate_residency_bias(&traces, 2, 2, 0.25);
+        assert!(
+            policy.residency_bias > 0.0,
+            "expected positive bias: {policy:?}"
+        );
+        assert!(policy.estimated_kl_delta <= 0.25);
+        assert!(policy.estimated_hit_rate >= 0.5);
     }
 }

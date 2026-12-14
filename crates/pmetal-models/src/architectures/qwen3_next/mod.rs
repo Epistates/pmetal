@@ -1518,6 +1518,7 @@ pub struct Qwen3NextSparseMoeBlock {
     pub train_top_k: i32,
     pub norm_topk_prob: bool,
     pub norm_rescale: bool,
+    pub residency_bias: f32,
     /// Whether routed expert weights are currently resident in MLX arrays.
     pub routed_experts_loaded: bool,
     /// Which transformer layer this block belongs to (used for expert file lookup).
@@ -1608,6 +1609,7 @@ impl Qwen3NextSparseMoeBlock {
             train_top_k: config.num_experts_per_tok,
             norm_topk_prob: config.norm_topk_prob,
             norm_rescale: false,
+            residency_bias: 0.0,
             routed_experts_loaded,
             layer_idx: 0,
             offloaded: None,
@@ -1726,6 +1728,7 @@ impl Qwen3NextSparseMoeBlock {
             self.switch_mlp.top_k = k as usize;
         }
         self.norm_rescale = override_cfg.norm_rescale;
+        self.residency_bias = override_cfg.residency_bias.max(0.0);
         Ok(())
     }
 
@@ -1738,12 +1741,22 @@ impl Qwen3NextSparseMoeBlock {
     fn route(&self, x_flat: &Array) -> Result<(Array, Array), Exception> {
         let logits = self.gate.forward(x_flat).cast(Dtype::Float32);
         let gates = ops::softmax_axis(&logits, -1);
-        let (indices, weights) = crate::moe_routing::topk_normalize_wyn(
+        let resident_mask = if self.residency_bias > 0.0 {
+            self.offloaded
+                .as_ref()
+                .and_then(|o| o.resident_expert_array(self.layer_idx, self.num_experts as usize))
+        } else {
+            None
+        };
+        let (indices, weights) = crate::moe_routing::topk_normalize_residency(
             &gates,
+            Some(&logits),
+            resident_mask.as_ref(),
             self.top_k,
             self.train_top_k,
             self.norm_topk_prob,
             self.norm_rescale,
+            self.residency_bias,
         )?;
         Ok((
             indices.cast(Dtype::Uint32),
