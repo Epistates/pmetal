@@ -47,7 +47,7 @@ pub async fn post_json(
     port: u32,
     path: &str,
     body: &Value,
-    ctx: &RequestContext,
+    ctx: &CallToolContext,
 ) -> McpResult<String> {
     let port = checked_port(port)?;
     let url = format!("http://127.0.0.1:{port}{path}");
@@ -59,45 +59,46 @@ pub async fn post_json(
         .build()
         .map_err(|e| McpError::internal(format!("cannot create the HTTP client: {e}")))?;
 
-    let exchange = async {
-        let mut response =
-            client.post(&url).json(body).send().await.map_err(|e| {
-                McpError::unavailable(format!("failed to reach serve at {url}: {e}"))
-            })?;
-        let status = response.status();
-        let mut reply: Vec<u8> = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| McpError::internal(format!("serve at {url} stopped replying: {e}")))?
-        {
-            if reply.len() + chunk.len() > MAX_REPLY_BYTES {
-                return Err(McpError::internal(format!(
-                    "the reply from serve is larger than {} MiB",
-                    MAX_REPLY_BYTES / (1024 * 1024)
-                )));
+    let exchange =
+        async {
+            let mut response =
+                client.post(&url).json(body).send().await.map_err(|e| {
+                    McpError::transport(format!("failed to reach serve at {url}: {e}"))
+                })?;
+            let status = response.status();
+            let mut reply: Vec<u8> = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| McpError::internal(format!("serve at {url} stopped replying: {e}")))?
+            {
+                if reply.len() + chunk.len() > MAX_REPLY_BYTES {
+                    return Err(McpError::internal(format!(
+                        "the reply from serve is larger than {} MiB",
+                        MAX_REPLY_BYTES / (1024 * 1024)
+                    )));
+                }
+                reply.extend_from_slice(&chunk);
             }
-            reply.extend_from_slice(&chunk);
-        }
-        let text = String::from_utf8_lossy(&reply).into_owned();
-        if status.is_success() {
-            return Ok(text);
-        }
-        let message = format!("serve returned {status}: {text}");
-        Err(if status.is_client_error() {
-            McpError::invalid_params(message)
-        } else {
-            McpError::internal(message)
-        })
-    };
+            let text = String::from_utf8_lossy(&reply).into_owned();
+            if status.is_success() {
+                return Ok(text);
+            }
+            let message = format!("serve returned {status}: {text}");
+            Err(if status.is_client_error() {
+                McpError::invalid_params(message)
+            } else {
+                McpError::internal(message)
+            })
+        };
     tokio::pin!(exchange);
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {
         tokio::select! {
             result = &mut exchange => return result,
             _ = tick.tick() => {
-                if ctx.is_cancelled() {
-                    return Err(McpError::cancelled("the request was cancelled"));
+                if ctx.base.cancellation.is_cancelled() {
+                    return Err(crate::results::cancelled_error("the request was cancelled"));
                 }
             }
         }

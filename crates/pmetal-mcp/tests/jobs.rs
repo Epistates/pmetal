@@ -344,17 +344,17 @@ async fn learning_rate_control_reaches_a_training_job_and_only_that() {
     assert!(
         h.call_err("job_reduce_lr", json!({"job_id": id, "factor": 1.5}))
             .await
-            .contains("factor")
+            .contains("maximum")
     );
     assert!(
         h.call_err("job_reduce_lr", json!({"job_id": id, "factor": -1.0}))
             .await
-            .contains("factor")
+            .contains("minimum")
     );
     assert!(
         h.call_err("job_set_lr", json!({"job_id": id, "lr": 0.0}))
             .await
-            .contains("lr")
+            .contains("minimum")
     );
     assert!(!out.join(".lr_control.json").exists());
 

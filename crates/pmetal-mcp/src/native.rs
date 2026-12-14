@@ -46,7 +46,7 @@ impl Core {
     /// Run `pmetal <argv>` to completion. Each command may load a model, so only
     /// a few run at once; the rest wait their turn, and a cancelled request stops
     /// waiting.
-    pub async fn run(&self, argv: &[String], ctx: &RequestContext) -> McpResult<String> {
+    pub async fn run(&self, argv: &[String], ctx: &CallToolContext) -> McpResult<String> {
         // One acquire future for the whole wait: the semaphore queues in order,
         // and a fresh future on every check would go to the back each time.
         let acquire = self.blocking.acquire();
@@ -58,8 +58,8 @@ impl Core {
                     break permit.map_err(|_| McpError::internal("the server is shutting down"))?;
                 }
                 _ = check.tick() => {
-                    if ctx.is_cancelled() {
-                        return Err(McpError::cancelled("the request was cancelled"));
+                    if ctx.base.cancellation.is_cancelled() {
+                        return Err(crate::results::cancelled_error("the request was cancelled"));
                     }
                 }
             }
@@ -69,7 +69,7 @@ impl Core {
 }
 
 /// A tool whose arguments are the struct `A`.
-fn tool_for<A: JsonSchema>(name: &str, description: &str, hints: Hints) -> Tool {
+fn tool_for<A: JsonSchema>(name: &str, description: &str, hints: Hints) -> neutral::Tool {
     let mut schema = schema_of::<A>();
     // The arguments are an object that takes no other keys.
     if let Some(object) = schema.as_object_mut() {
@@ -77,8 +77,8 @@ fn tool_for<A: JsonSchema>(name: &str, description: &str, hints: Hints) -> Tool 
         object.insert("additionalProperties".into(), json!(false));
         object.remove("description");
     }
-    Tool::new(name, description)
-        .with_schema(turbomcp::ToolInputSchema::from_value(schema))
+    neutral::Tool::new(name, schema)
+        .with_description(description)
         .with_annotations(hints.annotations())
 }
 
@@ -104,7 +104,7 @@ struct JobArgs {
 // Device
 // ---------------------------------------------------------------------------
 
-async fn device_info(_core: &Core, args: Value) -> McpResult<ToolResult> {
+async fn device_info(_core: &Core, args: Value) -> McpResult<neutral::CallToolResult> {
     parse::<NoArgs>(args)?;
     structured(&util::build_device_info_json()?)
 }
@@ -140,7 +140,7 @@ struct SearchArgs {
     sort: Option<Sort>,
 }
 
-async fn search_models(_core: &Core, args: Value) -> McpResult<ToolResult> {
+async fn search_models(_core: &Core, args: Value) -> McpResult<neutral::CallToolResult> {
     let args: SearchArgs = parse(args)?;
     let mut options = pmetal_hub::SearchOptions::new(&args.query);
     options.limit = args.limit.unwrap_or(10) as usize;
@@ -235,7 +235,11 @@ fn hub_error(e: pmetal_core::PMetalError) -> McpError {
     McpError::internal(util::redact_secrets(&e.to_string()).into_owned())
 }
 
-async fn download_model(_core: &Core, args: Value, ctx: &RequestContext) -> McpResult<ToolResult> {
+async fn download_model(
+    _core: &Core,
+    args: Value,
+    ctx: &CallToolContext,
+) -> McpResult<neutral::CallToolResult> {
     let args: DownloadArgs = parse(args)?;
     let progress: Arc<std::sync::Mutex<Option<pmetal_hub::TransferProgress>>> =
         Arc::new(std::sync::Mutex::new(None));
@@ -276,18 +280,22 @@ async fn download_model(_core: &Core, args: Value, ctx: &RequestContext) -> McpR
     let download = pmetal_hub::download_model_with(&args.model_id, &options);
     tokio::pin!(download);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut last_reported_bytes: Option<u64> = None;
     let path = loop {
         tokio::select! {
             result = &mut download => break result.map_err(hub_error)?,
             _ = tick.tick() => {
-                if ctx.is_cancelled() {
+                if ctx.base.cancellation.is_cancelled() {
                     // Dropping the future stops the transfer; what arrived stays
                     // in the cache's in-progress area.
-                    return Err(McpError::cancelled("the download was cancelled"));
+                    return Err(crate::results::cancelled_error("the download was cancelled"));
                 }
-                if ctx.wants_progress() {
+                if ctx.progress.is_requested() {
                     let snapshot = pmetal_core::sync::locked(&progress).clone();
-                    if let Some(p) = snapshot {
+                    if let Some(p) = snapshot
+                        && last_reported_bytes.is_none_or(|prev| p.bytes_done > prev)
+                    {
+                        last_reported_bytes = Some(p.bytes_done);
                         let message = format!(
                             "{} of {} files, {} of {}{}",
                             p.files_done,
@@ -296,8 +304,8 @@ async fn download_model(_core: &Core, args: Value, ctx: &RequestContext) -> McpR
                             pmetal_core::format::human_size(p.total_bytes),
                             p.current_file.as_deref().map(|f| format!(", {f}")).unwrap_or_default(),
                         );
-                        let _ = ctx
-                            .report_progress(p.bytes_done as f64, Some(p.total_bytes as f64), Some(&message))
+                        ctx.progress
+                            .report(p.bytes_done as f64, Some(p.total_bytes as f64), Some(&message))
                             .await;
                     }
                 }
@@ -312,7 +320,7 @@ async fn download_model(_core: &Core, args: Value, ctx: &RequestContext) -> McpR
     }))
 }
 
-async fn list_local_models(_core: &Core, args: Value) -> McpResult<ToolResult> {
+async fn list_local_models(_core: &Core, args: Value) -> McpResult<neutral::CallToolResult> {
     parse::<NoArgs>(args)?;
     let models = tokio::task::spawn_blocking(|| {
         let cache = pmetal_hub::cache_dir();
@@ -363,7 +371,7 @@ fn local_model_dir(policy: &PathPolicy, model: &str) -> McpResult<PathBuf> {
     })
 }
 
-async fn model_info(policy: &PathPolicy, args: Value) -> McpResult<ToolResult> {
+async fn model_info(policy: &PathPolicy, args: Value) -> McpResult<neutral::CallToolResult> {
     let args: ModelArgs = parse(args)?;
     let dir = local_model_dir(policy, &args.model)?;
     let config_path = dir.join("config.json");
@@ -414,7 +422,7 @@ async fn model_info(policy: &PathPolicy, args: Value) -> McpResult<ToolResult> {
     }))
 }
 
-async fn verify_model(policy: &PathPolicy, args: Value) -> McpResult<ToolResult> {
+async fn verify_model(policy: &PathPolicy, args: Value) -> McpResult<neutral::CallToolResult> {
     let args: ModelArgs = parse(args)?;
     let dir = local_model_dir(policy, &args.model)?;
     let report = tokio::task::spawn_blocking({
@@ -443,7 +451,10 @@ struct EvictArgs {
     model_id: String,
 }
 
-async fn delete_local_model(policy: &PathPolicy, args: Value) -> McpResult<ToolResult> {
+async fn delete_local_model(
+    policy: &PathPolicy,
+    args: Value,
+) -> McpResult<neutral::CallToolResult> {
     let args: EvictArgs = parse(args)?;
     // Only a Hub ID names something in the cache; a path is not a model to evict.
     let id = policy
@@ -472,7 +483,7 @@ struct FitArgs {
     quantization: Option<String>,
 }
 
-async fn model_fit(policy: &PathPolicy, args: Value) -> McpResult<ToolResult> {
+async fn model_fit(policy: &PathPolicy, args: Value) -> McpResult<neutral::CallToolResult> {
     let args: FitArgs = parse(args)?;
     let context = args
         .context_length
@@ -548,7 +559,7 @@ struct InspectArgs {
     path: String,
 }
 
-async fn inspect_output(policy: &PathPolicy, args: Value) -> McpResult<ToolResult> {
+async fn inspect_output(policy: &PathPolicy, args: Value) -> McpResult<neutral::CallToolResult> {
     let args: InspectArgs = parse(args)?;
     let root = policy
         .check_path("path", &args.path)
@@ -654,14 +665,14 @@ struct JobList {
     jobs: Vec<JobSummary>,
 }
 
-async fn list_jobs(core: &Core, args: Value) -> McpResult<ToolResult> {
+async fn list_jobs(core: &Core, args: Value) -> McpResult<neutral::CallToolResult> {
     parse::<NoArgs>(args)?;
     structured(&JobList {
         jobs: core.jobs.list_summaries(),
     })
 }
 
-async fn job_status(core: &Core, args: Value) -> McpResult<ToolResult> {
+async fn job_status(core: &Core, args: Value) -> McpResult<neutral::CallToolResult> {
     let args: JobArgs = parse(args)?;
     structured(&core.jobs.get_summary(&args.job_id)?)
 }
@@ -686,7 +697,7 @@ struct Logs {
     page: LogPage,
 }
 
-async fn job_logs(core: &Core, args: Value) -> McpResult<ToolResult> {
+async fn job_logs(core: &Core, args: Value) -> McpResult<neutral::CallToolResult> {
     let args: LogsArgs = parse(args)?;
     let page = core
         .jobs
@@ -697,7 +708,7 @@ async fn job_logs(core: &Core, args: Value) -> McpResult<ToolResult> {
     })
 }
 
-async fn stop_job(core: &Core, args: Value) -> McpResult<ToolResult> {
+async fn stop_job(core: &Core, args: Value) -> McpResult<neutral::CallToolResult> {
     let args: JobArgs = parse(args)?;
     core.jobs.stop(&args.job_id).await?;
     structured(&json!({
@@ -728,7 +739,11 @@ struct ReduceLrArgs {
 }
 
 /// What a training job reads from its control file.
-fn send_control(core: &Core, job_id: &str, command: &LrControlCommand) -> McpResult<ToolResult> {
+fn send_control(
+    core: &Core,
+    job_id: &str,
+    command: &LrControlCommand,
+) -> McpResult<neutral::CallToolResult> {
     let (subcommand, dir) = core.jobs.running_output(job_id)?;
     if !CONTROLLABLE.contains(&subcommand.as_str()) {
         return Err(McpError::invalid_request(format!(
@@ -739,7 +754,7 @@ fn send_control(core: &Core, job_id: &str, command: &LrControlCommand) -> McpRes
     }
     pmetal_core::write_lr_control(&dir, command).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
-            McpError::unavailable(
+            McpError::transport(
                 "the job has not read the previous control command yet; try again in a few seconds",
             )
         } else {
@@ -759,7 +774,7 @@ fn send_control(core: &Core, job_id: &str, command: &LrControlCommand) -> McpRes
 /// The subcommands whose training loop polls the control file.
 const CONTROLLABLE: &[&str] = &["train", "distill", "grpo", "rlkd"];
 
-async fn job_set_lr(core: &Core, args: Value) -> McpResult<ToolResult> {
+async fn job_set_lr(core: &Core, args: Value) -> McpResult<neutral::CallToolResult> {
     let args: SetLrArgs = parse(args)?;
     send_control(
         core,
@@ -768,7 +783,7 @@ async fn job_set_lr(core: &Core, args: Value) -> McpResult<ToolResult> {
     )
 }
 
-async fn job_reduce_lr(core: &Core, args: Value) -> McpResult<ToolResult> {
+async fn job_reduce_lr(core: &Core, args: Value) -> McpResult<neutral::CallToolResult> {
     let args: ReduceLrArgs = parse(args)?;
     send_control(
         core,
@@ -779,17 +794,17 @@ async fn job_reduce_lr(core: &Core, args: Value) -> McpResult<ToolResult> {
     )
 }
 
-async fn job_reset_lr(core: &Core, args: Value) -> McpResult<ToolResult> {
+async fn job_reset_lr(core: &Core, args: Value) -> McpResult<neutral::CallToolResult> {
     let args: JobArgs = parse(args)?;
     send_control(core, &args.job_id, &LrControlCommand::ResetLr)
 }
 
-async fn job_save_checkpoint(core: &Core, args: Value) -> McpResult<ToolResult> {
+async fn job_save_checkpoint(core: &Core, args: Value) -> McpResult<neutral::CallToolResult> {
     let args: JobArgs = parse(args)?;
     send_control(core, &args.job_id, &LrControlCommand::SaveCheckpoint)
 }
 
-async fn job_graceful_stop(core: &Core, args: Value) -> McpResult<ToolResult> {
+async fn job_graceful_stop(core: &Core, args: Value) -> McpResult<neutral::CallToolResult> {
     let args: JobArgs = parse(args)?;
     send_control(core, &args.job_id, &LrControlCommand::GracefulStop)
 }
@@ -820,7 +835,11 @@ struct ChatArgs {
     chat_template_kwargs: Option<serde_json::Map<String, Value>>,
 }
 
-async fn chat(_core: &Core, args: Value, ctx: &RequestContext) -> McpResult<ToolResult> {
+async fn chat(
+    _core: &Core,
+    args: Value,
+    ctx: &CallToolContext,
+) -> McpResult<neutral::CallToolResult> {
     let args: ChatArgs = parse(args)?;
     let mut messages = Vec::new();
     if let Some(system) = &args.system {
@@ -866,7 +885,7 @@ async fn chat(_core: &Core, args: Value, ctx: &RequestContext) -> McpResult<Tool
         "model": result.get("model"),
         "usage": result.get("usage"),
     });
-    Ok(results::text(content).with_structured(&details))
+    Ok(results::with_structured(results::text(content), details))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -892,8 +911,8 @@ async fn decide(
     core: &Core,
     policy: &PathPolicy,
     args: Value,
-    ctx: &RequestContext,
-) -> McpResult<ToolResult> {
+    ctx: &CallToolContext,
+) -> McpResult<neutral::CallToolResult> {
     let args: DecideArgs = parse(args)?;
     let body = serde_json::from_str::<Value>(&args.request)
         .map_err(|e| McpError::invalid_params(format!("request is not JSON: {e}")))?;
@@ -955,7 +974,7 @@ async fn decide(
 // ---------------------------------------------------------------------------
 
 /// Every native tool's definition.
-pub fn definitions() -> Vec<Tool> {
+pub fn definitions() -> Vec<neutral::Tool> {
     let mut tools = vec![
         tool_for::<NoArgs>(
             "device_info",
@@ -1066,7 +1085,7 @@ pub fn definitions() -> Vec<Tool> {
             "job_logs" => schema_of::<Logs>(),
             _ => continue,
         };
-        tool.output_schema = Some(turbomcp::ToolOutputSchema::from_value(output));
+        tool.output_schema = Some(output);
     }
     tools
 }
@@ -1091,8 +1110,8 @@ pub async fn call(
     policy: &PathPolicy,
     name: &str,
     args: Value,
-    ctx: &RequestContext,
-) -> Option<McpResult<ToolResult>> {
+    ctx: &CallToolContext,
+) -> Option<McpResult<neutral::CallToolResult>> {
     Some(match name {
         "device_info" => device_info(core, args).await,
         "search_models" => search_models(core, args).await,
@@ -1150,7 +1169,7 @@ mod tests {
         std::os::unix::fs::symlink("/etc/passwd", out_dir.join("escape_link")).unwrap();
 
         let (core, policy) = core_and_policy(tmp.path());
-        let ctx = RequestContext::stdio();
+        let ctx = CallToolContext::new(RequestContext::new(turbomcp::ProtocolVersion::V2025_11_25));
         let res = call(
             &core,
             &policy,
@@ -1196,7 +1215,7 @@ mod tests {
         .unwrap();
 
         let (core, policy) = core_and_policy(tmp.path());
-        let ctx = RequestContext::stdio();
+        let ctx = CallToolContext::new(RequestContext::new(turbomcp::ProtocolVersion::V2025_11_25));
 
         let dev = call(&core, &policy, "device_info", json!({}), &ctx)
             .await

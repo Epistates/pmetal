@@ -39,14 +39,14 @@ fn every_dataset_and_ollama_tool_builds_a_command_the_cli_parses() {
 pub(super) fn sample_mcp_args(
     tool: &dyn pmetal_mcp::spec_tools::SpecTool,
 ) -> serde_json::Map<String, Value> {
-    let definition = serde_json::to_value(tool.definition()).unwrap();
-    let mut args: serde_json::Map<String, Value> = definition["inputSchema"]["required"]
+    let schema = tool.definition().input_schema;
+    let mut args: serde_json::Map<String, Value> = schema["required"]
         .as_array()
         .into_iter()
         .flatten()
         .map(|name| {
             let name = name.as_str().unwrap();
-            let list = definition["inputSchema"]["properties"][name]["type"] == "array";
+            let list = schema["properties"][name]["type"] == "array";
             let value = if list {
                 json!(["owner/name"])
             } else {

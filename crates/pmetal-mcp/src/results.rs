@@ -64,22 +64,65 @@ pub fn job_started_schema() -> Value {
 ///
 /// Structured content must be a JSON object, so a list is wrapped by the caller
 /// (`{"models": [...]}`) before it gets here.
-pub fn structured<T: Serialize>(value: &T) -> McpResult<ToolResult> {
+pub fn structured<T: Serialize>(value: &T) -> McpResult<neutral::CallToolResult> {
     let json = serde_json::to_value(value).map_err(|e| McpError::internal(e.to_string()))?;
     if !json.is_object() {
         return Err(McpError::internal(
             "structured content must be a JSON object",
         ));
     }
-    ToolResult::json(&json).map_err(|e| McpError::internal(e.to_string()))
+    let text = serde_json::to_string(&json).map_err(|e| McpError::internal(e.to_string()))?;
+    let mut result = neutral::CallToolResult::text(text);
+    result.structured_content = Some(json);
+    Ok(result)
 }
 
 /// Plain text output.
-pub fn text(output: impl Into<String>) -> ToolResult {
-    ToolResult::text(output)
+pub fn text(output: impl Into<String>) -> neutral::CallToolResult {
+    neutral::CallToolResult::text(output)
+}
+
+/// Attach `structured_content` to an existing text result.
+pub fn with_structured(
+    mut result: neutral::CallToolResult,
+    value: Value,
+) -> neutral::CallToolResult {
+    result.structured_content = Some(value);
+    result
 }
 
 /// A tool failure for the model to read, with the error's kind in `_meta`.
-pub fn failure(error: &McpError) -> ToolResult {
-    error.to_tool_result()
+pub fn failure(error: &McpError) -> neutral::CallToolResult {
+    neutral::CallToolResult::error(error.to_string()).with_meta_entry(
+        "io.turbomcp/errorKind",
+        Value::String(error_kind(error).into()),
+    )
+}
+
+fn error_kind(error: &McpError) -> &'static str {
+    match error {
+        McpError::Internal(_) => "internal",
+        McpError::InvalidParams(_) => "invalid_params",
+        McpError::MethodNotFound(_) => "method_not_found",
+        McpError::ToolNotFound(_) => "tool_not_found",
+        McpError::ToolExecutionFailed { .. } => "tool_execution_failed",
+        McpError::ResourceNotFound(_) => "resource_not_found",
+        McpError::Authentication(_) => "authentication",
+        McpError::PermissionDenied(_) => "permission_denied",
+        McpError::InsufficientScope(_) => "insufficient_scope",
+        McpError::Timeout(_) => "timeout",
+        McpError::Transport(_) => "transport",
+        McpError::UnsupportedProtocolVersion { .. } => "unsupported_protocol_version",
+        McpError::InvalidRequest(_) => "invalid_request",
+        McpError::MissingRequiredCapability(_) => "missing_required_capability",
+        McpError::HeaderMismatch(_) => "header_mismatch",
+        McpError::Rpc { code, .. } if *code == turbomcp::codes::TASK_CANCELLED => "cancelled",
+        McpError::Rpc { .. } => "rpc",
+        _ => "internal",
+    }
+}
+
+/// Cancellation error (mapped to `TASK_CANCELLED` / `"cancelled"`).
+pub(crate) fn cancelled_error(message: impl Into<String>) -> McpError {
+    McpError::rpc(turbomcp::codes::TASK_CANCELLED, message)
 }

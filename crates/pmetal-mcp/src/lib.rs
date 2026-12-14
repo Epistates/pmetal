@@ -31,16 +31,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use pmetal_core::jobs::{
-    DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec, ImatrixSpec, InferSpec,
-    MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec, RlkdSpec, ServeSpec,
-    SpeakSpec, TokenizeSpec, TrainAsrSpec, TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec,
-    TrainSpec, TrainTtsSpec, TranscribeSpec, UpscaleSpec, VocodeSpec,
+    ComposeSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec,
+    ImatrixSpec, InferSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec,
+    RlkdSpec, ServeSpec, SpeakSpec, TokenizeSpec, TrainAsrSpec, TrainDiffusionSpec, TrainDraftSpec,
+    TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec, UpscaleSpec, VocodeSpec,
 };
 use serde_json::Value;
 use turbomcp::prelude::*;
-use turbomcp_types::{
-    PromptsCapabilities, ResourcesCapabilities, ServerCapabilities, ToolsCapabilities,
-};
 
 use crate::jobs::JobManager;
 use crate::native::Core;
@@ -71,7 +68,8 @@ struct Inner {
     core: Core,
     spec_tools: Vec<Box<dyn SpecTool>>,
     cli_tools: &'static [cli_tools::CliTool],
-    native_tools: Vec<Tool>,
+    native_tools: Vec<neutral::Tool>,
+    all_tools: HashMap<String, Arc<neutral::Tool>>,
     /// Tool name → where it is defined, for dispatch.
     index: HashMap<String, Kind>,
 }
@@ -286,7 +284,7 @@ pub fn spec_tool_list() -> Vec<Box<dyn SpecTool>> {
             ServeSpec, "start_serve",
             "Start an OpenAI- and Anthropic-compatible inference server as a background job (pmetal serve). Returns a job ID; talk to it with chat. Binds to 127.0.0.1 by default.",
             JOB, Hints::CREATE,
-            docs: &[], paths: &["lora", "adapter", "draft_model", "mtp_model", "experts_dir", "tts_model", "stt_model", "stt_aligner", "tts_voice", "image_model"], check: Some(serve_host_check)
+            docs: &[], paths: &["lora", "adapter", "draft_model", "mtp_model", "experts_dir", "tts_model", "stt_model", "stt_aligner", "tts_voice", "image_model", "music_model"], check: Some(serve_host_check)
         ),
         // Run to completion.
         spec_tool!(
@@ -303,6 +301,11 @@ pub fn spec_tool_list() -> Vec<Box<dyn SpecTool>> {
         spec_tool!(
             UpscaleSpec, "upscale",
             "Upscale and enhance an image, animated GIF, video file (MP4/MOV/MKV/WebM/AVI via ffmpeg), or directory of media files with Kandinsky ImageSR 2.0 on Metal (pmetal upscale), supporting recursive multi-pass scaling, quantization, LoRA adapters, GGUF transformers, RGBA/audio preservation, and color-fix post-processing. Blocks until done.",
+            NOW, Hints::OVERWRITE
+        ),
+        spec_tool!(
+            ComposeSpec, "compose",
+            "Compose 48 kHz stereo music from text captions, lyrics, and optional ABC notation with ACE-Music-V1-Flash on Metal (pmetal compose). Supports looped Qwen3.5 LM planning, DSpark speculative decoding, bidirectional GDN DiT (midpoint/ab3/euler), streaming windows or full-song synthesis, and low-memory staged mode. Blocks until done.",
             NOW, Hints::OVERWRITE
         ),
         spec_tool!(
@@ -340,14 +343,20 @@ impl PmetalMcpServer {
         let cli = cli_tools::CLI_TOOLS;
         let native_tools = native::definitions();
         let mut index = HashMap::new();
+        let mut all_tools = HashMap::new();
         for (i, tool) in spec_tools.iter().enumerate() {
+            let def = Arc::new(tool.definition());
             index.insert(tool.name().to_string(), Kind::Spec(i));
+            all_tools.insert(def.name.clone(), def);
         }
         for (i, tool) in cli.iter().enumerate() {
+            let def = Arc::new(tool.definition());
             index.insert(tool.name.to_string(), Kind::Cli(i));
+            all_tools.insert(def.name.clone(), def);
         }
         for tool in &native_tools {
             index.insert(tool.name.clone(), Kind::Native);
+            all_tools.insert(tool.name.clone(), Arc::new(tool.clone()));
         }
         Self {
             inner: Arc::new(Inner {
@@ -355,6 +364,7 @@ impl PmetalMcpServer {
                 spec_tools,
                 cli_tools: cli,
                 native_tools,
+                all_tools,
                 index,
             }),
         }
@@ -369,12 +379,22 @@ impl PmetalMcpServer {
     /// client lists as its roots (MCP `roots/list`), when it has any. A client
     /// that does not support roots, or does not answer in a couple of seconds,
     /// adds none.
-    async fn policy_for(&self, ctx: &RequestContext) -> PathPolicy {
+    async fn policy_for(&self, ctx: &CallToolContext) -> PathPolicy {
         let base = &self.inner.core.policy;
-        let roots = tokio::time::timeout(std::time::Duration::from_secs(2), ctx.list_roots()).await;
+        // On 2026-07-28 `roots/list` is deprecated and `ClientHandle::list_roots`
+        // raises an MRTR abort; only query inline on earlier stateful revisions.
+        if ctx.base.protocol_version == turbomcp::ProtocolVersion::V2026_07_28 {
+            return base.clone();
+        }
+        let roots = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            ctx.client.list_roots("roots"),
+        )
+        .await;
         match roots {
-            Ok(Ok(roots)) => base.with_extra_roots(
-                roots
+            Ok(Ok(result)) => base.with_extra_roots(
+                result
+                    .roots
                     .iter()
                     .filter_map(|root| policy::root_uri_to_path(&root.uri)),
             ),
@@ -387,8 +407,8 @@ impl PmetalMcpServer {
         kind: Kind,
         name: &str,
         args: Value,
-        ctx: &RequestContext,
-    ) -> McpResult<ToolResult> {
+        ctx: &CallToolContext,
+    ) -> McpResult<neutral::CallToolResult> {
         let inner = &*self.inner;
         let takes_paths = match kind {
             Kind::Spec(_) | Kind::Cli(_) => true,
@@ -444,7 +464,7 @@ impl PmetalMcpServer {
 pub async fn run_stdio() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let server = PmetalMcpServer::new();
     let result = tokio::select! {
-        result = server.run_stdio() => result.map_err(|e| e.to_string()),
+        result = server.clone().into_server().serve(stdio()) => result.map_err(|e| e.to_string()),
         () = termination() => Ok(()),
     };
     // Whichever way it ended, no job outlives the server.
@@ -469,9 +489,9 @@ async fn termination() {
     }
 }
 
-impl McpHandler for PmetalMcpServer {
-    fn server_info(&self) -> ServerInfo {
-        ServerInfo::new("pmetal", env!("CARGO_PKG_VERSION"))
+impl McpServerCore for PmetalMcpServer {
+    fn server_info(&self) -> Implementation {
+        Implementation::new("pmetal", env!("CARGO_PKG_VERSION"))
             .with_title("PMetal")
             .with_description(
                 "PMetal ML toolkit for Apple Silicon: training, inference, quantization and model management",
@@ -482,80 +502,128 @@ impl McpHandler for PmetalMcpServer {
         Some(INSTRUCTIONS.to_string())
     }
 
-    fn server_capabilities(&self) -> ServerCapabilities {
-        // The tool list never changes while the server runs.
-        ServerCapabilities {
-            tools: Some(ToolsCapabilities {
-                list_changed: Some(false),
-            }),
-            resources: Some(ResourcesCapabilities {
-                subscribe: None,
-                list_changed: Some(false),
-            }),
-            prompts: Some(PromptsCapabilities {
-                list_changed: Some(false),
-            }),
-            logging: Some(Default::default()),
-            ..ServerCapabilities::default()
-        }
+    fn register(router: turbomcp::MethodRouter<Self>) -> turbomcp::MethodRouter<Self> {
+        router
+            .with_tools()
+            .with_resources()
+            .with_prompts()
+            .with_logging()
+    }
+}
+
+impl WithTools for PmetalMcpServer {
+    fn tools_list_changed(&self) -> bool {
+        false
     }
 
-    fn list_tools(&self) -> Vec<Tool> {
+    async fn lookup_tool(
+        &self,
+        _ctx: &ListToolsContext,
+        name: String,
+    ) -> McpResult<Option<Arc<neutral::Tool>>> {
+        Ok(self.inner.all_tools.get(&name).cloned())
+    }
+
+    async fn list_tools(
+        &self,
+        _ctx: &ListToolsContext,
+        _params: neutral::ListParams,
+    ) -> McpResult<neutral::ListToolsResult> {
         let inner = &*self.inner;
-        let mut tools: Vec<Tool> = inner.spec_tools.iter().map(|t| t.definition()).collect();
+        let mut tools: Vec<neutral::Tool> =
+            inner.spec_tools.iter().map(|t| t.definition()).collect();
         tools.extend(inner.cli_tools.iter().map(cli_tools::CliTool::definition));
         tools.extend(inner.native_tools.iter().cloned());
         tools.sort_by(|a, b| a.name.cmp(&b.name));
-        tools
+        Ok(neutral::ListToolsResult::new(tools))
     }
 
-    fn list_resources(&self) -> Vec<Resource> {
-        catalog::resources()
-    }
-
-    fn list_resource_templates(&self) -> Vec<ResourceTemplate> {
-        catalog::resource_templates()
-    }
-
-    fn list_prompts(&self) -> Vec<Prompt> {
-        catalog::prompts()
-    }
-
-    async fn call_tool<'a>(
-        &'a self,
-        name: &'a str,
-        args: Value,
-        ctx: &'a RequestContext,
-    ) -> McpResult<ToolResult> {
+    async fn call_tool(
+        &self,
+        ctx: &CallToolContext,
+        params: neutral::CallToolParams,
+    ) -> McpResult<neutral::CallToolResult> {
         // An unknown tool is a protocol error; a tool that was found and failed,
         // for whatever reason, is a result the model can read and act on.
-        let Some(&kind) = self.inner.index.get(name) else {
-            return Err(McpError::tool_not_found(name));
+        let Some(&kind) = self.inner.index.get(&params.name) else {
+            return Err(McpError::tool_not_found(&params.name));
         };
-        Ok(match self.dispatch(kind, name, args, ctx).await {
+        let args = Value::Object(params.arguments);
+        Ok(match self.dispatch(kind, &params.name, args, ctx).await {
             Ok(result) => result,
             Err(error) => {
-                tracing::debug!("tool {name} failed: {error}");
+                tracing::debug!("tool {} failed: {error}", params.name);
                 results::failure(&error)
             }
         })
     }
+}
 
-    async fn read_resource<'a>(
-        &'a self,
-        uri: &'a str,
-        _ctx: &'a RequestContext,
-    ) -> McpResult<ResourceResult> {
-        catalog::read(&self.inner.core, uri)
+impl WithResources for PmetalMcpServer {
+    fn resources_list_changed(&self) -> bool {
+        false
     }
 
-    async fn get_prompt<'a>(
-        &'a self,
-        name: &'a str,
-        args: Option<Value>,
-        _ctx: &'a RequestContext,
-    ) -> McpResult<PromptResult> {
-        catalog::get_prompt(name, args)
+    fn resources_subscribe(&self) -> bool {
+        false
+    }
+
+    async fn list_resources(
+        &self,
+        _ctx: &ListResourcesContext,
+        _params: neutral::ListParams,
+    ) -> McpResult<neutral::ListResourcesResult> {
+        Ok(neutral::ListResourcesResult::new(catalog::resources()))
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _ctx: &ListResourceTemplatesContext,
+        _params: neutral::ListParams,
+    ) -> McpResult<neutral::ListResourceTemplatesResult> {
+        Ok(neutral::ListResourceTemplatesResult::new(
+            catalog::resource_templates(),
+        ))
+    }
+
+    async fn read_resource(
+        &self,
+        _ctx: &ReadResourceContext,
+        params: neutral::ReadResourceParams,
+    ) -> McpResult<neutral::ReadResourceResult> {
+        catalog::read(&self.inner.core, &params.uri)
+    }
+}
+
+impl WithPrompts for PmetalMcpServer {
+    fn prompts_list_changed(&self) -> bool {
+        false
+    }
+
+    async fn list_prompts(
+        &self,
+        _ctx: &ListPromptsContext,
+        _params: neutral::ListParams,
+    ) -> McpResult<neutral::ListPromptsResult> {
+        Ok(neutral::ListPromptsResult::new(catalog::prompts()))
+    }
+
+    async fn get_prompt(
+        &self,
+        _ctx: &GetPromptContext,
+        params: neutral::GetPromptParams,
+    ) -> McpResult<neutral::GetPromptResult> {
+        let args = if params.arguments.is_empty() {
+            None
+        } else {
+            let obj: serde_json::Map<String, Value> = params
+                .arguments
+                .into_iter()
+                .map(|(k, v)| (k, Value::String(v)))
+                .collect();
+            Some(Value::Object(obj))
+        };
+        catalog::get_prompt(&params.name, args)
     }
 }
 

@@ -747,9 +747,9 @@ pub const CLI_TOOLS: &[CliTool] = &[
 
 impl CliTool {
     /// The tool definition: the schema generated from the parameters.
-    pub fn definition(&self) -> Tool {
-        Tool::new(self.name, self.description)
-            .with_schema(turbomcp::ToolInputSchema::from_value(self.input_schema()))
+    pub fn definition(&self) -> neutral::Tool {
+        neutral::Tool::new(self.name, self.input_schema())
+            .with_description(self.description)
             .with_annotations(self.hints.annotations())
     }
 

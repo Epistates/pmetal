@@ -1526,19 +1526,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
 
 [[package]]
-name = "crossbeam"
-version = "0.8.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e71406cd8807725f7ac2f999a4cdd32e98f829fdf65f528343cebf945e41df1e"
-dependencies = [
- "crossbeam-channel",
- "crossbeam-deque",
- "crossbeam-epoch",
- "crossbeam-queue",
- "crossbeam-utils",
-]
-
-[[package]]
 name = "crossbeam-channel"
 version = "0.5.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1567,15 +1554,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crossbeam-queue"
-version = "0.3.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
 name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1593,7 +1571,7 @@ dependencies = [
  "document-features",
  "futures-core",
  "mio",
- "parking_lot",
+ "parking_lot 0.12.5",
  "rustix",
  "signal-hook",
  "signal-hook-mio",
@@ -1820,20 +1798,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dashmap"
-version = "6.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6361d5c062261c78a176addb82d4c821ae42bed6089de0e12603cd25de2059c"
-dependencies = [
- "cfg-if",
- "crossbeam-utils",
- "hashbrown 0.14.5",
- "lock_api",
- "once_cell",
- "parking_lot_core",
-]
-
-[[package]]
 name = "data-encoding"
 version = "2.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1894,6 +1858,9 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "derive_builder"
@@ -2264,6 +2231,17 @@ dependencies = [
 
 [[package]]
 name = "fancy-regex"
+version = "0.20.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a2e16b9a584b602f1e0e5e22c30ca0906786088c27500653e432d086def8b53"
+dependencies = [
+ "bit-set 0.8.0",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
+name = "fancy-regex"
 version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f4c0c707940e9d2a4b631e00c38ca68e562893adadfb411ec81e4dad22e052f2"
@@ -2290,18 +2268,6 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
-
-[[package]]
-name = "faststr"
-version = "0.2.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ca7d44d22004409a61c393afb3369c8f7bb74abcae49fe249ee01dcc3002113"
-dependencies = [
- "bytes",
- "rkyv",
- "serde",
- "simdutf8",
-]
 
 [[package]]
 name = "fax"
@@ -2447,6 +2413,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "fraction"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e246562084dde8ebbcc943b261c406ce4f68e5032ec28029a251a47d6a295500"
+dependencies = [
+ "num",
+ "num-bigint 0.4.8",
 ]
 
 [[package]]
@@ -2745,12 +2721,6 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
-version = "0.14.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
-
-[[package]]
-name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
@@ -2780,8 +2750,6 @@ dependencies = [
  "allocator-api2",
  "equivalent",
  "foldhash 0.2.0",
- "serde",
- "serde_core",
 ]
 
 [[package]]
@@ -2937,7 +2905,7 @@ dependencies = [
  "moka",
  "ndk-context",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.12.5",
  "rand 0.10.5",
  "resolv-conf",
  "smallvec",
@@ -3634,6 +3602,34 @@ dependencies = [
 
 [[package]]
 name = "jsonschema"
+version = "0.63.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b0802aebc749a4ef12e76aee083622b100249be0dc6d2103d84bbb2f7936a1ae"
+dependencies = [
+ "ahash",
+ "bytecount",
+ "data-encoding",
+ "email_address",
+ "fancy-regex 0.20.2",
+ "fraction",
+ "getrandom 0.3.4",
+ "itoa",
+ "jsonschema-regex 0.63.2",
+ "jsonschema-value 0.63.2",
+ "num-cmp",
+ "num-traits",
+ "percent-encoding",
+ "referencing 0.63.2",
+ "regex",
+ "serde",
+ "serde_json",
+ "strum",
+ "unicode-general-category",
+ "uuid-simd",
+]
+
+[[package]]
+name = "jsonschema"
 version = "0.66.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1b57785680d0f569e72def6e0580e49621fa807274aaf2286e251704c882d5b3"
@@ -3645,8 +3641,8 @@ dependencies = [
  "fancy-regex 0.21.0",
  "itoa",
  "jsonschema-graph",
- "jsonschema-regex",
- "jsonschema-value",
+ "jsonschema-regex 0.66.0",
+ "jsonschema-value 0.66.0",
  "num-bigint 0.4.8",
  "num-integer",
  "num-traits",
@@ -3667,9 +3663,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed747ab4744d881ecbcdcca192ec788eab249e8a2fadce2aa7c1aaef7e9cc712"
 dependencies = [
  "ahash",
- "jsonschema-value",
+ "jsonschema-value 0.66.0",
  "referencing 0.66.0",
  "serde_json",
+]
+
+[[package]]
+name = "jsonschema-regex"
+version = "0.63.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba1527289dfcb1400df61b5c591218e8e30031376671f611faecb5b9a1ff4987"
+dependencies = [
+ "regex-syntax",
 ]
 
 [[package]]
@@ -3679,6 +3684,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04286cb54546e126e4faada8d582643c2e77e7ca201f8f9c058629c3edecadbc"
 dependencies = [
  "regex-syntax",
+]
+
+[[package]]
+name = "jsonschema-value"
+version = "0.63.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a95285ab129d630f01cf2f1345c28662116340fac1a35eb0795e5dbbf0ef990d"
+dependencies = [
+ "ahash",
+ "bytecount",
+ "fraction",
+ "getrandom 0.3.4",
+ "memchr",
+ "num-cmp",
+ "num-traits",
+ "serde_json",
+ "zmij",
 ]
 
 [[package]]
@@ -3909,7 +3931,7 @@ dependencies = [
  "multiaddr",
  "multihash",
  "multistream-select",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project",
  "prost",
  "rand 0.10.5",
@@ -3930,7 +3952,7 @@ dependencies = [
  "hickory-resolver",
  "libp2p-core",
  "libp2p-identity",
- "parking_lot",
+ "parking_lot 0.12.5",
  "smallvec",
  "tracing",
 ]
@@ -4404,6 +4426,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lock_api"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
+dependencies = [
+ "scopeguard",
+]
+
+[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4649,7 +4680,7 @@ dependencies = [
  "crossbeam-epoch",
  "crossbeam-utils",
  "equivalent",
- "parking_lot",
+ "parking_lot 0.12.5",
  "portable-atomic",
  "smallvec",
  "tagptr",
@@ -4988,6 +5019,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "num"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35bd024e8b2ff75562e5f34e7f4905839deb4b22955ef5e73d2fea1b9813cb23"
+dependencies = [
+ "num-bigint 0.4.8",
+ "num-complex",
+ "num-integer",
+ "num-iter",
+ "num-rational",
+ "num-traits",
+]
+
+[[package]]
 name = "num-bigint"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5006,6 +5051,12 @@ dependencies = [
  "num-integer",
  "num-traits",
 ]
+
+[[package]]
+name = "num-cmp"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63335b2e2c34fae2fb0aa2cecfd9f0832a1e24b3b32ecec612c3426d46dc8aaa"
 
 [[package]]
 name = "num-complex"
@@ -5039,6 +5090,16 @@ version = "0.1.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
 dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "num-iter"
+version = "0.1.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c92800bd69a1eac91786bcfe9da64a897eb72911b8dc3095decbd07429e8048b"
+dependencies = [
+ "num-integer",
  "num-traits",
 ]
 
@@ -5348,8 +5409,18 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
- "lock_api",
- "parking_lot_core",
+ "lock_api 0.4.14",
+ "parking_lot_core 0.9.12",
+]
+
+[[package]]
+name = "parking_lot"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
+dependencies = [
+ "lock_api 0.5.0",
+ "parking_lot_core 0.10.0",
 ]
 
 [[package]]
@@ -5360,7 +5431,19 @@ checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
 dependencies = [
  "cfg-if",
  "libc",
- "redox_syscall",
+ "redox_syscall 0.5.18",
+ "smallvec",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
+dependencies = [
+ "libc",
+ "redox_syscall 0.9.5",
  "smallvec",
  "windows-link 0.2.1",
 ]
@@ -5654,6 +5737,7 @@ dependencies = [
  "pmetal-merge",
  "pmetal-metal",
  "pmetal-models",
+ "pmetal-music",
  "pmetal-runtime",
  "pmetal-serve",
  "pmetal-speech",
@@ -5878,7 +5962,6 @@ dependencies = [
  "tokio-util",
  "tracing",
  "turbomcp",
- "turbomcp-types",
  "uuid",
 ]
 
@@ -5953,6 +6036,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "pmetal-music"
+version = "0.9.0"
+dependencies = [
+ "pmetal-cache",
+ "pmetal-core",
+ "pmetal-hub",
+ "pmetal-models",
+ "pmetal-runtime",
+ "pmetal-vocoder",
+ "rand 0.10.5",
+ "regex",
+ "safetensors",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokenizers",
+ "tracing",
+]
+
+[[package]]
 name = "pmetal-py"
 version = "0.9.0"
 dependencies = [
@@ -6005,7 +6110,7 @@ dependencies = [
  "futures",
  "image",
  "json5",
- "jsonschema",
+ "jsonschema 0.66.0",
  "llguidance",
  "pmetal-cache",
  "pmetal-core-derive",
@@ -6014,6 +6119,7 @@ dependencies = [
  "pmetal-hub",
  "pmetal-image",
  "pmetal-models",
+ "pmetal-music",
  "pmetal-runtime",
  "pmetal-speech",
  "pmetal-vocoder",
@@ -6078,7 +6184,7 @@ dependencies = [
  "crc",
  "image",
  "indicatif",
- "jsonschema",
+ "jsonschema 0.66.0",
  "pmetal-cache",
  "pmetal-core",
  "pmetal-data",
@@ -6306,7 +6412,7 @@ checksum = "6d150ad7bf80e60f45769d18a0a8c01028ab8f56355f33ed7bfce3a31f82e696"
 dependencies = [
  "dtoa",
  "itoa",
- "parking_lot",
+ "parking_lot 0.12.5",
  "prometheus-client-derive-encode",
 ]
 
@@ -6318,7 +6424,7 @@ checksum = "f021d42d29841d029b61b45a25a7ef94feaf1d744913e59665103333a56045b8"
 dependencies = [
  "dtoa",
  "itoa",
- "parking_lot",
+ "parking_lot 0.12.5",
  "prometheus-client-derive-encode",
 ]
 
@@ -6856,6 +6962,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "redox_syscall"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
+dependencies = [
+ "bitflags 2.13.2",
+]
+
+[[package]]
 name = "redox_users"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6894,7 +7009,24 @@ dependencies = [
  "ahash",
  "fluent-uri 0.3.2",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.12.5",
+ "percent-encoding",
+ "serde_json",
+]
+
+[[package]]
+name = "referencing"
+version = "0.63.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "858eb92e3a3c1d120695a04d5c6e8861915ee4394b8f77c90adbf686d6ddbf6e"
+dependencies = [
+ "ahash",
+ "fluent-uri 0.4.1",
+ "getrandom 0.3.4",
+ "hashbrown 0.17.2",
+ "itoa",
+ "micromap",
+ "parking_lot 0.12.5",
  "percent-encoding",
  "serde_json",
 ]
@@ -6910,7 +7042,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "itoa",
  "micromap",
- "parking_lot",
+ "parking_lot 0.12.5",
  "percent-encoding",
  "serde_json",
 ]
@@ -7046,7 +7178,6 @@ checksum = "d9776093b7ca170454ab1406954f7b7d97a57c51dc6c0642957fb2ef25c2d399"
 dependencies = [
  "bytecheck",
  "bytes",
- "hashbrown 0.15.5",
  "hashbrown 0.17.2",
  "indexmap",
  "munge",
@@ -7054,7 +7185,6 @@ dependencies = [
  "rancor",
  "rend",
  "rkyv_derive",
- "smallvec",
  "tinyvec",
  "uuid",
 ]
@@ -7225,6 +7355,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
+name = "ryu-js"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f232fd0249f55adbe7f15bee58bbbd3d40708000b84e6482066d2ba599e08a9"
+
+[[package]]
 name = "safe-transmute"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7270,7 +7406,6 @@ dependencies = [
  "schemars_derive",
  "serde",
  "serde_json",
- "uuid",
 ]
 
 [[package]]
@@ -7429,6 +7564,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_json_canonicalizer"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87f7bb64f8c7e9f783fdfe883b5fe93a90bee1597c63705baa91842c5f698620"
+dependencies = [
+ "ryu-js",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "serde_path_to_error"
 version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7513,7 +7659,7 @@ dependencies = [
  "futures-util",
  "log",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.12.5",
  "serial_test_derive",
 ]
 
@@ -7705,45 +7851,6 @@ checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "sonic-number"
-version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7c350a05f295f922fc153a3af8b443c10db70904a9291a624ddb6058c6110d0"
-dependencies = [
- "cfg-if",
-]
-
-[[package]]
-name = "sonic-rs"
-version = "0.5.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79a57e1ba7bd7c1b0f0901130b9a331669153e3fb16e4124a5cb2da7a36ad74d"
-dependencies = [
- "ahash",
- "bumpalo",
- "bytes",
- "cfg-if",
- "faststr",
- "itoa",
- "ref-cast",
- "serde",
- "simdutf8",
- "sonic-number",
- "sonic-simd",
- "thiserror 2.0.21",
- "zmij",
-]
-
-[[package]]
-name = "sonic-simd"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f99e664ecd2d85a68c87e3c7a3cfe691f647ea9e835de984aba4d54a41f817d4"
-dependencies = [
- "cfg-if",
 ]
 
 [[package]]
@@ -8035,7 +8142,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9048a889effe34a5cddee0af7f53285198b16dca3be510858d38dfdb3e62a04e"
 dependencies = [
  "bitflags 2.13.2",
- "parking_lot",
+ "parking_lot 0.12.5",
  "rustix",
  "signal-hook",
  "windows-sys 0.101.0",
@@ -8429,6 +8536,7 @@ dependencies = [
  "pin-project-lite",
  "sync_wrapper",
  "tokio",
+ "tokio-util",
  "tower-layer",
  "tower-service",
  "tracing",
@@ -8592,178 +8700,111 @@ dependencies = [
 
 [[package]]
 name = "turbomcp"
-version = "3.7.3"
+version = "4.0.0-beta.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b57916efc79d9f6e9385d3d3aecd29344e91f140594b23c2049b79fb5103e7e3"
+checksum = "707545e3f2e2d6dcb2256d171d356dd3f2b358497850c1a5e782ee4c17582145"
 dependencies = [
  "schemars",
  "serde",
  "serde_json",
  "tokio",
  "tower",
- "tracing",
  "turbomcp-core",
  "turbomcp-macros",
  "turbomcp-protocol",
  "turbomcp-server",
- "turbomcp-transport",
- "turbomcp-types",
- "uuid",
+ "turbomcp-service",
 ]
 
 [[package]]
 name = "turbomcp-core"
-version = "3.7.3"
+version = "4.0.0-beta.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f292d3dbea0608ace61c8e7e69b7cfa7f149a6a83e493abb8b7613423efca826"
+checksum = "ac94bd04b0ccbfc3dcc0221b5fae9d6556da7d4934a3e38dacdb369f49ff904e"
 dependencies = [
- "base64 0.23.1",
- "chrono",
+ "bytes",
  "hashbrown 0.17.2",
- "rkyv",
  "serde",
  "serde_json",
  "tokio-util",
- "turbomcp-types",
- "uuid",
 ]
 
 [[package]]
 name = "turbomcp-macros"
-version = "3.7.3"
+version = "4.0.0-beta.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9df8e52b2c46dd59764ca8519f401d86b2d1aedf7c9d9f63debc08a599bd1e59"
+checksum = "18f34ef4e2c5363c126a9978ad9ecb5f6232ba962a98a7e8dea63628ddfe7d8a"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
+ "serde_json",
  "syn 3.0.10",
 ]
 
 [[package]]
 name = "turbomcp-protocol"
-version = "3.7.3"
+version = "4.0.0-beta.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d8d672796f9a4b69f07055222079d5ae860fb4ab7bd1bd520d7860b618ee66d"
+checksum = "b5aee59eb718ce0779e1a6aaefe878409bf26d7cf35279dbf16488b2f90e9abc"
 dependencies = [
- "bytes",
- "chrono",
- "ciborium",
- "crossbeam",
- "dashmap",
- "fastrand",
- "flate2",
- "futures",
- "parking_lot",
- "percent-encoding",
- "pin-project-lite",
- "regex",
  "serde",
  "serde_json",
- "simdutf8",
- "sonic-rs",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
  "turbomcp-core",
- "turbomcp-types",
- "url",
- "uuid",
 ]
 
 [[package]]
 name = "turbomcp-server"
-version = "3.7.3"
+version = "4.0.0-beta.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93bd7acfabc30ee6636ad50b6c22bc005de15bd8874e96883efa15013523a79c"
+checksum = "8565cb257ace21e5cc63b8bf82eb6951851a33d0b225742078a42cc4f4e443e2"
 dependencies = [
- "bytes",
- "dashmap",
+ "async-trait",
+ "base64 0.23.1",
+ "chacha20poly1305",
+ "fluent-uri 0.4.1",
  "futures",
- "parking_lot",
+ "getrandom 0.4.4",
+ "jsonschema 0.63.2",
+ "moka",
+ "parking_lot 0.13.0",
+ "percent-encoding",
+ "regex",
  "schemars",
  "serde",
  "serde_json",
+ "serde_json_canonicalizer",
+ "serde_path_to_error",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
+ "time",
  "tokio",
- "tokio-util",
+ "tower",
  "tracing",
  "turbomcp-core",
  "turbomcp-protocol",
- "turbomcp-transport",
- "turbomcp-types",
- "uuid",
-]
-
-[[package]]
-name = "turbomcp-stdio"
-version = "3.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "957f793ce9009f18deb1898b01891c9397406475d66531f1fd0d2f9a43386c8c"
-dependencies = [
- "bytes",
- "futures",
- "parking_lot",
- "serde_json",
- "tokio",
- "tokio-util",
- "tracing",
- "turbomcp-protocol",
- "turbomcp-transport-traits",
- "uuid",
-]
-
-[[package]]
-name = "turbomcp-transport"
-version = "3.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9a5b9176dfe0d626b144b0de298f28dd7d4380776d963fe189866bd03942e47"
-dependencies = [
- "bytes",
- "chrono",
- "dashmap",
- "fastrand",
- "futures",
- "getrandom 0.4.4",
- "nix 0.32.0",
- "parking_lot",
- "serde",
- "serde_json",
- "subtle",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "turbomcp-protocol",
- "turbomcp-stdio",
- "turbomcp-transport-traits",
- "url",
+ "turbomcp-service",
  "uuid",
  "zeroize",
 ]
 
 [[package]]
-name = "turbomcp-transport-traits"
-version = "3.7.3"
+name = "turbomcp-service"
+version = "4.0.0-beta.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88f5c4257ac6564124d4ce4a34d63123e2a9870445bf355d0ff9a233bb77f6d4"
+checksum = "5adab2726774cfbc15382b4cddd47fc63c16affee062945f8cb9a00e762dec2e"
 dependencies = [
- "bytes",
- "serde",
+ "base64 0.23.1",
+ "futures",
+ "parking_lot 0.13.0",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
- "turbomcp-protocol",
-]
-
-[[package]]
-name = "turbomcp-types"
-version = "3.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4afa1972fd6efdeef205ffe5adab7a451eac721f63ad8900c9b47cd046ba5bf7"
-dependencies = [
- "serde",
- "serde_json",
+ "tower",
+ "tracing",
+ "turbomcp-core",
+ "zeroize",
 ]
 
 [[package]]
@@ -8994,7 +9035,6 @@ checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
- "serde_core",
  "wasm-bindgen",
 ]
 
@@ -9825,7 +9865,7 @@ dependencies = [
  "futures",
  "log",
  "nohash-hasher",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project",
  "static_assertions",
  "web-time",

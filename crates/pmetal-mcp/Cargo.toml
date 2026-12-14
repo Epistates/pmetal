@@ -24,8 +24,7 @@ pmetal-hub = { workspace = true }
 pmetal-supervisor = { workspace = true, features = ["schemars"] }
 
 # MCP server framework
-turbomcp = { workspace = true, features = ["stdio"] }
-turbomcp-types = { workspace = true }
+turbomcp = { workspace = true }
 
 # Input and output schemas, generated from the types the tools use
 schemars = { workspace = true }

@@ -187,7 +187,7 @@ impl JobManager {
     /// the timeout (`PMETAL_MCP_TIMEOUT_SECS`) is stopped. Output is bounded:
     /// standard output keeps its first 8 MiB, and a failure reports the end of
     /// standard error.
-    pub async fn run(&self, argv: &[String], ctx: &RequestContext) -> McpResult<String> {
+    pub async fn run(&self, argv: &[String], ctx: &CallToolContext) -> McpResult<String> {
         self.run_within(argv, ctx, timeout(), HEARTBEAT).await
     }
 
@@ -195,7 +195,7 @@ impl JobManager {
     pub async fn run_within(
         &self,
         argv: &[String],
-        ctx: &RequestContext,
+        ctx: &CallToolContext,
         limit: Duration,
         heartbeat: Duration,
     ) -> McpResult<String> {
@@ -263,16 +263,16 @@ impl JobManager {
                     }
                 },
                 _ = tick.tick() => {
-                    if ctx.is_cancelled() {
+                    if ctx.base.cancellation.is_cancelled() {
                         break Outcome::Cancelled;
                     }
                     if started.elapsed() >= limit {
                         break Outcome::TimedOut;
                     }
-                    if ctx.wants_progress() && last_heartbeat.elapsed() >= heartbeat {
+                    if ctx.progress.is_requested() && last_heartbeat.elapsed() >= heartbeat {
                         last_heartbeat = tokio::time::Instant::now();
-                        let _ = ctx
-                            .report_progress(
+                        ctx.progress
+                            .report(
                                 started.elapsed().as_secs_f64(),
                                 None,
                                 Some(&format!(
@@ -294,7 +294,7 @@ impl JobManager {
         let _ = self.commands.forget(&id);
 
         match outcome {
-            Outcome::Cancelled => Err(McpError::cancelled("the request was cancelled")),
+            Outcome::Cancelled => Err(crate::results::cancelled_error("the request was cancelled")),
             Outcome::TimedOut => Err(McpError::timeout(format!(
                 "pmetal {command} did not finish in {}s and was stopped. \
                  Raise PMETAL_MCP_TIMEOUT_SECS, or run it as a job",
@@ -329,7 +329,7 @@ impl JobManager {
                 )))
             }
             // Stopped by something else (a job stop, the server going away).
-            Outcome::Exited(_) => Err(McpError::cancelled(format!(
+            Outcome::Exited(_) => Err(crate::results::cancelled_error(format!(
                 "pmetal {command} was stopped before it finished"
             ))),
         }

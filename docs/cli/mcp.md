@@ -46,7 +46,7 @@ claude mcp add pmetal -- pmetal mcp
 
 ## Tools
 
-62 tools, grouped by what they do.
+63 tools, grouped by what they do.
 
 | Group | Tools |
 |-------|-------|
@@ -58,6 +58,7 @@ claude mcp add pmetal -- pmetal mcp
 | **Datasets** | `dataset_analyze`, `dataset_convert`, `dataset_download`, `dataset_filter`, `dataset_merge`, `dataset_prepare`, `dataset_preview`, `dataset_sample`, `dataset_split`, `dataset_template`, `dataset_validate`, `tokenize` |
 | **Model ops** | `merge_models`, `quantize`, `imatrix`, `fuse_lora`, `pack_experts`, `vocode`, `ollama_create`, `ollama_modelfile` |
 | **Speech** | `speak`, `transcribe` |
+| **Music** | `compose` |
 | **Images** | `upscale` |
 | **Evaluation** | `eval_perplexity`, `bench_train`, `bench_gen`, `bench_corpus` |
 | **Device** | `device_info` |
@@ -67,7 +68,7 @@ background job and returns a job ID. Poll it with `job_status` (state, step, los
 learning rate, tokens per second) and read output with `job_logs`, passing the
 `next_since` of the last call to get only what is new. The adaptive-LR tools let a
 client steer a run that is already going, and `inspect_output` shows what a finished
-run wrote. `generate`, `chat`, `speak`, `transcribe`, `upscale`, `vocode`,
+run wrote. `generate`, `chat`, `speak`, `transcribe`, `compose`, `upscale`, `vocode`,
 `eval_perplexity`, `bench_train`, `bench_gen`, `bench_corpus`, `decide` and the
 `dataset_*` tools run to completion and return their output; while one runs, a
 client that asked for progress gets a heartbeat, and cancelling the request

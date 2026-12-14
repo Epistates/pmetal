@@ -10,8 +10,7 @@ use pmetal_mcp::spec_tools::SpecTool;
 use serde_json::{Map, Value, json};
 
 fn definitions(tool: &dyn SpecTool) -> (Map<String, Value>, Vec<String>) {
-    let definition = serde_json::to_value(tool.definition()).unwrap();
-    let schema = &definition["inputSchema"];
+    let schema = tool.definition().input_schema;
     let properties = schema["properties"]
         .as_object()
         .cloned()

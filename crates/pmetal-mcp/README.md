@@ -139,7 +139,7 @@ cancellation, progress heartbeat).
 
 ### Tests
 
-`tests/` drives the server through `McpHandlerExt::handle_request`, the same
+`tests/` drives the server through `turbomcp::testing::serve`, the same
 JSON-RPC entry point a transport uses, against a shell script standing in for
 `pmetal`. The flags the `cli_tools` rows spell, and the argv the spec tools
 build, are checked against the CLI's real parser by the `cli::mcp_tools` tests

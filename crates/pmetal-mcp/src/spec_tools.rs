@@ -20,7 +20,6 @@ use pmetal_core::{FieldDescriptor, FieldError, FieldKind};
 use pmetal_supervisor::{EventsFile, LaunchOptions, LaunchPlan};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use turbomcp::ToolOutputSchema;
 use turbomcp::prelude::*;
 
 use crate::policy::PathPolicy;
@@ -53,7 +52,7 @@ pub trait SpecTool: Send + Sync {
     fn name(&self) -> &'static str;
     fn mode(&self) -> Mode;
     /// The MCP definition: name, description, input schema, annotations.
-    fn definition(&self) -> Tool;
+    fn definition(&self) -> neutral::Tool;
     /// Validate `args` and build the command.
     fn prepare(&self, args: Value, policy: &PathPolicy) -> McpResult<Prepared>;
     /// The spec's parameters, for tests and documentation.
@@ -311,7 +310,7 @@ impl<S: Spec> SpecTool for SpecEntry<S> {
         self.config.mode
     }
 
-    fn definition(&self) -> Tool {
+    fn definition(&self) -> neutral::Tool {
         let defaults = Self::spec_defaults();
         let properties = self.properties();
         let required: Vec<String> = S::field_descriptors()
@@ -319,12 +318,12 @@ impl<S: Spec> SpecTool for SpecEntry<S> {
             .filter(|d| d.required && is_unset(defaults.get(d.name)))
             .map(|d| d.name.to_string())
             .collect();
-        let mut schema = turbomcp::ToolInputSchema::with_required_properties(
-            properties.clone().into_iter().collect(),
-            required,
-        );
-        if schema.required.as_ref().is_some_and(Vec::is_empty) {
-            schema.required = None;
+        let mut schema = Map::new();
+        schema.insert("type".into(), json!("object"));
+        schema.insert("properties".into(), Value::Object(properties));
+        schema.insert("additionalProperties".into(), json!(false));
+        if !required.is_empty() {
+            schema.insert("required".into(), json!(required));
         }
         // Whether the tool can reach out to the Hub: it takes a model or dataset
         // by name.
@@ -333,13 +332,11 @@ impl<S: Spec> SpecTool for SpecEntry<S> {
             .any(|d| matches!(d.kind, FieldKind::ModelPicker | FieldKind::DatasetPicker));
         let mut hints = self.config.hints;
         hints.open_world = open_world;
-        let mut tool = Tool::new(self.config.name, self.config.description)
-            .with_schema(schema)
+        let mut tool = neutral::Tool::new(self.config.name, Value::Object(schema))
+            .with_description(self.config.description)
             .with_annotations(hints.annotations());
         if self.config.mode == Mode::Job {
-            tool = tool.with_output_schema(ToolOutputSchema::from_value(
-                crate::results::job_started_schema(),
-            ));
+            tool = tool.with_output_schema(crate::results::job_started_schema());
         }
         tool
     }

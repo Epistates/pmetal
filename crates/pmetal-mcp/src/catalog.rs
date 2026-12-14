@@ -19,31 +19,31 @@ const JOB_LOGS_TEMPLATE: &str = "pmetal://jobs/{job_id}/logs";
 /// Lines of a job's output a resource read returns.
 const LOG_LINES: usize = 200;
 
-pub fn resources() -> Vec<Resource> {
+pub fn resources() -> Vec<neutral::Resource> {
     vec![
-        Resource::new(DEVICE_URI, "device")
+        neutral::Resource::new(DEVICE_URI, "device")
             .with_description(
                 "This Mac's GPU, Neural Engine, memory and bandwidth, as device_info reports them.",
             )
             .with_mime_type("application/json"),
-        Resource::new(JOBS_URI, "jobs")
+        neutral::Resource::new(JOBS_URI, "jobs")
             .with_description("Every background job with its status and metrics, newest first.")
             .with_mime_type("application/json"),
     ]
 }
 
-pub fn resource_templates() -> Vec<ResourceTemplate> {
+pub fn resource_templates() -> Vec<neutral::ResourceTemplate> {
     vec![
-        ResourceTemplate::new(JOB_TEMPLATE, "job")
+        neutral::ResourceTemplate::new(JOB_TEMPLATE, "job")
             .with_description("One background job: status, exit code, timing and metrics."),
-        ResourceTemplate::new(JOB_LOGS_TEMPLATE, "job-logs").with_description(
+        neutral::ResourceTemplate::new(JOB_LOGS_TEMPLATE, "job-logs").with_description(
             "The most recent output of a background job, stdout and stderr in order.",
         ),
     ]
 }
 
 /// Read the resource at `uri`.
-pub fn read(core: &Core, uri: &str) -> McpResult<ResourceResult> {
+pub fn read(core: &Core, uri: &str) -> McpResult<neutral::ReadResourceResult> {
     if uri == DEVICE_URI {
         return json_resource(uri, &util::build_device_info_json()?);
     }
@@ -69,43 +69,87 @@ pub fn read(core: &Core, uri: &str) -> McpResult<ResourceResult> {
                 .jobs
                 .get_logs(id, LOG_LINES, None)
                 .map_err(|_| McpError::resource_not_found(uri))?;
-            Ok(ResourceResult::text(uri, page.lines.join("\n")))
+            Ok(neutral::ReadResourceResult::text(
+                uri,
+                page.lines.join("\n"),
+            ))
         }
         Some(_) => Err(McpError::resource_not_found(uri)),
     }
 }
 
-fn json_resource<T: serde::Serialize>(uri: &str, value: &T) -> McpResult<ResourceResult> {
-    ResourceResult::json(uri, value).map_err(|e| McpError::internal(e.to_string()))
+fn json_resource<T: serde::Serialize>(
+    uri: &str,
+    value: &T,
+) -> McpResult<neutral::ReadResourceResult> {
+    let text =
+        serde_json::to_string_pretty(value).map_err(|e| McpError::internal(e.to_string()))?;
+    Ok(neutral::ReadResourceResult::text(uri, text).with_default_mime_type("application/json"))
 }
 
-pub fn prompts() -> Vec<Prompt> {
+pub fn prompts() -> Vec<neutral::Prompt> {
     vec![
-        Prompt::new(
-            "finetune",
-            "Fine-tune a model on a dataset with LoRA: check it fits, prepare the data, train, watch the run, evaluate.",
-        )
-        .with_required_arg("model", "Model ID or local path to fine-tune")
-        .with_required_arg("dataset", "Path to the training data (JSONL) or a Hugging Face dataset ID")
-        .with_optional_arg("goal", "What the tuned model should do better"),
-        Prompt::new(
-            "evaluate_adapter",
-            "Compare a LoRA adapter with its base model: perplexity on a held-out set, then a few generations.",
-        )
-        .with_required_arg("model", "Base model ID or local path")
-        .with_required_arg("adapter", "Path to the trained adapter")
-        .with_required_arg("dataset", "Held-out evaluation dataset (JSONL)"),
-        Prompt::new(
-            "export_for_ollama",
-            "Fuse an adapter into its base model, quantize it to GGUF, and write the Ollama Modelfile.",
-        )
-        .with_required_arg("model", "Base model ID or local path")
-        .with_required_arg("adapter", "Path to the trained adapter")
-        .with_required_arg("output", "Directory to put the result in"),
+        neutral::Prompt::new("finetune")
+            .with_description(
+                "Fine-tune a model on a dataset with LoRA: check it fits, prepare the data, train, watch the run, evaluate.",
+            )
+            .with_argument(
+                neutral::PromptArgument::new("model")
+                    .with_description("Model ID or local path to fine-tune")
+                    .with_required(true),
+            )
+            .with_argument(
+                neutral::PromptArgument::new("dataset")
+                    .with_description("Path to the training data (JSONL) or a Hugging Face dataset ID")
+                    .with_required(true),
+            )
+            .with_argument(
+                neutral::PromptArgument::new("goal")
+                    .with_description("What the tuned model should do better")
+                    .with_required(false),
+            ),
+        neutral::Prompt::new("evaluate_adapter")
+            .with_description(
+                "Compare a LoRA adapter with its base model: perplexity on a held-out set, then a few generations.",
+            )
+            .with_argument(
+                neutral::PromptArgument::new("model")
+                    .with_description("Base model ID or local path")
+                    .with_required(true),
+            )
+            .with_argument(
+                neutral::PromptArgument::new("adapter")
+                    .with_description("Path to the trained adapter")
+                    .with_required(true),
+            )
+            .with_argument(
+                neutral::PromptArgument::new("dataset")
+                    .with_description("Held-out evaluation dataset (JSONL)")
+                    .with_required(true),
+            ),
+        neutral::Prompt::new("export_for_ollama")
+            .with_description(
+                "Fuse an adapter into its base model, quantize it to GGUF, and write the Ollama Modelfile.",
+            )
+            .with_argument(
+                neutral::PromptArgument::new("model")
+                    .with_description("Base model ID or local path")
+                    .with_required(true),
+            )
+            .with_argument(
+                neutral::PromptArgument::new("adapter")
+                    .with_description("Path to the trained adapter")
+                    .with_required(true),
+            )
+            .with_argument(
+                neutral::PromptArgument::new("output")
+                    .with_description("Directory to put the result in")
+                    .with_required(true),
+            ),
     ]
 }
 
-pub fn get_prompt(name: &str, args: Option<Value>) -> McpResult<PromptResult> {
+pub fn get_prompt(name: &str, args: Option<Value>) -> McpResult<neutral::GetPromptResult> {
     let arg = |key: &str| -> McpResult<String> {
         args.as_ref()
             .and_then(|a| a.get(key))
@@ -154,9 +198,15 @@ pub fn get_prompt(name: &str, args: Option<Value>) -> McpResult<PromptResult> {
                  3. Tell the user the `ollama create` command to run."
             )
         }
-        other => return Err(McpError::prompt_not_found(other)),
+        other => {
+            return Err(McpError::invalid_params(format!(
+                "unknown prompt `{other}`"
+            )));
+        }
     };
-    Ok(PromptResult::user(text))
+    Ok(neutral::GetPromptResult::new(vec![
+        neutral::PromptMessage::user_text(text),
+    ]))
 }
 
 #[cfg(test)]

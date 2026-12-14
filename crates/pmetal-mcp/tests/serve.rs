@@ -84,7 +84,9 @@ async fn a_redirect_from_the_server_is_not_followed() {
         port.into(),
         "/x",
         &json!({}),
-        &turbomcp::RequestContext::new(),
+        &turbomcp::CallToolContext::new(turbomcp::RequestContext::new(
+            turbomcp::ProtocolVersion::V2025_11_25,
+        )),
     )
     .await
     .unwrap_err();
@@ -114,7 +116,9 @@ async fn a_reply_larger_than_the_limit_is_refused() {
         port.into(),
         "/x",
         &json!({}),
-        &turbomcp::RequestContext::new(),
+        &turbomcp::CallToolContext::new(turbomcp::RequestContext::new(
+            turbomcp::ProtocolVersion::V2025_11_25,
+        )),
     )
     .await
     .unwrap_err();
@@ -167,7 +171,7 @@ async fn chat_only_talks_to_ports_where_a_server_can_be() {
     let message = h
         .call_err("chat", json!({"message": "hi", "temperature": 9.0}))
         .await;
-    assert!(message.contains("temperature"), "{message}");
+    assert!(message.contains("maximum"), "{message}");
 }
 
 #[tokio::test]
@@ -286,17 +290,24 @@ async fn a_command_that_runs_to_completion_returns_what_it_printed() {
 
 #[tokio::test]
 async fn a_cancelled_request_stops_the_command() {
-    use std::sync::Arc;
-    use tokio_util::sync::CancellationToken;
-    use turbomcp::McpHandler as _;
-    use turbomcp::RequestContext;
-
     let h = Harness::new("echo $$ > \"$(dirname \"$0\")/pid\"\nsleep 300");
-    let token = CancellationToken::new();
-    let ctx = RequestContext::stdio().with_cancellation_token(Arc::new(token.clone()));
+    let token = turbomcp::CancellationToken::new();
+    let ctx = turbomcp::CallToolContext::new(
+        turbomcp::RequestContext::new(turbomcp::ProtocolVersion::V2025_11_25)
+            .with_cancellation(token.clone()),
+    );
     let server = h.server.clone();
-    let args = json!({"model": "Qwen/Qwen3-0.6B", "prompt": "hi"});
-    let call = tokio::spawn(async move { server.call_tool("generate", args, &ctx).await });
+    let mut args = serde_json::Map::new();
+    args.insert("model".into(), json!("Qwen/Qwen3-0.6B"));
+    args.insert("prompt".into(), json!("hi"));
+    let call = tokio::spawn(async move {
+        turbomcp::WithTools::call_tool(
+            &server,
+            &ctx,
+            turbomcp::neutral::CallToolParams::new("generate", args),
+        )
+        .await
+    });
 
     let pid_file = h.dir.join("pid");
     let mut pid_written = false;
@@ -315,7 +326,7 @@ async fn a_cancelled_request_stops_the_command() {
     assert!(pid_written, "timed out waiting for child pid file");
     token.cancel();
     let result = call.await.unwrap().unwrap();
-    assert_eq!(result.is_error, Some(true));
+    assert!(result.is_error);
     let pid = std::fs::read_to_string(&pid_file).unwrap();
     let alive = std::process::Command::new("kill")
         .args(["-0", pid.trim()])
@@ -348,37 +359,72 @@ async fn commands_that_run_to_completion_take_turns() {
 }
 
 mod blocking {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use pmetal_mcp::jobs::{JobLimits, JobManager};
-    use turbomcp::__macro_support::turbomcp_core::{McpSession, SessionFuture};
-    use turbomcp::RequestContext;
+    use turbomcp::prelude::*;
+    use turbomcp::{JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, Transport as _};
 
     use super::*;
 
-    /// A session that records the notifications the server sends.
-    #[derive(Debug, Default)]
-    struct Recorder(Mutex<Vec<(String, Value)>>);
+    #[derive(Clone)]
+    struct ProgressRunner(Arc<JobManager>);
 
-    impl McpSession for Recorder {
-        fn call<'a>(&'a self, method: &'a str, _params: Value) -> SessionFuture<'a, Value> {
-            Box::pin(async move {
-                Err(turbomcp::McpError::capability_not_supported(
-                    method.to_string(),
-                ))
-            })
+    impl McpServerCore for ProgressRunner {
+        fn server_info(&self) -> Implementation {
+            Implementation::new("progress-runner", "0.1.0")
         }
-        fn notify<'a>(&'a self, method: &'a str, params: Value) -> SessionFuture<'a, ()> {
-            Box::pin(async move {
-                self.0.lock().unwrap().push((method.to_string(), params));
-                Ok(())
-            })
+
+        fn register(router: turbomcp::MethodRouter<Self>) -> turbomcp::MethodRouter<Self> {
+            router.with_tools()
+        }
+    }
+
+    impl WithTools for ProgressRunner {
+        async fn list_tools(
+            &self,
+            _ctx: &ListToolsContext,
+            _params: neutral::ListParams,
+        ) -> McpResult<neutral::ListToolsResult> {
+            Ok(neutral::ListToolsResult::new(vec![neutral::Tool::new(
+                "run",
+                json!({"type": "object"}),
+            )]))
+        }
+
+        async fn call_tool(
+            &self,
+            ctx: &CallToolContext,
+            _params: neutral::CallToolParams,
+        ) -> McpResult<neutral::CallToolResult> {
+            let out = self
+                .0
+                .run_within(
+                    &["infer".to_string()],
+                    ctx,
+                    Duration::from_secs(120),
+                    Duration::from_millis(200),
+                )
+                .await?;
+            Ok(neutral::CallToolResult::text(out))
         }
     }
 
     /// What the server runs its commands with: the harness's `pmetal`.
     fn manager(h: &Harness) -> JobManager {
         JobManager::with_binary(h.dir.join("fake-pmetal"), JobLimits::default())
+    }
+
+    fn init_msg(id: i64) -> JsonRpcMessage {
+        JsonRpcMessage::Request(JsonRpcRequest::new(
+            id,
+            "initialize",
+            Some(json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "1"}
+            })),
+        ))
     }
 
     #[tokio::test]
@@ -389,43 +435,45 @@ mod blocking {
         let h = Harness::new(
             "d=\"$(dirname \"$0\")\"\nwhile [ ! -f \"$d/enough\" ]; do sleep 0.05; done\necho done",
         );
-        let recorder = Arc::new(Recorder::default());
-        let ctx = RequestContext::stdio()
-            .with_progress_token(json!("tok-1"))
-            .with_session(recorder.clone());
-        let argv = ["infer".to_string()];
-        let jobs = manager(&h);
-        let run = jobs.run_within(
-            &argv,
-            &ctx,
-            Duration::from_secs(120),
-            Duration::from_millis(200),
-        );
-        let release = async {
-            let progress = || {
-                recorder
-                    .0
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|(method, _)| method == "notifications/progress")
-                    .count()
-            };
-            while progress() < 3 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            std::fs::write(h.dir.join("enough"), "").unwrap();
-        };
-        let (out, ()) = tokio::join!(run, release);
-        let out = out.unwrap();
-        assert_eq!(out.trim(), "done");
+        let jobs = Arc::new(manager(&h));
+        let mut transport = turbomcp::testing::serve(ProgressRunner(jobs).into_server());
+        transport.send(init_msg(1)).await.unwrap();
+        let _ = transport.recv().await.unwrap();
+        transport
+            .send(JsonRpcMessage::Notification(JsonRpcNotification::new(
+                "notifications/initialized",
+                Some(json!({})),
+            )))
+            .await
+            .unwrap();
+        transport
+            .send(JsonRpcMessage::Request(JsonRpcRequest::new(
+                2,
+                "tools/call",
+                Some(json!({
+                    "name": "run",
+                    "arguments": {},
+                    "_meta": {"progressToken": "tok-1"}
+                })),
+            )))
+            .await
+            .unwrap();
 
-        let sent = recorder.0.lock().unwrap();
-        let progress: Vec<&Value> = sent
-            .iter()
-            .filter(|(method, _)| method == "notifications/progress")
-            .map(|(_, params)| params)
-            .collect();
+        let mut progress = Vec::new();
+        let reply = loop {
+            match transport.recv().await.unwrap().expect("frame") {
+                JsonRpcMessage::Notification(n) if n.method == "notifications/progress" => {
+                    progress.push(n.params.unwrap_or(Value::Null));
+                    if progress.len() >= 3 {
+                        std::fs::write(h.dir.join("enough"), "").unwrap();
+                    }
+                }
+                JsonRpcMessage::Response(resp) => break serde_json::to_value(resp).unwrap(),
+                _ => {}
+            }
+        };
+        let out = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(out.trim(), "done");
         assert!(progress.len() >= 3, "{progress:?}");
         assert!(progress.iter().all(|p| p["progressToken"] == "tok-1"));
         // "The progress value MUST increase with each notification."
@@ -440,27 +488,49 @@ mod blocking {
     #[tokio::test]
     async fn no_progress_is_sent_to_a_client_that_did_not_ask() {
         let h = Harness::new("sleep 0.6");
-        let recorder = Arc::new(Recorder::default());
-        let ctx = RequestContext::stdio().with_session(recorder.clone());
-        manager(&h)
-            .run_within(
-                &["infer".to_string()],
-                &ctx,
-                Duration::from_secs(30),
-                Duration::from_millis(100),
-            )
+        let jobs = Arc::new(manager(&h));
+        let mut transport = turbomcp::testing::serve(ProgressRunner(jobs).into_server());
+        transport.send(init_msg(1)).await.unwrap();
+        let _ = transport.recv().await.unwrap();
+        transport
+            .send(JsonRpcMessage::Notification(JsonRpcNotification::new(
+                "notifications/initialized",
+                Some(json!({})),
+            )))
             .await
             .unwrap();
-        assert!(recorder.0.lock().unwrap().is_empty());
+        transport
+            .send(JsonRpcMessage::Request(JsonRpcRequest::new(
+                2,
+                "tools/call",
+                Some(json!({"name": "run", "arguments": {}})),
+            )))
+            .await
+            .unwrap();
+
+        let mut progress_count = 0usize;
+        loop {
+            match transport.recv().await.unwrap().expect("frame") {
+                JsonRpcMessage::Notification(n) if n.method == "notifications/progress" => {
+                    progress_count += 1;
+                }
+                JsonRpcMessage::Response(_) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(progress_count, 0);
     }
 
     #[tokio::test]
     async fn a_command_past_its_time_limit_is_stopped() {
         let h = Harness::new("echo $$ > \"$(dirname \"$0\")/pid\"\nsleep 300");
+        let ctx = turbomcp::CallToolContext::new(turbomcp::RequestContext::new(
+            turbomcp::ProtocolVersion::V2025_11_25,
+        ));
         let error = manager(&h)
             .run_within(
                 &["infer".to_string()],
-                &RequestContext::new(),
+                &ctx,
                 Duration::from_millis(600),
                 Duration::from_secs(5),
             )
@@ -484,10 +554,13 @@ mod blocking {
     async fn output_is_bounded() {
         // 20 MiB of standard output; the result keeps the first 8.
         let h = Harness::new("head -c 20971520 /dev/zero | tr '\\0' y");
+        let ctx = turbomcp::CallToolContext::new(turbomcp::RequestContext::new(
+            turbomcp::ProtocolVersion::V2025_11_25,
+        ));
         let out = manager(&h)
             .run_within(
                 &["infer".to_string()],
-                &RequestContext::new(),
+                &ctx,
                 Duration::from_secs(60),
                 Duration::from_secs(5),
             )

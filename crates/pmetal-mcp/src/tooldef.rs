@@ -1,6 +1,6 @@
 //! Pieces every kind of tool definition shares.
 
-use turbomcp::ToolAnnotations;
+use turbomcp::neutral::ToolAnnotations;
 
 /// The behavior hints of a tool, which a client uses to decide whether to ask
 /// before calling it. Every tool states all of them: a client treats a missing

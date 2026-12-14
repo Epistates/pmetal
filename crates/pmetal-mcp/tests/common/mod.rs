@@ -3,16 +3,32 @@
 
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pmetal_mcp::PmetalMcpServer;
 use pmetal_mcp::jobs::{JobLimits, JobManager};
 use pmetal_mcp::policy::PathPolicy;
 use serde_json::{Value, json};
-use turbomcp::McpHandlerExt as _;
-use turbomcp::RequestContext;
+use tokio::sync::{mpsc, oneshot};
+use turbomcp::{
+    IntoServerBuilder as _, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    Transport as _,
+};
+
+/// How the test client answers `roots/list` requests from the server.
+#[derive(Clone)]
+pub enum RootsPolicy {
+    /// Client does not advertise the `roots` capability.
+    Unsupported,
+    /// Client advertises `roots` and answers with these URIs.
+    Respond(Vec<String>),
+    /// Client advertises `roots` and never answers `roots/list`.
+    Hang,
+}
 
 /// A fresh directory that is removed when this is dropped. It derefs to the
 /// canonical path, so it compares equal to what the policy returns.
@@ -57,11 +73,23 @@ pub fn fake_pmetal(dir: &Path, body: &str) -> PathBuf {
     path
 }
 
+type PumpSender = mpsc::UnboundedSender<(JsonRpcMessage, Option<oneshot::Sender<Value>>)>;
+
+struct Connection {
+    tx: PumpSender,
+    _pump: tokio::task::JoinHandle<()>,
+}
+
 pub struct Harness {
     pub server: PmetalMcpServer,
     /// The directory the policy allows.
     pub dir: PathBuf,
     next_id: AtomicU64,
+    initialized: AtomicBool,
+    conn: Mutex<Option<Connection>>,
+    roots: Arc<Mutex<RootsPolicy>>,
+    notifications: Arc<Mutex<Vec<(String, Value)>>>,
+    init_lock: tokio::sync::Mutex<()>,
     /// The directories above, removed when the harness drops (after the server).
     _scratch: Vec<Scratch>,
 }
@@ -77,7 +105,20 @@ impl Harness {
         let scratch = scratch_dir("harness");
         let dir = scratch.to_path_buf();
         let policy = PathPolicy::new(dir.clone(), vec![dir]);
-        Self::build(body, limits, vec![scratch], policy)
+        Self::build(
+            body,
+            limits,
+            vec![scratch],
+            policy,
+            RootsPolicy::Unsupported,
+        )
+    }
+
+    pub fn with_roots(body: &str, roots: RootsPolicy) -> Self {
+        let scratch = scratch_dir("harness");
+        let dir = scratch.to_path_buf();
+        let policy = PathPolicy::new(dir.clone(), vec![dir]);
+        Self::build(body, JobLimits::default(), vec![scratch], policy, roots)
     }
 
     /// As `new`, but the server's working directory is not an allowed root, as
@@ -86,31 +127,194 @@ impl Harness {
         let scratch = scratch_dir("harness");
         let cwd = scratch_dir("cwd");
         let policy = PathPolicy::new(cwd.to_path_buf(), vec![scratch.to_path_buf()]);
-        Self::build(body, JobLimits::default(), vec![scratch, cwd], policy)
+        Self::build(
+            body,
+            JobLimits::default(),
+            vec![scratch, cwd],
+            policy,
+            RootsPolicy::Unsupported,
+        )
     }
 
     /// `scratch[0]` is the directory the policy allows.
-    fn build(body: &str, limits: JobLimits, scratch: Vec<Scratch>, policy: PathPolicy) -> Self {
+    fn build(
+        body: &str,
+        limits: JobLimits,
+        scratch: Vec<Scratch>,
+        policy: PathPolicy,
+        roots_policy: RootsPolicy,
+    ) -> Self {
         let dir = scratch[0].to_path_buf();
         let binary = fake_pmetal(&dir, body);
+        let server = PmetalMcpServer::with(JobManager::with_binary(binary, limits), policy);
         Self {
-            server: PmetalMcpServer::with(JobManager::with_binary(binary, limits), policy),
+            server,
             dir,
             next_id: AtomicU64::new(1),
+            initialized: AtomicBool::new(false),
+            conn: Mutex::new(None),
+            roots: Arc::new(Mutex::new(roots_policy)),
+            notifications: Arc::new(Mutex::new(Vec::new())),
+            init_lock: tokio::sync::Mutex::new(()),
             _scratch: scratch,
         }
     }
 
+    fn ensure_transport(&self) -> PumpSender {
+        let mut slot = self.conn.lock().unwrap();
+        if let Some(conn) = slot.as_ref() {
+            return conn.tx.clone();
+        }
+        let mut transport = turbomcp::testing::serve(self.server.clone().into_server());
+        let (tx, mut rx) =
+            mpsc::unbounded_channel::<(JsonRpcMessage, Option<oneshot::Sender<Value>>)>();
+        let pump_roots = self.roots.clone();
+        let pump_notes = self.notifications.clone();
+        let pump = tokio::spawn(async move {
+            let mut pending: HashMap<String, oneshot::Sender<Value>> = HashMap::new();
+            loop {
+                tokio::select! {
+                    outgoing = rx.recv() => match outgoing {
+                        Some((msg, reply)) => {
+                            if let (JsonRpcMessage::Request(req), Some(reply)) = (&msg, reply) {
+                                pending.insert(req.id.to_string(), reply);
+                            }
+                            if transport.send(msg).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                    incoming = transport.recv() => match incoming {
+                        Ok(Some(JsonRpcMessage::Response(resp))) => {
+                            let key = resp.id.as_ref().map(ToString::to_string);
+                            if let Some(reply) = key.and_then(|k| pending.remove(&k)) {
+                                let _ = reply.send(serde_json::to_value(resp).unwrap());
+                            }
+                        }
+                        Ok(Some(JsonRpcMessage::Notification(notif))) => {
+                            let val = notif.params.unwrap_or(Value::Null);
+                            pump_notes.lock().unwrap().push((notif.method, val));
+                        }
+                        Ok(Some(JsonRpcMessage::Request(srv_req))) => {
+                            if srv_req.method == "roots/list" {
+                                let policy = pump_roots.lock().unwrap().clone();
+                                if let RootsPolicy::Respond(uris) = policy {
+                                    let resp = JsonRpcResponse::success(
+                                        srv_req.id,
+                                        json!({
+                                            "roots": uris
+                                                .into_iter()
+                                                .map(|u| json!({"uri": u, "name": "root"}))
+                                                .collect::<Vec<_>>()
+                                        }),
+                                    );
+                                    if transport.send(JsonRpcMessage::Response(resp)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            }
+        });
+        let ret = tx.clone();
+        *slot = Some(Connection { tx, _pump: pump });
+        ret
+    }
+
+    /// Update how the test client answers `roots/list`.
+    pub fn set_roots(&self, policy: RootsPolicy) {
+        *self.roots.lock().unwrap() = policy;
+    }
+
+    /// Notifications received from the server so far.
+    pub fn notifications(&self) -> Vec<(String, Value)> {
+        self.notifications.lock().unwrap().clone()
+    }
+
+    async fn send_request(&self, method: &str, params: Value) -> Value {
+        let tx = self.ensure_transport();
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let req = JsonRpcRequest::new(id as i64, method, Some(params));
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send((JsonRpcMessage::Request(req), Some(reply_tx)))
+            .expect("harness pump alive");
+        reply_rx.await.expect("server answered")
+    }
+
+    async fn ensure_initialized(&self) {
+        if self.initialized.load(Ordering::Acquire) {
+            return;
+        }
+        let _guard = self.init_lock.lock().await;
+        if self.initialized.load(Ordering::Acquire) {
+            return;
+        }
+        let has_roots = !matches!(*self.roots.lock().unwrap(), RootsPolicy::Unsupported);
+        let caps = if has_roots {
+            json!({"roots": {}})
+        } else {
+            json!({})
+        };
+        let resp = self
+            .send_request(
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": caps,
+                    "clientInfo": {"name": "test", "version": "1"}
+                }),
+            )
+            .await;
+        assert!(resp.get("error").is_none(), "initialize failed: {resp}");
+        let tx = self.ensure_transport();
+        tx.send((
+            JsonRpcMessage::Notification(JsonRpcNotification::new(
+                "notifications/initialized",
+                Some(json!({})),
+            )),
+            None,
+        ))
+        .expect("harness pump alive");
+        self.initialized.store(true, Ordering::Release);
+    }
+
+    /// Send a cancellation notification for an earlier request ID.
+    pub fn cancel(&self, request_id: i64) {
+        let tx = self.ensure_transport();
+        tx.send((
+            JsonRpcMessage::Notification(JsonRpcNotification::new(
+                "notifications/cancelled",
+                Some(json!({"requestId": request_id})),
+            )),
+            None,
+        ))
+        .expect("harness pump alive");
+    }
+
     /// The whole JSON-RPC response to a request.
     pub async fn request(&self, method: &str, params: Value) -> Value {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        self.server
-            .handle_request(
-                json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
-                RequestContext::stdio(),
-            )
-            .await
-            .expect("the request is well-formed JSON-RPC")
+        if method == "initialize" {
+            let resp = self.send_request(method, params).await;
+            if resp.get("error").is_none() {
+                let tx = self.ensure_transport();
+                tx.send((
+                    JsonRpcMessage::Notification(JsonRpcNotification::new(
+                        "notifications/initialized",
+                        Some(json!({})),
+                    )),
+                    None,
+                ))
+                .expect("harness pump alive");
+                self.initialized.store(true, Ordering::Release);
+            }
+            return resp;
+        }
+        self.ensure_initialized().await;
+        self.send_request(method, params).await
     }
 
     /// `result` of a request that succeeded.
