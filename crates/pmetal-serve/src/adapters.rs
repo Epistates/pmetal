@@ -437,9 +437,10 @@ fn find_adapter_weights_file(path: &Path) -> ServeResult<PathBuf> {
 enum LoraSide {
     A,
     B,
+    Magnitude,
 }
 
-/// Parse a PEFT or PMetal LoRA tensor name into `(normalized_module_path, side)`.
+/// Parse a PEFT or PMetal LoRA/DoRA tensor name into `(normalized_module_path, side)`.
 fn parse_lora_tensor_name(raw: &str) -> Option<(String, LoraSide)> {
     let stripped = raw
         .strip_prefix("base_model.model.")
@@ -457,6 +458,11 @@ fn parse_lora_tensor_name(raw: &str) -> Option<(String, LoraSide)> {
         (".lora_B", LoraSide::B),
         (".lora_a", LoraSide::A),
         (".lora_b", LoraSide::B),
+        (".lora_magnitude_vector.default.weight", LoraSide::Magnitude),
+        (".lora_magnitude_vector.weight", LoraSide::Magnitude),
+        (".lora_magnitude_vector", LoraSide::Magnitude),
+        (".dora_magnitude", LoraSide::Magnitude),
+        (".magnitude", LoraSide::Magnitude),
     ] {
         if let Some(module) = stripped.strip_suffix(suffix) {
             return Some((module.to_owned(), side));
@@ -520,22 +526,36 @@ fn resolve_target_param_key(module: &str, params: &BTreeMap<String, &mut Array>)
 struct LowRankDelta {
     lora_a: Array,
     lora_b: Array,
+    magnitude: Option<Array>,
     scale: f32,
     target_dtype: i32,
 }
 
 impl LowRankDelta {
-    fn materialize(&self) -> Array {
-        let b_f32 = self
-            .lora_b
-            .as_dtype(pmetal_runtime::compat::Dtype::Float32.as_i32());
-        let a_f32 = self
-            .lora_a
-            .as_dtype(pmetal_runtime::compat::Dtype::Float32.as_i32());
-        b_f32
-            .matmul(&a_f32)
-            .multiply(&Array::from_f32(self.scale))
-            .as_dtype(self.target_dtype)
+    fn apply_to_base(&self, base_weight: &Array) -> Array {
+        let f32_dtype = pmetal_runtime::compat::Dtype::Float32.as_i32();
+        let b_f32 = self.lora_b.as_dtype(f32_dtype);
+        let a_f32 = self.lora_a.as_dtype(f32_dtype);
+        let base_f32 = base_weight.as_dtype(f32_dtype);
+        // Native 2D `[out, r] @ [r, in]` and 3D `[E, out, r] @ [E, r, in]` batched matmul.
+        let v = base_f32.add(&b_f32.matmul(&a_f32).multiply(&Array::from_f32(self.scale)));
+        let merged = if let Some(ref mag) = self.magnitude {
+            let mag_f32 = mag.as_dtype(f32_dtype);
+            let norm = v
+                .square()
+                .sum_axis(-1, true)
+                .add(&Array::from_f32(1e-8))
+                .sqrt();
+            let mut bcast_shape = v.shape().to_vec();
+            if let Some(last) = bcast_shape.last_mut() {
+                *last = 1;
+            }
+            let mag_bcast = mag_f32.reshape(&bcast_shape);
+            mag_bcast.multiply(&v.divide(&norm))
+        } else {
+            v
+        };
+        merged.as_dtype(self.target_dtype)
     }
 }
 
@@ -609,32 +629,17 @@ impl AdapterRuntime {
                 )
             })?;
 
-        let mut pairs: BTreeMap<String, (Option<Array>, Option<Array>)> = BTreeMap::new();
+        type ModuleTensors = (Option<Array>, Option<Array>, Option<Array>);
+        let mut pairs: BTreeMap<String, ModuleTensors> = BTreeMap::new();
         for (tensor_name, array) in tensors {
-            if tensor_name.contains("lora_magnitude_vector") || tensor_name.ends_with(".magnitude")
-            {
-                return Err(ServeError::invalid(
-                    "path",
-                    format!(
-                        "DoRA magnitude tensor '{tensor_name}' is not yet supported for dynamic multi-LoRA serving; fuse the adapter offline with `pmetal fuse` instead"
-                    ),
-                ));
-            }
             let Some((module, side)) = parse_lora_tensor_name(&tensor_name) else {
                 continue;
             };
-            if array.ndim() == 3 {
-                return Err(ServeError::invalid(
-                    "path",
-                    format!(
-                        "3D batched MoE-expert LoRA tensor '{tensor_name}' is not yet supported for dynamic multi-LoRA serving; fuse the adapter offline with `pmetal fuse` instead"
-                    ),
-                ));
-            }
             let entry = pairs.entry(module).or_default();
             match side {
                 LoraSide::A => entry.0 = Some(array),
                 LoraSide::B => entry.1 = Some(array),
+                LoraSide::Magnitude => entry.2 = Some(array),
             }
         }
         if pairs.is_empty() {
@@ -652,7 +657,7 @@ impl AdapterRuntime {
         let mut inferred_rank: Option<usize> = cfg.rank;
         let mut unmatched: Vec<String> = Vec::new();
 
-        for (module, (a_opt, b_opt)) in pairs {
+        for (module, (a_opt, b_opt, mag_opt)) in pairs {
             let (Some(lora_a), Some(lora_b)) = (a_opt, b_opt) else {
                 return Err(ServeError::invalid(
                     "path",
@@ -664,28 +669,57 @@ impl AdapterRuntime {
                 continue;
             };
             let base_weight = &params[&param_key];
-            if lora_a.ndim() != 2 || lora_b.ndim() != 2 {
-                return Err(ServeError::invalid(
-                    "path",
-                    format!(
-                        "LoRA tensors for '{module}' must be 2D, got A={:?} B={:?}",
-                        lora_a.shape(),
-                        lora_b.shape()
-                    ),
-                ));
-            }
-            let r = lora_a.dim(0) as usize;
-            if lora_b.dim(1) as usize != r {
-                return Err(ServeError::invalid(
-                    "path",
-                    format!(
-                        "LoRA rank mismatch for '{module}': A={:?}, B={:?}",
-                        lora_a.shape(),
-                        lora_b.shape()
-                    ),
-                ));
-            }
-            let expected_shape = [lora_b.dim(0), lora_a.dim(1)];
+            let (r, expected_shape): (usize, Vec<i32>) = match (lora_a.ndim(), lora_b.ndim()) {
+                (2, 2) => {
+                    let r = lora_a.dim(0) as usize;
+                    if lora_b.dim(1) as usize != r {
+                        return Err(ServeError::invalid(
+                            "path",
+                            format!(
+                                "LoRA rank mismatch for '{module}': A={:?}, B={:?}",
+                                lora_a.shape(),
+                                lora_b.shape()
+                            ),
+                        ));
+                    }
+                    (r, vec![lora_b.dim(0), lora_a.dim(1)])
+                }
+                (3, 3) => {
+                    let e = lora_a.dim(0);
+                    if lora_b.dim(0) != e {
+                        return Err(ServeError::invalid(
+                            "path",
+                            format!(
+                                "3D MoE LoRA expert count mismatch for '{module}': A={:?}, B={:?}",
+                                lora_a.shape(),
+                                lora_b.shape()
+                            ),
+                        ));
+                    }
+                    let r = lora_a.dim(1) as usize;
+                    if lora_b.dim(2) as usize != r {
+                        return Err(ServeError::invalid(
+                            "path",
+                            format!(
+                                "3D MoE LoRA rank mismatch for '{module}': A={:?}, B={:?}",
+                                lora_a.shape(),
+                                lora_b.shape()
+                            ),
+                        ));
+                    }
+                    (r, vec![e, lora_b.dim(1), lora_a.dim(2)])
+                }
+                _ => {
+                    return Err(ServeError::invalid(
+                        "path",
+                        format!(
+                            "LoRA tensors for '{module}' must be matching 2D or 3D tensors, got A={:?} B={:?}",
+                            lora_a.shape(),
+                            lora_b.shape()
+                        ),
+                    ));
+                }
+            };
             if expected_shape.as_slice() != base_weight.shape() {
                 return Err(ServeError::invalid(
                     "path",
@@ -695,6 +729,27 @@ impl AdapterRuntime {
                         base_weight.shape()
                     ),
                 ));
+            }
+            if let Some(ref mag) = mag_opt {
+                let expected_mag_elems: usize = expected_shape[..expected_shape.len() - 1]
+                    .iter()
+                    .map(|&d| d as usize)
+                    .product();
+                if mag.size() != expected_mag_elems {
+                    return Err(ServeError::invalid(
+                        "path",
+                        format!(
+                            "DoRA magnitude shape {:?} for '{param_key}' does not match expected {} elements",
+                            mag.shape(),
+                            expected_mag_elems
+                        ),
+                    ));
+                }
+                mag.try_eval().map_err(|e| {
+                    ServeError::Internal(format!(
+                        "failed to load DoRA magnitude '{param_key}': {e}"
+                    ))
+                })?;
             }
             if inferred_rank.is_none() {
                 inferred_rank = Some(r);
@@ -711,6 +766,7 @@ impl AdapterRuntime {
                 LowRankDelta {
                     lora_a,
                     lora_b,
+                    magnitude: mag_opt,
                     scale,
                     target_dtype: base_weight.dtype_raw(),
                 },
@@ -803,8 +859,7 @@ impl AdapterRuntime {
                     let snap = (**weight_slot).clone();
                     (snap.clone(), Some(snap))
                 };
-                let delta = delta.materialize();
-                let merged = base.add(&delta);
+                let merged = delta.apply_to_base(&base);
                 staged.push((key.clone(), merged, new_snapshot));
             }
             for (_, merged, _) in &staged {
@@ -956,5 +1011,144 @@ mod tests {
             Some(("model.layers.1.self_attn.v_proj".to_owned(), true))
         );
         assert!(parse_lora_tensor_name("model.embed_tokens.weight").is_none());
+    }
+
+    #[test]
+    fn dora_and_3d_moe_adapters_activate_and_restore_bit_exact() {
+        use pmetal_models::architectures::qwen3_moe::{Qwen3MoE, Qwen3MoEConfig};
+
+        let cfg = Qwen3MoEConfig {
+            vocab_size: 32,
+            hidden_size: 8,
+            intermediate_size: 16,
+            moe_intermediate_size: Some(12),
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            num_key_value_heads: Some(2),
+            head_dim: 4,
+            num_experts: 3,
+            num_experts_per_tok: 2,
+            ..Default::default()
+        };
+        let mut model = DynamicModel::Qwen3MoE(Qwen3MoE::new(cfg).unwrap());
+        let pcache = Mutex::new(PrefixCache::new(16, 4));
+
+        // Snapshot exact original weights for verification after unload.
+        let q_key = "model.layers.0.self_attn.q_proj.weight";
+        let e_key = "model.layers.0.mlp.switch_mlp.gate_proj.weight";
+        let (orig_q, orig_e) = {
+            let flat = model.flatten_params_mut();
+            let q = (*flat.get(q_key).unwrap()).clone();
+            let e = (*flat.get(e_key).unwrap()).clone();
+            q.eval();
+            e.eval();
+            (q, e)
+        };
+
+        // Create a temporary adapter directory combining a 2D DoRA target and 3D MoE target.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("adapter_config.json"),
+            r#"{"r": 2, "lora_alpha": 4.0, "use_dora": true}"#,
+        )
+        .unwrap();
+
+        let q_a = Array::from_f32_slice(&[0.25_f32; 2 * 8], &[2, 8]);
+        let q_b = Array::from_f32_slice(&[0.5_f32; 8 * 2], &[8, 2]);
+        let q_mag = Array::from_f32_slice(&[1.5_f32; 8], &[8]);
+        let e_a = Array::from_f32_slice(&[0.1_f32; 3 * 2 * 8], &[3, 2, 8]);
+        let e_b = Array::from_f32_slice(&[0.2_f32; 3 * 12 * 2], &[3, 12, 2]);
+        let weights_path = dir.path().join("adapter_model.safetensors");
+        Array::save_safetensors(
+            weights_path.to_str().unwrap(),
+            &[
+                (
+                    "base_model.model.layers.0.self_attn.q_proj.lora_A.weight",
+                    &q_a,
+                ),
+                (
+                    "base_model.model.layers.0.self_attn.q_proj.lora_B.weight",
+                    &q_b,
+                ),
+                (
+                    "base_model.model.layers.0.self_attn.q_proj.lora_magnitude_vector",
+                    &q_mag,
+                ),
+                (
+                    "base_model.model.layers.0.mlp.switch_mlp.gate_proj.lora_A.weight",
+                    &e_a,
+                ),
+                (
+                    "base_model.model.layers.0.mlp.switch_mlp.gate_proj.lora_B.weight",
+                    &e_b,
+                ),
+            ],
+        )
+        .unwrap();
+
+        let mut rt = AdapterRuntime::new();
+        let meta = rt.load_adapter("dora-moe", dir.path(), &mut model).unwrap();
+        assert_eq!(meta.matched_tensors, 2);
+        assert!(
+            rt.activate(Some("dora-moe"), &mut model, &pcache, false)
+                .unwrap()
+        );
+
+        // Check DoRA directional scaling + 3D MoE delta math.
+        let expected_v = orig_q
+            .as_dtype(pmetal_runtime::compat::Dtype::Float32.as_i32())
+            .add(&q_b.matmul(&q_a).multiply(&Array::from_f32(2.0)));
+        let expected_norm = expected_v
+            .square()
+            .sum_axis(-1, true)
+            .add(&Array::from_f32(1e-8))
+            .sqrt();
+        let expected_q = q_mag
+            .reshape(&[8, 1])
+            .multiply(&expected_v.divide(&expected_norm))
+            .as_dtype(orig_q.dtype_raw());
+        let expected_e = orig_e
+            .as_dtype(pmetal_runtime::compat::Dtype::Float32.as_i32())
+            .add(&e_b.matmul(&e_a).multiply(&Array::from_f32(2.0)))
+            .as_dtype(orig_e.dtype_raw());
+
+        {
+            let flat = model.flatten_params_mut();
+            let got_q = &*flat[q_key];
+            let got_e = &*flat[e_key];
+            let q_diff = got_q.subtract(&expected_q).abs().max(None);
+            let e_diff = got_e.subtract(&expected_e).abs().max(None);
+            q_diff.eval();
+            e_diff.eval();
+            assert!(
+                q_diff.item_f32() < 1e-5,
+                "DoRA mismatch: {}",
+                q_diff.item_f32()
+            );
+            assert!(
+                e_diff.item_f32() < 1e-5,
+                "3D MoE mismatch: {}",
+                e_diff.item_f32()
+            );
+        }
+
+        // Unload must restore bit-exact base weights.
+        rt.unload_adapter("dora-moe", &mut model, &pcache, false)
+            .unwrap();
+        {
+            let flat = model.flatten_params_mut();
+            let got_q = &*flat[q_key];
+            let got_e = &*flat[e_key];
+            let q_diff = got_q.subtract(&orig_q).abs().max(None);
+            let e_diff = got_e.subtract(&orig_e).abs().max(None);
+            q_diff.eval();
+            e_diff.eval();
+            assert_eq!(q_diff.item_f32(), 0.0, "base q_proj not restored bit-exact");
+            assert_eq!(
+                e_diff.item_f32(),
+                0.0,
+                "base MoE experts not restored bit-exact"
+            );
+        }
     }
 }
