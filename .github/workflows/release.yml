@@ -516,13 +516,92 @@ jobs:
           retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 7 || 1 }}
 
   # ============================================================
+  # Python Wheel (macOS aarch64 — abi3 + optional 3.14t)
+  # ============================================================
+  build-wheel:
+    name: Build Python Wheel (macOS aarch64)
+    needs: verify
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: mlx
+        uses: ./.github/actions/mlx-cache
+        with:
+          mode: restore
+          static: 'true'
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: wheel-aarch64-apple-darwin-${{ hashFiles('**/Cargo.lock') }}
+          cache-shared-key: wheel-aarch64-apple-darwin
+          cache-all-crates: 'true'
+          cache-on-failure: 'true'
+          save-cache: 'true'
+
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: just
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Build abi3 wheel
+        run: |
+          uv venv --python 3.11 .venv-build
+          uv pip install --python .venv-build/bin/python "maturin>=1.16,<2.0"
+          PATH="$PWD/.venv-build/bin:$PATH" just build-wheel
+
+      - name: Build free-threaded wheel (Python 3.14t, optional)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          uv venv --python 3.14t .venv-314t
+          cd crates/pmetal-py
+          PMETAL_MLX_STATIC=1 MACOSX_DEPLOYMENT_TARGET=14.0 \
+            "$GITHUB_WORKSPACE/.venv-build/bin/maturin" build \
+            --strip \
+            --out "$GITHUB_WORKSPACE/target/wheels" \
+            --interpreter "$GITHUB_WORKSPACE/.venv-314t/bin/python"
+
+      - name: Verify wheel contents
+        run: |
+          set -euo pipefail
+          ls -lh target/wheels/*.whl
+          unzip -l target/wheels/*-abi3-*.whl | grep -q 'pmetal/mlx.metallib$'
+          unzip -l target/wheels/*-abi3-*.whl | grep -q 'pmetal/_bin/pmetal$'
+          unzip -l target/wheels/*-abi3-*.whl | grep -q 'pmetal/py.typed$'
+          unzip -l target/wheels/*-abi3-*.whl | grep -q 'pmetal/pmetal.pyi$'
+
+      - name: Save MLX
+        if: steps.mlx.outputs.cache-hit != 'true'
+        uses: ./.github/actions/mlx-cache
+        with:
+          mode: save
+          static: 'true'
+          key: ${{ steps.mlx.outputs.key }}
+
+      - name: Upload wheel artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pmetal-wheel-macos-aarch64
+          path: target/wheels/*.whl
+          if-no-files-found: error
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 7 || 1 }}
+
+  # ============================================================
   # Create GitHub Release
   # ============================================================
   release:
     name: Create Release
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [build-cli, build-gui]
+    needs: [build-cli, build-gui, build-wheel]
     if: startsWith(github.ref, 'refs/tags/v')
     # Publishing waits for a maintainer's approval, and the environment takes
     # deployments from v* tags only.
@@ -545,14 +624,14 @@ jobs:
       - name: Prepare release assets
         run: |
           mkdir -p final-release
-          find release-artifacts -type f \( -name "*.tar.gz" -o -name "*.sig" -o -name "*.dmg" -o -name "*.sha256" -o -name "mlx.metallib" \) -exec cp {} final-release/ \;
+          find release-artifacts -type f \( -name "*.tar.gz" -o -name "*.sig" -o -name "*.dmg" -o -name "*.sha256" -o -name "*.whl" -o -name "mlx.metallib" \) -exec cp {} final-release/ \;
 
           echo "Release contents:"
           ls -lah final-release/
 
           # Generate combined checksums
           cd final-release
-          sha256sum *.tar.gz *.dmg 2>/dev/null | grep -v "No such file" > SHA256SUMS || true
+          sha256sum *.tar.gz *.dmg *.whl 2>/dev/null | grep -v "No such file" > SHA256SUMS || true
           cat SHA256SUMS
 
       - name: Attest SLSA build provenance
@@ -561,6 +640,7 @@ jobs:
           subject-path: |
             final-release/*.tar.gz
             final-release/*.dmg
+            final-release/*.whl
             final-release/mlx.metallib
 
       - name: Get version
@@ -622,6 +702,7 @@ jobs:
             |-------|-------------|
             | `pmetal-*-aarch64-apple-darwin.tar.gz` | CLI binary + mlx.metallib (Apple Silicon) |
             | `PMetal-*-aarch64-apple-darwin-*.dmg` | Desktop GUI app (Apple Silicon) |
+            | `pmetal-*-macosx_14_0_arm64.whl` | Python wheel (`pip install`, Apple Silicon) |
             | `mlx.metallib` | MLX Metal shader library (standalone) |
 
             ### CLI Quick Start
@@ -636,6 +717,7 @@ jobs:
             final-release/*.tar.gz
             final-release/*.sig
             final-release/*.dmg
+            final-release/*.whl
             final-release/*.sha256
             final-release/mlx.metallib
             final-release/SHA256SUMS
@@ -643,3 +725,31 @@ jobs:
           generate_release_notes: true
           draft: false
           prerelease: false
+
+  # ============================================================
+  # Publish Python Wheels to PyPI (OIDC Trusted Publishing)
+  # ============================================================
+  publish-pypi:
+    name: Publish to PyPI
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [build-wheel, release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment: pypi
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download Python wheels
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pmetal-wheel-macos-aarch64
+          path: dist
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Publish wheels to PyPI
+        continue-on-error: true
+        run: uv publish dist/*.whl

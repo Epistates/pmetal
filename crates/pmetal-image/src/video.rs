@@ -1017,8 +1017,9 @@ mod tests {
 
     #[test]
     fn ffmpeg_video_fps_override_progress_matches_decoded_frames() {
-        if !ffmpeg_and_ffprobe_available("ffmpeg_video_fps_override_progress_matches_decoded_frames")
-        {
+        if !ffmpeg_and_ffprobe_available(
+            "ffmpeg_video_fps_override_progress_matches_decoded_frames",
+        ) {
             return;
         }
 

@@ -369,11 +369,13 @@ The repository pins its toolchain in `rust-toolchain.toml` (rustup installs it o
 
 **Desktop app:** download the DMG from the Releases page, or `cd crates/pmetal-gui && bun install && bun tauri build`.
 
-**Python:** the wheel is built from this repository with [maturin](https://www.maturin.rs) (it is not on PyPI yet):
+**Python:** one `abi3` wheel for CPython 3.11+ (macOS 14+, Apple Silicon) bundling `mlx.metallib` and the `pmetal` CLI:
 
 ```bash
-cd crates/pmetal-py && pip install maturin && maturin develop --profile wheel
+pip install pmetal  # or build locally via: cd crates/pmetal-py && pip install maturin && maturin develop --profile wheel
 ```
+
+Switch from Unsloth on Apple Silicon with one import change (`from pmetal import FastLanguageModel, FastVisionModel, SFTTrainer, GRPOTrainer`).
 
 More detail, including GUI setup and troubleshooting: [`docs/installation.md`](docs/installation.md).
 
