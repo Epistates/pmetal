@@ -92,6 +92,42 @@ where
     )
 }
 
+/// MTP decode of a dynamic Qwen3Next target starting from multimodal input
+/// embeddings `[1, T, hidden]` (corresponding to `input_ids`).
+#[allow(clippy::too_many_arguments)]
+pub fn generate_qwen3_next_mtp_embeddings_streaming<F>(
+    target: &mut Qwen3NextForCausalLM,
+    mtp: &mut Qwen3NextMtpForCausalLM,
+    input_ids: &[u32],
+    embeddings: Array,
+    gen_config: GenerationConfig,
+    target_cache: &mut KVCache,
+    target_mamba_cache: &mut MambaCache,
+    mtp_cache: &mut KVCache,
+    mtp_config: Qwen3NextMtpConfig,
+    on_token: F,
+) -> Result<GenerationOutput, Exception>
+where
+    F: FnMut(u32) -> bool,
+{
+    validate_qwen3_next_mtp_pair(&target.config, mtp)?;
+    let mut verifier = Qwen3NextMtpVerifier::with_prefill_embeddings(
+        target,
+        target_cache,
+        target_mamba_cache,
+        embeddings,
+    );
+    let mut drafter = Qwen3NextMtpDrafter::new(mtp, mtp_cache);
+    generate_mtp_streaming(
+        &mut verifier,
+        &mut drafter,
+        input_ids,
+        &gen_config,
+        mtp_config.num_draft_tokens,
+        on_token,
+    )
+}
+
 /// The Qwen3Next MTP predictor as an [`MtpDrafter`]. It keeps its own KV
 /// cache, one entry per `(token, hidden state)` pair: entry `i` pairs
 /// `x[i + 1]` with the target's `h[i]`. A round's draft steps add entries
@@ -202,6 +238,7 @@ pub struct Qwen3NextMtpVerifier<'a> {
     capture: SpecCapture,
     snapshot: Vec<MambaSnapshot>,
     verified: usize,
+    prefill_embeddings: Option<Array>,
 }
 
 impl<'a> Qwen3NextMtpVerifier<'a> {
@@ -217,6 +254,24 @@ impl<'a> Qwen3NextMtpVerifier<'a> {
             capture: SpecCapture::with_layers_and_embedding(Vec::new(), false),
             snapshot: Vec::new(),
             verified: 0,
+            prefill_embeddings: None,
+        }
+    }
+
+    pub fn with_prefill_embeddings(
+        model: &'a mut Qwen3NextForCausalLM,
+        cache: &'a mut KVCache,
+        mamba: &'a mut MambaCache,
+        embeddings: Array,
+    ) -> Self {
+        Self {
+            model,
+            cache,
+            mamba,
+            capture: SpecCapture::with_layers_and_embedding(Vec::new(), false),
+            snapshot: Vec::new(),
+            verified: 0,
+            prefill_embeddings: Some(embeddings),
         }
     }
 }
@@ -229,6 +284,17 @@ impl MtpTarget for Qwen3NextMtpVerifier<'_> {
     }
 
     fn forward(&mut self, tokens: &[u32]) -> Result<(Array, Array), Exception> {
+        if let Some(embeds) = self.prefill_embeddings.take()
+            && embeds.dim(1) as usize == tokens.len()
+        {
+            self.capture.clear();
+            return self.model.forward_embeddings_with_cache(
+                embeds,
+                None,
+                Some(self.cache),
+                Some(self.mamba),
+            );
+        }
         self.capture.clear();
         self.model.forward_hidden_with_capture(
             &prompt_tokens_to_input(tokens),

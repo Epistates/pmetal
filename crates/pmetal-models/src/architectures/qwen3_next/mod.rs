@@ -9,6 +9,9 @@
 //!
 //! Ported from the MLX reference implementation (Apple, 2025).
 
+pub mod ace_loop;
+pub use ace_loop::{ACE_LOOP_CONTEXT, AceLoopConfig, AceLoopRuntime};
+
 use pmetal_runtime::compat::ops::{slice_axis, slice_last_from, slice_last_to};
 use pmetal_runtime::compat::{
     Array, Dtype, Exception, Module, ModuleParamMut, ModuleParamRef, ModuleParameters, Param,
@@ -773,6 +776,24 @@ impl Qwen3NextAttention {
         self.run(x, mask, cache, positions, &mut Probe::off())
     }
 
+    /// Bidirectional or masked forward pass that also returns the post-RoPE
+    /// normalized queries in `[B, L, n_heads, head_dim]` layout (used by
+    /// ACE-Music DiT refiner layers).
+    pub fn forward_with_query(
+        &mut self,
+        x: &Array,
+        mask: Option<&Array>,
+        positions: Option<&Array>,
+        bidirectional: bool,
+    ) -> Result<(Array, Array), Exception> {
+        let mask_type = if bidirectional {
+            AttentionMaskType::None
+        } else {
+            Self::mask_type(mask)
+        };
+        self.run_inner(x, mask, None, positions, mask_type, &mut Probe::off())
+    }
+
     pub fn forward_profiled(
         &mut self,
         x: &Array,
@@ -990,10 +1011,24 @@ impl Qwen3NextAttention {
         &mut self,
         x: &Array,
         mask: Option<&Array>,
-        mut cache: Option<(&mut KVCache, usize)>,
+        cache: Option<(&mut KVCache, usize)>,
         positions: Option<&Array>,
         probe: &mut Probe<'_>,
     ) -> Result<Array, Exception> {
+        let mask_type = Self::mask_type(mask);
+        let (out, _) = self.run_inner(x, mask, cache, positions, mask_type, probe)?;
+        Ok(out)
+    }
+
+    fn run_inner(
+        &mut self,
+        x: &Array,
+        mask: Option<&Array>,
+        mut cache: Option<(&mut KVCache, usize)>,
+        positions: Option<&Array>,
+        mask_type: AttentionMaskType,
+        probe: &mut Probe<'_>,
+    ) -> Result<(Array, Array), Exception> {
         let (b, l) = (x.dim(0), x.dim(1));
         let width = self.n_heads * self.head_dim;
 
@@ -1007,10 +1042,11 @@ impl Qwen3NextAttention {
         let (queries, keys) = probe.section("attn_rope", || {
             self.rotate(&queries, &keys, positions, offset)
         })?;
+        let queries_bthd = queries.transpose_axes(&[0, 2, 1, 3]);
 
         let attn_config = FusedAttentionConfig::new(self.n_heads, self.n_kv_heads, self.head_dim)
             .with_scale(self.scale)
-            .with_mask_type(Self::mask_type(mask));
+            .with_mask_type(mask_type);
         let attended = probe.section("attn_sdpa", || {
             // A compressed (TurboQuant) cache attends over its own storage.
             if mask.is_none()
@@ -1041,12 +1077,13 @@ impl Qwen3NextAttention {
         })?;
 
         // Gated output: o_proj(attention * sigmoid(gate)).
-        probe.section("attn_out_proj", || {
+        let output = probe.section("attn_out_proj", || {
             let attended = attended
                 .transpose_axes(&[0, 2, 1, 3])
                 .reshape(&[b, l, width]);
             Ok(self.o_proj.forward(&attended.multiply(&nn::sigmoid(&gate))))
-        })
+        })?;
+        Ok((output, queries_bthd))
     }
 
     /// Rotate queries and keys `[B, heads, L, head_dim]`: one position per
@@ -1323,6 +1360,18 @@ impl Qwen3NextGatedDeltaNet {
         self.run(inputs, mask, cache, &mut Probe::off(), None)
     }
 
+    /// GDN forward pass that also returns the post-convolution, pre-L2-norm
+    /// query tensor `[B, S, num_k_heads, head_k_dim]` (used by ACE-Music DiT
+    /// refiner layers).
+    pub fn forward_with_query(
+        &mut self,
+        inputs: &Array,
+        mask: Option<&Array>,
+        cache: Option<&mut MambaCacheEntry>,
+    ) -> Result<(Array, Array), Exception> {
+        self.run_inner(inputs, mask, cache, &mut Probe::off(), None)
+    }
+
     /// GDN forward that ALSO records the per-token inputs the GDN
     /// recurrence saw, so a speculative-decoding rollback can replay the
     /// state over a partially-accepted prefix.
@@ -1361,10 +1410,22 @@ impl Qwen3NextGatedDeltaNet {
         &mut self,
         inputs: &Array,
         mask: Option<&Array>,
-        mut cache: Option<&mut MambaCacheEntry>,
+        cache: Option<&mut MambaCacheEntry>,
         probe: &mut Probe<'_>,
         capture: Option<(usize, &mut pmetal_cache::speculative::SpecCapture)>,
     ) -> Result<Array, Exception> {
+        let (out, _) = self.run_inner(inputs, mask, cache, probe, capture)?;
+        Ok(out)
+    }
+
+    fn run_inner(
+        &mut self,
+        inputs: &Array,
+        mask: Option<&Array>,
+        mut cache: Option<&mut MambaCacheEntry>,
+        probe: &mut Probe<'_>,
+        capture: Option<(usize, &mut pmetal_cache::speculative::SpecCapture)>,
+    ) -> Result<(Array, Array), Exception> {
         let (b, s) = (inputs.dim(0), inputs.dim(1));
         let fused = self.uses_fused_projection(inputs, mask, cache.is_some());
         let (qkv, z, b_val, a) = probe.section("gdn_input_proj", || self.project(inputs, fused))?;
@@ -1396,10 +1457,14 @@ impl Qwen3NextGatedDeltaNet {
         // the pre-baked scales is transformers' L2 norm (and the 1/sqrt(Dk)
         // query scale).
         let parts = ops::split_sections(&conv_out, &[self.key_dim, self.key_dim * 2], -1);
-        let q = parts[0].reshape(&[b, s, self.num_k_heads, self.head_k_dim]);
+        let pre_norm_q = parts[0].reshape(&[b, s, self.num_k_heads, self.head_k_dim]);
         let k = parts[1].reshape(&[b, s, self.num_k_heads, self.head_k_dim]);
         let v = parts[2].reshape(&[b, s, self.num_v_heads, self.head_v_dim]);
-        let q = pmetal_runtime::compat::fast::rms_norm(&q, &self.q_norm_weight, self.qk_norm_eps);
+        let q = pmetal_runtime::compat::fast::rms_norm(
+            &pre_norm_q,
+            &self.q_norm_weight,
+            self.qk_norm_eps,
+        );
         let k = pmetal_runtime::compat::fast::rms_norm(&k, &self.k_norm_weight, self.qk_norm_eps);
 
         // The recurrence's inputs, which a rollback replays from.
@@ -1438,10 +1503,11 @@ impl Qwen3NextGatedDeltaNet {
             entry.ssm_state = Some(new_state);
         }
 
-        probe.section("gdn_out_proj", || {
+        let output = probe.section("gdn_out_proj", || {
             let out = self.norm.forward(&out, Some(&z))?;
             Ok(self.out_proj.forward(&out.reshape(&[b, s, -1])))
-        })
+        })?;
+        Ok((output, pre_norm_q))
     }
 }
 
@@ -2266,6 +2332,7 @@ pub struct Qwen3NextModel {
     pub norm: nn::RmsNorm,
     pub full_attention_interval: i32,
     pub grad_checkpoint: bool,
+    pub ace_loop: Option<AceLoopRuntime>,
 }
 impl_module_params!(Qwen3NextModel; embed_tokens, layers, norm);
 
@@ -2294,7 +2361,28 @@ impl Qwen3NextModel {
             norm,
             full_attention_interval: config.full_attention_interval,
             grad_checkpoint: false,
+            ace_loop: None,
         })
+    }
+
+    /// Number of logical decoder layers (expanded when [`AceLoopRuntime`] is active).
+    pub fn num_logical_layers(&self) -> usize {
+        self.ace_loop
+            .as_ref()
+            .map_or(self.layers.len(), AceLoopRuntime::num_logical_layers)
+    }
+
+    /// Install an ACE-Music looped-transformer runtime.
+    pub fn set_ace_loop(&mut self, loop_rt: AceLoopRuntime) -> Result<(), Exception> {
+        if loop_rt.num_physical_layers != self.layers.len() {
+            return Err(Exception::custom(format!(
+                "ACE loop expects {} physical layers, model has {}",
+                loop_rt.num_physical_layers,
+                self.layers.len()
+            )));
+        }
+        self.ace_loop = Some(loop_rt);
+        Ok(())
     }
 
     pub fn forward(&mut self, input_ids: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
@@ -2429,7 +2517,35 @@ impl Qwen3NextModel {
             && mamba_cache.is_none()
             && capture.is_none()
             && profile.is_none();
-        for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
+
+        let loop_rt = self.ace_loop.clone();
+        let pos_start = loop_rt.as_ref().map_or(0, |rt| {
+            let first_attn = (0..rt.core_start)
+                .find(|&idx| !self.layers[idx].is_linear)
+                .unwrap_or(0);
+            kv_cache
+                .as_deref()
+                .map_or(0, |c| c.rope_offset_for(first_attn))
+        });
+        let mut loop_write: Option<Array> = None;
+
+        let schedule: Vec<ace_loop::LogicalLayerStep> = match loop_rt.as_ref() {
+            Some(rt) => rt.schedule(),
+            None => (0..self.layers.len())
+                .map(|i| ace_loop::LogicalLayerStep {
+                    logical_idx: i,
+                    physical_idx: i,
+                    boundary_visit: None,
+                })
+                .collect(),
+        };
+
+        for step in schedule {
+            if let (Some(rt), Some(visit)) = (loop_rt.as_ref(), step.boundary_visit) {
+                hidden = rt.apply_boundary(visit, &hidden, pos_start, &mut loop_write)?;
+            }
+            let layer_idx = step.logical_idx;
+            let layer = &mut self.layers[step.physical_idx];
             let layer_mask = if layer.is_linear { None } else { mask };
             if use_checkpoint {
                 hidden = crate::checkpointing::checkpointed_layer(
@@ -2492,11 +2608,24 @@ impl Qwen3NextModel {
 // ForCausalLM
 // ============================================================================
 
+/// Output-head vocabulary restriction for stage-constrained decoding.
+#[derive(Debug, Clone)]
+pub enum Qwen3NextHeadRestriction {
+    /// Score only these sorted token IDs using a compact row-gathered table.
+    Allow {
+        ids: Vec<i32>,
+        sub_embed: nn::Embedding,
+    },
+    /// Score the full vocabulary with an additive `-inf` mask over a blocked range.
+    BlockRange { mask: Array },
+}
+
 #[derive(Debug)]
 pub struct Qwen3NextForCausalLM {
     pub model: Qwen3NextModel,
     pub lm_head: Option<nn::Linear>,
     pub config: Qwen3NextConfig,
+    pub head_restriction: Option<Qwen3NextHeadRestriction>,
 }
 impl_module_params!(Qwen3NextForCausalLM; model, lm_head);
 
@@ -2524,7 +2653,110 @@ impl Qwen3NextForCausalLM {
             model,
             lm_head,
             config,
+            head_restriction: None,
         })
+    }
+
+    /// Create a KV cache sized for all logical layers (including looped visits).
+    pub fn create_cache(&self, max_seq_len: usize) -> KVCache {
+        KVCache::new(pmetal_cache::kv_cache::KVCacheConfig::new(
+            self.model.num_logical_layers(),
+            max_seq_len,
+            self.config.get_num_kv_heads() as usize,
+            self.config.get_head_dim() as usize,
+        ))
+    }
+
+    /// Create a Mamba/GDN cache sized for all logical layers.
+    pub fn create_mamba_cache(&self) -> MambaCache {
+        MambaCache::new(self.model.num_logical_layers())
+    }
+
+    /// Install an ACE-Music loop runtime from a `loop/` directory.
+    pub fn load_ace_loop(
+        &mut self,
+        loop_dir: &Path,
+        depth_override: Option<usize>,
+    ) -> Result<(), Exception> {
+        let rt = AceLoopRuntime::load(loop_dir, self.config.hidden_size, depth_override)?;
+        self.model.set_ace_loop(rt)
+    }
+
+    /// Restrict the output head to score only `ids` (sorted target token IDs).
+    pub fn set_head_allow(&mut self, ids: &[i32]) -> Result<(), Exception> {
+        if ids.is_empty() {
+            return Err(Exception::custom(
+                "set_head_allow requires at least one token id",
+            ));
+        }
+        let idx = Array::from_i32_slice(ids);
+        let sub_embed = if let Some(ref lm_head) = self.lm_head {
+            let sub_w = lm_head.weight.value.take_axis(&idx, 0);
+            let sub_quant = lm_head.quant.as_ref().map(|q| {
+                Box::new(pmetal_runtime::compat::LinearQuant {
+                    scales: q.scales.take_axis(&idx, 0),
+                    biases: q.biases.as_ref().map(|b| b.take_axis(&idx, 0)),
+                    params: q.params,
+                    dtype: q.dtype,
+                    tensor_scale: q.tensor_scale.clone(),
+                    codebook: q.codebook.clone(),
+                })
+            });
+            nn::Embedding {
+                weight: Param::new(sub_w),
+                neftune_alpha: None,
+                quant: sub_quant,
+            }
+        } else {
+            let emb = &self.model.embed_tokens;
+            let sub_w = emb.weight.value.take_axis(&idx, 0);
+            let sub_quant = emb.quant.as_ref().map(|q| {
+                Box::new(pmetal_runtime::compat::LinearQuant {
+                    scales: q.scales.take_axis(&idx, 0),
+                    biases: q.biases.as_ref().map(|b| b.take_axis(&idx, 0)),
+                    params: q.params,
+                    dtype: q.dtype,
+                    tensor_scale: q.tensor_scale.clone(),
+                    codebook: q.codebook.clone(),
+                })
+            });
+            nn::Embedding {
+                weight: Param::new(sub_w),
+                neftune_alpha: None,
+                quant: sub_quant,
+            }
+        };
+        sub_embed.weight.value.eval();
+        if let Some(ref q) = sub_embed.quant {
+            q.scales.eval();
+            if let Some(ref b) = q.biases {
+                b.eval();
+            }
+        }
+        self.head_restriction = Some(Qwen3NextHeadRestriction::Allow {
+            ids: ids.to_vec(),
+            sub_embed,
+        });
+        Ok(())
+    }
+
+    /// Mask an inclusive range `[first, last_inclusive]` to `-inf` in the full-vocab logits.
+    pub fn set_head_block_range(&mut self, first: i32, last_inclusive: i32) {
+        let vocab = self.config.vocab_size.max(0) as usize;
+        let mut mask = vec![0.0f32; vocab];
+        let lo = first.max(0) as usize;
+        let hi = (last_inclusive.max(-1) + 1).max(0) as usize;
+        for slot in mask.iter_mut().take(hi.min(vocab)).skip(lo) {
+            *slot = f32::NEG_INFINITY;
+        }
+        let mask_arr = Array::from_f32_slice(&mask, &[vocab as i32]);
+        mask_arr.eval();
+        self.head_restriction = Some(Qwen3NextHeadRestriction::BlockRange { mask: mask_arr });
+    }
+
+    /// Restore the full vocabulary output head.
+    pub fn clear_head_restriction(&mut self) {
+        self.head_restriction = None;
     }
 
     pub fn requires_expert_offloading(&self) -> bool {
@@ -2537,7 +2769,47 @@ impl Qwen3NextForCausalLM {
         })
     }
 
-    fn lm_head_forward(&mut self, h: &Array) -> Result<Array, Exception> {
+    /// Embed token IDs via the backbone's `embed_tokens` table, `[B, L, hidden]`.
+    pub fn embed_tokens(&mut self, input_ids: &Array) -> Result<Array, Exception> {
+        Module::forward(&mut self.model.embed_tokens, input_ids)
+    }
+
+    /// Cached forward from pre-computed input embeddings `[B, L, hidden]`,
+    /// returning `(hidden_states, logits)`.
+    pub fn forward_embeddings_with_cache(
+        &mut self,
+        embeddings: Array,
+        mask: Option<&Array>,
+        kv_cache: Option<&mut KVCache>,
+        mamba_cache: Option<&mut MambaCache>,
+    ) -> Result<(Array, Array), Exception> {
+        let h = self.model.forward_embeddings_with_cache_and_capture(
+            embeddings,
+            mask,
+            kv_cache,
+            None,
+            mamba_cache,
+            None,
+        )?;
+        let logits = self.lm_head_forward(&h)?;
+        Ok((h, logits))
+    }
+
+    pub fn lm_head_forward(&mut self, h: &Array) -> Result<Array, Exception> {
+        if let Some(ref restriction) = self.head_restriction {
+            return match restriction {
+                Qwen3NextHeadRestriction::Allow { sub_embed, .. } => Ok(sub_embed.as_linear(h)),
+                Qwen3NextHeadRestriction::BlockRange { mask } => {
+                    let logits = if let Some(ref mut lm_head) = self.lm_head {
+                        lm_head.forward(h)?
+                    } else {
+                        self.model.embed_tokens.as_linear(h)
+                    };
+                    let mask = mask.as_dtype(logits.dtype().as_i32());
+                    Ok(logits.add(&mask))
+                }
+            };
+        }
         if let Some(ref mut lm_head) = self.lm_head {
             lm_head.forward(h)
         } else {

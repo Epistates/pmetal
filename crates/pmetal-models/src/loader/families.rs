@@ -39,6 +39,8 @@ fn is_non_text_auxiliary_weight(key: &str) -> bool {
         || key.starts_with("visual.")
         || key.starts_with("vision_tower.")
         || key.starts_with("model.vision_tower.")
+        || key.starts_with("audio_encoder.")
+        || key.starts_with("model.audio_encoder.")
         || key.starts_with("model.audio.")
         || key.starts_with("model.multi_modal_projector.")
 }

@@ -1,0 +1,41 @@
+[package]
+autotests = false
+name = "pmetal-music"
+description = "Text-to-song music generation on Apple Silicon: ACE-Music-V1-Flash looped LM, DSpark drafter, bidirectional GDN DiT, and 48 kHz spectral decoder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://epistates.github.io/pmetal/pmetal_music/"
+readme = "README.md"
+keywords = ["music-generation", "text-to-audio", "diffusion", "apple-silicon", "mlx"]
+categories = ["multimedia::audio", "science"]
+exclude = ["tests/"]
+
+[dependencies]
+pmetal-runtime = { workspace = true }
+pmetal-core = { workspace = true }
+pmetal-models = { workspace = true }
+pmetal-cache = { workspace = true }
+pmetal-hub = { workspace = true }
+pmetal-vocoder = { workspace = true }
+rand = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde-saphyr = { workspace = true }
+thiserror = { workspace = true }
+tokenizers = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+pmetal-runtime = { workspace = true, features = ["strict-errors"] }
+safetensors = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+targets = ["aarch64-apple-darwin"]

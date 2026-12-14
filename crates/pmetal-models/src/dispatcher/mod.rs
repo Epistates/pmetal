@@ -1608,6 +1608,10 @@ impl DynamicModel {
                 };
                 load_qwen3_next_weights_with_options(&mut model, model_dir, &config, load_options)
                     .map_err(|e| Exception::custom(e.to_string()))?;
+                let loop_dir = model_dir.join("loop");
+                if loop_dir.join("config.json").is_file() {
+                    model.load_ace_loop(&loop_dir, None)?;
+                }
                 eval_module_parameters_batched(&model)?;
                 Ok(Self::Qwen3Next(model))
             }
@@ -2837,9 +2841,9 @@ impl DynamicModel {
 
     fn create_cache_layout(&self, max_seq_len: usize) -> KVCache {
         dispatch_groups!(self;
-            [Llama, Gemma, Mistral, Phi, Phi4, DeepSeek, Granite, Qwen4Exp, Inkling2, Nanbeige, Lfm3, MiniCpm5MoE]
+            [Llama, Gemma, Mistral, Phi, Phi4, DeepSeek, Granite, Qwen4Exp, Inkling2, Nanbeige, Lfm3, MiniCpm5MoE, Qwen3Next]
                 => |m| m.create_cache(max_seq_len),
-            [Qwen2, Qwen3, NemotronH, Qwen3Next] => |m| KVCache::new(KVCacheConfig::new(
+            [Qwen2, Qwen3, NemotronH] => |m| KVCache::new(KVCacheConfig::new(
                 m.config().num_hidden_layers() as usize,
                 max_seq_len,
                 m.config().num_kv_heads() as usize,
@@ -2930,7 +2934,7 @@ impl DynamicModel {
     pub fn create_mamba_cache(&self) -> Option<MambaCache> {
         match self {
             Self::NemotronH(m) => Some(MambaCache::new(m.config().num_hidden_layers() as usize)),
-            Self::Qwen3Next(m) => Some(MambaCache::new(m.config().num_hidden_layers() as usize)),
+            Self::Qwen3Next(m) => Some(m.create_mamba_cache()),
             // GDN state plus the indexer and PLE states; see `Qwen4ExpCacheLayout`.
             Self::Qwen4Exp(m) => Some(m.create_mamba_cache()),
             // 4 short-conv slots per logical layer execution (kv + post_attn + post_mlp).

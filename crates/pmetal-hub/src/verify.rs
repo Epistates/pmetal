@@ -73,6 +73,10 @@ pub fn verify_model_dir(dir: &Path) -> ModelDirReport {
         verify_diffusers_bundle(dir, &names, &mut report);
         return report;
     }
+    if is_ace_music_bundle(dir) {
+        verify_ace_music_bundle(dir, &mut report);
+        return report;
+    }
 
     let has = |pred: &dyn Fn(&str) -> bool| names.iter().any(|n| pred(n));
     let has_safetensors = has(&|n| n.ends_with(".safetensors"));
@@ -255,6 +259,101 @@ fn verify_diffusers_bundle(dir: &Path, top_names: &[String], report: &mut ModelD
     } else {
         None
     };
+}
+
+fn is_ace_music_bundle(dir: &Path) -> bool {
+    dir.join("dit").join("weights.safetensors").is_file()
+        && dir.join("decoder").join("weights.safetensors").is_file()
+        && dir.join("config.json").is_file()
+}
+
+fn verify_ace_music_bundle(dir: &Path, report: &mut ModelDirReport) {
+    match std::fs::read(dir.join("config.json")) {
+        Ok(bytes) => {
+            if serde_json::from_slice::<serde_json::Value>(&bytes).is_err() {
+                report.problems.push("config.json is not valid JSON".into());
+            }
+        }
+        Err(e) => {
+            report
+                .problems
+                .push(format!("cannot read config.json: {e}"));
+        }
+    }
+
+    let mut check_component = |sub: &Path, label: &str| {
+        let Ok(sub_names) = top_level_files(sub) else {
+            report
+                .problems
+                .push(format!("{label}: directory is missing"));
+            return;
+        };
+        let mut sub_report = ModelDirReport::default();
+        check_safetensors(sub, &sub_names, &mut sub_report);
+        report.weight_files.extend(sub_report.weight_files);
+        report.weight_bytes += sub_report.weight_bytes;
+        if let Some(summary) = sub_report.safetensors {
+            report
+                .safetensors
+                .get_or_insert_with(SafetensorsSummary::default)
+                .merge(&summary);
+        }
+        for prob in sub_report.problems {
+            report.problems.push(format!("{label}: {prob}"));
+        }
+        let cfg = sub.join("config.json");
+        if cfg.is_file()
+            && let Ok(bytes) = std::fs::read(&cfg)
+            && serde_json::from_slice::<serde_json::Value>(&bytes).is_err()
+        {
+            report
+                .problems
+                .push(format!("{label}/config.json is not valid JSON"));
+        }
+    };
+
+    check_component(&dir.join("dit"), "dit");
+    check_component(&dir.join("decoder"), "decoder");
+    if dir.join("drafter").is_dir() {
+        check_component(&dir.join("drafter"), "drafter");
+    }
+
+    let mut found_lm = false;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut lm_dirs: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n == "lm" || n.starts_with("lm-"))
+            })
+            .map(|e| e.path())
+            .collect();
+        lm_dirs.sort();
+        for lm in lm_dirs {
+            let label = lm
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("lm")
+                .to_owned();
+            if lm.join("model.safetensors").is_file() {
+                found_lm = true;
+                check_component(&lm, &label);
+                if lm.join("loop").is_dir() {
+                    check_component(&lm.join("loop"), &format!("{label}/loop"));
+                }
+            }
+        }
+    }
+    if !found_lm {
+        report
+            .problems
+            .push("no LM component directory (lm-mlx-4bit, lm-mlx-8bit, or lm)".into());
+    }
+    if !report.weight_files.is_empty() {
+        report.format = Some(WeightFormat::Safetensors);
+    }
 }
 
 fn check_safetensors(dir: &Path, names: &[String], report: &mut ModelDirReport) {

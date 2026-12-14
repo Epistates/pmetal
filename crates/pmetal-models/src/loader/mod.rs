@@ -227,7 +227,7 @@ pub(crate) fn lift_packed_mlx(
     quant::take_packed_mlx_linears(weights, QuantConfig::read(model_dir)?.as_ref(), paths)
 }
 
-pub(crate) fn load_weights_filtered<F>(
+pub fn load_weights_filtered<F>(
     model_dir: impl AsRef<Path>,
     mut keep: F,
 ) -> Result<HashMap<String, Array>, LoadError>

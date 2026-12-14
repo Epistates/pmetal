@@ -292,6 +292,10 @@ pub fn plan_model(
     let mut selected: BTreeMap<String, RepoFile> = BTreeMap::new();
     let by_path: HashMap<&str, &RepoFile> = files.iter().map(|f| (f.path.as_str(), f)).collect();
 
+    if chosen == WeightFormat::Safetensors && is_ace_music_repo(files) {
+        return plan_ace_music_model(files, None, true);
+    }
+
     let weights = match chosen {
         WeightFormat::Safetensors => {
             if !has_safetensors {
@@ -545,6 +549,88 @@ fn pick_gguf<'a>(variants: &'a [GgufVariant], wanted: Option<&str>) -> Result<&'
         // Nothing recognised: the smallest model is the one most likely to fit.
         .or_else(|| variants.first())
         .ok_or_else(|| PMetalError::Hub("no GGUF model to choose".into()))
+}
+
+/// Preference order for ACE-Music LM component directories on Apple Silicon.
+const ACE_MUSIC_LM_PREFERENCE: &[&str] = &["lm-mlx-4bit", "lm-mlx-8bit", "lm"];
+
+/// Whether `files` matches the multi-component ACE-Music-V1-Flash layout
+/// (`dit/weights.safetensors`, `decoder/weights.safetensors`, and at least one
+/// `lm*/` component directory).
+pub fn is_ace_music_repo(files: &[RepoFile]) -> bool {
+    let has_top_config = files.iter().any(|f| f.path == "config.json");
+    let has_dit = files.iter().any(|f| f.path == "dit/weights.safetensors");
+    let has_decoder = files
+        .iter()
+        .any(|f| f.path == "decoder/weights.safetensors");
+    let has_lm = files.iter().any(|f| {
+        f.path
+            .split('/')
+            .next()
+            .is_some_and(|top| top == "lm" || top.starts_with("lm-"))
+            && f.name().ends_with(".safetensors")
+    });
+    has_top_config && has_dit && has_decoder && has_lm
+}
+
+/// Choose the LM directory in an ACE-Music repository, preferring Apple
+/// Silicon MLX-quantized weights (`lm-mlx-4bit`, `lm-mlx-8bit`) then `lm`.
+pub fn pick_ace_music_lm_dir(files: &[RepoFile], preferred: Option<&str>) -> Result<String> {
+    let has_dir = |dir: &str| {
+        let prefix = format!("{dir}/");
+        files
+            .iter()
+            .any(|f| f.path.starts_with(&prefix) && f.name().ends_with(".safetensors"))
+    };
+    if let Some(dir) = preferred {
+        if has_dir(dir) {
+            return Ok(dir.to_owned());
+        }
+        return Err(PMetalError::Hub(format!(
+            "ACE-Music repository has no `{dir}` LM component"
+        )));
+    }
+    ACE_MUSIC_LM_PREFERENCE
+        .iter()
+        .find(|dir| has_dir(dir))
+        .map(|s| (*s).to_owned())
+        .ok_or_else(|| {
+            PMetalError::Hub("ACE-Music repository has no supported LM weights directory".into())
+        })
+}
+
+/// Plan the minimal file set for an ACE-Music bundle: top-level metadata,
+/// `dit/`, `decoder/`, optional `drafter/`, and one chosen `lm` component
+/// (including its `loop/` weights).
+pub fn plan_ace_music_model(
+    files: &[RepoFile],
+    preferred_lm_dir: Option<&str>,
+    include_drafter: bool,
+) -> Result<ModelPlan> {
+    let lm_dir = pick_ace_music_lm_dir(files, preferred_lm_dir)?;
+    let lm_prefix = format!("{lm_dir}/");
+    let mut selected: BTreeMap<String, RepoFile> = BTreeMap::new();
+
+    for file in files {
+        let top = file.path.split('/').next().unwrap_or("");
+        let in_selected_component = file.path.starts_with("dit/")
+            || file.path.starts_with("decoder/")
+            || (include_drafter && file.path.starts_with("drafter/"))
+            || file.path.starts_with(&lm_prefix)
+            || (!file.path.contains('/') && top != ".gitattributes");
+
+        if !in_selected_component {
+            continue;
+        }
+        if is_weight_file(&file.path) || wanted_aux(file) {
+            selected.insert(file.path.clone(), file.clone());
+        }
+    }
+
+    Ok(ModelPlan {
+        weights: SelectedWeights::Safetensors,
+        files: selected.into_values().collect(),
+    })
 }
 
 #[cfg(test)]
@@ -885,5 +971,51 @@ mod tests {
             assert!(chosen.contains(&"Kandinsky-ImageSR-2.0-x1-Q8_0.gguf"));
             assert!(chosen.contains(&"vae/diffusion_pytorch_model.safetensors"));
         }
+    }
+
+    #[test]
+    fn ace_music_repo_picks_mlx_4bit_and_skips_redundant_lm_variants() {
+        let files = [
+            f("config.json", 1304),
+            f("README.md", 12000),
+            f("decoder/config.json", 144),
+            f("decoder/weights.safetensors", 724_000_000),
+            f("dit/config.json", 2580),
+            f("dit/weights.safetensors", 5_875_000_000),
+            f("dit/tokenizer/tokenizer.json", 12_800_000),
+            f("drafter/config.json", 1433),
+            f("drafter/model.safetensors", 3_112_000_000),
+            f("lm/config.json", 2671),
+            f("lm/model.safetensors", 3_896_000_000),
+            f("lm/loop/config.json", 105),
+            f("lm/loop/weights.safetensors", 8_397_000),
+            f("lm-fp8/model.safetensors", 2_526_000_000),
+            f("lm-int4/model.safetensors", 1_945_000_000),
+            f("lm-mlx-4bit/config.json", 3094),
+            f("lm-mlx-4bit/model.safetensors", 1_096_000_000),
+            f("lm-mlx-4bit/loop/config.json", 105),
+            f("lm-mlx-4bit/loop/weights.safetensors", 8_397_000),
+            f("lm-mlx-8bit/config.json", 3094),
+            f("lm-mlx-8bit/model.safetensors", 2_070_000_000),
+        ];
+        assert!(is_ace_music_repo(&files));
+        let plan = plan_model(&files, &HashMap::new(), WeightFormat::Auto, None).unwrap();
+        let got = paths(&plan);
+        assert!(got.contains(&"dit/weights.safetensors"));
+        assert!(got.contains(&"dit/tokenizer/tokenizer.json"));
+        assert!(got.contains(&"decoder/weights.safetensors"));
+        assert!(got.contains(&"drafter/model.safetensors"));
+        assert!(got.contains(&"lm-mlx-4bit/model.safetensors"));
+        assert!(got.contains(&"lm-mlx-4bit/loop/weights.safetensors"));
+        assert!(!got.contains(&"lm/model.safetensors"));
+        assert!(!got.contains(&"lm-fp8/model.safetensors"));
+        assert!(!got.contains(&"lm-int4/model.safetensors"));
+        assert!(!got.contains(&"lm-mlx-8bit/model.safetensors"));
+
+        let plan_8bit = plan_ace_music_model(&files, Some("lm-mlx-8bit"), false).unwrap();
+        let got_8bit = paths(&plan_8bit);
+        assert!(got_8bit.contains(&"lm-mlx-8bit/model.safetensors"));
+        assert!(!got_8bit.contains(&"lm-mlx-4bit/model.safetensors"));
+        assert!(!got_8bit.contains(&"drafter/model.safetensors"));
     }
 }

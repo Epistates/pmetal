@@ -105,6 +105,101 @@ async fn resolve_model_path_in(
     download_model_with(id, &options).await
 }
 
+/// Resolved component directories for an ACE-Music-V1-Flash bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AceMusicBundle {
+    /// Root bundle directory.
+    pub root: PathBuf,
+    /// Selected language model component directory (e.g. `lm-mlx-4bit`, `lm-mlx-8bit`, `lm`).
+    pub lm: PathBuf,
+    /// Optional speculative drafter directory (`drafter/`).
+    pub drafter: Option<PathBuf>,
+    /// Diffusion transformer directory (`dit/`).
+    pub dit: PathBuf,
+    /// Spectral audio decoder directory (`decoder/`).
+    pub decoder: PathBuf,
+}
+
+/// Resolve an ACE-Music-V1-Flash repository ID or local directory into its
+/// component paths, downloading only the requested LM variant (`lm-mlx-4bit`,
+/// `lm-mlx-8bit`, or `lm`) plus `dit/`, `decoder/`, and optional `drafter/`.
+pub async fn resolve_ace_music_bundle(
+    model_id: &str,
+    preferred_lm_dir: Option<&str>,
+    include_drafter: bool,
+    options: &DownloadOptions,
+) -> pmetal_core::Result<AceMusicBundle> {
+    let local = PathBuf::from(model_id);
+    let root = if local.exists() {
+        resolve_hf_cache_repo_dir(&local, options.revision.as_deref()).unwrap_or(local)
+    } else if is_hf_id(model_id) {
+        crate::download::download_ace_music_model(
+            model_id,
+            preferred_lm_dir,
+            include_drafter,
+            options,
+        )
+        .await?
+    } else {
+        local
+    };
+
+    let lm_dir = if let Some(pref) = preferred_lm_dir {
+        let candidate = root.join(pref);
+        if !candidate.join("model.safetensors").is_file() {
+            return Err(pmetal_core::PMetalError::Hub(format!(
+                "ACE-Music bundle {} does not contain `{pref}/model.safetensors`",
+                root.display()
+            )));
+        }
+        candidate
+    } else {
+        ["lm-mlx-4bit", "lm-mlx-8bit", "lm"]
+            .iter()
+            .map(|name| root.join(name))
+            .find(|p| p.join("model.safetensors").is_file())
+            .ok_or_else(|| {
+                pmetal_core::PMetalError::Hub(format!(
+                    "ACE-Music bundle {} has no supported LM folder (`lm-mlx-4bit`, `lm-mlx-8bit`, or `lm`)",
+                    root.display()
+                ))
+            })?
+    };
+
+    let dit = root.join("dit");
+    if !dit.join("weights.safetensors").is_file() {
+        return Err(pmetal_core::PMetalError::Hub(format!(
+            "ACE-Music bundle {} is missing `dit/weights.safetensors`",
+            root.display()
+        )));
+    }
+    let decoder = root.join("decoder");
+    if !decoder.join("weights.safetensors").is_file() {
+        return Err(pmetal_core::PMetalError::Hub(format!(
+            "ACE-Music bundle {} is missing `decoder/weights.safetensors`",
+            root.display()
+        )));
+    }
+    let drafter = if include_drafter {
+        let d = root.join("drafter");
+        if d.join("model.safetensors").is_file() {
+            Some(d)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(AceMusicBundle {
+        root,
+        lm: lm_dir,
+        drafter,
+        dit,
+        decoder,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

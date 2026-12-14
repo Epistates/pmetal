@@ -441,7 +441,15 @@ impl DFlashAttention {
                 self.head_dim,
             ]))
             .transpose_axes(&[0, 2, 1, 3]);
-        let (context_keys, context_values) = self.keys_values(target_hidden);
+        let (context_keys, context_values) = if new_context > 0 {
+            self.keys_values(target_hidden)
+        } else {
+            let dtype = queries.dtype();
+            (
+                ops::zeros(&[batch, self.n_kv_heads, 0, self.head_dim], dtype),
+                ops::zeros(&[batch, self.n_kv_heads, 0, self.head_dim], dtype),
+            )
+        };
         let (block_keys, block_values) = self.keys_values(hidden_states);
 
         // The context rows take the positions after those already cached and
@@ -449,7 +457,11 @@ impl DFlashAttention {
         let start = cache.as_ref().map_or(0, |c| c.rope_offset_for(0));
         let block_start = start + new_context;
         let queries = self.rope(&queries, block_start)?;
-        let context_keys = self.rope(&context_keys, start)?;
+        let context_keys = if new_context > 0 {
+            self.rope(&context_keys, start)?
+        } else {
+            context_keys
+        };
         let block_keys = self.rope(&block_keys, block_start)?;
 
         let (context_keys, context_values) = match cache {

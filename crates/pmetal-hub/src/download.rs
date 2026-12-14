@@ -249,6 +249,83 @@ async fn fetch_model(model_id: &str, options: &DownloadOptions) -> Result<PathBu
     Ok(snapshot)
 }
 
+/// Download an ACE-Music multi-component bundle, fetching only the requested LM
+/// variant (`lm-mlx-4bit`, `lm-mlx-8bit`, `lm`), `dit`, `decoder`, and
+/// optionally `drafter`.
+pub async fn download_ace_music_model(
+    model_id: &str,
+    preferred_lm_dir: Option<&str>,
+    include_drafter: bool,
+    options: &DownloadOptions,
+) -> Result<PathBuf> {
+    crate::repo::validate_repo_id(model_id)?;
+    let cache_root = options.hub.resolved_cache_dir();
+    let revision = options.revision.as_deref();
+
+    let has_components = |snap: &Path| {
+        let has_dit = snap.join("dit").join("weights.safetensors").is_file();
+        let has_decoder = snap.join("decoder").join("weights.safetensors").is_file();
+        let has_drafter =
+            !include_drafter || snap.join("drafter").join("model.safetensors").is_file();
+        let has_lm = match preferred_lm_dir {
+            Some(dir) => snap.join(dir).join("model.safetensors").is_file(),
+            None => ["lm-mlx-4bit", "lm-mlx-8bit", "lm"]
+                .iter()
+                .any(|dir| snap.join(dir).join("model.safetensors").is_file()),
+        };
+        has_dit && has_decoder && has_drafter && has_lm
+    };
+
+    if options.cache_may_answer()
+        && let Some(path) = find_cached_model_in(&cache_root, model_id, revision)
+        && has_components(&path)
+    {
+        return Ok(path);
+    }
+
+    if options.hub.is_offline() {
+        return find_cached_model_in(&cache_root, model_id, revision)
+            .filter(|p| has_components(p))
+            .ok_or_else(|| {
+                PMetalError::Hub(format!(
+                    "{model_id} (with requested ACE-Music components) is not in the local cache ({}) \
+                     and offline mode is on",
+                    cache_root.display()
+                ))
+            });
+    }
+
+    let repo = RepoHandle::model(&options.hub, model_id)?;
+    let commit = repo
+        .resolve_commit(revision)
+        .await
+        .map_err(|e| repo.error(&e))?;
+    let files = repo.list_files(&commit).await.map_err(|e| e.error)?;
+    let model = crate::select::plan_ace_music_model(&files, preferred_lm_dir, include_drafter)?;
+
+    let progress = options
+        .progress
+        .clone()
+        .map(|cb| Progress::new(CallbackHandler::new(cb)));
+    let paths: Vec<String> = model.files.iter().map(|f| f.path.clone()).collect();
+    let (snapshot, in_progress) = repo
+        .download_snapshot(&commit, &paths, options.max_workers, progress)
+        .await?;
+    check_downloaded(&snapshot, &model.files, options.verify)?;
+    let ref_name = match revision {
+        Some(r) if is_commit_sha(r) => None,
+        Some(r) => Some(r),
+        None => Some("main"),
+    };
+    if let Some(name) = ref_name
+        && let Err(e) = write_ref(&cache_root, &repo.folder(), name, &commit)
+    {
+        tracing::warn!("Could not record {name} for {model_id}: {e}");
+    }
+    in_progress.finish();
+    Ok(snapshot)
+}
+
 /// Work out what a download of `model_id` would fetch, without fetching it:
 /// the resolved commit, the files and their total size. Contacts the Hub (the
 /// listing and the weight indexes, a few kilobytes).
