@@ -105,6 +105,105 @@ const GEMV_SOURCE: &str = r#"
     }
 "#;
 
+const GEMM_SOURCE: &str = r#"
+    uint lx = thread_position_in_threadgroup.x;
+    uint ly = thread_position_in_threadgroup.y;
+    uint col_n = threadgroup_position_in_grid.x * 16u + lx;
+    uint row_m = threadgroup_position_in_grid.y * 16u + ly;
+    uint m_rows = uint(x_shape[0]);
+    uint inp = uint(x_shape[1]);
+    uint n_rows = uint(packed_shape[0]);
+    uint words_per_row = uint(packed_shape[1]);
+    uint groups_per_row = uint(absmax_shape[1]);
+
+    threadgroup float xs[16][16];
+    threadgroup float ws[16][16];
+
+    float acc = 0.0f;
+    uint n0 = threadgroup_position_in_grid.x * 16u;
+    uint w_row = n0 + ly;
+
+    for (uint k0 = 0; k0 < inp; k0 += 16u) {
+        uint k_x = k0 + lx;
+        xs[ly][lx] = (row_m < m_rows && k_x < inp)
+            ? static_cast<float>(x[row_m * inp + k_x])
+            : 0.0f;
+
+        if (w_row < n_rows && k_x < inp) {
+            uint word_col = k_x >> 3;
+            uint nibble = k_x & 7u;
+            uint32_t word = packed[w_row * words_per_row + word_col];
+            uint code = (word >> (4u * nibble)) & 0xFu;
+            float scale = static_cast<float>(absmax[w_row * groups_per_row + (k_x / uint(GROUP_SIZE))]);
+            ws[ly][lx] = static_cast<float>(table[code]) * scale;
+        } else {
+            ws[ly][lx] = 0.0f;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint kk = 0; kk < 16u; ++kk) {
+            acc = fma(xs[ly][kk], ws[lx][kk], acc);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (row_m < m_rows && col_n < n_rows) {
+        out[row_m * n_rows + col_n] = static_cast<T>(acc);
+    }
+"#;
+
+const GEMM_NT_SOURCE: &str = r#"
+    uint lx = thread_position_in_threadgroup.x;
+    uint ly = thread_position_in_threadgroup.y;
+    uint col_k = threadgroup_position_in_grid.x * 16u + lx;
+    uint row_m = threadgroup_position_in_grid.y * 16u + ly;
+    uint m_rows = uint(dy_shape[0]);
+    uint n_rows = uint(dy_shape[1]);
+    uint words_per_row = uint(packed_shape[1]);
+    uint inp = words_per_row * 8u;
+    uint groups_per_row = uint(absmax_shape[1]);
+
+    threadgroup float dys[16][16];
+    threadgroup float ws[16][16];
+
+    float acc = 0.0f;
+
+    for (uint n0 = 0; n0 < n_rows; n0 += 16u) {
+        uint n_dy = n0 + lx;
+        dys[ly][lx] = (row_m < m_rows && n_dy < n_rows)
+            ? static_cast<float>(dy[row_m * n_rows + n_dy])
+            : 0.0f;
+
+        uint w_row = n0 + ly;
+        if (w_row < n_rows && col_k < inp) {
+            uint word_col = col_k >> 3;
+            uint nibble = col_k & 7u;
+            uint32_t word = packed[w_row * words_per_row + word_col];
+            uint code = (word >> (4u * nibble)) & 0xFu;
+            float scale = static_cast<float>(absmax[w_row * groups_per_row + (col_k / uint(GROUP_SIZE))]);
+            ws[ly][lx] = static_cast<float>(table[code]) * scale;
+        } else {
+            ws[ly][lx] = 0.0f;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint nn = 0; nn < 16u; ++nn) {
+            acc = fma(dys[ly][nn], ws[nn][lx], acc);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (row_m < m_rows && col_k < inp) {
+        dx[row_m * inp + col_k] = static_cast<T>(acc);
+    }
+"#;
+
 fn kernel() -> &'static MetalKernel {
     static KERNEL: OnceLock<MetalKernel> = OnceLock::new();
     KERNEL.get_or_init(|| {
@@ -130,6 +229,35 @@ fn gemv_kernel() -> &'static MetalKernel {
             HEADER,
         )
         .expect("the fused codebook GEMV kernel's source has no NUL byte")
+    })
+}
+
+fn gemm_kernel() -> &'static MetalKernel {
+    static KERNEL: OnceLock<MetalKernel> = OnceLock::new();
+    KERNEL.get_or_init(|| {
+        MetalKernel::new(
+            "pmetal_codebook_gemm_4bit",
+            &["x", "packed", "absmax", "table"],
+            &["out"],
+            GEMM_SOURCE,
+            HEADER,
+        )
+        .expect("the fused codebook GEMM kernel's source has no NUL byte")
+    })
+}
+
+#[cfg(test)]
+fn gemm_nt_kernel() -> &'static MetalKernel {
+    static KERNEL: OnceLock<MetalKernel> = OnceLock::new();
+    KERNEL.get_or_init(|| {
+        MetalKernel::new(
+            "pmetal_codebook_gemm_4bit_nt",
+            &["dy", "packed", "absmax", "table"],
+            &["dx"],
+            GEMM_NT_SOURCE,
+            HEADER,
+        )
+        .expect("the fused codebook GEMM NT kernel's source has no NUL byte")
     })
 }
 
@@ -276,6 +404,190 @@ pub(crate) fn gemv_4bit(
         out_shape.push(rows);
         Ok(flat.reshape(&out_shape))
     }
+}
+
+/// Returns `true` when the tiled fused register-dequant GEMM kernel can compute
+/// `x @ dequant(packed, absmax, table)^T` directly for batched inputs (`M > 8`)
+/// without materializing `[out, in]` in DRAM.
+pub(crate) fn can_use_gemm(
+    x: &InlineArray,
+    packed: &InlineArray,
+    absmax: &InlineArray,
+    table: &InlineArray,
+    group_size: i32,
+    dtype: Dtype,
+) -> bool {
+    if x.is_tracer() || x.dtype() != dtype || x.ndim() < 1 {
+        return false;
+    }
+    if !can_use(packed, absmax, table, group_size, dtype) {
+        return false;
+    }
+    let inp = packed.dim(1) * 8;
+    if x.dim(x.ndim() - 1) != inp {
+        return false;
+    }
+    let total = x.size();
+    if total == 0 || (inp as usize) == 0 {
+        return false;
+    }
+    let m = total / (inp as usize);
+    m > 8
+}
+
+/// Tiled fused 4-bit codebook register-dequantizing GEMM: computes `x @ W^T` in
+/// one Metal dispatch without allocating `[out, in]` in DRAM (`M > 8`).
+pub(crate) fn gemm_4bit(
+    x: &InlineArray,
+    packed: &InlineArray,
+    absmax: &InlineArray,
+    table: &InlineArray,
+    group_size: i32,
+    dtype: Dtype,
+) -> RuntimeResult<InlineArray> {
+    let rows = packed.dim(0);
+    let inp = packed.dim(1) * 8;
+    let lead_shape = &x.shape()[..x.ndim() as usize - 1];
+    let m = (x.size() / inp as usize) as i32;
+    let x_2d = if x.ndim() == 2 {
+        x.clone()
+    } else {
+        x.reshape(&[m, inp])
+    };
+    let flat_out_shape = [m, rows];
+    let grid_x = ((rows + 15) / 16) * 16;
+    let grid_y = ((m + 15) / 16) * 16;
+
+    let mut outputs = gemm_kernel().call(
+        &[&x_2d, packed, absmax, table],
+        &[(&flat_out_shape[..], dtype)],
+        [grid_x, grid_y, 1],
+        [16, 16, 1],
+        &[
+            ("T", TemplateArg::Dtype(dtype)),
+            ("GROUP_SIZE", TemplateArg::Int(group_size)),
+        ],
+    )?;
+    let flat = outputs.pop().expect("one output");
+    if x.ndim() == 2 {
+        Ok(flat)
+    } else {
+        let mut out_shape = lead_shape.to_vec();
+        out_shape.push(rows);
+        Ok(flat.reshape(&out_shape))
+    }
+}
+
+/// Returns `true` when the non-transposed tiled fused 4-bit codebook GEMM
+/// (`dY @ W`) can run directly without materializing `[out, in]` in DRAM.
+#[cfg(test)]
+pub(crate) fn can_use_gemm_nt(
+    dy: &InlineArray,
+    packed: &InlineArray,
+    absmax: &InlineArray,
+    table: &InlineArray,
+    group_size: i32,
+    dtype: Dtype,
+) -> bool {
+    if dy.is_tracer() || dy.dtype() != dtype || dy.ndim() < 1 {
+        return false;
+    }
+    if !can_use(packed, absmax, table, group_size, dtype) {
+        return false;
+    }
+    let rows = packed.dim(0);
+    if dy.dim(dy.ndim() - 1) != rows {
+        return false;
+    }
+    dy.size() > 0 && rows > 0
+}
+
+/// Tiled fused 4-bit codebook non-transposed GEMM: computes `dY @ W` in one
+/// Metal dispatch without allocating `[out, in]` in DRAM.
+#[cfg(test)]
+pub(crate) fn gemm_4bit_nt(
+    dy: &InlineArray,
+    packed: &InlineArray,
+    absmax: &InlineArray,
+    table: &InlineArray,
+    group_size: i32,
+    dtype: Dtype,
+) -> RuntimeResult<InlineArray> {
+    let rows = packed.dim(0);
+    let inp = packed.dim(1) * 8;
+    let lead_shape = &dy.shape()[..dy.ndim() as usize - 1];
+    let m = (dy.size() / rows as usize) as i32;
+    let dy_2d = if dy.ndim() == 2 {
+        dy.clone()
+    } else {
+        dy.reshape(&[m, rows])
+    };
+    let flat_out_shape = [m, inp];
+    let grid_x = ((inp + 15) / 16) * 16;
+    let grid_y = ((m + 15) / 16) * 16;
+
+    let mut outputs = gemm_nt_kernel().call(
+        &[&dy_2d, packed, absmax, table],
+        &[(&flat_out_shape[..], dtype)],
+        [grid_x, grid_y, 1],
+        [16, 16, 1],
+        &[
+            ("T", TemplateArg::Dtype(dtype)),
+            ("GROUP_SIZE", TemplateArg::Int(group_size)),
+        ],
+    )?;
+    let flat = outputs.pop().expect("one output");
+    if dy.ndim() == 2 {
+        Ok(flat)
+    } else {
+        let mut out_shape = lead_shape.to_vec();
+        out_shape.push(inp);
+        Ok(flat.reshape(&out_shape))
+    }
+}
+
+/// Returns `true` when [`linear_fused`] can run a custom-VJP fused forward +
+/// backward over frozen codebook weights `(packed, absmax, table)`.
+pub(crate) fn can_use_linear_fused(
+    x: &InlineArray,
+    packed: &InlineArray,
+    absmax: &InlineArray,
+    table: &InlineArray,
+    group_size: i32,
+    dtype: Dtype,
+) -> bool {
+    if x.dtype() != dtype || x.ndim() < 1 || x.size() == 0 {
+        return false;
+    }
+    if !can_use(packed, absmax, table, group_size, dtype) {
+        return false;
+    }
+    let inp = packed.dim(1) * 8;
+    x.dim(x.ndim() - 1) == inp
+}
+
+/// Custom-VJP fused 4-bit codebook linear projection (`x @ W^T`): runs
+/// `gemv_4bit`/`gemm_4bit` on forward and `gemm_4bit_nt` on backward so
+/// `[out, in]` dense weights are never materialized in DRAM during QLoRA
+/// forward or backward passes.
+pub(crate) fn linear_fused(
+    x: &InlineArray,
+    packed: &InlineArray,
+    absmax: &InlineArray,
+    table: &InlineArray,
+    group_size: i32,
+    dtype: Dtype,
+) -> RuntimeResult<InlineArray> {
+    use std::ffi::CString;
+
+    let header_c = CString::new(HEADER).expect("no NUL in HEADER");
+    let gemv_c = CString::new(GEMV_SOURCE).expect("no NUL in GEMV_SOURCE");
+    let gemm_c = CString::new(GEMM_SOURCE).expect("no NUL in GEMM_SOURCE");
+    let gemm_nt_c = CString::new(GEMM_NT_SOURCE).expect("no NUL in GEMM_NT_SOURCE");
+
+    InlineArray::codebook_linear_fused(
+        x, packed, absmax, table, group_size, dtype, &header_c, &gemv_c, &gemm_c, &gemm_nt_c,
+    )
 }
 
 #[cfg(test)]
@@ -583,5 +895,161 @@ mod tests {
         y_d.eval();
         let diff = max_abs_diff(&y_q, &y_d);
         assert!(diff <= 1e-4, "lora+bias gemv max_abs_diff={diff}");
+    }
+
+    #[test]
+    fn fused_codebook_gemm_and_gemm_nt_match_dense_across_m_and_dtypes() {
+        let out_rows = 41_i32;
+        let inp_cols = 256_i32;
+        let weights_f32: Vec<f32> = (0..(out_rows * inp_cols) as usize)
+            .map(|i| ((i as f32 * 0.113).sin()) * 0.65)
+            .collect();
+
+        for &(dtype, tol) in &[
+            (Dtype::Float32, 1e-4f32),
+            (Dtype::Float16, 2e-2f32),
+            (Dtype::Bfloat16, 4e-2f32),
+        ] {
+            let w =
+                Array::from_f32_slice(&weights_f32, &[out_rows, inp_cols]).as_dtype(dtype.as_i32());
+            let mut linear = Linear::from_weight(w, None);
+            linear
+                .quantize_codebook(&NF4_CODEBOOK, 64, false)
+                .expect("quantize nf4");
+
+            let quant = linear.quant.as_ref().expect("quant");
+            let codebook = quant.codebook.as_ref().expect("codebook");
+            let absmax_t = quant.scales.as_dtype(dtype.as_i32());
+            let table_t = codebook.values.as_dtype(dtype.as_i32());
+            let dense_w = linear.dense_weight();
+
+            for &m in &[16_i32, 64, 129] {
+                let x_data: Vec<f32> = (0..(m * inp_cols) as usize)
+                    .map(|i| ((i as f32 * 0.071).cos()) * 0.45)
+                    .collect();
+                let x = Array::from_f32_slice(&x_data, &[m, inp_cols]).as_dtype(dtype.as_i32());
+                assert!(can_use_gemm(
+                    &x,
+                    &linear.weight.value,
+                    &absmax_t,
+                    &table_t,
+                    64,
+                    dtype
+                ));
+                let got = gemm_4bit(&x, &linear.weight.value, &absmax_t, &table_t, 64, dtype)
+                    .expect("gemm_4bit");
+                let expected = x.matmul(&dense_w.transpose_axes(&[1, 0]));
+                got.eval();
+                expected.eval();
+                let diff = max_abs_diff(&got, &expected);
+                assert!(
+                    diff <= tol,
+                    "gemm_4bit dtype={dtype:?} m={m}: max_abs_diff={diff} > {tol}"
+                );
+
+                // Non-transposed backward contraction dY @ W
+                let dy_data: Vec<f32> = (0..(m * out_rows) as usize)
+                    .map(|i| ((i as f32 * 0.097).sin()) * 0.4)
+                    .collect();
+                let dy = Array::from_f32_slice(&dy_data, &[m, out_rows]).as_dtype(dtype.as_i32());
+                assert!(can_use_gemm_nt(
+                    &dy,
+                    &linear.weight.value,
+                    &absmax_t,
+                    &table_t,
+                    64,
+                    dtype
+                ));
+                let got_dx =
+                    gemm_4bit_nt(&dy, &linear.weight.value, &absmax_t, &table_t, 64, dtype)
+                        .expect("gemm_4bit_nt");
+                let expected_dx = dy.matmul(&dense_w);
+                got_dx.eval();
+                expected_dx.eval();
+                let dx_diff = max_abs_diff(&got_dx, &expected_dx);
+                assert!(
+                    dx_diff <= tol,
+                    "gemm_4bit_nt dtype={dtype:?} m={m}: max_abs_diff={dx_diff} > {tol}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fused_codebook_linear_custom_vjp_matches_dense_qlora_m64() {
+        let out_rows = 48_i32;
+        let inp_cols = 128_i32;
+        let m = 64_i32;
+        let weights_f32: Vec<f32> = (0..(out_rows * inp_cols) as usize)
+            .map(|i| ((i as f32 * 0.13).cos()) * 0.45)
+            .collect();
+
+        for &(dtype, tol) in &[(Dtype::Float32, 1e-4f32), (Dtype::Bfloat16, 4e-2f32)] {
+            let w =
+                Array::from_f32_slice(&weights_f32, &[out_rows, inp_cols]).as_dtype(dtype.as_i32());
+            let mut qlora = Linear::from_weight(w, None);
+            qlora
+                .quantize_codebook(&NF4_CODEBOOK, 64, false)
+                .expect("quantize nf4");
+            qlora.attach_lora(8, 16.0, false).expect("attach lora");
+            if let Some(ad) = qlora.adapter.as_deref_mut() {
+                ad.b = Array::ones_f32(&[out_rows, 8]).multiply(&Array::from_f32(0.03));
+            }
+
+            let dense_twin = Linear {
+                weight: crate::compat::Param::new(qlora.dense_weight()),
+                bias: crate::compat::Param::new(None),
+                adapter: qlora.adapter.clone(),
+                quant: None,
+                qat: None,
+                tp: None,
+            };
+
+            let x = Array::from_f32_slice(
+                &(0..(m * inp_cols) as usize)
+                    .map(|i| ((i as f32 * 0.17).sin()) * 0.5)
+                    .collect::<Vec<_>>(),
+                &[2, m / 2, inp_cols],
+            )
+            .as_dtype(dtype.as_i32());
+
+            let eval_all = |layer: &Linear| -> (f32, Vec<Array>) {
+                let ad = layer.adapter.as_ref().unwrap();
+                let a0 = ad.a.clone();
+                let b0 = ad.b.clone();
+                let (val, grads) = value_and_grad(
+                    |args: &[InlineArray]| {
+                        let mut l = layer.clone();
+                        if let Some(a) = l.adapter.as_deref_mut() {
+                            a.a = args[1].clone();
+                            a.b = args[2].clone();
+                        }
+                        let y = l.forward(&args[0]).expect("forward");
+                        y.square().mean(None)
+                    },
+                    &[x.clone(), a0, b0],
+                    &[],
+                );
+                val.eval();
+                for g in &grads {
+                    g.eval();
+                }
+                (val.item_f32(), grads)
+            };
+
+            let (loss_q, grads_q) = eval_all(&qlora);
+            let (loss_d, grads_d) = eval_all(&dense_twin);
+            assert!(
+                (loss_q - loss_d).abs() <= tol,
+                "dtype={dtype:?} loss mismatch: {loss_q} vs {loss_d}"
+            );
+            for (idx, name) in ["dx", "da", "db"].iter().enumerate() {
+                let d = max_abs_diff(&grads_q[idx], &grads_d[idx]);
+                assert!(
+                    d <= tol,
+                    "dtype={dtype:?} {name} mismatch: max_abs_diff={d} > {tol}"
+                );
+            }
+        }
     }
 }

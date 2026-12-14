@@ -2216,4 +2216,57 @@ void mlx_inline_compile_free(void* compiled_handle) {
     }
 }
 
+void mlx_inline_fused_expert_lora(
+    mlx_inline_array* dst,
+    const mlx_inline_array* x_ptr,
+    const mlx_inline_array* a_ptr,
+    const mlx_inline_array* b_ptr,
+    const mlx_inline_array* ids_ptr,
+    float scale,
+    bool sorted) {
+    BRIDGE_TRY_DST("fused_expert_lora", dst, {
+        CompileCacheLock cache_lock;
+        struct Key {
+            std::vector<int> x_shape;
+            std::vector<int> a_shape;
+            std::vector<int> b_shape;
+            std::vector<int> ids_shape;
+            Dtype x_dtype;
+            Dtype a_dtype;
+            bool sorted;
+            bool operator==(const Key& o) const {
+                return x_dtype == o.x_dtype && a_dtype == o.a_dtype && sorted == o.sorted &&
+                       x_shape == o.x_shape && a_shape == o.a_shape &&
+                       b_shape == o.b_shape && ids_shape == o.ids_shape;
+            }
+        };
+        static auto* cache = new CompiledTraceCache<Key>();
+        const array& x = as_arr(x_ptr);
+        const array& a = as_arr(a_ptr);
+        const array& b = as_arr(b_ptr);
+        const array& ids = as_arr(ids_ptr);
+        const Key key{
+            std::vector<int>(x.shape().begin(), x.shape().end()),
+            std::vector<int>(a.shape().begin(), a.shape().end()),
+            std::vector<int>(b.shape().begin(), b.shape().end()),
+            std::vector<int>(ids.shape().begin(), ids.shape().end()),
+            x.dtype(),
+            a.dtype(),
+            sorted,
+        };
+        auto& compiled = cache->get_or_compile(
+            key,
+            [SORTED = sorted](const std::vector<array>& ins) -> std::vector<array> {
+                auto down = swapaxes(ins[1], -1, -2);
+                auto up = swapaxes(ins[2], -1, -2);
+                auto h = gather_mm(ins[0], down, std::nullopt, std::optional<array>(ins[3]), SORTED);
+                auto y = gather_mm(h, up, std::nullopt, std::optional<array>(ins[3]), SORTED);
+                return {multiply(y, astype(ins[4], y.dtype()))};
+            });
+        auto s = array(scale, float32);
+        auto res = compiled({x, a, b, ids, s});
+        new (dst->buf) array(std::move(res[0]));
+    });
+}
+
 } // extern "C"

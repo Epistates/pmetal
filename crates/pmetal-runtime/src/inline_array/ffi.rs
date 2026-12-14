@@ -1112,4 +1112,39 @@ bridge_extern! {
         dil_w: i32,
         groups: i32,
     );
+
+    // ── Fused QLoRA codebook linear (forward GEMV/GEMM + custom_vjp GEMM_NT) ──
+    pub(super) fn mlx_inline_codebook_linear_fused(
+        dst: *mut RawBuf,
+        x: *const RawBuf,
+        packed: *const RawBuf,
+        absmax: *const RawBuf,
+        table: *const RawBuf,
+        group_size: i32,
+        dtype: i32,
+        header: *const std::ffi::c_char,
+        gemv_source: *const std::ffi::c_char,
+        gemm_source: *const std::ffi::c_char,
+        gemm_nt_source: *const std::ffi::c_char,
+    ) -> i32;
+
+    // ── Fused analytical LoRA delta (forward + custom_vjp backward) ──
+    pub(super) fn mlx_inline_lora_delta_fused(
+        dst: *mut RawBuf,
+        x: *const RawBuf,
+        a: *const RawBuf,
+        b: *const RawBuf,
+        scale: f32,
+    );
+
+    // ── Compiled MoE ExpertLora gather_mm contribution ──
+    pub(super) fn mlx_inline_fused_expert_lora(
+        dst: *mut RawBuf,
+        x: *const RawBuf,
+        a: *const RawBuf,
+        b: *const RawBuf,
+        ids: *const RawBuf,
+        scale: f32,
+        sorted: bool,
+    );
 }

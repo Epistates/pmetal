@@ -1074,4 +1074,85 @@ impl InlineArray {
             }
         }
     }
+
+    /// Fused analytical LoRA delta: `scale * ((x @ A^T) @ B^T)` with custom VJP.
+    #[inline]
+    pub fn lora_delta_fused(&self, a: &Self, b: &Self, scale: f32) -> Self {
+        let mut dst = MaybeUninit::<RawBuf>::uninit();
+        unsafe {
+            mlx_inline_lora_delta_fused(dst.as_mut_ptr(), &self.raw, &a.raw, &b.raw, scale);
+            Self {
+                raw: dst.assume_init(),
+            }
+        }
+    }
+
+    /// Compiled MoE `ExpertLora` contribution (`scale * gather_mm(gather_mm(x, A^T), B^T)`).
+    #[inline]
+    pub fn fused_expert_lora(
+        x: &Self,
+        a: &Self,
+        b: &Self,
+        ids: &Self,
+        scale: f32,
+        sorted: bool,
+    ) -> Self {
+        let mut dst = MaybeUninit::<RawBuf>::uninit();
+        unsafe {
+            mlx_inline_fused_expert_lora(
+                dst.as_mut_ptr(),
+                &x.raw,
+                &a.raw,
+                &b.raw,
+                &ids.raw,
+                scale,
+                sorted,
+            );
+            Self {
+                raw: dst.assume_init(),
+            }
+        }
+    }
+
+    /// Custom-VJP fused 4-bit codebook linear projection (`x @ W^T`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn codebook_linear_fused(
+        x: &Self,
+        packed: &Self,
+        absmax: &Self,
+        table: &Self,
+        group_size: i32,
+        dtype: crate::compat::Dtype,
+        header: &std::ffi::CStr,
+        gemv_source: &std::ffi::CStr,
+        gemm_source: &std::ffi::CStr,
+        gemm_nt_source: &std::ffi::CStr,
+    ) -> crate::error::RuntimeResult<Self> {
+        let mut dst = MaybeUninit::<RawBuf>::uninit();
+        let status = crate::expect_runtime_errors(|| unsafe {
+            mlx_inline_codebook_linear_fused(
+                dst.as_mut_ptr(),
+                &x.raw,
+                &packed.raw,
+                &absmax.raw,
+                &table.raw,
+                group_size,
+                dtype.as_i32(),
+                header.as_ptr(),
+                gemv_source.as_ptr(),
+                gemm_source.as_ptr(),
+                gemm_nt_source.as_ptr(),
+            )
+        });
+        let out = Self {
+            raw: unsafe { dst.assume_init() },
+        };
+        if status != 0 {
+            drop(out);
+            return Err(crate::error::RuntimeError::CxxException(
+                "codebook_linear_fused returned non-zero status".to_string(),
+            ));
+        }
+        Ok(out)
+    }
 }

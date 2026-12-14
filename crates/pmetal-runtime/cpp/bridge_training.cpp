@@ -7,9 +7,63 @@
 #include <cmath>
 #include <cstdio>
 #include <fcntl.h>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <unistd.h>
+
+namespace {
+
+namespace mx = mlx::core;
+
+struct CachedCodebookKernel {
+    std::string source;
+    std::unique_ptr<mx::fast::CustomKernelFunction> fn;
+};
+
+mx::fast::CustomKernelFunction* get_codebook_kernel(
+    const char* name,
+    const std::vector<std::string>& in_names,
+    const std::vector<std::string>& out_names,
+    const char* source,
+    const char* header) {
+    static auto* mtx = new std::mutex;
+    static auto* cache = new std::map<std::string, CachedCodebookKernel>;
+    std::lock_guard<std::mutex> lock(*mtx);
+    auto it = cache->find(name);
+    if (it == cache->end()) {
+        CachedCodebookKernel k;
+        k.source = source;
+        k.fn = std::make_unique<mx::fast::CustomKernelFunction>(mx::fast::metal_kernel(
+            name, in_names, out_names, source, header,
+            /*ensure_row_contiguous=*/true, /*atomic_outputs=*/false));
+        it = cache->emplace(name, std::move(k)).first;
+    }
+    return it->second.fn.get();
+}
+
+mx::array codebook_dequant_ops(
+    const mx::array& packed,
+    const mx::array& absmax,
+    const mx::array& table,
+    int group_size,
+    mx::Dtype dt) {
+    const int out = packed.shape(0);
+    const int inp = packed.shape(1) * 8;
+    const int groups = inp / group_size;
+    const int code_groups = inp / 32;
+    auto ones = mx::ones({out, code_groups}, mx::bfloat16);
+    auto zeros = mx::zeros({out, code_groups}, mx::bfloat16);
+    auto codes = mx::dequantize(packed, ones, zeros, 32, 4);
+    auto idx = mx::astype(codes, mx::uint32);
+    auto gathered = mx::take(mx::astype(table, dt), idx, 0);
+    auto scaled = mx::multiply(
+        mx::reshape(gathered, {out, groups, group_size}),
+        mx::expand_dims(mx::astype(absmax, dt), -1));
+    return mx::reshape(scaled, {out, inp});
+}
+
+}  // namespace
 
 extern "C" {
 
@@ -968,6 +1022,230 @@ void mlx_inline_checkpoint(
         pmetal_runtime_set_last_error("checkpoint", "unknown C++ exception");
         if (n_outputs_written != nullptr) *n_outputs_written = 0;
     }
+}
+
+int mlx_inline_codebook_linear_fused(
+    mlx_inline_array* dst,
+    const mlx_inline_array* x_ptr,
+    const mlx_inline_array* packed_ptr,
+    const mlx_inline_array* absmax_ptr,
+    const mlx_inline_array* table_ptr,
+    int group_size,
+    int dtype_raw,
+    const char* header,
+    const char* gemv_source,
+    const char* gemm_source,
+    const char* gemm_nt_source) {
+    int status = 0;
+    try {
+        const array& x = as_arr(x_ptr);
+        const array& packed = as_arr(packed_ptr);
+        const array& absmax = as_arr(absmax_ptr);
+        const array& table = as_arr(table_ptr);
+        const mx::Dtype dt = dtype_from_int(dtype_raw);
+
+        if (x.ndim() < 1 || x.size() == 0) {
+            throw std::invalid_argument("[codebook_linear_fused] x must be non-empty");
+        }
+        const int rows = packed.shape(0);
+        const int inp = packed.shape(1) * 8;
+        if (x.shape(-1) != inp) {
+            throw std::invalid_argument("[codebook_linear_fused] x last dim mismatch");
+        }
+
+        if (!mx::metal::is_available() || mx::default_device().type != mx::Device::gpu) {
+            auto w = codebook_dequant_ops(packed, absmax, table, group_size, dt);
+            auto y = mx::matmul(mx::astype(x, dt), mx::transpose(w));
+            new (dst->buf) array(std::move(y));
+            pmetal_runtime_clear_error_internal();
+            return 0;
+        }
+
+        auto* gemv_fn = get_codebook_kernel(
+            "pmetal_codebook_gemv_4bit",
+            {"x", "packed", "absmax", "table"},
+            {"out"},
+            gemv_source,
+            header);
+        auto* gemm_fn = get_codebook_kernel(
+            "pmetal_codebook_gemm_4bit",
+            {"x", "packed", "absmax", "table"},
+            {"out"},
+            gemm_source,
+            header);
+        auto* gemm_nt_fn = get_codebook_kernel(
+            "pmetal_codebook_gemm_4bit_nt",
+            {"dy", "packed", "absmax", "table"},
+            {"dx"},
+            gemm_nt_source,
+            header);
+
+        const std::vector<std::pair<std::string, mx::fast::TemplateArg>> tmpl_args = {
+            {"T", mx::fast::TemplateArg(dt)},
+            {"GROUP_SIZE", mx::fast::TemplateArg(group_size)},
+        };
+
+        auto fwd = [packed, absmax, table, dt, rows, inp, gemv_fn, gemm_fn, tmpl_args](
+                       const std::vector<array>& primals) -> std::vector<array> {
+            const array& xin = primals[0];
+            const int m = static_cast<int>(xin.size() / static_cast<size_t>(inp));
+            array x2d = (xin.ndim() == 2) ? xin : mx::reshape(xin, {m, inp});
+            x2d = (x2d.dtype() == dt) ? x2d : mx::astype(x2d, dt);
+
+            std::vector<array> res;
+            if (m <= 8) {
+                const int grid_y = ((rows + 3) / 4) * 4;
+                res = (*gemv_fn)(
+                    {x2d, packed, absmax, table},
+                    {mx::Shape{m, rows}},
+                    {dt},
+                    std::make_tuple(32, grid_y, m),
+                    std::make_tuple(32, 4, 1),
+                    tmpl_args,
+                    std::nullopt,
+                    false,
+                    {});
+            } else {
+                const int grid_x = ((rows + 15) / 16) * 16;
+                const int grid_y = ((m + 15) / 16) * 16;
+                res = (*gemm_fn)(
+                    {x2d, packed, absmax, table},
+                    {mx::Shape{m, rows}},
+                    {dt},
+                    std::make_tuple(grid_x, grid_y, 1),
+                    std::make_tuple(16, 16, 1),
+                    tmpl_args,
+                    std::nullopt,
+                    false,
+                    {});
+            }
+            if (xin.ndim() == 2) {
+                return {std::move(res[0])};
+            }
+            mx::Shape out_shape(xin.shape().begin(), xin.shape().end());
+            out_shape.back() = rows;
+            return {mx::reshape(res[0], out_shape)};
+        };
+
+        auto vjp = [packed, absmax, table, dt, rows, inp, group_size, gemm_nt_fn, tmpl_args](
+                       const std::vector<array>& primals,
+                       const std::vector<array>& cotangents,
+                       const std::vector<array>& /*outputs*/) -> std::vector<array> {
+            const array& xin = primals[0];
+            const array& dy = cotangents[0];
+            if (pmetal_runtime_grad_depth() > 1) {
+                auto w = codebook_dequant_ops(packed, absmax, table, group_size, dt);
+                return {mx::astype(mx::matmul(mx::astype(dy, dt), w), xin.dtype())};
+            }
+            const int m = static_cast<int>(dy.size() / static_cast<size_t>(rows));
+            array dy2d = (dy.ndim() == 2) ? dy : mx::reshape(dy, {m, rows});
+            dy2d = (dy2d.dtype() == dt) ? dy2d : mx::astype(dy2d, dt);
+
+            const int grid_x = ((inp + 15) / 16) * 16;
+            const int grid_y = ((m + 15) / 16) * 16;
+            auto res = (*gemm_nt_fn)(
+                {dy2d, packed, absmax, table},
+                {mx::Shape{m, inp}},
+                {dt},
+                std::make_tuple(grid_x, grid_y, 1),
+                std::make_tuple(16, 16, 1),
+                tmpl_args,
+                std::nullopt,
+                false,
+                {});
+            array dx = (xin.ndim() == 2) ? std::move(res[0]) : mx::reshape(res[0], xin.shape());
+            if (dx.dtype() != xin.dtype()) {
+                dx = mx::astype(dx, xin.dtype());
+            }
+            return {std::move(dx)};
+        };
+
+        auto outs = mx::custom_vjp(fwd, vjp)({x});
+        new (dst->buf) array(std::move(outs[0]));
+        pmetal_runtime_clear_error_internal();
+    } catch (const std::exception& e) {
+        pmetal_runtime_set_last_error("codebook_linear_fused", e.what());
+        bridge_placeholder(dst);
+        status = 2;
+    } catch (...) {
+        pmetal_runtime_set_last_error("codebook_linear_fused", "unknown C++ exception");
+        bridge_placeholder(dst);
+        status = 2;
+    }
+    return status;
+}
+
+void mlx_inline_lora_delta_fused(
+    mlx_inline_array* dst,
+    const mlx_inline_array* x_ptr,
+    const mlx_inline_array* a_ptr,
+    const mlx_inline_array* b_ptr,
+    float scale) {
+    BRIDGE_TRY_DST("lora_delta_fused", dst, {
+        const array& x = as_arr(x_ptr);
+        const array& a = as_arr(a_ptr);
+        const array& b = as_arr(b_ptr);
+
+        if (x.ndim() < 2 || x.size() == 0 || pmetal_runtime_grad_depth() > 1) {
+            auto s = array(scale, mx::float32);
+            new (dst->buf) array(mx::multiply(
+                mx::matmul(mx::matmul(x, mx::transpose(a)), mx::transpose(b)), s));
+        } else {
+            auto fwd = [scale](const std::vector<array>& ins) -> std::vector<array> {
+                const array& xi = ins[0];
+                const array& ai = ins[1];
+                const array& bi = ins[2];
+                const int k = xi.shape(-1);
+                const int m = static_cast<int>(xi.size() / static_cast<size_t>(k));
+                const int out_dim = bi.shape(0);
+                array x2d = (xi.ndim() == 2) ? xi : mx::reshape(xi, {m, k});
+                array h = mx::matmul(x2d, mx::transpose(ai));
+                array out2d = mx::multiply(mx::matmul(h, mx::transpose(bi)), array(scale, mx::float32));
+                if (xi.ndim() == 2) {
+                    return {std::move(out2d)};
+                }
+                mx::Shape out_shape(xi.shape().begin(), xi.shape().end());
+                out_shape.back() = out_dim;
+                return {mx::reshape(out2d, out_shape)};
+            };
+
+            auto vjp = [scale](
+                           const std::vector<array>& primals,
+                           const std::vector<array>& cotangents,
+                           const std::vector<array>& /*outputs*/) -> std::vector<array> {
+                const array& xi = primals[0];
+                const array& ai = primals[1];
+                const array& bi = primals[2];
+                const array& ci = cotangents[0];
+                if (pmetal_runtime_grad_depth() > 1) {
+                    auto f_ops = [scale](const std::vector<array>& ins) -> std::vector<array> {
+                        return {mx::multiply(
+                            mx::matmul(mx::matmul(ins[0], mx::transpose(ins[1])), mx::transpose(ins[2])),
+                            array(scale, mx::float32))};
+                    };
+                    auto [__, vjps] = mx::vjp(f_ops, primals, cotangents);
+                    return vjps;
+                }
+                const int k = xi.shape(-1);
+                const int m = static_cast<int>(xi.size() / static_cast<size_t>(k));
+                const int out_dim = bi.shape(0);
+                array x2d = (xi.ndim() == 2) ? xi : mx::reshape(xi, {m, k});
+                array c2d = (ci.ndim() == 2) ? ci : mx::reshape(ci, {m, out_dim});
+                array c_scaled = mx::multiply(c2d, array(scale, mx::float32));
+
+                array h = mx::matmul(x2d, mx::transpose(ai));
+                array gb = mx::astype(mx::matmul(mx::transpose(c_scaled), h), bi.dtype());
+                array cb = mx::matmul(c_scaled, bi);
+                array ga = mx::astype(mx::matmul(mx::transpose(cb), x2d), ai.dtype());
+                array gx2d = mx::astype(mx::matmul(cb, ai), xi.dtype());
+                array gx = (xi.ndim() == 2) ? std::move(gx2d) : mx::reshape(gx2d, xi.shape());
+                return {std::move(gx), std::move(ga), std::move(gb)};
+            };
+
+            auto outs = mx::custom_vjp(fwd, vjp)({x, a, b});
+            new (dst->buf) array(std::move(outs[0]));
+        }
+    });
 }
 
 } // extern "C"

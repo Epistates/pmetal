@@ -225,10 +225,7 @@ impl LoraAdapter {
         } else {
             x.clone()
         };
-        let delta = x_in
-            .matmul(&self.a.t())
-            .matmul(&self.b.t())
-            .multiply(&self.scale_arr);
+        let delta = x_in.lora_delta_fused(&self.a, &self.b, self.scale);
         let y = y.add(&delta);
 
         // DoRA rescales each output row by `m / ‖W + s·B·A‖`, the norm of the
@@ -989,6 +986,61 @@ mod tests {
         let restored_y = values(adapted.forward(&x));
         for (a, b) in restored_y.iter().zip(&adapted_y) {
             assert!((a - b).abs() < 1e-6, "restored {a} != adapted {b}");
+        }
+    }
+
+    #[test]
+    fn analytical_lora_delta_fused_matches_unfused_gradients() {
+        use crate::inline_array::value_and_grad;
+
+        for &dtype in &[Dtype::Float32, Dtype::Bfloat16] {
+            let x = random::uniform_range(-0.8, 0.8, &[2, 5, 32], dtype);
+            let a = random::uniform_range(-0.3, 0.3, &[8, 32], Dtype::Float32);
+            let b = random::uniform_range(-0.3, 0.3, &[24, 8], Dtype::Float32);
+            let scale = 2.5f32;
+            let scale_arr = Array::from_f32(scale);
+
+            let (loss_fused, grads_fused) = value_and_grad(
+                |args: &[Array]| {
+                    let y = args[0].lora_delta_fused(&args[1], &args[2], scale);
+                    y.square().mean(None)
+                },
+                &[x.clone(), a.clone(), b.clone()],
+                &[],
+            );
+            let (loss_ref, grads_ref) = value_and_grad(
+                |args: &[Array]| {
+                    let y = args[0]
+                        .matmul(&args[1].t())
+                        .matmul(&args[2].t())
+                        .multiply(&scale_arr);
+                    y.square().mean(None)
+                },
+                &[x, a, b],
+                &[],
+            );
+            loss_fused.eval();
+            loss_ref.eval();
+            let tol = if dtype == Dtype::Float32 { 1e-5 } else { 2e-2 };
+            assert!(
+                (loss_fused.item_f32() - loss_ref.item_f32()).abs() <= tol,
+                "loss mismatch dtype={dtype:?}"
+            );
+            for (i, (gf, gr)) in grads_fused.iter().zip(&grads_ref).enumerate() {
+                gf.eval();
+                gr.eval();
+                let diff = gf
+                    .as_dtype(Dtype::Float32.as_i32())
+                    .subtract(&gr.as_dtype(Dtype::Float32.as_i32()))
+                    .abs()
+                    .max(None);
+                diff.eval();
+                assert!(
+                    diff.item_f32() <= tol,
+                    "grad[{i}] mismatch dtype={dtype:?}: {}",
+                    diff.item_f32()
+                );
+            }
         }
     }
 }

@@ -455,6 +455,34 @@ impl Linear {
                     } else {
                         x.as_dtype(quant.dtype.as_i32())
                     };
+                    if x_t.is_tracer()
+                        && crate::codebook_kernel::can_use_linear_fused(
+                            &x_t,
+                            &self.weight.value,
+                            &absmax,
+                            &table,
+                            quant.params.group_size,
+                            quant.dtype,
+                        )
+                        && let Ok(y) = crate::codebook_kernel::linear_fused(
+                            &x_t,
+                            &self.weight.value,
+                            &absmax,
+                            &table,
+                            quant.params.group_size,
+                            quant.dtype,
+                        )
+                    {
+                        return match self.adapter.as_deref() {
+                            None => match bias {
+                                Some(b) => y.add(b),
+                                None => y,
+                            },
+                            Some(adapter) => {
+                                adapter.apply_to_product(&x_t, y, &|| self.dense_weight(), bias)
+                            }
+                        };
+                    }
                     if crate::codebook_kernel::can_use_gemv(
                         &x_t,
                         &self.weight.value,
@@ -463,6 +491,31 @@ impl Linear {
                         quant.params.group_size,
                         quant.dtype,
                     ) && let Ok(y) = crate::codebook_kernel::gemv_4bit(
+                        &x_t,
+                        &self.weight.value,
+                        &absmax,
+                        &table,
+                        quant.params.group_size,
+                        quant.dtype,
+                    ) {
+                        return match self.adapter.as_deref() {
+                            None => match bias {
+                                Some(b) => y.add(b),
+                                None => y,
+                            },
+                            Some(adapter) => {
+                                adapter.apply_to_product(&x_t, y, &|| self.dense_weight(), bias)
+                            }
+                        };
+                    }
+                    if crate::codebook_kernel::can_use_gemm(
+                        &x_t,
+                        &self.weight.value,
+                        &absmax,
+                        &table,
+                        quant.params.group_size,
+                        quant.dtype,
+                    ) && let Ok(y) = crate::codebook_kernel::gemm_4bit(
                         &x_t,
                         &self.weight.value,
                         &absmax,

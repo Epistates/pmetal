@@ -112,7 +112,7 @@ impl ExpertLora {
             let mask = random::bernoulli(&Array::from_f32(keep), x.shape()).as_dtype(x.dtype_raw());
             x.multiply(&mask).mul_scalar(1.0 / keep)
         } else {
-            x.clone()
+            return Array::fused_expert_lora(x, &self.a, &self.b, ids, self.scale, sorted);
         };
         let down = self.a.swap_axes(-1, -2);
         let up = self.b.swap_axes(-1, -2);
@@ -648,5 +648,66 @@ mod tests {
         )
         .unwrap();
         assert!(vec_of(&got).iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn expert_lora_contribution_matches_unfused_forward_and_gradients() {
+        use crate::inline_array::value_and_grad;
+
+        let (tokens, top_k, hidden, out_dim, experts, rank) =
+            (3usize, 2usize, 16usize, 12usize, 4i32, 4i32);
+        let mut lora = ExpertLora::new(experts, hidden as i32, out_dim as i32, rank, 8.0, false)
+            .expect("expert lora");
+        lora.b = random::uniform_range(-0.2, 0.2, &[experts, out_dim as i32, rank], Dtype::Float32);
+        let x = random::uniform_range(
+            -0.5,
+            0.5,
+            &[tokens as i32, 1, 1, hidden as i32],
+            Dtype::Float32,
+        );
+        let ids =
+            Array::from_i32_slice(&[0, 2, 1, 3, 2, 0]).reshape(&[tokens as i32, top_k as i32]);
+
+        let eval_grads = |use_fused: bool| -> (f32, Vec<Array>) {
+            let a0 = lora.a.clone();
+            let b0 = lora.b.clone();
+            let (val, grads) = value_and_grad(
+                |args: &[Array]| {
+                    let y = if use_fused {
+                        Array::fused_expert_lora(
+                            &args[0], &args[1], &args[2], &ids, lora.scale, false,
+                        )
+                    } else {
+                        let down = args[1].swap_axes(-1, -2);
+                        let up = args[2].swap_axes(-1, -2);
+                        args[0]
+                            .gather_mm(&down, None, Some(&ids), false)
+                            .gather_mm(&up, None, Some(&ids), false)
+                            .mul_scalar(lora.scale)
+                    };
+                    y.square().mean(None)
+                },
+                &[x.clone(), a0, b0],
+                &[],
+            );
+            val.eval();
+            for g in &grads {
+                g.eval();
+            }
+            (val.item_f32(), grads)
+        };
+
+        let (lf, gf) = eval_grads(true);
+        let (lr, gr) = eval_grads(false);
+        assert!((lf - lr).abs() <= 1e-5, "loss mismatch: {lf} vs {lr}");
+        for (i, (a, b)) in gf.iter().zip(&gr).enumerate() {
+            let diff = a.subtract(b).abs().max(None);
+            diff.eval();
+            assert!(
+                diff.item_f32() <= 1e-5,
+                "grad[{i}] diff={}",
+                diff.item_f32()
+            );
+        }
     }
 }
