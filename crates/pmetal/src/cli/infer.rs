@@ -285,9 +285,25 @@ pub struct InferArgs {
     #[arg(long = "loop-layers")]
     pub loop_layers: Option<String>,
 
-    /// Host RAM LRU cache budget in MiB for offloaded MoE experts (auto-planned if unset).
+    /// Host RAM cache budget in MiB for offloaded MoE experts (auto-planned if unset).
     #[arg(long = "expert-cache-mb")]
     pub expert_cache_mb: Option<usize>,
+
+    /// Explicit unified memory ceiling in GiB for adaptive MoE offloading.
+    #[arg(long = "target-ram-gb")]
+    pub target_ram_gb: Option<f64>,
+
+    /// Lock the host RAM expert cache arena with mlock to prevent swap eviction.
+    #[arg(long = "pin-expert-cache")]
+    pub pin_expert_cache: bool,
+
+    /// Eviction policy for the offloaded expert cache (lfu or lru; default lfu).
+    #[arg(long = "expert-cache-policy", value_parser = ["lfu", "lru"])]
+    pub expert_cache_policy: Option<String>,
+
+    /// Additive router logit bonus for RAM-cached experts during selection.
+    #[arg(long = "residency-bias")]
+    pub residency_bias: Option<f32>,
 
     /// Use n-gram Prompt Lookup Decoding speculative drafting.
     #[arg(long = "pld")]
@@ -386,6 +402,10 @@ impl From<InferArgs> for InferSpec {
             moe_norm_rescale: a.moe_norm_rescale,
             loop_layers: a.loop_layers,
             expert_cache_mb: a.expert_cache_mb,
+            target_ram_gb: a.target_ram_gb,
+            pin_expert_cache: a.pin_expert_cache,
+            expert_cache_policy: a.expert_cache_policy,
+            residency_bias: a.residency_bias,
             pld: a.pld,
             pld_draft_tokens: a.pld_draft_tokens,
             adaptive_verify: a.adaptive_verify,

@@ -179,8 +179,14 @@ pub struct InferenceRunnerConfig {
     pub moe_routing: pmetal_models::moe_routing::MoeRoutingOverride,
     /// Optional recurrent looped-depth spec (`--loop-layers`).
     pub loop_layers: Option<String>,
-    /// Optional host RAM LRU cache budget in MiB for offloaded MoE experts.
+    /// Optional host RAM cache budget in MiB for offloaded MoE experts.
     pub expert_cache_mb: Option<usize>,
+    /// Explicit unified memory ceiling in GiB for adaptive MoE offloading.
+    pub target_ram_gb: Option<f64>,
+    /// Pin the expert cache arena in physical RAM via `mlock`.
+    pub pin_expert_cache: bool,
+    /// Eviction policy for the offloaded expert cache (`lfu` or `lru`).
+    pub expert_cache_policy: Option<pmetal_models::expert_offload::ExpertCachePolicy>,
     /// Enable n-gram Prompt Lookup Decoding speculative drafting (`--pld`).
     pub pld: bool,
     /// Maximum speculative tokens per step for `--pld`.
@@ -238,6 +244,9 @@ impl Default for InferenceRunnerConfig {
             moe_routing: pmetal_models::moe_routing::MoeRoutingOverride::default(),
             loop_layers: None,
             expert_cache_mb: None,
+            target_ram_gb: None,
+            pin_expert_cache: false,
+            expert_cache_policy: None,
             pld: false,
             pld_draft_tokens: 6,
             adaptive_verify: false,
@@ -339,9 +348,17 @@ impl InferenceRunnerConfig {
             moe_routing: pmetal_models::moe_routing::MoeRoutingOverride {
                 top_k: spec.moe_top_k.map(|k| k as i32),
                 norm_rescale: spec.moe_norm_rescale,
+                residency_bias: spec.residency_bias.unwrap_or(0.0),
             },
             loop_layers: spec.loop_layers.clone(),
             expert_cache_mb: spec.expert_cache_mb,
+            target_ram_gb: spec.target_ram_gb,
+            pin_expert_cache: spec.pin_expert_cache,
+            expert_cache_policy: spec
+                .expert_cache_policy
+                .as_deref()
+                .map(|s| s.parse::<pmetal_models::expert_offload::ExpertCachePolicy>())
+                .transpose()?,
             pld: spec.pld,
             pld_draft_tokens: spec.pld_draft_tokens.max(1),
             adaptive_verify: spec.adaptive_verify,
@@ -2179,13 +2196,16 @@ fn load_standard_model_for_inference(
 
     if let Some(ref experts_dir) = config.experts_dir {
         let experts_path = Path::new(experts_dir);
-        let offload_opts = if let Some(mb) = config.expert_cache_mb {
+        let mut offload_opts = if let Some(mb) = config.expert_cache_mb {
             pmetal_models::expert_offload::ExpertOffloadOptions {
                 cache_bytes: mb.saturating_mul(1024 * 1024),
                 ..pmetal_models::expert_offload::ExpertOffloadOptions::default()
             }
         } else {
-            let hw = pmetal_models::offload_plan::HardwareProfile::detect(Some(experts_path));
+            let mut hw = pmetal_models::offload_plan::HardwareProfile::detect(Some(experts_path));
+            if let Some(gb) = config.target_ram_gb {
+                hw = hw.with_target_ram_gb(gb);
+            }
             let plan = pmetal_models::offload_plan::plan_moe_offload(
                 model_path,
                 Some(experts_path),
@@ -2201,8 +2221,15 @@ fn load_standard_model_for_inference(
             pmetal_models::expert_offload::ExpertOffloadOptions {
                 slab_bytes: plan.slab_bytes,
                 cache_bytes: plan.expert_cache_bytes,
+                ..pmetal_models::expert_offload::ExpertOffloadOptions::default()
             }
         };
+        if let Some(policy) = config.expert_cache_policy {
+            offload_opts.policy = policy;
+        }
+        if config.pin_expert_cache {
+            offload_opts.pin_memory = true;
+        }
         model.enable_expert_offloading_with_options(experts_path, offload_opts)?;
     } else if model.requires_expert_offloading() {
         return Err(Exception::custom(

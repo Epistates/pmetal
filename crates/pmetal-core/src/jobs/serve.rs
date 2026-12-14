@@ -590,15 +590,59 @@ pub struct ServeSpec {
     pub loop_layers: Option<String>,
 
     #[job(
-        label = "Expert LRU Cache (MB)",
+        label = "Expert Cache (MB)",
         group = "Model",
         argv = "--expert-cache-mb",
         min = 0,
         max = 1_048_576,
-        help = "Host RAM LRU cache budget in MiB for offloaded MoE experts (auto-planned if unset)"
+        help = "Host RAM cache budget in MiB for offloaded MoE experts (auto-planned if unset)"
     )]
     #[serde(default)]
     pub expert_cache_mb: Option<usize>,
+
+    #[job(
+        label = "Target RAM Ceiling (GB)",
+        group = "Model",
+        argv = "--target-ram-gb",
+        min = 4.0,
+        max = 2048.0,
+        help = "Explicit unified memory ceiling in GiB for adaptive MoE offloading"
+    )]
+    #[serde(default)]
+    pub target_ram_gb: Option<f64>,
+
+    #[job(
+        label = "Pin Expert Cache",
+        group = "Model",
+        argv = "--pin-expert-cache",
+        flag,
+        default_bool = false,
+        help = "Lock the host RAM expert cache arena with mlock to prevent swap eviction"
+    )]
+    #[serde(default)]
+    pub pin_expert_cache: bool,
+
+    #[job(
+        label = "Expert Cache Policy",
+        group = "Model",
+        argv = "--expert-cache-policy",
+        kind = "enum",
+        enum_options = ["lfu", "lru"],
+        help = "Eviction policy for the offloaded expert cache (lfu or lru; default lfu)"
+    )]
+    #[serde(default)]
+    pub expert_cache_policy: Option<String>,
+
+    #[job(
+        label = "MoE Residency Bias",
+        group = "Model",
+        argv = "--residency-bias",
+        min = 0.0,
+        max = 10.0,
+        help = "Additive router logit bonus for RAM-cached experts during selection (0 disables)"
+    )]
+    #[serde(default)]
+    pub residency_bias: Option<f32>,
 
     #[job(
         label = "Adaptive Verify Width",
@@ -671,6 +715,10 @@ impl Default for ServeSpec {
             moe_norm_rescale: false,
             loop_layers: None,
             expert_cache_mb: None,
+            target_ram_gb: None,
+            pin_expert_cache: false,
+            expert_cache_policy: None,
+            residency_bias: None,
             adaptive_verify: false,
         }
     }

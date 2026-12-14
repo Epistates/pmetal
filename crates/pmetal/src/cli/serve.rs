@@ -267,9 +267,25 @@ pub struct ServeArgs {
     #[arg(long = "loop-layers")]
     pub loop_layers: Option<String>,
 
-    /// Host RAM LRU cache budget in MiB for offloaded MoE experts (auto-planned if unset).
+    /// Host RAM cache budget in MiB for offloaded MoE experts (auto-planned if unset).
     #[arg(long = "expert-cache-mb")]
     pub expert_cache_mb: Option<usize>,
+
+    /// Explicit unified memory ceiling in GiB for adaptive MoE offloading.
+    #[arg(long = "target-ram-gb")]
+    pub target_ram_gb: Option<f64>,
+
+    /// Lock the host RAM expert cache arena with mlock to prevent swap eviction.
+    #[arg(long = "pin-expert-cache")]
+    pub pin_expert_cache: bool,
+
+    /// Eviction policy for the offloaded expert cache (lfu or lru; default lfu).
+    #[arg(long = "expert-cache-policy", value_parser = ["lfu", "lru"])]
+    pub expert_cache_policy: Option<String>,
+
+    /// Additive router logit bonus for RAM-cached experts during selection.
+    #[arg(long = "residency-bias")]
+    pub residency_bias: Option<f32>,
 
     /// Dynamically adjust DFlash speculative draft width from acceptance rate.
     #[arg(long = "adaptive-verify")]
@@ -338,6 +354,10 @@ impl ServeArgs {
             moe_norm_rescale: self.moe_norm_rescale,
             loop_layers: self.loop_layers,
             expert_cache_mb: self.expert_cache_mb,
+            target_ram_gb: self.target_ram_gb,
+            pin_expert_cache: self.pin_expert_cache,
+            expert_cache_policy: self.expert_cache_policy,
+            residency_bias: self.residency_bias,
             adaptive_verify: self.adaptive_verify,
         };
         (spec, self.api_key)

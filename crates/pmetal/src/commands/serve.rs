@@ -276,6 +276,10 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         moe_norm_rescale,
         ref loop_layers,
         expert_cache_mb,
+        target_ram_gb,
+        pin_expert_cache,
+        ref expert_cache_policy,
+        residency_bias,
         adaptive_verify,
         ..
     } = spec;
@@ -420,9 +424,15 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         anyhow::bail!("--lora needs the 'lora' feature: cargo build --features serve,lora");
     }
 
+    let parsed_cache_policy = expert_cache_policy
+        .as_deref()
+        .map(|s| s.parse::<pmetal_models::expert_offload::ExpertCachePolicy>())
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
     let moe_routing = pmetal_models::moe_routing::MoeRoutingOverride {
         top_k: moe_top_k.map(|k| k as i32),
         norm_rescale: moe_norm_rescale,
+        residency_bias: residency_bias.unwrap_or(0.0),
     };
     let looped_depth = loop_layers
         .as_deref()
@@ -459,13 +469,17 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         // Enable expert offloading if a packed experts directory is provided
         if let Some(ref experts_dir) = experts_dir {
             let experts_path = std::path::Path::new(experts_dir);
-            let offload_opts = if let Some(mb) = expert_cache_mb {
+            let mut offload_opts = if let Some(mb) = expert_cache_mb {
                 pmetal_models::expert_offload::ExpertOffloadOptions {
                     cache_bytes: mb.saturating_mul(1024 * 1024),
                     ..pmetal_models::expert_offload::ExpertOffloadOptions::default()
                 }
             } else {
-                let hw = pmetal_models::offload_plan::HardwareProfile::detect(Some(experts_path));
+                let mut hw =
+                    pmetal_models::offload_plan::HardwareProfile::detect(Some(experts_path));
+                if let Some(gb) = target_ram_gb {
+                    hw = hw.with_target_ram_gb(gb);
+                }
                 let plan = pmetal_models::offload_plan::plan_moe_offload(
                     &load_path,
                     Some(experts_path),
@@ -477,8 +491,15 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
                 pmetal_models::expert_offload::ExpertOffloadOptions {
                     slab_bytes: plan.slab_bytes,
                     cache_bytes: plan.expert_cache_bytes,
+                    ..pmetal_models::expert_offload::ExpertOffloadOptions::default()
                 }
             };
+            if let Some(policy) = parsed_cache_policy {
+                offload_opts.policy = policy;
+            }
+            if pin_expert_cache {
+                offload_opts.pin_memory = true;
+            }
             model.enable_expert_offloading_with_options(experts_path, offload_opts)?;
         } else if model.requires_expert_offloading() {
             anyhow::bail!(
