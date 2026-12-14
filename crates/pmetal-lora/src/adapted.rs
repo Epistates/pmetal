@@ -203,7 +203,10 @@ impl AdaptedModel {
         let init = config.init_lora_weights;
 
         model.visit_linears_mut("", &mut |path, linear| {
-            if failure.is_some() || !is_targeted(path, targets, output.as_deref()) {
+            if failure.is_some()
+                || !is_scope_targeted(path, &config)
+                || !is_targeted(path, targets, output.as_deref())
+            {
                 return;
             }
             // Read the base weight before attaching: DoRA seeds its magnitude
@@ -257,7 +260,10 @@ impl AdaptedModel {
         // dense weight on every forward.
         let mut experts = Vec::new();
         model.visit_experts_mut("", 1, &mut |path, top_k, projection| {
-            if failure.is_some() || !is_targeted(path, targets, output.as_deref()) {
+            if failure.is_some()
+                || !is_scope_targeted(path, &config)
+                || !is_targeted(path, targets, output.as_deref())
+            {
                 return;
             }
             let expert_rank = (rank / top_k.max(1) as i32).max(1);
@@ -769,6 +775,33 @@ impl AdaptedModel {
     }
 }
 
+/// Filter projections by VLM component tuning toggles (`tune_vision`,
+/// `tune_projector`, `tune_language`).
+fn is_scope_targeted(path: &str, config: &LoraConfig) -> bool {
+    if path.contains("vision_tower")
+        || path.contains("vision_model")
+        || path.contains("visual.")
+        || path.starts_with("visual")
+    {
+        return config.tune_vision;
+    }
+    if path.contains("mm_projector")
+        || path.contains("multi_modal_projector")
+        || path.contains("merger")
+        || path.contains("aligner")
+        || path.contains("embed_vision")
+    {
+        return config.tune_projector;
+    }
+    if path.contains("language_model")
+        || path.contains("model.layers.")
+        || path.starts_with("layers.")
+    {
+        return config.tune_language;
+    }
+    true
+}
+
 /// Whether a projection at `path` should carry an adapter.
 ///
 /// A target matches a module whose name it equals or ends, at a `.`
@@ -1173,5 +1206,62 @@ mod tests {
         // Named, the output layer is adapted.
         assert!(is_targeted("embed_out", &["embed_out".to_string()], None));
         assert!(is_targeted("lm_head", &["lm_head".to_string()], None));
+    }
+
+    #[test]
+    fn vlm_scope_toggles_filter_vision_projector_and_language() {
+        use super::is_scope_targeted;
+        use pmetal_core::LoraConfig;
+
+        let mut cfg = LoraConfig::default();
+        assert!(is_scope_targeted(
+            "model.vision_tower.encoder.layers.0.q_proj",
+            &cfg
+        ));
+        assert!(is_scope_targeted("visual.blocks.0.attn.qkv", &cfg));
+        assert!(is_scope_targeted("multi_modal_projector.linear_1", &cfg));
+        assert!(is_scope_targeted("model.mm_projector.0", &cfg));
+        assert!(is_scope_targeted("model.visual.merger.mlp.0", &cfg));
+        assert!(is_scope_targeted("model.embed_vision.proj", &cfg));
+        assert!(is_scope_targeted(
+            "model.language_model.layers.0.self_attn.q_proj",
+            &cfg
+        ));
+        assert!(is_scope_targeted("model.layers.0.mlp.gate_proj", &cfg));
+        assert!(is_scope_targeted("layers.0.self_attn.v_proj", &cfg));
+
+        // Disable vision only
+        cfg.tune_vision = false;
+        assert!(!is_scope_targeted("model.vision_tower.blocks.0.q", &cfg));
+        assert!(!is_scope_targeted("vision_model.encoder.layers.0.k", &cfg));
+        assert!(!is_scope_targeted("visual.blocks.0.proj", &cfg));
+        assert!(is_scope_targeted("multi_modal_projector.linear_1", &cfg));
+        assert!(is_scope_targeted(
+            "model.language_model.layers.0.self_attn.q_proj",
+            &cfg
+        ));
+
+        // Disable projector only
+        cfg.tune_vision = true;
+        cfg.tune_projector = false;
+        assert!(!is_scope_targeted("model.mm_projector.0", &cfg));
+        assert!(!is_scope_targeted("multi_modal_projector.linear_1", &cfg));
+        assert!(!is_scope_targeted("model.merger.mlp.0", &cfg));
+        assert!(!is_scope_targeted("model.aligner.proj", &cfg));
+        assert!(!is_scope_targeted("model.embed_vision.proj", &cfg));
+        assert!(is_scope_targeted("model.vision_tower.blocks.0.q", &cfg));
+        assert!(is_scope_targeted("model.layers.0.self_attn.q_proj", &cfg));
+
+        // Disable language only
+        cfg.tune_projector = true;
+        cfg.tune_language = false;
+        assert!(!is_scope_targeted(
+            "model.language_model.layers.0.self_attn.q_proj",
+            &cfg
+        ));
+        assert!(!is_scope_targeted("model.layers.0.mlp.gate_proj", &cfg));
+        assert!(!is_scope_targeted("layers.0.self_attn.q_proj", &cfg));
+        assert!(is_scope_targeted("model.vision_tower.blocks.0.q", &cfg));
+        assert!(is_scope_targeted("multi_modal_projector.linear_1", &cfg));
     }
 }

@@ -207,6 +207,18 @@ pub struct LoraConfig {
     /// Recommended value: 16.0 (from the paper).  `None` disables LoRA+ (default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loraplus_lr_ratio: Option<f32>,
+
+    /// For multimodal/VLM models: whether to attach adapters to vision encoder projections.
+    #[serde(default = "default_true")]
+    pub tune_vision: bool,
+
+    /// For multimodal/VLM models: whether to attach adapters to multimodal projector/merger projections.
+    #[serde(default = "default_true")]
+    pub tune_projector: bool,
+
+    /// For multimodal/VLM models: whether to attach adapters to language decoder projections.
+    #[serde(default = "default_true")]
+    pub tune_language: bool,
 }
 
 impl Default for LoraConfig {
@@ -221,6 +233,9 @@ impl Default for LoraConfig {
             bias: LoraBias::default(),
             init_lora_weights: LoraInit::default(),
             loraplus_lr_ratio: None,
+            tune_vision: true,
+            tune_projector: true,
+            tune_language: true,
         }
     }
 }
