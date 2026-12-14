@@ -6,10 +6,13 @@
 //!   and Qwen3-ForcedAligner, which times the words of a transcript.
 //! - [`cohere_asr`]: Cohere Transcribe 2.0 (`cohere-transcribe-2.0` and
 //!   `cohere-transcribe-2.0-nano`), with built-in 10 ms word alignment.
+//! - [`fish_omni`]: Fish Audio Realtime1-Mini-Thinker (`fish_omni` /
+//!   `FishOmniModel`), causal streaming audio encoder + Qwen3.5-35B-A3B MoE thinker.
 
 pub mod audio;
 pub mod cohere_asr;
 pub mod features;
+pub mod fish_omni;
 pub mod qwen3_asr;
 
 pub use audio::{MAX_LOCAL_CLIP_SECONDS, clip_from_bytes, to_model_rate};
@@ -17,6 +20,11 @@ pub use cohere_asr::{
     AlignmentResult, CohereAsr, CohereTranscribeOptions, TranscriptMode, UnalignedWord,
 };
 pub use features::LogMel;
+pub use fish_omni::{
+    FishAudioEncoder, FishAudioEncoderConfig, FishAudioEncoderStream, FishAudioFrontend,
+    FishFrontendConfig, FishOmniAudioSession, FishOmniConfig, FishOmniMessage, FishOmniOptions,
+    FishOmniResponse, FishOmniThinker, FishToolCall, fish_audio_tokens,
+};
 pub use qwen3_asr::{
     Qwen3Asr, Qwen3ForcedAligner, StreamOptions, TranscribeOptions, TranscriptData,
     TranscriptSample, TranscriptSets, TranscriptStream, Transcription, WordTiming,
@@ -33,6 +41,8 @@ pub enum AsrModelKind {
     Qwen3Asr,
     /// Cohere Transcribe 2.0 (`model_type: "cohere_asr_v2"`).
     CohereAsrV2,
+    /// Fish Audio Realtime1-Mini-Thinker (`model_type: "fish_omni"`).
+    FishOmni,
 }
 
 /// Detect the ASR architecture from `dir/config.json`.
@@ -49,49 +59,60 @@ pub fn detect_asr_kind(dir: &Path) -> Result<AsrModelKind> {
     if matches!(model_type.as_deref(), Some("cohere_asr_v2" | "cohere_asr")) {
         return Ok(AsrModelKind::CohereAsrV2);
     }
+    if matches!(model_type.as_deref(), Some("fish_omni")) {
+        return Ok(AsrModelKind::FishOmni);
+    }
     if let Some(archs) = val.get("architectures").and_then(|v| v.as_array()) {
         for arch in archs {
-            if let Some(name) = arch.as_str()
-                && name.eq_ignore_ascii_case("CohereAsrV2ForConditionalGeneration")
-            {
-                return Ok(AsrModelKind::CohereAsrV2);
+            if let Some(name) = arch.as_str() {
+                if name.eq_ignore_ascii_case("CohereAsrV2ForConditionalGeneration") {
+                    return Ok(AsrModelKind::CohereAsrV2);
+                }
+                if name.eq_ignore_ascii_case("FishOmniModel") {
+                    return Ok(AsrModelKind::FishOmni);
+                }
             }
         }
     }
     Ok(AsrModelKind::Qwen3Asr)
 }
 
-/// Unified speech-to-text recognizer dispatching between Qwen3-ASR and Cohere Transcribe 2.0.
+/// Unified speech-to-text recognizer dispatching between Qwen3-ASR,
+/// Cohere Transcribe 2.0, and Fish Audio Realtime1-Mini-Thinker.
 pub enum SpeechRecognizer {
     /// Qwen3-ASR recognizer.
     Qwen3(Box<Qwen3Asr>),
     /// Cohere Transcribe 2.0 recognizer with built-in alignment heads.
     Cohere(Box<CohereAsr>),
+    /// Fish Audio Realtime1-Mini-Thinker multimodal audio-to-text recognizer.
+    FishOmni(Box<FishOmniThinker>),
 }
 
 impl SpeechRecognizer {
-    /// Load either Qwen3-ASR or Cohere Transcribe 2.0 from `dir`.
+    /// Load Qwen3-ASR, Cohere Transcribe 2.0, or FishOmni from `dir`.
     pub fn from_dir(dir: &Path) -> Result<Self> {
         match detect_asr_kind(dir)? {
             AsrModelKind::Qwen3Asr => Ok(Self::Qwen3(Box::new(Qwen3Asr::from_dir(dir)?))),
             AsrModelKind::CohereAsrV2 => Ok(Self::Cohere(Box::new(CohereAsr::from_dir(dir)?))),
+            AsrModelKind::FishOmni => Ok(Self::FishOmni(Box::new(FishOmniThinker::from_dir(dir)?))),
         }
     }
 
-    /// Load either Qwen3-ASR or Cohere Transcribe 2.0 from `dir`, cast to `dtype`.
+    /// Load Qwen3-ASR, Cohere Transcribe 2.0, or FishOmni from `dir`, cast to `dtype` where applicable.
     pub fn from_dir_as(dir: &Path, dtype: Dtype) -> Result<Self> {
         match detect_asr_kind(dir)? {
             AsrModelKind::Qwen3Asr => Ok(Self::Qwen3(Box::new(Qwen3Asr::from_dir_as(dir, dtype)?))),
             AsrModelKind::CohereAsrV2 => {
                 Ok(Self::Cohere(Box::new(CohereAsr::from_dir_as(dir, dtype)?)))
             }
+            AsrModelKind::FishOmni => Ok(Self::FishOmni(Box::new(FishOmniThinker::from_dir(dir)?))),
         }
     }
 
     /// Whether this model provides word-level timestamps without an external aligner.
     pub fn supports_native_alignment(&self) -> bool {
         match self {
-            Self::Qwen3(_) => false,
+            Self::Qwen3(_) | Self::FishOmni(_) => false,
             Self::Cohere(asr) => asr.supports_alignment(),
         }
     }
@@ -111,6 +132,7 @@ impl SpeechRecognizer {
                 };
                 asr.transcribe(audio, &cohere_opts)
             }
+            Self::FishOmni(fish) => fish.transcribe(audio, options.context.as_deref()),
         }
     }
 
@@ -139,6 +161,9 @@ impl SpeechRecognizer {
                 };
                 asr.transcribe_timed(audio, &cohere_opts)
             }
+            Self::FishOmni(_) => Err(SpeechError::Request(
+                "word timestamps are not supported for FishOmni models".to_owned(),
+            )),
         }
     }
 }

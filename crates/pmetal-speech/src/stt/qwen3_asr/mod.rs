@@ -17,7 +17,7 @@ mod chunks;
 mod config;
 #[cfg(any(feature = "japanese-word-timings", feature = "korean-word-timings"))]
 mod dictionary;
-mod encoder;
+pub(crate) mod encoder;
 mod finetune;
 mod model;
 mod repetition;

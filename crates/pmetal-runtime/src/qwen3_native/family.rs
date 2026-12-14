@@ -108,6 +108,8 @@ pub fn is_unused_by_text_model(key: &str) -> bool {
         // An MLX conversion names the vision tower and its merger so.
         || key.starts_with("vision_tower.")
         || key.starts_with("model.vision_tower.")
+        || key.starts_with("audio_encoder.")
+        || key.starts_with("model.audio_encoder.")
         || key.starts_with("mtp.")
         || key.starts_with("model.mtp.")
 }
@@ -208,9 +210,8 @@ impl Family {
             "qwen3_5" | "qwen3.5" | "qwen3_5_text" | "qwen3_6" | "qwen3.6" | "qwen3_6_text" => {
                 Some(Self::Dense)
             }
-            "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen3_6_moe" | "qwen3_6_moe_text" => {
-                Some(Self::Moe)
-            }
+            "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen3_6_moe" | "qwen3_6_moe_text"
+            | "fish_omni" | "fish_omni_text" => Some(Self::Moe),
             _ => None,
         }
     }
@@ -714,5 +715,38 @@ mod tests {
         assert!(!is_unused_by_text_model(
             "language_model.model.layers.0.mlp.gate_proj.weight"
         ));
+        assert!(is_unused_by_text_model("audio_encoder.layers.0.fc1.weight"));
+    }
+
+    #[test]
+    fn fish_omni_normalizes_through_moe_family() {
+        let c = json!({
+            "model_type": "fish_omni",
+            "tie_word_embeddings": false,
+            "text_config": {
+                "model_type": "fish_omni_text",
+                "hidden_size": 2048,
+                "num_hidden_layers": 40,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "moe_intermediate_size": 512,
+                "shared_expert_intermediate_size": 512,
+                "vocab_size": 252288,
+                "rope_parameters": {
+                    "rope_theta": 10000000.0,
+                    "partial_rotary_factor": 0.25,
+                    "rope_type": "default"
+                }
+            }
+        });
+        let t = normalize_text_config(&c).unwrap();
+        assert_eq!(t["vocab_size"], 252288);
+        assert_eq!(t["num_experts"], 256);
+        assert_eq!(t["tie_word_embeddings"], false);
+        assert!(is_qwen35_family("fish_omni"));
+        assert!(is_qwen35_family("fish_omni_text"));
     }
 }

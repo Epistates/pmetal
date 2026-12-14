@@ -19,9 +19,12 @@ pub mod tts;
 pub use error::{Result, SpeechError};
 pub use finetune::{FinetuneOptions, FinetuneReport};
 pub use stt::{
-    AlignmentResult, AsrModelKind, CohereAsr, CohereTranscribeOptions, Qwen3Asr,
-    Qwen3ForcedAligner, SpeechRecognizer, StreamOptions, TranscribeOptions, TranscriptMode,
-    TranscriptStream, Transcription, UnalignedWord, WordTiming, detect_asr_kind,
+    AlignmentResult, AsrModelKind, CohereAsr, CohereTranscribeOptions, FishAudioEncoder,
+    FishAudioEncoderConfig, FishAudioEncoderStream, FishAudioFrontend, FishFrontendConfig,
+    FishOmniAudioSession, FishOmniConfig, FishOmniMessage, FishOmniOptions, FishOmniResponse,
+    FishOmniThinker, FishToolCall, Qwen3Asr, Qwen3ForcedAligner, SpeechRecognizer, StreamOptions,
+    TranscribeOptions, TranscriptMode, TranscriptStream, Transcription, UnalignedWord, WordTiming,
+    detect_asr_kind, fish_audio_tokens,
 };
 pub use tts::{
     AudioChunking, ClonedVoice, Qwen3Tts, SpeechRequest, SpeechSampling, SynthesisOptions,
