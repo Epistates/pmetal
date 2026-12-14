@@ -9,6 +9,7 @@
 
 mod common;
 mod inspect;
+mod synth;
 mod template;
 mod transform;
 
@@ -132,6 +133,32 @@ pub(crate) async fn run_dataset_command(action: DatasetAction) -> anyhow::Result
                 seed,
                 no_dedup,
                 columns,
+            )
+            .await
+        }
+        DatasetAction::Synth {
+            input,
+            output,
+            model,
+            mode,
+            max_examples,
+            chunk_chars,
+            topic,
+            max_tokens,
+            temperature,
+            seed,
+        } => {
+            synth::synth(
+                input,
+                output,
+                model,
+                mode,
+                max_examples,
+                chunk_chars,
+                topic,
+                max_tokens,
+                temperature,
+                seed,
             )
             .await
         }

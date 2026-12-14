@@ -288,6 +288,49 @@ pub enum DatasetAction {
         columns: Option<String>,
     },
 
+    /// Generate LLM-assisted synthetic Q&A or reasoning datasets from documents
+    Synth {
+        /// Input documents (.txt, .md, .pdf, .html, .json, .jsonl, .csv)
+        #[arg(short, long, required = true)]
+        input: Vec<String>,
+
+        /// Output JSONL dataset path
+        #[arg(short, long)]
+        output: String,
+
+        /// Generator model ID or local path
+        #[arg(short, long)]
+        model: String,
+
+        /// Recipe mode: "qa" (factual Q&A) or "reasoning" (<think> CoT traces + answer)
+        #[arg(long, default_value = "qa", value_parser = ["qa", "reasoning"])]
+        mode: String,
+
+        /// Maximum synthetic examples to generate (0 = all chunks)
+        #[arg(long, default_value = "0")]
+        max_examples: usize,
+
+        /// Chunk size in characters per source passage
+        #[arg(long, default_value = "1800")]
+        chunk_chars: usize,
+
+        /// Optional topic hint to guide synthetic question generation
+        #[arg(long)]
+        topic: Option<String>,
+
+        /// Maximum tokens to generate per synthetic example
+        #[arg(long, default_value = "256")]
+        max_tokens: usize,
+
+        /// Sampling temperature for synthetic generation
+        #[arg(long, default_value = "0.7")]
+        temperature: f32,
+
+        /// Random seed for reproducible generation
+        #[arg(long)]
+        seed: Option<u64>,
+    },
+
     /// Show supported formats and templates
     Formats,
 }

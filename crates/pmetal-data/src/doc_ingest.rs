@@ -78,6 +78,10 @@ pub enum DatasetRecipeMode {
     PretrainText,
     /// Prompt/completion pairs (`{"prompt": "...", "completion": "..."}`).
     PromptCompletion,
+    /// LLM-synthesized grounded Q&A pairs (`{"messages": [{"role":"user",...}, {"role":"assistant",...}]}`).
+    SyntheticQa,
+    /// LLM-synthesized reasoning traces (`<think>...</think>` + final answer) in ChatML.
+    SyntheticReasoning,
 }
 
 /// Options controlling document chunking and JSONL recipe generation.
@@ -735,13 +739,204 @@ fn format_chunk_row(
             "prompt": prompt,
             "completion": chunk.text,
         }),
-        DatasetRecipeMode::SectionQa => json!({
+        DatasetRecipeMode::SectionQa
+        | DatasetRecipeMode::SyntheticQa
+        | DatasetRecipeMode::SyntheticReasoning => json!({
             "messages": [
                 { "role": "user", "content": prompt },
                 { "role": "assistant", "content": chunk.text },
             ]
         }),
     }
+}
+
+/// Build an LLM prompt to synthesize a Q&A or reasoning training example from `chunk`.
+pub fn build_synthetic_prompt(
+    chunk: &TextChunk,
+    mode: DatasetRecipeMode,
+    topic_hint: Option<&str>,
+) -> String {
+    let context_header = match (&chunk.heading, topic_hint) {
+        (Some(h), Some(topic)) => format!("Topic: {topic}\nSection: {h}\n"),
+        (Some(h), None) => format!("Section: {h}\n"),
+        (None, Some(topic)) => format!("Topic: {topic}\n"),
+        (None, None) => String::new(),
+    };
+    match mode {
+        DatasetRecipeMode::SyntheticReasoning => format!(
+            "Read the passage carefully and produce one challenging technical question \
+             plus a step-by-step reasoning trace wrapped in <think>...</think> followed by the answer.\n\
+             Format exactly:\nQuestion: <question>\nReasoning: <think><steps></think>\nAnswer: <answer>\n\n\
+             {context_header}Passage:\n{}",
+            chunk.text
+        ),
+        _ => format!(
+            "Read the passage carefully and generate one concise, factual question and \
+             grounded answer pair based solely on the passage.\n\
+             Format exactly:\nQuestion: <question>\nAnswer: <answer>\n\n\
+             {context_header}Passage:\n{}",
+            chunk.text
+        ),
+    }
+}
+
+/// Parse an LLM response (expected `Question:` / optional `<think>...</think>` / `Answer:`)
+/// into a ChatML `{"messages": [...]}` training row, with clean fallback when markers omit.
+pub fn parse_synthetic_qa_response(raw: &str, chunk: &TextChunk, mode: DatasetRecipeMode) -> Value {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+
+    let extract_after = |marker: &str| -> Option<String> {
+        let pos = lower.find(marker)?;
+        let after = trimmed[pos + marker.len()..].trim_start();
+        Some(after.to_string())
+    };
+
+    let (question, remainder) = if let Some(after_q) = extract_after("question:") {
+        let after_q_lower = after_q.to_ascii_lowercase();
+        if let Some(split_pos) = after_q_lower
+            .find("reasoning:")
+            .or_else(|| after_q_lower.find("answer:"))
+            .or_else(|| after_q_lower.find("<think>"))
+        {
+            (
+                after_q[..split_pos].trim().to_string(),
+                after_q[split_pos..].trim().to_string(),
+            )
+        } else if let Some((first_line, rest)) = after_q.split_once('\n') {
+            (first_line.trim().to_string(), rest.trim().to_string())
+        } else {
+            (after_q.trim().to_string(), chunk.text.clone())
+        }
+    } else if let Some(h) = &chunk.heading {
+        (
+            format!("Explain the key concepts in \"{h}\"."),
+            trimmed.to_string(),
+        )
+    } else {
+        (
+            "Summarize and explain the key details in the passage.".to_string(),
+            trimmed.to_string(),
+        )
+    };
+
+    let assistant_content = match mode {
+        DatasetRecipeMode::SyntheticReasoning => {
+            if remainder.contains("<think>") && remainder.contains("</think>") {
+                remainder
+                    .trim_start_matches("Reasoning:")
+                    .trim_start_matches("reasoning:")
+                    .trim()
+                    .to_string()
+            } else {
+                format!("<think>\nAnalyze the passage carefully.\n</think>\n{remainder}")
+            }
+        }
+        _ => {
+            let rem_lower = remainder.to_ascii_lowercase();
+            if let Some(ans_pos) = rem_lower.find("answer:") {
+                remainder[ans_pos + "answer:".len()..].trim().to_string()
+            } else {
+                remainder
+            }
+        }
+    };
+
+    let final_answer = if assistant_content.trim().is_empty() {
+        chunk.text.clone()
+    } else {
+        assistant_content
+    };
+
+    json!({
+        "messages": [
+            { "role": "user", "content": question },
+            { "role": "assistant", "content": final_answer },
+        ]
+    })
+}
+
+/// Generate LLM-assisted synthetic Q&A or reasoning datasets from documents using a
+/// caller-supplied text generation callback `generator(&prompt) -> Result<String, String>`.
+pub fn ingest_documents_synthetic<F>(
+    inputs: &[PathBuf],
+    output: &Path,
+    opts: &DocIngestOptions,
+    max_examples: usize,
+    mut generator: F,
+) -> Result<DocIngestReport>
+where
+    F: FnMut(&str) -> std::result::Result<String, String>,
+{
+    if inputs.is_empty() {
+        return Err(PMetalError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "At least one input document is required",
+        )));
+    }
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = File::create(output)?;
+    let mut writer = BufWriter::new(file);
+
+    let mode = match opts.mode {
+        DatasetRecipeMode::SyntheticReasoning => DatasetRecipeMode::SyntheticReasoning,
+        _ => DatasetRecipeMode::SyntheticQa,
+    };
+
+    let mut files_processed = 0usize;
+    let mut rows_written = 0usize;
+    let mut total_chars = 0usize;
+    let mut sample_rows = Vec::new();
+    let limit = if max_examples == 0 {
+        usize::MAX
+    } else {
+        max_examples
+    };
+
+    'files: for path in inputs {
+        let (_fmt, text) = extract_document_text(path)?;
+        let chunks = chunk_text(&text, opts.chunk_chars, opts.overlap_chars);
+        files_processed += 1;
+
+        for chunk in chunks {
+            if rows_written >= limit {
+                break 'files;
+            }
+            let prompt = build_synthetic_prompt(&chunk, mode, opts.topic_hint.as_deref());
+            let raw = generator(&prompt).map_err(|e| {
+                PMetalError::Io(std::io::Error::other(format!(
+                    "synthetic generation failed: {e}"
+                )))
+            })?;
+            let row = parse_synthetic_qa_response(&raw, &chunk, mode);
+            let line = serde_json::to_string(&row).map_err(|e| {
+                PMetalError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    e.to_string(),
+                ))
+            })?;
+            total_chars += line.len();
+            writeln!(writer, "{line}")?;
+            if sample_rows.len() < 5 {
+                sample_rows.push(row);
+            }
+            rows_written += 1;
+        }
+    }
+
+    writer.flush()?;
+
+    Ok(DocIngestReport {
+        output_path: output.display().to_string(),
+        files_processed,
+        rows_written,
+        approx_tokens: total_chars / 4,
+        sample_rows,
+    })
 }
 
 #[cfg(test)]
@@ -850,5 +1045,61 @@ mod tests {
         let extracted = extract_pdf_text(&pdf);
         assert!(extracted.contains("Hello PMetal PDF!"), "{extracted:?}");
         assert!(extracted.contains("FlateDecode Works"), "{extracted:?}");
+    }
+
+    #[test]
+    fn synthetic_qa_and_reasoning_recipes_emit_chatml_jsonl() {
+        let dir = tempfile::tempdir().unwrap();
+        let md = dir.path().join("notes.md");
+        std::fs::write(
+            &md,
+            "# Metal 4\n\nCooperative tensors run matmuls inside threadgroup SRAM.\n\n# KV Cache\n\nTurboQuant packs attention keys to 2.5 bits per element.\n",
+        )
+        .unwrap();
+
+        let qa_out = dir.path().join("synth_qa.jsonl");
+        let qa_opts = DocIngestOptions {
+            mode: DatasetRecipeMode::SyntheticQa,
+            chunk_chars: 256,
+            overlap_chars: 0,
+            topic_hint: Some("Apple Silicon".to_string()),
+        };
+        let qa_report = ingest_documents_synthetic(std::slice::from_ref(&md), &qa_out, &qa_opts, 1, |prompt| {
+            assert!(prompt.contains("Topic: Apple Silicon"));
+            Ok("Question: What do cooperative tensors run?\nAnswer: Cooperative tensors run matmuls inside threadgroup SRAM.".to_string())
+        })
+        .unwrap();
+        assert_eq!(qa_report.rows_written, 1);
+        let qa_line = std::fs::read_to_string(&qa_out).unwrap();
+        let qa_row: Value = serde_json::from_str(qa_line.lines().next().unwrap()).unwrap();
+        assert_eq!(
+            qa_row["messages"][0]["content"].as_str().unwrap(),
+            "What do cooperative tensors run?"
+        );
+        assert_eq!(
+            qa_row["messages"][1]["content"].as_str().unwrap(),
+            "Cooperative tensors run matmuls inside threadgroup SRAM."
+        );
+
+        let cot_out = dir.path().join("synth_cot.jsonl");
+        let cot_opts = DocIngestOptions {
+            mode: DatasetRecipeMode::SyntheticReasoning,
+            chunk_chars: 256,
+            overlap_chars: 0,
+            topic_hint: None,
+        };
+        let cot_report = ingest_documents_synthetic(&[md], &cot_out, &cot_opts, 0, |_prompt| {
+            Ok("Question: How tight is KV compression?\nReasoning: <think>TurboQuant rotates before centroid lookup.</think>\nAnswer: 2.5 bits per element.".to_string())
+        })
+        .unwrap();
+        assert_eq!(cot_report.rows_written, 2);
+        let cot_line = std::fs::read_to_string(&cot_out).unwrap();
+        let cot_row: Value = serde_json::from_str(cot_line.lines().next().unwrap()).unwrap();
+        assert!(
+            cot_row["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("<think>")
+        );
     }
 }
