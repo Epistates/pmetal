@@ -61,6 +61,7 @@ pub mod tokenizer;
 mod types;
 mod writer;
 
+pub use dynamic::{LogitKldMetrics, compute_logit_kld_metrics};
 pub use model::{GgufModel, GgufPathResolution, first_shard_path, resolve_gguf_path};
 pub use reader::{
     GgufContent, GgufReadError, GgufVersion, MAX_ARRAY_LENGTH, MAX_METADATA_COUNT,

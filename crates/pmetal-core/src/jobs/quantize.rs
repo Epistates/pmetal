@@ -123,6 +123,17 @@ pub struct QuantizeSpec {
     pub kl_calibrate: bool,
 
     #[job(
+        label = "Post-Quant KL Validation",
+        group = "Method",
+        argv = "--kl-validate",
+        flag,
+        default_bool = false,
+        help = "Evaluate true logit-space KL divergence and top-1 flip rate after quantization"
+    )]
+    #[serde(default)]
+    pub kl_validate: bool,
+
+    #[job(
         label = "Target BPW",
         group = "Method",
         argv = "--target-bpw",
@@ -220,6 +231,7 @@ impl Default for QuantizeSpec {
             method: default_method(),
             lora: None,
             kl_calibrate: false,
+            kl_validate: false,
             target_bpw: None,
             kl_threshold: default_kl_threshold(),
             importance_percentile: default_importance_percentile(),

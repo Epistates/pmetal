@@ -140,6 +140,106 @@ impl Default for KlCalibrationConfig {
 /// under that weighting: the expected squared error of the layer's *output* for the calibration
 /// activations is `sum_j E[a_j^2] * sum_i dW_ij^2`, so channels the activations excite count for
 /// more, and the score measures the error the model would actually see.
+/// True logit-space KL divergence and top-1 argmax flip rate comparing a quantized
+/// model's next-token logits against an unquantized reference model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LogitKldMetrics {
+    /// Mean `D_KL(P_ref || P_quant)` in nats across evaluated positions.
+    pub mean_kl: f64,
+    /// Worst per-position `D_KL(P_ref || P_quant)` across evaluated positions.
+    pub max_kl: f64,
+    /// Fraction of positions whose top-1 argmax token changed under quantization (`0.0..=1.0`).
+    pub top1_flip_rate: f64,
+    /// Number of token positions evaluated.
+    pub num_positions: usize,
+}
+
+/// Compute numerically stable logit-space KL divergence `D_KL(P_ref || P_quant)` and
+/// top-1 argmax flip rate from flattened `[num_positions * vocab_size]` logits.
+pub fn compute_logit_kld_metrics(
+    ref_logits: &[f32],
+    quant_logits: &[f32],
+    vocab_size: usize,
+) -> Result<LogitKldMetrics, String> {
+    if vocab_size == 0 {
+        return Err("vocab_size must be positive".to_string());
+    }
+    if ref_logits.len() != quant_logits.len() {
+        return Err(format!(
+            "logit length mismatch: ref={} vs quant={}",
+            ref_logits.len(),
+            quant_logits.len()
+        ));
+    }
+    if ref_logits.is_empty() || !ref_logits.len().is_multiple_of(vocab_size) {
+        return Err(format!(
+            "logit buffer length {} must be a positive multiple of vocab_size {vocab_size}",
+            ref_logits.len()
+        ));
+    }
+
+    let num_positions = ref_logits.len() / vocab_size;
+    let mut sum_kl = 0.0_f64;
+    let mut max_kl = 0.0_f64;
+    let mut flips = 0usize;
+
+    for pos in 0..num_positions {
+        let start = pos * vocab_size;
+        let r_slice = &ref_logits[start..start + vocab_size];
+        let q_slice = &quant_logits[start..start + vocab_size];
+
+        let mut r_max = f64::NEG_INFINITY;
+        let mut q_max = f64::NEG_INFINITY;
+        let mut r_argmax = 0usize;
+        let mut q_argmax = 0usize;
+        for (idx, (&r_raw, &q_raw)) in r_slice.iter().zip(q_slice.iter()).enumerate() {
+            let r = f64::from(r_raw);
+            let q = f64::from(q_raw);
+            if r > r_max {
+                r_max = r;
+                r_argmax = idx;
+            }
+            if q > q_max {
+                q_max = q;
+                q_argmax = idx;
+            }
+        }
+        if !r_max.is_finite() || !q_max.is_finite() {
+            return Err(format!("non-finite logits at position {pos}"));
+        }
+        if r_argmax != q_argmax {
+            flips += 1;
+        }
+
+        let r_sum_exp: f64 = r_slice.iter().map(|&v| (f64::from(v) - r_max).exp()).sum();
+        let q_sum_exp: f64 = q_slice.iter().map(|&v| (f64::from(v) - q_max).exp()).sum();
+        let r_lse = r_max + r_sum_exp.ln();
+        let q_lse = q_max + q_sum_exp.ln();
+
+        let mut kl = 0.0_f64;
+        for (&r_raw, &q_raw) in r_slice.iter().zip(q_slice.iter()) {
+            let log_p = f64::from(r_raw) - r_lse;
+            let log_q = f64::from(q_raw) - q_lse;
+            let p = log_p.exp();
+            if p > 0.0 {
+                kl += p * (log_p - log_q);
+            }
+        }
+        let kl = kl.max(0.0);
+        sum_kl += kl;
+        if kl > max_kl {
+            max_kl = kl;
+        }
+    }
+
+    Ok(LogitKldMetrics {
+        mean_kl: sum_kl / (num_positions as f64),
+        max_kl,
+        top1_flip_rate: (flips as f64) / (num_positions as f64),
+        num_positions,
+    })
+}
+
 fn compute_kl_divergence(
     original: &[f32],
     dequantized: &[f32],
@@ -1541,5 +1641,26 @@ mod tests {
         // A row length no candidate can hold is not a panic: it falls back.
         let odd = quantizer.calibrate_tensor("blk.0.ffn_up.weight", &data[..100], &[1, 100], &full);
         assert_eq!(odd.quant_type, full.fallback_type);
+    }
+
+    #[test]
+    fn logit_kld_metrics_measure_kl_and_top1_flips() {
+        let r = vec![3.0_f32, 1.0, 0.0, 0.5, 2.5, 0.0];
+        let same = compute_logit_kld_metrics(&r, &r, 3).unwrap();
+        assert_eq!(same.num_positions, 2);
+        assert!(same.mean_kl.abs() < 1e-12);
+        assert!(same.max_kl.abs() < 1e-12);
+        assert_eq!(same.top1_flip_rate, 0.0);
+
+        // Pos 0 keeps argmax 0; Pos 1 flips argmax from 1 -> 0.
+        let q = vec![2.8_f32, 1.1, 0.1, 2.9, 2.2, 0.0];
+        let m = compute_logit_kld_metrics(&r, &q, 3).unwrap();
+        assert_eq!(m.num_positions, 2);
+        assert!(m.mean_kl > 0.0);
+        assert!(m.max_kl >= m.mean_kl);
+        assert!((m.top1_flip_rate - 0.5).abs() < 1e-12);
+
+        assert!(compute_logit_kld_metrics(&r, &q[..3], 3).is_err());
+        assert!(compute_logit_kld_metrics(&r, &q, 0).is_err());
     }
 }

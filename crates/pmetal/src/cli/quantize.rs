@@ -44,6 +44,10 @@ pub struct QuantizeArgs {
     #[arg(long = "kl-calibrate")]
     pub kl_calibrate: bool,
 
+    /// Measure post-quantization logit-space KL divergence and top-1 flip rate.
+    #[arg(long = "kl-validate")]
+    pub kl_validate: bool,
+
     /// Target average bits per weight for KL calibration (e.g. 4.5).
     #[arg(long = "target-bpw")]
     pub target_bpw: Option<f32>,
@@ -224,6 +228,7 @@ impl From<QuantizeArgs> for QuantizeSpec {
             method: a.method.name(),
             lora: a.lora,
             kl_calibrate: a.kl_calibrate,
+            kl_validate: a.kl_validate,
             target_bpw: a.target_bpw,
             kl_threshold: a.kl_threshold,
             importance_percentile: a.importance_percentile,

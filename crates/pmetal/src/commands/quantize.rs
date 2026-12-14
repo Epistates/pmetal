@@ -156,7 +156,7 @@ pub(crate) async fn run_quantize(spec: pmetal_core::jobs::QuantizeSpec) -> anyho
         ImportanceSource::None
     };
 
-    if spec.format == "mlx" {
+    let result = if spec.format == "mlx" {
         // The MLX path takes no adapter and does not use GGUF-only KL/dynamic flags.
         anyhow::ensure!(
             spec.lora.is_none(),
@@ -179,7 +179,7 @@ pub(crate) async fn run_quantize(spec: pmetal_core::jobs::QuantizeSpec) -> anyho
                 "--method is ignored with --format mlx (use --bits / --group-size / --target-bpw)"
             );
         }
-        return run_quantization_mlx(
+        run_quantization_mlx(
             &spec.model,
             &spec.output,
             importance,
@@ -188,75 +188,178 @@ pub(crate) async fn run_quantize(spec: pmetal_core::jobs::QuantizeSpec) -> anyho
             spec.target_bpw,
             spec.ple_precision.as_deref(),
         )
-        .await;
-    }
-
-    let method = crate::cli::quantize::QuantizeMethod::from_str(&spec.method, true)
-        .map_err(|e| anyhow::anyhow!("--method: {e}"))?;
-    let ple_override = parse_gguf_ple_override(spec.ple_precision.as_deref())?;
-    let dynamic_opts = DynamicOptions {
-        importance_percentile: spec.importance_percentile,
-        attention_high_precision: spec.attention_high_precision,
-        edge_layers_high_precision: spec.edge_layers_high_precision,
-        ple_override,
+        .await
+    } else {
+        let method = crate::cli::quantize::QuantizeMethod::from_str(&spec.method, true)
+            .map_err(|e| anyhow::anyhow!("--method: {e}"))?;
+        let ple_override = parse_gguf_ple_override(spec.ple_precision.as_deref())?;
+        let dynamic_opts = DynamicOptions {
+            importance_percentile: spec.importance_percentile,
+            attention_high_precision: spec.attention_high_precision,
+            edge_layers_high_precision: spec.edge_layers_high_precision,
+            ple_override,
+        };
+        if let Some(lora) = spec.lora.as_deref() {
+            // Fuse the adapter into a scratch copy beside the output, quantize that,
+            // and remove it however the run ends: it is as large as the model.
+            #[cfg(not(feature = "lora"))]
+            {
+                let _ = lora;
+                anyhow::bail!("fusing a LoRA adapter while quantizing needs the `lora` feature");
+            }
+            #[cfg(feature = "lora")]
+            {
+                let output = crate::validate_output_path(&spec.output, "quantization output")?;
+                let scratch_parent = output
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let scratch = tempfile::Builder::new()
+                    .prefix(".pmetal-fused-")
+                    .tempdir_in(&scratch_parent)
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "could not make a scratch directory in '{}': {e}",
+                            scratch_parent.display()
+                        )
+                    })?;
+                let fused = scratch.path().join("model");
+                crate::commands::fuse::run_fuse(pmetal_core::jobs::FuseSpec {
+                    model: spec.model.clone(),
+                    lora: lora.to_string(),
+                    output: fused.to_string_lossy().into_owned(),
+                    ..Default::default()
+                })
+                .await?;
+                run_quantization(
+                    &fused.to_string_lossy(),
+                    &spec.output,
+                    importance,
+                    method,
+                    spec.kl_calibrate,
+                    spec.target_bpw,
+                    spec.kl_threshold,
+                    dynamic_opts,
+                )
+                .await
+            }
+        } else {
+            run_quantization(
+                &spec.model,
+                &spec.output,
+                importance,
+                method,
+                spec.kl_calibrate,
+                spec.target_bpw,
+                spec.kl_threshold,
+                dynamic_opts,
+            )
+            .await
+        }
     };
-    let Some(lora) = spec.lora.as_deref() else {
-        return run_quantization(
+
+    if result.is_ok() && spec.kl_validate {
+        if let Err(err) = validate_quantized_logits(
             &spec.model,
             &spec.output,
-            importance,
-            method,
-            spec.kl_calibrate,
-            spec.target_bpw,
-            spec.kl_threshold,
-            dynamic_opts,
-        )
-        .await;
-    };
-
-    // Fuse the adapter into a scratch copy beside the output, quantize that,
-    // and remove it however the run ends: it is as large as the model.
-    #[cfg(not(feature = "lora"))]
-    {
-        let _ = lora;
-        anyhow::bail!("fusing a LoRA adapter while quantizing needs the `lora` feature");
-    }
-    #[cfg(feature = "lora")]
-    {
-        let output = crate::validate_output_path(&spec.output, "quantization output")?;
-        let scratch_parent = output
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let scratch = tempfile::Builder::new()
-            .prefix(".pmetal-fused-")
-            .tempdir_in(&scratch_parent)
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "could not make a scratch directory in '{}': {e}",
-                    scratch_parent.display()
-                )
-            })?;
-        let fused = scratch.path().join("model");
-        crate::commands::fuse::run_fuse(pmetal_core::jobs::FuseSpec {
-            model: spec.model.clone(),
-            lora: lora.to_string(),
-            output: fused.to_string_lossy().into_owned(),
-            ..Default::default()
-        })
-        .await?;
-        run_quantization(
-            &fused.to_string_lossy(),
-            &spec.output,
-            importance,
-            method,
-            spec.kl_calibrate,
-            spec.target_bpw,
-            spec.kl_threshold,
-            dynamic_opts,
+            spec.calibration_dataset.as_deref(),
+            spec.calibration_ctx_size,
         )
         .await
+        {
+            tracing::warn!("Post-quantization KL validation skipped: {err}");
+            eprintln!("Warning: KL validation skipped: {err}");
+        }
     }
+    result
+}
+
+/// Evaluate true logit-space KL divergence `D_KL(P_ref || P_quant)` and top-1
+/// flip rate between the unquantized reference model and the quantized artifact.
+async fn validate_quantized_logits(
+    ref_model_id: &str,
+    quant_output_path: &str,
+    calibration_dataset: Option<&str>,
+    ctx_size: usize,
+) -> anyhow::Result<()> {
+    let ref_path = pmetal_hub::resolve_model_path(ref_model_id, None, None).await?;
+    let quant_path = PathBuf::from(quant_output_path);
+    let tokenizer = pmetal_data::Tokenizer::from_model_dir(&ref_path)?;
+
+    let sample_text = match calibration_dataset {
+        Some(path) => {
+            let content = std::fs::read_to_string(path)
+                .map_err(|e| anyhow::anyhow!("read calibration dataset '{path}': {e}"))?;
+            let line = content
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("The quick brown fox jumps over the lazy dog.");
+            if line.starts_with('{') {
+                serde_json::from_str::<serde_json::Value>(line)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("text")
+                            .or_else(|| v.get("prompt"))
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| line.to_string())
+            } else {
+                line.to_string()
+            }
+        }
+        None => {
+            tracing::info!(
+                "No --calibration-dataset provided for --kl-validate; using built-in reference probe"
+            );
+            "The quick brown fox jumps over the lazy dog. Explain gradient descent step by step."
+                .to_string()
+        }
+    };
+
+    let mut token_ids = tokenizer.encode(&sample_text)?;
+    let max_tokens = ctx_size.clamp(8, 256);
+    if token_ids.len() > max_tokens {
+        token_ids.truncate(max_tokens);
+    }
+    anyhow::ensure!(
+        !token_ids.is_empty(),
+        "calibration prompt encoded to 0 tokens"
+    );
+    let ids_i32: Vec<i32> = token_ids.into_iter().map(|id| id as i32).collect();
+    let seq_len = ids_i32.len() as i32;
+    let input_ids = pmetal_runtime::compat::Array::from_slice(&ids_i32, &[1, seq_len]);
+
+    let opts = pmetal_models::dispatcher::DynamicModelLoadOptions::default();
+    let mut ref_model =
+        pmetal_models::dispatcher::DynamicModel::load_with_options(&ref_path, opts.clone())?;
+    let mut quant_model =
+        pmetal_models::dispatcher::DynamicModel::load_with_options(&quant_path, opts)?;
+
+    let vocab_size = ref_model.vocab_size() as usize;
+    let ref_logits = ref_model
+        .forward(&input_ids, None)?
+        .as_dtype(pmetal_runtime::compat::Dtype::Float32.as_i32());
+    ref_logits.eval();
+    let quant_logits = quant_model
+        .forward(&input_ids, None)?
+        .as_dtype(pmetal_runtime::compat::Dtype::Float32.as_i32());
+    quant_logits.eval();
+
+    let ref_f32: Vec<f32> = ref_logits.as_slice().to_vec();
+    let quant_f32: Vec<f32> = quant_logits.as_slice().to_vec();
+    let metrics = pmetal_gguf::compute_logit_kld_metrics(&ref_f32, &quant_f32, vocab_size)
+        .map_err(anyhow::Error::msg)?;
+    println!(
+        "KL validation ({} positions, vocab={}): mean_kl={:.6}, max_kl={:.6}, top1_flip_rate={:.2}%",
+        metrics.num_positions,
+        vocab_size,
+        metrics.mean_kl,
+        metrics.max_kl,
+        metrics.top1_flip_rate * 100.0
+    );
+    Ok(())
 }
 
 /// Dynamic mixed-precision quantization policy overrides.
