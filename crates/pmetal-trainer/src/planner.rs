@@ -575,9 +575,21 @@ pub fn plan_training(
     }
 
     // 6. Scale micro-batch size up in powers of two while remaining under budget.
+    // Cap uncheckpointed batch size at <= 4 and prevent tiny models (<= 3.5B)
+    // from bloating onto huge UMA working sets (e.g., 128 GiB Macs).
     let mut batch_size = 1usize;
     if fits {
-        for candidate_bs in [2usize, 4, 8, 16] {
+        let candidates: &[usize] = if chosen_ckpt { &[2, 4, 8, 16] } else { &[2, 4] };
+        let scale_budget = if model.total_params <= 3_500_000_000 {
+            let small_cap = chosen_est
+                .weights
+                .saturating_mul(6)
+                .max(8 * 1024 * 1024 * 1024);
+            budget.min(small_cap)
+        } else {
+            budget
+        };
+        for &candidate_bs in candidates {
             let est = eval_cand(
                 chosen_mode,
                 chosen_opt,
@@ -585,7 +597,7 @@ pub fn plan_training(
                 max_seq_len,
                 chosen_ckpt,
             );
-            if est.total() <= budget {
+            if est.total() <= scale_budget {
                 batch_size = candidate_bs;
                 chosen_est = est;
             } else {
@@ -795,5 +807,39 @@ mod tests {
             PlannedMode::QloraNf4 | PlannedMode::QloraNf4DoubleQuant | PlannedMode::QloraFp4
         ));
         assert!(plan_128.estimated_peak_bytes <= plan_128.safe_budget_bytes);
+    }
+
+    #[test]
+    fn qwen3_0_8b_auto_does_not_bloat_on_128gb_mac() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let hw = HardwareProfile::from_unified_memory_gib("Apple M4 Max", 128, false);
+        let qwen3_0_8b = ModelProfile::from_config_json(
+            r#"{
+                "model_type": "qwen3",
+                "hidden_size": 1024,
+                "intermediate_size": 3072,
+                "num_hidden_layers": 28,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "vocab_size": 151936,
+                "max_position_embeddings": 40960,
+                "tie_word_embeddings": true
+            }"#,
+        )
+        .unwrap();
+        let plan = plan_training(&hw, &qwen3_0_8b, &PlanGoal::default());
+        assert!(plan.fits_in_memory);
+        assert_eq!(plan.mode, PlannedMode::LoraBf16);
+        assert!(
+            plan.batch_size >= 2 && plan.batch_size <= 4,
+            "got bs={}",
+            plan.batch_size
+        );
+        assert!(
+            plan.estimated_peak_bytes < 8 * GIB,
+            "got peak={}",
+            plan.estimated_peak_bytes
+        );
     }
 }

@@ -412,6 +412,8 @@ impl<S: StreamedLayerSource> StreamedLoraTrainer<S> {
 /// Geometry parameters for [`SafetensorsDecoderSource`] (read from `config.json`).
 #[derive(Debug, Clone)]
 pub struct StreamedDecoderGeometry {
+    pub hidden_size: i32,
+    pub intermediate_size: i32,
     pub num_attention_heads: i32,
     pub num_key_value_heads: i32,
     pub head_dim: i32,
@@ -432,6 +434,9 @@ impl StreamedDecoderGeometry {
             .as_i64()
             .ok_or_else(|| Exception::custom("config.json missing hidden_size"))?
             as i32;
+        let intermediate_size = cfg["intermediate_size"]
+            .as_i64()
+            .unwrap_or((hidden_size as i64) * 4) as i32;
         let num_attention_heads = cfg["num_attention_heads"]
             .as_i64()
             .ok_or_else(|| Exception::custom("config.json missing num_attention_heads"))?
@@ -446,6 +451,8 @@ impl StreamedDecoderGeometry {
         let rms_norm_eps = cfg["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32;
         let rope_theta = cfg["rope_theta"].as_f64().unwrap_or(10_000.0) as f32;
         Ok(Self {
+            hidden_size,
+            intermediate_size,
             num_attention_heads,
             num_key_value_heads,
             head_dim,
@@ -494,6 +501,58 @@ impl SafetensorsDecoderSource {
     /// Underlying safetensors streamer (for residency planning and I/O stats).
     pub fn streamer(&self) -> &pmetal_models::SafetensorsLayerStreamer {
         &self.streamer
+    }
+
+    /// Borrow parsed decoder geometry from `config.json`.
+    pub fn geometry(&self) -> &StreamedDecoderGeometry {
+        &self.geometry
+    }
+
+    /// Initialize one resident LoRA `(lora_a, lora_b)` parameter map per decoder layer.
+    pub fn init_layer_adapters(
+        &self,
+        rank: i32,
+        targets: &[String],
+    ) -> Result<Vec<FlattenedModuleParam>, Exception> {
+        let g = &self.geometry;
+        let q_out = g.num_attention_heads * g.head_dim;
+        let kv_out = g.num_key_value_heads * g.head_dim;
+        let specs = [
+            ("q_proj", g.hidden_size, q_out),
+            ("k_proj", g.hidden_size, kv_out),
+            ("v_proj", g.hidden_size, kv_out),
+            ("o_proj", q_out, g.hidden_size),
+            ("gate_proj", g.hidden_size, g.intermediate_size),
+            ("up_proj", g.hidden_size, g.intermediate_size),
+            ("down_proj", g.intermediate_size, g.hidden_size),
+        ];
+        let mut layers = Vec::with_capacity(self.streamer.num_layers());
+        let a_std = 1.0f32 / (rank.max(1) as f32).sqrt();
+        for _layer_idx in 0..self.streamer.num_layers() {
+            let mut map = FlattenedModuleParam::new();
+            for &(name, in_dim, out_dim) in &specs {
+                let targeted =
+                    targets.is_empty() || targets.iter().any(|t| t == "all-linear" || t == name);
+                if !targeted {
+                    continue;
+                }
+                let lora_a = pmetal_runtime::compat::random::normal(
+                    &[rank, in_dim],
+                    pmetal_runtime::compat::Dtype::Float32,
+                )
+                .multiply(&Array::from_f32(a_std));
+                let lora_b = pmetal_runtime::compat::ops::zeros(
+                    &[out_dim, rank],
+                    pmetal_runtime::compat::Dtype::Float32,
+                );
+                lora_a.eval();
+                lora_b.eval();
+                map.insert(Rc::from(format!("{name}.lora_a")), lora_a);
+                map.insert(Rc::from(format!("{name}.lora_b")), lora_b);
+            }
+            layers.push(map);
+        }
+        Ok(layers)
     }
 
     fn proj(

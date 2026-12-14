@@ -333,6 +333,7 @@ struct PrefetchRequest {
 pub struct SafetensorsLayerStreamer {
     shards: Arc<Vec<Arc<File>>>,
     layers: Vec<LayerManifest>,
+    non_layer_specs: BTreeMap<String, TensorSliceSpec>,
     non_layer_bytes: u64,
     io_layers: Arc<AtomicU64>,
     io_bytes: Arc<AtomicU64>,
@@ -372,6 +373,7 @@ impl SafetensorsLayerStreamer {
 
         let mut shards = Vec::with_capacity(shard_paths.len());
         let mut by_layer: BTreeMap<usize, Vec<TensorSliceSpec>> = BTreeMap::new();
+        let mut non_layer_specs: BTreeMap<String, TensorSliceSpec> = BTreeMap::new();
         let mut non_layer_bytes = 0u64;
 
         for (shard_idx, path) in shard_paths.iter().enumerate() {
@@ -469,6 +471,17 @@ impl SafetensorsLayerStreamer {
                         });
                 } else {
                     non_layer_bytes = non_layer_bytes.saturating_add(byte_len as u64);
+                    non_layer_specs.insert(
+                        name.clone(),
+                        TensorSliceSpec {
+                            name,
+                            shard_idx,
+                            file_offset,
+                            byte_len,
+                            shape,
+                            dtype,
+                        },
+                    );
                 }
             }
         }
@@ -515,6 +528,7 @@ impl SafetensorsLayerStreamer {
         Ok(Self {
             shards,
             layers,
+            non_layer_specs,
             non_layer_bytes,
             io_layers,
             io_bytes,
@@ -554,6 +568,43 @@ impl SafetensorsLayerStreamer {
             memory_budget_bytes,
             DEFAULT_STREAM_HEADROOM,
         )
+    }
+
+    /// Non-layer tensor descriptors indexed by tensor name.
+    pub fn has_non_layer_tensor(&self, key: &str) -> bool {
+        self.non_layer_specs.contains_key(key)
+    }
+
+    /// Zero-copy load a selected subset of non-decoder tensors (e.g.
+    /// `model.embed_tokens.weight`, `model.norm.weight`, `lm_head.weight`).
+    pub fn load_non_layer_tensors(
+        &self,
+        keys: &[&str],
+    ) -> Result<BTreeMap<String, Array>, Exception> {
+        let mut selected = Vec::new();
+        let mut total_bytes = 0usize;
+        for &key in keys {
+            if let Some(spec) = self.non_layer_specs.get(key) {
+                total_bytes += spec.byte_len;
+                selected.push(spec.clone());
+            }
+        }
+        if selected.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let manifest = LayerManifest {
+            layer_idx: 0,
+            tensors: selected,
+            total_bytes,
+        };
+        load_layer_zero_copy(
+            &self.shards,
+            &manifest,
+            &self.io_layers,
+            &self.io_bytes,
+            &self.io_us,
+        )
+        .map(|w| w.tensors)
     }
 
     /// Synchronously stream `layer_idx` into a zero-copy page-aligned MLX slab.

@@ -143,6 +143,8 @@ pub struct DispatchConfig {
     /// checkpointing for the active Apple Silicon hardware (`--auto`).
     pub auto_fit: bool,
     pub ane: bool,
+    /// Stream frozen decoder layers directly from safetensors shards (`--stream-layers`).
+    pub stream_layers: bool,
     /// Loss scaling factor for ANE training. Multiplies dlogits before backward
     /// to prevent fp32 gradient underflow at >350M params. Default: 1.0.
     pub loss_scale: f32,
@@ -163,6 +165,7 @@ impl Default for DispatchConfig {
             cut_cross_entropy: false,
             auto_fit: false,
             ane: false,
+            stream_layers: false,
             loss_scale: 1.0,
             no_adaptive_lr: false,
             #[cfg(feature = "distributed")]
@@ -316,6 +319,7 @@ impl TrainingJobConfig {
                 cut_cross_entropy: spec.cut_cross_entropy,
                 auto_fit: spec.auto_fit,
                 ane: spec.ane,
+                stream_layers: spec.stream_layers,
                 loss_scale: spec.loss_scale,
                 no_adaptive_lr: spec.no_adaptive_lr,
                 #[cfg(feature = "distributed")]
@@ -711,15 +715,28 @@ pub async fn run_training(
                             });
                         }
                     } else if matches!(plan.mode, crate::planner::PlannedMode::StreamedLora) {
-                        tracing::warn!(
-                            "Auto-fit planner recommended StreamedLora (estimated peak exceeds safe UMA budget), \
-                             falling back to NF4 double-quant QLoRA + gradient checkpointing"
-                        );
-                        config.qlora = Some(QLoraOrchConfig {
-                            scheme: QuantizationScheme::Nf4,
-                            block_size: 64,
-                            double_quant: true,
-                        });
+                        if !config.dispatch.stream_layers
+                            && crate::streamed_lora::SafetensorsDecoderSource::open(
+                                &model_path,
+                                config.lora.scaling(),
+                            )
+                            .is_ok()
+                        {
+                            tracing::info!(
+                                "Auto-fit planner selected StreamedLora (streaming frozen decoder layers from safetensors)"
+                            );
+                            config.dispatch.stream_layers = true;
+                        } else if !config.dispatch.stream_layers {
+                            tracing::warn!(
+                                "Auto-fit planner recommended StreamedLora (estimated peak exceeds safe UMA budget), \
+                                 falling back to NF4 double-quant QLoRA + gradient checkpointing"
+                            );
+                            config.qlora = Some(QLoraOrchConfig {
+                                scheme: QuantizationScheme::Nf4,
+                                block_size: 64,
+                                double_quant: true,
+                            });
+                        }
                     }
                 }
                 // Respect explicit CLI flags when `--auto` is paired with overrides
@@ -1158,21 +1175,36 @@ pub async fn run_training(
     // Catch panics from MLX/Metal so all frontends (CLI, TUI, GUI) get a
     // proper error instead of a silent process crash.
     let training_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_lora_path(
-            &config,
-            &full_config,
-            &model_path,
-            training_loop_config,
-            train_dataset,
-            eval_dataset,
-            &checkpoint_manager,
-            &mut metrics_callback,
-            &mut extra_callbacks,
-            &output_dir,
-            phase_cb,
-            has_metrics_cb,
-            take_distributed_sync(&mut distributed_sync),
-        )
+        if config.dispatch.stream_layers && config.full.is_none() {
+            run_streamed_lora_path(
+                &config,
+                &full_config,
+                &model_path,
+                training_loop_config,
+                train_dataset,
+                &mut metrics_callback,
+                &mut extra_callbacks,
+                &output_dir,
+                phase_cb,
+                has_metrics_cb,
+            )
+        } else {
+            run_lora_path(
+                &config,
+                &full_config,
+                &model_path,
+                training_loop_config,
+                train_dataset,
+                eval_dataset,
+                &checkpoint_manager,
+                &mut metrics_callback,
+                &mut extra_callbacks,
+                &output_dir,
+                phase_cb,
+                has_metrics_cb,
+                take_distributed_sync(&mut distributed_sync),
+            )
+        }
     }));
 
     // Drop the training result's captured state (model, optimizer, etc.)
@@ -1667,6 +1699,211 @@ fn run_lora_path(
         effective_grad_ckpt,
         train_elapsed_secs,
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_streamed_lora_path(
+    config: &TrainingJobConfig,
+    full_config: &FullTrainingConfig,
+    model_path: &Path,
+    training_loop_config: TrainingLoopConfig,
+    train_dataset: TrainingDataset,
+    metrics_callback: &mut Option<Box<dyn TrainingCallback>>,
+    extra_callbacks: &mut Option<Vec<Box<dyn TrainingCallback>>>,
+    output_dir: &str,
+    phase_cb: Option<&dyn PhaseCallback>,
+    has_metrics_cb: bool,
+) -> anyhow::Result<(f64, usize, usize, bool, f64)> {
+    use pmetal_runtime::compat::optimizers::{AdamWBuilder, Optimizer};
+
+    let source =
+        crate::streamed_lora::SafetensorsDecoderSource::open(model_path, config.lora.scaling())
+            .map_err(|e| anyhow::anyhow!("Failed to open streamed safetensors source: {e}"))?;
+
+    let non_layer = source
+        .streamer()
+        .load_non_layer_tensors(&[
+            "model.embed_tokens.weight",
+            "model.norm.weight",
+            "lm_head.weight",
+            "embed_tokens.weight",
+            "norm.weight",
+        ])
+        .map_err(|e| anyhow::anyhow!("Failed to load streamed embedding/norm weights: {e}"))?;
+
+    let embed_w = non_layer
+        .get("model.embed_tokens.weight")
+        .or_else(|| non_layer.get("embed_tokens.weight"))
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("streamed checkpoint missing embed_tokens.weight"))?;
+    let norm_w = non_layer
+        .get("model.norm.weight")
+        .or_else(|| non_layer.get("norm.weight"))
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("streamed checkpoint missing norm.weight"))?;
+    let lm_head_w = non_layer
+        .get("lm_head.weight")
+        .cloned()
+        .unwrap_or_else(|| embed_w.clone());
+
+    let rms_norm_eps = source.geometry().rms_norm_eps;
+    let num_layers = source.streamer().num_layers();
+    let rank = (config.lora.r as i32).max(1);
+    let adapters = source
+        .init_layer_adapters(rank, &config.lora.target_modules)
+        .map_err(|e| anyhow::anyhow!("Failed to initialize streamed LoRA adapters: {e}"))?;
+    let mut trainer = crate::streamed_lora::StreamedLoraTrainer::new(source, adapters)
+        .map_err(|e| anyhow::anyhow!("Failed to construct StreamedLoraTrainer: {e}"))?;
+
+    let lr = full_config.training.learning_rate as f32;
+    let wd = full_config.training.weight_decay as f32;
+    let mut optimizers = (0..num_layers)
+        .map(|_| {
+            AdamWBuilder::new(lr)
+                .weight_decay(wd)
+                .build()
+                .map_err(|e| anyhow::anyhow!("AdamW build failed: {e}"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let mut dataloader =
+        pmetal_data::DataLoader::new(train_dataset, training_loop_config.dataloader.clone(), None);
+    let max_steps = full_config.training.max_steps;
+    let num_epochs = full_config.training.num_epochs.max(1);
+    let logging_steps = full_config.training.logging_steps.max(1);
+
+    let mut all_callbacks: Vec<Box<dyn TrainingCallback>> = Vec::new();
+    if let Some(cb) = metrics_callback.take() {
+        all_callbacks.push(cb);
+    }
+    if let Some(extras) = extra_callbacks.take() {
+        all_callbacks.extend(extras);
+    }
+
+    emit_phase(phase_cb, TrainingPhase::Training);
+    for cb in &mut all_callbacks {
+        cb.on_train_start();
+    }
+
+    let train_start = std::time::Instant::now();
+    let mut step = 0usize;
+    let mut total_tokens = 0usize;
+    let mut last_loss = 0.0f64;
+
+    'epochs: for epoch in 0..num_epochs {
+        dataloader.reset(Some(config.seed + epoch as u64));
+        while let Some(batch) = dataloader
+            .try_next_batch()
+            .map_err(|e| anyhow::anyhow!("DataLoader failed: {e}"))?
+        {
+            if max_steps.is_some_and(|m| step >= m) {
+                break 'epochs;
+            }
+            if all_callbacks.iter().any(|cb| cb.should_stop()) {
+                break 'epochs;
+            }
+            let step_t0 = std::time::Instant::now();
+            let batch_tokens = batch.input_ids.size();
+            let input_hidden = embed_w.take_axis(&batch.input_ids, 0);
+            input_hidden.eval();
+            let labels = batch.labels;
+
+            let stats = trainer
+                .step(
+                    &input_hidden,
+                    |hidden_out| {
+                        let normed = pmetal_runtime::compat::fast::rms_norm(
+                            hidden_out,
+                            &norm_w,
+                            rms_norm_eps,
+                        );
+                        let logits = normed.matmul(&lm_head_w.t());
+                        pmetal_runtime::training::causal_lm_loss(
+                            &logits,
+                            &labels,
+                            pmetal_data::IGNORE_INDEX as i32,
+                        )
+                    },
+                    |layer_idx, params, grads| {
+                        for (k, g) in grads {
+                            if let Some(p) = params.get_mut(&k) {
+                                optimizers[layer_idx].update_single(&k, &g, p)?;
+                                p.eval();
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+                .map_err(|e| anyhow::anyhow!("StreamedLoraTrainer step {step} failed: {e}"))?;
+
+            step += 1;
+            total_tokens += batch_tokens;
+            last_loss = stats.loss as f64;
+            let step_secs = step_t0.elapsed().as_secs_f64().max(1e-6);
+            let tok_s = batch_tokens as f64 / step_secs;
+            if step % logging_steps == 0 || step == 1 {
+                tracing::info!(
+                    step,
+                    loss = last_loss,
+                    tokens_per_s = tok_s,
+                    layers_streamed = stats.layers_streamed,
+                    "streamed-lora step"
+                );
+            }
+            let mut metrics = pmetal_core::StepMetrics::default();
+            metrics.step = step;
+            metrics.epoch = epoch;
+            metrics.total_epochs = num_epochs;
+            metrics.loss = last_loss;
+            metrics.lr = full_config.training.learning_rate;
+            metrics.tok_sec = tok_s;
+            metrics.tokens = batch_tokens;
+            for cb in &mut all_callbacks {
+                cb.on_step_end_with_metrics(&metrics);
+            }
+        }
+    }
+
+    let train_elapsed_secs = train_start.elapsed().as_secs_f64();
+
+    // Save PEFT-compatible adapter_model.safetensors + adapter_config.json.
+    let out_path = Path::new(output_dir);
+    std::fs::create_dir_all(out_path)?;
+    let mut flat_peft = std::collections::HashMap::new();
+    let mut target_set = std::collections::BTreeSet::new();
+    for (layer_idx, layer_map) in trainer.adapters().iter().enumerate() {
+        for (k, arr) in layer_map {
+            let Some((proj, side)) = k.rsplit_once('.') else {
+                continue;
+            };
+            target_set.insert(proj.to_string());
+            let submod = match proj {
+                "q_proj" | "k_proj" | "v_proj" | "o_proj" => "self_attn",
+                _ => "mlp",
+            };
+            let peft_side = if side == "lora_a" { "lora_A" } else { "lora_B" };
+            let peft_key = format!(
+                "base_model.model.model.layers.{layer_idx}.{submod}.{proj}.{peft_side}.weight"
+            );
+            flat_peft.insert(peft_key, arr.clone());
+        }
+    }
+    let weights_path = out_path.join(pmetal_lora::peft::ADAPTER_WEIGHTS);
+    pmetal_lora::save_safetensors_map(&weights_path, &flat_peft)?;
+    let target_list: Vec<String> = target_set.into_iter().collect();
+    pmetal_lora::peft::write_adapter_config(
+        out_path,
+        &config.lora,
+        &target_list,
+        Some(&full_config.model.model_id),
+    )?;
+    tracing::info!("Saved streamed LoRA adapter to {}", out_path.display());
+
+    if has_metrics_cb && metrics_callback.is_none() && !all_callbacks.is_empty() {
+        *metrics_callback = Some(all_callbacks.remove(0));
+    }
+
+    Ok((last_loss, step, total_tokens, true, train_elapsed_secs))
 }
 
 // ---------------------------------------------------------------------------

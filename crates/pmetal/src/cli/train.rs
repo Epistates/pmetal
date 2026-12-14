@@ -243,6 +243,22 @@ pub struct TrainArgs {
     #[arg(long = "ane")]
     pub ane: bool,
 
+    /// Stream frozen transformer layers from safetensors shards (zero disk duplication).
+    #[arg(long = "stream-layers")]
+    pub stream_layers: bool,
+
+    /// For VLM checkpoints: attach LoRA adapters to the vision encoder.
+    #[arg(long = "tune-vision", default_value_t = true, action = clap::ArgAction::Set)]
+    pub tune_vision: bool,
+
+    /// For VLM checkpoints: attach LoRA adapters to the multimodal projector/merger.
+    #[arg(long = "tune-projector", default_value_t = true, action = clap::ArgAction::Set)]
+    pub tune_projector: bool,
+
+    /// For VLM checkpoints: attach LoRA adapters to the language decoder.
+    #[arg(long = "tune-language", default_value_t = true, action = clap::ArgAction::Set)]
+    pub tune_language: bool,
+
     #[command(flatten)]
     pub full_finetune: crate::cli::FullFinetuneArgs,
 
@@ -337,6 +353,10 @@ impl From<TrainArgs> for TrainSpec {
             auto_fit: a.auto_fit,
             no_adaptive_lr: a.no_adaptive_lr,
             ane: a.ane,
+            stream_layers: a.stream_layers,
+            tune_vision: a.tune_vision,
+            tune_projector: a.tune_projector,
+            tune_language: a.tune_language,
             full_finetune: a.full_finetune.full,
             freeze_embeddings: a.full_finetune.freeze_embeddings,
             no_memory_check: a.full_finetune.no_memory_check,

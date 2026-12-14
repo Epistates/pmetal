@@ -562,6 +562,50 @@ pub struct TrainSpec {
     pub ane: bool,
 
     #[job(
+        label = "Layer-Streamed LoRA",
+        group = "Compute",
+        argv = "--stream-layers",
+        flag,
+        default_bool = false,
+        help = "Stream frozen transformer layers directly from safetensors shards to train models larger than GPU memory"
+    )]
+    #[serde(default)]
+    pub stream_layers: bool,
+
+    #[job(
+        label = "Tune Vision Encoder",
+        group = "LoRA",
+        argv = "--tune-vision",
+        valued,
+        default_bool = true,
+        help = "Attach LoRA adapters to VLM vision encoder projections"
+    )]
+    #[serde(default = "default_train_true")]
+    pub tune_vision: bool,
+
+    #[job(
+        label = "Tune Multimodal Projector",
+        group = "LoRA",
+        argv = "--tune-projector",
+        valued,
+        default_bool = true,
+        help = "Attach LoRA adapters to VLM multimodal projector / merger layers"
+    )]
+    #[serde(default = "default_train_true")]
+    pub tune_projector: bool,
+
+    #[job(
+        label = "Tune Language Decoder",
+        group = "LoRA",
+        argv = "--tune-language",
+        valued,
+        default_bool = true,
+        help = "Attach LoRA adapters to language decoder projections"
+    )]
+    #[serde(default = "default_train_true")]
+    pub tune_language: bool,
+
+    #[job(
         label = "Full Fine-Tune",
         group = "Full Fine-Tune",
         argv = "--full",
@@ -765,6 +809,10 @@ impl Default for TrainSpec {
             auto_fit: false,
             no_adaptive_lr: false,
             ane: false,
+            stream_layers: false,
+            tune_vision: true,
+            tune_projector: true,
+            tune_language: true,
             full_finetune: false,
             freeze_embeddings: false,
             no_memory_check: false,
@@ -868,6 +916,9 @@ impl TrainSpec {
             target_modules: self.lora_targets.clone(),
             init_lora_weights: self.lora_init.parse().unwrap_or_default(),
             loraplus_lr_ratio: self.loraplus_lr_ratio,
+            tune_vision: self.tune_vision,
+            tune_projector: self.tune_projector,
+            tune_language: self.tune_language,
             ..Default::default()
         }
     }
@@ -1032,7 +1083,14 @@ pub const FILE_KEYS: &[(&str, FileSection, &str)] = &[
         FileSection::Lora,
         "loraplus_lr_ratio",
     ),
+    ("--tune-vision", FileSection::Lora, "tune_vision"),
+    ("--tune-projector", FileSection::Lora, "tune_projector"),
+    ("--tune-language", FileSection::Lora, "tune_language"),
 ];
+
+fn default_train_true() -> bool {
+    true
+}
 
 /// The flag that overrides `key` of `section` of the config file, if one does.
 pub fn file_key_flag(section: FileSection, key: &str) -> Option<&'static str> {
