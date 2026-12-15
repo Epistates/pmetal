@@ -9,8 +9,29 @@ use std::time::Instant;
 
 pub(crate) async fn run_transcribe(spec: TranscribeSpec) -> anyhow::Result<()> {
     let dir = pmetal_hub::resolve_model_path(&spec.model, None, None).await?;
+    let profile = crate::commands::preflight_model_dir(&dir, Some("asr"), &spec.model)?;
+    if !profile.capabilities.supports_prompt && spec.prompt.is_some() {
+        eprintln!(
+            "Warning: {} ignores free-form --prompt vocabulary hints",
+            profile.family
+        );
+    }
+    if !profile.capabilities.supports_dictation_mode && (spec.mode.is_some() || spec.no_punctuation)
+    {
+        eprintln!(
+            "Warning: --mode and --no-punctuation apply to Cohere Transcribe 2.0 only; ignored by {}",
+            profile.family
+        );
+    }
+    if !profile.capabilities.supports_aligner && spec.aligner.is_some() {
+        eprintln!("Warning: {} ignores external --aligner", profile.family);
+    }
     let aligner_dir = match spec.aligner.as_deref() {
-        Some(id) => Some(pmetal_hub::resolve_model_path(id, None, None).await?),
+        Some(id) => {
+            let adir = pmetal_hub::resolve_model_path(id, None, None).await?;
+            let _ = crate::commands::preflight_model_dir(&adir, Some("aligner"), id)?;
+            Some(adir)
+        }
         None => None,
     };
     let bytes = std::fs::read(&spec.input)
@@ -25,15 +46,19 @@ pub(crate) async fn run_transcribe(spec: TranscribeSpec) -> anyhow::Result<()> {
         .map(|dir| Qwen3ForcedAligner::from_dir(&dir))
         .transpose()
         .context("could not load the aligner")?;
-    if matches!(asr, SpeechRecognizer::Cohere(_)) && spec.prompt.is_some() {
-        eprintln!("Warning: Cohere Transcribe 2.0 ignores free-form --prompt vocabulary hints");
-    }
     let options = TranscribeOptions {
         language: spec.language.clone(),
         context: spec.prompt.clone(),
+        mode: spec.mode.clone(),
+        no_punctuation: spec.no_punctuation,
     };
     let want_words =
         aligner.is_some() || (spec.format == "json" && asr.supports_native_alignment());
+    if aligner.is_some() && spec.format != "json" {
+        eprintln!(
+            "Note: word timings were computed from --aligner; pass --format json to include them in output"
+        );
+    }
     let start = Instant::now();
     let (transcript, words) = if want_words {
         let (transcript, words) = asr.transcribe_timed(aligner.as_mut(), &audio, &options)?;

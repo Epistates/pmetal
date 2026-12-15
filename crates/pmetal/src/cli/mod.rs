@@ -70,7 +70,7 @@ pub struct FullFinetuneArgs {
 
 /// Shared tokenized-shard training flags (`train-mtp` and `train-draft`).
 #[cfg(feature = "trainer")]
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 pub struct ShardTrainingArgs {
     /// Tokenized shard files from `pmetal tokenize`.
     #[arg(short, long = "shards", value_delimiter = ',', num_args = 1.., required = true)]
@@ -135,6 +135,7 @@ use self::bench::{GdnBenchmarkStage, WorkloadBenchmarkPreset, WorkloadInferenceC
 use self::dataset::DatasetAction;
 use self::ollama::OllamaAction;
 
+#[cfg(feature = "trainer")]
 pub mod bench;
 #[cfg(feature = "distributed")]
 pub mod cluster;
@@ -143,25 +144,38 @@ pub mod compose;
 pub mod dataset;
 pub mod decide;
 pub mod dflash;
+#[cfg(feature = "trainer")]
 pub mod distill;
+#[cfg(feature = "trainer")]
 pub mod embed_train;
+#[cfg(all(feature = "lora", feature = "trainer"))]
 pub mod eval;
+#[cfg(feature = "lora")]
 pub mod fuse;
+#[cfg(feature = "trainer")]
 pub mod grpo;
 pub mod hub;
+#[cfg(feature = "image")]
+pub mod image;
 pub mod imatrix;
 pub mod infer;
+#[cfg(feature = "merge")]
 pub mod merge;
 pub mod ollama;
 pub mod pack_experts;
+#[cfg(feature = "trainer")]
 pub mod preference;
+#[cfg(feature = "trainer")]
 pub mod pretrain;
 pub mod quantize;
+#[cfg(feature = "trainer")]
 pub mod rlkd;
+#[cfg(feature = "serve")]
 pub mod serve;
 #[cfg(feature = "speech")]
 pub mod speak;
 pub mod tokenize;
+#[cfg(feature = "trainer")]
 pub mod train;
 #[cfg(all(feature = "speech", feature = "trainer"))]
 pub mod train_asr;
@@ -177,6 +191,8 @@ pub mod train_tts;
 pub mod transcribe;
 #[cfg(feature = "image")]
 pub mod upscale;
+#[cfg(feature = "video")]
+pub mod video;
 #[cfg(feature = "vocoder")]
 pub mod vocode;
 
@@ -274,8 +290,34 @@ pub enum Commands {
     /// Answer typed questions about a state with a decision model (Clef)
     Decide(crate::cli::decide::DecideArgs),
 
-    /// Download a model from HuggingFace
+    /// Download a model from HuggingFace (alias: `pull`)
+    #[command(visible_alias = "pull")]
     Download(hub::DownloadArgs),
+
+    /// List locally cached HuggingFace models
+    List {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Pull (if needed) and run a model interactively (alias for `infer --chat`)
+    Run {
+        /// Model ID or local path
+        model: String,
+        /// Optional single-turn prompt instead of interactive chat
+        #[arg(short, long)]
+        prompt: Option<String>,
+        /// Optional system prompt
+        #[arg(short, long)]
+        system: Option<String>,
+        /// Maximum generated tokens
+        #[arg(long)]
+        max_tokens: Option<usize>,
+        /// Sampling temperature
+        #[arg(long)]
+        temperature: Option<f32>,
+    },
 
     /// Publish a model directory to HuggingFace (creates the repo if needed)
     Upload(hub::UploadArgs),
@@ -552,6 +594,10 @@ pub enum Commands {
     #[cfg(feature = "speech")]
     Transcribe(crate::cli::transcribe::TranscribeArgs),
 
+    /// Generate or edit images with FLUX.1
+    #[cfg(feature = "image")]
+    Image(crate::cli::image::ImageArgs),
+
     /// Super-resolve or enhance an image with Kandinsky ImageSR 2.0
     #[cfg(feature = "image")]
     Upscale(crate::cli::upscale::UpscaleArgs),
@@ -560,6 +606,10 @@ pub enum Commands {
     #[command(visible_alias = "music")]
     #[cfg(feature = "music")]
     Compose(crate::cli::compose::ComposeArgs),
+
+    /// Generate video clips with Wan2.2 / Wan2.1 pipelines
+    #[cfg(feature = "video")]
+    Video(crate::cli::video::VideoArgs),
 
     /// Fine-tune a Qwen3-TTS Base model on one speaker into a CustomVoice model
     #[command(name = "train-tts")]
@@ -595,6 +645,56 @@ pub enum Commands {
     /// preferred ring, and run distributed training or inference.
     #[cfg(feature = "distributed")]
     Cluster(crate::cli::cluster::ClusterArgs),
+
+    /// Manage native C-ABI (`PMETAL_PLUGIN_ABI_V1`) architecture, quant, and sampler plugins
+    Plugin {
+        #[command(subcommand)]
+        action: PluginAction,
+    },
+
+    /// Connect to external MCP servers declared in `~/.pmetal/mcp.json`
+    #[cfg(feature = "mcp")]
+    McpClient {
+        #[command(subcommand)]
+        action: McpClientAction,
+    },
+}
+
+/// Plugin SDK and registry subcommands (`pmetal plugin`).
+#[derive(Subcommand, Debug)]
+pub enum PluginAction {
+    /// Scaffold a new Rust `cdylib` plugin + C99 header implementing `PMETAL_PLUGIN_ABI_V1`
+    New {
+        /// Plugin crate & directory name
+        name: String,
+        /// Parent output directory (defaults to current working directory)
+        #[arg(short, long = "output")]
+        output: Option<std::path::PathBuf>,
+    },
+    /// List installed plugin manifests under `~/.pmetal/plugins`
+    List,
+}
+
+/// External MCP client subcommands (`pmetal mcp-client`).
+#[derive(Subcommand, Debug)]
+pub enum McpClientAction {
+    /// Connect to configured MCP servers in `~/.pmetal/mcp.json` and list their tools
+    List {
+        /// Optional path to `mcp.json`
+        #[arg(short, long = "config")]
+        config: Option<std::path::PathBuf>,
+    },
+    /// Call a `<server>::<tool>` tool with optional JSON arguments
+    Call {
+        /// Tool identifier formatted as `<server>::<tool>`
+        tool: String,
+        /// JSON arguments object (default `{}`)
+        #[arg(long = "args", default_value = "{}")]
+        args: String,
+        /// Optional path to `mcp.json`
+        #[arg(short, long = "config")]
+        config: Option<std::path::PathBuf>,
+    },
 }
 
 /// Single source of truth pairing trainer `Commands` variants with their job specs
@@ -667,9 +767,20 @@ impl Commands {
             #[cfg(feature = "trainer")]
             Commands::Init { .. } => false,
             #[cfg(feature = "dashboard")]
-            Commands::Tui { .. } | Commands::Dashboard { .. } => false,
+            Commands::Tui { .. } => false,
+            Commands::Dashboard { .. } => false,
+            Commands::Quantize(q)
+                if q.format == "gguf"
+                    && q.calibration_dataset.is_none()
+                    && !q.kl_calibrate
+                    && !q.kl_validate
+                    && q.lora.is_none() =>
+            {
+                false
+            }
             #[cfg(feature = "mcp")]
-            Commands::Mcp => false,
+            Commands::Mcp | Commands::McpClient { .. } => false,
+            Commands::Plugin { .. } => false,
             #[cfg(feature = "distributed")]
             Commands::Cluster(cluster::ClusterArgs {
                 command:
@@ -678,6 +789,7 @@ impl Commands {
                     | cluster::ClusterSubcommand::Status(_),
             }) => false,
             Commands::Download(_)
+            | Commands::List { .. }
             | Commands::Upload(_)
             | Commands::Verify(_)
             | Commands::Completions(_)
@@ -810,5 +922,13 @@ mod argv_roundtrip;
 mod mcp_tools;
 #[cfg(test)]
 mod parity;
-#[cfg(all(test, feature = "mcp", feature = "trainer", feature = "dashboard"))]
+#[cfg(all(
+    test,
+    feature = "mcp",
+    feature = "trainer",
+    feature = "dashboard",
+    feature = "lora",
+    feature = "merge",
+    feature = "vocoder"
+))]
 mod surfaces;

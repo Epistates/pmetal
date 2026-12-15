@@ -37,7 +37,12 @@ mod tests {
             Shell::PowerShell,
         ] {
             let text = script(shell);
-            for word in ["train", "verify", "completions", "max-steps", "log-events"] {
+            let words: &[&str] = if cfg!(feature = "trainer") {
+                &["train", "verify", "completions", "max-steps", "log-events"]
+            } else {
+                &["infer", "verify", "completions", "temperature"]
+            };
+            for word in words {
                 assert!(text.contains(word), "{shell}: no `{word}`");
             }
         }

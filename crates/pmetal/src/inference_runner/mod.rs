@@ -367,10 +367,11 @@ impl InferenceRunnerConfig {
     }
 }
 
-fn parse_ple_offload(
+/// Parse `--ple-offload` mode (`auto`, `on`, `off`, or `disable`).
+pub fn parse_ple_offload(
     value: &str,
 ) -> Result<pmetal_runtime::disk_embedding::PleOffloadMode, String> {
-    match value {
+    match value.trim().to_ascii_lowercase().as_str() {
         "auto" => Ok(pmetal_runtime::disk_embedding::PleOffloadMode::Auto),
         "on" => Ok(pmetal_runtime::disk_embedding::PleOffloadMode::On),
         "off" => Ok(pmetal_runtime::disk_embedding::PleOffloadMode::Off),

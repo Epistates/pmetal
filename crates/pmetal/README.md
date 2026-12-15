@@ -103,12 +103,14 @@ rest come in transitively.
 | `native-only` | `pmetal-runtime` | no | Bridge-only build, without `pmetal-cache` or `pmetal-models` |
 | `vocoder` | `pmetal-vocoder` | yes | BigVGAN neural vocoder (`pmetal vocode`) |
 | `speech` | `pmetal-speech` | yes | Qwen3-TTS & Qwen3-ASR synthesis, transcription, forced alignment, and fine-tuning |
-| `image` | `pmetal-image` | yes | Kandinsky ImageSR 2.0 image/GIF/video super-resolution (`pmetal upscale`) and FLUX primitives |
+| `image` | `pmetal-image` | yes | FLUX.1 image generation/editing (`pmetal image`) and Kandinsky ImageSR 2.0 super-resolution (`pmetal upscale`) |
+| `music` | `pmetal-music` | yes | ACE-Music-V1-Flash text-to-song composition (`pmetal compose`) |
+| `video` | `pmetal-video` | yes | Wan2.1/Wan2.2 & LTX-Video video generation (`pmetal video`) |
 | `japanese-word-timings` | `pmetal-speech` | no | Embeds Japanese dictionary for Qwen3-ForcedAligner word timings |
 | `korean-word-timings` | `pmetal-speech` | no | Embeds Korean dictionary for Qwen3-ForcedAligner word timings |
 | `serve` | `pmetal-serve` | no | OpenAI-, Anthropic-, and Ollama-compatible inference server (`pmetal serve`) |
 | `mcp` | `pmetal-mcp` | no | MCP server over stdio (`pmetal mcp`) |
-| `full` | sub-crates | no | Every core/ML sub-crate (`core`, `gguf`, `metal`, `hub`, `distributed`, `runtime`, `cache`, `models`, `lora`, `data`, `trainer`, `distill`, `merge`, `vocoder`, `speech`, `image`, `ane`; excludes `cli`, `dashboard`, `supervisor`, `serve`, `mcp`, `native-only`, `japanese-word-timings`, `korean-word-timings`) |
+| `full` | sub-crates | no | Every core/ML sub-crate (`core`, `gguf`, `metal`, `hub`, `distributed`, `runtime`, `cache`, `models`, `lora`, `data`, `trainer`, `distill`, `merge`, `vocoder`, `speech`, `image`, `music`, `video`, `ane`; excludes `cli`, `dashboard`, `supervisor`, `serve`, `mcp`, `native-only`, `japanese-word-timings`, `korean-word-timings`) |
 
 `serve` and `mcp` stay opt-in so library consumers don't inherit axum and turbomcp. The prebuilt
 release binary and the Homebrew formula both enable them; a build from source does with

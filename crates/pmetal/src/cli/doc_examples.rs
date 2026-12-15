@@ -241,13 +241,29 @@ fn doc_files(root: &Path) -> Vec<PathBuf> {
 }
 
 /// Whether this build has the command a doc names (`serve` and `mcp` are
-/// opt-in features).
+/// opt-in, and cargo features can omit trainer/media/tui subcommands).
 fn command_is_built(argv: &[String]) -> bool {
-    // Not a `match`: with both features off its arms are all constants, and
-    // clippy asks for `matches!`, which reads worse with them on.
-    let command = argv.get(1).map(String::as_str);
-    (command != Some("serve") || cfg!(feature = "serve"))
-        && (command != Some("mcp") || cfg!(feature = "mcp"))
+    match argv.get(1).map(String::as_str) {
+        Some("serve") => cfg!(feature = "serve"),
+        Some("mcp" | "mcp-client") => cfg!(feature = "mcp"),
+        Some("eval") => cfg!(all(feature = "lora", feature = "trainer")),
+        Some("fuse") => cfg!(feature = "lora"),
+        Some(
+            "train" | "distill" | "grpo" | "preference" | "dpo" | "rlkd" | "pretrain"
+            | "embed-train" | "train-mtp" | "train-draft" | "train-diffusion" | "bench"
+            | "bench-gen" | "bench-corpus" | "bench-workload" | "bench-gdn" | "init",
+        ) => cfg!(feature = "trainer"),
+        Some("merge") => cfg!(feature = "merge"),
+        Some("cluster") => cfg!(feature = "distributed"),
+        Some("tui") => cfg!(feature = "dashboard"),
+        Some("speak" | "transcribe") => cfg!(feature = "speech"),
+        Some("train-tts" | "train-asr") => cfg!(all(feature = "speech", feature = "trainer")),
+        Some("image" | "upscale") => cfg!(feature = "image"),
+        Some("compose" | "music") => cfg!(feature = "music"),
+        Some("video") => cfg!(feature = "video"),
+        Some("vocode") => cfg!(feature = "vocoder"),
+        _ => true,
+    }
 }
 
 #[test]
@@ -276,8 +292,9 @@ fn the_commands_in_the_docs_and_examples_parse() {
             }
         }
     }
+    let min_parsed = if cfg!(feature = "trainer") { 50 } else { 15 };
     assert!(
-        parsed > 50,
+        parsed > min_parsed,
         "found only {parsed} commands; is the extractor broken?"
     );
     assert!(

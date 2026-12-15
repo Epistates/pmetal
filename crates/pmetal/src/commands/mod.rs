@@ -22,6 +22,8 @@ pub(crate) mod fuse;
 pub(crate) mod gguf_export;
 #[cfg(feature = "trainer")]
 pub(crate) mod grpo;
+#[cfg(feature = "image")]
+pub(crate) mod image;
 pub(crate) mod imatrix;
 pub(crate) mod infer;
 pub(crate) mod info;
@@ -70,6 +72,8 @@ pub(crate) mod transcribe;
 #[cfg(feature = "image")]
 pub(crate) mod upscale;
 pub(crate) mod verify;
+#[cfg(feature = "video")]
+pub(crate) mod video;
 #[cfg(feature = "vocoder")]
 pub(crate) mod vocode;
 
@@ -167,4 +171,49 @@ where
         None => result,
     };
     stop.finish(result)
+}
+
+/// Inspect a local model directory with [`pmetal_core::inspect_model_dir`],
+/// rejecting explicitly refused model families and (when `expected_accepts` is
+/// supplied) incompatible model categories *before* loading weights.
+pub(crate) fn preflight_model_dir(
+    dir: &std::path::Path,
+    expected_accepts: Option<&str>,
+    model_label: &str,
+) -> anyhow::Result<pmetal_core::ModelProfile> {
+    let profile = pmetal_core::inspect_model_dir(dir, false, None, false, None);
+    if profile.category == pmetal_core::ModelCategory::Refused {
+        anyhow::bail!(
+            "{}",
+            profile
+                .unsupported_reason
+                .unwrap_or_else(|| format!("'{model_label}' uses an unsupported model family"))
+        );
+    }
+    if let Some(accepts) = expected_accepts
+        && !pmetal_core::profile_matches_accepts(&profile, Some(accepts))
+    {
+        anyhow::bail!(
+            "'{model_label}' ({}, category {:?}) is not compatible with this command (requires `{accepts}`)",
+            profile.family,
+            profile.category
+        );
+    }
+    Ok(profile)
+}
+
+/// Shared `--ple-offload` mode parser used by both `infer` and `serve`.
+#[allow(dead_code)]
+pub(crate) fn parse_ple_offload(
+    mode: &str,
+) -> anyhow::Result<pmetal_runtime::disk_embedding::PleOffloadMode> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(pmetal_runtime::disk_embedding::PleOffloadMode::Auto),
+        "on" => Ok(pmetal_runtime::disk_embedding::PleOffloadMode::On),
+        "off" => Ok(pmetal_runtime::disk_embedding::PleOffloadMode::Off),
+        "disable" => Ok(pmetal_runtime::disk_embedding::PleOffloadMode::Disable),
+        other => {
+            anyhow::bail!("invalid --ple-offload `{other}`: expected auto, on, off, or disable")
+        }
+    }
 }

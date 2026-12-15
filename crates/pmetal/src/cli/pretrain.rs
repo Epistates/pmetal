@@ -3,7 +3,7 @@
 use clap::Args;
 
 /// Thin clap argument struct for `pmetal pretrain`.
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 pub struct PretrainArgs {
     /// Model architecture (e.g. gpt-oss)
     #[arg(short, long = "arch")]

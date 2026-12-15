@@ -10,7 +10,7 @@ pub enum TrainMtpFamily {
     Gemma4,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 pub struct TrainMtpArgs {
     /// Target model ID or local path.
     #[arg(short, long = "model")]

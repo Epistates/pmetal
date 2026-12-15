@@ -38,6 +38,13 @@ pub(crate) async fn run_train_asr(spec: TrainAsrSpec, ctx: RunContext) -> anyhow
         }));
     }
     let dir = pmetal_hub::resolve_model_path(&spec.model, None, None).await?;
+    let profile = crate::commands::preflight_model_dir(&dir, Some("qwen3_asr"), &spec.model)?;
+    if profile.quantized {
+        anyhow::bail!(
+            "'{}' is quantized and cannot be fine-tuned; start from the unquantized Qwen3-ASR release",
+            spec.model
+        );
+    }
     let read = |path: &str, flag: &str| -> anyhow::Result<Vec<TranscriptSample>> {
         let (lines, base) =
             dataset_lines::<Line>(Path::new(path), "{\"audio\": PATH, \"text\": WORDS}")

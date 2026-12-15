@@ -7,7 +7,9 @@ mod tui;
 
 use std::path::{Path, PathBuf};
 
-use cli::{Cli, Commands};
+#[cfg(feature = "mcp")]
+use cli::McpClientAction;
+use cli::{Cli, Commands, PluginAction};
 
 /// The gzip-compressed `mlx.metallib` built with the MLX this binary links,
 /// embedded by build.rs. Empty when the build had none.
@@ -223,7 +225,11 @@ async fn tokio_main(
 
         #[cfg(feature = "trainer")]
         Commands::TrainMtp(args) => {
-            let job_id = format!("train-mtp:{}", args.model);
+            use pmetal_core::jobs::TrainMtpSpec;
+            let mut spec = TrainMtpSpec::from(args.clone());
+            spec.normalize()
+                .map_err(|errors| commands::invalid_spec::<TrainMtpSpec>(&errors))?;
+            let job_id = format!("train-mtp:{}", spec.model);
             commands::with_run_context(log_events_path.as_deref(), &job_id, |ctx| {
                 commands::train_mtp::run_train_mtp(args, ctx)
             })
@@ -232,7 +238,11 @@ async fn tokio_main(
 
         #[cfg(feature = "trainer")]
         Commands::TrainDraft(args) => {
-            let job_id = format!("train-draft:{}", args.target);
+            use pmetal_core::jobs::TrainDraftSpec;
+            let mut spec = TrainDraftSpec::from(args.clone());
+            spec.normalize()
+                .map_err(|errors| commands::invalid_spec::<TrainDraftSpec>(&errors))?;
+            let job_id = format!("train-draft:{}", spec.target);
             commands::with_run_context(log_events_path.as_deref(), &job_id, |ctx| {
                 commands::train_draft::run_train_draft(args, ctx)
             })
@@ -269,13 +279,12 @@ async fn tokio_main(
         }
 
         Commands::Decide(args) => {
-            let crate::cli::decide::DecideArgs {
-                model,
-                request,
-                max_length,
-                compact,
-            } = args;
-            commands::decide::run_decide(&model, &request, max_length, compact).await?;
+            use pmetal_core::jobs::DecideSpec;
+            let mut spec = DecideSpec::from(args);
+            spec.normalize()
+                .map_err(|errors| commands::invalid_spec::<DecideSpec>(&errors))?;
+            commands::decide::run_decide(&spec.model, &spec.request, spec.max_length, spec.compact)
+                .await?;
         }
 
         Commands::Infer(args) => {
@@ -291,6 +300,56 @@ async fn tokio_main(
             commands::download::run_download(args).await?;
         }
 
+        Commands::List { json } => {
+            let cached = pmetal_hub::list_cached_models();
+            if json {
+                let entries: Vec<_> = cached
+                    .iter()
+                    .map(|m| {
+                        serde_json::json!({
+                            "repo_id": m.repo_id,
+                            "snapshot": m.snapshot,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            } else if cached.is_empty() {
+                println!("No locally cached models found.");
+            } else {
+                for m in &cached {
+                    println!("{:<44} {}", m.repo_id, m.snapshot.display());
+                }
+            }
+        }
+
+        Commands::Run {
+            model,
+            prompt,
+            system,
+            max_tokens,
+            temperature,
+        } => {
+            use pmetal_core::jobs::InferSpec;
+            let resolved = pmetal_hub::resolve_model_path(&model, None, None).await?;
+            let is_chat = prompt.is_none();
+            let mut spec = InferSpec {
+                model: resolved.display().to_string(),
+                prompt: prompt.unwrap_or_default(),
+                system,
+                chat: is_chat,
+                ..Default::default()
+            };
+            if let Some(mt) = max_tokens {
+                spec.max_tokens = Some(mt);
+            }
+            if let Some(temp) = temperature {
+                spec.temperature = Some(temp);
+            }
+            spec.normalize()
+                .map_err(|errors| commands::invalid_spec::<InferSpec>(&errors))?;
+            commands::infer::run_inference(spec).await?;
+        }
+
         Commands::Upload(args) => {
             commands::download::run_upload(args).await?;
         }
@@ -304,13 +363,18 @@ async fn tokio_main(
         }
 
         Commands::PackExperts(args) => {
-            let crate::cli::pack_experts::PackExpertsArgs {
-                model,
-                output,
-                bits,
-            } = args;
-            pmetal_models::pack_experts::pack_experts(Path::new(&model), Path::new(&output), bits)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            use pmetal_core::jobs::PackExpertsSpec;
+            let mut spec = PackExpertsSpec::from(args);
+            spec.normalize()
+                .map_err(|errors| commands::invalid_spec::<PackExpertsSpec>(&errors))?;
+            let model_path = Path::new(&spec.model);
+            let _ = commands::preflight_model_dir(model_path, Some("moe"), &spec.model)?;
+            pmetal_models::pack_experts::pack_experts(
+                model_path,
+                Path::new(&spec.output),
+                spec.bits,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
 
         Commands::Search(args) => {
@@ -318,31 +382,22 @@ async fn tokio_main(
         }
 
         Commands::Dflash(args) => {
-            let crate::cli::dflash::DflashArgs {
-                target,
-                draft,
-                prompt,
-                max_new_tokens,
-                temperature,
-                speculative_tokens,
-                draft_fp8,
-                json,
-                no_chat,
-                tree_budget,
-                compare_greedy,
-            } = args;
+            use pmetal_core::jobs::DflashSpec;
+            let mut spec = DflashSpec::from(args);
+            spec.normalize()
+                .map_err(|errors| commands::invalid_spec::<DflashSpec>(&errors))?;
             commands::dflash::run_dflash(
-                &target,
-                &draft,
-                &prompt,
-                max_new_tokens,
-                temperature,
-                speculative_tokens,
-                draft_fp8,
-                json,
-                no_chat,
-                tree_budget,
-                compare_greedy,
+                &spec.target,
+                &spec.draft,
+                &spec.prompt,
+                spec.max_new_tokens,
+                spec.temperature,
+                spec.speculative_tokens,
+                spec.draft_fp8,
+                spec.json,
+                spec.no_chat,
+                spec.tree_budget,
+                spec.compare_greedy,
             )
             .await?;
         }
@@ -380,12 +435,11 @@ async fn tokio_main(
 
         #[cfg(feature = "trainer")]
         Commands::Bench(args) => {
-            let crate::cli::bench::BenchArgs {
-                model,
-                batch_size,
-                seq_len,
-            } = args;
-            commands::bench::run_benchmark(&model, batch_size, seq_len).await?;
+            use pmetal_core::jobs::BenchSpec;
+            let mut spec = BenchSpec::from(args);
+            spec.normalize()
+                .map_err(|errors| commands::invalid_spec::<BenchSpec>(&errors))?;
+            commands::bench::run_benchmark(&spec.model, spec.batch_size, spec.seq_len).await?;
         }
 
         #[cfg(feature = "trainer")]
@@ -558,6 +612,15 @@ async fn tokio_main(
         }
 
         #[cfg(feature = "image")]
+        Commands::Image(args) => {
+            use pmetal_core::jobs::ImageSpec;
+            let mut spec = ImageSpec::from(args);
+            spec.normalize()
+                .map_err(|errors| commands::invalid_spec::<ImageSpec>(&errors))?;
+            commands::image::run_image(spec).await?;
+        }
+
+        #[cfg(feature = "image")]
         Commands::Upscale(args) => {
             use pmetal_core::jobs::UpscaleSpec;
             let mut spec = UpscaleSpec::from(args);
@@ -573,6 +636,15 @@ async fn tokio_main(
             spec.normalize()
                 .map_err(|errors| commands::invalid_spec::<ComposeSpec>(&errors))?;
             commands::compose::run_compose(spec).await?;
+        }
+
+        #[cfg(feature = "video")]
+        Commands::Video(args) => {
+            use pmetal_core::jobs::VideoSpec;
+            let mut spec = VideoSpec::from(args);
+            spec.normalize()
+                .map_err(|errors| commands::invalid_spec::<VideoSpec>(&errors))?;
+            commands::video::run_video(spec).await?;
         }
 
         #[cfg(feature = "lora")]
@@ -657,19 +729,16 @@ async fn tokio_main(
         }
 
         Commands::Tokenize(args) => {
-            let crate::cli::tokenize::TokenizeArgs {
-                input,
-                output,
-                tokenizer,
-                text_column,
-                docs_per_shard,
-            } = args;
+            use pmetal_core::jobs::TokenizeSpec;
+            let mut spec = TokenizeSpec::from(args);
+            spec.normalize()
+                .map_err(|errors| commands::invalid_spec::<TokenizeSpec>(&errors))?;
             commands::tokenize::run_tokenize(
-                &input,
-                &output,
-                &tokenizer,
-                &text_column,
-                docs_per_shard,
+                &spec.input,
+                &spec.output,
+                &spec.tokenizer,
+                &spec.text_column,
+                spec.docs_per_shard,
             )
             .await?;
         }
@@ -717,6 +786,10 @@ async fn tokio_main(
 
         #[cfg(feature = "trainer")]
         Commands::EmbedTrain(args) => {
+            use pmetal_core::jobs::EmbedTrainSpec;
+            let mut spec = EmbedTrainSpec::from(args.clone());
+            spec.normalize()
+                .map_err(|errors| commands::invalid_spec::<EmbedTrainSpec>(&errors))?;
             let crate::cli::embed_train::EmbedTrainArgs {
                 model,
                 dataset,
@@ -764,7 +837,11 @@ async fn tokio_main(
 
         #[cfg(feature = "trainer")]
         Commands::Pretrain(args) => {
-            let job_id = format!("pretrain:{}", args.arch);
+            use pmetal_core::jobs::PretrainSpec;
+            let mut spec = PretrainSpec::from(args.clone());
+            spec.normalize()
+                .map_err(|errors| commands::invalid_spec::<PretrainSpec>(&errors))?;
+            let job_id = format!("pretrain:{}", spec.arch);
             commands::with_run_context(log_events_path.as_deref(), &job_id, |ctx| {
                 commands::pretrain::run_pretrain(args, ctx)
             })
@@ -774,6 +851,74 @@ async fn tokio_main(
         #[cfg(feature = "distributed")]
         Commands::Cluster(args) => {
             commands::cluster::run(args.command).await?;
+        }
+
+        Commands::Plugin { action } => match action {
+            PluginAction::New { name, output } => {
+                let parent = output.unwrap_or_else(|| PathBuf::from("."));
+                let dest = parent.join(&name);
+                pmetal_runtime::plugin_abi::scaffold_rust_plugin(&name, &dest)?;
+                println!(
+                    "Scaffolded PMETAL_PLUGIN_ABI_V1 plugin crate at {}",
+                    dest.display()
+                );
+            }
+            PluginAction::List => {
+                let Some(dir) = pmetal_runtime::plugin_abi::PluginRegistry::default_dir() else {
+                    anyhow::bail!("cannot determine HOME directory");
+                };
+                let reg = pmetal_runtime::plugin_abi::PluginRegistry::discover(&dir);
+                let list = reg.list();
+                if list.is_empty() {
+                    println!("No plugins found under {}", dir.display());
+                } else {
+                    for (path, m) in list {
+                        println!(
+                            "{:<24} v{:<10} {:?} ({})",
+                            m.name,
+                            m.version,
+                            m.kind,
+                            path.display()
+                        );
+                    }
+                }
+            }
+        },
+
+        #[cfg(feature = "mcp")]
+        Commands::McpClient { action } => {
+            let load_cfg =
+                |custom: Option<PathBuf>| -> anyhow::Result<pmetal_mcp::client::McpServersConfig> {
+                    let p = custom
+                        .or_else(pmetal_mcp::client::McpServersConfig::default_path)
+                        .ok_or_else(|| anyhow::anyhow!("cannot locate ~/.pmetal/mcp.json"))?;
+                    Ok(pmetal_mcp::client::McpServersConfig::load_or_empty(&p)?)
+                };
+            match action {
+                McpClientAction::List { config } => {
+                    let cfg = load_cfg(config)?;
+                    let tools = pmetal_mcp::client::list_configured_tools(&cfg).await;
+                    if tools.is_empty() {
+                        println!("No active external MCP tools found.");
+                    } else {
+                        for t in tools {
+                            println!(
+                                "{:<32} {}",
+                                t.namespaced,
+                                t.description.as_deref().unwrap_or("")
+                            );
+                        }
+                    }
+                }
+                McpClientAction::Call { tool, args, config } => {
+                    let cfg = load_cfg(config)?;
+                    let parsed: serde_json::Value = serde_json::from_str(&args)?;
+                    let out = pmetal_mcp::client::call_configured_tool(&cfg, &tool, parsed)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                }
+            }
         }
     }
 

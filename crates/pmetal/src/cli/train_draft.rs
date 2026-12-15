@@ -3,7 +3,7 @@
 use clap::Args;
 use pmetal_core::jobs::TrainDraftSpec;
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 pub struct TrainDraftArgs {
     /// Frozen Qwen3 target model ID or local path.
     #[arg(long = "target")]

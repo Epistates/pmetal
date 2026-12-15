@@ -4,21 +4,19 @@ use pmetal_core::jobs::ServeSpec;
 /// CORS origins and request limit, with `api_keys` (`--api-key`) and the keys of
 /// `PMETAL_API_KEY` (comma-separated) as the keys clients must send.
 #[cfg(feature = "serve")]
-fn parse_startup_adapters(
-    adapters: &[String],
-) -> anyhow::Result<Vec<(String, std::path::PathBuf)>> {
-    adapters
+fn parse_named_pairs(entries: &[String], flag: &str) -> anyhow::Result<Vec<(String, String)>> {
+    entries
         .iter()
         .map(|entry| {
-            let (name, path) = entry
+            let (name, value) = entry
                 .split_once('=')
-                .ok_or_else(|| anyhow::anyhow!("--adapter '{entry}' must be NAME=PATH"))?;
+                .ok_or_else(|| anyhow::anyhow!("{flag} '{entry}' must be NAME=VALUE"))?;
             let name = name.trim();
-            let path = path.trim();
-            if name.is_empty() || path.is_empty() {
-                anyhow::bail!("--adapter '{entry}' must have non-empty NAME and PATH");
+            let value = value.trim();
+            if name.is_empty() || value.is_empty() {
+                anyhow::bail!("{flag} '{entry}' must have non-empty key and value");
             }
-            Ok((name.to_owned(), std::path::PathBuf::from(path)))
+            Ok((name.to_owned(), value.to_owned()))
         })
         .collect()
 }
@@ -84,7 +82,11 @@ fn access_config(
                 .map(str::to_owned),
         );
     }
-    let startup_adapters = parse_startup_adapters(&spec.adapter)?;
+    let startup_adapters = parse_named_pairs(&spec.adapter, "--adapter")?
+        .into_iter()
+        .map(|(k, v)| (k, std::path::PathBuf::from(v)))
+        .collect();
+    let lan_peers = parse_named_pairs(&spec.peer, "--peer")?;
     #[cfg(feature = "distributed")]
     let disaggregated = parse_disaggregated_role(spec)?;
     #[cfg(not(feature = "distributed"))]
@@ -108,6 +110,10 @@ fn access_config(
         .max_choices(spec.max_choices)
         .max_adapters(spec.max_adapters)
         .startup_adapters(startup_adapters)
+        .max_models(spec.max_models)
+        .lan_peers(lan_peers)
+        .lan_discovery(spec.lan)
+        .allow_web_search(spec.web_search)
         .build();
     #[cfg(feature = "distributed")]
     {
@@ -124,9 +130,11 @@ async fn speech_load(
     voices: &[String],
 ) -> anyhow::Result<pmetal_serve::server::ModelLoad<pmetal_serve::SpeechEngine>> {
     let path = pmetal_hub::resolve_model_path(id, None, None).await?;
-    if !path.join("speech_tokenizer").join("config.json").is_file() {
+    if !path.join("speech_tokenizer").join("config.json").is_file()
+        && !pmetal_speech::is_kokoro_dir(&path)
+    {
         anyhow::bail!(
-            "--tts-model {id} is not a Qwen3-TTS model: {} has no speech_tokenizer/config.json",
+            "--tts-model {id} is not a Qwen3-TTS or Kokoro-82M model: {} has neither speech_tokenizer/config.json nor Kokoro config",
             path.display()
         );
     }
@@ -145,9 +153,7 @@ async fn speech_load(
     let model_id = id.to_owned();
     Ok(pmetal_serve::server::ModelLoad {
         id: model_id.clone(),
-        load: Box::new(move || {
-            pmetal_serve::SpeechEngine::load_qwen3_tts(model_id, path, recordings)
-        }),
+        load: Box::new(move || pmetal_serve::SpeechEngine::load_tts(model_id, path, recordings)),
     })
 }
 
@@ -206,6 +212,36 @@ async fn image_upscale_load(
     })
 }
 
+/// The FLUX.1 text-to-image / edit model named by `--image-gen-model`, resolved now
+/// and loaded once the server is up.
+#[cfg(feature = "serve")]
+async fn image_gen_load(
+    id: &str,
+    quant_str: &str,
+) -> anyhow::Result<pmetal_serve::server::ModelLoad<pmetal_serve::ImageGenEngine>> {
+    use pmetal_image::QuantizationMode;
+    use pmetal_serve::ImageGenEngine;
+    use pmetal_serve::server::ModelLoad;
+
+    let quant: QuantizationMode = quant_str.parse().map_err(anyhow::Error::msg)?;
+    tracing::info!("Resolving image generation model: {id}");
+    let path = if let Some((dir, _)) =
+        pmetal_image::resolve_bundle_dir_and_gguf(std::path::Path::new(id), None)
+    {
+        dir
+    } else if std::path::Path::new(id).join("transformer").is_dir() {
+        std::path::PathBuf::from(id)
+    } else {
+        pmetal_hub::resolve_model_path(id, None, None).await?
+    };
+    let id_owned = id.to_owned();
+    let label = id.to_owned();
+    Ok(ModelLoad {
+        id: id_owned,
+        load: Box::new(move || ImageGenEngine::load_flux(label, path, quant)),
+    })
+}
+
 #[cfg(feature = "serve")]
 async fn music_load(
     id: &str,
@@ -235,6 +271,33 @@ async fn music_load(
     })
 }
 
+#[cfg(feature = "serve")]
+async fn video_load(
+    id: &str,
+    precision_str: &str,
+    staged: bool,
+) -> anyhow::Result<pmetal_serve::server::ModelLoad<pmetal_serve::video::VideoEngine>> {
+    use pmetal_serve::server::ModelLoad;
+    use pmetal_serve::video::VideoEngine;
+
+    let p = std::path::Path::new(id);
+    let path = if p.is_dir() && p.join("model_index.json").is_file() {
+        p.to_path_buf()
+    } else {
+        let dl_opts = pmetal_hub::DownloadOptions::default();
+        pmetal_hub::resolve_model_path_with(id, &dl_opts).await?
+    };
+    let id_owned = id.to_owned();
+    let label = id.to_owned();
+    let precision_owned = precision_str.to_owned();
+    Ok(ModelLoad {
+        id: id_owned,
+        load: Box::new(move || {
+            VideoEngine::load_wan_with_options(label, path, &precision_owned, staged)
+        }),
+    })
+}
+
 /// Start the OpenAI-compatible inference server.
 ///
 /// The server listens at once and loads its models behind it: `/health`
@@ -247,6 +310,91 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
     pmetal_runtime::memory::set_buffer_cache_limit(
         usize::try_from(spec.cache_limit.saturating_mul(1 << 20)).unwrap_or(usize::MAX),
     );
+    if spec.dist.as_deref() == Some("tensor") {
+        #[cfg(feature = "distributed")]
+        {
+            let rdma = pmetal_distributed::LocalRdmaCapabilities::probe();
+            let group_world = pmetal_runtime::distributed::Group::init(false)
+                .map(|g| g.size())
+                .unwrap_or(1);
+            if group_world > 1 {
+                tracing::info!(
+                    world_size = group_world,
+                    rdma_ctl = ?rdma.rdma_ctl,
+                    fast_synch = rdma.fast_synch_recommended,
+                    "--dist tensor active across distributed group"
+                );
+            } else {
+                tracing::info!(
+                    rdma_ctl = ?rdma.rdma_ctl,
+                    fast_synch = rdma.fast_synch_recommended,
+                    "--dist tensor enabled; single-Mac rank (pass distributed hostfile or `pmetal cluster join` for multi-Mac TP)"
+                );
+            }
+        }
+        #[cfg(not(feature = "distributed"))]
+        anyhow::bail!("--dist tensor requires the 'distributed' feature");
+    }
+    let dynamic_max_seq = spec.max_seq_len;
+    let dynamic_cache_req = pmetal::inference_runner::CacheModeRequest {
+        kv_quant: spec.kv_quant,
+        kv_k_bits: spec.kv_k_bits,
+        kv_v_bits: spec.kv_v_bits,
+        kv_group_size: spec.kv_group_size,
+        kv_turboquant: spec.kv_turboquant,
+        kv_turboquant_preset: spec
+            .kv_turboquant_preset
+            .as_deref()
+            .map(|name| name.parse::<pmetal::inference_runner::TurboQuantPreset>())
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("--kv-turboquant-preset: {e}"))?,
+        no_kv_quant: spec.no_kv_quant,
+        fp8: spec.fp8,
+    };
+    let llm_loader: pmetal_serve::LlmLoader = std::sync::Arc::new(move |requested_id: &str| {
+        let req_id = requested_id.to_owned();
+        let cache_req = dynamic_cache_req;
+        Box::pin(async move {
+            let model_path = pmetal_hub::resolve_model_path(&req_id, None, None)
+                .await
+                .map_err(|_| pmetal_serve::error::ServeError::ModelNotFound(req_id.clone()))?;
+            tokio::task::spawn_blocking(move || {
+                let tokenizer = pmetal_data::Tokenizer::from_model_path(&model_path)
+                    .map_err(|e| pmetal_serve::error::ServeError::Internal(e.to_string()))?;
+                let load_path = model_path.clone();
+                let load = move || -> anyhow::Result<pmetal_models::dispatcher::DynamicModel> {
+                    pmetal_models::dispatcher::DynamicModel::load_with_options(
+                        &load_path,
+                        pmetal_models::dispatcher::DynamicModelLoadOptions {
+                            keep_quantized: true,
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+                };
+                let seq_len = dynamic_max_seq.unwrap_or_else(|| {
+                    pmetal::inference_runner::default_serve_context_len(&model_path, 1).tokens
+                });
+                let engine = pmetal_serve::InferenceEngine::new_with_backend(
+                    load,
+                    tokenizer,
+                    req_id,
+                    &model_path,
+                    seq_len,
+                    false,
+                    4096,
+                )
+                .map_err(|e| pmetal_serve::error::ServeError::Internal(e.to_string()))?
+                .with_cache_request(cache_req);
+                engine
+                    .warm_up()
+                    .map_err(|e| pmetal_serve::error::ServeError::Internal(e.to_string()))?;
+                Ok(engine)
+            })
+            .await
+            .map_err(|e| pmetal_serve::error::ServeError::Internal(e.to_string()))?
+        })
+    });
     let speech = match spec.tts_model.as_deref() {
         Some(id) => Some(speech_load(id, &spec.tts_voice).await?),
         None => None,
@@ -259,17 +407,28 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         Some(id) => Some(image_upscale_load(id, &spec.image_quant).await?),
         None => None,
     };
+    let image_gen = match spec.image_gen_model.as_deref() {
+        Some(id) => Some(image_gen_load(id, &spec.image_gen_quant).await?),
+        None => None,
+    };
     let music = match spec.music_model.as_deref() {
         Some(id) => Some(music_load(id, &spec.music_precision, spec.music_staged).await?),
+        None => None,
+    };
+    let video = match spec.video_model.as_deref() {
+        Some(id) => Some(video_load(id, &spec.video_precision, spec.video_staged).await?),
         None => None,
     };
     if spec.model.trim().is_empty() {
         let loads = ModelLoads {
             llm: None,
+            llm_loader: Some(llm_loader),
             speech,
             transcription,
+            image_gen,
             image_upscale,
             music,
+            video,
         };
         return run_server_loading(loads, access_config(&spec, api_keys)?).await;
     }
@@ -321,16 +480,8 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
     let experts_dir = experts_dir.clone();
     let ple_model = ple_model.clone();
     let loop_layers = loop_layers.clone();
-    let ple_offload_mode: pmetal_runtime::disk_embedding::PleOffloadMode =
-        match ple_offload.as_str() {
-            "auto" => pmetal_runtime::disk_embedding::PleOffloadMode::Auto,
-            "on" => pmetal_runtime::disk_embedding::PleOffloadMode::On,
-            "off" => pmetal_runtime::disk_embedding::PleOffloadMode::Off,
-            "disable" => pmetal_runtime::disk_embedding::PleOffloadMode::Disable,
-            other => {
-                anyhow::bail!("invalid --ple-offload `{other}`: expected auto, on, off, or disable")
-            }
-        };
+    let ple_offload_mode =
+        pmetal::inference_runner::parse_ple_offload(&ple_offload).map_err(anyhow::Error::msg)?;
     let lora = lora.clone();
     let kv_turboquant_preset = kv_turboquant_preset.clone();
     let draft_model = draft_model.clone();
@@ -347,13 +498,20 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
     // Resolve model path
     tracing::info!("Resolving model: {}", model_id);
     let model_path = pmetal_hub::resolve_model_path(&model_id, None, None).await?;
+    let _ = crate::commands::preflight_model_dir(&model_path, Some("eval"), &model_id)?;
     let ple_model_path = if let Some(ref donor) = ple_model {
         Some(pmetal_hub::resolve_model_path(donor, None, None).await?)
     } else {
         None
     };
     if pmetal_models::decision::is_decision_model(&model_path) {
-        if speech.is_some() || transcription.is_some() || image_upscale.is_some() {
+        if speech.is_some()
+            || transcription.is_some()
+            || image_upscale.is_some()
+            || image_gen.is_some()
+            || music.is_some()
+            || video.is_some()
+        {
             anyhow::bail!(
                 "a decision model serves alone on /v1/systemone; serve other models from their own `pmetal serve` instance"
             );
@@ -637,10 +795,13 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
             id: model_id,
             load: Box::new(load_engine),
         }),
+        llm_loader: Some(llm_loader),
         speech,
         transcription,
+        image_gen,
         image_upscale,
         music,
+        video,
     };
     run_server_loading(loads, access_config(&spec, api_keys)?).await
 }
@@ -674,12 +835,13 @@ mod tests {
 
     #[test]
     fn parse_startup_adapters_validates_format() {
-        let ok = parse_startup_adapters(&["lora1=/tmp/a".into(), "lora2=/tmp/b".into()]).unwrap();
+        let ok = parse_named_pairs(&["lora1=/tmp/a".into(), "lora2=/tmp/b".into()], "--adapter")
+            .unwrap();
         assert_eq!(ok.len(), 2);
         assert_eq!(ok[0].0, "lora1");
-        assert!(parse_startup_adapters(&["missing_equals".into()]).is_err());
-        assert!(parse_startup_adapters(&["=/tmp/a".into()]).is_err());
-        assert!(parse_startup_adapters(&["name=".into()]).is_err());
+        assert!(parse_named_pairs(&["missing_equals".into()], "--adapter").is_err());
+        assert!(parse_named_pairs(&["=/tmp/a".into()], "--adapter").is_err());
+        assert!(parse_named_pairs(&["name=".into()], "--adapter").is_err());
     }
 
     #[cfg(feature = "distributed")]

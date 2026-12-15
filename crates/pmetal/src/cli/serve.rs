@@ -7,7 +7,9 @@ use pmetal_core::jobs::ServeSpec;
 #[derive(Args, Debug)]
 pub struct ServeArgs {
     /// The language model: a Hugging Face id or a local path. May be left
-    /// out when --tts-model or --stt-model is given.
+    /// out when a media model (--tts-model, --stt-model, --image-model,
+    /// --image-gen-model, --music-model, --video-model), --dynamic, --lan,
+    /// or --peer is given.
     #[arg(short, long = "model")]
     pub model: Option<String>,
 
@@ -42,6 +44,14 @@ pub struct ServeArgs {
     #[arg(long = "image-quant", default_value = "none", value_parser = ["none", "q8", "q4", "mxfp4", "nvfp4"])]
     pub image_quant: String,
 
+    /// A FLUX.1 model (Hugging Face id or local path) to serve on /v1/images/generations & /v1/images/edits.
+    #[arg(long = "image-gen-model")]
+    pub image_gen_model: Option<String>,
+
+    /// Quantization applied when loading --image-gen-model: none (BF16), q8, q4, mxfp4, or nvfp4
+    #[arg(long = "image-gen-quant", default_value = "q4", value_parser = ["none", "q8", "q4", "mxfp4", "nvfp4"])]
+    pub image_gen_quant: String,
+
     /// An ACE-Music-V1-Flash bundle (Hugging Face id or local path) to serve
     /// warm on /v1/audio/music.
     #[arg(long = "music-model")]
@@ -54,6 +64,18 @@ pub struct ServeArgs {
     /// Unload ACE-Music stages sequentially instead of keeping LM+DiT+Decoder resident
     #[arg(long = "music-staged")]
     pub music_staged: bool,
+
+    /// A Wan2.1/Wan2.2 video generation bundle (Hugging Face id or local path) to serve on /v1/videos/generations.
+    #[arg(long = "video-model")]
+    pub video_model: Option<String>,
+
+    /// Weight precision applied when loading --video-model: q4, q8, bf16, mxfp4, or nvfp4
+    #[arg(long = "video-precision", default_value = "q4", value_parser = ["q4", "q8", "bf16", "mxfp4", "nvfp4"])]
+    pub video_precision: String,
+
+    /// Stage --video-model components sequentially instead of keeping UMT5+DiT+VAE resident
+    #[arg(long = "video-staged")]
+    pub video_staged: bool,
 
     /// Port to listen on
     #[arg(short, long = "port", default_value_t = 8080)]
@@ -303,6 +325,30 @@ pub struct ServeArgs {
     /// Dynamically adjust DFlash speculative draft width from acceptance rate.
     #[arg(long = "adaptive-verify")]
     pub adaptive_verify: bool,
+
+    /// Maximum resident models kept in the dynamic multi-model LRU pool.
+    #[arg(long = "max-models", default_value_t = 2)]
+    pub max_models: usize,
+
+    /// Run in dynamic daemon mode without preloading a startup model.
+    #[arg(long = "dynamic")]
+    pub dynamic: bool,
+
+    /// Distributed execution mode (`tensor` for multi-Mac tensor parallelism).
+    #[arg(long = "dist", value_parser = ["tensor"])]
+    pub dist: Option<String>,
+
+    /// Static LAN peer (`NAME=URL`, e.g. `studio=http://mac-studio.local:8080`) for `model@peer`.
+    #[arg(long = "peer")]
+    pub peer: Vec<String>,
+
+    /// Enable automatic LAN peer discovery and `<model>@<peer>` aggregation.
+    #[arg(long = "lan")]
+    pub lan: bool,
+
+    /// Enable live web retrieval when requests supply `web_search_options`.
+    #[arg(long = "web-search")]
+    pub web_search: bool,
 }
 
 impl ServeArgs {
@@ -318,9 +364,14 @@ impl ServeArgs {
             stt_aligner: self.stt_aligner,
             image_model: self.image_model,
             image_quant: self.image_quant,
+            image_gen_model: self.image_gen_model,
+            image_gen_quant: self.image_gen_quant,
             music_model: self.music_model,
             music_precision: self.music_precision,
             music_staged: self.music_staged,
+            video_model: self.video_model,
+            video_precision: self.video_precision,
+            video_staged: self.video_staged,
             host: self.host,
             port: self.port,
             cors_origin: self.cors_origin,
@@ -375,6 +426,12 @@ impl ServeArgs {
             expert_cache_policy: self.expert_cache_policy,
             residency_bias: self.residency_bias,
             adaptive_verify: self.adaptive_verify,
+            max_models: self.max_models,
+            dynamic: self.dynamic,
+            dist: self.dist,
+            peer: self.peer,
+            lan: self.lan,
+            web_search: self.web_search,
         };
         (spec, self.api_key)
     }

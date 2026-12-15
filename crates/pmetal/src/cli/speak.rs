@@ -68,6 +68,10 @@ pub struct SpeakArgs {
     #[arg(long = "max-frames")]
     pub max_frames: Option<usize>,
 
+    /// Speech speed multiplier for Kokoro-82M (0.25..=4.0, default 1.0)
+    #[arg(long = "speed")]
+    pub speed: Option<f32>,
+
     /// How text tokens are fed to the talker: prompt or interleaved
     #[arg(long = "text-input", value_parser = ["prompt", "interleaved"])]
     pub text_input: Option<String>,
@@ -83,6 +87,7 @@ impl From<SpeakArgs> for SpeakSpec {
             reference: a.reference,
             reference_text: a.reference_text,
             language: a.language,
+            speed: a.speed,
             output: a.output,
             seed: a.seed,
             temperature: a.temperature,

@@ -326,6 +326,7 @@ fn a_schedule_the_trainer_supports_reaches_it_and_a_typo_is_refused() {
 
 /// Every field survives spec → argv → clap → spec, defaults included,
 /// so the spec's `default_*` attributes and the CLI's defaults agree.
+#[cfg(feature = "trainer")]
 #[test]
 fn preference_spec_round_trip() {
     use pmetal_core::jobs::PreferenceSpec;
@@ -830,7 +831,7 @@ fn infer_spec_round_trips_every_field() {
 
 #[test]
 fn model_commands_round_trip_every_field() {
-    use pmetal_core::jobs::VocodeSpec;
+    #[cfg(feature = "merge")]
     round_trips(
         "merge",
         [
@@ -951,6 +952,7 @@ fn model_commands_round_trip_every_field() {
             _ => None,
         },
     );
+    #[cfg(feature = "lora")]
     round_trips(
         "fuse",
         [
@@ -974,27 +976,31 @@ fn model_commands_round_trip_every_field() {
             _ => None,
         },
     );
-    round_trips(
-        "vocode",
-        [
-            VocodeSpec {
-                model: "m".into(),
-                input: "i.wav".into(),
-                output: "o.wav".into(),
-                ..Default::default()
+    #[cfg(feature = "vocoder")]
+    {
+        use pmetal_core::jobs::VocodeSpec;
+        round_trips(
+            "vocode",
+            [
+                VocodeSpec {
+                    model: "m".into(),
+                    input: "i.wav".into(),
+                    output: "o.wav".into(),
+                    ..Default::default()
+                },
+                VocodeSpec {
+                    model: "m".into(),
+                    input: "i.wav".into(),
+                    output: "o.wav".into(),
+                    chunk_frames: 64,
+                },
+            ],
+            |c| match c {
+                Commands::Vocode(a) => Some(a),
+                _ => None,
             },
-            VocodeSpec {
-                model: "m".into(),
-                input: "i.wav".into(),
-                output: "o.wav".into(),
-                chunk_frames: 64,
-            },
-        ],
-        |c| match c {
-            Commands::Vocode(a) => Some(a),
-            _ => None,
-        },
-    );
+        );
+    }
 }
 
 #[cfg(feature = "speech")]
@@ -1018,6 +1024,7 @@ fn speech_commands_round_trip_every_field() {
                 reference: Some("r.m4a".into()),
                 reference_text: Some("What it says.".into()),
                 language: "english".into(),
+                speed: Some(1.15),
                 output: "o.wav".into(),
                 seed: 7,
                 temperature: Some(0.5),
@@ -1048,6 +1055,8 @@ fn speech_commands_round_trip_every_field() {
                 language: Some("en".into()),
                 prompt: Some("TurboClipboard pmetal".into()),
                 aligner: Some("aligner".into()),
+                mode: Some("clean".into()),
+                no_punctuation: true,
                 format: "json".into(),
                 output: Some("note.json".into()),
             },
@@ -1061,8 +1070,38 @@ fn speech_commands_round_trip_every_field() {
 
 #[cfg(feature = "image")]
 #[test]
-fn upscale_command_round_trips_every_field() {
-    use pmetal_core::jobs::UpscaleSpec;
+fn image_and_upscale_commands_round_trip_every_field() {
+    use pmetal_core::jobs::{ImageSpec, UpscaleSpec};
+    round_trips(
+        "image",
+        [
+            ImageSpec {
+                model: "m".into(),
+                prompt: "a glowing lighthouse".into(),
+                output: "out.png".into(),
+                ..Default::default()
+            },
+            ImageSpec {
+                model: "m".into(),
+                prompt: "a lighthouse at dusk".into(),
+                output: "out.webp".into(),
+                input: Some("sketch.png".into()),
+                strength: 0.7,
+                width: 768,
+                height: 512,
+                steps: 20,
+                guidance_scale: 4.5,
+                seed: 99,
+                quant: "q8".into(),
+                lora: vec!["style.safetensors:0.8".into()],
+                transformer_gguf: Some("flux.gguf".into()),
+            },
+        ],
+        |c| match c {
+            Commands::Image(a) => Some(a),
+            _ => None,
+        },
+    );
     round_trips(
         "upscale",
         [
@@ -1118,6 +1157,51 @@ fn upscale_command_round_trips_every_field() {
         ],
         |c| match c {
             Commands::Upscale(a) => Some(a),
+            _ => None,
+        },
+    );
+}
+
+#[cfg(feature = "video")]
+#[test]
+fn video_command_round_trips_every_field() {
+    use pmetal_core::jobs::VideoSpec;
+    round_trips(
+        "video",
+        [
+            VideoSpec {
+                model: "m".into(),
+                prompt: "a misty forest".into(),
+                output: "out.mp4".into(),
+                ..Default::default()
+            },
+            VideoSpec {
+                model: "m".into(),
+                prompt: "lanterns over water".into(),
+                negative_prompt: "blurry".into(),
+                image: Some("first.png".into()),
+                last_image: Some("last.png".into()),
+                output: "clip.mp4".into(),
+                width: 640,
+                height: 384,
+                num_frames: 17,
+                fps: 16.0,
+                steps: 20,
+                guidance_scale: 6.0,
+                guidance_scale_2: Some(3.5),
+                precision: "q8".into(),
+                scheduler: "euler".into(),
+                flow_shift: Some(3.0),
+                no_staged: true,
+                vae_tiling: true,
+                max_sequence_length: 256,
+                seed: 7,
+                video_codec: "h264_videotoolbox".into(),
+                video_crf: 22,
+            },
+        ],
+        |c| match c {
+            Commands::Video(a) => Some(a),
             _ => None,
         },
     );
@@ -1344,6 +1428,7 @@ fn data_and_tool_commands_round_trip_every_field() {
             _ => None,
         },
     );
+    #[cfg(feature = "trainer")]
     round_trips(
         "bench",
         [
@@ -1361,7 +1446,7 @@ fn data_and_tool_commands_round_trip_every_field() {
     );
 }
 
-#[cfg(feature = "trainer")]
+#[cfg(all(feature = "lora", feature = "trainer"))]
 #[test]
 fn eval_spec_round_trips_every_field() {
     round_trips(
@@ -1409,9 +1494,14 @@ fn serve_spec_round_trips_every_field_but_the_keys() {
         stt_aligner: Some("aligner".into()),
         image_model: Some("image".into()),
         image_quant: "q8".into(),
+        image_gen_model: Some("flux".into()),
+        image_gen_quant: "q4".into(),
         music_model: Some("music".into()),
         music_precision: "8bit".into(),
         music_staged: true,
+        video_model: Some("video".into()),
+        video_precision: "q8".into(),
+        video_staged: true,
         host: "0.0.0.0".into(),
         port: 9000,
         cors_origin: vec!["https://a.example".into(), "*".into()],
@@ -1466,6 +1556,12 @@ fn serve_spec_round_trips_every_field_but_the_keys() {
         expert_cache_policy: Some("lru".into()),
         residency_bias: Some(0.25),
         adaptive_verify: true,
+        max_models: 4,
+        dynamic: true,
+        dist: Some("tensor".into()),
+        peer: vec!["mac2=http://10.0.0.2:8080".into()],
+        lan: true,
+        web_search: true,
     };
     let plain = ServeSpec {
         model: "m".into(),

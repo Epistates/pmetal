@@ -401,7 +401,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     let experts_dir = experts_dir.as_deref();
     let ple_model = ple_model.as_deref();
     let loop_layers = loop_layers.as_deref();
-    let _ = (ple_offload, expert_cache_mb, adaptive_verify);
+    let _ = (ple_offload, expert_cache_mb);
     let profile_output = validated_profile_output.as_deref();
     // With --json, stdout is the one JSON object; everything a person reads
     // (the banner, the statistics) goes to stderr.
@@ -522,6 +522,11 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             draft_model.unwrap_or_default()
         );
     }
+    if adaptive_verify && !dflash_draft {
+        tracing::warn!(
+            "--adaptive-verify applies to ANE DFlash speculative verification (`--ane --draft-model <dflash-draft>`) or `pmetal serve --draft-model`"
+        );
+    }
     let mtp_owns_generation = mtp || pld || (draft_model.is_some() && !dflash_draft);
     // Only the ANE path reads `ane` from here on.
     #[cfg_attr(not(feature = "ane"), allow(unused_variables))]
@@ -539,6 +544,8 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     // Download model if needed (HuggingFace repo ID contains '/')
     let model_path = pmetal_hub::resolve_model_path(model_id, None, None).await?;
     tracing::info!("Model ready at {:?}", model_path);
+    let _model_profile =
+        crate::commands::preflight_model_dir(&model_path, Some("any_chat"), model_id)?;
     let mtp_assistant_path = match &draft_path {
         Some(path) if !dflash_draft => {
             tracing::info!("Gemma 4 MTP assistant ready at {:?}", path);
@@ -585,8 +592,8 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     if let Some(prompt_tokens) = benchmark_prompt_tokens {
         // A benchmark times a fixed generation length, not the model's budget.
         let max_tokens = max_tokens.unwrap_or(pmetal_data::inference_config::FALLBACK_MAX_TOKENS);
-        println!("Running warmup..");
-        println!(
+        say!("Running warmup..");
+        say!(
             "Timing with prompt_tokens={prompt_tokens}, generation_tokens={max_tokens}, batch_size=1."
         );
         let trials = runner.benchmark(
@@ -597,7 +604,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
         )?;
 
         for (i, trial) in trials.iter().enumerate() {
-            println!(
+            say!(
                 "Trial {}:  prompt_tps={:.3}, generation_tps={:.3}, peak_memory={:.3}",
                 i + 1,
                 trial.prompt_tps,
@@ -606,16 +613,39 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             );
         }
 
-        if !trials.is_empty() {
-            let avg = |f: fn(&pmetal::native_inference::BenchmarkTrialMetrics) -> f64| -> f64 {
+        let avg = |f: fn(&pmetal::native_inference::BenchmarkTrialMetrics) -> f64| -> f64 {
+            if trials.is_empty() {
+                0.0
+            } else {
                 trials.iter().map(f).sum::<f64>() / trials.len() as f64
-            };
-            println!(
+            }
+        };
+        if !trials.is_empty() {
+            say!(
                 "Averages: prompt_tps={:.3}, generation_tps={:.3}, peak_memory={:.3}",
                 avg(|t| t.prompt_tps),
                 avg(|t| t.generation_tps),
                 avg(|t| t.peak_memory_gb),
             );
+        }
+        if json {
+            let payload = serde_json::json!({
+                "model": model_id,
+                "prompt_tokens": prompt_tokens,
+                "generation_tokens": max_tokens,
+                "trials": trials.iter().enumerate().map(|(i, t)| serde_json::json!({
+                    "trial": i + 1,
+                    "prompt_tps": t.prompt_tps,
+                    "generation_tps": t.generation_tps,
+                    "peak_memory_gb": t.peak_memory_gb,
+                })).collect::<Vec<_>>(),
+                "averages": {
+                    "prompt_tps": avg(|t| t.prompt_tps),
+                    "generation_tps": avg(|t| t.generation_tps),
+                    "peak_memory_gb": avg(|t| t.peak_memory_gb),
+                }
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
         }
 
         return Ok(());

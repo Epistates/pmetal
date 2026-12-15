@@ -58,7 +58,18 @@ pub(crate) async fn run_search(request: SearchArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // JSON output mode: emit structured data and return early
+    let mut first_fit: Option<String> = None;
+    for result in &results {
+        if let Some(ref dev) = device_spec
+            && let Some(fit) = result.fit(dev, FIT_CONTEXT)
+            && first_fit.is_none()
+            && matches!(fit.fit_level, FitLevel::Fits | FitLevel::Tight)
+        {
+            first_fit = Some(result.model_id.clone());
+        }
+    }
+
+    // JSON output mode: emit structured data (still honoring --download below)
     if json_output {
         let json_results: Vec<serde_json::Value> = results
             .iter()
@@ -92,69 +103,60 @@ pub(crate) async fn run_search(request: SearchArgs) -> anyhow::Result<()> {
             })
             .collect();
         println!("{}", serde_json::to_string_pretty(&json_results)?);
-        return Ok(());
-    }
+    } else {
+        // Text output
+        println!("\nSearch results for '{query}':");
+        println!("{}", "=".repeat(60));
 
-    // Text output
-    println!("\nSearch results for '{query}':");
-    println!("{}", "=".repeat(60));
+        for result in &results {
+            let size_str = result
+                .estimated_params_b
+                .map(pmetal_hub::fit::format_params)
+                .unwrap_or_else(|| "?".to_string());
 
-    let mut first_fit: Option<String> = None;
-
-    for result in &results {
-        let size_str = result
-            .estimated_params_b
-            .map(pmetal_hub::fit::format_params)
-            .unwrap_or_else(|| "?".to_string());
-
-        // Fit indicator
-        let fit = device_spec
-            .as_ref()
-            .and_then(|dev| result.fit(dev, FIT_CONTEXT));
-        let fit_str = match &fit {
-            Some(fit) => {
-                if first_fit.is_none() && matches!(fit.fit_level, FitLevel::Fits | FitLevel::Tight)
-                {
-                    first_fit = Some(result.model_id.clone());
-                }
-                match fit.fit_level {
+            // Fit indicator
+            let fit = device_spec
+                .as_ref()
+                .and_then(|dev| result.fit(dev, FIT_CONTEXT));
+            let fit_str = match &fit {
+                Some(fit) => match fit.fit_level {
                     FitLevel::Fits => " [fits]".to_string(),
                     FitLevel::Tight => " [tight]".to_string(),
                     FitLevel::TooLarge => " [too large]".to_string(),
-                }
-            }
-            None => String::new(),
-        };
-        let gated = if result.gated { " [gated]" } else { "" };
+                },
+                None => String::new(),
+            };
+            let gated = if result.gated { " [gated]" } else { "" };
 
-        println!(
-            "{} ({}, {}d, {}l{}{})",
-            result.model_id, size_str, result.downloads, result.likes, fit_str, gated
-        );
+            println!(
+                "{} ({}, {}d, {}l{}{})",
+                result.model_id, size_str, result.downloads, result.likes, fit_str, gated
+            );
 
-        if detailed {
-            if let Some(fit) = &fit {
-                println!(
-                    "  Weights: {:.1}GB{}  KV: {:.1}GB ({} tokens)  Overhead: {:.1}GB  Training: {:.1}GB ({})  Batch: {}",
-                    fit.weights_gb,
-                    if fit.weights_measured { "" } else { " (est.)" },
-                    fit.kv_cache_gb,
-                    fit.context_length,
-                    fit.overhead_gb,
-                    fit.training_memory_gb,
-                    fit.training_fit.label(),
-                    fit.recommended_batch_size,
-                );
-                println!(
-                    "  Decode: ~{:.0} tok/s (estimated from memory bandwidth)",
-                    fit.estimated_tps
-                );
-                for note in &fit.notes {
-                    println!("  {note}");
+            if detailed {
+                if let Some(fit) = &fit {
+                    println!(
+                        "  Weights: {:.1}GB{}  KV: {:.1}GB ({} tokens)  Overhead: {:.1}GB  Training: {:.1}GB ({})  Batch: {}",
+                        fit.weights_gb,
+                        if fit.weights_measured { "" } else { " (est.)" },
+                        fit.kv_cache_gb,
+                        fit.context_length,
+                        fit.overhead_gb,
+                        fit.training_memory_gb,
+                        fit.training_fit.label(),
+                        fit.recommended_batch_size,
+                    );
+                    println!(
+                        "  Decode: ~{:.0} tok/s (estimated from memory bandwidth)",
+                        fit.estimated_tps
+                    );
+                    for note in &fit.notes {
+                        println!("  {note}");
+                    }
                 }
-            }
-            if let Some(license) = &result.license {
-                println!("  License: {license}");
+                if let Some(license) = &result.license {
+                    println!("  License: {license}");
+                }
             }
         }
     }
@@ -162,9 +164,19 @@ pub(crate) async fn run_search(request: SearchArgs) -> anyhow::Result<()> {
     // Auto-download first fitting model
     if download {
         if let Some(model_id) = first_fit {
-            println!("\nDownloading {model_id}...");
+            if json_output {
+                eprintln!("Downloading {model_id}...");
+            } else {
+                println!("\nDownloading {model_id}...");
+            }
             let path = pmetal_hub::download_model(&model_id, None, None).await?;
-            println!("Downloaded to: {}", path.display());
+            if json_output {
+                eprintln!("Downloaded to: {}", path.display());
+            } else {
+                println!("Downloaded to: {}", path.display());
+            }
+        } else if json_output {
+            eprintln!("No models fit on this device. Try a smaller model or quantized variant.");
         } else {
             println!("\nNo models fit on this device. Try a smaller model or quantized variant.");
         }

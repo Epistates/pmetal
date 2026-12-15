@@ -3,7 +3,7 @@
 use clap::Args;
 
 /// Thin clap argument struct for `pmetal embed-train`.
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 pub struct EmbedTrainArgs {
     /// Path to the BERT / encoder model directory.
     #[arg(short, long = "model")]

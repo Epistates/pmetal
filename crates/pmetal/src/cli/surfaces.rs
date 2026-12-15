@@ -9,10 +9,10 @@
 use clap::Parser;
 use pmetal_core::jobs::{
     BenchSpec, ComposeSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec,
-    FuseSpec, GrpoSpec, ImatrixSpec, InferSpec, MergeSpec, PackExpertsSpec, PreferenceSpec,
-    PretrainSpec, QuantizeSpec, RlkdSpec, ServeSpec, SpeakSpec, Spec, TokenizeSpec, TrainAsrSpec,
-    TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec,
-    UpscaleSpec, VocodeSpec,
+    FuseSpec, GrpoSpec, ImageSpec, ImatrixSpec, InferSpec, MergeSpec, PackExpertsSpec,
+    PreferenceSpec, PretrainSpec, QuantizeSpec, RlkdSpec, ServeSpec, SpeakSpec, Spec, TokenizeSpec,
+    TrainAsrSpec, TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec, TrainSpec, TrainTtsSpec,
+    TranscribeSpec, UpscaleSpec, VideoSpec, VocodeSpec,
 };
 use pmetal_core::spec_from_text;
 use pmetal_mcp::policy::PathPolicy;
@@ -152,9 +152,13 @@ fn every_surface_agrees_which_commands_write_an_event_log() {
         #[cfg(feature = "speech")]
         row::<TranscribeSpec>(&tools),
         #[cfg(feature = "image")]
+        row::<ImageSpec>(&tools),
+        #[cfg(feature = "image")]
         row::<UpscaleSpec>(&tools),
         #[cfg(feature = "music")]
         row::<ComposeSpec>(&tools),
+        #[cfg(feature = "video")]
+        row::<VideoSpec>(&tools),
         row::<DecideSpec>(&tools),
         row::<InferSpec>(&tools),
     ];

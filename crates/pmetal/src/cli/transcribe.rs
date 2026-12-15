@@ -28,6 +28,14 @@ pub struct TranscribeArgs {
     #[arg(long = "aligner")]
     pub aligner: Option<String>,
 
+    /// Cohere Transcribe 2.0 mode: verbatim or clean (dictation)
+    #[arg(long = "mode", value_parser = ["verbatim", "clean"])]
+    pub mode: Option<String>,
+
+    /// Omit punctuation and capitalization (Cohere Transcribe 2.0)
+    #[arg(long = "no-punctuation")]
+    pub no_punctuation: bool,
+
     /// text: the transcript alone; json: the text, the language and, with an
     /// aligner, each word's start and end in seconds
     #[arg(long = "format", default_value = "text")]
@@ -46,6 +54,8 @@ impl From<TranscribeArgs> for TranscribeSpec {
             language: a.language,
             prompt: a.prompt,
             aligner: a.aligner,
+            mode: a.mode,
+            no_punctuation: a.no_punctuation,
             format: a.format,
             output: a.output,
         }
