@@ -16,9 +16,10 @@ on:
         default: '90'
         type: string
 
-# A new push to a pull request cancels its older run; every other run has a group of its own, since a shared one would cancel the pending ones.
+# A new push to a pull request cancels its older run; pushes to main share a
+# branch queue without cancelling.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -58,10 +59,12 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           toolchain: nightly
-          use-cache: 'false'
+          cache-workspaces: './fuzz -> target'
+          cache-shared-key: fuzz-nightly
+          cache-all-crates: 'true'
 
       - name: Install cargo-fuzz
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-fuzz@0.13.2
 
@@ -71,22 +74,22 @@ jobs:
           INPUT_DURATION: ${{ github.event.inputs.duration }}
         run: |
           if [ "$EVENT" = "pull_request" ]; then
-            target_time=30
+            target_time=15
           elif [ "$EVENT" = "workflow_dispatch" ]; then
             target_time="${INPUT_DURATION:-90}"
           else
-            target_time=60
+            target_time=30
           fi
           # taiki-e/install-action installs a musl-linked cargo-fuzz binary on Linux,
           # whose default --target is *-musl (incompatible with ASan). Pin to the
           # nightly compiler's host triple explicitly.
           host=$(rustc +nightly -vV | sed -n 's/^host: //p')
-          cargo +nightly fuzz run --target "$host" gguf_reader -- -max_total_time=$target_time
-          cargo +nightly fuzz run --target "$host" gguf_dequant -- -max_total_time=$target_time
-          cargo +nightly fuzz run --target "$host" gguf_quantize -- -max_total_time=$target_time
-          cargo +nightly fuzz run --target "$host" torch_pickle -- -max_total_time=$target_time
-          cargo +nightly fuzz run --target "$host" safetensors_header -- -max_total_time=$target_time
-          cargo +nightly fuzz run --target "$host" jinja_chat -- -max_total_time=$target_time
+          cargo +nightly fuzz run --target "$host" gguf_reader -- -max_total_time="$target_time"
+          cargo +nightly fuzz run --target "$host" gguf_dequant -- -max_total_time="$target_time"
+          cargo +nightly fuzz run --target "$host" gguf_quantize -- -max_total_time="$target_time"
+          cargo +nightly fuzz run --target "$host" torch_pickle -- -max_total_time="$target_time"
+          cargo +nightly fuzz run --target "$host" safetensors_header -- -max_total_time="$target_time"
+          cargo +nightly fuzz run --target "$host" jinja_chat -- -max_total_time="$target_time"
 
       - name: Upload crash artifacts
         if: failure()

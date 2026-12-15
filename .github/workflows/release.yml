@@ -95,7 +95,7 @@ jobs:
       - name: Build CLI
         env:
           PMETAL_MLX_STATIC: '1'
-        run: cargo build --release --target aarch64-apple-darwin -p pmetal --features serve,mcp
+        run: cargo build --locked --release --target aarch64-apple-darwin -p pmetal --features serve,mcp
 
       - name: Save MLX
         if: steps.mlx.outputs.cache-hit != 'true'
@@ -109,8 +109,9 @@ jobs:
         run: |
           BIN=target/aarch64-apple-darwin/release/pmetal
           echo "Linked dylibs:"
-          otool -L "$BIN"
-          if otool -L "$BIN" | grep -q 'libmlx'; then
+          linked=$(otool -L "$BIN")
+          echo "$linked"
+          if grep -q 'libmlx' <<<"$linked"; then
             echo "ERROR: $BIN still links libmlx dynamically — it will not run off this machine."
             exit 1
           fi
@@ -158,7 +159,8 @@ jobs:
           METALLIB="target/aarch64-apple-darwin/release/mlx.metallib"
           CERT_IMPORTED=false
 
-          if security find-identity -v -p codesigning | grep -q "Developer ID Application"; then
+          identities=$(security find-identity -v -p codesigning)
+          if grep -q "Developer ID Application" <<<"$identities"; then
             CERT_IMPORTED=true
           fi
 
@@ -339,7 +341,8 @@ jobs:
 
       - name: Verify certificate import
         run: |
-          if security find-identity -v -p codesigning | grep -q "Developer ID Application"; then
+          identities=$(security find-identity -v -p codesigning)
+          if grep -q "Developer ID Application" <<<"$identities"; then
             echo "APPLE_CERT_IMPORTED=true" >> "$GITHUB_ENV"
             echo "Apple Developer ID certificate found"
           else
@@ -390,8 +393,9 @@ jobs:
           BIN="$APP_PATH/Contents/MacOS/pmetal-gui"
           [ -f "$BIN" ] || BIN=$(find "$APP_PATH/Contents/MacOS" -type f -perm +111 ! -name pmetal | head -n 1)
           echo "Linked dylibs for $BIN:"
-          otool -L "$BIN"
-          if otool -L "$BIN" | grep -q 'libmlx'; then
+          linked=$(otool -L "$BIN")
+          echo "$linked"
+          if grep -q 'libmlx' <<<"$linked"; then
             echo "ERROR: the app still links libmlx dynamically — it will not launch off this machine (#21)."
             exit 1
           fi
@@ -543,7 +547,7 @@ jobs:
           cache-on-failure: 'true'
           save-cache: 'true'
 
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: just
 
@@ -573,10 +577,11 @@ jobs:
         run: |
           set -euo pipefail
           ls -lh target/wheels/*.whl
-          unzip -l target/wheels/*-abi3-*.whl | grep -q 'pmetal/mlx.metallib$'
-          unzip -l target/wheels/*-abi3-*.whl | grep -q 'pmetal/_bin/pmetal$'
-          unzip -l target/wheels/*-abi3-*.whl | grep -q 'pmetal/py.typed$'
-          unzip -l target/wheels/*-abi3-*.whl | grep -q 'pmetal/pmetal.pyi$'
+          whl_listing=$(unzip -l target/wheels/*-abi3-*.whl)
+          grep -q 'pmetal/mlx.metallib$' <<<"$whl_listing"
+          grep -q 'pmetal/_bin/pmetal$' <<<"$whl_listing"
+          grep -q 'pmetal/py.typed$' <<<"$whl_listing"
+          grep -q 'pmetal/pmetal.pyi$' <<<"$whl_listing"
 
       - name: Save MLX
         if: steps.mlx.outputs.cache-hit != 'true'
@@ -631,7 +636,13 @@ jobs:
 
           # Generate combined checksums
           cd final-release
-          sha256sum *.tar.gz *.dmg *.whl 2>/dev/null | grep -v "No such file" > SHA256SUMS || true
+          shopt -s nullglob
+          sha256_inputs=(./*.tar.gz ./*.dmg ./*.whl)
+          if (( ${#sha256_inputs[@]} > 0 )); then
+            sha256sum "${sha256_inputs[@]}" > SHA256SUMS
+          else
+            : > SHA256SUMS
+          fi
           cat SHA256SUMS
 
       - name: Attest SLSA build provenance
@@ -663,8 +674,13 @@ jobs:
           cd final-release
 
           # Find the updater .tar.gz and .sig for macOS
-          UPDATER_TAR=$(ls *.app.tar.gz 2>/dev/null | head -1)
-          UPDATER_SIG=$(ls *.app.tar.gz.sig 2>/dev/null | head -1)
+          shopt -s nullglob
+          updater_tars=(./*.app.tar.gz)
+          updater_sigs=(./*.app.tar.gz.sig)
+          UPDATER_TAR="${updater_tars[0]:-}"
+          UPDATER_SIG="${updater_sigs[0]:-}"
+          UPDATER_TAR="${UPDATER_TAR#./}"
+          UPDATER_SIG="${UPDATER_SIG#./}"
 
           if [ -n "$UPDATER_TAR" ] && [ -n "$UPDATER_SIG" ]; then
             SIGNATURE=$(cat "$UPDATER_SIG")

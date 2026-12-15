@@ -142,7 +142,7 @@ runs:
                 fuzz=true
                 ;;
               .github/workflows/*)
-                # Other workflow files (release, docs, dependencies, nightly) only
+                # Other workflow files (release, docs, dependencies) only
                 # need the Linux validation/deny job, not macOS builds.
                 ;;
               # GUI Tauri Rust vs GUI build/manifest vs frontend-only.

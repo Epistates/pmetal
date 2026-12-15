@@ -9,9 +9,11 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# A new push to a pull request cancels its older run; every other run has a group of its own, since a shared one would cancel the pending ones.
+# A new push to a pull request cancels its older run; pushes to main share a
+# branch queue without cancelling so cache saves and `before` diffs stay intact
+# without piling up concurrent macOS runners.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -54,10 +56,10 @@ jobs:
           EVENT: ${{ github.event_name }}
           BINDINGS: ${{ steps.code.outputs.python_bindings }}
         run: |
-          if [[ "$EVENT" == "pull_request" && "$BINDINGS" != "true" ]]; then
-            echo "versions=3.11 3.15" >> "$GITHUB_OUTPUT"
-          else
+          if [[ "$BINDINGS" == "true" || "$EVENT" == "workflow_dispatch" ]]; then
             echo "versions=3.11 3.14 3.15" >> "$GITHUB_OUTPUT"
+          else
+            echo "versions=3.11 3.15" >> "$GITHUB_OUTPUT"
           fi
 
   lint:
@@ -81,14 +83,14 @@ jobs:
           uvx ruff check .
           uvx ruff format --check .
 
-  # The abi3 wheel is built once on Python 3.11; the optional free-threaded
-  # 3.14t wheel is then built in the same job reusing target/wheel and staged binaries.
+  # Builds the wheel(s) and runs pytest across target Python interpreters on a
+  # single macOS runner, avoiding a second runner queue wait and artifact round-trip.
   wheel:
-    name: Wheel (macOS aarch64)
+    name: Wheel & Tests (macOS aarch64)
     needs: [changes, lint]
     if: ${{ !cancelled() && needs.changes.outputs.python != 'false' && needs.lint.result != 'failure' && needs.lint.result != 'cancelled' }}
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 50
     env:
       # Keep panic="unwind" from [profile.wheel] and static MLX, while skipping
       # fat LTO in CI so linking completes in minutes instead of 40+ minutes.
@@ -112,13 +114,14 @@ jobs:
           cache-all-crates: 'true'
           cache-on-failure: 'true'
 
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: just
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
+          cache-dependency-glob: crates/pmetal-py/pyproject.toml
 
       - name: Build abi3 wheel
         run: |
@@ -138,14 +141,16 @@ jobs:
         run: |
           set -euo pipefail
           ls target/wheels
-          unzip -l target/wheels/*.whl | grep -q 'pmetal/mlx.metallib$'
-          unzip -l target/wheels/*.whl | grep -q 'pmetal/_bin/pmetal$'
-          unzip -l target/wheels/*.whl | grep -q 'pmetal/py.typed$'
-          unzip -l target/wheels/*.whl | grep -q 'pmetal/pmetal.pyi$'
+          whl_listing=$(unzip -l target/wheels/*.whl)
+          grep -q 'pmetal/mlx.metallib$' <<<"$whl_listing"
+          grep -q 'pmetal/_bin/pmetal$' <<<"$whl_listing"
+          grep -q 'pmetal/py.typed$' <<<"$whl_listing"
+          grep -q 'pmetal/pmetal.pyi$' <<<"$whl_listing"
 
-      # Reuses staged _bin/pmetal, mlx.metallib, and target/wheel artifacts from the abi3 build.
+      # Reuses staged _bin/pmetal, mlx.metallib, and target/wheel artifacts from the abi3 build;
+      # skipped on unrelated commits since release.yml builds 3.14t for releases.
       - name: Build free-threaded wheel (Python 3.14t, optional)
-        if: ${{ github.event_name != 'pull_request' || needs.changes.outputs.python_bindings == 'true' }}
+        if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.python_bindings == 'true' }}
         continue-on-error: true
         run: |
           set -euo pipefail
@@ -158,42 +163,14 @@ jobs:
             --interpreter "$GITHUB_WORKSPACE/.venv-314t/bin/python"
           ls "$GITHUB_WORKSPACE"/target/wheels/*-cp314-cp314t-macosx_14_0_arm64.whl
 
-      - name: Upload wheels
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: pmetal-wheel-macos-aarch64
-          path: target/wheels/*.whl
-          retention-days: 1
-          if-no-files-found: error
-
-  # Single macOS runner tests every target Python interpreter cleanly in isolated uv venvs.
-  test:
-    name: Tests (macOS aarch64)
-    needs: [changes, wheel]
-    runs-on: macos-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Fetch wheels
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: pmetal-wheel-macos-aarch64
-          path: target/wheels
-
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-          cache-dependency-glob: crates/pmetal-py/pyproject.toml
-
       - name: Test abi3 wheel across Python versions
         env:
           VERSIONS: ${{ needs.changes.outputs.versions }}
         run: |
           set -euo pipefail
-          whl=$(ls "$GITHUB_WORKSPACE"/target/wheels/*-abi3-*.whl | head -n 1)
+          shopt -s nullglob
+          abi3_whls=("$GITHUB_WORKSPACE"/target/wheels/*-abi3-*.whl)
+          whl="${abi3_whls[0]}"
           for ver in $VERSIONS; do
             echo "::group::Testing abi3 wheel on Python $ver"
             venv="$RUNNER_TEMP/venv-$ver"
@@ -216,6 +193,7 @@ jobs:
           done
 
       - name: Test free-threaded wheel (Python 3.14t, GIL off)
+        if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.python_bindings == 'true' }}
         continue-on-error: true
         run: |
           set -euo pipefail
@@ -237,8 +215,9 @@ jobs:
   # Single stable check main requires; a skipped job counts as passed.
   python:
     name: Python
-    needs: [changes, lint, wheel, test]
+    needs: [changes, lint, wheel]
     if: always()
+    permissions: {}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
