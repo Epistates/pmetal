@@ -969,6 +969,98 @@ async fn decide(
     }
 }
 
+/// Arguments for running Python or Bash inside the Seatbelt sandbox.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SandboxRunArgs {
+    /// Tool kind: `"python"` or `"bash"`.
+    kind: String,
+    /// Python source or bash command to execute.
+    code: String,
+    /// Timeout in seconds (default 15, max 120).
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+/// Arguments for listing tools configured in `~/.pmetal/mcp.json`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct McpExternalListArgs {
+    /// Optional explicit path to an `mcp.json` file (defaults to `~/.pmetal/mcp.json`).
+    #[serde(default)]
+    config_path: Option<String>,
+}
+
+/// Arguments for calling a remote tool configured in `mcp.json`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct McpExternalCallArgs {
+    /// Namespaced `<server>::<tool>` identifier from `mcp_external_tools`.
+    tool: String,
+    /// Tool arguments JSON object.
+    #[serde(default)]
+    arguments: Value,
+    /// Optional explicit path to `mcp.json`.
+    #[serde(default)]
+    config_path: Option<String>,
+}
+
+async fn sandbox_run(args: Value) -> McpResult<neutral::CallToolResult> {
+    let args: SandboxRunArgs = parse(args)?;
+    let kind = args.kind.trim().to_ascii_lowercase();
+    let mut pol = pmetal_supervisor::sandbox::SandboxPolicy::default();
+    if let Some(secs) = args.timeout_secs {
+        pol.timeout = Duration::from_secs(secs.clamp(1, 120));
+    }
+    let code = args.code;
+    let out = tokio::task::spawn_blocking(move || match kind.as_str() {
+        "python" => pmetal_supervisor::sandbox::run_python(&code, &pol),
+        "bash" | "sh" => pmetal_supervisor::sandbox::run_bash(&code, &pol),
+        other => Err(pmetal_supervisor::sandbox::SandboxError::Unavailable(
+            format!("unsupported sandbox kind '{other}' (expected python or bash)"),
+        )),
+    })
+    .await
+    .map_err(|e| McpError::internal(format!("sandbox join failed: {e}")))?
+    .map_err(|e| McpError::internal(format!("sandbox failed: {e}")))?;
+
+    let ok = out.exit_code == Some(0) && !out.timed_out;
+    structured(&json!({
+        "ok": ok,
+        "exit_code": out.exit_code,
+        "timed_out": out.timed_out,
+        "truncated": out.truncated,
+        "duration_ms": out.duration_ms,
+        "stdout": out.stdout,
+        "stderr": out.stderr,
+    }))
+}
+
+fn load_mcp_config(config_path: Option<&str>) -> McpResult<crate::client::McpServersConfig> {
+    let path = config_path
+        .map(PathBuf::from)
+        .or_else(crate::client::McpServersConfig::default_path)
+        .ok_or_else(|| McpError::internal("cannot locate ~/.pmetal/mcp.json"))?;
+    crate::client::McpServersConfig::load_or_empty(&path)
+        .map_err(|e| McpError::invalid_params(format!("failed reading {}: {e}", path.display())))
+}
+
+async fn mcp_external_tools(args: Value) -> McpResult<neutral::CallToolResult> {
+    let args: McpExternalListArgs = parse(args)?;
+    let cfg = load_mcp_config(args.config_path.as_deref())?;
+    let tools = crate::client::list_configured_tools(&cfg).await;
+    structured(&json!({ "tools": tools }))
+}
+
+async fn mcp_external_call(args: Value) -> McpResult<neutral::CallToolResult> {
+    let args: McpExternalCallArgs = parse(args)?;
+    let cfg = load_mcp_config(args.config_path.as_deref())?;
+    let reply = crate::client::call_configured_tool(&cfg, &args.tool, args.arguments)
+        .await
+        .map_err(McpError::internal)?;
+    structured(&reply)
+}
+
 // ---------------------------------------------------------------------------
 // The registry
 // ---------------------------------------------------------------------------
@@ -1076,6 +1168,21 @@ pub fn definitions() -> Vec<neutral::Tool> {
             "Answer typed questions about a state with a decision model (Clef, Clef-flash): takes a /v1/systemone request body and returns one probability per allowed option of every question. With model, loads the model for this call; with port, asks a decision-model server already running (start_serve), which answers many requests without reloading.",
             Hints::READ.open_world(),
         ),
+        tool_for::<SandboxRunArgs>(
+            "sandbox_run",
+            "Execute Python or Bash code inside macOS kernel-enforced Seatbelt isolation (no network, stripped env, isolated temp workspace).",
+            Hints::CREATE.idempotent(false),
+        ),
+        tool_for::<McpExternalListArgs>(
+            "mcp_external_tools",
+            "Connect to external MCP servers configured in ~/.pmetal/mcp.json (stdio and HTTP) and list their tools.",
+            Hints::READ.open_world(),
+        ),
+        tool_for::<McpExternalCallArgs>(
+            "mcp_external_call",
+            "Invoke an external tool (<server>::<tool>) configured in ~/.pmetal/mcp.json.",
+            Hints::CREATE.open_world(),
+        ),
     ];
     // What the job tools return is declared, so a client can rely on its shape.
     for tool in &mut tools {
@@ -1133,6 +1240,9 @@ pub async fn call(
         "job_graceful_stop" => job_graceful_stop(core, args).await,
         "chat" => chat(core, args, ctx).await,
         "decide" => decide(core, policy, args, ctx).await,
+        "sandbox_run" => sandbox_run(args).await,
+        "mcp_external_tools" => mcp_external_tools(args).await,
+        "mcp_external_call" => mcp_external_call(args).await,
         _ => return None,
     })
 }

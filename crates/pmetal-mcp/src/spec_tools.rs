@@ -450,15 +450,16 @@ fn is_unset(default: Option<&Value>) -> bool {
 /// The JSON Schema of one spec field.
 fn descriptor_schema(d: &FieldDescriptor, default: Option<&Value>) -> Value {
     let mut schema = match d.kind {
-        FieldKind::Text | FieldKind::ReadOnly => {
+        FieldKind::Text
+        | FieldKind::ReadOnly
+        | FieldKind::Path
+        | FieldKind::ModelPicker
+        | FieldKind::DatasetPicker => {
             if matches!(default, Some(Value::Array(_))) {
                 json!({"type": "array", "items": {"type": "string"}})
             } else {
                 json!({"type": "string"})
             }
-        }
-        FieldKind::Path | FieldKind::ModelPicker | FieldKind::DatasetPicker => {
-            json!({"type": "string"})
         }
         FieldKind::Toggle => json!({"type": "boolean"}),
         FieldKind::Enum { options } => json!({"type": "string", "enum": options}),

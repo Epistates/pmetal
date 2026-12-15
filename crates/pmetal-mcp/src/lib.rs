@@ -16,6 +16,7 @@
 
 pub mod catalog;
 pub mod cli_tools;
+pub mod client;
 pub mod jobs;
 pub mod native;
 pub mod policy;
@@ -31,10 +32,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use pmetal_core::jobs::{
-    ComposeSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec,
+    ComposeSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec, ImageSpec,
     ImatrixSpec, InferSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec,
     RlkdSpec, ServeSpec, SpeakSpec, TokenizeSpec, TrainAsrSpec, TrainDiffusionSpec, TrainDraftSpec,
-    TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec, UpscaleSpec, VocodeSpec,
+    TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec, UpscaleSpec, VideoSpec, VocodeSpec,
 };
 use serde_json::Value;
 use turbomcp::prelude::*;
@@ -284,7 +285,7 @@ pub fn spec_tool_list() -> Vec<Box<dyn SpecTool>> {
             ServeSpec, "start_serve",
             "Start an OpenAI- and Anthropic-compatible inference server as a background job (pmetal serve). Returns a job ID; talk to it with chat. Binds to 127.0.0.1 by default.",
             JOB, Hints::CREATE,
-            docs: &[], paths: &["lora", "adapter", "draft_model", "mtp_model", "experts_dir", "tts_model", "stt_model", "stt_aligner", "tts_voice", "image_model", "music_model"], check: Some(serve_host_check)
+            docs: &[], paths: &["lora", "adapter", "draft_model", "mtp_model", "experts_dir", "tts_model", "stt_model", "stt_aligner", "tts_voice", "image_model", "music_model", "video_model"], check: Some(serve_host_check)
         ),
         // Run to completion.
         spec_tool!(
@@ -299,6 +300,12 @@ pub fn spec_tool_list() -> Vec<Box<dyn SpecTool>> {
             NOW, Hints::OVERWRITE
         ),
         spec_tool!(
+            ImageSpec, "image",
+            "Generate or edit images (PNG/JPEG/WebP) with FLUX.1-schnell or FLUX.1-dev on Metal (pmetal image), supporting img2img editing, GGUF transformers, LoRA adapters, and q4/q8/mxfp4/nvfp4 quantization. Blocks until done.",
+            NOW, Hints::OVERWRITE,
+            docs: &[], paths: &["input", "transformer_gguf", "lora"], check: None
+        ),
+        spec_tool!(
             UpscaleSpec, "upscale",
             "Upscale and enhance an image, animated GIF, video file (MP4/MOV/MKV/WebM/AVI via ffmpeg), or directory of media files with Kandinsky ImageSR 2.0 on Metal (pmetal upscale), supporting recursive multi-pass scaling, quantization, LoRA adapters, GGUF transformers, RGBA/audio preservation, and color-fix post-processing. Blocks until done.",
             NOW, Hints::OVERWRITE
@@ -307,6 +314,12 @@ pub fn spec_tool_list() -> Vec<Box<dyn SpecTool>> {
             ComposeSpec, "compose",
             "Compose 48 kHz stereo music from text captions, lyrics, and optional ABC notation with ACE-Music-V1-Flash on Metal (pmetal compose). Supports looped Qwen3.5 LM planning, DSpark speculative decoding, bidirectional GDN DiT (midpoint/ab3/euler), streaming windows or full-song synthesis, and low-memory staged mode. Blocks until done.",
             NOW, Hints::OVERWRITE
+        ),
+        spec_tool!(
+            VideoSpec, "video",
+            "Generate video clips (.mp4/.mov/.mkv/.webm or .gif) from text prompts and optional first/last conditioning frames with Wan2.2 / Wan2.1 pipelines on Metal (pmetal video). Supports TI2V-5B dense, T2V-A14B / I2V-A14B dual-expert MoE, quantized UMT5/DiT, UniPC/Euler flow schedulers, and staged low-memory execution. Blocks until done.",
+            NOW, Hints::OVERWRITE,
+            docs: &[], paths: &["image", "last_image"], check: None
         ),
         spec_tool!(
             TranscribeSpec, "transcribe",

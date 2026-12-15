@@ -30,7 +30,7 @@ turbomcp = { workspace = true }
 schemars = { workspace = true }
 
 # Async runtime
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-util", "process", "signal", "sync", "time"] }
 
 # Serialization
 serde = { workspace = true }
