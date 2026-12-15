@@ -20,8 +20,9 @@ use crate::architectures::dflash_draft::{
     DFlashDraftConfig, DFlashDraftModel, LoadReport, make_context_cache,
 };
 use crate::architectures::dflash2_draft::DFlash2DraftModel;
+use crate::architectures::qwen3_dspark::{Qwen3DSparkConfig, Qwen3DSparkDraftModel};
 
-/// A DFlash draft model of either generation.
+/// A DFlash draft model of either generation (including `Qwen3DSparkModel`).
 #[derive(Debug)]
 #[expect(
     clippy::large_enum_variant,
@@ -33,6 +34,8 @@ pub enum DFlashDraft {
     V1(DFlashDraftModel),
     /// `DFlash2DraftModel`: dynamic convolutions and a candidate selector.
     V2(DFlash2DraftModel),
+    /// `Qwen3DSparkModel`: block-diffusion backbone + sequential `VanillaMarkovHead`.
+    DSpark(Qwen3DSparkDraftModel),
 }
 
 impl From<DFlashDraftModel> for DFlashDraft {
@@ -47,17 +50,29 @@ impl From<DFlash2DraftModel> for DFlashDraft {
     }
 }
 
+impl From<Qwen3DSparkDraftModel> for DFlashDraft {
+    fn from(model: Qwen3DSparkDraftModel) -> Self {
+        Self::DSpark(model)
+    }
+}
+
 impl DFlashDraft {
     pub fn config(&self) -> &DFlashDraftConfig {
         match self {
             Self::V1(m) => &m.config,
             Self::V2(m) => &m.config,
+            Self::DSpark(m) => &m.dflash_config,
         }
     }
 
     /// Whether this is a DFlash 2 draft.
     pub fn is_dflash2(&self) -> bool {
         matches!(self, Self::V2(_))
+    }
+
+    /// Whether this is a `Qwen3DSparkModel` draft.
+    pub fn is_dspark(&self) -> bool {
+        matches!(self, Self::DSpark(_))
     }
 
     /// Tokens per drafted block, the anchor included.
@@ -91,6 +106,7 @@ impl DFlashDraft {
         match self {
             Self::V1(m) => m.quantize(params),
             Self::V2(m) => m.quantize(params),
+            Self::DSpark(m) => m.quantize_backbone(params),
         }
     }
 
@@ -141,13 +157,22 @@ impl DFlashDraft {
                 let path = model.propose(&embedding, &anchor, target_hidden, cache, lm_head)?;
                 Ok(path.slice(&[0, 0], &[1, guesses]))
             }
+            Self::DSpark(model) => dspark_propose(
+                model,
+                &embedding,
+                anchor,
+                target_hidden,
+                cache,
+                lm_head,
+                guesses,
+            ),
         }
     }
 
     /// The first generation's logits for the `guesses` positions after the
     /// anchor, `[1, guesses, vocab]`, which a tree verify branches on. `None`
-    /// for DFlash 2, whose guesses are a path its selector picks rather than
-    /// independent per-position distributions.
+    /// for DFlash 2 and DSpark, whose guesses depend on a sequential path selector
+    /// or Markov transition chain rather than independent per-position logits.
     pub fn guess_logits(
         &mut self,
         block_embedding: &Array,
@@ -167,9 +192,41 @@ impl DFlashDraft {
                 guesses as i32,
             )
             .map(Some),
-            Self::V2(_) => Ok(None),
+            Self::V2(_) | Self::DSpark(_) => Ok(None),
         }
     }
+}
+
+fn dspark_propose(
+    model: &mut Qwen3DSparkDraftModel,
+    embedding: &Array,
+    anchor: i32,
+    target_hidden: &Array,
+    cache: &mut [KVCache],
+    lm_head: &mut dyn FnMut(&Array) -> Result<Array, Exception>,
+    guesses: i32,
+) -> Result<Array, Exception> {
+    let hidden = model.forward_block(embedding, target_hidden, cache)?;
+    let dim = hidden.dim(2);
+    let suffix = hidden.slice(&[0, 1, 0], &[1, 1 + guesses, dim]);
+    let base_logits = model.dflash_config.scale_logits(lm_head(&suffix)?);
+    let vocab = base_logits.dim(2);
+    let mut prev = anchor;
+    let mut tokens = Vec::with_capacity(guesses as usize);
+    for slot in 0..guesses {
+        let slot_logits = base_logits
+            .slice(&[0, slot, 0], &[1, slot + 1, vocab])
+            .squeeze_axes(&[1]);
+        let prev_arr = Array::from_slice(&[prev], &[1]);
+        let bias = model.markov_head.step_bias(&prev_arr)?;
+        let combined = slot_logits.add(&bias);
+        let tok_arr = ops::argmax_axis(&combined, -1);
+        tok_arr.eval();
+        let tok = tok_arr.item_u32() as i32;
+        tokens.push(tok);
+        prev = tok;
+    }
+    Ok(Array::from_slice(&tokens, &[1, guesses]))
 }
 
 fn v1_logits(
@@ -268,7 +325,47 @@ pub fn load_dflash_draft_from_dir_quantized(
 /// Strict: every checkpoint tensor must fill a parameter and every parameter
 /// be filled, or loading fails naming the difference.
 pub fn load_dflash_draft(dir: &Path, quant: DFlashDraftQuant) -> Result<DFlashDraft, Exception> {
-    let config = read_dflash_config(dir)?;
+    let raw_cfg = std::fs::read_to_string(dir.join("config.json")).map_err(|e| {
+        Exception::custom(format!(
+            "DFlash draft: failed to read {}: {e}",
+            dir.join("config.json").display()
+        ))
+    })?;
+    let val: serde_json::Value = serde_json::from_str(&raw_cfg).map_err(|e| {
+        Exception::custom(format!(
+            "DFlash draft: failed to parse {}: {e}",
+            dir.join("config.json").display()
+        ))
+    })?;
+    let is_dspark = val
+        .get("architectures")
+        .and_then(|v| v.as_array())
+        .is_some_and(|archs| {
+            archs
+                .iter()
+                .filter_map(|a| a.as_str())
+                .any(|a| a.eq_ignore_ascii_case("Qwen3DSparkModel"))
+        });
+    if is_dspark {
+        let spark_cfg = Qwen3DSparkConfig::from_file(&dir.join("config.json"))?;
+        let default_depth = spark_cfg
+            .target_layer_ids_by_depth
+            .keys()
+            .filter_map(|k| k.parse::<usize>().ok())
+            .max()
+            .unwrap_or(1);
+        let mut model = Qwen3DSparkDraftModel::load(dir, default_depth, None)?;
+        if quant == DFlashDraftQuant::Fp8 {
+            crate::fp8_utils::quantize_model_linears(&mut model)?;
+        }
+        return Ok(DFlashDraft::DSpark(model));
+    }
+    let config: DFlashDraftConfig = serde_json::from_value(val).map_err(|e| {
+        Exception::custom(format!(
+            "DFlash draft: failed to parse {}: {e}",
+            dir.join("config.json").display()
+        ))
+    })?;
     if config.is_dflash2() {
         let weights = crate::loader::load_weights(dir)
             .map_err(|e| Exception::custom(format!("DFlash draft: weight load failed: {e}")))?;
@@ -290,4 +387,74 @@ pub fn load_dflash_draft(dir: &Path, quant: DFlashDraftQuant) -> Result<DFlashDr
         )));
     }
     Ok(DFlashDraft::V1(model))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dspark_draft_detection_and_propose_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = serde_json::json!({
+            "architectures": ["Qwen3DSparkModel"],
+            "hidden_size": 16,
+            "num_hidden_layers": 1,
+            "intermediate_size": 32,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 8,
+            "vocab_size": 32,
+            "block_size": 4,
+            "mask_token_id": 31,
+            "markov_rank": 4,
+            "target_layer_ids": [0, 1]
+        });
+        std::fs::write(dir.path().join("config.json"), cfg.to_string()).unwrap();
+        assert!(crate::dflash_drafter::is_dflash_draft(dir.path()));
+
+        let dspark_cfg = Qwen3DSparkConfig::from_file(&dir.path().join("config.json")).unwrap();
+        let dflash_cfg = dspark_cfg.to_dflash_config(1);
+        let layers = vec![
+            crate::architectures::dflash_draft::DFlashDecoderLayer::new(&dflash_cfg, 0).unwrap(),
+        ];
+        let model = Qwen3DSparkDraftModel {
+            config: dspark_cfg,
+            dflash_config: dflash_cfg,
+            target_layers: vec![0, 1],
+            layers,
+            fc: pmetal_runtime::compat::nn::LinearBuilder::new(32, 16)
+                .bias(false)
+                .build()
+                .unwrap(),
+            hidden_norm: pmetal_runtime::compat::nn::RmsNormBuilder::new(16)
+                .eps(1e-6)
+                .build()
+                .unwrap(),
+            norm: pmetal_runtime::compat::nn::RmsNormBuilder::new(16)
+                .eps(1e-6)
+                .build()
+                .unwrap(),
+            markov_head: crate::architectures::qwen3_dspark::VanillaMarkovHead::new(32, 4).unwrap(),
+            block_size: 4,
+        };
+        let mut draft = DFlashDraft::from(model);
+        assert!(draft.is_dspark());
+        let mut cache = draft.make_cache(16);
+        let block_emb =
+            pmetal_runtime::compat::ops::zeros(&[1, 4, 16], pmetal_runtime::compat::Dtype::Float32);
+        let target_h =
+            pmetal_runtime::compat::ops::zeros(&[1, 2, 32], pmetal_runtime::compat::Dtype::Float32);
+        let mut lm_head = |_h: &Array| {
+            Ok(pmetal_runtime::compat::ops::zeros(
+                &[1, 3, 32],
+                pmetal_runtime::compat::Dtype::Float32,
+            ))
+        };
+        let out = draft
+            .propose(&block_emb, 1, &target_h, &mut cache, &mut lm_head, 3)
+            .unwrap();
+        out.eval();
+        assert_eq!(out.shape(), &[1, 3]);
+    }
 }

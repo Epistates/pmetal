@@ -239,10 +239,55 @@ pub fn resolve_causal_mask(
     }
 }
 
+/// Inject a DeepStack visual feature tensor (`[1, T, hidden]`) into `hidden_states`
+/// at positions marked `true` in `media_mask` (`[1, T, 1]`) after `layer_idx`.
+#[inline]
+pub fn apply_deepstack_if_present(
+    hidden_states: Array,
+    layer_idx: usize,
+    deepstack: Option<(&Array, &[Array])>,
+) -> Array {
+    if let Some((media_mask, features)) = deepstack
+        && let Some(feat) = features.get(layer_idx)
+    {
+        let added = hidden_states.add(&feat.as_dtype(hidden_states.dtype().as_i32()));
+        pmetal_runtime::compat::ops::where_fn(media_mask, &added, &hidden_states)
+    } else {
+        hidden_states
+    }
+}
+
 /// Run a slice of [`DecoderLayer`]s sequentially with optional KV caching,
 /// gradient checkpointing (when uncached), and speculative hidden-state capture.
 #[allow(clippy::too_many_arguments)]
 pub fn run_decoder_layers<L>(
+    layers: &mut [L],
+    hidden_states: Array,
+    mask: Option<&Array>,
+    cache: Option<&mut KVCache>,
+    positions: Option<&Array>,
+    grad_checkpoint: bool,
+    capture: Option<&mut SpecCapture>,
+) -> Result<Array, Exception>
+where
+    L: DecoderLayer + ModuleParameters + ModuleParametersExt + Clone + Send + 'static,
+{
+    run_decoder_layers_with_deepstack(
+        layers,
+        hidden_states,
+        mask,
+        cache,
+        positions,
+        grad_checkpoint,
+        capture,
+        None,
+    )
+}
+
+/// Variant of [`run_decoder_layers`] supporting per-layer DeepStack feature
+/// residual injection (`(media_mask, deepstack_features)`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_decoder_layers_with_deepstack<L>(
     layers: &mut [L],
     mut hidden_states: Array,
     mask: Option<&Array>,
@@ -250,6 +295,7 @@ pub fn run_decoder_layers<L>(
     positions: Option<&Array>,
     grad_checkpoint: bool,
     mut capture: Option<&mut SpecCapture>,
+    deepstack: Option<(&Array, &[Array])>,
 ) -> Result<Array, Exception>
 where
     L: DecoderLayer + ModuleParameters + ModuleParametersExt + Clone + Send + 'static,
@@ -263,6 +309,7 @@ where
                     Some((cache, layer_idx)),
                     positions,
                 )?;
+                hidden_states = apply_deepstack_if_present(hidden_states, layer_idx, deepstack);
                 if let Some(buf) = capture.as_deref_mut()
                     && buf.wants_hidden_for(layer_idx)
                 {
@@ -285,6 +332,7 @@ where
                 } else {
                     layer.forward_with_cache(&hidden_states, mask, None, positions)?
                 };
+                hidden_states = apply_deepstack_if_present(hidden_states, layer_idx, deepstack);
                 if let Some(buf) = capture.as_deref_mut()
                     && buf.wants_hidden_for(layer_idx)
                 {

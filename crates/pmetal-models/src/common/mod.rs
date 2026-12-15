@@ -18,15 +18,18 @@ pub mod rotary;
 pub mod switch_mlp;
 
 pub use attention::{
-    GqaAttnParams, RopeMode, build_gqa_projections, gqa_sdpa_forward, shard_gqa_projections,
-    validate_gqa_projections,
+    GqaAttnParams, RopeMode, build_gqa_projections, gqa_sdpa_forward, parse_mrope_section,
+    rotate_qk_with_mrope, shard_gqa_projections, validate_gqa_projections,
 };
 pub use batched_attention::{
     BatchedGqaAttnCfg, batched_gqa_attn, batched_parallel_block, batched_perinorm_layer,
     batched_prenorm_layer, forward_batched_prenorm_lm, layers_have_scalar_rope,
 };
 pub use causal_lm::{build_lm_head, create_kv_cache, project_lm_head};
-pub use decoder::{PreNormDecoderLayer, resolve_causal_mask, run_decoder_layers};
+pub use decoder::{
+    PreNormDecoderLayer, apply_deepstack_if_present, resolve_causal_mask, run_decoder_layers,
+    run_decoder_layers_with_deepstack,
+};
 pub use local_attention::{layer_is_sliding, windowed_mask};
 pub use mlp::{SwiGluMlp, build_gated_mlp_linears, gated_mlp_forward};
 pub use rotary::{rotary_embedding, standard_rotary_embedding};

@@ -54,30 +54,6 @@ type Refused = (
 
 const REFUSED_RELEASED: &[Refused] = &[
     (
-        "Qwen3-VL-8B-Instruct",
-        "qwen3_vl",
-        "Qwen3VLForConditionalGeneration",
-        Some("qwen3_vl_text"),
-        None,
-        "Qwen3-VL",
-    ),
-    (
-        "Qwen3-VL-30B-A3B-Instruct",
-        "qwen3_vl_moe",
-        "Qwen3VLMoeForConditionalGeneration",
-        Some("qwen3_vl_moe_text"),
-        None,
-        "Qwen3-VL",
-    ),
-    (
-        "Qwen2.5-VL-7B-Instruct",
-        "qwen2_5_vl",
-        "Qwen2_5_VLForConditionalGeneration",
-        None,
-        None,
-        "Qwen2-VL / Qwen2.5-VL",
-    ),
-    (
         "Qwen3-Omni-30B-A3B-Instruct",
         "qwen3_omni_moe",
         "Qwen3OmniMoeForConditionalGeneration",
@@ -142,22 +118,6 @@ const REFUSED_RELEASED: &[Refused] = &[
         "Pixtral and LLaVA",
     ),
     (
-        "DeepSeek-V3.2",
-        "deepseek_v32",
-        "DeepseekV32ForCausalLM",
-        None,
-        Some(2048),
-        "DeepSeek V3.2",
-    ),
-    (
-        "DeepSeek-V3.2-Exp",
-        "deepseek_v32",
-        "DeepseekV32ForCausalLM",
-        None,
-        Some(2048),
-        "DeepSeek V3.2",
-    ),
-    (
         "DeepSeek-V4-Flash",
         "deepseek_v4",
         "DeepseekV4ForCausalLM",
@@ -188,14 +148,6 @@ const REFUSED_RELEASED: &[Refused] = &[
         None,
         None,
         "GLM-4",
-    ),
-    (
-        "GLM-5",
-        "glm_moe_dsa",
-        "GlmMoeDsaForCausalLM",
-        None,
-        Some(2048),
-        "GLM-5",
     ),
     (
         "GLM-4.5V",
@@ -324,14 +276,16 @@ fn every_released_config_of_a_declined_family_is_declined_by_name() {
 #[test]
 fn the_names_the_substring_match_misrouted_are_declined() {
     for (class, family) in [
-        ("Qwen3VLForConditionalGeneration", "Qwen3-VL"),
+        (
+            "Qwen3OmniMoeForConditionalGeneration",
+            "Qwen Omni and speech",
+        ),
         ("Qwen2MoeForCausalLM", "Qwen2-MoE"),
         (
             "Mistral3ForConditionalGeneration",
             "Mistral3 / Ministral / Mistral 4",
         ),
         ("DeepseekV41ForCausalLM", "DeepSeek V4 / V4.1"),
-        ("DeepseekV32ForCausalLM", "DeepSeek V3.2"),
         ("LlavaLlamaForCausalLM", "Pixtral and LLaVA"),
         (
             "MemTQwen3_5MoeForCausalLM",
@@ -430,6 +384,13 @@ const SUPPORTED_RELEASED: &[Supported] = &[
         ModelArchitecture::Qwen2,
     ),
     (
+        "Qwen2.5-VL-7B-Instruct",
+        "qwen2_5_vl",
+        "Qwen2_5_VLForConditionalGeneration",
+        None,
+        ModelArchitecture::Qwen2,
+    ),
+    (
         "Qwen3-0.6B",
         "qwen3",
         "Qwen3ForCausalLM",
@@ -437,10 +398,24 @@ const SUPPORTED_RELEASED: &[Supported] = &[
         ModelArchitecture::Qwen3,
     ),
     (
+        "Qwen3-VL-8B-Instruct",
+        "qwen3_vl",
+        "Qwen3VLForConditionalGeneration",
+        Some("qwen3_vl_text"),
+        ModelArchitecture::Qwen3,
+    ),
+    (
         "Qwen3-30B-A3B",
         "qwen3_moe",
         "Qwen3MoeForCausalLM",
         None,
+        ModelArchitecture::Qwen3MoE,
+    ),
+    (
+        "Qwen3-VL-30B-A3B-Instruct",
+        "qwen3_vl_moe",
+        "Qwen3VLMoeForConditionalGeneration",
+        Some("qwen3_vl_moe_text"),
         ModelArchitecture::Qwen3MoE,
     ),
     (
@@ -545,6 +520,20 @@ const SUPPORTED_RELEASED: &[Supported] = &[
         "DeepSeek-V3-0324",
         "deepseek_v3",
         "DeepseekV3ForCausalLM",
+        None,
+        ModelArchitecture::DeepSeek,
+    ),
+    (
+        "DeepSeek-V3.2",
+        "deepseek_v32",
+        "DeepseekV32ForCausalLM",
+        None,
+        ModelArchitecture::DeepSeek,
+    ),
+    (
+        "GLM-5",
+        "glm_moe_dsa",
+        "GlmMoeDsaForCausalLM",
         None,
         ModelArchitecture::DeepSeek,
     ),
@@ -759,21 +748,21 @@ fn detect_reads_the_config_in_the_directory() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("config.json"),
-        r#"{"model_type": "qwen3_vl", "architectures": ["Qwen3VLForConditionalGeneration"]}"#,
+        r#"{"model_type": "pixtral", "architectures": ["PixtralForConditionalGeneration"]}"#,
     )
     .unwrap();
     let err = ModelArchitecture::detect(dir.path()).expect_err("declined");
     let text = err.to_string();
-    assert!(text.contains("\"qwen3_vl\""), "{text}");
+    assert!(text.contains("\"pixtral\""), "{text}");
     assert!(text.contains("not supported yet"), "{text}");
 
     std::fs::write(
         dir.path().join("config.json"),
-        r#"{"model_type": "deepseek_v3", "index_topk": 2048}"#,
+        r#"{"model_type": "deepseek_v4", "architectures": ["DeepseekV4ForCausalLM"]}"#,
     )
     .unwrap();
     let text = ModelArchitecture::detect(dir.path())
         .expect_err("declined")
         .to_string();
-    assert!(text.contains("DeepSeek V3.2"), "{text}");
+    assert!(text.contains("DeepSeek V4"), "{text}");
 }

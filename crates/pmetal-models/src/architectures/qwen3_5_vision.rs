@@ -85,12 +85,15 @@ pub struct Qwen3_5VisionConfig {
     /// Number of transformer blocks.
     #[serde(default = "default_depth")]
     pub depth: usize,
-    /// Width of the tower.
-    #[serde(default = "default_hidden_size")]
+    /// Width of the tower (`embed_dim` alias in Qwen2-VL / Qwen2.5-VL).
+    #[serde(alias = "embed_dim", default = "default_hidden_size")]
     pub hidden_size: usize,
     /// Activation of the blocks' MLP.
     #[serde(default = "default_hidden_act")]
     pub hidden_act: String,
+    /// Optional MLP expansion ratio when `intermediate_size` is omitted (Qwen2-VL / 2.5-VL).
+    #[serde(default)]
+    pub mlp_ratio: Option<f32>,
     /// Width of the blocks' MLP.
     #[serde(default = "default_intermediate_size")]
     pub intermediate_size: usize,
@@ -112,10 +115,10 @@ pub struct Qwen3_5VisionConfig {
     /// Width of the merged features: the text model's hidden size.
     #[serde(default = "default_out_hidden_size")]
     pub out_hidden_size: usize,
-    /// Entries of the learned position table, a square number.
+    /// Entries of the learned position table, a square number (0 when absent in Qwen2-VL).
     #[serde(default = "default_num_position_embeddings")]
     pub num_position_embeddings: usize,
-    /// DeepStack taps; must be empty.
+    /// DeepStack intermediate block taps (used by Qwen3-VL).
     #[serde(default)]
     pub deepstack_visual_indexes: Vec<usize>,
     /// Rotary base of the 2-D vision RoPE.
@@ -146,31 +149,39 @@ impl Qwen3_5VisionConfig {
     fn parse(value: &serde_json::Value) -> Result<Self, Exception> {
         let mut config: Self = serde_json::from_value(value.clone())
             .map_err(|e| Exception::custom(format!("vision_config: {e}")))?;
+        if value.get("intermediate_size").is_none()
+            && let Some(ratio) = config.mlp_ratio
+        {
+            config.intermediate_size = (config.hidden_size as f32 * ratio).round() as usize;
+        }
         if let Some(rope) = value.get("rope_parameters").filter(|v| !v.is_null()) {
             if let Some(kind) = rope.get("rope_type").and_then(|v| v.as_str())
                 && kind != "axial"
             {
                 return Err(Exception::custom(format!(
                     "vision_config.rope_parameters.rope_type {kind:?} is not supported; the \
-                     Qwen3.5 vision tower uses axial RoPE"
+                     Qwen vision tower uses axial RoPE"
                 )));
             }
             if let Some(theta) = rope.get("rope_theta").and_then(|v| v.as_f64()) {
                 config.rope_theta = theta as f32;
             }
         }
-        if !config.deepstack_visual_indexes.is_empty() {
+        if let Some(&bad) = config
+            .deepstack_visual_indexes
+            .iter()
+            .find(|&&i| i >= config.depth)
+        {
             return Err(Exception::custom(format!(
-                "vision_config.deepstack_visual_indexes = {:?}: DeepStack is not implemented \
-                 (no Qwen3.5-family release uses it)",
-                config.deepstack_visual_indexes
+                "vision_config.deepstack_visual_indexes index {bad} >= depth {}",
+                config.depth
             )));
         }
         let side = config.grid_side();
         if config.num_heads == 0
             || config.hidden_size % config.num_heads != 0
             || config.head_dim() % 4 != 0
-            || side * side != config.num_position_embeddings
+            || (config.num_position_embeddings > 0 && side * side != config.num_position_embeddings)
             || config.spatial_merge_size == 0
             || config.temporal_patch_size == 0
         {
@@ -238,8 +249,18 @@ impl Qwen3_5MultimodalConfig {
                 .and_then(|v| v.as_u64())
                 .map_or(default, |v| v as u32)
         };
+        let vision_val = vision;
+        let mut vision = Qwen3_5VisionConfig::parse(vision_val)?;
+        if vision_val.get("out_hidden_size").is_none()
+            && let Some(text_hidden) = config
+                .get("hidden_size")
+                .or_else(|| config.get("text_config").and_then(|t| t.get("hidden_size")))
+                .and_then(|v| v.as_u64())
+        {
+            vision.out_hidden_size = text_hidden as usize;
+        }
         Ok(Self {
-            vision: Qwen3_5VisionConfig::parse(vision)?,
+            vision,
             image_token_id: id("image_token_id", 248_056),
             video_token_id: id("video_token_id", 248_057),
             vision_start_token_id: id("vision_start_token_id", 248_053),
@@ -296,11 +317,21 @@ impl Qwen3_5MultimodalConfig {
     }
 }
 
-/// Whether a `model_type` belongs to the Qwen 3.5 / 3.6 / 3.8 / 4 vision-language family.
+/// Whether a `model_type` belongs to the Qwen2-VL / Qwen2.5-VL / Qwen3-VL /
+/// Qwen3.5 / Qwen3.6 / Qwen4 vision-language family.
 pub fn is_qwen3_5_vision_model_type(model_type: &str) -> bool {
     matches!(
         model_type,
-        "qwen3_5" | "qwen3_5_moe" | "qwen3_6" | "qwen3_6_moe" | "qwen4_exp" | "qwen4_moe"
+        "qwen2_vl"
+            | "qwen2_5_vl"
+            | "qwen3_vl"
+            | "qwen3_vl_moe"
+            | "qwen3_5"
+            | "qwen3_5_moe"
+            | "qwen3_6"
+            | "qwen3_6_moe"
+            | "qwen4_exp"
+            | "qwen4_moe"
     )
 }
 
@@ -330,6 +361,8 @@ struct VisionBlock {
     norm2: nn::LayerNorm,
     qkv: nn::Linear,
     proj: nn::Linear,
+    /// Optional SwiGLU gate projection (used by Qwen2.5-VL; `None` in 2-act MLPs).
+    gate_proj: Option<nn::Linear>,
     fc1: nn::Linear,
     fc2: nn::Linear,
 }
@@ -339,19 +372,48 @@ struct PatchMerger {
     norm: nn::LayerNorm,
     fc1: nn::Linear,
     fc2: nn::Linear,
+    postshuffle: bool,
 }
 
-/// The Qwen 3.5-family vision tower: preprocessed patches to features of the
-/// text model's width, one row per prompt media token.
+impl PatchMerger {
+    fn new(
+        h: usize,
+        merged: usize,
+        out_hidden: usize,
+        postshuffle: bool,
+    ) -> Result<Self, Exception> {
+        Ok(Self {
+            norm: layer_norm(if postshuffle { merged } else { h })?,
+            fc1: linear(merged, merged)?,
+            fc2: linear(merged, out_hidden)?,
+            postshuffle,
+        })
+    }
+
+    fn forward(&self, x: &Array, tokens: i32, merge_sq: i32, merged: i32) -> Array {
+        let h = if self.postshuffle {
+            let shuffled = x.reshape(&[tokens / merge_sq, merged]);
+            self.norm.forward(&shuffled)
+        } else {
+            self.norm.forward(x).reshape(&[tokens / merge_sq, merged])
+        };
+        let hidden = gelu_erf(&self.fc1.forward(&h));
+        self.fc2.forward(&hidden)
+    }
+}
+
+/// The Qwen vision tower: preprocessed patches to features of the text
+/// model's width, one row per prompt media token, plus optional DeepStack taps.
 #[derive(Debug)]
 pub struct Qwen3_5VisionModel {
     config: Qwen3_5VisionConfig,
     /// The `Conv3d`, flattened to `[hidden, C·T·p²]`.
     patch_embed: nn::Linear,
-    /// `[side², hidden]`.
-    pos_embed: Param<Array>,
+    /// `[side², hidden]`, `None` when a checkpoint uses 2-D RoPE only (Qwen2/2.5-VL).
+    pos_embed: Option<Param<Array>>,
     blocks: Vec<VisionBlock>,
     merger: PatchMerger,
+    deepstack_mergers: Vec<(usize, PatchMerger)>,
     act: Activation,
     inv_freq: Vec<f32>,
 }
@@ -390,6 +452,7 @@ impl Qwen3_5VisionModel {
                     norm2: layer_norm(h)?,
                     qkv: linear(h, 3 * h)?,
                     proj: linear(h, h)?,
+                    gate_proj: None,
                     fc1: linear(h, config.intermediate_size)?,
                     fc2: linear(config.intermediate_size, h)?,
                 })
@@ -403,18 +466,25 @@ impl Qwen3_5VisionModel {
         let inv_freq = (0..spatial / 2)
             .map(|j| 1.0 / config.rope_theta.powf((2 * j) as f32 / spatial as f32))
             .collect();
-        Ok(Self {
-            patch_embed: linear(config.patch_dim(), h)?,
-            pos_embed: Param::new(Array::zeros_f32(&[
+        let pos_embed = (config.num_position_embeddings > 0).then(|| {
+            Param::new(Array::zeros_f32(&[
                 config.num_position_embeddings as i32,
                 h as i32,
-            ])),
+            ]))
+        });
+        let deepstack_mergers = config
+            .deepstack_visual_indexes
+            .iter()
+            .map(|&block_idx| {
+                PatchMerger::new(h, merged, config.out_hidden_size, true).map(|m| (block_idx, m))
+            })
+            .collect::<Result<Vec<_>, Exception>>()?;
+        Ok(Self {
+            patch_embed: linear(config.patch_dim(), h)?,
+            pos_embed,
             blocks,
-            merger: PatchMerger {
-                norm: layer_norm(h)?,
-                fc1: linear(merged, merged)?,
-                fc2: linear(merged, config.out_hidden_size)?,
-            },
+            merger: PatchMerger::new(h, merged, config.out_hidden_size, false)?,
+            deepstack_mergers,
             act,
             inv_freq,
             config,
@@ -447,22 +517,29 @@ impl Qwen3_5VisionModel {
             }
         };
         cast(&mut self.patch_embed);
-        self.pos_embed = Param::new(self.pos_embed.as_ref().as_dtype(dtype.as_i32()));
+        if let Some(ref mut pos) = self.pos_embed {
+            *pos = Param::new(pos.as_ref().as_dtype(dtype.as_i32()));
+        }
         for block in &mut self.blocks {
             cast_norm(&mut block.norm1);
             cast_norm(&mut block.norm2);
-            for linear in [
-                &mut block.qkv,
-                &mut block.proj,
-                &mut block.fc1,
-                &mut block.fc2,
-            ] {
-                cast(linear);
+            cast(&mut block.qkv);
+            cast(&mut block.proj);
+            if let Some(ref mut gate) = block.gate_proj {
+                cast(gate);
             }
+            cast(&mut block.fc1);
+            cast(&mut block.fc2);
         }
-        cast_norm(&mut self.merger.norm);
-        cast(&mut self.merger.fc1);
-        cast(&mut self.merger.fc2);
+        let cast_merger = |merger: &mut PatchMerger| {
+            cast_norm(&mut merger.norm);
+            cast(&mut merger.fc1);
+            cast(&mut merger.fc2);
+        };
+        cast_merger(&mut self.merger);
+        for (_, merger) in &mut self.deepstack_mergers {
+            cast_merger(merger);
+        }
     }
 
     /// Load the tower of a checkpoint directory: `config.json`'s
@@ -490,10 +567,7 @@ impl Qwen3_5VisionModel {
         }
         let c = self.config.clone();
         let h = c.hidden_size as i32;
-        let mut take = |key: &str, shape: &[i32]| -> Result<Array, Exception> {
-            let array = weights
-                .remove(key)
-                .ok_or_else(|| Exception::custom(format!("vision tower: missing {key}")))?;
+        let validate = |key: &str, array: Array, shape: &[i32]| -> Result<Array, Exception> {
             if !matches!(
                 array.dtype(),
                 Dtype::Float32 | Dtype::Float16 | Dtype::Bfloat16
@@ -511,88 +585,212 @@ impl Qwen3_5VisionModel {
             }
             Ok(array)
         };
-        let set = |linear: &mut nn::Linear, weight: Array, bias: Array| {
-            linear.weight = Param::new(weight);
-            linear.bias = Param::new(Some(bias));
+        let take_any = |weights: &mut HashMap<String, Array>,
+                        keys: &[&str],
+                        shape: &[i32]|
+         -> Result<Array, Exception> {
+            for &key in keys {
+                if let Some(array) = weights.remove(key) {
+                    return validate(key, array, shape);
+                }
+            }
+            Err(Exception::custom(format!(
+                "vision tower: missing {}",
+                keys.join(" or ")
+            )))
         };
-        let set_norm = |norm: &mut nn::LayerNorm, weight: Array, bias: Array| {
+        let take_opt_bias = |weights: &mut HashMap<String, Array>,
+                             keys: &[&str],
+                             len: i32|
+         -> Result<Option<Array>, Exception> {
+            for &key in keys {
+                if let Some(array) = weights.remove(key) {
+                    return validate(key, array, &[len]).map(Some);
+                }
+            }
+            Ok(None)
+        };
+        let set_linear = |linear: &mut nn::Linear, weight: Array, bias: Option<Array>| {
+            linear.weight = Param::new(weight);
+            linear.bias = Param::new(bias);
+        };
+        let set_norm = |norm: &mut nn::LayerNorm, weight: Array, bias: Option<Array>| {
             norm.weight = Param::new(Some(weight));
-            norm.bias = Param::new(Some(bias));
+            norm.bias = Param::new(bias);
         };
 
-        // Conv3d `[hidden, C, T, p, p]`, flattened in the processor's row
-        // layout (C, T, p, p).
+        // Conv3d `[hidden, C, T, p, p]` (or pre-flattened `[hidden, patch_dim]`).
         let (ch, t, p) = (
             c.in_channels as i32,
             c.temporal_patch_size as i32,
             c.patch_size as i32,
         );
-        let conv = take("patch_embed.proj.weight", &[h, ch, t, p, p])?;
-        let bias = take("patch_embed.proj.bias", &[h])?;
-        set(
-            &mut self.patch_embed,
-            conv.reshape(&[h, c.patch_dim() as i32]),
-            bias,
-        );
-        self.pos_embed = Param::new(take(
-            "pos_embed.weight",
-            &[c.num_position_embeddings as i32, h],
-        )?);
+        let patch_w = weights
+            .remove("patch_embed.proj.weight")
+            .ok_or_else(|| Exception::custom("vision tower: missing patch_embed.proj.weight"))?;
+        let patch_dim = c.patch_dim() as i32;
+        let flat_patch = if patch_w.shape() == [h, ch, t, p, p] {
+            validate("patch_embed.proj.weight", patch_w, &[h, ch, t, p, p])?
+                .reshape(&[h, patch_dim])
+        } else {
+            validate("patch_embed.proj.weight", patch_w, &[h, patch_dim])?
+        };
+        let patch_b = take_opt_bias(&mut weights, &["patch_embed.proj.bias"], h)?;
+        set_linear(&mut self.patch_embed, flat_patch, patch_b);
+
+        if c.num_position_embeddings > 0 && weights.contains_key("pos_embed.weight") {
+            let pos = take_any(
+                &mut weights,
+                &["pos_embed.weight"],
+                &[c.num_position_embeddings as i32, h],
+            )?;
+            self.pos_embed = Some(Param::new(pos));
+        } else {
+            self.pos_embed = None;
+        }
 
         let inter = c.intermediate_size as i32;
         for (i, block) in self.blocks.iter_mut().enumerate() {
             let k = |name: &str| format!("blocks.{i}.{name}");
-            let (w, b) = (
-                take(&k("norm1.weight"), &[h])?,
-                take(&k("norm1.bias"), &[h])?,
+            let (nw1, nb1) = (k("norm1.weight"), k("norm1.bias"));
+            set_norm(
+                &mut block.norm1,
+                take_any(&mut weights, &[&nw1], &[h])?,
+                take_opt_bias(&mut weights, &[&nb1], h)?,
             );
-            set_norm(&mut block.norm1, w, b);
-            let (w, b) = (
-                take(&k("norm2.weight"), &[h])?,
-                take(&k("norm2.bias"), &[h])?,
+            let (nw2, nb2) = (k("norm2.weight"), k("norm2.bias"));
+            set_norm(
+                &mut block.norm2,
+                take_any(&mut weights, &[&nw2], &[h])?,
+                take_opt_bias(&mut weights, &[&nb2], h)?,
             );
-            set_norm(&mut block.norm2, w, b);
-            let (w, b) = (
-                take(&k("attn.qkv.weight"), &[3 * h, h])?,
-                take(&k("attn.qkv.bias"), &[3 * h])?,
+            let (qw, qb) = (k("attn.qkv.weight"), k("attn.qkv.bias"));
+            set_linear(
+                &mut block.qkv,
+                take_any(&mut weights, &[&qw], &[3 * h, h])?,
+                take_opt_bias(&mut weights, &[&qb], 3 * h)?,
             );
-            set(&mut block.qkv, w, b);
-            let (w, b) = (
-                take(&k("attn.proj.weight"), &[h, h])?,
-                take(&k("attn.proj.bias"), &[h])?,
+            let (pw, pb) = (k("attn.proj.weight"), k("attn.proj.bias"));
+            set_linear(
+                &mut block.proj,
+                take_any(&mut weights, &[&pw], &[h, h])?,
+                take_opt_bias(&mut weights, &[&pb], h)?,
             );
-            set(&mut block.proj, w, b);
-            let (w, b) = (
-                take(&k("mlp.linear_fc1.weight"), &[inter, h])?,
-                take(&k("mlp.linear_fc1.bias"), &[inter])?,
-            );
-            set(&mut block.fc1, w, b);
-            let (w, b) = (
-                take(&k("mlp.linear_fc2.weight"), &[h, inter])?,
-                take(&k("mlp.linear_fc2.bias"), &[h])?,
-            );
-            set(&mut block.fc2, w, b);
+            let gate_key = k("mlp.gate_proj.weight");
+            if weights.contains_key(&gate_key) {
+                let gate_b = k("mlp.gate_proj.bias");
+                let mut gate_lin = linear(h as usize, inter as usize)?;
+                set_linear(
+                    &mut gate_lin,
+                    take_any(&mut weights, &[&gate_key], &[inter, h])?,
+                    take_opt_bias(&mut weights, &[&gate_b], inter)?,
+                );
+                block.gate_proj = Some(gate_lin);
+                let (uw, ub) = (k("mlp.up_proj.weight"), k("mlp.up_proj.bias"));
+                let (dw, db) = (k("mlp.down_proj.weight"), k("mlp.down_proj.bias"));
+                set_linear(
+                    &mut block.fc1,
+                    take_any(&mut weights, &[&uw], &[inter, h])?,
+                    take_opt_bias(&mut weights, &[&ub], inter)?,
+                );
+                set_linear(
+                    &mut block.fc2,
+                    take_any(&mut weights, &[&dw], &[h, inter])?,
+                    take_opt_bias(&mut weights, &[&db], h)?,
+                );
+            } else {
+                block.gate_proj = None;
+                let (w1a, w1b, b1a, b1b) = (
+                    k("mlp.linear_fc1.weight"),
+                    k("mlp.fc1.weight"),
+                    k("mlp.linear_fc1.bias"),
+                    k("mlp.fc1.bias"),
+                );
+                let (w2a, w2b, b2a, b2b) = (
+                    k("mlp.linear_fc2.weight"),
+                    k("mlp.fc2.weight"),
+                    k("mlp.linear_fc2.bias"),
+                    k("mlp.fc2.bias"),
+                );
+                set_linear(
+                    &mut block.fc1,
+                    take_any(&mut weights, &[&w1a, &w1b], &[inter, h])?,
+                    take_opt_bias(&mut weights, &[&b1a, &b1b], inter)?,
+                );
+                set_linear(
+                    &mut block.fc2,
+                    take_any(&mut weights, &[&w2a, &w2b], &[h, inter])?,
+                    take_opt_bias(&mut weights, &[&b2a, &b2b], h)?,
+                );
+            }
         }
 
         let merged = h * (c.spatial_merge_size * c.spatial_merge_size) as i32;
-        let (w, b) = (
-            take("merger.norm.weight", &[h])?,
-            take("merger.norm.bias", &[h])?,
-        );
-        set_norm(&mut self.merger.norm, w, b);
-        let (w, b) = (
-            take("merger.linear_fc1.weight", &[merged, merged])?,
-            take("merger.linear_fc1.bias", &[merged])?,
-        );
-        set(&mut self.merger.fc1, w, b);
-        let (w, b) = (
-            take(
-                "merger.linear_fc2.weight",
-                &[c.out_hidden_size as i32, merged],
-            )?,
-            take("merger.linear_fc2.bias", &[c.out_hidden_size as i32])?,
-        );
-        set(&mut self.merger.fc2, w, b);
+        let load_merger = |weights: &mut HashMap<String, Array>,
+                           merger: &mut PatchMerger,
+                           prefix: &str,
+                           alt_prefix: Option<&str>|
+         -> Result<(), Exception> {
+            let norm_dim = if merger.postshuffle { merged } else { h };
+            let nwa = format!("{prefix}.norm.weight");
+            let nwb = alt_prefix.map(|a| format!("{a}.ln_q.weight"));
+            let nba = format!("{prefix}.norm.bias");
+            let nbb = alt_prefix.map(|a| format!("{a}.ln_q.bias"));
+            let mut n_keys = vec![nwa.as_str()];
+            let mut nb_keys = vec![nba.as_str()];
+            if let Some(ref b) = nwb {
+                n_keys.push(b.as_str());
+            }
+            if let Some(ref b) = nbb {
+                nb_keys.push(b.as_str());
+            }
+            set_norm(
+                &mut merger.norm,
+                take_any(weights, &n_keys, &[norm_dim])?,
+                take_opt_bias(weights, &nb_keys, norm_dim)?,
+            );
+            let f1wa = format!("{prefix}.linear_fc1.weight");
+            let f1wb = alt_prefix.map(|a| format!("{a}.mlp.0.weight"));
+            let f1ba = format!("{prefix}.linear_fc1.bias");
+            let f1bb = alt_prefix.map(|a| format!("{a}.mlp.0.bias"));
+            let mut f1_keys = vec![f1wa.as_str()];
+            let mut f1b_keys = vec![f1ba.as_str()];
+            if let Some(ref b) = f1wb {
+                f1_keys.push(b.as_str());
+            }
+            if let Some(ref b) = f1bb {
+                f1b_keys.push(b.as_str());
+            }
+            set_linear(
+                &mut merger.fc1,
+                take_any(weights, &f1_keys, &[merged, merged])?,
+                take_opt_bias(weights, &f1b_keys, merged)?,
+            );
+            let f2wa = format!("{prefix}.linear_fc2.weight");
+            let f2wb = alt_prefix.map(|a| format!("{a}.mlp.2.weight"));
+            let f2ba = format!("{prefix}.linear_fc2.bias");
+            let f2bb = alt_prefix.map(|a| format!("{a}.mlp.2.bias"));
+            let mut f2_keys = vec![f2wa.as_str()];
+            let mut f2b_keys = vec![f2ba.as_str()];
+            if let Some(ref b) = f2wb {
+                f2_keys.push(b.as_str());
+            }
+            if let Some(ref b) = f2bb {
+                f2b_keys.push(b.as_str());
+            }
+            let out_h = c.out_hidden_size as i32;
+            set_linear(
+                &mut merger.fc2,
+                take_any(weights, &f2_keys, &[out_h, merged])?,
+                take_opt_bias(weights, &f2b_keys, out_h)?,
+            );
+            Ok(())
+        };
+        load_merger(&mut weights, &mut self.merger, "merger", Some("merger"))?;
+        for (idx, (_, merger)) in self.deepstack_mergers.iter_mut().enumerate() {
+            let pfx = format!("deepstack_merger_list.{idx}");
+            load_merger(&mut weights, merger, &pfx, None)?;
+        }
 
         if !weights.is_empty() {
             let mut extra: Vec<_> = weights.into_keys().collect();
@@ -611,6 +809,18 @@ impl Qwen3_5VisionModel {
     /// patch grids. Returns `[patches / merge², out_hidden_size]` features in
     /// the tower's dtype, one row per media token, in prompt order.
     pub fn forward(&self, pixel_values: &Array, grids: &[[usize; 3]]) -> Result<Array, Exception> {
+        self.forward_with_deepstack(pixel_values, grids)
+            .map(|(merged, _)| merged)
+    }
+
+    /// Run the tower over `pixel_values`, returning `(final_features, deepstack_features)`
+    /// where `deepstack_features` holds one `[patches / merge², out_hidden_size]` tensor
+    /// for each tapped index in `config.deepstack_visual_indexes`.
+    pub fn forward_with_deepstack(
+        &self,
+        pixel_values: &Array,
+        grids: &[[usize; 3]],
+    ) -> Result<(Array, Vec<Array>), Exception> {
         let c = &self.config;
         let total: usize = grids.iter().map(|g| g.iter().product::<usize>()).sum();
         if pixel_values.ndim() != 2
@@ -635,22 +845,25 @@ impl Qwen3_5VisionModel {
         let h = c.hidden_size as i32;
         let hd = c.head_dim() as i32;
         let heads = c.num_heads as i32;
+        let merge_sq = (m * m) as i32;
+        let merged = (c.hidden_size * m * m) as i32;
 
         let mut x = self
             .patch_embed
             .forward(&pixel_values.as_dtype(dtype.as_i32()));
 
-        // Learned positions, bilinearly resampled to each grid, in f32.
-        let (indices, weights) = interpolation_taps(grids, c.grid_side(), m);
-        let taps = self
-            .pos_embed
-            .as_ref()
-            .take_axis(&Array::from_i32_slice(&indices), 0)
-            .reshape(&[n, 4, h])
-            .as_dtype(Dtype::Float32.as_i32());
-        let weights = Array::from_f32_slice(&weights, &[n, 4, 1]);
-        let positions = taps.multiply(&weights).sum_axis(1, false);
-        x = x.add(&positions.as_dtype(dtype.as_i32()));
+        // Learned positions when present (Qwen3-VL / 3.5); absent in Qwen2-VL / 2.5-VL.
+        if let Some(ref pos_embed) = self.pos_embed {
+            let (indices, weights) = interpolation_taps(grids, c.grid_side(), m);
+            let taps = pos_embed
+                .as_ref()
+                .take_axis(&Array::from_i32_slice(&indices), 0)
+                .reshape(&[n, 4, h])
+                .as_dtype(Dtype::Float32.as_i32());
+            let weights = Array::from_f32_slice(&weights, &[n, 4, 1]);
+            let positions = taps.multiply(&weights).sum_axis(1, false);
+            x = x.add(&positions.as_dtype(dtype.as_i32()));
+        }
 
         // 2-D rotary tables, [N, 1, head_dim] f32.
         let (cos, sin) = rotary_tables(grids, m, &self.inv_freq);
@@ -664,7 +877,8 @@ impl Qwen3_5VisionModel {
             .collect();
         let scale = (hd as f32).powf(-0.5);
 
-        for block in &self.blocks {
+        let mut deepstack_features = Vec::with_capacity(self.deepstack_mergers.len());
+        for (block_idx, block) in self.blocks.iter().enumerate() {
             let normed = block.norm1.forward(&x);
             let qkv = block.qkv.forward(&normed).reshape(&[n, 3, heads, hd]);
             let q = ops::slice_axis(&qkv, 1, 0, 1).squeeze_axes(&[1]);
@@ -696,22 +910,37 @@ impl Qwen3_5VisionModel {
             x = x.add(&block.proj.forward(&attn));
 
             let normed = block.norm2.forward(&x);
-            let mlp = block.fc2.forward(&(self.act)(&block.fc1.forward(&normed)));
+            let mlp_in = match block.gate_proj {
+                Some(ref gate) => {
+                    (self.act)(&gate.forward(&normed)).multiply(&block.fc1.forward(&normed))
+                }
+                None => (self.act)(&block.fc1.forward(&normed)),
+            };
+            let mlp = block.fc2.forward(&mlp_in);
             x = x.add(&mlp);
+
+            for (tap_idx, merger) in &self.deepstack_mergers {
+                if *tap_idx == block_idx {
+                    deepstack_features.push(merger.forward(&x, n, merge_sq, merged));
+                }
+            }
         }
 
-        let merged = (c.hidden_size * m * m) as i32;
-        let x = self
-            .merger
-            .norm
-            .forward(&x)
-            .reshape(&[n / (m * m) as i32, merged]);
-        let x = gelu_erf(&self.merger.fc1.forward(&x));
-        Ok(self.merger.fc2.forward(&x))
+        let out = self.merger.forward(&x, n, merge_sq, merged);
+        Ok((out, deepstack_features))
     }
 
     /// Features for each media item: images (`t = 1`) and videos alike.
     pub fn encode(&self, media: &[ProcessedMedia]) -> Result<Option<Array>, Exception> {
+        self.encode_with_deepstack(media)
+            .map(|opt| opt.map(|(feats, _)| feats))
+    }
+
+    /// Encode `media`, returning `(merged_features, deepstack_features)` if non-empty.
+    pub fn encode_with_deepstack(
+        &self,
+        media: &[ProcessedMedia],
+    ) -> Result<Option<(Array, Vec<Array>)>, Exception> {
         if media.is_empty() {
             return Ok(None);
         }
@@ -722,7 +951,7 @@ impl Qwen3_5VisionModel {
             values.extend_from_slice(&item.pixel_values);
         }
         let pixels = Array::from_f32_slice(&values, &[rows as i32, self.config.patch_dim() as i32]);
-        self.forward(&pixels, &grids).map(Some)
+        self.forward_with_deepstack(&pixels, &grids).map(Some)
     }
 }
 
@@ -884,6 +1113,8 @@ pub struct EncodedMedia {
     pub image_features: Option<Array>,
     /// `[video tokens, hidden]`, one row per `<|video_pad|>` in the prompt.
     pub video_features: Option<Array>,
+    /// Optional DeepStack intermediate `[media tokens, hidden]` features per tapped layer.
+    pub deepstack_features: Vec<Vec<Array>>,
     /// The prompt's positions.
     pub positions: MropePositions,
 }
@@ -905,6 +1136,57 @@ impl EncodedMedia {
             config.image_token_id,
             config.video_token_id,
         )
+    }
+
+    /// Scatter DeepStack features across `input_ids`, returning
+    /// `(media_mask [1, T, 1], deepstack_per_layer [1, T, hidden])` if non-empty.
+    pub fn scatter_deepstack(
+        &self,
+        input_ids: &[u32],
+        config: &Qwen3_5MultimodalConfig,
+        dtype: Dtype,
+    ) -> Result<Option<(Array, Vec<Array>)>, Exception> {
+        if self.deepstack_features.is_empty() {
+            return Ok(None);
+        }
+        let img_rows = self
+            .image_features
+            .as_ref()
+            .map_or(0, |f| f.dim(0) as usize);
+        let vid_rows = self
+            .video_features
+            .as_ref()
+            .map_or(0, |f| f.dim(0) as usize);
+        if img_rows + vid_rows == 0 {
+            return Ok(None);
+        }
+        let (mask, idx_arr) = gather_media_mask_and_indices(
+            input_ids,
+            img_rows,
+            vid_rows,
+            config.image_token_id,
+            config.video_token_id,
+        )?;
+        let scattered = self
+            .deepstack_features
+            .iter()
+            .filter_map(|pair| {
+                let parts: Vec<Array> = pair.iter().map(|a| a.as_dtype(dtype.as_i32())).collect();
+                if parts.is_empty() {
+                    None
+                } else if parts.len() == 1 {
+                    Some(parts[0].take_axis(&idx_arr, 0).expand_dims(0))
+                } else {
+                    let cat = ops::concatenate_axis(&parts.iter().collect::<Vec<_>>(), 0);
+                    Some(cat.take_axis(&idx_arr, 0).expand_dims(0))
+                }
+            })
+            .collect::<Vec<_>>();
+        if scattered.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some((mask, scattered)))
+        }
     }
 }
 
@@ -973,9 +1255,31 @@ impl Qwen3_5Vision {
             self.config.image_token_id,
             self.config.video_token_id,
         )?;
-        let image_features = self.tower.encode(images)?;
-        let video_features = self.tower.encode(videos)?;
-        for features in image_features.iter().chain(&video_features) {
+        let (image_features, img_ds) = match self.tower.encode_with_deepstack(images)? {
+            Some((f, ds)) => (Some(f), ds),
+            None => (None, Vec::new()),
+        };
+        let (video_features, vid_ds) = match self.tower.encode_with_deepstack(videos)? {
+            Some((f, ds)) => (Some(f), ds),
+            None => (None, Vec::new()),
+        };
+        let num_ds = img_ds.len().max(vid_ds.len());
+        let mut deepstack_features = Vec::with_capacity(num_ds);
+        for i in 0..num_ds {
+            let mut layer_parts = Vec::new();
+            if let Some(a) = img_ds.get(i) {
+                layer_parts.push(a.clone());
+            }
+            if let Some(a) = vid_ds.get(i) {
+                layer_parts.push(a.clone());
+            }
+            deepstack_features.push(layer_parts);
+        }
+        for features in image_features
+            .iter()
+            .chain(&video_features)
+            .chain(deepstack_features.iter().flat_map(|v| v.iter()))
+        {
             features
                 .try_eval()
                 .map_err(|e| Exception::custom(format!("vision tower: {e}")))?;
@@ -985,6 +1289,7 @@ impl Qwen3_5Vision {
         let encoded = EncodedMedia {
             image_features,
             video_features,
+            deepstack_features,
             positions,
         };
         // The counts are checked here, where the error can be reported,
@@ -1130,22 +1435,13 @@ pub fn rope_index(
     })
 }
 
-/// Replace the embeddings of a prompt's image and video tokens with vision
-/// features: `get_placeholder_mask` and `masked_scatter`.
-///
-/// `text_embeddings` is `[1, T, hidden]`. The `k`-th image token takes row `k`
-/// of `image_features`, the `k`-th video token row `k` of `video_features`;
-/// the counts must match exactly. Features are cast to the embeddings' dtype.
-pub fn merge_media_features(
-    text_embeddings: &Array,
+fn gather_media_mask_and_indices(
     input_ids: &[u32],
-    image_features: Option<&Array>,
-    video_features: Option<&Array>,
+    image_rows: usize,
+    video_rows: usize,
     image_token_id: u32,
     video_token_id: u32,
-) -> Result<Array, Exception> {
-    let rows = |features: Option<&Array>| features.map_or(0, |f| f.dim(0) as usize);
-    let (image_rows, video_rows) = (rows(image_features), rows(video_features));
+) -> Result<(Array, Array), Exception> {
     let image_tokens = input_ids.iter().filter(|&&id| id == image_token_id).count();
     let video_tokens = input_ids.iter().filter(|&&id| id == video_token_id).count();
     if image_tokens != image_rows {
@@ -1160,20 +1456,6 @@ pub fn merge_media_features(
              {video_rows}"
         )));
     }
-    if image_rows + video_rows == 0 {
-        return Ok(text_embeddings.clone());
-    }
-    let dtype = text_embeddings.dtype().as_i32();
-    let features: Vec<Array> = [image_features, video_features]
-        .into_iter()
-        .flatten()
-        .map(|f| f.as_dtype(dtype))
-        .collect();
-    let features = if features.len() == 1 {
-        features[0].clone()
-    } else {
-        ops::concatenate_axis(&features.iter().collect::<Vec<_>>(), 0)
-    };
     let (mut next_image, mut next_video) = (0i32, image_rows as i32);
     let mut index = Vec::with_capacity(input_ids.len());
     let mut is_media = Vec::with_capacity(input_ids.len());
@@ -1192,13 +1474,51 @@ pub fn merge_media_features(
         }
     }
     let t = input_ids.len() as i32;
-    let gathered = features
-        .take_axis(&Array::from_i32_slice(&index), 0)
-        .expand_dims(0);
     let mask = ops::greater(
         &Array::from_i32_slice_shaped(&is_media, &[1, t, 1]),
         &Array::from_i32(0),
     );
+    Ok((mask, Array::from_i32_slice(&index)))
+}
+
+/// Replace the embeddings of a prompt's image and video tokens with vision
+/// features: `get_placeholder_mask` and `masked_scatter`.
+///
+/// `text_embeddings` is `[1, T, hidden]`. The `k`-th image token takes row `k`
+/// of `image_features`, the `k`-th video token row `k` of `video_features`;
+/// the counts must match exactly. Features are cast to the embeddings' dtype.
+pub fn merge_media_features(
+    text_embeddings: &Array,
+    input_ids: &[u32],
+    image_features: Option<&Array>,
+    video_features: Option<&Array>,
+    image_token_id: u32,
+    video_token_id: u32,
+) -> Result<Array, Exception> {
+    let rows = |features: Option<&Array>| features.map_or(0, |f| f.dim(0) as usize);
+    let (image_rows, video_rows) = (rows(image_features), rows(video_features));
+    let (mask, idx_arr) = gather_media_mask_and_indices(
+        input_ids,
+        image_rows,
+        video_rows,
+        image_token_id,
+        video_token_id,
+    )?;
+    if image_rows + video_rows == 0 {
+        return Ok(text_embeddings.clone());
+    }
+    let dtype = text_embeddings.dtype().as_i32();
+    let features: Vec<Array> = [image_features, video_features]
+        .into_iter()
+        .flatten()
+        .map(|f| f.as_dtype(dtype))
+        .collect();
+    let features = if features.len() == 1 {
+        features[0].clone()
+    } else {
+        ops::concatenate_axis(&features.iter().collect::<Vec<_>>(), 0)
+    };
+    let gathered = features.take_axis(&idx_arr, 0).expand_dims(0);
     Ok(ops::where_fn(&mask, &gathered, text_embeddings))
 }
 
@@ -1249,5 +1569,59 @@ mod tests {
             let sum: f32 = patch.iter().sum();
             assert!((sum - 1.0).abs() < 1e-6, "{sum}");
         }
+    }
+
+    #[test]
+    fn qwen3_vl_deepstack_and_qwen2_vl_config_forward_shapes() {
+        let ds_cfg = Qwen3_5MultimodalConfig::from_config_value(&serde_json::json!({
+            "hidden_size": 32,
+            "image_token_id": 151655,
+            "video_token_id": 151656,
+            "vision_config": {
+                "depth": 3,
+                "embed_dim": 16,
+                "num_heads": 2,
+                "mlp_ratio": 2.0,
+                "in_channels": 3,
+                "patch_size": 2,
+                "spatial_merge_size": 2,
+                "temporal_patch_size": 2,
+                "num_position_embeddings": 0,
+                "deepstack_visual_indexes": [0, 2]
+            }
+        }))
+        .expect("parses qwen3_vl/qwen2_5_vl style config");
+        assert_eq!(ds_cfg.vision.hidden_size, 16);
+        assert_eq!(ds_cfg.vision.intermediate_size, 32);
+        assert_eq!(ds_cfg.vision.out_hidden_size, 32);
+        assert_eq!(ds_cfg.vision.deepstack_visual_indexes, vec![0, 2]);
+
+        let model = Qwen3_5VisionModel::new(ds_cfg.vision.clone()).unwrap();
+        let grids = [[1, 2, 4]]; // 8 patches -> 8 / 4 = 2 merged tokens
+        let patches = Array::zeros_f32(&[8, ds_cfg.vision.patch_dim() as i32]);
+        let (feats, deepstack) = model.forward_with_deepstack(&patches, &grids).unwrap();
+        feats.eval();
+        assert_eq!(feats.shape(), &[2, 32]);
+        assert_eq!(deepstack.len(), 2);
+        for d in &deepstack {
+            d.eval();
+            assert_eq!(d.shape(), &[2, 32]);
+        }
+
+        let encoded = EncodedMedia {
+            image_features: Some(feats),
+            video_features: None,
+            deepstack_features: deepstack.into_iter().map(|d| vec![d]).collect(),
+            positions: rope_index(&[10, 151655, 151655, 11], &grids, &[], 2, 151655, 151656)
+                .unwrap(),
+        };
+        let (mask, scattered) = encoded
+            .scatter_deepstack(&[10, 151655, 151655, 11], &ds_cfg, Dtype::Float32)
+            .unwrap()
+            .expect("deepstack scattered");
+        mask.eval();
+        assert_eq!(mask.shape(), &[1, 4, 1]);
+        assert_eq!(scattered.len(), 2);
+        assert_eq!(scattered[0].shape(), &[1, 4, 32]);
     }
 }

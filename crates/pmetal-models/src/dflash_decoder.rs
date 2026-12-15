@@ -1051,6 +1051,7 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
         if !self.target.supports_tree_verify()
             || tree_budget == 0
             || self.draft.is_dflash2()
+            || self.draft.is_dspark()
             || !sampler.is_plain_argmax()
         {
             return self.generate_with(prompt, config, sampler, on_token);

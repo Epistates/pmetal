@@ -131,12 +131,85 @@ fn load_checked<M: ModuleParametersExt, T>(
 /// With `policy.keep_quantized`, the experts of an MLX-quantized checkpoint
 /// (already stacked, as a conversion stores them) stay packed for the gather
 /// matmuls, as do its projections.
+/// Name the text trunk gives a Qwen2-VL / Qwen2.5-VL / Qwen3-VL checkpoint key,
+/// or `None` for vision tower keys (`visual.*`, `model.visual.*`).
+fn qwen_vl_text_key(key: &str) -> Option<String> {
+    if key.starts_with("visual.")
+        || key.starts_with("model.visual.")
+        || key.starts_with("vision_tower.")
+        || key.starts_with("model.vision_tower.")
+    {
+        return None;
+    }
+    Some(pmetal_runtime::qwen3_native::family::canonical_checkpoint_key(key))
+}
+
+fn has_vision_config(config_content: &str) -> bool {
+    config_value(config_content)
+        .map(|v| v.get("vision_config").is_some_and(|vc| vc.is_object()))
+        .unwrap_or(false)
+}
+
+fn load_qwen_dense_or_vl<M>(
+    arch: ModelArchitecture,
+    model: &mut M,
+    model_dir: &Path,
+    options: &DynamicModelLoadOptions,
+    has_vision: bool,
+) -> Result<(), Exception>
+where
+    M: ModuleParametersExt + pmetal_runtime::compat::VisitLinears,
+{
+    let mut policy = arch.load_policy().keeping_quantized(options.keep_quantized);
+    if !has_vision {
+        return load_generic_weights_with(model, model_dir, &policy)
+            .map_err(|e| Exception::custom(e.to_string()));
+    }
+    for pat in [
+        "visual.*",
+        "model.visual.*",
+        "vision_tower.*",
+        "model.vision_tower.*",
+    ] {
+        policy.unused_tensors.push(Exemption::new(
+            pat,
+            "vision tower tensors are loaded separately by Qwen3_5Vision",
+        ));
+    }
+    crate::loader::load_prepared(model, model_dir, &policy, |weights, packed| {
+        packed.rename(|module| qwen_vl_text_key(module).unwrap_or_else(|| module.to_string()));
+        Ok(weights
+            .into_iter()
+            .filter_map(|(k, v)| qwen_vl_text_key(&k).map(|nk| (nk, v)))
+            .collect())
+    })
+    .map_err(|e| Exception::custom(e.to_string()))
+}
+
 fn load_with_stacked_experts_filtered<M: ModuleParametersExt + VisitLinears>(
     family: &str,
     model: &mut M,
     model_dir: &Path,
     policy: &LoadPolicy,
     skip_routed_experts: bool,
+) -> Result<(), Exception> {
+    load_with_stacked_experts_filtered_vl(
+        family,
+        model,
+        model_dir,
+        policy,
+        skip_routed_experts,
+        false,
+    )
+}
+
+fn load_with_stacked_experts_filtered_vl<M: ModuleParametersExt + VisitLinears>(
+    family: &str,
+    model: &mut M,
+    model_dir: &Path,
+    policy: &LoadPolicy,
+    skip_routed_experts: bool,
+    remap_vl_keys: bool,
 ) -> Result<(), Exception> {
     crate::loader::load_prepared_filtered(
         model,
@@ -147,7 +220,18 @@ fn load_with_stacked_experts_filtered<M: ModuleParametersExt + VisitLinears>(
             !(skip_routed_experts
                 && (key.contains(".mlp.experts.") || key.contains(".mlp.switch_mlp.")))
         },
-        |weights, _| {
+        |weights, packed| {
+            let weights = if remap_vl_keys {
+                packed.rename(|module| {
+                    qwen_vl_text_key(module).unwrap_or_else(|| module.to_string())
+                });
+                weights
+                    .into_iter()
+                    .filter_map(|(k, v)| qwen_vl_text_key(&k).map(|nk| (nk, v)))
+                    .collect()
+            } else {
+                weights
+            };
             crate::loader::experts::stack_experts(family, weights)
                 .map_err(|e| crate::loader::LoadError::SafeTensors(e.to_string()))
         },
@@ -456,9 +540,9 @@ impl ModelArchitecture {
         match self {
             Self::Llama => round_trip!(LlamaConfig, config_content),
             Self::Llama4 => round_trip!(Llama4TextConfig, &nested),
-            Self::Qwen2 => round_trip!(Qwen2Config, config_content),
-            Self::Qwen3 => round_trip!(Qwen3Config, config_content),
-            Self::Qwen3MoE => round_trip!(Qwen3MoEConfig, config_content),
+            Self::Qwen2 => round_trip!(Qwen2Config, &nested),
+            Self::Qwen3 => round_trip!(Qwen3Config, &nested),
+            Self::Qwen3MoE => round_trip!(Qwen3MoEConfig, &nested),
             Self::Mixtral => round_trip!(MixtralConfig, config_content),
             Self::Olmoe => round_trip!(OlmoeConfig, config_content),
             Self::Glm4Moe => round_trip!(Glm4MoeConfig, config_content),
@@ -1062,15 +1146,18 @@ impl DynamicModel {
                 simple_new!(Llama4TextConfig, Llama4ForCausalLM::new, &effective, Llama4)
             }
             ModelArchitecture::Qwen2 => {
-                simple_new!(Qwen2Config, Qwen2ForCausalLM::new, config_content, Qwen2)
+                let effective = unwrap_text_config(config_content)?;
+                simple_new!(Qwen2Config, Qwen2ForCausalLM::new, &effective, Qwen2)
             }
             // `Qwen3ForCausalLM::new`, deliberately, where `load` takes
             // `new_for_loading`.
             ModelArchitecture::Qwen3 => {
-                simple_new!(Qwen3Config, Qwen3ForCausalLM::new, config_content, Qwen3)
+                let effective = unwrap_text_config(config_content)?;
+                simple_new!(Qwen3Config, Qwen3ForCausalLM::new, &effective, Qwen3)
             }
             ModelArchitecture::Qwen3MoE => {
-                simple_new!(Qwen3MoEConfig, Qwen3MoE::new, config_content, Qwen3MoE)
+                let effective = unwrap_text_config(config_content)?;
+                simple_new!(Qwen3MoEConfig, Qwen3MoE::new, &effective, Qwen3MoE)
             }
             ModelArchitecture::Mixtral => {
                 simple_new!(
@@ -1278,34 +1365,53 @@ impl DynamicModel {
                 eval_module_parameters_batched(&model)?;
                 Ok(Self::Llama4(model))
             }
-            ModelArchitecture::Qwen2 => simple_load!(
-                Qwen2Config,
-                Qwen2ForCausalLM::new,
-                &config_content,
-                model_dir,
-                Qwen2,
-                options
-            ),
-            ModelArchitecture::Qwen3 => simple_load!(
-                Qwen3Config,
-                Qwen3ForCausalLM::new_for_loading,
-                &config_content,
-                model_dir,
-                Qwen3,
-                options
-            ),
+            ModelArchitecture::Qwen2 => {
+                let has_vision = has_vision_config(&config_content);
+                let effective = unwrap_text_config(&config_content)?;
+                let config: Qwen2Config =
+                    json5::from_str(&effective).map_err(|e| Exception::custom(e.to_string()))?;
+                let mut model = Qwen2ForCausalLM::new(config)?;
+                load_qwen_dense_or_vl(arch, &mut model, model_dir, &options, has_vision)?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Qwen2(model))
+            }
+            ModelArchitecture::Qwen3 => {
+                let has_vision = has_vision_config(&config_content);
+                let effective = unwrap_text_config(&config_content)?;
+                let config: Qwen3Config =
+                    json5::from_str(&effective).map_err(|e| Exception::custom(e.to_string()))?;
+                let mut model = Qwen3ForCausalLM::new_for_loading(config)?;
+                load_qwen_dense_or_vl(arch, &mut model, model_dir, &options, has_vision)?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Qwen3(model))
+            }
             // The parameter tree is the checkpoint's layout with each layer's
             // experts stacked: a released checkpoint's expert-per-key tensors
             // and transformers 5's fused `gate_up_proj` are stacked at load,
             // an MLX conversion's `mlp.switch_mlp` is held as it is.
             ModelArchitecture::Qwen3MoE => {
-                let config: Qwen3MoEConfig = json5::from_str(&config_content)
-                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let has_vision = has_vision_config(&config_content);
+                let effective = unwrap_text_config(&config_content)?;
+                let config: Qwen3MoEConfig =
+                    json5::from_str(&effective).map_err(|e| Exception::custom(e.to_string()))?;
                 let skip_routed_experts = options.prefer_expert_offload && config.num_experts > 0;
                 let mut model = Qwen3MoE::new(config)?;
                 let mut policy = ModelArchitecture::Qwen3MoE
                     .load_policy()
                     .keeping_quantized(options.keep_quantized);
+                if has_vision {
+                    for pat in [
+                        "visual.*",
+                        "model.visual.*",
+                        "vision_tower.*",
+                        "model.vision_tower.*",
+                    ] {
+                        policy.unused_tensors.push(Exemption::new(
+                            pat,
+                            "vision tower tensors are loaded separately by Qwen3_5Vision",
+                        ));
+                    }
+                }
                 if skip_routed_experts {
                     model.use_placeholder_experts();
                     policy.unloaded_params.push(Exemption::new(
@@ -1313,12 +1419,13 @@ impl DynamicModel {
                         "routed experts are offloaded to SSD/NVMe",
                     ));
                 }
-                load_with_stacked_experts_filtered(
+                load_with_stacked_experts_filtered_vl(
                     "qwen3_moe",
                     &mut model,
                     model_dir,
                     &policy,
                     skip_routed_experts,
+                    has_vision,
                 )?;
                 eval_module_parameters_batched(&model)?;
                 Ok(Self::Qwen3MoE(model))
@@ -2069,11 +2176,17 @@ impl DynamicModel {
 
         let gguf_config = GgufModelConfig::from_path(path)
             .map_err(|e| Exception::custom(format!("GGUF config: {e}")))?;
-        let arch = ModelArchitecture::resolve(&gguf_config.architecture, &[])
+        let mut arch = ModelArchitecture::resolve(&gguf_config.architecture, &[])
             .map_err(|e| Exception::custom(format!("GGUF architecture: {e}")))?;
+        // llama.cpp exports Mixtral under `general.architecture = "llama"` with `llama.expert_count > 0`.
+        if arch == ModelArchitecture::Llama && gguf_config.num_experts.unwrap_or(0) > 0 {
+            arch = ModelArchitecture::Mixtral;
+        }
 
         let (mut weights, quantized_tensors) = WeightLoader::load_gguf_with_quantized_set(path)
             .map_err(|e| Exception::custom(format!("GGUF: {e}")))?;
+
+        crate::weight_format::remap_gguf_moe_weights(arch, &mut weights);
 
         // A GGUF with no `output.weight` ties its head to the embedding; one
         // with it has an untied head, which the model has to hold. The configs
@@ -2211,12 +2324,78 @@ impl DynamicModel {
                 eval_module_parameters_batched(&model)?;
                 Self::Gemma4(model)
             }
+            ModelArchitecture::Mixtral => {
+                let mut config = gguf_config.to_mixtral_config();
+                config.tie_word_embeddings = tied;
+                let num_heads = config.num_attention_heads;
+                let num_kv_heads = config.num_key_value_heads.unwrap_or(num_heads);
+                crate::weight_format::unpermute_llama_qk(&mut weights, num_heads, num_kv_heads)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let mut model = MixtralForCausalLM::new(config)?;
+                assign_weights(&mut model, weights, &policy)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                Self::Mixtral(model)
+            }
+            ModelArchitecture::Olmoe => {
+                let mut config = gguf_config.to_olmoe_config();
+                config.tie_word_embeddings = tied;
+                let mut model = OlmoeForCausalLM::new(config)?;
+                assign_weights(&mut model, weights, &policy)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                Self::Olmoe(model)
+            }
+            ModelArchitecture::Qwen3MoE => {
+                let mut config = gguf_config.to_qwen3_moe_config();
+                config.tie_word_embeddings = tied;
+                let mut model = Qwen3MoE::new(config)?;
+                assign_weights(&mut model, weights, &policy)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                Self::Qwen3MoE(model)
+            }
+            ModelArchitecture::Glm4Moe => {
+                let mut config = gguf_config.to_glm4_moe_config();
+                config.tie_word_embeddings = tied;
+                let mut model = Glm4MoeForCausalLM::new(config)?;
+                assign_weights(&mut model, weights, &policy)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                Self::Glm4Moe(model)
+            }
+            ModelArchitecture::DeepSeek => {
+                let mut config = gguf_config.to_deepseek_config();
+                config.tie_word_embeddings = tied;
+                let mut model = DeepSeek::new(config)?;
+                assign_weights(&mut model, weights, &policy)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                Self::DeepSeek(model)
+            }
+            ModelArchitecture::Qwen3Next => {
+                let mut config = gguf_config.to_qwen3_next_config();
+                config.tie_word_embeddings = tied;
+                crate::weight_format::remap_gguf_qwen3_next_gdn_weights(&config, &mut weights)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                crate::architectures::qwen3_next::sanitize_weights(
+                    &mut weights,
+                    &config,
+                    crate::architectures::qwen3_next::Qwen3NextSanitizeOptions {
+                        skip_routed_experts: options.prefer_expert_offload,
+                    },
+                )?;
+                let mut model = if options.prefer_expert_offload && config.num_experts > 0 {
+                    Qwen3NextForCausalLM::new_with_routed_expert_mode(
+                        config,
+                        crate::architectures::qwen3_next::Qwen3NextRoutedExpertMode::Placeholder,
+                    )?
+                } else {
+                    Qwen3NextForCausalLM::new(config)?
+                };
+                assign_weights(&mut model, weights, &policy)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                Self::Qwen3Next(model)
+            }
             other => {
                 return Err(Exception::custom(format!(
-                    "GGUF architecture {:?} ({other}) cannot be loaded from a GGUF file. \
-                     GGUF loading covers the dense Llama, Qwen2, Qwen3, Mistral, Gemma (1 to 4) \
-                     and Phi-3 / Phi-4 decoders; load the {other} checkpoint from its \
-                     safetensors weights.",
+                    "GGUF architecture {:?} ({other}) cannot be loaded from a GGUF file; \
+                     load the {other} checkpoint from its safetensors weights.",
                     gguf_config.architecture
                 )));
             }
@@ -3127,6 +3306,30 @@ impl DynamicModel {
 
     pub fn architecture(&self) -> ModelArchitecture {
         dispatch_architecture!(self)
+    }
+
+    /// Access the underlying Qwen2ForCausalLM if this is a Qwen2 / Qwen2.5-VL model.
+    pub fn as_qwen2_mut(&mut self) -> Option<&mut Qwen2ForCausalLM> {
+        match self {
+            Self::Qwen2(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Access the underlying Qwen3ForCausalLM if this is a Qwen3 / Qwen3-VL model.
+    pub fn as_qwen3_mut(&mut self) -> Option<&mut Qwen3ForCausalLM> {
+        match self {
+            Self::Qwen3(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Access the underlying Qwen3MoE if this is a Qwen3-MoE / Qwen3-VL-MoE model.
+    pub fn as_qwen3_moe_mut(&mut self) -> Option<&mut Qwen3MoE> {
+        match self {
+            Self::Qwen3MoE(m) => Some(m),
+            _ => None,
+        }
     }
 
     /// Access the underlying Qwen3NextForCausalLM if this is a Qwen3.5 model.

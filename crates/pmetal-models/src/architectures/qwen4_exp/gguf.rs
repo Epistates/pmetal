@@ -377,20 +377,20 @@ fn dequant_gguf_array(
     Ok((arr, info.dtype, shape))
 }
 
-fn unpermute_v_1d(arr: &Array, nk: i32, ratio: i32) -> Array {
+pub(crate) fn unpermute_v_1d(arr: &Array, nk: i32, ratio: i32) -> Array {
     arr.reshape(&[ratio, nk])
         .transpose_axes(&[1, 0])
         .reshape(&[nk * ratio])
 }
 
-fn unpermute_v_rows(arr: &Array, nk: i32, ratio: i32, dim: i32) -> Array {
+pub(crate) fn unpermute_v_rows(arr: &Array, nk: i32, ratio: i32, dim: i32) -> Array {
     let cols = arr.dim(1);
     arr.reshape(&[ratio, nk, dim, cols])
         .transpose_axes(&[1, 0, 2, 3])
         .reshape(&[nk * ratio * dim, cols])
 }
 
-fn unpermute_v_cols(arr: &Array, nk: i32, ratio: i32, dim: i32) -> Array {
+pub(crate) fn unpermute_v_cols(arr: &Array, nk: i32, ratio: i32, dim: i32) -> Array {
     let rows = arr.dim(0);
     arr.reshape(&[rows, ratio, nk, dim])
         .transpose_axes(&[0, 2, 1, 3])
@@ -436,7 +436,7 @@ fn insert_linear_or_pack(
     weights.insert(hf_key, val);
 }
 
-fn parse_blk_key(name: &str) -> Option<(usize, &str)> {
+pub(crate) fn parse_blk_key(name: &str) -> Option<(usize, &str)> {
     let rest = name.strip_prefix("blk.")?;
     let (idx_str, suffix) = rest.split_once('.')?;
     let idx = idx_str.parse::<usize>().ok()?;

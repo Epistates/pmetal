@@ -12,16 +12,14 @@ use pmetal_runtime::compat::{
 };
 use pmetal_runtime::decode::last_token_hidden;
 use pmetal_runtime::impl_module_params;
-use pmetal_runtime::nn::{
-    AttentionMaskType, FusedAttentionConfig, fused_sdpa,
-    rope::{RopePositions, rope_embedding},
-};
+use pmetal_runtime::nn::{AttentionMaskType, FusedAttentionConfig, fused_sdpa};
 use pmetal_runtime::rope::{RopeConfig, RotaryEmbedding};
 // MoE block uses pmetal_runtime::nn::Expert directly for individual expert MLPs
 use serde::{Deserialize, Serialize};
 
 use crate::checkpointing::checkpointed_layer;
 use crate::common::switch_mlp::SwitchMlp;
+use crate::common::{apply_deepstack_if_present, parse_mrope_section, rotate_qk_with_mrope};
 use crate::decoder_layer::{AttentionModule, DecoderLayer, MlpModule, std_pre_norm_forward};
 
 /// Qwen3-MoE model configuration.
@@ -201,6 +199,8 @@ pub struct Qwen3MoEAttention {
     scale: f32,
     /// The rotary embedding, YaRN or other scaling included.
     pub rotary: RotaryEmbedding,
+    /// Optional 3-D multimodal M-RoPE `(section, interleaved)`.
+    pub mrope: Option<([usize; 3], bool)>,
     /// Query projection.
     pub q_proj: nn::Linear,
     /// Key projection.
@@ -249,6 +249,10 @@ impl Qwen3MoEAttention {
 
         Ok(Self {
             rotary,
+            mrope: parse_mrope_section(
+                config.rope_scaling.as_ref(),
+                config.rope_parameters.as_ref(),
+            ),
             n_heads,
             n_kv_heads,
             head_dim,
@@ -294,15 +298,22 @@ impl Qwen3MoEAttention {
         k = k.transpose_axes(&[0, 2, 1, 3]);
         let v = v.transpose_axes(&[0, 2, 1, 3]);
 
-        // Apply RoPE
-        let rope_positions = RopePositions::resolve(
-            positions,
-            cache
-                .as_ref()
-                .map_or(0, |(c, layer)| c.rope_offset_for(*layer)),
-        );
-        let q = rope_embedding(&q, rope_positions, &self.rotary);
-        let k = rope_embedding(&k, rope_positions, &self.rotary);
+        // Apply RoPE (or 3-D M-RoPE for multimodal inputs)
+        let offset = cache
+            .as_ref()
+            .map_or(0, |(c, layer)| c.rope_offset_for(*layer));
+        let (q, k) = match self.mrope {
+            Some((section, interleaved)) => rotate_qk_with_mrope(
+                &q,
+                &k,
+                positions,
+                offset,
+                &self.rotary,
+                section,
+                interleaved,
+            ),
+            None => rotate_qk_with_mrope(&q, &k, positions, offset, &self.rotary, [0, 0, 0], false),
+        };
 
         // Use fused SDPA
         let attn_config = FusedAttentionConfig::new(self.n_heads, self.n_kv_heads, self.head_dim)
@@ -874,14 +885,30 @@ impl Qwen3MoEModel {
         mask: Option<&Array>,
         cache: Option<&mut KVCache>,
         positions: Option<&Array>,
-        mut capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
+        capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
     ) -> Result<Array, Exception> {
-        let mut h = self.embed_tokens.forward(input_ids);
+        let h = self.embed_tokens.forward(input_ids);
+        self.forward_embeddings_with_capture(h, mask, cache, positions, capture, None)
+    }
+
+    /// Cached forward from pre-computed embeddings `[B, T, hidden]`, with optional
+    /// DeepStack residual injection `(media_mask, deepstack_features)`.
+    pub fn forward_embeddings_with_capture(
+        &mut self,
+        embeddings: Array,
+        mask: Option<&Array>,
+        cache: Option<&mut KVCache>,
+        positions: Option<&Array>,
+        mut capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
+        deepstack: Option<(&Array, &[Array])>,
+    ) -> Result<Array, Exception> {
+        let mut h = embeddings;
 
         match cache {
             Some(cache) => {
                 for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
                     h = layer.forward(&h, mask, Some((cache, layer_idx)), positions)?;
+                    h = apply_deepstack_if_present(h, layer_idx, deepstack);
                     if let Some(buf) = capture.as_deref_mut()
                         && buf.wants_hidden_for(layer_idx)
                     {
@@ -904,6 +931,7 @@ impl Qwen3MoEModel {
                     } else {
                         layer.forward(&h, mask, None, positions)?
                     };
+                    h = apply_deepstack_if_present(h, layer_idx, deepstack);
                     if let Some(buf) = capture.as_deref_mut()
                         && buf.wants_hidden_for(layer_idx)
                     {
@@ -1099,6 +1127,30 @@ impl Qwen3MoE {
     ) -> Result<Array, Exception> {
         let hidden_states = self.model.forward(input_ids, mask, cache)?;
         self.project_logits(&last_token_hidden(&hidden_states))
+    }
+
+    /// Embed token IDs via `embed_tokens` (`[B, L, hidden]`).
+    pub fn embed_tokens(&mut self, input_ids: &Array) -> Result<Array, Exception> {
+        Ok(self.model.embed_tokens.forward(input_ids))
+    }
+
+    /// Multimodal forward from merged input embeddings, returning last-position logits `[B, 1, vocab]`.
+    pub fn forward_embeddings_last(
+        &mut self,
+        embeddings: &Array,
+        positions: Option<&Array>,
+        cache: Option<&mut KVCache>,
+        deepstack: Option<(&Array, &[Array])>,
+    ) -> Result<Array, Exception> {
+        let hidden = self.model.forward_embeddings_with_capture(
+            embeddings.clone(),
+            None,
+            cache,
+            positions,
+            None,
+            deepstack,
+        )?;
+        self.project_logits(&last_token_hidden(&hidden))
     }
 
     /// Forward pass with one rotary position per token; see

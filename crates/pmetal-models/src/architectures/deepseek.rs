@@ -97,6 +97,15 @@ pub struct DeepSeekConfig {
     pub mtp_hidden_size: i32,
     #[serde(default = "default_mtp_loss_weight")]
     pub mtp_loss_weight: f32,
+    /// DeepSeek-V3.2 / V4 / GLM-5 sparse attention top-k token budget.
+    #[serde(default)]
+    pub index_topk: Option<i32>,
+    /// Number of sparse indexer heads (defaults to 64).
+    #[serde(default)]
+    pub index_n_heads: Option<i32>,
+    /// Head dimension of the sparse indexer (defaults to 128).
+    #[serde(default)]
+    pub index_head_dim: Option<i32>,
 }
 
 impl DeepSeekConfig {
@@ -109,9 +118,13 @@ impl DeepSeekConfig {
     /// `rope_type` is an error naming it. MLA pairs them interleaved
     /// (`traditional`).
     pub fn rotary(&self, traditional: bool) -> Result<RotaryEmbedding> {
+        self.rotary_with_dims(self.qk_rope_head_dim, traditional)
+    }
+
+    pub(crate) fn rotary_with_dims(&self, dims: i32, traditional: bool) -> Result<RotaryEmbedding> {
         crate::common::rotary_embedding(
             "deepseek",
-            self.qk_rope_head_dim,
+            dims,
             RopeConfig {
                 rope_scaling: self.rope_scaling.as_ref(),
                 rope_theta: Some(self.rope_theta as f64),
@@ -189,6 +202,9 @@ impl Default for DeepSeekConfig {
             num_nextn_predict_layers: 1,
             mtp_hidden_size: 4096,
             mtp_loss_weight: 0.3,
+            index_topk: None,
+            index_n_heads: None,
+            index_head_dim: None,
         }
     }
 }
@@ -216,6 +232,170 @@ fn one_if_null<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i32,
     Ok(Option::<i32>::deserialize(deserializer)?.unwrap_or(1))
 }
 
+/// DeepSeek-V3.2 / V4 / GLM-5 Lightning Indexer (`self_attn.indexer.*`).
+///
+/// Computes per-query top-`index_topk` sparse attention selection over causal
+/// keys using normalized rotated keys `wk(x)`, queries `wq_b(q_a_norm_or_x)`,
+/// and per-head weights `weights_proj(x)`.
+#[derive(Debug, Clone)]
+pub struct DeepseekSparseIndexer {
+    pub wq_b: nn::Linear,
+    pub wk: nn::Linear,
+    pub k_norm: nn::LayerNorm,
+    pub weights_proj: nn::Linear,
+    pub n_heads: i32,
+    pub head_dim: i32,
+    pub topk: i32,
+    pub rope_dims: i32,
+    rotary: RotaryEmbedding,
+    cached_keys: Option<Array>,
+}
+impl_module_params!(DeepseekSparseIndexer; wq_b, wk, k_norm, weights_proj);
+
+impl DeepseekSparseIndexer {
+    pub fn new(config: &DeepSeekConfig, topk: i32) -> Result<Self> {
+        let n_heads = config.index_n_heads.unwrap_or(64).max(1);
+        let head_dim = config.index_head_dim.unwrap_or(128).max(2);
+        let q_in = config.q_lora_rank.unwrap_or(config.hidden_size);
+        let rope_dims = (config.qk_rope_head_dim.min(head_dim) / 2) * 2;
+        let rotary = config.rotary_with_dims(rope_dims.max(2), true)?;
+        Ok(Self {
+            wq_b: nn::LinearBuilder::new(q_in, n_heads * head_dim)
+                .bias(false)
+                .build()?,
+            wk: nn::LinearBuilder::new(config.hidden_size, head_dim)
+                .bias(false)
+                .build()?,
+            k_norm: nn::LayerNormBuilder::new(head_dim)
+                .eps(config.rms_norm_eps)
+                .build()?,
+            weights_proj: nn::LinearBuilder::new(config.hidden_size, n_heads)
+                .bias(false)
+                .build()?,
+            n_heads,
+            head_dim,
+            topk: topk.max(1),
+            rope_dims,
+            rotary,
+            cached_keys: None,
+        })
+    }
+
+    /// Update cached indexer keys and return an additive causal+top-k mask
+    /// `[B, 1, seq_len, total_len]` when `total_len > self.topk`, else `None`.
+    pub fn select_mask(
+        &mut self,
+        x: &Array,
+        q_source: &Array,
+        offset: i32,
+        rope_positions: RopePositions<'_>,
+        use_cache: bool,
+    ) -> Result<Option<Array>> {
+        let b = x.dim(0);
+        let l = x.dim(1);
+        let k_new = self.k_norm.forward(&self.wk.forward(x));
+        let k_rot = if self.rope_dims > 0 {
+            let k_4d = k_new
+                .reshape(&[b, l, 1, self.head_dim])
+                .transpose_axes(&[0, 2, 1, 3]);
+            let k_split = ops::split_sections(&k_4d, &[self.rope_dims], -1);
+            let k_pe = rope_embedding(&k_split[0], rope_positions, &self.rotary);
+            if k_split.len() > 1 {
+                ops::concatenate_axis(&[&k_pe, &k_split[1]], -1)
+                    .transpose_axes(&[0, 2, 1, 3])
+                    .reshape(&[b, l, self.head_dim])
+            } else {
+                k_pe.transpose_axes(&[0, 2, 1, 3])
+                    .reshape(&[b, l, self.head_dim])
+            }
+        } else {
+            k_new
+        };
+
+        let all_k = if use_cache {
+            let prefix = match self.cached_keys.as_ref() {
+                Some(prev) if offset > 0 && prev.dim(0) == b && prev.dim(1) >= offset => {
+                    if prev.dim(1) == offset {
+                        Some(prev.clone())
+                    } else {
+                        Some(ops::slice_axis(prev, 1, 0, offset))
+                    }
+                }
+                _ => None,
+            };
+            let full = match prefix {
+                Some(p) => ops::concatenate_axis(&[&p, &k_rot], 1),
+                None => k_rot,
+            };
+            self.cached_keys = Some(full.clone());
+            full
+        } else {
+            self.cached_keys = None;
+            k_rot
+        };
+
+        let total = all_k.dim(1);
+        if total <= self.topk {
+            return Ok(None);
+        }
+
+        let q_raw = self
+            .wq_b
+            .forward(q_source)
+            .reshape(&[b, l, self.n_heads, self.head_dim])
+            .transpose_axes(&[0, 2, 1, 3]);
+        let q_rot = if self.rope_dims > 0 {
+            let q_split = ops::split_sections(&q_raw, &[self.rope_dims], -1);
+            let q_pe = rope_embedding(&q_split[0], rope_positions, &self.rotary);
+            if q_split.len() > 1 {
+                ops::concatenate_axis(&[&q_pe, &q_split[1]], -1)
+            } else {
+                q_pe
+            }
+        } else {
+            q_raw
+        };
+
+        let w = self
+            .weights_proj
+            .forward(x)
+            .transpose_axes(&[0, 2, 1])
+            .reshape(&[b, self.n_heads, l, 1])
+            .cast(Dtype::Float32);
+        let k_t = all_k
+            .cast(Dtype::Float32)
+            .reshape(&[b, 1, total, self.head_dim])
+            .transpose_axes(&[0, 1, 3, 2]);
+        let scale = (self.head_dim as f32).sqrt().recip();
+        let scores = ops::matmul(&q_rot.cast(Dtype::Float32), &k_t)
+            .relu()
+            .multiply(&w)
+            .sum_axis(1, false)
+            .multiply(&Array::from_f32(scale)); // [B, L, total]
+
+        let q_pos: Vec<i32> = (0..l).map(|i| offset + i).collect();
+        let tok_ids = Array::from_i32_slice_shaped(&(0..total).collect::<Vec<_>>(), &[1, total]);
+        let causal = tok_ids.less_equal(&Array::from_i32_slice_shaped(&q_pos, &[l, 1]));
+        let neg_inf = Array::scalar_with_dtype(f32::NEG_INFINITY, Dtype::Float32.as_i32());
+        let masked_scores = ops::r#where(&causal, &scores, &neg_inf);
+
+        let k_sel = self.topk.min(total);
+        let order = ops::argpartition_axis(&masked_scores.negative(), k_sel - 1, -1);
+        let top = ops::slice_axis(&order, -1, 0, k_sel);
+        let chosen = ops::put_along_axis(
+            &Array::zeros_f32(&[b, l, total]),
+            &top,
+            &Array::ones_f32(&[b, l, k_sel]),
+            -1,
+        );
+        let keep = ops::logical_and(&chosen.greater(&Array::from_f32(0.0)), &causal);
+        let zero = Array::scalar_with_dtype(0.0, Dtype::Float32.as_i32());
+        Ok(Some(
+            ops::r#where(&keep, &zero, &neg_inf).reshape(&[b, 1, l, total]),
+        ))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DeepSeekAttention {
     pub config: DeepSeekConfig,
@@ -230,10 +410,11 @@ pub struct DeepSeekAttention {
     pub kv_a_layernorm: nn::RmsNorm,
     pub kv_b_proj: nn::Linear,
     pub o_proj: nn::Linear,
+    pub indexer: Option<DeepseekSparseIndexer>,
     /// The interleaved rotary embedding of `q_pe` / `k_pe`, YaRN included.
     rotary: RotaryEmbedding,
 }
-impl_module_params!(DeepSeekAttention; q_a_proj, q_a_layernorm, q_b_proj, q_proj, kv_a_proj_with_mqa, kv_a_layernorm, kv_b_proj, o_proj);
+impl_module_params!(DeepSeekAttention; q_a_proj, q_a_layernorm, q_b_proj, q_proj, kv_a_proj_with_mqa, kv_a_layernorm, kv_b_proj, o_proj, indexer);
 
 /// The softmax scale and rotary embedding an MLA layer runs with.
 ///
@@ -292,6 +473,10 @@ impl DeepSeekAttention {
         let o_proj = nn::LinearBuilder::new(n_heads * config.v_head_dim, hidden_size)
             .bias(config.attention_bias)
             .build()?;
+        let indexer = config
+            .index_topk
+            .map(|topk| DeepseekSparseIndexer::new(config, topk))
+            .transpose()?;
         Ok(Self {
             config: config.clone(),
             n_heads,
@@ -305,6 +490,7 @@ impl DeepSeekAttention {
             kv_a_layernorm,
             kv_b_proj,
             o_proj,
+            indexer,
             rotary,
         })
     }
@@ -413,12 +599,12 @@ impl DeepSeekAttention {
         let v_dim = self.config.v_head_dim;
         let lora_rank = self.config.kv_lora_rank;
 
-        let q = if let Some(ref q_a) = self.q_a_proj {
+        let (q, q_source) = if let Some(ref q_a) = self.q_a_proj {
             let q_a_out = q_a.forward(x);
             let q_a_norm = self.q_a_layernorm.as_ref().unwrap().forward(&q_a_out);
-            self.q_b_proj.as_ref().unwrap().forward(&q_a_norm)
+            (self.q_b_proj.as_ref().unwrap().forward(&q_a_norm), q_a_norm)
         } else {
-            self.q_proj.as_ref().unwrap().forward(x)
+            (self.q_proj.as_ref().unwrap().forward(x), x.clone())
         };
         let q = q
             .reshape(&[batch, seq_len, n_heads, self.config.q_head_dim()])
@@ -438,12 +624,25 @@ impl DeepSeekAttention {
             .transpose_axes(&[0, 2, 1, 3]);
         let k_pe = rope_embedding(&k_pe_raw, rope_positions, &self.rotary);
 
+        let prev_offset = cache.rope_offset_for(layer_idx);
         // Cache stores K = k_pe [B, 1, T, rope_dim], V = c_kv [B, 1, T, lora_rank].
         let (all_k_pe, all_c_kv) = cache.update_and_fetch(layer_idx, &k_pe, &c_kv)?;
         let total_len = all_c_kv.dim(2);
 
+        let sparse_mask = if let Some(ref mut indexer) = self.indexer {
+            indexer.select_mask(x, &q_source, prev_offset, rope_positions, true)?
+        } else {
+            None
+        };
+        let combined_mask = match (mask, sparse_mask) {
+            (Some(m), Some(s)) => Some(m.add(&s.as_dtype(m.dtype().as_i32()))),
+            (Some(m), None) => Some(m.clone()),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        };
+
         let can_absorb = seq_len == 1
-            && mask.is_none()
+            && combined_mask.is_none()
             && self.kv_b_proj.quant.is_none()
             && self.kv_b_proj.adapter.is_none()
             && self.kv_b_proj.weight.value.dtype() != Dtype::Uint8;
@@ -469,7 +668,7 @@ impl DeepSeekAttention {
                 q_nope_latent.sdpa_with_mask(&all_c_kv, &all_c_kv, self.scale, Some(&pe_scores));
             out_latent.matmul(&w_uv.transpose_axes(&[0, 2, 1])) // [B, H, 1, v_dim]
         } else {
-            // Prefill / quantized / adapted path: expand K and V from cached latent.
+            // Prefill / quantized / adapted / sparse-indexed path: expand K and V from cached latent.
             let c_kv_3d = all_c_kv.squeeze_axes(&[1]); // [B, T, lora]
             let kv = self.kv_b_proj.forward(&c_kv_3d);
             let kv_dim = nope_dim + v_dim;
@@ -484,12 +683,18 @@ impl DeepSeekAttention {
             let queries = ops::concatenate_axis(&[q_nope, &q_pe], -1);
             let attn_config = FusedAttentionConfig::new(n_heads, n_heads, self.config.q_head_dim())
                 .with_scale(self.scale)
-                .with_mask_type(if mask.is_some() {
+                .with_mask_type(if combined_mask.is_some() {
                     AttentionMaskType::None
                 } else {
                     AttentionMaskType::Causal
                 });
-            fused_sdpa(&queries, &keys, values, &attn_config, mask)?
+            fused_sdpa(
+                &queries,
+                &keys,
+                values,
+                &attn_config,
+                combined_mask.as_ref(),
+            )?
         };
 
         let output = output
@@ -517,19 +722,39 @@ impl DeepSeekAttention {
         {
             return self.forward_latent_cached(x, mask, cache_ref, *layer_idx, rope_positions);
         }
+        let q_source = if let Some(ref q_a) = self.q_a_proj {
+            let q_a_out = q_a.forward(x);
+            self.q_a_layernorm.as_ref().unwrap().forward(&q_a_out)
+        } else {
+            x.clone()
+        };
         let (queries, keys, values) = self.project_qkv_uncached(x, rope_positions)?;
         let batch = queries.shape()[0];
         let seq_len = queries.shape()[2];
+        let prev_offset = cache
+            .as_ref()
+            .map_or(0, |(c, layer)| c.rope_offset_for(*layer));
+        let sparse_mask = if let Some(ref mut indexer) = self.indexer {
+            indexer.select_mask(x, &q_source, prev_offset, rope_positions, cache.is_some())?
+        } else {
+            None
+        };
+        let combined_mask = match (mask, sparse_mask) {
+            (Some(m), Some(s)) => Some(m.add(&s.as_dtype(m.dtype().as_i32()))),
+            (Some(m), None) => Some(m.clone()),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        };
         let attn_config =
             FusedAttentionConfig::new(self.n_heads, self.n_heads, self.config.q_head_dim())
                 .with_scale(self.scale)
-                .with_mask_type(if mask.is_some() {
+                .with_mask_type(if combined_mask.is_some() {
                     AttentionMaskType::None
                 } else {
                     AttentionMaskType::Causal
                 });
 
-        if mask.is_none() {
+        if combined_mask.is_none() {
             if let Some((cache_ref, layer_idx)) = cache.as_mut() {
                 if let Some(output) = (*cache_ref).try_compressed_attention(
                     *layer_idx,
@@ -552,19 +777,15 @@ impl DeepSeekAttention {
             (keys, values)
         };
 
-        // `attn_config` carries the causal mask type, so hand it to the kernel
-        // rather than recomputing attention here. The previous hand-rolled
-        // `matmul -> scale -> add(mask) -> softmax` added only the *caller's*
-        // mask; with `mask = None`, which is how generation calls this, no mask
-        // was applied at all and every token attended to its own future.
-        //
-        // `fused_sdpa` reaches MLX's SDPA for MLA: `flash_attention_supported`
-        // declines when the value head dim differs from the key head dim, which
-        // is exactly the DeepSeek case, and MLX sizes its output from
-        // `v.shape(-1)`.
-        let output = fused_sdpa(&queries, &keys, &values, &attn_config, mask)?
-            .transpose_axes(&[0, 2, 1, 3])
-            .reshape(&[batch, seq_len, -1]);
+        let output = fused_sdpa(
+            &queries,
+            &keys,
+            &values,
+            &attn_config,
+            combined_mask.as_ref(),
+        )?
+        .transpose_axes(&[0, 2, 1, 3])
+        .reshape(&[batch, seq_len, -1]);
         Ok(self.o_proj.forward(&output))
     }
 }
@@ -1515,5 +1736,38 @@ mod tests {
             );
             assert!(vals.iter().any(|&v| v != 0.0), "{label} logits all zero");
         }
+    }
+
+    #[test]
+    #[serial]
+    fn test_deepseek_sparse_indexer_selects_causal_topk_and_matches_cache() {
+        let mut cfg = tiny_deepseek_moe_config();
+        cfg.model_type = "deepseek_v32".to_string();
+        cfg.index_topk = Some(3);
+        cfg.index_n_heads = Some(2);
+        cfg.index_head_dim = Some(8);
+        let vocab = cfg.vocab_size;
+        let mut model = DeepSeek::new(cfg).unwrap();
+        let ids = Array::from_slice(&[1i32, 2, 3, 4, 5, 6], &[1, 6]);
+        let full = model.forward(&ids, None, None).unwrap();
+        full.eval();
+        assert_eq!(full.shape(), &[1, 6, vocab]);
+
+        let mut cache = model.create_cache(16);
+        let pre = model
+            .forward(
+                &Array::from_slice(&[1i32, 2, 3, 4, 5], &[1, 5]),
+                None,
+                Some(&mut cache),
+            )
+            .unwrap();
+        let dec = model
+            .forward(&Array::from_slice(&[6i32], &[1, 1]), None, Some(&mut cache))
+            .unwrap();
+        let combined = ops::concatenate_axis(&[&pre, &dec], 1);
+        assert!(
+            max_diff(&full, &combined) < 1e-4,
+            "DeepSeek sparse indexer prefill+decode drifted from uncached forward"
+        );
     }
 }

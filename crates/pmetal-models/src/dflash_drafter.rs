@@ -17,12 +17,23 @@ use pmetal_runtime::native_weight::{EmbeddingWeight, LayerWeight, QuantParams};
 
 use crate::dflash_drafts::{DFlashDraft, DFlashDraftQuant, load_dflash_draft};
 
-/// Whether the model in `dir` is a DFlash draft model, by its `config.json`.
+/// Whether the model in `dir` is a DFlash or Qwen3DSpark draft model, by its `config.json`.
 pub fn is_dflash_draft(dir: &Path) -> bool {
     std::fs::read_to_string(dir.join("config.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .is_some_and(|config| config.get("dflash_config").is_some())
+        .is_some_and(|config| {
+            config.get("dflash_config").is_some()
+                || config
+                    .get("architectures")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|archs| {
+                        archs
+                            .iter()
+                            .filter_map(|a| a.as_str())
+                            .any(|a| a.eq_ignore_ascii_case("Qwen3DSparkModel"))
+                    })
+        })
 }
 
 /// A DFlash draft model paired with its target's embedding and LM head.

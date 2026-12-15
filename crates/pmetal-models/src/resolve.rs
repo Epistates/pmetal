@@ -13,8 +13,7 @@
 
 use crate::dispatcher::ModelArchitecture;
 use pmetal_core::model_type::{
-    canonical_model_type, config_architectures, effective_model_type, sparse_deepseek_v3,
-    unsupported_family,
+    canonical_model_type, config_architectures, effective_model_type, unsupported_family,
 };
 use pmetal_runtime::compat::Exception;
 
@@ -92,14 +91,20 @@ const MODEL_TYPES: &[(&str, ModelArchitecture)] = &[
     ("llama", ModelArchitecture::Llama),
     ("llama3", ModelArchitecture::Llama),
     ("qwen3_moe", ModelArchitecture::Qwen3MoE),
+    ("qwen3moe", ModelArchitecture::Qwen3MoE),
+    ("qwen3_vl_moe", ModelArchitecture::Qwen3MoE),
+    ("qwen3_vl_moe_text", ModelArchitecture::Qwen3MoE),
     ("gpt_oss", ModelArchitecture::GptOss),
     ("gptoss", ModelArchitecture::GptOss),
     ("gpt-oss", ModelArchitecture::GptOss),
     ("qwen3_next", ModelArchitecture::Qwen3Next),
+    ("qwen3next", ModelArchitecture::Qwen3Next),
     ("qwen3_5", ModelArchitecture::Qwen3Next),
     ("qwen3.5", ModelArchitecture::Qwen3Next),
+    ("qwen35", ModelArchitecture::Qwen3Next),
     ("qwen3_5_text", ModelArchitecture::Qwen3Next),
     ("qwen3_5_moe", ModelArchitecture::Qwen3Next),
+    ("qwen35moe", ModelArchitecture::Qwen3Next),
     ("qwen3_5_moe_text", ModelArchitecture::Qwen3Next),
     ("qwen3_6", ModelArchitecture::Qwen3Next),
     ("qwen3.6", ModelArchitecture::Qwen3Next),
@@ -122,8 +127,14 @@ const MODEL_TYPES: &[(&str, ModelArchitecture)] = &[
     ("lfm3", ModelArchitecture::Lfm3),
     ("minicpm5_moe", ModelArchitecture::MiniCpm5MoE),
     ("qwen3", ModelArchitecture::Qwen3),
+    ("qwen3_vl", ModelArchitecture::Qwen3),
+    ("qwen3_vl_text", ModelArchitecture::Qwen3),
     ("qwen2", ModelArchitecture::Qwen2),
     ("qwen2_5", ModelArchitecture::Qwen2),
+    ("qwen2_vl", ModelArchitecture::Qwen2),
+    ("qwen2_vl_text", ModelArchitecture::Qwen2),
+    ("qwen2_5_vl", ModelArchitecture::Qwen2),
+    ("qwen2_5_vl_text", ModelArchitecture::Qwen2),
     ("gemma", ModelArchitecture::Gemma),
     ("gemma2", ModelArchitecture::Gemma),
     ("gemma3", ModelArchitecture::Gemma),
@@ -141,7 +152,9 @@ const MODEL_TYPES: &[(&str, ModelArchitecture)] = &[
     ("mixtral", ModelArchitecture::Mixtral),
     ("olmoe", ModelArchitecture::Olmoe),
     ("glm4_moe", ModelArchitecture::Glm4Moe),
+    ("glm4moe", ModelArchitecture::Glm4Moe),
     ("glm4_moe_lite", ModelArchitecture::Glm4Moe),
+    ("glm4moelite", ModelArchitecture::Glm4Moe),
     ("phi4", ModelArchitecture::Phi4),
     // `ModelArchitecture::Phi` is a Phi-3 implementation. `model_type: "phi"`
     // is Phi-1 / Phi-1.5 / Phi-2, which share none of it (parallel block,
@@ -149,8 +162,11 @@ const MODEL_TYPES: &[(&str, ModelArchitecture)] = &[
     ("phi3", ModelArchitecture::Phi),
     ("deepseek_v2", ModelArchitecture::DeepSeek),
     ("deepseek_v3", ModelArchitecture::DeepSeek),
+    ("deepseek_v32", ModelArchitecture::DeepSeek),
     // The GGUF spelling of V2 and V3.
     ("deepseek2", ModelArchitecture::DeepSeek),
+    // GLM-5 DSA shares DeepSeek-V3 MLA + Lightning Indexer + group-routed MoE.
+    ("glm_moe_dsa", ModelArchitecture::DeepSeek),
     ("cohere", ModelArchitecture::Cohere),
     ("cohere2", ModelArchitecture::Cohere),
     ("command_r", ModelArchitecture::Cohere),
@@ -189,8 +205,18 @@ const CLASSES: &[(&str, ModelArchitecture)] = &[
     ("mllamaforconditionalgeneration", ModelArchitecture::Mllama),
     ("mllamaforcausallm", ModelArchitecture::Mllama),
     ("qwen2forcausallm", ModelArchitecture::Qwen2),
+    ("qwen2vlforconditionalgeneration", ModelArchitecture::Qwen2),
+    (
+        "qwen2_5_vlforconditionalgeneration",
+        ModelArchitecture::Qwen2,
+    ),
     ("qwen3forcausallm", ModelArchitecture::Qwen3),
+    ("qwen3vlforconditionalgeneration", ModelArchitecture::Qwen3),
     ("qwen3moeforcausallm", ModelArchitecture::Qwen3MoE),
+    (
+        "qwen3vlmoeforconditionalgeneration",
+        ModelArchitecture::Qwen3MoE,
+    ),
     ("qwen3nextforcausallm", ModelArchitecture::Qwen3Next),
     (
         "qwen3_5forconditionalgeneration",
@@ -246,6 +272,8 @@ const CLASSES: &[(&str, ModelArchitecture)] = &[
     ("phi3forcausallm", ModelArchitecture::Phi),
     ("deepseekv2forcausallm", ModelArchitecture::DeepSeek),
     ("deepseekv3forcausallm", ModelArchitecture::DeepSeek),
+    ("deepseekv32forcausallm", ModelArchitecture::DeepSeek),
+    ("glmmoedsaforcausallm", ModelArchitecture::DeepSeek),
     ("cohereforcausallm", ModelArchitecture::Cohere),
     ("cohere2forcausallm", ModelArchitecture::Cohere),
     ("graniteforcausallm", ModelArchitecture::Granite),
@@ -402,26 +430,12 @@ impl ModelArchitecture {
     }
 
     /// [`resolve`](Self::resolve) a parsed `config.json`: its effective
-    /// `model_type` (the top level's, see
-    /// [`effective_model_type`]), its `architectures`, and its `index_topk`.
-    ///
-    /// A `deepseek_v3` config with an `index_topk` is DeepSeek-V3.2's sparse
-    /// attention under the older type, and is declined as that.
+    /// `model_type` (the top level's, see [`effective_model_type`]) and its
+    /// `architectures`.
     pub fn resolve_config(config: &serde_json::Value) -> Result<Self, UnsupportedModel> {
         let model_type = effective_model_type(config).unwrap_or_default();
         let architectures = config_architectures(config);
-        let arch = Self::resolve(&model_type, &architectures)?;
-        if arch == Self::DeepSeek
-            && let Some(family) = sparse_deepseek_v3(&model_type, config)
-        {
-            return Err(UnsupportedModel {
-                model_type,
-                architectures,
-                family: Some(family.family),
-                reason: Some(family.reason),
-            });
-        }
-        Ok(arch)
+        Self::resolve(&model_type, &architectures)
     }
 
     /// The architecture's own `model_type`, for the list of what is supported.
@@ -527,7 +541,7 @@ mod tests {
     #[test]
     fn a_name_containing_a_family_is_not_that_family() {
         for model_type in [
-            "qwen3_vl",
+            "qwen3_omni_moe",
             "qwen2_moe",
             "mistral3",
             "mistral_custom",
@@ -546,7 +560,7 @@ mod tests {
             );
         }
         for class in [
-            "Qwen3VLForConditionalGeneration",
+            "Qwen3OmniMoeForConditionalGeneration",
             "Mistral3ForConditionalGeneration",
             "LlavaLlamaForCausalLM",
             "MemTQwen3_5MoeForCausalLM",
@@ -594,11 +608,11 @@ mod tests {
     #[test]
     fn a_refused_family_is_named_with_its_model_type_and_the_supported_list() {
         let err =
-            ModelArchitecture::resolve("qwen3_vl", &archs(&["Qwen3VLForConditionalGeneration"]))
+            ModelArchitecture::resolve("pixtral", &archs(&["PixtralForConditionalGeneration"]))
                 .expect_err("refused");
         let text = err.to_string();
-        assert!(text.contains("\"qwen3_vl\""), "{text}");
-        assert!(text.contains("Qwen3-VL"), "{text}");
+        assert!(text.contains("\"pixtral\""), "{text}");
+        assert!(text.contains("Pixtral"), "{text}");
         assert!(text.contains("not supported yet"), "{text}");
         assert!(text.contains("Supported families:"), "{text}");
         assert!(text.contains("Llama [llama]"), "{text}");
@@ -663,9 +677,28 @@ mod tests {
             "architectures": ["DeepseekV3ForCausalLM"],
             "index_topk": 2048,
         });
-        let err = ModelArchitecture::resolve_config(&sparse).expect_err("refused");
-        assert_eq!(err.family, Some("DeepSeek V3.2"));
-        assert!(err.to_string().contains("index_topk"), "{err}");
+        assert_eq!(
+            ModelArchitecture::resolve_config(&sparse).unwrap(),
+            ModelArchitecture::DeepSeek
+        );
+        let v32 = json!({
+            "model_type": "deepseek_v32",
+            "architectures": ["DeepseekV32ForCausalLM"],
+            "index_topk": 2048,
+        });
+        assert_eq!(
+            ModelArchitecture::resolve_config(&v32).unwrap(),
+            ModelArchitecture::DeepSeek
+        );
+        let glm5 = json!({
+            "model_type": "glm_moe_dsa",
+            "architectures": ["GlmMoeDsaForCausalLM"],
+            "index_topk": 2048,
+        });
+        assert_eq!(
+            ModelArchitecture::resolve_config(&glm5).unwrap(),
+            ModelArchitecture::DeepSeek
+        );
     }
 
     /// The native Qwen 3.5 engine keeps its own table, since it chooses

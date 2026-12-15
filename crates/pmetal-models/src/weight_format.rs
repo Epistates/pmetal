@@ -256,10 +256,12 @@ impl WeightLoader {
                     arr.eval();
                     arr
                 }
-                _ if shape.len() == 2 => {
+                _ if shape.len() == 2 || shape.len() == 3 => {
                     let arr = Array::from_slice(&floats, &shape).as_dtype(Dtype::Bfloat16.as_i32());
                     arr.eval();
-                    quantized_tensors.insert(hf_name.clone());
+                    if shape.len() == 2 {
+                        quantized_tensors.insert(hf_name.clone());
+                    }
                     arr
                 }
                 _ => Array::from_slice(&floats, &shape),
@@ -333,9 +335,19 @@ impl WeightLoader {
                     "ffn_up_shexp.weight" => "mlp.shared_expert.up_proj.weight".to_string(),
                     "ffn_down_shexp.weight" => "mlp.shared_expert.down_proj.weight".to_string(),
                     "ffn_gate_inp_shexp.weight" => "mlp.shared_expert_gate.weight".to_string(),
-                    // Qwen3-specific (Q/K norm)
+                    // Qwen3-specific (Q/K norm) & DeepSeek MLA
                     "attn_q_norm.weight" => "self_attn.q_norm.weight".to_string(),
                     "attn_k_norm.weight" => "self_attn.k_norm.weight".to_string(),
+                    "attn_q_a.weight" => "self_attn.q_a_proj.weight".to_string(),
+                    "attn_q_b.weight" => "self_attn.q_b_proj.weight".to_string(),
+                    "attn_q_a_norm.weight" => "self_attn.q_a_layernorm.weight".to_string(),
+                    "attn_kv_a_mqa.weight" => "self_attn.kv_a_proj_with_mqa.weight".to_string(),
+                    "attn_kv_b.weight" => "self_attn.kv_b_proj.weight".to_string(),
+                    "attn_kv_a_norm.weight" => "self_attn.kv_a_layernorm.weight".to_string(),
+                    // Post-norm / Qwen3.5 full-attention gate & norms
+                    "attn_post_norm.weight" | "post_attention_norm.weight" => {
+                        "post_attention_layernorm.weight".to_string()
+                    }
                     // Pass through unknown
                     other => other.to_string(),
                 };
@@ -507,7 +519,7 @@ impl WeightLoader {
 ///
 /// GGUF stores model config in metadata with architecture prefix, e.g.,
 /// `llama.embedding_length`, `llama.block_count`, etc.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct GgufModelConfig {
     /// Model architecture (e.g., "llama", "qwen2", "mistral")
     pub architecture: String,
@@ -549,6 +561,37 @@ pub struct GgufModelConfig {
     pub attn_logit_softcapping: Option<f32>,
     /// `tanh` cap on the output logits (Gemma 2).
     pub final_logit_softcapping: Option<f32>,
+    /// Number of routed experts per MoE layer (`expert_count`).
+    pub num_experts: Option<i32>,
+    /// Active experts routed per token (`expert_used_count`).
+    pub num_experts_per_tok: Option<i32>,
+    /// Per-expert FFN width (`expert_feed_forward_length`).
+    pub moe_intermediate_size: Option<i32>,
+    /// Number of always-active shared experts (`expert_shared_count`).
+    pub n_shared_experts: Option<i32>,
+    /// Shared expert FFN width (`expert_shared_feed_forward_length`).
+    pub shared_expert_intermediate_size: Option<i32>,
+    /// Leading dense layers before MoE begins (`leading_dense_block_count`).
+    pub first_k_dense_replace: Option<i32>,
+    /// Routed expert scaling factor (`expert_weights_scale`).
+    pub routed_scaling_factor: Option<f32>,
+    /// Whether top-k expert probabilities are normalized (`expert_weights_norm`).
+    pub norm_topk_prob: Option<bool>,
+    /// MLA query LoRA rank (`attention.q_lora_rank`).
+    pub q_lora_rank: Option<i32>,
+    /// MLA KV LoRA rank (`attention.kv_lora_rank`).
+    pub kv_lora_rank: Option<i32>,
+    /// MLA key/value head dims (`attention.key_length_mla`, `attention.value_length_mla`).
+    pub key_length_mla: Option<i32>,
+    pub value_length_mla: Option<i32>,
+    /// Full-attention layer interval for hybrid GDN models.
+    pub full_attention_interval: Option<i32>,
+    /// GDN / SSM parameters.
+    pub ssm_conv_kernel: Option<i32>,
+    pub ssm_state_size: Option<i32>,
+    pub ssm_group_count: Option<i32>,
+    pub ssm_time_step_rank: Option<i32>,
+    pub ssm_inner_size: Option<i32>,
 }
 
 impl GgufModelConfig {
@@ -593,11 +636,22 @@ impl GgufModelConfig {
         };
         let as_i32 = |value: Option<u32>| value.and_then(|v| i32::try_from(v).ok());
 
+        let intermediate_size = arch
+            .intermediate_size
+            .or(arch.expert_feed_forward_length)
+            .and_then(|v| i32::try_from(v).ok())
+            .ok_or_else(|| {
+                WeightFormatError::Gguf(format!(
+                    "{}.feed_forward_length not found",
+                    arch.architecture
+                ))
+            })?;
+
         Ok(Self {
             hidden_size: required(arch.hidden_size, "embedding_length")?,
             num_hidden_layers: required(arch.num_hidden_layers, "block_count")?,
             num_attention_heads: required(arch.num_attention_heads, "attention.head_count")?,
-            intermediate_size: required(arch.intermediate_size, "feed_forward_length")?,
+            intermediate_size,
             // No tokenizer, no `vocab_size`, no embedding to count rows of: the
             // size is unknown, and 32000 would be somebody else's.
             vocab_size: required(arch.vocab_size, "vocab_size")?,
@@ -613,6 +667,24 @@ impl GgufModelConfig {
             rope_local_base_freq: arch.rope_theta_swa.map(|v| v as f32),
             attn_logit_softcapping: arch.attn_logit_softcapping.map(|v| v as f32),
             final_logit_softcapping: arch.final_logit_softcapping.map(|v| v as f32),
+            num_experts: as_i32(arch.num_experts),
+            num_experts_per_tok: as_i32(arch.num_experts_per_tok),
+            moe_intermediate_size: as_i32(arch.expert_feed_forward_length),
+            n_shared_experts: as_i32(arch.expert_shared_count),
+            shared_expert_intermediate_size: as_i32(arch.expert_shared_feed_forward_length),
+            first_k_dense_replace: as_i32(arch.leading_dense_block_count),
+            routed_scaling_factor: arch.expert_weights_scale.map(|v| v as f32),
+            norm_topk_prob: arch.expert_weights_norm,
+            q_lora_rank: as_i32(arch.attention_q_lora_rank),
+            kv_lora_rank: as_i32(arch.attention_kv_lora_rank),
+            key_length_mla: as_i32(arch.attention_key_length_mla),
+            value_length_mla: as_i32(arch.attention_value_length_mla),
+            full_attention_interval: as_i32(arch.full_attention_interval),
+            ssm_conv_kernel: as_i32(arch.ssm_conv_kernel),
+            ssm_state_size: as_i32(arch.ssm_state_size),
+            ssm_group_count: as_i32(arch.ssm_group_count),
+            ssm_time_step_rank: as_i32(arch.ssm_time_step_rank),
+            ssm_inner_size: as_i32(arch.ssm_inner_size),
             architecture: arch.architecture,
         })
     }
@@ -785,6 +857,389 @@ impl GgufModelConfig {
             ..Default::default()
         }
     }
+
+    /// Convert to Mixtral MoE config.
+    pub fn to_mixtral_config(&self) -> crate::architectures::mixtral::MixtralConfig {
+        crate::architectures::mixtral::MixtralConfig {
+            vocab_size: self.vocab_size,
+            hidden_size: self.hidden_size,
+            intermediate_size: self.moe_intermediate_size.unwrap_or(self.intermediate_size),
+            num_hidden_layers: self.num_hidden_layers,
+            num_attention_heads: self.num_attention_heads,
+            num_key_value_heads: self.num_kv_heads,
+            head_dim: self.head_dim,
+            max_position_embeddings: self.max_position_embeddings,
+            rms_norm_eps: self.rms_norm_eps,
+            rope_theta: self.rope_theta,
+            sliding_window: self.sliding_window,
+            num_local_experts: self.num_experts.unwrap_or(8),
+            num_experts_per_tok: self.num_experts_per_tok.unwrap_or(2),
+            rope_scaling: self.rope_scaling.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Convert to OLMoE config.
+    pub fn to_olmoe_config(&self) -> crate::architectures::olmoe::OlmoeConfig {
+        crate::architectures::olmoe::OlmoeConfig {
+            vocab_size: self.vocab_size,
+            hidden_size: self.hidden_size,
+            intermediate_size: self.moe_intermediate_size.unwrap_or(self.intermediate_size),
+            num_hidden_layers: self.num_hidden_layers,
+            num_attention_heads: self.num_attention_heads,
+            num_key_value_heads: self.num_kv_heads,
+            head_dim: self.head_dim,
+            max_position_embeddings: self.max_position_embeddings,
+            rms_norm_eps: self.rms_norm_eps,
+            rope_theta: self.rope_theta,
+            num_experts: self.num_experts.unwrap_or(64),
+            num_experts_per_tok: self.num_experts_per_tok.unwrap_or(8),
+            norm_topk_prob: self.norm_topk_prob.unwrap_or(false),
+            rope_scaling: self.rope_scaling.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Convert to Qwen3-MoE config.
+    pub fn to_qwen3_moe_config(&self) -> crate::architectures::qwen3_moe::Qwen3MoEConfig {
+        let head_dim = self
+            .head_dim
+            .unwrap_or_else(|| self.hidden_size / self.num_attention_heads.max(1));
+        crate::architectures::qwen3_moe::Qwen3MoEConfig {
+            vocab_size: self.vocab_size,
+            hidden_size: self.hidden_size,
+            intermediate_size: self.intermediate_size,
+            moe_intermediate_size: self.moe_intermediate_size,
+            num_hidden_layers: self.num_hidden_layers,
+            num_attention_heads: self.num_attention_heads,
+            num_key_value_heads: self.num_kv_heads,
+            head_dim,
+            max_position_embeddings: self.max_position_embeddings,
+            rms_norm_eps: self.rms_norm_eps,
+            rope_theta: self.rope_theta,
+            num_experts: self.num_experts.unwrap_or(128),
+            num_experts_per_tok: self.num_experts_per_tok.unwrap_or(8),
+            norm_topk_prob: self.norm_topk_prob.unwrap_or(true),
+            rope_scaling: self.rope_scaling.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Convert to GLM-4.5 MoE config.
+    pub fn to_glm4_moe_config(&self) -> crate::architectures::glm4_moe::Glm4MoeConfig {
+        let head_dim = self
+            .head_dim
+            .unwrap_or_else(|| self.hidden_size / self.num_attention_heads.max(1));
+        let partial_rotary_factor = self
+            .rope_dimension_count
+            .map(|r| r as f32 / head_dim.max(1) as f32)
+            .unwrap_or(0.5);
+        crate::architectures::glm4_moe::Glm4MoeConfig {
+            model_type: self.architecture.clone(),
+            vocab_size: self.vocab_size,
+            hidden_size: self.hidden_size,
+            intermediate_size: self.intermediate_size,
+            moe_intermediate_size: self.moe_intermediate_size,
+            num_hidden_layers: self.num_hidden_layers,
+            num_attention_heads: self.num_attention_heads,
+            num_key_value_heads: self.num_kv_heads,
+            head_dim: Some(head_dim),
+            max_position_embeddings: self.max_position_embeddings,
+            rms_norm_eps: self.rms_norm_eps,
+            rope_theta: self.rope_theta,
+            partial_rotary_factor,
+            n_routed_experts: self.num_experts,
+            num_experts_per_tok: self.num_experts_per_tok.unwrap_or(8),
+            n_shared_experts: self.n_shared_experts,
+            first_k_dense_replace: self.first_k_dense_replace.unwrap_or(1),
+            norm_topk_prob: self.norm_topk_prob.unwrap_or(true),
+            routed_scaling_factor: self.routed_scaling_factor.unwrap_or(1.0),
+            rope_scaling: self.rope_scaling.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Convert to DeepSeek V2/V3 config.
+    pub fn to_deepseek_config(&self) -> crate::architectures::deepseek::DeepSeekConfig {
+        let qk_rope_head_dim = self.rope_dimension_count.unwrap_or(64);
+        let key_len = self.key_length_mla.unwrap_or(192);
+        let qk_nope_head_dim = (key_len - qk_rope_head_dim).max(0);
+        let v_head_dim = self.value_length_mla.unwrap_or(128);
+        crate::architectures::deepseek::DeepSeekConfig {
+            model_type: if self.q_lora_rank.is_some() {
+                "deepseek_v3".to_string()
+            } else {
+                "deepseek_v2".to_string()
+            },
+            vocab_size: self.vocab_size,
+            hidden_size: self.hidden_size,
+            intermediate_size: self.intermediate_size,
+            moe_intermediate_size: self.moe_intermediate_size.unwrap_or(self.intermediate_size),
+            num_hidden_layers: self.num_hidden_layers,
+            num_attention_heads: self.num_attention_heads,
+            num_key_value_heads: self.num_kv_heads,
+            n_shared_experts: self.n_shared_experts,
+            n_routed_experts: self.num_experts,
+            routed_scaling_factor: self.routed_scaling_factor.unwrap_or(1.0),
+            kv_lora_rank: self.kv_lora_rank.unwrap_or(512),
+            q_lora_rank: self.q_lora_rank,
+            qk_rope_head_dim,
+            v_head_dim,
+            qk_nope_head_dim,
+            norm_topk_prob: self.norm_topk_prob.unwrap_or(true),
+            num_experts_per_tok: self.num_experts_per_tok.unwrap_or(6),
+            first_k_dense_replace: self.first_k_dense_replace.unwrap_or(1),
+            max_position_embeddings: self.max_position_embeddings,
+            rms_norm_eps: self.rms_norm_eps,
+            rope_theta: self.rope_theta,
+            rope_scaling: self.rope_scaling.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Convert to Qwen 3.5 / 3.6 (`qwen3_next`) hybrid config.
+    pub fn to_qwen3_next_config(&self) -> crate::architectures::qwen3_next::Qwen3NextConfig {
+        let head_dim = self
+            .head_dim
+            .unwrap_or_else(|| self.hidden_size / self.num_attention_heads.max(1));
+        let partial_rotary_factor = self
+            .rope_dimension_count
+            .map(|r| r as f32 / head_dim.max(1) as f32)
+            .unwrap_or(0.25);
+        let linear_num_key_heads = self.ssm_group_count.unwrap_or(4);
+        let linear_num_value_heads = self.ssm_time_step_rank.unwrap_or(8);
+        let linear_key_head_dim = self.ssm_state_size.unwrap_or(128);
+        let linear_value_head_dim = self
+            .ssm_inner_size
+            .map(|inner| inner / linear_num_value_heads.max(1))
+            .unwrap_or(128);
+        crate::architectures::qwen3_next::Qwen3NextConfig {
+            model_type: self.architecture.clone(),
+            vocab_size: self.vocab_size,
+            hidden_size: self.hidden_size,
+            intermediate_size: self.intermediate_size,
+            num_hidden_layers: self.num_hidden_layers,
+            num_attention_heads: self.num_attention_heads,
+            num_key_value_heads: self.num_kv_heads,
+            head_dim: Some(head_dim),
+            max_position_embeddings: self.max_position_embeddings,
+            rms_norm_eps: self.rms_norm_eps,
+            rope_theta: self.rope_theta,
+            linear_num_value_heads,
+            linear_num_key_heads,
+            linear_key_head_dim,
+            linear_value_head_dim,
+            linear_conv_kernel_dim: self.ssm_conv_kernel.unwrap_or(4),
+            full_attention_interval: self.full_attention_interval.unwrap_or(4),
+            num_experts: self.num_experts.unwrap_or(0),
+            num_experts_per_tok: self.num_experts_per_tok.unwrap_or(0),
+            moe_intermediate_size: self.moe_intermediate_size.unwrap_or(0),
+            shared_expert_intermediate_size: self.shared_expert_intermediate_size.unwrap_or(0),
+            norm_topk_prob: self.norm_topk_prob.unwrap_or(true),
+            partial_rotary_factor,
+            ..Default::default()
+        }
+    }
+}
+
+/// Remap GGUF-mapped MoE tensor names (`mlp.experts.*` / `mlp.shared_expert.*`)
+/// into the `switch_mlp` / `block_sparse_moe` / `shared_experts` names expected
+/// by PMetal's MoE architectures.
+pub fn remap_gguf_moe_weights(
+    arch: crate::dispatcher::ModelArchitecture,
+    weights: &mut HashMap<String, Array>,
+) {
+    use crate::dispatcher::ModelArchitecture;
+    let is_mixtral = arch == ModelArchitecture::Mixtral;
+    let plural_shared = matches!(
+        arch,
+        ModelArchitecture::Glm4Moe | ModelArchitecture::DeepSeek
+    );
+    let renames: Vec<(String, String)> = weights
+        .keys()
+        .filter_map(|k| {
+            let (prefix, rest) = k.split_once(".mlp.")?;
+            let mapped = match rest {
+                "experts.gate_proj.weight" => {
+                    if is_mixtral {
+                        format!("{prefix}.block_sparse_moe.switch_mlp.gate_proj.weight")
+                    } else {
+                        format!("{prefix}.mlp.switch_mlp.gate_proj.weight")
+                    }
+                }
+                "experts.up_proj.weight" => {
+                    if is_mixtral {
+                        format!("{prefix}.block_sparse_moe.switch_mlp.up_proj.weight")
+                    } else {
+                        format!("{prefix}.mlp.switch_mlp.up_proj.weight")
+                    }
+                }
+                "experts.down_proj.weight" => {
+                    if is_mixtral {
+                        format!("{prefix}.block_sparse_moe.switch_mlp.down_proj.weight")
+                    } else {
+                        format!("{prefix}.mlp.switch_mlp.down_proj.weight")
+                    }
+                }
+                "gate.weight" if is_mixtral => {
+                    format!("{prefix}.block_sparse_moe.gate.weight")
+                }
+                other if plural_shared && other.starts_with("shared_expert.") => {
+                    format!(
+                        "{prefix}.mlp.shared_experts.{}",
+                        &other["shared_expert.".len()..]
+                    )
+                }
+                _ => return None,
+            };
+            Some((k.clone(), mapped))
+        })
+        .collect();
+
+    for (from, to) in renames {
+        if let Some(arr) = weights.remove(&from) {
+            weights.insert(to, arr);
+        }
+    }
+}
+
+/// Remap GGUF Gated DeltaNet (`ssm_*` / `attn_qkv_gate`) tensors for
+/// [`Qwen3NextForCausalLM`](crate::architectures::qwen3_next::Qwen3NextForCausalLM),
+/// reusing [`crate::architectures::qwen4_exp::gguf`] V-head unpermutation helpers.
+pub fn remap_gguf_qwen3_next_gdn_weights(
+    config: &crate::architectures::qwen3_next::Qwen3NextConfig,
+    weights: &mut HashMap<String, Array>,
+) -> Result<(), WeightFormatError> {
+    use crate::architectures::qwen4_exp::gguf::{
+        unpermute_v_1d, unpermute_v_cols, unpermute_v_rows,
+    };
+    use pmetal_runtime::compat::ops;
+
+    let nk = config.linear_num_key_heads;
+    let nv = config.linear_num_value_heads;
+    if nk <= 0 || nv <= 0 || nv % nk != 0 {
+        return Ok(());
+    }
+    let ratio = nv / nk;
+    let kd = config.linear_key_head_dim;
+    let vd = config.linear_value_head_dim;
+
+    let keys: Vec<String> = weights.keys().cloned().collect();
+    for key in keys {
+        let Some((prefix, suffix)) = key.rsplit_once('.') else {
+            continue;
+        };
+        let (layer_prefix, rest) = if let Some(p) = prefix.strip_suffix(".ssm_dt") {
+            (p.to_string(), format!("ssm_dt.{suffix}"))
+        } else if let Some((p, tail)) = key.split_once(".ssm_") {
+            (p.to_string(), format!("ssm_{tail}"))
+        } else if let Some(p) = key.strip_suffix(".attn_qkv_gate.weight") {
+            (p.to_string(), "attn_qkv_gate.weight".to_string())
+        } else if let Some(p) = key.strip_suffix(".attn_qkv.weight") {
+            (p.to_string(), "attn_qkv.weight".to_string())
+        } else if let Some(p) = key.strip_suffix(".attn_gate.weight") {
+            (p.to_string(), "attn_gate.weight".to_string())
+        } else {
+            continue;
+        };
+
+        let Some(arr) = weights.remove(&key) else {
+            continue;
+        };
+        match rest.as_str() {
+            "attn_qkv_gate.weight" => {
+                let cols = arr.dim(1);
+                let qk_dim = 2 * nk * kd;
+                let v_dim = nv * vd;
+                let qk = arr.slice(&[0, 0], &[qk_dim, cols]);
+                let v_gguf = arr.slice(&[qk_dim, 0], &[qk_dim + v_dim, cols]);
+                let v = unpermute_v_rows(&v_gguf, nk, ratio, vd);
+                let qkv = ops::concatenate_axis(&[&qk, &v], 0);
+                let z_gguf = arr.slice(&[qk_dim + v_dim, 0], &[qk_dim + 2 * v_dim, cols]);
+                let z = unpermute_v_rows(&z_gguf, nk, ratio, vd);
+                weights.insert(
+                    format!("{layer_prefix}.linear_attn.in_proj_qkv.weight"),
+                    qkv,
+                );
+                weights.insert(format!("{layer_prefix}.linear_attn.in_proj_z.weight"), z);
+            }
+            "attn_qkv.weight" => {
+                let cols = arr.dim(1);
+                let qk_dim = 2 * nk * kd;
+                let v_dim = nv * vd;
+                let qk = arr.slice(&[0, 0], &[qk_dim, cols]);
+                let v_gguf = arr.slice(&[qk_dim, 0], &[qk_dim + v_dim, cols]);
+                let v = unpermute_v_rows(&v_gguf, nk, ratio, vd);
+                let qkv = ops::concatenate_axis(&[&qk, &v], 0);
+                weights.insert(
+                    format!("{layer_prefix}.linear_attn.in_proj_qkv.weight"),
+                    qkv,
+                );
+            }
+            "attn_gate.weight" => {
+                let z = unpermute_v_rows(&arr, nk, ratio, vd);
+                weights.insert(format!("{layer_prefix}.linear_attn.in_proj_z.weight"), z);
+            }
+            "ssm_beta_alpha.weight" => {
+                let cols = arr.dim(1);
+                let b_gguf = arr.slice(&[0, 0], &[nv, cols]);
+                let a_gguf = arr.slice(&[nv, 0], &[2 * nv, cols]);
+                weights.insert(
+                    format!("{layer_prefix}.linear_attn.in_proj_b.weight"),
+                    unpermute_v_rows(&b_gguf, nk, ratio, 1),
+                );
+                weights.insert(
+                    format!("{layer_prefix}.linear_attn.in_proj_a.weight"),
+                    unpermute_v_rows(&a_gguf, nk, ratio, 1),
+                );
+            }
+            "ssm_beta.weight" => {
+                weights.insert(
+                    format!("{layer_prefix}.linear_attn.in_proj_b.weight"),
+                    unpermute_v_rows(&arr, nk, ratio, 1),
+                );
+            }
+            "ssm_alpha.weight" => {
+                weights.insert(
+                    format!("{layer_prefix}.linear_attn.in_proj_a.weight"),
+                    unpermute_v_rows(&arr, nk, ratio, 1),
+                );
+            }
+            "ssm_out.weight" => {
+                weights.insert(
+                    format!("{layer_prefix}.linear_attn.out_proj.weight"),
+                    unpermute_v_cols(&arr, nk, ratio, vd),
+                );
+            }
+            "ssm_conv1d.weight" => {
+                let qk_dim = 2 * nk * kd;
+                let v_dim = nv * vd;
+                let k_len = arr.dim(1);
+                let qk = arr.slice(&[0, 0], &[qk_dim, k_len]);
+                let v_gguf = arr.slice(&[qk_dim, 0], &[qk_dim + v_dim, k_len]);
+                let v = unpermute_v_rows(&v_gguf, nk, ratio, vd);
+                let conv =
+                    ops::concatenate_axis(&[&qk, &v], 0).reshape(&[qk_dim + v_dim, k_len, 1]);
+                weights.insert(format!("{layer_prefix}.linear_attn.conv1d.weight"), conv);
+            }
+            "ssm_a" => {
+                let unperm = unpermute_v_1d(&arr, nk, ratio).as_dtype(Dtype::Float32.as_i32());
+                let a_log = ops::log(&unperm.mul_scalar(-1.0));
+                weights.insert(format!("{layer_prefix}.linear_attn.a_log"), a_log);
+            }
+            "ssm_dt.bias" => {
+                let dt = unpermute_v_1d(&arr, nk, ratio).as_dtype(Dtype::Float32.as_i32());
+                weights.insert(format!("{layer_prefix}.linear_attn.dt_bias"), dt);
+            }
+            "ssm_norm.weight" => {
+                weights.insert(format!("{layer_prefix}.linear_attn.norm.weight"), arr);
+            }
+            _ => {
+                weights.insert(key, arr);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Name a Phi-3 GGUF's fused tensors as the model holds them.
@@ -1236,12 +1691,9 @@ mod tests {
             max_position_embeddings: 32_768,
             head_dim: Some(128),
             rope_dimension_count: Some(128),
-            original_context_length: None,
-            rope_scaling: None,
             sliding_window: Some(1024),
             rope_local_base_freq: Some(10_000.0),
-            attn_logit_softcapping: None,
-            final_logit_softcapping: None,
+            ..Default::default()
         }
     }
 
@@ -1509,5 +1961,116 @@ mod tests {
             Array::from_f32_slice(&[0.0; 9], &[3, 3]),
         );
         assert!(unpermute_llama_qk(&mut weights, 1, 1).is_err());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn loads_and_runs_qwen3_moe_and_mixtral_gguf() {
+        use crate::dispatcher::{DynamicModel, DynamicModelLoadOptions};
+        use pmetal_gguf::GgufBuilder;
+
+        // 1. Synthetic Qwen3-MoE GGUF
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qwen3moe.gguf");
+        let mut b = GgufBuilder::with_model("qwen3moe", "tiny-qwen3moe");
+        b.add_u32("qwen3moe.block_count", 1)
+            .add_u32("qwen3moe.embedding_length", 16)
+            .add_u32("qwen3moe.attention.head_count", 2)
+            .add_u32("qwen3moe.attention.head_count_kv", 1)
+            .add_u32("qwen3moe.attention.key_length", 8)
+            .add_u32("qwen3moe.context_length", 64)
+            .add_u32("qwen3moe.expert_count", 4)
+            .add_u32("qwen3moe.expert_used_count", 2)
+            .add_u32("qwen3moe.expert_feed_forward_length", 16)
+            .add_f32("qwen3moe.attention.layer_norm_rms_epsilon", 1e-6)
+            .add_f32("qwen3moe.rope.freq_base", 10_000.0);
+        b.add_f32_tensor("token_embd.weight", vec![32, 16], vec![0.02; 32 * 16]);
+        b.add_f32_tensor("output_norm.weight", vec![16], vec![1.0; 16]);
+        b.add_f32_tensor("output.weight", vec![32, 16], vec![0.02; 32 * 16]);
+        b.add_f32_tensor("blk.0.attn_norm.weight", vec![16], vec![1.0; 16]);
+        b.add_f32_tensor("blk.0.ffn_norm.weight", vec![16], vec![1.0; 16]);
+        b.add_f32_tensor("blk.0.attn_q.weight", vec![16, 16], vec![0.02; 16 * 16]);
+        b.add_f32_tensor("blk.0.attn_k.weight", vec![8, 16], vec![0.02; 8 * 16]);
+        b.add_f32_tensor("blk.0.attn_v.weight", vec![8, 16], vec![0.02; 8 * 16]);
+        b.add_f32_tensor(
+            "blk.0.attn_output.weight",
+            vec![16, 16],
+            vec![0.02; 16 * 16],
+        );
+        b.add_f32_tensor("blk.0.attn_q_norm.weight", vec![8], vec![1.0; 8]);
+        b.add_f32_tensor("blk.0.attn_k_norm.weight", vec![8], vec![1.0; 8]);
+        b.add_f32_tensor("blk.0.ffn_gate_inp.weight", vec![4, 16], vec![0.01; 4 * 16]);
+        b.add_f32_tensor(
+            "blk.0.ffn_gate_exps.weight",
+            vec![4, 16, 16],
+            vec![0.02; 4 * 16 * 16],
+        );
+        b.add_f32_tensor(
+            "blk.0.ffn_up_exps.weight",
+            vec![4, 16, 16],
+            vec![0.02; 4 * 16 * 16],
+        );
+        b.add_f32_tensor(
+            "blk.0.ffn_down_exps.weight",
+            vec![4, 16, 16],
+            vec![0.02; 4 * 16 * 16],
+        );
+        b.write_file(&path).unwrap();
+
+        let mut model = DynamicModel::load_gguf(&path, DynamicModelLoadOptions::default()).unwrap();
+        let ids = Array::from_slice(&[1i32, 2, 3], &[1, 3]);
+        let logits = model.forward(&ids, None).unwrap();
+        logits.eval();
+        assert_eq!(logits.shape(), &[1, 3, 32]);
+
+        // 2. Mixtral exported as `llama` with `expert_count > 0`
+        let mix_path = dir.path().join("mixtral.gguf");
+        let mut mb = GgufBuilder::with_model("llama", "tiny-mixtral");
+        mb.add_u32("llama.block_count", 1)
+            .add_u32("llama.embedding_length", 16)
+            .add_u32("llama.attention.head_count", 2)
+            .add_u32("llama.attention.head_count_kv", 1)
+            .add_u32("llama.context_length", 64)
+            .add_u32("llama.expert_count", 4)
+            .add_u32("llama.expert_used_count", 2)
+            .add_u32("llama.expert_feed_forward_length", 16)
+            .add_f32("llama.attention.layer_norm_rms_epsilon", 1e-5)
+            .add_f32("llama.rope.freq_base", 10_000.0);
+        mb.add_f32_tensor("token_embd.weight", vec![32, 16], vec![0.02; 32 * 16]);
+        mb.add_f32_tensor("output_norm.weight", vec![16], vec![1.0; 16]);
+        mb.add_f32_tensor("output.weight", vec![32, 16], vec![0.02; 32 * 16]);
+        mb.add_f32_tensor("blk.0.attn_norm.weight", vec![16], vec![1.0; 16]);
+        mb.add_f32_tensor("blk.0.ffn_norm.weight", vec![16], vec![1.0; 16]);
+        mb.add_f32_tensor("blk.0.attn_q.weight", vec![16, 16], vec![0.02; 16 * 16]);
+        mb.add_f32_tensor("blk.0.attn_k.weight", vec![8, 16], vec![0.02; 8 * 16]);
+        mb.add_f32_tensor("blk.0.attn_v.weight", vec![8, 16], vec![0.02; 8 * 16]);
+        mb.add_f32_tensor(
+            "blk.0.attn_output.weight",
+            vec![16, 16],
+            vec![0.02; 16 * 16],
+        );
+        mb.add_f32_tensor("blk.0.ffn_gate_inp.weight", vec![4, 16], vec![0.01; 4 * 16]);
+        mb.add_f32_tensor(
+            "blk.0.ffn_gate_exps.weight",
+            vec![4, 16, 16],
+            vec![0.02; 4 * 16 * 16],
+        );
+        mb.add_f32_tensor(
+            "blk.0.ffn_up_exps.weight",
+            vec![4, 16, 16],
+            vec![0.02; 4 * 16 * 16],
+        );
+        mb.add_f32_tensor(
+            "blk.0.ffn_down_exps.weight",
+            vec![4, 16, 16],
+            vec![0.02; 4 * 16 * 16],
+        );
+        mb.write_file(&mix_path).unwrap();
+
+        let mut mix =
+            DynamicModel::load_gguf(&mix_path, DynamicModelLoadOptions::default()).unwrap();
+        let mix_logits = mix.forward(&ids, None).unwrap();
+        mix_logits.eval();
+        assert_eq!(mix_logits.shape(), &[1, 3, 32]);
     }
 }

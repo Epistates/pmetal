@@ -188,9 +188,9 @@ impl Speculator {
                     let draft = load_dflash_draft(path, DFlashDraftQuant::None)?;
                     Self::check_dflash_pair(target, &draft)?;
                     if tree_budget.is_some_and(|b| b > 0) {
-                        if draft.is_dflash2() {
+                        if draft.is_dflash2() || draft.is_dspark() {
                             return Err(Exception::custom(
-                                "--draft-tree-budget is not supported with DFlash-2 draft models",
+                                "--draft-tree-budget is not supported with DFlash-2 or Qwen3DSpark draft models",
                             ));
                         }
                         if !target.supports_tree_verify() {

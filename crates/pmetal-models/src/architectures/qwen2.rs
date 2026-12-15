@@ -10,8 +10,8 @@
 use crate::common::{
     BatchedGqaAttnCfg, GqaAttnParams, PreNormDecoderLayer, RopeMode, SwiGluMlp,
     batched_prenorm_layer, build_gqa_projections, build_lm_head, forward_batched_prenorm_lm,
-    gqa_sdpa_forward, layers_have_scalar_rope, project_lm_head, run_decoder_layers,
-    standard_rotary_embedding,
+    gqa_sdpa_forward, layers_have_scalar_rope, parse_mrope_section, project_lm_head,
+    run_decoder_layers_with_deepstack, standard_rotary_embedding,
 };
 use crate::traits::ModelConfig;
 use crate::{
@@ -258,6 +258,8 @@ pub struct Qwen2Attention {
     pub scale: f32,
     /// The rotary embedding, scaling included.
     pub rotary: RotaryEmbedding,
+    /// Optional 3-D multimodal M-RoPE `(section, interleaved)`.
+    pub mrope: Option<([usize; 3], bool)>,
     /// Whether to use sliding window attention.
     pub use_sliding_window: bool,
     /// Sliding window size.
@@ -297,6 +299,10 @@ impl Qwen2Attention {
             head_dim,
             scale,
             rotary,
+            mrope: parse_mrope_section(
+                config.rope_scaling.as_ref(),
+                config.rope_parameters.as_ref(),
+            ),
             use_sliding_window: config.use_sliding_window_at(layer_idx),
             sliding_window: config.sliding_window,
             q_proj,
@@ -330,7 +336,14 @@ impl Qwen2Attention {
                 n_kv_heads: self.n_kv_heads,
                 head_dim: self.head_dim,
                 scale: self.scale,
-                rope: RopeMode::Embedding(&self.rotary),
+                rope: match self.mrope {
+                    Some((section, interleaved)) => RopeMode::MRope {
+                        rope: &self.rotary,
+                        section,
+                        interleaved,
+                    },
+                    None => RopeMode::Embedding(&self.rotary),
+                },
                 sliding_window: self.sliding_window.filter(|_| self.use_sliding_window),
                 logit_softcap: None,
                 allow_compressed: true,
@@ -421,14 +434,29 @@ impl Qwen2Model {
         capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
     ) -> Result<Array, Exception> {
         let hidden_states = Module::forward(&mut self.embed_tokens, input_ids)?;
-        let hidden_states = run_decoder_layers(
+        self.forward_embeddings_with_capture(hidden_states, mask, cache, positions, capture, None)
+    }
+
+    /// Cached forward from pre-computed embeddings `[B, T, hidden]`, with optional
+    /// DeepStack residual injection `(media_mask, deepstack_features)`.
+    pub fn forward_embeddings_with_capture(
+        &mut self,
+        embeddings: Array,
+        mask: Option<&Array>,
+        cache: Option<&mut KVCache>,
+        positions: Option<&Array>,
+        capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
+        deepstack: Option<(&Array, &[Array])>,
+    ) -> Result<Array, Exception> {
+        let hidden_states = run_decoder_layers_with_deepstack(
             &mut self.layers,
-            hidden_states,
+            embeddings,
             mask,
             cache,
             positions,
             self.grad_checkpoint,
             capture,
+            deepstack,
         )?;
         Module::forward(&mut self.norm, &hidden_states)
     }
@@ -457,6 +485,31 @@ impl Qwen2ForCausalLM {
     }
 
     impl_causal_lm_forwards!(lm_head_forward);
+
+    /// Embed token IDs via `embed_tokens` (`[B, L, hidden]`).
+    pub fn embed_tokens(&mut self, input_ids: &Array) -> Result<Array, Exception> {
+        Module::forward(&mut self.model.embed_tokens, input_ids)
+    }
+
+    /// Multimodal forward from merged input embeddings, returning last-position logits `[B, 1, vocab]`.
+    pub fn forward_embeddings_last(
+        &mut self,
+        embeddings: &Array,
+        positions: Option<&Array>,
+        cache: Option<&mut KVCache>,
+        deepstack: Option<(&Array, &[Array])>,
+    ) -> Result<Array, Exception> {
+        let hidden = self.model.forward_embeddings_with_capture(
+            embeddings.clone(),
+            None,
+            cache,
+            positions,
+            None,
+            deepstack,
+        )?;
+        let last = pmetal_runtime::decode::last_token_hidden(&hidden);
+        self.lm_head_forward(&last)
+    }
 
     fn lm_head_forward(&mut self, hidden_states: &Array) -> Result<Array, Exception> {
         project_lm_head(

@@ -11,6 +11,7 @@
 //! yields 1.5x–3x throughput gains with bit-identical greedy and distribution-
 //! exact sampled outputs.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use pmetal_cache::kv_cache::{KVCache, MambaCache};
@@ -36,6 +37,19 @@ pub struct PldConfig {
     /// Relative draft cost fed into [`AdaptiveDraftBudget`]. Host lookup is
     /// effectively free (`0.05` vs `0.4` for neural drafters).
     pub draft_cost: f32,
+    /// Enable automatic prompt-time repetition gating and runtime acceptance cutoff.
+    pub auto_gate: bool,
+    /// Minimum prompt length before the prompt-time 3-gram repetition gate can
+    /// suppress lookup on novel prompts (short prompts may repeat during decode).
+    pub min_prompt_len_for_gate: usize,
+    /// Minimum 3-gram repetition fraction (`0.0..=1.0`) required on long prompts
+    /// when `auto_gate` is enabled.
+    pub min_prompt_repetition: f32,
+    /// Minimum speculative rounds before runtime break-even cutoff evaluates.
+    pub warmup_rounds: usize,
+    /// Minimum cumulative `accepted / drafted` ratio to keep proposing drafts
+    /// after `warmup_rounds`.
+    pub min_acceptance_rate: f32,
 }
 
 impl Default for PldConfig {
@@ -45,8 +59,52 @@ impl Default for PldConfig {
             min_ngram: 2,
             max_draft_tokens: 6,
             draft_cost: 0.05,
+            auto_gate: true,
+            min_prompt_len_for_gate: 32,
+            min_prompt_repetition: 0.02,
+            warmup_rounds: 4,
+            min_acceptance_rate: 0.15,
         }
     }
+}
+
+impl PldConfig {
+    /// Construct a PLD configuration with automatic gating disabled.
+    pub fn ungated(max_draft_tokens: usize) -> Self {
+        Self {
+            max_draft_tokens: max_draft_tokens.max(1),
+            auto_gate: false,
+            ..Self::default()
+        }
+    }
+}
+
+/// Fraction of 3-grams in `tokens` that repeat at least once (`0.0..=1.0`).
+///
+/// Code editing, RAG, and multi-turn agent prompts exhibit strong n-gram reuse;
+/// creative writing and one-off novel prompts sit near `0.0`.
+pub fn prompt_3gram_repetition_score(tokens: &[u32]) -> f32 {
+    if tokens.len() < 4 {
+        return 0.0;
+    }
+    let total = tokens.len() - 2;
+    let mut seen: HashSet<[u32; 3]> = HashSet::with_capacity(total);
+    let mut repeated = 0usize;
+    for win in tokens.windows(3) {
+        let gram = [win[0], win[1], win[2]];
+        if !seen.insert(gram) {
+            repeated += 1;
+        }
+    }
+    repeated as f32 / total as f32
+}
+
+/// Decide whether PLD should stay active for `prompt` under `config`.
+pub fn should_enable_pld_for_prompt(prompt: &[u32], config: &PldConfig) -> bool {
+    if !config.auto_gate || prompt.len() < config.min_prompt_len_for_gate {
+        return true;
+    }
+    prompt_3gram_repetition_score(prompt) >= config.min_prompt_repetition
 }
 
 /// Host-side n-gram prompt lookup drafter.
@@ -254,6 +312,7 @@ where
 
     let drafter = PromptLookupDrafter::new(pld_config.min_ngram, pld_config.max_ngram);
     let mut adaptive = AdaptiveDraftBudget::new(pld_config.max_draft_tokens, pld_config.draft_cost);
+    let mut pld_active = should_enable_pld_for_prompt(input_ids, pld_config);
     let mut metrics = SpeculativeDecodeMetrics::default();
     let mut stop_reason = StopReason::Length;
     let mut pending = first;
@@ -265,7 +324,11 @@ where
         }
         let remaining = gen_config.max_new_tokens - generated_so_far;
         // One verify pass always decides at least `next` beyond `pending`.
-        let depth = adaptive.next_depth(remaining.saturating_sub(1));
+        let depth = if pld_active {
+            adaptive.next_depth(remaining.saturating_sub(1))
+        } else {
+            0
+        };
         let drafts = if depth > 0 {
             drafter.draft(&tokens, depth)
         } else {
@@ -302,6 +365,12 @@ where
         if !drafts.is_empty() {
             metrics.record_verify_step(drafts.len(), accepted);
             adaptive.observe(drafts.len(), accepted);
+            if pld_config.auto_gate
+                && metrics.verify_steps >= pld_config.warmup_rounds
+                && metrics.acceptance_rate() < pld_config.min_acceptance_rate
+            {
+                pld_active = false;
+            }
         } else if depth == 0 {
             adaptive.observe(0, 0);
         }
@@ -534,5 +603,25 @@ mod tests {
         assert_eq!(pld_tokens, ref_tokens);
         assert_eq!(pld_out.token_ids, ref_out.token_ids);
         assert_eq!(pld_out.num_generated, ref_out.num_generated);
+    }
+
+    #[test]
+    fn pld_3gram_gate_separates_repetitive_and_novel_prompts() {
+        let novel: Vec<u32> = (0..64).collect();
+        assert_eq!(prompt_3gram_repetition_score(&novel), 0.0);
+        let cfg = PldConfig::default();
+        assert!(!should_enable_pld_for_prompt(&novel, &cfg));
+
+        let mut repetitive = Vec::with_capacity(64);
+        for _ in 0..8 {
+            repetitive.extend_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80]);
+        }
+        assert!(prompt_3gram_repetition_score(&repetitive) > 0.7);
+        assert!(should_enable_pld_for_prompt(&repetitive, &cfg));
+
+        // Short novel prompts stay enabled to allow self-repetition during decode.
+        assert!(should_enable_pld_for_prompt(&novel[..16], &cfg));
+        // Ungated config always enables PLD.
+        assert!(should_enable_pld_for_prompt(&novel, &PldConfig::ungated(6)));
     }
 }

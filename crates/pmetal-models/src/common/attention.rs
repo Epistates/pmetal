@@ -49,6 +49,14 @@ pub enum RopeMode<'a> {
     /// Full [`RotaryEmbedding`] (supports scalar, linear, NTK, YaRN, LongRoPE,
     /// Llama 3 bands, proportional, traditional/split-half).
     Embedding(&'a RotaryEmbedding),
+    /// Multimodal 3-axis M-RoPE (`positions` `[3, L]`, interleaved for
+    /// Qwen3-VL or chunked for Qwen2-VL/2.5-VL), falling back to standard
+    /// [`RotaryEmbedding`] for `[L]` or offset decoding.
+    MRope {
+        rope: &'a RotaryEmbedding,
+        section: [usize; 3],
+        interleaved: bool,
+    },
     /// Scalar plain RoPE with explicit `(dims, base, scale, traditional)`.
     Plain {
         dims: i32,
@@ -131,6 +139,24 @@ where
             (
                 rope_embedding(&queries, rope_positions, rotary),
                 rope_embedding(&keys, rope_positions, rotary),
+            )
+        }
+        RopeMode::MRope {
+            rope: rotary,
+            section,
+            interleaved,
+        } => {
+            let offset = cache
+                .as_ref()
+                .map_or(0, |(c, layer)| c.rope_offset_for(*layer));
+            rotate_qk_with_mrope(
+                &queries,
+                &keys,
+                positions,
+                offset,
+                rotary,
+                section,
+                interleaved,
             )
         }
         RopeMode::Plain {
@@ -288,4 +314,53 @@ pub fn shard_gqa_projections(
     *n_heads /= world_size;
     *n_kv_heads /= world_size;
     Ok(())
+}
+
+/// Rotate queries and keys (`[B, heads, L, head_dim]`) with either 3-D multimodal
+/// M-RoPE (`positions` `[3, L]`) or ordinary 1-D rotary embeddings.
+pub fn rotate_qk_with_mrope(
+    queries: &Array,
+    keys: &Array,
+    positions: Option<&Array>,
+    offset: i32,
+    rotary: &RotaryEmbedding,
+    section: [usize; 3],
+    interleaved: bool,
+) -> (Array, Array) {
+    if let Some(pos) = positions.filter(|p| p.ndim() == 2 && p.dim(0) == 3) {
+        let tables = pmetal_runtime::qwen3_native::mrope::MropeTables::new_with_layout(
+            pos,
+            rotary,
+            section,
+            interleaved,
+        );
+        return (tables.apply(queries), tables.apply(keys));
+    }
+    let rope_positions = RopePositions::resolve(positions, offset);
+    (
+        rope_embedding(queries, rope_positions, rotary),
+        rope_embedding(keys, rope_positions, rotary),
+    )
+}
+
+/// Extract `(mrope_section, interleaved)` from HF `rope_scaling` / `rope_parameters` JSON.
+pub fn parse_mrope_section(
+    rope_scaling: Option<&serde_json::Value>,
+    rope_parameters: Option<&serde_json::Value>,
+) -> Option<([usize; 3], bool)> {
+    let dict = rope_scaling.or(rope_parameters)?;
+    let arr = dict.get("mrope_section")?.as_array()?;
+    if arr.len() < 3 {
+        return None;
+    }
+    let section = [
+        arr[0].as_u64()? as usize,
+        arr[1].as_u64()? as usize,
+        arr[2].as_u64()? as usize,
+    ];
+    let interleaved = dict
+        .get("mrope_interleaved")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Some((section, interleaved))
 }
