@@ -311,3 +311,30 @@ async fn what_the_server_cannot_do_is_refused_by_name() {
     .await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn previous_response_id_chains_prior_turn_and_tracks_id() {
+    let (router, _dir) = app(256);
+    let first = post(
+        &router,
+        "/v1/responses",
+        &request(json!({"input": "My secret code is ALPHA-7."})),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    let first_id = first.json()["id"].as_str().unwrap().to_owned();
+
+    let chained = post(
+        &router,
+        "/v1/responses",
+        &request(json!({
+            "previous_response_id": first_id,
+            "input": "Repeat back anything."
+        })),
+    )
+    .await;
+    assert_eq!(chained.status, StatusCode::OK, "{}", chained.text());
+    let body = chained.json();
+    assert_eq!(body["previous_response_id"], first_id);
+    assert!(body["usage"]["input_tokens"].as_u64().unwrap() > 0);
+}

@@ -587,7 +587,7 @@ pub async fn count_tokens(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<CountTokensRequest>,
 ) -> Result<Json<CountTokensResponse>, ServeError> {
-    let (engine, _resolved) = state.resolve_llm(&req.model)?;
+    let (engine, _resolved) = state.resolve_llm_or_load(&req.model).await?;
     let plan = plan_tools(req.tools.as_deref(), req.tool_choice.as_ref(), &engine)?;
     let messages = conversation(req.system.as_ref(), &req.messages)?;
     // Media preprocessing (base64 image decoding/resizing) is expensive; gate
@@ -613,7 +613,7 @@ pub async fn messages(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<MessagesRequest>,
 ) -> Result<Response, ServeError> {
-    let (engine, resolved) = state.resolve_llm(&req.model)?;
+    let (engine, resolved) = state.resolve_llm_or_load(&req.model).await?;
     // An empty list of connectors connects nothing.
     let mut requested = req.other.clone();
     requested.retain(|_, value| value.as_array().is_none_or(|list| !list.is_empty()));

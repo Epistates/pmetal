@@ -21,7 +21,7 @@ use axum::response::{IntoResponse, Response};
 use pmetal_models::model_thread::{ModelThread, ModelThreadStartError};
 use pmetal_speech::{
     AsrModelKind, CohereAsr, CohereTranscribeOptions, FishOmniThinker, Qwen3Asr,
-    Qwen3ForcedAligner, TranscribeOptions, Transcription, WordTiming, detect_asr_kind,
+    Qwen3ForcedAligner, TranscribeOptions, Transcription, WhisperAsr, WordTiming, detect_asr_kind,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -69,6 +69,34 @@ pub struct CohereTranscriber {
 pub struct FishOmniTranscriber {
     /// The multimodal audio-to-text thinker.
     pub thinker: FishOmniThinker,
+}
+
+/// OpenAI Whisper encoder-decoder ASR (`whisper`).
+pub struct WhisperTranscriber {
+    /// The Whisper recognizer.
+    pub whisper: WhisperAsr,
+}
+
+impl Transcriber for WhisperTranscriber {
+    fn aligns(&self) -> bool {
+        true
+    }
+
+    fn transcribe(
+        &mut self,
+        audio: &[f32],
+        sample_rate: u32,
+        options: &TranscribeOptions,
+        words: bool,
+    ) -> pmetal_speech::Result<(Transcription, Option<Vec<WordTiming>>)> {
+        let audio = pmetal_speech::stt::to_model_rate(audio, sample_rate)?;
+        if words {
+            let (tr, timed) = self.whisper.transcribe_timed(&audio, options)?;
+            Ok((tr, Some(timed)))
+        } else {
+            Ok((self.whisper.transcribe(&audio, options)?, None))
+        }
+    }
 }
 
 impl Transcriber for FishOmniTranscriber {
@@ -213,6 +241,7 @@ impl TranscriptionEngine {
                 let options = TranscribeOptions {
                     language: Some("en".into()),
                     context: None,
+                    ..TranscribeOptions::default()
                 };
                 let align = transcriber.aligns();
                 transcriber.transcribe(&second, 16_000, &options, align)?;
@@ -222,6 +251,15 @@ impl TranscriptionEngine {
             AsrModelKind::FishOmni => Self::spawn(model_id, move || {
                 let mut transcriber = FishOmniTranscriber {
                     thinker: FishOmniThinker::from_dir(&path)?,
+                };
+                let second = vec![0.0f32; 16_000];
+                let options = TranscribeOptions::default();
+                transcriber.transcribe(&second, 16_000, &options, false)?;
+                Ok(Box::new(transcriber) as Box<dyn Transcriber>)
+            }),
+            AsrModelKind::Whisper => Self::spawn(model_id, move || {
+                let mut transcriber = WhisperTranscriber {
+                    whisper: WhisperAsr::from_dir(&path)?,
                 };
                 let second = vec![0.0f32; 16_000];
                 let options = TranscribeOptions::default();
@@ -251,6 +289,7 @@ impl TranscriptionEngine {
             let options = TranscribeOptions {
                 language: Some("en".into()),
                 context: None,
+                ..TranscribeOptions::default()
             };
             transcriber.transcribe(&second, 16_000, &options, false)?;
             if let Some(aligner) = transcriber.aligner.as_mut() {
@@ -449,6 +488,7 @@ fn validate(engine: &TranscriptionEngine, form: Form) -> ServeResult<ValidatedFo
         options: TranscribeOptions {
             language: nonempty(form.language),
             context: nonempty(form.prompt),
+            ..TranscribeOptions::default()
         },
         words,
     })

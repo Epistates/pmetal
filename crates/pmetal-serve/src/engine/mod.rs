@@ -779,6 +779,7 @@ enum MediaForward {
         input_ids: Array,
         embeddings: Array,
         positions: Array,
+        deepstack: Option<Box<(Array, Vec<Array>)>>,
         next_position: i32,
     },
     /// The prompt's ids and the projected image features with the prompt's
@@ -2460,15 +2461,26 @@ impl InferenceEngine {
                     pmetal_runtime::compat::Module::forward(&mut qwen.model.embed_tokens, &ids)?
                 } else if let Some(qwen4) = model.as_qwen4_exp_mut() {
                     pmetal_runtime::compat::Module::forward(&mut qwen4.model.embed_tokens, &ids)?
+                } else if let Some(qwen2) = model.as_qwen2_mut() {
+                    qwen2.embed_tokens(&ids)?
+                } else if let Some(qwen3) = model.as_qwen3_mut() {
+                    qwen3.embed_tokens(&ids)?
+                } else if let Some(qwen3_moe) = model.as_qwen3_moe_mut() {
+                    qwen3_moe.embed_tokens(&ids)?
                 } else {
                     return Err(ServeError::Internal(
-                        "a Qwen 3.5 / Qwen 4 vision checkpoint loaded another model".into(),
+                        "a Qwen VL / Qwen 3.5 / Qwen 4 vision checkpoint loaded another model"
+                            .into(),
                     ));
                 };
+                let deepstack = encoded
+                    .scatter_deepstack(input_ids, &vision.config, text.dtype())?
+                    .map(Box::new);
                 Ok(MediaForward::Qwen3_5 {
                     embeddings: encoded.merge(&text, input_ids, &vision.config)?,
                     input_ids: ids,
                     positions: encoded.positions.array(),
+                    deepstack,
                     next_position: encoded.positions.next_position,
                 })
             }
@@ -2620,8 +2632,10 @@ impl InferenceEngine {
                 input_ids,
                 embeddings,
                 positions,
+                deepstack,
                 ..
             } => {
+                let ds = deepstack.as_deref().map(|(m, f)| (m, f.as_slice()));
                 if let Some(qwen) = model.as_qwen3_next_mut() {
                     let (_hidden, logits) =
                         qwen.forward_embeddings(embeddings, positions, Some(cache), mamba_cache)?;
@@ -2635,9 +2649,15 @@ impl InferenceEngine {
                         mamba_cache,
                     )?;
                     Ok(logits)
+                } else if let Some(qwen2) = model.as_qwen2_mut() {
+                    qwen2.forward_embeddings_last(embeddings, Some(positions), Some(cache), ds)
+                } else if let Some(qwen3) = model.as_qwen3_mut() {
+                    qwen3.forward_embeddings_last(embeddings, Some(positions), Some(cache), ds)
+                } else if let Some(qwen3_moe) = model.as_qwen3_moe_mut() {
+                    qwen3_moe.forward_embeddings_last(embeddings, Some(positions), Some(cache), ds)
                 } else {
                     Err(pmetal_runtime::compat::Exception::custom(
-                        "not a Qwen 3.5 / Qwen 4 model",
+                        "not a Qwen VL / Qwen 3.5 / Qwen 4 model",
                     ))
                 }
             }
@@ -2695,9 +2715,18 @@ impl InferenceEngine {
                     qwen.forward_with_cache_at(input, &at, Some(cache), mamba_cache)
                 } else if let Some(qwen4) = model.as_qwen4_exp_mut() {
                     qwen4.forward_with_cache_at_last(input, &at, Some(cache), mamba_cache)
+                } else if let Some(qwen2) = model.as_qwen2_mut() {
+                    let emb = qwen2.embed_tokens(input)?;
+                    qwen2.forward_embeddings_last(&emb, Some(&at), Some(cache), None)
+                } else if let Some(qwen3) = model.as_qwen3_mut() {
+                    let emb = qwen3.embed_tokens(input)?;
+                    qwen3.forward_embeddings_last(&emb, Some(&at), Some(cache), None)
+                } else if let Some(qwen3_moe) = model.as_qwen3_moe_mut() {
+                    let emb = qwen3_moe.embed_tokens(input)?;
+                    qwen3_moe.forward_embeddings_last(&emb, Some(&at), Some(cache), None)
                 } else {
                     Err(pmetal_runtime::compat::Exception::custom(
-                        "not a Qwen 3.5 / Qwen 4 model",
+                        "not a Qwen VL / Qwen 3.5 / Qwen 4 model",
                     ))
                 }
             }

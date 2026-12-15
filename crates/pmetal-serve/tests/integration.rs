@@ -16,6 +16,8 @@ mod continuous_http;
 mod count_tokens;
 mod embeddings;
 #[cfg(feature = "image")]
+mod image_gen_route;
+#[cfg(feature = "image")]
 mod image_upscale_route;
 mod media_tiny_vlm;
 mod mllama_real_weights;
@@ -33,3 +35,5 @@ mod speech_route;
 mod structured_output;
 #[cfg(feature = "speech")]
 mod transcription_route;
+#[cfg(feature = "video")]
+mod video_route;

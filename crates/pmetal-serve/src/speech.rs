@@ -17,8 +17,8 @@ use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use pmetal_models::model_thread::{ModelThread, ModelThreadStartError};
 use pmetal_speech::{
-    ClonedVoice, Qwen3Tts, SpeechRequest, SpeechSampling, SynthesisOptions, SynthesisReport,
-    TtsModelKind, Voice,
+    ClonedVoice, KokoroTts, Qwen3Tts, SpeechRequest, SpeechSampling, SynthesisOptions,
+    SynthesisReport, TtsModelKind, Voice, is_kokoro_dir,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -61,6 +61,10 @@ pub trait Synthesizer: 'static {
     fn sample_rate(&self) -> u32;
     /// Whether a request may direct the delivery (`instructions`).
     fn takes_instructions(&self) -> bool;
+    /// Whether playback speed scaling (`speed`) is supported.
+    fn takes_speed(&self) -> bool {
+        false
+    }
     /// Speak `line`, handing each piece of audio (mono, `[-1, 1]`) to
     /// `on_audio`, which stops the clip by returning `Break`.
     fn synthesize(
@@ -69,6 +73,17 @@ pub trait Synthesizer: 'static {
         options: &SynthesisOptions,
         on_audio: &mut dyn FnMut(&[f32]) -> ControlFlow<()>,
     ) -> pmetal_speech::Result<SynthesisReport>;
+    /// Speak `line` with an optional playback `speed` multiplier (used when
+    /// `takes_speed()` is true, e.g. Kokoro-82M).
+    fn synthesize_with_speed(
+        &mut self,
+        line: &SpokenLine<'_>,
+        options: &SynthesisOptions,
+        _speed: Option<f32>,
+        on_audio: &mut dyn FnMut(&[f32]) -> ControlFlow<()>,
+    ) -> pmetal_speech::Result<SynthesisReport> {
+        self.synthesize(line, options, on_audio)
+    }
 }
 
 /// The one voice of a VoiceDesign model, which `instructions` describes.
@@ -172,12 +187,84 @@ impl Synthesizer for Qwen3Voices {
     }
 }
 
+/// Kokoro-82M acoustic + iSTFTNet voice pack wrapper.
+pub struct KokoroVoices {
+    tts: KokoroTts,
+}
+
+impl KokoroVoices {
+    /// Wrap a loaded [`KokoroTts`] bundle.
+    pub fn new(tts: KokoroTts) -> Self {
+        Self { tts }
+    }
+}
+
+impl Synthesizer for KokoroVoices {
+    fn voices(&self) -> Vec<String> {
+        self.tts.voices()
+    }
+
+    fn languages(&self) -> Vec<String> {
+        vec!["auto".to_owned(), "en".to_owned()]
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.tts.sample_rate()
+    }
+
+    fn takes_instructions(&self) -> bool {
+        false
+    }
+
+    fn takes_speed(&self) -> bool {
+        true
+    }
+
+    fn synthesize(
+        &mut self,
+        line: &SpokenLine<'_>,
+        options: &SynthesisOptions,
+        on_audio: &mut dyn FnMut(&[f32]) -> ControlFlow<()>,
+    ) -> pmetal_speech::Result<SynthesisReport> {
+        self.synthesize_with_speed(line, options, None, on_audio)
+    }
+
+    fn synthesize_with_speed(
+        &mut self,
+        line: &SpokenLine<'_>,
+        _options: &SynthesisOptions,
+        speed: Option<f32>,
+        on_audio: &mut dyn FnMut(&[f32]) -> ControlFlow<()>,
+    ) -> pmetal_speech::Result<SynthesisReport> {
+        let started = std::time::Instant::now();
+        let samples = self
+            .tts
+            .synthesize(line.text, line.voice, speed.unwrap_or(1.0))?;
+        let count = samples.len();
+        let mut stopped = false;
+        let first_audio = if !samples.is_empty() {
+            stopped = matches!(on_audio(&samples), ControlFlow::Break(()));
+            Some(started.elapsed())
+        } else {
+            None
+        };
+        Ok(SynthesisReport {
+            frames: 1,
+            samples: count,
+            first_audio,
+            elapsed: started.elapsed(),
+            stopped,
+        })
+    }
+}
+
 /// One speech request, owned, for the model thread.
 struct SpeechJob {
     text: String,
     voice: String,
     language: String,
     instructions: Option<String>,
+    speed: Option<f32>,
     seed: u64,
     sampling: SpeechSampling,
 }
@@ -196,6 +283,7 @@ pub struct SpeechEngine {
     languages: Vec<String>,
     sample_rate: u32,
     takes_instructions: bool,
+    takes_speed: bool,
     created_at: i64,
     model: ModelThread<Box<dyn Synthesizer>>,
 }
@@ -211,13 +299,14 @@ impl SpeechEngine {
             ModelThreadStartError::Init(e) => e,
             other => anyhow::anyhow!("{other}"),
         })?;
-        let (voices, languages, sample_rate, takes_instructions) = model
+        let (voices, languages, sample_rate, takes_instructions, takes_speed) = model
             .call(|tts| {
                 (
                     tts.voices(),
                     tts.languages(),
                     tts.sample_rate(),
                     tts.takes_instructions(),
+                    tts.takes_speed(),
                 )
             })
             .map_err(|_| anyhow::anyhow!("the speech model's thread exited"))?;
@@ -227,6 +316,7 @@ impl SpeechEngine {
             languages,
             sample_rate,
             takes_instructions,
+            takes_speed,
             created_at: chrono::Utc::now().timestamp(),
             model,
         })
@@ -235,6 +325,36 @@ impl SpeechEngine {
     /// Load a Qwen3-TTS release from `path`, clone the voices of
     /// `recordings` (name, WAV file) if it is a Base model, and warm it up,
     /// so the first request is as quick as the rest.
+    /// Load either a Kokoro-82M or Qwen3-TTS release from `path`.
+    pub fn load_tts(
+        model_id: impl Into<String>,
+        path: PathBuf,
+        recordings: Vec<(String, PathBuf)>,
+    ) -> anyhow::Result<Self> {
+        if is_kokoro_dir(&path) {
+            return Self::spawn(model_id, move || {
+                let mut voices = KokoroVoices::new(KokoroTts::from_dir(&path)?);
+                if let Some(voice) = voices.voices().first().cloned() {
+                    voices.synthesize(
+                        &SpokenLine {
+                            text: "Ready.",
+                            voice: &voice,
+                            language: "auto",
+                            delivery: None,
+                        },
+                        &SynthesisOptions::default(),
+                        &mut |_| ControlFlow::Continue(()),
+                    )?;
+                }
+                Ok(Box::new(voices) as Box<dyn Synthesizer>)
+            });
+        }
+        Self::load_qwen3_tts(model_id, path, recordings)
+    }
+
+    /// Load a Qwen3-TTS release from `path` (cloning any `recordings` when it
+    /// is a Base model), and warm it up so the first request hits a compiled
+    /// graph.
     pub fn load_qwen3_tts(
         model_id: impl Into<String>,
         path: PathBuf,
@@ -316,7 +436,7 @@ impl SpeechEngine {
                         }
                     }
                 };
-                let result = tts.synthesize(&line, &options, &mut |piece| {
+                let result = tts.synthesize_with_speed(&line, &options, job.speed, &mut |piece| {
                     if send_bounded(&sent, SpeechEvent::Audio(piece.to_vec())) {
                         ControlFlow::Continue(())
                     } else {
@@ -402,12 +522,23 @@ fn validate(engine: &SpeechEngine, body: &SpeechBody) -> ServeResult<(Format, Sp
             ));
         }
     };
-    if body.speed.is_some_and(|speed| (speed - 1.0).abs() > 1e-6) {
-        return Err(ServeError::unsupported(
-            "speed",
-            "only 1.0; direct the pace in words with `instructions` (\"slowly\")",
-        ));
-    }
+    let speed = if let Some(s) = body.speed {
+        if !s.is_finite() || !(0.25..=4.0).contains(&s) {
+            return Err(ServeError::invalid(
+                "speed",
+                "`speed` must be between 0.25 and 4.0",
+            ));
+        }
+        if !engine.takes_speed && (s - 1.0).abs() > 1e-6 {
+            return Err(ServeError::unsupported(
+                "speed",
+                "only 1.0; direct the pace in words with `instructions` (\"slowly\")",
+            ));
+        }
+        Some(s as f32)
+    } else {
+        None
+    };
     if body.stream_format.as_deref().is_some_and(|f| f != "audio") {
         return Err(ServeError::unsupported(
             "stream_format",
@@ -497,6 +628,7 @@ fn validate(engine: &SpeechEngine, body: &SpeechBody) -> ServeResult<(Format, Sp
             voice: voice.clone(),
             language: language.to_lowercase(),
             instructions: instructions.map(str::to_owned),
+            speed,
             seed: body.seed.unwrap_or(1),
             sampling,
         },

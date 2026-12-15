@@ -18,6 +18,8 @@
 //! - `POST /v1/audio/speech` — text-to-speech synthesis (`speech` feature)
 //! - `POST /v1/audio/transcriptions` — speech-to-text transcription (`speech` feature)
 //! - `POST /v1/images/upscale` — image super-resolution (`image` feature, see [`image_upscale`])
+//! - `POST /v1/audio/music` — text-to-song synthesis (`music` feature, see [`music`])
+//! - `POST /v1/videos/generations` — video generation (`video` feature, see [`video`])
 //! - `GET /v1/models`, `GET /v1/models/{id}` — list and inspect loaded models & adapters
 //! - `GET /v1/adapters`, `POST /v1/adapters`, `DELETE /v1/adapters/{name}` — live multi-LoRA adapter management
 //! - `GET /api/*` & `/ollama/api/*` (`version`, `tags`, `ps`, `show`, `chat`, `generate`) — Ollama-compatible API
@@ -44,7 +46,10 @@ pub mod error;
 pub mod extract;
 pub(crate) mod generate;
 #[cfg(feature = "image")]
+pub mod image_gen;
+#[cfg(feature = "image")]
 pub mod image_upscale;
+pub mod lan;
 pub mod media;
 pub mod models;
 #[cfg(feature = "music")]
@@ -64,7 +69,10 @@ pub mod tools;
 #[cfg(feature = "speech")]
 pub mod transcription;
 pub mod types;
+#[cfg(feature = "video")]
+pub mod video;
 pub mod vocab;
+pub mod websocket;
 
 pub use adapters::{
     AdapterInfo, AdapterRegistry, LoadedAdapterMeta, ModelResolution, RegisterAdapterRequest,
@@ -85,8 +93,10 @@ pub use engine::{
     SpeculatorSpec,
 };
 #[cfg(feature = "image")]
+pub use image_gen::{FluxImageGenerator, ImageGenEngine, ImageGenModel};
+#[cfg(feature = "image")]
 pub use image_upscale::{ImageUpscaleEngine, ImageUpscaler, KandinskyUpscaler};
-pub use models::{ModelSlot, ServedModels};
+pub use models::{LlmLoader, LlmPool, ModelSlot, ServedModels};
 #[cfg(feature = "music")]
 pub use music::{AceMusicGenerator, MusicEngine, MusicGenerator};
 pub use pmetal_hub::web_search;
@@ -96,6 +106,8 @@ pub use server::ServeConfig;
 pub use speech::{DESIGNED_VOICE, Qwen3Voices, SpeechEngine, SpokenLine, Synthesizer};
 #[cfg(feature = "speech")]
 pub use transcription::{CohereTranscriber, Qwen3Transcriber, Transcriber, TranscriptionEngine};
+#[cfg(feature = "video")]
+pub use video::{LtxVideoGenerator, VideoEngine, VideoGenerator, WanVideoGenerator};
 
 /// Compiles the code blocks in `README.md` as doctests, so the crate's front
 /// page cannot drift away from its API. `cfg(doctest)` keeps the item out of

@@ -164,3 +164,40 @@ async fn ollama_generate_raw_and_streaming() {
     .await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.text());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ollama_embed_and_embeddings_routes() {
+    let (router, _dir) = tiny(256).router(&ServeConfig::default());
+
+    // Modern Ollama `/api/embed` with string and array inputs.
+    let single = post(
+        &router,
+        "/api/embed",
+        &json!({ "model": MODEL_ID, "input": "hello world" }),
+    )
+    .await;
+    assert_eq!(single.status, StatusCode::OK, "{}", single.text());
+    let single_body = single.json();
+    assert_eq!(single_body["model"], MODEL_ID);
+    assert_eq!(single_body["embeddings"].as_array().unwrap().len(), 1);
+    assert!(!single_body["embeddings"][0].as_array().unwrap().is_empty());
+
+    let batch = post(
+        &router,
+        "/ollama/api/embed",
+        &json!({ "model": MODEL_ID, "input": ["first", "second"] }),
+    )
+    .await;
+    assert_eq!(batch.status, StatusCode::OK, "{}", batch.text());
+    assert_eq!(batch.json()["embeddings"].as_array().unwrap().len(), 2);
+
+    // Legacy Ollama `/api/embeddings`.
+    let legacy = post(
+        &router,
+        "/api/embeddings",
+        &json!({ "model": MODEL_ID, "prompt": "legacy prompt" }),
+    )
+    .await;
+    assert_eq!(legacy.status, StatusCode::OK, "{}", legacy.text());
+    assert!(!legacy.json()["embedding"].as_array().unwrap().is_empty());
+}

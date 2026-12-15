@@ -245,36 +245,87 @@ pub async fn version() -> impl IntoResponse {
 /// `GET /api/tags` & `GET /ollama/api/tags`
 pub async fn tags(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let mut models = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let now = Utc::now().to_rfc3339();
-    if let Ok(engine) = state.llm() {
-        let active_bytes = pmetal_runtime::inline_array::get_active_memory();
-        let meta = engine.model_metadata();
-        models.push(json!({
-            "name": engine.model_id(),
-            "model": engine.model_id(),
-            "modified_at": now,
-            "size": active_bytes,
-            "digest": format!("pmetal:{}", engine.model_id()),
-            "details": {
-                "format": "mlx",
-                "family": meta.family,
-                "parameter_size": meta.parameter_size,
-                "quantization_level": meta.quantization_level,
-            }
-        }));
-        for adapter in state.adapters.list() {
+    let active_bytes = pmetal_runtime::inline_array::get_active_memory();
+    let push_engine = |models: &mut Vec<Value>,
+                       seen: &mut std::collections::HashSet<String>,
+                       id: &str,
+                       engine: &crate::engine::InferenceEngine| {
+        if seen.insert(id.to_owned()) {
+            let meta = engine.model_metadata();
             models.push(json!({
-                "name": adapter.name,
-                "model": adapter.name,
+                "name": id,
+                "model": id,
                 "modified_at": now,
                 "size": active_bytes,
-                "digest": format!("pmetal-adapter:{}", adapter.name),
+                "digest": format!("pmetal:{id}"),
                 "details": {
-                    "parent_model": adapter.base_model,
-                    "format": "lora",
+                    "format": "mlx",
                     "family": meta.family,
-                    "parameter_size": format!("r={}", adapter.rank.unwrap_or(0)),
-                    "quantization_level": "adapter",
+                    "parameter_size": meta.parameter_size,
+                    "quantization_level": meta.quantization_level,
+                }
+            }));
+        }
+    };
+    if let Ok(engine) = state.llm() {
+        push_engine(&mut models, &mut seen, engine.model_id(), engine);
+        let meta = engine.model_metadata();
+        for adapter in state.adapters.list() {
+            if seen.insert(adapter.name.clone()) {
+                models.push(json!({
+                    "name": adapter.name,
+                    "model": adapter.name,
+                    "modified_at": now,
+                    "size": active_bytes,
+                    "digest": format!("pmetal-adapter:{}", adapter.name),
+                    "details": {
+                        "parent_model": adapter.base_model,
+                        "format": "lora",
+                        "family": meta.family,
+                        "parameter_size": format!("r={}", adapter.rank.unwrap_or(0)),
+                        "quantization_level": "adapter",
+                    }
+                }));
+            }
+        }
+    }
+    for (id, engine) in state.llm_pool.list_loaded() {
+        push_engine(&mut models, &mut seen, &id, &engine);
+    }
+    if state.llm_pool.has_loader() {
+        for cached in pmetal_hub::list_cached_models() {
+            if seen.insert(cached.repo_id.clone()) {
+                models.push(json!({
+                    "name": cached.repo_id,
+                    "model": cached.repo_id,
+                    "modified_at": now,
+                    "size": 0u64,
+                    "digest": format!("pmetal-cached:{}", cached.repo_id),
+                    "details": {
+                        "format": "mlx",
+                        "family": "llm",
+                        "parameter_size": "",
+                        "quantization_level": "",
+                    }
+                }));
+            }
+        }
+    }
+    for remote in state.peers.advertised_models() {
+        if seen.insert(remote.id.clone()) {
+            models.push(json!({
+                "name": remote.id,
+                "model": remote.id,
+                "modified_at": now,
+                "size": 0u64,
+                "digest": format!("pmetal-lan:{}", remote.id),
+                "details": {
+                    "format": "lan",
+                    "family": remote.owned_by,
+                    "parameter_size": "",
+                    "quantization_level": "",
                 }
             }));
         }
@@ -285,22 +336,31 @@ pub async fn tags(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 /// `GET /api/ps` & `GET /ollama/api/ps`
 pub async fn ps(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let mut models = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let active_bytes = pmetal_runtime::inline_array::get_active_memory();
+    let mut push = |id: &str, engine: &crate::engine::InferenceEngine| {
+        if seen.insert(id.to_owned()) {
+            let meta = engine.model_metadata();
+            models.push(json!({
+                "name": id,
+                "model": id,
+                "size": active_bytes,
+                "size_vram": active_bytes,
+                "digest": format!("pmetal:{id}"),
+                "details": {
+                    "format": "mlx",
+                    "family": meta.family,
+                    "parameter_size": meta.parameter_size,
+                    "quantization_level": meta.quantization_level,
+                }
+            }));
+        }
+    };
     if let Ok(engine) = state.llm() {
-        let active_bytes = pmetal_runtime::inline_array::get_active_memory();
-        let meta = engine.model_metadata();
-        models.push(json!({
-            "name": engine.model_id(),
-            "model": engine.model_id(),
-            "size": active_bytes,
-            "size_vram": active_bytes,
-            "digest": format!("pmetal:{}", engine.model_id()),
-            "details": {
-                "format": "mlx",
-                "family": meta.family,
-                "parameter_size": meta.parameter_size,
-                "quantization_level": meta.quantization_level,
-            }
-        }));
+        push(engine.model_id(), engine);
+    }
+    for (id, engine) in state.llm_pool.list_loaded() {
+        push(&id, &engine);
     }
     Json(json!({ "models": models }))
 }
@@ -310,7 +370,7 @@ pub async fn show(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<OllamaShowRequest>,
 ) -> Result<impl IntoResponse, ServeError> {
-    let (engine, resolved) = state.resolve_llm(&req.model)?;
+    let (engine, resolved) = state.resolve_llm_or_load(&req.model).await?;
     let meta = engine.model_metadata();
     let mut capabilities = vec!["completion", "tools"];
     if meta.has_thinking {
@@ -348,7 +408,7 @@ pub async fn chat(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<OllamaChatRequest>,
 ) -> Result<Response, ServeError> {
-    let (engine, resolved) = state.resolve_llm(&req.model)?;
+    let (engine, resolved) = state.resolve_llm_or_load(&req.model).await?;
     let served_model = resolved.model_id;
     let permit = state.try_acquire_request_permit()?;
 
@@ -452,7 +512,7 @@ pub async fn generate_text(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<OllamaGenerateRequest>,
 ) -> Result<Response, ServeError> {
-    let (engine, resolved) = state.resolve_llm(&req.model)?;
+    let (engine, resolved) = state.resolve_llm_or_load(&req.model).await?;
     let served_model = resolved.model_id;
     let permit = state.try_acquire_request_permit()?;
 
@@ -659,4 +719,170 @@ fn async_stream_ndjson(
             None
         },
     )
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Embeddings, pull & delete
+// ────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum OllamaEmbedInput {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+/// `POST /api/embed` request body (and legacy `/api/embeddings` with `prompt`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct OllamaEmbedRequest {
+    pub model: String,
+    #[serde(default, alias = "prompt")]
+    pub input: Option<OllamaEmbedInput>,
+    #[serde(default = "default_truncate_true")]
+    pub truncate: bool,
+    #[serde(default)]
+    pub dimensions: Option<usize>,
+}
+
+fn default_truncate_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OllamaPullRequest {
+    #[serde(alias = "name")]
+    pub model: String,
+    #[serde(default = "default_stream_true")]
+    pub stream: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OllamaDeleteRequest {
+    #[serde(alias = "name")]
+    pub model: String,
+}
+
+async fn run_ollama_embed(
+    state: &Arc<AppState>,
+    req: OllamaEmbedRequest,
+) -> Result<(String, Vec<Vec<f32>>, usize, u64), ServeError> {
+    let started = Instant::now();
+    let (engine, resolved) = state.resolve_llm_or_load(&req.model).await?;
+    let inputs = match req.input {
+        Some(OllamaEmbedInput::Single(s)) => vec![crate::types::EmbeddingItem::Text(s)],
+        Some(OllamaEmbedInput::Multiple(v)) => v
+            .into_iter()
+            .map(crate::types::EmbeddingItem::Text)
+            .collect(),
+        None => {
+            return Err(ServeError::invalid(
+                "input",
+                "`input` (or `prompt`) must be provided",
+            ));
+        }
+    };
+    let (vectors, prompt_tokens) = crate::routes::compute_embeddings(
+        state,
+        &engine,
+        resolved.adapter,
+        inputs,
+        req.dimensions,
+        None,
+        req.truncate,
+    )
+    .await?;
+    Ok((
+        resolved.model_id,
+        vectors,
+        prompt_tokens,
+        started.elapsed().as_nanos() as u64,
+    ))
+}
+
+/// `POST /api/embed` & `POST /ollama/api/embed`
+pub async fn embed(
+    State(state): State<Arc<AppState>>,
+    ApiJson(req): ApiJson<OllamaEmbedRequest>,
+) -> Result<impl IntoResponse, ServeError> {
+    let (model, embeddings, prompt_eval_count, total_duration) =
+        run_ollama_embed(&state, req).await?;
+    Ok(Json(json!({
+        "model": model,
+        "embeddings": embeddings,
+        "total_duration": total_duration,
+        "load_duration": 0u64,
+        "prompt_eval_count": prompt_eval_count,
+    })))
+}
+
+/// `POST /api/embeddings` & `POST /ollama/api/embeddings` (legacy single-vector shape)
+pub async fn embeddings(
+    State(state): State<Arc<AppState>>,
+    ApiJson(req): ApiJson<OllamaEmbedRequest>,
+) -> Result<impl IntoResponse, ServeError> {
+    let (_, mut embeddings, _, _) = run_ollama_embed(&state, req).await?;
+    let embedding = embeddings.pop().unwrap_or_default();
+    Ok(Json(json!({ "embedding": embedding })))
+}
+
+/// `POST /api/pull` & `POST /ollama/api/pull`
+pub async fn pull(ApiJson(req): ApiJson<OllamaPullRequest>) -> Result<Response, ServeError> {
+    if req.model.trim().is_empty() {
+        return Err(ServeError::invalid("model", "`model` must not be empty"));
+    }
+    let repo_id = req.model.clone();
+    if !req.stream {
+        pmetal_hub::download_model(&repo_id, None, None)
+            .await
+            .map_err(|e| ServeError::Internal(format!("pull `{repo_id}` failed: {e}")))?;
+        return Ok(Json(json!({ "status": "success" })).into_response());
+    }
+    let stream = async_stream_pull(repo_id);
+    Ok(ndjson_response(stream))
+}
+
+fn async_stream_pull(
+    repo_id: String,
+) -> impl futures::Stream<Item = Result<String, std::io::Error>> + Send + 'static {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(8);
+    tokio::spawn(async move {
+        let _ = tx
+            .send(ndjson_line(&json!({ "status": "pulling manifest" })))
+            .await;
+        match pmetal_hub::download_model(&repo_id, None, None).await {
+            Ok(_) => {
+                let _ = tx.send(ndjson_line(&json!({ "status": "success" }))).await;
+            }
+            Err(e) => {
+                let _ = tx
+                    .send(ndjson_line(
+                        &json!({ "error": format!("pull `{repo_id}` failed: {e}") }),
+                    ))
+                    .await;
+            }
+        }
+    });
+    tokio_stream_from_mpsc(rx)
+}
+
+fn tokio_stream_from_mpsc(
+    rx: tokio::sync::mpsc::Receiver<Result<String, std::io::Error>>,
+) -> impl futures::Stream<Item = Result<String, std::io::Error>> + Send + 'static {
+    futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    })
+}
+
+/// `DELETE /api/delete` & `DELETE /ollama/api/delete`
+pub async fn delete_model(
+    State(state): State<Arc<AppState>>,
+    ApiJson(req): ApiJson<OllamaDeleteRequest>,
+) -> Result<impl IntoResponse, ServeError> {
+    let unloaded = state.unload_model(&req.model).await;
+    let evicted = pmetal_hub::evict_model(&req.model).is_ok();
+    if unloaded || evicted {
+        Ok(StatusCode::OK)
+    } else {
+        Err(ServeError::ModelNotFound(req.model))
+    }
 }

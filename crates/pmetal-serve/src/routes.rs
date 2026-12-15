@@ -177,20 +177,34 @@ impl ServingMetrics {
 
 /// Shared application state.
 pub struct AppState {
-    /// The language model, if the server serves one; see [`AppState::llm`].
+    /// The primary language model, if the server starts with one; see [`AppState::llm`].
     pub llm: Option<ModelSlot<InferenceEngine>>,
+    /// Dynamic multi-model LRU pool for lazy loading & swapping local models.
+    pub llm_pool: crate::models::LlmPool,
+    /// Transparent LAN peer registry for `model@peer` aggregation and proxying.
+    pub peers: crate::lan::PeerRegistry,
+    /// Stateful Responses API conversation store for `previous_response_id`.
+    pub response_history: crate::responses::ResponseHistory,
+    /// Whether `web_search_options` triggers live `pmetal_hub::web_search` queries.
+    pub allow_web_search: bool,
     /// The text-to-speech model, if the server serves one.
     #[cfg(feature = "speech")]
     pub speech: Option<ModelSlot<SpeechEngine>>,
     /// The speech-to-text model, if the server serves one.
     #[cfg(feature = "speech")]
     pub transcription: Option<ModelSlot<crate::transcription::TranscriptionEngine>>,
+    /// The text-to-image / image-edit model, if the server serves one.
+    #[cfg(feature = "image")]
+    pub image_gen: Option<ModelSlot<crate::image_gen::ImageGenEngine>>,
     /// The image super-resolution model, if the server serves one.
     #[cfg(feature = "image")]
     pub image_upscale: Option<ModelSlot<crate::image_upscale::ImageUpscaleEngine>>,
     /// The text-to-song music model, if the server serves one.
     #[cfg(feature = "music")]
     pub music: Option<ModelSlot<crate::music::MusicEngine>>,
+    /// The video generation model, if the server serves one.
+    #[cfg(feature = "video")]
+    pub video: Option<ModelSlot<crate::video::VideoEngine>>,
     /// Registered LoRA adapters advertised alongside the base model.
     pub adapters: crate::adapters::AdapterRegistry,
     /// Serializes adapter register/unregister operations to prevent TOCTOU races
@@ -221,19 +235,72 @@ impl AppState {
             .get()
     }
 
-    /// Resolve the requested model name against the served LLM and any
-    /// registered LoRA adapters, returning a cloned engine handle and the
-    /// resolved model metadata.
-    pub(crate) fn resolve_llm(
+    /// Resolve a requested model name against the primary LLM slot, its adapters,
+    /// or the dynamic multi-model LRU pool (lazily loading local models on demand).
+    pub async fn resolve_llm_or_load(
         &self,
         requested: &str,
     ) -> Result<(Arc<InferenceEngine>, crate::adapters::ResolvedModel), ServeError> {
-        let engine = Arc::clone(self.llm()?);
+        if let Some(ref primary) = self.llm {
+            match primary.get() {
+                Ok(engine) => {
+                    let engine = Arc::clone(engine);
+                    match self.resolve_model(requested, &engine) {
+                        Ok(resolved) => return Ok((engine, resolved)),
+                        Err(ServeError::ModelNotFound(_))
+                            if self.llm_pool.get_cached(requested).is_some()
+                                || self.llm_pool.has_loader() => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(ServeError::ModelLoading(id)) if id == requested || requested.is_empty() => {
+                    return Err(ServeError::ModelLoading(id));
+                }
+                Err(_) if self.llm_pool.has_loader() => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if self.llm.is_none()
+            && self.llm_pool.latest_ready().is_none()
+            && !self.llm_pool.has_loader()
+        {
+            return Err(ServeError::NotServed(
+                "This server serves no language model.".into(),
+            ));
+        }
+        let engine = self.llm_pool.get_or_load(requested).await?;
         let resolved = self.resolve_model(requested, &engine)?;
         Ok((engine, resolved))
     }
 
-    #[cfg(any(feature = "speech", feature = "image", feature = "music"))]
+    /// Unload a dynamically loaded model from the LRU pool.
+    pub async fn unload_model(&self, id: &str) -> bool {
+        self.llm_pool.unload(id).await
+    }
+
+    /// Locally served LLM IDs (primary slot + pooled models + adapters + local cache when dynamic).
+    pub async fn local_model_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        if let Ok(engine) = self.llm() {
+            ids.push(engine.model_id().to_owned());
+            for adapter in self.adapters.list() {
+                ids.push(adapter.name);
+            }
+        }
+        for (id, _) in self.llm_pool.list_loaded() {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    #[cfg(any(
+        feature = "speech",
+        feature = "image",
+        feature = "music",
+        feature = "video"
+    ))]
     fn resolve_slot<'a, T>(
         slot: &'a Option<ModelSlot<T>>,
         requested: &str,
@@ -273,6 +340,20 @@ impl AppState {
         )
     }
 
+    /// The image generation model a request names: `404` when the server
+    /// serves none or another, `503` while it loads.
+    #[cfg(feature = "image")]
+    pub fn image_gen_model(
+        &self,
+        requested: &str,
+    ) -> Result<&Arc<crate::image_gen::ImageGenEngine>, ServeError> {
+        Self::resolve_slot(
+            &self.image_gen,
+            requested,
+            "This server serves no image generation model.",
+        )
+    }
+
     /// The image super-resolution model a request names: `404` when the server
     /// serves none or another, `503` while it loads.
     #[cfg(feature = "image")]
@@ -295,6 +376,16 @@ impl AppState {
         requested: &str,
     ) -> Result<&Arc<crate::music::MusicEngine>, ServeError> {
         Self::resolve_slot(&self.music, requested, "This server serves no music model.")
+    }
+
+    /// The video generation model a request names: `404` when the server
+    /// serves none or another, `503` while it loads.
+    #[cfg(feature = "video")]
+    pub fn video_model(
+        &self,
+        requested: &str,
+    ) -> Result<&Arc<crate::video::VideoEngine>, ServeError> {
+        Self::resolve_slot(&self.video, requested, "This server serves no video model.")
     }
 
     pub(crate) fn try_acquire_request_permit(
@@ -359,10 +450,32 @@ fn model_info(id: &str, created: i64) -> ModelInfo {
 /// waits for its id to appear.
 fn ready_models(state: &AppState) -> Vec<ModelInfo> {
     let mut models = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     if let Ok(engine) = state.llm() {
-        models.push(model_info(engine.model_id(), engine.created_at()));
+        if seen.insert(engine.model_id().to_owned()) {
+            models.push(model_info(engine.model_id(), engine.created_at()));
+        }
         for adapter in state.adapters.list() {
-            models.push(model_info(&adapter.name, adapter.created));
+            if seen.insert(adapter.name.clone()) {
+                models.push(model_info(&adapter.name, adapter.created));
+            }
+        }
+    }
+    for (id, engine) in state.llm_pool.list_loaded() {
+        if seen.insert(id.clone()) {
+            models.push(model_info(&id, engine.created_at()));
+        }
+    }
+    if state.llm_pool.has_loader() {
+        for cached in pmetal_hub::list_cached_models() {
+            if seen.insert(cached.repo_id.clone()) {
+                models.push(model_info(&cached.repo_id, 0));
+            }
+        }
+    }
+    for remote in state.peers.advertised_models() {
+        if seen.insert(remote.id.clone()) {
+            models.push(remote);
         }
     }
     #[cfg(feature = "speech")]
@@ -374,11 +487,19 @@ fn ready_models(state: &AppState) -> Vec<ModelInfo> {
         models.push(model_info(engine.model_id(), engine.created_at()));
     }
     #[cfg(feature = "image")]
+    if let Some(Ok(engine)) = state.image_gen.as_ref().map(ModelSlot::get) {
+        models.push(model_info(engine.model_id(), engine.created_at()));
+    }
+    #[cfg(feature = "image")]
     if let Some(Ok(engine)) = state.image_upscale.as_ref().map(ModelSlot::get) {
         models.push(model_info(engine.model_id(), engine.created_at()));
     }
     #[cfg(feature = "music")]
     if let Some(Ok(engine)) = state.music.as_ref().map(ModelSlot::get) {
+        models.push(model_info(engine.model_id(), engine.created_at()));
+    }
+    #[cfg(feature = "video")]
+    if let Some(Ok(engine)) = state.video.as_ref().map(ModelSlot::get) {
         models.push(model_info(engine.model_id(), engine.created_at()));
     }
     models
@@ -402,6 +523,24 @@ pub async fn get_model(
         .find(|model| model.id == id)
         .map(Json)
         .ok_or(ServeError::ModelNotFound(id))
+}
+
+/// DELETE /v1/models/{id}
+///
+/// Unload a dynamically pooled LLM from memory and clear freed Metal cache.
+pub async fn delete_model(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<impl IntoResponse, ServeError> {
+    if state.unload_model(&id).await {
+        Ok(Json(json!({
+            "id": id,
+            "object": "model",
+            "deleted": true,
+        })))
+    } else {
+        Err(ServeError::ModelNotFound(id))
+    }
 }
 
 /// GET /v1/adapters
@@ -704,7 +843,6 @@ pub(crate) fn new_call_id() -> String {
 const CHAT_UNSUPPORTED: &[(&str, &str)] = &[
     ("audio", "this server generates text only"),
     ("prediction", "predicted outputs are not implemented"),
-    ("web_search_options", "this server has no web search"),
     (
         "verbosity",
         "the model's answer length is set by its prompt and max_completion_tokens",
@@ -1029,8 +1167,17 @@ pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<ChatCompletionRequest>,
 ) -> Result<Response, ServeError> {
-    let (engine, resolved) = state.resolve_llm(&req.model)?;
+    let (engine, resolved) = state.resolve_llm_or_load(&req.model).await?;
     reject_unsupported(&req.other, CHAT_UNSUPPORTED)?;
+    if let Some(ws) = req.other.get("web_search_options")
+        && !state.allow_web_search
+    {
+        let _ = ws;
+        return Err(ServeError::unsupported(
+            "web_search_options",
+            "web search is disabled; pass --web-search to enable it",
+        ));
+    }
     if let Some(modalities) = req.other.get("modalities") {
         if modalities != &json!(["text"]) {
             return Err(ServeError::unsupported(
@@ -1061,7 +1208,15 @@ pub async fn chat_completions(
         }
         (false, None) => None,
     };
-    let messages = normalize_messages(&req.messages)?;
+    let mut messages = normalize_messages(&req.messages)?;
+    if state.allow_web_search
+        && let Some(ws) = req.other.get("web_search_options")
+        && !ws.is_null()
+    {
+        if let Some(context) = run_web_search_context(ws, &messages).await {
+            messages.insert(0, ChatMessage::text("system", context));
+        }
+    }
     let tool_plan = plan_tools(&req, &engine)?;
     let permit = state.try_acquire_request_permit()?;
 
@@ -1342,7 +1497,7 @@ pub async fn completions(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<CompletionRequest>,
 ) -> Result<Response, ServeError> {
-    let (engine, resolved) = state.resolve_llm(&req.model)?;
+    let (engine, resolved) = state.resolve_llm_or_load(&req.model).await?;
     reject_unsupported(&req.other, COMPLETION_UNSUPPORTED)?;
     if req.suffix.is_some() {
         return Err(ServeError::unsupported(
@@ -1697,34 +1852,21 @@ fn embedding_vector(vector: Vec<f32>, base64: bool) -> EmbeddingVector {
 /// [`InferenceEngine::embed`], which errors cleanly for architectures that
 /// don't expose hidden states (see `DynamicModel::forward_hidden` for the
 /// supported set).
-pub async fn embeddings(
-    State(state): State<Arc<AppState>>,
-    ApiJson(req): ApiJson<EmbeddingsRequest>,
-) -> Result<Json<EmbeddingsResponse>, ServeError> {
-    let (engine, resolved) = state.resolve_llm(&req.model)?;
-    let base64 = match req.encoding_format.as_deref() {
-        None | Some("float") => false,
-        Some("base64") => true,
-        Some(other) => {
-            return Err(ServeError::invalid_with_code(
-                "encoding_format",
-                "invalid_value",
-                format!("`encoding_format` is `float` or `base64`, not `{other}`"),
-            ));
-        }
-    };
-    if req.dimensions == Some(0) {
-        return Err(ServeError::invalid_with_code(
-            "dimensions",
-            "invalid_value",
-            "`dimensions` must be at least 1",
-        ));
-    }
+/// Shared embedding computation used by both OpenAI `/v1/embeddings` and
+/// Ollama `/api/embed` & `/api/embeddings`.
+pub(crate) async fn compute_embeddings(
+    state: &Arc<AppState>,
+    engine: &Arc<InferenceEngine>,
+    adapter: Option<String>,
+    inputs: Vec<EmbeddingItem>,
+    dimensions: Option<usize>,
+    pooling: Option<&str>,
+    truncate: bool,
+) -> Result<(Vec<Vec<f32>>, usize), ServeError> {
     let defaults = engine.embedding_defaults();
-    let mode = crate::types::parse_pooling_mode(req.pooling.as_deref())
+    let mode = crate::types::parse_pooling_mode(pooling)
         .ok_or_else(|| ServeError::invalid("pooling", "unknown pooling mode"))?
         .unwrap_or(defaults.pooling);
-    let inputs = req.input.into_batch();
     if inputs.is_empty() || inputs.len() > MAX_EMBEDDING_INPUTS {
         return Err(ServeError::invalid(
             "input",
@@ -1739,7 +1881,7 @@ pub async fn embeddings(
         .min(engine.room_after(0).unwrap_or(usize::MAX));
     let mut tokenized = Vec::with_capacity(inputs.len());
     for (i, item) in inputs.into_iter().enumerate() {
-        let ids = match item {
+        let mut ids = match item {
             EmbeddingItem::Text(text) => {
                 if text.is_empty() {
                     return Err(ServeError::invalid(
@@ -1758,14 +1900,18 @@ pub async fn embeddings(
             ));
         }
         if ids.len() > max_input {
-            return Err(ServeError::invalid_with_code(
-                format!("input.{i}"),
-                "context_length_exceeded",
-                format!(
-                    "an input is {} tokens; this model takes at most {max_input}",
-                    ids.len()
-                ),
-            ));
+            if truncate {
+                ids.truncate(max_input);
+            } else {
+                return Err(ServeError::invalid_with_code(
+                    format!("input.{i}"),
+                    "context_length_exceeded",
+                    format!(
+                        "an input is {} tokens; this model takes at most {max_input}",
+                        ids.len()
+                    ),
+                ));
+            }
         }
         tokenized.push(ids);
     }
@@ -1777,11 +1923,9 @@ pub async fn embeddings(
         ));
     }
 
-    let mut vectors = engine
-        .embed_for_adapter(&tokenized, mode, resolved.adapter)
-        .await?;
+    let mut vectors = engine.embed_for_adapter(&tokenized, mode, adapter).await?;
     drop(permit);
-    if let Some(dimensions) = req.dimensions {
+    if let Some(dimensions) = dimensions {
         let width = vectors.first().map_or(0, Vec::len);
         if dimensions > width {
             return Err(ServeError::invalid_with_code(
@@ -1794,10 +1938,87 @@ pub async fn embeddings(
         }
         vectors.iter_mut().for_each(|v| v.truncate(dimensions));
     }
-    // Truncating cuts the length, so a truncated vector is scaled again.
-    if defaults.normalize || req.dimensions.is_some() {
+    if defaults.normalize || dimensions.is_some() {
         vectors.iter_mut().for_each(|v| l2_normalize(v));
     }
+    Ok((vectors, prompt_tokens))
+}
+
+async fn run_web_search_context(ws: &Value, messages: &[ChatMessage]) -> Option<String> {
+    let query = ws
+        .get("query")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .map(|m| m.content.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })?;
+    let mut cfg = pmetal_hub::web_search::WebSearchConfig::default();
+    if let Some("low") = ws.get("search_context_size").and_then(|v| v.as_str()) {
+        cfg.max_results = 3;
+    } else if let Some("high") = ws.get("search_context_size").and_then(|v| v.as_str()) {
+        cfg.max_results = 8;
+    }
+    let results = match pmetal_hub::web_search::search(&query, &cfg).await {
+        Ok(r) if !r.is_empty() => r,
+        Ok(_) => return None,
+        Err(e) => {
+            tracing::warn!(query = %query, error = %e, "Web search failed; continuing without citations");
+            return None;
+        }
+    };
+    let mut out = format!("Web Search Results for \"{query}\":\n");
+    for (idx, r) in results.iter().enumerate() {
+        out.push_str(&format!(
+            "[{}] {} ({})\n{}\n",
+            idx + 1,
+            r.title,
+            r.url,
+            r.snippet
+        ));
+    }
+    Some(out)
+}
+
+pub async fn embeddings(
+    State(state): State<Arc<AppState>>,
+    ApiJson(req): ApiJson<EmbeddingsRequest>,
+) -> Result<Json<EmbeddingsResponse>, ServeError> {
+    let (engine, resolved) = state.resolve_llm_or_load(&req.model).await?;
+    let base64 = match req.encoding_format.as_deref() {
+        None | Some("float") => false,
+        Some("base64") => true,
+        Some(other) => {
+            return Err(ServeError::invalid_with_code(
+                "encoding_format",
+                "invalid_value",
+                format!("`encoding_format` is `float` or `base64`, not `{other}`"),
+            ));
+        }
+    };
+    if req.dimensions == Some(0) {
+        return Err(ServeError::invalid_with_code(
+            "dimensions",
+            "invalid_value",
+            "`dimensions` must be at least 1",
+        ));
+    }
+    let (vectors, prompt_tokens) = compute_embeddings(
+        &state,
+        &engine,
+        resolved.adapter,
+        req.input.into_batch(),
+        req.dimensions,
+        req.pooling.as_deref(),
+        false,
+    )
+    .await?;
 
     let data = vectors
         .into_iter()

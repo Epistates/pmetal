@@ -52,6 +52,14 @@ pub struct ServeConfig {
     pub max_adapters: usize,
     /// Named LoRA adapters `(name, path)` to pre-load and register at startup.
     pub startup_adapters: Vec<(String, std::path::PathBuf)>,
+    /// Maximum resident models kept in the dynamic multi-model LRU pool.
+    pub max_models: usize,
+    /// Optional explicit LAN peers `(peer_name, base_url)` for `<model>@<peer>` aggregation.
+    pub lan_peers: Vec<(String, String)>,
+    /// Enable UDP LAN multicast discovery beacon for automatic `<model>@<peer>` federation.
+    pub lan_discovery: bool,
+    /// Allow OpenAI `web_search_options` queries through `pmetal_hub::web_search`.
+    pub allow_web_search: bool,
     /// Optional disaggregated prefill/decode role for multi-Mac serving.
     #[cfg(feature = "distributed")]
     pub disaggregated: crate::cluster::DisaggregatedServeRole,
@@ -73,6 +81,10 @@ impl Default for ServeConfig {
             max_choices: 16,
             max_adapters: crate::adapters::MAX_LOADED_ADAPTERS,
             startup_adapters: Vec::new(),
+            max_models: 2,
+            lan_peers: Vec::new(),
+            lan_discovery: false,
+            allow_web_search: false,
             #[cfg(feature = "distributed")]
             disaggregated: crate::cluster::DisaggregatedServeRole::Standalone,
         }
@@ -118,21 +130,33 @@ fn build_router_for_with_state(
         .or_else(|| models.speech.as_ref().map(ModelSlot::id))
         .or_else(|| models.transcription.as_ref().map(ModelSlot::id));
     #[cfg(feature = "image")]
-    let label = label.or_else(|| models.image_upscale.as_ref().map(ModelSlot::id));
+    let label = label
+        .or_else(|| models.image_gen.as_ref().map(ModelSlot::id))
+        .or_else(|| models.image_upscale.as_ref().map(ModelSlot::id));
     #[cfg(feature = "music")]
     let label = label.or_else(|| models.music.as_ref().map(ModelSlot::id));
+    #[cfg(feature = "video")]
+    let label = label.or_else(|| models.video.as_ref().map(ModelSlot::id));
     let label = label.unwrap_or("none").to_owned();
     let state = Arc::new(AppState {
         telemetry: crate::telemetry::Telemetry::new(&label),
         llm: models.llm,
+        llm_pool: crate::models::LlmPool::new(config.max_models),
+        peers: crate::lan::PeerRegistry::default(),
+        response_history: crate::responses::ResponseHistory::default(),
+        allow_web_search: config.allow_web_search,
         #[cfg(feature = "speech")]
         speech: models.speech,
         #[cfg(feature = "speech")]
         transcription: models.transcription,
         #[cfg(feature = "image")]
+        image_gen: models.image_gen,
+        #[cfg(feature = "image")]
         image_upscale: models.image_upscale,
         #[cfg(feature = "music")]
         music: models.music,
+        #[cfg(feature = "video")]
+        video: models.video,
         adapters: crate::adapters::AdapterRegistry::with_max_loaded(config.max_adapters),
         adapter_ops: tokio::sync::Mutex::new(()),
         #[cfg(feature = "distributed")]
@@ -144,10 +168,25 @@ fn build_router_for_with_state(
         max_choices: config.max_choices.max(1),
     });
 
+    for (peer_name, base_url) in &config.lan_peers {
+        state.peers.upsert(
+            crate::lan::LanPeerAnnouncement {
+                peer: peer_name.clone(),
+                base_url: base_url.clone(),
+                models: Vec::new(),
+                updated_at: 0,
+            },
+            true,
+        );
+    }
+
     let router = Router::new()
         .route("/health", axum::routing::get(routes::health))
         .route("/v1/models", axum::routing::get(routes::list_models))
-        .route("/v1/models/{*id}", axum::routing::get(routes::get_model))
+        .route(
+            "/v1/models/{*id}",
+            axum::routing::get(routes::get_model).delete(routes::delete_model),
+        )
         .route(
             "/v1/adapters",
             axum::routing::get(routes::list_adapters).post(routes::register_adapter),
@@ -171,7 +210,7 @@ fn build_router_for_with_state(
         )
         .route(
             "/v1/responses",
-            axum::routing::post(crate::responses::responses),
+            axum::routing::post(crate::responses::responses).get(crate::responses::responses_ws),
         )
         .route(
             "/v1/systemone",
@@ -188,12 +227,31 @@ fn build_router_for_with_state(
             axum::routing::post(crate::transcription::transcriptions),
         );
     #[cfg(feature = "image")]
-    let router = router.route(
-        "/v1/images/upscale",
-        axum::routing::post(crate::image_upscale::upscale),
-    );
+    let router = router
+        .route(
+            "/v1/images/generations",
+            axum::routing::post(crate::image_gen::generations),
+        )
+        .route(
+            "/v1/images/edits",
+            axum::routing::post(crate::image_gen::edits),
+        )
+        .route(
+            "/v1/images/upscale",
+            axum::routing::post(crate::image_upscale::upscale),
+        );
     #[cfg(feature = "music")]
     let router = router.route("/v1/audio/music", axum::routing::post(crate::music::music));
+    #[cfg(feature = "video")]
+    let router = router
+        .route(
+            "/v1/videos/generations",
+            axum::routing::post(crate::video::generate_video),
+        )
+        .route(
+            "/v1/video/generations",
+            axum::routing::post(crate::video::generate_video),
+        );
     let router = router
         // Native Ollama API compatibility (both `/api/*` for Ollama clients
         // and `/ollama/api/*` for OpenWebUI / exo-compatible clients).
@@ -206,6 +264,16 @@ fn build_router_for_with_state(
             "/api/generate",
             axum::routing::post(crate::ollama::generate_text),
         )
+        .route("/api/embed", axum::routing::post(crate::ollama::embed))
+        .route(
+            "/api/embeddings",
+            axum::routing::post(crate::ollama::embeddings),
+        )
+        .route("/api/pull", axum::routing::post(crate::ollama::pull))
+        .route(
+            "/api/delete",
+            axum::routing::delete(crate::ollama::delete_model),
+        )
         .route(
             "/ollama/api/version",
             axum::routing::get(crate::ollama::version),
@@ -217,6 +285,23 @@ fn build_router_for_with_state(
         .route(
             "/ollama/api/generate",
             axum::routing::post(crate::ollama::generate_text),
+        )
+        .route(
+            "/ollama/api/embed",
+            axum::routing::post(crate::ollama::embed),
+        )
+        .route(
+            "/ollama/api/embeddings",
+            axum::routing::post(crate::ollama::embeddings),
+        )
+        .route("/ollama/api/pull", axum::routing::post(crate::ollama::pull))
+        .route(
+            "/ollama/api/delete",
+            axum::routing::delete(crate::ollama::delete_model),
+        )
+        .route(
+            "/v1/cluster/peers",
+            axum::routing::get(crate::lan::list_peers).post(crate::lan::register_peer),
         );
     #[cfg(feature = "distributed")]
     let router = router
@@ -236,6 +321,10 @@ fn build_router_for_with_state(
             "/v1/cluster/election",
             axum::routing::get(crate::cluster::election_status),
         );
+    let router = router.layer(middleware::from_fn_with_state(
+        Arc::clone(&state),
+        crate::lan::proxy_middleware,
+    ));
     // Outermost, so a request the API key refuses is counted too.
     let router = harden(router, config)
         .layer(middleware::from_fn_with_state(
@@ -512,18 +601,26 @@ pub struct ModelLoad<T> {
 pub struct ModelLoads {
     /// The language model.
     pub llm: Option<ModelLoad<InferenceEngine>>,
+    /// Optional on-demand loader for additional local models requested by id.
+    pub llm_loader: Option<crate::models::LlmLoader>,
     /// The text-to-speech model.
     #[cfg(feature = "speech")]
     pub speech: Option<ModelLoad<crate::speech::SpeechEngine>>,
     /// The speech-to-text model.
     #[cfg(feature = "speech")]
     pub transcription: Option<ModelLoad<crate::transcription::TranscriptionEngine>>,
+    /// The text-to-image / image-edit model.
+    #[cfg(feature = "image")]
+    pub image_gen: Option<ModelLoad<crate::image_gen::ImageGenEngine>>,
     /// The image super-resolution model.
     #[cfg(feature = "image")]
     pub image_upscale: Option<ModelLoad<crate::image_upscale::ImageUpscaleEngine>>,
     /// The text-to-song music model.
     #[cfg(feature = "music")]
     pub music: Option<ModelLoad<crate::music::MusicEngine>>,
+    /// The video generation model.
+    #[cfg(feature = "video")]
+    pub video: Option<ModelLoad<crate::video::VideoEngine>>,
 }
 
 /// Start the server at once and load `loads` behind it. `/health` answers from
@@ -543,6 +640,11 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
         .as_ref()
         .map(|l| ModelSlot::loading(l.id.clone()));
     #[cfg(feature = "image")]
+    let image_gen = loads
+        .image_gen
+        .as_ref()
+        .map(|l| ModelSlot::loading(l.id.clone()));
+    #[cfg(feature = "image")]
     let image_upscale = loads
         .image_upscale
         .as_ref()
@@ -550,6 +652,11 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
     #[cfg(feature = "music")]
     let music = loads
         .music
+        .as_ref()
+        .map(|l| ModelSlot::loading(l.id.clone()));
+    #[cfg(feature = "video")]
+    let video = loads
+        .video
         .as_ref()
         .map(|l| ModelSlot::loading(l.id.clone()));
     let (router, state) = build_router_for_with_state(
@@ -560,15 +667,41 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
             #[cfg(feature = "speech")]
             transcription: transcription.clone(),
             #[cfg(feature = "image")]
+            image_gen: image_gen.clone(),
+            #[cfg(feature = "image")]
             image_upscale: image_upscale.clone(),
             #[cfg(feature = "music")]
             music: music.clone(),
+            #[cfg(feature = "video")]
+            video: video.clone(),
         },
         &config,
     );
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     warn_if_exposed(&addr, &config);
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    if let Some(loader) = loads.llm_loader {
+        state.llm_pool.set_loader_sync(loader);
+    }
+    for (peer_name, base_url) in &config.lan_peers {
+        let reg = Arc::clone(&state);
+        let peer_name = peer_name.clone();
+        let base_url = base_url.clone();
+        tokio::spawn(async move {
+            crate::lan::poll_peer_models(&reg.peers, &peer_name, &base_url).await;
+        });
+    }
+    if config.lan_discovery {
+        let advert_host = if addr.ip().is_unspecified() {
+            "127.0.0.1".to_owned()
+        } else {
+            addr.ip().to_string()
+        };
+        crate::lan::spawn_lan_beacon(
+            Arc::clone(&state),
+            format!("http://{advert_host}:{}", addr.port()),
+        );
+    }
     tracing::info!("PMetal server listening on http://{addr}; loading models");
 
     let (failed, mut failures) = tokio::sync::mpsc::channel::<anyhow::Error>(4);
@@ -624,6 +757,12 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
     #[cfg(feature = "image")]
     {
         load_into(
+            loads.image_gen,
+            image_gen,
+            "image generation model",
+            failed.clone(),
+        );
+        load_into(
             loads.image_upscale,
             image_upscale,
             "image upscale model",
@@ -633,6 +772,10 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
     #[cfg(feature = "music")]
     {
         load_into(loads.music, music, "music model", failed.clone());
+    }
+    #[cfg(feature = "video")]
+    {
+        load_into(loads.video, video, "video model", failed.clone());
     }
     drop(failed);
 
