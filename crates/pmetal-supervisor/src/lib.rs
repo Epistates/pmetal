@@ -55,7 +55,10 @@ mod supervisor;
 mod tail;
 mod text;
 
-pub use binary::{BINARY_ENV, locate_pmetal_binary, resolve_pmetal_binary};
+pub use binary::{
+    BINARY_ENV, BinaryInfo, BinarySource, inspect_pmetal_binary, locate_pmetal_binary,
+    locate_pmetal_binary_with_source, resolve_pmetal_binary,
+};
 pub use group::kill_group;
 pub use launch::{EVENTS_FILE, EventsFile, LaunchOptions, LaunchPlan, METRICS_FILE};
 pub use log::{LogLine, LogPage, MAX_LINE_BYTES, MAX_LOG_BYTES, MAX_LOG_LINES, Stream};

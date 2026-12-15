@@ -12,6 +12,68 @@ use std::path::{Path, PathBuf};
 /// The variable that names the executable to run.
 pub const BINARY_ENV: &str = "PMETAL_BIN";
 
+/// Where a discovered `pmetal` binary came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BinarySource {
+    /// Explicit `PMETAL_BIN` environment override.
+    ExplicitEnv,
+    /// Sibling next to the running GUI / CLI executable (e.g. app bundle sidecar or `target/<profile>`).
+    Sidecar,
+    /// Cargo `target/{debug,release}` directory in the active development workspace.
+    WorkspaceTarget,
+    /// `~/.cargo/bin/pmetal` (or `$CARGO_HOME/bin/pmetal`).
+    CargoBin,
+    /// Fixed system package path (`/opt/homebrew/bin/pmetal`, `/usr/local/bin/pmetal`).
+    FixedInstall,
+    /// Discovered via `PATH`.
+    PathLookup,
+    /// Resolved binary could not be located on disk.
+    Missing,
+}
+
+/// Diagnostic inspection of the active `pmetal` subprocess binary.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BinaryInfo {
+    /// Resolved executable path, or `None` if no binary could be found.
+    pub path: Option<String>,
+    /// Where the binary came from.
+    pub source: BinarySource,
+    /// Output of `pmetal --version`, if available.
+    pub version: Option<String>,
+    /// Crate version `pmetal-supervisor` was compiled against (for parity checks).
+    pub expected_version: String,
+    /// Top-level subcommands reported by `pmetal --help`.
+    pub subcommands: Vec<String>,
+    /// Human-readable warning if missing, stale vs `expected_version`, or lacking commands.
+    pub warning: Option<String>,
+    /// Error message when discovery failed completely.
+    pub error: Option<String>,
+}
+
+/// Discover workspace target binaries (`target/debug/pmetal` / `target/release/pmetal`)
+/// when `exe` lives inside a Cargo `target/<profile>` directory.
+fn workspace_target_candidates(exe: Option<&Path>) -> Vec<PathBuf> {
+    let Some(exe) = exe else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut cur = exe.parent();
+    while let Some(dir) = cur {
+        if dir.file_name().and_then(|n| n.to_str()) == Some("target") {
+            for profile in ["debug", "release"] {
+                let candidate = dir.join(profile).join("pmetal");
+                if !out.contains(&candidate) {
+                    out.push(candidate);
+                }
+            }
+            break;
+        }
+        cur = dir.parent();
+    }
+    out
+}
+
 /// The `pmetal` to run, or why there is none.
 ///
 /// An explicit `PMETAL_BIN` is never second-guessed: if it is not a file the
@@ -30,6 +92,109 @@ pub fn locate_pmetal_binary() -> Result<PathBuf, String> {
     )
 }
 
+/// Inspect the resolved `pmetal` executable's version, source, and compiled subcommands.
+pub fn inspect_pmetal_binary() -> BinaryInfo {
+    let expected_version = env!("CARGO_PKG_VERSION").to_string();
+    let exe = std::env::current_exe().ok();
+    let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+    let home = dirs::home_dir();
+    let path_var = std::env::var_os("PATH");
+    let fixed = [
+        PathBuf::from("/opt/homebrew/bin/pmetal"),
+        PathBuf::from("/usr/local/bin/pmetal"),
+    ];
+    let located = locate_with_source(
+        std::env::var_os(BINARY_ENV),
+        exe.as_deref(),
+        cargo_home,
+        home,
+        path_var,
+        &fixed,
+    );
+    match located {
+        Err(err) => BinaryInfo {
+            path: None,
+            source: BinarySource::Missing,
+            version: None,
+            expected_version,
+            subcommands: Vec::new(),
+            warning: Some(err.clone()),
+            error: Some(err),
+        },
+        Ok((path, source)) => {
+            let version = std::process::Command::new(&path)
+                .arg("--version")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            let subcommands = std::process::Command::new(&path)
+                .arg("--help")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|help| parse_help_subcommands(&help))
+                .unwrap_or_default();
+
+            let mut warnings = Vec::new();
+            if let Some(ref v) = version {
+                if !v.contains(&expected_version) {
+                    warnings.push(format!(
+                        "Active binary reports `{v}` (expected `{expected_version}` from `{}`). Some newer subcommands or flags may fail until `cargo build -p pmetal --features full` updates your binary.",
+                        path.display()
+                    ));
+                }
+            }
+            if !subcommands.is_empty() && !subcommands.iter().any(|c| c == "speak") {
+                warnings.push(format!(
+                    "Binary `{}` appears built without multimodal/speech subcommands (e.g. `speak`). Rebuild with `--features full`.",
+                    path.display()
+                ));
+            }
+            BinaryInfo {
+                path: Some(path.display().to_string()),
+                source,
+                version,
+                expected_version,
+                subcommands,
+                warning: (!warnings.is_empty()).then(|| warnings.join(" ")),
+                error: None,
+            }
+        }
+    }
+}
+
+fn parse_help_subcommands(help: &str) -> Vec<String> {
+    let mut subs = Vec::new();
+    let mut in_commands = false;
+    for line in help.lines() {
+        let trimmed = line.trim();
+        if trimmed == "Commands:" {
+            in_commands = true;
+            continue;
+        }
+        if in_commands {
+            if trimmed.is_empty() || !line.starts_with(' ') {
+                if trimmed == "Options:" || trimmed == "Arguments:" {
+                    break;
+                }
+                continue;
+            }
+            if let Some(cmd) = trimmed.split_whitespace().next()
+                && cmd != "help"
+                && !subs.iter().any(|existing| existing == cmd)
+            {
+                subs.push(cmd.to_string());
+            }
+        }
+    }
+    subs
+}
+
 /// The `pmetal` jobs run, for a caller that has no use for a reason: the
 /// explicit `PMETAL_BIN` as given (starting it reports what is wrong with it),
 /// else the one found, else plain `pmetal` for the operating system's own
@@ -45,6 +210,21 @@ fn explicit(value: Option<OsString>) -> Option<PathBuf> {
 }
 
 /// [`locate_pmetal_binary`] with its inputs given, so the search can be tested.
+pub fn locate_pmetal_binary_with_source() -> Result<(PathBuf, BinarySource), String> {
+    locate_with_source(
+        std::env::var_os(BINARY_ENV),
+        std::env::current_exe().ok().as_deref(),
+        std::env::var_os("CARGO_HOME").map(PathBuf::from),
+        dirs::home_dir(),
+        std::env::var_os("PATH"),
+        &[
+            PathBuf::from("/opt/homebrew/bin/pmetal"),
+            PathBuf::from("/usr/local/bin/pmetal"),
+        ],
+    )
+}
+
+/// [`locate_pmetal_binary`] with its inputs given, so the search can be tested.
 pub fn locate_with(
     explicit_bin: Option<OsString>,
     exe: Option<&Path>,
@@ -53,9 +233,20 @@ pub fn locate_with(
     path_var: Option<OsString>,
     fixed: &[PathBuf],
 ) -> Result<PathBuf, String> {
+    locate_with_source(explicit_bin, exe, cargo_home, home, path_var, fixed).map(|(p, _)| p)
+}
+
+fn locate_with_source(
+    explicit_bin: Option<OsString>,
+    exe: Option<&Path>,
+    cargo_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+    path_var: Option<OsString>,
+    fixed: &[PathBuf],
+) -> Result<(PathBuf, BinarySource), String> {
     if let Some(path) = explicit(explicit_bin) {
         return if path.is_file() {
-            Ok(path)
+            Ok((path, BinarySource::ExplicitEnv))
         } else {
             Err(format!(
                 "{BINARY_ENV} points to {}, which is not a file. Unset it to use the \
@@ -65,26 +256,40 @@ pub fn locate_with(
         };
     }
 
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut candidates: Vec<(PathBuf, BinarySource)> = Vec::new();
     // The bundled app carries it beside its own executable; when the running
     // program is `pmetal` itself, this is itself.
     if let Some(dir) = exe.and_then(Path::parent) {
-        candidates.push(dir.join("pmetal"));
+        candidates.push((dir.join("pmetal"), BinarySource::Sidecar));
+    }
+    for target_bin in workspace_target_candidates(exe) {
+        candidates.push((target_bin, BinarySource::WorkspaceTarget));
     }
     if let Some(cargo) = cargo_home.or_else(|| home.as_ref().map(|h| h.join(".cargo"))) {
-        candidates.push(cargo.join("bin/pmetal"));
+        candidates.push((cargo.join("bin/pmetal"), BinarySource::CargoBin));
     }
-    candidates.extend(fixed.iter().cloned());
+    candidates.extend(
+        fixed
+            .iter()
+            .cloned()
+            .map(|p| (p, BinarySource::FixedInstall)),
+    );
     if let Some(path_var) = path_var {
-        candidates.extend(std::env::split_paths(&path_var).map(|dir| dir.join("pmetal")));
+        candidates.extend(
+            std::env::split_paths(&path_var)
+                .map(|dir| (dir.join("pmetal"), BinarySource::PathLookup)),
+        );
     }
 
-    candidates.into_iter().find(|c| c.is_file()).ok_or_else(|| {
-        "The pmetal command-line tool was not found, and every job needs it. \
-         Reinstall PMetal, install the tool (brew install pmetal, or cargo install pmetal), \
-         or set PMETAL_BIN to its path."
-            .to_string()
-    })
+    candidates
+        .into_iter()
+        .find(|(c, _)| c.is_file())
+        .ok_or_else(|| {
+            "The pmetal command-line tool was not found, and every job needs it. \
+             Reinstall PMetal, install the tool (brew install pmetal, or cargo install pmetal), \
+             or set PMETAL_BIN to its path."
+                .to_string()
+        })
 }
 
 #[cfg(test)]
