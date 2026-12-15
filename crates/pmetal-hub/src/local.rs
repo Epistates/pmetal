@@ -105,12 +105,24 @@ impl ScanPlan {
     }
 }
 
+/// How many threads to fan out per-model size/metadata inspection across.
+const SCAN_WORKERS: usize = 6;
+
+/// Candidate model folder collected during directory traversal before sizing.
+struct Candidate {
+    id: String,
+    reference: String,
+    dir: PathBuf,
+    source: ModelSource,
+    cached_config: Option<Option<serde_json::Value>>,
+}
+
 /// Find every model the plan reaches: the Hub cache, then trained outputs,
 /// then the other folders. A folder reached twice is listed once. The order is
 /// the scan's; a surface sorts for its own display. Blocking: it reads
 /// directories.
 pub fn scan(plan: &ScanPlan) -> Vec<LocalModel> {
-    let mut models = Vec::new();
+    let mut candidates = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
 
     for cached in list_cached_models_in(&plan.hub_cache) {
@@ -120,18 +132,19 @@ pub fn scan(plan: &ScanPlan) -> Vec<LocalModel> {
                 .canonicalize()
                 .unwrap_or_else(|_| cached.snapshot.clone()),
         );
-        models.push(describe(
-            cached.repo_id.clone(),
-            cached.repo_id,
-            &cached.snapshot,
-            ModelSource::HfCache,
-        ));
+        candidates.push(Candidate {
+            id: cached.repo_id.clone(),
+            reference: cached.repo_id,
+            dir: cached.snapshot,
+            source: ModelSource::HfCache,
+            cached_config: None,
+        });
     }
     scan_tree(
         &plan.output_root,
         TRAINED_DEPTH,
         ModelSource::Trained,
-        &mut models,
+        &mut candidates,
         &mut seen,
     );
     for dir in plan.custom_dirs.iter().chain(&plan.well_known) {
@@ -139,11 +152,58 @@ pub fn scan(plan: &ScanPlan) -> Vec<LocalModel> {
             dir,
             CUSTOM_DEPTH,
             ModelSource::Custom,
-            &mut models,
+            &mut candidates,
             &mut seen,
         );
     }
-    models
+
+    if candidates.len() <= 1 {
+        return candidates
+            .into_iter()
+            .map(|c| describe_with_config(c.id, c.reference, &c.dir, c.source, c.cached_config))
+            .collect();
+    }
+
+    let workers = candidates.len().min(SCAN_WORKERS);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut results: Vec<Option<LocalModel>> = std::iter::repeat_with(|| None)
+        .take(candidates.len())
+        .collect();
+    let results_ref = &candidates;
+    let out_mutex: Vec<std::sync::Mutex<Option<LocalModel>>> = (0..candidates.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= results_ref.len() {
+                        break;
+                    }
+                    let c = &results_ref[idx];
+                    let model = describe_with_config(
+                        c.id.clone(),
+                        c.reference.clone(),
+                        &c.dir,
+                        c.source,
+                        c.cached_config.clone(),
+                    );
+                    if let Ok(mut slot) = out_mutex[idx].lock() {
+                        *slot = Some(model);
+                    }
+                }
+            });
+        }
+    });
+
+    for (dst, slot) in results.iter_mut().zip(out_mutex) {
+        if let Ok(mut guard) = slot.into_inner() {
+            *dst = guard.take();
+        }
+    }
+    results.into_iter().flatten().collect()
 }
 
 /// Look for models in `dir` and `depth - 1` levels below it. A folder
@@ -153,14 +213,14 @@ fn scan_tree(
     dir: &Path,
     depth: usize,
     default_source: ModelSource,
-    models: &mut Vec<LocalModel>,
+    candidates: &mut Vec<Candidate>,
     seen: &mut HashSet<PathBuf>,
 ) {
     if depth == 0 || !dir.is_dir() {
         return;
     }
     if is_model_dir(dir) {
-        add_dir(dir, default_source, models, seen);
+        add_dir(dir, default_source, candidates, seen);
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -178,14 +238,14 @@ fn scan_tree(
         .collect();
     children.sort();
     for child in children {
-        scan_tree(&child, depth - 1, default_source, models, seen);
+        scan_tree(&child, depth - 1, default_source, candidates, seen);
     }
 }
 
 fn add_dir(
     dir: &Path,
     default_source: ModelSource,
-    models: &mut Vec<LocalModel>,
+    candidates: &mut Vec<Candidate>,
     seen: &mut HashSet<PathBuf>,
 ) {
     let real = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
@@ -201,14 +261,28 @@ fn add_dir(
         return;
     };
     // The model's own name for itself, when it gives one that is not a path.
-    let id = read_config(dir)
+    let cfg = read_config(dir);
+    let id = cfg
+        .as_ref()
         .and_then(|cfg| cfg["_name_or_path"].as_str().map(str::to_string))
         .filter(|s| !s.is_empty() && !s.starts_with('/'))
         .unwrap_or_else(|| folder.clone());
-    models.push(describe(id, real.display().to_string(), &real, source));
+    candidates.push(Candidate {
+        id,
+        reference: real.display().to_string(),
+        dir: real,
+        source,
+        cached_config: Some(cfg),
+    });
 }
 
-fn describe(id: String, reference: String, dir: &Path, source: ModelSource) -> LocalModel {
+fn describe_with_config(
+    id: String,
+    reference: String,
+    dir: &Path,
+    source: ModelSource,
+    cached_config: Option<Option<serde_json::Value>>,
+) -> LocalModel {
     let is_adapter = is_lora_adapter(dir);
     let folder = dir
         .file_name()
@@ -222,7 +296,7 @@ fn describe(id: String, reference: String, dir: &Path, source: ModelSource) -> L
                 .then(|| folder.split_once("--").map(|(base, _)| base.to_string()))
                 .flatten()
         });
-    let cfg = read_config(dir);
+    let cfg = cached_config.unwrap_or_else(|| read_config(dir));
     let weights = weight_format(dir);
     let quantized = dir.join("quantization_config.json").exists()
         || weights == Some("gguf")
@@ -332,30 +406,84 @@ fn weight_format(dir: &Path) -> Option<&'static str> {
 
 /// The size of everything under `path`, following symlinks, since a Hub
 /// snapshot is links into its blob store.
+///
+/// Tracks visited directory `(dev, ino)` pairs on Unix to avoid `canonicalize()`
+/// syscalls while preventing symlink cycles (including links back to ancestors).
 pub fn dir_size(path: &Path) -> u64 {
-    let mut total = 0;
-    let mut stack = vec![path.to_path_buf()];
-    let mut visited: HashSet<PathBuf> = HashSet::new();
-    while let Some(dir) = stack.pop() {
-        // A link back up the tree must not loop.
-        if let Ok(real) = dir.canonicalize()
-            && !visited.insert(real)
-        {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(root_meta) = std::fs::metadata(path) else {
+            return 0;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            match std::fs::metadata(&path) {
-                Ok(m) if m.is_file() => total += m.len(),
-                Ok(m) if m.is_dir() => stack.push(path),
-                _ => {}
+        if !root_meta.is_dir() {
+            return if root_meta.is_file() {
+                root_meta.len()
+            } else {
+                0
+            };
+        }
+        let mut total = 0;
+        let mut stack = vec![path.to_path_buf()];
+        let mut visited: HashSet<(u64, u64)> = HashSet::new();
+        visited.insert((root_meta.dev(), root_meta.ino()));
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_file() {
+                    if let Ok(m) = entry.metadata() {
+                        total += m.len();
+                    }
+                } else if ft.is_dir() {
+                    if let Ok(m) = entry.metadata()
+                        && visited.insert((m.dev(), m.ino()))
+                    {
+                        stack.push(entry.path());
+                    }
+                } else if ft.is_symlink() {
+                    let p = entry.path();
+                    match std::fs::metadata(&p) {
+                        Ok(m) if m.is_file() => total += m.len(),
+                        Ok(m) if m.is_dir() && visited.insert((m.dev(), m.ino())) => {
+                            stack.push(p);
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
+        total
     }
-    total
+    #[cfg(not(unix))]
+    {
+        let mut total = 0;
+        let mut stack = vec![path.to_path_buf()];
+        let mut visited: HashSet<PathBuf> = HashSet::new();
+        while let Some(dir) = stack.pop() {
+            if let Ok(real) = dir.canonicalize()
+                && !visited.insert(real)
+            {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                match std::fs::metadata(&path) {
+                    Ok(m) if m.is_file() => total += m.len(),
+                    Ok(m) if m.is_dir() => stack.push(path),
+                    _ => {}
+                }
+            }
+        }
+        total
+    }
 }
 
 #[cfg(test)]

@@ -931,10 +931,10 @@ mod tests {
             "intermediate_size": 14336, "num_attention_heads": 32,
             "num_key_value_heads": 8, "vocab_size": 128256});
         for (model_type, family) in [
-            ("qwen3_vl", "Qwen3-VL"),
+            ("pixtral", "Pixtral"),
             ("mistral3", "Mistral3"),
             ("deepseek_v41", "DeepSeek V4 / V4.1"),
-            ("glm_moe_dsa", "GLM-5"),
+            ("glm5_next", "GLM-5"),
         ] {
             let mut config = layout.clone();
             config["model_type"] = json!(model_type);
@@ -950,11 +950,11 @@ mod tests {
             // The memory answer is still given.
             assert!(fit.weights_gb > 0.0);
         }
-        // DeepSeek-V3.2 reusing the V3 type is told by its indexer.
+        // DeepSeek-V3.2 and GLM-5 DSA with sparse indexer are now supported.
         let mut v32 = layout.clone();
         v32["model_type"] = json!("deepseek_v3");
         v32["index_topk"] = json!(2048);
-        assert!(model_spec_from_config(&v32, None).unsupported.is_some());
+        assert_eq!(model_spec_from_config(&v32, None).unsupported, None);
         // A family pmetal runs carries no note.
         let mut llama = layout;
         llama["model_type"] = json!("llama");

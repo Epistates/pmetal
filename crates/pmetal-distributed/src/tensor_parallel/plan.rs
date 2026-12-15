@@ -539,12 +539,16 @@ pub fn build_plan(
         || config.get("mixer_pattern").is_some()
         || named(&["qwen3_next", "qwen3nextforcausallm"]);
 
-    // Detect DeepSeek-V2/V3 (MLA attention + specialized MoE naming).
+    // Detect DeepSeek-V2/V3/V3.2 and GLM-5 DSA (MLA attention + specialized MoE naming).
     let is_deepseek = named(&[
         "deepseek_v2",
         "deepseek_v3",
+        "deepseek_v32",
+        "glm_moe_dsa",
         "deepseekv2forcausallm",
         "deepseekv3forcausallm",
+        "deepseekv32forcausallm",
+        "glmmoedsaforcausallm",
     ]);
 
     // MoE family detection. Every family has its own block name, router

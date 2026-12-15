@@ -130,6 +130,38 @@ pub struct GgufArchConfig {
     pub num_experts: Option<u32>,
     /// Experts routed per token (`expert_used_count`).
     pub num_experts_per_tok: Option<u32>,
+    /// Feed-forward width per routed expert (`expert_feed_forward_length`).
+    pub expert_feed_forward_length: Option<u32>,
+    /// Shared experts per MoE layer (`expert_shared_count`).
+    pub expert_shared_count: Option<u32>,
+    /// Shared expert feed-forward width (`expert_shared_feed_forward_length`).
+    pub expert_shared_feed_forward_length: Option<u32>,
+    /// Leading dense layers before MoE begins (`leading_dense_block_count`).
+    pub leading_dense_block_count: Option<u32>,
+    /// Expert output scaling factor (`expert_weights_scale`).
+    pub expert_weights_scale: Option<f64>,
+    /// Whether top-k expert routing weights are normalized (`expert_weights_norm`).
+    pub expert_weights_norm: Option<bool>,
+    /// MLA query LoRA rank (`attention.q_lora_rank`).
+    pub attention_q_lora_rank: Option<u32>,
+    /// MLA KV LoRA rank (`attention.kv_lora_rank`).
+    pub attention_kv_lora_rank: Option<u32>,
+    /// MLA key head dim (`attention.key_length_mla`).
+    pub attention_key_length_mla: Option<u32>,
+    /// MLA value head dim (`attention.value_length_mla`).
+    pub attention_value_length_mla: Option<u32>,
+    /// Full-attention interval for hybrid linear-attention models (`full_attention_interval`).
+    pub full_attention_interval: Option<u32>,
+    /// GDN / SSM conv kernel size (`ssm.conv_kernel`).
+    pub ssm_conv_kernel: Option<u32>,
+    /// GDN / SSM key state size (`ssm.state_size`).
+    pub ssm_state_size: Option<u32>,
+    /// GDN / SSM key group count (`ssm.group_count`).
+    pub ssm_group_count: Option<u32>,
+    /// GDN / SSM value head count (`ssm.time_step_rank`).
+    pub ssm_time_step_rank: Option<u32>,
+    /// GDN / SSM inner value width (`ssm.inner_size`).
+    pub ssm_inner_size: Option<u32>,
     /// `general.file_type`.
     pub file_type: Option<u32>,
     /// RoPE scaling in the `rope_scaling` dict form a `config.json` states it.
@@ -255,6 +287,24 @@ impl GgufArchConfig {
             final_logit_softcapping: f64_of("final_logit_softcapping"),
             num_experts: u32_of("expert_count"),
             num_experts_per_tok: u32_of("expert_used_count"),
+            expert_feed_forward_length: u32_of("expert_feed_forward_length"),
+            expert_shared_count: u32_of("expert_shared_count"),
+            expert_shared_feed_forward_length: u32_of("expert_shared_feed_forward_length"),
+            leading_dense_block_count: u32_of("leading_dense_block_count"),
+            expert_weights_scale: f64_of("expert_weights_scale"),
+            expert_weights_norm: content
+                .get_metadata(&format!("{arch}.expert_weights_norm"))
+                .and_then(MetadataValue::as_bool),
+            attention_q_lora_rank: u32_of("attention.q_lora_rank"),
+            attention_kv_lora_rank: u32_of("attention.kv_lora_rank"),
+            attention_key_length_mla: u32_of("attention.key_length_mla"),
+            attention_value_length_mla: u32_of("attention.value_length_mla"),
+            full_attention_interval: u32_of("full_attention_interval"),
+            ssm_conv_kernel: u32_of("ssm.conv_kernel"),
+            ssm_state_size: u32_of("ssm.state_size"),
+            ssm_group_count: u32_of("ssm.group_count"),
+            ssm_time_step_rank: u32_of("ssm.time_step_rank"),
+            ssm_inner_size: u32_of("ssm.inner_size"),
             file_type: content
                 .get_u64("general.file_type")
                 .and_then(|v| u32::try_from(v).ok()),
@@ -323,7 +373,7 @@ impl GgufArchConfig {
             "architectures",
             json!([map_architecture_class(&self.architecture)]),
         );
-        let optional: [(&str, Option<Value>); 27] = [
+        let optional: [(&str, Option<Value>); 34] = [
             ("_name_or_path", self.name.as_ref().map(|v| json!(v))),
             ("hidden_size", self.hidden_size.map(|v| json!(v))),
             (
@@ -399,6 +449,28 @@ impl GgufArchConfig {
                 "num_experts_per_tok",
                 self.num_experts_per_tok.map(|v| json!(v)),
             ),
+            (
+                "moe_intermediate_size",
+                self.expert_feed_forward_length.map(|v| json!(v)),
+            ),
+            (
+                "n_shared_experts",
+                self.expert_shared_count.map(|v| json!(v)),
+            ),
+            (
+                "first_k_dense_replace",
+                self.leading_dense_block_count.map(|v| json!(v)),
+            ),
+            ("q_lora_rank", self.attention_q_lora_rank.map(|v| json!(v))),
+            (
+                "kv_lora_rank",
+                self.attention_kv_lora_rank.map(|v| json!(v)),
+            ),
+            (
+                "full_attention_interval",
+                self.full_attention_interval.map(|v| json!(v)),
+            ),
+            ("norm_topk_prob", self.expert_weights_norm.map(|v| json!(v))),
             ("gguf_file_type", self.file_type.map(|v| json!(v))),
             ("rope_scaling", self.rope_scaling.clone()),
         ];
@@ -593,6 +665,8 @@ fn map_architecture_class(arch: &str) -> String {
         "llama" => "LlamaForCausalLM".to_string(),
         "llama4" => "Llama4ForCausalLM".to_string(),
         "mistral" => "MistralForCausalLM".to_string(),
+        "mixtral" => "MixtralForCausalLM".to_string(),
+        "olmoe" => "OlmoeForCausalLM".to_string(),
         "gemma" => "GemmaForCausalLM".to_string(),
         "gemma2" => "Gemma2ForCausalLM".to_string(),
         "gemma3" => "Gemma3ForCausalLM".to_string(),
@@ -601,8 +675,12 @@ fn map_architecture_class(arch: &str) -> String {
         "qwen2moe" => "Qwen2MoeForCausalLM".to_string(),
         "qwen3" => "Qwen3ForCausalLM".to_string(),
         "qwen3moe" => "Qwen3MoeForCausalLM".to_string(),
-        "qwen35" | "qwen3_5" | "qwen3next" | "qwen3_next" => "Qwen3NextForCausalLM".to_string(),
+        "qwen35" | "qwen35moe" | "qwen3_5" | "qwen3next" | "qwen3_next" => {
+            "Qwen3NextForCausalLM".to_string()
+        }
         "qwen4exp" | "qwen4_exp" | "qwen4moe" | "qwen4_moe" => "Qwen4ExpForCausalLM".to_string(),
+        "glm4moe" | "glm4_moe" | "glm4moelite" => "Glm4MoeForCausalLM".to_string(),
+        "glm4" => "Glm4ForCausalLM".to_string(),
         "phi" | "phi2" | "phi3" => "PhiForCausalLM".to_string(),
         "gpt2" => "GPT2LMHeadModel".to_string(),
         "gptoss" | "gpt_oss" => "GptOssForCausalLM".to_string(),
@@ -787,6 +865,44 @@ mod tests {
 
         let config = config_from_gguf(&content).unwrap();
         assert_eq!(config["vocab_size"], 32000);
+    }
+
+    #[test]
+    fn test_config_from_gguf_moe_and_hybrid() {
+        let content = make_content(
+            "qwen35moe",
+            vec![
+                ("qwen35moe.block_count", MetadataValue::Uint32(48)),
+                ("qwen35moe.embedding_length", MetadataValue::Uint32(2048)),
+                ("qwen35moe.attention.head_count", MetadataValue::Uint32(16)),
+                ("qwen35moe.expert_count", MetadataValue::Uint32(128)),
+                ("qwen35moe.expert_used_count", MetadataValue::Uint32(8)),
+                (
+                    "qwen35moe.expert_feed_forward_length",
+                    MetadataValue::Uint32(768),
+                ),
+                ("qwen35moe.expert_shared_count", MetadataValue::Uint32(1)),
+                (
+                    "qwen35moe.full_attention_interval",
+                    MetadataValue::Uint32(4),
+                ),
+                ("qwen35moe.ssm.conv_kernel", MetadataValue::Uint32(4)),
+                ("qwen35moe.ssm.state_size", MetadataValue::Uint32(128)),
+                ("qwen35moe.ssm.group_count", MetadataValue::Uint32(16)),
+                ("qwen35moe.ssm.time_step_rank", MetadataValue::Uint32(32)),
+                ("qwen35moe.ssm.inner_size", MetadataValue::Uint32(4096)),
+            ],
+        );
+        let arch = GgufArchConfig::from_gguf(&content).unwrap();
+        assert_eq!(arch.num_experts, Some(128));
+        assert_eq!(arch.expert_feed_forward_length, Some(768));
+        assert_eq!(arch.full_attention_interval, Some(4));
+        assert_eq!(arch.ssm_conv_kernel, Some(4));
+        assert_eq!(arch.ssm_inner_size, Some(4096));
+        let json = arch.to_config_json();
+        assert_eq!(json["architectures"][0], "Qwen3NextForCausalLM");
+        assert_eq!(json["moe_intermediate_size"], 768);
+        assert_eq!(json["full_attention_interval"], 4);
     }
 }
 
