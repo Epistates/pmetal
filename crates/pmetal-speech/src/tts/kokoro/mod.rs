@@ -1,0 +1,502 @@
+//! Kokoro-82M fast acoustic TTS (`hexgrad/Kokoro-82M` & `mlx-community/Kokoro-82M-bf16`).
+
+pub mod config;
+pub mod model;
+
+pub use config::KokoroConfig;
+pub use model::KokoroModel;
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use pmetal_models::loader::load_weights;
+use pmetal_runtime::compat::Dtype;
+use pmetal_vocoder::nn::StateDict;
+
+use crate::error::{Result, SpeechError};
+
+/// Whether `dir/config.json` looks like a Kokoro / StyleTTS2+iSTFTNet checkpoint.
+pub fn is_kokoro_dir(dir: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(dir.join("config.json")) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    if val
+        .get("model_type")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("kokoro"))
+    {
+        return true;
+    }
+    val.get("istftnet").is_some() && val.get("plbert").is_some()
+}
+
+/// Loaded Kokoro TTS synthesizer with named `[N, 1, 256]` voice packs.
+pub struct KokoroTts {
+    model: KokoroModel,
+    voices: HashMap<String, Vec<f32>>,
+}
+
+impl std::fmt::Debug for KokoroTts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KokoroTts")
+            .field("sample_rate", &self.model.config.sample_rate)
+            .field("voices", &self.voices.len())
+            .finish()
+    }
+}
+
+impl KokoroTts {
+    /// Load a Kokoro bundle (`config.json`, model safetensors, and `voices/*.safetensors`).
+    pub fn from_dir(dir: &Path) -> Result<Self> {
+        let cfg_raw = std::fs::read_to_string(dir.join("config.json"))
+            .map_err(|e| SpeechError::Config(format!("{}/config.json: {e}", dir.display())))?;
+        let config: KokoroConfig = serde_json::from_str(&cfg_raw)
+            .map_err(|e| SpeechError::Config(format!("invalid Kokoro config.json: {e}")))?;
+
+        let raw_weights = load_weights(dir).map_err(|e| SpeechError::Load(e.to_string()))?;
+        let sd = StateDict::new(raw_weights);
+        let model = KokoroModel::from_state_dict(config, sd)?;
+
+        let mut voices = HashMap::new();
+        let voices_dir = dir.join("voices");
+        if voices_dir.is_dir() {
+            for entry in std::fs::read_dir(&voices_dir)? {
+                let p = entry?.path();
+                let ext = p.extension().and_then(|e| e.to_str());
+                let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if ext == Some("safetensors") {
+                    let map = load_weights(&p).map_err(|e| SpeechError::Load(e.to_string()))?;
+                    for (k, arr) in map {
+                        let arr_f = arr.as_dtype(Dtype::Float32.as_i32());
+                        arr_f.eval();
+                        let name = if k == "voice" || k == "weight" || k == stem {
+                            stem.to_string()
+                        } else {
+                            k
+                        };
+                        voices.insert(name, arr_f.as_slice::<f32>().to_vec());
+                    }
+                }
+            }
+        }
+        if voices.is_empty() {
+            voices.insert(
+                "default".to_string(),
+                vec![0.0f32; model.config.style_dim * 2],
+            );
+        }
+
+        Ok(Self { model, voices })
+    }
+
+    /// Construct directly in memory (useful for unit tests).
+    pub fn from_model(model: KokoroModel, voices: HashMap<String, Vec<f32>>) -> Self {
+        Self { model, voices }
+    }
+
+    /// Sample rate of generated audio (`24000`).
+    pub fn sample_rate(&self) -> u32 {
+        self.model.config.sample_rate as u32
+    }
+
+    /// Loaded voice names.
+    pub fn voices(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.voices.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Convert plain English prose to IPA phonemes with `espeak-ng` when installed.
+    ///
+    /// Returns `None` if `espeak-ng` is unavailable, if the loaded vocab looks
+    /// synthetic/test-sized (`<= 100` tokens), or if the input already contains IPA
+    /// symbols.
+    fn maybe_phonemize_english(&self, text: &str) -> Option<String> {
+        if self.model.config.vocab.len() <= 100 {
+            return None;
+        }
+        let has_ipa = text.chars().any(|c| {
+            matches!(
+                c,
+                'ˈ' | 'ˌ'
+                    | 'ː'
+                    | 'ə'
+                    | 'ʃ'
+                    | 'θ'
+                    | 'ð'
+                    | 'ŋ'
+                    | 'ɹ'
+                    | 'ɪ'
+                    | 'ʊ'
+                    | 'æ'
+                    | 'ɑ'
+                    | 'ɔ'
+                    | 'ɛ'
+            )
+        });
+        if has_ipa || !text.chars().any(|c| c.is_ascii_alphabetic()) {
+            return None;
+        }
+        let bin = [
+            "espeak-ng",
+            "/opt/homebrew/bin/espeak-ng",
+            "/usr/local/bin/espeak-ng",
+        ]
+        .into_iter()
+        .find(|p| {
+            std::process::Command::new(p)
+                .arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok()
+        })?;
+        let out = std::process::Command::new(bin)
+            .args(["-q", "-v", "en-us", "--ipa", text])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let ipa = String::from_utf8(out.stdout).ok()?;
+        let normalized = ipa
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        (!normalized.is_empty()).then_some(normalized)
+    }
+
+    /// Map text/IPA input into Kokoro token IDs using `config.vocab`.
+    pub fn encode_phonemes(&self, text: &str) -> Vec<i32> {
+        let phonemized = self.maybe_phonemize_english(text);
+        let source = phonemized.as_deref().unwrap_or(text);
+        let mut ids = vec![0i32];
+        let lower = source.trim();
+        for ch in lower.chars() {
+            let key = ch.to_string();
+            if let Some(&id) = self.model.config.vocab.get(&key) {
+                ids.push(id);
+            } else {
+                let lc = ch.to_lowercase().to_string();
+                if let Some(&id) = self.model.config.vocab.get(&lc) {
+                    ids.push(id);
+                } else if ch == ' ' {
+                    if let Some(&sp) = self.model.config.vocab.get(" ") {
+                        ids.push(sp);
+                    }
+                }
+            }
+        }
+        ids.push(0i32);
+        ids
+    }
+
+    /// Synthesize mono PCM at [`Self::sample_rate`] Hz.
+    pub fn synthesize(&self, text: &str, voice_name: &str, speed: f32) -> Result<Vec<f32>> {
+        let tokens = self.encode_phonemes(text);
+        let style_w = self.model.config.style_dim * 2;
+        let pack = self
+            .voices
+            .get(voice_name)
+            .or_else(|| self.voices.get(&voice_name.to_ascii_lowercase()))
+            .ok_or_else(|| {
+                SpeechError::Request(format!(
+                    "Kokoro voice `{voice_name}` not found (available: {})",
+                    self.voices().join(", ")
+                ))
+            })?;
+        let n_entries = (pack.len() / style_w).max(1);
+        let idx = tokens.len().saturating_sub(2).min(n_entries - 1);
+        let slice = &pack[idx * style_w..(idx + 1) * style_w];
+        self.model.synthesize_ids(&tokens, slice, speed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::config::{IstftNetConfig, PlbertConfig};
+    use super::*;
+    use pmetal_runtime::compat::{Array, Dtype};
+
+    fn insert_conv(
+        sd: &mut HashMap<String, Array>,
+        prefix: &str,
+        out_ch: usize,
+        in_ch: usize,
+        kernel: usize,
+        weight_norm: bool,
+    ) {
+        if weight_norm {
+            sd.insert(
+                format!("{prefix}.weight_v"),
+                Array::ones(
+                    &[out_ch as i32, in_ch as i32, kernel as i32],
+                    Dtype::Float32.as_i32(),
+                )
+                .multiply(&Array::from_f32(0.02)),
+            );
+            sd.insert(
+                format!("{prefix}.weight_g"),
+                Array::ones(&[out_ch as i32, 1, 1], Dtype::Float32.as_i32())
+                    .multiply(&Array::from_f32(0.02)),
+            );
+        } else {
+            sd.insert(
+                format!("{prefix}.weight"),
+                Array::ones(
+                    &[out_ch as i32, in_ch as i32, kernel as i32],
+                    Dtype::Float32.as_i32(),
+                )
+                .multiply(&Array::from_f32(0.02)),
+            );
+        }
+        sd.insert(
+            format!("{prefix}.bias"),
+            Array::zeros(&[out_ch as i32], Dtype::Float32.as_i32()),
+        );
+    }
+
+    fn insert_conv_no_bias(
+        sd: &mut HashMap<String, Array>,
+        prefix: &str,
+        out_ch: usize,
+        in_ch: usize,
+        kernel: usize,
+    ) {
+        sd.insert(
+            format!("{prefix}.weight_v"),
+            Array::ones(
+                &[out_ch as i32, in_ch as i32, kernel as i32],
+                Dtype::Float32.as_i32(),
+            ),
+        );
+        sd.insert(
+            format!("{prefix}.weight_g"),
+            Array::ones(&[out_ch as i32, 1, 1], Dtype::Float32.as_i32()),
+        );
+    }
+
+    fn insert_lin(sd: &mut HashMap<String, Array>, prefix: &str, out_f: usize, in_f: usize) {
+        sd.insert(
+            format!("{prefix}.weight"),
+            Array::ones(&[out_f as i32, in_f as i32], Dtype::Float32.as_i32())
+                .multiply(&Array::from_f32(0.01)),
+        );
+        sd.insert(
+            format!("{prefix}.bias"),
+            Array::zeros(&[out_f as i32], Dtype::Float32.as_i32()),
+        );
+    }
+
+    fn insert_bilstm(sd: &mut HashMap<String, Array>, prefix: &str, in_f: usize, h_f: usize) {
+        for suffix in ["", "_reverse"] {
+            sd.insert(
+                format!("{prefix}.weight_ih_l0{suffix}"),
+                Array::zeros(&[(4 * h_f) as i32, in_f as i32], Dtype::Float32.as_i32()),
+            );
+            sd.insert(
+                format!("{prefix}.weight_hh_l0{suffix}"),
+                Array::zeros(&[(4 * h_f) as i32, h_f as i32], Dtype::Float32.as_i32()),
+            );
+            sd.insert(
+                format!("{prefix}.bias_ih_l0{suffix}"),
+                Array::zeros(&[(4 * h_f) as i32], Dtype::Float32.as_i32()),
+            );
+            sd.insert(
+                format!("{prefix}.bias_hh_l0{suffix}"),
+                Array::zeros(&[(4 * h_f) as i32], Dtype::Float32.as_i32()),
+            );
+        }
+    }
+
+    fn insert_adain_resblk(
+        sd: &mut HashMap<String, Array>,
+        prefix: &str,
+        in_ch: usize,
+        out_ch: usize,
+        style_dim: usize,
+    ) {
+        insert_conv(sd, &format!("{prefix}.conv1"), out_ch, in_ch, 3, true);
+        insert_conv(sd, &format!("{prefix}.conv2"), out_ch, out_ch, 3, true);
+        insert_lin(sd, &format!("{prefix}.norm1.fc"), in_ch * 2, style_dim);
+        insert_lin(sd, &format!("{prefix}.norm2.fc"), out_ch * 2, style_dim);
+        if in_ch != out_ch {
+            insert_conv_no_bias(sd, &format!("{prefix}.conv1x1"), out_ch, in_ch, 1);
+        }
+    }
+
+    fn insert_ada_resblock(
+        sd: &mut HashMap<String, Array>,
+        prefix: &str,
+        ch: usize,
+        style_dim: usize,
+        kernel: usize,
+        n_dilations: usize,
+    ) {
+        for i in 0..n_dilations {
+            insert_conv(sd, &format!("{prefix}.convs1.{i}"), ch, ch, kernel, true);
+            insert_conv(sd, &format!("{prefix}.convs2.{i}"), ch, ch, kernel, true);
+            insert_lin(sd, &format!("{prefix}.adain1.{i}.fc"), ch * 2, style_dim);
+            insert_lin(sd, &format!("{prefix}.adain2.{i}.fc"), ch * 2, style_dim);
+            sd.insert(
+                format!("{prefix}.alpha1.{i}"),
+                Array::ones(&[ch as i32], Dtype::Float32.as_i32()),
+            );
+            sd.insert(
+                format!("{prefix}.alpha2.{i}"),
+                Array::ones(&[ch as i32], Dtype::Float32.as_i32()),
+            );
+        }
+    }
+
+    #[test]
+    fn tiny_kokoro_synthesizes_24khz_waveform() {
+        let mut vocab = HashMap::new();
+        vocab.insert("h".to_string(), 1);
+        vocab.insert("i".to_string(), 2);
+        let cfg = KokoroConfig {
+            model_type: Some("kokoro".to_string()),
+            dim_in: 8,
+            hidden_dim: 16,
+            max_conv_dim: 16,
+            n_token: 8,
+            n_mels: 8,
+            n_layer: 1,
+            style_dim: 8,
+            sample_rate: 24_000,
+            plbert: PlbertConfig {
+                embedding_size: 8,
+                hidden_size: 16,
+                num_attention_heads: 2,
+                intermediate_size: 24,
+                num_hidden_layers: 1,
+                max_position_embeddings: 16,
+            },
+            istftnet: IstftNetConfig {
+                upsample_initial_channel: 16,
+                upsample_rates: vec![2],
+                upsample_kernel_sizes: vec![4],
+                resblock_kernel_sizes: vec![3],
+                resblock_dilation_sizes: vec![vec![1, 3]],
+                gen_istft_n_fft: 8,
+                gen_istft_hop_size: 2,
+            },
+            vocab,
+        };
+        let mut sd = HashMap::new();
+        sd.insert(
+            "bert.embeddings.word_embeddings.weight".into(),
+            Array::ones(&[8, 8], Dtype::Float32.as_i32()),
+        );
+        sd.insert(
+            "bert.embeddings.position_embeddings.weight".into(),
+            Array::zeros(&[16, 8], Dtype::Float32.as_i32()),
+        );
+        sd.insert(
+            "bert.embeddings.token_type_embeddings.weight".into(),
+            Array::zeros(&[2, 8], Dtype::Float32.as_i32()),
+        );
+        sd.insert(
+            "bert.embeddings.LayerNorm.weight".into(),
+            Array::ones(&[8], Dtype::Float32.as_i32()),
+        );
+        sd.insert(
+            "bert.embeddings.LayerNorm.bias".into(),
+            Array::zeros(&[8], Dtype::Float32.as_i32()),
+        );
+        insert_lin(&mut sd, "bert.encoder.embedding_hidden_mapping_in", 16, 8);
+        let lp = "bert.encoder.albert_layer_groups.0.albert_layers.0";
+        for a in ["query", "key", "value", "dense"] {
+            insert_lin(&mut sd, &format!("{lp}.attention.{a}"), 16, 16);
+        }
+        sd.insert(
+            format!("{lp}.attention.LayerNorm.weight"),
+            Array::ones(&[16], Dtype::Float32.as_i32()),
+        );
+        sd.insert(
+            format!("{lp}.attention.LayerNorm.bias"),
+            Array::zeros(&[16], Dtype::Float32.as_i32()),
+        );
+        insert_lin(&mut sd, &format!("{lp}.ffn"), 24, 16);
+        insert_lin(&mut sd, &format!("{lp}.ffn_output"), 16, 24);
+        sd.insert(
+            format!("{lp}.full_layer_layer_norm.weight"),
+            Array::ones(&[16], Dtype::Float32.as_i32()),
+        );
+        sd.insert(
+            format!("{lp}.full_layer_layer_norm.bias"),
+            Array::zeros(&[16], Dtype::Float32.as_i32()),
+        );
+        insert_lin(&mut sd, "bert_encoder", 16, 16);
+
+        sd.insert(
+            "text_encoder.embedding.weight".into(),
+            Array::ones(&[8, 16], Dtype::Float32.as_i32()),
+        );
+        insert_conv(&mut sd, "text_encoder.cnn.0.0", 16, 16, 5, true);
+        sd.insert(
+            "text_encoder.cnn.0.1.gamma".into(),
+            Array::ones(&[16], Dtype::Float32.as_i32()),
+        );
+        sd.insert(
+            "text_encoder.cnn.0.1.beta".into(),
+            Array::zeros(&[16], Dtype::Float32.as_i32()),
+        );
+        insert_bilstm(&mut sd, "text_encoder.lstm", 16, 8);
+
+        insert_bilstm(&mut sd, "predictor.text_encoder.lstms.0", 24, 8);
+        insert_lin(&mut sd, "predictor.text_encoder.lstms.1.fc", 32, 8);
+        insert_lin(&mut sd, "predictor.duration_proj.linear_layer", 2, 16);
+        insert_bilstm(&mut sd, "predictor.lstm", 16, 8);
+        insert_adain_resblk(&mut sd, "predictor.F0.0", 16, 16, 8);
+        insert_adain_resblk(&mut sd, "predictor.F0.1", 16, 8, 8);
+        insert_adain_resblk(&mut sd, "predictor.F0.2", 8, 8, 8);
+        insert_adain_resblk(&mut sd, "predictor.N.0", 16, 16, 8);
+        insert_adain_resblk(&mut sd, "predictor.N.1", 16, 8, 8);
+        insert_adain_resblk(&mut sd, "predictor.N.2", 8, 8, 8);
+        insert_conv(&mut sd, "predictor.F0_proj", 1, 8, 1, true);
+        insert_conv(&mut sd, "predictor.N_proj", 1, 8, 1, true);
+
+        insert_conv(&mut sd, "decoder.F0_conv", 1, 1, 3, true);
+        insert_conv(&mut sd, "decoder.N_conv", 1, 1, 3, true);
+        insert_conv(&mut sd, "decoder.asr_res.0", 64, 16, 1, true);
+        insert_adain_resblk(&mut sd, "decoder.encode", 18, 16, 8);
+        insert_adain_resblk(&mut sd, "decoder.decode.0", 82, 16, 8);
+        insert_adain_resblk(&mut sd, "decoder.decode.1", 82, 16, 8);
+        insert_adain_resblk(&mut sd, "decoder.decode.2", 82, 16, 8);
+        insert_adain_resblk(&mut sd, "decoder.decode.3", 82, 16, 8);
+
+        insert_lin(&mut sd, "decoder.generator.m_source.l_linear", 1, 4);
+        sd.insert(
+            "decoder.generator.ups.0.weight_v".into(),
+            Array::ones(&[16, 8, 4], Dtype::Float32.as_i32()),
+        );
+        sd.insert(
+            "decoder.generator.ups.0.weight_g".into(),
+            Array::ones(&[16, 1, 1], Dtype::Float32.as_i32()),
+        );
+        sd.insert(
+            "decoder.generator.ups.0.bias".into(),
+            Array::zeros(&[8], Dtype::Float32.as_i32()),
+        );
+        insert_conv(&mut sd, "decoder.generator.noise_convs.0", 8, 10, 1, false);
+        insert_ada_resblock(&mut sd, "decoder.generator.noise_res.0", 8, 8, 11, 3);
+        insert_ada_resblock(&mut sd, "decoder.generator.resblocks.0", 8, 8, 3, 2);
+        insert_conv(&mut sd, "decoder.generator.conv_post", 10, 8, 7, true);
+
+        let model = KokoroModel::from_state_dict(cfg, StateDict::new(sd)).unwrap();
+        let mut voices = HashMap::new();
+        voices.insert("af_heart".to_string(), vec![0.1f32; 16]);
+        let tts = KokoroTts::from_model(model, voices);
+        let audio = tts.synthesize("hi", "af_heart", 1.0).unwrap();
+        assert!(!audio.is_empty());
+        assert!(audio.iter().all(|s| s.is_finite()));
+    }
+}

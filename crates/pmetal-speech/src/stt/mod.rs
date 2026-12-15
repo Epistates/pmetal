@@ -14,6 +14,7 @@ pub mod cohere_asr;
 pub mod features;
 pub mod fish_omni;
 pub mod qwen3_asr;
+pub mod whisper;
 
 pub use audio::{MAX_LOCAL_CLIP_SECONDS, clip_from_bytes, to_model_rate};
 pub use cohere_asr::{
@@ -29,6 +30,7 @@ pub use qwen3_asr::{
     Qwen3Asr, Qwen3ForcedAligner, StreamOptions, TranscribeOptions, TranscriptData,
     TranscriptSample, TranscriptSets, TranscriptStream, Transcription, WordTiming,
 };
+pub use whisper::{WhisperAsr, WhisperConfig};
 
 use crate::error::{Result, SpeechError};
 use pmetal_runtime::compat::Dtype;
@@ -43,6 +45,8 @@ pub enum AsrModelKind {
     CohereAsrV2,
     /// Fish Audio Realtime1-Mini-Thinker (`model_type: "fish_omni"`).
     FishOmni,
+    /// OpenAI Whisper encoder-decoder ASR (`model_type: "whisper"`).
+    Whisper,
 }
 
 /// Detect the ASR architecture from `dir/config.json`.
@@ -62,6 +66,9 @@ pub fn detect_asr_kind(dir: &Path) -> Result<AsrModelKind> {
     if matches!(model_type.as_deref(), Some("fish_omni")) {
         return Ok(AsrModelKind::FishOmni);
     }
+    if matches!(model_type.as_deref(), Some("whisper")) {
+        return Ok(AsrModelKind::Whisper);
+    }
     if let Some(archs) = val.get("architectures").and_then(|v| v.as_array()) {
         for arch in archs {
             if let Some(name) = arch.as_str() {
@@ -70,6 +77,9 @@ pub fn detect_asr_kind(dir: &Path) -> Result<AsrModelKind> {
                 }
                 if name.eq_ignore_ascii_case("FishOmniModel") {
                     return Ok(AsrModelKind::FishOmni);
+                }
+                if name.eq_ignore_ascii_case("WhisperForConditionalGeneration") {
+                    return Ok(AsrModelKind::Whisper);
                 }
             }
         }
@@ -86,19 +96,22 @@ pub enum SpeechRecognizer {
     Cohere(Box<CohereAsr>),
     /// Fish Audio Realtime1-Mini-Thinker multimodal audio-to-text recognizer.
     FishOmni(Box<FishOmniThinker>),
+    /// OpenAI Whisper encoder-decoder recognizer.
+    Whisper(Box<WhisperAsr>),
 }
 
 impl SpeechRecognizer {
-    /// Load Qwen3-ASR, Cohere Transcribe 2.0, or FishOmni from `dir`.
+    /// Load Qwen3-ASR, Cohere Transcribe 2.0, FishOmni, or Whisper from `dir`.
     pub fn from_dir(dir: &Path) -> Result<Self> {
         match detect_asr_kind(dir)? {
             AsrModelKind::Qwen3Asr => Ok(Self::Qwen3(Box::new(Qwen3Asr::from_dir(dir)?))),
             AsrModelKind::CohereAsrV2 => Ok(Self::Cohere(Box::new(CohereAsr::from_dir(dir)?))),
             AsrModelKind::FishOmni => Ok(Self::FishOmni(Box::new(FishOmniThinker::from_dir(dir)?))),
+            AsrModelKind::Whisper => Ok(Self::Whisper(Box::new(WhisperAsr::from_dir(dir)?))),
         }
     }
 
-    /// Load Qwen3-ASR, Cohere Transcribe 2.0, or FishOmni from `dir`, cast to `dtype` where applicable.
+    /// Load Qwen3-ASR, Cohere Transcribe 2.0, FishOmni, or Whisper from `dir`, cast to `dtype` where applicable.
     pub fn from_dir_as(dir: &Path, dtype: Dtype) -> Result<Self> {
         match detect_asr_kind(dir)? {
             AsrModelKind::Qwen3Asr => Ok(Self::Qwen3(Box::new(Qwen3Asr::from_dir_as(dir, dtype)?))),
@@ -106,6 +119,9 @@ impl SpeechRecognizer {
                 Ok(Self::Cohere(Box::new(CohereAsr::from_dir_as(dir, dtype)?)))
             }
             AsrModelKind::FishOmni => Ok(Self::FishOmni(Box::new(FishOmniThinker::from_dir(dir)?))),
+            AsrModelKind::Whisper => Ok(Self::Whisper(Box::new(WhisperAsr::from_dir_as(
+                dir, dtype,
+            )?))),
         }
     }
 
@@ -114,6 +130,7 @@ impl SpeechRecognizer {
         match self {
             Self::Qwen3(_) | Self::FishOmni(_) => false,
             Self::Cohere(asr) => asr.supports_alignment(),
+            Self::Whisper(_) => true,
         }
     }
 
@@ -126,19 +143,17 @@ impl SpeechRecognizer {
         match self {
             Self::Qwen3(asr) => asr.transcribe(audio, options),
             Self::Cohere(asr) => {
-                let cohere_opts = CohereTranscribeOptions {
-                    language: options.language.clone(),
-                    ..CohereTranscribeOptions::default()
-                };
+                let cohere_opts = cohere_options(options)?;
                 asr.transcribe(audio, &cohere_opts)
             }
             Self::FishOmni(fish) => fish.transcribe(audio, options.context.as_deref()),
+            Self::Whisper(whisper) => whisper.transcribe(audio, options),
         }
     }
 
     /// Transcribe mono 16 kHz `audio` with word-level timestamps, using the
-    /// built-in alignment heads for Cohere Transcribe 2.0 or the provided
-    /// `aligner` for Qwen3-ASR.
+    /// built-in alignment heads for Cohere Transcribe 2.0, Whisper's timestamp
+    /// spans, or the provided `aligner` for Qwen3-ASR.
     pub fn transcribe_timed(
         &mut self,
         aligner: Option<&mut Qwen3ForcedAligner>,
@@ -155,17 +170,37 @@ impl SpeechRecognizer {
                 asr.transcribe_timed(aligner, audio, options)
             }
             Self::Cohere(asr) => {
-                let cohere_opts = CohereTranscribeOptions {
-                    language: options.language.clone(),
-                    ..CohereTranscribeOptions::default()
-                };
+                let cohere_opts = cohere_options(options)?;
                 asr.transcribe_timed(audio, &cohere_opts)
             }
             Self::FishOmni(_) => Err(SpeechError::Request(
                 "word timestamps are not supported for FishOmni models".to_owned(),
             )),
+            Self::Whisper(whisper) => whisper.transcribe_timed(audio, options),
         }
     }
+}
+
+fn cohere_options(options: &TranscribeOptions) -> Result<CohereTranscribeOptions> {
+    let mode = match options
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        None | Some("verbatim") => cohere_asr::TranscriptMode::Verbatim,
+        Some("clean") => cohere_asr::TranscriptMode::Clean,
+        Some(other) => {
+            return Err(SpeechError::Request(format!(
+                "unknown Cohere --mode `{other}`; expected verbatim or clean"
+            )));
+        }
+    };
+    Ok(CohereTranscribeOptions {
+        language: options.language.clone(),
+        mode,
+        punctuation: !options.no_punctuation,
+    })
 }
 
 #[cfg(test)]

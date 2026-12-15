@@ -83,6 +83,7 @@ fn main() -> pmetal_speech::Result<()> {
     let options = TranscribeOptions {
         language: Some("English".into()),
         context: Some("TurboClipboard mcpotion pmetal".into()),
+        ..Default::default()
     };
     let transcript = asr.transcribe(&audio, &options)?;
     for word in aligner.align(&audio, &transcript.text, transcript.language.as_deref())? {

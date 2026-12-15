@@ -60,6 +60,7 @@ fn release_writes_the_reference_transcript() {
     let options = TranscribeOptions {
         language: Some("en".into()),
         context: None,
+        ..Default::default()
     };
     let transcript = asr
         .transcribe(&reference.tensors["audio"], &options)
@@ -81,6 +82,7 @@ fn a_stream_ends_on_the_recording_s_transcript() {
     let transcribe = TranscribeOptions {
         language: Some("en".into()),
         context: None,
+        ..Default::default()
     };
     let whole = asr.transcribe(audio, &transcribe).expect("transcribe");
 
@@ -192,6 +194,7 @@ fn recordings_of_every_length_leave_the_buffer_cache_bounded() {
     let options = TranscribeOptions {
         language: Some("en".into()),
         context: None,
+        ..Default::default()
     };
     for i in 1..=20 {
         let end = audio.len() * i / 20;

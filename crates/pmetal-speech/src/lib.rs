@@ -23,12 +23,12 @@ pub use stt::{
     FishAudioEncoderConfig, FishAudioEncoderStream, FishAudioFrontend, FishFrontendConfig,
     FishOmniAudioSession, FishOmniConfig, FishOmniMessage, FishOmniOptions, FishOmniResponse,
     FishOmniThinker, FishToolCall, Qwen3Asr, Qwen3ForcedAligner, SpeechRecognizer, StreamOptions,
-    TranscribeOptions, TranscriptMode, TranscriptStream, Transcription, UnalignedWord, WordTiming,
-    detect_asr_kind, fish_audio_tokens,
+    TranscribeOptions, TranscriptMode, TranscriptStream, Transcription, UnalignedWord, WhisperAsr,
+    WhisperConfig, WordTiming, detect_asr_kind, fish_audio_tokens,
 };
 pub use tts::{
-    AudioChunking, ClonedVoice, Qwen3Tts, SpeechRequest, SpeechSampling, SynthesisOptions,
-    SynthesisReport, TextInput, TtsModelKind, Voice,
+    AudioChunking, ClonedVoice, KokoroConfig, KokoroTts, Qwen3Tts, SpeechRequest, SpeechSampling,
+    SynthesisOptions, SynthesisReport, TextInput, TtsModelKind, Voice, is_kokoro_dir,
 };
 
 /// Compiles the code blocks in `README.md` as doctests, so the crate's front

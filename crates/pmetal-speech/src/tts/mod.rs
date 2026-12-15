@@ -15,6 +15,7 @@
 mod config;
 mod finetune;
 mod generate;
+pub mod kokoro;
 mod model;
 mod prompt;
 mod speaker;
@@ -23,6 +24,7 @@ pub use crate::finetune::{FinetuneOptions, FinetuneReport};
 pub use config::{CodePredictorConfig, Dialect, Qwen3TtsConfig, TalkerConfig, TtsModelKind};
 pub use finetune::{SPEAKER_CODEC_ID, SpeakerData, SpeakerSample};
 pub use generate::SpeechSampling;
+pub use kokoro::{KokoroConfig, KokoroTts, is_kokoro_dir};
 pub use prompt::TextInput;
 pub use speaker::{SPEAKER_SAMPLE_RATE, SpeakerEncoderConfig};
 

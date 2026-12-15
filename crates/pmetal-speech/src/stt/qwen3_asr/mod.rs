@@ -87,6 +87,10 @@ pub struct TranscribeOptions {
     /// Words the audio is likely to hold, as plain text ("TurboClipboard
     /// mcpotion pmetal"): product names, people, jargon.
     pub context: Option<String>,
+    /// Formatting mode for Cohere Transcribe 2.0 (`"verbatim"` or `"clean"`).
+    pub mode: Option<String>,
+    /// Omit punctuation and capitalization when supported (Cohere Transcribe 2.0).
+    pub no_punctuation: bool,
 }
 
 /// A transcript.
