@@ -43,9 +43,9 @@ def different_value(info: pmetal.FieldInfo) -> Any:
 
 
 def test_there_is_a_class_for_every_subcommand_spec():
-    # One class per spec in pmetal_core::jobs (30), each with a distinct subcommand.
-    assert len(SPECS) == 30
-    assert len({cls.subcommand for cls in SPECS}) == 30
+    # One class per spec in pmetal_core::jobs (31), each with a distinct subcommand.
+    assert len(SPECS) == 31
+    assert len({cls.subcommand for cls in SPECS}) == 31
 
 
 @pytest.mark.parametrize("cls", SPECS, ids=SPEC_NAMES)

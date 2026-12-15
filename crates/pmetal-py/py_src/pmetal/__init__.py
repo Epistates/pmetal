@@ -64,6 +64,7 @@ from .pmetal import (
     GrpoSpec as GrpoSpec,
     GrpoTrainer as GrpoTrainer,
     HubError as HubError,
+    ImageSpec as ImageSpec,
     ImatrixSpec as ImatrixSpec,
     InferResult as InferResult,
     InferSpec as InferSpec,

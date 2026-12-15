@@ -643,6 +643,8 @@ class ServeOptions(TypedDict, total=False):
     stt_aligner: str | None
     image_model: str | None
     image_quant: Literal['none', 'q8', 'q4', 'mxfp4', 'nvfp4']
+    image_gen_model: str | None
+    image_gen_quant: Literal['none', 'q8', 'q4', 'mxfp4', 'nvfp4']
     music_model: str | None
     music_precision: Literal['4bit', '8bit', 'bf16']
     music_staged: bool
@@ -703,6 +705,12 @@ class ServeOptions(TypedDict, total=False):
     expert_cache_policy: Literal['lfu', 'lru'] | None
     residency_bias: float | None
     adaptive_verify: bool
+    max_models: int
+    dynamic: bool
+    dist: Literal['tensor'] | None
+    peer: list[str]
+    lan: bool
+    web_search: bool
 
 @final
 class ServeSpec(_Spec):
@@ -718,19 +726,23 @@ class ServeSpec(_Spec):
         """A copy with the given fields replaced."""
 
     model: str
-    """Model. The language model; may be left out when --tts-model or --stt-model is given. Flag: ``--model``. Default: ``''``."""
+    """Model. The language model; may be left out when a media model, --dynamic, --lan, or --peer is given. Flag: ``--model``. Default: ``''``."""
     tts_model: str | None
-    """Speech Model. A Qwen3-TTS model to serve on /v1/audio/speech. Flag: ``--tts-model``. Default: ``None``."""
+    """Speech Model. A Qwen3-TTS or Kokoro-82M model to serve on /v1/audio/speech. Flag: ``--tts-model``. Default: ``None``."""
     tts_voice: list[str]
     """Cloned Voices. A voice for a Base speech model to clone at load: NAME=RECORDING.wav (RECORDING.txt beside it, if any, is what it says). Flag: ``--tts-voice``. Default: ``[]``."""
     stt_model: str | None
-    """Transcription Model. A Qwen3-ASR model to serve on /v1/audio/transcriptions. Flag: ``--stt-model``. Default: ``None``."""
+    """Transcription Model. A Qwen3-ASR, Cohere Transcribe, Whisper, or FishOmni model to serve on /v1/audio/transcriptions. Flag: ``--stt-model``. Default: ``None``."""
     stt_aligner: str | None
     """Word Aligner. A Qwen3-ForcedAligner model, which times each word of a transcript; needs --stt-model. Flag: ``--stt-aligner``. Default: ``None``."""
     image_model: str | None
     """Image Model. A Kandinsky ImageSR 2.0 bundle to serve warm on /v1/images/upscale. Flag: ``--image-model``. Default: ``None``."""
     image_quant: Literal['none', 'q8', 'q4', 'mxfp4', 'nvfp4']
     """Image Quantization. Transformer block quantization for --image-model (none, q8, q4, mxfp4, nvfp4). Flag: ``--image-quant``. One of: ``none``, ``q8``, ``q4``, ``mxfp4``, ``nvfp4``. Default: ``'none'``."""
+    image_gen_model: str | None
+    """Image Gen Model. A FLUX.1 Diffusers or GGUF bundle to serve warm on /v1/images/generations and /v1/images/edits. Flag: ``--image-gen-model``. Default: ``None``."""
+    image_gen_quant: Literal['none', 'q8', 'q4', 'mxfp4', 'nvfp4']
+    """Image Gen Quantization. Quantization applied when loading --image-gen-model (none, q8, q4, mxfp4, nvfp4). Flag: ``--image-gen-quant``. One of: ``none``, ``q8``, ``q4``, ``mxfp4``, ``nvfp4``. Default: ``'q4'``."""
     music_model: str | None
     """Music Model. An ACE-Music bundle to serve warm on /v1/audio/music. Flag: ``--music-model``. Default: ``None``."""
     music_precision: Literal['4bit', '8bit', 'bf16']
@@ -851,6 +863,18 @@ class ServeSpec(_Spec):
     """MoE Residency Bias. Additive router logit bonus for RAM-cached experts during selection (0 disables). Flag: ``--residency-bias``. From 0 to 10. Default: ``None``."""
     adaptive_verify: bool
     """Adaptive Verify Width. Dynamically adjust DFlash speculative draft width from acceptance rate. Flag: ``--adaptive-verify``. Default: ``False``."""
+    max_models: int
+    """Max Pool Models. Maximum resident LLMs kept in the dynamic LRU pool before eviction. Flag: ``--max-models``. From 1 to 16. Default: ``2``."""
+    dynamic: bool
+    """Dynamic Multi-Model. Start without --model and lazy-load local cached models on demand. Flag: ``--dynamic``. Default: ``False``."""
+    dist: Literal['tensor'] | None
+    """Distributed Strategy. Distributed parallel strategy across connected cluster ranks (tensor). Flag: ``--dist``. One of: ``tensor``. Default: ``None``."""
+    peer: list[str]
+    """LAN Peers. Remote peer as NAME=http://HOST:PORT for transparent model@peer routing. Flag: ``--peer``. Default: ``[]``."""
+    lan: bool
+    """LAN Discovery. Broadcast local models and discover LAN peers for model@peer serving. Flag: ``--lan``. Default: ``False``."""
+    web_search: bool
+    """Web Search. Enable web_search_options live retrieval in chat completions. Flag: ``--web-search``. Default: ``False``."""
 
 @type_check_only
 class GrpoOptions(TypedDict, total=False):
@@ -2261,6 +2285,7 @@ class SpeakOptions(TypedDict, total=False):
     model: str
     text: str
     voice: str | None
+    speed: float | None
     instructions: str | None
     reference: str | None
     reference_text: str | None
@@ -2288,13 +2313,15 @@ class SpeakSpec(_Spec):
         """A copy with the given fields replaced."""
 
     model: str
-    """Speech Model. A Qwen3-TTS model: CustomVoice (named speakers), VoiceDesign (a voice described in words) or Base (a voice cloned from a recording). Flag: ``--model``. Default: ``''``."""
+    """Speech Model. A Qwen3-TTS (CustomVoice / VoiceDesign / Base) or Kokoro-82M model. Flag: ``--model``. Default: ``''``."""
     text: str
     """Text. The words to speak. Flag: ``--text``. Default: ``''``."""
     voice: str | None
-    """Voice. A CustomVoice model's speaker (aiden, dylan, eric, ono_anna, ryan, serena, sohee, uncle_fu, vivian); a VoiceDesign or Base model takes none. Flag: ``--voice``. Default: ``None``."""
+    """Voice. Named speaker (CustomVoice or Kokoro voices/*.safetensors). Flag: ``--voice``. Default: ``None``."""
+    speed: float | None
+    """Speed. Playback tempo multiplier for Kokoro TTS (0.25 to 4.0, default 1.0). Flag: ``--speed``. From 0.25 to 4. Default: ``None``."""
     instructions: str | None
-    """Instructions. How to say it, in plain words ("quietly, almost a whisper"); for a VoiceDesign model, the voice itself. The 0.6B and Base models read none. Flag: ``--instructions``. Default: ``None``."""
+    """Instructions. How to say it, in plain words ("quietly, almost a whisper"); for VoiceDesign, the voice description itself. Flag: ``--instructions``. Default: ``None``."""
     reference: str | None
     """Recording to Clone. For a Base model: a few seconds of the voice to clone (WAV, FLAC, MP3, M4A, ...). Flag: ``--reference``. Default: ``None``."""
     reference_text: str | None
@@ -2327,6 +2354,8 @@ class TranscribeOptions(TypedDict, total=False):
     language: str | None
     prompt: str | None
     aligner: str | None
+    mode: Literal['verbatim', 'clean'] | None
+    no_punctuation: bool
     format: Literal['text', 'json']
     output: str | None
 
@@ -2344,17 +2373,21 @@ class TranscribeSpec(_Spec):
         """A copy with the given fields replaced."""
 
     model: str
-    """Transcription Model. An ASR model (CohereLabs/cohere-transcribe-2.0-nano, mlx-community/Qwen3-ASR-1.7B-8bit, ...). Flag: ``--model``. Default: ``''``."""
+    """Transcription Model. An ASR model (CohereLabs/cohere-transcribe-2.0-nano, mlx-community/Qwen3-ASR-1.7B-8bit, Whisper, FishOmni). Flag: ``--model``. Default: ``''``."""
     input: str
     """Recording. The recording: WAV, FLAC, MP3, AAC or ALAC in M4A or MP4, Opus in Ogg, AIFF or CAF, at any rate. Flag: ``--input``. Default: ``''``."""
     language: str | None
     """Language. The language spoken, as an ISO 639 code (en) or by name (English); left out, the model tells. Flag: ``--language``. Default: ``None``."""
     prompt: str | None
-    """Likely Words. Words the recording is likely to hold (product names, people, jargon), which come out spelled as given more often. Flag: ``--prompt``. Default: ``None``."""
+    """Likely Words. Words or instructions the recording is likely to hold (Qwen3-ASR / FishOmni). Flag: ``--prompt``. Default: ``None``."""
     aligner: str | None
     """Word Aligner. A Qwen3-ForcedAligner model, to time each word (Qwen/Qwen3-ForcedAligner-0.6B). Flag: ``--aligner``. Default: ``None``."""
+    mode: Literal['verbatim', 'clean'] | None
+    """Dictation Mode. Cohere Transcribe 2.0 formatting: verbatim keeps fillers/disfluencies, clean omits them. Flag: ``--mode``. One of: ``verbatim``, ``clean``. Default: ``None``."""
+    no_punctuation: bool
+    """Disable Punctuation. Cohere Transcribe 2.0: emit unpunctuated lowercase text. Flag: ``--no-punctuation``. Default: ``False``."""
     format: Literal['text', 'json']
-    """Format. text: the transcript alone; json: the text, the language and, with an aligner, each word's start and end in seconds. Flag: ``--format``. One of: ``text``, ``json``. Default: ``'text'``."""
+    """Format. text: the transcript alone; json: the text, the language and, with an aligner or native alignment, each word's start and end in seconds. Flag: ``--format``. One of: ``text``, ``json``. Default: ``'text'``."""
     output: str | None
     """Output File. Where to write the transcript; left out, it is printed. Flag: ``--output``. Default: ``None``."""
 
@@ -2454,6 +2487,64 @@ class UpscaleSpec(_Spec):
     """Max Frames. Optional cap on the number of frames processed for GIF/video inputs. Flag: ``--max-frames``. From 1 to 1e+06. Default: ``None``."""
     no_audio: bool
     """Strip Audio. Do not copy the source audio stream into output video files. Flag: ``--no-audio``. Default: ``False``."""
+
+@type_check_only
+class ImageOptions(TypedDict, total=False):
+    """The fields of ``ImageSpec``, as keyword arguments."""
+
+    model: str
+    prompt: str
+    output: str
+    input: str | None
+    strength: float
+    width: int
+    height: int
+    steps: int
+    guidance_scale: float
+    seed: int
+    quant: Literal['none', 'q8', 'q4', 'mxfp4', 'nvfp4']
+    lora: list[str]
+    transformer_gguf: str | None
+
+@final
+class ImageSpec(_Spec):
+    """FLUX.1 text-to-image and image-to-image generation (`pmetal image`)."""
+    def __new__(cls, **options: Unpack[ImageOptions]) -> Self:
+        """Args:
+            **options: Any field of the spec; the rest keep their defaults.
+
+        Raises:
+            TypeError: An unknown field, or a value of the wrong type.
+        """
+    def copy(self, **changes: Unpack[ImageOptions]) -> Self:
+        """A copy with the given fields replaced."""
+
+    model: str
+    """Model. Hugging Face repo ID or local FLUX.1 Diffusers/GGUF bundle path. Flag: ``--model``. Default: ``'black-forest-labs/FLUX.1-schnell'``."""
+    prompt: str
+    """Prompt. Text prompt describing the generated or edited image. Flag: ``--prompt``. Default: ``''``."""
+    output: str
+    """Output Image. Destination image file (PNG, JPEG, or WebP). Flag: ``--output``. Default: ``'./output.png'``."""
+    input: str | None
+    """Input Image. Optional source image for image-to-image editing. Flag: ``--input``. Default: ``None``."""
+    strength: float
+    """Edit Strength. Img2img denoising strength in (0, 1] when Input Image is set. Flag: ``--strength``. From 0.01 to 1. Default: ``0.65``."""
+    width: int
+    """Width. Output width in pixels (positive multiple of 16). Flag: ``--width``. From 64 to 4096. Default: ``1024``."""
+    height: int
+    """Height. Output height in pixels (positive multiple of 16). Flag: ``--height``. From 64 to 4096. Default: ``1024``."""
+    steps: int
+    """Steps. Flow-matching steps (4 for FLUX.1-schnell, 20-28 for FLUX.1-dev). Flag: ``--steps``. From 1 to 150. Default: ``4``."""
+    guidance_scale: float
+    """Guidance Scale. Embedded guidance scale (used by FLUX.1-dev and guidance-distilled checkpoints). Flag: ``--guidance-scale``. From 0 to 20. Default: ``3.5``."""
+    seed: int
+    """Seed. Deterministic RNG seed. Flag: ``--seed``. From 0 to 9.22337e+18. Default: ``42``."""
+    quant: Literal['none', 'q8', 'q4', 'mxfp4', 'nvfp4']
+    """Quantization. Weight quantization for transformer blocks. Flag: ``--quant``. One of: ``none``, ``q8``, ``q4``, ``mxfp4``, ``nvfp4``. Default: ``'q4'``."""
+    lora: list[str]
+    """LoRA Adapters. Optional Kohya/Diffusers .safetensors LoRA files (PATH or PATH:SCALE). Flag: ``--lora``. Default: ``[]``."""
+    transformer_gguf: str | None
+    """Transformer GGUF. Optional GGUF transformer override inside a Diffusers FLUX.1 bundle. Flag: ``--transformer-gguf``. Default: ``None``."""
 
 @type_check_only
 class ComposeOptions(TypedDict, total=False):
@@ -2590,13 +2681,13 @@ class VideoSpec(_Spec):
         """A copy with the given fields replaced."""
 
     model: str
-    """Model. Hugging Face repo ID or local Diffusers Wan2.2/Wan2.1 bundle directory. Flag: ``--model``. Default: ``'Wan-AI/Wan2.2-TI2V-5B-Diffusers'``."""
+    """Model. Hugging Face repo ID or local Diffusers Wan2.2/Wan2.1/LTX-Video bundle directory. Flag: ``--model``. Default: ``'Wan-AI/Wan2.2-TI2V-5B-Diffusers'``."""
     prompt: str
     """Prompt. Text prompt describing scene, subject, motion, and lighting. Flag: ``--prompt``. Default: ``''``."""
     negative_prompt: str
     """Negative Prompt. Negative prompt for classifier-free guidance (used when --guidance-scale > 1.0). Flag: ``--negative-prompt``. Default: ``'色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走'``."""
     image: str | None
-    """Input Image. Optional first-frame conditioning image (TI2V-5B / I2V-A14B). Flag: ``--image``. Default: ``None``."""
+    """Input Image. Optional first-frame conditioning image (TI2V-5B / I2V-A14B / LTX). Flag: ``--image``. Default: ``None``."""
     last_image: str | None
     """Last Image. Optional final-frame conditioning image (I2V-A14B / Wan2.1 interpolation). Flag: ``--last-image``. Default: ``None``."""
     output: str

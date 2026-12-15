@@ -5,10 +5,10 @@
 
 use pmetal_core::jobs::{
     BenchSpec, ComposeSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec,
-    FuseSpec, GrpoSpec, ImatrixSpec, InferSpec, MergeSpec, PackExpertsSpec, PreferenceSpec,
-    PretrainSpec, QuantizeSpec, RlkdSpec, ServeSpec, SpeakSpec, TokenizeSpec, TrainAsrSpec,
-    TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec,
-    UpscaleSpec, VideoSpec, VocodeSpec,
+    FuseSpec, GrpoSpec, ImageSpec, ImatrixSpec, InferSpec, MergeSpec, PackExpertsSpec,
+    PreferenceSpec, PretrainSpec, QuantizeSpec, RlkdSpec, ServeSpec, SpeakSpec, TokenizeSpec,
+    TrainAsrSpec, TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec, TrainSpec, TrainTtsSpec,
+    TranscribeSpec, UpscaleSpec, VideoSpec, VocodeSpec,
 };
 use pyo3::prelude::*;
 
@@ -175,6 +175,12 @@ py_spec!(
     "Image super-resolution and enhancement with Kandinsky ImageSR 2.0 (`pmetal upscale`)."
 );
 py_spec!(
+    PyImageSpec,
+    "ImageSpec",
+    ImageSpec,
+    "FLUX.1 text-to-image and image-to-image generation (`pmetal image`)."
+);
+py_spec!(
     PyComposeSpec,
     "ComposeSpec",
     ComposeSpec,
@@ -239,6 +245,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySpeakSpec>()?;
     m.add_class::<PyTranscribeSpec>()?;
     m.add_class::<PyUpscaleSpec>()?;
+    m.add_class::<PyImageSpec>()?;
     m.add_class::<PyComposeSpec>()?;
     m.add_class::<PyVideoSpec>()?;
     m.add_class::<PyTrainTtsSpec>()?;
