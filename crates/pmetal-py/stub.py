@@ -51,6 +51,7 @@ SPEC_ORDER = [
     "TranscribeSpec",
     "UpscaleSpec",
     "ComposeSpec",
+    "VideoSpec",
     "TrainTtsSpec",
     "TrainAsrSpec",
     "PackExpertsSpec",

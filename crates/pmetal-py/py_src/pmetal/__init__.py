@@ -105,6 +105,7 @@ from .pmetal import (
     UnsupportedArchitectureError as UnsupportedArchitectureError,
     UploadReport as UploadReport,
     UpscaleSpec as UpscaleSpec,
+    VideoSpec as VideoSpec,
     VocodeSpec as VocodeSpec,
     __version__ as __version__,
     configure_metallib as _configure_metallib,

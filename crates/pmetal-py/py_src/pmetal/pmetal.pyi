@@ -643,6 +643,12 @@ class ServeOptions(TypedDict, total=False):
     stt_aligner: str | None
     image_model: str | None
     image_quant: Literal['none', 'q8', 'q4', 'mxfp4', 'nvfp4']
+    music_model: str | None
+    music_precision: Literal['4bit', '8bit', 'bf16']
+    music_staged: bool
+    video_model: str | None
+    video_precision: Literal['q4', 'q8', 'bf16', 'mxfp4', 'nvfp4']
+    video_staged: bool
     host: str
     port: int
     cors_origin: list[str]
@@ -725,6 +731,18 @@ class ServeSpec(_Spec):
     """Image Model. A Kandinsky ImageSR 2.0 bundle to serve warm on /v1/images/upscale. Flag: ``--image-model``. Default: ``None``."""
     image_quant: Literal['none', 'q8', 'q4', 'mxfp4', 'nvfp4']
     """Image Quantization. Transformer block quantization for --image-model (none, q8, q4, mxfp4, nvfp4). Flag: ``--image-quant``. One of: ``none``, ``q8``, ``q4``, ``mxfp4``, ``nvfp4``. Default: ``'none'``."""
+    music_model: str | None
+    """Music Model. An ACE-Music bundle to serve warm on /v1/audio/music. Flag: ``--music-model``. Default: ``None``."""
+    music_precision: Literal['4bit', '8bit', 'bf16']
+    """Music Precision. LM and DiT text encoder precision for --music-model (4bit, 8bit, bf16). Flag: ``--music-precision``. One of: ``4bit``, ``8bit``, ``bf16``. Default: ``'4bit'``."""
+    music_staged: bool
+    """Music Staged. Unload ACE-Music stages sequentially instead of keeping all components resident. Flag: ``--music-staged``. Default: ``False``."""
+    video_model: str | None
+    """Video Model. A Wan2.2/Wan2.1 Diffusers bundle to serve on /v1/videos/generations. Flag: ``--video-model``. Default: ``None``."""
+    video_precision: Literal['q4', 'q8', 'bf16', 'mxfp4', 'nvfp4']
+    """Video Precision. On-load quantization for --video-model UMT5 and DiT weights. Flag: ``--video-precision``. One of: ``q4``, ``q8``, ``bf16``, ``mxfp4``, ``nvfp4``. Default: ``'q4'``."""
+    video_staged: bool
+    """Video Staged. Stage UMT5, transformer(s), and VAE sequentially when serving --video-model. Flag: ``--video-staged``. Default: ``False``."""
     host: str
     """Host. Flag: ``--host``. Default: ``'127.0.0.1'``."""
     port: int
@@ -2505,7 +2523,7 @@ class ComposeSpec(_Spec):
     no_music: bool
     """Plan Only. Stop after YAML plan and ABC score generation without rendering audio. Flag: ``--no-music``. Default: ``False``."""
     seed: int
-    """Seed. Random seed for reproducible LM and DiT synthesis. Flag: ``--seed``. Default: ``42``."""
+    """Seed. Random seed for reproducible LM and DiT synthesis. Flag: ``--seed``. From 0 to 9.22337e+18. Default: ``42``."""
     precision: Literal['4bit', '8bit', 'bf16']
     """Precision. Weight precision for the ACE-Music LM and DiT text encoders. Flag: ``--precision``. One of: ``4bit``, ``8bit``, ``bf16``. Default: ``'4bit'``."""
     loop_depth: int | None
@@ -2530,6 +2548,91 @@ class ComposeSpec(_Spec):
     """Staged Execution. Unload LM before loading DiT and unload DiT before loading the audio decoder. Flag: ``--staged``. Default: ``False``."""
     decoder_fp32: bool
     """Decoder FP32. Run the 48 kHz spectral audio decoder in FP32 instead of FP16. Flag: ``--decoder-fp32``. Default: ``False``."""
+
+@type_check_only
+class VideoOptions(TypedDict, total=False):
+    """The fields of ``VideoSpec``, as keyword arguments."""
+
+    model: str
+    prompt: str
+    negative_prompt: str
+    image: str | None
+    last_image: str | None
+    output: str
+    width: int
+    height: int
+    num_frames: int
+    fps: float
+    steps: int
+    guidance_scale: float
+    guidance_scale_2: float | None
+    precision: Literal['q4', 'q8', 'bf16', 'mxfp4', 'nvfp4']
+    scheduler: Literal['auto', 'unipc', 'euler']
+    flow_shift: float | None
+    no_staged: bool
+    vae_tiling: bool
+    max_sequence_length: int
+    seed: int
+    video_codec: Literal['libx264', 'libx265', 'h264_videotoolbox', 'hevc_videotoolbox', 'libvpx-vp9', 'prores_ks']
+    video_crf: int
+
+@final
+class VideoSpec(_Spec):
+    """Video generation with Wan2.2 / Wan2.1 pipelines (`pmetal video`)."""
+    def __new__(cls, **options: Unpack[VideoOptions]) -> Self:
+        """Args:
+            **options: Any field of the spec; the rest keep their defaults.
+
+        Raises:
+            TypeError: An unknown field, or a value of the wrong type.
+        """
+    def copy(self, **changes: Unpack[VideoOptions]) -> Self:
+        """A copy with the given fields replaced."""
+
+    model: str
+    """Model. Hugging Face repo ID or local Diffusers Wan2.2/Wan2.1 bundle directory. Flag: ``--model``. Default: ``'Wan-AI/Wan2.2-TI2V-5B-Diffusers'``."""
+    prompt: str
+    """Prompt. Text prompt describing scene, subject, motion, and lighting. Flag: ``--prompt``. Default: ``''``."""
+    negative_prompt: str
+    """Negative Prompt. Negative prompt for classifier-free guidance (used when --guidance-scale > 1.0). Flag: ``--negative-prompt``. Default: ``'色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走'``."""
+    image: str | None
+    """Input Image. Optional first-frame conditioning image (TI2V-5B / I2V-A14B). Flag: ``--image``. Default: ``None``."""
+    last_image: str | None
+    """Last Image. Optional final-frame conditioning image (I2V-A14B / Wan2.1 interpolation). Flag: ``--last-image``. Default: ``None``."""
+    output: str
+    """Output Video. Destination video (.mp4/.mov/.mkv/.webm) or animated .gif file. Flag: ``--output``. Default: ``'./video.mp4'``."""
+    width: int
+    """Width. Output video width in pixels (multiple of 32 for TI2V-5B, 16 for A14B). Flag: ``--width``. From 64 to 2048. Default: ``832``."""
+    height: int
+    """Height. Output video height in pixels (multiple of 32 for TI2V-5B, 16 for A14B). Flag: ``--height``. From 64 to 2048. Default: ``480``."""
+    num_frames: int
+    """Frames. Target output frame count (snaps to 1 + 4k, e.g. 17, 49, 81). Flag: ``--num-frames``. From 1 to 481. Default: ``49``."""
+    fps: float
+    """FPS. Output frame rate (24.0 for TI2V-5B, 16.0 for A14B). Flag: ``--fps``. From 1 to 120. Default: ``24.0``."""
+    steps: int
+    """Steps. Number of denoising steps. Flag: ``--steps``. From 1 to 150. Default: ``30``."""
+    guidance_scale: float
+    """Guidance Scale. Classifier-free guidance scale (1.0 disables unconditional pass). Flag: ``--guidance-scale``. From 1 to 20. Default: ``5.0``."""
+    guidance_scale_2: float | None
+    """Guidance Scale 2. Optional low-noise expert CFG scale for dual-expert A14B models. Flag: ``--guidance-scale-2``. From 1 to 20. Default: ``None``."""
+    precision: Literal['q4', 'q8', 'bf16', 'mxfp4', 'nvfp4']
+    """Precision. On-load quantization for UMT5 and DiT weights. Flag: ``--precision``. One of: ``q4``, ``q8``, ``bf16``, ``mxfp4``, ``nvfp4``. Default: ``'q4'``."""
+    scheduler: Literal['auto', 'unipc', 'euler']
+    """Scheduler. Flow-matching ODE solver (auto, unipc, euler). Flag: ``--scheduler``. One of: ``auto``, ``unipc``, ``euler``. Default: ``'auto'``."""
+    flow_shift: float | None
+    """Flow Shift. Optional flow-matching time shift override (defaults to bundle scheduler_config.json). Flag: ``--flow-shift``. From 0.1 to 20. Default: ``None``."""
+    no_staged: bool
+    """Resident Pipeline. Keep UMT5, transformer(s), and VAE resident instead of staging each stage. Flag: ``--no-staged``. Default: ``False``."""
+    vae_tiling: bool
+    """VAE Tiling. Tile spatial VAE decoding to reduce peak memory on high resolutions. Flag: ``--vae-tiling``. Default: ``False``."""
+    max_sequence_length: int
+    """Max Text Tokens. Maximum UMT5 sequence length (up to 512). Flag: ``--max-sequence-length``. From 16 to 512. Default: ``512``."""
+    seed: int
+    """Seed. Random seed for initial latent noise. Flag: ``--seed``. From 0 to 9.22337e+18. Default: ``42``."""
+    video_codec: Literal['libx264', 'libx265', 'h264_videotoolbox', 'hevc_videotoolbox', 'libvpx-vp9', 'prores_ks']
+    """Video Codec. FFmpeg video codec used when writing containers. Flag: ``--video-codec``. One of: ``libx264``, ``libx265``, ``h264_videotoolbox``, ``hevc_videotoolbox``, ``libvpx-vp9``, ``prores_ks``. Default: ``'libx264'``."""
+    video_crf: int
+    """Video CRF. Video quality CRF (0..=51; lower is higher quality). Flag: ``--video-crf``. From 0 to 51. Default: ``18``."""
 
 @type_check_only
 class TrainTtsOptions(TypedDict, total=False):
