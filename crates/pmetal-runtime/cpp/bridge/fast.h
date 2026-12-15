@@ -52,6 +52,10 @@ void mlx_inline_split(const mlx_inline_array* input, const int* indices, int num
 void mlx_inline_conv1d(mlx_inline_array* dst, const mlx_inline_array* input,
     const mlx_inline_array* weight, int stride, int padding, int dilation, int groups);
 void mlx_inline_conv2d(mlx_inline_array* dst, const mlx_inline_array* input, const mlx_inline_array* weight, int stride_h, int stride_w, int pad_h, int pad_w, int dil_h, int dil_w, int groups);
+void mlx_inline_conv3d(mlx_inline_array* dst, const mlx_inline_array* input, const mlx_inline_array* weight,
+    int stride_t, int stride_h, int stride_w,
+    int pad_t, int pad_h, int pad_w,
+    int dil_t, int dil_h, int dil_w, int groups);
 
 // ── Triangular inverse (CPU stream for WY factorization) ────────────────
 // upper=false -> lower triangular (default).

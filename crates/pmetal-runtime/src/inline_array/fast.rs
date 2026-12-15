@@ -413,6 +413,38 @@ impl InlineArray {
         }
     }
 
+    /// 3-D convolution (NDHWC input `[N, D, H, W, C_in]`, weight `[C_out, kD, kH, kW, C_in / groups]`).
+    pub fn conv3d(
+        &self,
+        weight: &Self,
+        stride: [i32; 3],
+        padding: [i32; 3],
+        dilation: [i32; 3],
+        groups: i32,
+    ) -> Self {
+        let mut dst = MaybeUninit::<RawBuf>::uninit();
+        unsafe {
+            mlx_inline_conv3d(
+                dst.as_mut_ptr(),
+                &self.raw,
+                &weight.raw,
+                stride[0],
+                stride[1],
+                stride[2],
+                padding[0],
+                padding[1],
+                padding[2],
+                dilation[0],
+                dilation[1],
+                dilation[2],
+                groups,
+            );
+            Self {
+                raw: dst.assume_init(),
+            }
+        }
+    }
+
     /// Pad every axis with `fill_value`. `pad_widths_flat` is
     /// `[before_0, after_0, before_1, after_1, ...]`, one pair per axis.
     pub fn pad_constant(&self, pad_widths_flat: &[i32], fill_value: f32) -> Self {

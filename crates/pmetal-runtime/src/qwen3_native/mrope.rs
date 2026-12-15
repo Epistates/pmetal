@@ -38,7 +38,7 @@ impl std::fmt::Debug for MropeTables {
 }
 
 /// The axis (0 = temporal, 1 = row, 2 = column) each of the `half` rotary
-/// frequencies takes its position from.
+/// frequencies takes its position from under interleaved mRoPE (Qwen3-VL / Qwen3.5).
 pub fn frequency_axes(half: usize, section: [usize; 3]) -> Vec<usize> {
     (0..half)
         .map(|i| match i % 3 {
@@ -49,11 +49,42 @@ pub fn frequency_axes(half: usize, section: [usize; 3]) -> Vec<usize> {
         .collect()
 }
 
+/// The axis each of the `half` rotary frequencies takes under chunked
+/// mRoPE (Qwen2-VL / Qwen2.5-VL): contiguous `[T, H, W]` bands summing to `half`.
+pub fn frequency_axes_chunked(half: usize, section: [usize; 3]) -> Vec<usize> {
+    let t_end = section[0].min(half);
+    let h_end = (t_end + section[1]).min(half);
+    (0..half)
+        .map(|i| {
+            if i < t_end {
+                0
+            } else if i < h_end {
+                1
+            } else {
+                2
+            }
+        })
+        .collect()
+}
+
 impl MropeTables {
-    /// Build the tables for `positions`, a `[3, L]` int32 array of temporal,
-    /// row and column positions, from `rope`'s frequencies and attention
-    /// factor (transformers multiplies both `cos` and `sin` by it).
+    /// Build interleaved mRoPE tables (Qwen3-VL / Qwen3.5) for `positions` (`[3, L]`).
     pub fn new(positions: &Array, rope: &RotaryEmbedding, section: [usize; 3]) -> Self {
+        Self::new_with_layout(positions, rope, section, true)
+    }
+
+    /// Build chunked mRoPE tables (Qwen2-VL / Qwen2.5-VL) for `positions` (`[3, L]`).
+    pub fn new_chunked(positions: &Array, rope: &RotaryEmbedding, section: [usize; 3]) -> Self {
+        Self::new_with_layout(positions, rope, section, false)
+    }
+
+    /// Build mRoPE tables for `positions` (`[3, L]`), interleaved or chunked.
+    pub fn new_with_layout(
+        positions: &Array,
+        rope: &RotaryEmbedding,
+        section: [usize; 3],
+        interleaved: bool,
+    ) -> Self {
         let reach = if rope.rotary().scaling.depends_on_reach() {
             positions
                 .as_dtype(Dtype::Float32.as_i32())
@@ -63,21 +94,27 @@ impl MropeTables {
         } else {
             0
         };
-        Self::with_frequencies(
+        let half = (rope.dims() / 2) as usize;
+        let axes = if interleaved {
+            frequency_axes(half, section)
+        } else {
+            frequency_axes_chunked(half, section)
+        };
+        Self::with_frequencies_and_axes(
             positions,
             rope.dims(),
             &rope.inverse_frequencies(reach),
             rope.attention_factor(),
-            section,
+            &axes,
         )
     }
 
-    fn with_frequencies(
+    fn with_frequencies_and_axes(
         positions: &Array,
         rope_dims: i32,
         inverse_frequencies: &[f32],
         gain: f32,
-        section: [usize; 3],
+        axes_list: &[usize],
     ) -> Self {
         let half = (rope_dims / 2) as usize;
         assert_eq!(
@@ -85,10 +122,7 @@ impl MropeTables {
             half,
             "one inverse frequency per rotary pair"
         );
-        let axes: Vec<i32> = frequency_axes(half, section)
-            .into_iter()
-            .map(|axis| axis as i32)
-            .collect();
+        let axes: Vec<i32> = axes_list.iter().map(|&axis| axis as i32).collect();
         let axes = Array::from_i32_slice(&axes);
         // [3, L] -> [half, L]: each frequency's own position row.
         let per_frequency = positions

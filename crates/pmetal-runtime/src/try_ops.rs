@@ -332,6 +332,18 @@ impl InlineArray {
         })
     }
 
+    /// Checked 3-D convolution (NDHWC, MLX standard).
+    pub fn try_conv3d(
+        &self,
+        weight: &Self,
+        stride: [i32; 3],
+        padding: [i32; 3],
+        dilation: [i32; 3],
+        groups: i32,
+    ) -> RuntimeResult<Self> {
+        checked(|| self.conv3d(weight, stride, padding, dilation, groups))
+    }
+
     /// Checked tri-inverse (lower or upper triangular). `use_cpu=true` forces
     /// CPU dispatch (as the WY factorization uses it).
     pub fn try_tri_inv(&self, upper: bool, use_cpu: bool) -> RuntimeResult<Self> {

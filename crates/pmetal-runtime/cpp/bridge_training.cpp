@@ -868,6 +868,20 @@ void mlx_inline_conv2d(mlx_inline_array* dst, const mlx_inline_array* input,
     });
 }
 
+void mlx_inline_conv3d(mlx_inline_array* dst, const mlx_inline_array* input,
+                       const mlx_inline_array* weight,
+                       int stride_t, int stride_h, int stride_w,
+                       int pad_t, int pad_h, int pad_w,
+                       int dil_t, int dil_h, int dil_w, int groups) {
+    BRIDGE_TRY_DST("conv3d", dst, {
+        new (dst->buf) array(mlx::core::conv3d(
+                    as_arr(input), as_arr(weight),
+                    {stride_t, stride_h, stride_w},
+                    {pad_t, pad_h, pad_w},
+                    {dil_t, dil_h, dil_w}, groups));
+    });
+}
+
 // ── Gradient checkpointing ───────────────────────────────────────────────────
 //
 // Wraps a Rust forward function with mlx::core::checkpoint() so that

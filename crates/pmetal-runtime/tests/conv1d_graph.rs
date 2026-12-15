@@ -58,4 +58,21 @@ fn depthwise_and_standard_conv1d_stay_single_op_and_exact() {
         vals3.iter().all(|&v| (v - 32.0).abs() < 1e-4),
         "expected all 32.0, got {vals3:?}"
     );
+
+    // 3D convolution (NDHWC [1, 2, 2, 2, 1], weight [1, 2, 2, 2, 1] -> [1, 1, 1, 1, 1]).
+    // Values 1..=8 summed with all-ones kernel = 36.
+    let x4 =
+        InlineArray::from_f32_slice(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], &[1, 2, 2, 2, 1]);
+    let w4 = InlineArray::ones(&[1, 2, 2, 2, 1], Dtype::Float32.as_i32());
+    x4.eval();
+    w4.eval();
+    let mut y4 = x4.conv3d(&w4, [1, 1, 1], [0, 0, 0], [1, 1, 1], 1);
+    assert!(
+        graph_desc_count(&y4) <= 4,
+        "conv3d should stay O(1) nodes, got {}",
+        graph_desc_count(&y4)
+    );
+    assert_eq!(y4.shape(), &[1, 1, 1, 1, 1]);
+    let vals4 = y4.to_f32_vec(1).unwrap();
+    assert!((vals4[0] - 36.0).abs() < 1e-4, "conv3d got {}", vals4[0]);
 }

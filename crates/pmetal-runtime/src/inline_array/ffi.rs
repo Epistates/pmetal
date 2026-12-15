@@ -1112,6 +1112,21 @@ bridge_extern! {
         dil_w: i32,
         groups: i32,
     );
+    pub(super) fn mlx_inline_conv3d(
+        dst: *mut RawBuf,
+        input: *const RawBuf,
+        weight: *const RawBuf,
+        stride_t: i32,
+        stride_h: i32,
+        stride_w: i32,
+        pad_t: i32,
+        pad_h: i32,
+        pad_w: i32,
+        dil_t: i32,
+        dil_h: i32,
+        dil_w: i32,
+        groups: i32,
+    );
 
     // ── Fused QLoRA codebook linear (forward GEMV/GEMM + custom_vjp GEMM_NT) ──
     pub(super) fn mlx_inline_codebook_linear_fused(

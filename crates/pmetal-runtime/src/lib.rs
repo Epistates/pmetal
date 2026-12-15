@@ -70,6 +70,7 @@ pub use optimizer::{AdamW, ParamClass, ParamSet};
 pub mod disk_embedding;
 pub mod memory;
 pub mod nn;
+pub mod plugin_abi;
 pub mod rope;
 
 pub mod mlx_quant;

@@ -206,12 +206,11 @@ impl Family {
         let mt = model_type.to_ascii_lowercase();
         let mt = mt.strip_suffix("_mtp").unwrap_or(&mt);
         match mt {
-            "qwen3_next" => Some(Self::Next),
-            "qwen3_5" | "qwen3.5" | "qwen3_5_text" | "qwen3_6" | "qwen3.6" | "qwen3_6_text" => {
-                Some(Self::Dense)
-            }
-            "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen3_6_moe" | "qwen3_6_moe_text"
-            | "fish_omni" | "fish_omni_text" => Some(Self::Moe),
+            "qwen3_next" | "qwen3next" => Some(Self::Next),
+            "qwen3_5" | "qwen3.5" | "qwen35" | "qwen3_5_text" | "qwen3_6" | "qwen3.6"
+            | "qwen3_6_text" => Some(Self::Dense),
+            "qwen3_5_moe" | "qwen35moe" | "qwen3_5_moe_text" | "qwen3_6_moe"
+            | "qwen3_6_moe_text" | "fish_omni" | "fish_omni_text" => Some(Self::Moe),
             _ => None,
         }
     }

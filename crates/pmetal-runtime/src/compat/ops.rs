@@ -334,6 +334,17 @@ pub fn conv1d(
 ) -> Array {
     input.conv1d(weight, stride, padding, dilation, groups)
 }
+/// 3-D convolution in MLX `NDHWC` layout.
+pub fn conv3d(
+    input: &Array,
+    weight: &Array,
+    stride: [i32; 3],
+    padding: [i32; 3],
+    dilation: [i32; 3],
+    groups: i32,
+) -> Array {
+    input.conv3d(weight, stride, padding, dilation, groups)
+}
 /// Hyperbolic tangent, `mx.tanh`. Keeps the input dtype.
 pub fn tanh(a: &Array) -> Array {
     a.tanh()
