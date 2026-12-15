@@ -1,0 +1,473 @@
+//! End-to-end Lightricks LTX-Video T2V & I2V pipeline (`LtxVideoPipeline`).
+
+pub mod config;
+pub mod model;
+
+pub use config::{LtxTransformerConfig, LtxVaeConfig, is_ltx_video_dir};
+pub use model::{LtxTransformer3D, LtxVae3D};
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use pmetal_image::{FlowMatchEulerDiscreteConfig, FlowMatchEulerDiscreteScheduler, T5EncoderModel};
+use pmetal_runtime::compat::{Array, Dtype, ops};
+use pmetal_runtime::inline_array::clear_cache;
+
+use crate::config::{WanPipelineConfig, WanRequest, WanVariant};
+use crate::error::Result;
+use crate::pipeline::{
+    VideoEvent, VideoReport, VideoStage, deterministic_gaussian_noise, load_image_ndhwc_frame,
+    write_frames,
+};
+
+/// Native Apple Silicon Lightricks LTX-Video pipeline (T2V & I2V).
+pub struct LtxVideoPipeline {
+    bundle_dir: PathBuf,
+    config: WanPipelineConfig,
+    text_encoder: Option<T5EncoderModel>,
+    transformer: Option<LtxTransformer3D>,
+    vae: Option<LtxVae3D>,
+}
+
+impl LtxVideoPipeline {
+    /// Prepare an LTX-Video Diffusers bundle directory (`text_encoder/`, `transformer/`, `vae/`).
+    pub fn from_dir(dir: impl AsRef<Path>, config: WanPipelineConfig) -> Result<Self> {
+        let bundle_dir = dir.as_ref().to_path_buf();
+        if !config.staged {
+            let te_dir = bundle_dir.join("text_encoder");
+            let tok = bundle_dir.join("tokenizer").join("tokenizer.json");
+            let text_encoder = Some(T5EncoderModel::from_dir(
+                &te_dir,
+                tok.is_file().then_some(tok.as_path()),
+                256,
+                config.precision.to_quant_mode(),
+            )?);
+            let transformer = Some(LtxTransformer3D::from_dir(
+                &bundle_dir.join("transformer"),
+                Dtype::Bfloat16,
+                config.precision.to_quant_mode(),
+            )?);
+            let vae = Some(LtxVae3D::from_dir(
+                &bundle_dir.join("vae"),
+                Dtype::Bfloat16,
+            )?);
+            return Ok(Self {
+                bundle_dir,
+                config,
+                text_encoder,
+                transformer,
+                vae,
+            });
+        }
+        Ok(Self {
+            bundle_dir,
+            config,
+            text_encoder: None,
+            transformer: None,
+            vae: None,
+        })
+    }
+
+    /// Construct from pre-built components (useful in unit tests).
+    pub fn from_parts(
+        text_encoder: T5EncoderModel,
+        transformer: LtxTransformer3D,
+        vae: LtxVae3D,
+    ) -> Self {
+        Self {
+            bundle_dir: PathBuf::new(),
+            config: WanPipelineConfig {
+                staged: false,
+                ..WanPipelineConfig::default()
+            },
+            text_encoder: Some(text_encoder),
+            transformer: Some(transformer),
+            vae: Some(vae),
+        }
+    }
+
+    fn load_text_encoder(&self) -> Result<T5EncoderModel> {
+        let te_dir = self.bundle_dir.join("text_encoder");
+        let tok = self.bundle_dir.join("tokenizer").join("tokenizer.json");
+        Ok(T5EncoderModel::from_dir(
+            &te_dir,
+            tok.is_file().then_some(tok.as_path()),
+            256,
+            self.config.precision.to_quant_mode(),
+        )?)
+    }
+
+    fn load_transformer(&self) -> Result<LtxTransformer3D> {
+        LtxTransformer3D::from_dir(
+            &self.bundle_dir.join("transformer"),
+            Dtype::Bfloat16,
+            self.config.precision.to_quant_mode(),
+        )
+    }
+
+    fn load_vae(&self) -> Result<LtxVae3D> {
+        LtxVae3D::from_dir(&self.bundle_dir.join("vae"), Dtype::Bfloat16)
+    }
+
+    /// Run text-to-video or image-to-video generation writing MP4/GIF to `request.output_path`.
+    pub fn generate(
+        &mut self,
+        request: &WanRequest,
+        mut on_event: Option<&mut dyn FnMut(VideoEvent)>,
+    ) -> Result<VideoReport> {
+        let start = Instant::now();
+        if let Some(cb) = on_event.as_deref_mut() {
+            cb(VideoEvent::Stage(VideoStage::EncodingText));
+        }
+
+        if self.text_encoder.is_none() {
+            self.text_encoder = Some(self.load_text_encoder()?);
+        }
+        let (pos_emb, neg_emb) = {
+            let te = self.text_encoder.as_ref().expect("just loaded");
+            let (p, _) = te.encode_prompt(&request.prompt)?;
+            let n = if request.guidance_scale > 1.0 {
+                let (ne, _) = te.encode_prompt(&request.negative_prompt)?;
+                Some(ne)
+            } else {
+                None
+            };
+            p.eval();
+            if let Some(ref ne) = n {
+                ne.eval();
+            }
+            (p, n)
+        };
+        if self.config.staged {
+            self.text_encoder = None;
+            clear_cache();
+        }
+
+        self.generate_from_embeddings(request, &pos_emb, neg_emb.as_ref(), on_event, start)
+    }
+
+    /// Denoise & decode directly from precomputed T5 text embeddings (exposed for tests and callers).
+    pub fn generate_from_embeddings(
+        &mut self,
+        request: &WanRequest,
+        pos_emb: &Array,
+        neg_emb: Option<&Array>,
+        mut on_event: Option<&mut dyn FnMut(VideoEvent)>,
+        start: Instant,
+    ) -> Result<VideoReport> {
+        if self.transformer.is_none() {
+            self.transformer = Some(self.load_transformer()?);
+        }
+        let dit_cfg = self.transformer.as_ref().expect("loaded").config().clone();
+        let (spatial_ratio, temp_ratio) = {
+            if self.vae.is_none() && self.bundle_dir.join("vae").is_dir() {
+                self.vae = Some(self.load_vae()?);
+            }
+            if let Some(ref vae) = self.vae {
+                let st_scales = vae
+                    .config()
+                    .spatio_temporal_scaling
+                    .iter()
+                    .filter(|&&b| b)
+                    .count()
+                    .max(1);
+                let factor = (1usize << st_scales) * vae.config().patch_size.max(1);
+                let tfactor = 1usize << st_scales;
+                (factor as u32, tfactor)
+            } else {
+                (32u32, 8usize)
+            }
+        };
+
+        let lat_h = (request.height / spatial_ratio).max(1) as usize;
+        let lat_w = (request.width / spatial_ratio).max(1) as usize;
+        let lat_f = ((request.num_frames.saturating_sub(1)) / temp_ratio + 1).max(1);
+        let c_lat = dit_cfg.in_channels;
+        let seq_len = lat_f * lat_h * lat_w;
+
+        let cond_first = if let Some(ref img_path) = request.image_path {
+            if let Some(cb) = on_event.as_deref_mut() {
+                cb(VideoEvent::Stage(VideoStage::EncodingCondition));
+            }
+            if self.vae.is_none() {
+                self.vae = Some(self.load_vae()?);
+            }
+            let frame = load_image_ndhwc_frame(img_path, request.width, request.height)?;
+            Some(
+                self.vae
+                    .as_ref()
+                    .expect("just loaded")
+                    .encode_first_frame_approx(&frame, lat_h as i32, lat_w as i32)
+                    .reshape(&[1, (lat_h * lat_w) as i32, c_lat as i32]),
+            )
+        } else {
+            None
+        };
+        if self.config.staged {
+            self.vae = None;
+            clear_cache();
+        }
+
+        let noise_vec = deterministic_gaussian_noise(seq_len * c_lat, request.seed);
+        let mut latents = Array::from_f32_slice(&noise_vec, &[1, seq_len as i32, c_lat as i32]);
+
+        let mut sched =
+            FlowMatchEulerDiscreteScheduler::new(FlowMatchEulerDiscreteConfig::default());
+        sched.set_timesteps(request.num_inference_steps, None)?;
+        let total = sched.timesteps().len();
+
+        if let Some(cb) = on_event.as_deref_mut() {
+            cb(VideoEvent::Stage(VideoStage::DenoisingHighNoise));
+        }
+
+        for (step_idx, &sigma) in sched.timesteps().to_vec().iter().enumerate() {
+            if let Some(ref c0) = cond_first
+                && lat_f > 1
+            {
+                let rest = ops::slice_axis(&latents, 1, (lat_h * lat_w) as i32, seq_len as i32);
+                latents = ops::concatenate_axis(&[c0, &rest], 1);
+            }
+
+            let dit = self.transformer.as_ref().expect("loaded");
+            let ts = Array::from_f32_slice(&[sigma], &[1]);
+            let v_cond = dit.forward(&latents, pos_emb, &ts, [lat_f, lat_h, lat_w]);
+            let velocity = if let Some(ne) = neg_emb
+                && request.guidance_scale > 1.0
+            {
+                let v_uncond = dit.forward(&latents, ne, &ts, [lat_f, lat_h, lat_w]);
+                let scale = Array::from_f32(request.guidance_scale);
+                v_uncond.add(&v_cond.subtract(&v_uncond).multiply(&scale))
+            } else {
+                v_cond
+            };
+            latents = sched.step(&velocity, step_idx, &latents)?;
+            latents.eval();
+
+            if let Some(cb) = on_event.as_deref_mut() {
+                cb(VideoEvent::Step {
+                    step: step_idx + 1,
+                    total_steps: total,
+                    timestep: sigma,
+                    expert: 1,
+                });
+            }
+        }
+
+        if self.config.staged {
+            self.transformer = None;
+            clear_cache();
+        }
+
+        if let Some(cb) = on_event.as_deref_mut() {
+            cb(VideoEvent::Stage(VideoStage::DecodingVideo));
+        }
+        if self.vae.is_none() {
+            self.vae = Some(self.load_vae()?);
+        }
+        let vae = self.vae.as_ref().expect("just loaded");
+        let latents_ndhwc =
+            latents.reshape(&[1, lat_f as i32, lat_h as i32, lat_w as i32, c_lat as i32]);
+        let decoded = vae.decode(&latents_ndhwc)?;
+        decoded.eval();
+        if self.config.staged {
+            self.vae = None;
+            clear_cache();
+        }
+
+        if let Some(cb) = on_event {
+            cb(VideoEvent::Stage(VideoStage::WritingOutput));
+        }
+        let (out_frames, out_w, out_h) = write_frames(
+            &request.output_path,
+            &decoded,
+            request.fps,
+            &request.video_codec,
+            request.video_crf,
+        )?;
+        Ok(VideoReport {
+            output_path: request.output_path.clone(),
+            variant: WanVariant::LtxVideo,
+            width: out_w,
+            height: out_h,
+            num_frames: out_frames,
+            fps: request.fps,
+            seed: request.seed,
+            elapsed_secs: start.elapsed().as_secs_f64(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pmetal_image::{T5Config, T5EncoderModel};
+    use std::collections::HashMap;
+
+    #[test]
+    fn tiny_ltx_dit_and_vae_end_to_end_gif() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_gif = dir.path().join("ltx_test.gif");
+
+        let t5_cfg = T5Config {
+            model_type: Some("t5".to_string()),
+            vocab_size: 16,
+            d_model: 16,
+            d_kv: 4,
+            d_ff: 24,
+            num_layers: 1,
+            num_heads: 4,
+            relative_attention_num_buckets: 8,
+            relative_attention_max_distance: 16,
+            layer_norm_epsilon: 1e-6,
+            dense_act_fn: "gelu_new".to_string(),
+            feed_forward_proj: Some("gated-gelu".to_string()),
+            is_gated_act: true,
+            pad_token_id: 0,
+            eos_token_id: 1,
+        };
+        let mut t5_w = HashMap::new();
+        t5_w.insert(
+            "shared.weight".into(),
+            Array::ones(&[16, 16], Dtype::Float32.as_i32()),
+        );
+        for k in ["q", "k", "v", "o"] {
+            t5_w.insert(
+                format!("encoder.block.0.layer.0.SelfAttention.{k}.weight"),
+                Array::ones(&[16, 16], Dtype::Float32.as_i32()).multiply(&Array::from_f32(0.02)),
+            );
+        }
+        t5_w.insert(
+            "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight".into(),
+            Array::zeros(&[8, 4], Dtype::Float32.as_i32()),
+        );
+        t5_w.insert(
+            "encoder.block.0.layer.0.layer_norm.weight".into(),
+            Array::ones(&[16], Dtype::Float32.as_i32()),
+        );
+        t5_w.insert(
+            "encoder.block.0.layer.1.layer_norm.weight".into(),
+            Array::ones(&[16], Dtype::Float32.as_i32()),
+        );
+        t5_w.insert(
+            "encoder.block.0.layer.1.DenseReluDense.wi_0.weight".into(),
+            Array::ones(&[24, 16], Dtype::Float32.as_i32()).multiply(&Array::from_f32(0.02)),
+        );
+        t5_w.insert(
+            "encoder.block.0.layer.1.DenseReluDense.wi_1.weight".into(),
+            Array::ones(&[24, 16], Dtype::Float32.as_i32()).multiply(&Array::from_f32(0.02)),
+        );
+        t5_w.insert(
+            "encoder.block.0.layer.1.DenseReluDense.wo.weight".into(),
+            Array::ones(&[16, 24], Dtype::Float32.as_i32()).multiply(&Array::from_f32(0.02)),
+        );
+        t5_w.insert(
+            "encoder.final_layer_norm.weight".into(),
+            Array::ones(&[16], Dtype::Float32.as_i32()),
+        );
+        let t5 = T5EncoderModel::from_tensors(
+            t5_cfg,
+            &mut t5_w,
+            None,
+            Dtype::Float32,
+            pmetal_image::QuantizationMode::None,
+        )
+        .unwrap();
+
+        let dit_cfg = LtxTransformerConfig {
+            in_channels: 6,
+            out_channels: 6,
+            num_attention_heads: 2,
+            attention_head_dim: 6,
+            num_layers: 1,
+            caption_channels: 16,
+            cross_attention_dim: 12,
+            norm_eps: 1e-6,
+        };
+        let d = dit_cfg.inner_dim() as i32; // 12
+        let mut dw = HashMap::new();
+        let insert_lin = |m: &mut HashMap<String, Array>, p: &str, r: i32, c: i32| {
+            m.insert(
+                format!("{p}.weight"),
+                Array::ones(&[r, c], Dtype::Float32.as_i32()).multiply(&Array::from_f32(0.02)),
+            );
+            m.insert(
+                format!("{p}.bias"),
+                Array::zeros(&[r], Dtype::Float32.as_i32()),
+            );
+        };
+        insert_lin(&mut dw, "proj_in", d, 6);
+        insert_lin(&mut dw, "caption_projection.linear_1", 12, 16);
+        insert_lin(&mut dw, "caption_projection.linear_2", 12, 12);
+        insert_lin(&mut dw, "time_embed.emb.timestep_embedder.linear_1", d, 256);
+        insert_lin(&mut dw, "time_embed.emb.timestep_embedder.linear_2", d, d);
+        insert_lin(&mut dw, "time_embed.linear", 6 * d, d);
+        dw.insert(
+            "transformer_blocks.0.scale_shift_table".into(),
+            Array::zeros(&[6, d], Dtype::Float32.as_i32()),
+        );
+        for attn in ["attn1", "attn2"] {
+            let p = format!("transformer_blocks.0.{attn}");
+            insert_lin(&mut dw, &format!("{p}.to_q"), d, d);
+            insert_lin(&mut dw, &format!("{p}.to_k"), d, d);
+            insert_lin(&mut dw, &format!("{p}.to_v"), d, d);
+            insert_lin(&mut dw, &format!("{p}.to_out.0"), d, d);
+        }
+        insert_lin(&mut dw, "transformer_blocks.0.ff.net.0.proj", 4 * d, d);
+        insert_lin(&mut dw, "transformer_blocks.0.ff.net.2", d, 4 * d);
+        dw.insert(
+            "scale_shift_table".into(),
+            Array::zeros(&[2, d], Dtype::Float32.as_i32()),
+        );
+        insert_lin(&mut dw, "proj_out", 6, d);
+        let dit = LtxTransformer3D::from_tensors(
+            dit_cfg,
+            &mut dw,
+            Dtype::Float32,
+            pmetal_image::QuantizationMode::None,
+        )
+        .unwrap();
+
+        let vae_cfg = LtxVaeConfig {
+            in_channels: 3,
+            out_channels: 3,
+            latent_channels: 6,
+            block_out_channels: vec![6],
+            layers_per_block: vec![1],
+            patch_size: 2,
+            spatio_temporal_scaling: vec![false],
+            latents_mean: None,
+            latents_std: None,
+            norm_eps: 1e-6,
+        };
+        let mut vw = HashMap::new();
+        vw.insert(
+            "decoder.conv_in.weight".into(),
+            Array::ones(&[6, 6, 1, 1, 1], Dtype::Float32.as_i32()).multiply(&Array::from_f32(0.05)),
+        );
+        vw.insert(
+            "decoder.conv_out.weight".into(),
+            Array::ones(&[12, 6, 1, 1, 1], Dtype::Float32.as_i32())
+                .multiply(&Array::from_f32(0.05)),
+        );
+        let vae = LtxVae3D::from_tensors(vae_cfg, &mut vw, Dtype::Float32).unwrap();
+
+        let pos = t5
+            .forward_ids(&Array::from_slice(&[1i32, 2, 3], &[1, 3]), None)
+            .unwrap();
+        let mut pipe = LtxVideoPipeline::from_parts(t5, dit, vae);
+        let mut req = WanRequest::new("flying drone");
+        req.width = 4;
+        req.height = 4;
+        req.num_frames = 2;
+        req.num_inference_steps = 2;
+        req.guidance_scale = 1.0;
+        req.fps = 8.0;
+        req.output_path = out_gif.clone();
+
+        let report = pipe
+            .generate_from_embeddings(&req, &pos, None, None, Instant::now())
+            .unwrap();
+        assert_eq!(report.variant, WanVariant::LtxVideo);
+        assert!(out_gif.is_file());
+    }
+}

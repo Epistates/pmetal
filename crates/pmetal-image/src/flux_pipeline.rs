@@ -16,6 +16,7 @@ use crate::lora::LoraSpec;
 use crate::scheduler::{
     FlowMatchEulerDiscreteConfig, FlowMatchEulerDiscreteScheduler, calculate_dynamic_shift,
 };
+use crate::text_encoders::{ClipTextModel, T5EncoderModel};
 use crate::vae::AutoencoderKl;
 use crate::weights::{find_gguf_file, resolve_bundle_dir_and_gguf, resolve_safetensors_files};
 
@@ -99,10 +100,13 @@ pub struct FluxPipeline {
     vae: AutoencoderKl,
     transformer: FluxTransformer2D,
     scheduler: FlowMatchEulerDiscreteScheduler,
+    text_encoder: Option<ClipTextModel>,
+    text_encoder_2: Option<T5EncoderModel>,
 }
 
 impl FluxPipeline {
-    /// Load a FLUX.1 Diffusers bundle (`vae/`, `transformer/`, `scheduler/scheduler_config.json`).
+    /// Load a FLUX.1 Diffusers bundle (`vae/`, `transformer/`, `scheduler/`, and optional
+    /// `text_encoder/` + `text_encoder_2/`).
     pub fn from_dir(
         model_dir: &Path,
         quantize: QuantizationMode,
@@ -134,10 +138,43 @@ impl FluxPipeline {
         } else {
             FlowMatchEulerDiscreteConfig::default()
         };
+
+        let clip_dir = resolved_dir.join("text_encoder");
+        let text_encoder = if clip_dir.join("config.json").is_file() {
+            let tok = resolved_dir.join("tokenizer").join("tokenizer.json");
+            Some(ClipTextModel::from_dir(
+                &clip_dir,
+                tok.is_file().then_some(tok.as_path()),
+                QuantizationMode::None,
+            )?)
+        } else {
+            None
+        };
+
+        let t5_dir = resolved_dir.join("text_encoder_2");
+        let text_encoder_2 = if t5_dir.join("config.json").is_file() {
+            let tok = resolved_dir.join("tokenizer_2").join("tokenizer.json");
+            let max_seq_len = if transformer.config().guidance_embeds {
+                512
+            } else {
+                256
+            };
+            Some(T5EncoderModel::from_dir(
+                &t5_dir,
+                tok.is_file().then_some(tok.as_path()),
+                max_seq_len,
+                quantize,
+            )?)
+        } else {
+            None
+        };
+
         Ok(Self {
             vae,
             transformer,
             scheduler: FlowMatchEulerDiscreteScheduler::new(sched_cfg),
+            text_encoder,
+            text_encoder_2,
         })
     }
 
@@ -151,7 +188,73 @@ impl FluxPipeline {
             vae,
             transformer,
             scheduler,
+            text_encoder: None,
+            text_encoder_2: None,
         }
+    }
+
+    /// Attach CLIP-L (`text_encoder`) and T5-XXL (`text_encoder_2`) encoders for end-to-end
+    /// text-prompt generation.
+    pub fn with_text_encoders(
+        mut self,
+        text_encoder: ClipTextModel,
+        text_encoder_2: T5EncoderModel,
+    ) -> Self {
+        self.text_encoder = Some(text_encoder);
+        self.text_encoder_2 = Some(text_encoder_2);
+        self
+    }
+
+    /// Whether both CLIP-L and T5-XXL text encoders are loaded.
+    pub fn has_text_encoders(&self) -> bool {
+        self.text_encoder.is_some() && self.text_encoder_2.is_some()
+    }
+
+    /// Encode a text prompt using CLIP-L (pooled) and T5-XXL (`prompt_embeds`).
+    pub fn encode_prompt(&self, prompt: &str) -> Result<(Array, Array)> {
+        let clip = self.text_encoder.as_ref().ok_or_else(|| {
+            ImageError::InvalidConfig(
+                "FLUX text_encoder (CLIP-L) is not loaded; load a full Diffusers bundle or pass precomputed embeddings".to_string(),
+            )
+        })?;
+        let t5 = self.text_encoder_2.as_ref().ok_or_else(|| {
+            ImageError::InvalidConfig(
+                "FLUX text_encoder_2 (T5-XXL) is not loaded; load a full Diffusers bundle or pass precomputed embeddings".to_string(),
+            )
+        })?;
+        let (_clip_hidden, pooled) = clip.encode_prompt(prompt)?;
+        let (prompt_embeds, _mask) = t5.encode_prompt(prompt)?;
+        Ok((prompt_embeds, pooled))
+    }
+
+    /// Text-to-image generation directly from a text `prompt`.
+    pub fn generate(&self, prompt: &str, opts: &FluxGenerationOptions) -> Result<RgbImage> {
+        let (prompt_embeds, pooled) = self.encode_prompt(prompt)?;
+        self.generate_from_embeddings(&prompt_embeds, &pooled, opts)
+    }
+
+    /// Text-conditioned image-to-image editing directly from `init_image` and a `prompt`.
+    pub fn img2img(
+        &self,
+        init_image: &DynamicImage,
+        prompt: &str,
+        strength: f32,
+        opts: &FluxGenerationOptions,
+    ) -> Result<RgbImage> {
+        let (prompt_embeds, pooled) = self.encode_prompt(prompt)?;
+        self.img2img_from_embeddings(init_image, &prompt_embeds, &pooled, strength, opts)
+    }
+
+    /// Load an input image from disk and run [`Self::img2img`].
+    pub fn img2img_file(
+        &self,
+        init_image_path: &Path,
+        prompt: &str,
+        strength: f32,
+        opts: &FluxGenerationOptions,
+    ) -> Result<RgbImage> {
+        let init_image = image::open(init_image_path)?;
+        self.img2img(&init_image, prompt, strength, opts)
     }
 
     fn decode_packed_latents_rgb(
@@ -447,5 +550,49 @@ mod tests {
             out.as_raw(),
             "img2img should produce a distinct output from t2i"
         );
+
+        let clip_cfg = crate::text_encoders::ClipTextConfig {
+            vocab_size: 32,
+            hidden_size: 8,
+            intermediate_size: 16,
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            max_position_embeddings: 8,
+            layer_norm_eps: 1e-5,
+            hidden_act: "quick_gelu".to_string(),
+            eos_token_id: 31,
+            pad_token_id: 31,
+        };
+        let t5_cfg = crate::text_encoders::T5Config {
+            model_type: Some("t5".to_string()),
+            vocab_size: 32,
+            d_model: 16,
+            d_kv: 4,
+            d_ff: 24,
+            num_layers: 1,
+            num_heads: 4,
+            relative_attention_num_buckets: 8,
+            relative_attention_max_distance: 16,
+            layer_norm_epsilon: 1e-6,
+            dense_act_fn: "gelu_new".to_string(),
+            feed_forward_proj: Some("gated-gelu".to_string()),
+            is_gated_act: true,
+            pad_token_id: 0,
+            eos_token_id: 1,
+        };
+        let clip = crate::text_encoders::tests::synthetic_tiny_clip(&clip_cfg);
+        let t5 = crate::text_encoders::tests::synthetic_tiny_t5(&t5_cfg);
+        let (_, pooled_enc) = clip
+            .forward_ids(&Array::from_slice(&[2i32, 4, 31], &[1, 3]))
+            .unwrap();
+        let t5_enc = t5
+            .forward_ids(&Array::from_slice(&[5i32, 8, 1], &[1, 3]), None)
+            .unwrap();
+        let with_enc = tiny_flux_pipeline().with_text_encoders(clip, t5);
+        assert!(with_enc.has_text_encoders());
+        let enc_img = with_enc
+            .generate_from_embeddings(&t5_enc, &pooled_enc, &opts)
+            .unwrap();
+        assert_eq!(enc_img.dimensions(), (8, 8));
     }
 }

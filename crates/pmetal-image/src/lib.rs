@@ -26,6 +26,7 @@ pub mod lora;
 pub mod pipeline;
 pub mod postprocess;
 pub mod scheduler;
+pub mod text_encoders;
 pub mod tiling;
 pub mod vae;
 pub mod video;
@@ -49,10 +50,14 @@ pub use postprocess::{BitDepth, ColorFix};
 pub use scheduler::{
     FlowMatchEulerDiscreteConfig, FlowMatchEulerDiscreteScheduler, calculate_dynamic_shift,
 };
+pub use text_encoders::{
+    ClipTextConfig, ClipTextModel, T5Config, T5EncoderModel, clean_t5_prompt,
+    compute_t5_relative_position_buckets,
+};
 pub use vae::{AutoencoderKl, AutoencoderKlConfig};
 pub use video::{
-    FrameProgress, VideoProbe, VideoUpscaleOptions, VideoUpscaleReport, is_gif_path, is_video_path,
-    probe_video,
+    FrameProgress, VideoPipeEncoder, VideoProbe, VideoUpscaleOptions, VideoUpscaleReport,
+    is_gif_path, is_video_path, probe_video,
 };
 pub use weights::{SavedQuantConfig, resolve_bundle_dir_and_gguf};
 

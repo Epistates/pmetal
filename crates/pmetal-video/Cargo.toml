@@ -1,0 +1,39 @@
+[package]
+autotests = false
+name = "pmetal-video"
+description = "Native Apple Silicon video generation on MLX: Wan2.2 TI2V-5B, T2V-A14B, and I2V-A14B pipelines"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+documentation = "https://epistates.github.io/pmetal/pmetal_video/"
+keywords = ["video-generation", "diffusion", "wan", "apple-silicon", "mlx"]
+categories = ["multimedia::video", "science"]
+exclude = ["tests/"]
+
+[dependencies]
+pmetal-core = { workspace = true }
+pmetal-gguf = { workspace = true }
+pmetal-image = { workspace = true }
+pmetal-runtime = { workspace = true }
+image = { workspace = true }
+safetensors = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokenizers = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# Fail every test at the runtime op that throws (pmetal-runtime `strict-errors`).
+pmetal-runtime = { workspace = true, features = ["strict-errors"] }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+# Apple Silicon only: document the platform the crate runs on.
+targets = ["aarch64-apple-darwin"]

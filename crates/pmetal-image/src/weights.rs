@@ -57,26 +57,34 @@ impl SavedQuantConfig {
 }
 
 /// Resolve single or sharded `.safetensors` files under a component directory.
-pub(crate) fn resolve_safetensors_files(component_dir: &Path) -> Result<Vec<PathBuf>> {
-    let index_path = component_dir.join("diffusion_pytorch_model.safetensors.index.json");
-    if index_path.is_file() {
-        let index: SafetensorsIndex = serde_json::from_str(&std::fs::read_to_string(&index_path)?)?;
-        let unique: BTreeSet<&str> = index.weight_map.values().map(String::as_str).collect();
-        if unique.is_empty() {
-            return Err(ImageError::WeightLoad(format!(
-                "index {} has an empty weight_map",
-                index_path.display()
-            )));
+pub fn resolve_safetensors_files(component_dir: &Path) -> Result<Vec<PathBuf>> {
+    for index_name in [
+        "diffusion_pytorch_model.safetensors.index.json",
+        "model.safetensors.index.json",
+    ] {
+        let index_path = component_dir.join(index_name);
+        if index_path.is_file() {
+            let index: SafetensorsIndex =
+                serde_json::from_str(&std::fs::read_to_string(&index_path)?)?;
+            let unique: BTreeSet<&str> = index.weight_map.values().map(String::as_str).collect();
+            if unique.is_empty() {
+                return Err(ImageError::WeightLoad(format!(
+                    "index {} has an empty weight_map",
+                    index_path.display()
+                )));
+            }
+            return Ok(unique
+                .into_iter()
+                .map(|name| component_dir.join(name))
+                .collect());
         }
-        return Ok(unique
-            .into_iter()
-            .map(|name| component_dir.join(name))
-            .collect());
     }
 
-    let single = component_dir.join("diffusion_pytorch_model.safetensors");
-    if single.is_file() {
-        return Ok(vec![single]);
+    for single_name in ["diffusion_pytorch_model.safetensors", "model.safetensors"] {
+        let single = component_dir.join(single_name);
+        if single.is_file() {
+            return Ok(vec![single]);
+        }
     }
 
     let mut found = Vec::new();
@@ -97,7 +105,7 @@ pub(crate) fn resolve_safetensors_files(component_dir: &Path) -> Result<Vec<Path
 }
 
 /// Auto-detect a single `.gguf` file in `component_dir` if no safetensors files are present.
-pub(crate) fn find_gguf_file(component_dir: &Path) -> Result<Option<PathBuf>> {
+pub fn find_gguf_file(component_dir: &Path) -> Result<Option<PathBuf>> {
     let mut ggufs = Vec::new();
     for entry in std::fs::read_dir(component_dir)? {
         let path = entry?.path();
@@ -110,7 +118,7 @@ pub(crate) fn find_gguf_file(component_dir: &Path) -> Result<Option<PathBuf>> {
 }
 
 /// Load every tensor from a Diffusers component directory (safetensors, or GGUF fallback).
-pub(crate) fn load_component_tensors(
+pub fn load_component_tensors(
     component_dir: &Path,
     gguf_dtype: Dtype,
 ) -> Result<HashMap<String, Array>> {
@@ -150,19 +158,19 @@ pub(crate) fn load_component_tensors(
 }
 
 /// Remove a required tensor from the map.
-pub(crate) fn take_tensor(tensors: &mut HashMap<String, Array>, key: &str) -> Result<Array> {
+pub fn take_tensor(tensors: &mut HashMap<String, Array>, key: &str) -> Result<Array> {
     tensors
         .remove(key)
         .ok_or_else(|| ImageError::WeightLoad(format!("missing tensor '{key}'")))
 }
 
 /// Remove an optional tensor from the map.
-pub(crate) fn take_opt_tensor(tensors: &mut HashMap<String, Array>, key: &str) -> Option<Array> {
+pub fn take_opt_tensor(tensors: &mut HashMap<String, Array>, key: &str) -> Option<Array> {
     tensors.remove(key)
 }
 
 /// Assert exact tensor shape.
-pub(crate) fn expect_shape(arr: &Array, expected: &[i32], key: &str) -> Result<()> {
+pub fn expect_shape(arr: &Array, expected: &[i32], key: &str) -> Result<()> {
     if arr.shape() != expected {
         return Err(ImageError::WeightLoad(format!(
             "tensor '{key}' has shape {:?}, expected {:?}",
@@ -174,7 +182,7 @@ pub(crate) fn expect_shape(arr: &Array, expected: &[i32], key: &str) -> Result<(
 }
 
 /// Cast array to target dtype only when it differs.
-pub(crate) fn cast_if_needed(arr: Array, dtype: Dtype) -> Array {
+pub fn cast_if_needed(arr: Array, dtype: Dtype) -> Array {
     if arr.dtype() == dtype {
         arr
     } else {
@@ -184,7 +192,7 @@ pub(crate) fn cast_if_needed(arr: Array, dtype: Dtype) -> Array {
 
 /// Take a dense linear weight `[out_features, in_features]`, transparently
 /// dequantizing FP8 (`weight_scale_inv` / `scale_weight`) if present.
-pub(crate) fn take_dense_linear_weight(
+pub fn take_dense_linear_weight(
     tensors: &mut HashMap<String, Array>,
     prefix: &str,
     out_features: usize,
@@ -207,7 +215,7 @@ pub(crate) fn take_dense_linear_weight(
 }
 
 /// Load a dense or pre-quantized [`Linear`] from `tensors`.
-pub(crate) fn load_linear_maybe_quantized(
+pub fn load_linear_maybe_quantized(
     tensors: &mut HashMap<String, Array>,
     prefix: &str,
     out_features: usize,
@@ -267,8 +275,58 @@ pub(crate) fn load_linear_maybe_quantized(
     Ok(Linear::from_weight(weight, bias))
 }
 
+/// Convert [`crate::QuantizationMode`] into optional MLX quantization parameters.
+pub fn quant_params_for_mode(quant: crate::QuantizationMode) -> Option<QuantParams> {
+    match quant {
+        crate::QuantizationMode::None => None,
+        crate::QuantizationMode::Q8 => Some(QuantParams {
+            bits: 8,
+            group_size: 64,
+            mode: QuantizedMode::Affine,
+        }),
+        crate::QuantizationMode::Q4 => Some(QuantParams {
+            bits: 4,
+            group_size: 64,
+            mode: QuantizedMode::Affine,
+        }),
+        crate::QuantizationMode::Mxfp4 => Some(QuantParams {
+            bits: 4,
+            group_size: 32,
+            mode: QuantizedMode::Mxfp4,
+        }),
+        crate::QuantizationMode::Nvfp4 => Some(QuantParams {
+            bits: 4,
+            group_size: 16,
+            mode: QuantizedMode::Nvfp4,
+        }),
+    }
+}
+
+/// Quantize a [`Linear`] in place when `quant` is non-`None` and evaluate all tensors.
+pub fn maybe_quantize_linear(linear: &mut Linear, quant: crate::QuantizationMode) -> Result<()> {
+    if let Some(params) = quant_params_for_mode(quant)
+        && linear.quant.is_none()
+    {
+        linear.quantize(params)?;
+    }
+    linear.weight.value.eval();
+    if let Some(ref b) = linear.bias.value {
+        b.eval();
+    }
+    if let Some(ref q) = linear.quant {
+        q.scales.eval();
+        if let Some(ref b) = q.biases {
+            b.eval();
+        }
+        if let Some(ref ts) = q.tensor_scale {
+            ts.eval();
+        }
+    }
+    Ok(())
+}
+
 /// Fuse three dense projections (`q`, `k`, `v`) or load a pre-fused `qkv` projection.
-pub(crate) fn load_fused_qkv_linear(
+pub fn load_fused_qkv_linear(
     tensors: &mut HashMap<String, Array>,
     attn_prefix: &str,
     (q_name, k_name, v_name): (&str, &str, &str),
@@ -455,7 +513,7 @@ pub(crate) fn save_component_safetensors(dir: &Path, tensors: &[(String, Array)]
 }
 
 /// Ensure no unconsumed tensors remain after model construction.
-pub(crate) fn ensure_all_consumed(tensors: &HashMap<String, Array>, scope: &str) -> Result<()> {
+pub fn ensure_all_consumed(tensors: &HashMap<String, Array>, scope: &str) -> Result<()> {
     if tensors.is_empty() {
         return Ok(());
     }

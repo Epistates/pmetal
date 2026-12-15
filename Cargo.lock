@@ -5743,6 +5743,7 @@ dependencies = [
  "pmetal-speech",
  "pmetal-supervisor",
  "pmetal-trainer",
+ "pmetal-video",
  "pmetal-vocoder",
  "rand 0.10.5",
  "ratatui",
@@ -5928,6 +5929,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tokenizers",
  "tracing",
 ]
 
@@ -6108,6 +6110,8 @@ dependencies = [
  "chrono",
  "criterion",
  "futures",
+ "hyper",
+ "hyper-util",
  "image",
  "json5",
  "jsonschema 0.66.0",
@@ -6122,8 +6126,10 @@ dependencies = [
  "pmetal-music",
  "pmetal-runtime",
  "pmetal-speech",
+ "pmetal-video",
  "pmetal-vocoder",
  "prometheus-client 0.26.0",
+ "reqwest",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -6209,6 +6215,24 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "pmetal-video"
+version = "0.9.0"
+dependencies = [
+ "image",
+ "pmetal-core",
+ "pmetal-gguf",
+ "pmetal-image",
+ "pmetal-runtime",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokenizers",
  "tracing",
 ]
 

@@ -33,6 +33,9 @@ pub enum ImageError {
     /// Caller-supplied image or options are invalid.
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    /// Prompt tokenization error.
+    #[error("tokenizer: {0}")]
+    Tokenizer(String),
 }
 
 /// Result alias for [`crate`].

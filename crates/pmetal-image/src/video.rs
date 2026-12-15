@@ -325,14 +325,16 @@ fn ensure_parent_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-struct VideoPipeEncoder {
+/// Streaming `ffmpeg` raw RGB24 pipe encoder for generated or upscaled video frames.
+pub struct VideoPipeEncoder {
     child: Child,
     stdin: Option<std::process::ChildStdin>,
     stderr_thread: Option<JoinHandle<String>>,
 }
 
 impl VideoPipeEncoder {
-    fn spawn(
+    /// Spawn an `ffmpeg` subprocess reading `out_w x out_h` RGB24 frames at `fps_str`.
+    pub fn spawn(
         output: &Path,
         out_w: u32,
         out_h: u32,
@@ -434,7 +436,8 @@ impl VideoPipeEncoder {
         })
     }
 
-    fn write_rgb_frame(&mut self, rgb_bytes: &[u8]) -> Result<()> {
+    /// Write one packed RGB24 frame (`out_w * out_h * 3` bytes) to the encoder pipe.
+    pub fn write_rgb_frame(&mut self, rgb_bytes: &[u8]) -> Result<()> {
         let stdin = self
             .stdin
             .as_mut()
@@ -444,7 +447,8 @@ impl VideoPipeEncoder {
             .map_err(|e| ImageError::VideoIo(format!("failed writing frame to ffmpeg: {e}")))
     }
 
-    fn finish(mut self) -> Result<()> {
+    /// Close stdin, wait for `ffmpeg` to finalize the container, and surface any errors.
+    pub fn finish(mut self) -> Result<()> {
         drop(self.stdin.take());
         let status = self
             .child

@@ -17,6 +17,7 @@ members = [
     "crates/pmetal-speech",
     "crates/pmetal-music",
     "crates/pmetal-image",
+    "crates/pmetal-video",
     "crates/pmetal-merge",
     "crates/pmetal-distill",
     "crates/pmetal-distributed",
@@ -53,6 +54,7 @@ pmetal-vocoder = { path = "crates/pmetal-vocoder", version = "0.9.0" }
 pmetal-speech = { path = "crates/pmetal-speech", version = "0.9.0" }
 pmetal-music = { path = "crates/pmetal-music", version = "0.9.0" }
 pmetal-image = { path = "crates/pmetal-image", version = "0.9.0" }
+pmetal-video = { path = "crates/pmetal-video", version = "0.9.0" }
 pmetal-merge = { path = "crates/pmetal-merge", version = "0.9.0" }
 pmetal-distill = { path = "crates/pmetal-distill", version = "0.9.0" }
 pmetal-distributed = { path = "crates/pmetal-distributed", version = "0.9.0" }
@@ -77,6 +79,8 @@ async-trait = "0.1"
 
 # HTTP server (pmetal-serve)
 axum = "0.8"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 tower-http = "0.7"
 # Prometheus / OpenMetrics instrumentation (pmetal-serve `/metrics`)
 prometheus-client = "0.26"
