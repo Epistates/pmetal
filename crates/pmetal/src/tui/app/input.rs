@@ -4,7 +4,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 
 use super::{App, Pending};
 use crate::tui::modal::{Modal, ModalAction};
-use crate::tui::tabs::{InferenceFocus, JobSelection, Pick, Tab};
+use crate::tui::tabs::{InferenceFocus, JobSelection, Tab};
 use crate::tui::widgets::{FormAction, tab_at};
 
 fn ctrl(key: &KeyEvent, c: char) -> bool {
@@ -111,12 +111,12 @@ impl App {
                 }
                 return;
             }
-            // Jump-to-tab palette: Alt+1-9 reaches nine of twenty-one tabs.
+            // Jump-to-tab palette: Alt+1-9 reaches the first nine tabs.
             KeyCode::Char('p')
                 if key.modifiers.contains(KeyModifiers::CONTROL)
                     && self.active_tab != Tab::Inference =>
             {
-                self.modal_stack.push(Modal::tab_picker(self.active_tab));
+                self.push_overlay(Modal::tab_picker(self.active_tab));
                 return;
             }
             _ => {}
@@ -256,6 +256,7 @@ impl App {
             KeyCode::Char('s') => self.distill_selected_model(),
             KeyCode::Char('i') => self.chat_with_selected_model(),
             KeyCode::Char('f') => self.fuse_selected_model(),
+            KeyCode::Char('v') => self.verify_selected_model(),
             _ => {}
         }
     }
@@ -273,6 +274,8 @@ impl App {
                 ));
             }
             KeyCode::Char('c') => self.convert_selected_dataset(),
+            KeyCode::Char('I') => self.analyze_selected_dataset(),
+            KeyCode::Char('V') => self.validate_selected_dataset(),
             _ => {}
         }
     }
@@ -304,7 +307,9 @@ impl App {
             }
             KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.pending = Some(Pending::InferenceModel);
-                let entries = self.model_picker_entries(|_| true);
+                let entries = self.model_picker_entries(|m| {
+                    pmetal_core::profile_matches_accepts(&m.profile, Some("any_chat"))
+                });
                 self.modal_stack.push(Modal::model_picker(entries));
             }
             KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -319,6 +324,18 @@ impl App {
                 } else {
                     self.inference.enter_browse_mode();
                 }
+            }
+            KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.inference.clear_chat();
+                self.notify("Chat cleared");
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let mut modal =
+                    Modal::text_input("System Prompt", "Enter system prompt (empty to clear):");
+                if let Some(sys) = self.inference.spec.system.as_deref() {
+                    modal.paste(sys);
+                }
+                self.push_prompt(modal, Pending::EditSystemPrompt);
             }
             KeyCode::PageUp => self.inference.scroll_up(),
             KeyCode::PageDown => self.inference.scroll_down(),
@@ -474,6 +491,25 @@ impl App {
             {
                 self.open_learning_rate_modal(tab);
             }
+            KeyCode::Char('C')
+                if matches!(
+                    tab,
+                    Tab::Training
+                        | Tab::Distillation
+                        | Tab::Grpo
+                        | Tab::Rlkd
+                        | Tab::Pretrain
+                        | Tab::Preference
+                        | Tab::EmbedTrain
+                        | Tab::TrainMtp
+                        | Tab::TrainDraft
+                        | Tab::TrainDiffusion
+                        | Tab::TrainTts
+                        | Tab::TrainAsr
+                ) =>
+            {
+                self.save_checkpoint(tab);
+            }
             KeyCode::PageUp => form.panel_mut().log.scroll_up(PAGE),
             KeyCode::PageDown => form.panel_mut().log.scroll_down(PAGE),
             KeyCode::End => form.panel_mut().log.follow(),
@@ -484,8 +520,17 @@ impl App {
     // ── Dialogs that pick ───────────────────────────────────────────────
 
     pub(crate) fn open_model_picker(&mut self, tab: Tab, field: String) {
+        let accepts = self.forms.get(tab).and_then(|f| {
+            f.panel()
+                .form
+                .fields
+                .iter()
+                .find(|item| item.label == field)
+                .and_then(|item| item.accepts)
+        });
         self.pending = Some(Pending::PickModel { tab, field });
-        let entries = self.model_picker_entries(|_| true);
+        let entries = self
+            .model_picker_entries(|m| pmetal_core::profile_matches_accepts(&m.profile, accepts));
         self.modal_stack.push(Modal::model_picker(entries));
     }
 
@@ -501,32 +546,76 @@ impl App {
         let Some(model) = self.models.selected_model().cloned() else {
             return;
         };
-        let training = &mut self.forms.training;
-        crate::tui::tabs::FormTab::on_pick(
-            training,
-            "Model",
-            Pick::Model {
-                id: &model.id,
-                architecture: model.architecture.as_deref(),
-            },
-        );
-        self.switch_tab(Tab::Training);
-        self.open_dataset_picker(Tab::Training, "Dataset".to_string());
+        if model.profile.category == pmetal_core::ModelCategory::Refused
+            || model.profile.unsupported_reason.is_some()
+        {
+            let reason = model
+                .profile
+                .unsupported_reason
+                .unwrap_or_else(|| format!("{} is not supported in PMetal.", model.profile.family));
+            self.modal_stack
+                .push(Modal::error("Unsupported Model", reason));
+            return;
+        }
+        match model.profile.category {
+            pmetal_core::ModelCategory::Tts
+                if matches!(
+                    model.profile.capabilities.tts_variant,
+                    Some(pmetal_core::TtsVariant::Qwen3Base)
+                ) =>
+            {
+                self.route_model_to_tab(Tab::TrainTts, "Base Model", &model);
+                self.open_dataset_picker(Tab::TrainTts, "Dataset".to_string());
+            }
+            pmetal_core::ModelCategory::Asr
+                if matches!(
+                    model.profile.capabilities.asr_variant,
+                    Some(pmetal_core::AsrVariant::Qwen3Asr)
+                ) =>
+            {
+                self.route_model_to_tab(Tab::TrainAsr, "Transcription Model", &model);
+                self.open_dataset_picker(Tab::TrainAsr, "Dataset".to_string());
+            }
+            pmetal_core::ModelCategory::Embedding => {
+                self.route_model_to_tab(Tab::EmbedTrain, "Model", &model);
+                self.open_dataset_picker(Tab::EmbedTrain, "Dataset".to_string());
+            }
+            pmetal_core::ModelCategory::DiffusionLm => {
+                self.route_model_to_tab(Tab::TrainDiffusion, "Model", &model);
+                self.open_dataset_picker(Tab::TrainDiffusion, "Dataset".to_string());
+            }
+            _ if pmetal_core::profile_matches_accepts(&model.profile, Some("causal_or_vlm")) => {
+                self.route_model_to_tab(Tab::Training, "Model", &model);
+                self.open_dataset_picker(Tab::Training, "Dataset".to_string());
+            }
+            _ => {
+                self.modal_stack.push(Modal::error(
+                    "Training Not Available",
+                    format!(
+                        "{} ({}) is a {} model without a fine-tuning trainer.",
+                        model.id, model.profile.family, model.profile.family
+                    ),
+                ));
+            }
+        }
     }
 
     fn distill_selected_model(&mut self) {
         let Some(model) = self.models.selected_model().cloned() else {
             return;
         };
-        crate::tui::tabs::FormTab::on_pick(
-            &mut self.forms.distillation,
-            "Student",
-            Pick::Model {
-                id: &model.id,
-                architecture: model.architecture.as_deref(),
-            },
-        );
-        self.switch_tab(Tab::Distillation);
+        if !pmetal_core::profile_matches_accepts(&model.profile, Some("causal_or_vlm")) {
+            let reason = model.profile.unsupported_reason.unwrap_or_else(|| {
+                format!(
+                    "{} ({}) is not a causal LLM/VLM suitable for distillation.",
+                    model.id, model.profile.family
+                )
+            });
+            self.modal_stack
+                .push(Modal::error("Not Distillable", reason));
+            return;
+        }
+        self.route_model_to_tab(Tab::Distillation, "Student", &model);
         self.open_dataset_picker(Tab::Distillation, "Dataset".to_string());
     }
 

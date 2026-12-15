@@ -7,8 +7,8 @@
 //! verbatim); a line that matches nothing is simply left in the log.
 
 use pmetal_core::jobs::{
-    ComposeSpec, DecideSpec, DflashSpec, EvalSpec, FuseSpec, ImatrixSpec, MergeSpec,
-    PackExpertsSpec, QuantizeSpec, SpeakSpec, TokenizeSpec, TranscribeSpec, UpscaleSpec,
+    ComposeSpec, DecideSpec, DflashSpec, EvalSpec, FuseSpec, ImageSpec, ImatrixSpec, MergeSpec,
+    PackExpertsSpec, QuantizeSpec, SpeakSpec, TokenizeSpec, TranscribeSpec, UpscaleSpec, VideoSpec,
     VocodeSpec,
 };
 use ratatui::buffer::Buffer;
@@ -37,8 +37,10 @@ enum Tool {
     Decide,
     Speak,
     Transcribe,
+    Image,
     Upscale,
     Compose,
+    Video,
     Vocode,
 }
 
@@ -146,12 +148,20 @@ impl ToolTab {
         Self::build::<TranscribeSpec>("Transcribe", Tool::Transcribe, None)
     }
 
+    pub fn image() -> Self {
+        Self::build::<ImageSpec>("Image", Tool::Image, None)
+    }
+
     pub fn upscale() -> Self {
         Self::build::<UpscaleSpec>("Upscale", Tool::Upscale, None)
     }
 
     pub fn compose() -> Self {
         Self::build::<ComposeSpec>("Compose", Tool::Compose, None)
+    }
+
+    pub fn video() -> Self {
+        Self::build::<VideoSpec>("Video", Tool::Video, None)
     }
 
     pub fn vocode() -> Self {
@@ -223,8 +233,10 @@ impl ToolTab {
             | Tool::Decide
             | Tool::Speak
             | Tool::Transcribe
+            | Tool::Image
             | Tool::Upscale
             | Tool::Compose
+            | Tool::Video
             | Tool::Vocode => {
                 if matches!(self.panel.run, RunState::Completed { .. }) {
                     // The commands print their result as the last lines.
@@ -271,6 +283,10 @@ impl FormTab for ToolTab {
                 (Tool::Merge, "Model A") => {
                     self.panel
                         .derive("Output Dir", format!("./output/{short}--merged"));
+                }
+                (Tool::Image, "Model") => {
+                    self.panel
+                        .derive("Output Image", format!("./output/{short}.png"));
                 }
                 _ => {}
             }

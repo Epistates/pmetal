@@ -110,9 +110,17 @@ fn workload_fields() -> Vec<FormField> {
         ),
         FormField::new(
             "Inference Context",
-            context.default,
+            if context.default.is_empty() {
+                "text".to_string()
+            } else {
+                context.default
+            },
             FieldKind::Enum {
-                options: context.values,
+                options: if context.values.is_empty() {
+                    vec!["text".into()]
+                } else {
+                    context.values
+                },
             },
             "Workload",
         ),

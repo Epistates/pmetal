@@ -10,7 +10,7 @@ use super::{App, Pending, datasets_seq, history_seq, models_seq};
 use crate::tui::event::AppMsg;
 use crate::tui::jobs::{LaunchPlan, Owner, missing_command};
 use crate::tui::modal::Modal;
-use crate::tui::tabs::{self, Applied, DatasetPeek, ModelEntry, Tab};
+use crate::tui::tabs::{self, Applied, DatasetPeek, ModelEntry, Pick, Tab};
 use pmetal_supervisor::LaunchOptions;
 
 /// Tabs whose finished run leaves a model to chat with.
@@ -30,6 +30,18 @@ impl App {
     }
 
     // ── Background scans ────────────────────────────────────────────────
+
+    pub(crate) fn query_device(&mut self) {
+        let Some(tx) = self.tx.clone() else { return };
+        tokio::task::spawn_blocking(move || {
+            let device = tabs::DeviceInfo::query();
+            let device_spec = tabs::query_device_spec();
+            let _ = tx.blocking_send(AppMsg::DeviceQueried {
+                device,
+                device_spec,
+            });
+        });
+    }
 
     pub(crate) fn rescan_models(&mut self) {
         let Some(tx) = self.tx.clone() else { return };
@@ -136,6 +148,13 @@ impl App {
                     self.jobs.set_history(runs);
                 }
             }
+            AppMsg::DeviceQueried {
+                device,
+                device_spec,
+            } => {
+                self.device.set_device(device);
+                self.models.set_device_spec(device_spec);
+            }
             AppMsg::DatasetPeeked { path, peek } => {
                 for tab in Tab::ALL {
                     if let Some(form) = self.forms.get_mut(*tab) {
@@ -165,11 +184,8 @@ impl App {
             }
             AppMsg::HfSearchResults { results } => self.show_hf_results(results),
             AppMsg::HfSearchError { message } => {
-                if matches!(self.modal_stack.last(), Some(Modal::Progress { .. })) {
-                    self.modal_stack.pop();
-                }
-                self.modal_stack
-                    .push(Modal::error("Search Failed", message));
+                self.pop_progress();
+                self.push_overlay(Modal::error("Search Failed", message));
             }
         }
     }
@@ -185,9 +201,9 @@ impl App {
         match owner {
             Owner::Tab(Tab::Inference) => self.on_chat_event(&job, &kind),
             Owner::Tab(tab) => self.on_tab_event(tab, &job, &kind),
-            Owner::Download(_) | Owner::Convert | Owner::Fuse => {
+            Owner::Download(_) | Owner::Convert | Owner::Fuse | Owner::Report(_) => {
                 if let EventKind::Exited(status) = &kind {
-                    self.on_background_exit(&owner, status);
+                    self.on_background_exit(&job, &owner, status);
                 }
             }
         }
@@ -275,10 +291,8 @@ impl App {
         }
     }
 
-    fn on_background_exit(&mut self, owner: &Owner, status: &ProcessStatus) {
-        if matches!(self.modal_stack.last(), Some(Modal::Progress { .. })) {
-            self.modal_stack.pop();
-        }
+    fn on_background_exit(&mut self, job: &str, owner: &Owner, status: &ProcessStatus) {
+        self.pop_progress();
         match status {
             ProcessStatus::Completed { .. } => match owner {
                 Owner::Download(id) => {
@@ -293,11 +307,24 @@ impl App {
                     self.notify("Converted");
                     self.rescan_datasets();
                 }
+                Owner::Report(title) => {
+                    let text = self.stdout_of(job);
+                    let body = if text.trim().is_empty() {
+                        format!("{title} passed.")
+                    } else {
+                        text.trim().to_string()
+                    };
+                    self.push_overlay(Modal::info(title, body));
+                }
                 Owner::Tab(_) => {}
             },
             ProcessStatus::Failed { error, .. } => {
-                self.modal_stack
-                    .push(Modal::error("Job Failed", error.clone()));
+                let mut detail = error.clone();
+                let out = self.stdout_of(job);
+                if !out.trim().is_empty() {
+                    detail = format!("{error}\n\n{}", out.trim());
+                }
+                self.push_overlay(Modal::error("Job Failed", detail));
             }
             // Stopped, or any other end: nothing to announce.
             _ => {}
@@ -552,6 +579,19 @@ impl App {
 
         // A LoRA adapter runs on its base model with the adapter beside it.
         let entry: Option<ModelEntry> = self.models.find(&model_id).cloned();
+        if let Some(m) = &entry
+            && (m.profile.category == pmetal_core::ModelCategory::Refused
+                || m.profile.unsupported_reason.is_some())
+        {
+            let reason = m
+                .profile
+                .unsupported_reason
+                .clone()
+                .unwrap_or_else(|| format!("{} is not supported in PMetal.", m.profile.family));
+            self.inference.set_input(&prompt);
+            self.push_overlay(Modal::error("Unsupported Model", reason));
+            return;
+        }
         let (model, lora) = match &entry {
             Some(entry) if tabs::is_lora_adapter(&entry.path) => match &entry.base_model {
                 Some(base) => (
@@ -573,11 +613,16 @@ impl App {
         let plan = match LaunchPlan::for_spec(&spec, &options) {
             Ok(plan) => plan,
             Err(e) => {
-                self.modal_stack
-                    .push(Modal::error("Cannot Start", e.to_string()));
+                self.inference.set_input(&prompt);
+                self.push_overlay(Modal::error("Cannot Start", e.to_string()));
                 return;
             }
         };
+        if let Some(why) = missing_command(&plan) {
+            self.inference.set_input(&prompt);
+            self.push_overlay(Modal::error("Not in this build", why));
+            return;
+        }
         let command = plan.command_line();
         let launched = match self.hub.as_mut() {
             Some(hub) => hub.launch(&plan, Owner::Tab(Tab::Inference)),
@@ -596,15 +641,96 @@ impl App {
         }
     }
 
+    pub(crate) fn route_model_to_tab(&mut self, tab: Tab, field: &str, model: &ModelEntry) {
+        if let Some(form) = self.forms.get_mut(tab) {
+            form.on_pick(
+                field,
+                Pick::Model {
+                    id: &model.id,
+                    architecture: model.architecture.as_deref(),
+                },
+            );
+            form.panel_mut()
+                .form
+                .set_model_profile(Some(model.profile.clone()));
+        }
+        self.switch_tab(tab);
+    }
+
     pub(crate) fn chat_with_selected_model(&mut self) {
         let Some(model) = self.models.selected_model().cloned() else {
             return;
         };
+        if model.profile.category == pmetal_core::ModelCategory::Refused
+            || model.profile.unsupported_reason.is_some()
+        {
+            let reason =
+                model.profile.unsupported_reason.clone().unwrap_or_else(|| {
+                    format!("{} is not supported in PMetal.", model.profile.family)
+                });
+            self.modal_stack
+                .push(Modal::error("Unsupported Model", reason));
+            return;
+        }
+        match model.profile.category {
+            pmetal_core::ModelCategory::Tts => {
+                self.route_model_to_tab(Tab::Speak, "Speech Model", &model);
+                return;
+            }
+            pmetal_core::ModelCategory::Asr => {
+                self.route_model_to_tab(Tab::Transcribe, "Transcription Model", &model);
+                return;
+            }
+            pmetal_core::ModelCategory::ImageGen => {
+                self.route_model_to_tab(Tab::Image, "Model", &model);
+                return;
+            }
+            pmetal_core::ModelCategory::ImageSr => {
+                self.route_model_to_tab(Tab::Upscale, "Model", &model);
+                return;
+            }
+            pmetal_core::ModelCategory::Video => {
+                self.route_model_to_tab(Tab::Video, "Model", &model);
+                return;
+            }
+            pmetal_core::ModelCategory::Music => {
+                self.route_model_to_tab(Tab::Compose, "Model", &model);
+                return;
+            }
+            pmetal_core::ModelCategory::Vocoder => {
+                self.route_model_to_tab(Tab::Vocode, "Vocoder", &model);
+                return;
+            }
+            pmetal_core::ModelCategory::Decision => {
+                self.route_model_to_tab(Tab::Decide, "Model", &model);
+                return;
+            }
+            pmetal_core::ModelCategory::Embedding => {
+                self.route_model_to_tab(Tab::EmbedTrain, "Model", &model);
+                return;
+            }
+            _ if pmetal_core::profile_matches_accepts(&model.profile, Some("any_chat")) => {}
+            _ => {
+                self.modal_stack.push(Modal::error(
+                    "Not a Chat Model",
+                    format!(
+                        "{} ({}) cannot be opened directly in Chat.",
+                        model.id, model.profile.family
+                    ),
+                ));
+                return;
+            }
+        }
         self.inference.load_model_settings(&model.path);
+        self.inference
+            .set_model_profile(Some(model.profile.clone()));
         if model.is_adapter() && model.base_model.is_none() {
             // An adapter needs the model it was trained from.
             self.pending = Some(Pending::InferenceBase(model.id.clone()));
-            let entries = self.model_picker_entries(|e| !e.id.starts_with("trained/"));
+            let entries = self.model_picker_entries(|m| {
+                !m.id.starts_with("trained/")
+                    && pmetal_core::profile_matches_accepts(&m.profile, Some("causal_or_vlm"))
+            });
             self.modal_stack.push(Modal::model_picker(entries));
         } else {
             self.inference.model_id = Some(model.id.clone());
@@ -614,26 +740,55 @@ impl App {
 
     // ── Learning rate of a running job ──────────────────────────────────
 
-    /// `L`: ask for a new learning rate for the tab's running job.
-    pub(crate) fn open_learning_rate_modal(&mut self, tab: Tab) {
-        let running = self
-            .forms
+    fn running_job_output_dir(&self, tab: Tab) -> Option<PathBuf> {
+        self.forms
             .get(tab)
             .and_then(|f| f.panel().job.clone())
             .and_then(|job| {
                 self.hub
                     .as_ref()
                     .and_then(|hub| hub.supervisor().running_output(&job).ok())
-            });
-        match running {
-            Some((_, dir)) if dir.exists() => {
-                self.pending = Some(Pending::SetLearningRate(dir));
-                self.modal_stack.push(Modal::text_input(
-                    "Set Learning Rate",
-                    "Enter new LR (e.g. 1e-5, 0.0001):",
-                ));
+            })
+            .map(|(_, dir)| dir)
+            .filter(|dir| dir.exists())
+    }
+
+    /// `C`: ask the active training job to write a checkpoint now.
+    pub(crate) fn save_checkpoint(&mut self, tab: Tab) {
+        let Some(dir) = self.running_job_output_dir(tab) else {
+            self.push_overlay(Modal::error(
+                "No Active Job",
+                "Start a training job first. Checkpoints can only be requested while a job is running.",
+            ));
+            return;
+        };
+        if let Err(e) =
+            pmetal_core::write_lr_control(&dir, &pmetal_core::LrControlCommand::SaveCheckpoint)
+        {
+            let message = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                "The job has not read the previous command yet; try again in a moment.".to_string()
+            } else {
+                format!("Could not write the control file: {e}")
+            };
+            self.push_overlay(Modal::error("Checkpoint Not Requested", message));
+        } else {
+            self.notify("Checkpoint requested");
+        }
+    }
+
+    /// `L`: ask for a new learning rate for the tab's running job.
+    pub(crate) fn open_learning_rate_modal(&mut self, tab: Tab) {
+        match self.running_job_output_dir(tab) {
+            Some(dir) => {
+                self.push_prompt(
+                    Modal::text_input(
+                        "Set Learning Rate",
+                        "Enter new LR (e.g. 1e-5, 0.0001):",
+                    ),
+                    Pending::SetLearningRate(dir),
+                );
             }
-            _ => self.modal_stack.push(Modal::error(
+            None => self.push_overlay(Modal::error(
                 "No Active Job",
                 "Start a training job first. The learning rate can only be adjusted while a job is running.",
             )),
@@ -722,7 +877,10 @@ impl App {
             Some(base) => self.confirm_fuse(&model, base.clone()),
             None => {
                 self.pending = Some(Pending::FuseBase(model.id.clone()));
-                let entries = self.model_picker_entries(|e| !e.id.starts_with("trained/"));
+                let entries = self.model_picker_entries(|m| {
+                    !m.id.starts_with("trained/")
+                        && pmetal_core::profile_matches_accepts(&m.profile, Some("causal_or_vlm"))
+                });
                 self.modal_stack.push(Modal::model_picker(entries));
             }
         }
@@ -750,6 +908,69 @@ impl App {
         self.modal_stack.push(modal);
     }
 
+    pub(crate) fn verify_selected_model(&mut self) {
+        let Some(model) = self.models.selected_model().cloned() else {
+            self.push_overlay(Modal::error("No Model", "Select a model first."));
+            return;
+        };
+        let target = model.path.display().to_string();
+        let plan = LaunchPlan {
+            subcommand: "verify".to_string(),
+            argv: vec![target],
+            ..LaunchPlan::default()
+        };
+        self.launch_background(
+            plan,
+            Owner::Report(format!("Verify {}", model.id)),
+            ("Verify", "Verifying Checkpoint"),
+            format!("Checking weights and config for {}...", model.id),
+        );
+    }
+
+    pub(crate) fn analyze_selected_dataset(&mut self) {
+        let Some(ds) = self.datasets.selected_dataset().cloned() else {
+            self.push_overlay(Modal::error("No Dataset", "Select a dataset first."));
+            return;
+        };
+        let plan = LaunchPlan {
+            subcommand: "dataset".to_string(),
+            argv: vec![
+                "analyze".to_string(),
+                "--path".to_string(),
+                ds.path.display().to_string(),
+            ],
+            ..LaunchPlan::default()
+        };
+        self.launch_background(
+            plan,
+            Owner::Report(format!("Analyze {}", ds.name)),
+            ("Analyze", "Analyzing Dataset"),
+            format!("Computing statistics for {}...", ds.name),
+        );
+    }
+
+    pub(crate) fn validate_selected_dataset(&mut self) {
+        let Some(ds) = self.datasets.selected_dataset().cloned() else {
+            self.push_overlay(Modal::error("No Dataset", "Select a dataset first."));
+            return;
+        };
+        let plan = LaunchPlan {
+            subcommand: "dataset".to_string(),
+            argv: vec![
+                "validate".to_string(),
+                "--path".to_string(),
+                ds.path.display().to_string(),
+            ],
+            ..LaunchPlan::default()
+        };
+        self.launch_background(
+            plan,
+            Owner::Report(format!("Validate {}", ds.name)),
+            ("Validate", "Validating Dataset"),
+            format!("Validating {}...", ds.name),
+        );
+    }
+
     /// Run a command the interface starts for itself, with a dialog that stays
     /// until it ends.
     fn launch_background(
@@ -759,6 +980,10 @@ impl App {
         (label, title): (&str, &str),
         message: String,
     ) {
+        if let Some(why) = missing_command(&plan) {
+            self.push_overlay(Modal::error("Not in this build", why));
+            return;
+        }
         let command = plan.command_line();
         let launched = match self.hub.as_mut() {
             Some(hub) => hub.launch(&plan, owner),
@@ -767,9 +992,9 @@ impl App {
         match launched {
             Ok(job) => {
                 self.jobs.started(job, label, command);
-                self.modal_stack.push(Modal::progress(title, message));
+                self.push_overlay(Modal::progress(title, message));
             }
-            Err(message) => self.modal_stack.push(Modal::error("Cannot Start", message)),
+            Err(message) => self.push_overlay(Modal::error("Cannot Start", message)),
         }
     }
 

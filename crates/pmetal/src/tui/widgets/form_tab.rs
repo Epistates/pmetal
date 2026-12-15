@@ -90,6 +90,8 @@ pub struct FormTabState {
     /// What each field held when the form was built, to tell what was changed.
     initial: Vec<String>,
     visible: Visibility,
+    /// Resolved profile of the active primary model, used by `visible_when`.
+    model_profile: Option<pmetal_core::ModelProfile>,
 }
 
 impl std::fmt::Debug for FormTabState {
@@ -128,7 +130,14 @@ impl FormTabState {
             field_idx: 0,
             initial,
             visible: always_visible,
+            model_profile: None,
         }
+    }
+
+    /// Update the active model profile evaluated by `visible_when` predicates.
+    pub fn set_model_profile(&mut self, profile: Option<pmetal_core::ModelProfile>) {
+        self.model_profile = profile;
+        self.ensure_cursor_visible();
     }
 
     /// Show only the fields `visible` accepts. Navigation and drawing both
@@ -219,13 +228,18 @@ impl FormTabState {
     /// The fields that matter for a "start this job?" prompt: the required
     /// ones first, then every other field that is not what it started as.
     pub fn summary(&self) -> Vec<String> {
+        let mask = self.mask();
         let changed = |i: usize| {
             self.initial
                 .get(i)
                 .is_some_and(|v| v != &self.fields[i].value)
         };
         let shown: Vec<usize> = (0..self.fields.len())
-            .filter(|&i| self.fields[i].required || changed(i))
+            .filter(|&i| {
+                mask[i]
+                    && !matches!(self.fields[i].kind, FieldKind::ReadOnly)
+                    && (self.fields[i].required || changed(i))
+            })
             .collect();
         let width = shown
             .iter()
@@ -316,13 +330,40 @@ impl FormTabState {
 
     // ── Navigation ──────────────────────────────────────────────────────
 
-    /// Which fields are shown now.
-    fn mask(&self) -> Vec<bool> {
+    /// Which fields are shown now (`FieldKind::ReadOnly` fields render but are
+    /// skipped by keyboard navigation).
+    pub(crate) fn mask(&self) -> Vec<bool> {
         let view = self.view();
+        let values: std::collections::HashMap<String, String> = self
+            .fields
+            .iter()
+            .filter_map(|f| {
+                let name = f.name?;
+                let val = if matches!(f.kind, FieldKind::Toggle) {
+                    if f.value == super::input_field::ENABLED {
+                        "true".to_string()
+                    } else {
+                        "false".to_string()
+                    }
+                } else {
+                    f.value.clone()
+                };
+                Some((name.to_string(), val))
+            })
+            .collect();
+        let profile = self.model_profile.as_ref();
         self.fields
             .iter()
-            .map(|f| !matches!(f.kind, FieldKind::ReadOnly) && (self.visible)(&view, f))
+            .map(|f| {
+                (self.visible)(&view, f)
+                    && pmetal_core::evaluate_visible_when(f.visible_when, &values, profile)
+            })
             .collect()
+    }
+
+    fn is_navigable(&self, mask: &[bool], idx: usize) -> bool {
+        mask.get(idx).copied().unwrap_or(false)
+            && !matches!(self.fields[idx].kind, FieldKind::ReadOnly)
     }
 
     /// Advance the cursor to the next shown field.
@@ -348,7 +389,7 @@ impl FormTabState {
             } else {
                 (idx + count - 1) % count
             };
-            if mask[idx] {
+            if self.is_navigable(&mask, idx) {
                 self.field_idx = idx;
                 self.sync_list_selection();
                 return;
@@ -363,7 +404,7 @@ impl FormTabState {
             .fields
             .iter()
             .position(|f| f.label == label)
-            .filter(|&i| mask[i])
+            .filter(|&i| self.is_navigable(&mask, i))
         {
             self.field_idx = idx;
             self.sync_list_selection();
@@ -373,10 +414,10 @@ impl FormTabState {
     /// Put the cursor on the first shown field if it is on a hidden one.
     pub fn ensure_cursor_visible(&mut self) {
         let mask = self.mask();
-        if !mask.get(self.field_idx).copied().unwrap_or(false) {
-            if let Some(idx) = mask.iter().position(|&shown| shown) {
-                self.field_idx = idx;
-            }
+        if !self.is_navigable(&mask, self.field_idx)
+            && let Some(idx) = (0..self.fields.len()).find(|&i| self.is_navigable(&mask, i))
+        {
+            self.field_idx = idx;
         }
         self.sync_list_selection();
     }

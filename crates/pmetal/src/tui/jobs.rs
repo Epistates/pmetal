@@ -27,6 +27,8 @@ pub enum Owner {
     Convert,
     /// Fusing a LoRA adapter, started from the Models tab.
     Fuse,
+    /// A short check/report command (`verify`, `dataset analyze/validate`) whose stdout opens in a modal.
+    Report(String),
 }
 
 pub use pmetal_supervisor::LaunchPlan;

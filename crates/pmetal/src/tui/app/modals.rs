@@ -56,17 +56,26 @@ impl App {
 
     pub(crate) fn model_picker_entries(
         &self,
-        keep: impl Fn(&PickerEntry) -> bool,
+        keep: impl Fn(&ModelEntry) -> bool,
     ) -> Vec<PickerEntry> {
         self.models
             .models
             .iter()
+            .filter(|m| keep(m))
             .map(|m| {
                 let tag = if matches!(m.source, ModelSource::Trained) {
                     " [trained]"
                 } else {
                     ""
                 };
+                let status = if m.profile.category == pmetal_core::ModelCategory::Refused
+                    || m.profile.unsupported_reason.is_some()
+                {
+                    " [UNSUPPORTED]"
+                } else {
+                    ""
+                };
+                let family = &m.profile.family;
                 let base = m
                     .base_model
                     .as_deref()
@@ -74,15 +83,10 @@ impl App {
                     .unwrap_or_default();
                 PickerEntry {
                     id: m.id.clone(),
-                    detail: format!(
-                        "{} | {}{tag}{base}",
-                        m.size_display(),
-                        m.architecture.as_deref().unwrap_or("-"),
-                    ),
+                    detail: format!("{} | {family}{status}{tag}{base}", m.size_display(),),
                     path: m.path.display().to_string(),
                 }
             })
-            .filter(|entry| keep(entry))
             .collect()
     }
 
@@ -139,6 +143,7 @@ impl App {
     /// Handle a dialog's answer.
     pub(crate) fn handle_modal_action(&mut self, action: ModalAction) {
         let target = self.pending.take();
+        let restored = self.pending_backup.pop().flatten();
         match action {
             ModalAction::None => {}
             ModalAction::Confirmed => match target {
@@ -168,12 +173,18 @@ impl App {
             ModalAction::HfDownload(model_id) => self.download_model(&model_id),
             ModalAction::TextSubmitted(text) => self.text_submitted(target, text),
         }
+        if self.modal_stack.is_empty() {
+            self.pending_backup.clear();
+        } else if self.pending.is_none() {
+            self.pending = restored;
+        }
     }
 
     fn model_chosen(&mut self, target: Option<Pending>, id: String) {
         match target {
             Some(Pending::PickModel { tab, field }) => {
-                let architecture = self.models.find(&id).and_then(|m| m.architecture.clone());
+                let entry = self.models.find(&id).cloned();
+                let architecture = entry.as_ref().and_then(|m| m.architecture.clone());
                 if let Some(form) = self.forms.get_mut(tab) {
                     form.on_pick(
                         &field,
@@ -182,19 +193,33 @@ impl App {
                             architecture: architecture.as_deref(),
                         },
                     );
+                    if is_primary_model_field(tab, &field) {
+                        form.panel_mut()
+                            .form
+                            .set_model_profile(entry.map(|m| m.profile));
+                    }
                 }
             }
             Some(Pending::InferenceModel) => {
                 let model = self.models.find(&id).cloned();
                 if let Some(m) = &model {
                     self.inference.load_model_settings(&m.path);
+                    self.inference.set_model_profile(Some(m.profile.clone()));
+                } else {
+                    self.inference.set_model_profile(None);
                 }
                 let needs_base = model
                     .as_ref()
                     .is_some_and(|m| m.is_adapter() && m.base_model.is_none());
                 if needs_base {
                     self.pending = Some(Pending::InferenceBase(id));
-                    let entries = self.model_picker_entries(|e| !e.id.starts_with("trained/"));
+                    let entries = self.model_picker_entries(|m| {
+                        !m.id.starts_with("trained/")
+                            && pmetal_core::profile_matches_accepts(
+                                &m.profile,
+                                Some("causal_or_vlm"),
+                            )
+                    });
                     self.modal_stack.push(Modal::model_picker(entries));
                 } else {
                     self.inference.model_id = Some(id);
@@ -245,6 +270,16 @@ impl App {
                 }
             }
             Some(Pending::ConvertDataset) => self.convert_dataset(text.trim()),
+            Some(Pending::EditSystemPrompt) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    self.inference.spec.system = None;
+                    self.notify("System prompt cleared");
+                } else {
+                    self.inference.spec.system = Some(trimmed.to_string());
+                    self.notify("System prompt updated");
+                }
+            }
             Some(Pending::SetLearningRate(dir)) => {
                 let max = learning_rate_max();
                 match text.trim().parse::<f64>() {
@@ -264,19 +299,15 @@ impl App {
 
     /// Chat with what a finished run wrote to `dir`.
     fn chat_with_output(&mut self, dir: &std::path::Path) {
-        let id = self
-            .models
-            .models
-            .iter()
-            .find(|m| m.path == dir)
-            .map(|m| m.id.clone())
-            .unwrap_or_else(|| {
-                format!(
-                    "trained/{}",
-                    dir.file_name().unwrap_or_default().to_string_lossy()
-                )
-            });
+        let found = self.models.models.iter().find(|m| m.path == dir).cloned();
+        let id = found.as_ref().map(|m| m.id.clone()).unwrap_or_else(|| {
+            format!(
+                "trained/{}",
+                dir.file_name().unwrap_or_default().to_string_lossy()
+            )
+        });
         self.inference.load_model_settings(dir);
+        self.inference.set_model_profile(found.map(|m| m.profile));
         self.inference.model_id = Some(id);
         self.switch_tab(Tab::Inference);
     }
@@ -316,9 +347,7 @@ impl App {
     }
 
     pub(crate) fn show_hf_results(&mut self, results: Vec<pmetal_hub::HfSearchResult>) {
-        if matches!(self.modal_stack.last(), Some(Modal::Progress { .. })) {
-            self.modal_stack.pop();
-        }
+        self.pop_progress();
         // Fit comes from the device's own report, never from a guess at RAM.
         let device = self.models.device_spec.as_ref();
         let entries: Vec<HfSearchEntry> = results
@@ -356,5 +385,20 @@ impl App {
         } else {
             self.modal_stack.push(Modal::hf_search(entries));
         }
+    }
+}
+
+fn is_primary_model_field(tab: Tab, field: &str) -> bool {
+    match field {
+        "Model"
+        | "Speech Model"
+        | "Transcription Model"
+        | "Target Model"
+        | "Policy Model"
+        | "Student"
+        | "Vocoder"
+        | "Tokenizer Model" => true,
+        "Base Model" => tab != Tab::Merge,
+        _ => false,
     }
 }

@@ -148,17 +148,23 @@ impl FormTab for ServeTab {
                     "/v1/adapters",
                     "/v1/metrics",
                 ];
-                if !self.panel.form.value("TTS Model").is_empty() {
+                if !self.panel.form.value("Speech Model").is_empty() {
                     apis.push("/v1/audio/speech");
                 }
-                if !self.panel.form.value("STT Model").is_empty() {
+                if !self.panel.form.value("Transcription Model").is_empty() {
                     apis.push("/v1/audio/transcriptions");
                 }
                 if !self.panel.form.value("Image Model").is_empty() {
                     apis.push("/v1/images/upscale");
                 }
+                if !self.panel.form.value("Image Gen Model").is_empty() {
+                    apis.push("/v1/images/generations");
+                }
                 if !self.panel.form.value("Music Model").is_empty() {
                     apis.push("/v1/audio/music");
+                }
+                if !self.panel.form.value("Video Model").is_empty() {
+                    apis.push("/v1/videos/generations");
                 }
                 if cfg!(feature = "distributed") {
                     apis.push("/v1/cluster/*");

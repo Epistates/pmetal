@@ -98,6 +98,8 @@ pub(crate) enum Pending {
     AddModelDir,
     AddDatasetDir,
     ConvertDataset,
+    /// Editing the chat session system prompt.
+    EditSystemPrompt,
     /// Changing the learning rate of the job writing to this directory.
     SetLearningRate(PathBuf),
     /// "Quit and stop the running jobs?"
@@ -126,6 +128,8 @@ pub struct App {
     pub(crate) modal_stack: Vec<Modal>,
     /// What the topmost dialog is about.
     pub(crate) pending: Option<Pending>,
+    /// Pending actions for underlying modals while a nested modal sits on top.
+    pub(crate) pending_backup: Vec<Option<Pending>>,
 
     /// The jobs; present once the event loop is running (or a test attaches).
     pub(crate) hub: Option<JobHub>,
@@ -155,12 +159,11 @@ pub(crate) struct ScanSeq {
 }
 
 impl App {
-    /// An app for this machine.
+    /// An app for this machine (hardware info is queried off-thread so startup stays non-blocking).
     pub fn new(metrics_file: Option<PathBuf>, start_tab: Tab) -> Self {
-        let device = crate::tui::tabs::DeviceInfo::query();
         Self::with_environment(Environment {
-            device,
-            device_spec: crate::tui::tabs::query_device_spec(),
+            device: None,
+            device_spec: None,
             installed_memory: pmetal_runtime::memory::get_system_memory().unwrap_or(0),
             binary: pmetal_supervisor::resolve_pmetal_binary(),
             metrics_file,
@@ -201,6 +204,7 @@ impl App {
             forms: Forms::new(),
             modal_stack: Vec::new(),
             pending: None,
+            pending_backup: Vec::new(),
             hub: None,
             tx: None,
             binary: env.binary,
@@ -285,10 +289,44 @@ impl App {
 
     /// Kick off the work the first screen needs, off the interface's thread.
     pub(crate) fn start_background_work(&mut self) {
+        if self.device.device.is_none() || self.models.device_spec.is_none() {
+            self.query_device();
+        }
         self.rescan_models();
         self.rescan_datasets();
         self.rescan_history();
         self.follow_metrics_file();
+    }
+
+    /// Push a prompt modal that expects an answer in `pending`, preserving any
+    /// underlying modal's `pending` state.
+    pub(crate) fn push_prompt(&mut self, modal: Modal, pending: Pending) {
+        if !self.modal_stack.is_empty() {
+            self.pending_backup.push(self.pending.take());
+        }
+        self.pending = Some(pending);
+        self.modal_stack.push(modal);
+    }
+
+    /// Push an informational/progress overlay without clobbering an underlying
+    /// modal's `pending` state.
+    pub(crate) fn push_overlay(&mut self, modal: Modal) {
+        if !self.modal_stack.is_empty() {
+            self.pending_backup.push(self.pending.take());
+        }
+        self.modal_stack.push(modal);
+    }
+
+    /// Dismiss the topmost progress overlay, restoring any saved `pending` action.
+    pub(crate) fn pop_progress(&mut self) {
+        if matches!(self.modal_stack.last(), Some(Modal::Progress { .. })) {
+            self.modal_stack.pop();
+            if self.modal_stack.is_empty() {
+                self.pending_backup.clear();
+            } else if self.pending.is_none() {
+                self.pending = self.pending_backup.pop().flatten();
+            }
+        }
     }
 
     /// Handle one event.

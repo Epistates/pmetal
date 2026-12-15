@@ -39,6 +39,8 @@ pub struct ModelEntry {
     pub base_model: Option<String>,
     /// Memory fit estimation for this device.
     pub fit_estimate: Option<pmetal_hub::FitEstimate>,
+    /// Unified capability & category inspection (`pmetal_core::capabilities`).
+    pub profile: pmetal_core::ModelProfile,
 }
 
 /// Where a model was discovered from.
@@ -97,7 +99,7 @@ pub fn scan(plan: &ScanPlan) -> Vec<ModelEntry> {
         hub_cache: plan.hub_cache.clone(),
         output_root: plan.output_root.clone(),
         custom_dirs: plan.custom_dirs.clone(),
-        well_known: Vec::new(),
+        well_known: pmetal_hub::local::ScanPlan::well_known_dirs(),
     });
 
     let mut models: Vec<ModelEntry> = Vec::new();
@@ -177,6 +179,13 @@ fn entry_of(model: &pmetal_hub::local::LocalModel, plan: &ScanPlan) -> ModelEntr
             }
         })
         .unwrap_or_else(|| "unknown".to_string());
+    let profile = pmetal_core::inspect_model_dir(
+        &model.path,
+        model.quantized,
+        model.weights,
+        model.is_adapter,
+        model.base_model.as_deref(),
+    );
     ModelEntry {
         id,
         path: model.path.clone(),
@@ -188,6 +197,7 @@ fn entry_of(model: &pmetal_hub::local::LocalModel, plan: &ScanPlan) -> ModelEntr
         source,
         base_model: model.base_model.clone(),
         fit_estimate: None,
+        profile,
     }
 }
 
@@ -241,6 +251,19 @@ impl ModelsTab {
             output_root,
             hub_cache_override: Some(hub_cache),
             ..Self::with_device(device_spec)
+        }
+    }
+
+    pub fn set_device_spec(&mut self, device_spec: Option<pmetal_hub::DeviceSpec>) {
+        self.device_spec = device_spec.clone();
+        if let Some(device) = &device_spec {
+            for model in &mut self.models {
+                if model.fit_estimate.is_none()
+                    && let Some(spec) = pmetal_hub::model_spec_from_dir(&model.path)
+                {
+                    model.fit_estimate = Some(pmetal_hub::estimate_fit(&spec, device));
+                }
+            }
         }
     }
 
@@ -479,6 +502,22 @@ impl ModelsTab {
         if let Some(arch) = &model.architecture {
             lines.push(kv_line("Arch:", 9, arch.clone(), THEME.kv_value));
         }
+        if model.profile.category != pmetal_core::ModelCategory::Unknown {
+            let cat_style = if model.profile.category == pmetal_core::ModelCategory::Refused {
+                THEME.text_error
+            } else {
+                THEME.kv_value
+            };
+            lines.push(kv_line(
+                "Family:",
+                9,
+                format!("{} ({:?})", model.profile.family, model.profile.category),
+                cat_style,
+            ));
+            if let Some(reason) = &model.profile.unsupported_reason {
+                lines.push(kv_line("Status:", 9, reason.clone(), THEME.text_error));
+            }
+        }
         if let Some(params) = &model.params {
             lines.push(kv_line("Params:", 9, params.clone(), THEME.kv_value));
         }
@@ -663,6 +702,7 @@ mod tests {
             source: ModelSource::HfCache,
             base_model: None,
             fit_estimate: None,
+            profile: pmetal_core::ModelProfile::default(),
         };
         let mut tab = ModelsTab::with_device(None);
         tab.set_models(vec![entry("a"), entry("b"), entry("c")]);
@@ -696,6 +736,7 @@ mod tests {
             source: ModelSource::HfCache,
             base_model: None,
             fit_estimate: None,
+            profile: pmetal_core::ModelProfile::default(),
         };
         tab.set_models(vec![entry("qwen/a"), entry("llama/b"), entry("qwen/c")]);
         tab.next_row();
@@ -722,6 +763,7 @@ mod tests {
             source: ModelSource::HfCache,
             base_model: None,
             fit_estimate: None,
+            profile: pmetal_core::ModelProfile::default(),
         }]);
         assert_eq!(tab.resolve_path("org/m"), "/cache/snap");
         assert_eq!(tab.resolve_path("other/model"), "other/model");

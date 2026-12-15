@@ -348,9 +348,20 @@ impl GenerationDefaults {
     }
 }
 
+struct CachedTurn {
+    role: ChatRole,
+    wrap_width: u16,
+    selected: bool,
+    content_len: usize,
+    tokens: Option<usize>,
+    tok_sec_bits: Option<u64>,
+    lines: Vec<Line<'static>>,
+}
+
 /// Inference tab state.
 pub struct InferenceTab {
     pub model_id: Option<String>,
+    pub model_profile: Option<pmetal_core::ModelProfile>,
     pub messages: Vec<ChatMessage>,
     input_buffer: String,
     cursor_position: usize,
@@ -361,6 +372,7 @@ pub struct InferenceTab {
     pub model_defaults: GenerationDefaults,
     pub focus: InferenceFocus,
     pub settings_selected: usize,
+    settings_scroll: usize,
     message_scroll: usize,
     /// Currently selected message index in Browse mode.
     pub selected_message: Option<usize>,
@@ -372,12 +384,14 @@ pub struct InferenceTab {
     pub job: Option<String>,
     /// Temporary JSON messages file kept alive while a multi-turn reply runs.
     messages_file: Option<tempfile::NamedTempFile>,
+    cached_turns: Vec<CachedTurn>,
 }
 
 impl InferenceTab {
     pub fn new() -> Self {
         Self {
             model_id: None,
+            model_profile: None,
             messages: Vec::new(),
             input_buffer: String::new(),
             cursor_position: 0,
@@ -389,12 +403,14 @@ impl InferenceTab {
             model_defaults: GenerationDefaults::default(),
             focus: InferenceFocus::Input,
             settings_selected: 0,
+            settings_scroll: 0,
             message_scroll: 0,
             selected_message: None,
             sidebar_visible: true,
             stream: None,
             job: None,
             messages_file: None,
+            cached_turns: Vec::new(),
         }
     }
 
@@ -553,6 +569,26 @@ impl InferenceTab {
         self.model_defaults = GenerationDefaults::read(model_path);
     }
 
+    /// Update the active model profile so incompatible settings are hidden.
+    pub fn set_model_profile(&mut self, profile: Option<pmetal_core::ModelProfile>) {
+        self.model_profile = profile;
+        let max_idx = self.visible_settings().len().saturating_sub(1);
+        self.settings_selected = self.settings_selected.min(max_idx);
+        self.settings_scroll = 0;
+    }
+
+    /// Clear all messages and reset chat scroll state.
+    pub fn clear_chat(&mut self) {
+        self.messages.clear();
+        self.cached_turns.clear();
+        self.message_scroll = 0;
+        self.selected_message = None;
+        self.messages_file = None;
+        if self.focus == InferenceFocus::Browse {
+            self.focus = InferenceFocus::Input;
+        }
+    }
+
     // ── Focus ───────────────────────────────────────────────────────────
 
     /// Toggle settings sidebar focus (Ctrl+S).
@@ -581,7 +617,7 @@ impl InferenceTab {
         }
     }
 
-    /// Enter browse mode (F2): hide sidebar, enable message selection.
+    /// Enter browse mode (Ctrl+B): hide sidebar, enable message selection.
     pub fn enter_browse_mode(&mut self) {
         if self.messages.is_empty() {
             return;
@@ -626,12 +662,50 @@ impl InferenceTab {
 
     // ── Settings ────────────────────────────────────────────────────────
 
+    fn is_setting_visible(&self, setting: Setting) -> bool {
+        let known_caps = self
+            .model_profile
+            .as_ref()
+            .filter(|p| p.category != pmetal_core::ModelCategory::Unknown);
+        match setting {
+            Setting::AneWeights => {
+                self.spec.ane
+                    || self.spec.backend == "ane"
+                    || known_caps.is_none_or(|p| p.capabilities.ane)
+            }
+            Setting::Mtp => self.spec.mtp || known_caps.is_none_or(|p| p.capabilities.mtp),
+            Setting::Reasoning => {
+                self.spec.reasoning_effort.is_some()
+                    || known_caps.is_none_or(|p| p.capabilities.reasoning_effort)
+            }
+            _ => true,
+        }
+    }
+
+    fn visible_settings(&self) -> Vec<Setting> {
+        SETTINGS
+            .iter()
+            .copied()
+            .filter(|s| self.is_setting_visible(*s))
+            .collect()
+    }
+
+    fn selected_setting(&self) -> Setting {
+        let visible = self.visible_settings();
+        visible
+            .get(self.settings_selected)
+            .copied()
+            .unwrap_or(Setting::Temperature)
+    }
+
     pub fn next_setting(&mut self) {
-        self.settings_selected = (self.settings_selected + 1) % SETTINGS.len();
+        let len = self.visible_settings().len().max(1);
+        self.settings_selected = (self.settings_selected + 1) % len;
     }
 
     pub fn prev_setting(&mut self) {
-        self.settings_selected = (self.settings_selected + SETTINGS.len() - 1) % SETTINGS.len();
+        let len = self.visible_settings().len().max(1);
+        self.settings_selected = (self.settings_selected + len - 1) % len;
     }
 
     pub fn increment_setting(&mut self) {
@@ -643,7 +717,7 @@ impl InferenceTab {
     }
 
     fn step_setting(&mut self, direction: i32) {
-        let setting = SETTINGS[self.settings_selected];
+        let setting = self.selected_setting();
         let field = setting.field().unwrap_or("");
         let s = &mut self.spec;
         match setting {
@@ -705,9 +779,10 @@ impl InferenceTab {
 
     /// Put the selected setting back to the model's own default.
     pub fn reset_setting(&mut self) {
+        let setting = self.selected_setting();
         let defaults = InferSpec::default();
         let s = &mut self.spec;
-        match SETTINGS[self.settings_selected] {
+        match setting {
             Setting::Temperature => s.temperature = defaults.temperature,
             Setting::MaxTokens => s.max_tokens = defaults.max_tokens,
             Setting::TopK => s.top_k = defaults.top_k,
@@ -895,95 +970,138 @@ impl Default for InferenceTab {
 // ── Rendering ───────────────────────────────────────────────────────────
 
 impl InferenceTab {
-    /// Build the chat lines for rendering, with optional message highlighting.
-    fn build_chat_lines(
-        messages: &[ChatMessage],
+    /// Format a single chat message into styled lines.
+    fn format_chat_turn(
+        msg: &ChatMessage,
         generating: bool,
-        wrap_width: u16,
-        selected_message: Option<usize>,
+        text_width: usize,
+        is_selected: bool,
     ) -> Vec<Line<'static>> {
-        let mut lines: Vec<Line<'static>> = Vec::new();
+        let mut lines = Vec::new();
         let code_style = THEME.text_dim;
         let code_fence_style = THEME.text_muted;
-        let text_width = wrap_width.saturating_sub(4) as usize;
+        let role_style = match msg.role {
+            ChatRole::System => THEME.text_muted,
+            ChatRole::User => THEME.text_success,
+            ChatRole::Assistant => THEME.text_bright,
+        };
+        let role_style = if is_selected {
+            role_style.add_modifier(ratatui::style::Modifier::REVERSED)
+        } else {
+            role_style
+        };
+        let header = if is_selected {
+            format!(" [{}] (y to copy) ", msg.role)
+        } else {
+            format!("[{}]", msg.role)
+        };
+        lines.push(Line::from(Span::styled(header, role_style)));
 
-        for (msg_idx, msg) in messages.iter().enumerate() {
-            let is_selected = selected_message == Some(msg_idx);
-            let role_style = match msg.role {
-                ChatRole::System => THEME.text_muted,
-                ChatRole::User => THEME.text_success,
-                ChatRole::Assistant => THEME.text_bright,
-            };
-            let role_style = if is_selected {
-                role_style.add_modifier(ratatui::style::Modifier::REVERSED)
-            } else {
-                role_style
-            };
-            let header = if is_selected {
-                format!(" [{}] (y to copy) ", msg.role)
-            } else {
-                format!("[{}]", msg.role)
-            };
-            lines.push(Line::from(Span::styled(header, role_style)));
-
-            match msg.role {
-                ChatRole::Assistant if msg.content.is_empty() => {
-                    if generating {
-                        lines.push(Line::from(Span::styled("  ...", THEME.text_muted)));
-                    }
+        match msg.role {
+            ChatRole::Assistant if msg.content.is_empty() => {
+                if generating {
+                    lines.push(Line::from(Span::styled("  ...", THEME.text_muted)));
                 }
-                ChatRole::Assistant => {
-                    let (thinking, response) = split_reasoning(&msg.content);
-                    if let Some(think_text) = thinking {
-                        lines.push(Line::from(Span::styled(
-                            "  --- thinking ---",
-                            THEME.text_muted,
-                        )));
-                        for line in think_text.lines() {
-                            for w in wrap_text(line, text_width) {
-                                lines.push(Line::from(Span::styled(
-                                    format!("  {w}"),
-                                    THEME.text_dim,
-                                )));
-                            }
-                        }
-                        lines.push(Line::from(Span::styled(
-                            "  --- response ---",
-                            THEME.text_muted,
-                        )));
-                    }
-                    render_markdown_content(
-                        response,
-                        text_width,
-                        &mut lines,
-                        THEME.text,
-                        code_style,
-                        code_fence_style,
-                    );
-                    if response.is_empty() && generating && thinking.is_some() {
-                        lines.push(Line::from(Span::styled("  ...", THEME.text_muted)));
-                    }
-                }
-                ChatRole::User | ChatRole::System => {
-                    for line in msg.content.lines() {
+            }
+            ChatRole::Assistant => {
+                let (thinking, response) = split_reasoning(&msg.content);
+                if let Some(think_text) = thinking {
+                    lines.push(Line::from(Span::styled(
+                        "  --- thinking ---",
+                        THEME.text_muted,
+                    )));
+                    for line in think_text.lines() {
                         for w in wrap_text(line, text_width) {
-                            lines.push(Line::from(Span::styled(format!("  {w}"), THEME.text)));
+                            lines.push(Line::from(Span::styled(format!("  {w}"), THEME.text_dim)));
                         }
+                    }
+                    lines.push(Line::from(Span::styled(
+                        "  --- response ---",
+                        THEME.text_muted,
+                    )));
+                }
+                render_markdown_content(
+                    response,
+                    text_width,
+                    &mut lines,
+                    THEME.text,
+                    code_style,
+                    code_fence_style,
+                );
+                if response.is_empty() && generating && thinking.is_some() {
+                    lines.push(Line::from(Span::styled("  ...", THEME.text_muted)));
+                }
+            }
+            ChatRole::User | ChatRole::System => {
+                for line in msg.content.lines() {
+                    for w in wrap_text(line, text_width) {
+                        lines.push(Line::from(Span::styled(format!("  {w}"), THEME.text)));
                     }
                 }
             }
+        }
 
-            if let Some(tok_sec) = msg.tok_sec {
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "  ({} tokens, {:.0} tok/s)",
-                        msg.tokens.unwrap_or(0),
-                        tok_sec
-                    ),
-                    THEME.text_muted,
-                )));
+        if let Some(tok_sec) = msg.tok_sec {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  ({} tokens, {:.0} tok/s)",
+                    msg.tokens.unwrap_or(0),
+                    tok_sec
+                ),
+                THEME.text_muted,
+            )));
+        }
+        lines.push(Line::from(""));
+        lines
+    }
+
+    /// Build the chat lines for rendering, caching finalized turns to avoid
+    /// re-wrapping history on every streamed token.
+    fn build_chat_lines(&mut self, wrap_width: u16) -> Vec<Line<'static>> {
+        let text_width = wrap_width.saturating_sub(4) as usize;
+        let msg_count = self.messages.len();
+        if self.cached_turns.len() > msg_count {
+            self.cached_turns.truncate(msg_count);
+        }
+
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for (msg_idx, msg) in self.messages.iter().enumerate() {
+            let is_selected = self.selected_message == Some(msg_idx);
+            let is_streaming_last = self.generating && msg_idx + 1 == msg_count;
+            let tok_sec_bits = msg.tok_sec.map(f64::to_bits);
+
+            if !is_streaming_last
+                && let Some(cached) = self.cached_turns.get(msg_idx)
+                && cached.role == msg.role
+                && cached.wrap_width == wrap_width
+                && cached.selected == is_selected
+                && cached.content_len == msg.content.len()
+                && cached.tokens == msg.tokens
+                && cached.tok_sec_bits == tok_sec_bits
+            {
+                lines.extend(cached.lines.iter().cloned());
+                continue;
             }
-            lines.push(Line::from(""));
+
+            let turn_lines = Self::format_chat_turn(msg, self.generating, text_width, is_selected);
+            lines.extend(turn_lines.iter().cloned());
+
+            if !is_streaming_last {
+                let entry = CachedTurn {
+                    role: msg.role,
+                    wrap_width,
+                    selected: is_selected,
+                    content_len: msg.content.len(),
+                    tokens: msg.tokens,
+                    tok_sec_bits,
+                    lines: turn_lines,
+                };
+                if msg_idx < self.cached_turns.len() {
+                    self.cached_turns[msg_idx] = entry;
+                } else if msg_idx == self.cached_turns.len() {
+                    self.cached_turns.push(entry);
+                }
+            }
         }
         lines
     }
@@ -1171,7 +1289,11 @@ impl InferenceTab {
                 )),
                 Line::from(""),
                 Line::from(Span::styled(
-                    "  Ctrl+S: settings  Ctrl+H: toggle sidebar  F2: browse/yank",
+                    "  Ctrl+S: settings  Ctrl+H: sidebar  Ctrl+B: browse/yank  Ctrl+L: clear",
+                    THEME.text_muted,
+                )),
+                Line::from(Span::styled(
+                    "  Ctrl+E: edit system prompt",
                     THEME.text_muted,
                 )),
             ];
@@ -1179,12 +1301,7 @@ impl InferenceTab {
             return;
         }
 
-        let chat_lines = Self::build_chat_lines(
-            &self.messages,
-            self.generating,
-            inner.width,
-            self.selected_message,
-        );
+        let chat_lines = self.build_chat_lines(inner.width);
         let total = chat_lines.len();
         let height = inner.height as usize;
         let max_scroll = total.saturating_sub(height);
@@ -1241,7 +1358,7 @@ impl InferenceTab {
             .render(area, buf);
     }
 
-    fn render_settings(&self, area: Rect, buf: &mut Buffer) {
+    fn render_settings(&mut self, area: Rect, buf: &mut Buffer) {
         let focused = self.focus == InferenceFocus::Settings;
         let block = focusable_block(" Settings ", focused);
         let inner = block.inner(area);
@@ -1256,16 +1373,42 @@ impl InferenceTab {
         } else {
             model_label.to_string()
         };
-        let mut lines: Vec<Line<'_>> = vec![
-            Line::from(vec![
-                Span::styled("  Model: ", THEME.kv_key),
-                Span::styled(model_text, THEME.kv_value),
-            ]),
-            Line::from(""),
-        ];
+        let mut lines: Vec<Line<'_>> = vec![Line::from(vec![
+            Span::styled("  Model: ", THEME.kv_key),
+            Span::styled(model_text, THEME.kv_value),
+        ])];
+        if let Some(profile) = &self.model_profile {
+            let tag = if profile.capabilities.chat_vision {
+                format!("{} [vision]", profile.family)
+            } else {
+                profile.family.clone()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(" Family: ", THEME.kv_key),
+                Span::styled(tag, THEME.text_dim),
+            ]));
+        }
+        lines.push(Line::from(vec![
+            Span::styled(" System: ", THEME.kv_key),
+            Span::styled(
+                if self.spec.system.as_deref().is_some_and(|s| !s.is_empty()) {
+                    "set (Ctrl+E)"
+                } else {
+                    "none (Ctrl+E)"
+                },
+                THEME.text_dim,
+            ),
+        ]));
+        lines.push(Line::from(""));
 
-        for (i, setting) in SETTINGS.iter().enumerate() {
-            let selected = focused && i == self.settings_selected;
+        let visible = self.visible_settings();
+        let selected_idx = self.settings_selected.min(visible.len().saturating_sub(1));
+        let mut selected_row = 0usize;
+        for (i, setting) in visible.iter().enumerate() {
+            let selected = focused && i == selected_idx;
+            if i == selected_idx {
+                selected_row = lines.len();
+            }
             let value_style = if selected {
                 THEME.table_selected
             } else {
@@ -1303,7 +1446,29 @@ impl InferenceTab {
             THEME.text_muted,
         )));
 
-        Paragraph::new(lines).render(inner, buf);
+        let height = inner.height as usize;
+        let total = lines.len();
+        let max_scroll = total.saturating_sub(height);
+        if height > 0 && focused {
+            if selected_row < self.settings_scroll {
+                self.settings_scroll = selected_row;
+            } else if selected_row >= self.settings_scroll + height {
+                self.settings_scroll = selected_row + 1 - height;
+            }
+        }
+        self.settings_scroll = self.settings_scroll.min(max_scroll);
+
+        let visible_lines: Vec<Line<'_>> = lines
+            .into_iter()
+            .skip(self.settings_scroll)
+            .take(height)
+            .collect();
+        Paragraph::new(visible_lines).render(inner, buf);
+
+        if total > height {
+            let mut sb = ScrollbarState::new(max_scroll).position(self.settings_scroll);
+            Scrollbar::new(ScrollbarOrientation::VerticalRight).render(inner, buf, &mut sb);
+        }
     }
 }
 
@@ -1589,5 +1754,36 @@ mod tests {
             tab.scroll_down();
         }
         screen(&mut tab, 80, 24);
+    }
+
+    #[test]
+    fn profile_filtering_hides_unsupported_inference_settings_and_clear_chat_resets() {
+        let mut tab = InferenceTab::new();
+        assert_eq!(tab.visible_settings().len(), SETTINGS.len());
+
+        let mut llama_profile = pmetal_core::ModelProfile {
+            category: pmetal_core::ModelCategory::Llm,
+            family: "Llama".to_string(),
+            ..Default::default()
+        };
+        tab.set_model_profile(Some(llama_profile.clone()));
+        let visible = tab.visible_settings();
+        assert!(!visible.contains(&Setting::AneWeights));
+        assert!(!visible.contains(&Setting::Mtp));
+        assert!(!visible.contains(&Setting::Reasoning));
+
+        llama_profile.capabilities.ane = true;
+        llama_profile.capabilities.mtp = true;
+        llama_profile.capabilities.reasoning_effort = true;
+        tab.set_model_profile(Some(llama_profile));
+        assert_eq!(tab.visible_settings().len(), SETTINGS.len());
+
+        tab.add_user_message("hello");
+        tab.enter_browse_mode();
+        assert_eq!(tab.focus, InferenceFocus::Browse);
+        tab.clear_chat();
+        assert!(tab.messages.is_empty());
+        assert_eq!(tab.focus, InferenceFocus::Input);
+        assert_eq!(tab.scroll_position(), 0);
     }
 }

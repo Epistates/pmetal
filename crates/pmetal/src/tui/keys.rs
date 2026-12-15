@@ -75,6 +75,7 @@ const TRAINING: &[Binding] = &[
         "Change the learning rate of the running job",
         Some("set LR"),
     ),
+    bind("C", "Save checkpoint for the running job", None),
 ];
 
 const DASHBOARD: &[Binding] = &[
@@ -88,6 +89,7 @@ const MODELS: &[Binding] = &[
     bind("R", "Rescan the model directories", Some("rescan")),
     bind("d", "Download a model by Hugging Face id", Some("download")),
     bind("S", "Search the Hugging Face Hub", Some("search")),
+    bind("v", "Verify the selected model checkpoint", None),
     bind("a", "Add a directory of models", None),
     bind("t", "Train with the selected model", Some("train")),
     bind("s", "Distill with the selected model as the student", None),
@@ -98,6 +100,8 @@ const MODELS: &[Binding] = &[
 const DATASETS: &[Binding] = &[
     bind("j / k", "Move between datasets", Some("navigate")),
     bind("c", "Convert to pmetal JSONL", Some("convert")),
+    bind("I", "Analyze selected dataset statistics", None),
+    bind("V", "Validate selected dataset format", None),
     bind("a", "Add a directory of datasets", Some("add dir")),
     bind("R", "Rescan the dataset directories", Some("rescan")),
 ];
@@ -108,8 +112,10 @@ const INFERENCE: &[Binding] = &[
     bind("Ctrl+S", "Focus the settings sidebar", Some("settings")),
     bind("Ctrl+H", "Show / hide the settings sidebar", None),
     bind("Ctrl+B", "Browse messages (y copies one)", Some("browse")),
+    bind("Ctrl+E", "Edit system prompt", None),
     bind("Esc", "Stop the generation", Some("stop")),
     bind("PgUp / PgDn", "Scroll the conversation", None),
+    bind("Ctrl+L", "Clear conversation", Some("clear")),
     bind("Ctrl+Q", "Quit", None),
 ];
 
@@ -154,8 +160,10 @@ pub fn tab_bindings(tab: Tab) -> &'static [Binding] {
         | Tab::Serve
         | Tab::Speak
         | Tab::Transcribe
+        | Tab::Image
         | Tab::Upscale
         | Tab::Compose
+        | Tab::Video
         | Tab::Vocode
         | Tab::Fuse
         | Tab::Quantize
@@ -175,7 +183,7 @@ pub fn footer_items(tab: Tab) -> Vec<(&'static str, &'static str)> {
     let own = tab_bindings(tab).iter();
     let global = GLOBAL
         .iter()
-        .filter(|b| !(tab == Tab::Inference && b.keys == "q"));
+        .filter(|b| !(tab == Tab::Inference && matches!(b.keys, "q" | "Ctrl+P")));
     own.chain(global)
         .filter_map(|b| b.footer.map(|label| (footer_key(b.keys), label)))
         .collect()

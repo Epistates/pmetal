@@ -55,7 +55,7 @@ fn form() -> FormTabState {
     let mut template_options = vec![AUTO.to_string()];
     template_options.extend(templates);
     FormTabState::new(vec![
-        field("Base Model", "", FieldKind::Text, "Model", true),
+        field("Base Model", "", FieldKind::ModelPicker, "Model", true),
         field("LoRA Adapter", "", FieldKind::Path, "Model", false),
         field("Output Path", &output, FieldKind::Path, "Output", true),
         field(

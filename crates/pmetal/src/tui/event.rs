@@ -53,6 +53,11 @@ pub enum AppMsg {
     DatasetPeeked { path: String, peek: DatasetPeek },
     /// Finished runs were scanned.
     JobHistoryScanned { seq: u64, runs: Vec<JobEntry> },
+    /// Background GPU/RDMA hardware probe completed.
+    DeviceQueried {
+        device: Option<crate::tui::tabs::DeviceInfo>,
+        device_spec: Option<pmetal_hub::DeviceSpec>,
+    },
     /// The kernel was asked how much memory is in use.
     MemorySampled(Option<u64>),
     /// Steps read from the metrics file `pmetal tui --metrics-file` follows.

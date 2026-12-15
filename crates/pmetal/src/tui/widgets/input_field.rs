@@ -55,6 +55,12 @@ pub struct FormField {
     pub required: bool,
     /// An empty entry means "not set" (an optional field or a list).
     pub optional: bool,
+    /// Model compatibility role token (`#[job(accepts = "...")]`), if any.
+    pub accepts: Option<&'static str>,
+    /// UI widget hint (`#[job(widget = "...")]`), if any.
+    pub widget: Option<&'static str>,
+    /// Conditional visibility predicate (`#[job(visible_when = "...")]`).
+    pub visible_when: Option<&'static str>,
     /// Why the last attempt to confirm an edit was refused.
     pub error: Option<String>,
     edit_buffer: String,
@@ -78,6 +84,9 @@ impl FormField {
             help: None,
             required: false,
             optional: false,
+            accepts: None,
+            widget: None,
+            visible_when: None,
             error: None,
             edit_buffer: String::new(),
             cursor: 0,
@@ -374,6 +383,9 @@ impl FormField {
         field.help = desc.help;
         field.required = desc.required;
         field.optional = desc.shape != pmetal_core::FieldShape::Scalar;
+        field.accepts = desc.accepts;
+        field.widget = desc.widget;
+        field.visible_when = desc.visible_when;
         field
     }
 

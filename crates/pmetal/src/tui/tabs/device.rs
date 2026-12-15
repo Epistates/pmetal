@@ -201,6 +201,13 @@ impl DeviceTab {
         }
     }
 
+    /// Update queried hardware info once the background probe completes.
+    pub fn set_device(&mut self, device: Option<DeviceInfo>) {
+        if device.is_some() {
+            self.device = device;
+        }
+    }
+
     /// The kernel reported how much memory is in use.
     pub fn set_used(&mut self, used_bytes: Option<u64>) {
         if used_bytes.is_some() {

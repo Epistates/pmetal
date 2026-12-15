@@ -275,7 +275,11 @@ pub fn render_training_status(
                 buf,
             );
             render_timing(steps.last(), steps, timing_area, buf);
-            Line::from(Span::styled("  Press x to stop", THEME.text_dim)).render(hint_area, buf);
+            Line::from(Span::styled(
+                "  Press x to stop  |  L: set LR  |  C: save ckpt",
+                THEME.text_dim,
+            ))
+            .render(hint_area, buf);
         }
         RunState::Completed { took } => {
             let [stats_area, spark_area] =

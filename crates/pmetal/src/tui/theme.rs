@@ -174,12 +174,30 @@ impl Theme {
         let fgbg = |f: Color, b: Color| Style::new().fg(c(f)).bg(c(b));
         let bold = Modifier::BOLD;
         let mono = depth == ColorDepth::Mono;
+        let ansi16 = depth == ColorDepth::Ansi16;
         // With no color, emphasis has to come from the terminal's own
         // attributes, or "selected" and "error" would look like everything else.
+        // Under 16 ANSI colors, dark RGB palette surfaces all map to Black,
+        // so give active selections and tabs distinct contrasting ANSI colors.
         let selected = if mono {
             Style::new().add_modifier(Modifier::REVERSED | bold)
+        } else if ansi16 {
+            Style::new()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(bold)
         } else {
             fgbg(palette::TEXT_BRIGHT, palette::PRIMARY_DIM).add_modifier(bold)
+        };
+        let tab_active = if mono {
+            Style::new().add_modifier(bold | Modifier::UNDERLINED)
+        } else if ansi16 {
+            Style::new()
+                .fg(Color::LightCyan)
+                .bg(Color::Blue)
+                .add_modifier(bold)
+        } else {
+            fgbg(palette::PRIMARY_BRIGHT, palette::SURFACE_0).add_modifier(bold)
         };
         let error = if mono {
             Style::new().add_modifier(bold | Modifier::UNDERLINED)
@@ -207,11 +225,7 @@ impl Theme {
             footer_key: fg(palette::ACCENT).add_modifier(bold),
             footer_desc: fg(palette::TEXT_DIM),
 
-            tab_active: if mono {
-                Style::new().add_modifier(bold | Modifier::UNDERLINED)
-            } else {
-                fgbg(palette::PRIMARY_BRIGHT, palette::SURFACE_0).add_modifier(bold)
-            },
+            tab_active,
             tab_inactive: if mono {
                 Style::new().add_modifier(Modifier::REVERSED)
             } else {

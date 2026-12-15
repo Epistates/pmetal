@@ -630,6 +630,7 @@ async fn a_slow_scan_that_finishes_after_a_newer_one_is_ignored() {
         source: crate::tui::tabs::ModelSource::HfCache,
         base_model: None,
         fit_estimate: None,
+        profile: pmetal_core::ModelProfile::default(),
     };
     app.handle_app_msg(AppMsg::ModelsScanned {
         seq: second,
@@ -923,7 +924,7 @@ fn fingerprint(app: &App) -> String {
         })
         .unwrap_or_default();
     format!(
-        "{:?}|{}|{:?}|{}|{:?}|{}|{}|{:?}|{}|{:?}|{}|{}|{:?}|{:?}|{}|{}|{:?}|{:?}|{}|{}|{:?}|{form}",
+        "{:?}|{}|{:?}|{}|{:?}|{}|{}|{:?}|{}|{:?}|{}|{}|{:?}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{}|{:?}|{form}",
         app.active_tab,
         app.modal_stack.len(),
         app.notice.as_ref().map(|(t, _)| t),
@@ -938,6 +939,7 @@ fn fingerprint(app: &App) -> String {
         app.dashboard.paused,
         app.inference.focus,
         app.inference.selected_message,
+        app.inference.messages.len(),
         app.inference.settings_selected,
         app.inference.sidebar_visible,
         app.inference.spec,
@@ -962,6 +964,7 @@ fn armed(dir: &Path) -> (App, mpsc::Receiver<AppMsg>) {
         source: crate::tui::tabs::ModelSource::HfCache,
         base_model: None,
         fit_estimate: None,
+        profile: pmetal_core::ModelProfile::default(),
     };
     app.models.set_models(vec![model("org/a"), model("org/b")]);
     let dataset = |name: &str| crate::tui::tabs::DatasetEntry {
@@ -1047,20 +1050,28 @@ async fn every_key_the_tables_document_does_something() {
                 let Some(form) = app.forms.get_mut(tab) else {
                     continue;
                 };
+                let mask = form.panel().form.mask();
                 let Some(label) = form
                     .panel()
                     .form
                     .fields
                     .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask[*i])
+                    .map(|(_, f)| f)
                     .find(|f| f.is_cycleable())
                     .map(|f| f.label.clone())
                 else {
                     assert!(
                         matches!(
                             tab,
-                            Tab::Tokenize | Tab::Imatrix | Tab::PackExperts | Tab::Vocode
+                            Tab::Tokenize
+                                | Tab::Imatrix
+                                | Tab::PackExperts
+                                | Tab::Vocode
+                                | Tab::Speak
                         ),
-                        "{tab} has no option to cycle"
+                        "{tab} has no visible option to cycle"
                     );
                     continue;
                 };

@@ -68,6 +68,8 @@ pub enum Modal {
     },
     /// Error display.
     Error { title: String, message: String },
+    /// Informational report display.
+    Info { title: String, message: String },
     /// Progress indicator for ongoing operations.
     Progress {
         title: String,
@@ -83,7 +85,7 @@ pub enum Modal {
     Help { tab: Tab, scroll: usize },
     /// Jump-to-tab palette.
     ///
-    /// `Alt+1-9` only reaches the first nine of twenty tabs, and cycling with
+    /// `Alt+1-9` only reaches the first nine tabs, and cycling with
     /// Tab is up to ten presses. This lists every tab and filters as you type.
     TabPicker {
         list_state: ListState,
@@ -189,6 +191,13 @@ impl Modal {
 
     pub fn error(title: impl Into<String>, message: impl Into<String>) -> Self {
         Modal::Error {
+            title: title.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn info(title: impl Into<String>, message: impl Into<String>) -> Self {
+        Modal::Info {
             title: title.into(),
             message: message.into(),
         }
@@ -487,7 +496,7 @@ impl Modal {
                 _ => None,
             },
 
-            Modal::Error { .. } => match key.code {
+            Modal::Error { .. } | Modal::Info { .. } => match key.code {
                 KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') => Some(ModalAction::None),
                 _ => None,
             },
@@ -557,13 +566,48 @@ impl Modal {
         }
     }
 
-    /// Pasted text goes into a text input; no other dialog takes text.
+    /// Pasted text goes into text input or active modal search filters.
     pub fn paste(&mut self, text: &str) {
-        if let Modal::TextInput { value, cursor, .. } = self {
+        let append_clean = |target: &mut String, mut cursor: Option<&mut usize>| {
             for c in text.chars().filter(|c| !c.is_control()) {
-                value.insert(*cursor, c);
-                *cursor += c.len_utf8();
+                match cursor.as_deref_mut() {
+                    Some(pos) => {
+                        target.insert(*pos, c);
+                        *pos += c.len_utf8();
+                    }
+                    None => target.push(c),
+                }
             }
+        };
+        match self {
+            Modal::TextInput { value, cursor, .. } => {
+                append_clean(value, Some(cursor));
+            }
+            Modal::ModelPicker {
+                table_state,
+                search,
+                searching,
+                ..
+            } => {
+                *searching = true;
+                append_clean(search, None);
+                table_state.select(Some(0));
+            }
+            Modal::DatasetPicker {
+                list_state,
+                search,
+                searching,
+                ..
+            } => {
+                *searching = true;
+                append_clean(search, None);
+                list_state.select(Some(0));
+            }
+            Modal::TabPicker { list_state, search } => {
+                append_clean(search, None);
+                list_state.select(Some(0));
+            }
+            _ => {}
         }
     }
 
@@ -600,7 +644,12 @@ impl Modal {
                 search,
                 searching,
             } => render_dataset_picker(popup_area, buf, datasets, list_state, search, *searching),
-            Modal::Error { title, message } => render_error(popup_area, buf, title, message),
+            Modal::Error { title, message } => {
+                render_message_modal(popup_area, buf, title, message, THEME.text_error)
+            }
+            Modal::Info { title, message } => {
+                render_message_modal(popup_area, buf, title, message, THEME.block_focused)
+            }
             Modal::Progress {
                 title,
                 message,
@@ -619,7 +668,10 @@ impl Modal {
 
     fn width_pct(&self) -> u16 {
         match self {
-            Modal::Confirm { .. } | Modal::Error { .. } | Modal::Progress { .. } => 50,
+            Modal::Confirm { .. }
+            | Modal::Error { .. }
+            | Modal::Info { .. }
+            | Modal::Progress { .. } => 50,
             Modal::TextInput { .. } => 60,
             Modal::ModelPicker { .. } | Modal::DatasetPicker { .. } => 70,
             Modal::HfSearch { .. } => 85,
@@ -632,7 +684,7 @@ impl Modal {
         match self {
             Modal::Confirm { .. } => 30,
             Modal::TextInput { .. } => 20,
-            Modal::Error { .. } | Modal::Progress { .. } => 25,
+            Modal::Error { .. } | Modal::Info { .. } | Modal::Progress { .. } => 25,
             Modal::ModelPicker { .. } | Modal::DatasetPicker { .. } => 60,
             Modal::HfSearch { .. } => 70,
             Modal::Help { .. } => 75,
@@ -776,6 +828,12 @@ fn render_model_picker(
         return;
     }
 
+    let inner = block.inner(area);
+    block.render(area, buf);
+
+    let [table_area, help_area] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
+
     let header = Row::new(vec!["Model ID", "Details"]).style(THEME.table_header);
     let rows: Vec<Row<'_>> = filtered
         .iter()
@@ -799,11 +857,15 @@ fn render_model_picker(
         [Constraint::Percentage(60), Constraint::Percentage(40)],
     )
     .header(header)
-    .block(block)
     .row_highlight_style(THEME.table_selected)
     .highlight_spacing(HighlightSpacing::Always);
 
-    StatefulWidget::render(table, area, buf, table_state);
+    StatefulWidget::render(table, table_area, buf, table_state);
+    Paragraph::new(Line::from(Span::styled(
+        " /: filter  j/k: move  Enter: select  Esc: cancel",
+        THEME.text_muted,
+    )))
+    .render(help_area, buf);
 }
 
 /// Return the subset of `datasets` whose `id` or `path` contains `search`
@@ -842,6 +904,12 @@ fn render_tab_picker(area: Rect, buf: &mut Buffer, list_state: &mut ListState, s
         return;
     }
 
+    let inner = block.inner(area);
+    block.render(area, buf);
+
+    let [list_area, help_area] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
+
     let items: Vec<ListItem<'_>> = filtered
         .iter()
         .map(|tab| {
@@ -853,10 +921,14 @@ fn render_tab_picker(area: Rect, buf: &mut Buffer, list_state: &mut ListState, s
         .collect();
 
     let list = List::new(items)
-        .block(block)
         .highlight_style(THEME.table_selected)
         .highlight_symbol("> ");
-    StatefulWidget::render(list, area, buf, list_state);
+    StatefulWidget::render(list, list_area, buf, list_state);
+    Paragraph::new(Line::from(Span::styled(
+        " Type to filter  Up/Down: move  Enter: jump  Esc: cancel",
+        THEME.text_muted,
+    )))
+    .render(help_area, buf);
 }
 
 fn filtered_datasets<'a>(datasets: &'a [PickerEntry], search: &str) -> Vec<&'a PickerEntry> {
@@ -906,6 +978,12 @@ fn render_dataset_picker(
         return;
     }
 
+    let inner = block.inner(area);
+    block.render(area, buf);
+
+    let [list_area, help_area] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
+
     let items: Vec<ListItem<'_>> = filtered
         .iter()
         .map(|ds| {
@@ -917,19 +995,28 @@ fn render_dataset_picker(
         })
         .collect();
 
-    let list = List::new(items)
-        .block(block)
-        .highlight_style(THEME.table_selected);
+    let list = List::new(items).highlight_style(THEME.table_selected);
 
-    StatefulWidget::render(list, area, buf, list_state);
+    StatefulWidget::render(list, list_area, buf, list_state);
+    Paragraph::new(Line::from(Span::styled(
+        " /: filter  j/k: move  Enter: select  Esc: cancel",
+        THEME.text_muted,
+    )))
+    .render(help_area, buf);
 }
 
-fn render_error(area: Rect, buf: &mut Buffer, title: &str, message: &str) {
+fn render_message_modal(
+    area: Rect,
+    buf: &mut Buffer,
+    title: &str,
+    message: &str,
+    border_style: ratatui::style::Style,
+) {
     let block = Block::default()
         .title(format!(" {title} "))
-        .title_style(THEME.text_error)
+        .title_style(border_style)
         .borders(Borders::ALL)
-        .border_style(THEME.text_error);
+        .border_style(border_style);
     let inner = block.inner(area);
     block.render(area, buf);
 
@@ -1120,7 +1207,7 @@ fn render_help(area: Rect, buf: &mut Buffer, tab: Tab, scroll: &mut usize) {
     lines.extend(
         crate::tui::keys::GLOBAL
             .iter()
-            .filter(|b| !(tab == Tab::Inference && b.keys == "q"))
+            .filter(|b| !(tab == Tab::Inference && matches!(b.keys, "q" | "Ctrl+P")))
             .map(row),
     );
     lines.push(Line::from(""));

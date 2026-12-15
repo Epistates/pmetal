@@ -10,10 +10,10 @@
 use pmetal_core::JobFields;
 use pmetal_core::jobs::{
     BenchSpec, ComposeSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec,
-    FuseSpec, GrpoSpec, ImatrixSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec,
-    QuantizeSpec, RlkdSpec, ServeSpec, SpeakSpec, Spec, TokenizeSpec, TrainAsrSpec,
+    FuseSpec, GrpoSpec, ImageSpec, ImatrixSpec, MergeSpec, PackExpertsSpec, PreferenceSpec,
+    PretrainSpec, QuantizeSpec, RlkdSpec, ServeSpec, SpeakSpec, Spec, TokenizeSpec, TrainAsrSpec,
     TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec,
-    UpscaleSpec, VocodeSpec,
+    UpscaleSpec, VideoSpec, VocodeSpec,
 };
 use serde_json::{Value, json};
 
@@ -87,6 +87,14 @@ fn filled() -> Forms {
     f.transcribe
         .on_pick("Transcription Model", model("Qwen/Qwen3-ASR"));
     set(&mut f.transcribe, "Recording", "clip.wav");
+    f.image
+        .on_pick("Model", model("black-forest-labs/FLUX.1-schnell"));
+    set(
+        &mut f.image,
+        "Prompt",
+        "a stainless steel teapot in morning light",
+    );
+    set(&mut f.image, "Output Image", "out.png");
     f.upscale
         .on_pick("Model", model("kandinskylab/Kandinsky-ImageSR-2.0"));
     set(&mut f.upscale, "Input", "in.png");
@@ -95,6 +103,10 @@ fn filled() -> Forms {
         .on_pick("Model", model("ACE-Music/ACE-Music-V1-Flash"));
     set(&mut f.compose, "Caption", "upbeat synthwave");
     set(&mut f.compose, "Output WAV", "song.wav");
+    f.video
+        .on_pick("Model", model("Wan-AI/Wan2.2-TI2V-5B-Diffusers"));
+    set(&mut f.video, "Prompt", "lanterns drifting over calm water");
+    set(&mut f.video, "Output Video", "clip.mp4");
     f.vocode.on_pick("Vocoder", model("nvidia/bigvgan"));
     set(&mut f.vocode, "Input", "in.wav");
     set(&mut f.vocode, "Output WAV", "out.wav");
@@ -204,7 +216,10 @@ fn every_spec_flag_is_on_the_form_or_left_off_for_a_stated_reason() {
     check!(ServeSpec);
     check!(SpeakSpec);
     check!(TranscribeSpec);
+    check!(ImageSpec);
     check!(UpscaleSpec);
+    check!(ComposeSpec);
+    check!(VideoSpec);
     check!(VocodeSpec);
     check!(FuseSpec);
     check!(QuantizeSpec);
@@ -397,6 +412,21 @@ fn what_the_cli_reads_from_each_form_is_the_spec_the_form_built() {
     assert_eq!(parsed["sampler"], "ab3");
     assert_eq!(parsed["staged"], true);
     assert_eq!(form_spec::<ComposeSpec>(&f.compose, &parsed), parsed);
+
+    set(&mut f.video, "Width", "640");
+    set(&mut f.video, "Height", "384");
+    set(&mut f.video, "Frames", "17");
+    set(&mut f.video, "Precision", "q8");
+    set(&mut f.video, "Scheduler", "euler");
+    let plan = f.video.plan().unwrap();
+    let Commands::Video(args) = assert_parses(&plan) else {
+        panic!("not a video command")
+    };
+    let parsed = json_of(VideoSpec::from(args));
+    assert_eq!(parsed["width"], 640);
+    assert_eq!(parsed["precision"], "q8");
+    assert_eq!(parsed["scheduler"], "euler");
+    assert_eq!(form_spec::<VideoSpec>(&f.video, &parsed), parsed);
 
     // Remaining specs: imatrix, fuse, pack_experts, decide, speak, transcribe, vocode,
     // and trainer-gated embed_train, pretrain, train_mtp, train_draft, train_diffusion, train_tts, train_asr.
