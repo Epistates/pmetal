@@ -32,9 +32,11 @@ Entries marked `Yes*` are not listed in `default` but arrive through one of thos
 | `vocoder` | Yes | `pmetal-vocoder` | BigVGAN neural vocoder |
 | `speech` | Yes | `pmetal-speech` | Text to speech and speech to text (`pmetal speak`, `pmetal transcribe`); with `trainer`, fine-tuning them (`pmetal train-tts`, `pmetal train-asr`) |
 | `image` | Yes | `pmetal-image` | Image, animated GIF, and video super-resolution (`pmetal upscale`, Kandinsky ImageSR 2.0) and FLUX primitives |
+| `music` | Yes | `pmetal-music` | Text-to-song music synthesis (`pmetal compose`, ACE-Music-V1-Flash) |
+| `video` | Yes | `pmetal-video` | Text-to-video and image-to-video generation (`pmetal video`, Wan2.2 / Wan2.1) |
 | `serve` | **No** | `pmetal-serve` | OpenAI-compatible inference server (`pmetal serve`) |
 | `mcp` | **No** | `pmetal-mcp` | MCP server for Claude Desktop (`pmetal mcp`) |
-| `full` | **No** | — | Every core/ML sub-crate (`core`, `gguf`, `metal`, `hub`, `distributed`, `runtime`, `cache`, `models`, `lora`, `data`, `trainer`, `distill`, `merge`, `vocoder`, `speech`, `image`, `ane`; excludes `cli`, `dashboard`, `supervisor`, `serve`, `mcp`, `native-only`, `japanese-word-timings`, `korean-word-timings`) |
+| `full` | **No** | — | Every core/ML sub-crate (`core`, `gguf`, `metal`, `hub`, `distributed`, `runtime`, `cache`, `models`, `lora`, `data`, `trainer`, `distill`, `merge`, `vocoder`, `speech`, `image`, `music`, `video`, `ane`; excludes `cli`, `dashboard`, `supervisor`, `serve`, `mcp`, `native-only`, `japanese-word-timings`, `korean-word-timings`) |
 | `japanese-word-timings` | **No** | `pmetal-speech` | Word timings for Japanese (`pmetal transcribe --aligner`, and the server's transcription route); embeds the UniDic dictionary (about 190 MB), downloaded when the crate builds. Turns on `speech` |
 | `korean-word-timings` | **No** | `pmetal-speech` | Word timings for Korean (`pmetal transcribe --aligner`, and the server's transcription route); embeds the mecab-ko-dic dictionary (about 80 MB), downloaded when the crate builds. Turns on `speech` |
 

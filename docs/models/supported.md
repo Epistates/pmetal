@@ -13,16 +13,16 @@ Loaded from the Hugging Face Hub or a local directory; the architecture is detec
 | Llama | `Llama` | 2, 3, 3.1, 3.2, 3.3 | `llama`, `llama3` |
 | Llama 4 | `Llama4` | Scout, Maverick | `llama4`, `llama4_text` |
 | Llama 3.2 Vision | `Mllama` | 11B, 90B (image input) | `mllama`, `mllama_text_model` |
-| Qwen 2 | `Qwen2` | 2, 2.5 | `qwen2`, `qwen2_5` |
-| Qwen 3 | `Qwen3` | dense | `qwen3` |
-| Qwen 3 MoE | `Qwen3MoE` | e.g. Qwen3-30B-A3B | `qwen3_moe` |
-| Qwen 3.5 / 3.6 / 3.8 | `Qwen3Next` | hybrid Gated DeltaNet, dense and MoE; image, video, and causal audio (`fish_omni`) input | `qwen3_next`, `qwen3_5`, `qwen3.5`, `qwen3_5_moe`, `qwen3_6`, `qwen3.6`, `qwen3_6_moe`, `fish_omni` (and their `_text` forms) |
+| Qwen 2 / 2.5 / VL | `Qwen2` | 2, 2.5, Qwen2-VL, Qwen2.5-VL (3D M-RoPE; image and video input) | `qwen2`, `qwen2_5`, `qwen2_vl`, `qwen2_5_vl` (and their `_text` forms) |
+| Qwen 3 / VL | `Qwen3` | dense, Qwen3-VL (3D M-RoPE + DeepStack; image and video input) | `qwen3`, `qwen3_vl` (and its `_text` form) |
+| Qwen 3 MoE / VL-MoE | `Qwen3MoE` | e.g. Qwen3-30B-A3B, Qwen3-VL-MoE (3D M-RoPE + DeepStack) | `qwen3_moe`, `qwen3moe`, `qwen3_vl_moe` (and its `_text` form) |
+| Qwen 3.5 / 3.6 / 3.8 | `Qwen3Next` | hybrid Gated DeltaNet, dense and MoE; image, video, and causal audio (`fish_omni`) input | `qwen3_next`, `qwen3next`, `qwen3_5`, `qwen3.5`, `qwen35`, `qwen3_5_moe`, `qwen35moe`, `qwen3_6`, `qwen3.6`, `qwen3_6_moe`, `fish_omni` (and their `_text` forms) |
 | Qwen 4 / Qwen 3.8 Flash Next | `Qwen4Exp` | sparse attention + hybrid Gated DeltaNet + PLE n-gram tables; image and video input; packed MLX / NVFP4 / GGUF | `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text`, `qwen4exp`, `qwen4moe` |
-| DeepSeek | `DeepSeek` | V2, V3, R1 (dense multi-head latent attention) | `deepseek_v2`, `deepseek_v3`, `deepseek2` |
+| DeepSeek / GLM-5 DSA | `DeepSeek` | V2, V3, R1, V3.2, GLM-5 DSA (MLA, DeepSeek Sparse Indexer, group-routed MoE) | `deepseek_v2`, `deepseek_v3`, `deepseek_v32`, `deepseek2`, `glm_moe_dsa` |
 | Mistral | `Mistral` | 7B and the other dense Mistral decoders | `mistral` |
 | Mixtral | `Mixtral` | 8x7B, 8x22B sparse MoE; optional SSD/NVMe expert offloading | `mixtral` |
 | OLMoE | `Olmoe` | AllenAI sparse MoE (`OLMoE-1B-7B`); optional SSD/NVMe expert offloading | `olmoe` |
-| GLM-4.5 / 4.6 / 4.7 MoE | `Glm4Moe` | sparse MoE with shared experts; optional SSD/NVMe expert offloading | `glm4_moe`, `glm4_moe_lite` |
+| GLM-4.5 / 4.6 / 4.7 MoE | `Glm4Moe` | sparse MoE with shared experts; optional SSD/NVMe expert offloading | `glm4_moe`, `glm4moe`, `glm4_moe_lite`, `glm4moelite` |
 | Gemma | `Gemma` | 1, 2, 3 | `gemma`, `gemma2`, `gemma3`, `gemma3_text` |
 | Gemma 4 | `Gemma4` | dense and MoE; image input on vision checkpoints | `gemma4`, `gemma4_text`, `gemma4_unified`, `gemma4_unified_text` |
 | DiffusionGemma | `DiffusionGemma` | dense, MoE | `diffusion_gemma`, `diffusion_gemma_text` |
@@ -45,14 +45,13 @@ A `model_type` maps to exactly one architecture above or to none, so a family th
 
 | Family | `model_type` values | Why |
 |--------|--------------------|-----|
-| Qwen3-VL, Qwen2-VL, Qwen2.5-VL, Qwen Omni | `qwen3_vl`, `qwen3_vl_moe`, `qwen2_vl`, `qwen2_5_vl`, `qwen3_omni_moe` | vision and audio towers are not implemented (the Qwen3.5 family runs its own image and video input) |
+| Qwen3 Omni | `qwen3_omni_moe` | audio/omni wrappers on Qwen3-MoE are not implemented (Qwen3.5 `fish_omni` and Qwen2/2.5/3-VL are supported) |
 | Qwen2-MoE | `qwen2_moe` | the shared-expert layout differs from Qwen3-MoE |
 | Mistral3, Ministral, Mistral 4, Pixtral, LLaVA | `mistral3`, `ministral3`, `mistral4`, `mistral_large4`, `pixtral`, `llava` | a vision wrapper around the decoder |
 | Mistral Multimodal Embed | `mistral_contrastive` | multimodal contrastive embedding models are not implemented |
-| DeepSeek V3.2 | `deepseek_v32`, and `deepseek_v3` with `index_topk` | the sparse-attention indexer is not implemented |
 | DeepSeek V4, V4.1 | `deepseek_v4`, `deepseek_v41` | not implemented |
 | DeepSeek V1 | `deepseek` | plain attention, not multi-head latent attention |
-| GLM | `glm4`, `glm_moe_dsa`, `glm5_next` | not implemented |
+| GLM | `glm4`, `glm5_next` | not implemented (`glm4_moe`, `glm4_moe_lite`, and `glm_moe_dsa` are supported) |
 | Kimi | `kimi_k2`, `kimi_k25`, `kimi_k3`, `kimi_k31`, `kimi_linear`, `kimi_vl` | not implemented |
 | MiniMax | `minimax`, `minimax_m2`, `minimax_m25`, `minimax_m3`, `minimax_m3_vl`, `minimax_text_01` | not implemented |
 | Gemma 3n, Gemma 4 assistant, PaliGemma, embedding Gemma | `gemma3n`, `gemma4_assistant`, `gemma4_unified_assistant`, `paligemma`, `embedding_gemma2` | different architectures or speculative drafters (`--draft-model`) |
@@ -106,7 +105,7 @@ LoRA and QLoRA apply to every architecture the dispatcher loads (the table above
 
 ## GGUF Checkpoints
 
-A `.gguf` file (or a directory whose weights are GGUF) loads for `pmetal infer`, `pmetal eval` and `pmetal serve` with its configuration and tokenizer read from the file. The architectures that load from GGUF are the dense decoders Llama, Qwen 2, Qwen 3, Mistral, Gemma 1 to 4 and Phi 3 / Phi 4; load any other family from its safetensors weights. That includes the files `pmetal quantize` writes. Quantized tensors are dequantized on load (see [Quantization](/models/quantization/)).
+A `.gguf` file (or a directory whose weights are GGUF) loads for `pmetal infer`, `pmetal eval` and `pmetal serve` with its configuration and tokenizer read from the file. The architectures that load from GGUF are the dense decoders Llama, Qwen 2, Qwen 3, Mistral, Gemma 1 to 4 and Phi 3 / Phi 4, as well as MoE/MLA/GDN models (`Qwen3-MoE`, `Mixtral`, `OLMoE`, `GLM-4 MoE`, `DeepSeek`, `Qwen3Next`/`Qwen 3.5`, and `Qwen4Exp`); load any other family from its safetensors weights. That includes the files `pmetal quantize` writes. Quantized tensors are dequantized on load (see [Quantization](/models/quantization/)).
 
 For Gemma the file's conventions are undone on load: the norm weights of Gemma 1 to 3, which a GGUF stores with the 1 that their norm adds already applied, the tensor names of the four-norm block (Gemma 2 to 4), the sliding window, the local and global rope bases and the soft caps. A Gemma 4 file also states which layers slide, the key/value heads of each layer, the two head widths and the share of a full-attention head that rotates (the `rope_freqs` tensor); a full-attention layer with no `attn_v` takes its values from its keys. The dense Gemma 4 text models load; the E2B and E4B models (per-layer input embeddings), the mixture-of-experts models and a head of the file's own are refused by name.
 

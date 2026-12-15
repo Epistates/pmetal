@@ -28,6 +28,9 @@ The server listens as soon as it starts and loads its models behind it. `/health
 | `--stt-aligner` | none | A Qwen3-ForcedAligner model, which times each word of a transcript (`timestamp_granularities[]=word`); needs `--stt-model` |
 | `--image-model` | none | A Kandinsky ImageSR 2.0 bundle directory or Hub repo ID to serve on `/v1/images/upscale` (see [Image super-resolution](#image-super-resolution)), beside the other models or alone |
 | `--image-quant` | `none` | Transformer quantization for `--image-model`: `none` (BF16), `q8`, `q4`, `mxfp4`, or `nvfp4` |
+| `--video-model` | none | A Wan2.2 / Wan2.1 Diffusers bundle or Hub repo ID to serve on `/v1/videos/generations` (see [Video generation](#video-generation)) |
+| `--video-precision` | `q4` | On-load quantization for `--video-model`: `q4`, `q8`, `bf16`, `mxfp4`, or `nvfp4` |
+| `--video-staged` | `false` | Stage UMT5, transformer(s), and VAE sequentially between pipeline phases when serving `--video-model` |
 | `-p`, `--port` | `8080` | Port to listen on |
 | `--host` | `127.0.0.1` | Address to bind. The default is this machine only; binding another address without `--api-key` logs a warning |
 | `--api-key` | none | API key clients must send (`Authorization: Bearer <key>` or `x-api-key: <key>`); repeatable. The `PMETAL_API_KEY` environment variable (comma-separated) sets the same without the key appearing in the process list. With none, the server is open: keep it on loopback |
@@ -120,6 +123,7 @@ The server speaks the OpenAI, Anthropic, and native Ollama wire formats, plus li
 - `POST /v1/audio/speech`: text to speech in OpenAI's shape, the audio streamed as it is synthesized (see [Text to speech](#text-to-speech))
 - `POST /v1/audio/transcriptions`: speech to text in OpenAI's shape, with word timestamps (see [Speech to text](#speech-to-text))
 - `POST /v1/images/upscale`: tiled Kandinsky ImageSR 2.0 super-resolution via multipart, JSON base64, raw binary, or SSE streaming (see [Image super-resolution](#image-super-resolution))
+- `POST /v1/videos/generations`: Wan2.2 / Wan2.1 video generation via JSON (`prompt`, optional `image_path` / `last_image_path`), returning MP4, MOV, MKV, WebM, or GIF bytes or `b64_json` output (see [Video generation](#video-generation))
 - `GET /v1/models` and `GET /v1/models/{id}`: list loaded base models and registered LoRA adapters, or describe one
 - `GET /v1/adapters`, `POST /v1/adapters`, `DELETE /v1/adapters/{name}`: inspect, hot-load, and unload LoRA adapters with bit-exact base weight restoration
 - `GET /api/version`, `/api/tags`, `/api/ps`, `POST /api/show`, `/api/chat`, `/api/generate` (and `/ollama/api/*` aliases): native Ollama API with NDJSON streaming
@@ -550,6 +554,12 @@ curl -s http://127.0.0.1:8080/v1/images/upscale \
   -d "{\"image\": \"$B64\", \"upscale_factor\": 2, \"recursive\": 2, \"stream\": true}"
 ```
 
+- **Interactive image super-resolution** (`POST /v1/images/upscale`)
+
+### Video generation
+
+Start `pmetal serve` with `--video-model Wan-AI/Wan2.2-TI2V-5B-Diffusers` (plus `--video-precision bf16` and optional `--video-staged`) and submit `application/json` requests to `POST /v1/videos/generations`. Provide `image_path` (and optional `last_image_path`) for image-to-video. Set `format` to `"mp4"` (default), `"mov"`, `"mkv"`, `"webm"`, or `"gif"`, and `response_format` to `"binary"` (default) or `"b64_json"`.
+
 :::note
 The prebuilt release binary and the Homebrew formula both ship this command (they are built with
 `--features serve,mcp`). If you build PMetal yourself, `serve` is opt-in:
@@ -560,6 +570,7 @@ The prebuilt release binary and the Homebrew formula both ship this command (the
 
 - [pmetal infer](/cli/infer/): Single-prompt inference
 - [pmetal upscale](/cli/upscale/): Image, GIF, and video super-resolution, also served on `/v1/images/upscale`
+- [pmetal video](/cli/video/): Wan2.2 / Wan2.1 text-to-video and image-to-video generation, also served on `/v1/videos/generations`
 - [pmetal decide](/cli/decide/): Decision-model requests, also served on `/v1/systemone`
 - [pmetal mcp](/cli/mcp/): MCP server for Claude Desktop and Claude Code
 - [Feature Flags](/configuration/feature-flags/): Enable the serve feature
