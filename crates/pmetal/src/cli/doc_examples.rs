@@ -243,6 +243,9 @@ fn doc_files(root: &Path) -> Vec<PathBuf> {
 /// Whether this build has the command a doc names (`serve` and `mcp` are
 /// opt-in, and cargo features can omit trainer/media/tui subcommands).
 fn command_is_built(argv: &[String]) -> bool {
+    // Under `--no-default-features --features cli`, every optional `cfg!`
+    // arm evaluates to `false`, which looks like `!matches!(...)`.
+    #[allow(clippy::match_like_matches_macro)]
     match argv.get(1).map(String::as_str) {
         Some("serve") => cfg!(feature = "serve"),
         Some("mcp" | "mcp-client") => cfg!(feature = "mcp"),

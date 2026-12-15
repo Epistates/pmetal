@@ -481,7 +481,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
     let ple_model = ple_model.clone();
     let loop_layers = loop_layers.clone();
     let ple_offload_mode =
-        pmetal::inference_runner::parse_ple_offload(&ple_offload).map_err(anyhow::Error::msg)?;
+        pmetal::inference_runner::parse_ple_offload(ple_offload).map_err(anyhow::Error::msg)?;
     let lora = lora.clone();
     let kv_turboquant_preset = kv_turboquant_preset.clone();
     let draft_model = draft_model.clone();
