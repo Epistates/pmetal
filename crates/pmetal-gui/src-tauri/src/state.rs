@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use crate::error::{AppError, Result};
-use crate::hub::Downloads;
+use crate::hub::{CachedDatasetInfo, Downloads};
 use crate::inference::Chat;
 use crate::jobs::JobHub;
 use crate::models::{CachedModel, ModelSource, ScanPlan};
@@ -57,6 +57,8 @@ pub struct ConfigView {
     /// The `pmetal` command-line tool jobs run, or why there is none.
     pub pmetal_binary: Option<String>,
     pub pmetal_binary_error: Option<String>,
+    /// Detailed version & compiled-subcommands inspection of the active `pmetal` binary.
+    pub binary_info: pmetal_supervisor::BinaryInfo,
 }
 
 /// A change to the settings; what is left out stays as it was.
@@ -68,12 +70,73 @@ pub struct SettingsPatch {
     pub theme: Option<Theme>,
 }
 
+/// Single-flight cached collection backed by a blocking disk scan.
+///
+/// Stores `None` until the first scan completes, so an empty machine does not
+/// re-run full directory walks on every read, and coalesces concurrent callers
+/// onto one in-flight scan.
+pub struct CachedScan<T> {
+    items: RwLock<Option<Vec<T>>>,
+    scan_lock: tokio::sync::Mutex<()>,
+}
+
+impl<T: Clone> Default for CachedScan<T> {
+    fn default() -> Self {
+        Self {
+            items: RwLock::new(None),
+            scan_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+}
+
+impl<T: Clone> CachedScan<T> {
+    pub async fn get_or_init<F, Fut>(&self, scan: F) -> Vec<T>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Vec<T>>,
+    {
+        if let Some(items) = self.items.read().await.as_ref() {
+            return items.clone();
+        }
+        let _guard = self.scan_lock.lock().await;
+        if let Some(items) = self.items.read().await.as_ref() {
+            return items.clone();
+        }
+        let found = scan().await;
+        *self.items.write().await = Some(found.clone());
+        found
+    }
+
+    pub async fn refresh<F, Fut>(&self, scan: F) -> Vec<T>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Vec<T>>,
+    {
+        let _guard = self.scan_lock.lock().await;
+        let found = scan().await;
+        *self.items.write().await = Some(found.clone());
+        found
+    }
+
+    pub async fn snapshot(&self) -> Vec<T> {
+        self.items.read().await.clone().unwrap_or_default()
+    }
+
+    pub async fn retain(&self, mut f: impl FnMut(&T) -> bool) {
+        if let Some(items) = self.items.write().await.as_mut() {
+            items.retain(|item| f(item));
+        }
+    }
+}
+
 pub struct AppState {
     pub paths: AppPaths,
     settings: RwLock<Settings>,
     pub token: HfToken,
     pub jobs: JobHub,
-    models: RwLock<Vec<CachedModel>>,
+    models: CachedScan<CachedModel>,
+    datasets: CachedScan<CachedDatasetInfo>,
+    gpu_ready: tokio::sync::OnceCell<()>,
     pub downloads: Downloads,
     pub chat: Chat,
     notes: Mutex<Vec<String>>,
@@ -107,12 +170,27 @@ impl AppState {
             paths,
             settings: RwLock::new(settings),
             token,
-            models: RwLock::new(Vec::new()),
+            models: CachedScan::default(),
+            datasets: CachedScan::default(),
+            gpu_ready: tokio::sync::OnceCell::new(),
             downloads,
             chat: Chat::new(binary.clone()),
             notes: Mutex::new(notes),
             binary,
         }
+    }
+
+    /// Initialize MLX Metal library + diagnostics off the main thread once.
+    pub async fn ensure_gpu_ready(&self, app: &tauri::AppHandle, show_error_dialog: bool) {
+        let app = app.clone();
+        self.gpu_ready
+            .get_or_init(|| async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::init_gpu_blocking(&app, show_error_dialog);
+                })
+                .await;
+            })
+            .await;
     }
 
     /// End everything the app started, ready for it to exit: downloads are
@@ -131,9 +209,24 @@ impl AppState {
     pub async fn config(&self) -> ConfigView {
         let settings = self.settings.read().await.clone();
         let token = self.token.clone();
-        let hf_token_set = tokio::task::spawn_blocking(move || token.is_set())
-            .await
-            .unwrap_or(false);
+        let (hf_token_set, binary_info) = tokio::task::spawn_blocking(move || {
+            (token.is_set(), pmetal_supervisor::inspect_pmetal_binary())
+        })
+        .await
+        .unwrap_or_else(|_| {
+            (
+                false,
+                pmetal_supervisor::BinaryInfo {
+                    path: self.binary.as_ref().ok().map(|p| p.display().to_string()),
+                    source: pmetal_supervisor::BinarySource::Missing,
+                    version: None,
+                    expected_version: env!("CARGO_PKG_VERSION").to_string(),
+                    subcommands: Vec::new(),
+                    warning: None,
+                    error: self.binary.as_ref().err().cloned(),
+                },
+            )
+        });
         ConfigView {
             default_model: settings.default_model,
             theme: settings.theme,
@@ -144,6 +237,7 @@ impl AppState {
             notes: self.notes.lock().map(|n| n.clone()).unwrap_or_default(),
             pmetal_binary: self.binary.as_ref().ok().map(|p| p.display().to_string()),
             pmetal_binary_error: self.binary.as_ref().err().cloned(),
+            binary_info,
         }
     }
 
@@ -228,26 +322,59 @@ impl AppState {
         }
     }
 
-    pub async fn refresh_models(&self) -> Vec<CachedModel> {
+    async fn scan_models_blocking(&self) -> Vec<CachedModel> {
         let plan = self.scan_plan().await;
-        let found = tokio::task::spawn_blocking(move || crate::models::scan(&plan))
+        tokio::task::spawn_blocking(move || crate::models::scan(&plan))
             .await
-            .unwrap_or_default();
-        *self.models.write().await = found.clone();
-        found
+            .unwrap_or_default()
     }
 
+    pub async fn models_or_scan(&self) -> Vec<CachedModel> {
+        self.models
+            .get_or_init(|| self.scan_models_blocking())
+            .await
+    }
+
+    pub fn binary_path(&self) -> std::result::Result<PathBuf, AppError> {
+        self.binary.clone().map_err(AppError::new)
+    }
+
+    pub async fn refresh_models(&self) -> Vec<CachedModel> {
+        self.models.refresh(|| self.scan_models_blocking()).await
+    }
+
+    #[cfg(test)]
     pub async fn models(&self) -> Vec<CachedModel> {
-        self.models.read().await.clone()
+        self.models.snapshot().await
     }
 
     pub async fn find_model(&self, id_or_path: &str) -> Option<CachedModel> {
         self.models
-            .read()
+            .snapshot()
             .await
-            .iter()
+            .into_iter()
             .find(|m| m.id == id_or_path || m.path == id_or_path || m.reference == id_or_path)
-            .cloned()
+    }
+
+    // ----- datasets -----------------------------------------------------
+
+    async fn scan_datasets_blocking(&self) -> Vec<CachedDatasetInfo> {
+        let cache = self.paths.hub_cache.clone();
+        tokio::task::spawn_blocking(move || crate::hub::cached_datasets(&cache))
+            .await
+            .unwrap_or_default()
+    }
+
+    pub async fn datasets_or_scan(&self) -> Vec<CachedDatasetInfo> {
+        self.datasets
+            .get_or_init(|| self.scan_datasets_blocking())
+            .await
+    }
+
+    pub async fn refresh_datasets(&self) -> Vec<CachedDatasetInfo> {
+        self.datasets
+            .refresh(|| self.scan_datasets_blocking())
+            .await
     }
 
     pub async fn add_model_directory(&self, raw: &str) -> Result<Vec<CachedModel>> {
@@ -340,7 +467,7 @@ impl AppState {
                 )));
             }
         }
-        self.models.write().await.retain(|m| m.path != model.path);
+        self.models.retain(|m| m.path != model.path).await;
         Ok(())
     }
 }

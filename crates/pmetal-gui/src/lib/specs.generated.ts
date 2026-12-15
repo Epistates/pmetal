@@ -16,7 +16,7 @@ export interface JobFields {
   train_draft: 'target' | 'draft' | 'draft_config' | 'shards' | 'eos_token_id' | 'output' | 'seq_len' | 'batch_size' | 'steps' | 'learning_rate' | 'min_lr' | 'warmup_steps' | 'lr_schedule' | 'weight_decay' | 'max_grad_norm' | 'checkpoint_every' | 'log_every' | 'resume' | 'seed';
   train_diffusion: 'model' | 'dataset' | 'output' | 'lora_r' | 'lora_alpha' | 'lora_targets' | 'corrupted_only' | 'quantization' | 'quant_block_size' | 'double_quant' | 'steps' | 'learning_rate' | 'weight_decay' | 'max_grad_norm' | 'max_context_len' | 'checkpoint_every' | 'log_every' | 'seed';
   dflash: 'target' | 'draft' | 'prompt' | 'max_new_tokens' | 'temperature' | 'speculative_tokens' | 'draft_fp8' | 'json' | 'no_chat' | 'tree_budget' | 'compare_greedy';
-  serve: 'model' | 'tts_model' | 'tts_voice' | 'stt_model' | 'stt_aligner' | 'image_model' | 'image_quant' | 'music_model' | 'music_precision' | 'music_staged' | 'host' | 'port' | 'cors_origin' | 'request_timeout' | 'cache_limit' | 'max_seq_len' | 'experts_dir' | 'ple_model' | 'ple_offload' | 'lora' | 'adapter' | 'max_adapters' | 'fp8' | 'kv_quant' | 'kv_k_bits' | 'kv_v_bits' | 'no_kv_quant' | 'kv_group_size' | 'kv_turboquant' | 'kv_turboquant_preset' | 'ane' | 'ane_max_seq_len' | 'draft_model' | 'mtp' | 'mtp_model' | 'draft_tokens' | 'pld' | 'draft_tree_budget' | 'continuous_batch' | 'cb_max_slots' | 'cb_max_queue_depth' | 'cb_block_size' | 'cb_max_blocks' | 'cb_exact' | 'max_concurrent' | 'max_body_bytes' | 'max_choices' | 'prefix_cache_entries' | 'prefix_cache_mb' | 'prefix_cache_disk' | 'prefix_cache_disk_mb' | 'pd_role' | 'prefill_bind' | 'prefill_peer' | 'kv_codec' | 'moe_top_k' | 'moe_norm_rescale' | 'loop_layers' | 'expert_cache_mb' | 'target_ram_gb' | 'pin_expert_cache' | 'expert_cache_policy' | 'residency_bias' | 'adaptive_verify';
+  serve: 'model' | 'tts_model' | 'tts_voice' | 'stt_model' | 'stt_aligner' | 'image_model' | 'image_quant' | 'image_gen_model' | 'image_gen_quant' | 'music_model' | 'music_precision' | 'music_staged' | 'video_model' | 'video_precision' | 'video_staged' | 'host' | 'port' | 'cors_origin' | 'request_timeout' | 'cache_limit' | 'max_seq_len' | 'experts_dir' | 'ple_model' | 'ple_offload' | 'lora' | 'adapter' | 'max_adapters' | 'fp8' | 'kv_quant' | 'kv_k_bits' | 'kv_v_bits' | 'no_kv_quant' | 'kv_group_size' | 'kv_turboquant' | 'kv_turboquant_preset' | 'ane' | 'ane_max_seq_len' | 'draft_model' | 'mtp' | 'mtp_model' | 'draft_tokens' | 'pld' | 'draft_tree_budget' | 'continuous_batch' | 'cb_max_slots' | 'cb_max_queue_depth' | 'cb_block_size' | 'cb_max_blocks' | 'cb_exact' | 'max_concurrent' | 'max_body_bytes' | 'max_choices' | 'prefix_cache_entries' | 'prefix_cache_mb' | 'prefix_cache_disk' | 'prefix_cache_disk_mb' | 'pd_role' | 'prefill_bind' | 'prefill_peer' | 'kv_codec' | 'moe_top_k' | 'moe_norm_rescale' | 'loop_layers' | 'expert_cache_mb' | 'target_ram_gb' | 'pin_expert_cache' | 'expert_cache_policy' | 'residency_bias' | 'adaptive_verify' | 'max_models' | 'dynamic' | 'dist' | 'peer' | 'lan' | 'web_search';
   bench: 'model' | 'batch_size' | 'seq_len';
   bench_workload: 'preset' | 'model' | 'dataset' | 'experts_dir' | 'inference_context' | 'prompt_samples' | 'max_prompt_tokens' | 'decode_steps' | 'inference_warmup_passes' | 'inference_session_repeats' | 'inference_repeats' | 'train_samples' | 'train_steps' | 'batch_size' | 'max_seq_len' | 'json' | 'output';
   eval: 'model' | 'dataset' | 'task' | 'fewshot' | 'lora' | 'max_seq_len' | 'num_samples' | 'seed' | 'batch_size' | 'max_gen_tokens' | 'output' | 'log_samples' | 'json';
@@ -27,14 +27,22 @@ export interface JobFields {
   pack_experts: 'model' | 'output' | 'bits';
   tokenize: 'input' | 'output' | 'tokenizer' | 'text_column' | 'docs_per_shard';
   vocode: 'model' | 'input' | 'output' | 'chunk_frames';
-  speak: 'model' | 'text' | 'voice' | 'instructions' | 'reference' | 'reference_text' | 'language' | 'output' | 'seed' | 'temperature' | 'top_k' | 'top_p' | 'repetition_penalty' | 'max_frames' | 'text_input';
-  transcribe: 'model' | 'input' | 'language' | 'prompt' | 'aligner' | 'format' | 'output';
+  speak: 'model' | 'text' | 'voice' | 'speed' | 'instructions' | 'reference' | 'reference_text' | 'language' | 'output' | 'seed' | 'temperature' | 'top_k' | 'top_p' | 'repetition_penalty' | 'max_frames' | 'text_input';
+  transcribe: 'model' | 'input' | 'language' | 'prompt' | 'aligner' | 'mode' | 'no_punctuation' | 'format' | 'output';
   upscale: 'model' | 'input' | 'output' | 'upscale_factor' | 'recursive' | 'creativity' | 'one_step_t' | 'overlap' | 'quant' | 'color_fix' | 'bit_depth' | 'quality' | 'target_width' | 'target_height' | 'staged' | 'vae_tiling' | 'vae_tile_size' | 'lora' | 'transformer_gguf' | 'save_quantized' | 'profile' | 'video_codec' | 'video_crf' | 'fps' | 'max_frames' | 'no_audio';
+  image: 'model' | 'prompt' | 'output' | 'input' | 'strength' | 'width' | 'height' | 'steps' | 'guidance_scale' | 'seed' | 'quant' | 'lora' | 'transformer_gguf';
   compose: 'model' | 'caption' | 'lyrics' | 'output' | 'duration' | 'max_duration' | 'bpm' | 'keyscale' | 'timesignature' | 'score' | 'no_abc' | 'no_music' | 'seed' | 'precision' | 'loop_depth' | 'no_drafter' | 'sampler' | 'steps' | 'redo' | 'cfg_scale' | 'full_context' | 'fixed_window' | 'resident_text_encoders' | 'staged' | 'decoder_fp32';
+  video: 'model' | 'prompt' | 'negative_prompt' | 'image' | 'last_image' | 'output' | 'width' | 'height' | 'num_frames' | 'fps' | 'steps' | 'guidance_scale' | 'guidance_scale_2' | 'precision' | 'scheduler' | 'flow_shift' | 'no_staged' | 'vae_tiling' | 'max_sequence_length' | 'seed' | 'video_codec' | 'video_crf';
   train_tts: 'model' | 'dataset' | 'speaker' | 'reference' | 'language' | 'output' | 'epochs' | 'batch_size' | 'learning_rate' | 'warmup_steps' | 'weight_decay' | 'max_grad_norm' | 'lr_schedule' | 'lora_r' | 'seed';
   train_asr: 'model' | 'dataset' | 'replay_dataset' | 'replay_share' | 'eval_dataset' | 'language' | 'output' | 'epochs' | 'batch_size' | 'learning_rate' | 'warmup_steps' | 'weight_decay' | 'max_grad_norm' | 'eval_every' | 'patience' | 'lora_r' | 'lr_schedule' | 'seed';
   decide: 'model' | 'request' | 'max_length' | 'compact';
   ollama_modelfile: 'base' | 'lora' | 'output' | 'template' | 'system' | 'temperature' | 'num_ctx' | 'top_k' | 'top_p' | 'license';
+  bench_corpus: 'quick' | 'json' | 'output';
+  bench_gen: 'model';
+  bench_gdn: 'model' | 'stage' | 'layer' | 'batch_size' | 'seq_len' | 'warmup_iterations' | 'benchmark_iterations';
+  verify: 'model' | 'json';
+  upload: 'path' | 'repo' | 'private' | 'revision' | 'message' | 'create_pr';
+  cluster_up: 'gradient_port' | 'discovery_port' | 'min_peers' | 'timeout';
 }
 
 export type JobKey = keyof JobFields;
@@ -52,7 +60,7 @@ export const JOB_FIELD_NAMES: Record<JobKey, readonly string[]> = {
   train_draft: ['target', 'draft', 'draft_config', 'shards', 'eos_token_id', 'output', 'seq_len', 'batch_size', 'steps', 'learning_rate', 'min_lr', 'warmup_steps', 'lr_schedule', 'weight_decay', 'max_grad_norm', 'checkpoint_every', 'log_every', 'resume', 'seed'],
   train_diffusion: ['model', 'dataset', 'output', 'lora_r', 'lora_alpha', 'lora_targets', 'corrupted_only', 'quantization', 'quant_block_size', 'double_quant', 'steps', 'learning_rate', 'weight_decay', 'max_grad_norm', 'max_context_len', 'checkpoint_every', 'log_every', 'seed'],
   dflash: ['target', 'draft', 'prompt', 'max_new_tokens', 'temperature', 'speculative_tokens', 'draft_fp8', 'json', 'no_chat', 'tree_budget', 'compare_greedy'],
-  serve: ['model', 'tts_model', 'tts_voice', 'stt_model', 'stt_aligner', 'image_model', 'image_quant', 'music_model', 'music_precision', 'music_staged', 'host', 'port', 'cors_origin', 'request_timeout', 'cache_limit', 'max_seq_len', 'experts_dir', 'ple_model', 'ple_offload', 'lora', 'adapter', 'max_adapters', 'fp8', 'kv_quant', 'kv_k_bits', 'kv_v_bits', 'no_kv_quant', 'kv_group_size', 'kv_turboquant', 'kv_turboquant_preset', 'ane', 'ane_max_seq_len', 'draft_model', 'mtp', 'mtp_model', 'draft_tokens', 'pld', 'draft_tree_budget', 'continuous_batch', 'cb_max_slots', 'cb_max_queue_depth', 'cb_block_size', 'cb_max_blocks', 'cb_exact', 'max_concurrent', 'max_body_bytes', 'max_choices', 'prefix_cache_entries', 'prefix_cache_mb', 'prefix_cache_disk', 'prefix_cache_disk_mb', 'pd_role', 'prefill_bind', 'prefill_peer', 'kv_codec', 'moe_top_k', 'moe_norm_rescale', 'loop_layers', 'expert_cache_mb', 'target_ram_gb', 'pin_expert_cache', 'expert_cache_policy', 'residency_bias', 'adaptive_verify'],
+  serve: ['model', 'tts_model', 'tts_voice', 'stt_model', 'stt_aligner', 'image_model', 'image_quant', 'image_gen_model', 'image_gen_quant', 'music_model', 'music_precision', 'music_staged', 'video_model', 'video_precision', 'video_staged', 'host', 'port', 'cors_origin', 'request_timeout', 'cache_limit', 'max_seq_len', 'experts_dir', 'ple_model', 'ple_offload', 'lora', 'adapter', 'max_adapters', 'fp8', 'kv_quant', 'kv_k_bits', 'kv_v_bits', 'no_kv_quant', 'kv_group_size', 'kv_turboquant', 'kv_turboquant_preset', 'ane', 'ane_max_seq_len', 'draft_model', 'mtp', 'mtp_model', 'draft_tokens', 'pld', 'draft_tree_budget', 'continuous_batch', 'cb_max_slots', 'cb_max_queue_depth', 'cb_block_size', 'cb_max_blocks', 'cb_exact', 'max_concurrent', 'max_body_bytes', 'max_choices', 'prefix_cache_entries', 'prefix_cache_mb', 'prefix_cache_disk', 'prefix_cache_disk_mb', 'pd_role', 'prefill_bind', 'prefill_peer', 'kv_codec', 'moe_top_k', 'moe_norm_rescale', 'loop_layers', 'expert_cache_mb', 'target_ram_gb', 'pin_expert_cache', 'expert_cache_policy', 'residency_bias', 'adaptive_verify', 'max_models', 'dynamic', 'dist', 'peer', 'lan', 'web_search'],
   bench: ['model', 'batch_size', 'seq_len'],
   bench_workload: ['preset', 'model', 'dataset', 'experts_dir', 'inference_context', 'prompt_samples', 'max_prompt_tokens', 'decode_steps', 'inference_warmup_passes', 'inference_session_repeats', 'inference_repeats', 'train_samples', 'train_steps', 'batch_size', 'max_seq_len', 'json', 'output'],
   eval: ['model', 'dataset', 'task', 'fewshot', 'lora', 'max_seq_len', 'num_samples', 'seed', 'batch_size', 'max_gen_tokens', 'output', 'log_samples', 'json'],
@@ -63,14 +71,22 @@ export const JOB_FIELD_NAMES: Record<JobKey, readonly string[]> = {
   pack_experts: ['model', 'output', 'bits'],
   tokenize: ['input', 'output', 'tokenizer', 'text_column', 'docs_per_shard'],
   vocode: ['model', 'input', 'output', 'chunk_frames'],
-  speak: ['model', 'text', 'voice', 'instructions', 'reference', 'reference_text', 'language', 'output', 'seed', 'temperature', 'top_k', 'top_p', 'repetition_penalty', 'max_frames', 'text_input'],
-  transcribe: ['model', 'input', 'language', 'prompt', 'aligner', 'format', 'output'],
+  speak: ['model', 'text', 'voice', 'speed', 'instructions', 'reference', 'reference_text', 'language', 'output', 'seed', 'temperature', 'top_k', 'top_p', 'repetition_penalty', 'max_frames', 'text_input'],
+  transcribe: ['model', 'input', 'language', 'prompt', 'aligner', 'mode', 'no_punctuation', 'format', 'output'],
   upscale: ['model', 'input', 'output', 'upscale_factor', 'recursive', 'creativity', 'one_step_t', 'overlap', 'quant', 'color_fix', 'bit_depth', 'quality', 'target_width', 'target_height', 'staged', 'vae_tiling', 'vae_tile_size', 'lora', 'transformer_gguf', 'save_quantized', 'profile', 'video_codec', 'video_crf', 'fps', 'max_frames', 'no_audio'],
+  image: ['model', 'prompt', 'output', 'input', 'strength', 'width', 'height', 'steps', 'guidance_scale', 'seed', 'quant', 'lora', 'transformer_gguf'],
   compose: ['model', 'caption', 'lyrics', 'output', 'duration', 'max_duration', 'bpm', 'keyscale', 'timesignature', 'score', 'no_abc', 'no_music', 'seed', 'precision', 'loop_depth', 'no_drafter', 'sampler', 'steps', 'redo', 'cfg_scale', 'full_context', 'fixed_window', 'resident_text_encoders', 'staged', 'decoder_fp32'],
+  video: ['model', 'prompt', 'negative_prompt', 'image', 'last_image', 'output', 'width', 'height', 'num_frames', 'fps', 'steps', 'guidance_scale', 'guidance_scale_2', 'precision', 'scheduler', 'flow_shift', 'no_staged', 'vae_tiling', 'max_sequence_length', 'seed', 'video_codec', 'video_crf'],
   train_tts: ['model', 'dataset', 'speaker', 'reference', 'language', 'output', 'epochs', 'batch_size', 'learning_rate', 'warmup_steps', 'weight_decay', 'max_grad_norm', 'lr_schedule', 'lora_r', 'seed'],
   train_asr: ['model', 'dataset', 'replay_dataset', 'replay_share', 'eval_dataset', 'language', 'output', 'epochs', 'batch_size', 'learning_rate', 'warmup_steps', 'weight_decay', 'max_grad_norm', 'eval_every', 'patience', 'lora_r', 'lr_schedule', 'seed'],
   decide: ['model', 'request', 'max_length', 'compact'],
   ollama_modelfile: ['base', 'lora', 'output', 'template', 'system', 'temperature', 'num_ctx', 'top_k', 'top_p', 'license'],
+  bench_corpus: ['quick', 'json', 'output'],
+  bench_gen: ['model'],
+  bench_gdn: ['model', 'stage', 'layer', 'batch_size', 'seq_len', 'warmup_iterations', 'benchmark_iterations'],
+  verify: ['model', 'json'],
+  upload: ['path', 'repo', 'private', 'revision', 'message', 'create_pr'],
+  cluster_up: ['gradient_port', 'discovery_port', 'min_peers', 'timeout'],
 };
 
 /** `pmetal infer`'s spec, as the chat sends it. Every field may be left out. */

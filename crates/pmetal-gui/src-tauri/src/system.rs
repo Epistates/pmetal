@@ -40,12 +40,13 @@ pub fn system_info() -> SystemInfo {
     let platform = std::env::consts::OS.to_string();
     let arch = std::env::consts::ARCH.to_string();
     let is_apple_silicon = arch == "aarch64" && platform == "macos";
-    let device = pmetal::version::device_info();
+    // Query memory stats directly without spawning `sw_vers` via `device_info()`.
+    let mem_stats = pmetal::runtime::memory::get_memory_stats();
     let gb = 1024.0_f64.powi(3);
-    let total_memory = (device.memory_total_gb * gb) as u64;
-    let available_memory = (device.memory_available_gb * gb) as u64;
+    let total_memory = (mem_stats.total_gb() * gb) as u64;
+    let available_memory = ((mem_stats.total_gb() - mem_stats.used_gb()).max(0.0) * gb) as u64;
 
-    let (has_rdma, rdma_interfaces, rdma_status) = probe_local_rdma();
+    let (has_rdma, rdma_interfaces, rdma_status) = cached_rdma_probe();
 
     let mut info = SystemInfo {
         version: pmetal::version::VERSION.to_string(),
@@ -93,50 +94,83 @@ pub fn system_info() -> SystemInfo {
     info
 }
 
+const RDMA_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Cache the `rdma_ctl` + `ifconfig` subprocess probe briefly so repeated
+/// `get_system_info` calls return immediately without re-spawning tools.
+fn cached_rdma_probe() -> (bool, Vec<String>, String) {
+    type ProbeResult = (bool, Vec<String>, String);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, ProbeResult)>>> =
+        std::sync::OnceLock::new();
+
+    let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock()
+        && let Some((at, value)) = &*guard
+        && at.elapsed() < RDMA_CACHE_TTL
+    {
+        return value.clone();
+    }
+    let fresh = probe_local_rdma();
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((std::time::Instant::now(), fresh.clone()));
+    }
+    fresh
+}
+
 /// Lightweight local TB5 RDMA / JACCL capability probe that avoids linking
 /// `pmetal-distributed` (libp2p) into the desktop binary.
 fn probe_local_rdma() -> (bool, Vec<String>, String) {
     #[cfg(target_os = "macos")]
     {
-        let ctl_state = match std::process::Command::new("rdma_ctl")
-            .arg("status")
-            .output()
-        {
-            Ok(out) => {
-                let text = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                )
-                .to_ascii_lowercase();
-                let has_off = text
-                    .split(|c: char| !c.is_ascii_alphanumeric())
-                    .any(|t| t == "off");
-                if text.contains("disabled") || text.contains("not enabled") || has_off {
-                    "disabled"
-                } else if text.contains("enabled")
-                    || text.contains("active")
-                    || (text.trim().is_empty() && out.status.success())
+        let (ctl_state, interfaces) = std::thread::scope(|scope| {
+            let ctl_handle = scope.spawn(|| {
+                match std::process::Command::new("rdma_ctl")
+                    .arg("status")
+                    .output()
                 {
-                    "enabled"
-                } else {
-                    "unknown"
+                    Ok(out) => {
+                        let text = format!(
+                            "{}\n{}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        )
+                        .to_ascii_lowercase();
+                        let has_off = text
+                            .split(|c: char| !c.is_ascii_alphanumeric())
+                            .any(|t| t == "off");
+                        if text.contains("disabled") || text.contains("not enabled") || has_off {
+                            "disabled"
+                        } else if text.contains("enabled")
+                            || text.contains("active")
+                            || (text.trim().is_empty() && out.status.success())
+                        {
+                            "enabled"
+                        } else {
+                            "unknown"
+                        }
+                    }
+                    Err(_) => "unavailable",
                 }
-            }
-            Err(_) => "unavailable",
-        };
-        let interfaces: Vec<String> = std::process::Command::new("ifconfig")
-            .arg("-l")
-            .output()
-            .ok()
-            .map(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .split_whitespace()
-                    .filter(|name| name.starts_with("rdma_"))
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
+            });
+            let if_handle = scope.spawn(|| -> Vec<String> {
+                std::process::Command::new("ifconfig")
+                    .arg("-l")
+                    .output()
+                    .ok()
+                    .map(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .split_whitespace()
+                            .filter(|name| name.starts_with("rdma_"))
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
+            (
+                ctl_handle.join().unwrap_or("unavailable"),
+                if_handle.join().unwrap_or_default(),
+            )
+        });
         let ready = ctl_state == "enabled" && !interfaces.is_empty();
         let status = if ready {
             format!("Ready ({})", interfaces.join(", "))
@@ -229,7 +263,7 @@ mod tests {
     fn a_declined_architecture_is_reported_beside_its_fit() {
         let device = DeviceSpec::from_device(64 << 30, 400.0, true);
         let config = serde_json::json!({
-            "model_type": "qwen3_vl", "hidden_size": 4096, "num_hidden_layers": 36,
+            "model_type": "mistral3", "hidden_size": 4096, "num_hidden_layers": 36,
             "intermediate_size": 12288, "num_attention_heads": 32,
             "num_key_value_heads": 8, "vocab_size": 151936,
         });
@@ -238,7 +272,7 @@ mod tests {
         assert!(
             info.unsupported
                 .as_deref()
-                .is_some_and(|r| r.contains("Qwen3-VL"))
+                .is_some_and(|r| r.contains("Mistral3"))
         );
         assert!(
             fit(&ModelSpec::new(0.5, "fp16"), &device)

@@ -9,6 +9,10 @@ mock.module('@tauri-apps/api/core', () => ({
     invoked.push({ cmd, args });
     return mockHandler(cmd, args);
   },
+  Channel: class MockChannel {
+    onmessage: ((msg: unknown) => void) | null = null;
+  },
+  convertFileSrc: (path: string) => `asset://localhost/${path}`,
 }));
 
 mock.module('@tauri-apps/api/event', () => ({

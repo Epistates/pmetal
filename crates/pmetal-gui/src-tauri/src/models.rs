@@ -6,6 +6,7 @@
 //! and the other places a model can be. This module presents what it found.
 
 use chrono::{DateTime, Utc};
+use pmetal::core::{ModelCategory, ModelProfile, inspect_model_dir};
 use pmetal::hub::local::LocalModel;
 pub use pmetal::hub::local::{ModelSource, ScanPlan, read_config};
 use serde::Serialize;
@@ -23,20 +24,37 @@ pub struct CachedModel {
     pub size: u64,
     pub size_formatted: String,
     pub downloaded_at: Option<DateTime<Utc>>,
-    /// `text-generation`, `embedding`, `audio` or `image`.
+    /// Legacy coarse type (`text-generation`, `embedding`, `audio`, `image`, `video`, `refused`).
     pub model_type: String,
     pub source: ModelSource,
     /// True when this directory holds a LoRA adapter (`adapter_config.json`).
     pub is_adapter: bool,
     /// Base model recorded in `adapter_config.json` or `training_info.json`.
     pub base_model: Option<String>,
+    /// Architecture / `model_type` string resolved from checkpoint metadata.
+    pub architecture: Option<String>,
+    /// Primary weight container format (`SafeTensors`, `GGUF`, ...).
+    pub weights: Option<String>,
+    /// Whether checkpoint carries quantization metadata.
+    pub quantized: bool,
+    /// Complete capability profile inspected from `config.json`, `model_index.json`,
+    /// `speech_tokenizer/`, `voices/`, etc.
+    pub profile: ModelProfile,
+}
+
+/// Resolve a [`ModelProfile`] for either a cached model entry or a raw Hub id /
+/// directory reference.
+pub fn profile_for_reference(reference: &str, cached: Option<&CachedModel>) -> ModelProfile {
+    if let Some(m) = cached {
+        return m.profile.clone();
+    }
+    pmetal::core::inspect_model_id(reference)
 }
 
 impl CachedModel {
     fn of(model: &LocalModel) -> Self {
-        let adapter_cfg = model.path.join("adapter_config.json");
-        let is_adapter = adapter_cfg.is_file();
-        let base_model = if is_adapter {
+        let base_model = if model.is_adapter {
+            let adapter_cfg = model.path.join("adapter_config.json");
             std::fs::read_to_string(&adapter_cfg)
                 .ok()
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
@@ -45,9 +63,18 @@ impl CachedModel {
                         .and_then(|b| b.as_str())
                         .map(str::to_string)
                 })
+                .or_else(|| model.base_model.clone())
         } else {
             None
         };
+        let profile = inspect_model_dir(
+            &model.path,
+            model.is_adapter,
+            model.weights,
+            model.quantized,
+            model.architecture.as_deref(),
+        );
+        let model_type = model_type_from_profile(&model.id, &profile);
         Self {
             id: model.id.clone(),
             path: model.path.display().to_string(),
@@ -55,10 +82,45 @@ impl CachedModel {
             size: model.size_bytes,
             size_formatted: pmetal::core::format::human_size(model.size_bytes),
             downloaded_at: model.modified.map(DateTime::<Utc>::from),
-            model_type: infer_model_type(&model.id),
+            model_type,
             source: model.source,
-            is_adapter,
+            is_adapter: model.is_adapter,
             base_model,
+            architecture: profile
+                .architecture
+                .clone()
+                .or_else(|| model.architecture.clone()),
+            weights: model.weights.map(str::to_string),
+            quantized: model.quantized,
+            profile,
+        }
+    }
+}
+
+fn model_type_from_profile(model_id: &str, profile: &ModelProfile) -> String {
+    match profile.category {
+        ModelCategory::Embedding => "embedding".to_string(),
+        ModelCategory::Tts
+        | ModelCategory::Asr
+        | ModelCategory::ForcedAligner
+        | ModelCategory::Vocoder
+        | ModelCategory::Music => "audio".to_string(),
+        ModelCategory::Video => "video".to_string(),
+        ModelCategory::ImageGen | ModelCategory::ImageSr => "image".to_string(),
+        ModelCategory::Refused => "refused".to_string(),
+        ModelCategory::Unknown => infer_model_type(model_id),
+        ModelCategory::Llm
+        | ModelCategory::Vlm
+        | ModelCategory::DiffusionLm
+        | ModelCategory::Decision
+        | ModelCategory::Drafter
+        | ModelCategory::Adapter => {
+            let inferred = infer_model_type(model_id);
+            if inferred == "embedding" {
+                inferred
+            } else {
+                "text-generation".to_string()
+            }
         }
     }
 }
@@ -96,6 +158,8 @@ pub fn infer_model_type(model_id: &str) -> String {
         || lower.contains("speech")
     {
         "audio"
+    } else if lower.contains("wan2") || lower.contains("wan-") || lower.contains("wan_") {
+        "video"
     } else if lower.contains("flux") || lower.contains("stable-diffusion") || lower.contains("sdxl")
     {
         "image"

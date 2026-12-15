@@ -1,11 +1,12 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import type { JobView, LrControlCommand } from '#lib/api.js';
-  import { errorMessage, setJobLr } from '#lib/api.js';
+  import { allowAssetFile, assetUrl, errorMessage, revealOutputPath, setJobLr } from '#lib/api.js';
   import { jobsStore } from '#lib/jobs.svelte.js';
   import { formatEta, formatDuration, formatMetric, getStatusBadgeClass, stateLabel } from '#lib/utils.js';
   import LossChart from './LossChart.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
+  import ImageCompareSlider from './ImageCompareSlider.svelte';
 
   interface Props {
     job: JobView;
@@ -37,6 +38,105 @@
     'rlkd',
   ]);
   const canSteer = $derived(active && !!job.output && STEERABLE_KINDS.has(job.kind));
+
+  function extractFlag(command: string, flag: string): string | null {
+    const escaped = flag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?:^|\\s)${escaped}\\s+(?:'([^']*)'|"([^"]*)"|(\\S+))`);
+    const m = command.match(re);
+    return m ? (m[1] ?? m[2] ?? m[3] ?? null) : null;
+  }
+
+  function fileExt(path: string | null): string {
+    if (!path) return '';
+    const dot = path.lastIndexOf('.');
+    return dot >= 0 ? path.slice(dot).toLowerCase() : '';
+  }
+
+  const outputPath = $derived(job.result?.output_path ?? job.output ?? null);
+  const inputImagePath = $derived(extractFlag(job.command, '--input'));
+  const baseModelFromCmd = $derived(
+    extractFlag(job.command, '--model') ?? extractFlag(job.command, '--student'),
+  );
+  const outputExt = $derived(fileExt(job.result?.output_path ?? null));
+  const mediaKind = $derived.by(() => {
+    if (job.state !== 'completed' || !job.result?.output_path) return null;
+    if (['.wav', '.mp3', '.flac', '.ogg', '.m4a'].includes(outputExt)) return 'audio' as const;
+    if (['.mp4', '.webm', '.mov'].includes(outputExt)) return 'video' as const;
+    if (['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(outputExt)) {
+      if ((job.kind === 'upscale' || job.kind === 'image') && inputImagePath && outputExt !== '.gif') {
+        return 'compare' as const;
+      }
+      return 'image' as const;
+    }
+    return null;
+  });
+
+  let mediaUrl = $state<string | null>(null);
+  let mediaError = $state<string | null>(null);
+
+  $effect(() => {
+    const path = job.result?.output_path;
+    const kind = mediaKind;
+    mediaUrl = null;
+    mediaError = null;
+    if (!path || !kind || kind === 'compare') return;
+    let cancelled = false;
+    allowAssetFile(path)
+      .then(() => {
+        if (!cancelled) mediaUrl = assetUrl(path);
+      })
+      .catch((e) => {
+        if (!cancelled) mediaError = errorMessage(e);
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  const chainActions = $derived.by(() => {
+    if (job.state !== 'completed' || !outputPath) return [] as Array<{ label: string; href: string }>;
+    const encOut = encodeURIComponent(outputPath);
+    const encBase = baseModelFromCmd ? encodeURIComponent(baseModelFromCmd) : null;
+    const k = job.kind;
+    const out: Array<{ label: string; href: string }> = [];
+    if (['train', 'grpo', 'rlkd', 'preference', 'distill', 'train_diffusion'].includes(k)) {
+      if (encBase) {
+        out.push({ label: 'Chat with adapter', href: `/inference?model=${encBase}&lora=${encOut}` });
+        out.push({ label: 'Fuse into base', href: `/run/fuse?model=${encBase}&lora=${encOut}` });
+        out.push({ label: 'Serve with adapter', href: `/run/serve?model=${encBase}&lora=${encOut}` });
+      }
+      out.push({ label: 'Upload to Hub', href: `/run/upload?path=${encOut}` });
+    } else if (['fuse', 'merge', 'quantize', 'pretrain'].includes(k)) {
+      out.push({ label: 'Chat', href: `/inference?model=${encOut}` });
+      out.push({ label: 'Serve live', href: `/run/serve?model=${encOut}` });
+      out.push({ label: 'Evaluate', href: `/run/eval?model=${encOut}` });
+      if (k !== 'quantize') {
+        out.push({ label: 'Quantize', href: `/run/quantize?model=${encOut}` });
+        out.push({ label: 'IMatrix', href: `/run/imatrix?model=${encOut}` });
+      } else {
+        out.push({ label: 'Ollama Modelfile', href: `/run/ollama_modelfile?model=${encOut}` });
+      }
+      out.push({ label: 'Verify checkpoint', href: `/run/verify?model=${encOut}` });
+      out.push({ label: 'Upload to Hub', href: `/run/upload?path=${encOut}` });
+    } else if (k === 'imatrix') {
+      out.push({ label: 'Quantize with IMatrix', href: `/run/quantize?imatrix=${encOut}` });
+    } else if (k === 'image') {
+      out.push({ label: 'Upscale image', href: `/run/upscale?input=${encOut}` });
+      out.push({ label: 'Image to video', href: `/run/video?image=${encOut}` });
+    } else if (k === 'upscale') {
+      out.push({ label: 'Use in video', href: `/run/video?image=${encOut}` });
+    }
+    return out;
+  });
+
+  async function revealOutput(path: string) {
+    actionError = null;
+    try {
+      await revealOutputPath(path);
+    } catch (e) {
+      actionError = errorMessage(e);
+    }
+  }
 
   async function sendSteer(command: LrControlCommand, label: string) {
     steering = true;
@@ -301,6 +401,46 @@
 
     {#if points.length >= 2}
       <LossChart {points} />
+    {/if}
+
+    {#if mediaKind === 'audio' && mediaUrl}
+      <div class="rounded-lg border border-surface-200 dark:border-surface-700 bg-surface-50 dark:bg-surface-900/40 p-3 space-y-2">
+        <p class="section-title mb-0">Audio Preview</p>
+        <audio controls src={mediaUrl} class="w-full"></audio>
+      </div>
+    {:else if mediaKind === 'video' && mediaUrl}
+      <div class="rounded-lg border border-surface-200 dark:border-surface-700 bg-surface-50 dark:bg-surface-900/40 p-3 space-y-2">
+        <p class="section-title mb-0">Video Preview</p>
+        <video controls loop muted playsinline src={mediaUrl} class="w-full max-h-96 rounded-lg bg-black"></video>
+      </div>
+    {:else if mediaKind === 'image' && mediaUrl}
+      <div class="rounded-lg border border-surface-200 dark:border-surface-700 bg-surface-50 dark:bg-surface-900/40 p-3 space-y-2">
+        <p class="section-title mb-0">Generated Image</p>
+        <img
+          src={mediaUrl}
+          alt={job.title || job.label}
+          class="max-h-96 rounded-lg border border-surface-200 dark:border-surface-700 object-contain"
+        />
+      </div>
+    {:else if mediaKind === 'compare' && inputImagePath && job.result?.output_path}
+      <ImageCompareSlider beforePath={inputImagePath} afterPath={job.result.output_path} />
+    {/if}
+    {#if mediaError}
+      <p class="text-xs text-amber-600 dark:text-amber-400">Preview unavailable: {mediaError}</p>
+    {/if}
+
+    {#if chainActions.length > 0 || (job.state === 'completed' && outputPath)}
+      <div class="flex flex-wrap items-center gap-2 rounded-lg border border-surface-200 dark:border-surface-700 bg-surface-50/70 dark:bg-surface-900/40 p-3">
+        <span class="text-xs font-semibold uppercase tracking-wide text-surface-500 mr-1">Next steps</span>
+        {#each chainActions as action (action.href)}
+          <a href={action.href} class="btn-secondary btn-sm">{action.label}</a>
+        {/each}
+        {#if outputPath}
+          <button type="button" class="btn-ghost btn-sm" onclick={() => revealOutput(outputPath)}>
+            Reveal in Finder
+          </button>
+        {/if}
+      </div>
     {/if}
 
     {#if job.result}

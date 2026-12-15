@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-probe-local-serve"
+description = "Enables the probe_local_serve command without any pre-configured scope."
+commands.allow = ["probe_local_serve"]
+
+[[permission]]
+identifier = "deny-probe-local-serve"
+description = "Denies the probe_local_serve command without any pre-configured scope."
+commands.deny = ["probe_local_serve"]

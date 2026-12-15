@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-allow-asset-file"
+description = "Enables the allow_asset_file command without any pre-configured scope."
+commands.allow = ["allow_asset_file"]
+
+[[permission]]
+identifier = "deny-allow-asset-file"
+description = "Denies the allow_asset_file command without any pre-configured scope."
+commands.deny = ["allow_asset_file"]

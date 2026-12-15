@@ -1,15 +1,80 @@
 import { describe, expect, test } from 'bun:test';
-import type { FieldInfo, FormInfo } from './api';
+import type { FieldInfo, FormInfo, ModelCapabilities, ModelProfile } from './api';
 import {
   changedFields,
   defaultsOf,
+  evaluateVisibleWhen,
   groupsOf,
   isColumnField,
   isLocalPath,
   looksLikeHubId,
   matchesFilter,
+  modelMatchesAccepts,
   seqLenField,
 } from './forms';
+
+function profileOf(
+  category: ModelProfile['category'],
+  caps: Partial<ModelCapabilities> = {},
+): ModelProfile {
+  return {
+    category,
+    family: 'TestFamily',
+    architecture: null,
+    weights: 'SafeTensors',
+    quantized: false,
+    supported_jobs: [],
+    unsupported_reason: null,
+    capabilities: {
+      chat: false,
+      serve: false,
+      sft: false,
+      full_finetune: false,
+      ane: false,
+      vision: false,
+      chat_vision: false,
+      video_input: false,
+      audio_input: false,
+      moe: false,
+      ple: false,
+      mtp: false,
+      dflash: false,
+      looped_depth: false,
+      packed_seq: false,
+      gguf_export: false,
+      reasoning_effort: false,
+      embedding: false,
+      decision: false,
+      diffusion_lm: false,
+      tts_variant: null,
+      tts_size: null,
+      takes_instructions: false,
+      takes_voice: false,
+      takes_reference: false,
+      takes_speed: false,
+      takes_tts_sampling: false,
+      takes_tts_language: false,
+      voices: [],
+      languages: [],
+      asr_variant: null,
+      native_alignment: false,
+      supports_prompt: false,
+      supports_aligner: false,
+      supports_dictation_mode: false,
+      supports_asr_train: false,
+      image_variant: null,
+      supports_img2img: false,
+      supports_guidance_embeds: false,
+      video_variant: null,
+      dimension_divisor: null,
+      supports_image_cond: false,
+      requires_image_cond: false,
+      supports_last_image: false,
+      dual_guidance: false,
+      ...caps,
+    },
+  };
+}
 
 function field(name: string, over: Partial<FieldInfo> = {}): FieldInfo {
   return {
@@ -114,5 +179,51 @@ describe('helpers', () => {
     expect(isLocalPath('  /data ')).toBe(true);
     expect(isLocalPath('tatsu-lab/alpaca')).toBe(false);
     expect(isLocalPath('~/data')).toBe(false);
+  });
+});
+
+describe('model capability filtering and visibility', () => {
+  test('modelMatchesAccepts blocks refused models and isolates categories', () => {
+    const llm = profileOf('llm', { chat: true, moe: true, gguf_export: true });
+    const kokoro = profileOf('tts', { takes_voice: true, takes_speed: true });
+    const refused = profileOf('refused');
+
+    expect(modelMatchesAccepts(refused, 'any_chat')).toBe(false);
+    expect(modelMatchesAccepts(refused, null)).toBe(false);
+    expect(modelMatchesAccepts(kokoro, 'tts')).toBe(true);
+    expect(modelMatchesAccepts(kokoro, 'any_chat')).toBe(false);
+    expect(modelMatchesAccepts(kokoro, 'causal_or_vlm')).toBe(false);
+    expect(modelMatchesAccepts(llm, 'tts')).toBe(false);
+    expect(modelMatchesAccepts(llm, 'moe')).toBe(true);
+    expect(modelMatchesAccepts(llm, 'quantizable')).toBe(true);
+  });
+
+  test('evaluateVisibleWhen handles boolean caps, quoted empty strings, and `in` clauses', () => {
+    const kokoro = profileOf('tts', {
+      takes_voice: true,
+      takes_speed: true,
+      takes_reference: false,
+      takes_tts_sampling: false,
+    });
+
+    expect(evaluateVisibleWhen('model.takes_voice', { model: 'kokoro' }, { model: kokoro })).toBe(true);
+    expect(evaluateVisibleWhen('model.takes_speed', { model: 'kokoro' }, { model: kokoro })).toBe(true);
+    expect(evaluateVisibleWhen('model.takes_reference', { model: 'kokoro' }, { model: kokoro })).toBe(false);
+    expect(
+      evaluateVisibleWhen(
+        'full_finetune == false && quantization in nf4,fp4,mxfp4,int8',
+        { full_finetune: 'false', quantization: 'nf4' },
+        {},
+      ),
+    ).toBe(true);
+    expect(
+      evaluateVisibleWhen(
+        'full_finetune == false && quantization in nf4,fp4,mxfp4,int8',
+        { full_finetune: 'false', quantization: 'none' },
+        {},
+      ),
+    ).toBe(false);
+    expect(evaluateVisibleWhen("input != ''", { input: '' }, {})).toBe(false);
+    expect(evaluateVisibleWhen("input != ''", { input: '/tmp/in.png' }, {})).toBe(true);
   });
 });

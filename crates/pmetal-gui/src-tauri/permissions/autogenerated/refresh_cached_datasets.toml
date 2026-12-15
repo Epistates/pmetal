@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-refresh-cached-datasets"
+description = "Enables the refresh_cached_datasets command without any pre-configured scope."
+commands.allow = ["refresh_cached_datasets"]
+
+[[permission]]
+identifier = "deny-refresh-cached-datasets"
+description = "Denies the refresh_cached_datasets command without any pre-configured scope."
+commands.deny = ["refresh_cached_datasets"]

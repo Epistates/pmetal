@@ -68,39 +68,49 @@ pub fn run() {
         .setup(move |app| {
             let _ = handle.set(app.handle().clone());
 
-            // Must run before anything touches MLX, which loads its metallib
-            // lazily on the first array operation.
-            ensure_metallib(app.handle());
-            // Load it now, so a library MLX can't load is reported once, here,
-            // rather than failing (or aborting) the first GPU job.
-            if let Err(e) = pmetal_runtime::inline_array::init_device() {
-                tracing::error!("MLX could not load its Metal library: {e}");
-                app.dialog()
-                    .message(format!(
-                        "PMetal could not load its Metal library, so chat won't run and \
-                         benchmarks may fail.\n\n{e}\n\nReinstall PMetal, or set \
-                         PMETAL_METALLIB_PATH to a working mlx.metallib."
-                    ))
-                    .title("GPU unavailable")
-                    .kind(MessageDialogKind::Error)
-                    .show(|_| {});
+            if let Err(e) = setup_tray(app.handle()) {
+                tracing::warn!("Menu-bar tray initialization skipped: {e}");
             }
-            log_startup_diagnostics();
+            #[cfg(target_os = "macos")]
+            if let Err(e) = setup_macos_menu(app) {
+                tracing::warn!("macOS menu bar setup skipped: {e}");
+            }
 
             let state = app.state::<AppState>();
+            let _ = app
+                .asset_protocol_scope()
+                .allow_directory(&state.paths.output_root, true);
+            let _ = app
+                .asset_protocol_scope()
+                .allow_directory(&state.paths.hub_cache, true);
             let events = Arc::new(TauriJobEvents(app.handle().clone()));
             let jobs = state.jobs.clone();
             tauri::async_runtime::spawn(async move {
                 jobs.pump(events);
             });
 
-            // Find the models in the background; the window is already up.
-            let app_handle = app.handle().clone();
+            // Warm MLX + Metal diagnostics off the main thread so the window opens immediately.
+            let gpu_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                let state = app_handle.state::<AppState>();
-                let found = state.refresh_models().await;
+                let state = gpu_handle.state::<AppState>();
+                state.ensure_gpu_ready(&gpu_handle, true).await;
+            });
+
+            // Scan local models and datasets in the background; UI renders immediately.
+            let models_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let state = models_handle.state::<AppState>();
+                let found = state.models_or_scan().await;
                 tracing::info!("found {} models", found.len());
-                let _ = app_handle.emit("models-updated", ());
+                let _ = models_handle.emit("models-updated", ());
+            });
+
+            let datasets_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let state = datasets_handle.state::<AppState>();
+                let found = state.datasets_or_scan().await;
+                tracing::info!("found {} datasets", found.len());
+                let _ = datasets_handle.emit("datasets-updated", ());
             });
 
             // A job outlives its parent unless the parent says otherwise.
@@ -112,6 +122,7 @@ pub fn run() {
                 tracing::info!("terminated by a signal; stopping jobs");
                 stop_everything_and_exit(&signal_handle).await;
             });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -123,13 +134,17 @@ pub fn run() {
             pick_directory,
             pick_file,
             read_image_preview,
+            allow_asset_file,
+            reveal_output_path,
             list_models,
             refresh_models,
             get_model_info,
+            get_model_profile,
             get_model_defaults,
             delete_model,
             add_model_directory,
             remove_model_directory,
+            verify_model_checkpoint,
             search_hub_models,
             get_trending_models,
             get_model_fit,
@@ -141,8 +156,10 @@ pub fn run() {
             search_hub_datasets,
             get_trending_datasets,
             list_cached_datasets,
+            refresh_cached_datasets,
             peek_dataset_columns,
             build_dataset_from_documents,
+            run_dataset_tool,
             list_job_forms,
             start_job,
             stop_job,
@@ -152,8 +169,14 @@ pub fn run() {
             job_output,
             job_steps,
             list_trained_adapters,
+            get_cluster_status,
+            preview_cluster_placement,
+            list_native_plugins,
+            list_mcp_configs,
+            probe_local_serve,
             run_sandboxed_tool,
             start_chat,
+            stream_chat,
             stop_chat,
         ])
         .build(tauri::generate_context!())
@@ -240,6 +263,31 @@ async fn wait_for_termination_signal() {
     }
 }
 
+/// Point MLX at `mlx.metallib`, load the Metal device, and log startup diagnostics.
+/// Executed on a blocking worker thread so the window and webview open immediately.
+pub(crate) fn init_gpu_blocking(app: &AppHandle, show_error_dialog: bool) {
+    // Must run before anything touches MLX, which loads its metallib
+    // lazily on the first array operation.
+    ensure_metallib(app);
+    // Load it now, so a library MLX can't load is reported once, here,
+    // rather than failing (or aborting) the first GPU job.
+    if let Err(e) = pmetal_runtime::inline_array::init_device() {
+        tracing::error!("MLX could not load its Metal library: {e}");
+        if show_error_dialog {
+            app.dialog()
+                .message(format!(
+                    "PMetal could not load its Metal library, so chat won't run and \
+                     benchmarks may fail.\n\n{e}\n\nReinstall PMetal, or set \
+                     PMETAL_METALLIB_PATH to a working mlx.metallib."
+                ))
+                .title("GPU unavailable")
+                .kind(MessageDialogKind::Error)
+                .show(|_| {});
+        }
+    }
+    log_startup_diagnostics();
+}
+
 /// Point the MLX backend at the `mlx.metallib` built with the MLX this app
 /// links.
 ///
@@ -311,6 +359,97 @@ fn log_startup_diagnostics() {
         available_memory_gb = format!("{:.1}", device.memory_available_gb),
         "System memory"
     );
+}
+
+fn focus_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let show_item = MenuItem::with_id(app, "show", "Show PMetal", true, None::<&str>)?;
+    let quick_item = MenuItem::with_id(app, "quick", "Quick Launcher (⌘K)", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit PMetal", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &quick_item, &sep, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::new()
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .tooltip("PMetal")
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => focus_main_window(app),
+            "quick" => {
+                focus_main_window(app);
+                let _ = app.emit("open-quick-launcher", ());
+            }
+            "quit" => {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if confirm_quit(&handle).await {
+                        stop_everything_and_exit(&handle).await;
+                    }
+                });
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                focus_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn setup_macos_menu(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{MenuBuilder, SubmenuBuilder};
+    let app_menu = SubmenuBuilder::new(app, "PMetal")
+        .about(None)
+        .separator()
+        .services()
+        .separator()
+        .hide()
+        .hide_others()
+        .show_all()
+        .separator()
+        .quit()
+        .build()?;
+    let edit_menu = SubmenuBuilder::new(app, "Edit")
+        .undo()
+        .redo()
+        .separator()
+        .cut()
+        .copy()
+        .paste()
+        .select_all()
+        .build()?;
+    let window_menu = SubmenuBuilder::new(app, "Window")
+        .minimize()
+        .maximize()
+        .separator()
+        .close_window()
+        .build()?;
+    let menu = MenuBuilder::new(app)
+        .items(&[&app_menu, &edit_menu, &window_menu])
+        .build()?;
+    app.set_menu(menu)?;
+    Ok(())
 }
 
 #[cfg(test)]

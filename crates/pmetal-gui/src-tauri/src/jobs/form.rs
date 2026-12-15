@@ -50,6 +50,12 @@ pub struct FieldInfo {
     pub optional: bool,
     /// The text the form starts with.
     pub default: String,
+    /// Model role token accepted by `model` pickers (`"tts"`, `"asr"`, `"causal_or_vlm"`, etc.).
+    pub accepts: Option<String>,
+    /// UI widget hint (`"textarea"`, `"audio_file"`, `"image_file"`, `"model_file_or_dir"`).
+    pub widget: Option<String>,
+    /// Field visibility rule (`"loss == simpo"`, `"model.takes_speed"`, etc.).
+    pub visible_when: Option<String>,
 }
 
 /// A job's form.
@@ -105,6 +111,9 @@ impl FieldInfo {
             list: d.shape == FieldShape::List,
             optional: d.shape == FieldShape::Optional,
             default,
+            accepts: d.accepts.map(str::to_string),
+            widget: d.widget.map(str::to_string),
+            visible_when: d.visible_when.map(str::to_string),
         }
     }
 }

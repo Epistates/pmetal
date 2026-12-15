@@ -160,17 +160,52 @@ pub struct CachedDatasetInfo {
 }
 
 pub fn cached_datasets(cache: &Path) -> Vec<CachedDatasetInfo> {
-    pmetal::hub::list_cached_datasets_in(cache)
+    let repos = pmetal::hub::list_cached_datasets_in(cache);
+    if repos.len() <= 1 {
+        return repos
+            .into_iter()
+            .map(|d| {
+                let size = pmetal::hub::local::dir_size(&d.snapshot);
+                CachedDatasetInfo {
+                    name: d.repo_id,
+                    path: d.snapshot.display().to_string(),
+                    size_bytes: size,
+                    size_formatted: pmetal::core::format::human_size(size),
+                }
+            })
+            .collect();
+    }
+
+    let workers = repos.len().min(6);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<CachedDatasetInfo>>> =
+        (0..repos.len()).map(|_| Mutex::new(None)).collect();
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= repos.len() {
+                        break;
+                    }
+                    let d = &repos[idx];
+                    let size = pmetal::hub::local::dir_size(&d.snapshot);
+                    let info = CachedDatasetInfo {
+                        name: d.repo_id.clone(),
+                        path: d.snapshot.display().to_string(),
+                        size_bytes: size,
+                        size_formatted: pmetal::core::format::human_size(size),
+                    };
+                    *locked(&slots[idx]) = Some(info);
+                }
+            });
+        }
+    });
+
+    slots
         .into_iter()
-        .map(|d| {
-            let size = pmetal::hub::local::dir_size(&d.snapshot);
-            CachedDatasetInfo {
-                name: d.repo_id,
-                path: d.snapshot.display().to_string(),
-                size_bytes: size,
-                size_formatted: pmetal::core::format::human_size(size),
-            }
-        })
+        .filter_map(|s| s.into_inner().ok().flatten())
         .collect()
 }
 

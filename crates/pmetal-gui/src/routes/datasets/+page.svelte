@@ -1,8 +1,13 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { datasetsStore, downloadsStore } from '#lib/stores.svelte.js';
-  import { buildDatasetFromDocuments, errorMessage, pickFile } from '#lib/api.js';
-  import type { DatasetRecipeMode, DocIngestReport } from '#lib/api.js';
+  import {
+    buildDatasetFromDocuments,
+    errorMessage,
+    pickFile,
+    runDatasetTool,
+  } from '#lib/api.js';
+  import type { DatasetRecipeMode, DatasetToolRequest, DocIngestReport } from '#lib/api.js';
   import { formatBytes, formatEta, getStatusBadgeClass } from '#lib/utils.js';
 
   let query = $state('');
@@ -17,6 +22,53 @@
   let buildingRecipe = $state(false);
   let recipeError = $state<string | null>(null);
   let recipeReport = $state<DocIngestReport | null>(null);
+
+  // CLI Dataset Workbench state (`pmetal dataset ...`)
+  let toolAction = $state<DatasetToolRequest['action']>('analyze');
+  let toolPath = $state('');
+  let toolOutput = $state('');
+  let toolModel = $state('');
+  let toolValRatio = $state(0.1);
+  let toolPattern = $state('');
+  let toolDedup = $state(false);
+  let toolShuffle = $state(false);
+  let toolBusy = $state(false);
+  let toolError = $state<string | null>(null);
+  let toolOutputText = $state<string | null>(null);
+
+  async function pickToolFile() {
+    toolError = null;
+    try {
+      const picked = await pickFile('Select JSONL / Parquet dataset file');
+      if (picked) toolPath = picked;
+    } catch (e) {
+      toolError = errorMessage(e);
+    }
+  }
+
+  async function executeDatasetTool(e: Event) {
+    e.preventDefault();
+    if (!toolPath.trim() || toolBusy) return;
+    toolBusy = true;
+    toolError = null;
+    toolOutputText = null;
+    try {
+      toolOutputText = await runDatasetTool({
+        action: toolAction,
+        path: toolPath.trim(),
+        output: toolOutput.trim() || null,
+        model: toolModel.trim() || null,
+        val_ratio: toolAction === 'split' ? toolValRatio : null,
+        pattern: toolAction === 'filter' && toolPattern.trim() ? toolPattern.trim() : null,
+        dedup: toolAction === 'filter' ? toolDedup : null,
+        shuffle: toolAction === 'split' ? toolShuffle : null,
+      });
+    } catch (err) {
+      toolError = errorMessage(err);
+    } finally {
+      toolBusy = false;
+    }
+  }
 
   async function addDocumentFile() {
     recipeError = null;
@@ -61,7 +113,7 @@
   const datasetDownloads = $derived(downloadsStore.items.filter((d) => d.kind === 'dataset'));
 
   onMount(() => {
-    void datasetsStore.refreshCached();
+    if (!datasetsStore.loaded && !datasetsStore.loading) void datasetsStore.loadCached();
     if (datasetsStore.trending.length === 0) void datasetsStore.loadTrending();
   });
 
@@ -120,9 +172,17 @@
 
   <div class="grid grid-cols-1 gap-6 xl:grid-cols-2">
     <section class="card self-start" aria-label="Datasets on this Mac">
-      <div class="card-header"><h2 class="font-semibold">On this Mac</h2></div>
-      {#if datasetsStore.loading && datasetsStore.cached.length === 0}
-        <p class="p-6 text-surface-500" role="status">Looking…</p>
+      <div class="card-header flex items-center justify-between gap-2">
+        <h2 class="font-semibold">On this Mac</h2>
+        <button class="btn-secondary btn-sm" onclick={() => datasetsStore.refreshCached()} disabled={datasetsStore.loading}>
+          {datasetsStore.loading ? 'Scanning…' : 'Rescan'}
+        </button>
+      </div>
+      {#if (datasetsStore.loading || !datasetsStore.loaded) && datasetsStore.cached.length === 0}
+        <div class="flex items-center gap-2.5 p-6 text-surface-500" role="status">
+          <div class="w-4 h-4 border-2 border-accent-500 border-t-transparent rounded-full animate-spin"></div>
+          <span>Scanning cached datasets…</span>
+        </div>
       {:else if datasetsStore.cached.length === 0}
         <p class="p-6 text-sm text-surface-500">No datasets downloaded yet. Find one on the right.</p>
       {:else}
@@ -250,6 +310,91 @@
           </summary>
           <pre class="mt-2 max-h-60 overflow-auto font-mono text-[11px] text-surface-700 dark:text-surface-300">{JSON.stringify(recipeReport.sample_rows, null, 2)}</pre>
         </details>
+      {/if}
+    </form>
+  </section>
+
+  <!-- CLI Dataset Workbench -->
+  <section class="card" aria-label="Dataset CLI Workbench">
+    <div class="card-header flex flex-wrap items-center justify-between gap-2">
+      <div>
+        <h2 class="font-semibold">Dataset Workbench</h2>
+        <p class="text-xs text-surface-500 mt-0.5">
+          Analyze token distributions, validate schema, convert formats, filter duplicates/regex, or split train/eval shards.
+        </p>
+      </div>
+      <div class="flex flex-wrap gap-1">
+        {#each ['analyze', 'validate', 'convert', 'filter', 'split'] as act (act)}
+          <button
+            type="button"
+            class={toolAction === act ? 'btn-primary btn-sm capitalize' : 'btn-secondary btn-sm capitalize'}
+            onclick={() => {
+              toolAction = act as DatasetToolRequest['action'];
+              toolOutputText = null;
+              toolError = null;
+            }}
+          >
+            {act}
+          </button>
+        {/each}
+      </div>
+    </div>
+    <form class="card-body space-y-4" onsubmit={executeDatasetTool}>
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div>
+          <label class="label text-xs" for="ds-tool-path">Dataset File Path</label>
+          <div class="flex gap-2">
+            <input id="ds-tool-path" type="text" class="input text-sm" placeholder="/path/to/train.jsonl" bind:value={toolPath} />
+            <button type="button" class="btn-secondary btn-sm shrink-0" onclick={pickToolFile}>File</button>
+          </div>
+        </div>
+        {#if toolAction === 'analyze' || toolAction === 'validate'}
+          <div>
+            <label class="label text-xs" for="ds-tool-model">Tokenizer Model (optional)</label>
+            <input id="ds-tool-model" type="text" class="input text-sm" placeholder="Qwen/Qwen3-0.6B" bind:value={toolModel} />
+          </div>
+        {:else}
+          <div>
+            <label class="label text-xs" for="ds-tool-out">Output Path / Directory</label>
+            <input id="ds-tool-out" type="text" class="input text-sm" placeholder="/path/to/output.jsonl" bind:value={toolOutput} />
+          </div>
+        {/if}
+      </div>
+
+      {#if toolAction === 'filter'}
+        <div class="flex flex-wrap items-center gap-4">
+          <div class="flex-1 min-w-[200px]">
+            <label class="label text-xs" for="ds-tool-pattern">Regex Filter Pattern (optional)</label>
+            <input id="ds-tool-pattern" type="text" class="input text-sm" placeholder="Keep rows matching regex" bind:value={toolPattern} />
+          </div>
+          <label class="flex items-center gap-2 text-sm mt-4 cursor-pointer">
+            <input type="checkbox" class="rounded" bind:checked={toolDedup} />
+            <span>Deduplicate exact rows</span>
+          </label>
+        </div>
+      {:else if toolAction === 'split'}
+        <div class="flex flex-wrap items-center gap-4">
+          <div class="w-40">
+            <label class="label text-xs" for="ds-tool-ratio">Validation Ratio</label>
+            <input id="ds-tool-ratio" type="number" step="0.01" min="0.01" max="0.9" class="input text-sm" bind:value={toolValRatio} />
+          </div>
+          <label class="flex items-center gap-2 text-sm mt-4 cursor-pointer">
+            <input type="checkbox" class="rounded" bind:checked={toolShuffle} />
+            <span>Shuffle before split</span>
+          </label>
+        </div>
+      {/if}
+
+      {#if toolError}
+        <p role="alert" class="text-sm text-red-600 dark:text-red-400">{toolError}</p>
+      {/if}
+
+      <button type="submit" class="btn-primary btn-sm" disabled={!toolPath.trim() || toolBusy}>
+        {toolBusy ? `Running ${toolAction}…` : `Run dataset ${toolAction}`}
+      </button>
+
+      {#if toolOutputText}
+        <pre class="max-h-72 overflow-auto rounded-lg bg-surface-900 p-3 font-mono text-xs text-surface-100 whitespace-pre-wrap">{toolOutputText}</pre>
       {/if}
     </form>
   </section>

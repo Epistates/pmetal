@@ -8,7 +8,7 @@
  * the specs.
  */
 
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { InferSpec, JobFields, JobKey } from './specs.generated';
 
@@ -85,6 +85,25 @@ export interface SystemInfo {
 
 export type Theme = 'system' | 'light' | 'dark';
 
+export type BinarySource =
+  | 'explicit_env'
+  | 'sidecar'
+  | 'workspace_target'
+  | 'cargo_bin'
+  | 'fixed_install'
+  | 'path_lookup'
+  | 'missing';
+
+export interface BinaryInfo {
+  path: string | null;
+  source: BinarySource;
+  version: string | null;
+  expected_version: string;
+  subcommands: string[];
+  warning: string | null;
+  error: string | null;
+}
+
 /** The settings. The Hugging Face token is not in it: only whether one is saved. */
 export interface AppConfig {
   default_model: string | null;
@@ -98,6 +117,7 @@ export interface AppConfig {
   notes: string[];
   pmetal_binary: string | null;
   pmetal_binary_error: string | null;
+  binary_info?: BinaryInfo;
 }
 
 export const getSystemInfo = () => invoke<SystemInfo>('get_system_info');
@@ -128,6 +148,95 @@ export const readImagePreview = (path: string) =>
 
 export type ModelSource = 'hf_cache' | 'trained' | 'custom';
 
+export type ModelCategory =
+  | 'llm'
+  | 'vlm'
+  | 'embedding'
+  | 'diffusion_lm'
+  | 'tts'
+  | 'asr'
+  | 'forced_aligner'
+  | 'vocoder'
+  | 'music'
+  | 'image_gen'
+  | 'image_sr'
+  | 'video'
+  | 'decision'
+  | 'drafter'
+  | 'adapter'
+  | 'refused'
+  | 'unknown';
+
+export type TtsVariant = 'kokoro' | 'qwen3_custom_voice' | 'qwen3_voice_design' | 'qwen3_base';
+export type AsrVariant = 'qwen3_asr' | 'cohere_asr_v2' | 'fish_omni' | 'whisper';
+export type ImageGenVariant = 'flux_schnell' | 'flux_dev';
+export type VideoVariant =
+  | 'wan22_ti2v_5b'
+  | 'wan22_t2v_a14b'
+  | 'wan22_i2v_a14b'
+  | 'wan21_t2v'
+  | 'wan21_i2v'
+  | 'ltx_video';
+
+export interface ModelCapabilities {
+  chat: boolean;
+  serve: boolean;
+  sft: boolean;
+  full_finetune: boolean;
+  ane: boolean;
+  vision: boolean;
+  chat_vision: boolean;
+  video_input: boolean;
+  audio_input: boolean;
+  moe: boolean;
+  ple: boolean;
+  mtp: boolean;
+  dflash: boolean;
+  looped_depth: boolean;
+  packed_seq: boolean;
+  gguf_export: boolean;
+  reasoning_effort: boolean;
+  embedding: boolean;
+  decision: boolean;
+  diffusion_lm: boolean;
+  tts_variant: TtsVariant | null;
+  tts_size: string | null;
+  takes_instructions: boolean;
+  takes_voice: boolean;
+  takes_reference: boolean;
+  takes_speed: boolean;
+  takes_tts_sampling: boolean;
+  takes_tts_language: boolean;
+  voices: string[];
+  languages: string[];
+  asr_variant: AsrVariant | null;
+  native_alignment: boolean;
+  supports_prompt: boolean;
+  supports_aligner: boolean;
+  supports_dictation_mode: boolean;
+  supports_asr_train: boolean;
+  image_variant: ImageGenVariant | null;
+  supports_img2img: boolean;
+  supports_guidance_embeds: boolean;
+  video_variant: VideoVariant | null;
+  dimension_divisor: number | null;
+  supports_image_cond: boolean;
+  requires_image_cond: boolean;
+  supports_last_image: boolean;
+  dual_guidance: boolean;
+}
+
+export interface ModelProfile {
+  category: ModelCategory;
+  family: string;
+  architecture: string | null;
+  weights: string | null;
+  quantized: boolean;
+  supported_jobs: string[];
+  capabilities: ModelCapabilities;
+  unsupported_reason: string | null;
+}
+
 export interface CachedModel {
   id: string;
   path: string;
@@ -140,6 +249,10 @@ export interface CachedModel {
   source: ModelSource;
   is_adapter: boolean;
   base_model: string | null;
+  architecture?: string | null;
+  weights?: string | null;
+  quantized?: boolean;
+  profile?: ModelProfile;
 }
 
 export interface ModelInfo {
@@ -214,6 +327,21 @@ export const listModels = () => invoke<CachedModel[]>('list_models');
 export const refreshModels = () => invoke<CachedModel[]>('refresh_models');
 export const getModelInfo = (modelId: string) =>
   invoke<ModelInfo | null>('get_model_info', { modelId });
+export const getModelProfile = (modelId: string) =>
+  invoke<ModelProfile>('get_model_profile', { modelId });
+export const allowAssetFile = (path: string) =>
+  invoke<void>('allow_asset_file', { path });
+export const revealOutputPath = (path: string) =>
+  invoke<void>('reveal_output_path', { path });
+export const assetUrl = (path: string): string => {
+  try {
+    return typeof convertFileSrc === 'function' ? convertFileSrc(path) : path;
+  } catch {
+    return path;
+  }
+};
+export const verifyModelCheckpoint = (model: string) =>
+  invoke<Record<string, unknown>>('verify_model_checkpoint', { model });
 export const getModelDefaults = (
   modelId: string,
   mode?: string | null,
@@ -270,6 +398,8 @@ export const searchHubDatasets = (query: string, limit?: number) =>
 export const getTrendingDatasets = (limit?: number) =>
   invoke<DatasetSearchResult[]>('get_trending_datasets', { limit });
 export const listCachedDatasets = () => invoke<CachedDatasetInfo[]>('list_cached_datasets');
+export const refreshCachedDatasets = () =>
+  invoke<CachedDatasetInfo[]>('refresh_cached_datasets');
 export const peekDatasetColumns = (path: string, limit?: number) =>
   invoke<DatasetPeek>('peek_dataset_columns', { path, limit: limit ?? null });
 
@@ -358,6 +488,9 @@ export interface FieldInfo {
   optional: boolean;
   /** The text the form starts with: the command line's own default. */
   default: string;
+  accepts?: string | null;
+  widget?: string | null;
+  visible_when?: string | null;
 }
 
 export interface FormInfo {
@@ -513,6 +646,11 @@ export interface ChatMetrics {
   tool_calls: ParsedToolCall[];
 }
 
+export type ChatStreamEvent =
+  | { type: 'token'; session_id: string; text: string; thinking: string }
+  | { type: 'done'; metrics: ChatMetrics }
+  | { type: 'error'; session_id: string; error: string };
+
 /**
  * Start a reply. The events it produces carry `sessionId`, which the page
  * chooses so it can recognise them before this resolves.
@@ -528,6 +666,82 @@ export const startChat = (
     messages,
     sessionId,
     enabledTools: enabledTools && enabledTools.length > 0 ? enabledTools : null,
+  });
+
+export const streamChat = (
+  spec: InferSpec,
+  messages: ChatTurn[] | null,
+  sessionId: string,
+  enabledTools: string[] | null | undefined,
+  onEvent: (event: ChatStreamEvent) => void,
+) => {
+  const channel = new Channel<ChatStreamEvent>();
+  channel.onmessage = onEvent;
+  return invoke<void>('stream_chat', {
+    spec,
+    messages,
+    sessionId,
+    enabledTools: enabledTools && enabledTools.length > 0 ? enabledTools : null,
+    onEvent: channel,
+  });
+};
+
+// =============================================================================
+// Platform Workbench Tools (Dataset CLI, Cluster, Plugins, MCP, Local Serve)
+// =============================================================================
+
+export interface DatasetToolRequest {
+  action: 'analyze' | 'validate' | 'convert' | 'filter' | 'split';
+  path?: string | null;
+  output?: string | null;
+  model?: string | null;
+  max_seq_len?: number | null;
+  val_ratio?: number | null;
+  columns?: string | null;
+  pattern?: string | null;
+  min_tokens?: number | null;
+  max_tokens?: number | null;
+  dedup?: boolean | null;
+  shuffle?: boolean | null;
+  detailed?: boolean | null;
+}
+
+export const runDatasetTool = (request: DatasetToolRequest) =>
+  invoke<string>('run_dataset_tool', { request });
+export const getClusterStatus = (discover = false) =>
+  invoke<Record<string, unknown>>('get_cluster_status', { discover });
+export const previewClusterPlacement = (args: {
+  model?: string | null;
+  layers?: number | null;
+  weight_gb?: number | null;
+  kv_gb?: number | null;
+}) => invoke<Record<string, unknown>>('preview_cluster_placement', args);
+export const listNativePlugins = () =>
+  invoke<{ directory: string | null; output: string }>('list_native_plugins');
+export const listMcpConfigs = () =>
+  invoke<{
+    path: string;
+    exists: boolean;
+    servers: Array<{ name: string; command?: string; args?: string[]; env_keys?: string[] }>;
+  }>('list_mcp_configs');
+
+export interface LocalServeResponse {
+  status: number;
+  content_type: string;
+  body: string;
+}
+
+export const probeLocalServe = (args: {
+  port: number;
+  path: string;
+  method?: 'GET' | 'POST';
+  body?: string | null;
+}) =>
+  invoke<LocalServeResponse>('probe_local_serve', {
+    port: args.port,
+    path: args.path,
+    method: args.method ?? null,
+    body: args.body ?? null,
   });
 export const stopChat = (sessionId?: string) =>
   invoke<void>('stop_chat', { sessionId: sessionId ?? null });
@@ -548,6 +762,7 @@ export const onJobsResync = (cb: () => void) => on<null>('jobs-resync', () => cb
 export const onDownloadUpdate = (cb: (d: DownloadView) => void) =>
   on<DownloadView>('download-update', cb);
 export const onModelsUpdated = (cb: () => void) => on<null>('models-updated', () => cb());
+export const onDatasetsUpdated = (cb: () => void) => on<null>('datasets-updated', () => cb());
 export const onAppQuitting = (cb: () => void) => on<null>('app-quitting', () => cb());
 export const onChatToken = (
   cb: (e: { session_id: string; text: string; thinking: string }) => void,

@@ -70,8 +70,9 @@
               <li>
                 <button
                   type="button"
-                  class="flex w-full items-center justify-between gap-3 px-4 py-3 text-left hover:bg-surface-50 dark:hover:bg-surface-700/40"
-                  class:bg-primary-50={selected?.id === job.id}
+                  class={selected?.id === job.id
+                    ? 'flex w-full items-center justify-between gap-3 px-4 py-3 text-left bg-primary-50 dark:bg-primary-900/20 hover:bg-primary-100/70 dark:hover:bg-primary-900/30'
+                    : 'flex w-full items-center justify-between gap-3 px-4 py-3 text-left hover:bg-surface-50 dark:hover:bg-surface-700/40'}
                   aria-current={selected?.id === job.id ? 'true' : undefined}
                   onclick={() => (selectedId = job.id)}
                 >

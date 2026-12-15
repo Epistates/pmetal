@@ -347,3 +347,56 @@ async fn the_config_names_the_hub_cache_it_reads() {
         f.dir.path().join("out").display().to_string()
     );
 }
+
+#[tokio::test]
+async fn cached_scan_coalesces_concurrent_callers_and_remembers_empty() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let scan: Arc<CachedScan<String>> = Arc::new(CachedScan::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let scan = scan.clone();
+        let calls = calls.clone();
+        let gate = gate.clone();
+        handles.push(tokio::spawn(async move {
+            scan.get_or_init(|| async move {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    gate.notified().await;
+                }
+                Vec::new()
+            })
+            .await
+        }));
+    }
+
+    tokio::task::yield_now().await;
+    gate.notify_waiters();
+    for h in handles {
+        assert!(h.await.unwrap().is_empty());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // An empty scan is still cached: subsequent reads must not re-scan.
+    let again = scan
+        .get_or_init(|| async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            vec!["unexpected".to_string()]
+        })
+        .await;
+    assert!(again.is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Explicit refresh runs a new scan and replaces the cached value.
+    let refreshed = scan
+        .refresh(|| async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            vec!["model-a".to_string()]
+        })
+        .await;
+    assert_eq!(refreshed, vec!["model-a"]);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}

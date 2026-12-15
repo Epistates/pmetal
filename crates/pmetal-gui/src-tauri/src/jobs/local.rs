@@ -85,6 +85,9 @@ impl Kind for TableKind {
                     list: false,
                     optional: f.optional,
                     default: f.default.to_string(),
+                    accepts: None,
+                    widget: None,
+                    visible_when: None,
                 })
                 .collect(),
         }
@@ -201,7 +204,9 @@ impl Kind for TableKind {
             if matches!(input, Input::Model) && title.is_empty() {
                 title = text.clone();
             }
-            argv.push(f.flag.to_string());
+            if !f.flag.is_empty() {
+                argv.push(f.flag.to_string());
+            }
             argv.push(text);
         }
         if !issues.is_empty() {
@@ -477,6 +482,269 @@ pub fn ollama_modelfile() -> impl Kind {
                 ..flag("top_p", "Top-p", "Sampling", "--top-p")
             },
             flag("license", "License Text", "Prompt", "--license"),
+        ],
+    }
+}
+
+/// `pmetal bench-corpus`: kernel benchmark corpus scaled to this Apple Silicon GPU tier.
+pub fn bench_corpus() -> impl Kind {
+    TableKind {
+        key: "bench_corpus",
+        label: "Kernel Benchmark Corpus",
+        description: "Run structured Metal / MLX kernel benchmarks calibrated for this Apple Silicon GPU tier",
+        subcommand: "bench-corpus",
+        verb: &[],
+        output: Some("--output"),
+        flags: vec![
+            Flag {
+                input: || Input::Toggle,
+                default: "false",
+                switch: true,
+                help: Some("Short run with fewer iterations and smaller tier-scaled shapes"),
+                ..flag("quick", "Quick Run", "Benchmark", "--quick")
+            },
+            Flag {
+                input: || Input::Toggle,
+                default: "true",
+                switch: true,
+                help: Some("Emit machine-readable JSON metrics"),
+                ..flag("json", "JSON Report", "Output", "--json")
+            },
+            Flag {
+                input: || Input::Path,
+                default: "bench-corpus.json",
+                required: false,
+                optional: true,
+                help: Some("Optional path for the JSON benchmark report"),
+                ..flag("output", "Output JSON", "Output", "--output")
+            },
+        ],
+    }
+}
+
+/// `pmetal bench-gen`: detailed generation-loop timing profile.
+pub fn bench_gen() -> impl Kind {
+    TableKind {
+        key: "bench_gen",
+        label: "Generation Profiler",
+        description: "Profile token-by-token generation timing and bandwidth utilization",
+        subcommand: "bench-gen",
+        verb: &[],
+        output: None,
+        flags: vec![Flag {
+            input: || Input::Model,
+            default: "Qwen/Qwen3-0.6B",
+            required: true,
+            optional: false,
+            ..flag("model", "Model", "Model", "--model")
+        }],
+    }
+}
+
+/// `pmetal bench-gdn`: Qwen3.5 / Qwen3Next Gated DeltaNet layer benchmark.
+pub fn bench_gdn() -> impl Kind {
+    TableKind {
+        key: "bench_gdn",
+        label: "GDN Layer Benchmark",
+        description: "Benchmark Qwen3.5 / Qwen3Next Gated DeltaNet backends on model layer shapes",
+        subcommand: "bench-gdn",
+        verb: &[],
+        output: None,
+        flags: vec![
+            Flag {
+                input: || Input::Model,
+                default: "Qwen/Qwen3.5-0.8B",
+                required: true,
+                optional: false,
+                ..flag("model", "Model", "Model", "--model")
+            },
+            Flag {
+                input: || Input::Choice {
+                    options: ["input-proj", "recurrence", "output-gate", "full-layer"]
+                        .map(String::from)
+                        .to_vec(),
+                },
+                default: "input-proj",
+                ..flag("stage", "GDN Stage", "Benchmark", "--stage")
+            },
+            Flag {
+                input: || Input::Integer {
+                    min: Some(0),
+                    max: Some(256),
+                },
+                ..flag("layer", "Layer Index", "Benchmark", "--layer")
+            },
+            Flag {
+                input: || Input::Integer {
+                    min: Some(1),
+                    max: Some(1024),
+                },
+                default: "1",
+                ..flag("batch_size", "Batch Size", "Benchmark", "--batch-size")
+            },
+            Flag {
+                input: || Input::Integer {
+                    min: Some(1),
+                    max: Some(131_072),
+                },
+                default: "1",
+                ..flag("seq_len", "Seq Len", "Benchmark", "--seq-len")
+            },
+            Flag {
+                input: || Input::Integer {
+                    min: Some(1),
+                    max: Some(1000),
+                },
+                default: "10",
+                ..flag(
+                    "warmup_iterations",
+                    "Warmup Iters",
+                    "Benchmark",
+                    "--warmup-iterations",
+                )
+            },
+            Flag {
+                input: || Input::Integer {
+                    min: Some(1),
+                    max: Some(10_000),
+                },
+                default: "50",
+                ..flag(
+                    "benchmark_iterations",
+                    "Benchmark Iters",
+                    "Benchmark",
+                    "--benchmark-iterations",
+                )
+            },
+        ],
+    }
+}
+
+/// `pmetal verify`: verify checkpoint config and safetensors integrity.
+pub fn verify_model() -> impl Kind {
+    TableKind {
+        key: "verify",
+        label: "Verify Checkpoint",
+        description: "Verify that a local or cached model directory has complete, readable weights and config",
+        subcommand: "verify",
+        verb: &[],
+        output: None,
+        flags: vec![
+            Flag {
+                input: || Input::Model,
+                required: true,
+                optional: false,
+                help: Some("Model directory or cached Hugging Face ID"),
+                ..flag("model", "Model", "Model", "")
+            },
+            Flag {
+                input: || Input::Toggle,
+                default: "true",
+                switch: true,
+                ..flag("json", "JSON Output", "Output", "--json")
+            },
+        ],
+    }
+}
+
+/// `pmetal upload`: push a trained adapter or merged/quantized model to HuggingFace Hub.
+pub fn upload_model() -> impl Kind {
+    TableKind {
+        key: "upload",
+        label: "Upload to Hub",
+        description: "Publish a fused model, LoRA adapter, or quantized export directory to Hugging Face Hub",
+        subcommand: "upload",
+        verb: &[],
+        output: None,
+        flags: vec![
+            Flag {
+                input: || Input::Path,
+                required: true,
+                optional: false,
+                help: Some("Local checkpoint or adapter directory"),
+                ..flag("path", "Local Directory", "Source", "")
+            },
+            Flag {
+                required: true,
+                optional: false,
+                help: Some("Destination Hugging Face repository (owner/name)"),
+                ..flag("repo", "Target Repo", "Destination", "")
+            },
+            Flag {
+                input: || Input::Toggle,
+                default: "false",
+                switch: true,
+                ..flag("private", "Private Repository", "Destination", "--private")
+            },
+            flag("revision", "Revision", "Destination", "--revision"),
+            flag("message", "Commit Message", "Destination", "--message"),
+            Flag {
+                input: || Input::Toggle,
+                default: "false",
+                switch: true,
+                ..flag(
+                    "create_pr",
+                    "Open Pull Request",
+                    "Destination",
+                    "--create-pr",
+                )
+            },
+        ],
+    }
+}
+
+/// `pmetal cluster up`: advertise node via mDNS and hold cluster ring open.
+pub fn cluster_up() -> impl Kind {
+    TableKind {
+        key: "cluster_up",
+        label: "Cluster Node (Up)",
+        description: "Join the distributed cluster over Thunderbolt 5 RDMA / mDNS and wait for peers",
+        subcommand: "cluster",
+        verb: &["up"],
+        output: None,
+        flags: vec![
+            Flag {
+                input: || Input::Integer {
+                    min: Some(1),
+                    max: Some(65535),
+                },
+                default: "52416",
+                ..flag(
+                    "gradient_port",
+                    "Gradient Port",
+                    "Network",
+                    "--gradient-port",
+                )
+            },
+            Flag {
+                input: || Input::Integer {
+                    min: Some(1),
+                    max: Some(65535),
+                },
+                default: "52415",
+                ..flag(
+                    "discovery_port",
+                    "Discovery Port",
+                    "Network",
+                    "--discovery-port",
+                )
+            },
+            Flag {
+                input: || Input::Integer {
+                    min: Some(1),
+                    max: Some(64),
+                },
+                default: "1",
+                ..flag("min_peers", "Min Peers", "Cluster", "--min-peers")
+            },
+            Flag {
+                input: || Input::Integer {
+                    min: Some(1),
+                    max: Some(3600),
+                },
+                default: "60",
+                ..flag("timeout", "Timeout (s)", "Cluster", "--timeout")
+            },
         ],
     }
 }

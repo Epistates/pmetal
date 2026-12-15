@@ -1,16 +1,17 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from 'svelte';
   import { page } from '$app/state';
-  import { configStore, modelsStore } from '#lib/stores.svelte.js';
+  import { configStore, modelProfilesStore, modelsStore } from '#lib/stores.svelte.js';
   import {
-    startChat,
+    allowAssetFile,
+    assetUrl,
+    streamChat,
     stopChat,
     runSandboxedTool,
-    onChatToken,
-    onChatDone,
-    onChatError,
     listTrainedAdapters,
     getModelDefaults,
+    pickDirectory,
+    pickFile,
     errorMessage,
   } from '#lib/api.js';
   import type {
@@ -18,12 +19,13 @@
     TrainedAdapter,
     ChatMetrics,
     ModelDefaults,
+    ModelProfile,
     ParsedToolCall,
     ToolExecResult,
     ChatTurn,
   } from '#lib/api.js';
+  import { isLocalPath, looksLikeHubId, modelMatchesAccepts } from '#lib/forms.js';
   import { renderMarkdown } from '#lib/utils.js';
-  import type { UnlistenFn } from '@tauri-apps/api/event';
 
   const DEFAULT_MAX_TOKENS = 1024;
   const MAX_AGENT_TURNS = 6;
@@ -181,32 +183,159 @@
   // Scroll ref
   let messagesEl = $state<HTMLElement | null>(null);
 
-  // Listeners
-  let unlistenToken: UnlistenFn | null = null;
-  let unlistenDone: UnlistenFn | null = null;
-  let unlistenError: UnlistenFn | null = null;
+  // Filtered chat-capable models + resolved active profile
+  let models = $derived(modelsStore.models.filter((m) => modelMatchesAccepts(m, 'any_chat')));
+  let nonChatCount = $derived(modelsStore.models.length - models.length);
+  let selectedProfile = $state<ModelProfile | null>(null);
+  let pleModel = $state('');
+  let pleOffload = $state<'' | 'auto' | 'on' | 'off' | 'disable'>('');
+  let moeTopK = $state<number | null>(null);
+  let moeNormRescale = $state(false);
+  let loopLayers = $state('');
+  let adaptiveVerify = $state(false);
+  let pld = $state(false);
+  let thinkingBudget = $state<number | null>(null);
+  let topLogits = $state<number | null>(null);
+  let benchmark = $state(false);
+  let attachedImageUrls = $state<string[]>([]);
 
-  let models = $derived(modelsStore.models);
+  $effect(() => {
+    const model = selectedModel.trim();
+    const cached = modelProfilesStore.get(model);
+    if (cached) {
+      selectedProfile = cached;
+      return;
+    }
+    if (!model || !(isLocalPath(model) || looksLikeHubId(model))) {
+      selectedProfile = null;
+      return;
+    }
+    let cancelled = false;
+    void modelProfilesStore.resolve(model).then((profile) => {
+      if (!cancelled && selectedModel.trim() === model) {
+        selectedProfile = profile;
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  $effect(() => {
+    const raw = imagePaths.trim();
+    if (!raw) {
+      attachedImageUrls = [];
+      return;
+    }
+    const paths = raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter((p) => p.startsWith('/'));
+    if (paths.length === 0) {
+      attachedImageUrls = [];
+      return;
+    }
+    let cancelled = false;
+    void Promise.all(
+      paths.map((p) =>
+        allowAssetFile(p)
+          .then(() => assetUrl(p))
+          .catch(() => null),
+      ),
+    ).then((urls) => {
+      if (!cancelled) {
+        attachedImageUrls = urls.filter((u): u is string => u !== null);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  const showReasoningEffort = $derived(
+    !selectedProfile || selectedProfile.category === 'unknown' || selectedProfile.capabilities.reasoning_effort,
+  );
+  const showAneControls = $derived(
+    !selectedProfile ||
+      selectedProfile.category === 'unknown' ||
+      selectedProfile.capabilities.ane ||
+      backend === 'ane',
+  );
+  const showMtpControls = $derived(
+    !selectedProfile ||
+      selectedProfile.category === 'unknown' ||
+      selectedProfile.capabilities.mtp ||
+      mtp,
+  );
+  const showMoeControls = $derived(
+    !selectedProfile || selectedProfile.category === 'unknown' || selectedProfile.capabilities.moe,
+  );
+  const showPleControls = $derived(
+    !selectedProfile || selectedProfile.category === 'unknown' || selectedProfile.capabilities.ple,
+  );
+  const showLoopControls = $derived(
+    !selectedProfile ||
+      selectedProfile.category === 'unknown' ||
+      selectedProfile.capabilities.looped_depth,
+  );
+  const showVisionInput = $derived(
+    !selectedProfile ||
+      selectedProfile.category === 'unknown' ||
+      selectedProfile.capabilities.chat_vision,
+  );
+  const showVideoInput = $derived(
+    !selectedProfile ||
+      selectedProfile.category === 'unknown' ||
+      selectedProfile.capabilities.video_input,
+  );
+  const incompatibleChatModel = $derived(
+    !!selectedProfile &&
+      selectedProfile.category !== 'unknown' &&
+      !modelMatchesAccepts(selectedProfile, 'any_chat'),
+  );
+
+  $effect(() => {
+    const fallback = configStore.config?.default_model?.trim();
+    if (!selectedModel && !page.url.searchParams.get('model') && fallback) {
+      const cachedFallback = modelsStore.byReference(fallback);
+      if (!cachedFallback || modelMatchesAccepts(cachedFallback, 'any_chat')) {
+        selectedModel = fallback;
+      }
+    }
+  });
 
   onMount(() => {
-    // Deep-link: pre-select model from query param, or fall back to configured default model
     const modelParam = page.url.searchParams.get('model');
     if (modelParam) {
       selectedModel = modelParam;
     } else if (!selectedModel && configStore.config?.default_model?.trim()) {
-      selectedModel = configStore.config.default_model.trim();
+      const fallback = configStore.config.default_model.trim();
+      const cachedFallback = modelsStore.byReference(fallback);
+      if (!cachedFallback || modelMatchesAccepts(cachedFallback, 'any_chat')) {
+        selectedModel = fallback;
+      }
+    }
+    const loraParam = page.url.searchParams.get('lora');
+    if (loraParam) {
+      loraPath = loraParam;
+      loraCustomPath = true;
     }
 
     // Load trained adapters for the dropdown
-    listTrainedAdapters().then(a => trainedAdapters = a).catch(() => {});
+    listTrainedAdapters()
+      .then((a) => {
+        trainedAdapters = a;
+        if (loraPath && a.some((item) => item.path === loraPath)) {
+          loraCustomPath = false;
+        }
+      })
+      .catch(() => {});
   });
 
   onDestroy(() => {
     // Leaving the page ends a reply nobody is reading.
     if (session) void stopChat(session).catch(() => {});
-    unlistenToken?.();
-    unlistenDone?.();
-    unlistenError?.();
+    if (compareSessionBase) void stopChat(compareSessionBase).catch(() => {});
   });
 
   async function scrollToBottom() {
@@ -324,13 +453,23 @@
       kv_turboquant_preset:
         kvQuant === 'tq2_5' ? 'q2_5' : kvQuant === 'tq3_5' ? 'q3_5' : undefined,
       prefill_step_size: prefillStepSize ?? undefined,
-      image: imagePaths.trim()
+      image: showVisionInput && imagePaths.trim()
         ? imagePaths.split(',').map((s) => s.trim()).filter(Boolean)
         : undefined,
-      video: videoPaths.trim()
+      video: showVideoInput && videoPaths.trim()
         ? videoPaths.split(',').map((s) => s.trim()).filter(Boolean)
         : undefined,
       chat_template_kwargs: chatTemplateKwargs.trim() || undefined,
+      ple_model: showPleControls && pleModel.trim() ? pleModel.trim() : undefined,
+      ple_offload: showPleControls && pleOffload ? pleOffload : undefined,
+      moe_top_k: showMoeControls && moeTopK != null ? moeTopK : undefined,
+      moe_norm_rescale: showMoeControls && moeNormRescale ? true : undefined,
+      loop_layers: showLoopControls && loopLayers.trim() ? loopLayers.trim() : undefined,
+      adaptive_verify: adaptiveVerify || undefined,
+      pld: pld || undefined,
+      thinking_budget: thinkingBudget ?? undefined,
+      top_logits: topLogits ?? undefined,
+      benchmark: benchmark || undefined,
     };
   }
 
@@ -442,70 +581,78 @@
     let content = '';
     let thinking = '';
     const tools = activeToolsList();
+    let finalized = false;
 
     try {
-      unlistenToken?.();
-      unlistenDone?.();
-      unlistenError?.();
-      unlistenToken = await onChatToken((e) => {
-        if (e.session_id !== mine) return;
-        inferenceStatus = 'generating';
-        thinking += e.thinking;
-        content += e.text;
-        updateMsgAt(assistantIdx, (m) => ({ ...m, content, thinking: thinking || undefined }));
-        scrollToBottom();
-      });
-      unlistenDone = await onChatDone(async (metrics) => {
-        if (metrics.session_id !== mine) return;
-        const parsed = metrics.truncated_thinking
-          ? { thinking: metrics.thinking, reply: truncatedThinkingReply }
-          : { thinking: metrics.thinking, reply: metrics.response_text };
-        const initialStatus: Record<string, 'pending' | 'running' | 'done' | 'skipped'> = {};
-        for (const call of metrics.tool_calls ?? []) {
-          initialStatus[call.id] = 'pending';
-        }
-        updateMsgAt(assistantIdx, (m) => ({
-          ...m,
-          content: parsed.reply,
-          thinking: parsed.thinking ?? undefined,
-          isStreaming: false,
-          metrics,
-          tool_calls: metrics.tool_calls?.length ? metrics.tool_calls : undefined,
-          toolStatus: metrics.tool_calls?.length ? initialStatus : undefined,
-          agentTurn,
-        }));
-        session = null;
-        isGenerating = false;
-        inferenceStatus = 'done';
-        await scrollToBottom();
-
-        if (
-          toolApprovalMode === 'auto' &&
-          metrics.tool_calls?.length &&
-          agentTurn < MAX_AGENT_TURNS &&
-          !metrics.stopped
-        ) {
-          for (const call of metrics.tool_calls) {
-            await executeToolCall(assistantIdx, call, false);
-          }
-          await continueAfterTools(assistantIdx);
-        }
-      });
-      unlistenError = await onChatError((e) => {
-        if (e.session_id !== mine) return;
-        error = e.error;
-        messages = messages.filter((m, i) => !(i === assistantIdx && m.isStreaming));
-        session = null;
-        isGenerating = false;
-        inferenceStatus = 'idle';
-      });
-
-      await startChat(
+      await streamChat(
         buildInferSpec(prompt, loraPath || undefined),
         history,
         mine,
         tools,
+        (ev) => {
+          if (ev.type === 'token') {
+            if (ev.session_id !== mine) return;
+            inferenceStatus = 'generating';
+            thinking += ev.thinking;
+            content += ev.text;
+            updateMsgAt(assistantIdx, (m) => ({ ...m, content, thinking: thinking || undefined }));
+            void scrollToBottom();
+          } else if (ev.type === 'done') {
+            const metrics = ev.metrics;
+            if (metrics.session_id !== mine) return;
+            finalized = true;
+            const parsed = metrics.truncated_thinking
+              ? { thinking: metrics.thinking, reply: truncatedThinkingReply }
+              : { thinking: metrics.thinking, reply: metrics.response_text };
+            const initialStatus: Record<string, 'pending' | 'running' | 'done' | 'skipped'> = {};
+            for (const call of metrics.tool_calls ?? []) {
+              initialStatus[call.id] = 'pending';
+            }
+            updateMsgAt(assistantIdx, (m) => ({
+              ...m,
+              content: parsed.reply,
+              thinking: parsed.thinking ?? undefined,
+              isStreaming: false,
+              metrics,
+              tool_calls: metrics.tool_calls?.length ? metrics.tool_calls : undefined,
+              toolStatus: metrics.tool_calls?.length ? initialStatus : undefined,
+              agentTurn,
+            }));
+            session = null;
+            isGenerating = false;
+            inferenceStatus = 'done';
+            void scrollToBottom();
+
+            if (
+              toolApprovalMode === 'auto' &&
+              metrics.tool_calls?.length &&
+              agentTurn < MAX_AGENT_TURNS &&
+              !metrics.stopped
+            ) {
+              void (async () => {
+                for (const call of metrics.tool_calls ?? []) {
+                  await executeToolCall(assistantIdx, call, false);
+                }
+                await continueAfterTools(assistantIdx);
+              })();
+            }
+          } else if (ev.type === 'error') {
+            if (ev.session_id !== mine) return;
+            finalized = true;
+            error = ev.error;
+            messages = messages.filter((m, i) => !(i === assistantIdx && m.isStreaming));
+            session = null;
+            isGenerating = false;
+            inferenceStatus = 'idle';
+          }
+        },
       );
+      if (!finalized) {
+        updateMsgAt(assistantIdx, (m) => ({ ...m, isStreaming: false }));
+        if (session === mine) session = null;
+        isGenerating = false;
+        inferenceStatus = 'done';
+      }
     } catch (e) {
       error = errorMessage(e);
       messages = messages.filter((_, i) => i !== assistantIdx);
@@ -539,85 +686,83 @@
     };
 
     try {
-      unlistenToken?.();
-      unlistenDone?.();
-      unlistenError?.();
-      unlistenToken = await onChatToken((e) => {
-        if (e.session_id === adapterId) {
-          inferenceStatus = 'generating';
-          adapterThinking += e.thinking;
-          adapterContent += e.text;
-          updateMsgAt(assistantIdx, (m) => ({
-            ...m,
-            content: adapterContent,
-            thinking: adapterThinking || undefined,
-          }));
-          scrollToBottom();
-        } else if (e.session_id === baseId) {
-          inferenceStatus = 'generating';
-          baseThinking += e.thinking;
-          baseContent += e.text;
-          updateMsgAt(assistantIdx, (m) => ({
-            ...m,
-            abBase: {
-              ...(m.abBase ?? { content: '', isStreaming: true }),
-              content: baseContent,
-              thinking: baseThinking || undefined,
-              isStreaming: true,
-            },
-          }));
-          scrollToBottom();
-        }
-      });
-      unlistenDone = await onChatDone((metrics) => {
-        if (metrics.session_id === adapterId) {
-          adapterFinished = true;
-          updateMsgAt(assistantIdx, (m) => ({
-            ...m,
-            content: metrics.truncated_thinking ? truncatedThinkingReply : metrics.response_text,
-            thinking: metrics.thinking ?? undefined,
-            isStreaming: false,
-            metrics,
-          }));
-          maybeFinishBoth();
-        } else if (metrics.session_id === baseId) {
-          baseFinished = true;
-          updateMsgAt(assistantIdx, (m) => ({
-            ...m,
-            abBase: {
+      await Promise.all([
+        streamChat(buildInferSpec(prompt, undefined), history, baseId, null, (ev) => {
+          if (ev.type === 'token' && ev.session_id === baseId) {
+            inferenceStatus = 'generating';
+            baseThinking += ev.thinking;
+            baseContent += ev.text;
+            updateMsgAt(assistantIdx, (m) => ({
+              ...m,
+              abBase: {
+                ...(m.abBase ?? { content: '', isStreaming: true }),
+                content: baseContent,
+                thinking: baseThinking || undefined,
+                isStreaming: true,
+              },
+            }));
+            void scrollToBottom();
+          } else if (ev.type === 'done' && ev.metrics.session_id === baseId) {
+            const metrics = ev.metrics;
+            baseFinished = true;
+            updateMsgAt(assistantIdx, (m) => ({
+              ...m,
+              abBase: {
+                content: metrics.truncated_thinking ? truncatedThinkingReply : metrics.response_text,
+                thinking: metrics.thinking ?? undefined,
+                isStreaming: false,
+                metrics,
+              },
+            }));
+            maybeFinishBoth();
+          } else if (ev.type === 'error' && ev.session_id === baseId) {
+            baseFinished = true;
+            updateMsgAt(assistantIdx, (m) => ({
+              ...m,
+              abBase: {
+                ...(m.abBase ?? { content: '', isStreaming: false }),
+                isStreaming: false,
+                error: ev.error,
+              },
+            }));
+            maybeFinishBoth();
+          }
+        }),
+        streamChat(buildInferSpec(prompt, loraPath || undefined), history, adapterId, null, (ev) => {
+          if (ev.type === 'token' && ev.session_id === adapterId) {
+            inferenceStatus = 'generating';
+            adapterThinking += ev.thinking;
+            adapterContent += ev.text;
+            updateMsgAt(assistantIdx, (m) => ({
+              ...m,
+              content: adapterContent,
+              thinking: adapterThinking || undefined,
+            }));
+            void scrollToBottom();
+          } else if (ev.type === 'done' && ev.metrics.session_id === adapterId) {
+            const metrics = ev.metrics;
+            adapterFinished = true;
+            updateMsgAt(assistantIdx, (m) => ({
+              ...m,
               content: metrics.truncated_thinking ? truncatedThinkingReply : metrics.response_text,
               thinking: metrics.thinking ?? undefined,
               isStreaming: false,
               metrics,
-            },
-          }));
-          maybeFinishBoth();
-        }
-      });
-      unlistenError = await onChatError((e) => {
-        if (e.session_id === adapterId) {
-          adapterFinished = true;
-          error = `Adapter error: ${e.error}`;
-          updateMsgAt(assistantIdx, (m) => ({ ...m, isStreaming: false }));
-          maybeFinishBoth();
-        } else if (e.session_id === baseId) {
-          baseFinished = true;
-          updateMsgAt(assistantIdx, (m) => ({
-            ...m,
-            abBase: {
-              ...(m.abBase ?? { content: '', isStreaming: false }),
-              isStreaming: false,
-              error: e.error,
-            },
-          }));
-          maybeFinishBoth();
-        }
-      });
-
-      await Promise.all([
-        startChat(buildInferSpec(prompt, undefined), history, baseId, null),
-        startChat(buildInferSpec(prompt, loraPath || undefined), history, adapterId, null),
+            }));
+            maybeFinishBoth();
+          } else if (ev.type === 'error' && ev.session_id === adapterId) {
+            adapterFinished = true;
+            error = `Adapter error: ${ev.error}`;
+            updateMsgAt(assistantIdx, (m) => ({ ...m, isStreaming: false }));
+            maybeFinishBoth();
+          }
+        }),
       ]);
+      if (!adapterFinished || !baseFinished) {
+        adapterFinished = true;
+        baseFinished = true;
+        maybeFinishBoth();
+      }
     } catch (e) {
       error = errorMessage(e);
       session = null;
@@ -632,13 +777,18 @@
     }
   }
 
-  async function handleSend() {
-    if (!userInput.trim() || isGenerating) return;
-    if (!selectedModel) { error = 'Choose a model first.'; return; }
+  async function sendPromptText(prompt: string) {
+    if (!prompt.trim() || isGenerating) return;
+    if (!selectedModel) {
+      error = 'Choose a model first.';
+      return;
+    }
+    if (incompatibleChatModel) {
+      error = selectedProfile?.unsupported_reason ?? `${selectedProfile?.family ?? selectedModel} is not a chat/inference model.`;
+      return;
+    }
 
     error = null;
-    const prompt = userInput.trim();
-    userInput = '';
     const history = buildHistoryTurns();
     const isAb = compareAb && loraPath.trim().length > 0;
     const assistantIdx = messages.length + 1;
@@ -661,6 +811,13 @@
     } else {
       await runSingleReply(history, prompt, assistantIdx, 0);
     }
+  }
+
+  async function handleSend() {
+    if (!userInput.trim() || isGenerating) return;
+    const prompt = userInput.trim();
+    userInput = '';
+    await sendPromptText(prompt);
   }
 
   async function handleStop() {
@@ -692,21 +849,50 @@
     setTimeout(() => { if (copiedIdx === idx) copiedIdx = null; }, 1500);
   }
 
-  /** Delete assistant response at idx and regenerate from the preceding user message. */
+  /** Delete assistant response at idx (and any trailing tool turns for it) and regenerate from preceding user message. */
   async function regenerate(idx: number) {
-    // Find the user message that preceded this assistant response
-    if (idx < 1 || messages[idx]?.role !== 'assistant') return;
-    const userMsg = messages[idx - 1];
-    if (userMsg?.role !== 'user') return;
+    if (isGenerating || idx < 1 || messages[idx]?.role !== 'assistant') return;
+    let userIdx = idx - 1;
+    while (userIdx >= 0 && messages[userIdx]?.role !== 'user') {
+      userIdx--;
+    }
+    const userMsg = userIdx >= 0 ? messages[userIdx] : null;
+    if (!userMsg || userMsg.role !== 'user') return;
 
-    // Remove the assistant response
-    messages = messages.slice(0, idx);
+    messages = messages.slice(0, userIdx);
+    await sendPromptText(userMsg.content);
+  }
 
-    // Re-send the user's prompt
-    userInput = userMsg.content;
-    // Remove the user message too — handleSend will re-add it
-    messages = messages.slice(0, idx - 1);
-    await handleSend();
+  async function attachImageFile() {
+    try {
+      const picked = await pickFile('Attach image for vision model');
+      if (!picked) return;
+      const existing = imagePaths
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (!existing.includes(picked)) {
+        imagePaths = [...existing, picked].join(', ');
+      }
+    } catch (e) {
+      error = errorMessage(e);
+    }
+  }
+
+  async function attachVideoDir() {
+    try {
+      const picked = await pickDirectory('Select video frames directory');
+      if (!picked) return;
+      const existing = videoPaths
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (!existing.includes(picked)) {
+        videoPaths = [...existing, picked].join(', ');
+      }
+    } catch (e) {
+      error = errorMessage(e);
+    }
   }
 
   function handleKeyDown(e: KeyboardEvent) {
@@ -724,11 +910,15 @@
     <div class="flex items-center gap-3 flex-wrap">
       <!-- Model selector -->
       <div class="flex-1 min-w-[200px] max-w-[400px]">
-        <label for="inf-model" class="sr-only">Select model</label>
+        <label for="inf-model" class="sr-only">Select chat model</label>
         <select id="inf-model" class="input text-sm" bind:value={selectedModel}>
-          <option value="">Select a model...</option>
-          {#each models as model}
-            <option value={model.reference}>{model.id.split('/').pop()} ({model.size_formatted})</option>
+          <option value="">
+            {!modelsStore.loaded && modelsStore.loading && models.length === 0 ? 'Scanning local models…' : 'Select a chat model...'}
+          </option>
+          {#each models as model (model.reference)}
+            <option value={model.reference}>
+              {model.id.split('/').pop()} ({model.profile?.family ?? model.model_type} · {model.size_formatted})
+            </option>
           {/each}
         </select>
       </div>
@@ -909,22 +1099,26 @@
             <select id="inf-backend" class="input text-sm" bind:value={backend}>
               <option value="auto">Auto</option>
               <option value="standard">GPU (MLX/Metal)</option>
-              <option value="ane">ANE (Neural Engine)</option>
+              {#if showAneControls}
+                <option value="ane">ANE (Neural Engine)</option>
+              {/if}
             </select>
           </div>
-          <div>
-            <label class="label" for="inf-ane-weights">ANE Weights</label>
-            <select id="inf-ane-weights" class="input text-sm" bind:value={aneWeights}>
-              <option value="int8">INT8 (default)</option>
-              <option value="fp16">FP16</option>
-              <option value="lut6">LUT6</option>
-              <option value="lut4">LUT4</option>
-            </select>
-          </div>
-          <div>
-            <label class="label" for="inf-ane-ctx">ANE Max Context</label>
-            <input id="inf-ane-ctx" type="number" class="input text-sm" min="128" placeholder="4096" bind:value={aneMaxSeqLen} />
-          </div>
+          {#if showAneControls}
+            <div>
+              <label class="label" for="inf-ane-weights">ANE Weights</label>
+              <select id="inf-ane-weights" class="input text-sm" bind:value={aneWeights}>
+                <option value="int8">INT8 (default)</option>
+                <option value="fp16">FP16</option>
+                <option value="lut6">LUT6</option>
+                <option value="lut4">LUT4</option>
+              </select>
+            </div>
+            <div>
+              <label class="label" for="inf-ane-ctx">ANE Max Context</label>
+              <input id="inf-ane-ctx" type="number" class="input text-sm" min="128" placeholder="4096" bind:value={aneMaxSeqLen} />
+            </div>
+          {/if}
           <div>
             <label class="label" for="inf-mode">Sampling Mode</label>
             <select id="inf-mode" class="input text-sm" bind:value={samplingMode}>
@@ -935,15 +1129,21 @@
               <option value="instruct-reasoning">Instruct Reasoning</option>
             </select>
           </div>
+          {#if showReasoningEffort}
+            <div>
+              <label class="label" for="inf-effort">Reasoning Effort</label>
+              <select id="inf-effort" class="input text-sm" bind:value={reasoningEffort} title="For models with a reasoning_effort control: xhigh, medium, low (Qwen3.8); low, medium, high (gpt-oss)">
+                <option value="">Model default</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+                <option value="xhigh">XHigh</option>
+              </select>
+            </div>
+          {/if}
           <div>
-            <label class="label" for="inf-effort">Reasoning Effort</label>
-            <select id="inf-effort" class="input text-sm" bind:value={reasoningEffort} title="For models with a reasoning_effort control: xhigh, medium, low (Qwen3.8); low, medium, high (gpt-oss)">
-              <option value="">Model default</option>
-              <option value="low">Low</option>
-              <option value="medium">Medium</option>
-              <option value="high">High</option>
-              <option value="xhigh">XHigh</option>
-            </select>
+            <label class="label" for="inf-think-budget">Thinking Budget</label>
+            <input id="inf-think-budget" type="number" class="input text-sm" min="0" placeholder="Unlimited" bind:value={thinkingBudget} />
           </div>
         </div>
         <!-- Row 4: toggles -->
@@ -972,18 +1172,32 @@
             <input type="checkbox" class="rounded" bind:checked={kvQjl} />
             <span class="text-surface-600 dark:text-surface-400">KV QJL</span>
           </label>
+          {#if showMtpControls}
+            <label class="flex items-center gap-2 cursor-pointer">
+              <input type="checkbox" class="rounded" bind:checked={mtp} />
+              <span class="text-surface-600 dark:text-surface-400">Qwen MTP</span>
+            </label>
+          {/if}
           <label class="flex items-center gap-2 cursor-pointer">
-            <input type="checkbox" class="rounded" bind:checked={mtp} />
-            <span class="text-surface-600 dark:text-surface-400">Qwen MTP</span>
+            <input type="checkbox" class="rounded" bind:checked={adaptiveVerify} />
+            <span class="text-surface-600 dark:text-surface-400">Adaptive Verify</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" class="rounded" bind:checked={pld} />
+            <span class="text-surface-600 dark:text-surface-400">Prompt Lookup (PLD)</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" class="rounded" bind:checked={benchmark} />
+            <span class="text-surface-600 dark:text-surface-400">Benchmark Stats</span>
           </label>
         </div>
-        <!-- Row 5: speculative decoding, KV fine-tuning & multimodal -->
+        <!-- Row 5: speculative decoding, KV fine-tuning & model-specific extensions -->
         <details class="rounded-lg border border-surface-200 dark:border-surface-700">
           <summary class="cursor-pointer select-none px-3 py-1.5 text-xs font-semibold text-surface-600 dark:text-surface-300">
-            Advanced (Speculative, KV K/V bits, Vision, Template Kwargs)
+            Advanced (Speculative, KV K/V bits, Model Hardware, Template Kwargs)
           </summary>
           <div class="p-3 space-y-3">
-            <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
+            <div class="grid grid-cols-2 md:grid-cols-5 gap-3">
               <div>
                 <label class="label" for="inf-kv-k">KV K Bits</label>
                 <input id="inf-kv-k" type="number" class="input text-sm" min="2" max="8" placeholder="Auto" bind:value={kvKBits} />
@@ -1000,40 +1214,92 @@
                 <label class="label" for="inf-prefill">Prefill Step Size</label>
                 <input id="inf-prefill" type="number" class="input text-sm" min="1" placeholder="2048" bind:value={prefillStepSize} />
               </div>
+              <div>
+                <label class="label" for="inf-top-logits">Top Logits</label>
+                <input id="inf-top-logits" type="number" class="input text-sm" min="0" placeholder="Off" bind:value={topLogits} />
+              </div>
             </div>
             <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
               <div>
                 <label class="label" for="inf-draft">Draft Model</label>
                 <input id="inf-draft" type="text" class="input text-sm" placeholder="HF id or path (optional)" bind:value={draftModel} />
               </div>
-              <div>
-                <label class="label" for="inf-mtp-model">MTP Checkpoint</label>
-                <input id="inf-mtp-model" type="text" class="input text-sm" placeholder="Bundled mtp.* by default" bind:value={mtpModel} />
-              </div>
-              <div>
-                <label class="label" for="inf-mtp-tokens">MTP Draft Tokens</label>
-                <input id="inf-mtp-tokens" type="number" class="input text-sm" min="1" max="16" placeholder="3" bind:value={mtpDraftTokens} />
-              </div>
+              {#if showMtpControls}
+                <div>
+                  <label class="label" for="inf-mtp-model">MTP Checkpoint</label>
+                  <input id="inf-mtp-model" type="text" class="input text-sm" placeholder="Bundled mtp.* by default" bind:value={mtpModel} />
+                </div>
+                <div>
+                  <label class="label" for="inf-mtp-tokens">MTP Draft Tokens</label>
+                  <input id="inf-mtp-tokens" type="number" class="input text-sm" min="1" max="16" placeholder="3" bind:value={mtpDraftTokens} />
+                </div>
+              {/if}
+              {#if showLoopControls}
+                <div>
+                  <label class="label" for="inf-loop-layers">Loop Layers</label>
+                  <input id="inf-loop-layers" type="text" class="input text-sm" placeholder="auto, off, or layers" bind:value={loopLayers} />
+                </div>
+              {/if}
             </div>
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <div>
-                <label class="label" for="inf-images">Image Paths (csv)</label>
-                <input id="inf-images" type="text" class="input text-sm" placeholder="/path/img1.png, /path/img2.png" bind:value={imagePaths} />
+            {#if showVisionInput || showVideoInput}
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {#if showVisionInput}
+                  <div>
+                    <label class="label" for="inf-images">Image Paths (csv)</label>
+                    <div class="flex gap-1.5">
+                      <input id="inf-images" type="text" class="input text-sm flex-1" placeholder="/path/img1.png, /path/img2.png" bind:value={imagePaths} />
+                      <button type="button" class="btn-secondary btn-sm shrink-0" onclick={attachImageFile}>File</button>
+                    </div>
+                  </div>
+                {/if}
+                {#if showVideoInput}
+                  <div>
+                    <label class="label" for="inf-videos">Video Frame Dirs (csv)</label>
+                    <div class="flex gap-1.5">
+                      <input id="inf-videos" type="text" class="input text-sm flex-1" placeholder="/path/frames_dir" bind:value={videoPaths} />
+                      <button type="button" class="btn-secondary btn-sm shrink-0" onclick={attachVideoDir}>Folder</button>
+                    </div>
+                  </div>
+                {/if}
               </div>
-              <div>
-                <label class="label" for="inf-videos">Video Frame Dirs (csv)</label>
-                <input id="inf-videos" type="text" class="input text-sm" placeholder="/path/frames_dir" bind:value={videoPaths} />
+            {/if}
+            {#if showMoeControls}
+              <div class="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
+                <div>
+                  <label class="label" for="inf-experts">Packed Experts Dir</label>
+                  <input id="inf-experts" type="text" class="input text-sm" placeholder="Path to packed experts (optional)" bind:value={expertsDir} />
+                </div>
+                <div>
+                  <label class="label" for="inf-moe-topk">MoE Top-K</label>
+                  <input id="inf-moe-topk" type="number" class="input text-sm" min="1" max="32" placeholder="Model default" bind:value={moeTopK} />
+                </div>
+                <label class="flex items-center gap-2 text-sm pb-2 cursor-pointer">
+                  <input type="checkbox" class="rounded" bind:checked={moeNormRescale} />
+                  <span class="text-surface-600 dark:text-surface-400">MoE Norm Rescale</span>
+                </label>
               </div>
-            </div>
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <div>
-                <label class="label" for="inf-experts">Experts Dir</label>
-                <input id="inf-experts" type="text" class="input text-sm" placeholder="Path to packed experts (optional)" bind:value={expertsDir} />
+            {/if}
+            {#if showPleControls}
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-3 items-end">
+                <div>
+                  <label class="label" for="inf-ple-model">PLE Donor Model</label>
+                  <input id="inf-ple-model" type="text" class="input text-sm" placeholder="Optional PLE donor model" bind:value={pleModel} />
+                </div>
+                <div>
+                  <label class="label" for="inf-ple-offload">PLE Disk Offload</label>
+                  <select id="inf-ple-offload" class="input text-sm" bind:value={pleOffload}>
+                    <option value="">Default</option>
+                    <option value="auto">Auto</option>
+                    <option value="on">On</option>
+                    <option value="off">Off</option>
+                    <option value="disable">Disable</option>
+                  </select>
+                </div>
               </div>
-              <div>
-                <label class="label" for="inf-kwargs">Chat Template Kwargs (JSON)</label>
-                <input id="inf-kwargs" type="text" class="input text-sm" placeholder='&#123;"enable_thinking": true&#125;' bind:value={chatTemplateKwargs} />
-              </div>
+            {/if}
+            <div>
+              <label class="label" for="inf-kwargs">Chat Template Kwargs (JSON)</label>
+              <input id="inf-kwargs" type="text" class="input text-sm" placeholder='&#123;"enable_thinking": true&#125;' bind:value={chatTemplateKwargs} />
             </div>
           </div>
         </details>
@@ -1217,7 +1483,8 @@
                       <ul class="space-y-1 text-[11px]">
                         {#each result.citations as cite}
                           <li class="truncate text-surface-600 dark:text-surface-400">
-                            <span class="font-medium text-surface-800 dark:text-surface-200">{cite.title}</span> — {cite.url}
+                            <span class="font-medium text-surface-800 dark:text-surface-200">{cite.title}</span>
+                            — {#if /^https?:\/\//.test(cite.url)}<a href={cite.url} target="_blank" rel="noopener noreferrer" class="underline hover:text-accent-600">{cite.url}</a>{:else}{cite.url}{/if}
                           </li>
                         {/each}
                       </ul>
@@ -1283,7 +1550,28 @@
 
   <!-- Input area -->
   <div class="flex-shrink-0 p-4 bg-white dark:bg-surface-800 border-t border-surface-200 dark:border-surface-700">
-    <!-- Status indicator bar -->
+    <!-- Status / model compatibility bar -->
+    {#if incompatibleChatModel}
+      <div class="mb-2 rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200" role="alert">
+        {selectedProfile?.unsupported_reason ?? `${selectedProfile?.family ?? 'Selected model'} (${selectedProfile?.category}) is not a chat model.`}
+      </div>
+    {:else if nonChatCount > 0 && messages.length === 0}
+      <p class="mb-2 text-[11px] text-surface-500">
+        Showing {models.length} chat-compatible local model(s). {nonChatCount} specialized model(s) open in
+        <a href="/run/speak" class="underline">Speak</a>,
+        <a href="/run/transcribe" class="underline">Transcribe</a>,
+        <a href="/run/image" class="underline">Image</a>, or
+        <a href="/run/video" class="underline">Video</a>.
+      </p>
+    {/if}
+    {#if attachedImageUrls.length > 0 && showVisionInput}
+      <div class="mb-2 flex flex-wrap items-center gap-2">
+        {#each attachedImageUrls as url, i}
+          <img src={url} alt={`Attached image ${i + 1}`} class="h-14 w-14 rounded-lg border border-surface-200 dark:border-surface-700 object-cover" />
+        {/each}
+        <button type="button" class="btn-ghost btn-sm text-xs" onclick={() => (imagePaths = '')}>Clear images</button>
+      </div>
+    {/if}
     {#if inferenceStatus === 'loading'}
       <div class="flex items-center gap-2 mb-2 text-xs text-surface-400 dark:text-surface-500">
         <span class="inline-block w-3 h-3 rounded-full border-2 border-primary-400 border-t-transparent animate-spin" aria-hidden="true"></span>
@@ -1296,6 +1584,17 @@
       </div>
     {/if}
     <div class="flex gap-2 items-end">
+      {#if selectedProfile?.capabilities.chat_vision}
+        <button
+          type="button"
+          class="btn-secondary shrink-0"
+          title="Attach image for vision chat"
+          onclick={attachImageFile}
+          disabled={isGenerating}
+        >
+          + Image
+        </button>
+      {/if}
       <label for="inf-input" class="sr-only">Type a message</label>
       <textarea
         id="inf-input"

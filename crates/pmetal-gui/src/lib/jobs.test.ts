@@ -6,6 +6,10 @@ let mockHandler: Handler = () => undefined;
 
 mock.module('@tauri-apps/api/core', () => ({
   invoke: async (cmd: string, args: Record<string, unknown>) => mockHandler(cmd, args),
+  Channel: class MockChannel {
+    onmessage: ((msg: unknown) => void) | null = null;
+  },
+  convertFileSrc: (path: string) => `asset://localhost/${path}`,
 }));
 
 mock.module('@tauri-apps/api/event', () => ({

@@ -3,9 +3,9 @@
   import { page } from '$app/state';
   import type { JobKey } from '#lib/api.js';
   import { errorMessage, issuesOf } from '#lib/api.js';
-  import { configStore, formsStore } from '#lib/stores.svelte.js';
+  import { configStore, formsStore, modelsStore } from '#lib/stores.svelte.js';
   import { jobsStore } from '#lib/jobs.svelte.js';
-  import { defaultsOf } from '#lib/forms.js';
+  import { defaultsOf, modelMatchesAccepts } from '#lib/forms.js';
   import { getStatusBadgeClass, stateLabel, formatDuration } from '#lib/utils.js';
   import SpecForm from './SpecForm.svelte';
   import JobMonitor from './JobMonitor.svelte';
@@ -55,15 +55,54 @@
     for (const [name, text] of page.url.searchParams) {
       if (name in next) next[name] = text;
     }
+    const primaryModelField = current.fields.find((f) => f.input.type === 'model' && f.name === 'model');
+    const accepts = primaryModelField?.accepts ?? null;
     const defaultModel = configStore.config?.default_model?.trim();
-    if (defaultModel && 'model' in next && !next.model?.trim()) {
-      next.model = defaultModel;
+    if (defaultModel && primaryModelField && !next.model?.trim()) {
+      const defaultCached = modelsStore.byReference(defaultModel);
+      const allowsDefault = defaultCached
+        ? modelMatchesAccepts(defaultCached, accepts)
+        : !accepts || accepts === 'causal' || accepts === 'causal_or_vlm' || accepts === 'any_chat' || accepts === 'eval' || accepts === 'quantizable';
+      if (allowsDefault) next.model = defaultModel;
+    }
+    if (primaryModelField && accepts && !next.model?.trim()) {
+      const compatible = modelsStore.models.filter((m) => modelMatchesAccepts(m, accepts));
+      if (compatible.length === 1) {
+        next.model = compatible[0].reference;
+      }
     }
     values = next;
     activeRecipeId = null;
     issues = {};
     formError = null;
     selectedId = null;
+  });
+
+  let appliedDefaultForKind = '';
+  $effect(() => {
+    if (!form || loadedKind !== form.key || appliedDefaultForKind === form.key) return;
+    const primaryModelField = form.fields.find((f) => f.input.type === 'model' && f.name === 'model');
+    if (!primaryModelField || values.model?.trim()) return;
+    const accepts = primaryModelField.accepts ?? null;
+    const defaultModel = configStore.config?.default_model?.trim();
+    if (defaultModel) {
+      const defaultCached = modelsStore.byReference(defaultModel);
+      const allowsDefault = defaultCached
+        ? modelMatchesAccepts(defaultCached, accepts)
+        : !accepts || accepts === 'causal' || accepts === 'causal_or_vlm' || accepts === 'any_chat' || accepts === 'eval' || accepts === 'quantizable';
+      if (allowsDefault) {
+        appliedDefaultForKind = form.key;
+        values.model = defaultModel;
+        return;
+      }
+    }
+    if (accepts) {
+      const compatible = modelsStore.models.filter((m) => modelMatchesAccepts(m, accepts));
+      if (compatible.length === 1) {
+        appliedDefaultForKind = form.key;
+        values.model = compatible[0].reference;
+      }
+    }
   });
 
   function chooseRecipe(recipe: TrainingRecipe) {
@@ -200,8 +239,9 @@
                 <li>
                   <button
                     type="button"
-                    class="flex w-full items-center justify-between gap-3 px-4 py-3 text-left hover:bg-surface-50 dark:hover:bg-surface-700/40"
-                    class:bg-primary-50={selected?.id === job.id}
+                    class={selected?.id === job.id
+                      ? 'flex w-full items-center justify-between gap-3 px-4 py-3 text-left bg-primary-50 dark:bg-primary-900/20 hover:bg-primary-100/70 dark:hover:bg-primary-900/30'
+                      : 'flex w-full items-center justify-between gap-3 px-4 py-3 text-left hover:bg-surface-50 dark:hover:bg-surface-700/40'}
                     aria-current={selected?.id === job.id ? 'true' : undefined}
                     onclick={() => (selectedId = job.id)}
                   >

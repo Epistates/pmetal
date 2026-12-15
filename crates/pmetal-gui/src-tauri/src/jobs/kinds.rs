@@ -16,10 +16,10 @@ use std::sync::OnceLock;
 
 use pmetal::core::jobs::{
     BenchSpec, ComposeSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec,
-    FuseSpec, GrpoSpec, ImatrixSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec,
-    QuantizeSpec, RlkdSpec, ServeSpec, SpeakSpec, Spec, TokenizeSpec, TrainAsrSpec,
+    FuseSpec, GrpoSpec, ImageSpec, ImatrixSpec, MergeSpec, PackExpertsSpec, PreferenceSpec,
+    PretrainSpec, QuantizeSpec, RlkdSpec, ServeSpec, SpeakSpec, Spec, TokenizeSpec, TrainAsrSpec,
     TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec,
-    UpscaleSpec, VocodeSpec,
+    UpscaleSpec, VideoSpec, VocodeSpec,
 };
 use pmetal::core::{FieldKind, JobFields, default_text, spec_from_text};
 use pmetal_supervisor::{LaunchOptions, LaunchPlan};
@@ -168,6 +168,53 @@ fn generated_output(ctx: &LaunchContext, key: &str, title: &str) -> PathBuf {
     candidate
 }
 
+fn generated_output_with_default(
+    ctx: &LaunchContext,
+    key: &str,
+    title: &str,
+    default_value: &str,
+) -> PathBuf {
+    let mut base = generated_output(ctx, key, title);
+    if !default_value.ends_with('/')
+        && let Some(ext) = std::path::Path::new(default_value)
+            .extension()
+            .and_then(|e| e.to_str())
+        && matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "wav"
+                | "mp3"
+                | "flac"
+                | "mp4"
+                | "mov"
+                | "mkv"
+                | "webm"
+                | "gif"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "gguf"
+                | "jsonl"
+                | "json"
+                | "bin"
+                | "safetensors"
+        )
+    {
+        base.set_extension(ext);
+        let mut n = 2;
+        while base.exists() {
+            let stem = generated_output(ctx, key, title);
+            let numbered = stem.with_file_name(format!(
+                "{}-{n}.{ext}",
+                stem.file_name().and_then(|s| s.to_str()).unwrap_or(key)
+            ));
+            base = numbered;
+            n += 1;
+        }
+    }
+    base
+}
+
 impl<S: Spec> Kind for SpecKind<S> {
     fn key(&self) -> &str {
         self.key
@@ -251,7 +298,9 @@ impl<S: Spec> Kind for SpecKind<S> {
                     Ok(None)
                 }
             } else if given.is_empty() || given == default {
-                Ok(Some(generated_output(ctx, self.key, &title)))
+                Ok(Some(generated_output_with_default(
+                    ctx, self.key, &title, default,
+                )))
             } else {
                 paths::resolve_output(&given, &ctx.output_root).map(Some)
             };
@@ -510,10 +559,20 @@ pub fn all() -> &'static [Box<dyn Kind>] {
                 "Upscale",
                 "Super-resolve and enhance images with Kandinsky ImageSR 2.0",
             ),
+            spec_kind::<ImageSpec>(
+                "image",
+                "Image generation",
+                "Generate or edit images (PNG/JPEG/WebP) with FLUX.1 on Metal",
+            ),
             spec_kind::<ComposeSpec>(
                 "compose",
                 "Compose",
                 "Compose 48 kHz stereo music from captions and lyrics with ACE-Music-V1-Flash",
+            ),
+            spec_kind::<VideoSpec>(
+                "video",
+                "Video",
+                "Generate video clips from text and images with Wan2.2 / Wan2.1 on Metal",
             ),
             spec_kind::<TrainTtsSpec>(
                 "train_tts",
@@ -527,6 +586,12 @@ pub fn all() -> &'static [Box<dyn Kind>] {
             ),
             spec_kind::<DecideSpec>("decide", "Decide", "Typed decisions from a decision model"),
             Box::new(local::ollama_modelfile()),
+            Box::new(local::bench_corpus()),
+            Box::new(local::bench_gen()),
+            Box::new(local::bench_gdn()),
+            Box::new(local::verify_model()),
+            Box::new(local::upload_model()),
+            Box::new(local::cluster_up()),
         ]
     })
 }
@@ -594,8 +659,10 @@ mod tests {
             JobKind::Vocode,
             JobKind::Speak,
             JobKind::Transcribe,
+            JobKind::Image,
             JobKind::Upscale,
             JobKind::Compose,
+            JobKind::Video,
             JobKind::TrainTts,
             JobKind::TrainAsr,
         ] {
@@ -876,6 +943,75 @@ mod tests {
             )
             .unwrap_err();
         assert!(issues.iter().any(|i| i.field == "env_cmd"), "{issues:?}");
+    }
+
+    #[test]
+    fn default_file_outputs_preserve_their_extensions() {
+        let root = tempfile::tempdir().unwrap();
+        let speak = find("speak")
+            .unwrap()
+            .prepare(
+                &values(&[
+                    ("model", "hexgrad/Kokoro-82M"),
+                    ("text", "Hello world"),
+                    ("output", "speech.wav"),
+                ]),
+                &ctx(root.path()),
+            )
+            .unwrap();
+        let out = speak.plan.output.unwrap();
+        assert_eq!(out.extension().and_then(|e| e.to_str()), Some("wav"));
+
+        let compose = find("compose")
+            .unwrap()
+            .prepare(&values(&[("caption", "calm synth")]), &ctx(root.path()))
+            .unwrap();
+        assert_eq!(
+            compose
+                .plan
+                .output
+                .unwrap()
+                .extension()
+                .and_then(|e| e.to_str()),
+            Some("wav")
+        );
+
+        let video = find("video")
+            .unwrap()
+            .prepare(&values(&[("prompt", "ocean waves")]), &ctx(root.path()))
+            .unwrap();
+        assert_eq!(
+            video
+                .plan
+                .output
+                .unwrap()
+                .extension()
+                .and_then(|e| e.to_str()),
+            Some("mp4")
+        );
+
+        let image = find("image")
+            .unwrap()
+            .prepare(&values(&[("prompt", "a lighthouse")]), &ctx(root.path()))
+            .unwrap();
+        assert_eq!(
+            image
+                .plan
+                .output
+                .unwrap()
+                .extension()
+                .and_then(|e| e.to_str()),
+            Some("png")
+        );
+
+        let train = find("train")
+            .unwrap()
+            .prepare(
+                &values(&[("model", "Qwen/Qwen3-8B"), ("dataset", "d.jsonl")]),
+                &ctx(root.path()),
+            )
+            .unwrap();
+        assert!(train.plan.output.unwrap().extension().is_none());
     }
 
     #[test]

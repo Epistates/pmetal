@@ -1,8 +1,18 @@
 <script lang="ts">
-  import type { DatasetPeek, FormInfo, ModelFitInfo } from '#lib/api.js';
+  import type { DatasetPeek, FormInfo, ModelFitInfo, ModelProfile } from '#lib/api.js';
   import { getModelFit, peekDatasetColumns, errorMessage } from '#lib/api.js';
-  import { datasetsStore, modelsStore } from '#lib/stores.svelte.js';
-  import { defaultsOf, groupsOf, isColumnField, isLocalPath, looksLikeHubId, matchesFilter, seqLenField } from '#lib/forms.js';
+  import { datasetsStore, modelProfilesStore, modelsStore } from '#lib/stores.svelte.js';
+  import {
+    defaultsOf,
+    evaluateVisibleWhen,
+    groupsOf,
+    isColumnField,
+    isLocalPath,
+    looksLikeHubId,
+    matchesFilter,
+    modelMatchesAccepts,
+    seqLenField,
+  } from '#lib/forms.js';
   import Field from './Field.svelte';
 
   interface Props {
@@ -18,12 +28,78 @@
   let { form, values = $bindable(), issues = {}, hidden = [] }: Props = $props();
 
   let filter = $state('');
-  const groups = $derived(groupsOf(form, hidden));
   const uid = $derived(`spec-${form.key}`);
 
+  // ── Resolved profiles for all model fields in this form ───────────────────
+  let resolvedProfiles = $state<Record<string, ModelProfile | null>>({});
+  let profileTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  const modelFields = $derived(form.fields.filter((f) => f.input.type === 'model'));
+  const modelField = $derived(modelFields[0]?.name);
+
+  $effect(() => {
+    for (const f of modelFields) {
+      const refVal = (values[f.name] ?? '').trim();
+      const cached = modelProfilesStore.get(refVal);
+      if (cached) {
+        if (resolvedProfiles[f.name] !== cached) {
+          resolvedProfiles = { ...resolvedProfiles, [f.name]: cached };
+        }
+        continue;
+      }
+      if (!refVal || !(isLocalPath(refVal) || looksLikeHubId(refVal))) {
+        if (resolvedProfiles[f.name]) {
+          resolvedProfiles = { ...resolvedProfiles, [f.name]: null };
+        }
+        continue;
+      }
+      const prevTimer = profileTimers.get(f.name);
+      if (prevTimer) clearTimeout(prevTimer);
+      profileTimers.set(
+        f.name,
+        setTimeout(() => {
+          void modelProfilesStore.resolve(refVal).then((profile) => {
+            if ((values[f.name] ?? '').trim() === refVal) {
+              resolvedProfiles = { ...resolvedProfiles, [f.name]: profile };
+            }
+          });
+        }, 250),
+      );
+    }
+    return () => {
+      for (const timer of profileTimers.values()) clearTimeout(timer);
+      profileTimers.clear();
+    };
+  });
+
+  const activeProfile = $derived(
+    (modelField ? resolvedProfiles[modelField] : null) ??
+      resolvedProfiles.target ??
+      resolvedProfiles.student ??
+      null,
+  );
+
+  const visibleHidden = $derived.by(() => {
+    const out = new Set(hidden);
+    for (const f of form.fields) {
+      if (f.visible_when && !evaluateVisibleWhen(f.visible_when, values, resolvedProfiles)) {
+        out.add(f.name);
+      }
+    }
+    return [...out];
+  });
+
+  const groups = $derived(groupsOf(form, visibleHidden));
+
   // Fields that name a model or a dataset on this Mac are offered as the
-  // person types.
-  const modelListId = $derived(`${uid}-models`);
+  // person types, filtered by each model field's `accepts` compatibility tag.
+  const compatibleModelsByField = $derived.by(() => {
+    const out: Record<string, typeof modelsStore.models> = {};
+    for (const f of modelFields) {
+      out[f.name] = modelsStore.models.filter((m) => modelMatchesAccepts(m, f.accepts));
+    }
+    return out;
+  });
   const datasetListId = $derived(`${uid}-datasets`);
 
   // ── What is known about the dataset chosen ────────────────────────────────
@@ -60,7 +136,6 @@
   const lengthField = $derived(seqLenField(form));
 
   // ── How the model chosen would run ────────────────────────────────────────
-  const modelField = $derived(form.fields.find((f) => f.input.type === 'model')?.name);
   let fit = $state<ModelFitInfo | null>(null);
   let fitFor = '';
   let fitTimer: ReturnType<typeof setTimeout> | undefined;
@@ -96,6 +171,26 @@
     Object.assign(values, defaultsOf(form));
   }
 
+  function compatibilityWarningFor(fieldName: string, accepts: string | null | undefined): string | null {
+    const p = resolvedProfiles[fieldName];
+    if (!p || !accepts || p.category === 'unknown' || p.category === 'refused') return null;
+    if (!modelMatchesAccepts(p, accepts)) {
+      return `${p.family} (${p.category}) is not compatible with this field (requires ${accepts}).`;
+    }
+    return null;
+  }
+
+  function dynamicOptionsFor(fieldName: string): string[] | undefined {
+    if (!activeProfile) return undefined;
+    if (fieldName === 'voice' && activeProfile.capabilities.voices.length > 0) {
+      return activeProfile.capabilities.voices;
+    }
+    if (fieldName === 'language' && activeProfile.capabilities.languages.length > 0) {
+      return activeProfile.capabilities.languages;
+    }
+    return undefined;
+  }
+
   const FIT_TEXT = { fits: 'Fits in memory', tight: 'A tight fit', too_large: 'Too large for this Mac' };
   const FIT_CLASS = { fits: 'badge-success', tight: 'badge-warning', too_large: 'badge-danger' };
 
@@ -114,11 +209,13 @@
   );
 </script>
 
-<datalist id={modelListId}>
-  {#each modelsStore.models as model}
-    <option value={model.reference}>{model.id} ({model.size_formatted})</option>
-  {/each}
-</datalist>
+{#each modelFields as mf (mf.name)}
+  <datalist id={`${uid}-models-${mf.name}`}>
+    {#each compatibleModelsByField[mf.name] ?? [] as model (model.reference)}
+      <option value={model.reference}>{model.id} ({model.size_formatted})</option>
+    {/each}
+  </datalist>
+{/each}
 <datalist id={datasetListId}>
   {#each datasetsStore.cached as dataset}
     <option value={dataset.name}>{dataset.size_formatted}</option>
@@ -137,6 +234,39 @@
     />
     <button type="button" class="btn-ghost btn-sm shrink-0" onclick={reset}>Reset all</button>
   </div>
+
+  {#if activeProfile && activeProfile.category !== 'unknown'}
+    <div class="flex flex-wrap items-center gap-1.5 rounded-lg border border-surface-200 dark:border-surface-700 bg-surface-50 dark:bg-surface-800/60 px-3 py-2 text-xs">
+      <span class="font-semibold text-surface-800 dark:text-surface-100">{activeProfile.family}</span>
+      <span class="badge-neutral uppercase tracking-wide text-[10px]">{activeProfile.category}</span>
+      {#if activeProfile.weights}
+        <span class="badge-neutral">{activeProfile.weights}</span>
+      {/if}
+      {#if activeProfile.quantized}
+        <span class="badge-warning">Quantized</span>
+      {/if}
+      {#if activeProfile.capabilities.takes_speed}
+        <span class="badge-success">Speed</span>
+      {/if}
+      {#if activeProfile.capabilities.takes_reference}
+        <span class="badge-success">Voice Clone</span>
+      {/if}
+      {#if activeProfile.capabilities.takes_instructions}
+        <span class="badge-success">Style Prompt</span>
+      {/if}
+      {#if activeProfile.capabilities.voices.length > 0}
+        <span class="badge-neutral">{activeProfile.capabilities.voices.length} voices</span>
+      {/if}
+      {#if activeProfile.capabilities.dimension_divisor === 32}
+        <span class="badge-neutral">Width/Height ÷ 32</span>
+      {:else if activeProfile.capabilities.dimension_divisor === 16}
+        <span class="badge-neutral">Width/Height ÷ 16</span>
+      {/if}
+      {#if activeProfile.capabilities.requires_image_cond}
+        <span class="badge-warning">Requires conditioning image</span>
+      {/if}
+    </div>
+  {/if}
 
   {#if fit?.unsupported}
     <p class="text-sm text-red-600 dark:text-red-400" role="alert">
@@ -184,13 +314,27 @@
       </summary>
       <div class="grid grid-cols-1 gap-4 p-4 md:grid-cols-2">
         {#each group.fields as field (field.name)}
-          <div class={field.input.type === 'model' || field.input.type === 'dataset' || field.input.type === 'path' ? 'md:col-span-2' : ''}>
+          <div
+            class={field.input.type === 'model' ||
+            field.input.type === 'dataset' ||
+            field.input.type === 'path' ||
+            field.widget === 'textarea' ||
+            field.widget === 'audio_file' ||
+            field.widget === 'image_file' ||
+            field.widget === 'video_file'
+              ? 'md:col-span-2'
+              : ''}
+          >
             <Field
               {field}
               bind:value={values[field.name]}
               error={issues[field.name]}
               suggestions={isColumnField(field.name) ? columnSuggestions : undefined}
-              modelList={modelListId}
+              dynamicOptions={dynamicOptionsFor(field.name)}
+              compatibleModels={field.input.type === 'model' ? compatibleModelsByField[field.name] : undefined}
+              resolvedProfile={field.input.type === 'model' ? resolvedProfiles[field.name] : undefined}
+              compatibilityWarning={field.input.type === 'model' ? compatibilityWarningFor(field.name, field.accepts) : undefined}
+              modelList={field.input.type === 'model' ? `${uid}-models-${field.name}` : undefined}
               datasetList={datasetListId}
             />
           </div>

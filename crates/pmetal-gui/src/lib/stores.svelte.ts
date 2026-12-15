@@ -22,13 +22,35 @@ import { jobsStore } from './jobs.svelte';
 class ModelsStore {
   models = $state<CachedModel[]>([]);
   loading = $state(false);
+  loaded = $state(false);
   error = $state<string | null>(null);
+  #inflightLoad: Promise<void> | null = null;
+
+  /** Load models once, coalescing concurrent callers onto the backend scan. */
+  async load() {
+    if (this.#inflightLoad) return this.#inflightLoad;
+    this.loading = true;
+    this.error = null;
+    this.#inflightLoad = (async () => {
+      try {
+        this.models = await api.listModels();
+        this.loaded = true;
+      } catch (e) {
+        this.error = api.errorMessage(e);
+      } finally {
+        this.loading = false;
+        this.#inflightLoad = null;
+      }
+    })();
+    return this.#inflightLoad;
+  }
 
   async refresh() {
     this.loading = true;
     this.error = null;
     try {
       this.models = await api.refreshModels();
+      this.loaded = true;
     } catch (e) {
       this.error = api.errorMessage(e);
     } finally {
@@ -40,6 +62,8 @@ class ModelsStore {
   async reload() {
     try {
       this.models = await api.listModels();
+      this.loaded = true;
+      this.error = null;
     } catch (e) {
       this.error = api.errorMessage(e);
     }
@@ -70,6 +94,49 @@ class ModelsStore {
 
 export const modelsStore = new ModelsStore();
 
+/**
+ * Lightweight non-blocking cache of resolved `ModelProfile` metadata keyed by
+ * model reference or Hub ID, so switching fields or routes reuses resolved
+ * compatibility flags without redundant IPC calls.
+ */
+class ModelProfilesStore {
+  profiles = $state<Record<string, import('./api.js').ModelProfile>>({});
+  private inflight = new Map<string, Promise<import('./api.js').ModelProfile | null>>();
+
+  get(reference: string): import('./api.js').ModelProfile | undefined {
+    const trimmed = reference.trim();
+    if (!trimmed) return undefined;
+    const cachedModel = modelsStore.byReference(trimmed);
+    if (cachedModel?.profile) return cachedModel.profile;
+    return this.profiles[trimmed];
+  }
+
+  async resolve(reference: string): Promise<import('./api.js').ModelProfile | null> {
+    const trimmed = reference.trim();
+    if (!trimmed) return null;
+    const cachedModel = modelsStore.byReference(trimmed);
+    if (cachedModel?.profile) return cachedModel.profile;
+    if (this.profiles[trimmed]) return this.profiles[trimmed];
+    const pending = this.inflight.get(trimmed);
+    if (pending) return pending;
+
+    const req = import('./api.js')
+      .then(({ getModelProfile }) => getModelProfile(trimmed))
+      .then((profile) => {
+        this.profiles = { ...this.profiles, [trimmed]: profile };
+        return profile;
+      })
+      .catch(() => null)
+      .finally(() => {
+        this.inflight.delete(trimmed);
+      });
+    this.inflight.set(trimmed, req);
+    return req;
+  }
+}
+
+export const modelProfilesStore = new ModelProfilesStore();
+
 // =============================================================================
 // Datasets
 // =============================================================================
@@ -79,15 +146,47 @@ class DatasetsStore {
   searchResults = $state<DatasetSearchResult[]>([]);
   trending = $state<DatasetSearchResult[]>([]);
   loading = $state(false);
+  loaded = $state(false);
   searching = $state(false);
   error = $state<string | null>(null);
   searchQuery = $state('');
+  #inflightLoad: Promise<void> | null = null;
+
+  /** Load cached datasets once, coalescing onto the backend startup scan. */
+  async loadCached() {
+    if (this.#inflightLoad) return this.#inflightLoad;
+    this.loading = true;
+    this.error = null;
+    this.#inflightLoad = (async () => {
+      try {
+        this.cached = await api.listCachedDatasets();
+        this.loaded = true;
+      } catch (e) {
+        this.error = api.errorMessage(e);
+      } finally {
+        this.loading = false;
+        this.#inflightLoad = null;
+      }
+    })();
+    return this.#inflightLoad;
+  }
+
+  async reloadCached() {
+    try {
+      this.cached = await api.listCachedDatasets();
+      this.loaded = true;
+      this.error = null;
+    } catch (e) {
+      this.error = api.errorMessage(e);
+    }
+  }
 
   async refreshCached() {
     this.loading = true;
     this.error = null;
     try {
-      this.cached = await api.listCachedDatasets();
+      this.cached = await api.refreshCachedDatasets();
+      this.loaded = true;
     } catch (e) {
       this.error = api.errorMessage(e);
     } finally {
@@ -154,8 +253,8 @@ class DownloadsStore {
     if (at >= 0) this.items[at] = view;
     else this.items = [view, ...this.items];
     if (view.state === 'completed') {
-      void modelsStore.refresh();
-      void datasetsStore.refreshCached();
+      if (view.kind === 'model') void modelsStore.refresh();
+      else if (view.kind === 'dataset') void datasetsStore.refreshCached();
     }
   }
 
@@ -212,6 +311,24 @@ export const formsStore = new FormsStore();
 // Settings
 // =============================================================================
 
+function readCachedTheme(): api.Theme {
+  try {
+    const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('pmetal.theme') : null;
+    if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
+  } catch {
+    // Ignore storage unavailability (SSR / private mode).
+  }
+  return 'dark';
+}
+
+function writeCachedTheme(theme: api.Theme) {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem('pmetal.theme', theme);
+  } catch {
+    // Ignore storage unavailability.
+  }
+}
+
 class ConfigStore {
   config = $state<AppConfig | null>(null);
   loading = $state(false);
@@ -222,6 +339,7 @@ class ConfigStore {
     this.error = null;
     try {
       this.config = await api.getConfig();
+      writeCachedTheme(this.config.theme);
     } catch (e) {
       this.error = api.errorMessage(e);
     } finally {
@@ -233,6 +351,7 @@ class ConfigStore {
     this.error = null;
     try {
       this.config = await api.setConfig(patch);
+      writeCachedTheme(this.config.theme);
     } catch (e) {
       this.error = api.errorMessage(e);
       throw e;
@@ -248,7 +367,7 @@ class ConfigStore {
   }
 
   get theme() {
-    return this.config?.theme ?? 'system';
+    return this.config?.theme ?? readCachedTheme();
   }
 }
 
@@ -280,7 +399,7 @@ export const deviceStore = new DeviceStore();
 
 let unlisteners: (() => void)[] = [];
 
-/** Load everything the pages draw and start following the backend. */
+/** Load stores concurrently without blocking the UI shell; listen first. */
 export async function initializeStores() {
   // Listen first, so nothing that happens while loading is missed.
   unlisteners.push(
@@ -289,17 +408,17 @@ export async function initializeStores() {
     await api.onJobsResync(() => void jobsStore.refresh()),
     await api.onDownloadUpdate((d) => downloadsStore.update(d)),
     await api.onModelsUpdated(() => void modelsStore.reload()),
+    await api.onDatasetsUpdated(() => void datasetsStore.reloadCached()),
   );
   await Promise.allSettled([
     configStore.load(),
     formsStore.load(),
     jobsStore.refresh(),
-    modelsStore.reload(),
+    modelsStore.load(),
     downloadsStore.refresh(),
-    datasetsStore.refreshCached(),
+    datasetsStore.loadCached(),
     deviceStore.refresh(),
   ]);
-  void datasetsStore.loadTrending();
 }
 
 export function cleanupStores() {

@@ -27,7 +27,7 @@ tauri-build = { version = "2.8", features = [] }
 # to the root's, so both lockfiles resolve the same versions.
 
 # Tauri
-tauri = { version = "2.13", features = [] }
+tauri = { version = "2.13", features = ["tray-icon", "protocol-asset"] }
 tauri-plugin-dialog = "2.9"
 
 # Serialization

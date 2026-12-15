@@ -8,8 +8,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use serde::{Deserialize, Serialize};
+use tauri::ipc::Channel;
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::adapters::{self, TrainedAdapter};
@@ -29,7 +30,8 @@ use crate::system::{self, ModelFitInfo, SystemInfo};
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub async fn get_system_info() -> Result<SystemInfo> {
+pub async fn get_system_info(app: AppHandle, state: State<'_, AppState>) -> Result<SystemInfo> {
+    state.ensure_gpu_ready(&app, false).await;
     tokio::task::spawn_blocking(system::system_info)
         .await
         .map_err(|e| AppError::new(e.to_string()))
@@ -196,12 +198,7 @@ pub async fn read_image_preview(path: String) -> Result<ImagePreview> {
 
 #[tauri::command]
 pub async fn list_models(state: State<'_, AppState>) -> Result<Vec<CachedModel>> {
-    let models = state.models().await;
-    if models.is_empty() {
-        // Nothing yet: the first scan has not finished, or there are no models.
-        return Ok(state.refresh_models().await);
-    }
-    Ok(models)
+    Ok(state.models_or_scan().await)
 }
 
 #[tauri::command]
@@ -220,6 +217,94 @@ pub struct ModelInfo {
     pub num_layers: Option<u64>,
     pub vocab_size: Option<u64>,
     pub context_length: Option<u64>,
+}
+
+#[tauri::command]
+pub async fn get_model_profile(
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<pmetal::core::ModelProfile> {
+    let cached = state.find_model(model_id.trim()).await;
+    Ok(models::profile_for_reference(&model_id, cached.as_ref()))
+}
+
+#[tauri::command]
+pub async fn allow_asset_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<()> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::new("No file path provided."));
+    }
+    let expanded = pmetal::core::paths::expand_home(trimmed);
+    if let Some(reason) = crate::paths::is_protected(&expanded) {
+        return Err(AppError::new(format!("Refusing to expose {reason}.")));
+    }
+    let canonical = std::fs::canonicalize(&expanded)
+        .map_err(|e| AppError::new(format!("Could not access `{trimmed}`: {e}")))?;
+    if let Some(reason) = crate::paths::is_protected(&canonical) {
+        return Err(AppError::new(format!("Refusing to expose {reason}.")));
+    }
+    let mut allowed = vec![
+        state.paths.output_root.clone(),
+        state.paths.hub_cache.clone(),
+    ];
+    let cfg = state.config().await;
+    for dir in cfg.custom_model_dirs {
+        allowed.push(pmetal::core::paths::expand_home(&dir));
+    }
+    let inside_allowed = allowed.iter().any(|root| {
+        root.canonicalize()
+            .is_ok_and(|r| canonical == r || canonical.starts_with(&r))
+    });
+    if !inside_allowed {
+        return Err(AppError::new(
+            "Media preview is only permitted for files inside PMetal outputs or model caches.",
+        ));
+    }
+    app.asset_protocol_scope()
+        .allow_file(&canonical)
+        .map_err(|e| AppError::new(format!("Could not allow asset file: {e}")))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn reveal_output_path(state: State<'_, AppState>, path: String) -> Result<()> {
+    let expanded = pmetal::core::paths::expand_home(path.trim());
+    if let Some(reason) = crate::paths::is_protected(&expanded) {
+        return Err(AppError::new(format!("Refusing to open {reason}.")));
+    }
+    let canonical = std::fs::canonicalize(&expanded)
+        .map_err(|e| AppError::new(format!("Could not locate `{}`: {e}", path.trim())))?;
+    let in_output = state
+        .paths
+        .output_root
+        .canonicalize()
+        .is_ok_and(|root| canonical == root || canonical.starts_with(root));
+    let in_hub = state
+        .paths
+        .hub_cache
+        .canonicalize()
+        .is_ok_and(|root| canonical == root || canonical.starts_with(root));
+    if !in_output && !in_hub {
+        return Err(AppError::new(
+            "Reveal in Finder is limited to PMetal outputs and model caches.",
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = tokio::process::Command::new("/usr/bin/open");
+        if canonical.is_file() {
+            cmd.arg("-R");
+        }
+        cmd.arg(&canonical)
+            .status()
+            .await
+            .map_err(|e| AppError::new(format!("Failed to launch Finder: {e}")))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -544,10 +629,12 @@ pub async fn get_trending_datasets(
 
 #[tauri::command]
 pub async fn list_cached_datasets(state: State<'_, AppState>) -> Result<Vec<CachedDatasetInfo>> {
-    let cache = state.paths.hub_cache.clone();
-    tokio::task::spawn_blocking(move || hub::cached_datasets(&cache))
-        .await
-        .map_err(|e| AppError::new(e.to_string()))
+    Ok(state.datasets_or_scan().await)
+}
+
+#[tauri::command]
+pub async fn refresh_cached_datasets(state: State<'_, AppState>) -> Result<Vec<CachedDatasetInfo>> {
+    Ok(state.refresh_datasets().await)
 }
 
 #[tauri::command]
@@ -729,32 +816,6 @@ pub async fn list_trained_adapters(state: State<'_, AppState>) -> Result<Vec<Tra
 // Chat
 // ---------------------------------------------------------------------------
 
-struct ChatEvents(AppHandle);
-
-impl inference::Sink for ChatEvents {
-    fn token(&self, session_id: &str, piece: inference::Piece<'_>) {
-        let _ = self.0.emit(
-            "chat-token",
-            serde_json::json!({
-                "session_id": session_id,
-                "text": piece.text,
-                "thinking": piece.thinking,
-            }),
-        );
-    }
-
-    fn done(&self, metrics: &inference::Metrics) {
-        let _ = self.0.emit("chat-done", metrics);
-    }
-
-    fn failed(&self, session_id: &str, message: &str) {
-        let _ = self.0.emit(
-            "chat-error",
-            serde_json::json!({ "session_id": session_id, "error": message }),
-        );
-    }
-}
-
 /// Result of executing a built-in sandboxed chat tool (`python`, `bash`,
 /// or `web_search`).
 #[derive(Debug, Clone, Serialize)]
@@ -912,7 +973,74 @@ fn format_sandbox_tool_content(out: &pmetal_supervisor::sandbox::SandboxOutput) 
     parts.join("\n")
 }
 
-/// Start a reply. Its events carry `session_id`, which the page chose.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ChatStreamEvent {
+    Token {
+        session_id: String,
+        text: String,
+        thinking: String,
+    },
+    Done {
+        metrics: inference::Metrics,
+    },
+    Error {
+        session_id: String,
+        error: String,
+    },
+}
+
+struct ChannelOrAppChatEvents {
+    app: AppHandle,
+    channel: Option<Channel<ChatStreamEvent>>,
+}
+
+impl inference::Sink for ChannelOrAppChatEvents {
+    fn token(&self, session_id: &str, piece: inference::Piece<'_>) {
+        if let Some(ref ch) = self.channel {
+            let _ = ch.send(ChatStreamEvent::Token {
+                session_id: session_id.to_string(),
+                text: piece.text.to_string(),
+                thinking: piece.thinking.to_string(),
+            });
+        } else {
+            let _ = self.app.emit(
+                "chat-token",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "text": piece.text,
+                    "thinking": piece.thinking,
+                }),
+            );
+        }
+    }
+
+    fn done(&self, metrics: &inference::Metrics) {
+        if let Some(ref ch) = self.channel {
+            let _ = ch.send(ChatStreamEvent::Done {
+                metrics: metrics.clone(),
+            });
+        } else {
+            let _ = self.app.emit("chat-done", metrics);
+        }
+    }
+
+    fn failed(&self, session_id: &str, message: &str) {
+        if let Some(ref ch) = self.channel {
+            let _ = ch.send(ChatStreamEvent::Error {
+                session_id: session_id.to_string(),
+                error: message.to_string(),
+            });
+        } else {
+            let _ = self.app.emit(
+                "chat-error",
+                serde_json::json!({ "session_id": session_id, "error": message }),
+            );
+        }
+    }
+}
+
+/// Start a reply streamed via global window events (`chat-token`, `chat-done`, `chat-error`).
 #[tauri::command]
 pub async fn start_chat(
     state: State<'_, AppState>,
@@ -929,7 +1057,35 @@ pub async fn start_chat(
             spec,
             messages.unwrap_or_default(),
             token,
-            Arc::new(ChatEvents(app)),
+            Arc::new(ChannelOrAppChatEvents { app, channel: None }),
+            session_id,
+            enabled_tools,
+        )
+        .await
+}
+
+/// Start a reply streamed directly over a typed Tauri v2 IPC `Channel<ChatStreamEvent>`.
+#[tauri::command]
+pub async fn stream_chat(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    spec: pmetal::core::jobs::InferSpec,
+    messages: Option<Vec<ChatTurn>>,
+    session_id: String,
+    enabled_tools: Option<Vec<String>>,
+    on_event: Channel<ChatStreamEvent>,
+) -> Result<()> {
+    let token = state.token_for_hub().await;
+    state
+        .chat
+        .start(
+            spec,
+            messages.unwrap_or_default(),
+            token,
+            Arc::new(ChannelOrAppChatEvents {
+                app,
+                channel: Some(on_event),
+            }),
             session_id,
             enabled_tools,
         )
@@ -940,6 +1096,456 @@ pub async fn start_chat(
 pub async fn stop_chat(state: State<'_, AppState>, session_id: Option<String>) -> Result<()> {
     state.chat.cancel(session_id.as_deref());
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Extended Platform Commands (Verify, Cluster, Dataset CLI, Plugins, MCP, Local Serve)
+// ---------------------------------------------------------------------------
+
+async fn run_pmetal_subcommand(
+    state: &State<'_, AppState>,
+    args: Vec<String>,
+    timeout_secs: u64,
+) -> Result<String> {
+    let bin = state.binary_path()?;
+    let token = state.token_for_hub().await;
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(ref t) = token {
+        cmd.env("HF_TOKEN", t.expose_secret());
+    }
+    let output = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), cmd.output())
+        .await
+        .map_err(|_| {
+            AppError::new(format!(
+                "`pmetal {}` timed out after {timeout_secs}s",
+                args.first().map(String::as_str).unwrap_or("")
+            ))
+        })?
+        .map_err(|e| AppError::new(format!("Could not run `pmetal`: {e}")))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if output.status.success() {
+        Ok(if stdout.is_empty() { stderr } else { stdout })
+    } else {
+        let msg = if !stderr.is_empty() { stderr } else { stdout };
+        Err(AppError::new(if msg.is_empty() {
+            format!("`pmetal` exited with status {}", output.status)
+        } else {
+            msg
+        }))
+    }
+}
+
+#[tauri::command]
+pub async fn verify_model_checkpoint(
+    state: State<'_, AppState>,
+    model: String,
+) -> Result<serde_json::Value> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::new("Choose a model to verify."));
+    }
+    let out = run_pmetal_subcommand(
+        &state,
+        vec!["verify".into(), trimmed.to_string(), "--json".into()],
+        60,
+    )
+    .await?;
+    Ok(serde_json::from_str(&out).unwrap_or_else(|_| serde_json::json!({ "raw": out })))
+}
+
+#[tauri::command]
+pub async fn get_cluster_status(
+    state: State<'_, AppState>,
+    discover: Option<bool>,
+) -> Result<serde_json::Value> {
+    let mut args = vec!["cluster".into(), "status".into(), "--json".into()];
+    if !discover.unwrap_or(false) {
+        args.push("--no-discovery".into());
+    } else {
+        args.push("--wait".into());
+        args.push("5".into());
+    }
+    let out = run_pmetal_subcommand(&state, args, 15).await?;
+    Ok(serde_json::from_str(&out).unwrap_or_else(|_| serde_json::json!({ "raw": out })))
+}
+
+#[tauri::command]
+pub async fn preview_cluster_placement(
+    state: State<'_, AppState>,
+    model: Option<String>,
+    layers: Option<usize>,
+    weight_gb: Option<f64>,
+    kv_gb: Option<f64>,
+) -> Result<serde_json::Value> {
+    let mut args = vec!["cluster".into(), "preview".into(), "--json".into()];
+    if let Some(m) = model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        args.push("--model".into());
+        args.push(m.to_string());
+    }
+    if let Some(l) = layers {
+        args.push("--layers".into());
+        args.push(l.to_string());
+    }
+    if let Some(w) = weight_gb {
+        args.push("--weight-gb".into());
+        args.push(w.to_string());
+    }
+    if let Some(k) = kv_gb {
+        args.push("--kv-gb".into());
+        args.push(k.to_string());
+    }
+    let out = run_pmetal_subcommand(&state, args, 20).await?;
+    Ok(serde_json::from_str(&out).unwrap_or_else(|_| serde_json::json!({ "raw": out })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DatasetToolRequest {
+    pub action: String,
+    pub path: Option<String>,
+    pub output: Option<String>,
+    pub model: Option<String>,
+    pub max_seq_len: Option<usize>,
+    pub val_ratio: Option<f64>,
+    pub columns: Option<String>,
+    pub pattern: Option<String>,
+    pub min_tokens: Option<usize>,
+    pub max_tokens: Option<usize>,
+    pub dedup: Option<bool>,
+    pub shuffle: Option<bool>,
+    pub detailed: Option<bool>,
+}
+
+#[tauri::command]
+pub async fn run_dataset_tool(
+    state: State<'_, AppState>,
+    request: DatasetToolRequest,
+) -> Result<String> {
+    let validate_input = |raw: &str| -> Result<String> {
+        let trimmed = raw.trim();
+        let expanded = pmetal::core::paths::expand_home(trimmed);
+        if (expanded.is_absolute() || expanded.exists())
+            && let Some(why) = crate::paths::is_protected(&expanded)
+        {
+            return Err(AppError::new(format!("`{trimmed}` is {why}.")));
+        }
+        Ok(trimmed.to_string())
+    };
+    let mut args = vec!["dataset".to_string()];
+    match request.action.trim() {
+        "analyze" => {
+            let p = request
+                .path
+                .as_deref()
+                .map(validate_input)
+                .transpose()?
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::new("Choose a dataset path."))?;
+            args.extend(["analyze".into(), "--path".into(), p]);
+            if let Some(m) = request
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+            {
+                args.extend(["--model".into(), m.to_string()]);
+            }
+            if request.detailed.unwrap_or(true) {
+                args.push("--detailed".into());
+            }
+        }
+        "validate" => {
+            let p = request
+                .path
+                .as_deref()
+                .map(validate_input)
+                .transpose()?
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::new("Choose a dataset path."))?;
+            args.extend(["validate".into(), "--path".into(), p]);
+            if let Some(m) = request
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+            {
+                args.extend(["--model".into(), m.to_string()]);
+            }
+            if let Some(l) = request.max_seq_len {
+                args.extend(["--max-seq-len".into(), l.to_string()]);
+            }
+        }
+        "convert" => {
+            let p = request
+                .path
+                .as_deref()
+                .map(validate_input)
+                .transpose()?
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::new("Choose an input file."))?;
+            let out_raw = request
+                .output
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::new("Choose an output file path."))?;
+            let out = crate::paths::resolve_output(out_raw, &state.paths.output_root)
+                .map_err(|w| AppError::new(format!("Output {w}")))?;
+            args.extend([
+                "convert".into(),
+                "--input".into(),
+                p,
+                "--output".into(),
+                out.display().to_string(),
+            ]);
+            if let Some(c) = request
+                .columns
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+            {
+                args.extend(["--columns".into(), c.to_string()]);
+            }
+            if request.shuffle.unwrap_or(false) {
+                args.push("--shuffle".into());
+            }
+        }
+        "filter" => {
+            let p = request
+                .path
+                .as_deref()
+                .map(validate_input)
+                .transpose()?
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::new("Choose an input dataset."))?;
+            let out_raw = request
+                .output
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::new("Choose an output path."))?;
+            let out = crate::paths::resolve_output(out_raw, &state.paths.output_root)
+                .map_err(|w| AppError::new(format!("Output {w}")))?;
+            args.extend([
+                "filter".into(),
+                "--input".into(),
+                p,
+                "--output".into(),
+                out.display().to_string(),
+            ]);
+            if let Some(m) = request
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+            {
+                args.extend(["--model".into(), m.to_string()]);
+            }
+            if let Some(min_t) = request.min_tokens {
+                args.extend(["--min-tokens".into(), min_t.to_string()]);
+            }
+            if let Some(max_t) = request.max_tokens {
+                args.extend(["--max-tokens".into(), max_t.to_string()]);
+            }
+            if request.dedup.unwrap_or(false) {
+                args.push("--dedup".into());
+            }
+            if let Some(pat) = request
+                .pattern
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                args.extend(["--pattern".into(), pat.to_string()]);
+            }
+        }
+        "split" => {
+            let p = request
+                .path
+                .as_deref()
+                .map(validate_input)
+                .transpose()?
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::new("Choose an input dataset."))?;
+            let out_raw = request
+                .output
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::new("Choose an output directory."))?;
+            let out = crate::paths::resolve_output(out_raw, &state.paths.output_root)
+                .map_err(|w| AppError::new(format!("Output {w}")))?;
+            args.extend([
+                "split".into(),
+                "--input".into(),
+                p,
+                "--output-dir".into(),
+                out.display().to_string(),
+                "--val-ratio".into(),
+                request.val_ratio.unwrap_or(0.1).to_string(),
+            ]);
+        }
+        other => {
+            return Err(AppError::new(format!(
+                "Unsupported dataset tool `{other}`; expected analyze, validate, convert, filter, or split."
+            )));
+        }
+    }
+    run_pmetal_subcommand(&state, args, 120).await
+}
+
+#[tauri::command]
+pub async fn list_native_plugins(state: State<'_, AppState>) -> Result<serde_json::Value> {
+    let out = run_pmetal_subcommand(&state, vec!["plugin".into(), "list".into()], 10).await;
+    let dir = dirs::home_dir().map(|h| h.join(".pmetal/plugins"));
+    Ok(serde_json::json!({
+        "directory": dir.map(|d| d.display().to_string()),
+        "output": out.unwrap_or_else(|e| e.message().to_string()),
+    }))
+}
+
+#[tauri::command]
+pub async fn list_mcp_configs() -> Result<serde_json::Value> {
+    let path = dirs::home_dir()
+        .map(|h| h.join(".pmetal/mcp.json"))
+        .unwrap_or_else(|| std::path::PathBuf::from(".pmetal/mcp.json"));
+    if !path.is_file() {
+        return Ok(serde_json::json!({
+            "path": path.display().to_string(),
+            "exists": false,
+            "servers": [],
+        }));
+    }
+    let raw = tokio::fs::read_to_string(&path)
+        .await
+        .map_err(|e| AppError::new(format!("Could not read {}: {e}", path.display())))?;
+    let val: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::json!({}));
+    let servers: Vec<serde_json::Value> = val
+        .get("mcpServers")
+        .and_then(|s| s.as_object())
+        .map(|map| {
+            map.iter()
+                .map(|(name, cfg)| {
+                    // Never expose secret environment variable values to the webview.
+                    let env_keys: Vec<&String> = cfg
+                        .get("env")
+                        .and_then(|e| e.as_object())
+                        .map(|m| m.keys().collect())
+                        .unwrap_or_default();
+                    serde_json::json!({
+                        "name": name,
+                        "command": cfg.get("command").and_then(|v| v.as_str()),
+                        "args": cfg.get("args"),
+                        "env_keys": env_keys,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(serde_json::json!({
+        "path": path.display().to_string(),
+        "exists": true,
+        "servers": servers,
+    }))
+}
+
+#[derive(Debug, Serialize)]
+pub struct LocalServeResponse {
+    pub status: u16,
+    pub content_type: String,
+    pub body: String,
+}
+
+#[tauri::command]
+pub async fn probe_local_serve(
+    port: u16,
+    path: String,
+    method: Option<String>,
+    body: Option<String>,
+) -> Result<LocalServeResponse> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let clean_path = if path.starts_with('/') {
+        path
+    } else {
+        format!("/{path}")
+    };
+    if clean_path.contains('\r') || clean_path.contains('\n') || clean_path.contains(' ') {
+        return Err(AppError::new("Invalid request path."));
+    }
+    let verb = match method
+        .as_deref()
+        .unwrap_or("GET")
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "GET" => "GET",
+        "POST" => "POST",
+        other => return Err(AppError::new(format!("Unsupported HTTP method `{other}`."))),
+    };
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .map_err(|_| AppError::new("Timed out connecting to local serve port."))?
+    .map_err(|e| AppError::new(format!("Could not connect to 127.0.0.1:{port}: {e}")))?;
+
+    let payload = body.unwrap_or_default();
+    let req = if verb == "POST" {
+        format!(
+            "POST {clean_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        )
+    } else {
+        format!("GET {clean_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+    };
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| AppError::new(format!("Write failed: {e}")))?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    const MAX_RESP: usize = 2 * 1024 * 1024;
+    loop {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(15), stream.read(&mut chunk))
+            .await
+            .map_err(|_| AppError::new("Timed out reading response from local serve."))?
+            .map_err(|e| AppError::new(format!("Read failed: {e}")))?;
+        if n == 0 || buf.len() + n > MAX_RESP {
+            if n > 0 {
+                buf.extend_from_slice(&chunk[..MAX_RESP - buf.len()]);
+            }
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let raw = String::from_utf8_lossy(&buf);
+    let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let content_type = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("content-type")
+                .then(|| v.trim().to_string())
+        })
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    Ok(LocalServeResponse {
+        status,
+        content_type,
+        body: resp_body.to_string(),
+    })
 }
 
 // ---------------------------------------------------------------------------

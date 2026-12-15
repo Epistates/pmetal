@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-reveal-output-path"
+description = "Enables the reveal_output_path command without any pre-configured scope."
+commands.allow = ["reveal_output_path"]
+
+[[permission]]
+identifier = "deny-reveal-output-path"
+description = "Denies the reveal_output_path command without any pre-configured scope."
+commands.deny = ["reveal_output_path"]

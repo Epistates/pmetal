@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-verify-model-checkpoint"
+description = "Enables the verify_model_checkpoint command without any pre-configured scope."
+commands.allow = ["verify_model_checkpoint"]
+
+[[permission]]
+identifier = "deny-verify-model-checkpoint"
+description = "Denies the verify_model_checkpoint command without any pre-configured scope."
+commands.deny = ["verify_model_checkpoint"]

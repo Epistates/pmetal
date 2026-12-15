@@ -183,6 +183,12 @@
           "markdownDescription": "Enables the add_model_directory command without any pre-configured scope."
         },
         {
+          "description": "Enables the allow_asset_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-allow-asset-file",
+          "markdownDescription": "Enables the allow_asset_file command without any pre-configured scope."
+        },
+        {
           "description": "Enables the build_dataset_from_documents command without any pre-configured scope.",
           "type": "string",
           "const": "allow-build-dataset-from-documents",
@@ -231,6 +237,12 @@
           "markdownDescription": "Enables the forget_job command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_cluster_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-cluster-status",
+          "markdownDescription": "Enables the get_cluster_status command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_config command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-config",
@@ -253,6 +265,12 @@
           "type": "string",
           "const": "allow-get-model-info",
           "markdownDescription": "Enables the get_model_info command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_model_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-model-profile",
+          "markdownDescription": "Enables the get_model_profile command without any pre-configured scope."
         },
         {
           "description": "Enables the get_system_info command without any pre-configured scope.",
@@ -309,10 +327,22 @@
           "markdownDescription": "Enables the list_jobs command without any pre-configured scope."
         },
         {
+          "description": "Enables the list_mcp_configs command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-mcp-configs",
+          "markdownDescription": "Enables the list_mcp_configs command without any pre-configured scope."
+        },
+        {
           "description": "Enables the list_models command without any pre-configured scope.",
           "type": "string",
           "const": "allow-list-models",
           "markdownDescription": "Enables the list_models command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_native_plugins command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-native-plugins",
+          "markdownDescription": "Enables the list_native_plugins command without any pre-configured scope."
         },
         {
           "description": "Enables the list_trained_adapters command without any pre-configured scope.",
@@ -339,10 +369,28 @@
           "markdownDescription": "Enables the pick_file command without any pre-configured scope."
         },
         {
+          "description": "Enables the preview_cluster_placement command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-preview-cluster-placement",
+          "markdownDescription": "Enables the preview_cluster_placement command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the probe_local_serve command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-probe-local-serve",
+          "markdownDescription": "Enables the probe_local_serve command without any pre-configured scope."
+        },
+        {
           "description": "Enables the read_image_preview command without any pre-configured scope.",
           "type": "string",
           "const": "allow-read-image-preview",
           "markdownDescription": "Enables the read_image_preview command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the refresh_cached_datasets command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-refresh-cached-datasets",
+          "markdownDescription": "Enables the refresh_cached_datasets command without any pre-configured scope."
         },
         {
           "description": "Enables the refresh_models command without any pre-configured scope.",
@@ -355,6 +403,18 @@
           "type": "string",
           "const": "allow-remove-model-directory",
           "markdownDescription": "Enables the remove_model_directory command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the reveal_output_path command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-reveal-output-path",
+          "markdownDescription": "Enables the reveal_output_path command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the run_dataset_tool command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-run-dataset-tool",
+          "markdownDescription": "Enables the run_dataset_tool command without any pre-configured scope."
         },
         {
           "description": "Enables the run_sandboxed_tool command without any pre-configured scope.",
@@ -417,10 +477,28 @@
           "markdownDescription": "Enables the stop_job command without any pre-configured scope."
         },
         {
+          "description": "Enables the stream_chat command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-stream-chat",
+          "markdownDescription": "Enables the stream_chat command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the verify_model_checkpoint command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-verify-model-checkpoint",
+          "markdownDescription": "Enables the verify_model_checkpoint command without any pre-configured scope."
+        },
+        {
           "description": "Denies the add_model_directory command without any pre-configured scope.",
           "type": "string",
           "const": "deny-add-model-directory",
           "markdownDescription": "Denies the add_model_directory command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the allow_asset_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-allow-asset-file",
+          "markdownDescription": "Denies the allow_asset_file command without any pre-configured scope."
         },
         {
           "description": "Denies the build_dataset_from_documents command without any pre-configured scope.",
@@ -471,6 +549,12 @@
           "markdownDescription": "Denies the forget_job command without any pre-configured scope."
         },
         {
+          "description": "Denies the get_cluster_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-cluster-status",
+          "markdownDescription": "Denies the get_cluster_status command without any pre-configured scope."
+        },
+        {
           "description": "Denies the get_config command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-config",
@@ -493,6 +577,12 @@
           "type": "string",
           "const": "deny-get-model-info",
           "markdownDescription": "Denies the get_model_info command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_model_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-model-profile",
+          "markdownDescription": "Denies the get_model_profile command without any pre-configured scope."
         },
         {
           "description": "Denies the get_system_info command without any pre-configured scope.",
@@ -549,10 +639,22 @@
           "markdownDescription": "Denies the list_jobs command without any pre-configured scope."
         },
         {
+          "description": "Denies the list_mcp_configs command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-mcp-configs",
+          "markdownDescription": "Denies the list_mcp_configs command without any pre-configured scope."
+        },
+        {
           "description": "Denies the list_models command without any pre-configured scope.",
           "type": "string",
           "const": "deny-list-models",
           "markdownDescription": "Denies the list_models command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_native_plugins command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-native-plugins",
+          "markdownDescription": "Denies the list_native_plugins command without any pre-configured scope."
         },
         {
           "description": "Denies the list_trained_adapters command without any pre-configured scope.",
@@ -579,10 +681,28 @@
           "markdownDescription": "Denies the pick_file command without any pre-configured scope."
         },
         {
+          "description": "Denies the preview_cluster_placement command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-preview-cluster-placement",
+          "markdownDescription": "Denies the preview_cluster_placement command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the probe_local_serve command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-probe-local-serve",
+          "markdownDescription": "Denies the probe_local_serve command without any pre-configured scope."
+        },
+        {
           "description": "Denies the read_image_preview command without any pre-configured scope.",
           "type": "string",
           "const": "deny-read-image-preview",
           "markdownDescription": "Denies the read_image_preview command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the refresh_cached_datasets command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-refresh-cached-datasets",
+          "markdownDescription": "Denies the refresh_cached_datasets command without any pre-configured scope."
         },
         {
           "description": "Denies the refresh_models command without any pre-configured scope.",
@@ -595,6 +715,18 @@
           "type": "string",
           "const": "deny-remove-model-directory",
           "markdownDescription": "Denies the remove_model_directory command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the reveal_output_path command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-reveal-output-path",
+          "markdownDescription": "Denies the reveal_output_path command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the run_dataset_tool command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-run-dataset-tool",
+          "markdownDescription": "Denies the run_dataset_tool command without any pre-configured scope."
         },
         {
           "description": "Denies the run_sandboxed_tool command without any pre-configured scope.",
@@ -655,6 +787,18 @@
           "type": "string",
           "const": "deny-stop-job",
           "markdownDescription": "Denies the stop_job command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the stream_chat command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-stream-chat",
+          "markdownDescription": "Denies the stream_chat command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the verify_model_checkpoint command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-verify-model-checkpoint",
+          "markdownDescription": "Denies the verify_model_checkpoint command without any pre-configured scope."
         },
         {
           "description": "Default core plugins set.\n#### This default permission set includes:\n\n- `core:path:default`\n- `core:event:default`\n- `core:window:default`\n- `core:webview:default`\n- `core:app:default`\n- `core:image:default`\n- `core:resources:default`\n- `core:menu:default`\n- `core:tray:default`",

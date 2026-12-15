@@ -37,6 +37,9 @@ function field(name: string, over: Partial<FieldInfo> = {}): FieldInfo {
     list: false,
     optional: false,
     default: '',
+    accepts: null,
+    widget: null,
+    visible_when: null,
     ...over,
   };
 }

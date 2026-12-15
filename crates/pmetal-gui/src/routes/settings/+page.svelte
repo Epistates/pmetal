@@ -201,11 +201,32 @@
     </section>
 
     <section class="card" aria-labelledby="cli">
-      <div class="card-header"><h2 id="cli" class="font-semibold">Command-line tool</h2></div>
-      <div class="card-body text-sm">
+      <div class="card-header flex items-center justify-between">
+        <h2 id="cli" class="font-semibold">Command-line tool</h2>
+        {#if config.binary_info?.source}
+          <span class="badge-neutral text-[11px]">{config.binary_info.source.replace('_', ' ')}</span>
+        {/if}
+      </div>
+      <div class="card-body text-sm space-y-2">
         {#if config.pmetal_binary}
           <p>Jobs run <code class="font-mono text-xs break-all">{config.pmetal_binary}</code>.</p>
-          <p class="mt-1 text-xs text-surface-500">Set PMETAL_BIN before opening PMetal to use a different one.</p>
+          {#if config.binary_info}
+            <div class="flex flex-wrap items-center gap-2 text-xs text-surface-500">
+              <span>
+                Detected version: <strong>{config.binary_info.version ?? 'unknown'}</strong>
+                (expected {config.binary_info.expected_version})
+              </span>
+              {#if config.binary_info.subcommands.length > 0}
+                <span>· {config.binary_info.subcommands.length} subcommands</span>
+              {/if}
+            </div>
+            {#if config.binary_info.warning}
+              <p class="rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200" role="alert">
+                {config.binary_info.warning}
+              </p>
+            {/if}
+          {/if}
+          <p class="text-xs text-surface-500">Set PMETAL_BIN before opening PMetal to use a different one.</p>
         {:else}
           <p class="text-red-600 dark:text-red-400" role="alert">{config.pmetal_binary_error}</p>
         {/if}

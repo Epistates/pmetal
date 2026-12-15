@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-preview-cluster-placement"
+description = "Enables the preview_cluster_placement command without any pre-configured scope."
+commands.allow = ["preview_cluster_placement"]
+
+[[permission]]
+identifier = "deny-preview-cluster-placement"
+description = "Denies the preview_cluster_placement command without any pre-configured scope."
+commands.deny = ["preview_cluster_placement"]

@@ -8,12 +8,29 @@
     getTrendingModels,
     pickDirectory,
     searchHubModels,
+    verifyModelCheckpoint,
   } from '#lib/api.js';
   import type { CachedModel, HubSearchResult, ModelFitInfo, ModelInfo } from '#lib/api.js';
   import { formatBytes, formatEta, getStatusBadgeClass } from '#lib/utils.js';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
 
   let filter = $state('');
+  let verifying = $state(false);
+  let verifyReport = $state<Record<string, unknown> | null>(null);
+  let verifyError = $state<string | null>(null);
+
+  async function runVerify(path: string) {
+    verifying = true;
+    verifyError = null;
+    verifyReport = null;
+    try {
+      verifyReport = await verifyModelCheckpoint(path);
+    } catch (e) {
+      verifyError = errorMessage(e);
+    } finally {
+      verifying = false;
+    }
+  }
   const models = $derived(
     modelsStore.models.filter(
       (m) =>
@@ -145,7 +162,11 @@
     <div>
       <h1 class="text-2xl font-bold text-surface-900 dark:text-surface-100">Models</h1>
       <p class="text-surface-500 dark:text-surface-400 mt-1">
-        {modelsStore.models.length} on this Mac, from the Hugging Face cache, your training runs and folders you added.
+        {#if !modelsStore.loaded && modelsStore.loading}
+          Scanning models on this Mac…
+        {:else}
+          {modelsStore.models.length} on this Mac, from the Hugging Face cache, your training runs and folders you added.
+        {/if}
       </p>
     </div>
     <div class="flex gap-2">
@@ -204,8 +225,11 @@
         <label for="model-filter" class="sr-only">Filter models</label>
         <input id="model-filter" class="input" type="search" placeholder="Filter models…" bind:value={filter} />
       </div>
-      {#if modelsStore.loading && modelsStore.models.length === 0}
-        <p class="p-6 text-surface-500" role="status">Looking for models…</p>
+      {#if (modelsStore.loading || !modelsStore.loaded) && modelsStore.models.length === 0}
+        <div class="flex items-center gap-2.5 p-6 text-surface-500" role="status">
+          <div class="w-4 h-4 border-2 border-accent-500 border-t-transparent rounded-full animate-spin"></div>
+          <span>Scanning local models…</span>
+        </div>
       {:else if modelsStore.models.length === 0}
         <div class="p-8 text-center text-surface-500">
           <p class="font-medium text-surface-800 dark:text-surface-200">No models yet.</p>
@@ -218,19 +242,25 @@
           {#each models as model (model.path)}
             <li>
               <button
-                class="flex w-full items-center justify-between gap-3 px-6 py-3 text-left hover:bg-surface-50 dark:hover:bg-surface-700/40"
-                class:bg-primary-50={selected?.path === model.path}
+                class={selected?.path === model.path
+                  ? 'flex w-full items-center justify-between gap-3 px-6 py-3 text-left bg-primary-50 dark:bg-primary-900/20 hover:bg-primary-100/70 dark:hover:bg-primary-900/30'
+                  : 'flex w-full items-center justify-between gap-3 px-6 py-3 text-left hover:bg-surface-50 dark:hover:bg-surface-700/40'}
                 aria-current={selected?.path === model.path ? 'true' : undefined}
-                onclick={() => select(model)}
+                onclick={() => { verifyReport = null; verifyError = null; select(model); }}
               >
                 <span class="min-w-0">
                   <span class="block truncate text-sm font-medium">{model.id}</span>
                   <span class="block text-xs text-surface-500">
-                    {model.size_formatted} · {model.is_adapter ? 'LoRA adapter' : model.model_type}
+                    {model.size_formatted} · {model.profile?.family ?? (model.is_adapter ? 'LoRA adapter' : model.model_type)}
                     {#if model.base_model}· base {model.base_model.split('/').pop()}{/if}
                   </span>
                 </span>
                 <span class="flex items-center gap-1.5 shrink-0">
+                  {#if model.profile?.category === 'refused'}
+                    <span class="badge-danger">Unsupported</span>
+                  {:else if model.profile?.category && model.profile.category !== 'unknown'}
+                    <span class="badge-neutral uppercase text-[10px]">{model.profile.category}</span>
+                  {/if}
                   {#if model.is_adapter}<span class="badge-primary">Adapter</span>{/if}
                   <span class="badge-neutral">{SOURCE[model.source]}</span>
                 </span>
@@ -273,20 +303,74 @@
               </p>
             {/if}
             <div class="flex flex-wrap gap-2 pt-2">
-              {#if selected.is_adapter}
+              {#if selected.profile?.category === 'refused'}
+                <span class="text-xs text-red-600 dark:text-red-400">
+                  {selected.profile.unsupported_reason ?? 'Unsupported architecture family'}
+                </span>
+              {:else if selected.is_adapter}
+                {#if selected.base_model}
+                  <a
+                    class="btn-primary btn-sm"
+                    href={`/inference?model=${encodeURIComponent(selected.base_model)}&lora=${encodeURIComponent(selected.path)}`}
+                  >Chat with adapter</a>
+                {/if}
                 <a
-                  class="btn-primary btn-sm"
+                  class="btn-secondary btn-sm"
                   href={`/run/fuse?lora=${encodeURIComponent(selected.path)}${selected.base_model ? `&model=${encodeURIComponent(selected.base_model)}` : ''}`}
                 >Fuse</a>
+              {:else if selected.profile?.category === 'tts'}
+                <a class="btn-primary btn-sm" href={`/run/speak?model=${encodeURIComponent(selected.reference)}`}>Speak</a>
+                {#if selected.profile.capabilities.tts_variant === 'qwen3_base'}
+                  <a class="btn-secondary btn-sm" href={`/run/train_tts?model=${encodeURIComponent(selected.reference)}`}>Train voice</a>
+                {/if}
+                <a class="btn-secondary btn-sm" href={`/run/serve?tts_model=${encodeURIComponent(selected.reference)}`}>Serve TTS</a>
+              {:else if selected.profile?.category === 'asr'}
+                <a class="btn-primary btn-sm" href={`/run/transcribe?model=${encodeURIComponent(selected.reference)}`}>Transcribe</a>
+                {#if selected.profile.capabilities.supports_asr_train}
+                  <a class="btn-secondary btn-sm" href={`/run/train_asr?model=${encodeURIComponent(selected.reference)}`}>Train ASR</a>
+                {/if}
+                <a class="btn-secondary btn-sm" href={`/run/serve?stt_model=${encodeURIComponent(selected.reference)}`}>Serve ASR</a>
+              {:else if selected.profile?.category === 'forced_aligner'}
+                <a class="btn-primary btn-sm" href={`/run/transcribe?aligner=${encodeURIComponent(selected.reference)}`}>Use in Transcribe</a>
+              {:else if selected.profile?.category === 'image_gen'}
+                <a class="btn-primary btn-sm" href={`/run/image?model=${encodeURIComponent(selected.reference)}`}>Generate Image</a>
+                <a class="btn-secondary btn-sm" href={`/run/serve?image_gen_model=${encodeURIComponent(selected.reference)}`}>Serve Images</a>
+              {:else if selected.profile?.category === 'image_sr'}
+                <a class="btn-primary btn-sm" href={`/run/upscale?model=${encodeURIComponent(selected.reference)}`}>Upscale</a>
+                <a class="btn-secondary btn-sm" href={`/run/serve?image_model=${encodeURIComponent(selected.reference)}`}>Serve Upscale</a>
+              {:else if selected.profile?.category === 'video'}
+                <a class="btn-primary btn-sm" href={`/run/video?model=${encodeURIComponent(selected.reference)}`}>Generate Video</a>
+                <a class="btn-secondary btn-sm" href={`/run/serve?video_model=${encodeURIComponent(selected.reference)}`}>Serve Video</a>
+              {:else if selected.profile?.category === 'music'}
+                <a class="btn-primary btn-sm" href={`/run/compose?model=${encodeURIComponent(selected.reference)}`}>Compose Music</a>
+                <a class="btn-secondary btn-sm" href={`/run/serve?music_model=${encodeURIComponent(selected.reference)}`}>Serve Music</a>
+              {:else if selected.profile?.category === 'vocoder'}
+                <a class="btn-primary btn-sm" href={`/run/vocode?model=${encodeURIComponent(selected.reference)}`}>Vocode Mel</a>
+              {:else if selected.profile?.category === 'embedding'}
+                <a class="btn-primary btn-sm" href={`/run/embed_train?model=${encodeURIComponent(selected.reference)}`}>Train Embeddings</a>
+              {:else if selected.profile?.category === 'decision'}
+                <a class="btn-primary btn-sm" href={`/run/decide?model=${encodeURIComponent(selected.reference)}`}>Decide</a>
+                <a class="btn-secondary btn-sm" href={`/run/eval?model=${encodeURIComponent(selected.reference)}`}>Eval</a>
               {:else}
                 <a class="btn-primary btn-sm" href={`/run/train?model=${encodeURIComponent(selected.reference)}`}>Fine-tune</a>
                 <a class="btn-secondary btn-sm" href={`/inference?model=${encodeURIComponent(selected.reference)}`}>Chat</a>
                 <a class="btn-secondary btn-sm" href={`/run/serve?model=${encodeURIComponent(selected.reference)}`}>Serve</a>
-                <a class="btn-secondary btn-sm" href={`/run/quantize?model=${encodeURIComponent(selected.reference)}`}>Quantize</a>
+                {#if !selected.profile || selected.profile.capabilities.gguf_export}
+                  <a class="btn-secondary btn-sm" href={`/run/quantize?model=${encodeURIComponent(selected.reference)}`}>Quantize</a>
+                {/if}
                 <a class="btn-secondary btn-sm" href={`/run/eval?model=${encodeURIComponent(selected.reference)}`}>Eval</a>
               {/if}
+              <button type="button" class="btn-secondary btn-sm" disabled={verifying} onclick={() => selected && runVerify(selected.path)}>
+                {verifying ? 'Verifying…' : 'Verify'}
+              </button>
               <button class="btn-danger btn-sm ml-auto" onclick={() => (toDelete = selected)}>Delete…</button>
             </div>
+            {#if verifyError}
+              <p role="alert" class="text-xs text-red-600 dark:text-red-400">{verifyError}</p>
+            {/if}
+            {#if verifyReport}
+              <pre class="max-h-40 overflow-auto rounded bg-surface-50 dark:bg-surface-900/50 p-2 font-mono text-[11px] text-surface-700 dark:text-surface-300">{JSON.stringify(verifyReport, null, 2)}</pre>
+            {/if}
           </div>
         </section>
       {/if}

@@ -5,6 +5,7 @@
 
   const deviceInfo = $derived(deviceStore.info);
   const recentModels = $derived(modelsStore.models.slice(0, 6));
+  const modelsScanning = $derived(!modelsStore.loaded && modelsStore.loading);
   const active = $derived(jobsStore.active);
   const finished = $derived(jobsStore.jobs.filter((j) => j.state === 'completed').length);
   const failed = $derived(jobsStore.jobs.filter((j) => j.state === 'failed').length);
@@ -22,20 +23,20 @@
   <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
     <div class="stat-card">
       <p class="stat-label">Models on this Mac</p>
-      <p class="stat-value">{modelsStore.models.length}</p>
-      <p class="text-sm text-surface-500 mt-2">{formatBytes(totalSize)} in total</p>
+      <p class="stat-value">{modelsScanning ? '…' : modelsStore.models.length}</p>
+      <p class="text-sm text-surface-500 mt-2">{modelsScanning ? 'Scanning local cache…' : `${formatBytes(totalSize)} in total`}</p>
     </div>
     <div class="stat-card">
       <p class="stat-label">Running now</p>
-      <p class="stat-value">{active.length}</p>
+      <p class="stat-value">{jobsStore.loaded ? active.length : '…'}</p>
       <p class="text-sm text-surface-500 mt-2">
         <a href="/jobs" class="underline">All jobs</a>
       </p>
     </div>
     <div class="stat-card">
       <p class="stat-label">Finished</p>
-      <p class="stat-value">{finished}</p>
-      <p class="text-sm text-surface-500 mt-2">{failed} failed</p>
+      <p class="stat-value">{jobsStore.loaded ? finished : '…'}</p>
+      <p class="text-sm text-surface-500 mt-2">{jobsStore.loaded ? `${failed} failed` : 'Checking jobs…'}</p>
     </div>
     <div class="stat-card">
       <p class="stat-label">Device</p>
@@ -138,7 +139,12 @@
       <a href="/models" class="text-sm text-primary-600 hover:text-primary-700 dark:text-primary-400">View all</a>
     </div>
     <div class="card-body">
-      {#if recentModels.length === 0}
+      {#if modelsScanning}
+        <div class="flex items-center justify-center gap-2.5 py-6 text-surface-500" role="status">
+          <div class="w-4 h-4 border-2 border-accent-500 border-t-transparent rounded-full animate-spin"></div>
+          <span class="text-sm">Scanning local models…</span>
+        </div>
+      {:else if recentModels.length === 0}
         <p class="text-center py-6 text-surface-500">
           No models yet. <a class="underline" href="/models">Download one</a> from Hugging Face, or
           add a folder that has some.
@@ -152,7 +158,12 @@
               </div>
               <div class="min-w-0 flex-1">
                 <p class="font-medium text-sm truncate">{model.id.split('/').pop()}</p>
-                <p class="text-xs text-surface-500">{model.size_formatted} · {model.model_type}</p>
+                <p class="text-xs text-surface-500">
+                  {model.size_formatted} · {model.profile?.family ?? model.model_type}
+                  {#if model.profile?.category && model.profile.category !== 'unknown'}
+                    · <span class="uppercase">{model.profile.category}</span>
+                  {/if}
+                </p>
               </div>
             </li>
           {/each}

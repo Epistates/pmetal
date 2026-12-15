@@ -6,12 +6,13 @@
   import { jobsStore } from '#lib/jobs.svelte.js';
   import { onAppQuitting } from '#lib/api.js';
   import { SECTIONS } from '#lib/nav.js';
+  import QuickLauncher from '#lib/components/QuickLauncher.svelte';
 
   let { children } = $props();
 
-  let initialized = $state(false);
   let initError = $state<string | null>(null);
   let quitting = $state(false);
+  let launcherOpen = $state(false);
   let stopListening: (() => void) | null = null;
 
   let theme = $derived(configStore.theme);
@@ -43,7 +44,6 @@
         console.error('Failed to initialize stores:', e);
         initError = e instanceof Error ? e.message : String(e);
       }
-      initialized = true;
     })();
 
     return () => mq.removeEventListener('change', onChange);
@@ -137,6 +137,14 @@
     <header class="h-16 flex items-center justify-between px-6 bg-white dark:bg-surface-800 border-b border-surface-200 dark:border-surface-700">
       <div class="text-lg font-semibold text-surface-900 dark:text-surface-100">{title}</div>
       <div class="flex items-center gap-4">
+        <button
+          class="btn-ghost btn-sm flex items-center gap-1.5 text-xs text-surface-500 dark:text-surface-400"
+          aria-label="Open Quick Launcher"
+          onclick={() => (launcherOpen = true)}
+        >
+          <span>Quick Launch</span>
+          <kbd class="rounded bg-surface-100 px-1.5 py-0.5 text-[11px] dark:bg-surface-700">⌘K</kbd>
+        </button>
         <button class="btn-ghost btn-sm" aria-label="Toggle dark mode" onclick={toggleTheme}>
           <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" />
@@ -145,22 +153,15 @@
       </div>
     </header>
 
+    <QuickLauncher bind:open={launcherOpen} />
+
     <div class="flex-1 overflow-y-auto scrollbar-thin p-6" id="main-content" tabindex="-1">
-      {#if initialized}
-        {#if initError}
-          <div class="mb-4 rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800 dark:border-red-900 dark:bg-red-950/40 dark:text-red-200" role="alert">
-            PMetal could not finish loading: {initError}. Some pages may be empty; restart the app if this keeps happening.
-          </div>
-        {/if}
-        {@render children()}
-      {:else}
-        <div class="flex items-center justify-center h-full" role="status">
-          <div class="text-center">
-            <div class="w-12 h-12 border-4 border-accent-500 border-t-transparent rounded-full animate-spin mx-auto mb-4"></div>
-            <p class="text-surface-500 dark:text-surface-400">Loading PMetal…</p>
-          </div>
+      {#if initError}
+        <div class="mb-4 rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800 dark:border-red-900 dark:bg-red-950/40 dark:text-red-200" role="alert">
+          PMetal could not finish loading: {initError}. Some pages may be empty; restart the app if this keeps happening.
         </div>
       {/if}
+      {@render children()}
     </div>
   </main>
 
