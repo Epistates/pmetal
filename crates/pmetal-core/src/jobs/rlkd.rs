@@ -14,6 +14,7 @@ pub struct RlkdSpec {
         group = "Models",
         argv = "--model",
         kind = "model_picker",
+        accepts = "causal_or_vlm",
         required
     )]
     #[serde(default)]
@@ -24,6 +25,7 @@ pub struct RlkdSpec {
         group = "Models",
         argv = "--teacher-model",
         kind = "model_picker",
+        accepts = "causal_or_vlm",
         required
     )]
     #[serde(default)]

@@ -50,6 +50,7 @@ pub struct UpscaleSpec {
         group = "Model",
         argv = "--model",
         kind = "model_picker",
+        accepts = "image_sr",
         default = "kandinskylab/Kandinsky-ImageSR-2.0",
         always,
         help = "Hugging Face repo ID or local Kandinsky ImageSR bundle directory",
@@ -233,6 +234,7 @@ pub struct UpscaleSpec {
         argv = "--vae-tile-size",
         min = 64,
         max = 4096,
+        visible_when = "vae_tiling == true",
         help = "Pixel tile size used when --vae-tiling is enabled (default: 512)"
     )]
     #[serde(default)]

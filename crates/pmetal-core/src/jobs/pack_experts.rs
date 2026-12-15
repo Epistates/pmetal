@@ -13,6 +13,7 @@ pub struct PackExpertsSpec {
         group = "Source",
         argv = "--model",
         kind = "model_picker",
+        accepts = "moe",
         required
     )]
     #[serde(default)]

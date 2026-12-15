@@ -16,6 +16,7 @@ pub struct TrainTtsSpec {
         group = "Model",
         argv = "--model",
         kind = "model_picker",
+        accepts = "qwen3_tts_base",
         help = "A Qwen3-TTS Base model (Qwen/Qwen3-TTS-12Hz-0.6B-Base, Qwen/Qwen3-TTS-12Hz-1.7B-Base)",
         required
     )]
@@ -48,6 +49,7 @@ pub struct TrainTtsSpec {
         group = "Data",
         argv = "--reference",
         kind = "path",
+        widget = "audio_file",
         help = "A few seconds of the speaker, for their voice; default: the dataset's ref_audio, else its first recording"
     )]
     #[serde(default)]

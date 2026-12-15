@@ -15,6 +15,7 @@ pub struct TrainMtpSpec {
         group = "Model",
         argv = "--model",
         kind = "model_picker",
+        accepts = "mtp_target",
         required
     )]
     #[serde(default)]
@@ -49,7 +50,8 @@ pub struct TrainMtpSpec {
         help = "Predictor layers to create when no checkpoint is given (Qwen)",
         min = 1,
         max = 64,
-        default_int = 1
+        default_int = 1,
+        visible_when = "family != gemma4"
     )]
     #[serde(default = "default_mtp_layers")]
     pub mtp_layers: usize,
@@ -61,7 +63,8 @@ pub struct TrainMtpSpec {
         help = "Assistant layers to create when no checkpoint is given (Gemma)",
         min = 1,
         max = 64,
-        default_int = 2
+        default_int = 2,
+        visible_when = "family != qwen3-next"
     )]
     #[serde(default = "default_assistant_layers")]
     pub assistant_layers: usize,
@@ -73,7 +76,8 @@ pub struct TrainMtpSpec {
         help = "Gemma generation_config.json num_assistant_tokens",
         min = 1,
         max = 64,
-        default_int = 6
+        default_int = 6,
+        visible_when = "family != qwen3-next"
     )]
     #[serde(default = "default_assistant_tokens")]
     pub num_assistant_tokens: usize,

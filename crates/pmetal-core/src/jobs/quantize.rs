@@ -13,6 +13,7 @@ pub struct QuantizeSpec {
         group = "Source",
         argv = "--model",
         kind = "model_picker",
+        accepts = "quantizable",
         required
     )]
     #[serde(default)]

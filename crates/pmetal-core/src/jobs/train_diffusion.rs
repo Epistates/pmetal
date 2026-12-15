@@ -15,6 +15,7 @@ pub struct TrainDiffusionSpec {
         group = "Model",
         argv = "--model",
         kind = "model_picker",
+        accepts = "diffusion_lm",
         help = "A DiffusionGemma checkpoint",
         required
     )]

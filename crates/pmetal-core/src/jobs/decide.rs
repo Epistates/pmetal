@@ -14,6 +14,7 @@ pub struct DecideSpec {
         group = "Model",
         argv = "--model",
         kind = "model_picker",
+        accepts = "decision",
         required
     )]
     #[serde(default)]

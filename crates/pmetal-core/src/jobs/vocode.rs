@@ -13,6 +13,7 @@ pub struct VocodeSpec {
         group = "Model",
         argv = "--model",
         kind = "model_picker",
+        accepts = "vocoder",
         help = "A BigVGAN release (nvidia/bigvgan_v2_24khz_100band_256x) or a directory holding its config.json and weights",
         required
     )]
@@ -24,6 +25,7 @@ pub struct VocodeSpec {
         group = "Input",
         argv = "--input",
         kind = "path",
+        widget = "audio_file",
         help = "A WAV file (re-synthesized through the model's own mel front end) or a safetensors file holding a log-mel spectrogram `mel` [bins, frames]",
         required
     )]

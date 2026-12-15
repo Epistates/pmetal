@@ -29,6 +29,7 @@ pub struct MergeSpec {
         group = "Models",
         argv = "--model-a",
         kind = "model_picker",
+        accepts = "causal_or_vlm",
         help = "First model (required unless --config is given)"
     )]
     #[serde(default)]
@@ -39,6 +40,7 @@ pub struct MergeSpec {
         group = "Models",
         argv = "--model-b",
         kind = "model_picker",
+        accepts = "causal_or_vlm",
         help = "Second model (required unless --config is given)"
     )]
     #[serde(default)]
@@ -68,7 +70,9 @@ pub struct MergeSpec {
         label = "Base Model",
         group = "Models",
         argv = "--base",
-        kind = "model_picker"
+        kind = "model_picker",
+        accepts = "causal_or_vlm",
+        visible_when = "method != linear && method != slerp && method != multislerp && method != passthrough"
     )]
     #[serde(default)]
     pub base: Option<String>,
@@ -79,7 +83,8 @@ pub struct MergeSpec {
         argv = "--t",
         min = 0.0,
         max = 1.0,
-        default_float = 0.5
+        default_float = 0.5,
+        visible_when = "method == slerp || method == multislerp"
     )]
     #[serde(default = "default_t")]
     pub t: f32,

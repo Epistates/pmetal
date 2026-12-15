@@ -42,6 +42,7 @@ pub struct ComposeSpec {
         group = "Model",
         argv = "--model",
         kind = "model_picker",
+        accepts = "music",
         default = "ACE-Music/ACE-Music-V1-Flash",
         always,
         help = "Hugging Face repo ID or local ACE-Music bundle directory",
@@ -54,6 +55,7 @@ pub struct ComposeSpec {
         label = "Caption",
         group = "Composition",
         argv = "--caption",
+        widget = "textarea",
         help = "Musical style, instrumentation, genre, vocals, and mood description",
         required
     )]
@@ -64,6 +66,7 @@ pub struct ComposeSpec {
         label = "Lyrics",
         group = "Composition",
         argv = "--lyrics",
+        widget = "textarea",
         help = "Song lyrics with section tags (e.g. [Verse] ...); blank produces instrumental"
     )]
     #[serde(default)]
@@ -214,6 +217,7 @@ pub struct ComposeSpec {
         enum_options = ["midpoint", "ab3", "euler"],
         default = "midpoint",
         always,
+        visible_when = "no_music == false",
         help = "Flow-matching ODE solver for the DiT"
     )]
     #[serde(default = "default_sampler")]
@@ -225,6 +229,7 @@ pub struct ComposeSpec {
         argv = "--steps",
         min = 1,
         max = 100,
+        visible_when = "no_music == false",
         help = "DiT ODE step count (1..=100; defaults to solver default: 16 midpoint, 15 ab3, 50 euler)"
     )]
     #[serde(default)]
@@ -237,6 +242,7 @@ pub struct ComposeSpec {
         min = 12,
         max = 32,
         default_int = 16,
+        visible_when = "no_music == false",
         help = "Overlap crossfade frames per streaming DiT window (12, 16, or 32)"
     )]
     #[serde(default = "default_redo")]
@@ -249,6 +255,7 @@ pub struct ComposeSpec {
         min = 1.0,
         max = 20.0,
         default_float = 1.0,
+        visible_when = "no_music == false",
         help = "Guidance scale (1.0 disables unconditional pass; >1.0 enables APG/CFG)"
     )]
     #[serde(default = "default_cfg_scale")]

@@ -566,6 +566,11 @@ struct FieldAttrs {
     required: Option<Span>,
     skip_descriptor: bool,
     skip_argv: bool,
+
+    // UI hints & capability predicates.
+    accepts: Option<String>,
+    widget: Option<String>,
+    visible_when: Option<String>,
 }
 
 struct ParsedField {
@@ -834,6 +839,15 @@ fn parse_field_attrs(attrs: &[Attribute]) -> syn::Result<FieldAttrs> {
             } else if path.is_ident("skip_argv") {
                 reject_duplicate(&meta, out.skip_argv)?;
                 out.skip_argv = true;
+            } else if path.is_ident("accepts") {
+                reject_duplicate(&meta, out.accepts.is_some())?;
+                out.accepts = Some(parse_str_value(&meta)?);
+            } else if path.is_ident("widget") {
+                reject_duplicate(&meta, out.widget.is_some())?;
+                out.widget = Some(parse_str_value(&meta)?);
+            } else if path.is_ident("visible_when") {
+                reject_duplicate(&meta, out.visible_when.is_some())?;
+                out.visible_when = Some(parse_str_value(&meta)?);
             } else {
                 return Err(meta.error("unknown #[job(...)] key"));
             }
@@ -1158,6 +1172,18 @@ fn emit_descriptor(field: &ParsedField) -> syn::Result<TokenStream2> {
         Some(s) => quote! { ::std::option::Option::Some(#s) },
         None => quote! { ::std::option::Option::None },
     };
+    let accepts_lit = match &attrs.accepts {
+        Some(s) => quote! { ::std::option::Option::Some(#s) },
+        None => quote! { ::std::option::Option::None },
+    };
+    let widget_lit = match &attrs.widget {
+        Some(s) => quote! { ::std::option::Option::Some(#s) },
+        None => quote! { ::std::option::Option::None },
+    };
+    let visible_when_lit = match &attrs.visible_when {
+        Some(s) => quote! { ::std::option::Option::Some(#s) },
+        None => quote! { ::std::option::Option::None },
+    };
 
     let kind_tokens = emit_field_kind(field)?;
     let default_tokens = emit_default_value(field);
@@ -1183,6 +1209,9 @@ fn emit_descriptor(field: &ParsedField) -> syn::Result<TokenStream2> {
             argv: #argv_lit,
             argv_optional: #argv_optional,
             shape: #shape,
+            accepts: #accepts_lit,
+            widget: #widget_lit,
+            visible_when: #visible_when_lit,
         }
     })
 }

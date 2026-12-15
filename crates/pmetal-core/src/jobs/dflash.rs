@@ -13,6 +13,7 @@ pub struct DflashSpec {
         group = "Models",
         argv = "--target",
         kind = "model_picker",
+        accepts = "dflash_target",
         required
     )]
     #[serde(default)]
@@ -23,12 +24,19 @@ pub struct DflashSpec {
         group = "Models",
         argv = "--draft",
         kind = "model_picker",
+        accepts = "drafter",
         required
     )]
     #[serde(default)]
     pub draft: String,
 
-    #[job(label = "Prompt", group = "Input", argv = "--prompt", required)]
+    #[job(
+        label = "Prompt",
+        group = "Input",
+        argv = "--prompt",
+        widget = "textarea",
+        required
+    )]
     #[serde(default)]
     pub prompt: String,
 

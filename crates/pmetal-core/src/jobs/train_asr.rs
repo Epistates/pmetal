@@ -16,6 +16,7 @@ pub struct TrainAsrSpec {
         group = "Model",
         argv = "--model",
         kind = "model_picker",
+        accepts = "qwen3_asr",
         help = "A Qwen3-ASR release, not quantized (Qwen/Qwen3-ASR-1.7B, Qwen/Qwen3-ASR-0.6B)",
         required
     )]

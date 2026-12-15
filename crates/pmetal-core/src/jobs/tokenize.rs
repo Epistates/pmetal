@@ -33,6 +33,7 @@ pub struct TokenizeSpec {
         group = "Tokenizer",
         argv = "--tokenizer",
         kind = "model_picker",
+        accepts = "causal_or_vlm",
         required
     )]
     #[serde(default)]

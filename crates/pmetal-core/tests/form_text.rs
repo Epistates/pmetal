@@ -106,6 +106,7 @@ macro_rules! for_every_spec {
         $callback!(TrainTtsSpec);
         $callback!(TrainAsrSpec);
         $callback!(UpscaleSpec);
+        $callback!(VideoSpec);
     }};
 }
 

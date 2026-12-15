@@ -80,10 +80,14 @@ pub enum JobKind {
     Vocode,
     /// Speak a line (text to speech).
     Speak,
+    /// Generate or edit images with FLUX.1.
+    Image,
     /// Super-resolve an image (Kandinsky ImageSR).
     Upscale,
     /// Compose stereo music from text captions and lyrics (ACE-Music).
     Compose,
+    /// Generate video clips with Wan2.2 / Wan2.1 pipelines.
+    Video,
     /// Transcribe a recording (speech to text).
     Transcribe,
     /// Fine-tune a text-to-speech model on one speaker.

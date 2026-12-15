@@ -14,7 +14,8 @@ pub struct TranscribeSpec {
         group = "Model",
         argv = "--model",
         kind = "model_picker",
-        help = "An ASR model (CohereLabs/cohere-transcribe-2.0-nano, mlx-community/Qwen3-ASR-1.7B-8bit, ...)",
+        accepts = "asr",
+        help = "An ASR model (CohereLabs/cohere-transcribe-2.0-nano, mlx-community/Qwen3-ASR-1.7B-8bit, Whisper, FishOmni)",
         required
     )]
     #[serde(default)]
@@ -25,6 +26,7 @@ pub struct TranscribeSpec {
         group = "Input",
         argv = "--input",
         kind = "path",
+        widget = "audio_file",
         help = "The recording: WAV, FLAC, MP3, AAC or ALAC in M4A or MP4, Opus in Ogg, AIFF or CAF, at any rate",
         required
     )]
@@ -44,7 +46,9 @@ pub struct TranscribeSpec {
         label = "Likely Words",
         group = "Input",
         argv = "--prompt",
-        help = "Words the recording is likely to hold (product names, people, jargon), which come out spelled as given more often"
+        widget = "textarea",
+        visible_when = "model.supports_prompt",
+        help = "Words or instructions the recording is likely to hold (Qwen3-ASR / FishOmni)"
     )]
     #[serde(default)]
     pub prompt: Option<String>,
@@ -54,10 +58,36 @@ pub struct TranscribeSpec {
         group = "Model",
         argv = "--aligner",
         kind = "model_picker",
+        accepts = "aligner",
+        visible_when = "model.supports_aligner",
         help = "A Qwen3-ForcedAligner model, to time each word (Qwen/Qwen3-ForcedAligner-0.6B)"
     )]
     #[serde(default)]
     pub aligner: Option<String>,
+
+    #[job(
+        label = "Dictation Mode",
+        group = "Input",
+        argv = "--mode",
+        kind = "enum",
+        enum_options = ["verbatim", "clean"],
+        visible_when = "model.supports_dictation_mode",
+        help = "Cohere Transcribe 2.0 formatting: verbatim keeps fillers/disfluencies, clean omits them"
+    )]
+    #[serde(default)]
+    pub mode: Option<String>,
+
+    #[job(
+        label = "Disable Punctuation",
+        group = "Input",
+        argv = "--no-punctuation",
+        flag,
+        default_bool = false,
+        visible_when = "model.supports_dictation_mode",
+        help = "Cohere Transcribe 2.0: emit unpunctuated lowercase text"
+    )]
+    #[serde(default)]
+    pub no_punctuation: bool,
 
     #[job(
         label = "Format",
@@ -66,7 +96,7 @@ pub struct TranscribeSpec {
         kind = "enum",
         enum_options = ["text", "json"],
         default = "text",
-        help = "text: the transcript alone; json: the text, the language and, with an aligner, each word's start and end in seconds"
+        help = "text: the transcript alone; json: the text, the language and, with an aligner or native alignment, each word's start and end in seconds"
     )]
     #[serde(default = "default_format")]
     pub format: String,
@@ -94,6 +124,8 @@ impl Default for TranscribeSpec {
             language: None,
             prompt: None,
             aligner: None,
+            mode: None,
+            no_punctuation: false,
             format: default_format(),
             output: None,
         }
@@ -106,6 +138,7 @@ impl TranscribeSpec {
             &mut self.language,
             &mut self.prompt,
             &mut self.aligner,
+            &mut self.mode,
             &mut self.output,
         ] {
             if field.as_deref().is_some_and(|v| v.trim().is_empty()) {

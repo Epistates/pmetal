@@ -22,6 +22,7 @@ pub struct TrainSpec {
         group = "Model",
         argv = "--model",
         kind = "model_picker",
+        accepts = "causal_or_vlm",
         required
     )]
     #[serde(default)]
@@ -350,7 +351,8 @@ pub struct TrainSpec {
         argv = "--lora-r",
         min = 1,
         max = 1024,
-        default_int = 16
+        default_int = 16,
+        visible_when = "full_finetune == false"
     )]
     #[serde(default = "default_lora_r")]
     pub lora_r: usize,
@@ -361,7 +363,8 @@ pub struct TrainSpec {
         argv = "--lora-alpha",
         min = 1.0,
         max = 1024.0,
-        default_float = 32.0
+        default_float = 32.0,
+        visible_when = "full_finetune == false"
     )]
     #[serde(default = "default_lora_alpha")]
     pub lora_alpha: f32,
@@ -371,7 +374,8 @@ pub struct TrainSpec {
         group = "LoRA",
         argv = "--dora",
         flag,
-        default_bool = false
+        default_bool = false,
+        visible_when = "full_finetune == false"
     )]
     #[serde(default)]
     pub dora: bool,
@@ -381,7 +385,8 @@ pub struct TrainSpec {
         group = "LoRA",
         argv = "--rslora",
         flag,
-        default_bool = false
+        default_bool = false,
+        visible_when = "full_finetune == false"
     )]
     #[serde(default)]
     pub rslora: bool,
@@ -392,7 +397,8 @@ pub struct TrainSpec {
         argv = "--lora-dropout",
         min = 0.0,
         max = 1.0,
-        default_float = 0.0
+        default_float = 0.0,
+        visible_when = "full_finetune == false"
     )]
     #[serde(default)]
     pub lora_dropout: f32,
@@ -402,6 +408,7 @@ pub struct TrainSpec {
         group = "LoRA",
         argv = "--lora-targets",
         csv,
+        visible_when = "full_finetune == false",
         help = "Projections to adapt, e.g. q_proj,v_proj; empty adapts every linear layer. MoE routers never are"
     )]
     #[serde(default)]
@@ -414,6 +421,7 @@ pub struct TrainSpec {
         kind = "enum",
         enum_options = ["standard", "pissa", "olora", "loftq"],
         default = "standard",
+        visible_when = "full_finetune == false",
         help = "How LoRA A/B weights are initialized (standard, pissa, olora, loftq)"
     )]
     #[serde(default = "default_lora_init")]
@@ -425,6 +433,7 @@ pub struct TrainSpec {
         argv = "--loraplus-lr-ratio",
         min = 1.0,
         max = 100.0,
+        visible_when = "full_finetune == false",
         help = "LoRA+ learning-rate multiplier for B matrices relative to A matrices (e.g. 16.0)"
     )]
     #[serde(default)]
@@ -435,7 +444,8 @@ pub struct TrainSpec {
         group = "LoRA",
         argv = "--quantization",
         kind = "enum",
-        enum_options = ["none", "nf4", "fp4", "mxfp4", "int8"]
+        enum_options = ["none", "nf4", "fp4", "mxfp4", "int8"],
+        visible_when = "full_finetune == false"
     )]
     #[serde(default)]
     pub quantization: Option<String>,
@@ -446,7 +456,8 @@ pub struct TrainSpec {
         argv = "--quant-block-size",
         min = 1,
         max = 4096,
-        default_int = 64
+        default_int = 64,
+        visible_when = "full_finetune == false && quantization in nf4,fp4,mxfp4,int8"
     )]
     #[serde(default = "default_quant_block_size")]
     pub quant_block_size: usize,
@@ -456,7 +467,8 @@ pub struct TrainSpec {
         group = "LoRA",
         argv = "--double-quant",
         flag,
-        default_bool = false
+        default_bool = false,
+        visible_when = "full_finetune == false && quantization in nf4,fp4,mxfp4,int8"
     )]
     #[serde(default)]
     pub double_quant: bool,
@@ -515,7 +527,8 @@ pub struct TrainSpec {
         group = "Compute",
         argv = "--no-sequence-packing",
         flag,
-        default_bool = false
+        default_bool = false,
+        visible_when = "model.packed_seq"
     )]
     #[serde(default)]
     pub no_sequence_packing: bool,
@@ -556,7 +569,8 @@ pub struct TrainSpec {
         group = "Compute",
         argv = "--ane",
         flag,
-        default_bool = false
+        default_bool = false,
+        visible_when = "full_finetune == false && model.ane"
     )]
     #[serde(default)]
     pub ane: bool,
@@ -567,6 +581,7 @@ pub struct TrainSpec {
         argv = "--stream-layers",
         flag,
         default_bool = false,
+        visible_when = "full_finetune == false",
         help = "Stream frozen transformer layers directly from safetensors shards to train models larger than GPU memory"
     )]
     #[serde(default)]
@@ -578,6 +593,7 @@ pub struct TrainSpec {
         argv = "--tune-vision",
         valued,
         default_bool = true,
+        visible_when = "model.vision && full_finetune == false",
         help = "Attach LoRA adapters to VLM vision encoder projections"
     )]
     #[serde(default = "default_train_true")]
@@ -589,6 +605,7 @@ pub struct TrainSpec {
         argv = "--tune-projector",
         valued,
         default_bool = true,
+        visible_when = "model.vision && full_finetune == false",
         help = "Attach LoRA adapters to VLM multimodal projector / merger layers"
     )]
     #[serde(default = "default_train_true")]
@@ -600,6 +617,7 @@ pub struct TrainSpec {
         argv = "--tune-language",
         valued,
         default_bool = true,
+        visible_when = "model.vision && full_finetune == false",
         help = "Attach LoRA adapters to language decoder projections"
     )]
     #[serde(default = "default_train_true")]
@@ -622,6 +640,7 @@ pub struct TrainSpec {
         argv = "--freeze-embeddings",
         flag,
         default_bool = false,
+        visible_when = "full_finetune == true",
         help = "With --full, keep the input token embedding as loaded (a model that ties its output head to it keeps the head too): saves its gradient and optimizer state"
     )]
     #[serde(default)]
@@ -633,6 +652,7 @@ pub struct TrainSpec {
         argv = "--no-memory-check",
         flag,
         default_bool = false,
+        visible_when = "full_finetune == true",
         help = "With --full, run without checking the memory estimate against the device's working set"
     )]
     #[serde(default)]
@@ -641,7 +661,8 @@ pub struct TrainSpec {
     #[job(
         label = "Pack Max Seq Len",
         group = "Compute",
-        argv = "--pack-max-seq-len"
+        argv = "--pack-max-seq-len",
+        visible_when = "no_sequence_packing == false && model.packed_seq"
     )]
     #[serde(default)]
     pub pack_max_seq_len: Option<usize>,
@@ -650,6 +671,7 @@ pub struct TrainSpec {
         label = "Distributed Peers",
         group = "Distributed",
         argv = "--distributed-peers",
+        visible_when = "distributed_auto == false",
         help = "Comma-separated peer addresses"
     )]
     #[serde(default)]
@@ -666,7 +688,8 @@ pub struct TrainSpec {
     pub distributed_auto: bool,
 
     #[job(label = "Compression", group = "Distributed", argv = "--compression-strategy", kind = "enum",
-          enum_options = ["none", "topk", "fp16", "random"], default = "none")]
+          enum_options = ["none", "topk", "fp16", "random"], default = "none",
+          visible_when = "distributed_auto == true || distributed_peers != \"\"")]
     #[serde(default = "default_compression_strategy")]
     pub compression_strategy: String,
 
@@ -677,6 +700,7 @@ pub struct TrainSpec {
         min = 1,
         max = 65535,
         default_int = 52416,
+        visible_when = "distributed_auto == true || distributed_peers != \"\"",
         help = "Port used for ring gradient synchronization"
     )]
     #[serde(default = "default_gradient_port")]
@@ -689,6 +713,7 @@ pub struct TrainSpec {
         min = 0.0001,
         max = 1.0,
         default_float = 0.01,
+        visible_when = "(distributed_auto == true || distributed_peers != \"\") && compression_strategy == topk",
         help = "Fraction of gradient elements kept per step under topk compression"
     )]
     #[serde(default = "default_topk_ratio")]
@@ -700,6 +725,7 @@ pub struct TrainSpec {
         argv = "--no-error-feedback",
         flag,
         default_bool = false,
+        visible_when = "(distributed_auto == true || distributed_peers != \"\") && compression_strategy != none",
         help = "Disable residual error feedback accumulation for lossy gradient compression"
     )]
     #[serde(default)]
@@ -711,6 +737,7 @@ pub struct TrainSpec {
         argv = "--diloco-sync-every",
         min = 1,
         max = 100000,
+        visible_when = "distributed_auto == true || distributed_peers != \"\"",
         help = "Run this many local optimizer steps before averaging pseudo-gradients across Macs with DiLoCo outer Nesterov momentum"
     )]
     #[serde(default)]
@@ -723,6 +750,7 @@ pub struct TrainSpec {
         min = 0,
         max = 2,
         default_int = 0,
+        visible_when = "distributed_auto == true || distributed_peers != \"\"",
         help = "Distributed memory sharding stage (0 = DDP, 1 = sharded optimizer state, 2 = sharded optimizer state + gradients)"
     )]
     #[serde(default)]
@@ -863,7 +891,11 @@ impl TrainSpec {
             }
             return errs;
         }
-        if self.quantization.is_some() {
+        if self
+            .quantization
+            .as_deref()
+            .is_some_and(|q| !q.is_empty() && !q.eq_ignore_ascii_case("none"))
+        {
             errs.push(FieldError::new(
                 "quantization",
                 "cannot be combined with --full: the weights themselves train, and a quantized base cannot (QLoRA is the quantized way to fine-tune)",

@@ -15,6 +15,7 @@ pub struct TrainDraftSpec {
         group = "Model",
         argv = "--target",
         kind = "model_picker",
+        accepts = "dflash_target",
         help = "The frozen Qwen3 target",
         required
     )]

@@ -21,6 +21,7 @@
 extern crate self as pmetal_core;
 
 pub mod adamw;
+pub mod capabilities;
 mod config;
 mod config_file;
 pub mod constants;
@@ -42,6 +43,7 @@ mod traits;
 mod types;
 mod validation;
 
+pub use capabilities::*;
 pub use config::*;
 pub use config_file::{FullTrainingConfig, LoadedConfig};
 pub use control::{LR_CONTROL_FILE, LrControlCommand, lr_control_path, write_lr_control};

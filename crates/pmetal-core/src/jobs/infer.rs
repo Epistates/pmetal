@@ -14,6 +14,7 @@ pub struct InferSpec {
         group = "Model",
         argv = "--model",
         kind = "model_picker",
+        accepts = "any_chat",
         required
     )]
     #[serde(default)]
@@ -32,6 +33,7 @@ pub struct InferSpec {
         label = "Prompt",
         group = "Input",
         argv = "--prompt",
+        widget = "textarea",
         help = "The text to answer; give this or a messages file"
     )]
     #[serde(default)]
@@ -148,6 +150,7 @@ pub struct InferSpec {
         label = "Reasoning Effort",
         group = "Input",
         argv = "--reasoning-effort",
+        visible_when = "model.reasoning_effort",
         help = "For chat templates with a reasoning_effort control: xhigh | medium | low on Qwen3.8, low | medium | high on gpt-oss"
     )]
     #[serde(default)]
@@ -208,7 +211,8 @@ pub struct InferSpec {
         label = "Draft Model",
         group = "Compute",
         argv = "--draft-model",
-        kind = "model_picker"
+        kind = "model_picker",
+        accepts = "drafter"
     )]
     #[serde(default)]
     pub draft_model: Option<String>,
@@ -218,6 +222,7 @@ pub struct InferSpec {
         group = "Input",
         argv = "--image",
         repeat,
+        visible_when = "model.chat_vision",
         help = "Image files shown before the prompt text, in order (Qwen3.5-family vision models)"
     )]
     #[serde(default)]
@@ -228,6 +233,7 @@ pub struct InferSpec {
         group = "Input",
         argv = "--video",
         repeat,
+        visible_when = "model.video_input",
         help = "Directories of extracted video frames, shown after the images, in order"
     )]
     #[serde(default)]
@@ -239,6 +245,7 @@ pub struct InferSpec {
         argv = "--video-fps",
         min = 0.001,
         max = 1000.0,
+        visible_when = "model.video_input",
         help = "Frame rate the video frames were extracted at (24 when not given)"
     )]
     #[serde(default)]
@@ -261,6 +268,7 @@ pub struct InferSpec {
         argv = "--top-logits",
         min = 1,
         max = 1000,
+        visible_when = "json == true",
         help = "Include the first generation step's top-k token IDs and raw logit values in --json output"
     )]
     #[serde(default)]
@@ -272,6 +280,7 @@ pub struct InferSpec {
         argv = "--mtp",
         flag,
         default_bool = false,
+        visible_when = "model.mtp",
         help = "Bundled Qwen3Next/Qwen3.6 multi-token-prediction speculative decoding"
     )]
     #[serde(default)]
@@ -282,6 +291,7 @@ pub struct InferSpec {
         group = "Speculative decoding",
         argv = "--mtp-model",
         kind = "path",
+        visible_when = "model.mtp || mtp == true",
         help = "Qwen MTP checkpoint directory; defaults to the mtp.* weights bundled in the model"
     )]
     #[serde(default)]
@@ -294,6 +304,7 @@ pub struct InferSpec {
         min = 1,
         max = 16,
         default_int = 3,
+        visible_when = "model.mtp || mtp == true",
         help = "Draft tokens verified per speculative step"
     )]
     #[serde(default = "default_mtp_draft_tokens")]
@@ -317,7 +328,8 @@ pub struct InferSpec {
         label = "Experts Dir",
         group = "Model",
         argv = "--experts-dir",
-        kind = "path"
+        kind = "path",
+        visible_when = "model.moe"
     )]
     #[serde(default)]
     pub experts_dir: Option<String>,
@@ -327,6 +339,8 @@ pub struct InferSpec {
         group = "Model",
         argv = "--ple-model",
         kind = "model_picker",
+        accepts = "ple_donor",
+        visible_when = "model.ple",
         help = "Checkpoint (HF id or local path) supplying higher-precision PLE / n-gram weights for Gemma 4 or Qwen4-Exp"
     )]
     #[serde(default)]
@@ -339,6 +353,7 @@ pub struct InferSpec {
         kind = "enum",
         enum_options = ["auto", "off", "on", "disable"],
         default = "auto",
+        visible_when = "model.ple",
         help = "Stream or drop PLE / n-gram tables (auto = offload when > 2 GiB, disable = drop)"
     )]
     #[serde(default = "default_ple_offload")]
@@ -349,7 +364,8 @@ pub struct InferSpec {
         group = "Compute",
         argv = "--ane",
         flag,
-        default_bool = false
+        default_bool = false,
+        visible_when = "model.ane"
     )]
     #[serde(default)]
     pub ane: bool,
@@ -358,7 +374,8 @@ pub struct InferSpec {
         label = "ANE Max Context",
         group = "Compute",
         argv = "--ane-max-seq-len",
-        default_int = 4096
+        default_int = 4096,
+        visible_when = "ane == true || backend == ane"
     )]
     #[serde(default = "default_ane_max_seq_len")]
     pub ane_max_seq_len: usize,
@@ -379,7 +396,8 @@ pub struct InferSpec {
         argv = "--benchmark-iters",
         min = 1,
         max = 1_000_000,
-        default_int = 5
+        default_int = 5,
+        visible_when = "benchmark == true"
     )]
     #[serde(default = "default_benchmark_iters")]
     pub benchmark_iters: usize,
@@ -387,7 +405,8 @@ pub struct InferSpec {
     #[job(
         label = "Benchmark Prompt Tokens",
         group = "Benchmark",
-        argv = "--benchmark-prompt-tokens"
+        argv = "--benchmark-prompt-tokens",
+        visible_when = "benchmark == true"
     )]
     #[serde(default)]
     pub benchmark_prompt_tokens: Option<usize>,
@@ -406,7 +425,8 @@ pub struct InferSpec {
         label = "Profile Output",
         group = "Benchmark",
         argv = "--profile-output",
-        kind = "path"
+        kind = "path",
+        visible_when = "profile_layers == true"
     )]
     #[serde(default)]
     pub profile_output: Option<String>,

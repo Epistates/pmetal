@@ -18,6 +18,7 @@ pub struct PreferenceSpec {
         group = "Model",
         argv = "--model",
         kind = "model_picker",
+        accepts = "causal_or_vlm",
         required
     )]
     #[serde(default)]
@@ -67,6 +68,7 @@ pub struct PreferenceSpec {
         min = 0.0,
         max = 10.0,
         default_float = 0.5,
+        visible_when = "loss == simpo",
         help = "Target reward margin over β (SimPO only)"
     )]
     #[serde(default = "default_simpo_gamma_ratio")]
@@ -79,6 +81,7 @@ pub struct PreferenceSpec {
         min = 0.0,
         max = 0.49,
         default_float = 0.0,
+        visible_when = "loss == dpo",
         help = "Share of labels assumed flipped; enables Robust DPO (DPO only, 0.1 typical)"
     )]
     #[serde(default)]
@@ -91,6 +94,7 @@ pub struct PreferenceSpec {
         min = 0.0,
         max = 100.0,
         default_float = 1.0,
+        visible_when = "loss == kto",
         help = "KTO only"
     )]
     #[serde(default = "default_weight")]
@@ -103,6 +107,7 @@ pub struct PreferenceSpec {
         min = 0.0,
         max = 100.0,
         default_float = 1.0,
+        visible_when = "loss == kto",
         help = "KTO only"
     )]
     #[serde(default = "default_weight")]

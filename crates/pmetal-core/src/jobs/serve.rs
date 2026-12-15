@@ -17,7 +17,8 @@ pub struct ServeSpec {
         group = "Model",
         argv = "--model",
         kind = "model_picker",
-        help = "The language model; may be left out when --tts-model or --stt-model is given"
+        accepts = "causal_or_vlm",
+        help = "The language model; may be left out when a media model, --dynamic, --lan, or --peer is given"
     )]
     #[serde(default)]
     pub model: String,
@@ -29,7 +30,8 @@ pub struct ServeSpec {
         group = "Model",
         argv = "--tts-model",
         kind = "model_picker",
-        help = "A Qwen3-TTS model to serve on /v1/audio/speech"
+        accepts = "tts",
+        help = "A Qwen3-TTS or Kokoro-82M model to serve on /v1/audio/speech"
     )]
     #[serde(default)]
     pub tts_model: Option<String>,
@@ -41,6 +43,7 @@ pub struct ServeSpec {
         group = "Model",
         argv = "--tts-voice",
         repeat,
+        visible_when = "tts_model != \"\"",
         help = "A voice for a Base speech model to clone at load: NAME=RECORDING.wav (RECORDING.txt beside it, if any, is what it says)"
     )]
     #[serde(default)]
@@ -53,7 +56,8 @@ pub struct ServeSpec {
         group = "Model",
         argv = "--stt-model",
         kind = "model_picker",
-        help = "A Qwen3-ASR model to serve on /v1/audio/transcriptions"
+        accepts = "asr",
+        help = "A Qwen3-ASR, Cohere Transcribe, Whisper, or FishOmni model to serve on /v1/audio/transcriptions"
     )]
     #[serde(default)]
     pub stt_model: Option<String>,
@@ -65,6 +69,8 @@ pub struct ServeSpec {
         group = "Model",
         argv = "--stt-aligner",
         kind = "model_picker",
+        accepts = "aligner",
+        visible_when = "stt_model != \"\"",
         help = "A Qwen3-ForcedAligner model, which times each word of a transcript; needs --stt-model"
     )]
     #[serde(default)]
@@ -76,6 +82,7 @@ pub struct ServeSpec {
         group = "Model",
         argv = "--image-model",
         kind = "model_picker",
+        accepts = "image_sr",
         help = "A Kandinsky ImageSR 2.0 bundle to serve warm on /v1/images/upscale"
     )]
     #[serde(default)]
@@ -89,10 +96,37 @@ pub struct ServeSpec {
         kind = "enum",
         enum_options = ["none", "q8", "q4", "mxfp4", "nvfp4"],
         default = "none",
+        visible_when = "image_model != \"\"",
         help = "Transformer block quantization for --image-model (none, q8, q4, mxfp4, nvfp4)"
     )]
     #[serde(default = "default_image_quant")]
     pub image_quant: String,
+
+    /// A FLUX.1 text-to-image / image-editing bundle served on `/v1/images/generations` & `/v1/images/edits`.
+    #[job(
+        label = "Image Gen Model",
+        group = "Model",
+        argv = "--image-gen-model",
+        kind = "model_picker",
+        accepts = "image_gen",
+        help = "A FLUX.1 Diffusers or GGUF bundle to serve warm on /v1/images/generations and /v1/images/edits"
+    )]
+    #[serde(default)]
+    pub image_gen_model: Option<String>,
+
+    /// Quantization applied when loading `--image-gen-model`.
+    #[job(
+        label = "Image Gen Quantization",
+        group = "Model",
+        argv = "--image-gen-quant",
+        kind = "enum",
+        enum_options = ["none", "q8", "q4", "mxfp4", "nvfp4"],
+        default = "q4",
+        visible_when = "image_gen_model != \"\"",
+        help = "Quantization applied when loading --image-gen-model (none, q8, q4, mxfp4, nvfp4)"
+    )]
+    #[serde(default = "default_video_precision")]
+    pub image_gen_quant: String,
 
     /// A text-to-song music model (ACE-Music-V1-Flash) served on `/v1/audio/music`.
     #[job(
@@ -100,6 +134,7 @@ pub struct ServeSpec {
         group = "Model",
         argv = "--music-model",
         kind = "model_picker",
+        accepts = "music",
         help = "An ACE-Music bundle to serve warm on /v1/audio/music"
     )]
     #[serde(default)]
@@ -113,6 +148,7 @@ pub struct ServeSpec {
         kind = "enum",
         enum_options = ["4bit", "8bit", "bf16"],
         default = "4bit",
+        visible_when = "music_model != \"\"",
         help = "LM and DiT text encoder precision for --music-model (4bit, 8bit, bf16)"
     )]
     #[serde(default = "default_music_precision")]
@@ -124,10 +160,49 @@ pub struct ServeSpec {
         group = "Model",
         argv = "--music-staged",
         flag,
+        visible_when = "music_model != \"\"",
         help = "Unload ACE-Music stages sequentially instead of keeping all components resident"
     )]
     #[serde(default)]
     pub music_staged: bool,
+
+    /// A Wan2.1/Wan2.2 video generation bundle served on `/v1/videos/generations`.
+    #[job(
+        label = "Video Model",
+        group = "Model",
+        argv = "--video-model",
+        kind = "model_picker",
+        accepts = "video",
+        help = "A Wan2.2/Wan2.1 Diffusers bundle to serve on /v1/videos/generations"
+    )]
+    #[serde(default)]
+    pub video_model: Option<String>,
+
+    /// Weight precision applied when loading `--video-model`.
+    #[job(
+        label = "Video Precision",
+        group = "Model",
+        argv = "--video-precision",
+        kind = "enum",
+        enum_options = ["q4", "q8", "bf16", "mxfp4", "nvfp4"],
+        default = "q4",
+        visible_when = "video_model != \"\"",
+        help = "On-load quantization for --video-model UMT5 and DiT weights"
+    )]
+    #[serde(default = "default_video_precision")]
+    pub video_precision: String,
+
+    /// Stage `--video-model` components sequentially instead of keeping all resident.
+    #[job(
+        label = "Video Staged",
+        group = "Model",
+        argv = "--video-staged",
+        flag,
+        visible_when = "video_model != \"\"",
+        help = "Stage UMT5, transformer(s), and VAE sequentially when serving --video-model"
+    )]
+    #[serde(default)]
+    pub video_staged: bool,
 
     #[job(
         label = "Host",
@@ -201,7 +276,8 @@ pub struct ServeSpec {
         label = "Experts Dir",
         group = "Model",
         argv = "--experts-dir",
-        kind = "path"
+        kind = "path",
+        visible_when = "model.moe"
     )]
     #[serde(default)]
     pub experts_dir: Option<String>,
@@ -211,6 +287,8 @@ pub struct ServeSpec {
         group = "Model",
         argv = "--ple-model",
         kind = "model_picker",
+        accepts = "ple_donor",
+        visible_when = "model.ple",
         help = "Checkpoint (HF id or local path) supplying higher-precision PLE / n-gram weights for Gemma 4 or Qwen4-Exp"
     )]
     #[serde(default)]
@@ -223,6 +301,7 @@ pub struct ServeSpec {
         kind = "enum",
         enum_options = ["auto", "off", "on", "disable"],
         default = "auto",
+        visible_when = "model.ple",
         help = "Stream or drop PLE / n-gram tables (auto = offload when > 2 GiB, disable = drop)"
     )]
     #[serde(default = "default_ple_offload")]
@@ -323,7 +402,8 @@ pub struct ServeSpec {
         group = "Quantization",
         argv = "--kv-turboquant-preset",
         kind = "enum",
-        enum_options = ["q2_5", "q3_5"]
+        enum_options = ["q2_5", "q3_5"],
+        visible_when = "kv_turboquant == true"
     )]
     #[serde(default)]
     pub kv_turboquant_preset: Option<String>,
@@ -333,7 +413,8 @@ pub struct ServeSpec {
         group = "Compute",
         argv = "--ane",
         flag,
-        default_bool = false
+        default_bool = false,
+        visible_when = "model.ane"
     )]
     #[serde(default)]
     pub ane: bool,
@@ -342,7 +423,8 @@ pub struct ServeSpec {
         label = "ANE Max Context",
         group = "Compute",
         argv = "--ane-max-seq-len",
-        default_int = 4096
+        default_int = 4096,
+        visible_when = "ane == true"
     )]
     #[serde(default = "default_ane_max_seq_len")]
     pub ane_max_seq_len: usize,
@@ -352,6 +434,7 @@ pub struct ServeSpec {
         group = "Speculative decoding",
         argv = "--draft-model",
         kind = "model_picker",
+        accepts = "drafter",
         help = "A draft model that speeds decoding up without changing the output: a Gemma 4 assistant, or a DFlash draft model (with --ane, DFlash only)"
     )]
     #[serde(default)]
@@ -363,6 +446,7 @@ pub struct ServeSpec {
         argv = "--mtp",
         flag,
         default_bool = false,
+        visible_when = "model.mtp",
         help = "Draft with a Qwen3.5/3.6/3.8 model's multi-token-prediction head (the mtp.* weights bundled in the model)"
     )]
     #[serde(default)]
@@ -373,6 +457,7 @@ pub struct ServeSpec {
         group = "Speculative decoding",
         argv = "--mtp-model",
         kind = "path",
+        visible_when = "model.mtp || mtp == true",
         help = "Qwen MTP checkpoint directory; defaults to the mtp.* weights bundled in the model"
     )]
     #[serde(default)]
@@ -427,7 +512,8 @@ pub struct ServeSpec {
         argv = "--cb-max-slots",
         min = 1,
         max = 1024,
-        default_int = 8
+        default_int = 8,
+        visible_when = "continuous_batch == true"
     )]
     #[serde(default = "default_cb_slots")]
     pub cb_max_slots: usize,
@@ -438,7 +524,8 @@ pub struct ServeSpec {
         argv = "--cb-max-queue-depth",
         min = 1,
         max = 65535,
-        default_int = 256
+        default_int = 256,
+        visible_when = "continuous_batch == true"
     )]
     #[serde(default = "default_cb_queue")]
     pub cb_max_queue_depth: usize,
@@ -449,7 +536,8 @@ pub struct ServeSpec {
         argv = "--cb-block-size",
         min = 1,
         max = 1048576,
-        default_int = 32
+        default_int = 32,
+        visible_when = "continuous_batch == true"
     )]
     #[serde(default = "default_cb_block_size")]
     pub cb_block_size: usize,
@@ -460,7 +548,8 @@ pub struct ServeSpec {
         argv = "--cb-max-blocks",
         min = 0,
         max = 1048576,
-        default_int = 0
+        default_int = 0,
+        visible_when = "continuous_batch == true"
     )]
     #[serde(default)]
     pub cb_max_blocks: usize,
@@ -470,7 +559,8 @@ pub struct ServeSpec {
         group = "Server",
         argv = "--cb-exact",
         flag,
-        default_bool = false
+        default_bool = false,
+        visible_when = "continuous_batch == true"
     )]
     #[serde(default)]
     pub cb_exact: bool,
@@ -689,6 +779,78 @@ pub struct ServeSpec {
     )]
     #[serde(default)]
     pub adaptive_verify: bool,
+
+    /// Maximum resident models kept in the dynamic multi-model LRU pool.
+    #[job(
+        label = "Max Pool Models",
+        group = "Serving",
+        argv = "--max-models",
+        default = "2",
+        min = 1,
+        max = 16,
+        help = "Maximum resident LLMs kept in the dynamic LRU pool before eviction"
+    )]
+    #[serde(default = "default_max_models")]
+    pub max_models: usize,
+
+    /// Run in dynamic daemon mode without preloading a startup model.
+    #[job(
+        label = "Dynamic Multi-Model",
+        group = "Serving",
+        argv = "--dynamic",
+        flag,
+        default_bool = false,
+        help = "Start without --model and lazy-load local cached models on demand"
+    )]
+    #[serde(default)]
+    pub dynamic: bool,
+
+    /// Distributed execution mode (tensor).
+    #[job(
+        label = "Distributed Strategy",
+        group = "Cluster",
+        argv = "--dist",
+        kind = "enum",
+        enum_options = ["tensor"],
+        help = "Distributed parallel strategy across connected cluster ranks (tensor)"
+    )]
+    #[serde(default)]
+    pub dist: Option<String>,
+
+    /// Static LAN peers (NAME=URL) for transparent `<model>@<peer>` routing.
+    #[job(
+        label = "LAN Peers",
+        group = "Cluster",
+        argv = "--peer",
+        repeat,
+        help = "Remote peer as NAME=http://HOST:PORT for transparent model@peer routing"
+    )]
+    #[serde(default)]
+    pub peer: Vec<String>,
+
+    /// Enable automatic LAN multicast discovery & `<model>@<peer>` aggregation.
+    #[job(
+        label = "LAN Discovery",
+        group = "Cluster",
+        argv = "--lan",
+        flag,
+        default_bool = false,
+        help = "Broadcast local models and discover LAN peers for model@peer serving"
+    )]
+    #[serde(default)]
+    pub lan: bool,
+
+    /// Allow `web_search_options` in `/v1/chat/completions`.
+    #[job(
+        label = "Web Search",
+        group = "Serving",
+        argv = "--web-search",
+        flag,
+        default_bool = false,
+        help = "Enable web_search_options live retrieval in chat completions"
+    )]
+    #[serde(default)]
+    pub web_search: bool,
 }
 
 impl Default for ServeSpec {
@@ -701,9 +863,14 @@ impl Default for ServeSpec {
             stt_aligner: None,
             image_model: None,
             image_quant: default_image_quant(),
+            image_gen_model: None,
+            image_gen_quant: default_video_precision(),
             music_model: None,
             music_precision: default_music_precision(),
             music_staged: false,
+            video_model: None,
+            video_precision: default_video_precision(),
+            video_staged: false,
             host: default_host(),
             port: default_port(),
             cors_origin: Vec::new(),
@@ -758,6 +925,12 @@ impl Default for ServeSpec {
             expert_cache_policy: None,
             residency_bias: None,
             adaptive_verify: false,
+            max_models: default_max_models(),
+            dynamic: false,
+            dist: None,
+            peer: Vec::new(),
+            lan: false,
+            web_search: false,
         }
     }
 }
@@ -806,10 +979,19 @@ impl ServeSpec {
             ));
         }
         if self.model.trim().is_empty() {
-            if self.tts_model.is_none() && self.stt_model.is_none() && self.image_model.is_none() {
+            if self.tts_model.is_none()
+                && self.stt_model.is_none()
+                && self.image_model.is_none()
+                && self.image_gen_model.is_none()
+                && self.music_model.is_none()
+                && self.video_model.is_none()
+                && !self.dynamic
+                && !self.lan
+                && self.peer.is_empty()
+            {
                 errs.push(FieldError::new(
                     "model",
-                    "name a model to serve: a language model (--model), a speech model (--tts-model), a transcription model (--stt-model), an image model (--image-model), or several",
+                    "name a model to serve: --model, a media model (--tts-model, --stt-model, --image-model, --image-gen-model, --music-model, --video-model), --dynamic, --lan, or --peer",
                 ));
             }
             // The language model's own settings need one.
@@ -836,6 +1018,22 @@ impl ServeSpec {
                 ("moe_norm_rescale", self.moe_norm_rescale),
                 ("loop_layers", self.loop_layers.is_some()),
                 ("expert_cache_mb", self.expert_cache_mb.is_some()),
+                ("target_ram_gb", self.target_ram_gb.is_some()),
+                ("pin_expert_cache", self.pin_expert_cache),
+                ("expert_cache_policy", self.expert_cache_policy.is_some()),
+                ("residency_bias", self.residency_bias.is_some()),
+                ("ane_max_seq_len", self.ane_max_seq_len != 4096),
+                ("cb_max_slots", self.cb_max_slots != default_cb_slots()),
+                (
+                    "cb_max_queue_depth",
+                    self.cb_max_queue_depth != default_cb_queue(),
+                ),
+                (
+                    "cb_block_size",
+                    self.cb_block_size != default_cb_block_size(),
+                ),
+                ("cb_max_blocks", self.cb_max_blocks != 0),
+                ("cb_exact", self.cb_exact),
                 ("adaptive_verify", self.adaptive_verify),
             ] {
                 if set {
@@ -942,6 +1140,9 @@ fn default_image_quant() -> String {
 fn default_music_precision() -> String {
     "4bit".to_string()
 }
+fn default_video_precision() -> String {
+    "q4".to_string()
+}
 fn default_port() -> u16 {
     8080
 }
@@ -987,6 +1188,9 @@ fn default_cb_block_size() -> usize {
 }
 fn default_ple_offload() -> String {
     "auto".to_string()
+}
+fn default_max_models() -> usize {
+    2
 }
 
 #[cfg(test)]

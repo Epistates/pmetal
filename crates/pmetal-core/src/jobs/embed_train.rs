@@ -14,6 +14,7 @@ pub struct EmbedTrainSpec {
         group = "Model",
         argv = "--model",
         kind = "model_picker",
+        accepts = "embedding",
         required
     )]
     #[serde(default)]
@@ -67,7 +68,8 @@ pub struct EmbedTrainSpec {
         argv = "--margin",
         min = 0.0,
         max = 10.0,
-        default_float = 0.3
+        default_float = 0.3,
+        visible_when = "loss == triplet"
     )]
     #[serde(default = "default_margin")]
     pub margin: f32,

@@ -13,6 +13,7 @@ pub struct EvalSpec {
         group = "Model",
         argv = "--model",
         kind = "model_picker",
+        accepts = "eval",
         required
     )]
     #[serde(default)]

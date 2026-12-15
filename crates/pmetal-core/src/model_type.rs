@@ -111,31 +111,7 @@ const AUDIO_MODEL: &str = "it is a speech or audio model, not a text decoder";
 /// `deepseek_v3`) it stays here so a rename of either side cannot quietly
 /// route it to the neighbour: the tests hold the two tables disjoint.
 const REFUSALS: &[Refusal] = &[
-    // Qwen: the rest of the family beside the Qwen 2, 3 and 3.5 text decoders.
-    Refusal {
-        family: "Qwen3-VL",
-        reason: "its vision tower, DeepStack feature injection and interleaved multimodal \
-                 rotary embedding are not implemented",
-        model_types: &[
-            "qwen3_vl",
-            "qwen3_vl_text",
-            "qwen3_vl_moe",
-            "qwen3_vl_moe_text",
-        ],
-        classes: &[
-            "qwen3vlforconditionalgeneration",
-            "qwen3vlmoeforconditionalgeneration",
-        ],
-    },
-    Refusal {
-        family: "Qwen2-VL / Qwen2.5-VL",
-        reason: VISION_WRAPPER,
-        model_types: &["qwen2_vl", "qwen2_vl_text", "qwen2_5_vl", "qwen2_5_vl_text"],
-        classes: &[
-            "qwen2vlforconditionalgeneration",
-            "qwen2_5_vlforconditionalgeneration",
-        ],
-    },
+    // Qwen: audio/omni and Qwen2-MoE beside the supported Qwen 2/2.5-VL/3/3-VL/3.5 decoders.
     Refusal {
         family: "Qwen Omni and speech",
         reason: "it is a multimodal speech and audio model; pmetal runs the Qwen text decoders only",
@@ -224,13 +200,6 @@ const REFUSALS: &[Refusal] = &[
     },
     // DeepSeek.
     Refusal {
-        family: "DeepSeek V3.2",
-        reason: "its DeepSeek Sparse Attention indexer (`index_topk`) is not implemented; \
-                 pmetal runs DeepSeek V2 and V3 (dense MLA)",
-        model_types: &["deepseek_v32"],
-        classes: &["deepseekv32forcausallm"],
-    },
-    Refusal {
         family: "DeepSeek V4 / V4.1",
         reason: "its attention and expert routing differ from DeepSeek V3 and are not \
                  implemented",
@@ -273,10 +242,10 @@ const REFUSALS: &[Refusal] = &[
     },
     Refusal {
         family: "GLM-5",
-        reason: "its DeepSeek Sparse Attention indexer and mixture-of-experts decoder are not \
+        reason: "the next-generation GLM5-Next conditional generation decoder is not \
                  implemented",
-        model_types: &["glm_moe_dsa", "glm5_next"],
-        classes: &["glmmoedsaforcausallm", "glm5nextforconditionalgeneration"],
+        model_types: &["glm5_next"],
+        classes: &["glm5nextforconditionalgeneration"],
     },
     Refusal {
         family: "GLM vision-language and OCR",
@@ -656,14 +625,10 @@ pub fn declined_family(config: &Value) -> Option<UnsupportedFamily> {
     }
 }
 
-/// DeepSeek V3.2 under the `deepseek_v3` type: the sparse-attention indexer
-/// (`index_topk`) is what tells it from V3, which the type alone does not.
-pub fn sparse_deepseek_v3(model_type: &str, config: &Value) -> Option<UnsupportedFamily> {
-    if canonical_model_type(model_type) == "deepseek_v3" && index_topk(config).is_some() {
-        unsupported_family("deepseek_v32", &[])
-    } else {
-        None
-    }
+/// DeepSeek V3.2 under the `deepseek_v3` type (`index_topk`) is supported by
+/// the sparse-attention indexer in `pmetal-models`, so it is no longer refused.
+pub fn sparse_deepseek_v3(_model_type: &str, _config: &Value) -> Option<UnsupportedFamily> {
+    None
 }
 
 /// Every `model_type` and class name the refusal table lists, for the tests
@@ -725,8 +690,8 @@ mod tests {
 
     #[test]
     fn a_refusal_names_its_family_by_type_or_by_class() {
-        let by_type = unsupported_family("qwen3_vl", &[]).expect("refused");
-        assert_eq!(by_type.family, "Qwen3-VL");
+        let by_type = unsupported_family("pixtral", &[]).expect("refused");
+        assert_eq!(by_type.family, "Pixtral and LLaVA");
         let by_class = unsupported_family("a_custom_type", &["DeepseekV41ForCausalLM".to_string()])
             .expect("refused");
         assert_eq!(by_class.family, "DeepSeek V4 / V4.1");

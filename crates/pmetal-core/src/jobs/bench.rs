@@ -13,6 +13,7 @@ pub struct BenchSpec {
         group = "Model",
         argv = "--model",
         kind = "model_picker",
+        accepts = "causal_or_vlm",
         default = "Qwen/Qwen3-0.6B"
     )]
     #[serde(default = "default_model")]

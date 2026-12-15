@@ -14,6 +14,7 @@ pub struct DistillSpec {
         group = "Models",
         argv = "--teacher",
         kind = "model_picker",
+        accepts = "causal_or_vlm",
         required
     )]
     #[serde(default)]
@@ -24,6 +25,7 @@ pub struct DistillSpec {
         group = "Models",
         argv = "--student",
         kind = "model_picker",
+        accepts = "causal_or_vlm",
         required
     )]
     #[serde(default)]
@@ -69,7 +71,8 @@ pub struct DistillSpec {
         group = "Distillation",
         argv = "--offline",
         flag,
-        default_bool = false
+        default_bool = false,
+        visible_when = "method != offline"
     )]
     #[serde(default)]
     pub offline: bool,
@@ -78,7 +81,8 @@ pub struct DistillSpec {
         label = "Offline Cache",
         group = "Distillation",
         argv = "--offline-cache",
-        kind = "path"
+        kind = "path",
+        visible_when = "method == offline || offline == true"
     )]
     #[serde(default)]
     pub offline_cache: Option<String>,
@@ -88,13 +92,15 @@ pub struct DistillSpec {
         group = "Distillation",
         argv = "--offline-generate",
         flag,
-        default_bool = false
+        default_bool = false,
+        visible_when = "method == offline || offline == true"
     )]
     #[serde(default)]
     pub offline_generate: bool,
 
     #[job(label = "Offline Compression", group = "Distillation", argv = "--offline-compression", kind = "enum",
-          enum_options = ["top_k", "none", "int8", "int4", "sampled"], default = "top_k")]
+          enum_options = ["top_k", "none", "int8", "int4", "sampled"], default = "top_k",
+          visible_when = "(method == offline || offline == true) && offline_generate == true")]
     #[serde(default = "default_compression")]
     pub offline_compression: String,
 
@@ -104,7 +110,8 @@ pub struct DistillSpec {
         argv = "--offline-top-k",
         min = 1,
         max = 65536,
-        default_int = 128
+        default_int = 128,
+        visible_when = "(method == offline || offline == true) && offline_generate == true && offline_compression == top_k"
     )]
     #[serde(default = "default_offline_top_k")]
     pub offline_top_k: usize,
@@ -122,6 +129,7 @@ pub struct DistillSpec {
         argv = "--skew-alpha",
         min = 0.0,
         max = 1.0,
+        visible_when = "loss_type == jsd_skewed || loss_type == skew_kl || loss_type == skew_reverse_kl",
         help = "Mixing weight of jsd_skewed (default 0.5, the symmetric JSD) and of skew_kl / skew_reverse_kl (default 0.1)"
     )]
     #[serde(default)]
@@ -133,6 +141,7 @@ pub struct DistillSpec {
         argv = "--universal-logit-top-k",
         min = 1,
         max = 1048576,
+        visible_when = "loss_type == universal_logit",
         help = "Truncate to this many entries before the universal_logit loss sorts them (default: the whole vocabulary)"
     )]
     #[serde(default)]

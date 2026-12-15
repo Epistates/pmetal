@@ -14,6 +14,7 @@ pub struct GrpoSpec {
         group = "Model",
         argv = "--model",
         kind = "model_picker",
+        accepts = "causal_or_vlm",
         required
     )]
     #[serde(default)]

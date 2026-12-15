@@ -13,6 +13,7 @@ pub struct FuseSpec {
         group = "Source",
         argv = "--model",
         kind = "model_picker",
+        accepts = "causal_or_vlm",
         required
     )]
     #[serde(default)]

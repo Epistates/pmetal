@@ -37,6 +37,13 @@ pub struct FieldDescriptor {
     pub argv_optional: bool,
     /// How many values the field holds: one, one that may be absent, or a list.
     pub shape: FieldShape,
+    /// Optional model/dataset role filter (e.g. `"tts"`, `"asr"`, `"causal_or_vlm"`).
+    pub accepts: Option<&'static str>,
+    /// Optional UI widget hint (e.g. `"textarea"`, `"audio_file"`, `"image_file"`).
+    pub widget: Option<&'static str>,
+    /// Optional declarative visibility predicate evaluated against sibling fields
+    /// and the active model profile (e.g. `"model.takes_instructions"`, `"full_finetune == false"`).
+    pub visible_when: Option<&'static str>,
 }
 
 /// How many values a field holds. A form needs it to know what an empty entry

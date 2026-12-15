@@ -25,6 +25,7 @@ pub mod embed_train;
 pub mod eval;
 pub mod fuse;
 pub mod grpo;
+pub mod image;
 pub mod imatrix;
 pub mod infer;
 pub mod merge;
@@ -44,6 +45,7 @@ pub mod train_mtp;
 pub mod train_tts;
 pub mod transcribe;
 pub mod upscale;
+pub mod video;
 pub mod vocode;
 
 pub use bench::BenchSpec;
@@ -55,6 +57,7 @@ pub use embed_train::EmbedTrainSpec;
 pub use eval::EvalSpec;
 pub use fuse::FuseSpec;
 pub use grpo::GrpoSpec;
+pub use image::ImageSpec;
 pub use imatrix::ImatrixSpec;
 pub use infer::{ChatMessage, InferSpec, MAX_MESSAGES_BYTES, parse_messages};
 pub use merge::MergeSpec;
@@ -74,6 +77,7 @@ pub use train_mtp::TrainMtpSpec;
 pub use train_tts::TrainTtsSpec;
 pub use transcribe::TranscribeSpec;
 pub use upscale::UpscaleSpec;
+pub use video::VideoSpec;
 pub use vocode::VocodeSpec;
 
 /// Which of a command's flags were given, as opposed to left at their defaults.
@@ -174,6 +178,7 @@ impl_spec!(
     EvalSpec,
     FuseSpec,
     GrpoSpec,
+    ImageSpec,
     ImatrixSpec,
     InferSpec,
     MergeSpec,
@@ -193,5 +198,6 @@ impl_spec!(
     TrainAsrSpec,
     TranscribeSpec,
     UpscaleSpec,
+    VideoSpec,
     VocodeSpec,
 );
