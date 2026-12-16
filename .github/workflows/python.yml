@@ -175,7 +175,8 @@ jobs:
           for ver in $VERSIONS; do
             echo "::group::Testing abi3 wheel on Python $ver"
             venv="$RUNNER_TEMP/venv-$ver"
-            uv venv --python "$ver" "$venv"
+            # +gil avoids matching the free-threaded 3.14t installed earlier on this runner.
+            uv venv --python "${ver}+gil" "$venv"
             if [[ "$ver" == "3.11" ]]; then
               uv pip install --python "$venv/bin/python" "$whl" "pytest>=8" "mypy>=1.15" "pyright>=1.1.400"
               (
