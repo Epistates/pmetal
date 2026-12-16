@@ -63,7 +63,7 @@ jobs:
     name: Build CLI (aarch64-apple-darwin)
     needs: verify
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 180
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -80,6 +80,7 @@ jobs:
         with:
           cache-key: cli-aarch64-apple-darwin-${{ hashFiles('**/Cargo.lock') }}
           cache-shared-key: cli-aarch64-apple-darwin
+          cache-on-failure: 'true'
           save-cache: 'true'
 
       # `serve` and `mcp` are not in the default feature set so that library
@@ -252,7 +253,7 @@ jobs:
   build-gui:
     name: Build GUI (macOS aarch64)
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 180
     # The GUI bundles the CLI as a sidecar rather than rebuilding it: most of the
     # GUI's pages drive `pmetal` as a subprocess, and an app launched from Finder
     # inherits launchd's PATH, which contains neither /opt/homebrew/bin nor
@@ -528,7 +529,12 @@ jobs:
     name: Build Python Wheel (macOS aarch64)
     needs: verify
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
+    env:
+      # Keep opt-level=3 and panic="unwind" from [profile.wheel], but use ThinLTO
+      # so linking pmetal and the abi3/3.14t wheels finishes well within limits.
+      CARGO_PROFILE_WHEEL_LTO: "thin"
+      CARGO_PROFILE_WHEEL_CODEGEN_UNITS: "16"
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
