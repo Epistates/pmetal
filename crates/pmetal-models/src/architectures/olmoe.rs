@@ -17,8 +17,11 @@ use pmetal_runtime::nn::{
 use pmetal_runtime::rope::{RopeConfig, RotaryEmbedding};
 use serde::{Deserialize, Serialize};
 
-use crate::checkpointing::checkpointed_layer;
 use crate::common::switch_mlp::SwitchMlp;
+use crate::common::{
+    build_gqa_projections, build_lm_head, build_rms_norm, build_rms_norm_pair, project_lm_head,
+    run_decoder_layers,
+};
 use crate::decoder_layer::{AttentionModule, DecoderLayer, MlpModule, std_pre_norm_forward};
 
 /// OLMoE model configuration.
@@ -179,24 +182,10 @@ impl OlmoeAttention {
         let scale = (head_dim as f32).powf(-0.5);
         let rotary = config.rotary()?;
 
-        let q_proj = nn::LinearBuilder::new(hidden_size, q_width)
-            .bias(false)
-            .build()?;
-        let k_proj = nn::LinearBuilder::new(hidden_size, kv_width)
-            .bias(false)
-            .build()?;
-        let v_proj = nn::LinearBuilder::new(hidden_size, kv_width)
-            .bias(false)
-            .build()?;
-        let o_proj = nn::LinearBuilder::new(q_width, hidden_size)
-            .bias(false)
-            .build()?;
-        let q_norm = nn::RmsNormBuilder::new(q_width)
-            .eps(config.rms_norm_eps)
-            .build()?;
-        let k_norm = nn::RmsNormBuilder::new(kv_width)
-            .eps(config.rms_norm_eps)
-            .build()?;
+        let (q_proj, k_proj, v_proj, o_proj) =
+            build_gqa_projections(hidden_size, n_heads, n_kv_heads, head_dim, false, false)?;
+        let q_norm = build_rms_norm(q_width, config.rms_norm_eps)?;
+        let k_norm = build_rms_norm(kv_width, config.rms_norm_eps)?;
 
         Ok(Self {
             n_heads,
@@ -452,12 +441,8 @@ impl_module_params!(
 impl OlmoeDecoderLayer {
     pub fn new(config: OlmoeConfig) -> Result<Self, Exception> {
         let self_attn = OlmoeAttention::new(&config)?;
-        let input_layernorm = nn::RmsNormBuilder::new(config.hidden_size)
-            .eps(config.rms_norm_eps)
-            .build()?;
-        let post_attention_layernorm = nn::RmsNormBuilder::new(config.hidden_size)
-            .eps(config.rms_norm_eps)
-            .build()?;
+        let (input_layernorm, post_attention_layernorm) =
+            build_rms_norm_pair(config.hidden_size, config.rms_norm_eps)?;
         let mlp = OlmoeMoeBlock::new(&config)?;
         Ok(Self {
             config,
@@ -518,9 +503,7 @@ impl OlmoeModel {
         for _ in 0..config.num_hidden_layers {
             layers.push(OlmoeDecoderLayer::new(config.clone())?);
         }
-        let norm = nn::RmsNormBuilder::new(config.hidden_size)
-            .eps(config.rms_norm_eps)
-            .build()?;
+        let norm = build_rms_norm(config.hidden_size, config.rms_norm_eps)?;
         Ok(Self {
             config,
             embed_tokens,
@@ -536,42 +519,18 @@ impl OlmoeModel {
         mask: Option<&Array>,
         cache: Option<&mut KVCache>,
         positions: Option<&Array>,
-        mut capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
+        capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
     ) -> Result<Array, Exception> {
-        let mut h = self.embed_tokens.forward(input_ids);
-        match cache {
-            Some(cache) => {
-                for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
-                    h = layer.forward(&h, mask, Some((cache, layer_idx)), positions)?;
-                    if let Some(buf) = capture.as_deref_mut()
-                        && buf.wants_hidden_for(layer_idx)
-                    {
-                        buf.record_hidden(layer_idx, h.clone());
-                    }
-                }
-            }
-            None => {
-                let grad_checkpoint = self.grad_checkpoint;
-                for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
-                    h = if grad_checkpoint {
-                        checkpointed_layer(
-                            layer,
-                            &h,
-                            mask,
-                            positions,
-                            |layer, h, mask, positions| layer.forward(h, mask, None, positions),
-                        )?
-                    } else {
-                        layer.forward(&h, mask, None, positions)?
-                    };
-                    if let Some(buf) = capture.as_deref_mut()
-                        && buf.wants_hidden_for(layer_idx)
-                    {
-                        buf.record_hidden(layer_idx, h.clone());
-                    }
-                }
-            }
-        }
+        let h = self.embed_tokens.forward(input_ids);
+        let h = run_decoder_layers(
+            &mut self.layers,
+            h,
+            mask,
+            cache,
+            positions,
+            self.grad_checkpoint,
+            capture,
+        )?;
         Ok(self.norm.forward(&h))
     }
 }
@@ -588,15 +547,11 @@ impl_module_params!(OlmoeForCausalLM; model, lm_head);
 impl OlmoeForCausalLM {
     pub fn new(config: OlmoeConfig) -> Result<Self, Exception> {
         let model = OlmoeModel::new(config.clone())?;
-        let lm_head = if config.tie_word_embeddings {
-            None
-        } else {
-            Some(
-                nn::LinearBuilder::new(config.hidden_size, config.vocab_size)
-                    .bias(false)
-                    .build()?,
-            )
-        };
+        let lm_head = build_lm_head(
+            config.hidden_size,
+            config.vocab_size,
+            config.tie_word_embeddings,
+        )?;
         Ok(Self {
             config,
             model,
@@ -641,75 +596,6 @@ impl OlmoeForCausalLM {
             layer.mlp.set_routing_override(override_cfg)?;
         }
         Ok(())
-    }
-
-    pub fn requires_expert_offloading(&self) -> bool {
-        self.model
-            .layers
-            .iter()
-            .any(|l| l.mlp.switch_mlp.is_placeholder())
-    }
-
-    pub fn offloaded_experts(
-        &self,
-    ) -> Option<&std::sync::Arc<crate::expert_offload::OffloadedExperts>> {
-        self.model
-            .layers
-            .iter()
-            .find_map(|l| l.mlp.switch_mlp.offloaded_experts())
-    }
-
-    pub fn enable_expert_offloading(
-        &mut self,
-        experts_dir: &std::path::Path,
-    ) -> Result<(), Exception> {
-        let expected = self.config.num_experts as usize;
-        crate::common::switch_mlp::attach_switch_mlp_offload(
-            experts_dir,
-            None,
-            expected,
-            self.model
-                .layers
-                .iter_mut()
-                .enumerate()
-                .map(|(i, l)| (i, &mut l.mlp.switch_mlp)),
-        )
-    }
-
-    pub fn enable_expert_offloading_with_slab_bytes(
-        &mut self,
-        experts_dir: &std::path::Path,
-        slab_bytes: usize,
-    ) -> Result<(), Exception> {
-        let expected = self.config.num_experts as usize;
-        crate::common::switch_mlp::attach_switch_mlp_offload(
-            experts_dir,
-            Some(slab_bytes),
-            expected,
-            self.model
-                .layers
-                .iter_mut()
-                .enumerate()
-                .map(|(i, l)| (i, &mut l.mlp.switch_mlp)),
-        )
-    }
-
-    pub fn enable_expert_offloading_with_options(
-        &mut self,
-        experts_dir: &std::path::Path,
-        options: crate::expert_offload::ExpertOffloadOptions,
-    ) -> Result<(), Exception> {
-        let expected = self.config.num_experts as usize;
-        crate::common::switch_mlp::attach_switch_mlp_offload_with_options(
-            experts_dir,
-            options,
-            expected,
-            self.model
-                .layers
-                .iter_mut()
-                .enumerate()
-                .map(|(i, l)| (i, &mut l.mlp.switch_mlp)),
-        )
     }
 
     pub fn forward_with_cache(
@@ -764,12 +650,11 @@ impl OlmoeForCausalLM {
     }
 
     pub fn project_logits(&mut self, hidden_states: &Array) -> Result<Array, Exception> {
-        if let Some(ref mut head) = self.lm_head {
-            Ok(head.forward(hidden_states))
-        } else {
-            let embed_weight = self.model.embed_tokens.weight.value.as_ref();
-            Ok(hidden_states.matmul(&embed_weight.t()))
-        }
+        project_lm_head(
+            self.lm_head.as_mut(),
+            &self.model.embed_tokens,
+            hidden_states,
+        )
     }
 
     pub fn forward_last_token(
@@ -797,6 +682,33 @@ impl OlmoeForCausalLM {
         pmetal_runtime::compat::ModuleParametersExt::eval(self)
     }
 }
+
+crate::impl_moe_offloadable!(
+    OlmoeForCausalLM,
+    requires: |this| this
+        .model
+        .layers
+        .iter()
+        .any(|l| l.mlp.switch_mlp.is_placeholder()),
+    offloaded: |this| this
+        .model
+        .layers
+        .iter()
+        .find_map(|l| l.mlp.switch_mlp.offloaded_experts()),
+    attach: |this, experts_dir, options| {
+        let expected = this.config.num_experts as usize;
+        crate::common::switch_mlp::attach_switch_mlp_offload_with_options(
+            experts_dir,
+            options,
+            expected,
+            this.model
+                .layers
+                .iter_mut()
+                .enumerate()
+                .map(|(i, l)| (i, &mut l.mlp.switch_mlp)),
+        )
+    },
+);
 
 #[cfg(test)]
 mod tests {

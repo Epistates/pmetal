@@ -10,16 +10,15 @@ use pmetal_cache::kv_cache::KVCache;
 use pmetal_runtime::compat::{Array, Exception, nn};
 use pmetal_runtime::decode::last_token_hidden;
 use pmetal_runtime::impl_module_params;
-use pmetal_runtime::nn::{
-    AttentionMaskType, FusedAttentionConfig, fused_sdpa,
-    rope::{RopePositions, rope_embedding},
-};
 use pmetal_runtime::rope::{RopeConfig, RotaryEmbedding};
 use serde::{Deserialize, Serialize};
 
-use crate::checkpointing::checkpointed_layer;
 use crate::common::switch_mlp::SwitchMlp;
-use crate::decoder_layer::{AttentionModule, DecoderLayer, MlpModule, std_pre_norm_forward};
+use crate::common::{
+    GqaAttention, GqaAttentionConfig, build_lm_head, build_rms_norm, build_rms_norm_pair,
+    project_lm_head, run_decoder_layers,
+};
+use crate::decoder_layer::{DecoderLayer, MlpModule, std_pre_norm_forward};
 
 /// Mixtral model configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,126 +153,16 @@ impl MixtralConfig {
 }
 
 /// Mixtral grouped-query attention layer.
-#[derive(Debug, Clone)]
-pub struct MixtralAttention {
-    n_heads: i32,
-    n_kv_heads: i32,
-    head_dim: i32,
-    scale: f32,
-    pub rotary: RotaryEmbedding,
-    pub q_proj: nn::Linear,
-    pub k_proj: nn::Linear,
-    pub v_proj: nn::Linear,
-    pub o_proj: nn::Linear,
-}
-impl_module_params!(MixtralAttention; q_proj, k_proj, v_proj, o_proj);
+pub type MixtralAttention = GqaAttention;
 
-impl MixtralAttention {
-    /// Construct a Mixtral attention layer.
-    pub fn new(config: &MixtralConfig) -> Result<Self, Exception> {
-        let n_heads = config.num_attention_heads;
-        let n_kv_heads = config.num_kv_heads();
-        let head_dim = config.head_dim();
-        let hidden_size = config.hidden_size;
-        let scale = (head_dim as f32).powf(-0.5);
-        let rotary = config.rotary()?;
-
-        let q_proj = nn::LinearBuilder::new(hidden_size, n_heads * head_dim)
-            .bias(false)
-            .build()?;
-        let k_proj = nn::LinearBuilder::new(hidden_size, n_kv_heads * head_dim)
-            .bias(false)
-            .build()?;
-        let v_proj = nn::LinearBuilder::new(hidden_size, n_kv_heads * head_dim)
-            .bias(false)
-            .build()?;
-        let o_proj = nn::LinearBuilder::new(n_heads * head_dim, hidden_size)
-            .bias(false)
-            .build()?;
-
-        Ok(Self {
-            n_heads,
-            n_kv_heads,
-            head_dim,
-            scale,
-            rotary,
-            q_proj,
-            k_proj,
-            v_proj,
-            o_proj,
-        })
-    }
-
-    /// Forward pass through Mixtral attention.
-    pub fn forward(
-        &mut self,
-        x: &Array,
-        mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        let shape = x.shape();
-        let batch = shape[0];
-        let seq_len = shape[1];
-
-        let q = self
-            .q_proj
-            .forward(x)
-            .reshape(&[batch, seq_len, self.n_heads, self.head_dim])
-            .transpose_axes(&[0, 2, 1, 3]);
-        let k = self
-            .k_proj
-            .forward(x)
-            .reshape(&[batch, seq_len, self.n_kv_heads, self.head_dim])
-            .transpose_axes(&[0, 2, 1, 3]);
-        let v = self
-            .v_proj
-            .forward(x)
-            .reshape(&[batch, seq_len, self.n_kv_heads, self.head_dim])
-            .transpose_axes(&[0, 2, 1, 3]);
-
-        let rope_positions = RopePositions::resolve(
-            positions,
-            cache
-                .as_ref()
-                .map_or(0, |(c, layer)| c.rope_offset_for(*layer)),
-        );
-        let q = rope_embedding(&q, rope_positions, &self.rotary);
-        let k = rope_embedding(&k, rope_positions, &self.rotary);
-
-        let (k, v) = if let Some((cache, layer_idx)) = cache {
-            cache.update_and_fetch(layer_idx, &k, &v)?
-        } else {
-            (k, v)
-        };
-
-        let attn_config = FusedAttentionConfig::new(self.n_heads, self.n_kv_heads, self.head_dim)
-            .with_scale(self.scale)
-            .with_mask_type(if mask.is_some() {
-                AttentionMaskType::None
-            } else {
-                AttentionMaskType::Causal
-            });
-        let out = fused_sdpa(&q, &k, &v, &attn_config, mask)?;
-        let out = out.transpose_axes(&[0, 2, 1, 3]).reshape(&[
-            batch,
-            seq_len,
-            self.n_heads * self.head_dim,
-        ]);
-        Ok(self.o_proj.forward(&out))
-    }
-}
-
-impl AttentionModule for MixtralAttention {
-    fn forward_with_cache(
-        &mut self,
-        x: &Array,
-        mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        MixtralAttention::forward(self, x, mask, cache, positions)
-    }
+fn build_mixtral_attention(config: &MixtralConfig) -> Result<MixtralAttention, Exception> {
+    GqaAttentionConfig::new(
+        config.hidden_size,
+        config.num_attention_heads,
+        config.num_kv_heads(),
+        config.head_dim(),
+    )
+    .build(config.rotary()?)
 }
 
 /// Mixtral router projection (`block_sparse_moe.gate.weight`).
@@ -432,13 +321,9 @@ impl_module_params!(
 impl MixtralDecoderLayer {
     /// Construct a Mixtral decoder layer.
     pub fn new(config: MixtralConfig) -> Result<Self, Exception> {
-        let self_attn = MixtralAttention::new(&config)?;
-        let input_layernorm = nn::RmsNormBuilder::new(config.hidden_size)
-            .eps(config.rms_norm_eps)
-            .build()?;
-        let post_attention_layernorm = nn::RmsNormBuilder::new(config.hidden_size)
-            .eps(config.rms_norm_eps)
-            .build()?;
+        let self_attn = build_mixtral_attention(&config)?;
+        let (input_layernorm, post_attention_layernorm) =
+            build_rms_norm_pair(config.hidden_size, config.rms_norm_eps)?;
         let block_sparse_moe = MixtralSparseMoeBlock::new(&config)?;
         Ok(Self {
             config,
@@ -501,9 +386,7 @@ impl MixtralModel {
         for _ in 0..config.num_hidden_layers {
             layers.push(MixtralDecoderLayer::new(config.clone())?);
         }
-        let norm = nn::RmsNormBuilder::new(config.hidden_size)
-            .eps(config.rms_norm_eps)
-            .build()?;
+        let norm = build_rms_norm(config.hidden_size, config.rms_norm_eps)?;
         Ok(Self {
             config,
             embed_tokens,
@@ -520,42 +403,18 @@ impl MixtralModel {
         mask: Option<&Array>,
         cache: Option<&mut KVCache>,
         positions: Option<&Array>,
-        mut capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
+        capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
     ) -> Result<Array, Exception> {
-        let mut h = self.embed_tokens.forward(input_ids);
-        match cache {
-            Some(cache) => {
-                for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
-                    h = layer.forward(&h, mask, Some((cache, layer_idx)), positions)?;
-                    if let Some(buf) = capture.as_deref_mut()
-                        && buf.wants_hidden_for(layer_idx)
-                    {
-                        buf.record_hidden(layer_idx, h.clone());
-                    }
-                }
-            }
-            None => {
-                let grad_checkpoint = self.grad_checkpoint;
-                for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
-                    h = if grad_checkpoint {
-                        checkpointed_layer(
-                            layer,
-                            &h,
-                            mask,
-                            positions,
-                            |layer, h, mask, positions| layer.forward(h, mask, None, positions),
-                        )?
-                    } else {
-                        layer.forward(&h, mask, None, positions)?
-                    };
-                    if let Some(buf) = capture.as_deref_mut()
-                        && buf.wants_hidden_for(layer_idx)
-                    {
-                        buf.record_hidden(layer_idx, h.clone());
-                    }
-                }
-            }
-        }
+        let h = self.embed_tokens.forward(input_ids);
+        let h = run_decoder_layers(
+            &mut self.layers,
+            h,
+            mask,
+            cache,
+            positions,
+            self.grad_checkpoint,
+            capture,
+        )?;
         Ok(self.norm.forward(&h))
     }
 }
@@ -573,15 +432,11 @@ impl MixtralForCausalLM {
     /// Construct a Mixtral causal LM.
     pub fn new(config: MixtralConfig) -> Result<Self, Exception> {
         let model = MixtralModel::new(config.clone())?;
-        let lm_head = if config.tie_word_embeddings {
-            None
-        } else {
-            Some(
-                nn::LinearBuilder::new(config.hidden_size, config.vocab_size)
-                    .bias(false)
-                    .build()?,
-            )
-        };
+        let lm_head = build_lm_head(
+            config.hidden_size,
+            config.vocab_size,
+            config.tie_word_embeddings,
+        )?;
         Ok(Self {
             config,
             model,
@@ -627,75 +482,6 @@ impl MixtralForCausalLM {
             layer.block_sparse_moe.set_routing_override(override_cfg)?;
         }
         Ok(())
-    }
-
-    pub fn requires_expert_offloading(&self) -> bool {
-        self.model
-            .layers
-            .iter()
-            .any(|l| l.block_sparse_moe.switch_mlp.is_placeholder())
-    }
-
-    pub fn offloaded_experts(
-        &self,
-    ) -> Option<&std::sync::Arc<crate::expert_offload::OffloadedExperts>> {
-        self.model
-            .layers
-            .iter()
-            .find_map(|l| l.block_sparse_moe.switch_mlp.offloaded_experts())
-    }
-
-    pub fn enable_expert_offloading(
-        &mut self,
-        experts_dir: &std::path::Path,
-    ) -> Result<(), Exception> {
-        let expected = self.config.num_local_experts as usize;
-        crate::common::switch_mlp::attach_switch_mlp_offload(
-            experts_dir,
-            None,
-            expected,
-            self.model
-                .layers
-                .iter_mut()
-                .enumerate()
-                .map(|(i, l)| (i, &mut l.block_sparse_moe.switch_mlp)),
-        )
-    }
-
-    pub fn enable_expert_offloading_with_slab_bytes(
-        &mut self,
-        experts_dir: &std::path::Path,
-        slab_bytes: usize,
-    ) -> Result<(), Exception> {
-        let expected = self.config.num_local_experts as usize;
-        crate::common::switch_mlp::attach_switch_mlp_offload(
-            experts_dir,
-            Some(slab_bytes),
-            expected,
-            self.model
-                .layers
-                .iter_mut()
-                .enumerate()
-                .map(|(i, l)| (i, &mut l.block_sparse_moe.switch_mlp)),
-        )
-    }
-
-    pub fn enable_expert_offloading_with_options(
-        &mut self,
-        experts_dir: &std::path::Path,
-        options: crate::expert_offload::ExpertOffloadOptions,
-    ) -> Result<(), Exception> {
-        let expected = self.config.num_local_experts as usize;
-        crate::common::switch_mlp::attach_switch_mlp_offload_with_options(
-            experts_dir,
-            options,
-            expected,
-            self.model
-                .layers
-                .iter_mut()
-                .enumerate()
-                .map(|(i, l)| (i, &mut l.block_sparse_moe.switch_mlp)),
-        )
     }
 
     pub fn forward_with_cache(
@@ -750,12 +536,11 @@ impl MixtralForCausalLM {
     }
 
     pub fn project_logits(&mut self, hidden_states: &Array) -> Result<Array, Exception> {
-        if let Some(ref mut head) = self.lm_head {
-            Ok(head.forward(hidden_states))
-        } else {
-            let embed_weight = self.model.embed_tokens.weight.value.as_ref();
-            Ok(hidden_states.matmul(&embed_weight.t()))
-        }
+        project_lm_head(
+            self.lm_head.as_mut(),
+            &self.model.embed_tokens,
+            hidden_states,
+        )
     }
 
     pub fn forward_last_token(
@@ -783,6 +568,33 @@ impl MixtralForCausalLM {
         pmetal_runtime::compat::ModuleParametersExt::eval(self)
     }
 }
+
+crate::impl_moe_offloadable!(
+    MixtralForCausalLM,
+    requires: |this| this
+        .model
+        .layers
+        .iter()
+        .any(|l| l.block_sparse_moe.switch_mlp.is_placeholder()),
+    offloaded: |this| this
+        .model
+        .layers
+        .iter()
+        .find_map(|l| l.block_sparse_moe.switch_mlp.offloaded_experts()),
+    attach: |this, experts_dir, options| {
+        let expected = this.config.num_local_experts as usize;
+        crate::common::switch_mlp::attach_switch_mlp_offload_with_options(
+            experts_dir,
+            options,
+            expected,
+            this.model
+                .layers
+                .iter_mut()
+                .enumerate()
+                .map(|(i, l)| (i, &mut l.block_sparse_moe.switch_mlp)),
+        )
+    },
+);
 
 #[cfg(test)]
 mod tests {

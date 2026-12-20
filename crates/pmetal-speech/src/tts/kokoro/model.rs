@@ -935,11 +935,13 @@ impl DecoderVocoder {
         let target_audio = t_enc * self.upsample_total;
         let har_source = self.harmonic_source(f0, target_audio);
         let n_bins = (self.istft_cfg.gen_istft_n_fft / 2 + 1) as i32;
-        // Project harmonic waveform into coarse pseudo-spectral frames aligned with noise_convs[0].
-        let har_frames = (target_audio / self.istft_cfg.gen_istft_hop_size.max(1)).max(1) as i32;
-        let har_spec = ops::broadcast_to(
-            &har_source.reshape(&[1, har_frames, -1]).mean_axis(2, true),
-            &[1, har_frames, 2 * n_bins],
+        // Compute real windowed DFT/STFT magnitude & phase aligned with noise_convs[0].
+        let har_frames = (target_audio / self.istft_cfg.gen_istft_hop_size.max(1)).max(1);
+        let har_spec = compute_stft_mag_phase(
+            &har_source,
+            self.istft_cfg.gen_istft_n_fft,
+            self.istft_cfg.gen_istft_hop_size,
+            har_frames,
         );
 
         let mut gx = x;
@@ -978,6 +980,107 @@ impl DecoderVocoder {
         let phase = ops::slice_axis(&spec_out, 2, n_bins, 2 * n_bins);
         Ok(self.istft_reconstruct(&mag, &phase))
     }
+}
+
+/// Approximate `atan2(y, x)` in radians `[-π, π]` using pure MLX ops (max error < 1e-5 rad).
+fn atan2_mlx(y: &Array, x: &Array) -> Array {
+    let eps = Array::from_f32(1e-12);
+    let zero = Array::from_f32(0.0);
+    let pi = Array::from_f32(std::f32::consts::PI);
+    let half_pi = Array::from_f32(std::f32::consts::FRAC_PI_2);
+
+    let abs_x = ops::abs(x);
+    let abs_y = ops::abs(y);
+    let max_xy = ops::maximum(&ops::maximum(&abs_x, &abs_y), &eps);
+    let min_xy = ops::minimum(&abs_x, &abs_y);
+    let a = min_xy.divide(&max_xy);
+    let s = a.square();
+
+    // Minimax polynomial for atan(a) on [0, 1].
+    let p = s
+        .multiply(&Array::from_f32(-0.046_496_475))
+        .add(&Array::from_f32(0.159_314_22))
+        .multiply(&s)
+        .add(&Array::from_f32(-0.327_622_76))
+        .multiply(&s)
+        .multiply(&a)
+        .add(&a);
+
+    let swapped = ops::greater(&abs_y, &abs_x);
+    let r = ops::where_fn(&swapped, &half_pi.subtract(&p), &p);
+    let neg_x = ops::less(x, &zero);
+    let r = ops::where_fn(&neg_x, &pi.subtract(&r), &r);
+    let neg_y = ops::less(y, &zero);
+    ops::where_fn(&neg_y, &zero.subtract(&r), &r)
+}
+
+/// Real windowed DFT/STFT magnitude and phase `[1, target_frames, 2 * (n_fft / 2 + 1)]`.
+///
+/// Uses a periodic Hann window centered at hop boundaries and real cosine/sine
+/// DFT basis matrices via existing MLX ops.
+pub(crate) fn compute_stft_mag_phase(
+    waveform: &Array,
+    n_fft: usize,
+    hop: usize,
+    target_frames: usize,
+) -> Array {
+    let n = n_fft.max(2);
+    let hop = hop.max(1);
+    let frames = target_frames.max(1);
+    let n_bins = n / 2 + 1;
+
+    let flat = cast_f32(&waveform.reshape(&[-1]));
+    let sig_len = flat.dim(0).max(0) as usize;
+    let pad_left = n / 2;
+    let needed = (frames - 1) * hop + n;
+    let pad_right = needed.saturating_sub(pad_left + sig_len);
+    let padded = if pad_left > 0 || pad_right > 0 {
+        ops::pad(
+            &flat,
+            &[(pad_left as i32, pad_right as i32)],
+            None,
+            Some(0.0),
+        )
+    } else {
+        flat
+    };
+
+    // Frame gather indices `[frames * n]`.
+    let mut indices = Vec::with_capacity(frames * n);
+    for f in 0..frames {
+        let base = f * hop;
+        for t in 0..n {
+            indices.push((base + t) as i32);
+        }
+    }
+    let idx_arr = Array::from_slice(&indices, &[(frames * n) as i32]);
+    let framed = ops::take_axis(&padded, &idx_arr, 0).reshape(&[1, frames as i32, n as i32]);
+
+    // Periodic Hann window `[1, 1, n]`.
+    let win_vec: Vec<f32> = (0..n)
+        .map(|i| 0.5 * (1.0 - (2.0 * std::f64::consts::PI * (i as f64) / (n as f64)).cos()) as f32)
+        .collect();
+    let win = Array::from_f32_slice(&win_vec, &[1, 1, n as i32]);
+    let windowed = framed.multiply(&win);
+
+    // Real forward DFT basis `[n, n_bins]`.
+    let mut cos_w = vec![0.0f32; n * n_bins];
+    let mut sin_w = vec![0.0f32; n * n_bins];
+    for t in 0..n {
+        for k in 0..n_bins {
+            let ang = 2.0 * std::f64::consts::PI * ((k * t) as f64) / (n as f64);
+            cos_w[t * n_bins + k] = ang.cos() as f32;
+            sin_w[t * n_bins + k] = (-ang.sin()) as f32;
+        }
+    }
+    let cos_mat = Array::from_f32_slice(&cos_w, &[n as i32, n_bins as i32]);
+    let sin_mat = Array::from_f32_slice(&sin_w, &[n as i32, n_bins as i32]);
+
+    let re = windowed.matmul(&cos_mat);
+    let im = windowed.matmul(&sin_mat);
+    let mag = ops::sqrt(&re.square().add(&im.square()).add(&Array::from_f32(1e-12)));
+    let phase = atan2_mlx(&im, &re);
+    ops::concatenate_axis(&[&mag, &phase], 2)
 }
 
 /// Complete Kokoro-82M acoustic + vocoder synthesis graph.
@@ -1055,5 +1158,48 @@ impl KokoroModel {
             .forward(&aligned_asr, &f0, &n_amp, &s_acoustic)?;
         pcm.eval();
         Ok(pcm.as_slice::<f32>().to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stft_mag_phase_peaks_at_sine_frequency_bin() {
+        let n_fft = 64usize;
+        let hop = 16usize;
+        let target_bin = 7usize;
+        let samples = 256usize;
+        let wave_vec: Vec<f32> = (0..samples)
+            .map(|t| {
+                (2.0 * std::f64::consts::PI * (target_bin as f64) * (t as f64) / (n_fft as f64))
+                    .sin() as f32
+            })
+            .collect();
+        let wave = Array::from_f32_slice(&wave_vec, &[1, samples as i32, 1]);
+        let frames = samples / hop;
+        let spec = compute_stft_mag_phase(&wave, n_fft, hop, frames);
+        spec.eval();
+        let n_bins = n_fft / 2 + 1;
+        assert_eq!(spec.shape(), &[1, frames as i32, (2 * n_bins) as i32]);
+
+        let mid_frame = ops::slice_axis(&spec, 1, (frames / 2) as i32, (frames / 2 + 1) as i32);
+        let mag = ops::slice_axis(&mid_frame, 2, 0, n_bins as i32).reshape(&[n_bins as i32]);
+        let phase = ops::slice_axis(&mid_frame, 2, n_bins as i32, (2 * n_bins) as i32)
+            .reshape(&[n_bins as i32]);
+        mag.eval();
+        phase.eval();
+        let mag_vals = mag.as_slice::<f32>();
+        let (peak_bin, _) = mag_vals
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap();
+        assert_eq!(peak_bin, target_bin, "STFT peak bin should match sine tone");
+        // Phase values must be finite and within [-pi, pi].
+        for &p in phase.as_slice::<f32>() {
+            assert!(p.is_finite() && p.abs() <= std::f32::consts::PI + 1e-4);
+        }
     }
 }

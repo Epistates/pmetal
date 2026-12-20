@@ -160,3 +160,67 @@ def test_the_package_re_exports_every_public_name_of_the_module():
         if name in internal:
             continue
         assert hasattr(pmetal, name), f"pmetal.{name} is not exported by the package"
+
+
+def _rust_struct_fields(rs_path: Path, struct_name: str) -> set[str]:
+    """Extract `pub <field>:` names from a Rust struct definition."""
+    import re
+
+    text = rs_path.read_text()
+    match = re.search(rf"\bpub struct {re.escape(struct_name)}\s*\{{", text)
+    assert match is not None, f"struct {struct_name} not found in {rs_path}"
+    depth = 1
+    pos = match.end()
+    while pos < len(text) and depth > 0:
+        if text[pos] == "{":
+            depth += 1
+        elif text[pos] == "}":
+            depth -= 1
+        pos += 1
+    body = text[match.end() : pos - 1]
+    return set(re.findall(r"^\s+pub ([a-z_][a-z0-9_]*)\s*:", body, flags=re.MULTILINE))
+
+
+def test_fast_config_overrides_match_canonical_job_specs():
+    """Ensure ``SFTConfig`` and ``GRPOConfig`` cannot drift from ``TrainSpec`` / ``GrpoSpec``."""
+    import dataclasses
+
+    from pmetal.fast import GRPOConfig, SFTConfig
+
+    jobs_dir = CRATE.parent / "pmetal-core" / "src" / "jobs"
+    train_fields = _rust_struct_fields(jobs_dir / "train.rs", "TrainSpec")
+    grpo_fields = _rust_struct_fields(jobs_dir / "grpo.rs", "GrpoSpec")
+
+    sft = SFTConfig(
+        max_steps=10,
+        max_seq_length=1024,
+        seed=42,
+        auto_fit=True,
+        qat="int4",
+        qat_delay=0.1,
+        warmup_steps=5,
+        logging_steps=2,
+        save_steps=10,
+        diloco_sync_every=4,
+        zero_stage=2,
+        distributed_auto=True,
+        distributed_peers="peer1:5000",
+        stream_layers=True,
+        tune_vision=True,
+        tune_projector=False,
+        tune_language=False,
+    )
+    sft_keys = set(sft.to_train_overrides().keys())
+    unknown_sft = sft_keys - train_fields
+    assert not unknown_sft, f"SFTConfig emits keys missing from TrainSpec: {sorted(unknown_sft)}"
+    assert {f.name for f in dataclasses.fields(SFTConfig)} - {"extra"}
+
+    grpo = GRPOConfig(
+        max_prompt_length=512,
+        grpo_kv_mode="turbo",
+        seed=42,
+    )
+    grpo_keys = set(grpo.to_grpo_overrides().keys())
+    unknown_grpo = grpo_keys - grpo_fields
+    assert not unknown_grpo, f"GRPOConfig emits keys missing from GrpoSpec: {sorted(unknown_grpo)}"
+    assert {f.name for f in dataclasses.fields(GRPOConfig)} - {"extra"}

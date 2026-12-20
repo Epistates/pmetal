@@ -26,10 +26,13 @@
 //! the top-k path rejects NaN and accepts `-inf` (a masked token is simply
 //! never in the top k).
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read as _, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError, RwLock};
 
+use memmap2::Mmap;
 use pmetal_runtime::compat::{Array, Dtype, ops, random};
 use serde::{Deserialize, Serialize};
 
@@ -40,7 +43,774 @@ use crate::{CompressionMethod, DistillError, Result};
 /// themselves.
 const MASKED_LOGIT: f32 = -1e10;
 
+/// Magic bytes identifying a PMetal sharded binary logit-cache file (`shard_XXXXXX.pmcache`).
+pub const SHARD_MAGIC: [u8; 8] = *b"PMLOGIT1";
+
+/// Current binary format version for sharded mmap logit-cache files.
+pub const SHARD_FORMAT_VERSION: u32 = 1;
+
+/// Default maximum shard file size before rolling over to the next shard (512 MiB).
+pub const DEFAULT_MAX_SHARD_BYTES: u64 = 512 * 1024 * 1024;
+
+const SHARD_HEADER_LEN: usize = 48;
+const SHARD_INDEX_ENTRY_LEN: usize = 24;
+const SHARD_FILE_PREFIX: &str = "shard_";
+const SHARD_FILE_EXT: &str = "pmcache";
+
+const RECORD_TAG_FULL: u8 = 1;
+const RECORD_TAG_TOPK_SPARSE: u8 = 2;
+const RECORD_TAG_INT8_PER_TOKEN: u8 = 3;
+const RECORD_TAG_INT4_PER_TOKEN: u8 = 4;
+const RECORD_TAG_SAMPLED: u8 = 5;
+const RECORD_TAG_LEGACY_BITCODE: u8 = 6;
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            c = if (c & 1) != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            j += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
+/// Standard IEEE 802.3 CRC-32 checksum used for shard header, index, and record integrity.
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+        crc = CRC32_TABLE[idx] ^ (crc >> 8);
+    }
+    !crc
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShardIndexEntry {
+    sequence_id: u64,
+    offset: u64,
+    length: u32,
+    crc32: u32,
+}
+
+impl ShardIndexEntry {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.sequence_id.to_le_bytes());
+        out.extend_from_slice(&self.offset.to_le_bytes());
+        out.extend_from_slice(&self.length.to_le_bytes());
+        out.extend_from_slice(&self.crc32.to_le_bytes());
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < SHARD_INDEX_ENTRY_LEN {
+            return Err(DistillError::LogitCache(
+                "truncated shard index entry".to_string(),
+            ));
+        }
+        Ok(Self {
+            sequence_id: u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]),
+            offset: u64::from_le_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]),
+            length: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+            crc32: u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
+        })
+    }
+}
+
+fn push_shape(out: &mut Vec<u8>, shape: &[i32]) -> Result<()> {
+    let ndim = u8::try_from(shape.len()).map_err(|_| {
+        DistillError::LogitCache(format!("logit tensor rank {} exceeds u8::MAX", shape.len()))
+    })?;
+    out.push(ndim);
+    for &dim in shape {
+        out.extend_from_slice(&dim.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn push_f32_slice(out: &mut Vec<u8>, vals: &[f32]) {
+    out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+    out.reserve(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn push_i32_slice_raw(out: &mut Vec<u8>, vals: &[i32]) {
+    out.reserve(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn push_f32_slice_raw(out: &mut Vec<u8>, vals: &[f32]) {
+    out.reserve(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn encode_binary_record(compressed: &CompressedLogits) -> Result<Vec<u8>> {
+    compressed.validate()?;
+    let mut out = Vec::new();
+    match compressed {
+        CompressedLogits::Full { data, shape } => {
+            out.push(RECORD_TAG_FULL);
+            push_shape(&mut out, shape)?;
+            push_f32_slice(&mut out, data);
+        }
+        CompressedLogits::TopKSparse {
+            values,
+            indices,
+            k,
+            shape,
+        } => {
+            let k_u32 = u32::try_from(*k)
+                .map_err(|_| DistillError::LogitCache(format!("TopKSparse k={k} exceeds u32")))?;
+            out.push(RECORD_TAG_TOPK_SPARSE);
+            push_shape(&mut out, shape)?;
+            out.extend_from_slice(&k_u32.to_le_bytes());
+            out.extend_from_slice(&(values.len() as u64).to_le_bytes());
+            push_f32_slice_raw(&mut out, values);
+            push_i32_slice_raw(&mut out, indices);
+        }
+        CompressedLogits::Int8PerToken {
+            quant,
+            per_token_meta,
+            shape,
+        } => {
+            out.push(RECORD_TAG_INT8_PER_TOKEN);
+            push_shape(&mut out, shape)?;
+            out.extend_from_slice(&(quant.len() as u64).to_le_bytes());
+            out.extend_from_slice(quant);
+            push_f32_slice(&mut out, per_token_meta);
+        }
+        CompressedLogits::Int4PerToken {
+            packed,
+            per_token_meta,
+            shape,
+        } => {
+            out.push(RECORD_TAG_INT4_PER_TOKEN);
+            push_shape(&mut out, shape)?;
+            out.extend_from_slice(&(packed.len() as u64).to_le_bytes());
+            out.extend_from_slice(packed);
+            push_f32_slice(&mut out, per_token_meta);
+        }
+        CompressedLogits::Sampled {
+            probs,
+            indices,
+            slots,
+            shape,
+            temperature,
+        } => {
+            let slots_u32 = u32::try_from(*slots).map_err(|_| {
+                DistillError::LogitCache(format!("Sampled slots={slots} exceeds u32"))
+            })?;
+            out.push(RECORD_TAG_SAMPLED);
+            push_shape(&mut out, shape)?;
+            out.extend_from_slice(&slots_u32.to_le_bytes());
+            out.extend_from_slice(&temperature.to_le_bytes());
+            out.extend_from_slice(&(probs.len() as u64).to_le_bytes());
+            push_f32_slice_raw(&mut out, probs);
+            push_i32_slice_raw(&mut out, indices);
+        }
+        CompressedLogits::TopK { .. }
+        | CompressedLogits::Int8 { .. }
+        | CompressedLogits::Int4 { .. } => {
+            let encoded =
+                bitcode::serialize(compressed).map_err(|e| DistillError::Bitcode(Box::new(e)))?;
+            out.push(RECORD_TAG_LEGACY_BITCODE);
+            out.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
+            out.extend_from_slice(&encoded);
+        }
+    }
+    Ok(out)
+}
+
+struct SliceCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SliceCursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| DistillError::LogitCache("shard record offset overflow".to_string()))?;
+        if end > self.bytes.len() {
+            return Err(DistillError::LogitCache(format!(
+                "truncated shard record: needed {len} bytes at offset {}, total {}",
+                self.pos,
+                self.bytes.len()
+            )));
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn read_u32(&mut self) -> Result<u32> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_f32(&mut self) -> Result<f32> {
+        let b = self.take(4)?;
+        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_usize_len(&mut self, what: &str) -> Result<usize> {
+        let raw = self.read_u64()?;
+        usize::try_from(raw)
+            .map_err(|_| DistillError::LogitCache(format!("{what} length {raw} overflows usize")))
+    }
+
+    fn read_shape(&mut self) -> Result<Vec<i32>> {
+        let ndim = usize::from(self.read_u8()?);
+        let raw = self.take(checked_mul(ndim, 4, "shape")?)?;
+        let mut shape = Vec::with_capacity(ndim);
+        for chunk in raw.as_chunks::<4>().0 {
+            shape.push(i32::from_le_bytes(*chunk));
+        }
+        Ok(shape)
+    }
+
+    fn read_f32_vec(&mut self, count: usize, what: &str) -> Result<Vec<f32>> {
+        let raw = self.take(checked_mul(count, 4, what)?)?;
+        let mut out = Vec::with_capacity(count);
+        for chunk in raw.as_chunks::<4>().0 {
+            out.push(f32::from_le_bytes(*chunk));
+        }
+        Ok(out)
+    }
+
+    fn read_i32_vec(&mut self, count: usize, what: &str) -> Result<Vec<i32>> {
+        let raw = self.take(checked_mul(count, 4, what)?)?;
+        let mut out = Vec::with_capacity(count);
+        for chunk in raw.as_chunks::<4>().0 {
+            out.push(i32::from_le_bytes(*chunk));
+        }
+        Ok(out)
+    }
+}
+
+fn decode_binary_record(bytes: &[u8]) -> Result<CompressedLogits> {
+    let mut cur = SliceCursor::new(bytes);
+    let tag = cur.read_u8()?;
+    let decoded = match tag {
+        RECORD_TAG_FULL => {
+            let shape = cur.read_shape()?;
+            let count = cur.read_usize_len("Full")?;
+            let data = cur.read_f32_vec(count, "Full")?;
+            CompressedLogits::Full { data, shape }
+        }
+        RECORD_TAG_TOPK_SPARSE => {
+            let shape = cur.read_shape()?;
+            let k = cur.read_u32()? as usize;
+            let count = cur.read_usize_len("TopKSparse")?;
+            let values = cur.read_f32_vec(count, "TopKSparse values")?;
+            let indices = cur.read_i32_vec(count, "TopKSparse indices")?;
+            CompressedLogits::TopKSparse {
+                values,
+                indices,
+                k,
+                shape,
+            }
+        }
+        RECORD_TAG_INT8_PER_TOKEN => {
+            let shape = cur.read_shape()?;
+            let quant_len = cur.read_usize_len("Int8PerToken quant")?;
+            let quant = cur.take(quant_len)?.to_vec();
+            let meta_len = cur.read_usize_len("Int8PerToken meta")?;
+            let per_token_meta = cur.read_f32_vec(meta_len, "Int8PerToken meta")?;
+            CompressedLogits::Int8PerToken {
+                quant,
+                per_token_meta,
+                shape,
+            }
+        }
+        RECORD_TAG_INT4_PER_TOKEN => {
+            let shape = cur.read_shape()?;
+            let packed_len = cur.read_usize_len("Int4PerToken packed")?;
+            let packed = cur.take(packed_len)?.to_vec();
+            let meta_len = cur.read_usize_len("Int4PerToken meta")?;
+            let per_token_meta = cur.read_f32_vec(meta_len, "Int4PerToken meta")?;
+            CompressedLogits::Int4PerToken {
+                packed,
+                per_token_meta,
+                shape,
+            }
+        }
+        RECORD_TAG_SAMPLED => {
+            let shape = cur.read_shape()?;
+            let slots = cur.read_u32()? as usize;
+            let temperature = cur.read_f32()?;
+            let count = cur.read_usize_len("Sampled")?;
+            let probs = cur.read_f32_vec(count, "Sampled probs")?;
+            let indices = cur.read_i32_vec(count, "Sampled indices")?;
+            CompressedLogits::Sampled {
+                probs,
+                indices,
+                slots,
+                shape,
+                temperature,
+            }
+        }
+        RECORD_TAG_LEGACY_BITCODE => {
+            let len = cur.read_usize_len("LegacyBitcode")?;
+            let payload = cur.take(len)?;
+            bitcode::deserialize(payload).map_err(|e| DistillError::Bitcode(Box::new(e)))?
+        }
+        other => {
+            return Err(DistillError::LogitCache(format!(
+                "unknown sharded logit record tag {other}"
+            )));
+        }
+    };
+    if cur.pos != bytes.len() {
+        return Err(DistillError::LogitCache(format!(
+            "trailing {} bytes in sharded logit record",
+            bytes.len() - cur.pos
+        )));
+    }
+    decoded.validate()?;
+    Ok(decoded)
+}
+
+fn parse_shard_id_from_name(file_name: &str) -> Option<u32> {
+    let stem = file_name.strip_prefix(SHARD_FILE_PREFIX)?;
+    let num = stem.strip_suffix(&format!(".{SHARD_FILE_EXT}"))?;
+    num.parse::<u32>().ok()
+}
+
+fn discover_shard_files(cache_dir: &Path) -> Result<Vec<(u32, PathBuf)>> {
+    let mut found = Vec::new();
+    if !cache_dir.is_dir() {
+        return Ok(found);
+    }
+    for entry in std::fs::read_dir(cache_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if let Some(shard_id) = parse_shard_id_from_name(&name) {
+            found.push((shard_id, path));
+        }
+    }
+    found.sort_by_key(|(id, _)| *id);
+    Ok(found)
+}
+
+/// Sharded binary logit-cache writer producing mmap-friendly `shard_XXXXXX.pmcache`
+/// files with fixed 48-byte headers, 8-byte aligned records, trailing offset
+/// index tables, and IEEE CRC-32 checksums on header, index, and every record.
+pub struct ShardedLogitCacheWriter {
+    cache_dir: PathBuf,
+    max_shard_bytes: u64,
+    next_shard_id: u32,
+    pending_buf: Vec<u8>,
+    pending_entries: Vec<ShardIndexEntry>,
+    pending_index: HashMap<usize, (usize, usize)>,
+    flushed_shards: Vec<PathBuf>,
+}
+
+impl ShardedLogitCacheWriter {
+    /// Create a writer targeting `cache_dir`, continuing after any existing
+    /// `shard_XXXXXX.pmcache` shard IDs so previous shards are never clobbered.
+    pub fn new(cache_dir: impl AsRef<Path>) -> Result<Self> {
+        let cache_dir = cache_dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&cache_dir)?;
+        let existing = discover_shard_files(&cache_dir)?;
+        let next_shard_id = existing
+            .last()
+            .map(|(id, _)| id.saturating_add(1))
+            .unwrap_or(0);
+        Ok(Self {
+            cache_dir,
+            max_shard_bytes: DEFAULT_MAX_SHARD_BYTES,
+            next_shard_id,
+            pending_buf: Vec::new(),
+            pending_entries: Vec::new(),
+            pending_index: HashMap::new(),
+            flushed_shards: existing.into_iter().map(|(_, p)| p).collect(),
+        })
+    }
+
+    /// Override the soft maximum size of each shard file before rolling over.
+    #[must_use]
+    pub fn with_max_shard_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_shard_bytes = max_bytes.max(128);
+        self
+    }
+
+    /// Append one compressed sequence to the active shard, rolling over to a
+    /// new finalized shard automatically if adding this record would exceed
+    /// `max_shard_bytes`.
+    pub fn write_sequence(
+        &mut self,
+        sequence_id: usize,
+        compressed: &CompressedLogits,
+    ) -> Result<()> {
+        let encoded = encode_binary_record(compressed)?;
+        let encoded_len_u32 = u32::try_from(encoded.len()).map_err(|_| {
+            DistillError::LogitCache(format!(
+                "sequence {sequence_id} payload ({} bytes) exceeds 4 GiB shard record limit",
+                encoded.len()
+            ))
+        })?;
+        let projected_size = (SHARD_HEADER_LEN
+            + self.pending_buf.len()
+            + encoded.len()
+            + 8
+            + (self.pending_entries.len() + 1) * SHARD_INDEX_ENTRY_LEN)
+            as u64;
+        if !self.pending_entries.is_empty() && projected_size > self.max_shard_bytes {
+            let _ = self.flush_shard()?;
+        }
+
+        // Pad record start to 8-byte alignment inside the shard file.
+        while (SHARD_HEADER_LEN + self.pending_buf.len()) % 8 != 0 {
+            self.pending_buf.push(0);
+        }
+        let buf_off = self.pending_buf.len();
+        let file_off = (SHARD_HEADER_LEN + buf_off) as u64;
+        let record_crc = crc32_ieee(&encoded);
+        self.pending_buf.extend_from_slice(&encoded);
+        self.pending_entries.push(ShardIndexEntry {
+            sequence_id: sequence_id as u64,
+            offset: file_off,
+            length: encoded_len_u32,
+            crc32: record_crc,
+        });
+        self.pending_index
+            .insert(sequence_id, (buf_off, encoded.len()));
+        Ok(())
+    }
+
+    /// Atomically flush the active in-memory shard to `shard_XXXXXX.pmcache`
+    /// via a temporary file + `sync_all` + rename. Returns `Ok(None)` if no
+    /// records are buffered.
+    pub fn flush_shard(&mut self) -> Result<Option<PathBuf>> {
+        if self.pending_entries.is_empty() {
+            return Ok(None);
+        }
+        while (SHARD_HEADER_LEN + self.pending_buf.len()) % 8 != 0 {
+            self.pending_buf.push(0);
+        }
+        let shard_id = self.next_shard_id;
+        let record_count = u32::try_from(self.pending_entries.len()).map_err(|_| {
+            DistillError::LogitCache("shard record_count exceeds u32::MAX".to_string())
+        })?;
+        let index_offset = (SHARD_HEADER_LEN + self.pending_buf.len()) as u64;
+
+        let mut index_bytes =
+            Vec::with_capacity(self.pending_entries.len() * SHARD_INDEX_ENTRY_LEN);
+        for entry in &self.pending_entries {
+            entry.encode(&mut index_bytes);
+        }
+        let index_crc = crc32_ieee(&index_bytes);
+
+        let mut header = [0u8; SHARD_HEADER_LEN];
+        header[0..8].copy_from_slice(&SHARD_MAGIC);
+        header[8..12].copy_from_slice(&SHARD_FORMAT_VERSION.to_le_bytes());
+        header[12..16].copy_from_slice(&0u32.to_le_bytes()); // flags
+        header[16..20].copy_from_slice(&shard_id.to_le_bytes());
+        header[20..24].copy_from_slice(&record_count.to_le_bytes());
+        header[24..32].copy_from_slice(&index_offset.to_le_bytes());
+        header[32..36].copy_from_slice(&index_crc.to_le_bytes());
+        let header_crc = crc32_ieee(&header[0..36]);
+        header[36..40].copy_from_slice(&header_crc.to_le_bytes());
+        header[40..48].copy_from_slice(&0u64.to_le_bytes()); // reserved
+
+        let final_path = self
+            .cache_dir
+            .join(format!("{SHARD_FILE_PREFIX}{shard_id:06}.{SHARD_FILE_EXT}"));
+        let tmp_path = self.cache_dir.join(format!(
+            ".{SHARD_FILE_PREFIX}{shard_id:06}.{}.tmp",
+            std::process::id()
+        ));
+
+        let write_res = (|| -> Result<()> {
+            let file = File::create(&tmp_path)?;
+            let mut writer = BufWriter::new(file);
+            writer.write_all(&header)?;
+            writer.write_all(&self.pending_buf)?;
+            writer.write_all(&index_bytes)?;
+            writer.flush()?;
+            let inner = writer.into_inner().map_err(|e| e.into_error())?;
+            inner.sync_all()?;
+            std::fs::rename(&tmp_path, &final_path)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return write_res.map(|()| None);
+        }
+
+        self.pending_buf.clear();
+        self.pending_entries.clear();
+        self.pending_index.clear();
+        self.next_shard_id = self.next_shard_id.saturating_add(1);
+        self.flushed_shards.push(final_path.clone());
+        Ok(Some(final_path))
+    }
+
+    /// Flush any remaining buffered records and return all finalized shard paths.
+    pub fn finish(mut self) -> Result<Vec<PathBuf>> {
+        let _ = self.flush_shard()?;
+        Ok(self.flushed_shards)
+    }
+
+    /// Read a sequence still buffered in the active (unflushed) shard.
+    pub fn read_pending(&self, sequence_id: usize) -> Result<Option<CompressedLogits>> {
+        let Some(&(off, len)) = self.pending_index.get(&sequence_id) else {
+            return Ok(None);
+        };
+        let slice = self
+            .pending_buf
+            .get(off..off + len)
+            .ok_or_else(|| DistillError::LogitCache("pending shard slice out of bounds".into()))?;
+        Ok(Some(decode_binary_record(slice)?))
+    }
+
+    /// True if `sequence_id` is currently staged in the unflushed buffer.
+    pub fn has_pending(&self, sequence_id: usize) -> bool {
+        self.pending_index.contains_key(&sequence_id)
+    }
+
+    /// Finalized shard files known to this writer.
+    pub fn flushed_shards(&self) -> &[PathBuf] {
+        &self.flushed_shards
+    }
+}
+
+struct MappedLogitShard {
+    #[allow(dead_code)]
+    path: PathBuf,
+    mmap: Mmap,
+}
+
+/// Memory-mapped sharded binary logit-cache reader backed by `memmap2::Mmap`.
+///
+/// Validates magic, format version, header CRC-32, and index CRC-32 on open,
+/// builds an in-memory `sequence_id -> (shard, offset, length, crc32)` index,
+/// and serves sequence reads directly from mapped pages with per-record CRC-32
+/// verification (zero `File::open`, zero `read_to_end`, zero `bitcode` on the
+/// hot path).
+pub struct ShardedLogitCacheReader {
+    shards: Vec<MappedLogitShard>,
+    index: HashMap<usize, (usize, ShardIndexEntry)>,
+}
+
+impl ShardedLogitCacheReader {
+    /// Open and memory-map every `shard_XXXXXX.pmcache` file inside `cache_dir`.
+    pub fn open(cache_dir: impl AsRef<Path>) -> Result<Self> {
+        let discovered = discover_shard_files(cache_dir.as_ref())?;
+        if discovered.is_empty() {
+            return Err(DistillError::LogitCache(format!(
+                "no sharded logit cache files (*.{SHARD_FILE_EXT}) found in {}",
+                cache_dir.as_ref().display()
+            )));
+        }
+        let paths: Vec<PathBuf> = discovered.into_iter().map(|(_, p)| p).collect();
+        Self::open_files(&paths)
+    }
+
+    /// Open and memory-map an explicit ordered slice of shard files.
+    pub fn open_files(paths: &[PathBuf]) -> Result<Self> {
+        let mut shards = Vec::with_capacity(paths.len());
+        let mut index = HashMap::new();
+
+        for path in paths {
+            let file = File::open(path)?;
+            // SAFETY: `file` is opened read-only and the resulting `Mmap` stays
+            // immutable for the lifetime of `MappedLogitShard`. Shards are
+            // written atomically via temp-file rename and are never truncated in
+            // place while mapped.
+            #[allow(unsafe_code)]
+            let mmap = unsafe { Mmap::map(&file) }?;
+
+            if mmap.len() < SHARD_HEADER_LEN {
+                return Err(DistillError::LogitCache(format!(
+                    "shard {} is truncated ({} bytes < {SHARD_HEADER_LEN}-byte header)",
+                    path.display(),
+                    mmap.len()
+                )));
+            }
+            if mmap[0..8] != SHARD_MAGIC {
+                return Err(DistillError::LogitCache(format!(
+                    "shard {} has invalid magic bytes (corrupt or unsupported format)",
+                    path.display()
+                )));
+            }
+            let version = u32::from_le_bytes([mmap[8], mmap[9], mmap[10], mmap[11]]);
+            if version != SHARD_FORMAT_VERSION {
+                return Err(DistillError::LogitCache(format!(
+                    "shard {} has unsupported format version {version} (expected {SHARD_FORMAT_VERSION})",
+                    path.display()
+                )));
+            }
+            let record_count =
+                u32::from_le_bytes([mmap[20], mmap[21], mmap[22], mmap[23]]) as usize;
+            let index_offset = u64::from_le_bytes([
+                mmap[24], mmap[25], mmap[26], mmap[27], mmap[28], mmap[29], mmap[30], mmap[31],
+            ]);
+            let expected_index_crc = u32::from_le_bytes([mmap[32], mmap[33], mmap[34], mmap[35]]);
+            let expected_header_crc = u32::from_le_bytes([mmap[36], mmap[37], mmap[38], mmap[39]]);
+
+            let actual_header_crc = crc32_ieee(&mmap[0..36]);
+            if actual_header_crc != expected_header_crc {
+                return Err(DistillError::LogitCache(format!(
+                    "shard {} failed header CRC check (expected {expected_header_crc:#010x}, got {actual_header_crc:#010x})",
+                    path.display()
+                )));
+            }
+
+            let idx_off = usize::try_from(index_offset).map_err(|_| {
+                DistillError::LogitCache(format!(
+                    "shard {} index_offset {index_offset} overflows usize",
+                    path.display()
+                ))
+            })?;
+            let index_len = checked_mul(record_count, SHARD_INDEX_ENTRY_LEN, "shard index")?;
+            let index_end = idx_off.checked_add(index_len).ok_or_else(|| {
+                DistillError::LogitCache(format!("shard {} index range overflow", path.display()))
+            })?;
+            if idx_off < SHARD_HEADER_LEN || index_end != mmap.len() {
+                return Err(DistillError::LogitCache(format!(
+                    "shard {} index table range {idx_off}..{index_end} does not match file size {}",
+                    path.display(),
+                    mmap.len()
+                )));
+            }
+
+            let index_slice = &mmap[idx_off..index_end];
+            let actual_index_crc = crc32_ieee(index_slice);
+            if actual_index_crc != expected_index_crc {
+                return Err(DistillError::LogitCache(format!(
+                    "shard {} failed index CRC check (expected {expected_index_crc:#010x}, got {actual_index_crc:#010x})",
+                    path.display()
+                )));
+            }
+
+            let shard_vec_idx = shards.len();
+            for chunk in index_slice.as_chunks::<SHARD_INDEX_ENTRY_LEN>().0 {
+                let entry = ShardIndexEntry::decode(chunk)?;
+                let rec_start = usize::try_from(entry.offset).map_err(|_| {
+                    DistillError::LogitCache(format!(
+                        "shard {} record offset overflow",
+                        path.display()
+                    ))
+                })?;
+                let rec_end = rec_start
+                    .checked_add(entry.length as usize)
+                    .ok_or_else(|| {
+                        DistillError::LogitCache(format!(
+                            "shard {} record length overflow",
+                            path.display()
+                        ))
+                    })?;
+                if rec_start < SHARD_HEADER_LEN || rec_end > idx_off {
+                    return Err(DistillError::LogitCache(format!(
+                        "shard {} record {} range {rec_start}..{rec_end} outside payload region {SHARD_HEADER_LEN}..{idx_off}",
+                        path.display(),
+                        entry.sequence_id
+                    )));
+                }
+                let seq_id = usize::try_from(entry.sequence_id).map_err(|_| {
+                    DistillError::LogitCache(format!(
+                        "shard {} sequence_id {} overflows usize",
+                        path.display(),
+                        entry.sequence_id
+                    ))
+                })?;
+                index.insert(seq_id, (shard_vec_idx, entry));
+            }
+
+            shards.push(MappedLogitShard {
+                path: path.clone(),
+                mmap,
+            });
+        }
+
+        Ok(Self { shards, index })
+    }
+
+    /// Number of memory-mapped shard files open in this reader.
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    /// Number of unique sequences indexed across all open shards.
+    pub fn sequence_count(&self) -> usize {
+        self.index.len()
+    }
+
+    /// O(1) presence check for `sequence_id`.
+    pub fn has_sequence(&self, sequence_id: usize) -> bool {
+        self.index.contains_key(&sequence_id)
+    }
+
+    /// Read and CRC-verify `sequence_id` directly from its memory-mapped shard.
+    pub fn read_compressed(&self, sequence_id: usize) -> Result<CompressedLogits> {
+        let &(shard_idx, entry) = self.index.get(&sequence_id).ok_or_else(|| {
+            DistillError::LogitCache(format!(
+                "sequence_id {sequence_id} not found in sharded logit cache"
+            ))
+        })?;
+        let start = entry.offset as usize;
+        let end = start + entry.length as usize;
+        let slice = &self.shards[shard_idx].mmap[start..end];
+        let actual_crc = crc32_ieee(slice);
+        if actual_crc != entry.crc32 {
+            return Err(DistillError::LogitCache(format!(
+                "sequence_id {sequence_id} failed payload CRC check (expected {:#010x}, got {actual_crc:#010x})",
+                entry.crc32
+            )));
+        }
+        decode_binary_record(slice)
+    }
+}
+
 /// Cache for pre-computed teacher logits.
+///
+/// New caches store sequences in memory-mapped sharded binary files
+/// (`shard_XXXXXX.pmcache`, see [`ShardedLogitCacheWriter`] /
+/// [`ShardedLogitCacheReader`]), while retaining full read-back compatibility
+/// for legacy per-sequence `seq_XXXXXX.bin` directories.
 pub struct LogitCache {
     /// Path to the cache directory.
     cache_dir: PathBuf,
@@ -52,6 +822,10 @@ pub struct LogitCache {
     sampling_temperature: f32,
     /// Metadata about cached sequences.
     metadata: CacheMetadata,
+    /// Memory-mapped sharded reader for finalized `shard_*.pmcache` files.
+    sharded_reader: RwLock<Option<ShardedLogitCacheReader>>,
+    /// Sharded writer active when writing new sequences into this cache.
+    sharded_writer: Mutex<Option<ShardedLogitCacheWriter>>,
 }
 
 fn default_sampling_temperature() -> f32 {
@@ -125,16 +899,29 @@ impl LogitCache {
             }
         };
 
+        let existing_shards = discover_shard_files(&cache_dir)?;
+        let reader = if existing_shards.is_empty() {
+            None
+        } else {
+            let paths: Vec<PathBuf> = existing_shards.into_iter().map(|(_, p)| p).collect();
+            Some(ShardedLogitCacheReader::open_files(&paths)?)
+        };
+        let writer = ShardedLogitCacheWriter::new(&cache_dir)?;
+
         Ok(Self {
             cache_dir,
             compression,
             top_k,
             sampling_temperature: 1.0,
             metadata,
+            sharded_reader: RwLock::new(reader),
+            sharded_writer: Mutex::new(Some(writer)),
         })
     }
 
-    /// Load an existing cache.
+    /// Load an existing cache (mmap-backed sharded format if `shard_*.pmcache`
+    /// files are present, with automatic read fallback for legacy per-sequence
+    /// `seq_XXXXXX.bin` directories).
     pub fn load(cache_dir: impl AsRef<Path>) -> Result<Self> {
         let cache_dir = cache_dir.as_ref().to_path_buf();
         let metadata_path = cache_dir.join("metadata.json");
@@ -162,12 +949,22 @@ impl LogitCache {
             }
         };
 
+        let existing_shards = discover_shard_files(&cache_dir)?;
+        let reader = if existing_shards.is_empty() {
+            None
+        } else {
+            let paths: Vec<PathBuf> = existing_shards.into_iter().map(|(_, p)| p).collect();
+            Some(ShardedLogitCacheReader::open_files(&paths)?)
+        };
+
         Ok(Self {
             cache_dir,
             compression,
             top_k: metadata.top_k,
             sampling_temperature: metadata.sampling_temperature,
             metadata,
+            sharded_reader: RwLock::new(reader),
+            sharded_writer: Mutex::new(None),
         })
     }
 
@@ -186,26 +983,68 @@ impl LogitCache {
         self.cache_dir.join(format!("seq_{:06}.bin", sequence_id))
     }
 
-    /// Cache logits for a sequence.
+    fn refresh_reader_from_disk(&self) -> Result<()> {
+        let existing_shards = discover_shard_files(&self.cache_dir)?;
+        if existing_shards.is_empty() {
+            return Ok(());
+        }
+        let paths: Vec<PathBuf> = existing_shards.into_iter().map(|(_, p)| p).collect();
+        let reader = ShardedLogitCacheReader::open_files(&paths)?;
+        let mut guard = self
+            .sharded_reader
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(reader);
+        Ok(())
+    }
+
+    /// Atomically flush any buffered sharded sequences to disk and refresh the
+    /// mmap reader so subsequent loads hit mapped pages directly.
+    pub fn flush(&self) -> Result<()> {
+        let flushed = {
+            let mut guard = self
+                .sharded_writer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match guard.as_mut() {
+                Some(writer) => writer.flush_shard()?.is_some(),
+                None => false,
+            }
+        };
+        if flushed {
+            self.refresh_reader_from_disk()?;
+        }
+        Ok(())
+    }
+
+    /// Cache logits for a sequence into the sharded mmap-backed cache.
     ///
-    /// The file is written under a temporary name and renamed into place, so a
-    /// crash cannot leave a truncated sequence that [`has_sequence`](Self::has_sequence)
-    /// would accept.
+    /// Shards are written atomically via temporary files and renamed into place
+    /// on rollover or [`flush`](Self::flush) / [`save_metadata`](Self::save_metadata),
+    /// so a crash cannot leave a truncated shard.
     pub fn cache_sequence(&mut self, sequence_id: usize, logits: &Array) -> Result<()> {
         let compressor = LogitCompressor::new(self.compression.clone(), self.top_k)
             .with_sampling_temperature(self.sampling_temperature);
         let compressed = compressor.compress(logits)?;
 
-        let path = self.sequence_path(sequence_id);
-        let staging = path.with_extension("bin.tmp");
-        {
-            let mut writer = BufWriter::new(File::create(&staging)?);
-            let encoded =
-                bitcode::serialize(&compressed).map_err(|e| DistillError::Bitcode(Box::new(e)))?;
-            writer.write_all(&encoded)?;
-            writer.flush()?;
+        let rolled = {
+            let mut guard = self
+                .sharded_writer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.is_none() {
+                *guard = Some(ShardedLogitCacheWriter::new(&self.cache_dir)?);
+            }
+            let writer = guard
+                .as_mut()
+                .ok_or_else(|| DistillError::LogitCache("missing sharded writer".into()))?;
+            let before = writer.flushed_shards().len();
+            writer.write_sequence(sequence_id, &compressed)?;
+            writer.flushed_shards().len() > before
+        };
+        if rolled {
+            self.refresh_reader_from_disk()?;
         }
-        std::fs::rename(&staging, &path)?;
 
         self.metadata.num_sequences = self.metadata.num_sequences.max(sequence_id + 1);
         if self.metadata.vocab_size == 0 {
@@ -222,6 +1061,34 @@ impl LogitCache {
                 sequence_id, self.metadata.num_sequences,
             )));
         }
+
+        // 1. Check in-memory pending shard (for sequences cached prior to flush).
+        {
+            let guard = self
+                .sharded_writer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(writer) = guard.as_ref()
+                && let Some(staged) = writer.read_pending(sequence_id)?
+            {
+                return Ok(staged);
+            }
+        }
+
+        // 2. Hot path: O(1) memory-mapped sharded binary read (zero File::open / bitcode).
+        {
+            let guard = self
+                .sharded_reader
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(reader) = guard.as_ref()
+                && reader.has_sequence(sequence_id)
+            {
+                return reader.read_compressed(sequence_id);
+            }
+        }
+
+        // 3. Backwards-compatible fallback for legacy per-sequence `seq_XXXXXX.bin` directories.
         let mut reader = BufReader::new(File::open(self.sequence_path(sequence_id))?);
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes)?;
@@ -308,13 +1175,33 @@ impl LogitCache {
         }
     }
 
-    /// Check if a sequence is cached.
+    /// Check if a sequence is cached (checks staged shard, mmap index, and legacy files).
     pub fn has_sequence(&self, sequence_id: usize) -> bool {
+        {
+            let guard = self
+                .sharded_writer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.as_ref().is_some_and(|w| w.has_pending(sequence_id)) {
+                return true;
+            }
+        }
+        {
+            let guard = self
+                .sharded_reader
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.as_ref().is_some_and(|r| r.has_sequence(sequence_id)) {
+                return true;
+            }
+        }
         self.sequence_path(sequence_id).exists()
     }
 
-    /// Save metadata atomically via a temporary file and rename.
+    /// Flush any buffered sharded sequences and save metadata atomically via a
+    /// temporary file and rename.
     pub fn save_metadata(&self) -> Result<()> {
+        self.flush()?;
         let metadata_path = self.cache_dir.join("metadata.json");
         let tmp_path = self
             .cache_dir
@@ -330,6 +1217,14 @@ impl LogitCache {
             let _ = std::fs::remove_file(&tmp_path);
         }
         write_result
+    }
+
+    /// True if this cache currently has memory-mapped sharded files loaded.
+    pub fn is_sharded(&self) -> bool {
+        self.sharded_reader
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 
     /// Update metadata.
@@ -349,6 +1244,12 @@ impl LogitCache {
     /// Get the cache directory.
     pub fn cache_dir(&self) -> &Path {
         &self.cache_dir
+    }
+}
+
+impl Drop for LogitCache {
+    fn drop(&mut self) {
+        let _ = self.flush();
     }
 }
 
@@ -1616,5 +2517,212 @@ mod tests {
         let recovered: Vec<f32> = decompressed.clone().to_f32_vec(4).unwrap();
 
         assert_eq!(original, recovered);
+    }
+
+    #[test]
+    fn crc32_ieee_matches_standard_check_value() {
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn sharded_mmap_cache_roundtrip_and_multi_shard_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        // Small shard cap forces multiple shards across 10 sequences.
+        let mut writer = ShardedLogitCacheWriter::new(dir.path())
+            .unwrap()
+            .with_max_shard_bytes(256);
+
+        for seq_id in 0..10usize {
+            let record = match seq_id % 5 {
+                0 => CompressedLogits::Full {
+                    data: vec![seq_id as f32 + 0.25; 16],
+                    shape: vec![2, 8],
+                },
+                1 => CompressedLogits::TopKSparse {
+                    values: vec![3.0, 2.0, 1.5, 0.5],
+                    indices: vec![7, 3, 5, 1],
+                    k: 2,
+                    shape: vec![2, 8],
+                },
+                2 => CompressedLogits::Int8PerToken {
+                    quant: (0..16).map(|i| (i * 15) as u8).collect(),
+                    per_token_meta: vec![0.1, -1.0, 0.2, -2.0],
+                    shape: vec![2, 8],
+                },
+                3 => CompressedLogits::Int4PerToken {
+                    packed: vec![0x31, 0x75, 0xB9, 0xFD, 0x20, 0x64, 0xA8, 0xEC],
+                    per_token_meta: vec![0.5, -3.0, 0.25, -1.5],
+                    shape: vec![2, 8],
+                },
+                _ => CompressedLogits::Sampled {
+                    probs: vec![0.75, 0.25, 0.5, 0.5],
+                    indices: vec![2, 4, 6, 0],
+                    slots: 2,
+                    shape: vec![2, 8],
+                    temperature: 1.5,
+                },
+            };
+            writer.write_sequence(seq_id, &record).unwrap();
+        }
+        let shards = writer.finish().unwrap();
+        assert!(
+            shards.len() >= 3,
+            "expected multi-shard rollover (>= 3 shards), got {}",
+            shards.len()
+        );
+
+        let reader = ShardedLogitCacheReader::open(dir.path()).unwrap();
+        assert_eq!(reader.shard_count(), shards.len());
+        assert_eq!(reader.sequence_count(), 10);
+
+        for seq_id in 0..10usize {
+            assert!(reader.has_sequence(seq_id));
+            let decoded = reader.read_compressed(seq_id).unwrap();
+            match (seq_id % 5, decoded) {
+                (0, CompressedLogits::Full { data, shape }) => {
+                    assert_eq!(shape, vec![2, 8]);
+                    assert_eq!(data, vec![seq_id as f32 + 0.25; 16]);
+                }
+                (
+                    1,
+                    CompressedLogits::TopKSparse {
+                        values,
+                        indices,
+                        k,
+                        shape,
+                    },
+                ) => {
+                    assert_eq!(
+                        (k, shape, values, indices),
+                        (2, vec![2, 8], vec![3.0, 2.0, 1.5, 0.5], vec![7, 3, 5, 1])
+                    );
+                }
+                (
+                    2,
+                    CompressedLogits::Int8PerToken {
+                        quant,
+                        per_token_meta,
+                        shape,
+                    },
+                ) => {
+                    assert_eq!(shape, vec![2, 8]);
+                    assert_eq!(quant.len(), 16);
+                    assert_eq!(per_token_meta, vec![0.1, -1.0, 0.2, -2.0]);
+                }
+                (
+                    3,
+                    CompressedLogits::Int4PerToken {
+                        packed,
+                        per_token_meta,
+                        shape,
+                    },
+                ) => {
+                    assert_eq!(shape, vec![2, 8]);
+                    assert_eq!(packed.len(), 8);
+                    assert_eq!(per_token_meta, vec![0.5, -3.0, 0.25, -1.5]);
+                }
+                (
+                    4,
+                    CompressedLogits::Sampled {
+                        probs,
+                        indices,
+                        slots,
+                        shape,
+                        temperature,
+                    },
+                ) => {
+                    assert_eq!((slots, shape, temperature), (2, vec![2, 8], 1.5));
+                    assert_eq!(probs, vec![0.75, 0.25, 0.5, 0.5]);
+                    assert_eq!(indices, vec![2, 4, 6, 0]);
+                }
+                other => panic!("unexpected variant for seq {seq_id}: {other:?}"),
+            }
+        }
+        assert!(!reader.has_sequence(99));
+        assert!(reader.read_compressed(99).is_err());
+    }
+
+    #[test]
+    fn sharded_mmap_cache_rejects_corrupt_magic_and_payload_crc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = ShardedLogitCacheWriter::new(dir.path()).unwrap();
+        let rec = CompressedLogits::TopKSparse {
+            values: vec![4.0, 3.0],
+            indices: vec![1, 2],
+            k: 2,
+            shape: vec![1, 4],
+        };
+        writer.write_sequence(0, &rec).unwrap();
+        let shards = writer.finish().unwrap();
+        let shard_path = &shards[0];
+        let original = std::fs::read(shard_path).unwrap();
+
+        // 1. Corrupt magic byte -> rejected on open.
+        let mut bad_magic = original.clone();
+        bad_magic[0] ^= 0xFF;
+        std::fs::write(shard_path, &bad_magic).unwrap();
+        let err = ShardedLogitCacheReader::open(dir.path()).err().unwrap();
+        assert!(err.to_string().contains("magic"), "{err}");
+
+        // 2. Corrupt header CRC -> rejected on open.
+        let mut bad_hdr_crc = original.clone();
+        bad_hdr_crc[36] ^= 0x01;
+        std::fs::write(shard_path, &bad_hdr_crc).unwrap();
+        let err = ShardedLogitCacheReader::open(dir.path()).err().unwrap();
+        assert!(err.to_string().contains("header CRC"), "{err}");
+
+        // 3. Corrupt index byte -> rejected on open.
+        let mut bad_idx = original.clone();
+        let last = bad_idx.len() - 1;
+        bad_idx[last] ^= 0x80;
+        std::fs::write(shard_path, &bad_idx).unwrap();
+        let err = ShardedLogitCacheReader::open(dir.path()).err().unwrap();
+        assert!(err.to_string().contains("index CRC"), "{err}");
+
+        // 4. Corrupt payload byte -> rejected on read with payload CRC error.
+        let mut bad_payload = original;
+        bad_payload[SHARD_HEADER_LEN + 2] ^= 0x04;
+        std::fs::write(shard_path, &bad_payload).unwrap();
+        let reader = ShardedLogitCacheReader::open(dir.path()).unwrap();
+        let err = reader.read_compressed(0).err().unwrap();
+        assert!(err.to_string().contains("payload CRC"), "{err}");
+    }
+
+    #[test]
+    #[serial]
+    fn logit_cache_falls_back_to_legacy_per_sequence_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = CacheMetadata {
+            num_sequences: 1,
+            compression: "top_k".to_string(),
+            top_k: 2,
+            vocab_size: 4,
+            max_seq_len: 2,
+            model: "legacy-teacher".to_string(),
+            sampling_temperature: 1.0,
+        };
+        std::fs::write(
+            dir.path().join("metadata.json"),
+            serde_json::to_string_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+        let legacy_rec = CompressedLogits::TopKSparse {
+            values: vec![5.0, 4.0, 9.0, 8.0],
+            indices: vec![3, 2, 1, 0],
+            k: 2,
+            shape: vec![2, 4],
+        };
+        std::fs::write(
+            dir.path().join("seq_000000.bin"),
+            bitcode::serialize(&legacy_rec).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = LogitCache::load(dir.path()).unwrap();
+        assert!(!loaded.is_sharded());
+        assert!(loaded.has_sequence(0));
+        let sparse = loaded.load_sequence_sparse(0).unwrap();
+        assert_eq!(sparse.shape(), &[2, 2]);
+        assert_eq!(sparse.values().as_slice::<f32>(), &[5.0, 4.0, 9.0, 8.0]);
     }
 }

@@ -475,15 +475,26 @@ pub(crate) fn record_cache_why_slot(
     Some(why)
 }
 
+/// Mask cross-tenant `SaltMismatch` reasons to `NoPrefix` on external client
+/// headers so callers cannot probe whether another tenant has cached a prefix.
+/// Internal Prometheus telemetry still records the true [`pmetal_cache::CacheWhy`].
+pub(crate) fn public_cache_why(why: pmetal_cache::CacheWhy) -> pmetal_cache::CacheWhy {
+    match why {
+        pmetal_cache::CacheWhy::SaltMismatch => pmetal_cache::CacheWhy::NoPrefix,
+        other => other,
+    }
+}
+
 /// Attach the `x-pmetal-cache-why` diagnostic header to `response` when known.
 pub(crate) fn attach_cache_why_header(
     response: &mut Response,
     why: Option<pmetal_cache::CacheWhy>,
 ) {
     if let Some(why) = why {
+        let public = public_cache_why(why);
         response.headers_mut().insert(
             axum::http::header::HeaderName::from_static(crate::auth_scope::CACHE_WHY_HEADER),
-            axum::http::HeaderValue::from_static(why.as_str()),
+            axum::http::HeaderValue::from_static(public.as_str()),
         );
     }
 }
@@ -506,24 +517,78 @@ fn model_info(id: &str, created: i64) -> ModelInfo {
     }
 }
 
+/// Capabilities payload attached to `/v1/models` entries.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ModelCapabilities {
+    pub limits: crate::request::RequestLimits,
+}
+
+/// Enriched model entry returned by `GET /v1/models` and `GET /v1/models/{id}`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ModelEntry {
+    #[serde(flatten)]
+    pub info: ModelInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ModelCapabilities>,
+}
+
+/// Enriched `/v1/models` list response carrying `capabilities.limits`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ModelListPayload {
+    pub object: String,
+    pub data: Vec<ModelEntry>,
+}
+
+fn engine_capabilities(engine: &InferenceEngine) -> ModelCapabilities {
+    let ctx = engine.room_after(0).unwrap_or(4096);
+    let max_images = if engine.model_metadata().has_vision {
+        crate::media::MAX_MEDIA_ITEMS
+    } else {
+        0
+    };
+    ModelCapabilities {
+        limits: crate::request::RequestLimits {
+            max_context_tokens: ctx,
+            max_output_tokens: ctx,
+            max_images,
+            supports_tools: true,
+            supports_structured_output: engine.supports_constraints(),
+        },
+    }
+}
+
+fn model_entry(info: ModelInfo, capabilities: Option<ModelCapabilities>) -> ModelEntry {
+    ModelEntry { info, capabilities }
+}
+
 /// The models ready to serve. A model still loading is left out, so a client
 /// waits for its id to appear.
-async fn ready_models(state: &AppState) -> Vec<ModelInfo> {
+async fn ready_models(state: &AppState) -> Vec<ModelEntry> {
     let mut models = Vec::new();
     let mut seen = std::collections::HashSet::new();
     if let Ok(engine) = state.llm() {
+        let caps = engine_capabilities(engine);
         if seen.insert(engine.model_id().to_owned()) {
-            models.push(model_info(engine.model_id(), engine.created_at()));
+            models.push(model_entry(
+                model_info(engine.model_id(), engine.created_at()),
+                Some(caps.clone()),
+            ));
         }
         for adapter in state.adapters.list() {
             if seen.insert(adapter.name.clone()) {
-                models.push(model_info(&adapter.name, adapter.created));
+                models.push(model_entry(
+                    model_info(&adapter.name, adapter.created),
+                    Some(caps.clone()),
+                ));
             }
         }
     }
     for (id, engine) in state.llm_pool.list_loaded() {
         if seen.insert(id.clone()) {
-            models.push(model_info(&id, engine.created_at()));
+            models.push(model_entry(
+                model_info(&id, engine.created_at()),
+                Some(engine_capabilities(&engine)),
+            ));
         }
     }
     if state.llm_pool.has_loader() {
@@ -532,45 +597,63 @@ async fn ready_models(state: &AppState) -> Vec<ModelInfo> {
             .unwrap_or_default();
         for cached in cached_models {
             if seen.insert(cached.repo_id.clone()) {
-                models.push(model_info(&cached.repo_id, 0));
+                models.push(model_entry(model_info(&cached.repo_id, 0), None));
             }
         }
     }
     for remote in state.peers.advertised_models() {
         if seen.insert(remote.id.clone()) {
-            models.push(remote);
+            models.push(model_entry(remote, None));
         }
     }
     #[cfg(feature = "speech")]
     if let Some(Ok(engine)) = state.speech.as_ref().map(ModelSlot::get) {
-        models.push(model_info(engine.model_id(), engine.created_at()));
+        models.push(model_entry(
+            model_info(engine.model_id(), engine.created_at()),
+            None,
+        ));
     }
     #[cfg(feature = "speech")]
     if let Some(Ok(engine)) = state.transcription.as_ref().map(ModelSlot::get) {
-        models.push(model_info(engine.model_id(), engine.created_at()));
+        models.push(model_entry(
+            model_info(engine.model_id(), engine.created_at()),
+            None,
+        ));
     }
     #[cfg(feature = "image")]
     if let Some(Ok(engine)) = state.image_gen.as_ref().map(ModelSlot::get) {
-        models.push(model_info(engine.model_id(), engine.created_at()));
+        models.push(model_entry(
+            model_info(engine.model_id(), engine.created_at()),
+            None,
+        ));
     }
     #[cfg(feature = "image")]
     if let Some(Ok(engine)) = state.image_upscale.as_ref().map(ModelSlot::get) {
-        models.push(model_info(engine.model_id(), engine.created_at()));
+        models.push(model_entry(
+            model_info(engine.model_id(), engine.created_at()),
+            None,
+        ));
     }
     #[cfg(feature = "music")]
     if let Some(Ok(engine)) = state.music.as_ref().map(ModelSlot::get) {
-        models.push(model_info(engine.model_id(), engine.created_at()));
+        models.push(model_entry(
+            model_info(engine.model_id(), engine.created_at()),
+            None,
+        ));
     }
     #[cfg(feature = "video")]
     if let Some(Ok(engine)) = state.video.as_ref().map(ModelSlot::get) {
-        models.push(model_info(engine.model_id(), engine.created_at()));
+        models.push(model_entry(
+            model_info(engine.model_id(), engine.created_at()),
+            None,
+        ));
     }
     models
 }
 
 /// GET /v1/models
-pub async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelListResponse> {
-    Json(ModelListResponse {
+pub async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelListPayload> {
+    Json(ModelListPayload {
         object: "list".to_string(),
         data: ready_models(&state).await,
     })
@@ -580,11 +663,11 @@ pub async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelListRe
 pub async fn get_model(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
-) -> Result<Json<ModelInfo>, ServeError> {
+) -> Result<Json<ModelEntry>, ServeError> {
     ready_models(&state)
         .await
         .into_iter()
-        .find(|model| model.id == id)
+        .find(|model| model.info.id == id)
         .map(Json)
         .ok_or(ServeError::ModelNotFound(id))
 }
@@ -1336,6 +1419,16 @@ pub async fn chat_completions(
     // The chat template renders the messages (and the tools the request
     // offers), media are preprocessed, a grammar is compiled, and the
     // sampling is settled against the context that is left.
+    let (resolved_seed, seed_generated) = crate::request::resolve_or_generate_seed(req.seed);
+    let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
+    if seed_generated {
+        tracing::info!(
+            request_id = %request_id,
+            model = %resolved.model_id,
+            seed = resolved_seed,
+            "generated default OS-entropy request seed for reproducibility"
+        );
+    }
     let template_kwargs = req.template_kwargs();
     let stops = resolve_stop_sequences(req.stop.as_deref(), Some(MAX_STOP_SEQUENCES), &engine)?;
     let generate::Prepared { mut prompt, params } = generate::prepare(
@@ -1352,7 +1445,7 @@ pub async fn chat_completions(
             repetition_penalty: req.repetition_penalty,
             frequency_penalty: req.frequency_penalty,
             presence_penalty: req.presence_penalty,
-            seed: req.seed,
+            seed: Some(resolved_seed),
             logit_bias: req.logit_bias.as_ref(),
             logprobs_top_n,
             ..SamplingRequest::default()
@@ -1367,7 +1460,6 @@ pub async fn chat_completions(
     let cache_why_slot = prompt.attach_cache_why();
     let prompt_tokens = prompt.input_ids.len();
 
-    let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let model_id = resolved.model_id;
     // Use request-time timestamp per OpenAI spec — not model creation time.
     let created = Utc::now().timestamp();
@@ -1524,33 +1616,36 @@ pub async fn chat_completions(
     Ok(response)
 }
 
-/// The stream deltas that open a tool call and give its arguments.
+/// The stream deltas that open a tool call and stream its arguments incrementally.
 fn tool_call_frames(slot: usize, call: ParsedCall) -> Vec<ChatDelta> {
-    let open = ToolCallDelta {
-        index: slot,
-        id: Some(new_call_id()),
-        kind: Some("function"),
-        function: FunctionDelta {
-            name: Some(call.name),
-            arguments: Some(String::new()),
-        },
-    };
-    let arguments = ToolCallDelta {
-        index: slot,
-        id: None,
-        kind: None,
-        function: FunctionDelta {
-            name: None,
-            arguments: Some(call.arguments),
-        },
-    };
-    [open, arguments]
-        .into_iter()
-        .map(|call| ChatDelta {
-            tool_calls: Some(vec![call]),
+    let mut frames = Vec::new();
+    frames.push(ChatDelta {
+        tool_calls: Some(vec![ToolCallDelta {
+            index: slot,
+            id: Some(new_call_id()),
+            kind: Some("function"),
+            function: FunctionDelta {
+                name: Some(call.name),
+                arguments: Some(String::new()),
+            },
+        }]),
+        ..ChatDelta::default()
+    });
+    for piece in crate::tools::chunk_tool_argument_deltas(&call.arguments, 64) {
+        frames.push(ChatDelta {
+            tool_calls: Some(vec![ToolCallDelta {
+                index: slot,
+                id: None,
+                kind: None,
+                function: FunctionDelta {
+                    name: None,
+                    arguments: Some(piece),
+                },
+            }]),
             ..ChatDelta::default()
-        })
-        .collect()
+        });
+    }
+    frames
 }
 
 fn chat_choice(
@@ -1676,6 +1771,15 @@ pub async fn completions(
     let mut echoes = Vec::new();
     let mut prompt_ids: Vec<Arc<Vec<u32>>> = Vec::new();
     let mut prompt_tokens = 0usize;
+    let (resolved_seed, seed_generated) = crate::request::resolve_or_generate_seed(req.seed);
+    if seed_generated {
+        tracing::info!(
+            request_id = %request_id,
+            model = %model_id,
+            seed = resolved_seed,
+            "generated default OS-entropy request seed for reproducibility"
+        );
+    }
     let sampling = SamplingRequest {
         temperature: req.temperature,
         top_p: req.top_p,
@@ -1685,7 +1789,7 @@ pub async fn completions(
         repetition_penalty: req.repetition_penalty,
         frequency_penalty: req.frequency_penalty,
         presence_penalty: req.presence_penalty,
-        seed: req.seed,
+        seed: Some(resolved_seed),
         logit_bias: req.logit_bias.as_ref(),
         logprobs_top_n,
         prompt_logprobs_top_n,
@@ -2355,16 +2459,66 @@ mod tests {
 
         let mut resp = Json(json!({"ok": true})).into_response();
         attach_cache_why_header(&mut resp, why);
+        // External client header masks cross-tenant `salt_mismatch` to `no_prefix`.
         assert_eq!(
             resp.headers()
                 .get(crate::auth_scope::CACHE_WHY_HEADER)
                 .and_then(|v| v.to_str().ok()),
-            Some("salt_mismatch")
+            Some("no_prefix")
         );
+        // Internal Prometheus telemetry still preserves the true `salt_mismatch`.
         let (_ct, encoded) = state
             .telemetry
             .render(None, 0, 1, crate::telemetry::Format::Classic);
         assert!(encoded.contains("pmetal_prefix_cache_why"));
         assert!(encoded.contains("salt_mismatch"));
+    }
+
+    #[test]
+    fn model_capabilities_limits_serialize_and_tool_deltas_chunk() {
+        let entry = model_entry(
+            model_info("qwen3", 123),
+            Some(ModelCapabilities {
+                limits: crate::request::RequestLimits {
+                    max_context_tokens: 8192,
+                    max_output_tokens: 4096,
+                    max_images: 16,
+                    supports_tools: true,
+                    supports_structured_output: true,
+                },
+            }),
+        );
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(json["id"], "qwen3");
+        assert_eq!(json["capabilities"]["limits"]["max_context_tokens"], 8192);
+        assert_eq!(json["capabilities"]["limits"]["max_output_tokens"], 4096);
+        assert_eq!(json["capabilities"]["limits"]["max_images"], 16);
+        assert_eq!(json["capabilities"]["limits"]["supports_tools"], true);
+        assert_eq!(
+            json["capabilities"]["limits"]["supports_structured_output"],
+            true
+        );
+
+        let long_args = format!(r#"{{"payload":"{}"}}"#, "x".repeat(150));
+        let frames = tool_call_frames(
+            0,
+            ParsedCall {
+                name: "big_tool".into(),
+                arguments: long_args.clone(),
+            },
+        );
+        assert!(frames.len() >= 3);
+        let joined: String = frames[1..]
+            .iter()
+            .filter_map(|f| {
+                f.tool_calls
+                    .as_ref()?
+                    .first()?
+                    .function
+                    .arguments
+                    .as_deref()
+            })
+            .collect();
+        assert_eq!(joined, long_args);
     }
 }

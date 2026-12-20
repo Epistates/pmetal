@@ -9,9 +9,9 @@
 
 use crate::common::{
     BatchedGqaAttnCfg, GqaAttnParams, PreNormDecoderLayer, RopeMode, SwiGluMlp,
-    batched_prenorm_layer, build_gqa_projections, build_lm_head, forward_batched_prenorm_lm,
-    gqa_sdpa_forward, layers_have_scalar_rope, parse_mrope_section, project_lm_head,
-    run_decoder_layers_with_deepstack, standard_rotary_embedding,
+    batched_prenorm_layer, build_gqa_projections, build_lm_head, build_rms_norm,
+    forward_batched_prenorm_lm, gqa_sdpa_forward, layers_have_scalar_rope, parse_mrope_section,
+    project_lm_head, run_decoder_layers_with_deepstack, standard_rotary_embedding,
 };
 use crate::traits::ModelConfig;
 use crate::{
@@ -368,16 +368,12 @@ pub type Qwen2DecoderLayer = PreNormDecoderLayer<Qwen2Attention, Qwen2MLP>;
 impl Qwen2DecoderLayer {
     /// Create a new decoder layer.
     pub fn new(config: &Qwen2Config, layer_idx: usize) -> Result<Self, Exception> {
-        Ok(Self {
-            self_attn: Qwen2Attention::new(config, layer_idx)?,
-            mlp: Qwen2MLP::new(config)?,
-            input_layernorm: nn::RmsNormBuilder::new(config.hidden_size)
-                .eps(config.rms_norm_eps)
-                .build()?,
-            post_attention_layernorm: nn::RmsNormBuilder::new(config.hidden_size)
-                .eps(config.rms_norm_eps)
-                .build()?,
-        })
+        Self::new_rms_norm(
+            Qwen2Attention::new(config, layer_idx)?,
+            Qwen2MLP::new(config)?,
+            config.hidden_size,
+            config.rms_norm_eps,
+        )
     }
 }
 
@@ -407,9 +403,7 @@ impl Qwen2Model {
             .map(|i| Qwen2DecoderLayer::new(&config, i as usize))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let norm = nn::RmsNormBuilder::new(config.hidden_size)
-            .eps(config.rms_norm_eps)
-            .build()?;
+        let norm = build_rms_norm(config.hidden_size, config.rms_norm_eps)?;
 
         Ok(Self {
             config,

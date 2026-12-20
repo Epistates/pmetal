@@ -6,9 +6,12 @@
 //! architectures.
 
 use crate::common::local_attention::windowed_mask;
+use crate::common::norm::build_rms_norm_pair;
+use crate::impl_attention_module;
 use pmetal_cache::kv_cache::KVCache;
 use pmetal_runtime::compat::{Array, Exception, Module, nn};
 use pmetal_runtime::distributed::Group;
+use pmetal_runtime::impl_module_params;
 use pmetal_runtime::nn::{
     AttentionMaskType, FusedAttentionConfig, RopePositions, fused_sdpa, is_training, rope,
     rope_embedding,
@@ -363,4 +366,323 @@ pub fn parse_mrope_section(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     Some((section, interleaved))
+}
+
+/// Declarative builder configuration for [`GqaAttention`].
+#[derive(Debug, Clone)]
+pub struct GqaAttentionConfig {
+    /// Model hidden dimension.
+    pub hidden_size: i32,
+    /// Number of query attention heads.
+    pub n_heads: i32,
+    /// Number of key/value attention heads.
+    pub n_kv_heads: i32,
+    /// Per-head dimension.
+    pub head_dim: i32,
+    /// Optional explicit attention scale (defaults to `head_dim.sqrt().recip()`).
+    pub scale: Option<f32>,
+    /// Whether `q_proj`, `k_proj`, and `v_proj` carry additive biases.
+    pub qkv_bias: bool,
+    /// Whether `o_proj` carries an additive bias.
+    pub o_bias: bool,
+    /// Optional epsilon enabling per-head RMSNorm (`q_norm`, `k_norm`) before RoPE.
+    pub qk_norm_eps: Option<f32>,
+    /// Optional sliding window size (`None` = full causal attention).
+    pub sliding_window: Option<i32>,
+    /// Whether `KVCache::try_compressed_attention` may run when `mask.is_none()`.
+    pub allow_compressed: bool,
+    /// Whether to skip `try_compressed_attention` while `is_training()` is true.
+    pub skip_compressed_in_training: bool,
+    /// Whether to intersect a caller-supplied mask with `sliding_window`.
+    pub apply_windowed_mask: bool,
+    /// Optional 3-D multimodal M-RoPE `(section, interleaved)`.
+    pub mrope: Option<([usize; 3], bool)>,
+}
+
+impl GqaAttentionConfig {
+    /// Start a standard bias-free, full-causal GQA attention configuration.
+    pub const fn new(hidden_size: i32, n_heads: i32, n_kv_heads: i32, head_dim: i32) -> Self {
+        Self {
+            hidden_size,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            scale: None,
+            qkv_bias: false,
+            o_bias: false,
+            qk_norm_eps: None,
+            sliding_window: None,
+            allow_compressed: false,
+            skip_compressed_in_training: false,
+            apply_windowed_mask: false,
+            mrope: None,
+        }
+    }
+
+    /// Enable or disable Q/K/V projection biases.
+    #[must_use]
+    pub const fn with_qkv_bias(mut self, bias: bool) -> Self {
+        self.qkv_bias = bias;
+        self
+    }
+
+    /// Enable or disable output projection bias.
+    #[must_use]
+    pub const fn with_o_bias(mut self, bias: bool) -> Self {
+        self.o_bias = bias;
+        self
+    }
+
+    /// Enable per-head Q/K RMSNorm before RoPE when `enabled` is `true`.
+    #[must_use]
+    pub const fn with_qk_norm(mut self, enabled: bool, eps: f32) -> Self {
+        self.qk_norm_eps = if enabled { Some(eps) } else { None };
+        self
+    }
+
+    /// Configure an optional sliding window and whether caller masks are clipped to it.
+    #[must_use]
+    pub const fn with_sliding_window(
+        mut self,
+        sliding_window: Option<i32>,
+        apply_windowed_mask: bool,
+    ) -> Self {
+        self.sliding_window = sliding_window;
+        self.apply_windowed_mask = apply_windowed_mask;
+        self
+    }
+
+    /// Configure compressed-KV fast-path eligibility.
+    #[must_use]
+    pub const fn with_compressed_kv(
+        mut self,
+        allow_compressed: bool,
+        skip_in_training: bool,
+    ) -> Self {
+        self.allow_compressed = allow_compressed;
+        self.skip_compressed_in_training = skip_in_training;
+        self
+    }
+
+    /// Configure optional multimodal 3-axis M-RoPE.
+    #[must_use]
+    pub const fn with_mrope(mut self, mrope: Option<([usize; 3], bool)>) -> Self {
+        self.mrope = mrope;
+        self
+    }
+
+    /// Build the [`GqaAttention`] module with the supplied [`RotaryEmbedding`].
+    pub fn build(self, rotary: RotaryEmbedding) -> Result<GqaAttention, Exception> {
+        GqaAttention::new(self, rotary)
+    }
+}
+
+/// Reusable standard grouped-query attention block (`q_proj`, `k_proj`,
+/// `v_proj`, `o_proj`, optional per-head `q_norm` / `k_norm`, and RoPE).
+///
+/// Emits exact HuggingFace parameter paths (`q_proj`, `k_proj`, `v_proj`,
+/// `o_proj`, and `q_norm` / `k_norm` only when enabled) with zero runtime
+/// indirection compared to hand-written per-architecture structs.
+#[derive(Debug, Clone)]
+pub struct GqaAttention {
+    /// Number of query heads.
+    pub n_heads: i32,
+    /// Number of key/value heads.
+    pub n_kv_heads: i32,
+    /// Per-head dimension.
+    pub head_dim: i32,
+    /// Attention scale factor (`1 / sqrt(head_dim)` by default).
+    pub scale: f32,
+    /// Rotary position embedding.
+    pub rotary: RotaryEmbedding,
+    /// Optional sliding window size.
+    pub sliding_window: Option<i32>,
+    /// Whether `KVCache::try_compressed_attention` may run.
+    pub allow_compressed: bool,
+    /// Whether to bypass compressed attention during training.
+    pub skip_compressed_in_training: bool,
+    /// Whether to intersect caller masks with `sliding_window`.
+    pub apply_windowed_mask: bool,
+    /// Optional multimodal 3-axis M-RoPE `(section, interleaved)`.
+    pub mrope: Option<([usize; 3], bool)>,
+    /// Query projection.
+    pub q_proj: nn::Linear,
+    /// Key projection.
+    pub k_proj: nn::Linear,
+    /// Value projection.
+    pub v_proj: nn::Linear,
+    /// Output projection.
+    pub o_proj: nn::Linear,
+    /// Optional per-head query RMSNorm before RoPE.
+    pub q_norm: Option<nn::RmsNorm>,
+    /// Optional per-head key RMSNorm before RoPE.
+    pub k_norm: Option<nn::RmsNorm>,
+}
+impl_module_params!(GqaAttention; q_proj, k_proj, v_proj, o_proj, q_norm, k_norm);
+
+impl GqaAttention {
+    /// Construct a new [`GqaAttention`] from [`GqaAttentionConfig`] and [`RotaryEmbedding`].
+    pub fn new(config: GqaAttentionConfig, rotary: RotaryEmbedding) -> Result<Self, Exception> {
+        let scale = config
+            .scale
+            .unwrap_or_else(|| (config.head_dim as f32).sqrt().recip());
+        let (q_proj, k_proj, v_proj, o_proj) = build_gqa_projections(
+            config.hidden_size,
+            config.n_heads,
+            config.n_kv_heads,
+            config.head_dim,
+            config.qkv_bias,
+            config.o_bias,
+        )?;
+        let (q_norm, k_norm) = match config.qk_norm_eps {
+            Some(eps) => {
+                let (qn, kn) = build_rms_norm_pair(config.head_dim, eps)?;
+                (Some(qn), Some(kn))
+            }
+            None => (None, None),
+        };
+        Ok(Self {
+            n_heads: config.n_heads,
+            n_kv_heads: config.n_kv_heads,
+            head_dim: config.head_dim,
+            scale,
+            rotary,
+            sliding_window: config.sliding_window,
+            allow_compressed: config.allow_compressed,
+            skip_compressed_in_training: config.skip_compressed_in_training,
+            apply_windowed_mask: config.apply_windowed_mask,
+            mrope: config.mrope,
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            q_norm,
+            k_norm,
+        })
+    }
+
+    /// Forward pass without KV cache.
+    pub fn forward(&mut self, x: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
+        self.forward_with_cache(x, mask, None, None)
+    }
+
+    /// Forward pass with optional KV cache and explicit rotary positions.
+    pub fn forward_with_cache(
+        &mut self,
+        x: &Array,
+        mask: Option<&Array>,
+        cache: Option<(&mut KVCache, usize)>,
+        positions: Option<&Array>,
+    ) -> Result<Array, Exception> {
+        let rope = match self.mrope {
+            Some((section, interleaved)) => RopeMode::MRope {
+                rope: &self.rotary,
+                section,
+                interleaved,
+            },
+            None => RopeMode::Embedding(&self.rotary),
+        };
+        let q_norm = self.q_norm.as_ref();
+        let k_norm = self.k_norm.as_ref();
+        gqa_sdpa_forward(
+            x,
+            &mut self.q_proj,
+            &mut self.k_proj,
+            &mut self.v_proj,
+            &mut self.o_proj,
+            GqaAttnParams {
+                n_heads: self.n_heads,
+                n_kv_heads: self.n_kv_heads,
+                head_dim: self.head_dim,
+                scale: self.scale,
+                rope,
+                sliding_window: self.sliding_window,
+                logit_softcap: None,
+                allow_compressed: self.allow_compressed,
+                skip_compressed_in_training: self.skip_compressed_in_training,
+                apply_windowed_mask: self.apply_windowed_mask,
+            },
+            mask,
+            cache,
+            positions,
+            |mut q, mut k| {
+                if let Some(qn) = q_norm {
+                    q = qn.forward(&q);
+                }
+                if let Some(kn) = k_norm {
+                    k = kn.forward(&k);
+                }
+                Ok((q, k))
+            },
+        )
+    }
+}
+impl_attention_module!(GqaAttention);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::rotary_embedding;
+    use pmetal_cache::kv_cache::KVCacheConfig;
+    use pmetal_runtime::compat::{Dtype, ModuleParametersExt, ops, random};
+    use pmetal_runtime::rope::RopeConfig;
+
+    #[test]
+    #[serial_test::serial]
+    fn gqa_attention_emits_exact_param_keys_and_matches_cached_decode() {
+        random::seed(19);
+        let rotary = rotary_embedding("test", 8, RopeConfig::default(), 1.0, false).unwrap();
+        let mut plain = GqaAttentionConfig::new(32, 4, 2, 8)
+            .build(rotary.clone())
+            .unwrap();
+
+        let plain_keys: Vec<String> = plain
+            .flatten_params()
+            .keys()
+            .map(|k| k.to_string())
+            .collect();
+        assert_eq!(
+            plain_keys,
+            vec![
+                "k_proj.weight",
+                "o_proj.weight",
+                "q_proj.weight",
+                "v_proj.weight",
+            ]
+        );
+
+        let mut qk = GqaAttentionConfig::new(32, 4, 2, 8)
+            .with_qkv_bias(true)
+            .with_qk_norm(true, 1e-6)
+            .build(rotary)
+            .unwrap();
+        let qk_keys: Vec<String> = qk.flatten_params().keys().map(|k| k.to_string()).collect();
+        assert!(qk_keys.contains(&"q_norm.weight".to_string()));
+        assert!(qk_keys.contains(&"k_norm.weight".to_string()));
+        assert!(qk_keys.contains(&"q_proj.bias".to_string()));
+
+        // Verify uncached forward vs prefill+decode cached forward parity.
+        let x = random::uniform_range(-0.5, 0.5, &[1, 4, 32], Dtype::Float32);
+        let full = plain.forward(&x, None).unwrap();
+        let mut cache = KVCache::new(KVCacheConfig::new(1, 16, 2, 8));
+        let prefix = ops::slice_axis(&x, 1, 0, 3);
+        let last = ops::slice_axis(&x, 1, 3, 4);
+        let _ = plain
+            .forward_with_cache(&prefix, None, Some((&mut cache, 0)), None)
+            .unwrap();
+        let step = plain
+            .forward_with_cache(&last, None, Some((&mut cache, 0)), None)
+            .unwrap();
+        let full_last = ops::slice_axis(&full, 1, 3, 4);
+        full_last.eval();
+        step.eval();
+        assert_eq!(full.shape(), &[1, 4, 32]);
+        assert_eq!(step.shape(), &[1, 1, 32]);
+        let diff = full_last.subtract(&step).abs().max(None).item_f32();
+        assert!(diff < 1e-4, "cached vs uncached GqaAttention diff: {diff}");
+
+        let qk_out = qk.forward(&x, None).unwrap();
+        qk_out.eval();
+        assert_eq!(qk_out.shape(), &[1, 4, 32]);
+    }
 }

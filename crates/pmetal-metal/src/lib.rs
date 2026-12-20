@@ -51,11 +51,19 @@ pub mod kernels;
 pub(crate) mod msl_layout;
 pub mod neon_convert;
 pub mod pipeline;
+pub mod timeline;
 
 pub use buffer::{AsMetalBuffer, BufferUsage, MetalBuffer};
-pub use context::MetalContext;
+pub use context::{
+    LatencyGuard, MetalContext, PurgeableState, PurgeableStats, ResidencyPressure, ResidencyStats,
+    RestoreReport, SheddingReport,
+};
 pub use error::{MetalError, Result};
 pub use pipeline::{FunctionConstant, PipelineCache};
+pub use timeline::{
+    StageSummary, StageTimer, TIMELINE_ENV_VAR, TimelineProfiler, TimelineSpan, TimelineSummary,
+    TimingSource,
+};
 
 /// Prelude for convenient imports.
 pub mod prelude {

@@ -5,7 +5,6 @@
 //! time will discover each other via mDNS — there is no daemon.
 
 use anyhow::{Context, Result};
-use pmetal_distributed::DistributedBackend;
 use pmetal_distributed::activation_codec::ActivationCodec;
 use pmetal_distributed::activation_transport::DtypeTag;
 use pmetal_distributed::auto::{AutoDiscoveryBackend, AutoDiscoveryConfig};
@@ -21,13 +20,16 @@ use pmetal_distributed::shard_plan::{
     ModelWorkloadSpec, PlacementNodeState, preview_cluster_placements,
 };
 use pmetal_distributed::topology::NodeProfile;
-use std::path::Path;
+use pmetal_distributed::{ClusterSecret, DistributedBackend, McdmaAvailability};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::cli::cluster::{
-    BenchArgs, ClusterDiscoveryArgs, ClusterSubcommand, KeygenArgs, PipelineBenchArgs, PreviewArgs,
-    RdmaArgs, StatusArgs, UpArgs,
+    BenchArgs, ClusterDiscoveryArgs, ClusterSubcommand, InitArgs, JoinArgs, KeygenArgs,
+    PipelineBenchArgs, PreviewArgs, RdmaArgs, StatusArgs, UpArgs,
 };
 
 fn discovery_config(discovery: &ClusterDiscoveryArgs, gradient_port: u16) -> AutoDiscoveryConfig {
@@ -47,15 +49,498 @@ pub async fn run(cmd: ClusterSubcommand) -> Result<()> {
         ClusterSubcommand::Bench(args) => run_bench(args).await,
         ClusterSubcommand::PipelineBench(args) => run_pipeline_bench(args).await,
         ClusterSubcommand::Keygen(args) => run_keygen(args),
+        ClusterSubcommand::Init(args) => run_init(args),
+        ClusterSubcommand::Join(args) => run_join(args),
         ClusterSubcommand::Rdma(args) => run_rdma(args),
         ClusterSubcommand::Preview(args) => run_preview(args),
     }
 }
 
+// ─── Cluster Onboarding Wizard (`init` & `join`, TTL-Expiring HMAC-SHA256) ──
+
+/// Wire prefix identifying v1 TTL-expiring HMAC-SHA256 cluster join tokens.
+pub const JOIN_TOKEN_PREFIX: &str = "pmetal_join_v1";
+
+/// Environment variable optionally supplying a cluster join token.
+pub const JOIN_TOKEN_ENV_VAR: &str = "PMETAL_JOIN_TOKEN";
+
+/// Maximum permitted join-token TTL (24 hours).
+pub const MAX_JOIN_TOKEN_TTL_SECS: u64 = 86_400;
+
+const JOIN_TOKEN_KEY_DOMAIN: &[u8] = b"pmetal/cluster-join-token-hmac-key/v1";
+const DEFAULT_JOIN_TOKEN_FILENAME: &str = "cluster_join_token";
+
+/// Signed claims carried inside a TTL-expiring cluster join token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinTokenPayload {
+    /// Join token schema version (currently `1`).
+    pub version: u8,
+    /// Cluster name this token admits a peer into.
+    pub cluster_name: String,
+    /// Coordinator `ip:port` endpoint advertised by `cluster init`.
+    pub coordinator: String,
+    /// Token issuance timestamp (Unix seconds).
+    pub issued_at_unix: u64,
+    /// Token expiration timestamp (Unix seconds, inclusive).
+    pub expires_at_unix: u64,
+    /// 128-bit CSPRNG nonce encoded as 32 lowercase hex characters.
+    pub nonce_hex: String,
+    /// Wire protocol version required for cluster compatibility.
+    pub wire_version: u16,
+}
+
+/// Verified join-token claims plus remaining TTL at verification time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedJoin {
+    pub payload: JoinTokenPayload,
+    pub remaining_secs: u64,
+}
+
+/// RFC 2104 HMAC-SHA256 implemented over `sha2::Sha256`.
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    const BLOCK_LEN: usize = 64;
+    let mut k0 = [0u8; BLOCK_LEN];
+    if key.len() > BLOCK_LEN {
+        let hashed = Sha256::digest(key);
+        k0[..32].copy_from_slice(&hashed);
+    } else {
+        k0[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_LEN];
+    let mut opad = [0x5cu8; BLOCK_LEN];
+    for ((ip, op), &kb) in ipad.iter_mut().zip(&mut opad).zip(&k0) {
+        *ip ^= kb;
+        *op ^= kb;
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let outer_digest = outer.finalize();
+
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&outer_digest);
+    out
+}
+
+/// Constant-time byte-slice comparison (no early exit on differing bytes).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn derive_join_hmac_key(secret: &ClusterSecret) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update((JOIN_TOKEN_KEY_DOMAIN.len() as u64).to_le_bytes());
+    hasher.update(JOIN_TOKEN_KEY_DOMAIN);
+    hasher.update(secret.to_hex().as_bytes());
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn decode_hex(text: &str) -> Result<Vec<u8>> {
+    if !text.len().is_multiple_of(2) || !text.is_ascii() {
+        anyhow::bail!("invalid hex encoding in join token");
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_bytes().as_chunks::<2>().0 {
+        let digits = std::str::from_utf8(pair).context("non-UTF-8 hex pair")?;
+        let byte = u8::from_str_radix(digits, 16).context("invalid hex digit in join token")?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+fn current_unix_secs() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system clock is before UNIX_EPOCH")?
+        .as_secs())
+}
+
+fn default_join_token_path() -> Result<PathBuf> {
+    let secret_path = ClusterSecret::default_path().context("cannot locate ~/.pmetal directory")?;
+    let parent = secret_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("cluster secret path has no parent directory"))?;
+    Ok(parent.join(DEFAULT_JOIN_TOKEN_FILENAME))
+}
+
+/// Atomically write `content` to `path` with strict owner-only `0600` (`chmod 600`)
+/// permissions on Unix.
+pub fn write_owner_only_file(path: &Path, content: &str) -> Result<()> {
+    use std::io::Write as _;
+
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create directory {}", dir.display()))?;
+    }
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("cluster_token"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let result = (|| -> Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create {}", tmp_path.display()))?;
+        file.write_all(content.as_bytes())
+            .with_context(|| format!("failed to write {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to sync {}", tmp_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("failed to chmod 600 {}", tmp_path.display()))?;
+        }
+        std::fs::rename(&tmp_path, path)
+            .with_context(|| format!("failed to persist {}", path.display()))?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    result
+}
+
+/// Generate a TTL-expiring HMAC-SHA256 cluster join token keyed by `secret`.
+pub fn mint_join_token(
+    secret: &ClusterSecret,
+    cluster_name: &str,
+    coordinator: &str,
+    ttl_secs: u64,
+    now_unix: u64,
+) -> Result<(String, JoinTokenPayload)> {
+    let cluster_name = cluster_name.trim();
+    if cluster_name.is_empty() {
+        anyhow::bail!("cluster name cannot be empty");
+    }
+    let coordinator = coordinator.trim();
+    if coordinator.is_empty() {
+        anyhow::bail!("coordinator address cannot be empty");
+    }
+    if ttl_secs == 0 || ttl_secs > MAX_JOIN_TOKEN_TTL_SECS {
+        anyhow::bail!("join token TTL {ttl_secs}s out of bounds (1..={MAX_JOIN_TOKEN_TTL_SECS}s)");
+    }
+    let mut nonce = [0u8; 16];
+    rand::fill(&mut nonce);
+    let expires_at_unix = now_unix
+        .checked_add(ttl_secs)
+        .ok_or_else(|| anyhow::anyhow!("join token expiration timestamp overflow"))?;
+
+    let payload = JoinTokenPayload {
+        version: 1,
+        cluster_name: cluster_name.to_owned(),
+        coordinator: coordinator.to_owned(),
+        issued_at_unix: now_unix,
+        expires_at_unix,
+        nonce_hex: encode_hex_lower(&nonce),
+        wire_version: CURRENT_WIRE_VERSION,
+    };
+    let payload_json =
+        serde_json::to_vec(&payload).context("failed to serialize join token payload")?;
+    let payload_hex = encode_hex_lower(&payload_json);
+    let signing_input = format!("{JOIN_TOKEN_PREFIX}.{payload_hex}");
+    let key = derive_join_hmac_key(secret);
+    let mac = hmac_sha256(&key, signing_input.as_bytes());
+    let token = format!("{signing_input}.{}", encode_hex_lower(&mac));
+    Ok((token, payload))
+}
+
+/// Verify a TTL-expiring HMAC-SHA256 cluster join token using constant-time
+/// MAC comparison and strict TTL & schema validation.
+pub fn verify_join_token(
+    token: &str,
+    secret: &ClusterSecret,
+    now_unix: u64,
+) -> Result<VerifiedJoin> {
+    let trimmed = token.trim();
+    let mut parts = trimmed.split('.');
+    let prefix = parts.next().unwrap_or_default();
+    let payload_hex = parts
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("malformed join token: missing payload segment"))?;
+    let mac_hex = parts
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("malformed join token: missing HMAC segment"))?;
+    if parts.next().is_some() {
+        anyhow::bail!("malformed join token: unexpected extra segments");
+    }
+    if prefix != JOIN_TOKEN_PREFIX {
+        anyhow::bail!("unsupported join token prefix '{prefix}' (expected '{JOIN_TOKEN_PREFIX}')");
+    }
+
+    let provided_mac = decode_hex(mac_hex).context("malformed join token HMAC hex")?;
+    if provided_mac.len() != 32 {
+        anyhow::bail!(
+            "malformed join token HMAC length {} (expected 32 bytes)",
+            provided_mac.len()
+        );
+    }
+
+    let signing_input = format!("{prefix}.{payload_hex}");
+    let key = derive_join_hmac_key(secret);
+    let expected_mac = hmac_sha256(&key, signing_input.as_bytes());
+    if !constant_time_eq(&expected_mac, &provided_mac) {
+        anyhow::bail!(
+            "join token HMAC-SHA256 verification failed (forged token or wrong cluster secret)"
+        );
+    }
+
+    let payload_bytes = decode_hex(payload_hex).context("malformed join token payload hex")?;
+    let payload: JoinTokenPayload =
+        serde_json::from_slice(&payload_bytes).context("invalid join token payload JSON")?;
+    if payload.version != 1 {
+        anyhow::bail!(
+            "unsupported join token version {} (expected 1)",
+            payload.version
+        );
+    }
+    if payload.wire_version != CURRENT_WIRE_VERSION {
+        anyhow::bail!(
+            "join token wire version {} does not match local wire version {}",
+            payload.wire_version,
+            CURRENT_WIRE_VERSION
+        );
+    }
+    if payload.issued_at_unix > payload.expires_at_unix {
+        anyhow::bail!("join token has invalid timestamp range (issued_at > expires_at)");
+    }
+    if now_unix > payload.expires_at_unix {
+        let expired_by = now_unix - payload.expires_at_unix;
+        anyhow::bail!(
+            "join token expired {expired_by}s ago (expired at unix={}); mint a fresh token with `pmetal cluster init`",
+            payload.expires_at_unix
+        );
+    }
+
+    let remaining_secs = payload.expires_at_unix.saturating_sub(now_unix);
+    Ok(VerifiedJoin {
+        payload,
+        remaining_secs,
+    })
+}
+
+/// Format `pmetal cluster init` output as JSON or human onboarding instructions.
+pub fn format_init_output(
+    token: &str,
+    payload: &JoinTokenPayload,
+    secret_path: &Path,
+    token_path: &Path,
+    json: bool,
+) -> Result<String> {
+    if json {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "status": "initialized",
+            "cluster_name": payload.cluster_name,
+            "coordinator": payload.coordinator,
+            "wire_version": payload.wire_version,
+            "issued_at_unix": payload.issued_at_unix,
+            "expires_at_unix": payload.expires_at_unix,
+            "ttl_secs": payload.expires_at_unix.saturating_sub(payload.issued_at_unix),
+            "secret_path": secret_path,
+            "token_file": token_path,
+            "token": token,
+        }))
+        .context("failed to format cluster init JSON")
+    } else {
+        let ttl = payload
+            .expires_at_unix
+            .saturating_sub(payload.issued_at_unix);
+        Ok(format!(
+            "Initialized PMetal cluster '{}'\n\
+             \x20 coordinator: {coord}\n\
+             \x20 secret file: {secret} (mode 0600)\n\
+             \x20 token file:  {tok_file} (mode 0600)\n\
+             \x20 expires in:  {ttl}s (unix={exp})\n\n\
+             Onboarding steps for each worker Mac:\n\
+             \x20 1. Copy {secret} to ~/.pmetal/cluster_secret (chmod 600) over a trusted channel.\n\
+             \x20 2. Run:\n\
+             \x20      pmetal cluster join --token {token}\n\
+             \x20 3. Start the ring:\n\
+             \x20      pmetal cluster up",
+            payload.cluster_name,
+            coord = payload.coordinator,
+            secret = secret_path.display(),
+            tok_file = token_path.display(),
+            exp = payload.expires_at_unix,
+        ))
+    }
+}
+
+/// Format `pmetal cluster join` output as JSON or human summary.
+pub fn format_join_output(
+    verified: &VerifiedJoin,
+    secret_path: &Path,
+    token_path: &Path,
+    json: bool,
+) -> Result<String> {
+    if json {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "status": "joined",
+            "cluster_name": verified.payload.cluster_name,
+            "coordinator": verified.payload.coordinator,
+            "wire_version": verified.payload.wire_version,
+            "issued_at_unix": verified.payload.issued_at_unix,
+            "expires_at_unix": verified.payload.expires_at_unix,
+            "remaining_secs": verified.remaining_secs,
+            "secret_path": secret_path,
+            "token_file": token_path,
+        }))
+        .context("failed to format cluster join JSON")
+    } else {
+        Ok(format!(
+            "Verified cluster join token for '{}'\n\
+             \x20 coordinator: {coord}\n\
+             \x20 wire ABI:    v{wire}\n\
+             \x20 valid for:   {rem}s remaining\n\
+             \x20 secret:      {secret}\n\
+             \x20 saved token: {tok_file} (mode 0600)\n\n\
+             Next step: run `pmetal cluster up` to connect to the ring.",
+            verified.payload.cluster_name,
+            coord = verified.payload.coordinator,
+            wire = verified.payload.wire_version,
+            rem = verified.remaining_secs,
+            secret = secret_path.display(),
+            tok_file = token_path.display(),
+        ))
+    }
+}
+
+fn default_coordinator_addr() -> String {
+    let fabric = probe_local_fabric();
+    if let Some((ip, _)) = fabric.advertised_addrs().into_iter().next() {
+        std::net::SocketAddr::new(ip, 52416).to_string()
+    } else {
+        "127.0.0.1:52416".to_owned()
+    }
+}
+
+fn run_init(args: InitArgs) -> Result<()> {
+    let secret_path = match args.secret_path {
+        Some(path) => path,
+        None => {
+            ClusterSecret::default_path().context("cannot locate default cluster secret path")?
+        }
+    };
+    let token_path = match args.token_file {
+        Some(path) => path,
+        None => default_join_token_path()?,
+    };
+
+    let secret = if args.force || !secret_path.exists() {
+        if args.force && secret_path.exists() {
+            std::fs::remove_file(&secret_path)
+                .with_context(|| format!("cannot replace {}", secret_path.display()))?;
+        }
+        let generated = ClusterSecret::generate();
+        generated.save_new(&secret_path).with_context(|| {
+            format!("cannot create cluster secret at {}", secret_path.display())
+        })?;
+        generated
+    } else {
+        ClusterSecret::load(&secret_path)
+            .with_context(|| format!("cannot load existing secret at {}", secret_path.display()))?
+    };
+
+    let coordinator = args.coordinator.unwrap_or_else(default_coordinator_addr);
+    let now = current_unix_secs()?;
+    let (token, payload) = mint_join_token(
+        &secret,
+        &args.cluster_name,
+        &coordinator,
+        args.ttl_secs,
+        now,
+    )?;
+    write_owner_only_file(&token_path, &format!("{token}\n"))?;
+    println!(
+        "{}",
+        format_init_output(&token, &payload, &secret_path, &token_path, args.json)?
+    );
+    Ok(())
+}
+
+fn run_join(args: JoinArgs) -> Result<()> {
+    let secret_path = match args.secret_path {
+        Some(path) => path,
+        None => {
+            ClusterSecret::default_path().context("cannot locate default cluster secret path")?
+        }
+    };
+    let secret = if secret_path.exists() {
+        ClusterSecret::load(&secret_path)
+            .with_context(|| format!("failed to load cluster secret {}", secret_path.display()))?
+    } else {
+        ClusterSecret::resolve().context(
+            "no cluster secret found; copy ~/.pmetal/cluster_secret (mode 600) or set PMETAL_CLUSTER_SECRET first",
+        )?
+    };
+
+    let token = if let Some(inline) = args.token {
+        inline
+    } else if let Some(ref path) = args.token_file {
+        std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read join token file {}", path.display()))?
+    } else if let Ok(env_token) = std::env::var(JOIN_TOKEN_ENV_VAR) {
+        env_token
+    } else {
+        anyhow::bail!(
+            "provide a join token via --token <TOKEN>, --token-file <PATH>, or {JOIN_TOKEN_ENV_VAR}"
+        );
+    };
+
+    let now = current_unix_secs()?;
+    let verified = verify_join_token(&token, &secret, now)?;
+    let out_token_path = match args.output_token_file {
+        Some(path) => path,
+        None => default_join_token_path()?,
+    };
+    write_owner_only_file(&out_token_path, &format!("{}\n", token.trim()))?;
+    println!(
+        "{}",
+        format_join_output(&verified, &secret_path, &out_token_path, args.json)?
+    );
+    Ok(())
+}
+
 /// Create the cluster secret that authenticates and encrypts the ring.
 fn run_keygen(args: KeygenArgs) -> Result<()> {
-    use pmetal_distributed::ClusterSecret;
-
     let path = match args.output {
         Some(path) => path,
         None => ClusterSecret::default_path().context("cannot locate the default secret path")?,
@@ -464,6 +949,7 @@ fn local_wire_tag() -> WireCompatibilityTag {
 
 fn run_rdma(args: RdmaArgs) -> Result<()> {
     let caps = LocalRdmaCapabilities::probe();
+    let mcdma = McdmaAvailability::probe();
     let tag = local_wire_tag();
     let tag_hex: String = tag.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
     if args.json {
@@ -472,6 +958,8 @@ fn run_rdma(args: RdmaArgs) -> Result<()> {
             serde_json::to_string_pretty(&serde_json::json!({
                 "rdma_ready": caps.is_ready(),
                 "capabilities": caps,
+                "mcdma_ready": mcdma.is_available(),
+                "mcdma": mcdma,
                 "wire_version": tag.wire_version(),
                 "build_fingerprint": tag.build_fingerprint(),
                 "compatibility_tag_hex": tag_hex,
@@ -490,6 +978,7 @@ fn run_rdma(args: RdmaArgs) -> Result<()> {
             }
         );
         println!("  fast_synch_rec: {}", caps.fast_synch_recommended);
+        println!("  mcdma_ready:    {} ({:?})", mcdma.is_available(), mcdma);
         println!(
             "  wire_abi:       v{} ({}, tag={})",
             tag.wire_version(),
@@ -819,5 +1308,122 @@ mod tests {
         let (layers, heads, kv_heads, bytes) = inspect_local_model_dir(tmp.path()).unwrap();
         assert_eq!((layers, heads, kv_heads, bytes), (12, 8, 2, 64));
         assert!(!local_wire_tag().build_fingerprint().is_empty());
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231_test_vector() {
+        // RFC 4231 Test Case 2: Key = "Jefe", Data = "what do ya want for nothing?"
+        let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            encode_hex_lower(&mac),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+
+    #[test]
+    fn join_token_valid_roundtrip_chmod_600_and_output_formats() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret_path = tmp.path().join("cluster_secret");
+        let token_path = tmp.path().join("cluster_join_token");
+        let secret = ClusterSecret::generate();
+        secret.save_new(&secret_path).unwrap();
+
+        let now = 1_750_000_000u64;
+        let (token, payload) =
+            mint_join_token(&secret, "studio-mesh", "169.254.1.1:52416", 900, now).unwrap();
+        write_owner_only_file(&token_path, &format!("{token}\n")).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "token file must be chmod 600, got {:o}", mode);
+        }
+
+        // Verify valid join at now + 120s (780s remaining).
+        let verified = verify_join_token(&token, &secret, now + 120).unwrap();
+        assert_eq!(verified.payload, payload);
+        assert_eq!(verified.remaining_secs, 780);
+
+        // Both JSON and human output helpers succeed and contain expected fields.
+        let init_json: serde_json::Value = serde_json::from_str(
+            &format_init_output(&token, &payload, &secret_path, &token_path, true).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(init_json["status"], "initialized");
+        assert_eq!(init_json["cluster_name"], "studio-mesh");
+        assert_eq!(init_json["token"], token);
+
+        let init_human =
+            format_init_output(&token, &payload, &secret_path, &token_path, false).unwrap();
+        assert!(init_human.contains("studio-mesh"));
+        assert!(init_human.contains("mode 0600"));
+
+        let join_json: serde_json::Value = serde_json::from_str(
+            &format_join_output(&verified, &secret_path, &token_path, true).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(join_json["status"], "joined");
+        assert_eq!(join_json["remaining_secs"], 780);
+
+        let join_human = format_join_output(&verified, &secret_path, &token_path, false).unwrap();
+        assert!(join_human.contains("Verified cluster join token"));
+    }
+
+    #[test]
+    fn join_token_rejects_expired_ttl() {
+        let secret = ClusterSecret::generate();
+        let issued = 1_750_000_000u64;
+        let (token, payload) =
+            mint_join_token(&secret, "lab-cluster", "10.0.0.1:52416", 60, issued).unwrap();
+
+        // Exact expiry timestamp is still valid (0s remaining).
+        let at_edge = verify_join_token(&token, &secret, payload.expires_at_unix).unwrap();
+        assert_eq!(at_edge.remaining_secs, 0);
+
+        // One second past TTL must be rejected.
+        let err = verify_join_token(&token, &secret, payload.expires_at_unix + 1).unwrap_err();
+        assert!(
+            err.to_string().contains("expired"),
+            "expected expiry error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn join_token_rejects_forged_hmac_and_wrong_secret() {
+        let secret = ClusterSecret::generate();
+        let wrong_secret = ClusterSecret::generate();
+        let now = 1_750_000_000u64;
+        let (token, _) =
+            mint_join_token(&secret, "prod-ring", "192.168.1.10:52416", 300, now).unwrap();
+
+        // Wrong cluster secret rejected.
+        let wrong_err = verify_join_token(&token, &wrong_secret, now).unwrap_err();
+        assert!(
+            wrong_err.to_string().contains("HMAC-SHA256"),
+            "expected HMAC error, got: {wrong_err}"
+        );
+
+        // Flip 1 character in the HMAC hex tag -> forged MAC rejected.
+        let mut forged_mac = token.clone();
+        let last = forged_mac.pop().unwrap();
+        forged_mac.push(if last == '0' { '1' } else { '0' });
+        let forged_err = verify_join_token(&forged_mac, &secret, now).unwrap_err();
+        assert!(
+            forged_err.to_string().contains("HMAC-SHA256"),
+            "expected forged HMAC error, got: {forged_err}"
+        );
+
+        // Tamper 1 character in the payload segment -> rejected before trusting payload.
+        let parts: Vec<&str> = token.split('.').collect();
+        let mut bad_payload = parts[1].to_owned();
+        let last_p = bad_payload.pop().unwrap();
+        bad_payload.push(if last_p == '0' { '1' } else { '0' });
+        let tampered = format!("{}.{}.{}", parts[0], bad_payload, parts[2]);
+        assert!(verify_join_token(&tampered, &secret, now).is_err());
+
+        // Malformed tokens rejected cleanly.
+        assert!(verify_join_token("not-a-token", &secret, now).is_err());
+        assert!(verify_join_token("bad_prefix.00.00", &secret, now).is_err());
     }
 }

@@ -26,23 +26,35 @@
 //! so every rank ends with the same bits too. Chunks are summed in different
 //! rank orders from one another; that is inherent to a ring and deterministic.
 //!
-//! # Failure
+//! # Failure & Recovery
 //!
 //! Every collective starts with a small header naming the operation, its
-//! sequence number and its size. Ranks that disagree (different lengths, one
-//! rank in a barrier while another reduces) fail with an error saying so,
-//! instead of exchanging bytes that were never meant to meet. After any
-//! failure, or if a collective's future is dropped before it finishes, the
-//! ring is poisoned: its streams are at unknown positions, and every later
-//! call fails with [`DistributedError::ChannelPoisoned`].
+//! monotonic [`LinkEpoch`](crate::link_recovery::LinkEpoch), its sequence
+//! number and its size. Ranks that disagree (different lengths, stale epoch,
+//! one rank in a barrier while another reduces) fail loudly and permanently
+//! poison the ring (`DistributedError::ChannelPoisoned`). A future dropped
+//! mid-flight also poisons the ring because its stream position is unknown.
+//!
+//! Transient transport drops (peer EOF, TCP reset, idle timeout) transition the
+//! ring into a recoverable *degraded* state tracked by
+//! [`PeerHealthTracker`](crate::link_recovery::PeerHealthTracker) (exponential
+//! backoff + flap-storm quarantine) instead of permanently poisoning it, so
+//! callers can re-validate peers and call [`RingCollective::recover_links`] on
+//! a higher monotonic epoch.
 
 use crate::ReduceOp;
-use crate::error::DistributedError;
+use crate::error::{DistributedError, DistributedResult};
+use crate::link_recovery::{
+    LinkEpoch, PeerHealthTracker, PeerIdentityCheck, PeerRevalidator, PeerStatus, RecoveryDecision,
+    RecoveryPolicy, is_transient_link_error,
+};
 use crate::transport::{TransportReceiver, TransportSender};
 use anyhow::Result;
+use pmetal_core::sync::locked;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use zerocopy::{FromBytes, IntoBytes};
 
@@ -67,6 +79,8 @@ pub fn chunk_range(len: usize, parts: usize, idx: usize) -> Range<usize> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OpHeader {
     kind: OpKind,
+    /// Monotonic link epoch; rejects stale-epoch headers after reconnect.
+    epoch: u64,
     seq: u64,
     /// Elements (or bytes) this rank contributes.
     len: u64,
@@ -111,14 +125,15 @@ impl OpKind {
 }
 
 impl OpHeader {
-    const LEN: usize = 1 + 8 + 8 + 4;
+    const LEN: usize = 1 + 8 + 8 + 8 + 4;
 
     fn encode(&self) -> [u8; Self::LEN] {
         let mut out = [0u8; Self::LEN];
         out[0] = self.kind as u8;
-        out[1..9].copy_from_slice(&self.seq.to_le_bytes());
-        out[9..17].copy_from_slice(&self.len.to_le_bytes());
-        out[17..].copy_from_slice(&self.arg.to_le_bytes());
+        out[1..9].copy_from_slice(&self.epoch.to_le_bytes());
+        out[9..17].copy_from_slice(&self.seq.to_le_bytes());
+        out[17..25].copy_from_slice(&self.len.to_le_bytes());
+        out[25..29].copy_from_slice(&self.arg.to_le_bytes());
         out
     }
 
@@ -128,9 +143,10 @@ impl OpHeader {
         })?;
         Ok(Self {
             kind,
-            seq: u64::from_le_bytes(b[1..9].try_into().expect("8 bytes")),
-            len: u64::from_le_bytes(b[9..17].try_into().expect("8 bytes")),
-            arg: u32::from_le_bytes(b[17..].try_into().expect("4 bytes")),
+            epoch: u64::from_le_bytes([b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8]]),
+            seq: u64::from_le_bytes([b[9], b[10], b[11], b[12], b[13], b[14], b[15], b[16]]),
+            len: u64::from_le_bytes([b[17], b[18], b[19], b[20], b[21], b[22], b[23], b[24]]),
+            arg: u32::from_le_bytes([b[25], b[26], b[27], b[28]]),
         })
     }
 }
@@ -138,7 +154,9 @@ impl OpHeader {
 struct RingLink {
     next: TransportSender,
     prev: TransportReceiver,
-    /// Collectives started so far on this ring; every rank counts alike.
+    /// Monotonic link incarnation counter; incremented on each recovery.
+    epoch: u64,
+    /// Collectives started so far in this epoch; every rank counts alike.
     seq: u64,
 }
 
@@ -148,20 +166,71 @@ pub struct RingCollective {
     world_size: usize,
     link: Mutex<RingLink>,
     poisoned: AtomicBool,
+    degraded: AtomicBool,
+    health: std::sync::Mutex<PeerHealthTracker>,
     sent: Arc<AtomicU64>,
     received: Arc<AtomicU64>,
 }
 
-/// Poisons the ring unless the collective it guards ran to completion, which
-/// covers errors and also a future dropped mid-flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpOutcome {
+    InFlight,
+    Succeeded,
+    TransientFailure,
+    PermanentFailure,
+}
+
+/// Tracks the outcome of an in-flight collective.
+///
+/// - A dropped future (`InFlight`) leaves the stream mid-frame and permanently
+///   poisons the ring.
+/// - Unrecoverable protocol/auth errors or exhausted retry budgets permanently
+///   poison the ring.
+/// - Transient transport drops mark the ring *degraded* so callers can back off
+///   and call [`RingCollective::recover_links`].
 struct OpGuard<'a> {
     poisoned: &'a AtomicBool,
-    finished: bool,
+    degraded: &'a AtomicBool,
+    health: &'a std::sync::Mutex<PeerHealthTracker>,
+    outcome: OpOutcome,
+}
+
+impl OpGuard<'_> {
+    fn succeed(mut self) {
+        self.outcome = OpOutcome::Succeeded;
+        locked(self.health).record_step_complete(Instant::now());
+    }
+
+    fn fail(mut self, err: &anyhow::Error) {
+        let now = Instant::now();
+        let is_transient = err
+            .downcast_ref::<DistributedError>()
+            .is_some_and(is_transient_link_error);
+        if is_transient {
+            let decision = locked(self.health).record_transient_drop(err.to_string(), now);
+            match decision {
+                RecoveryDecision::RetryAfter { .. } | RecoveryDecision::Quarantined { .. } => {
+                    self.degraded.store(true, Ordering::SeqCst);
+                    self.outcome = OpOutcome::TransientFailure;
+                }
+                RecoveryDecision::Exhausted { .. } => {
+                    self.poisoned.store(true, Ordering::SeqCst);
+                    self.outcome = OpOutcome::PermanentFailure;
+                }
+            }
+        } else {
+            locked(self.health).record_unrecoverable_failure(err.to_string());
+            self.poisoned.store(true, Ordering::SeqCst);
+            self.outcome = OpOutcome::PermanentFailure;
+        }
+    }
 }
 
 impl Drop for OpGuard<'_> {
     fn drop(&mut self) {
-        if !self.finished {
+        if self.outcome == OpOutcome::InFlight {
+            locked(self.health)
+                .record_unrecoverable_failure("collective future cancelled mid-flight");
             self.poisoned.store(true, Ordering::SeqCst);
         }
     }
@@ -190,16 +259,39 @@ impl RingCollective {
         next: TransportSender,
         prev: TransportReceiver,
     ) -> Self {
+        Self::with_recovery_policy(rank, world_size, next, prev, RecoveryPolicy::default())
+    }
+
+    /// Wrap the two halves of a formed ring with an explicit [`RecoveryPolicy`].
+    pub fn with_recovery_policy(
+        rank: usize,
+        world_size: usize,
+        next: TransportSender,
+        prev: TransportReceiver,
+        policy: RecoveryPolicy,
+    ) -> Self {
         assert!(
             world_size >= 1 && rank < world_size,
             "rank {rank} outside a world of {world_size}"
         );
         let (sent, received) = (next.byte_counter(), prev.byte_counter());
+        let next_rank = (rank + 1) % world_size;
         Self {
             rank,
             world_size,
-            link: Mutex::new(RingLink { next, prev, seq: 0 }),
+            link: Mutex::new(RingLink {
+                next,
+                prev,
+                epoch: 0,
+                seq: 0,
+            }),
             poisoned: AtomicBool::new(false),
+            degraded: AtomicBool::new(false),
+            health: std::sync::Mutex::new(PeerHealthTracker::new(
+                next_rank,
+                policy,
+                Instant::now(),
+            )),
             sent,
             received,
         }
@@ -224,14 +316,90 @@ impl RingCollective {
         self.world_size
     }
 
-    /// Whether an earlier failure has made this ring unusable.
+    /// Whether an unrecoverable failure (or exhausted retries) has permanently
+    /// poisoned this ring.
     pub fn is_poisoned(&self) -> bool {
         self.poisoned.load(Ordering::SeqCst)
     }
 
+    /// Whether a transient link drop placed this ring in a recoverable degraded
+    /// state awaiting [`recover_links`](Self::recover_links).
+    pub fn is_degraded(&self) -> bool {
+        self.degraded.load(Ordering::SeqCst) && !self.is_poisoned()
+    }
+
+    /// Active monotonic [`LinkEpoch`] of this ring.
+    pub fn current_epoch(&self) -> LinkEpoch {
+        locked(&self.health).epoch()
+    }
+
+    /// Snapshot the next-peer health, recent flap count, quarantine remaining,
+    /// and 5 s idle heartbeat poll status (`peer_status` helper).
+    pub fn peer_status(&self) -> PeerStatus {
+        locked(&self.health).peer_status(Instant::now())
+    }
+
+    /// True if the 5 s idle health poll interval has elapsed and a heartbeat
+    /// check is due.
+    pub fn needs_health_poll(&self) -> bool {
+        locked(&self.health).should_poll_health(Instant::now())
+    }
+
+    /// Record a received heartbeat acknowledgement (pong), rejecting stale epochs.
+    pub fn record_heartbeat_ack(
+        &self,
+        incoming_epoch: LinkEpoch,
+        rtt: Duration,
+    ) -> DistributedResult<()> {
+        locked(&self.health).record_heartbeat_ack(incoming_epoch, rtt, Instant::now())
+    }
+
+    /// Swap in freshly authenticated transport halves after a transient link
+    /// drop, executing `validator` (identity + MTU re-validation) and advancing
+    /// the monotonic [`LinkEpoch`].
+    ///
+    /// Refuses recovery if the ring is permanently poisoned or currently inside
+    /// a flap-storm quarantine cooldown window.
+    pub async fn recover_links(
+        &self,
+        mut next: TransportSender,
+        mut prev: TransportReceiver,
+        peer: &PeerIdentityCheck,
+        validator: &dyn PeerRevalidator,
+    ) -> DistributedResult<LinkEpoch> {
+        if self.is_poisoned() {
+            return Err(DistributedError::ChannelPoisoned);
+        }
+        let mut link = self.link.lock().await;
+        if self.is_poisoned() {
+            return Err(DistributedError::ChannelPoisoned);
+        }
+        let now = Instant::now();
+        let new_epoch = {
+            let mut health = locked(&self.health);
+            match health.record_reconnected(peer, validator, now) {
+                Ok(epoch) => epoch,
+                Err(err) => {
+                    if health.state().is_poisoned() {
+                        self.poisoned.store(true, Ordering::SeqCst);
+                    }
+                    return Err(err);
+                }
+            }
+        };
+        next.share_byte_counter(Arc::clone(&self.sent));
+        prev.share_byte_counter(Arc::clone(&self.received));
+        link.next = next;
+        link.prev = prev;
+        link.epoch = new_epoch.epoch;
+        link.seq = new_epoch.step;
+        self.degraded.store(false, Ordering::SeqCst);
+        Ok(new_epoch)
+    }
+
     /// Lock the link, start a collective of `kind`, and exchange its header
-    /// with the neighbours. The returned guard poisons the ring unless
-    /// [`Self::finish`] is called.
+    /// with the neighbours. The returned guard tracks success vs transient
+    /// degradation vs permanent poisoning.
     async fn begin(
         &self,
         kind: OpKind,
@@ -241,16 +409,25 @@ impl RingCollective {
         if self.is_poisoned() {
             return Err(DistributedError::ChannelPoisoned.into());
         }
+        if self.is_degraded() {
+            return Err(DistributedError::TopologyChanged.into());
+        }
         let mut link = self.link.lock().await;
         if self.is_poisoned() {
             return Err(DistributedError::ChannelPoisoned.into());
         }
+        if self.is_degraded() {
+            return Err(DistributedError::TopologyChanged.into());
+        }
         let guard = OpGuard {
             poisoned: &self.poisoned,
-            finished: false,
+            degraded: &self.degraded,
+            health: &self.health,
+            outcome: OpOutcome::InFlight,
         };
         let mine = OpHeader {
             kind,
+            epoch: link.epoch,
             seq: link.seq,
             len: len as u64,
             arg,
@@ -259,17 +436,20 @@ impl RingCollective {
         if self.world_size > 1 {
             let outgoing = mine.encode();
             let mut theirs = [0u8; OpHeader::LEN];
-            let RingLink { next, prev, .. } = &mut *link;
-            tokio::try_join!(next.send(&outgoing), prev.recv(&mut theirs))?;
-            let theirs = OpHeader::decode(&theirs)?;
-            check_header(&mine, &theirs, self.world_size)?;
+            let header_exchange: Result<()> = async {
+                let RingLink { next, prev, .. } = &mut *link;
+                tokio::try_join!(next.send(&outgoing), prev.recv(&mut theirs))?;
+                let theirs = OpHeader::decode(&theirs)?;
+                check_header(&mine, &theirs, self.world_size)?;
+                Ok(())
+            }
+            .await;
+            if let Err(err) = header_exchange {
+                guard.fail(&err);
+                return Err(err);
+            }
         }
         Ok((link, guard))
-    }
-
-    fn finish(guard: OpGuard<'_>) {
-        let mut guard = guard;
-        guard.finished = true;
     }
 
     /// Reduce `data` across the ring so that this rank holds the reduced
@@ -279,9 +459,16 @@ impl RingCollective {
         let (mut link, guard) = self
             .begin(OpKind::ReduceScatter, data.len(), op_code(op))
             .await?;
-        let owned = self.reduce_scatter_inner(&mut link, data, op).await?;
-        Self::finish(guard);
-        Ok(owned)
+        match self.reduce_scatter_inner(&mut link, data, op).await {
+            Ok(owned) => {
+                guard.succeed();
+                Ok(owned)
+            }
+            Err(err) => {
+                guard.fail(&err);
+                Err(err)
+            }
+        }
     }
 
     async fn reduce_scatter_inner(
@@ -319,9 +506,16 @@ impl RingCollective {
     /// ([`chunk_range`]) is final.
     pub async fn all_gather_in_place(&self, data: &mut [f32]) -> Result<()> {
         let (mut link, guard) = self.begin(OpKind::AllGather, data.len(), 0).await?;
-        self.all_gather_inner(&mut link, data).await?;
-        Self::finish(guard);
-        Ok(())
+        match self.all_gather_inner(&mut link, data).await {
+            Ok(()) => {
+                guard.succeed();
+                Ok(())
+            }
+            Err(err) => {
+                guard.fail(&err);
+                Err(err)
+            }
+        }
     }
 
     async fn all_gather_inner(&self, link: &mut RingLink, data: &mut [f32]) -> Result<()> {
@@ -342,16 +536,44 @@ impl RingCollective {
         let (mut link, guard) = self
             .begin(OpKind::AllReduce, data.len(), op_code(op))
             .await?;
-        self.reduce_scatter_inner(&mut link, data, op).await?;
-        self.all_gather_inner(&mut link, data).await?;
-        Self::finish(guard);
-        Ok(())
+        let outcome = async {
+            self.reduce_scatter_inner(&mut link, data, op).await?;
+            self.all_gather_inner(&mut link, data).await
+        }
+        .await;
+        match outcome {
+            Ok(()) => {
+                guard.succeed();
+                Ok(())
+            }
+            Err(err) => {
+                guard.fail(&err);
+                Err(err)
+            }
+        }
     }
 
     /// Collect every rank's `local` bytes, which may differ in length:
     /// element `r` of the result is rank `r`'s contribution.
     pub async fn all_gather_bytes(&self, local: &[u8]) -> Result<Vec<Vec<u8>>> {
         let (mut link, guard) = self.begin(OpKind::AllGatherBytes, local.len(), 0).await?;
+        match self.all_gather_bytes_inner(&mut link, local).await {
+            Ok(blocks) => {
+                guard.succeed();
+                Ok(blocks)
+            }
+            Err(err) => {
+                guard.fail(&err);
+                Err(err)
+            }
+        }
+    }
+
+    async fn all_gather_bytes_inner(
+        &self,
+        link: &mut RingLink,
+        local: &[u8],
+    ) -> Result<Vec<Vec<u8>>> {
         let (n, rank) = (self.world_size, self.rank);
 
         // Round 1: everyone learns every length.
@@ -390,7 +612,6 @@ impl RingCollective {
             blocks[send] = outgoing;
             result?;
         }
-        Self::finish(guard);
         Ok(blocks)
     }
 
@@ -407,6 +628,24 @@ impl RingCollective {
         let (mut link, guard) = self
             .begin(OpKind::Broadcast, data.len(), root as u32)
             .await?;
+        match self.broadcast_inner(&mut link, data, root).await {
+            Ok(()) => {
+                guard.succeed();
+                Ok(())
+            }
+            Err(err) => {
+                guard.fail(&err);
+                Err(err)
+            }
+        }
+    }
+
+    async fn broadcast_inner(
+        &self,
+        link: &mut RingLink,
+        data: &mut [u8],
+        root: usize,
+    ) -> Result<()> {
         let n = self.world_size;
         if n > 1 {
             let is_root = self.rank == root;
@@ -422,7 +661,6 @@ impl RingCollective {
                 }
             }
         }
-        Self::finish(guard);
         Ok(())
     }
 
@@ -434,6 +672,19 @@ impl RingCollective {
         // ranks behind it have entered; `n - 2` further rounds cover the
         // other `n - 1` ranks.
         let (mut link, guard) = self.begin(OpKind::Barrier, 0, 0).await?;
+        match self.barrier_inner(&mut link).await {
+            Ok(()) => {
+                guard.succeed();
+                Ok(())
+            }
+            Err(err) => {
+                guard.fail(&err);
+                Err(err)
+            }
+        }
+    }
+
+    async fn barrier_inner(&self, link: &mut RingLink) -> Result<()> {
         let n = self.world_size;
         for round in 0..n.saturating_sub(2) {
             let outgoing = (round as u64).to_le_bytes();
@@ -448,7 +699,6 @@ impl RingCollective {
                 .into());
             }
         }
-        Self::finish(guard);
         Ok(())
     }
 }
@@ -470,6 +720,22 @@ fn check_header(
             "ranks disagree about the collective in progress: {what}"
         )))
     };
+    if theirs.epoch < mine.epoch {
+        return Err(DistributedError::Protocol(format!(
+            "stale epoch frame rejected in {}: incoming epoch {} < active epoch {}",
+            mine.kind.name(),
+            theirs.epoch,
+            mine.epoch
+        )));
+    }
+    if theirs.epoch != mine.epoch {
+        return mismatch(format!(
+            "this rank is in {} epoch {} but its predecessor is in epoch {}",
+            mine.kind.name(),
+            mine.epoch,
+            theirs.epoch
+        ));
+    }
     if theirs.kind != mine.kind || theirs.seq != mine.seq {
         return mismatch(format!(
             "this rank is in {} #{} but its predecessor is in {} #{}",
@@ -542,3 +808,134 @@ mod tests;
 #[cfg(test)]
 #[path = "traffic_tests.rs"]
 mod traffic_tests;
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use crate::link_recovery::StandardPeerRevalidator;
+    use crate::testing::{fresh_security, tcp_link_pair, tcp_ring};
+
+    #[test]
+    fn op_header_rejects_stale_epoch_frames() {
+        let mine = OpHeader {
+            kind: OpKind::AllReduce,
+            epoch: 2,
+            seq: 0,
+            len: 16,
+            arg: 0,
+        };
+        let stale = OpHeader {
+            kind: OpKind::AllReduce,
+            epoch: 1,
+            seq: 5,
+            len: 16,
+            arg: 0,
+        };
+        let err = check_header(&mine, &stale, 2).unwrap_err();
+        assert!(err.to_string().contains("stale epoch"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn transient_link_drop_recovers_on_next_epoch_without_poisoning() {
+        let security = fresh_security();
+        let (l01, l10) = tcp_link_pair(security.clone()).await;
+        let (l10_back, l01_back) = tcp_link_pair(security.clone()).await;
+        // Rank 0 sends on l01.sender, receives on l01_back.receiver.
+        // Rank 1 sends on l10_back.sender, receives on l10.receiver.
+        let r0 = RingCollective::new(0, 2, l01.sender, l01_back.receiver);
+        let r1 = RingCollective::new(1, 2, l10_back.sender, l10.receiver);
+
+        // Drop rank 1's handles to simulate a transient link drop on rank 0.
+        drop(r1);
+        let mut data = vec![1.0f32; 8];
+        let err = r0
+            .all_reduce(&mut data, ReduceOp::Sum)
+            .await
+            .expect_err("dropped peer fails");
+        assert!(
+            !r0.is_poisoned(),
+            "transient drop must not permanently poison ({err})"
+        );
+        assert!(
+            r0.is_degraded(),
+            "transient drop must enter recoverable degraded state"
+        );
+
+        // Re-form fresh links for both ranks on epoch 1 and recover rank 0.
+        let (f01, f10) = tcp_link_pair(security.clone()).await;
+        let (f10_back, f01_back) = tcp_link_pair(security).await;
+        let digest = [0x42; 32];
+        let validator0 = StandardPeerRevalidator::new(1, digest).with_min_mtu(1500);
+        let peer_check0 = PeerIdentityCheck {
+            rank: 1,
+            membership_digest: digest,
+            peer_id: None,
+            mtu: Some(4096),
+        };
+        let epoch0 = r0
+            .recover_links(f01.sender, f01_back.receiver, &peer_check0, &validator0)
+            .await
+            .expect("rank 0 recovers");
+        assert_eq!(epoch0, LinkEpoch::new(1, 0));
+        assert!(!r0.is_degraded());
+
+        // Rank 1 starts freshly and advances to epoch 1 via recover_links as well.
+        let (dummy_tx, dummy_rx) = crate::transport::in_memory_channel(1);
+        let r1_fresh = RingCollective::new(1, 2, dummy_tx, dummy_rx);
+        let validator1 = StandardPeerRevalidator::new(0, digest).with_min_mtu(1500);
+        let peer_check1 = PeerIdentityCheck {
+            rank: 0,
+            membership_digest: digest,
+            peer_id: None,
+            mtu: Some(4096),
+        };
+        let epoch1 = r1_fresh
+            .recover_links(f10_back.sender, f10.receiver, &peer_check1, &validator1)
+            .await
+            .expect("rank 1 recovers");
+        assert_eq!(epoch1, LinkEpoch::new(1, 0));
+
+        // Now run a full all_reduce over the recovered epoch-1 ring!
+        let mut a = vec![2.0f32, 4.0, 6.0, 8.0];
+        let mut b = vec![10.0f32, 20.0, 30.0, 40.0];
+        let (ra, rb) = tokio::join!(
+            r0.all_reduce(&mut a, ReduceOp::Mean),
+            r1_fresh.all_reduce(&mut b, ReduceOp::Mean)
+        );
+        ra.expect("recovered rank 0 all_reduce");
+        rb.expect("recovered rank 1 all_reduce");
+        assert_eq!(a, vec![6.0, 12.0, 18.0, 24.0]);
+        assert_eq!(a, b);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn unrecoverable_protocol_mismatch_poisons_and_refuses_recovery() {
+        let mut rings = tcp_ring(2, fresh_security()).await;
+        let r0 = rings.remove(0);
+        let r1 = rings.remove(0);
+        let mut buf0 = [1.0f32; 4];
+        let mut buf1 = [1.0f32; 5];
+        let (e0, e1) = tokio::join!(
+            r0.all_reduce(&mut buf0, ReduceOp::Sum),
+            r1.all_reduce(&mut buf1, ReduceOp::Sum)
+        );
+        assert!(e0.is_err());
+        assert!(e1.is_err());
+        assert!(r0.is_poisoned());
+
+        let (tx, rx) = crate::transport::in_memory_channel(1);
+        let digest = [0u8; 32];
+        let validator = StandardPeerRevalidator::new(1, digest);
+        let check = PeerIdentityCheck {
+            rank: 1,
+            membership_digest: digest,
+            peer_id: None,
+            mtu: None,
+        };
+        let err = r0
+            .recover_links(tx, rx, &check, &validator)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DistributedError::ChannelPoisoned), "{err}");
+    }
+}

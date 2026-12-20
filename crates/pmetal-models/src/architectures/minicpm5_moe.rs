@@ -846,51 +846,26 @@ impl MiniCpm5MoeForCausalLM {
             }
         }
     }
+}
 
-    /// Whether any MoE layer holds placeholder routed experts awaiting offload.
-    pub fn requires_expert_offloading(&self) -> bool {
-        self.model
-            .layers
-            .iter()
-            .any(|l| matches!(&l.mlp, MiniCpm5MoeFfn::Sparse(b) if b.switch_mlp.is_placeholder()))
-    }
-
-    /// The shared SSD/NVMe expert reader, once [`Self::enable_expert_offloading`] has run.
-    pub fn offloaded_experts(
-        &self,
-    ) -> Option<&std::sync::Arc<crate::expert_offload::OffloadedExperts>> {
-        self.model.layers.iter().find_map(|l| match &l.mlp {
-            MiniCpm5MoeFfn::Sparse(b) => b.switch_mlp.offloaded_experts(),
-            MiniCpm5MoeFfn::Dense(_) => None,
-        })
-    }
-
-    /// Serve routed experts from `experts_dir` on SSD/NVMe instead of RAM.
-    pub fn enable_expert_offloading(&mut self, experts_dir: &Path) -> Result<(), Exception> {
-        self.enable_expert_offloading_inner(experts_dir, None)
-    }
-
-    /// Serve routed experts from `experts_dir` with an explicit slab budget in bytes.
-    pub fn enable_expert_offloading_with_slab_bytes(
-        &mut self,
-        experts_dir: &Path,
-        slab_bytes: usize,
-    ) -> Result<(), Exception> {
-        self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
-    }
-
-    /// Serve routed experts from `experts_dir` with explicit slab and LRU cache options.
-    pub fn enable_expert_offloading_with_options(
-        &mut self,
-        experts_dir: &Path,
-        options: crate::expert_offload::ExpertOffloadOptions,
-    ) -> Result<(), Exception> {
-        let expected = self.model.config.n_routed_experts as usize;
+crate::impl_moe_offloadable!(
+    MiniCpm5MoeForCausalLM,
+    requires: |this| this
+        .model
+        .layers
+        .iter()
+        .any(|l| matches!(&l.mlp, MiniCpm5MoeFfn::Sparse(b) if b.switch_mlp.is_placeholder())),
+    offloaded: |this| this.model.layers.iter().find_map(|l| match &l.mlp {
+        MiniCpm5MoeFfn::Sparse(b) => b.switch_mlp.offloaded_experts(),
+        MiniCpm5MoeFfn::Dense(_) => None,
+    }),
+    attach: |this, experts_dir, options| {
+        let expected = this.model.config.n_routed_experts as usize;
         crate::common::switch_mlp::attach_switch_mlp_offload_with_options(
             experts_dir,
             options,
             expected,
-            self.model
+            this.model
                 .layers
                 .iter_mut()
                 .enumerate()
@@ -899,29 +874,8 @@ impl MiniCpm5MoeForCausalLM {
                     MiniCpm5MoeFfn::Dense(_) => None,
                 }),
         )
-    }
-
-    fn enable_expert_offloading_inner(
-        &mut self,
-        experts_dir: &Path,
-        slab_bytes: Option<usize>,
-    ) -> Result<(), Exception> {
-        let expected = self.model.config.n_routed_experts as usize;
-        crate::common::switch_mlp::attach_switch_mlp_offload(
-            experts_dir,
-            slab_bytes,
-            expected,
-            self.model
-                .layers
-                .iter_mut()
-                .enumerate()
-                .filter_map(|(i, l)| match &mut l.mlp {
-                    MiniCpm5MoeFfn::Sparse(b) => Some((i, &mut b.switch_mlp)),
-                    MiniCpm5MoeFfn::Dense(_) => None,
-                }),
-        )
-    }
-}
+    },
+);
 
 impl_causal_lm_model!(MiniCpm5MoeForCausalLM, MiniCpm5MoeConfig);
 

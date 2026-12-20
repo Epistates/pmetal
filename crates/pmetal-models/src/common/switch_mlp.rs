@@ -498,22 +498,7 @@ impl PlainSwitchMlp {
 }
 
 /// Shared offload attachment helper for models storing routed experts in
-/// [`SwitchMlp`].
-pub(crate) fn attach_switch_mlp_offload<'a>(
-    experts_dir: &Path,
-    slab_bytes: Option<usize>,
-    expected_num_experts: usize,
-    blocks: impl IntoIterator<Item = (usize, &'a mut SwitchMlp)>,
-) -> Result<(), Exception> {
-    let mut opts = crate::expert_offload::ExpertOffloadOptions::default();
-    if let Some(bytes) = slab_bytes {
-        opts.slab_bytes = bytes;
-    }
-    attach_switch_mlp_offload_with_options(experts_dir, opts, expected_num_experts, blocks)
-}
-
-/// Shared offload attachment helper for models storing routed experts in
-/// [`SwitchMlp`], with explicit slab and LRU cache options.
+/// [`SwitchMlp`], with explicit slab and cache options.
 pub(crate) fn attach_switch_mlp_offload_with_options<'a>(
     experts_dir: &Path,
     options: crate::expert_offload::ExpertOffloadOptions,
@@ -545,22 +530,7 @@ pub(crate) fn attach_switch_mlp_offload_with_options<'a>(
 }
 
 /// Shared offload attachment helper for models storing routed experts in
-/// [`PlainSwitchMlp`].
-pub(crate) fn attach_plain_switch_mlp_offload<'a>(
-    experts_dir: &Path,
-    slab_bytes: Option<usize>,
-    expected_num_experts: usize,
-    blocks: impl IntoIterator<Item = (usize, &'a mut PlainSwitchMlp)>,
-) -> Result<(), Exception> {
-    let mut opts = crate::expert_offload::ExpertOffloadOptions::default();
-    if let Some(bytes) = slab_bytes {
-        opts.slab_bytes = bytes;
-    }
-    attach_plain_switch_mlp_offload_with_options(experts_dir, opts, expected_num_experts, blocks)
-}
-
-/// Shared offload attachment helper for models storing routed experts in
-/// [`PlainSwitchMlp`], with explicit slab and LRU cache options.
+/// [`PlainSwitchMlp`], with explicit slab and cache options.
 pub(crate) fn attach_plain_switch_mlp_offload_with_options<'a>(
     experts_dir: &Path,
     options: crate::expert_offload::ExpertOffloadOptions,

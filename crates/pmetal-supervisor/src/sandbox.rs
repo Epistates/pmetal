@@ -131,7 +131,14 @@ pub fn build_sbpl_profile(
          (allow process-fork)\n\
          (allow signal (target self))\n\
          (allow sysctl-read)\n\
-         (allow mach-lookup)\n\
+         (allow mach-lookup\n\
+           (global-name \"com.apple.system.logger\")\n\
+           (global-name \"com.apple.system.notification_center\")\n\
+           (global-name \"com.apple.system.opendirectoryd.libinfo\")\n\
+           (global-name \"com.apple.system.opendirectoryd.membership\")\n\
+           (global-name \"com.apple.cfprefsd.daemon\")\n\
+           (global-name \"com.apple.cfprefsd.agent\")\n\
+           (global-name \"com.apple.bsd.dirhelper\"))\n\
          (allow file-map-executable)\n\
          (allow file-read-metadata)\n\
          (allow file-read*\n\
@@ -143,10 +150,13 @@ pub fn build_sbpl_profile(
            (subpath \"/usr\")\n\
            (subpath \"/bin\")\n\
            (subpath \"/System\")\n\
-           (subpath \"/Library\")\n\
+           (subpath \"/Library/Apple\")\n\
+           (subpath \"/Library/Developer\")\n\
+           (subpath \"/Library/Frameworks\")\n\
+           (subpath \"/Library/Python\")\n\
            (subpath \"/opt/homebrew\")\n\
-           (subpath \"/private/var/db\")\n\
-           (subpath \"/private/var/run\")\n\
+           (subpath \"/private/var/db/timezone\")\n\
+           (subpath \"/private/var/db/dyld\")\n\
            (subpath \"/private/etc\")\n\
            (subpath \"/Applications/Xcode.app/Contents/Developer\")\n\
            (subpath \"/dev\"))\n\
@@ -355,6 +365,9 @@ mod tests {
         let sbpl = build_sbpl_profile(&policy, dir.path()).unwrap();
         assert!(sbpl.contains("(deny default)"));
         assert!(!sbpl.contains("(allow network*)"));
+        assert!(!sbpl.contains("(allow mach-lookup)\n"));
+        assert!(!sbpl.contains("(subpath \"/Library\")"));
+        assert!(!sbpl.contains("(subpath \"/private/var/run\")"));
 
         let mut bad = SandboxPolicy::default();
         bad.read_paths

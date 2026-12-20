@@ -41,6 +41,7 @@ pub mod sync;
 mod training_info;
 mod traits;
 mod types;
+pub mod util;
 mod validation;
 
 pub use capabilities::*;

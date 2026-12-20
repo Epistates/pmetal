@@ -1240,7 +1240,10 @@ mod tests {
                 b.input_ids.eval();
                 b.labels.eval();
                 b.attention_mask.eval();
-                (b.sample_indices.clone(), b.input_ids.as_slice::<i32>().to_vec())
+                (
+                    b.sample_indices.clone(),
+                    b.input_ids.as_slice::<i32>().to_vec(),
+                )
             })
             .collect();
         assert_eq!(got, expected);

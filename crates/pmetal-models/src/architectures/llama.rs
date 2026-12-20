@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::common::{
     BatchedGqaAttnCfg, GqaAttnParams, PreNormDecoderLayer, RopeMode, SwiGluMlp,
-    batched_prenorm_layer, build_gqa_projections, build_lm_head, create_kv_cache,
+    batched_prenorm_layer, build_gqa_projections, build_lm_head, build_rms_norm, create_kv_cache,
     forward_batched_prenorm_lm, gqa_sdpa_forward, layers_have_scalar_rope, project_lm_head,
     resolve_causal_mask, run_decoder_layers, shard_gqa_projections, standard_rotary_embedding,
     validate_gqa_projections,
@@ -249,16 +249,12 @@ impl LlamaDecoderLayer {
     /// * `config` - Model configuration
     /// * `layer_id` - Layer index
     pub fn new(config: &LlamaConfig, layer_id: usize) -> Result<Self, Exception> {
-        Ok(Self {
-            self_attn: LlamaAttention::new(config, layer_id)?,
-            mlp: LlamaMLP::new(config)?,
-            input_layernorm: nn::RmsNormBuilder::new(config.hidden_size)
-                .eps(config.rms_norm_eps)
-                .build()?,
-            post_attention_layernorm: nn::RmsNormBuilder::new(config.hidden_size)
-                .eps(config.rms_norm_eps)
-                .build()?,
-        })
+        Self::new_rms_norm(
+            LlamaAttention::new(config, layer_id)?,
+            LlamaMLP::new(config)?,
+            config.hidden_size,
+            config.rms_norm_eps,
+        )
     }
 }
 
@@ -288,9 +284,7 @@ impl LlamaModel {
             .map(|layer_id| LlamaDecoderLayer::new(&config, layer_id as usize))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let norm = nn::RmsNormBuilder::new(config.hidden_size)
-            .eps(config.rms_norm_eps)
-            .build()?;
+        let norm = build_rms_norm(config.hidden_size, config.rms_norm_eps)?;
 
         Ok(Self {
             config,

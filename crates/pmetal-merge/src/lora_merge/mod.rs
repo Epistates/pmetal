@@ -57,6 +57,63 @@ use pmetal_hub::safetensors_index::{INDEX_FILE, IndexError, ShardIndex};
 // Public configuration
 // ---------------------------------------------------------------------------
 
+/// Configuration for two-pass direct LoRA merge into MLX affine-quantized
+/// weights with an RMS reconstruction error gate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QuantRefitConfig {
+    /// Target bit width (`2`, `3`, `4`, `6`, or `8`). Defaults to `4`.
+    pub bits: i32,
+    /// Affine quantization group size. Defaults to `64`.
+    pub group_size: i32,
+    /// Maximum allowed RMS reconstruction error (`||W_merged - W_q||_F / sqrt(n)`).
+    pub max_rms_error: f64,
+}
+
+impl Default for QuantRefitConfig {
+    fn default() -> Self {
+        Self {
+            bits: 4,
+            group_size: 64,
+            max_rms_error: 0.25,
+        }
+    }
+}
+
+impl QuantRefitConfig {
+    /// Validate bit width, group size, and RMS gate threshold.
+    pub fn validate(&self) -> Result<()> {
+        if !matches!(self.bits, 2 | 3 | 4 | 6 | 8) || self.group_size <= 0 {
+            return Err(MergeError::InvalidConfig(format!(
+                "invalid quantize refit params (bits={}, group_size={})",
+                self.bits, self.group_size
+            )));
+        }
+        if !self.max_rms_error.is_finite() || self.max_rms_error < 0.0 {
+            return Err(MergeError::InvalidConfig(format!(
+                "invalid quantize refit max_rms_error ({})",
+                self.max_rms_error
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Output of [`quantize_refit_with_rms_gate`].
+pub struct QuantRefitResult {
+    /// Packed quantized integer weights.
+    pub weight: Array,
+    /// Per-group affine scales (f32).
+    pub scales: Array,
+    /// Per-group affine biases (f32).
+    pub biases: Array,
+    /// Final RMS error against the merged float matrix.
+    pub rms_error: f64,
+    /// Final maximum absolute error against the merged float matrix.
+    pub max_abs_error: f64,
+    /// Which pass was selected (`1` = initial MLX affine quant, `2` = OLS refit).
+    pub pass_used: u8,
+}
+
 /// Configuration for the streaming f64-accurate LoRA merge.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -86,6 +143,10 @@ pub struct AccurateMergeConfig {
     ///
     /// Defaults to 512.
     pub tile_size: usize,
+
+    /// Optional two-pass affine refit configuration and RMS error gate for
+    /// merging LoRA deltas into MLX-quantized layers.
+    pub quantize_refit: Option<QuantRefitConfig>,
 }
 
 impl AccurateMergeConfig {
@@ -102,6 +163,7 @@ impl AccurateMergeConfig {
             scaling: None,
             low_memory: false,
             tile_size: 512,
+            quantize_refit: None,
         }
     }
 
@@ -115,6 +177,13 @@ impl AccurateMergeConfig {
     /// Override the LoRA scaling factor.
     pub fn with_scaling(mut self, scaling: f64) -> Self {
         self.scaling = Some(scaling);
+        self
+    }
+
+    /// Enable two-pass affine quantization refit and enforce an RMS error gate
+    /// when folding LoRA deltas into quantized layers.
+    pub fn with_quantize_refit(mut self, refit: QuantRefitConfig) -> Self {
+        self.quantize_refit = Some(refit);
         self
     }
 }
@@ -137,6 +206,10 @@ pub struct LoraMergeStats {
 
     /// Wall-clock duration of the merge in milliseconds.
     pub elapsed_ms: f64,
+
+    /// Worst-case per-layer RMS reconstruction error seen across refitted
+    /// quantized tensors (0.0 when no quantized layers were refitted).
+    pub max_quant_rms_error: f64,
 }
 
 // ---------------------------------------------------------------------------
@@ -1291,6 +1364,8 @@ struct MergeContext<'a> {
     tile_size: usize,
     /// The base model's `quantization` config, for MLX-quantized weights.
     quantization: Option<&'a serde_json::Value>,
+    /// Optional two-pass affine refit configuration and RMS error gate.
+    quantize_refit: Option<QuantRefitConfig>,
 }
 
 /// Write a file all or nothing: build it in a `.partial` sibling, force it to
@@ -1409,15 +1484,158 @@ fn encode_f32(values: &[f32], dtype: Dtype) -> Vec<u8> {
     out
 }
 
+/// Compute `(rms_error, max_abs_error)` between `target` and `approx` slices.
+fn reconstruction_error(target: &[f32], approx: &[f32]) -> (f64, f64) {
+    let mut sq = 0.0f64;
+    let mut max_abs = 0.0f64;
+    for (&t, &a) in target.iter().zip(approx.iter()) {
+        let diff = f64::from(t) - f64::from(a);
+        sq += diff * diff;
+        let abs = diff.abs();
+        if abs > max_abs {
+            max_abs = abs;
+        }
+    }
+    let rms = if target.is_empty() {
+        0.0
+    } else {
+        (sq / target.len() as f64).sqrt()
+    };
+    (rms, max_abs)
+}
+
+/// Two-pass MLX affine quantization refit with an RMS reconstruction error gate.
+///
+/// Pass 1 runs standard MLX affine quantization (`quantize_weights`). Pass 2
+/// holds the integer quantization codes fixed and solves closed-form ordinary
+/// least squares for each group's `(scale, bias)` to minimize squared error
+/// against the merged float weights. The pass with strictly lower RMS error is
+/// returned; if it exceeds `max_rms_error`, the merge fails closed.
+pub fn quantize_refit_with_rms_gate(
+    combined: &Array,
+    group_size: i32,
+    bits: i32,
+    max_rms_error: f64,
+) -> Result<QuantRefitResult> {
+    let cfg = QuantRefitConfig {
+        bits,
+        group_size,
+        max_rms_error,
+    };
+    cfg.validate()?;
+
+    let mut target_arr = combined.clone();
+    let total = target_arr.size();
+    let Some(target_f32) = target_arr.to_f32_vec(total) else {
+        return Err(MergeError::ModelLoad(
+            "quantize refit: failed to read merged float tensor".to_string(),
+        ));
+    };
+    pmetal_runtime::check_unobserved_error()?;
+
+    let (w1, s1, b1) = combined.quantize_weights(group_size, bits);
+    let mut dq1_arr = w1.dequantize(&s1, &b1, group_size, bits);
+    let mut s1_copy = s1.clone();
+    let mut b1_copy = b1.clone();
+    let scale_shape = s1.shape().to_vec();
+    let num_groups = s1.size();
+    let gs = group_size as usize;
+
+    let (Some(dq1_f32), Some(s1_f32), Some(b1_f32)) = (
+        dq1_arr.to_f32_vec(total),
+        s1_copy.to_f32_vec(num_groups),
+        b1_copy.to_f32_vec(num_groups),
+    ) else {
+        return Err(MergeError::ModelLoad(
+            "quantize refit: failed to read pass-1 quantized outputs".to_string(),
+        ));
+    };
+    pmetal_runtime::check_unobserved_error()?;
+
+    let (rms1, max1) = reconstruction_error(&target_f32, &dq1_f32);
+
+    // Pass 2: closed-form per-group OLS refit of (scale, bias) over fixed codes.
+    let max_q = f64::from((1u32 << bits) - 1);
+    let mut s2_f32 = s1_f32.clone();
+    let mut b2_f32 = b1_f32.clone();
+    if gs > 0 && num_groups * gs == total {
+        for g in 0..num_groups {
+            let s0 = f64::from(s1_f32[g]);
+            let b0 = f64::from(b1_f32[g]);
+            if s0 <= 1e-12 {
+                continue;
+            }
+            let start = g * gs;
+            let end = start + gs;
+            let mut sum_q = 0.0f64;
+            let mut sum_y = 0.0f64;
+            let mut sum_qq = 0.0f64;
+            let mut sum_qy = 0.0f64;
+            for i in start..end {
+                let q = ((f64::from(dq1_f32[i]) - b0) / s0)
+                    .round()
+                    .clamp(0.0, max_q);
+                let y = f64::from(target_f32[i]);
+                sum_q += q;
+                sum_y += y;
+                sum_qq += q * q;
+                sum_qy += q * y;
+            }
+            let n = gs as f64;
+            let denom = n * sum_qq - sum_q * sum_q;
+            if denom > 1e-12 {
+                let s_new = (n * sum_qy - sum_q * sum_y) / denom;
+                let b_new = (sum_y - s_new * sum_q) / n;
+                if s_new.is_finite() && s_new > 0.0 && b_new.is_finite() {
+                    s2_f32[g] = s_new as f32;
+                    b2_f32[g] = b_new as f32;
+                }
+            }
+        }
+    }
+
+    let s2 = Array::from_f32_slice(&s2_f32, &scale_shape);
+    let b2 = Array::from_f32_slice(&b2_f32, &scale_shape);
+    let mut dq2_arr = w1.dequantize(&s2, &b2, group_size, bits);
+    let (rms2, max2) = match dq2_arr.to_f32_vec(total) {
+        Some(dq2_f32) => reconstruction_error(&target_f32, &dq2_f32),
+        None => (f64::INFINITY, f64::INFINITY),
+    };
+    pmetal_runtime::check_unobserved_error()?;
+
+    let (scales, biases, rms_error, max_abs_error, pass_used) =
+        if rms2.is_finite() && (!rms1.is_finite() || rms2 < rms1) {
+            (s2, b2, rms2, max2, 2u8)
+        } else {
+            (s1, b1, rms1, max1, 1u8)
+        };
+
+    if !rms_error.is_finite() || rms_error > max_rms_error {
+        return Err(MergeError::InvalidConfig(format!(
+            "quantized LoRA refit RMS error {rms_error:.6} exceeds gate {max_rms_error:.6} \
+             (bits={bits}, group_size={group_size}, max_abs={max_abs_error:.6})"
+        )));
+    }
+
+    Ok(QuantRefitResult {
+        weight: w1,
+        scales,
+        biases,
+        rms_error,
+        max_abs_error,
+        pass_used,
+    })
+}
+
 /// Fold an adapter into an MLX affine-quantized weight: dequantize,
 /// `W + s·B·A` (DoRA: renormalise the rows), quantize again with the layer's
-/// group size and bit width. Requantizing is lossy by construction; the
-/// result is within half a quantization step of the exact sum.
+/// group size and bit width (using two-pass OLS refit + RMS gate when
+/// `ctx.quantize_refit` is enabled).
 fn fold_quantized(
     shard: &MappedFile,
     weight_name: &str,
     ctx: &MergeContext<'_>,
-) -> Result<QuantizedLayer> {
+) -> Result<(QuantizedLayer, f64)> {
     let target = &ctx.targets[weight_name];
     let module = weight_name.strip_suffix(".weight").unwrap_or(weight_name);
     let (group_size, bits) = ctx
@@ -1528,7 +1746,19 @@ fn fold_quantized(
         combined = combined.multiply(&factor);
     }
 
-    let (new_weight, new_scales, new_biases) = combined.quantize_weights(group_size, bits);
+    let (new_weight, new_scales, new_biases, refit_rms) =
+        if let Some(refit_cfg) = ctx.quantize_refit {
+            let refit =
+                quantize_refit_with_rms_gate(&combined, group_size, bits, refit_cfg.max_rms_error)?;
+            debug!(
+                "{weight_name}: two-pass quant refit used pass {} (rms={:.6}, max_abs={:.6})",
+                refit.pass_used, refit.rms_error, refit.max_abs_error
+            );
+            (refit.weight, refit.scales, refit.biases, refit.rms_error)
+        } else {
+            let (w, s, b) = combined.quantize_weights(group_size, bits);
+            (w, s, b, 0.0)
+        };
     new_weight.eval();
     pmetal_runtime::check_unobserved_error()?;
     let weight_bytes: Vec<u8> = new_weight
@@ -1545,11 +1775,14 @@ fn fold_quantized(
             "{weight_name}: reading the requantized layer failed"
         )));
     };
-    Ok(QuantizedLayer {
-        weight: Some(weight_bytes),
-        scales: Some(encode_f32(&new_scales, scales_meta.dtype)),
-        biases: Some(encode_f32(&new_biases, biases_meta.dtype)),
-    })
+    Ok((
+        QuantizedLayer {
+            weight: Some(weight_bytes),
+            scales: Some(encode_f32(&new_scales, scales_meta.dtype)),
+            biases: Some(encode_f32(&new_biases, biases_meta.dtype)),
+        },
+        refit_rms,
+    ))
 }
 
 /// Merge one base shard (or single-file model) with the adapter and write the
@@ -1601,10 +1834,9 @@ fn merge_shard(
                 };
                 if !pending.contains_key(weight_name) {
                     debug!("merging LoRA into quantized '{weight_name}'");
-                    pending.insert(
-                        weight_name.clone(),
-                        fold_quantized(shard, weight_name, ctx)?,
-                    );
+                    let (layer, refit_rms) = fold_quantized(shard, weight_name, ctx)?;
+                    stats.max_quant_rms_error = stats.max_quant_rms_error.max(refit_rms);
+                    pending.insert(weight_name.clone(), layer);
                     stats.tensors_merged += 1;
                 }
                 let layer = pending.get_mut(weight_name).expect("inserted above");
@@ -1914,6 +2146,9 @@ pub fn streaming_lora_merge(config: &AccurateMergeConfig) -> Result<LoraMergeSta
         bias_map.len()
     );
 
+    if let Some(refit_cfg) = config.quantize_refit {
+        refit_cfg.validate()?;
+    }
     let ctx = MergeContext {
         adapter: &adapter,
         targets: &targets.dense,
@@ -1923,6 +2158,7 @@ pub fn streaming_lora_merge(config: &AccurateMergeConfig) -> Result<LoraMergeSta
         low_memory: config.low_memory,
         tile_size: config.tile_size,
         quantization: quantization_config.as_ref(),
+        quantize_refit: config.quantize_refit,
     };
 
     match (&layout, &single_file) {

@@ -415,26 +415,21 @@ impl DiffusionGemmaTrainer {
             }
             ops::sqrt(&norm_sq)
         });
-        eval(std::iter::once(&loss).chain(norm.iter()))?;
-        let loss_val = match crate::step_check::check_step(self.step as usize + 1, loss.item_f32())
-        {
-            Ok(v) => v,
+        let (loss_val, total_norm) = match crate::step_check::eval_and_check_step(
+            self.step as usize + 1,
+            &loss,
+            norm.as_ref(),
+            std::iter::empty(),
+        ) {
+            Ok(vals) => vals,
             Err(e) => {
                 model.set_lora_parameters(&live);
                 return Err(e);
             }
         };
 
-        // Global-norm gradient clipping (with explicit non-finite rejection).
-        let (grads, grad_norm) = if let Some(norm) = norm {
-            let total =
-                match crate::step_check::check_grad_norm(self.step as usize + 1, norm.item_f32()) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        model.set_lora_parameters(&live);
-                        return Err(e);
-                    }
-                };
+        // Global-norm gradient clipping (non-finite norms already rejected above).
+        let (grads, grad_norm) = if let Some(total) = total_norm {
             let max_norm = self.config.max_grad_norm;
             if total > max_norm {
                 let scale = Array::from_f32(max_norm / (total + 1e-6));

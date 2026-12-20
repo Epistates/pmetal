@@ -28,10 +28,8 @@ use pmetal_runtime::rope::{RopeConfig, RotaryEmbedding};
 use serde::{Deserialize, Serialize};
 
 use crate::checkpointing::checkpointed_layer;
-use crate::expert_layout::ExpertPackKind;
 use crate::expert_offload::OffloadedExperts;
 use crate::traits::ModelConfig;
-use std::path::Path;
 use std::sync::Arc;
 
 /// Llama 4 text configuration.
@@ -1064,66 +1062,24 @@ impl Llama4ForCausalLM {
             }
         }
     }
+}
 
-    /// Whether any MoE layer holds placeholder routed experts awaiting offload.
-    pub fn requires_expert_offloading(&self) -> bool {
-        self.model.layers.iter().any(
-            |l| matches!(&l.feed_forward, Llama4FeedForward::Moe(m) if m.experts.is_placeholder()),
-        )
-    }
-
-    /// The shared SSD/NVMe expert reader, once [`Self::enable_expert_offloading`] has run.
-    pub fn offloaded_experts(&self) -> Option<&Arc<OffloadedExperts>> {
-        self.model
-            .layers
-            .iter()
-            .find_map(|l| match &l.feed_forward {
-                Llama4FeedForward::Moe(m) => m.experts.offloaded.as_ref().map(|(_, e)| e),
-                Llama4FeedForward::Dense(_) => None,
-            })
-    }
-
-    /// Serve routed experts from `experts_dir` on SSD/NVMe instead of RAM.
-    pub fn enable_expert_offloading(&mut self, experts_dir: &Path) -> Result<(), Exception> {
-        self.enable_expert_offloading_inner(experts_dir, None)
-    }
-
-    /// Serve routed experts from `experts_dir` with an explicit slab budget in bytes.
-    pub fn enable_expert_offloading_with_slab_bytes(
-        &mut self,
-        experts_dir: &Path,
-        slab_bytes: usize,
-    ) -> Result<(), Exception> {
-        self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
-    }
-
-    /// Serve routed experts from `experts_dir` with explicit slab and LRU cache options.
-    pub fn enable_expert_offloading_with_options(
-        &mut self,
-        experts_dir: &Path,
-        options: crate::expert_offload::ExpertOffloadOptions,
-    ) -> Result<(), Exception> {
-        self.enable_expert_offloading_with_opts_inner(experts_dir, options)
-    }
-
-    fn enable_expert_offloading_inner(
-        &mut self,
-        experts_dir: &Path,
-        slab_bytes: Option<usize>,
-    ) -> Result<(), Exception> {
-        let mut opts = crate::expert_offload::ExpertOffloadOptions::default();
-        if let Some(bytes) = slab_bytes {
-            opts.slab_bytes = bytes;
-        }
-        self.enable_expert_offloading_with_opts_inner(experts_dir, opts)
-    }
-
-    fn enable_expert_offloading_with_opts_inner(
-        &mut self,
-        experts_dir: &Path,
-        options: crate::expert_offload::ExpertOffloadOptions,
-    ) -> Result<(), Exception> {
-        let moe_layers: Vec<(usize, &mut Llama4MoE)> = self
+crate::impl_moe_offloadable!(
+    Llama4ForCausalLM,
+    requires: |this| this.model.layers.iter().any(
+        |l| matches!(&l.feed_forward, Llama4FeedForward::Moe(m) if m.experts.is_placeholder()),
+    ),
+    offloaded: |this| this
+        .model
+        .layers
+        .iter()
+        .find_map(|l| match &l.feed_forward {
+            Llama4FeedForward::Moe(m) => m.experts.offloaded.as_ref().map(|(_, e)| e),
+            Llama4FeedForward::Dense(_) => None,
+        }),
+    attach: |this, experts_dir, options| {
+        let expected = this.config.num_local_experts as usize;
+        let moe_layers: Vec<(usize, &mut Llama4MoE)> = this
             .model
             .layers
             .iter_mut()
@@ -1133,25 +1089,16 @@ impl Llama4ForCausalLM {
                 Llama4FeedForward::Dense(_) => None,
             })
             .collect();
-        if moe_layers.is_empty() {
-            return Err(Exception::custom("no MoE layers found to offload"));
-        }
-        let experts = OffloadedExperts::open_shared_with_options(experts_dir, options)?;
-        let expected = self.config.num_local_experts as usize;
-        let count = moe_layers.len();
-        for (layer_idx, moe) in moe_layers {
-            experts.validate_layer(layer_idx, expected, ExpertPackKind::Gated, experts_dir)?;
-            moe.experts.attach_offload(layer_idx, experts.clone());
-        }
-        tracing::info!(
-            moe_layers = count,
-            expert_size_mb = experts.layout().expert_size as f64 / 1e6,
-            dir = %experts_dir.display(),
-            "SSD expert offloading enabled (Llama 4)"
-        );
-        Ok(())
-    }
-}
+        crate::common::moe_offload::attach_gated_offload_with_options(
+            "Llama 4",
+            experts_dir,
+            options,
+            expected,
+            moe_layers,
+            |moe, layer_idx, experts| moe.experts.attach_offload(layer_idx, experts),
+        )
+    },
+);
 
 // =============================================================================
 // Checkpoint layout

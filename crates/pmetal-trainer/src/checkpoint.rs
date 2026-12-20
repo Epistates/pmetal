@@ -108,21 +108,71 @@ struct TrainStateJson {
     loader: Option<LoaderState>,
 }
 
-/// Atomically write `bytes` to `path` via a sibling temp file + `sync_all` +
-/// rename so crashes mid-write never corrupt checkpoint metadata or markers.
-pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Schema version recorded in transactional checkpoint `COMMIT` markers.
+pub const CHECKPOINT_COMMIT_SCHEMA_VERSION: u32 = 1;
+/// Filename of the commit marker written after all checkpoint files are durable.
+pub const CHECKPOINT_COMMIT_FILE: &str = "COMMIT";
+
+/// Metadata recorded in a checkpoint's [`CHECKPOINT_COMMIT_FILE`] marker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckpointCommit {
+    /// Format version of this commit marker.
+    pub schema_version: u32,
+    /// Optional data-loader position for exact mid-epoch resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loader_state: Option<LoaderState>,
+    /// Final filenames committed by this transaction.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// RFC 3339 UTC timestamp when the commit marker was written.
+    pub committed_at: String,
+}
+
+/// Generate a unique sibling temporary path that preserves the target extension
+/// (important for libraries such as MLX `save_safetensors` that inspect `.safetensors`).
+pub(crate) fn temp_sibling_path(path: &Path) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
+    let pid = std::process::id();
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
         .unwrap_or("checkpoint");
-    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    let mut file = File::create(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(&tmp, path)
+    let ext = path.extension().and_then(|e| e.to_str());
+    let name = match ext {
+        Some(ext) if !ext.is_empty() => format!(".{stem}.tmp.{pid}.{seq}.{ext}"),
+        _ => format!(".{stem}.tmp.{pid}.{seq}"),
+    };
+    path.with_file_name(name)
+}
+
+/// Fsync a directory so renames and newly created directory entries are durable.
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+/// Atomically write `bytes` to `path` via a sibling temp file + `sync_all` +
+/// rename + parent-directory fsync so crashes mid-write never corrupt checkpoint
+/// metadata or markers.
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = temp_sibling_path(path);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            sync_dir(parent)?;
+        }
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
 }
 
 /// Serialize `value` as pretty JSON and atomically write it to `path`.
@@ -130,6 +180,90 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io
     let json = serde_json::to_string_pretty(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     write_file_atomic(path, json.as_bytes())
+}
+
+/// Write a checkpoint transactionally into `dir`.
+///
+/// The `stage` closure writes all checkpoint payload files to sibling temporary
+/// paths inside `dir` and returns `(final_filename, temp_path)` pairs. Once all
+/// staged files are written:
+/// 1. Each temporary file is fsynced (`sync_all`).
+/// 2. Each temporary file is atomically renamed to `dir.join(final_filename)`.
+/// 3. `dir` is fsynced.
+/// 4. A [`CheckpointCommit`] marker (`COMMIT`) carrying
+///    [`CHECKPOINT_COMMIT_SCHEMA_VERSION`] and optional `loader_state` is
+///    atomically written and `dir` is fsynced again.
+///
+/// On error during staging, no final checkpoint files or `COMMIT` marker are
+/// touched, and any staged temp paths that failed are best-effort removed.
+pub fn write_transactional_checkpoint<F>(
+    dir: &Path,
+    loader_state: Option<LoaderState>,
+    stage: F,
+) -> std::io::Result<CheckpointCommit>
+where
+    F: FnOnce(&Path) -> std::io::Result<Vec<(String, PathBuf)>>,
+{
+    fs::create_dir_all(dir)?;
+    let staged = stage(dir)?;
+
+    let cleanup = |items: &[(String, PathBuf)]| {
+        for (_, p) in items {
+            let _ = fs::remove_file(p);
+        }
+    };
+
+    // Pass 1: validate every final filename and fsync every staged temp file
+    // before performing any rename, so a validation or sync failure leaves all
+    // existing target files untouched and removes all staged temps.
+    for (final_name, tmp_path) in &staged {
+        if final_name.is_empty()
+            || final_name.contains(['/', '\\', '\0'])
+            || final_name == "."
+            || final_name == ".."
+        {
+            cleanup(&staged);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid checkpoint filename `{final_name}`"),
+            ));
+        }
+        if let Err(e) = File::open(tmp_path).and_then(|f| f.sync_all()) {
+            cleanup(&staged);
+            return Err(e);
+        }
+    }
+
+    // Pass 2: rename all validated and fsynced temp files into place.
+    let mut committed_files = Vec::with_capacity(staged.len());
+    for (idx, (final_name, tmp_path)) in staged.iter().enumerate() {
+        let final_path = dir.join(final_name);
+        if let Err(e) = fs::rename(tmp_path, &final_path) {
+            cleanup(&staged[idx..]);
+            return Err(e);
+        }
+        committed_files.push(final_name.clone());
+    }
+    sync_dir(dir)?;
+
+    let commit = CheckpointCommit {
+        schema_version: CHECKPOINT_COMMIT_SCHEMA_VERSION,
+        loader_state,
+        files: committed_files,
+        committed_at: chrono_timestamp(),
+    };
+    write_json_atomic(&dir.join(CHECKPOINT_COMMIT_FILE), &commit)?;
+    Ok(commit)
+}
+
+/// Read the [`CheckpointCommit`] marker in `dir`, if present.
+pub fn read_checkpoint_commit(dir: &Path) -> std::io::Result<Option<CheckpointCommit>> {
+    let path = dir.join(CHECKPOINT_COMMIT_FILE);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let commit = pmetal_core::util::read_json_file(&path)?;
+    Ok(Some(commit))
 }
 
 impl TrainState {
@@ -756,5 +890,83 @@ mod tests {
         // Should have kept the most recent ones
         let steps: Vec<usize> = checkpoints.iter().map(|(s, _)| *s).collect();
         assert_eq!(steps, vec![30, 40, 50]);
+    }
+
+    #[test]
+    fn test_write_transactional_checkpoint_commits_atomically() {
+        let temp_dir = TempDir::new().unwrap();
+        let commit = write_transactional_checkpoint(temp_dir.path(), None, |dir| {
+            let tmp_a = temp_sibling_path(&dir.join("weights.bin"));
+            fs::write(&tmp_a, b"abc").unwrap();
+            let tmp_b = temp_sibling_path(&dir.join("meta.json"));
+            fs::write(&tmp_b, br#"{"step":1}"#).unwrap();
+            Ok(vec![
+                ("weights.bin".to_string(), tmp_a),
+                ("meta.json".to_string(), tmp_b),
+            ])
+        })
+        .unwrap();
+
+        assert_eq!(commit.schema_version, CHECKPOINT_COMMIT_SCHEMA_VERSION);
+        assert_eq!(commit.files, vec!["weights.bin", "meta.json"]);
+        assert_eq!(
+            fs::read(temp_dir.path().join("weights.bin")).unwrap(),
+            b"abc"
+        );
+        let loaded = read_checkpoint_commit(temp_dir.path()).unwrap().unwrap();
+        assert_eq!(loaded.schema_version, CHECKPOINT_COMMIT_SCHEMA_VERSION);
+        assert_eq!(loaded.files, vec!["weights.bin", "meta.json"]);
+
+        // Failed staging must not write a COMMIT marker or overwrite committed files.
+        let fail_dir = TempDir::new().unwrap();
+        let err = write_transactional_checkpoint(fail_dir.path(), None, |_dir| {
+            Err(std::io::Error::other("simulated disk full"))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated disk full"));
+        assert!(!fail_dir.path().join(CHECKPOINT_COMMIT_FILE).exists());
+
+        // Pass-1 validation failure on entry #2 must leave entry #1 untouched and remove temps.
+        let invalid_dir = TempDir::new().unwrap();
+        let existing = invalid_dir.path().join("weights.bin");
+        fs::write(&existing, b"orig").unwrap();
+        let mut tmp_first = PathBuf::new();
+        let mut tmp_second = PathBuf::new();
+        let err = write_transactional_checkpoint(invalid_dir.path(), None, |dir| {
+            tmp_first = temp_sibling_path(&dir.join("weights.bin"));
+            fs::write(&tmp_first, b"new").unwrap();
+            tmp_second = temp_sibling_path(&dir.join("evil.bin"));
+            fs::write(&tmp_second, b"bad").unwrap();
+            Ok(vec![
+                ("weights.bin".to_string(), tmp_first.clone()),
+                ("../evil.bin".to_string(), tmp_second.clone()),
+            ])
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&existing).unwrap(), b"orig");
+        assert!(!tmp_first.exists());
+        assert!(!tmp_second.exists());
+        assert!(!invalid_dir.path().join(CHECKPOINT_COMMIT_FILE).exists());
+
+        // Pass-1 sync failure (missing temp file) on entry #2 must leave entry #1 untouched.
+        let missing_tmp_dir = TempDir::new().unwrap();
+        let existing_m = missing_tmp_dir.path().join("weights.bin");
+        fs::write(&existing_m, b"orig2").unwrap();
+        let mut tmp_m1 = PathBuf::new();
+        let err = write_transactional_checkpoint(missing_tmp_dir.path(), None, |dir| {
+            tmp_m1 = temp_sibling_path(&dir.join("weights.bin"));
+            fs::write(&tmp_m1, b"new2").unwrap();
+            let missing_tmp = temp_sibling_path(&dir.join("missing.json"));
+            Ok(vec![
+                ("weights.bin".to_string(), tmp_m1.clone()),
+                ("missing.json".to_string(), missing_tmp),
+            ])
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(fs::read(&existing_m).unwrap(), b"orig2");
+        assert!(!tmp_m1.exists());
+        assert!(!missing_tmp_dir.path().join(CHECKPOINT_COMMIT_FILE).exists());
     }
 }

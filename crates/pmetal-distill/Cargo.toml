@@ -21,6 +21,7 @@ serde-saphyr = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 bitcode = { workspace = true }
+memmap2 = { workspace = true }
 
 [dev-dependencies]
 # Fail every test at the runtime op that throws (pmetal-runtime `strict-errors`).

@@ -148,3 +148,69 @@ impl Module<Array> for SwiGluMlp {
         self.down_proj.set_adapter_training(mode);
     }
 }
+
+/// Declarative builder for [`SwiGluMlp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwiGluMlpBuilder {
+    hidden_size: i32,
+    intermediate_size: i32,
+    bias: bool,
+}
+
+impl SwiGluMlpBuilder {
+    /// Start a bias-free SwiGLU MLP builder with explicit dimensions.
+    pub const fn new(hidden_size: i32, intermediate_size: i32) -> Self {
+        Self {
+            hidden_size,
+            intermediate_size,
+            bias: false,
+        }
+    }
+
+    /// Enable or disable additive biases on `gate_proj`, `up_proj`, and `down_proj`.
+    #[must_use]
+    pub const fn bias(mut self, bias: bool) -> Self {
+        self.bias = bias;
+        self
+    }
+
+    /// Build the [`SwiGluMlp`] module.
+    pub fn build(self) -> Result<SwiGluMlp, Exception> {
+        SwiGluMlp::new_dims(self.hidden_size, self.intermediate_size, self.bias)
+    }
+}
+
+/// Construct a bias-free [`SwiGluMlp`] from explicit `(hidden_size, intermediate_size)`.
+#[inline]
+pub fn build_swiglu_mlp(hidden_size: i32, intermediate_size: i32) -> Result<SwiGluMlp, Exception> {
+    SwiGluMlpBuilder::new(hidden_size, intermediate_size).build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pmetal_runtime::compat::{Dtype, ModuleParametersExt, random};
+
+    #[test]
+    #[serial_test::serial]
+    fn swiglu_mlp_builder_matches_manual_forward_and_preserves_keys() {
+        random::seed(23);
+        let mut mlp = SwiGluMlpBuilder::new(16, 32).build().unwrap();
+        let keys: Vec<String> = mlp.flatten_params().keys().map(|k| k.to_string()).collect();
+        assert_eq!(
+            keys,
+            vec!["down_proj.weight", "gate_proj.weight", "up_proj.weight"]
+        );
+
+        let x = random::uniform_range(-0.5, 0.5, &[2, 3, 16], Dtype::Float32);
+        let out = mlp.forward(&x).unwrap();
+        let expected_gate = nn::silu(&mlp.gate_proj.forward(&x));
+        let expected_up = mlp.up_proj.forward(&x);
+        let expected = mlp.down_proj.forward(&expected_gate.multiply(&expected_up));
+        out.eval();
+        expected.eval();
+        assert_eq!(out.shape(), &[2, 3, 16]);
+        let diff = out.subtract(&expected).abs().max(None).item_f32();
+        assert!(diff < 1e-6, "SwiGluMlp forward mismatch: {diff}");
+    }
+}

@@ -1182,103 +1182,6 @@ impl GraniteForCausalLM {
         }
     }
 
-    /// Whether any MoE layer holds placeholder routed experts awaiting offload.
-    pub fn requires_expert_offloading(&self) -> bool {
-        self.model.layers.iter().any(|l| {
-            l.block_sparse_moe
-                .as_ref()
-                .is_some_and(|m| m.is_placeholder())
-        })
-    }
-
-    /// The shared SSD/NVMe expert reader, once [`Self::enable_expert_offloading`] has run.
-    pub fn offloaded_experts(
-        &self,
-    ) -> Option<&std::sync::Arc<crate::expert_offload::OffloadedExperts>> {
-        self.model.layers.iter().find_map(|l| {
-            l.block_sparse_moe
-                .as_ref()
-                .and_then(|m| m.offloaded_experts())
-        })
-    }
-
-    /// Serve routed experts from `experts_dir` on SSD/NVMe instead of RAM.
-    pub fn enable_expert_offloading(
-        &mut self,
-        experts_dir: &std::path::Path,
-    ) -> Result<(), Exception> {
-        self.enable_expert_offloading_inner(experts_dir, None)
-    }
-
-    /// Serve routed experts from `experts_dir` with an explicit slab budget in bytes.
-    pub fn enable_expert_offloading_with_slab_bytes(
-        &mut self,
-        experts_dir: &std::path::Path,
-        slab_bytes: usize,
-    ) -> Result<(), Exception> {
-        self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
-    }
-
-    /// Serve routed experts from `experts_dir` with explicit slab and LRU cache options.
-    pub fn enable_expert_offloading_with_options(
-        &mut self,
-        experts_dir: &std::path::Path,
-        options: crate::expert_offload::ExpertOffloadOptions,
-    ) -> Result<(), Exception> {
-        self.enable_expert_offloading_with_opts_inner(experts_dir, options)
-    }
-
-    fn enable_expert_offloading_inner(
-        &mut self,
-        experts_dir: &std::path::Path,
-        slab_bytes: Option<usize>,
-    ) -> Result<(), Exception> {
-        let mut opts = crate::expert_offload::ExpertOffloadOptions::default();
-        if let Some(bytes) = slab_bytes {
-            opts.slab_bytes = bytes;
-        }
-        self.enable_expert_offloading_with_opts_inner(experts_dir, opts)
-    }
-
-    fn enable_expert_offloading_with_opts_inner(
-        &mut self,
-        experts_dir: &std::path::Path,
-        options: crate::expert_offload::ExpertOffloadOptions,
-    ) -> Result<(), Exception> {
-        let moe_layers: Vec<(usize, &mut GraniteMoe)> = self
-            .model
-            .layers
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(i, l)| l.block_sparse_moe.as_mut().map(|m| (i, m)))
-            .collect();
-        if moe_layers.is_empty() {
-            return Err(Exception::custom("no MoE layers found to offload"));
-        }
-        let experts = crate::expert_offload::OffloadedExperts::open_shared_with_options(
-            experts_dir,
-            options,
-        )?;
-        let expected = self.config.num_experts() as usize;
-        let count = moe_layers.len();
-        for (layer_idx, moe) in moe_layers {
-            experts.validate_layer(
-                layer_idx,
-                expected,
-                crate::expert_layout::ExpertPackKind::Gated,
-                experts_dir,
-            )?;
-            moe.attach_offload(layer_idx, experts.clone());
-        }
-        tracing::info!(
-            moe_layers = count,
-            expert_size_mb = experts.layout().expert_size as f64 / 1e6,
-            dir = %experts_dir.display(),
-            "SSD expert offloading enabled (Granite)"
-        );
-        Ok(())
-    }
-
     /// Create a fresh KV cache sized for this model. Mamba layers leave their
     /// slots empty, which keeps slot indices equal to layer indices.
     pub fn create_cache(&self, max_seq_len: usize) -> KVCache {
@@ -1369,6 +1272,38 @@ impl GraniteForCausalLM {
         ModuleParametersExt::eval(self)
     }
 }
+
+crate::impl_moe_offloadable!(
+    GraniteForCausalLM,
+    requires: |this| this.model.layers.iter().any(|l| {
+        l.block_sparse_moe
+            .as_ref()
+            .is_some_and(|m| m.is_placeholder())
+    }),
+    offloaded: |this| this.model.layers.iter().find_map(|l| {
+        l.block_sparse_moe
+            .as_ref()
+            .and_then(|m| m.offloaded_experts())
+    }),
+    attach: |this, experts_dir, options| {
+        let expected = this.config.num_experts() as usize;
+        let moe_layers: Vec<(usize, &mut GraniteMoe)> = this
+            .model
+            .layers
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, l)| l.block_sparse_moe.as_mut().map(|m| (i, m)))
+            .collect();
+        crate::common::moe_offload::attach_gated_offload_with_options(
+            "Granite",
+            experts_dir,
+            options,
+            expected,
+            moe_layers,
+            |moe, layer_idx, experts| moe.attach_offload(layer_idx, experts),
+        )
+    },
+);
 
 #[cfg(test)]
 mod tests {

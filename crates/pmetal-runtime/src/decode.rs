@@ -1658,37 +1658,23 @@ impl PrimedSample {
 /// `mlx::core::enable_compile()` was benchmarked and shown to regress decode
 /// throughput on the active native paths, so the canonical runtime path keeps
 /// it disabled here.
-fn begin_generation_session_impl(
-    tag: &str,
-    _model_dtype: i32,
-    reset_peak_memory: bool,
-    log_session: bool,
-) -> GenerationSession {
+fn begin_generation_session_impl(reset_peak_memory: bool) -> GenerationSession {
     crate::inline_array::clear_cache();
     if reset_peak_memory {
         crate::inline_array::reset_peak_memory();
     }
-    let _ = (tag, log_session);
     GenerationSession::enter()
 }
 
 /// Clear the allocator's cache, reset its peak and enter a
 /// [`GenerationSession`].
-pub fn begin_generation_session(tag: &str, model_dtype: i32) -> GenerationSession {
-    begin_generation_session_impl(tag, model_dtype, true, true)
+pub fn begin_generation_session(_tag: &str, _model_dtype: i32) -> GenerationSession {
+    begin_generation_session_impl(true)
 }
 
 /// [`begin_generation_session`] keeping the allocator's peak.
-pub fn begin_generation_session_preserve_peak(tag: &str, model_dtype: i32) -> GenerationSession {
-    begin_generation_session_impl(tag, model_dtype, false, true)
-}
-
-/// [`begin_generation_session_preserve_peak`] without the session log line.
-pub fn begin_generation_session_preserve_peak_silent(
-    tag: &str,
-    model_dtype: i32,
-) -> GenerationSession {
-    begin_generation_session_impl(tag, model_dtype, false, false)
+pub fn begin_generation_session_preserve_peak(_tag: &str, _model_dtype: i32) -> GenerationSession {
+    begin_generation_session_impl(false)
 }
 
 /// Prime a decode loop by entering a [`GenerationSession`], preparing the

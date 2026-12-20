@@ -824,3 +824,36 @@ fn end_to_end_bias_merge() {
     assert!((bias[0] - 0.75).abs() < 0.02, "bias[0]={}", bias[0]);
     assert!((bias[1] - 0.75).abs() < 0.02, "bias[1]={}", bias[1]);
 }
+
+#[test]
+fn two_pass_4bit_refit_improves_or_matches_rms_and_enforces_gate() {
+    let cols = 64usize;
+    let rows = 4usize;
+    let mut data = Vec::with_capacity(rows * cols);
+    for r in 0..rows {
+        for c in 0..cols {
+            let x = ((r * cols + c) as f32) / ((rows * cols) as f32);
+            data.push((x * 2.0 - 1.0) * 0.5 + (x * 13.0).sin() * 0.05);
+        }
+    }
+    let combined =
+        pmetal_runtime::compat::Array::from_f32_slice(&data, &[rows as i32, cols as i32]);
+    let ok = quantize_refit_with_rms_gate(&combined, 64, 4, 0.25).unwrap();
+    assert!(ok.rms_error.is_finite());
+    assert!(ok.rms_error <= 0.25);
+    assert!(matches!(ok.pass_used, 1 | 2));
+
+    // Too-tight RMS gate must fail closed.
+    let err = quantize_refit_with_rms_gate(&combined, 64, 4, 1e-6);
+    assert!(err.is_err());
+
+    // Invalid bit width must fail closed.
+    assert!(quantize_refit_with_rms_gate(&combined, 64, 5, 1.0).is_err());
+
+    // Non-finite (NaN / Inf) merged tensor must fail closed instead of bypassing the gate.
+    let mut nan_data = data.clone();
+    nan_data[0] = f32::NAN;
+    let nan_combined =
+        pmetal_runtime::compat::Array::from_f32_slice(&nan_data, &[rows as i32, cols as i32]);
+    assert!(quantize_refit_with_rms_gate(&nan_combined, 64, 4, 1.0).is_err());
+}

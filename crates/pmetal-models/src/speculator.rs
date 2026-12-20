@@ -24,13 +24,15 @@
 //! float KV cache a rewind needs, whatever cache mode the model's plain decode
 //! would use.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use pmetal_cache::kv_cache::{CacheMode, KVCache};
 use pmetal_cache::prefix_cache::PrefixCache;
 use pmetal_runtime::compat::Exception;
 use pmetal_runtime::decode::DecodeSampler;
+use serde::{Deserialize, Serialize};
 
 use crate::architectures::{
     Gemma4AssistantForCausalLM, Qwen3NextMtpForCausalLM, load_gemma4_assistant_from_dir,
@@ -49,6 +51,175 @@ use crate::pld::{PldConfig, generate_pld_streaming_with_prefill_hook};
 use crate::qwen3_next_mtp::{
     Qwen3NextMtpDrafter, Qwen3NextMtpVerifier, Qwen4ExpMtpVerifier, validate_qwen3_next_mtp_pair,
 };
+
+/// Filename for the versioned drafter compatibility manifest stored in a draft
+/// checkpoint directory.
+pub const DRAFTER_MANIFEST_FILENAME: &str = "drafter_manifest.json";
+
+/// Current schema version for [`DrafterManifest`].
+pub const DRAFTER_MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+/// Target-model identity and dimensions verified against a [`DrafterManifest`]
+/// before speculative drafting begins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetFingerprint {
+    /// Model architecture / `model_type` identifier (e.g. `"qwen3_next"`).
+    pub model_type: String,
+    /// Hidden dimension of the target model.
+    pub hidden_size: usize,
+    /// Number of transformer layers in the target model (if known).
+    pub num_layers: Option<usize>,
+    /// Vocabulary size of the target model.
+    pub vocab_size: usize,
+}
+
+impl TargetFingerprint {
+    /// Build a fingerprint from a loaded [`DynamicModel`] and optional layer count.
+    pub fn from_model(target: &DynamicModel, num_layers: Option<usize>) -> Self {
+        Self {
+            model_type: target.architecture().identifier().to_string(),
+            hidden_size: target.hidden_size().max(0) as usize,
+            num_layers,
+            vocab_size: target.vocab_size().max(0) as usize,
+        }
+    }
+}
+
+/// Versioned fail-closed manifest describing which target model a speculative
+/// drafter checkpoint was trained for, plus SHA-256 digests of its artifacts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrafterManifest {
+    /// Manifest format version (must equal [`DRAFTER_MANIFEST_SCHEMA_VERSION`]).
+    pub schema_version: u32,
+    /// Target model type/architecture identifier.
+    pub model_type: String,
+    /// Target hidden size.
+    pub hidden_size: usize,
+    /// Target layer count.
+    pub num_layers: usize,
+    /// Target vocabulary size.
+    pub vocab_size: usize,
+    /// Target layer indices tapped by the drafter (for DFlash/hidden-tap drafters).
+    #[serde(default)]
+    pub tap_layers: Vec<usize>,
+    /// Map of relative artifact filenames to lowercase hex SHA-256 digests.
+    #[serde(default)]
+    pub sha256: BTreeMap<String, String>,
+}
+
+fn is_safe_relative_manifest_path(rel: &str) -> bool {
+    let p = Path::new(rel);
+    if rel.is_empty() || p.is_absolute() {
+        return false;
+    }
+    p.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+impl DrafterManifest {
+    /// Load and strictly validate schema version from `dir/drafter_manifest.json`.
+    pub fn load_from_dir(dir: &Path) -> Result<Self, Exception> {
+        let path = dir.join(DRAFTER_MANIFEST_FILENAME);
+        let raw = std::fs::read_to_string(&path).map_err(|e| {
+            Exception::custom(format!(
+                "failed to read drafter manifest {}: {e}",
+                path.display()
+            ))
+        })?;
+        let manifest: Self = serde_json::from_str(&raw).map_err(|e| {
+            Exception::custom(format!("invalid drafter manifest {}: {e}", path.display()))
+        })?;
+        if manifest.schema_version != DRAFTER_MANIFEST_SCHEMA_VERSION {
+            return Err(Exception::custom(format!(
+                "unsupported drafter manifest schema_version {} (expected {DRAFTER_MANIFEST_SCHEMA_VERSION})",
+                manifest.schema_version
+            )));
+        }
+        Ok(manifest)
+    }
+
+    /// Fail-closed verification of schema, target geometry, tap layers, and
+    /// artifact SHA-256 digests against `target` and files under `dir`.
+    pub fn verify_against_target(
+        &self,
+        dir: &Path,
+        target: &TargetFingerprint,
+        required_tap_layers: &[usize],
+    ) -> Result<(), Exception> {
+        if self.schema_version != DRAFTER_MANIFEST_SCHEMA_VERSION {
+            return Err(Exception::custom(format!(
+                "unsupported drafter manifest schema_version {} (expected {DRAFTER_MANIFEST_SCHEMA_VERSION})",
+                self.schema_version
+            )));
+        }
+        let manifest_type = self.model_type.trim();
+        let target_type = target.model_type.trim();
+        if manifest_type.is_empty() || !manifest_type.eq_ignore_ascii_case(target_type) {
+            return Err(Exception::custom(format!(
+                "drafter manifest model_type {manifest_type:?} does not match target {target_type:?}"
+            )));
+        }
+        if self.hidden_size != target.hidden_size {
+            return Err(Exception::custom(format!(
+                "drafter manifest hidden_size {} does not match target {}",
+                self.hidden_size, target.hidden_size
+            )));
+        }
+        if let Some(target_layers) = target.num_layers
+            && self.num_layers != target_layers
+        {
+            return Err(Exception::custom(format!(
+                "drafter manifest num_layers {} does not match target {target_layers}",
+                self.num_layers
+            )));
+        }
+        if self.vocab_size != target.vocab_size {
+            return Err(Exception::custom(format!(
+                "drafter manifest vocab_size {} does not match target {}",
+                self.vocab_size, target.vocab_size
+            )));
+        }
+        for &layer in &self.tap_layers {
+            if layer >= self.num_layers {
+                return Err(Exception::custom(format!(
+                    "drafter manifest tap_layer {layer} out of range for num_layers {}",
+                    self.num_layers
+                )));
+            }
+        }
+        if !required_tap_layers.is_empty() && self.tap_layers != required_tap_layers {
+            return Err(Exception::custom(format!(
+                "drafter manifest tap_layers {:?} do not match required {:?}",
+                self.tap_layers, required_tap_layers
+            )));
+        }
+        for (rel, expected_hex) in &self.sha256 {
+            if !is_safe_relative_manifest_path(rel) {
+                return Err(Exception::custom(format!(
+                    "drafter manifest contains unsafe artifact path {rel:?}"
+                )));
+            }
+            let expected = expected_hex.trim();
+            if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(Exception::custom(format!(
+                    "drafter manifest has malformed SHA-256 for {rel:?}"
+                )));
+            }
+            let file_path = dir.join(rel);
+            let actual = pmetal_hub::sha256_file(&file_path).map_err(|e| {
+                Exception::custom(format!(
+                    "drafter manifest failed to hash {}: {e}",
+                    file_path.display()
+                ))
+            })?;
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(Exception::custom(format!(
+                    "drafter manifest SHA-256 mismatch for {rel}: expected {expected}, got {actual}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Which drafter to load for a target.
 #[derive(Debug, Clone)]
@@ -169,6 +340,14 @@ impl Speculator {
                         ));
                     }
                 };
+                Self::verify_manifest_if_present(
+                    checkpoint,
+                    &TargetFingerprint::from_model(
+                        target,
+                        Some(target_view.num_hidden_layers as usize),
+                    ),
+                    &[],
+                )?;
                 let head = load_qwen3_next_mtp_from_dir(checkpoint, &target_view)?;
                 validate_qwen3_next_mtp_pair(&target_view, &head)?;
                 let cache = head.create_cache(max_seq_len);
@@ -187,6 +366,12 @@ impl Speculator {
                 if is_dflash_draft(path) {
                     let draft = load_dflash_draft(path, DFlashDraftQuant::None)?;
                     Self::check_dflash_pair(target, &draft)?;
+                    let taps = draft.target_layer_ids();
+                    Self::verify_manifest_if_present(
+                        path,
+                        &TargetFingerprint::from_model(target, None),
+                        &taps,
+                    )?;
                     if tree_budget.is_some_and(|b| b > 0) {
                         if draft.is_dflash2() || draft.is_dspark() {
                             return Err(Exception::custom(
@@ -220,6 +405,14 @@ impl Speculator {
                             target,
                         ));
                     };
+                    Self::verify_manifest_if_present(
+                        path,
+                        &TargetFingerprint::from_model(
+                            target,
+                            Some(model.config.num_hidden_layers as usize),
+                        ),
+                        &[],
+                    )?;
                     let (assistant, generation) = load_gemma4_assistant_from_dir(path)?;
                     validate_gemma4_mtp_pair(model, &assistant)?;
                     let config = Gemma4MtpConfig {
@@ -329,6 +522,28 @@ impl Speculator {
             }),
             max_seq_len,
         }
+    }
+
+    /// Verify `dir/drafter_manifest.json` fail-closed when present.
+    pub fn verify_manifest_if_present(
+        dir: &Path,
+        target: &TargetFingerprint,
+        required_tap_layers: &[usize],
+    ) -> Result<(), Exception> {
+        if !dir.join(DRAFTER_MANIFEST_FILENAME).exists() {
+            return Ok(());
+        }
+        Self::verify_manifest_required(dir, target, required_tap_layers)
+    }
+
+    /// Require and verify `dir/drafter_manifest.json` fail-closed.
+    pub fn verify_manifest_required(
+        dir: &Path,
+        target: &TargetFingerprint,
+        required_tap_layers: &[usize],
+    ) -> Result<(), Exception> {
+        let manifest = DrafterManifest::load_from_dir(dir)?;
+        manifest.verify_against_target(dir, target, required_tap_layers)
     }
 
     fn check_dflash_pair(target: &DynamicModel, draft: &DFlashDraft) -> Result<(), Exception> {
@@ -593,5 +808,84 @@ impl Speculator {
             accepted_tokens: metrics.accepted_draft_tokens,
             cached_prompt_tokens: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drafter_manifest_v1_verifies_and_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let weights_path = tmp.path().join("draft.safetensors");
+        let bytes = b"dummy-drafter-weights";
+        std::fs::write(&weights_path, bytes).unwrap();
+        let digest = pmetal_hub::sha256_file(&weights_path).unwrap();
+
+        let mut sha256 = BTreeMap::new();
+        sha256.insert("draft.safetensors".to_string(), digest.clone());
+        let manifest = DrafterManifest {
+            schema_version: DRAFTER_MANIFEST_SCHEMA_VERSION,
+            model_type: "qwen3_next".to_string(),
+            hidden_size: 2048,
+            num_layers: 32,
+            vocab_size: 151936,
+            tap_layers: vec![4, 12, 20, 28],
+            sha256,
+        };
+        std::fs::write(
+            tmp.path().join(DRAFTER_MANIFEST_FILENAME),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let target = TargetFingerprint {
+            model_type: "qwen3_next".to_string(),
+            hidden_size: 2048,
+            num_layers: Some(32),
+            vocab_size: 151936,
+        };
+        Speculator::verify_manifest_required(tmp.path(), &target, &[4, 12, 20, 28]).unwrap();
+
+        // Wrong schema version fails closed.
+        let mut bad_ver = manifest.clone();
+        bad_ver.schema_version = 99;
+        assert!(
+            bad_ver
+                .verify_against_target(tmp.path(), &target, &[])
+                .is_err()
+        );
+
+        // Mismatched hidden_size fails closed.
+        let mut bad_target = target.clone();
+        bad_target.hidden_size = 4096;
+        assert!(
+            manifest
+                .verify_against_target(tmp.path(), &bad_target, &[])
+                .is_err()
+        );
+
+        // Mismatched tap layers fail closed.
+        assert!(
+            manifest
+                .verify_against_target(tmp.path(), &target, &[4, 12, 20, 30])
+                .is_err()
+        );
+
+        // Path traversal fails closed.
+        let mut bad_path = manifest.clone();
+        bad_path.sha256.insert("../escape.bin".to_string(), digest);
+        assert!(
+            bad_path
+                .verify_against_target(tmp.path(), &target, &[])
+                .is_err()
+        );
+
+        // Tampered artifact fails SHA-256 check.
+        std::fs::write(&weights_path, b"tampered-bytes").unwrap();
+        assert!(
+            Speculator::verify_manifest_required(tmp.path(), &target, &[4, 12, 20, 28]).is_err()
+        );
     }
 }

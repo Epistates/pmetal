@@ -5835,6 +5835,7 @@ name = "pmetal-distill"
 version = "0.9.0"
 dependencies = [
  "bitcode",
+ "memmap2",
  "pmetal-core-derive",
  "pmetal-runtime",
  "safetensors",

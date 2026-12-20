@@ -14,16 +14,15 @@ use pmetal_runtime::compat::{
 };
 use pmetal_runtime::decode::last_token_hidden;
 use pmetal_runtime::impl_module_params;
-use pmetal_runtime::nn::{
-    AttentionMaskType, FusedAttentionConfig, fused_sdpa,
-    rope::{RopePositions, rope_embedding},
-};
 use pmetal_runtime::rope::{RopeConfig, RotaryEmbedding};
 use serde::{Deserialize, Serialize};
 
-use crate::checkpointing::checkpointed_layer;
 use crate::common::switch_mlp::SwitchMlp;
-use crate::decoder_layer::{AttentionModule, DecoderLayer, MlpModule, std_pre_norm_forward};
+use crate::common::{
+    GqaAttention, GqaAttentionConfig, build_gated_mlp_linears, build_lm_head, build_rms_norm,
+    build_rms_norm_pair, gated_mlp_forward, project_lm_head, run_decoder_layers,
+};
+use crate::decoder_layer::{DecoderLayer, MlpModule, std_pre_norm_forward};
 
 /// GLM-4.5 MoE model configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,151 +216,18 @@ impl Glm4MoeConfig {
 }
 
 /// GLM-4.5 MoE attention layer.
-#[derive(Debug, Clone)]
-pub struct Glm4MoeAttention {
-    n_heads: i32,
-    n_kv_heads: i32,
-    head_dim: i32,
-    scale: f32,
-    pub rotary: RotaryEmbedding,
-    pub q_proj: nn::Linear,
-    pub k_proj: nn::Linear,
-    pub v_proj: nn::Linear,
-    pub o_proj: nn::Linear,
-    pub q_norm: Option<nn::RmsNorm>,
-    pub k_norm: Option<nn::RmsNorm>,
-}
-impl_module_params!(Glm4MoeAttention; q_proj, k_proj, v_proj, o_proj, q_norm, k_norm);
+pub type Glm4MoeAttention = GqaAttention;
 
-impl Glm4MoeAttention {
-    pub fn new(config: &Glm4MoeConfig) -> Result<Self, Exception> {
-        let n_heads = config.num_attention_heads;
-        let n_kv_heads = config.num_kv_heads();
-        let head_dim = config.head_dim();
-        let hidden_size = config.hidden_size;
-        let scale = (head_dim as f32).powf(-0.5);
-        let rotary = config.rotary()?;
-
-        let q_proj = nn::LinearBuilder::new(hidden_size, n_heads * head_dim)
-            .bias(config.attention_bias)
-            .build()?;
-        let k_proj = nn::LinearBuilder::new(hidden_size, n_kv_heads * head_dim)
-            .bias(config.attention_bias)
-            .build()?;
-        let v_proj = nn::LinearBuilder::new(hidden_size, n_kv_heads * head_dim)
-            .bias(config.attention_bias)
-            .build()?;
-        let o_proj = nn::LinearBuilder::new(n_heads * head_dim, hidden_size)
-            .bias(false)
-            .build()?;
-        let (q_norm, k_norm) = if config.use_qk_norm {
-            (
-                Some(
-                    nn::RmsNormBuilder::new(head_dim)
-                        .eps(config.rms_norm_eps)
-                        .build()?,
-                ),
-                Some(
-                    nn::RmsNormBuilder::new(head_dim)
-                        .eps(config.rms_norm_eps)
-                        .build()?,
-                ),
-            )
-        } else {
-            (None, None)
-        };
-
-        Ok(Self {
-            n_heads,
-            n_kv_heads,
-            head_dim,
-            scale,
-            rotary,
-            q_proj,
-            k_proj,
-            v_proj,
-            o_proj,
-            q_norm,
-            k_norm,
-        })
-    }
-
-    pub fn forward(
-        &mut self,
-        x: &Array,
-        mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        let shape = x.shape();
-        let batch = shape[0];
-        let seq_len = shape[1];
-
-        let mut q = self
-            .q_proj
-            .forward(x)
-            .reshape(&[batch, seq_len, self.n_heads, self.head_dim]);
-        let mut k =
-            self.k_proj
-                .forward(x)
-                .reshape(&[batch, seq_len, self.n_kv_heads, self.head_dim]);
-        let v = self
-            .v_proj
-            .forward(x)
-            .reshape(&[batch, seq_len, self.n_kv_heads, self.head_dim])
-            .transpose_axes(&[0, 2, 1, 3]);
-
-        if let Some(ref mut qn) = self.q_norm {
-            q = qn.forward(&q);
-        }
-        if let Some(ref mut kn) = self.k_norm {
-            k = kn.forward(&k);
-        }
-        let q = q.transpose_axes(&[0, 2, 1, 3]);
-        let k = k.transpose_axes(&[0, 2, 1, 3]);
-
-        let rope_positions = RopePositions::resolve(
-            positions,
-            cache
-                .as_ref()
-                .map_or(0, |(c, layer)| c.rope_offset_for(*layer)),
-        );
-        let q = rope_embedding(&q, rope_positions, &self.rotary);
-        let k = rope_embedding(&k, rope_positions, &self.rotary);
-
-        let (k, v) = if let Some((cache, layer_idx)) = cache {
-            cache.update_and_fetch(layer_idx, &k, &v)?
-        } else {
-            (k, v)
-        };
-
-        let attn_config = FusedAttentionConfig::new(self.n_heads, self.n_kv_heads, self.head_dim)
-            .with_scale(self.scale)
-            .with_mask_type(if mask.is_some() {
-                AttentionMaskType::None
-            } else {
-                AttentionMaskType::Causal
-            });
-        let out = fused_sdpa(&q, &k, &v, &attn_config, mask)?;
-        let out = out.transpose_axes(&[0, 2, 1, 3]).reshape(&[
-            batch,
-            seq_len,
-            self.n_heads * self.head_dim,
-        ]);
-        Ok(self.o_proj.forward(&out))
-    }
-}
-
-impl AttentionModule for Glm4MoeAttention {
-    fn forward_with_cache(
-        &mut self,
-        x: &Array,
-        mask: Option<&Array>,
-        cache: Option<(&mut KVCache, usize)>,
-        positions: Option<&Array>,
-    ) -> Result<Array, Exception> {
-        Glm4MoeAttention::forward(self, x, mask, cache, positions)
-    }
+fn build_glm4_moe_attention(config: &Glm4MoeConfig) -> Result<Glm4MoeAttention, Exception> {
+    GqaAttentionConfig::new(
+        config.hidden_size,
+        config.num_attention_heads,
+        config.num_kv_heads(),
+        config.head_dim(),
+    )
+    .with_qkv_bias(config.attention_bias)
+    .with_qk_norm(config.use_qk_norm, config.rms_norm_eps)
+    .build(config.rotary()?)
 }
 
 /// Dense SwiGLU MLP used for prefix dense layers and always-active shared experts.
@@ -375,23 +241,23 @@ impl_module_params!(Glm4MoeDenseMlp; gate_proj, up_proj, down_proj);
 
 impl Glm4MoeDenseMlp {
     pub fn new(hidden_size: i32, intermediate_size: i32) -> Result<Self, Exception> {
+        let (gate_proj, up_proj, down_proj) =
+            build_gated_mlp_linears(hidden_size, intermediate_size, false)?;
         Ok(Self {
-            gate_proj: nn::LinearBuilder::new(hidden_size, intermediate_size)
-                .bias(false)
-                .build()?,
-            up_proj: nn::LinearBuilder::new(hidden_size, intermediate_size)
-                .bias(false)
-                .build()?,
-            down_proj: nn::LinearBuilder::new(intermediate_size, hidden_size)
-                .bias(false)
-                .build()?,
+            gate_proj,
+            up_proj,
+            down_proj,
         })
     }
 
     pub fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
-        let gate = nn::silu(&self.gate_proj.forward(x));
-        let up = self.up_proj.forward(x);
-        Ok(self.down_proj.forward(&gate.multiply(&up)))
+        gated_mlp_forward(
+            &mut self.gate_proj,
+            &mut self.up_proj,
+            &mut self.down_proj,
+            x,
+            nn::silu,
+        )
     }
 }
 
@@ -671,13 +537,9 @@ impl_module_params!(
 
 impl Glm4MoeDecoderLayer {
     pub fn new(config: Glm4MoeConfig, layer_idx: usize) -> Result<Self, Exception> {
-        let self_attn = Glm4MoeAttention::new(&config)?;
-        let input_layernorm = nn::RmsNormBuilder::new(config.hidden_size)
-            .eps(config.rms_norm_eps)
-            .build()?;
-        let post_attention_layernorm = nn::RmsNormBuilder::new(config.hidden_size)
-            .eps(config.rms_norm_eps)
-            .build()?;
+        let self_attn = build_glm4_moe_attention(&config)?;
+        let (input_layernorm, post_attention_layernorm) =
+            build_rms_norm_pair(config.hidden_size, config.rms_norm_eps)?;
         let mlp = if config.use_moe_at(layer_idx) {
             Glm4MoeFeedForward::MoE(Glm4MoeBlock::new(&config)?)
         } else {
@@ -745,9 +607,7 @@ impl Glm4MoeModel {
         for layer_idx in 0..config.num_hidden_layers as usize {
             layers.push(Glm4MoeDecoderLayer::new(config.clone(), layer_idx)?);
         }
-        let norm = nn::RmsNormBuilder::new(config.hidden_size)
-            .eps(config.rms_norm_eps)
-            .build()?;
+        let norm = build_rms_norm(config.hidden_size, config.rms_norm_eps)?;
         Ok(Self {
             config,
             embed_tokens,
@@ -763,42 +623,18 @@ impl Glm4MoeModel {
         mask: Option<&Array>,
         cache: Option<&mut KVCache>,
         positions: Option<&Array>,
-        mut capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
+        capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
     ) -> Result<Array, Exception> {
-        let mut h = self.embed_tokens.forward(input_ids);
-        match cache {
-            Some(cache) => {
-                for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
-                    h = layer.forward(&h, mask, Some((cache, layer_idx)), positions)?;
-                    if let Some(buf) = capture.as_deref_mut()
-                        && buf.wants_hidden_for(layer_idx)
-                    {
-                        buf.record_hidden(layer_idx, h.clone());
-                    }
-                }
-            }
-            None => {
-                let grad_checkpoint = self.grad_checkpoint;
-                for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
-                    h = if grad_checkpoint {
-                        checkpointed_layer(
-                            layer,
-                            &h,
-                            mask,
-                            positions,
-                            |layer, h, mask, positions| layer.forward(h, mask, None, positions),
-                        )?
-                    } else {
-                        layer.forward(&h, mask, None, positions)?
-                    };
-                    if let Some(buf) = capture.as_deref_mut()
-                        && buf.wants_hidden_for(layer_idx)
-                    {
-                        buf.record_hidden(layer_idx, h.clone());
-                    }
-                }
-            }
-        }
+        let h = self.embed_tokens.forward(input_ids);
+        let h = run_decoder_layers(
+            &mut self.layers,
+            h,
+            mask,
+            cache,
+            positions,
+            self.grad_checkpoint,
+            capture,
+        )?;
         Ok(self.norm.forward(&h))
     }
 }
@@ -815,15 +651,11 @@ impl_module_params!(Glm4MoeForCausalLM; model, lm_head);
 impl Glm4MoeForCausalLM {
     pub fn new(config: Glm4MoeConfig) -> Result<Self, Exception> {
         let model = Glm4MoeModel::new(config.clone())?;
-        let lm_head = if config.tie_word_embeddings {
-            None
-        } else {
-            Some(
-                nn::LinearBuilder::new(config.hidden_size, config.vocab_size)
-                    .bias(false)
-                    .build()?,
-            )
-        };
+        let lm_head = build_lm_head(
+            config.hidden_size,
+            config.vocab_size,
+            config.tie_word_embeddings,
+        )?;
         Ok(Self {
             config,
             model,
@@ -872,84 +704,6 @@ impl Glm4MoeForCausalLM {
             }
         }
         Ok(())
-    }
-
-    pub fn requires_expert_offloading(&self) -> bool {
-        self.model
-            .layers
-            .iter()
-            .any(|l| matches!(&l.mlp, Glm4MoeFeedForward::MoE(b) if b.switch_mlp.is_placeholder()))
-    }
-
-    pub fn offloaded_experts(
-        &self,
-    ) -> Option<&std::sync::Arc<crate::expert_offload::OffloadedExperts>> {
-        self.model.layers.iter().find_map(|l| match &l.mlp {
-            Glm4MoeFeedForward::MoE(b) => b.switch_mlp.offloaded_experts(),
-            Glm4MoeFeedForward::Dense(_) => None,
-        })
-    }
-
-    pub fn enable_expert_offloading(
-        &mut self,
-        experts_dir: &std::path::Path,
-    ) -> Result<(), Exception> {
-        let expected = self.config.num_experts() as usize;
-        crate::common::switch_mlp::attach_switch_mlp_offload(
-            experts_dir,
-            None,
-            expected,
-            self.model
-                .layers
-                .iter_mut()
-                .enumerate()
-                .filter_map(|(i, l)| match &mut l.mlp {
-                    Glm4MoeFeedForward::MoE(b) => Some((i, &mut b.switch_mlp)),
-                    Glm4MoeFeedForward::Dense(_) => None,
-                }),
-        )
-    }
-
-    pub fn enable_expert_offloading_with_slab_bytes(
-        &mut self,
-        experts_dir: &std::path::Path,
-        slab_bytes: usize,
-    ) -> Result<(), Exception> {
-        let expected = self.config.num_experts() as usize;
-        crate::common::switch_mlp::attach_switch_mlp_offload(
-            experts_dir,
-            Some(slab_bytes),
-            expected,
-            self.model
-                .layers
-                .iter_mut()
-                .enumerate()
-                .filter_map(|(i, l)| match &mut l.mlp {
-                    Glm4MoeFeedForward::MoE(b) => Some((i, &mut b.switch_mlp)),
-                    Glm4MoeFeedForward::Dense(_) => None,
-                }),
-        )
-    }
-
-    pub fn enable_expert_offloading_with_options(
-        &mut self,
-        experts_dir: &std::path::Path,
-        options: crate::expert_offload::ExpertOffloadOptions,
-    ) -> Result<(), Exception> {
-        let expected = self.config.num_experts() as usize;
-        crate::common::switch_mlp::attach_switch_mlp_offload_with_options(
-            experts_dir,
-            options,
-            expected,
-            self.model
-                .layers
-                .iter_mut()
-                .enumerate()
-                .filter_map(|(i, l)| match &mut l.mlp {
-                    Glm4MoeFeedForward::MoE(b) => Some((i, &mut b.switch_mlp)),
-                    Glm4MoeFeedForward::Dense(_) => None,
-                }),
-        )
     }
 
     pub fn forward_with_cache(
@@ -1004,12 +758,11 @@ impl Glm4MoeForCausalLM {
     }
 
     pub fn project_logits(&mut self, hidden_states: &Array) -> Result<Array, Exception> {
-        if let Some(ref mut head) = self.lm_head {
-            Ok(head.forward(hidden_states))
-        } else {
-            let embed_weight = self.model.embed_tokens.weight.value.as_ref();
-            Ok(hidden_states.matmul(&embed_weight.t()))
-        }
+        project_lm_head(
+            self.lm_head.as_mut(),
+            &self.model.embed_tokens,
+            hidden_states,
+        )
     }
 
     pub fn forward_last_token(
@@ -1037,6 +790,35 @@ impl Glm4MoeForCausalLM {
         pmetal_runtime::compat::ModuleParametersExt::eval(self)
     }
 }
+
+crate::impl_moe_offloadable!(
+    Glm4MoeForCausalLM,
+    requires: |this| this
+        .model
+        .layers
+        .iter()
+        .any(|l| matches!(&l.mlp, Glm4MoeFeedForward::MoE(b) if b.switch_mlp.is_placeholder())),
+    offloaded: |this| this.model.layers.iter().find_map(|l| match &l.mlp {
+        Glm4MoeFeedForward::MoE(b) => b.switch_mlp.offloaded_experts(),
+        Glm4MoeFeedForward::Dense(_) => None,
+    }),
+    attach: |this, experts_dir, options| {
+        let expected = this.config.num_experts() as usize;
+        crate::common::switch_mlp::attach_switch_mlp_offload_with_options(
+            experts_dir,
+            options,
+            expected,
+            this.model
+                .layers
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(i, l)| match &mut l.mlp {
+                    Glm4MoeFeedForward::MoE(b) => Some((i, &mut b.switch_mlp)),
+                    Glm4MoeFeedForward::Dense(_) => None,
+                }),
+        )
+    },
+);
 
 #[cfg(test)]
 mod tests {

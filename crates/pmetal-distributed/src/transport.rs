@@ -32,12 +32,18 @@
 //! arrived. There is no size limit in the framing (a 40 GB gradient is one
 //! message) and no truncation: the length is `u64` and authenticated.
 //!
-//! # Failure
+//! # Failure & Recovery
 //!
-//! A stream that hit an error or a timeout has an unknown position inside a
-//! frame, and trying to carry on would misread gradient bytes as headers. The
-//! first failure therefore *poisons* the half, and every later call fails at
-//! once with [`DistributedError::ChannelPoisoned`]. Reads and writes time out
+//! A stream that hits an unrecoverable authentication or framing error
+//! (tampered ciphertext, wrong key, length mismatch, protocol corruption)
+//! permanently *poisons* the half, and every later call fails at once with
+//! [`DistributedError::ChannelPoisoned`].
+//!
+//! A transient link drop (peer EOF, TCP reset, broken pipe, or idle timeout)
+//! marks the half as *degraded* rather than permanently poisoned so callers
+//! using [`crate::link_recovery`] can back off, guard against flap storms,
+//! re-validate peer identity/MTU, and re-establish the link on a higher
+//! monotonic [`crate::link_recovery::LinkEpoch`]. Reads and writes time out
 //! when they make no progress for [`IO_IDLE_TIMEOUT`], not when a whole
 //! transfer takes long, so a slow link is never mistaken for a dead peer.
 //!
@@ -45,6 +51,10 @@
 
 use crate::config::DistributedConfig;
 use crate::error::DistributedError;
+use crate::link_recovery::{
+    EpochEnvelope, FlapQuarantine, LinkEpoch, PeerIdentityCheck, PeerRevalidator, RecoveryPolicy,
+    is_transient_link_error,
+};
 use crate::secret::ClusterSecret;
 use anyhow::Result;
 use rayon::prelude::*;
@@ -454,6 +464,13 @@ enum TransportReceiverInner {
     Memory(mpsc::Receiver<Vec<u8>>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HalfHealth {
+    Healthy,
+    Degraded,
+    Poisoned,
+}
+
 struct TcpWriter {
     stream: OwnedWriteHalf,
     protection: Protection,
@@ -461,7 +478,7 @@ struct TcpWriter {
     batch: Vec<u8>,
     /// Reused buffer for the first frame of a message (length header + chunk).
     first: Vec<u8>,
-    poisoned: bool,
+    health: HalfHealth,
 }
 
 struct TcpReader {
@@ -475,7 +492,7 @@ struct TcpReader {
     batch_bodies: Vec<u8>,
     /// The length of each body in `batch_bodies`.
     batch_lens: Vec<usize>,
-    poisoned: bool,
+    health: HalfHealth,
 }
 
 /// The outcome of a timed `read_exact`, with a peer that vanished or went
@@ -505,17 +522,23 @@ impl TcpWriter {
             nonce: 0,
             batch: Vec::with_capacity(FRAMES_PER_BATCH * (MAX_FRAME_BODY + 2)),
             first: Vec::with_capacity(MAX_FRAME_BODY),
-            poisoned: false,
+            health: HalfHealth::Healthy,
         }
     }
 
     async fn send(&mut self, data: &[u8]) -> Result<(), DistributedError> {
-        if self.poisoned {
-            return Err(DistributedError::ChannelPoisoned);
+        match self.health {
+            HalfHealth::Healthy => {}
+            HalfHealth::Degraded => return Err(DistributedError::TopologyChanged),
+            HalfHealth::Poisoned => return Err(DistributedError::ChannelPoisoned),
         }
         let result = self.send_inner(data).await;
-        if result.is_err() {
-            self.poisoned = true;
+        if let Err(ref err) = result {
+            self.health = if is_transient_link_error(err) {
+                HalfHealth::Degraded
+            } else {
+                HalfHealth::Poisoned
+            };
         }
         result
     }
@@ -595,7 +618,7 @@ impl TcpReader {
             scratch: vec![0u8; MAX_FRAME_BODY],
             batch_bodies: vec![0u8; FRAMES_PER_BATCH * MAX_FRAME_BODY],
             batch_lens: Vec::with_capacity(FRAMES_PER_BATCH),
-            poisoned: false,
+            health: HalfHealth::Healthy,
         }
     }
 
@@ -691,12 +714,18 @@ impl TcpReader {
 
     /// Receive a message of exactly `buffer.len()` bytes into `buffer`.
     async fn recv(&mut self, buffer: &mut [u8]) -> Result<(), DistributedError> {
-        if self.poisoned {
-            return Err(DistributedError::ChannelPoisoned);
+        match self.health {
+            HalfHealth::Healthy => {}
+            HalfHealth::Degraded => return Err(DistributedError::TopologyChanged),
+            HalfHealth::Poisoned => return Err(DistributedError::ChannelPoisoned),
         }
         let result = self.recv_inner(buffer).await;
-        if result.is_err() {
-            self.poisoned = true;
+        if let Err(ref err) = result {
+            self.health = if is_transient_link_error(err) {
+                HalfHealth::Degraded
+            } else {
+                HalfHealth::Poisoned
+            };
         }
         result
     }
@@ -719,12 +748,18 @@ impl TcpReader {
     }
 
     async fn recv_vec(&mut self) -> Result<Vec<u8>, DistributedError> {
-        if self.poisoned {
-            return Err(DistributedError::ChannelPoisoned);
+        match self.health {
+            HalfHealth::Healthy => {}
+            HalfHealth::Degraded => return Err(DistributedError::TopologyChanged),
+            HalfHealth::Poisoned => return Err(DistributedError::ChannelPoisoned),
         }
         let result = self.recv_vec_inner().await;
-        if result.is_err() {
-            self.poisoned = true;
+        if let Err(ref err) = result {
+            self.health = if is_transient_link_error(err) {
+                HalfHealth::Degraded
+            } else {
+                HalfHealth::Poisoned
+            };
         }
         result
     }
@@ -768,6 +803,45 @@ impl TransportSender {
     pub fn byte_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.bytes)
     }
+
+    /// Rebind this sender's byte counter to an existing shared counter so
+    /// traffic accounting stays monotonic across link recovery.
+    pub(crate) fn share_byte_counter(&mut self, counter: Arc<AtomicU64>) {
+        self.bytes = counter;
+    }
+
+    /// True if an unrecoverable protocol/auth failure permanently poisoned this half.
+    pub fn is_poisoned(&self) -> bool {
+        matches!(
+            self.inner,
+            TransportSenderInner::Tcp(ref w) if w.health == HalfHealth::Poisoned
+        )
+    }
+
+    /// True if a transient link drop marked this half as degraded and recoverable.
+    pub fn is_degraded(&self) -> bool {
+        matches!(
+            self.inner,
+            TransportSenderInner::Tcp(ref w) if w.health == HalfHealth::Degraded
+        )
+    }
+
+    /// Permanently poison this sender half (e.g. when reconnect retries are exhausted).
+    pub fn mark_poisoned(&mut self) {
+        if let TransportSenderInner::Tcp(ref mut w) = self.inner {
+            w.health = HalfHealth::Poisoned;
+        }
+    }
+
+    /// Send `payload` wrapped inside a monotonic [`EpochEnvelope`].
+    pub async fn send_epoch_envelope(
+        &mut self,
+        envelope: &EpochEnvelope,
+        payload: &[u8],
+    ) -> Result<()> {
+        let framed = envelope.frame_bytes(payload)?;
+        self.send(&framed).await
+    }
 }
 
 impl TransportReceiver {
@@ -798,6 +872,45 @@ impl TransportReceiver {
     /// A shared count of payload bytes this half has received.
     pub fn byte_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.bytes)
+    }
+
+    /// Rebind this receiver's byte counter to an existing shared counter so
+    /// traffic accounting stays monotonic across link recovery.
+    pub(crate) fn share_byte_counter(&mut self, counter: Arc<AtomicU64>) {
+        self.bytes = counter;
+    }
+
+    /// True if an unrecoverable protocol/auth failure permanently poisoned this half.
+    pub fn is_poisoned(&self) -> bool {
+        matches!(
+            self.inner,
+            TransportReceiverInner::Tcp(ref r) if r.health == HalfHealth::Poisoned
+        )
+    }
+
+    /// True if a transient link drop marked this half as degraded and recoverable.
+    pub fn is_degraded(&self) -> bool {
+        matches!(
+            self.inner,
+            TransportReceiverInner::Tcp(ref r) if r.health == HalfHealth::Degraded
+        )
+    }
+
+    /// Permanently poison this receiver half (e.g. when reconnect retries are exhausted).
+    pub fn mark_poisoned(&mut self) {
+        if let TransportReceiverInner::Tcp(ref mut r) = self.inner {
+            r.health = HalfHealth::Poisoned;
+        }
+    }
+
+    /// Receive an [`EpochEnvelope`]-framed message, rejecting stale epochs cleanly.
+    pub async fn recv_epoch_envelope(
+        &mut self,
+        expected_epoch: LinkEpoch,
+    ) -> Result<(EpochEnvelope, Vec<u8>)> {
+        let raw = self.recv_vec().await?;
+        let (env, payload) = EpochEnvelope::unframe_bytes(&raw, expected_epoch)?;
+        Ok((env, payload.to_vec()))
     }
 
     /// Receive one message of unknown size (activations with variable
@@ -1224,6 +1337,88 @@ impl TcpTransport {
             },
         })
     }
+
+    /// Connect to `next_rank` using [`RecoveryPolicy`] exponential backoff
+    /// (`100 ms..=30 s` with optional deterministic jitter), flap-storm
+    /// [`FlapQuarantine`], and an optional identity/MTU [`PeerRevalidator`] hook.
+    pub async fn connect_with_recovery(
+        next_rank: usize,
+        endpoints: &[SocketAddr],
+        policy: &RecoveryPolicy,
+        params: &LinkParams,
+        validator: Option<&dyn PeerRevalidator>,
+        observed_mtu: Option<u32>,
+        quarantine: &mut FlapQuarantine,
+    ) -> std::result::Result<Link, DistributedError> {
+        if endpoints.is_empty() {
+            return Err(DistributedError::Config(format!(
+                "no endpoints configured for next peer rank {next_rank}"
+            )));
+        }
+        let max_attempts = policy.max_reconnect_attempts.max(1);
+        let mut last_err: Option<String> = None;
+
+        for attempt in 0..max_attempts {
+            let now = std::time::Instant::now();
+            if let Some(remaining) = quarantine.remaining_cooldown(now) {
+                return Err(DistributedError::Protocol(format!(
+                    "peer {next_rank} link quarantined after flap storm ({} ms cooldown remaining)",
+                    remaining.as_millis()
+                )));
+            }
+            for addr in endpoints {
+                match TcpStream::connect(addr).await {
+                    Ok(stream) => match client_handshake(stream, params).await {
+                        Ok(link) => {
+                            if let Some(check) = validator {
+                                let peer = PeerIdentityCheck {
+                                    rank: params.peer_rank,
+                                    membership_digest: params.membership.digest,
+                                    peer_id: None,
+                                    mtu: observed_mtu,
+                                };
+                                check.validate_peer(&peer)?;
+                            }
+                            return Ok(link);
+                        }
+                        Err(e)
+                            if is_membership_error(&e)
+                                || matches!(e, DistributedError::Auth(_)) =>
+                        {
+                            return Err(e);
+                        }
+                        Err(e) => {
+                            last_err = Some(e.to_string());
+                        }
+                    },
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                    }
+                }
+            }
+            if quarantine.record_flap(std::time::Instant::now()) {
+                return Err(DistributedError::Protocol(format!(
+                    "peer {next_rank} entered flap-storm quarantine during reconnect"
+                )));
+            }
+            if attempt + 1 < max_attempts {
+                tokio::time::sleep(policy.backoff_delay(attempt)).await;
+            }
+        }
+
+        Err(match last_err {
+            Some(reason) => DistributedError::ConnectionFailed {
+                addr: endpoints[0],
+                reason: format!(
+                    "recovery gave up after {max_attempts} attempts; last error: {reason}"
+                ),
+            },
+            None => DistributedError::MaxRetriesExceeded {
+                addr: endpoints[0],
+                max_retries: max_attempts,
+            },
+        })
+    }
 }
 
 /// Errors that mean "the peer answered and we disagree about the cluster",
@@ -1333,6 +1528,53 @@ mod tests {
         let mut buf = [0u8; 3];
         let err = receiver.recv(&mut buf).await.expect_err("length mismatch");
         assert!(err.to_string().contains("Expected 3 bytes, got 7"));
+    }
+
+    #[tokio::test]
+    async fn epoch_envelope_roundtrip_and_stale_rejection_over_transport() {
+        let (mut sender, mut receiver) = in_memory_channel(4);
+        let fresh = EpochEnvelope::data(LinkEpoch::new(2, 1), 5).unwrap();
+        sender.send_epoch_envelope(&fresh, b"hello").await.unwrap();
+        let (got_env, payload) = receiver
+            .recv_epoch_envelope(LinkEpoch::new(2, 1))
+            .await
+            .unwrap();
+        assert_eq!(got_env, fresh);
+        assert_eq!(payload, b"hello");
+
+        // Stale epoch frame is rejected cleanly.
+        let stale = EpochEnvelope::data(LinkEpoch::new(1, 99), 3).unwrap();
+        sender.send_epoch_envelope(&stale, b"old").await.unwrap();
+        let err = receiver
+            .recv_epoch_envelope(LinkEpoch::new(2, 2))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("stale epoch"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn transient_eof_marks_degraded_not_permanently_poisoned() {
+        let (a, mut b) = crate::testing::tcp_link_pair(crate::testing::fresh_security()).await;
+        drop(a);
+        let mut buf = [0u8; 4];
+        let err = b.receiver.recv(&mut buf).await.expect_err("closed");
+        assert!(err.to_string().contains("closed"), "{err}");
+        assert!(
+            b.receiver.is_degraded(),
+            "transient EOF should mark receiver degraded for recovery"
+        );
+        assert!(
+            !b.receiver.is_poisoned(),
+            "transient EOF must not permanently poison receiver"
+        );
+        // Subsequent recv before recovery signals TopologyChanged rather than ChannelPoisoned.
+        let second = b.receiver.recv(&mut buf).await.expect_err("degraded");
+        assert!(
+            second
+                .downcast_ref::<DistributedError>()
+                .is_some_and(|e| matches!(e, DistributedError::TopologyChanged)),
+            "expected TopologyChanged on degraded half, got {second:?}"
+        );
     }
 }
 

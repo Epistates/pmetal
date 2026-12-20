@@ -34,10 +34,10 @@ pub struct PackExpertsSpec {
         group = "Quantization",
         help = "Quantization bit width for packed experts: 2, 4, or 8",
         argv = "--bits",
-        min = 2,
-        max = 8
+        kind = "enum",
+        enum_options = ["2", "4", "8"]
     )]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_u8_from_int_or_str")]
     pub bits: Option<u8>,
 }
 
@@ -53,21 +53,61 @@ impl Default for PackExpertsSpec {
 
 impl PackExpertsSpec {
     pub fn normalize(&mut self) -> Result<(), Vec<FieldError>> {
-        let mut errs = self.validate_descriptors();
-        if let Some(bits) = self.bits
-            && !matches!(bits, 2 | 4 | 8)
-        {
-            errs.push(FieldError::new(
-                "bits",
-                format!("unsupported bit width {bits}; expected 2, 4, or 8"),
-            ));
-        }
+        let errs = self.validate_descriptors();
         if errs.is_empty() { Ok(()) } else { Err(errs) }
     }
 }
 
 fn default_output() -> String {
     "./packed_experts".to_string()
+}
+
+/// Accept either a JSON integer (`2`) or a numeric string (`"2"`) for `Option<u8>`
+/// enum fields produced by text-based form builders.
+fn deserialize_opt_u8_from_int_or_str<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = Option<u8>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a u8 integer, numeric string, empty string, or null")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            u8::try_from(v)
+                .map(Some)
+                .map_err(|_| E::custom(format!("bit width {v} out of range for u8")))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            u8::try_from(v)
+                .map(Some)
+                .map_err(|_| E::custom(format!("bit width {v} out of range for u8")))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            trimmed
+                .parse::<u8>()
+                .map(Some)
+                .map_err(|e| E::custom(format!("invalid u8 `{trimmed}`: {e}")))
+        }
+    }
+    deserializer.deserialize_any(Visitor)
 }
 
 #[cfg(test)]
@@ -93,5 +133,20 @@ mod tests {
             let errs = spec.normalize().expect_err("invalid bits must fail");
             assert!(errs.iter().any(|e| e.field == "bits"), "{errs:?}");
         }
+    }
+
+    #[test]
+    fn bits_deserializes_from_int_or_string_enum_value() {
+        let from_int: PackExpertsSpec = serde_json::from_str(r#"{"model":"m","bits":2}"#).unwrap();
+        assert_eq!(from_int.bits, Some(2));
+        let from_str: PackExpertsSpec =
+            serde_json::from_str(r#"{"model":"m","bits":"4"}"#).unwrap();
+        assert_eq!(from_str.bits, Some(4));
+        let from_empty: PackExpertsSpec =
+            serde_json::from_str(r#"{"model":"m","bits":""}"#).unwrap();
+        assert_eq!(from_empty.bits, None);
+        let from_null: PackExpertsSpec =
+            serde_json::from_str(r#"{"model":"m","bits":null}"#).unwrap();
+        assert_eq!(from_null.bits, None);
     }
 }

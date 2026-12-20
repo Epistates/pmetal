@@ -27,7 +27,8 @@
 //!   type-inferred `pmetal_core::FieldKind`. `number` needs a float field and
 //!   `integer` an integer field.
 //! - `enum_options = ["none", "nf4", "fp4"]` — required by, and only valid
-//!   with, `kind = "enum"` on a `String` / `Option<String>` field.
+//!   with, `kind = "enum"` on a `String` / `Option<String>` or integer /
+//!   `Option<integer>` field.
 //! - `min = 0.0`, `max = 1.0` — inclusive bounds for numeric fields (defaults:
 //!   the numeric type's full range). Integer fields take whole numbers and keep
 //!   full `i64` precision; float bounds must be finite; `min <= max`.
@@ -1104,10 +1105,19 @@ fn check_attr_consistency(field: &ParsedField) -> syn::Result<()> {
                     }
                     Some(_) => {}
                 }
-                if !ty.is_string_like() {
+                if !(ty.is_string_like() || ty.is_int()) {
                     return Err(syn::Error::new(
                         *span,
-                        "kind = \"enum\" needs a `String` or `Option<String>` field",
+                        "kind = \"enum\" needs a `String`, `Option<String>`, or integer field",
+                    ));
+                }
+                if ty.is_int()
+                    && let Some(opts) = &a.enum_options
+                    && let Some(bad) = opts.iter().find(|o| o.parse::<i128>().is_err())
+                {
+                    return Err(syn::Error::new(
+                        *span,
+                        format!("enum option `{bad}` is not a valid integer"),
                     ));
                 }
             }
@@ -1515,36 +1525,58 @@ fn emit_validate(field: &ParsedField) -> TokenStream2 {
         && let Some(opts) = &attrs.enum_options
     {
         let opts_arr = opts.iter();
-        let allow_empty = matches!(field.ty, FieldType::OptionString);
-        let value_expr = if allow_empty {
-            quote! { self.#name.as_deref() }
-        } else {
-            quote! { ::std::option::Option::Some(self.#name.as_str()) }
-        };
         let opts_join = opts.join(", ");
         let err = field_error(
             name_str,
             quote! { ::std::format!("must be one of: {}", #opts_join) },
         );
-        checks.push(if allow_empty {
-            quote! {
-                const ALLOWED: &[&str] = &[#(#opts_arr),*];
-                if let ::std::option::Option::Some(v) = #value_expr {
-                    if !v.is_empty() && !ALLOWED.contains(&v) {
+        if field.ty.is_int() {
+            if field.ty.is_option() {
+                checks.push(quote! {
+                    const ALLOWED: &[&str] = &[#(#opts_arr),*];
+                    if let ::std::option::Option::Some(v) = self.#name {
+                        let v_str = ::std::string::ToString::to_string(&v);
+                        if !ALLOWED.contains(&v_str.as_str()) {
+                            #err
+                        }
+                    }
+                });
+            } else {
+                checks.push(quote! {
+                    const ALLOWED: &[&str] = &[#(#opts_arr),*];
+                    let v_str = ::std::string::ToString::to_string(&self.#name);
+                    if !ALLOWED.contains(&v_str.as_str()) {
                         #err
                     }
-                }
+                });
             }
         } else {
-            quote! {
-                const ALLOWED: &[&str] = &[#(#opts_arr),*];
-                if let ::std::option::Option::Some(v) = #value_expr {
-                    if !ALLOWED.contains(&v) {
-                        #err
+            let allow_empty = matches!(field.ty, FieldType::OptionString);
+            let value_expr = if allow_empty {
+                quote! { self.#name.as_deref() }
+            } else {
+                quote! { ::std::option::Option::Some(self.#name.as_str()) }
+            };
+            checks.push(if allow_empty {
+                quote! {
+                    const ALLOWED: &[&str] = &[#(#opts_arr),*];
+                    if let ::std::option::Option::Some(v) = #value_expr {
+                        if !v.is_empty() && !ALLOWED.contains(&v) {
+                            #err
+                        }
                     }
                 }
-            }
-        });
+            } else {
+                quote! {
+                    const ALLOWED: &[&str] = &[#(#opts_arr),*];
+                    if let ::std::option::Option::Some(v) = #value_expr {
+                        if !ALLOWED.contains(&v) {
+                            #err
+                        }
+                    }
+                }
+            });
+        }
     }
 
     // Block-scope each field's checks so locals (`ALLOWED`, `v`) don't collide.
@@ -1697,6 +1729,13 @@ mod tests {
             &with_field(
                 &format!(r#"{l}, kind = "enum", enum_options = ["a"]"#),
                 "u32",
+            ),
+            "is not a valid integer",
+        );
+        expect_err(
+            &with_field(
+                &format!(r#"{l}, kind = "enum", enum_options = ["a"]"#),
+                "bool",
             ),
             "needs a `String`",
         );

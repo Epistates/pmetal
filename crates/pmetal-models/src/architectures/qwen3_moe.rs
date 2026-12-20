@@ -12,14 +12,17 @@ use pmetal_runtime::compat::{
 };
 use pmetal_runtime::decode::last_token_hidden;
 use pmetal_runtime::impl_module_params;
-use pmetal_runtime::nn::{AttentionMaskType, FusedAttentionConfig, fused_sdpa};
 use pmetal_runtime::rope::{RopeConfig, RotaryEmbedding};
 // MoE block uses pmetal_runtime::nn::Expert directly for individual expert MLPs
 use serde::{Deserialize, Serialize};
 
 use crate::checkpointing::checkpointed_layer;
 use crate::common::switch_mlp::SwitchMlp;
-use crate::common::{apply_deepstack_if_present, parse_mrope_section, rotate_qk_with_mrope};
+use crate::common::{
+    GqaAttnParams, RopeMode, apply_deepstack_if_present, build_gated_mlp_linears,
+    build_gqa_projections, build_rms_norm_pair, gated_mlp_forward, gqa_sdpa_forward,
+    parse_mrope_section,
+};
 use crate::decoder_layer::{AttentionModule, DecoderLayer, MlpModule, std_pre_norm_forward};
 
 /// Qwen3-MoE model configuration.
@@ -227,25 +230,9 @@ impl Qwen3MoEAttention {
 
         let rotary = config.rotary()?;
 
-        let q_proj = nn::LinearBuilder::new(hidden_size, n_heads * head_dim)
-            .bias(false)
-            .build()?;
-        let k_proj = nn::LinearBuilder::new(hidden_size, n_kv_heads * head_dim)
-            .bias(false)
-            .build()?;
-        let v_proj = nn::LinearBuilder::new(hidden_size, n_kv_heads * head_dim)
-            .bias(false)
-            .build()?;
-        let o_proj = nn::LinearBuilder::new(n_heads * head_dim, hidden_size)
-            .bias(false)
-            .build()?;
-
-        let q_norm = nn::RmsNormBuilder::new(head_dim)
-            .eps(config.rms_norm_eps)
-            .build()?;
-        let k_norm = nn::RmsNormBuilder::new(head_dim)
-            .eps(config.rms_norm_eps)
-            .build()?;
+        let (q_proj, k_proj, v_proj, o_proj) =
+            build_gqa_projections(hidden_size, n_heads, n_kv_heads, head_dim, false, false)?;
+        let (q_norm, k_norm) = build_rms_norm_pair(head_dim, config.rms_norm_eps)?;
 
         Ok(Self {
             rotary,
@@ -274,94 +261,39 @@ impl Qwen3MoEAttention {
         cache: Option<(&mut KVCache, usize)>,
         positions: Option<&Array>,
     ) -> Result<Array, Exception> {
-        let shape = x.shape();
-        let batch = shape[0];
-        let seq_len = shape[1];
-        let mut cache = cache;
-
-        // Project Q, K, V
-        let mut q = self.q_proj.forward(x);
-        let mut k = self.k_proj.forward(x);
-        let v = self.v_proj.forward(x);
-
-        // Reshape and apply per-head normalization
-        q = q.reshape(&[batch, seq_len, self.n_heads, self.head_dim]);
-        k = k.reshape(&[batch, seq_len, self.n_kv_heads, self.head_dim]);
-        let v = v.reshape(&[batch, seq_len, self.n_kv_heads, self.head_dim]);
-
-        // Apply Q/K normalization (Qwen3 specific)
-        q = self.q_norm.forward(&q);
-        k = self.k_norm.forward(&k);
-
-        // Transpose to [batch, heads, seq, head_dim]
-        q = q.transpose_axes(&[0, 2, 1, 3]);
-        k = k.transpose_axes(&[0, 2, 1, 3]);
-        let v = v.transpose_axes(&[0, 2, 1, 3]);
-
-        // Apply RoPE (or 3-D M-RoPE for multimodal inputs)
-        let offset = cache
-            .as_ref()
-            .map_or(0, |(c, layer)| c.rope_offset_for(*layer));
-        let (q, k) = match self.mrope {
-            Some((section, interleaved)) => rotate_qk_with_mrope(
-                &q,
-                &k,
-                positions,
-                offset,
-                &self.rotary,
+        let rope = match self.mrope {
+            Some((section, interleaved)) => RopeMode::MRope {
+                rope: &self.rotary,
                 section,
                 interleaved,
-            ),
-            None => rotate_qk_with_mrope(&q, &k, positions, offset, &self.rotary, [0, 0, 0], false),
+            },
+            None => RopeMode::Embedding(&self.rotary),
         };
-
-        // Use fused SDPA
-        let attn_config = FusedAttentionConfig::new(self.n_heads, self.n_kv_heads, self.head_dim)
-            .with_scale(self.scale)
-            .with_mask_type(if mask.is_some() {
-                AttentionMaskType::None
-            } else {
-                AttentionMaskType::Causal
-            });
-
-        if mask.is_none() {
-            if let Some((cache_ref, layer_idx)) = cache.as_mut() {
-                if let Some(output) =
-                    (*cache_ref).try_compressed_attention(*layer_idx, &q, &k, &v, &attn_config)?
-                {
-                    let output = output.transpose_axes(&[0, 2, 1, 3]);
-                    let output = output.reshape(&[batch, seq_len, self.n_heads * self.head_dim]);
-                    return Ok(self.o_proj.forward(&output));
-                }
-                if let Some(output) = (*cache_ref).try_two_segment_attention(
-                    *layer_idx,
-                    &q,
-                    &k,
-                    &v,
-                    &attn_config,
-                    mask,
-                )? {
-                    let output = output.transpose_axes(&[0, 2, 1, 3]);
-                    let output = output.reshape(&[batch, seq_len, self.n_heads * self.head_dim]);
-                    return Ok(self.o_proj.forward(&output));
-                }
-            }
-        }
-
-        // Update cache if provided
-        let (k, v) = if let Some((cache, layer_idx)) = cache {
-            cache.update_and_fetch(layer_idx, &k, &v)?
-        } else {
-            (k, v)
-        };
-
-        let output = fused_sdpa(&q, &k, &v, &attn_config, mask)?;
-
-        // Transpose back and project
-        let output = output.transpose_axes(&[0, 2, 1, 3]);
-        let output = output.reshape(&[batch, seq_len, self.n_heads * self.head_dim]);
-
-        Ok(self.o_proj.forward(&output))
+        let q_norm = &self.q_norm;
+        let k_norm = &self.k_norm;
+        gqa_sdpa_forward(
+            x,
+            &mut self.q_proj,
+            &mut self.k_proj,
+            &mut self.v_proj,
+            &mut self.o_proj,
+            GqaAttnParams {
+                n_heads: self.n_heads,
+                n_kv_heads: self.n_kv_heads,
+                head_dim: self.head_dim,
+                scale: self.scale,
+                rope,
+                sliding_window: None,
+                logit_softcap: None,
+                allow_compressed: true,
+                skip_compressed_in_training: false,
+                apply_windowed_mask: false,
+            },
+            mask,
+            cache,
+            positions,
+            |q, k| Ok((q_norm.forward(&q), k_norm.forward(&k))),
+        )
     }
 }
 
@@ -380,15 +312,8 @@ impl_module_params!(Qwen3MoEDenseMLP; gate_proj, up_proj, down_proj);
 impl Qwen3MoEDenseMLP {
     /// Create a new MLP.
     pub fn new(hidden_size: i32, intermediate_size: i32) -> Result<Self, Exception> {
-        let gate_proj = nn::LinearBuilder::new(hidden_size, intermediate_size)
-            .bias(false)
-            .build()?;
-        let up_proj = nn::LinearBuilder::new(hidden_size, intermediate_size)
-            .bias(false)
-            .build()?;
-        let down_proj = nn::LinearBuilder::new(intermediate_size, hidden_size)
-            .bias(false)
-            .build()?;
+        let (gate_proj, up_proj, down_proj) =
+            build_gated_mlp_linears(hidden_size, intermediate_size, false)?;
 
         Ok(Self {
             gate_proj,
@@ -399,11 +324,13 @@ impl Qwen3MoEDenseMLP {
 
     /// Forward pass through MLP.
     pub fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
-        let gate = self.gate_proj.forward(x);
-        let up = self.up_proj.forward(x);
-        // SwiGLU: silu(gate) * up
-        let activated = nn::silu(&gate).multiply(&up);
-        Ok(self.down_proj.forward(&activated))
+        gated_mlp_forward(
+            &mut self.gate_proj,
+            &mut self.up_proj,
+            &mut self.down_proj,
+            x,
+            nn::silu,
+        )
     }
 }
 
@@ -1015,84 +942,6 @@ impl Qwen3MoE {
         Ok(())
     }
 
-    /// Whether any MoE layer holds placeholder routed experts awaiting offload.
-    pub fn requires_expert_offloading(&self) -> bool {
-        self.model
-            .layers
-            .iter()
-            .any(|l| matches!(&l.mlp, Qwen3MoEFeedForward::MoE(b) if b.switch_mlp.is_placeholder()))
-    }
-
-    /// The shared SSD/NVMe expert reader, once [`Self::enable_expert_offloading`] has run.
-    pub fn offloaded_experts(
-        &self,
-    ) -> Option<&std::sync::Arc<crate::expert_offload::OffloadedExperts>> {
-        self.model.layers.iter().find_map(|l| match &l.mlp {
-            Qwen3MoEFeedForward::MoE(b) => b.switch_mlp.offloaded_experts(),
-            Qwen3MoEFeedForward::Dense(_) => None,
-        })
-    }
-
-    /// Serve routed experts from `experts_dir` on SSD/NVMe instead of RAM.
-    pub fn enable_expert_offloading(
-        &mut self,
-        experts_dir: &std::path::Path,
-    ) -> Result<(), Exception> {
-        self.enable_expert_offloading_inner(experts_dir, None)
-    }
-
-    /// Serve routed experts from `experts_dir` with an explicit slab budget in bytes.
-    pub fn enable_expert_offloading_with_slab_bytes(
-        &mut self,
-        experts_dir: &std::path::Path,
-        slab_bytes: usize,
-    ) -> Result<(), Exception> {
-        self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
-    }
-
-    /// Serve routed experts from `experts_dir` with explicit slab and LRU cache options.
-    pub fn enable_expert_offloading_with_options(
-        &mut self,
-        experts_dir: &std::path::Path,
-        options: crate::expert_offload::ExpertOffloadOptions,
-    ) -> Result<(), Exception> {
-        let expected = self.config.num_experts as usize;
-        crate::common::switch_mlp::attach_switch_mlp_offload_with_options(
-            experts_dir,
-            options,
-            expected,
-            self.model
-                .layers
-                .iter_mut()
-                .enumerate()
-                .filter_map(|(i, l)| match &mut l.mlp {
-                    Qwen3MoEFeedForward::MoE(b) => Some((i, &mut b.switch_mlp)),
-                    Qwen3MoEFeedForward::Dense(_) => None,
-                }),
-        )
-    }
-
-    fn enable_expert_offloading_inner(
-        &mut self,
-        experts_dir: &std::path::Path,
-        slab_bytes: Option<usize>,
-    ) -> Result<(), Exception> {
-        let expected = self.config.num_experts as usize;
-        crate::common::switch_mlp::attach_switch_mlp_offload(
-            experts_dir,
-            slab_bytes,
-            expected,
-            self.model
-                .layers
-                .iter_mut()
-                .enumerate()
-                .filter_map(|(i, l)| match &mut l.mlp {
-                    Qwen3MoEFeedForward::MoE(b) => Some((i, &mut b.switch_mlp)),
-                    Qwen3MoEFeedForward::Dense(_) => None,
-                }),
-        )
-    }
-
     /// Forward pass through full model, with an optional KV cache.
     pub fn forward_with_cache(
         &mut self,
@@ -1250,6 +1099,35 @@ impl Qwen3MoE {
         }
     }
 }
+
+crate::impl_moe_offloadable!(
+    Qwen3MoE,
+    requires: |this| this
+        .model
+        .layers
+        .iter()
+        .any(|l| matches!(&l.mlp, Qwen3MoEFeedForward::MoE(b) if b.switch_mlp.is_placeholder())),
+    offloaded: |this| this.model.layers.iter().find_map(|l| match &l.mlp {
+        Qwen3MoEFeedForward::MoE(b) => b.switch_mlp.offloaded_experts(),
+        Qwen3MoEFeedForward::Dense(_) => None,
+    }),
+    attach: |this, experts_dir, options| {
+        let expected = this.config.num_experts as usize;
+        crate::common::switch_mlp::attach_switch_mlp_offload_with_options(
+            experts_dir,
+            options,
+            expected,
+            this.model
+                .layers
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(i, l)| match &mut l.mlp {
+                    Qwen3MoEFeedForward::MoE(b) => Some((i, &mut b.switch_mlp)),
+                    Qwen3MoEFeedForward::Dense(_) => None,
+                }),
+        )
+    },
+);
 
 #[cfg(test)]
 mod tests {

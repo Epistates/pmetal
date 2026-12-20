@@ -30,6 +30,7 @@ pub mod search;
 pub mod select;
 pub mod tensors;
 pub mod torch;
+pub mod transaction;
 mod upload;
 mod verify;
 pub mod web_search;
@@ -47,6 +48,7 @@ pub use progress::{ProgressCallback, TransferProgress};
 pub use resolve::*;
 pub use search::*;
 pub use select::{GgufVariant, ModelPlan, RepoFile, SelectedWeights, WeightFormat, gguf_variants};
+pub use transaction::{ArtifactEntry, ArtifactTransaction, sha256_file};
 pub use upload::*;
 pub use verify::{ModelDirReport, verify_model_dir};
 

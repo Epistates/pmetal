@@ -276,6 +276,82 @@ impl ToolSet {
     }
 }
 
+/// Strictly normalize a tool call's JSON arguments string (recursively sorting
+/// object keys and removing insignificant whitespace).
+pub fn normalize_tool_arguments_json(raw: &str) -> Result<String, String> {
+    crate::tool_loop_guard::canonical_json_args(raw)
+}
+
+/// Split a JSON arguments string into incremental valid UTF-8 chunks suitable
+/// for streaming `arguments` / `input_json_delta` events as soon as prefixes
+/// arrive rather than waiting for the entire call to finish in one burst.
+///
+/// Always splits on UTF-8 character boundaries and prefers structural
+/// boundaries (`,`, `:`, `{`, `}`, `[`, `]`) within `target_chunk_bytes`.
+pub fn chunk_tool_argument_deltas(arguments: &str, target_chunk_bytes: usize) -> Vec<String> {
+    if arguments.is_empty() {
+        return Vec::new();
+    }
+    let step = target_chunk_bytes.max(1);
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let len = arguments.len();
+    while start < len {
+        let mut end = (start + step).min(len);
+        while end < len && !arguments.is_char_boundary(end) {
+            end += 1;
+        }
+        if end < len {
+            let slice = &arguments[start..end];
+            if let Some(rel) = slice.rfind([',', ':', '{', '}', '[', ']']) {
+                let candidate = start + rel + 1;
+                if candidate > start && candidate < len && arguments.is_char_boundary(candidate) {
+                    end = candidate;
+                }
+            }
+        }
+        chunks.push(arguments[start..end].to_string());
+        start = end;
+    }
+    chunks
+}
+
+/// Incremental delta tracker emitting streaming argument prefixes (`input_json_delta`
+/// / OpenAI `tool_calls[].function.arguments`) as bytes arrive inside an open call.
+#[derive(Debug, Default)]
+pub struct IncrementalArgsEmitter {
+    emitted_bytes: usize,
+}
+
+impl IncrementalArgsEmitter {
+    /// Create a fresh tracker for one in-flight tool call.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return the newly arrived valid UTF-8 suffix of `full_args_so_far`, if any.
+    pub fn next_delta(&mut self, full_args_so_far: &str) -> Option<String> {
+        if full_args_so_far.len() <= self.emitted_bytes {
+            return None;
+        }
+        let mut end = full_args_so_far.len();
+        while end > self.emitted_bytes && !full_args_so_far.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end <= self.emitted_bytes || !full_args_so_far.is_char_boundary(self.emitted_bytes) {
+            return None;
+        }
+        let delta = full_args_so_far[self.emitted_bytes..end].to_string();
+        self.emitted_bytes = end;
+        (!delta.is_empty()).then_some(delta)
+    }
+
+    /// Reset cursor for the next tool call.
+    pub fn reset(&mut self) {
+        self.emitted_bytes = 0;
+    }
+}
+
 /// Splits a reply into text and tool calls as its text arrives.
 #[derive(Debug)]
 pub struct ToolStream {
@@ -1590,5 +1666,27 @@ mod tests {
             &["<|python_tag|>{'name': 'fetch_item', 'parameters': {'item_id': '7',}}"],
         );
         assert_eq!(events, vec![call("fetch_item", r#"{"item_id":7}"#)]);
+    }
+
+    #[test]
+    fn incremental_arg_deltas_and_normalization_work() {
+        let norm = normalize_tool_arguments_json(r#"{"z": 1, "a": {"y": 2, "x": 3}}"#).unwrap();
+        assert_eq!(norm, r#"{"a":{"x":3,"y":2},"z":1}"#);
+        let chunks = chunk_tool_argument_deltas(&norm, 8);
+        assert!(chunks.len() >= 2);
+        assert_eq!(chunks.concat(), norm);
+
+        let mut emitter = IncrementalArgsEmitter::new();
+        assert_eq!(
+            emitter.next_delta("{\"city\":").as_deref(),
+            Some("{\"city\":")
+        );
+        assert_eq!(emitter.next_delta("{\"city\":"), None);
+        assert_eq!(
+            emitter.next_delta("{\"city\":\"SF\"}").as_deref(),
+            Some("\"SF\"}")
+        );
+        emitter.reset();
+        assert_eq!(emitter.next_delta("{}").as_deref(), Some("{}"));
     }
 }

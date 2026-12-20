@@ -27,9 +27,10 @@ pub trait TensorLoader: Send + Sync {
     fn tensor_names(&self) -> Vec<String>;
 
     /// Whether the model holds a tensor called `name`.
-    fn has_tensor(&self, name: &str) -> bool {
-        self.tensor_names().iter().any(|n| n == name)
-    }
+    ///
+    /// Implementors must provide an index-backed lookup (typically O(1)) rather
+    /// than scanning [`tensor_names`](Self::tensor_names).
+    fn has_tensor(&self, name: &str) -> bool;
 
     /// Load a tensor by name, decoded to f32.
     fn load_tensor(&self, name: &str) -> Result<Array>;

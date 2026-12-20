@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::model_type::{
-    canonical_model_type, config_architectures, declined_family, effective_model_type,
+    ENCODER_CLASS_PREFIXES, architecture_spec_for_model_type, canonical_model_type,
+    config_architectures, declined_family, effective_model_type,
 };
 
 /// High-level modality / task category of a model directory.
@@ -332,8 +333,10 @@ fn build_llm_profile(
         });
     }
 
+    let matched_spec = architecture_spec_for_model_type(canon_type);
+
     // DiffusionGemma discrete block diffusion LM.
-    if matches!(canon_type, "diffusion_gemma" | "diffusion_gemma_text")
+    if matched_spec.is_some_and(|s| s.capabilities.diffusion_lm)
         || has_class("diffusiongemmaforblockdiffusion")
     {
         caps.chat = false;
@@ -356,27 +359,11 @@ fn build_llm_profile(
     }
 
     // Bidirectional encoder family.
-    if matches!(
-        canon_type,
-        "bert"
-            | "roberta"
-            | "xlm-roberta"
-            | "xlm_roberta"
-            | "camembert"
-            | "distilbert"
-            | "modernbert"
-    ) || arch_lower.iter().any(|c| {
-        [
-            "bert",
-            "roberta",
-            "xlmroberta",
-            "camembert",
-            "distilbert",
-            "modernbert",
-        ]
-        .iter()
-        .any(|p| c.starts_with(p))
-    }) {
+    if matched_spec.is_some_and(|s| s.capabilities.embedding)
+        || arch_lower
+            .iter()
+            .any(|c| ENCODER_CLASS_PREFIXES.iter().any(|p| c.starts_with(p)))
+    {
         caps.chat = false;
         caps.sft = false;
         caps.full_finetune = false;
@@ -428,174 +415,105 @@ fn build_llm_profile(
         caps.moe = true;
     }
 
-    let (family, matched) = match canon_type {
-        "llama" | "llama3" => {
-            caps.ane = !is_gguf;
-            ("Llama", true)
-        }
-        "llama4" | "llama4_text" => {
+    let (family, matched) = if let Some(spec) = matched_spec {
+        let sc = spec.capabilities;
+        caps.chat = sc.chat;
+        caps.serve = sc.serve;
+        caps.sft = sc.sft;
+        caps.packed_seq = sc.packed_seq;
+        caps.gguf_export = sc.gguf_export;
+        caps.ple = sc.ple;
+        caps.mtp = sc.mtp;
+        caps.dflash = sc.dflash;
+        caps.looped_depth = sc.looped_depth;
+        caps.reasoning_effort = sc.reasoning_effort;
+        if sc.moe {
             caps.moe = true;
-            ("Llama 4", true)
         }
-        "mllama" | "mllama_text_model" => {
-            caps.vision = true;
-            caps.chat_vision = false; // serve only until infer supports mllama
-            ("Llama 3.2 Vision", true)
-        }
-        "qwen2" | "qwen2_5" => {
-            caps.ane = !is_gguf;
-            ("Qwen 2 / 2.5", true)
-        }
-        "qwen2_vl" | "qwen2_vl_text" | "qwen2_5_vl" | "qwen2_5_vl_text" => {
-            caps.vision = true;
-            caps.video_input = true;
-            caps.chat_vision = false; // pmetal serve VLM only currently
-            ("Qwen 2/2.5 VL", true)
-        }
-        "qwen3" => {
-            caps.ane = !is_gguf;
-            caps.dflash = true;
-            caps.reasoning_effort = true;
-            ("Qwen 3", true)
-        }
-        "qwen3_vl" | "qwen3_vl_text" => {
-            caps.vision = true;
-            caps.video_input = true;
-            caps.chat_vision = false;
-            caps.reasoning_effort = true;
-            ("Qwen 3 VL", true)
-        }
-        "qwen3_moe" | "qwen3moe" => {
-            caps.moe = true;
-            caps.reasoning_effort = true;
-            ("Qwen 3 MoE", true)
-        }
-        "qwen3_vl_moe" | "qwen3_vl_moe_text" => {
-            caps.moe = true;
-            caps.vision = true;
-            caps.video_input = true;
-            caps.chat_vision = false;
-            caps.reasoning_effort = true;
-            ("Qwen 3 VL MoE", true)
-        }
-        "qwen3_next" | "qwen3next" | "qwen3_5" | "qwen3.5" | "qwen35" | "qwen3_5_text"
-        | "qwen3_5_moe" | "qwen35moe" | "qwen3_5_moe_text" | "qwen3_6" | "qwen3.6"
-        | "qwen3_6_text" | "qwen3_6_moe" | "qwen3_6_moe_text" | "fish_omni" | "fish_omni_text" => {
-            caps.packed_seq = false;
-            caps.mtp = true;
-            caps.reasoning_effort = true;
-            let has_vision_cfg = config.get("vision_config").is_some()
-                || config
-                    .get("architectures")
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .any(|n| n.contains("ConditionalGeneration"))
-                    });
-            if has_vision_cfg {
+        caps.ane = sc.ane && !is_gguf;
+
+        // Per-alias and per-config capability refinements driven off the
+        // declarative registry spec.
+        let family = match spec.id {
+            "Mllama" => {
                 caps.vision = true;
-                caps.chat_vision = true;
+                caps.chat_vision = false; // serve only until infer supports mllama
+                spec.profile_family
+            }
+            "Qwen2" if canon_type.contains("_vl") => {
+                caps.ane = false;
+                caps.vision = true;
                 caps.video_input = true;
+                caps.chat_vision = false; // pmetal serve VLM only currently
+                "Qwen 2/2.5 VL"
             }
-            if canon_type.contains("moe") {
-                caps.moe = true;
-            }
-            ("Qwen 3.5 / 3.6", true)
-        }
-        "qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4_moe_text" | "qwen4exp"
-        | "qwen4moe" => {
-            caps.packed_seq = false;
-            caps.ple = true;
-            caps.looped_depth = true;
-            caps.mtp = true;
-            caps.reasoning_effort = true;
-            if config.get("vision_config").is_some() {
+            "Qwen3" if canon_type.contains("_vl") => {
+                caps.ane = false;
+                caps.dflash = false;
                 caps.vision = true;
-                caps.chat_vision = true;
                 caps.video_input = true;
+                caps.chat_vision = false;
+                "Qwen 3 VL"
             }
-            if canon_type.contains("moe") || num_experts > 1 {
-                caps.moe = true;
-            }
-            ("Qwen 4 / 3.8 Next", true)
-        }
-        "mixtral" => {
-            caps.moe = true;
-            ("Mixtral", true)
-        }
-        "olmoe" => {
-            caps.moe = true;
-            ("OLMoE", true)
-        }
-        "glm4_moe" | "glm4moe" | "glm4_moe_lite" | "glm4moelite" => {
-            caps.moe = true;
-            ("GLM-4.5 MoE", true)
-        }
-        "gemma" | "gemma2" | "gemma3" | "gemma3_text" => {
-            caps.ane = canon_type == "gemma" && !is_gguf;
-            ("Gemma", true)
-        }
-        "gemma4" | "gemma4_text" | "gemma4_unified" | "gemma4_unified_text" => {
-            caps.ple = true;
-            caps.mtp = true;
-            if config.get("vision_config").is_some() {
+            "Qwen3MoE" if canon_type.contains("_vl") => {
                 caps.vision = true;
-                caps.chat_vision = true;
+                caps.video_input = true;
+                caps.chat_vision = false;
+                "Qwen 3 VL MoE"
             }
-            if num_experts > 1 {
-                caps.moe = true;
+            "Qwen3Next" => {
+                let has_vision_cfg = config.get("vision_config").is_some()
+                    || config
+                        .get("architectures")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .any(|n| n.contains("ConditionalGeneration"))
+                        });
+                if has_vision_cfg {
+                    caps.vision = true;
+                    caps.chat_vision = true;
+                    caps.video_input = true;
+                }
+                if canon_type.contains("moe") {
+                    caps.moe = true;
+                }
+                spec.profile_family
             }
-            ("Gemma 4", true)
-        }
-        "mistral" => {
-            caps.ane = !is_gguf;
-            ("Mistral", true)
-        }
-        "phi3" | "phi4" => {
-            caps.ane = !is_gguf;
-            ("Phi", true)
-        }
-        "deepseek_v2" | "deepseek_v3" | "deepseek_v32" | "deepseek2" | "glm_moe_dsa" => {
-            caps.moe = true;
-            ("DeepSeek", true)
-        }
-        "cohere" | "cohere2" | "command_r" | "command-r" => ("Cohere Command", true),
-        "granite" | "granitemoe" | "granitemoeshared" | "granitemoehybrid" => {
-            if canon_type.contains("moe") {
-                caps.moe = true;
+            "Qwen4Exp" => {
+                if config.get("vision_config").is_some() {
+                    caps.vision = true;
+                    caps.chat_vision = true;
+                    caps.video_input = true;
+                }
+                if canon_type.contains("moe") {
+                    caps.moe = true;
+                }
+                spec.profile_family
             }
-            ("Granite", true)
-        }
-        "nemotron_h" | "nemotronh" | "nemotron-h" => {
-            if num_experts > 1 {
-                caps.moe = true;
+            "Gemma" => {
+                caps.ane = canon_type == "gemma" && !is_gguf;
+                spec.profile_family
             }
-            ("Nemotron-H", true)
-        }
-        "gpt_oss" | "gptoss" | "gpt-oss" => {
-            caps.moe = true;
-            caps.reasoning_effort = true;
-            ("GPT-OSS", true)
-        }
-        "inkling2" | "inkling2_text" | "inkling2_loop" | "inkling2_loop_text" => {
-            caps.looped_depth = true;
-            if config.get("vision_config").is_some() {
-                caps.vision = true;
-                caps.chat_vision = true;
+            "Gemma4" | "Inkling2" => {
+                if config.get("vision_config").is_some() {
+                    caps.vision = true;
+                    caps.chat_vision = true;
+                }
+                spec.profile_family
             }
-            ("Inkling 2", true)
-        }
-        "nanbeige" => {
-            caps.looped_depth = true;
-            ("Nanbeige", true)
-        }
-        "lfm3" => ("LFM3", true),
-        "minicpm5_moe" => {
-            caps.moe = true;
-            ("MiniCPM5 MoE", true)
-        }
-        _ => ("", false),
+            "Granite" => {
+                if canon_type.contains("moe") {
+                    caps.moe = true;
+                }
+                spec.profile_family
+            }
+            _ => spec.profile_family,
+        };
+        (family, true)
+    } else {
+        ("", false)
     };
 
     if !matched && !is_gguf {
@@ -1942,5 +1860,58 @@ mod tests {
         assert_eq!(profile.category, ModelCategory::Refused);
         assert!(profile.unsupported_reason.is_some());
         assert!(profile.supported_jobs.is_empty());
+    }
+
+    #[test]
+    fn every_registered_architecture_builds_a_valid_profile() {
+        for spec in crate::model_type::ARCHITECTURE_REGISTRY {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = serde_json::json!({ "model_type": spec.primary_model_type() });
+            std::fs::write(tmp.path().join("config.json"), cfg.to_string()).unwrap();
+
+            let profile = inspect_model_dir(tmp.path(), false, Some("SafeTensors"), false, None);
+            assert_ne!(
+                profile.category,
+                ModelCategory::Unknown,
+                "{} ({}) resolved to Unknown",
+                spec.id,
+                spec.primary_model_type()
+            );
+            assert_ne!(
+                profile.category,
+                ModelCategory::Refused,
+                "{} ({}) resolved to Refused",
+                spec.id,
+                spec.primary_model_type()
+            );
+            assert_eq!(
+                profile.capabilities.embedding, spec.capabilities.embedding,
+                "{}: embedding mismatch",
+                spec.id
+            );
+            assert_eq!(
+                profile.capabilities.diffusion_lm, spec.capabilities.diffusion_lm,
+                "{}: diffusion_lm mismatch",
+                spec.id
+            );
+            assert_eq!(
+                profile.capabilities.ple, spec.capabilities.ple,
+                "{}: ple mismatch",
+                spec.id
+            );
+            assert_eq!(
+                profile.capabilities.mtp, spec.capabilities.mtp,
+                "{}: mtp mismatch",
+                spec.id
+            );
+            assert_eq!(
+                profile.capabilities.looped_depth, spec.capabilities.looped_depth,
+                "{}: looped_depth mismatch",
+                spec.id
+            );
+            if spec.capabilities.moe {
+                assert!(profile.capabilities.moe, "{}: expected moe=true", spec.id);
+            }
+        }
     }
 }

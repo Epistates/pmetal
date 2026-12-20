@@ -229,16 +229,53 @@ fn image_source_url(source: &Value) -> Result<String, String> {
     }
 }
 
-/// The text of a `tool_result`'s `content`: a string, or text blocks.
-fn tool_result_text(content: &Value) -> String {
+/// Convert a `tool_result`'s `content` into `(joined_text, optional_parts)`
+/// supporting both plain text and Anthropic image content blocks.
+fn tool_result_content(
+    content: &Value,
+    at: &dyn Fn(&str) -> ServeError,
+) -> Result<(String, Option<Vec<Value>>), ServeError> {
     match content {
-        Value::String(text) => text.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter_map(|b| b["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
+        Value::String(text) => Ok((text.clone(), None)),
+        Value::Array(blocks) => {
+            let mut text = String::new();
+            let mut parts = Vec::with_capacity(blocks.len());
+            let mut has_media = false;
+            for block in blocks {
+                match block["type"].as_str() {
+                    Some("text") => {
+                        let t = block["text"].as_str().unwrap_or_default();
+                        if !text.is_empty() && !t.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(t);
+                        parts.push(json!({"type": "text", "text": t}));
+                    }
+                    Some("image") => {
+                        let url = image_source_url(&block["source"]).map_err(|why| at(&why))?;
+                        parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
+                        has_media = true;
+                    }
+                    Some(other) => {
+                        return Err(ServeError::unsupported(
+                            "tool_result.content.type",
+                            format!("`{other}` blocks inside tool_result are not supported"),
+                        ));
+                    }
+                    None => {
+                        if let Some(t) = block["text"].as_str() {
+                            if !text.is_empty() && !t.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(t);
+                            parts.push(json!({"type": "text", "text": t}));
+                        }
+                    }
+                }
+            }
+            Ok((text, has_media.then_some(parts)))
+        }
+        _ => Ok((String::new(), None)),
     }
 }
 
@@ -302,9 +339,10 @@ impl AnthropicMessage {
                     let id = block["tool_use_id"]
                         .as_str()
                         .ok_or_else(|| at("a tool_result block needs `tool_use_id`"))?;
-                    let mut message =
-                        ChatMessage::text("tool", tool_result_text(&block["content"]));
+                    let (tr_text, tr_parts) = tool_result_content(&block["content"], &at)?;
+                    let mut message = ChatMessage::text("tool", tr_text);
                     message.tool_call_id = Some(id.to_owned());
+                    message.parts = tr_parts;
                     tool_messages.push(message);
                 }
                 Some(other) => {
@@ -815,12 +853,12 @@ impl BlockStream {
                     }),
                     &mut events,
                 );
-                events.push(MessageEvent::ContentBlockDelta {
-                    index: self.index(),
-                    delta: DeltaBlock::InputJson {
-                        partial_json: call.arguments,
-                    },
-                });
+                for partial_json in crate::tools::chunk_tool_argument_deltas(&call.arguments, 64) {
+                    events.push(MessageEvent::ContentBlockDelta {
+                        index: self.index(),
+                        delta: DeltaBlock::InputJson { partial_json },
+                    });
+                }
             }
             _ => {}
         }
@@ -1128,5 +1166,57 @@ mod tests {
         let events = BlockStream::default().closing();
         let kinds: Vec<_> = shape(&events).into_iter().map(|(k, _)| k).collect();
         assert_eq!(kinds, ["text", "content_block_stop"]);
+    }
+
+    #[test]
+    fn tool_result_supports_image_content_blocks() {
+        let msg: AnthropicMessage = serde_json::from_value(json!({
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": "toolu_img_1",
+                "content": [
+                    {"type": "text", "text": "screenshot captured"},
+                    {"type": "image", "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": "AAAA"
+                    }}
+                ]
+            }]
+        }))
+        .unwrap();
+        let chat = msg.to_chat_messages(0).unwrap();
+        assert_eq!(chat.len(), 1);
+        assert_eq!(chat[0].role, "tool");
+        assert_eq!(chat[0].tool_call_id.as_deref(), Some("toolu_img_1"));
+        assert_eq!(chat[0].content, "screenshot captured");
+        let parts = chat[0].parts.as_ref().expect("image parts preserved");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AAAA");
+    }
+
+    #[test]
+    fn large_tool_arguments_stream_incremental_input_json_deltas() {
+        let mut blocks = BlockStream::default();
+        let long_args = format!(r#"{{"query":"{}","limit":10}}"#, "a".repeat(160));
+        let events = blocks.events(Piece::ToolCall(ParsedCall {
+            name: "search".into(),
+            arguments: long_args.clone(),
+        }));
+        let deltas: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                MessageEvent::ContentBlockDelta {
+                    delta: DeltaBlock::InputJson { partial_json },
+                    ..
+                } => Some(partial_json.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(deltas.len() >= 2, "expected multiple incremental deltas");
+        assert_eq!(deltas.concat(), long_args);
     }
 }

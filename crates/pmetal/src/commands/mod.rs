@@ -31,6 +31,7 @@ pub(crate) mod infer;
 pub(crate) mod info;
 #[cfg(feature = "trainer")]
 pub(crate) mod init;
+pub(crate) mod log;
 #[cfg(feature = "trainer")]
 pub(crate) mod machine_load;
 #[cfg(feature = "merge")]
@@ -59,6 +60,7 @@ pub(crate) mod speech_training;
 #[cfg_attr(not(feature = "trainer"), allow(dead_code))]
 pub(crate) mod stop;
 pub(crate) mod tokenize;
+pub(crate) mod top;
 #[cfg(feature = "trainer")]
 pub(crate) mod train;
 #[cfg(all(feature = "speech", feature = "trainer"))]
@@ -73,6 +75,7 @@ pub(crate) mod train_mtp;
 pub(crate) mod train_tts;
 #[cfg(feature = "speech")]
 pub(crate) mod transcribe;
+pub(crate) mod update;
 #[cfg(feature = "image")]
 pub(crate) mod upscale;
 pub(crate) mod verify;

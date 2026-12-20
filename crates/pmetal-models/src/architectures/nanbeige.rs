@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::checkpointing::checkpointed_layer;
 use crate::common::{
     GqaAttnParams, PreNormDecoderLayer, RopeMode, SwiGluMlp, build_gqa_projections, build_lm_head,
-    gqa_sdpa_forward, project_lm_head, resolve_causal_mask,
+    build_rms_norm, gqa_sdpa_forward, project_lm_head, resolve_causal_mask,
 };
 use crate::{
     impl_attention_module, impl_causal_lm_forwards, impl_causal_lm_model, impl_model_config,
@@ -312,16 +312,12 @@ pub type NanbeigeDecoderLayer = PreNormDecoderLayer<NanbeigeAttention, NanbeigeM
 impl NanbeigeDecoderLayer {
     /// Create a new Nanbeige physical decoder layer.
     pub fn new(config: &NanbeigeConfig, layer_id: usize) -> Result<Self, Exception> {
-        Ok(Self {
-            self_attn: NanbeigeAttention::new(config, layer_id)?,
-            mlp: NanbeigeMLP::new(config)?,
-            input_layernorm: nn::RmsNormBuilder::new(config.hidden_size)
-                .eps(config.rms_norm_eps)
-                .build()?,
-            post_attention_layernorm: nn::RmsNormBuilder::new(config.hidden_size)
-                .eps(config.rms_norm_eps)
-                .build()?,
-        })
+        Self::new_rms_norm(
+            NanbeigeAttention::new(config, layer_id)?,
+            NanbeigeMLP::new(config)?,
+            config.hidden_size,
+            config.rms_norm_eps,
+        )
     }
 }
 
@@ -344,9 +340,7 @@ impl NanbeigeModel {
         let layers = (0..config.num_hidden_layers)
             .map(|layer_id| NanbeigeDecoderLayer::new(&config, layer_id as usize))
             .collect::<Result<Vec<_>, _>>()?;
-        let norm = nn::RmsNormBuilder::new(config.hidden_size)
-            .eps(config.rms_norm_eps)
-            .build()?;
+        let norm = build_rms_norm(config.hidden_size, config.rms_norm_eps)?;
         Ok(Self {
             config,
             embed_tokens,

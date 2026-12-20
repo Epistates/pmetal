@@ -34,13 +34,213 @@
 //! own placeholder exactly as the reference processor's `apply_chat_template`
 //! does.
 
+use std::collections::{HashMap, VecDeque};
+
 use base64::Engine as _;
 use pmetal_data::chat_templates::{ContentPart, Message};
 use pmetal_data::qwen_vl_processing::{RgbImage, VideoFrames, decode_image};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::error::{ServeError, ServeResult};
 use crate::types::ChatMessage;
+
+/// Bounds for [`VisionImageCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisionCacheConfig {
+    /// Maximum number of cached images.
+    pub max_entries: usize,
+    /// Maximum aggregate byte size of cached entries.
+    pub max_bytes: usize,
+}
+
+impl Default for VisionCacheConfig {
+    fn default() -> Self {
+        Self {
+            max_entries: 64,
+            max_bytes: 128 * 1024 * 1024, // 128 MiB
+        }
+    }
+}
+
+/// Snapshot of [`VisionImageCache`] occupancy and hit-rate counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisionCacheStats {
+    pub entries: usize,
+    pub bytes: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+/// Hardened SHA-256-keyed bounded LRU cache for prepared/encoded vision payloads.
+#[derive(Debug)]
+pub struct VisionImageCache {
+    config: VisionCacheConfig,
+    entries: HashMap<[u8; 32], Vec<u8>>,
+    order: VecDeque<[u8; 32]>,
+    bytes: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl VisionImageCache {
+    /// Create a new bounded cache with `config`.
+    pub fn new(config: VisionCacheConfig) -> Self {
+        Self {
+            config,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    /// Compute the SHA-256 cache key for raw image bytes or base64 payload.
+    pub fn key_for(payload: &[u8]) -> [u8; 32] {
+        Sha256::digest(payload).into()
+    }
+
+    fn touch(&mut self, key: &[u8; 32]) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(*key);
+    }
+
+    fn evict_one(&mut self) -> bool {
+        let Some(oldest) = self.order.pop_front() else {
+            return false;
+        };
+        if let Some(removed) = self.entries.remove(&oldest) {
+            self.bytes = self.bytes.saturating_sub(removed.len());
+            self.evictions += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Look up a cached prepared image by its SHA-256 key, updating LRU order.
+    pub fn get(&mut self, key: &[u8; 32]) -> Option<&[u8]> {
+        if self.entries.contains_key(key) {
+            self.hits += 1;
+            self.touch(key);
+            self.entries.get(key).map(Vec::as_slice)
+        } else {
+            self.misses += 1;
+            None
+        }
+    }
+
+    /// Insert prepared bytes under `key`, evicting LRU entries as needed to stay
+    /// within `max_entries` and `max_bytes`. Returns `false` if the single item
+    /// exceeds `max_bytes` or caching is disabled.
+    pub fn insert(&mut self, key: [u8; 32], value: Vec<u8>) -> bool {
+        if self.config.max_entries == 0 || self.config.max_bytes == 0 {
+            return false;
+        }
+        if value.len() > self.config.max_bytes {
+            return false;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(prev.len());
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        }
+        while self.entries.len() >= self.config.max_entries
+            || self.bytes.saturating_add(value.len()) > self.config.max_bytes
+        {
+            if !self.evict_one() {
+                break;
+            }
+        }
+        self.bytes += value.len();
+        self.entries.insert(key, value);
+        self.order.push_back(key);
+        true
+    }
+
+    /// Current cache statistics.
+    pub fn stats(&self) -> VisionCacheStats {
+        VisionCacheStats {
+            entries: self.entries.len(),
+            bytes: self.bytes,
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+        }
+    }
+}
+
+/// Strategy for dividing a request's pixel budget across multiple images
+/// (`--vision-image-share`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VisionImageShare {
+    /// Divide evenly across all images in the request (capped by `MAX_IMAGE_PIXELS`).
+    Auto,
+    /// Fixed fraction `(0, 1]` of the total request pixel budget per image.
+    Fixed(f32),
+}
+
+/// Parse a `--vision-image-share` specification (`"auto"` or `"fixed:<0..=1>"`).
+pub fn parse_vision_image_share(raw: &str) -> Result<VisionImageShare, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed == "auto" {
+        return Ok(VisionImageShare::Auto);
+    }
+    if let Some(rest) = trimmed.strip_prefix("fixed:") {
+        let frac: f32 = rest
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid --vision-image-share fixed value: {rest:?}"))?;
+        if !frac.is_finite() || frac <= 0.0 || frac > 1.0 {
+            return Err("--vision-image-share fixed fraction must be in (0, 1]".to_string());
+        }
+        return Ok(VisionImageShare::Fixed(frac));
+    }
+    Err(format!(
+        "invalid --vision-image-share {raw:?}: expected `auto` or `fixed:<fraction>`"
+    ))
+}
+
+/// Compute the per-image pixel ceiling under `share`.
+pub fn per_image_pixel_budget(
+    max_total_pixels: u64,
+    num_images: usize,
+    share: VisionImageShare,
+) -> u64 {
+    let raw = match share {
+        VisionImageShare::Auto => max_total_pixels / (num_images.max(1) as u64),
+        VisionImageShare::Fixed(frac) => {
+            ((max_total_pixels as f64) * f64::from(frac)).round() as u64
+        }
+    };
+    raw.clamp(1, MAX_IMAGE_PIXELS)
+}
+
+/// Filter requested TTS delivery control tags against an explicit allowlist
+/// (`--allowed-controls`), returning `(accepted, rejected)`.
+pub fn filter_tts_controls(requested: &[String], allowed: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut accepted = Vec::new();
+    let mut rejected = Vec::new();
+    for ctrl in requested {
+        let norm = ctrl.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            continue;
+        }
+        if allowed.iter().any(|a| a.trim().eq_ignore_ascii_case(&norm)) {
+            accepted.push(norm);
+        } else {
+            rejected.push(norm);
+        }
+    }
+    (accepted, rejected)
+}
 
 /// One image or video as the request sent it: base64 payloads, not yet
 /// decoded.
@@ -647,5 +847,55 @@ mod tests {
             decode_media(&not_an_image),
             Err(ServeError::BadRequest(message)) if message.contains("could not decode image")
         ));
+    }
+
+    #[test]
+    fn vision_lru_cache_enforces_bytes_and_eviction_order() {
+        let mut cache = VisionImageCache::new(VisionCacheConfig {
+            max_entries: 3,
+            max_bytes: 10,
+        });
+        let k1 = VisionImageCache::key_for(b"img-1");
+        let k2 = VisionImageCache::key_for(b"img-2");
+        let k3 = VisionImageCache::key_for(b"img-3");
+        assert!(cache.insert(k1, vec![1; 4]));
+        assert!(cache.insert(k2, vec![2; 4]));
+        // Oversized single item is rejected without corrupting existing entries.
+        assert!(!cache.insert(k3, vec![3; 12]));
+        // Touch k1 so k2 becomes least-recently used.
+        assert_eq!(cache.get(&k1), Some(&[1u8; 4][..]));
+        // Inserting 4 bytes evicts k2 (LRU), leaving k1 + k3 (8 bytes <= 10).
+        assert!(cache.insert(k3, vec![3; 4]));
+        assert!(cache.get(&k2).is_none());
+        assert!(cache.get(&k1).is_some());
+        assert!(cache.get(&k3).is_some());
+        let st = cache.stats();
+        assert_eq!(st.entries, 2);
+        assert_eq!(st.bytes, 8);
+        assert_eq!(st.evictions, 1);
+    }
+
+    #[test]
+    fn image_share_budget_and_tts_control_allowlist_work() {
+        assert_eq!(
+            parse_vision_image_share("auto").unwrap(),
+            VisionImageShare::Auto
+        );
+        let fixed = parse_vision_image_share("fixed:0.25").unwrap();
+        assert_eq!(fixed, VisionImageShare::Fixed(0.25));
+        assert!(parse_vision_image_share("fixed:0").is_err());
+        assert!(parse_vision_image_share("fixed:1.5").is_err());
+        assert_eq!(per_image_pixel_budget(200_000_000, 4, fixed), 50_000_000);
+        assert_eq!(
+            per_image_pixel_budget(200_000_000, 4, VisionImageShare::Auto),
+            50_000_000
+        );
+
+        let (ok, bad) = filter_tts_controls(
+            &["Laugh".into(), "Shell".into(), "whisper".into()],
+            &["laugh".into(), "whisper".into()],
+        );
+        assert_eq!(ok, vec!["laugh", "whisper"]);
+        assert_eq!(bad, vec!["shell"]);
     }
 }

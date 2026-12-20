@@ -47,7 +47,6 @@
 
 use crate::common::{shard_gqa_projections, validate_gqa_projections};
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 
 use pmetal_runtime::compat::{Array, Exception, Param, nn, ops};
@@ -1999,97 +1998,6 @@ impl Gemma4ForCausalLM {
         }
     }
 
-    /// Whether any MoE layer holds placeholder routed experts awaiting offload.
-    pub fn requires_expert_offloading(&self) -> bool {
-        self.model
-            .layers
-            .iter()
-            .any(|l| l.moe.as_ref().is_some_and(|m| m.experts.is_placeholder()))
-    }
-
-    /// The shared SSD/NVMe expert reader, once [`Self::enable_expert_offloading`] has run.
-    pub fn offloaded_experts(&self) -> Option<&Arc<crate::expert_offload::OffloadedExperts>> {
-        self.model.layers.iter().find_map(|l| {
-            l.moe
-                .as_ref()
-                .and_then(|m| m.experts.offloaded.as_ref().map(|(_, e)| e))
-        })
-    }
-
-    /// Serve routed experts from `experts_dir` on SSD/NVMe instead of RAM.
-    pub fn enable_expert_offloading(&mut self, experts_dir: &Path) -> Result<(), Exception> {
-        self.enable_expert_offloading_inner(experts_dir, None)
-    }
-
-    /// Serve routed experts from `experts_dir` with an explicit slab budget in bytes.
-    pub fn enable_expert_offloading_with_slab_bytes(
-        &mut self,
-        experts_dir: &Path,
-        slab_bytes: usize,
-    ) -> Result<(), Exception> {
-        self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
-    }
-
-    /// Serve routed experts from `experts_dir` with explicit slab and LRU cache options.
-    pub fn enable_expert_offloading_with_options(
-        &mut self,
-        experts_dir: &Path,
-        options: crate::expert_offload::ExpertOffloadOptions,
-    ) -> Result<(), Exception> {
-        self.enable_expert_offloading_with_opts_inner(experts_dir, options)
-    }
-
-    fn enable_expert_offloading_inner(
-        &mut self,
-        experts_dir: &Path,
-        slab_bytes: Option<usize>,
-    ) -> Result<(), Exception> {
-        let mut opts = crate::expert_offload::ExpertOffloadOptions::default();
-        if let Some(bytes) = slab_bytes {
-            opts.slab_bytes = bytes;
-        }
-        self.enable_expert_offloading_with_opts_inner(experts_dir, opts)
-    }
-
-    fn enable_expert_offloading_with_opts_inner(
-        &mut self,
-        experts_dir: &Path,
-        options: crate::expert_offload::ExpertOffloadOptions,
-    ) -> Result<(), Exception> {
-        let moe_layers: Vec<(usize, &mut Gemma4MoeBlock)> = self
-            .model
-            .layers
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(i, l)| l.moe.as_mut().map(|m| (i, m)))
-            .collect();
-        if moe_layers.is_empty() {
-            return Err(Exception::custom("no MoE layers found to offload"));
-        }
-        let experts = crate::expert_offload::OffloadedExperts::open_shared_with_options(
-            experts_dir,
-            options,
-        )?;
-        let expected = self.config.num_experts.unwrap_or(0) as usize;
-        let count = moe_layers.len();
-        for (layer_idx, block) in moe_layers {
-            experts.validate_layer(
-                layer_idx,
-                expected,
-                crate::expert_layout::ExpertPackKind::Gated,
-                experts_dir,
-            )?;
-            block.experts.attach_offload(layer_idx, experts.clone());
-        }
-        tracing::info!(
-            moe_layers = count,
-            expert_size_mb = experts.layout().expert_size as f64 / 1e6,
-            dir = %experts_dir.display(),
-            "SSD expert offloading enabled (Gemma 4)"
-        );
-        Ok(())
-    }
-
     pub fn forward_with_capture(
         &mut self,
         input_ids: &Array,
@@ -2180,6 +2088,38 @@ impl Gemma4ForCausalLM {
         Ok(())
     }
 }
+
+crate::impl_moe_offloadable!(
+    Gemma4ForCausalLM,
+    requires: |this| this
+        .model
+        .layers
+        .iter()
+        .any(|l| l.moe.as_ref().is_some_and(|m| m.experts.is_placeholder())),
+    offloaded: |this| this.model.layers.iter().find_map(|l| {
+        l.moe
+            .as_ref()
+            .and_then(|m| m.experts.offloaded.as_ref().map(|(_, e)| e))
+    }),
+    attach: |this, experts_dir, options| {
+        let expected = this.config.num_experts.unwrap_or(0) as usize;
+        let moe_layers: Vec<(usize, &mut Gemma4MoeBlock)> = this
+            .model
+            .layers
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, l)| l.moe.as_mut().map(|m| (i, m)))
+            .collect();
+        crate::common::moe_offload::attach_gated_offload_with_options(
+            "Gemma 4",
+            experts_dir,
+            options,
+            expected,
+            moe_layers,
+            |block, layer_idx, experts| block.experts.attach_offload(layer_idx, experts),
+        )
+    },
+);
 
 // ----------------------------------------------------------------------------
 // Weight loading

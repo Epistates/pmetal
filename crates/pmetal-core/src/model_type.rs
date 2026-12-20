@@ -1,20 +1,18 @@
-//! What a checkpoint's `config.json` says it is, and which families pmetal
-//! refuses by name.
+//! What a checkpoint's `config.json` says it is, the declarative registry of
+//! supported architectures, and which families pmetal refuses by name.
 //!
 //! Every surface that has to decide whether it can run a checkpoint (the
-//! loader, the native engines, the sampling presets, the Hub fit estimate)
-//! starts from the same two facts: the `model_type`, and the `architectures`
-//! class names. They used to be read four different ways, and the loose ones
-//! sent a family pmetal does not implement to the nearest one it does: the
-//! name contained `qwen`, `mistral` or `deepseek`, so it ran as one, and the
-//! weight audit then failed with a count of tensors nothing consumed, or the
-//! model loaded and computed something else. This module is the one reading of
-//! a config, and the one list of what is declined.
-//!
-//! The supported side, which maps a `model_type` to an architecture, lives
-//! with the architectures in `pmetal-models`. The refused side is plain data
-//! and lives here so the crates that cannot depend on the models (the Hub
-//! estimate, the data crate) can say so too.
+//! loader, the native engines, the sampling presets, the Hub fit estimate, and
+//! `ModelProfile` capability discovery) starts from the same two facts: the
+//! `model_type`, and the `architectures` class names. This module holds:
+//! - Canonical parsing helpers ([`canonical_model_type`], [`effective_model_type`],
+//!   [`config_architectures`], [`index_topk`])
+//! - The single source-of-truth declarative [`ARCHITECTURE_REGISTRY`] mapping
+//!   every supported architecture to its canonical `model_type` aliases, exact
+//!   HuggingFace class names, display label, loader/offload/vision/LoRA flags,
+//!   and static capability metadata
+//! - The explicit refusal table ([`unsupported_family`], [`declined_family`]) so
+//!   unsupported families are declined by name rather than guessed.
 
 use serde_json::Value;
 
@@ -648,6 +646,745 @@ pub fn refused_classes() -> impl Iterator<Item = (&'static str, &'static str)> {
         .flat_map(|row| row.classes.iter().map(|c| (row.family, *c)))
 }
 
+// ============================================================================
+// Declarative Architecture Registry (Single Source of Truth)
+// ============================================================================
+
+/// Static capability profile of a supported model architecture.
+///
+/// Consumed by [`crate::capabilities`] to derive [`crate::ModelCapabilities`]
+/// and by `pmetal-models` to expose uniform architecture metadata without
+/// duplicating per-family tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ArchitectureCapabilities {
+    /// Usable in interactive chat (`pmetal infer`).
+    pub chat: bool,
+    /// Usable as a `pmetal serve` endpoint.
+    pub serve: bool,
+    /// Supports LoRA / QLoRA SFT (`pmetal train`).
+    pub sft: bool,
+    /// Compatible with Apple Neural Engine (`--ane` / `--backend ane`) when non-GGUF.
+    pub ane: bool,
+    /// Always a Mixture-of-Experts architecture (even when `num_experts` is omitted).
+    pub moe: bool,
+    /// Supports Per-Layer Embedding disk offload (`--ple-model`, `--ple-offload`).
+    pub ple: bool,
+    /// Supports Multi-Token Prediction (`--mtp`, `train-mtp`).
+    pub mtp: bool,
+    /// Compatible target/drafter for DFlash speculative decoding.
+    pub dflash: bool,
+    /// Supports looped-depth execution (`--loop-layers`).
+    pub looped_depth: bool,
+    /// Supports packed sequences during training.
+    pub packed_seq: bool,
+    /// Supports GGUF / MLX causal quantization (`pmetal quantize`).
+    pub gguf_export: bool,
+    /// Supports `reasoning_effort` control in chat template.
+    pub reasoning_effort: bool,
+    /// Bidirectional embedding encoder.
+    pub embedding: bool,
+    /// Block-diffusion language model.
+    pub diffusion_lm: bool,
+}
+
+impl ArchitectureCapabilities {
+    /// Default capability baseline for a causal LLM decoder.
+    pub const fn causal_llm() -> Self {
+        Self {
+            chat: true,
+            serve: true,
+            sft: true,
+            ane: false,
+            moe: false,
+            ple: false,
+            mtp: false,
+            dflash: false,
+            looped_depth: false,
+            packed_seq: true,
+            gguf_export: true,
+            reasoning_effort: false,
+            embedding: false,
+            diffusion_lm: false,
+        }
+    }
+
+    /// Default capability baseline for a bidirectional encoder embedding model.
+    pub const fn encoder() -> Self {
+        Self {
+            chat: false,
+            serve: true,
+            sft: false,
+            ane: false,
+            moe: false,
+            ple: false,
+            mtp: false,
+            dflash: false,
+            looped_depth: false,
+            packed_seq: true,
+            gguf_export: false,
+            reasoning_effort: false,
+            embedding: true,
+            diffusion_lm: false,
+        }
+    }
+
+    /// Default capability baseline for a block-diffusion language model.
+    pub const fn diffusion_lm() -> Self {
+        Self {
+            chat: false,
+            serve: false,
+            sft: false,
+            ane: false,
+            moe: false,
+            ple: false,
+            mtp: false,
+            dflash: false,
+            looped_depth: false,
+            packed_seq: false,
+            gguf_export: false,
+            reasoning_effort: false,
+            embedding: false,
+            diffusion_lm: true,
+        }
+    }
+
+    /// Set ANE compatibility.
+    pub const fn with_ane(mut self, ane: bool) -> Self {
+        self.ane = ane;
+        self
+    }
+
+    /// Mark architecture as always-MoE.
+    pub const fn with_moe(mut self, moe: bool) -> Self {
+        self.moe = moe;
+        self
+    }
+
+    /// Set Per-Layer Embedding offload support.
+    pub const fn with_ple(mut self, ple: bool) -> Self {
+        self.ple = ple;
+        self
+    }
+
+    /// Set Multi-Token Prediction support.
+    pub const fn with_mtp(mut self, mtp: bool) -> Self {
+        self.mtp = mtp;
+        self
+    }
+
+    /// Set DFlash speculative decoding support.
+    pub const fn with_dflash(mut self, dflash: bool) -> Self {
+        self.dflash = dflash;
+        self
+    }
+
+    /// Set looped-depth execution support.
+    pub const fn with_looped_depth(mut self, looped_depth: bool) -> Self {
+        self.looped_depth = looped_depth;
+        self
+    }
+
+    /// Set packed sequence training support.
+    pub const fn with_packed_seq(mut self, packed_seq: bool) -> Self {
+        self.packed_seq = packed_seq;
+        self
+    }
+
+    /// Set `reasoning_effort` chat template support.
+    pub const fn with_reasoning_effort(mut self, reasoning_effort: bool) -> Self {
+        self.reasoning_effort = reasoning_effort;
+        self
+    }
+}
+
+/// Declarative specification for one supported PMetal architecture.
+///
+/// Serves as the single source of truth shared between `pmetal-core`
+/// (`capabilities`) and `pmetal-models` (`ModelArchitecture`, `resolve`,
+/// `DynamicModel`, and `MoeOffloadable`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchitectureSpec {
+    /// Bare Rust variant identifier (e.g. `"Llama"`, `"Qwen3Next"`).
+    pub id: &'static str,
+    /// Human-readable display name used by `ModelArchitecture`'s `Display`.
+    pub display_name: &'static str,
+    /// Family label reported by [`crate::ModelProfile::family`].
+    pub profile_family: &'static str,
+    /// Canonical `model_type` aliases routed to this architecture; index `0` is
+    /// the primary `model_type`.
+    pub model_types: &'static [&'static str],
+    /// Exact lower-cased HuggingFace `architectures` class names routed to this
+    /// architecture.
+    pub classes: &'static [&'static str],
+    /// Whether the loader honours `DynamicModelLoadOptions::keep_quantized`.
+    pub keeps_quantized_packed: bool,
+    /// Whether SSD/NVMe routed-expert offloading (`MoeOffloadable`) is wired up.
+    pub supports_moe_offload: bool,
+    /// Whether this architecture family supports vision / multimodal inputs.
+    pub supports_vision: bool,
+    /// Whether LoRA / QLoRA adapter attachment is supported on this architecture.
+    pub supports_lora: bool,
+    /// Static capability metadata for surfaces and job pickers.
+    pub capabilities: ArchitectureCapabilities,
+}
+
+impl ArchitectureSpec {
+    /// The architecture's primary canonical `model_type` string.
+    pub const fn primary_model_type(&self) -> &'static str {
+        self.model_types[0]
+    }
+}
+
+/// Encoder family prefixes recognised by [`is_encoder_class`].
+///
+/// Paired with [`ENCODER_CLASS_HEADS`] so `BertForMaskedLM`, `RobertaModel`,
+/// `XLMRobertaForTokenClassification`, and `ModernBertModel` route to `Bert`
+/// while `AlbertModel` and `DebertaModel` do not.
+pub const ENCODER_CLASS_PREFIXES: &[&str] = &[
+    "bert",
+    "roberta",
+    "xlmroberta",
+    "camembert",
+    "distilbert",
+    "modernbert",
+];
+
+/// Encoder task-head suffixes paired with [`ENCODER_CLASS_PREFIXES`].
+pub const ENCODER_CLASS_HEADS: &[&str] = &[
+    "model",
+    "formaskedlm",
+    "forsequenceclassification",
+    "fortokenclassification",
+    "forquestionanswering",
+    "formultiplechoice",
+    "forpretraining",
+    "fornextsentenceprediction",
+    "lmheadmodel",
+];
+
+/// Whether a lower-cased HuggingFace class name is a supported BERT / RoBERTa /
+/// ModernBERT encoder class.
+pub fn is_encoder_class(lower: &str) -> bool {
+    ENCODER_CLASS_PREFIXES.iter().any(|prefix| {
+        lower
+            .strip_prefix(prefix)
+            .is_some_and(|head| ENCODER_CLASS_HEADS.contains(&head))
+    })
+}
+
+/// Const string equality helper for compile-time sync assertions between
+/// [`ARCHITECTURE_REGISTRY`] and downstream architecture enums.
+pub const fn const_str_eq(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Single source-of-truth declarative registry of every architecture supported
+/// by PMetal, ordered identically to `pmetal_models::ModelArchitecture::ALL`.
+pub const ARCHITECTURE_REGISTRY: &[ArchitectureSpec] = &[
+    ArchitectureSpec {
+        id: "Llama",
+        display_name: "Llama",
+        profile_family: "Llama",
+        model_types: &["llama", "llama3"],
+        classes: &["llamaforcausallm"],
+        keeps_quantized_packed: true,
+        supports_moe_offload: false,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm().with_ane(true),
+    },
+    ArchitectureSpec {
+        id: "Llama4",
+        display_name: "Llama 4",
+        profile_family: "Llama 4",
+        model_types: &["llama4", "llama4_text"],
+        classes: &["llama4forcausallm", "llama4forconditionalgeneration"],
+        keeps_quantized_packed: true,
+        supports_moe_offload: true,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm().with_moe(true),
+    },
+    ArchitectureSpec {
+        id: "Qwen2",
+        display_name: "Qwen 2",
+        profile_family: "Qwen 2 / 2.5",
+        model_types: &[
+            "qwen2",
+            "qwen2_5",
+            "qwen2_vl",
+            "qwen2_vl_text",
+            "qwen2_5_vl",
+            "qwen2_5_vl_text",
+        ],
+        classes: &[
+            "qwen2forcausallm",
+            "qwen2vlforconditionalgeneration",
+            "qwen2_5_vlforconditionalgeneration",
+        ],
+        keeps_quantized_packed: true,
+        supports_moe_offload: false,
+        supports_vision: true,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm().with_ane(true),
+    },
+    ArchitectureSpec {
+        id: "Qwen3",
+        display_name: "Qwen 3",
+        profile_family: "Qwen 3",
+        model_types: &["qwen3", "qwen3_vl", "qwen3_vl_text"],
+        classes: &["qwen3forcausallm", "qwen3vlforconditionalgeneration"],
+        keeps_quantized_packed: true,
+        supports_moe_offload: false,
+        supports_vision: true,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm()
+            .with_ane(true)
+            .with_dflash(true)
+            .with_reasoning_effort(true),
+    },
+    ArchitectureSpec {
+        id: "Qwen3MoE",
+        display_name: "Qwen 3 MoE",
+        profile_family: "Qwen 3 MoE",
+        model_types: &["qwen3_moe", "qwen3moe", "qwen3_vl_moe", "qwen3_vl_moe_text"],
+        classes: &["qwen3moeforcausallm", "qwen3vlmoeforconditionalgeneration"],
+        keeps_quantized_packed: true,
+        supports_moe_offload: true,
+        supports_vision: true,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm()
+            .with_moe(true)
+            .with_reasoning_effort(true),
+    },
+    ArchitectureSpec {
+        id: "Mixtral",
+        display_name: "Mixtral",
+        profile_family: "Mixtral",
+        model_types: &["mixtral"],
+        classes: &["mixtralforcausallm"],
+        keeps_quantized_packed: true,
+        supports_moe_offload: true,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm().with_moe(true),
+    },
+    ArchitectureSpec {
+        id: "Olmoe",
+        display_name: "OLMoE",
+        profile_family: "OLMoE",
+        model_types: &["olmoe"],
+        classes: &["olmoeforcausallm"],
+        keeps_quantized_packed: true,
+        supports_moe_offload: true,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm().with_moe(true),
+    },
+    ArchitectureSpec {
+        id: "Glm4Moe",
+        display_name: "GLM-4.5 MoE",
+        profile_family: "GLM-4.5 MoE",
+        model_types: &["glm4_moe", "glm4moe", "glm4_moe_lite", "glm4moelite"],
+        classes: &["glm4moeforcausallm", "glm4moeliteforcausallm"],
+        keeps_quantized_packed: true,
+        supports_moe_offload: true,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm().with_moe(true),
+    },
+    ArchitectureSpec {
+        id: "Gemma",
+        display_name: "Gemma",
+        profile_family: "Gemma",
+        model_types: &["gemma", "gemma2", "gemma3", "gemma3_text"],
+        classes: &[
+            "gemmaforcausallm",
+            "gemma2forcausallm",
+            "gemma3forcausallm",
+            "gemma3forconditionalgeneration",
+        ],
+        keeps_quantized_packed: true,
+        supports_moe_offload: false,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm().with_ane(true),
+    },
+    ArchitectureSpec {
+        id: "Mistral",
+        display_name: "Mistral",
+        profile_family: "Mistral",
+        model_types: &["mistral"],
+        classes: &["mistralforcausallm"],
+        keeps_quantized_packed: true,
+        supports_moe_offload: false,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm().with_ane(true),
+    },
+    ArchitectureSpec {
+        id: "Phi",
+        display_name: "Phi",
+        profile_family: "Phi",
+        // `ModelArchitecture::Phi` is a Phi-3 implementation; `model_type: "phi"`
+        // is Phi-1 / Phi-1.5 / Phi-2 and is explicitly declined in `REFUSALS`.
+        model_types: &["phi3"],
+        classes: &["phi3forcausallm"],
+        keeps_quantized_packed: true,
+        supports_moe_offload: false,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm().with_ane(true),
+    },
+    ArchitectureSpec {
+        id: "Phi4",
+        display_name: "Phi 4",
+        profile_family: "Phi",
+        model_types: &["phi4"],
+        classes: &[],
+        keeps_quantized_packed: true,
+        supports_moe_offload: false,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm().with_ane(true),
+    },
+    ArchitectureSpec {
+        id: "DeepSeek",
+        display_name: "DeepSeek",
+        profile_family: "DeepSeek",
+        model_types: &[
+            "deepseek_v2",
+            "deepseek_v3",
+            "deepseek_v32",
+            // GGUF spelling of V2 and V3.
+            "deepseek2",
+            // GLM-5 DSA shares DeepSeek-V3 MLA + Lightning Indexer + group-routed MoE.
+            "glm_moe_dsa",
+        ],
+        classes: &[
+            "deepseekv2forcausallm",
+            "deepseekv3forcausallm",
+            "deepseekv32forcausallm",
+            "glmmoedsaforcausallm",
+        ],
+        keeps_quantized_packed: true,
+        supports_moe_offload: true,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm().with_moe(true),
+    },
+    ArchitectureSpec {
+        id: "Cohere",
+        display_name: "Cohere",
+        profile_family: "Cohere Command",
+        model_types: &["cohere", "cohere2", "command_r", "command-r"],
+        classes: &["cohereforcausallm", "cohere2forcausallm"],
+        keeps_quantized_packed: true,
+        supports_moe_offload: false,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm(),
+    },
+    ArchitectureSpec {
+        id: "Granite",
+        display_name: "Granite",
+        profile_family: "Granite",
+        model_types: &[
+            "granite",
+            "granitemoe",
+            "granitemoeshared",
+            "granitemoehybrid",
+        ],
+        classes: &[
+            "graniteforcausallm",
+            "granitemoeforcausallm",
+            "granitemoesharedforcausallm",
+            "granitemoehybridforcausallm",
+        ],
+        keeps_quantized_packed: true,
+        supports_moe_offload: true,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm(),
+    },
+    ArchitectureSpec {
+        id: "NemotronH",
+        display_name: "NemotronH",
+        profile_family: "Nemotron-H",
+        model_types: &["nemotron_h", "nemotronh", "nemotron-h"],
+        classes: &["nemotronhforcausallm"],
+        keeps_quantized_packed: true,
+        supports_moe_offload: true,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm(),
+    },
+    ArchitectureSpec {
+        id: "Qwen3Next",
+        display_name: "Qwen 3.5 / 3.6",
+        profile_family: "Qwen 3.5 / 3.6",
+        model_types: &[
+            "qwen3_next",
+            "qwen3next",
+            "qwen3_5",
+            "qwen3.5",
+            "qwen35",
+            "qwen3_5_text",
+            "qwen3_5_moe",
+            "qwen35moe",
+            "qwen3_5_moe_text",
+            "qwen3_6",
+            "qwen3.6",
+            "qwen3_6_text",
+            "qwen3_6_moe",
+            "qwen3_6_moe_text",
+            "fish_omni",
+            "fish_omni_text",
+        ],
+        classes: &[
+            "qwen3nextforcausallm",
+            "qwen3_5forconditionalgeneration",
+            "qwen3_5forcausallm",
+            "qwen3_5model",
+            "qwen3_5moeforconditionalgeneration",
+            "qwen3_5moeforcausallm",
+            "qwen3_6forconditionalgeneration",
+            "qwen3_6forcausallm",
+            "qwen3_6moeforconditionalgeneration",
+            "qwen3_6moeforcausallm",
+            "fishomnimodel",
+        ],
+        keeps_quantized_packed: true,
+        supports_moe_offload: true,
+        supports_vision: true,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm()
+            .with_packed_seq(false)
+            .with_mtp(true)
+            .with_reasoning_effort(true),
+    },
+    ArchitectureSpec {
+        id: "GptOss",
+        display_name: "GPT-OSS",
+        profile_family: "GPT-OSS",
+        model_types: &["gpt_oss", "gptoss", "gpt-oss"],
+        classes: &["gptossforcausallm"],
+        keeps_quantized_packed: true,
+        supports_moe_offload: false,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm()
+            .with_moe(true)
+            .with_reasoning_effort(true),
+    },
+    ArchitectureSpec {
+        id: "Gemma4",
+        display_name: "Gemma 4",
+        profile_family: "Gemma 4",
+        model_types: &[
+            "gemma4",
+            "gemma4_text",
+            "gemma4_unified",
+            "gemma4_unified_text",
+        ],
+        classes: &[
+            "gemma4forcausallm",
+            "gemma4forconditionalgeneration",
+            "gemma4unifiedforconditionalgeneration",
+        ],
+        keeps_quantized_packed: true,
+        supports_moe_offload: true,
+        supports_vision: true,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm()
+            .with_ple(true)
+            .with_mtp(true),
+    },
+    ArchitectureSpec {
+        id: "Bert",
+        display_name: "BERT",
+        profile_family: "Encoder Embedding",
+        model_types: &[
+            "bert",
+            "roberta",
+            "xlm-roberta",
+            "xlm_roberta",
+            "camembert",
+            "distilbert",
+            "modernbert",
+        ],
+        // Encoder class names match via `is_encoder_class`.
+        classes: &[],
+        keeps_quantized_packed: false,
+        supports_moe_offload: false,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::encoder(),
+    },
+    ArchitectureSpec {
+        id: "DiffusionGemma",
+        display_name: "DiffusionGemma",
+        profile_family: "DiffusionGemma",
+        model_types: &["diffusion_gemma", "diffusion_gemma_text"],
+        classes: &["diffusiongemmaforblockdiffusion"],
+        keeps_quantized_packed: false,
+        supports_moe_offload: false,
+        supports_vision: true,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::diffusion_lm(),
+    },
+    ArchitectureSpec {
+        id: "Mllama",
+        display_name: "Llama 3.2 Vision (Mllama)",
+        profile_family: "Llama 3.2 Vision",
+        model_types: &["mllama", "mllama_text_model"],
+        classes: &["mllamaforconditionalgeneration", "mllamaforcausallm"],
+        keeps_quantized_packed: false,
+        supports_moe_offload: false,
+        supports_vision: true,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm(),
+    },
+    ArchitectureSpec {
+        id: "Qwen4Exp",
+        display_name: "Qwen4 (Qwen4-MoE / Qwen3.8-Flash-Next)",
+        profile_family: "Qwen 4 / 3.8 Next",
+        model_types: &[
+            "qwen4_exp",
+            "qwen4_exp_text",
+            "qwen4_moe",
+            "qwen4_moe_text",
+            "qwen4exp",
+            "qwen4moe",
+        ],
+        classes: &[
+            "qwen4expforconditionalgeneration",
+            "qwen4expforcausallm",
+            "qwen4moeforconditionalgeneration",
+            "qwen4moeforcausallm",
+        ],
+        keeps_quantized_packed: true,
+        supports_moe_offload: true,
+        supports_vision: true,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm()
+            .with_packed_seq(false)
+            .with_ple(true)
+            .with_looped_depth(true)
+            .with_mtp(true)
+            .with_reasoning_effort(true),
+    },
+    ArchitectureSpec {
+        id: "Inkling2",
+        display_name: "Inkling 2",
+        profile_family: "Inkling 2",
+        model_types: &[
+            "inkling2",
+            "inkling2_text",
+            "inkling2_loop",
+            "inkling2_loop_text",
+        ],
+        classes: &[
+            "inkling2forcausallm",
+            "inkling2forconditionalgeneration",
+            "inkling2loopforcausallm",
+            "inkling2loopforconditionalgeneration",
+            "inkling2model",
+            "inkling2loopmodel",
+        ],
+        keeps_quantized_packed: true,
+        supports_moe_offload: true,
+        supports_vision: true,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm().with_looped_depth(true),
+    },
+    ArchitectureSpec {
+        id: "Nanbeige",
+        display_name: "Nanbeige",
+        profile_family: "Nanbeige",
+        model_types: &["nanbeige"],
+        classes: &["nanbeigeforcausallm"],
+        keeps_quantized_packed: true,
+        supports_moe_offload: false,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm().with_looped_depth(true),
+    },
+    ArchitectureSpec {
+        id: "Lfm3",
+        display_name: "LFM3",
+        profile_family: "LFM3",
+        model_types: &["lfm3"],
+        classes: &["lfm3forcausallm"],
+        keeps_quantized_packed: true,
+        supports_moe_offload: false,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm(),
+    },
+    ArchitectureSpec {
+        id: "MiniCpm5MoE",
+        display_name: "MiniCPM5 MoE",
+        profile_family: "MiniCPM5 MoE",
+        model_types: &["minicpm5_moe"],
+        classes: &["minicpm5moeforcausallm"],
+        keeps_quantized_packed: true,
+        supports_moe_offload: true,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm().with_moe(true),
+    },
+];
+
+/// Look up an [`ArchitectureSpec`] by its bare variant identifier (e.g. `"Llama"`).
+pub fn architecture_spec_by_id(id: &str) -> Option<&'static ArchitectureSpec> {
+    ARCHITECTURE_REGISTRY.iter().find(|spec| spec.id == id)
+}
+
+/// Look up the [`ArchitectureSpec`] for a `model_type` (canonicalised via
+/// [`canonical_model_type`]).
+pub fn architecture_spec_for_model_type(model_type: &str) -> Option<&'static ArchitectureSpec> {
+    let canonical = canonical_model_type(model_type);
+    ARCHITECTURE_REGISTRY
+        .iter()
+        .find(|spec| spec.model_types.contains(&canonical.as_str()))
+}
+
+/// Look up the [`ArchitectureSpec`] for a HuggingFace `architectures` class
+/// name (matched whole, case-insensitively, including encoder prefix/head pairs).
+pub fn architecture_spec_for_class(class: &str) -> Option<&'static ArchitectureSpec> {
+    let lower = class.to_lowercase();
+    ARCHITECTURE_REGISTRY
+        .iter()
+        .find(|spec| spec.classes.contains(&lower.as_str()))
+        .or_else(|| {
+            is_encoder_class(&lower)
+                .then(|| architecture_spec_by_id("Bert"))
+                .flatten()
+        })
+}
+
+/// Primary `model_type` strings of every architecture that supports SSD/NVMe
+/// MoE expert offloading, in registry order.
+pub fn moe_offload_primary_types() -> impl Iterator<Item = &'static str> {
+    ARCHITECTURE_REGISTRY
+        .iter()
+        .filter(|spec| spec.supports_moe_offload)
+        .map(ArchitectureSpec::primary_model_type)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -746,5 +1483,108 @@ mod tests {
                 assert_eq!(other, family, "{class} is in two refusal rows");
             }
         }
+    }
+
+    #[test]
+    fn architecture_registry_is_complete_canonical_and_collision_free() {
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut seen_aliases = std::collections::HashMap::new();
+        let mut seen_classes = std::collections::HashMap::new();
+
+        for spec in ARCHITECTURE_REGISTRY {
+            assert!(!spec.id.is_empty(), "spec id must not be empty");
+            assert!(
+                !spec.display_name.is_empty(),
+                "{}: display_name must not be empty",
+                spec.id
+            );
+            assert!(
+                !spec.profile_family.is_empty(),
+                "{}: profile_family must not be empty",
+                spec.id
+            );
+            assert!(
+                !spec.model_types.is_empty(),
+                "{}: must declare at least one model_type",
+                spec.id
+            );
+            assert!(
+                seen_ids.insert(spec.id),
+                "duplicate architecture spec id: {}",
+                spec.id
+            );
+
+            for &alias in spec.model_types {
+                assert_eq!(
+                    alias,
+                    canonical_model_type(alias),
+                    "{}: alias {alias:?} is not canonical",
+                    spec.id
+                );
+                if let Some(prev) = seen_aliases.insert(alias, spec.id) {
+                    panic!(
+                        "duplicate model_type alias {alias:?} claimed by both {prev} and {}",
+                        spec.id
+                    );
+                }
+                assert_eq!(
+                    architecture_spec_for_model_type(alias).map(|s| s.id),
+                    Some(spec.id),
+                    "lookup mismatch for alias {alias:?}"
+                );
+            }
+
+            for &class in spec.classes {
+                assert_eq!(
+                    class,
+                    class.to_lowercase(),
+                    "{}: class {class:?} must be lower case",
+                    spec.id
+                );
+                if let Some(prev) = seen_classes.insert(class, spec.id) {
+                    panic!(
+                        "duplicate class name {class:?} claimed by both {prev} and {}",
+                        spec.id
+                    );
+                }
+                assert_eq!(
+                    architecture_spec_for_class(class).map(|s| s.id),
+                    Some(spec.id),
+                    "lookup mismatch for class {class:?}"
+                );
+            }
+        }
+
+        // Exactly 27 architectures and 13 MoE-offloadable architectures.
+        assert_eq!(ARCHITECTURE_REGISTRY.len(), 27);
+        assert_eq!(moe_offload_primary_types().count(), 13);
+    }
+
+    #[test]
+    fn architecture_registry_is_disjoint_from_refusals() {
+        for (family, model_type) in refused_model_types() {
+            assert!(
+                architecture_spec_for_model_type(model_type).is_none(),
+                "{model_type} ({family}) is in both ARCHITECTURE_REGISTRY and REFUSALS"
+            );
+        }
+        for (family, class) in refused_classes() {
+            assert!(
+                architecture_spec_for_class(class).is_none(),
+                "{class} ({family}) is in both ARCHITECTURE_REGISTRY and REFUSALS"
+            );
+        }
+    }
+
+    #[test]
+    fn architecture_spec_lookup_canonicalizes_mtp_and_case() {
+        assert_eq!(
+            architecture_spec_for_model_type("Qwen3_5_MoE_MTP").map(|s| s.id),
+            Some("Qwen3Next")
+        );
+        assert_eq!(
+            architecture_spec_for_class("ModernBertModel").map(|s| s.id),
+            Some("Bert")
+        );
     }
 }

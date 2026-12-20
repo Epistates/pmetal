@@ -901,8 +901,8 @@ fn turbo(config: TurboQuantConfig) -> KVCacheConfig {
     cache_config().with_turboquant_config(config)
 }
 
-/// The two configurations the shared path runs: uniform widths (packed
-/// attention) and a mixed-precision preset (dequantized attention).
+/// The two configurations the shared path runs: uniform widths and a
+/// mixed-precision preset (both serving fused packed attention).
 fn turbo_configs() -> [(&'static str, TurboQuantConfig); 2] {
     [
         ("uniform 4/4", TurboQuantConfig::uniform(4, 4)),
@@ -1029,22 +1029,66 @@ fn turboquant_packed_attention_matches_attention_over_the_dequantized_cache() {
 }
 
 #[test]
-fn turboquant_mixed_precision_attends_through_dequantization() {
-    use pmetal_runtime::nn::FusedAttentionConfig;
+fn turboquant_mixed_precision_packed_attention_matches_dequantized_sdpa() {
+    use pmetal_runtime::nn::{AttentionMaskType, FusedAttentionConfig, fused_sdpa};
+
+    // Exercise both Q2.5 and Q3.5 mixed-precision presets with cold compressed
+    // history + full causal and sliding-window attention.
+    for (label, base_cfg) in [
+        ("q2_5", TurboQuantConfig::preset_q2_5(DIM)),
+        ("q3_5", TurboQuantConfig::preset_q3_5(DIM)),
+    ] {
+        let config = base_cfg.with_recent_window(Some(6)).with_sink_tokens(2);
+        for window in [None, Some(10)] {
+            let mut fast = KVCache::new(turbo(config));
+            let mut dense = KVCache::new(turbo(config));
+            let mut rng = Rng::new(72);
+            let prompt_k = array(&rng.normals(HKV * 60 * DIM, 1.0), &[1, HKV, 60, DIM]);
+            let prompt_v = array(&rng.normals(HKV * 60 * DIM, 1.0), &[1, HKV, 60, DIM]);
+            fast.update_and_fetch(0, &prompt_k, &prompt_v).unwrap();
+            dense.update_and_fetch(0, &prompt_k, &prompt_v).unwrap();
+            assert!(
+                fast.turboquant_compression_active(),
+                "{label}: cold store must be populated"
+            );
+
+            let queries = array(&rng.normals(HQ * DIM, 1.0), &[1, HQ, 1, DIM]);
+            let (k, v) = one_token(73);
+            let mask_type = window.map_or(AttentionMaskType::Causal, |w| {
+                AttentionMaskType::SlidingWindow(w)
+            });
+            let attn = FusedAttentionConfig::new(HQ as i32, HKV as i32, DIM as i32)
+                .with_scale(scale())
+                .with_mask_type(mask_type);
+            let out = fast
+                .try_compressed_attention(0, &queries, &k, &v, &attn)
+                .unwrap()
+                .expect("a mixed-precision TurboQuant cache attends via fused packed kernels");
+            let (all_k, all_v) = dense.update_and_fetch(0, &k, &v).unwrap();
+            let expected = fused_sdpa(&queries, &all_k, &all_v, &attn, None).unwrap();
+            let diff = crate::test_utils::max_abs_diff(&out, &expected);
+            assert!(
+                diff < 5e-3,
+                "{label} window {window:?}: fused mixed vs dequantized differ by {diff}"
+            );
+            assert_eq!(fast.rope_offset_for(0), 61);
+        }
+    }
+
+    // Verify rollback safety when mixed-precision `compute_attention` errors
+    // (e.g. mismatched query head dim): layer length must stay unchanged.
     let mut cache = KVCache::new(turbo(TurboQuantConfig::preset_q2_5(DIM)));
-    let mut rng = Rng::new(72);
+    let mut rng = Rng::new(74);
     let prompt = array(&rng.normals(HKV * 20 * DIM, 1.0), &[1, HKV, 20, DIM]);
     cache.update_and_fetch(0, &prompt, &prompt).unwrap();
-    let (k, v) = one_token(73);
-    let q = array(&rng.normals(HQ * DIM, 1.0), &[1, HQ, 1, DIM]);
-    let attn = FusedAttentionConfig::new(HQ as i32, HKV as i32, DIM as i32);
+    let (k, v) = one_token(75);
+    let bad_q = array(&rng.normals(HQ * (DIM / 2), 1.0), &[1, HQ, 1, DIM / 2]);
+    let attn = FusedAttentionConfig::new(HQ as i32, HKV as i32, DIM as i32).with_scale(scale());
     assert!(
         cache
-            .try_compressed_attention(0, &q, &k, &v, &attn)
-            .unwrap()
-            .is_none()
+            .try_compressed_attention(0, &bad_q, &k, &v, &attn)
+            .is_err()
     );
-    // Nothing was appended by the refusal.
     assert_eq!(cache.rope_offset_for(0), 20);
 }
 

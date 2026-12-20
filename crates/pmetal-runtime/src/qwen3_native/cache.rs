@@ -18,44 +18,9 @@ pub struct GdnCache {
     pub ssm_state: Option<InlineArray>,
 }
 
-/// Affine-quantized KV cache tuple shared with `pmetal-cache` and all native
-/// inference engines.
-pub use crate::native_common::kv_cache::QuantizedTuple;
-
-/// Mixed-bit configuration for TurboQuant v2 presets (Q2.5, Q3.5).
-///
-/// Splits head dimensions into outlier channels (top 25% by magnitude) and
-/// regular channels, quantizing each at different bit widths. The channel
-/// permutation is absorbed into projection weights at load time for zero
-/// runtime overhead.
-#[derive(Clone, Copy, Debug)]
-pub struct MixedBitConfig {
-    /// Number of outlier channels per head (quantized at higher bits).
-    pub outlier_count: i32,
-    /// Bit width for outlier channels (e.g., 3 for Q2.5, 4 for Q3.5).
-    pub outlier_bits: u8,
-    /// Bit width for regular channels (e.g., 2 for Q2.5, 3 for Q3.5).
-    pub regular_bits: u8,
-}
-
-/// Configuration for zero-overhead affine KV cache quantization.
-#[derive(Clone, Copy, Debug)]
-pub struct QuantCacheConfig {
-    pub bits: u8,
-    pub group_size: i32,
-    /// Mixed-bit mode (TurboQuant v2). When set, `bits` is ignored and the
-    /// outlier/regular split is used instead. Channel permutation must be
-    /// applied to projection weights at load time via `apply_outlier_permutation`.
-    pub mixed_bit: Option<MixedBitConfig>,
-    /// QJL residual correction for keys at Q2-Q3.
-    ///
-    /// When true, the uniform quantized path computes a 1-bit sign vector on
-    /// the quantization residual and stores it in `KvLayerCache::qjl_signs`.
-    /// At SDPA time, a correction term is added to attention scores to make
-    /// the inner product estimate unbiased. Only active for bits <= 3 and
-    /// uniform quantization (not mixed-bit).
-    pub qjl: bool,
-}
+/// Affine-quantized KV cache tuple and configuration types shared with
+/// `pmetal-cache` and all native inference engines.
+pub use crate::native_common::kv_cache::{MixedBitConfig, QuantCacheConfig, QuantizedTuple};
 
 /// Per-layer KV cache using pre-allocated buffers with O(1) slice_set updates.
 #[derive(Clone)]
@@ -122,31 +87,27 @@ impl NativeCache {
             }
         }
         for c in &mut self.kv_caches {
-            crate::native_common::kv_cache::trim_pair_and_collect(
+            crate::native_common::kv_cache::collect_kv_layer_state(
                 &mut c.keys,
                 &mut c.values,
                 c.offset,
+                true,
+                [
+                    c.quantized_keys.as_mut(),
+                    c.quantized_values.as_mut(),
+                    c.quantized_keys_hi.as_mut(),
+                    c.quantized_values_hi.as_mut(),
+                ]
+                .into_iter()
+                .flatten(),
+                c.turboquant.as_mut(),
                 &mut to_eval,
             );
-            for qt in [
-                c.quantized_keys.as_mut(),
-                c.quantized_values.as_mut(),
-                c.quantized_keys_hi.as_mut(),
-                c.quantized_values_hi.as_mut(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                qt.collect_mut(&mut to_eval);
-            }
             if let Some(ref mut s) = c.qjl_signs {
                 to_eval.push(s);
             }
             if let Some(ref mut n) = c.qjl_residual_norms {
                 to_eval.push(n);
-            }
-            if let Some(ref mut tq) = c.turboquant {
-                tq.collect_gpu_state_mut(&mut to_eval);
             }
         }
         // Batch eval then detach each.
@@ -175,7 +136,7 @@ impl NativeCache {
                 .find(|lw| !lw.is_linear)
                 .map(|lw| lw.attn_head_dim as usize)
                 .unwrap_or(128);
-            crate::turboquant::build_state(head_dim, head_dim, cfg)
+            crate::native_common::kv_cache::build_shared_turboquant_state(head_dim, head_dim, cfg)
         });
 
         for lw in &weights.layers {
@@ -186,7 +147,7 @@ impl NativeCache {
                 });
             } else {
                 let tq_cache = tq_config.zip(tq_state.as_ref()).map(|(cfg, state)| {
-                    crate::turboquant::new_cache_with_state(cfg, state.clone())
+                    crate::native_common::kv_cache::new_turboquant_layer_cache(cfg, state)
                 });
                 kv_caches.push(KvLayerCache {
                     keys: None,
@@ -222,38 +183,13 @@ impl NativeCache {
             if cache.turboquant.is_some() {
                 continue;
             }
-
-            // Capture pre-state to detect whether alloc_or_grow_kv actually
-            // grew the buffers (flagging this layer for re-eval below).
-            let pre_cap = cache.keys.as_ref().map(|k| k.dim(2));
-            let target = cache.offset + additional_tokens;
-
-            // Determine the [B, H, _, D] template from whichever buffer is
-            // present so we keep the same allocation shape on growth.
-            let template = match (cache.keys.as_ref(), cache.values.as_ref()) {
-                (Some(k), Some(_)) => Some((k.dim(0), k.dim(1), k.dim(3))),
-                _ => None,
-            };
-            let Some((b_dim, h_dim, d_dim)) = template else {
-                continue;
-            };
-
-            crate::native_common::kv_cache::alloc_or_grow_kv(
-                // One-shot reservation: allocate exactly what was requested
-                // rather than rounding up to a 256-token chunk (which would
-                // bloat memory for short bounded generations).
-                crate::native_common::kv_cache::GrowthPolicy::Exact,
+            if crate::native_common::kv_cache::reserve_dense_kv_layer(
                 &mut cache.keys,
                 &mut cache.values,
-                b_dim,
-                h_dim,
-                target,
-                d_dim,
+                cache.offset,
+                additional_tokens,
                 dtype,
-            );
-
-            let post_cap = cache.keys.as_ref().map(|k| k.dim(2));
-            if post_cap != pre_cap {
+            ) {
                 changed_indices.push(idx);
             }
         }

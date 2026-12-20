@@ -189,11 +189,12 @@ impl TurboLayer {
         }
     }
 
-    /// Whether [`Self::attend`] serves this layer: the packed-attention
-    /// kernels score a vector against one cache, so only a uniform layer has
-    /// them.
+    /// Whether [`Self::attend`] serves this layer: both uniform
+    /// ([`QuantizedKvCache::compute_attention`]) and mixed-precision
+    /// ([`MixedQuantizedKvCache::compute_attention`]) TurboQuant layers execute
+    /// packed decode attention without full KV dequantization.
     pub(super) fn attends_packed(&self) -> bool {
-        matches!(self.cache, Cache::Uniform(_))
+        true
     }
 
     /// Store one new token and attend `queries` `[B, Hq, 1, D]` to the whole
@@ -208,24 +209,40 @@ impl TurboLayer {
         window: Option<usize>,
     ) -> Result<Array, Exception> {
         self.fit_geometry(keys, values);
-        let Cache::Uniform(cache) = &mut self.cache else {
-            return Err(Exception::custom(
-                "TurboQuant: a mixed-precision cache attends through dequantization",
-            ));
-        };
-        let prev_len = cache.len();
-        cache.append(keys, values).map_err(failure)?;
-        let first_token = window.map_or(0, |w| cache.len().saturating_sub(w));
-        match cache.compute_attention(queries, scale, first_token, None) {
-            Ok(out) => Ok(out),
-            Err(e) => {
-                // Roll back the appended token so layer length stays in lockstep
-                // with `KVCache::total_tokens`.
-                let added = cache.len().saturating_sub(prev_len);
-                if added > 0 {
-                    cache.truncate(added);
+        match &mut self.cache {
+            Cache::Uniform(cache) => {
+                let prev_len = cache.len();
+                cache.append(keys, values).map_err(failure)?;
+                let first_token = window.map_or(0, |w| cache.len().saturating_sub(w));
+                match cache.compute_attention(queries, scale, first_token, None) {
+                    Ok(out) => Ok(out),
+                    Err(e) => {
+                        // Roll back the appended token so layer length stays in lockstep
+                        // with `KVCache::total_tokens`.
+                        let added = cache.len().saturating_sub(prev_len);
+                        if added > 0 {
+                            cache.truncate(added);
+                        }
+                        Err(failure(e))
+                    }
                 }
-                Err(failure(e))
+            }
+            Cache::Mixed(cache) => {
+                let prev_len = cache.len();
+                cache.append(keys, values).map_err(failure)?;
+                let first_token = window.map_or(0, |w| cache.len().saturating_sub(w));
+                match cache.compute_attention(queries, scale, first_token, None) {
+                    Ok(out) => Ok(out),
+                    Err(e) => {
+                        // Roll back the appended token so layer length stays in lockstep
+                        // with `KVCache::total_tokens`.
+                        let added = cache.len().saturating_sub(prev_len);
+                        if added > 0 {
+                            cache.truncate(added);
+                        }
+                        Err(failure(e))
+                    }
+                }
             }
         }
     }

@@ -366,80 +366,341 @@ fn unwrap_text_config(config_content: &str) -> Result<std::borrow::Cow<'_, str>,
     }
 }
 
-/// Model architecture types supported by PMetal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[non_exhaustive]
-pub enum ModelArchitecture {
-    Llama,
-    Llama4,
-    Qwen2,
-    Qwen3,
-    Qwen3MoE,
-    Mixtral,
-    Olmoe,
-    Glm4Moe,
-    Gemma,
-    Mistral,
-    Phi,
-    Phi4,
-    DeepSeek,
-    Cohere,
-    Granite,
-    NemotronH,
-    Qwen3Next,
-    GptOss,
-    Gemma4,
-    /// BERT / RoBERTa / DistilBERT encoder-only model.
-    Bert,
-    /// DiffusionGemma block-autoregressive discrete-diffusion encoder–decoder LM.
-    DiffusionGemma,
-    /// Mllama (Llama 3.2 Vision) — tiled vision tower + cross-attending text decoder.
-    Mllama,
-    /// Qwen4-Exp (Qwen3.8-Flash-Next): hybrid GDN / indexed attention with
-    /// hyper-connections and PLE n-gram embeddings. Text tower.
-    Qwen4Exp,
-    /// Thinking Machines Inkling 2 / Inkling 2 Loop (`inkling2`, `inkling2_loop`).
-    Inkling2,
-    /// Nanbeige looped GQA decoder (`nanbeige`).
-    Nanbeige,
-    /// Liquid AI LFM3 hybrid short-convolution and sliding/full attention (`lfm3`).
-    Lfm3,
-    /// OpenBMB MiniCPM5-MoE gated-attention sparse MoE decoder (`minicpm5_moe`).
-    MiniCpm5MoE,
+/// Helper expanding a `DynamicModel` variant to `Some(m as &dyn MoeOffloadable)`
+/// or `None` according to its declarative `moe_offload` flag.
+macro_rules! moe_offload_ref_arm {
+    (true, $m:ident) => {
+        Some($m as &dyn crate::common::MoeOffloadable)
+    };
+    (false, $m:ident) => {{
+        let _ = $m;
+        None
+    }};
 }
 
-impl std::fmt::Display for ModelArchitecture {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Llama => write!(f, "Llama"),
-            Self::Llama4 => write!(f, "Llama 4"),
-            Self::Qwen2 => write!(f, "Qwen 2"),
-            Self::Qwen3 => write!(f, "Qwen 3"),
-            Self::Qwen3MoE => write!(f, "Qwen 3 MoE"),
-            Self::Mixtral => write!(f, "Mixtral"),
-            Self::Olmoe => write!(f, "OLMoE"),
-            Self::Glm4Moe => write!(f, "GLM-4.5 MoE"),
-            Self::Gemma => write!(f, "Gemma"),
-            Self::Mistral => write!(f, "Mistral"),
-            Self::Phi => write!(f, "Phi"),
-            Self::Phi4 => write!(f, "Phi 4"),
-            Self::DeepSeek => write!(f, "DeepSeek"),
-            Self::Cohere => write!(f, "Cohere"),
-            Self::Granite => write!(f, "Granite"),
-            Self::NemotronH => write!(f, "NemotronH"),
-            Self::Qwen3Next => write!(f, "Qwen 3.5 / 3.6"),
-            Self::GptOss => write!(f, "GPT-OSS"),
-            Self::Gemma4 => write!(f, "Gemma 4"),
-            Self::Bert => write!(f, "BERT"),
-            Self::DiffusionGemma => write!(f, "DiffusionGemma"),
-            Self::Mllama => write!(f, "Llama 3.2 Vision (Mllama)"),
-            Self::Qwen4Exp => write!(f, "Qwen4 (Qwen4-MoE / Qwen3.8-Flash-Next)"),
-            Self::Inkling2 => write!(f, "Inkling 2"),
-            Self::Nanbeige => write!(f, "Nanbeige"),
-            Self::Lfm3 => write!(f, "LFM3"),
-            Self::MiniCpm5MoE => write!(f, "MiniCPM5 MoE"),
+/// Mutable counterpart to [`moe_offload_ref_arm!`].
+macro_rules! moe_offload_mut_arm {
+    (true, $m:ident) => {
+        Some($m as &mut dyn crate::common::MoeOffloadable)
+    };
+    (false, $m:ident) => {{
+        let _ = $m;
+        None
+    }};
+}
+
+/// Single source-of-truth macro defining [`ModelArchitecture`], [`DynamicModel`],
+/// their 1-to-1 registry link to [`pmetal_core::model_type::ARCHITECTURE_REGISTRY`],
+/// uniform 27-arm trait delegations (`VisitLinears`, `ModuleParameters`),
+/// `MoeOffloadable` downcasting, and compile-time registry sync assertions.
+macro_rules! define_dynamic_model {
+    (
+        $(
+            $(#[$meta:meta])*
+            $Variant:ident ( $Inner:ty ) { moe_offload: $moe:tt }
+        ),+ $(,)?
+    ) => {
+        /// Model architecture types supported by PMetal.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        #[non_exhaustive]
+        pub enum ModelArchitecture {
+            $(
+                $(#[$meta])*
+                $Variant,
+            )+
         }
-    }
+
+        impl ModelArchitecture {
+            /// Every architecture the dispatcher routes to, in exact
+            /// [`pmetal_core::model_type::ARCHITECTURE_REGISTRY`] order.
+            pub const ALL: [Self; pmetal_core::model_type::ARCHITECTURE_REGISTRY.len()] = [
+                $( Self::$Variant, )+
+            ];
+
+            /// Declarative [`pmetal_core::model_type::ArchitectureSpec`] for this architecture.
+            pub const fn spec(self) -> &'static pmetal_core::model_type::ArchitectureSpec {
+                &pmetal_core::model_type::ARCHITECTURE_REGISTRY[self as usize]
+            }
+
+            /// Look up a [`ModelArchitecture`] from its canonical
+            /// [`ArchitectureSpec::id`](pmetal_core::model_type::ArchitectureSpec::id).
+            pub fn from_spec_id(id: &str) -> Option<Self> {
+                match id {
+                    $( stringify!($Variant) => Some(Self::$Variant), )+
+                    _ => None,
+                }
+            }
+
+            /// Whether the loader of this architecture honours
+            /// [`DynamicModelLoadOptions::keep_quantized`], keeping an MLX-quantized
+            /// checkpoint's weights packed. The others unpack every quantized tensor to
+            /// dense, and say so when they were asked not to.
+            pub const fn keeps_quantized_packed(self) -> bool {
+                self.spec().keeps_quantized_packed
+            }
+
+            /// Whether this architecture supports SSD/NVMe routed-expert offloading
+            /// via [`crate::common::MoeOffloadable`].
+            pub const fn supports_moe_offload(self) -> bool {
+                self.spec().supports_moe_offload
+            }
+
+            /// Whether this architecture family supports vision / multimodal inputs.
+            pub const fn supports_vision(self) -> bool {
+                self.spec().supports_vision
+            }
+
+            /// Whether LoRA / QLoRA adapter attachment is supported on this architecture.
+            pub const fn supports_lora(self) -> bool {
+                self.spec().supports_lora
+            }
+
+            /// Static capability metadata declared for this architecture in the registry.
+            pub const fn capabilities(self) -> pmetal_core::model_type::ArchitectureCapabilities {
+                self.spec().capabilities
+            }
+
+            /// The variant's name as a bare identifier, with no spacing or branding.
+            ///
+            /// Distinct from `Display`, which is prose for a human ("Qwen 3.5 / 3.6").
+            /// Callers compare this against a literal, so a spelling here is part of
+            /// the contract rather than a label.
+            pub const fn identifier(self) -> &'static str {
+                self.spec().id
+            }
+        }
+
+        impl std::fmt::Display for ModelArchitecture {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.spec().display_name)
+            }
+        }
+
+        const _: () = {
+            let mut i = 0usize;
+            $(
+                assert!(
+                    ModelArchitecture::$Variant as usize == i,
+                    "ModelArchitecture discriminant out of sync with registry index"
+                );
+                let spec = &pmetal_core::model_type::ARCHITECTURE_REGISTRY[i];
+                assert!(
+                    pmetal_core::model_type::const_str_eq(spec.id, stringify!($Variant)),
+                    "ARCHITECTURE_REGISTRY id mismatch with define_dynamic_model! variant order"
+                );
+                assert!(
+                    spec.supports_moe_offload == $moe,
+                    "ARCHITECTURE_REGISTRY supports_moe_offload mismatch with define_dynamic_model!"
+                );
+                i += 1;
+            )+
+            assert!(
+                i == pmetal_core::model_type::ARCHITECTURE_REGISTRY.len(),
+                "define_dynamic_model! variant count mismatch with ARCHITECTURE_REGISTRY"
+            );
+        };
+
+        /// A model whose architecture is dispatched at runtime.
+        #[expect(
+            clippy::large_enum_variant,
+            reason = "one per loaded model; the size difference is irrelevant next to its weights"
+        )]
+        #[non_exhaustive]
+        pub enum DynamicModel {
+            $(
+                $(#[$meta])*
+                $Variant($Inner),
+            )+
+        }
+
+        impl DynamicModel {
+            /// The runtime architecture variant of this loaded model.
+            pub fn architecture(&self) -> ModelArchitecture {
+                match self {
+                    $( Self::$Variant(_) => ModelArchitecture::$Variant, )+
+                }
+            }
+
+            /// Access this model as a [`crate::common::MoeOffloadable`] when its
+            /// architecture supports SSD/NVMe routed-expert offloading.
+            pub fn as_moe_offloadable(&self) -> Option<&dyn crate::common::MoeOffloadable> {
+                match self {
+                    $( Self::$Variant(m) => moe_offload_ref_arm!($moe, m), )+
+                }
+            }
+
+            /// Mutably access this model as a [`crate::common::MoeOffloadable`] when
+            /// its architecture supports SSD/NVMe routed-expert offloading.
+            pub fn as_moe_offloadable_mut(
+                &mut self,
+            ) -> Option<&mut dyn crate::common::MoeOffloadable> {
+                match self {
+                    $( Self::$Variant(m) => moe_offload_mut_arm!($moe, m), )+
+                }
+            }
+
+            /// Quantize every eligible linear projection in the model to FP8.
+            pub fn quantize_fp8(&mut self) -> Result<(), Exception> {
+                match self {
+                    $( Self::$Variant(m) => crate::fp8_utils::quantize_model_linears(m), )+
+                }
+            }
+
+            /// Materialise every parameter on the compute device.
+            pub fn eval(&self) -> Result<(), Exception> {
+                if let Self::Inkling2(m) = self {
+                    return m.eval();
+                }
+                match self {
+                    $( Self::$Variant(m) => eval_module_parameters_batched(m), )+
+                }
+            }
+
+            /// Every parameter a gradient can move, a MoE router's included: what a
+            /// full fine-tune trains. Buffers (a router's load-balancing bias) are
+            /// absent, as they are from [`trainable_parameters`], which also leaves
+            /// out the routers.
+            ///
+            /// [`trainable_parameters`]: ModuleParameters::trainable_parameters
+            pub fn trainable_parameters_with_routers(
+                &self,
+            ) -> pmetal_runtime::compat::module::ModuleParamRef<'_> {
+                match self {
+                    $( Self::$Variant(m) => m.trainable_parameters(), )+
+                }
+            }
+        }
+
+        /// Walk every projection in whichever architecture is loaded.
+        ///
+        /// This is what lets `pmetal-lora` attach adapters to a model it did not build
+        /// and does not have the concrete type of.
+        impl pmetal_runtime::compat::VisitLinears for DynamicModel {
+            fn visit_linears_mut(
+                &mut self,
+                prefix: &str,
+                f: &mut dyn FnMut(&str, &mut pmetal_runtime::compat::Linear),
+            ) {
+                match self {
+                    $( Self::$Variant(m) => m.visit_linears_mut(prefix, f), )+
+                }
+            }
+
+            fn visit_embeddings_mut(
+                &mut self,
+                prefix: &str,
+                f: &mut dyn FnMut(&str, &mut pmetal_runtime::compat::Embedding),
+            ) {
+                match self {
+                    $( Self::$Variant(m) => m.visit_embeddings_mut(prefix, f), )+
+                }
+            }
+
+            fn visit_experts_mut(
+                &mut self,
+                prefix: &str,
+                top_k: usize,
+                f: &mut dyn FnMut(&str, usize, &mut pmetal_runtime::nn::moe::Linear),
+            ) {
+                match self {
+                    $( Self::$Variant(m) => m.visit_experts_mut(prefix, top_k, f), )+
+                }
+            }
+        }
+
+        impl ModuleParameters for DynamicModel {
+            fn parameters(&self) -> pmetal_runtime::compat::module::ModuleParamRef<'_> {
+                match self {
+                    $( Self::$Variant(m) => m.parameters(), )+
+                }
+            }
+
+            /// Everything an optimizer may move, which is every parameter but a MoE
+            /// router's: its argmax picks which computation runs, and a gradient step
+            /// (or weight decay) on it reroutes tokens the experts were never tuned
+            /// for. Buffers and parameter-free layers are absent from the tree already.
+            fn trainable_parameters(&self) -> pmetal_runtime::compat::module::ModuleParamRef<'_> {
+                let mut tree = self.trainable_parameters_with_routers();
+                drop_routers(&mut tree, "");
+                tree
+            }
+
+            fn parameters_mut(&mut self) -> pmetal_runtime::compat::module::ModuleParamMut<'_> {
+                match self {
+                    $( Self::$Variant(m) => m.parameters_mut(), )+
+                }
+            }
+
+            fn num_parameters(&self) -> usize {
+                match self {
+                    $( Self::$Variant(m) => m.num_parameters(), )+
+                }
+            }
+
+            fn freeze_parameters(&mut self, recurse: bool) {
+                match self {
+                    $( Self::$Variant(m) => m.freeze_parameters(recurse), )+
+                }
+            }
+
+            fn unfreeze_parameters(&mut self, recurse: bool) {
+                match self {
+                    $( Self::$Variant(m) => m.unfreeze_parameters(recurse), )+
+                }
+            }
+
+            fn all_frozen(&self) -> Option<bool> {
+                match self {
+                    $( Self::$Variant(m) => m.all_frozen(), )+
+                }
+            }
+
+            fn any_frozen(&self) -> Option<bool> {
+                match self {
+                    $( Self::$Variant(m) => m.any_frozen(), )+
+                }
+            }
+        }
+    };
+}
+
+define_dynamic_model! {
+    Llama(LlamaForCausalLM) { moe_offload: false },
+    Llama4(Llama4ForCausalLM) { moe_offload: true },
+    Qwen2(Qwen2ForCausalLM) { moe_offload: false },
+    Qwen3(Qwen3ForCausalLM) { moe_offload: false },
+    Qwen3MoE(Qwen3MoE) { moe_offload: true },
+    Mixtral(MixtralForCausalLM) { moe_offload: true },
+    Olmoe(OlmoeForCausalLM) { moe_offload: true },
+    Glm4Moe(Glm4MoeForCausalLM) { moe_offload: true },
+    Gemma(GemmaForCausalLM) { moe_offload: false },
+    Mistral(MistralForCausalLM) { moe_offload: false },
+    Phi(PhiForCausalLM) { moe_offload: false },
+    Phi4(PhiForCausalLM) { moe_offload: false },
+    DeepSeek(DeepSeek) { moe_offload: true },
+    Cohere(CohereForCausalLM) { moe_offload: false },
+    Granite(GraniteForCausalLM) { moe_offload: true },
+    NemotronH(NemotronHForCausalLM) { moe_offload: true },
+    Qwen3Next(Qwen3NextForCausalLM) { moe_offload: true },
+    GptOss(GptOssForCausalLM) { moe_offload: false },
+    Gemma4(Gemma4ForCausalLM) { moe_offload: true },
+    /// BERT / RoBERTa / DistilBERT encoder-only model.
+    Bert(EncoderModel) { moe_offload: false },
+    /// DiffusionGemma block-autoregressive discrete-diffusion encoder–decoder LM.
+    DiffusionGemma(DiffusionGemmaForBlockDiffusion) { moe_offload: false },
+    /// Mllama (Llama 3.2 Vision) — tiled vision tower + cross-attending text decoder.
+    Mllama(MllamaForConditionalGeneration) { moe_offload: false },
+    /// Qwen4-Exp (Qwen3.8-Flash-Next): hybrid GDN / indexed attention with
+    /// hyper-connections and PLE n-gram embeddings. Text tower.
+    Qwen4Exp(Qwen4ExpForCausalLM) { moe_offload: true },
+    /// Thinking Machines Inkling 2 / Inkling 2 Loop (`inkling2`, `inkling2_loop`).
+    Inkling2(Inkling2ForCausalLM) { moe_offload: true },
+    /// Nanbeige looped GQA decoder (`nanbeige`).
+    Nanbeige(NanbeigeForCausalLM) { moe_offload: false },
+    /// Liquid AI LFM3 hybrid short-convolution and sliding/full attention (`lfm3`).
+    Lfm3(Lfm3ForCausalLM) { moe_offload: false },
+    /// OpenBMB MiniCPM5-MoE gated-attention sparse MoE decoder (`minicpm5_moe`).
+    MiniCpm5MoE(MiniCpm5MoeForCausalLM) { moe_offload: true },
 }
 
 impl ModelArchitecture {
@@ -459,51 +720,6 @@ impl ModelArchitecture {
                  does not run it",
             )]),
             _ => policy,
-        }
-    }
-
-    /// Whether the loader of this architecture honours
-    /// [`DynamicModelLoadOptions::keep_quantized`], keeping an MLX-quantized
-    /// checkpoint's weights packed. The others unpack every quantized tensor to
-    /// dense, and say so when they were asked not to.
-    pub fn keeps_quantized_packed(self) -> bool {
-        !matches!(self, Self::Bert | Self::DiffusionGemma | Self::Mllama)
-    }
-
-    /// The variant's name as a bare identifier, with no spacing or branding.
-    ///
-    /// Distinct from `Display`, which is prose for a human ("Qwen 3.5 / 3.6").
-    /// Callers compare this against a literal, so a spelling here is part of
-    /// the contract rather than a label.
-    pub fn identifier(self) -> &'static str {
-        match self {
-            Self::Llama => "Llama",
-            Self::Llama4 => "Llama4",
-            Self::Qwen2 => "Qwen2",
-            Self::Qwen3 => "Qwen3",
-            Self::Qwen3MoE => "Qwen3MoE",
-            Self::Mixtral => "Mixtral",
-            Self::Olmoe => "Olmoe",
-            Self::Glm4Moe => "Glm4Moe",
-            Self::Gemma => "Gemma",
-            Self::Mistral => "Mistral",
-            Self::Phi => "Phi",
-            Self::Phi4 => "Phi4",
-            Self::DeepSeek => "DeepSeek",
-            Self::Cohere => "Cohere",
-            Self::Granite => "Granite",
-            Self::NemotronH => "NemotronH",
-            Self::Qwen3Next => "Qwen3Next",
-            Self::GptOss => "GptOss",
-            Self::Gemma4 => "Gemma4",
-            Self::Bert => "Bert",
-            Self::DiffusionGemma => "DiffusionGemma",
-            Self::Mllama => "Mllama",
-            Self::Qwen4Exp => "Qwen4Exp",
-            Self::Inkling2 => "Inkling2",
-            Self::Nanbeige => "Nanbeige",
-            Self::Lfm3 => "Lfm3",
-            Self::MiniCpm5MoE => "MiniCpm5MoE",
         }
     }
 
@@ -616,49 +832,6 @@ impl ModelArchitecture {
     }
 }
 
-/// Dispatch an expression uniformly across all 24 `DynamicModel` variants,
-/// binding the inner model to `$m`.
-macro_rules! dispatch_all {
-    ($self:expr, |$m:ident| $body:expr) => {
-        match $self {
-            Self::Llama($m) => $body,
-            Self::Llama4($m) => $body,
-            Self::Qwen2($m) => $body,
-            Self::Qwen3($m) => $body,
-            Self::Qwen3MoE($m) => $body,
-            Self::Mixtral($m) => $body,
-            Self::Olmoe($m) => $body,
-            Self::Glm4Moe($m) => $body,
-            Self::Gemma($m) => $body,
-            Self::Mistral($m) => $body,
-            Self::Phi($m) => $body,
-            Self::Phi4($m) => $body,
-            Self::DeepSeek($m) => $body,
-            Self::Cohere($m) => $body,
-            Self::Granite($m) => $body,
-            Self::NemotronH($m) => $body,
-            Self::Qwen3Next($m) => $body,
-            Self::GptOss($m) => $body,
-            Self::Gemma4($m) => $body,
-            Self::Bert($m) => $body,
-            Self::DiffusionGemma($m) => $body,
-            Self::Mllama($m) => $body,
-            Self::Qwen4Exp($m) => $body,
-            Self::Inkling2($m) => $body,
-            Self::Nanbeige($m) => $body,
-            Self::Lfm3($m) => $body,
-            Self::MiniCpm5MoE($m) => $body,
-        }
-    };
-}
-
-/// Dispatch a method call uniformly across all `DynamicModel` variants.
-macro_rules! dispatch_uniform {
-    ($self:expr, $method:ident $(, $arg:expr)*) => {
-        dispatch_all!($self, |m| m.$method($($arg),*))
-    };
-}
-
 /// Dispatch grouped `DynamicModel` variant subsets that share identical arm
 /// bodies, followed by any per-variant override or fallback arms.
 macro_rules! dispatch_groups {
@@ -676,38 +849,34 @@ macro_rules! dispatch_groups {
     };
 }
 
-/// Map each `DynamicModel` variant to its corresponding `ModelArchitecture` constant.
-macro_rules! dispatch_architecture {
-    ($self:expr) => {
-        match $self {
-            Self::Llama(_) => ModelArchitecture::Llama,
-            Self::Llama4(_) => ModelArchitecture::Llama4,
-            Self::Qwen2(_) => ModelArchitecture::Qwen2,
-            Self::Qwen3(_) => ModelArchitecture::Qwen3,
-            Self::Qwen3MoE(_) => ModelArchitecture::Qwen3MoE,
-            Self::Mixtral(_) => ModelArchitecture::Mixtral,
-            Self::Olmoe(_) => ModelArchitecture::Olmoe,
-            Self::Glm4Moe(_) => ModelArchitecture::Glm4Moe,
-            Self::Gemma(_) => ModelArchitecture::Gemma,
-            Self::Mistral(_) => ModelArchitecture::Mistral,
-            Self::Phi(_) => ModelArchitecture::Phi,
-            Self::Phi4(_) => ModelArchitecture::Phi4,
-            Self::DeepSeek(_) => ModelArchitecture::DeepSeek,
-            Self::Cohere(_) => ModelArchitecture::Cohere,
-            Self::Granite(_) => ModelArchitecture::Granite,
-            Self::NemotronH(_) => ModelArchitecture::NemotronH,
-            Self::Qwen3Next(_) => ModelArchitecture::Qwen3Next,
-            Self::GptOss(_) => ModelArchitecture::GptOss,
-            Self::Gemma4(_) => ModelArchitecture::Gemma4,
-            Self::Bert(_) => ModelArchitecture::Bert,
-            Self::DiffusionGemma(_) => ModelArchitecture::DiffusionGemma,
-            Self::Mllama(_) => ModelArchitecture::Mllama,
-            Self::Qwen4Exp(_) => ModelArchitecture::Qwen4Exp,
-            Self::Inkling2(_) => ModelArchitecture::Inkling2,
-            Self::Nanbeige(_) => ModelArchitecture::Nanbeige,
-            Self::Lfm3(_) => ModelArchitecture::Lfm3,
-            Self::MiniCpm5MoE(_) => ModelArchitecture::MiniCpm5MoE,
-        }
+/// Dispatch shared/mutable access to the `grad_checkpoint` flag from one single
+/// variant list so `supports_gradient_checkpointing` and
+/// `set_gradient_checkpointing` cannot drift.
+macro_rules! dispatch_grad_checkpoint_models {
+    (ref $self:expr) => {
+        dispatch_grad_checkpoint_models!(@inner $self, |f| Some(*f), &)
+    };
+    (mut $self:expr) => {
+        dispatch_grad_checkpoint_models!(@inner $self, |f| Some(f), &mut)
+    };
+    (@inner $self:expr, |$f:ident| $res:expr, $($borrow:tt)+) => {
+        dispatch_groups!($self;
+            [
+                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Qwen3Next,
+                Gemma, Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, Nanbeige,
+                Lfm3, MiniCpm5MoE
+            ] => |m| {
+                let $f = $($borrow)+ m.model.grad_checkpoint;
+                $res
+            };
+            Self::NemotronH(m) => {
+                let $f = $($borrow)+ m.backbone.grad_checkpoint;
+                $res
+            }
+            // Gemma 4 (cross-layer KV sharing) and Mllama have cross-layer state
+            // that cannot be replayed by stateless layer checkpointing.
+            _ => None,
+        )
     };
 }
 
@@ -1061,42 +1230,6 @@ impl LmHead {
             .reshape(&[batch, seq_len - 1, k]);
         Ok(Some(logps))
     }
-}
-
-/// A model whose architecture is dispatched at runtime.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one per loaded model; the size difference is irrelevant next to its weights"
-)]
-#[non_exhaustive]
-pub enum DynamicModel {
-    Llama(LlamaForCausalLM),
-    Llama4(Llama4ForCausalLM),
-    Qwen2(Qwen2ForCausalLM),
-    Qwen3(Qwen3ForCausalLM),
-    Qwen3MoE(Qwen3MoE),
-    Mixtral(MixtralForCausalLM),
-    Olmoe(OlmoeForCausalLM),
-    Glm4Moe(Glm4MoeForCausalLM),
-    Gemma(GemmaForCausalLM),
-    Mistral(MistralForCausalLM),
-    Phi(PhiForCausalLM),
-    Phi4(PhiForCausalLM),
-    DeepSeek(DeepSeek),
-    Cohere(CohereForCausalLM),
-    Granite(GraniteForCausalLM),
-    NemotronH(NemotronHForCausalLM),
-    Qwen3Next(Qwen3NextForCausalLM),
-    GptOss(GptOssForCausalLM),
-    Gemma4(Gemma4ForCausalLM),
-    Bert(EncoderModel),
-    DiffusionGemma(DiffusionGemmaForBlockDiffusion),
-    Mllama(MllamaForConditionalGeneration),
-    Qwen4Exp(Qwen4ExpForCausalLM),
-    Inkling2(Inkling2ForCausalLM),
-    Nanbeige(NanbeigeForCausalLM),
-    Lfm3(Lfm3ForCausalLM),
-    MiniCpm5MoE(MiniCpm5MoeForCausalLM),
 }
 
 impl std::fmt::Debug for DynamicModel {
@@ -2829,31 +2962,15 @@ impl DynamicModel {
 
     /// The trunk's checkpointing flag, for architectures that have one.
     ///
-    /// This and its shared-reference twin are the only places that name the
-    /// supported architectures. Adding one means adding an arm to both, which
-    /// `the_support_check_and_the_setter_agree` in `pmetal-lora` holds together.
+    /// Both this and its shared-reference twin expand from
+    /// `dispatch_grad_checkpoint_models!`, so `supports_gradient_checkpointing`
+    /// and `set_gradient_checkpointing` cannot drift.
     fn grad_checkpoint_flag_mut(&mut self) -> Option<&mut bool> {
-        dispatch_groups!(self;
-            [
-                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Qwen3Next, Gemma, Mistral,
-                Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, Nanbeige, Lfm3, MiniCpm5MoE
-            ] => |m| Some(&mut m.model.grad_checkpoint);
-            Self::NemotronH(m) => Some(&mut m.backbone.grad_checkpoint),
-            // Gemma 4 (cross-layer KV sharing) and Mllama have cross-layer state
-            // that cannot be replayed by stateless layer checkpointing.
-            _ => None,
-        )
+        dispatch_grad_checkpoint_models!(mut self)
     }
 
     fn grad_checkpoint_flag(&self) -> Option<bool> {
-        dispatch_groups!(self;
-            [
-                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Qwen3Next, Gemma, Mistral,
-                Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, Nanbeige, Lfm3, MiniCpm5MoE
-            ] => |m| Some(m.model.grad_checkpoint);
-            Self::NemotronH(m) => Some(m.backbone.grad_checkpoint),
-            _ => None,
-        )
+        dispatch_grad_checkpoint_models!(ref self)
     }
 
     /// The token-embedding layer, for architectures that have a single one.
@@ -2979,10 +3096,6 @@ impl DynamicModel {
             }
             None => false,
         }
-    }
-
-    pub fn quantize_fp8(&mut self) -> Result<(), Exception> {
-        dispatch_all!(self, |m| crate::fp8_utils::quantize_model_linears(m))
     }
 
     /// The dtype the model computes in: that of its floating-point parameters.
@@ -3304,10 +3417,6 @@ impl DynamicModel {
         )
     }
 
-    pub fn architecture(&self) -> ModelArchitecture {
-        dispatch_architecture!(self)
-    }
-
     /// Access the underlying Qwen2ForCausalLM if this is a Qwen2 / Qwen2.5-VL model.
     pub fn as_qwen2_mut(&mut self) -> Option<&mut Qwen2ForCausalLM> {
         match self {
@@ -3451,39 +3560,19 @@ impl DynamicModel {
         )
     }
 
-    pub fn eval(&self) -> Result<(), Exception> {
-        if let Self::Inkling2(m) = self {
-            return m.eval();
-        }
-        dispatch_all!(self, |m| eval_module_parameters_batched(m))
-    }
-
     /// Enable SSD-offloaded MoE inference: each sparse layer reads the experts
     /// its tokens route to from `experts_dir`.
     ///
-    /// Supported across all 13 MoE architectures: Qwen3Next, Qwen4Exp,
-    /// Qwen3MoE, Mixtral, Olmoe, Glm4Moe, DeepSeek, MiniCPM5-MoE, Gemma 4 MoE,
-    /// Llama 4, Granite MoE, Nemotron-H MoE, and Inkling 2 MoE.
+    /// Supported across all 13 MoE architectures whose declarative
+    /// [`pmetal_core::model_type::ArchitectureSpec`] sets
+    /// `supports_moe_offload = true` (`Qwen3Next`, `Qwen4Exp`, `Qwen3MoE`,
+    /// `Mixtral`, `Olmoe`, `Glm4Moe`, `DeepSeek`, `MiniCpm5MoE`, `Gemma4`,
+    /// `Llama4`, `Granite`, `NemotronH`, and `Inkling2`).
     /// The `experts_dir` should contain packed expert files from `pmetal pack-experts`.
     pub fn enable_expert_offloading(&mut self, experts_dir: &Path) -> Result<(), Exception> {
-        match self {
-            Self::Qwen3Next(m) => m.enable_expert_offloading(experts_dir),
-            Self::Qwen4Exp(m) => m.enable_expert_offloading(experts_dir),
-            Self::Qwen3MoE(m) => m.enable_expert_offloading(experts_dir),
-            Self::Mixtral(m) => m.enable_expert_offloading(experts_dir),
-            Self::Olmoe(m) => m.enable_expert_offloading(experts_dir),
-            Self::Glm4Moe(m) => m.enable_expert_offloading(experts_dir),
-            Self::DeepSeek(m) => m.enable_expert_offloading(experts_dir),
-            Self::MiniCpm5MoE(m) => m.enable_expert_offloading(experts_dir),
-            Self::Gemma4(m) => m.enable_expert_offloading(experts_dir),
-            Self::Llama4(m) => m.enable_expert_offloading(experts_dir),
-            Self::Granite(m) => m.enable_expert_offloading(experts_dir),
-            Self::NemotronH(m) => m.enable_expert_offloading(experts_dir),
-            Self::Inkling2(m) => m.enable_expert_offloading(experts_dir),
-            _ => Err(Exception::custom(
-                "expert offloading is only supported for MoE architectures (qwen3_next, qwen4_exp, qwen3_moe, mixtral, olmoe, glm4_moe, deepseek, minicpm5_moe, gemma4, llama4, granite, nemotron_h, inkling2)",
-            )),
-        }
+        self.as_moe_offloadable_mut()
+            .ok_or_else(crate::common::moe_offload::unsupported_moe_offload_error)?
+            .enable_expert_offloading(experts_dir)
     }
 
     /// Enable SSD-offloaded MoE inference with an explicit slab budget in bytes.
@@ -3492,83 +3581,25 @@ impl DynamicModel {
         experts_dir: &Path,
         slab_bytes: usize,
     ) -> Result<(), Exception> {
-        match self {
-            Self::Qwen3Next(m) => {
-                m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes)
-            }
-            Self::Qwen4Exp(m) => {
-                m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes)
-            }
-            Self::Qwen3MoE(m) => {
-                m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes)
-            }
-            Self::Mixtral(m) => m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes),
-            Self::Olmoe(m) => m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes),
-            Self::Glm4Moe(m) => m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes),
-            Self::DeepSeek(m) => {
-                m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes)
-            }
-            Self::MiniCpm5MoE(m) => {
-                m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes)
-            }
-            Self::Gemma4(m) => m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes),
-            Self::Llama4(m) => m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes),
-            Self::Granite(m) => m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes),
-            Self::NemotronH(m) => {
-                m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes)
-            }
-            Self::Inkling2(m) => {
-                m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes)
-            }
-            _ => Err(Exception::custom(
-                "expert offloading is only supported for MoE architectures (qwen3_next, qwen4_exp, qwen3_moe, mixtral, olmoe, glm4_moe, deepseek, minicpm5_moe, gemma4, llama4, granite, nemotron_h, inkling2)",
-            )),
-        }
+        self.as_moe_offloadable_mut()
+            .ok_or_else(crate::common::moe_offload::unsupported_moe_offload_error)?
+            .enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes)
     }
 
-    /// Enable SSD-offloaded MoE inference with explicit slab and LRU cache options.
+    /// Enable SSD-offloaded MoE inference with explicit slab and cache options.
     pub fn enable_expert_offloading_with_options(
         &mut self,
         experts_dir: &Path,
         options: crate::expert_offload::ExpertOffloadOptions,
     ) -> Result<(), Exception> {
-        match self {
-            Self::Qwen3Next(m) => m.enable_expert_offloading_with_options(experts_dir, options),
-            Self::Qwen4Exp(m) => m.enable_expert_offloading_with_options(experts_dir, options),
-            Self::Qwen3MoE(m) => m.enable_expert_offloading_with_options(experts_dir, options),
-            Self::Mixtral(m) => m.enable_expert_offloading_with_options(experts_dir, options),
-            Self::Olmoe(m) => m.enable_expert_offloading_with_options(experts_dir, options),
-            Self::Glm4Moe(m) => m.enable_expert_offloading_with_options(experts_dir, options),
-            Self::DeepSeek(m) => m.enable_expert_offloading_with_options(experts_dir, options),
-            Self::MiniCpm5MoE(m) => m.enable_expert_offloading_with_options(experts_dir, options),
-            Self::Gemma4(m) => m.enable_expert_offloading_with_options(experts_dir, options),
-            Self::Llama4(m) => m.enable_expert_offloading_with_options(experts_dir, options),
-            Self::Granite(m) => m.enable_expert_offloading_with_options(experts_dir, options),
-            Self::NemotronH(m) => m.enable_expert_offloading_with_options(experts_dir, options),
-            Self::Inkling2(m) => m.enable_expert_offloading_with_options(experts_dir, options),
-            _ => Err(Exception::custom(
-                "expert offloading is only supported for MoE architectures (qwen3_next, qwen4_exp, qwen3_moe, mixtral, olmoe, glm4_moe, deepseek, minicpm5_moe, gemma4, llama4, granite, nemotron_h, inkling2)",
-            )),
-        }
+        self.as_moe_offloadable_mut()
+            .ok_or_else(crate::common::moe_offload::unsupported_moe_offload_error)?
+            .enable_expert_offloading_with_options(experts_dir, options)
     }
 
     fn offloaded_experts(&self) -> Option<&Arc<crate::expert_offload::OffloadedExperts>> {
-        match self {
-            Self::Qwen3Next(m) => m.offloaded_experts(),
-            Self::Qwen4Exp(m) => m.offloaded_experts(),
-            Self::Qwen3MoE(m) => m.offloaded_experts(),
-            Self::Mixtral(m) => m.offloaded_experts(),
-            Self::Olmoe(m) => m.offloaded_experts(),
-            Self::Glm4Moe(m) => m.offloaded_experts(),
-            Self::DeepSeek(m) => m.offloaded_experts(),
-            Self::MiniCpm5MoE(m) => m.offloaded_experts(),
-            Self::Gemma4(m) => m.offloaded_experts(),
-            Self::Llama4(m) => m.offloaded_experts(),
-            Self::Granite(m) => m.offloaded_experts(),
-            Self::NemotronH(m) => m.offloaded_experts(),
-            Self::Inkling2(m) => m.offloaded_experts(),
-            _ => None,
-        }
+        self.as_moe_offloadable()
+            .and_then(crate::common::MoeOffloadable::offloaded_experts)
     }
 
     /// What the offloaded experts' files have been asked for since the last
@@ -3586,53 +3617,8 @@ impl DynamicModel {
     }
 
     pub fn requires_expert_offloading(&self) -> bool {
-        match self {
-            Self::Qwen3Next(m) => m.requires_expert_offloading(),
-            Self::Qwen4Exp(m) => m.requires_expert_offloading(),
-            Self::Qwen3MoE(m) => m.requires_expert_offloading(),
-            Self::Mixtral(m) => m.requires_expert_offloading(),
-            Self::Olmoe(m) => m.requires_expert_offloading(),
-            Self::Glm4Moe(m) => m.requires_expert_offloading(),
-            Self::DeepSeek(m) => m.requires_expert_offloading(),
-            Self::MiniCpm5MoE(m) => m.requires_expert_offloading(),
-            Self::Gemma4(m) => m.requires_expert_offloading(),
-            Self::Llama4(m) => m.requires_expert_offloading(),
-            Self::Granite(m) => m.requires_expert_offloading(),
-            Self::NemotronH(m) => m.requires_expert_offloading(),
-            Self::Inkling2(m) => m.requires_expert_offloading(),
-            _ => false,
-        }
-    }
-}
-
-/// Walk every projection in whichever architecture is loaded.
-///
-/// This is what lets `pmetal-lora` attach adapters to a model it did not build
-/// and does not have the concrete type of.
-impl pmetal_runtime::compat::VisitLinears for DynamicModel {
-    fn visit_linears_mut(
-        &mut self,
-        prefix: &str,
-        f: &mut dyn FnMut(&str, &mut pmetal_runtime::compat::Linear),
-    ) {
-        dispatch_uniform!(self, visit_linears_mut, prefix, f)
-    }
-
-    fn visit_embeddings_mut(
-        &mut self,
-        prefix: &str,
-        f: &mut dyn FnMut(&str, &mut pmetal_runtime::compat::Embedding),
-    ) {
-        dispatch_uniform!(self, visit_embeddings_mut, prefix, f)
-    }
-
-    fn visit_experts_mut(
-        &mut self,
-        prefix: &str,
-        top_k: usize,
-        f: &mut dyn FnMut(&str, usize, &mut pmetal_runtime::nn::moe::Linear),
-    ) {
-        dispatch_uniform!(self, visit_experts_mut, prefix, top_k, f)
+        self.as_moe_offloadable()
+            .is_some_and(crate::common::MoeOffloadable::requires_expert_offloading)
     }
 }
 
@@ -3649,60 +3635,6 @@ fn drop_routers(tree: &mut pmetal_runtime::compat::module::ModuleParamRef<'_>, p
         }
         true
     });
-}
-
-impl DynamicModel {
-    /// Every parameter a gradient can move, a MoE router's included: what a
-    /// full fine-tune trains. Buffers (a router's load-balancing bias) are
-    /// absent, as they are from [`trainable_parameters`], which also leaves
-    /// out the routers.
-    ///
-    /// [`trainable_parameters`]: ModuleParameters::trainable_parameters
-    pub fn trainable_parameters_with_routers(
-        &self,
-    ) -> pmetal_runtime::compat::module::ModuleParamRef<'_> {
-        dispatch_uniform!(self, trainable_parameters)
-    }
-}
-
-impl ModuleParameters for DynamicModel {
-    fn parameters(&self) -> pmetal_runtime::compat::module::ModuleParamRef<'_> {
-        dispatch_uniform!(self, parameters)
-    }
-
-    /// Everything an optimizer may move, which is every parameter but a MoE
-    /// router's: its argmax picks which computation runs, and a gradient step
-    /// (or weight decay) on it reroutes tokens the experts were never tuned
-    /// for. Buffers and parameter-free layers are absent from the tree already.
-    fn trainable_parameters(&self) -> pmetal_runtime::compat::module::ModuleParamRef<'_> {
-        let mut tree = self.trainable_parameters_with_routers();
-        drop_routers(&mut tree, "");
-        tree
-    }
-
-    fn parameters_mut(&mut self) -> pmetal_runtime::compat::module::ModuleParamMut<'_> {
-        dispatch_uniform!(self, parameters_mut)
-    }
-
-    fn num_parameters(&self) -> usize {
-        dispatch_uniform!(self, num_parameters)
-    }
-
-    fn freeze_parameters(&mut self, recurse: bool) {
-        dispatch_uniform!(self, freeze_parameters, recurse)
-    }
-
-    fn unfreeze_parameters(&mut self, recurse: bool) {
-        dispatch_uniform!(self, unfreeze_parameters, recurse)
-    }
-
-    fn all_frozen(&self) -> Option<bool> {
-        dispatch_uniform!(self, all_frozen)
-    }
-
-    fn any_frozen(&self) -> Option<bool> {
-        dispatch_uniform!(self, any_frozen)
-    }
 }
 
 impl Module<Array> for DynamicModel {
@@ -3725,3 +3657,399 @@ impl Module<Array> for DynamicModel {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod registry_dispatch_tests {
+    use super::*;
+    use pmetal_core::model_type::ARCHITECTURE_REGISTRY;
+
+    #[test]
+    fn model_architecture_spec_methods_match_registry_table() {
+        assert_eq!(ModelArchitecture::ALL.len(), ARCHITECTURE_REGISTRY.len());
+        for (arch, spec) in ModelArchitecture::ALL.iter().zip(ARCHITECTURE_REGISTRY) {
+            assert_eq!(arch.spec(), spec);
+            assert_eq!(arch.identifier(), spec.id);
+            assert_eq!(arch.to_string(), spec.display_name);
+            assert_eq!(arch.keeps_quantized_packed(), spec.keeps_quantized_packed);
+            assert_eq!(arch.supports_moe_offload(), spec.supports_moe_offload);
+            assert_eq!(arch.supports_vision(), spec.supports_vision);
+            assert_eq!(arch.supports_lora(), spec.supports_lora);
+            assert_eq!(arch.capabilities(), spec.capabilities);
+            assert_eq!(ModelArchitecture::from_spec_id(spec.id), Some(*arch));
+        }
+        assert_eq!(ModelArchitecture::from_spec_id("NotAnArch"), None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn moe_offload_dispatch_matches_registry_across_all_13_moe_architectures() {
+        // Construct all 13 MoE-offloadable architectures + representative non-MoE
+        // architectures through DynamicModel and confirm trait dispatch agrees
+        // with `ModelArchitecture::supports_moe_offload()`.
+        let mut moe_models: Vec<DynamicModel> = vec![
+            DynamicModel::Llama4(
+                Llama4ForCausalLM::new(Llama4TextConfig {
+                    vocab_size: 32,
+                    hidden_size: 16,
+                    intermediate_size: 16,
+                    intermediate_size_mlp: 32,
+                    num_hidden_layers: 1,
+                    num_attention_heads: 2,
+                    num_key_value_heads: 2,
+                    head_dim: 8,
+                    max_position_embeddings: 128,
+                    rms_norm_eps: 1e-5,
+                    rope_theta: 10_000.0,
+                    tie_word_embeddings: true,
+                    num_local_experts: 2,
+                    num_experts_per_tok: 1,
+                    interleave_moe_layer_step: 1,
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+            DynamicModel::Qwen3MoE(
+                Qwen3MoE::new(Qwen3MoEConfig {
+                    vocab_size: 32,
+                    hidden_size: 16,
+                    intermediate_size: 32,
+                    moe_intermediate_size: Some(16),
+                    num_hidden_layers: 1,
+                    num_attention_heads: 2,
+                    num_key_value_heads: Some(1),
+                    head_dim: 8,
+                    num_experts: 2,
+                    num_experts_per_tok: 1,
+                    decoder_sparse_step: 1,
+                    tie_word_embeddings: true,
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+            DynamicModel::Mixtral(
+                MixtralForCausalLM::new(MixtralConfig {
+                    vocab_size: 32,
+                    hidden_size: 16,
+                    intermediate_size: 32,
+                    num_hidden_layers: 1,
+                    num_attention_heads: 2,
+                    num_key_value_heads: Some(1),
+                    head_dim: Some(8),
+                    num_local_experts: 2,
+                    num_experts_per_tok: 1,
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+            DynamicModel::Olmoe(
+                OlmoeForCausalLM::new(OlmoeConfig {
+                    vocab_size: 32,
+                    hidden_size: 16,
+                    intermediate_size: 16,
+                    num_hidden_layers: 1,
+                    num_attention_heads: 2,
+                    num_key_value_heads: Some(2),
+                    head_dim: Some(8),
+                    num_experts: 2,
+                    num_experts_per_tok: 1,
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+            DynamicModel::Glm4Moe(
+                Glm4MoeForCausalLM::new(Glm4MoeConfig {
+                    vocab_size: 32,
+                    hidden_size: 16,
+                    intermediate_size: 32,
+                    moe_intermediate_size: Some(16),
+                    num_hidden_layers: 1,
+                    num_attention_heads: 2,
+                    num_key_value_heads: Some(1),
+                    head_dim: Some(8),
+                    n_routed_experts: Some(2),
+                    num_experts_per_tok: 1,
+                    first_k_dense_replace: 0,
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+            DynamicModel::DeepSeek(
+                DeepSeek::new(DeepSeekConfig {
+                    vocab_size: 32,
+                    hidden_size: 16,
+                    intermediate_size: 32,
+                    moe_intermediate_size: 16,
+                    num_hidden_layers: 1,
+                    num_attention_heads: 2,
+                    num_key_value_heads: Some(2),
+                    n_shared_experts: Some(1),
+                    n_routed_experts: Some(2),
+                    num_experts_per_tok: 1,
+                    moe_layer_freq: 1,
+                    first_k_dense_replace: 0,
+                    kv_lora_rank: 8,
+                    q_lora_rank: Some(16),
+                    qk_nope_head_dim: 8,
+                    qk_rope_head_dim: 8,
+                    v_head_dim: 8,
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+            DynamicModel::Granite(
+                GraniteForCausalLM::new(GraniteConfig {
+                    model_type: "granitemoe".into(),
+                    vocab_size: 32,
+                    hidden_size: 16,
+                    intermediate_size: 16,
+                    num_hidden_layers: 1,
+                    num_attention_heads: 2,
+                    num_key_value_heads: 2,
+                    head_dim: Some(8),
+                    num_local_experts: Some(2),
+                    num_experts_per_tok: Some(1),
+                    tie_word_embeddings: true,
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+            DynamicModel::NemotronH(
+                NemotronHForCausalLM::new(
+                    serde_json::from_value(serde_json::json!({
+                        "model_type": "nemotron_h",
+                        "vocab_size": 32,
+                        "hidden_size": 16,
+                        "intermediate_size": 32,
+                        "num_hidden_layers": 2,
+                        "num_attention_heads": 2,
+                        "num_key_value_heads": 2,
+                        "head_dim": 8,
+                        "tie_word_embeddings": true,
+                        "hybrid_override_pattern": "*E",
+                        "moe_intermediate_size": 16,
+                        "moe_shared_expert_intermediate_size": 16,
+                        "n_routed_experts": 2,
+                        "n_shared_experts": 1,
+                        "num_experts_per_tok": 1,
+                        "norm_topk_prob": true,
+                        "routed_scaling_factor": 1.5,
+                        "rope_theta": 10000.0
+                    }))
+                    .unwrap(),
+                )
+                .unwrap(),
+            ),
+            DynamicModel::Qwen3Next(
+                Qwen3NextForCausalLM::new(Qwen3NextConfig {
+                    vocab_size: 32,
+                    hidden_size: 16,
+                    intermediate_size: 32,
+                    num_hidden_layers: 1,
+                    num_attention_heads: 2,
+                    num_key_value_heads: Some(1),
+                    head_dim: Some(8),
+                    partial_rotary_factor: 0.5,
+                    num_experts: 2,
+                    num_experts_per_tok: 1,
+                    decoder_sparse_step: 1,
+                    moe_intermediate_size: 16,
+                    shared_expert_intermediate_size: 16,
+                    layer_types: Some(vec!["full_attention".to_string()]),
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+            DynamicModel::Gemma4(
+                Gemma4ForCausalLM::new(Gemma4Config {
+                    model_type: "gemma4_text".to_string(),
+                    vocab_size: 32,
+                    hidden_size: 16,
+                    intermediate_size: 32,
+                    num_hidden_layers: 2,
+                    num_attention_heads: 2,
+                    num_key_value_heads: 2,
+                    head_dim: 8,
+                    global_head_dim: Some(8),
+                    num_global_key_value_heads: Some(2),
+                    max_position_embeddings: 128,
+                    rms_norm_eps: 1e-6,
+                    attention_k_eq_v: true,
+                    tie_word_embeddings: true,
+                    sliding_window: 8,
+                    final_logit_softcapping: Some(30.0),
+                    layer_types: vec![
+                        "sliding_attention".to_string(),
+                        "full_attention".to_string(),
+                    ],
+                    rope_parameters: None,
+                    _raw_rope_parameters: None,
+                    hidden_size_per_layer_input: None,
+                    vocab_size_per_layer_input: None,
+                    hidden_activation: Some("gelu_pytorch_tanh".to_string()),
+                    num_kv_shared_layers: None,
+                    use_double_wide_mlp: Some(false),
+                    enable_moe_block: Some(true),
+                    num_experts: Some(2),
+                    top_k_experts: Some(1),
+                    moe_intermediate_size: Some(16),
+                    use_bidirectional_attention: None,
+                })
+                .unwrap(),
+            ),
+            DynamicModel::Qwen4Exp(
+                Qwen4ExpForCausalLM::new(Qwen4ExpConfig {
+                    vocab_size: 32,
+                    hidden_size: 32,
+                    num_hidden_layers: 2,
+                    full_attention_interval: 2,
+                    layer_types: Some(vec![
+                        "linear_attention".to_string(),
+                        "indexed_attention".to_string(),
+                    ]),
+                    num_attention_heads: 2,
+                    num_key_value_heads: 1,
+                    head_dim: 64,
+                    linear_conv_kernel_dim: 2,
+                    linear_key_head_dim: 16,
+                    linear_value_head_dim: 16,
+                    linear_num_key_heads: 2,
+                    linear_num_value_heads: 2,
+                    num_experts: 2,
+                    num_experts_per_tok: 1,
+                    moe_intermediate_size: 32,
+                    shared_expert_intermediate_size: 32,
+                    hc_count: 4,
+                    hc_lowrank: 16,
+                    ple_layer_ids: Vec::new(),
+                    indexer_n_heads: Some(2),
+                    indexer_kv_heads: Some(1),
+                    indexer_head_dim: Some(32),
+                    indexer_compress_ratio: Some(2),
+                    indexer_budget: Some(4),
+                    partial_rotary_factor: Some(0.25),
+                    tie_word_embeddings: true,
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+            DynamicModel::Inkling2(
+                Inkling2ForCausalLM::new(
+                    crate::architectures::inkling2::config::Inkling2TextConfig {
+                        model_type: "inkling2_text".to_string(),
+                        vocab_size: 32,
+                        unpadded_vocab_size: 32,
+                        hidden_size: 16,
+                        intermediate_size: 16,
+                        num_hidden_layers: 1,
+                        num_attention_heads: 2,
+                        num_key_value_heads: 1,
+                        head_dim: 8,
+                        n_routed_experts: 2,
+                        num_experts_per_tok: 1,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            ),
+            DynamicModel::MiniCpm5MoE(
+                MiniCpm5MoeForCausalLM::new(
+                    json5::from_str(
+                        r#"{
+                            "model_type": "minicpm5_moe",
+                            "vocab_size": 32,
+                            "hidden_size": 16,
+                            "intermediate_size": 32,
+                            "moe_intermediate_size": 16,
+                            "num_hidden_layers": 1,
+                            "num_attention_heads": 2,
+                            "num_key_value_heads": 1,
+                            "head_dim": 8,
+                            "n_routed_experts": 2,
+                            "num_experts_per_tok": 1,
+                            "first_k_dense_replace": 0
+                        }"#,
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+            ),
+        ];
+
+        let mut seen_moe = std::collections::HashSet::new();
+        for model in &mut moe_models {
+            let arch = model.architecture();
+            assert!(
+                arch.supports_moe_offload(),
+                "{arch:?} expected supports_moe_offload=true"
+            );
+            assert!(
+                model.as_moe_offloadable().is_some(),
+                "{arch:?} must downcast to &dyn MoeOffloadable"
+            );
+            assert!(
+                model.as_moe_offloadable_mut().is_some(),
+                "{arch:?} must downcast to &mut dyn MoeOffloadable"
+            );
+            assert!(!model.requires_expert_offloading());
+            assert!(model.num_parameters() > 0);
+            seen_moe.insert(arch.identifier());
+        }
+        assert_eq!(seen_moe.len(), 13, "must test all 13 MoE architectures");
+
+        let registry_moe: std::collections::HashSet<&str> = ModelArchitecture::ALL
+            .iter()
+            .filter(|a| a.supports_moe_offload())
+            .map(|a| a.identifier())
+            .collect();
+        assert_eq!(seen_moe, registry_moe);
+
+        // Non-MoE architecture must return None and error citing the registry types.
+        let mut llama = DynamicModel::Llama(
+            LlamaForCausalLM::new(LlamaConfig {
+                vocab_size: 32,
+                hidden_size: 16,
+                intermediate_size: 32,
+                num_hidden_layers: 1,
+                num_attention_heads: 2,
+                num_key_value_heads: Some(1),
+                head_dim: Some(8),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        assert!(!llama.architecture().supports_moe_offload());
+        assert!(llama.as_moe_offloadable().is_none());
+        assert!(!llama.requires_expert_offloading());
+        let err = llama
+            .enable_expert_offloading(Path::new("/nonexistent/experts"))
+            .expect_err("Llama must reject expert offloading");
+        let msg = err.to_string();
+        for primary in pmetal_core::model_type::moe_offload_primary_types() {
+            assert!(
+                msg.contains(primary),
+                "error message missing registered MoE primary type {primary}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn grad_checkpoint_support_and_setter_agree_for_mixtral_olmoe_glm4_moe() {
+        for cfg in [
+            r#"{"model_type":"mixtral","vocab_size":32,"hidden_size":16,"intermediate_size":32,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"num_local_experts":2,"num_experts_per_tok":1}"#,
+            r#"{"model_type":"olmoe","vocab_size":32,"hidden_size":16,"intermediate_size":16,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"num_experts":2,"num_experts_per_tok":1}"#,
+            r#"{"model_type":"glm4_moe","vocab_size":32,"hidden_size":16,"intermediate_size":32,"moe_intermediate_size":16,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"n_routed_experts":2,"num_experts_per_tok":1,"first_k_dense_replace":0}"#,
+        ] {
+            let mut model = DynamicModel::from_config(cfg).unwrap();
+            assert!(
+                model.supports_gradient_checkpointing(),
+                "{:?} should support gradient checkpointing",
+                model.architecture()
+            );
+            assert!(!model.is_gradient_checkpointing());
+            assert!(model.set_gradient_checkpointing(true));
+            assert!(model.is_gradient_checkpointing());
+            assert!(model.set_gradient_checkpointing(false));
+            assert!(!model.is_gradient_checkpointing());
+        }
+    }
+}

@@ -14,12 +14,15 @@ pub mod decoder;
 pub mod local_attention;
 pub mod mamba2;
 pub mod mlp;
+pub mod moe_offload;
+pub mod norm;
 pub mod rotary;
 pub mod switch_mlp;
 
 pub use attention::{
-    GqaAttnParams, RopeMode, build_gqa_projections, gqa_sdpa_forward, parse_mrope_section,
-    rotate_qk_with_mrope, shard_gqa_projections, validate_gqa_projections,
+    GqaAttention, GqaAttentionConfig, GqaAttnParams, RopeMode, build_gqa_projections,
+    gqa_sdpa_forward, parse_mrope_section, rotate_qk_with_mrope, shard_gqa_projections,
+    validate_gqa_projections,
 };
 pub use batched_attention::{
     BatchedGqaAttnCfg, batched_gqa_attn, batched_parallel_block, batched_perinorm_layer,
@@ -31,5 +34,11 @@ pub use decoder::{
     run_decoder_layers_with_deepstack,
 };
 pub use local_attention::{layer_is_sliding, windowed_mask};
-pub use mlp::{SwiGluMlp, build_gated_mlp_linears, gated_mlp_forward};
+pub use mlp::{
+    SwiGluMlp, SwiGluMlpBuilder, build_gated_mlp_linears, build_swiglu_mlp, gated_mlp_forward,
+};
+pub use moe_offload::MoeOffloadable;
+pub use norm::{
+    RmsNormConfig, build_layer_norm, build_rms_norm, build_rms_norm_pair, placeholder_rms_norm,
+};
 pub use rotary::{rotary_embedding, standard_rotary_embedding};

@@ -37,6 +37,15 @@ pub enum ClusterSubcommand {
     /// cluster needs the same one and no other machine can join.
     Keygen(KeygenArgs),
 
+    /// Initialize a cluster coordinator: ensure `~/.pmetal/cluster_secret`
+    /// exists (mode 600) and mint a TTL-expiring HMAC-SHA256 join token for
+    /// onboarding worker nodes.
+    Init(InitArgs),
+
+    /// Verify a TTL-expiring HMAC-SHA256 join token against the cluster secret
+    /// and persist the verified join state (mode 600) on this node.
+    Join(JoinArgs),
+
     /// Probe local Thunderbolt 5 RDMA / JACCL capabilities (`rdma_ctl`,
     /// `rdma_en*` interfaces) and wire-schema compatibility fingerprint.
     Rdma(RdmaArgs),
@@ -96,6 +105,68 @@ pub struct KeygenArgs {
     /// no longer join the cluster.
     #[arg(long)]
     pub force: bool,
+}
+
+/// Default TTL for `pmetal cluster init` join tokens (15 minutes).
+pub const DEFAULT_JOIN_TOKEN_TTL_SECS: u64 = 900;
+
+#[derive(Args, Debug)]
+pub struct InitArgs {
+    /// Logical cluster name bound into the signed join token.
+    #[arg(long = "cluster-name", default_value = "pmetal-default")]
+    pub cluster_name: String,
+
+    /// Coordinator `ip:port` advertised inside the join token (defaults to the
+    /// highest-priority local interface on port 52416).
+    #[arg(long)]
+    pub coordinator: Option<String>,
+
+    /// Time-to-live for the minted join token in seconds (`1..=86400`).
+    #[arg(long = "ttl-secs", default_value_t = DEFAULT_JOIN_TOKEN_TTL_SECS)]
+    pub ttl_secs: u64,
+
+    /// Path to the cluster secret file (default: `~/.pmetal/cluster_secret`).
+    #[arg(long = "secret-path", value_name = "PATH")]
+    pub secret_path: Option<std::path::PathBuf>,
+
+    /// Where to persist the minted join token file with mode `0600`
+    /// (default: `~/.pmetal/cluster_join_token`).
+    #[arg(long = "token-file", value_name = "PATH")]
+    pub token_file: Option<std::path::PathBuf>,
+
+    /// Replace an existing cluster secret before minting the join token.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Output onboarding summary as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct JoinArgs {
+    /// Join token string (`pmetal_join_v1.<payload>.<hmac>`). May also be
+    /// supplied via `--token-file` or `PMETAL_JOIN_TOKEN`.
+    #[arg(long)]
+    pub token: Option<String>,
+
+    /// Path to a mode-600 file containing the join token.
+    #[arg(long = "token-file", value_name = "PATH")]
+    pub token_file: Option<std::path::PathBuf>,
+
+    /// Path to the cluster secret used to verify the token's HMAC-SHA256
+    /// signature (default: `PMETAL_CLUSTER_SECRET` or `~/.pmetal/cluster_secret`).
+    #[arg(long = "secret-path", value_name = "PATH")]
+    pub secret_path: Option<std::path::PathBuf>,
+
+    /// Where to persist the verified node join record (mode `0600`; default:
+    /// `~/.pmetal/cluster_join_token`).
+    #[arg(long = "output-token-file", value_name = "PATH")]
+    pub output_token_file: Option<std::path::PathBuf>,
+
+    /// Output verification result as JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Shared mDNS peer-discovery options (`cluster up`, `cluster bench`, `cluster pipeline-bench`).

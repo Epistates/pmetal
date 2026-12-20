@@ -10,6 +10,8 @@ Machines find each other over mDNS and libp2p. Every link between ranks is authe
 
 ```bash
 pmetal cluster keygen [OPTIONS]
+pmetal cluster init [OPTIONS]
+pmetal cluster join [OPTIONS]
 pmetal cluster rdma [--json]
 pmetal cluster preview [OPTIONS]
 pmetal cluster up [OPTIONS]
@@ -48,6 +50,32 @@ Create the cluster secret.
 |--------|---------|-------------|
 | `--output` | `~/.pmetal/cluster_secret` | Where to write the secret |
 | `--force` | `false` | Replace an existing secret. Machines still holding the old one can no longer join the cluster |
+
+## pmetal cluster init
+
+Initialize a cluster coordinator: ensure `~/.pmetal/cluster_secret` exists (`chmod 600`) and mint a TTL-expiring HMAC-SHA256 join token persisted to `~/.pmetal/cluster_join_token` (`chmod 600`).
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--cluster-name` | `pmetal-default` | Logical cluster name bound into the signed join token |
+| `--coordinator` | best local NIC `:52416` | Coordinator `ip:port` advertised inside the join token |
+| `--ttl-secs` | `900` | Join token time-to-live in seconds (`1..=86400`) |
+| `--secret-path` | `~/.pmetal/cluster_secret` | Path to load or create the cluster secret |
+| `--token-file` | `~/.pmetal/cluster_join_token` | Path to write the minted token file (mode `0600`) |
+| `--force` | `false` | Replace an existing cluster secret before minting |
+| `--json` | `false` | Print onboarding summary and token as JSON |
+
+## pmetal cluster join
+
+Verify a TTL-expiring HMAC-SHA256 join token using constant-time MAC verification against the cluster secret and persist the verified token file with mode `0600`.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--token` | none | Inline join token (`pmetal_join_v1.<payload>.<hmac>`) |
+| `--token-file` | none | Read join token from a file (or set `PMETAL_JOIN_TOKEN`) |
+| `--secret-path` | `~/.pmetal/cluster_secret` | Path to the cluster secret used to verify the HMAC |
+| `--output-token-file` | `~/.pmetal/cluster_join_token` | Where to persist the verified join token (mode `0600`) |
+| `--json` | `false` | Print verification result as JSON |
 
 ## pmetal cluster up
 
@@ -107,7 +135,13 @@ Drive the pipeline-parallel harness end to end across the discovered peers, with
 ## Examples
 
 ```bash
-# On one machine: create the secret, then copy ~/.pmetal/cluster_secret to the others
+# On one machine: initialize the cluster and mint a TTL-expiring HMAC-SHA256 join token
+pmetal cluster init --cluster-name studio-mesh --ttl-secs 900
+
+# On each worker machine (after copying ~/.pmetal/cluster_secret with chmod 600):
+pmetal cluster join --token-file ~/.pmetal/cluster_join_token --json
+
+# Or generate only the raw secret:
 pmetal cluster keygen
 
 # On every machine: look at the interfaces and who is reachable

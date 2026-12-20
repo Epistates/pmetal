@@ -13,26 +13,27 @@
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
+use objc2::{Message, msg_send};
 use objc2_foundation::{
     NSActivityOptions, NSObjectProtocol, NSOperatingSystemVersion, NSProcessInfo, NSString,
 };
 use objc2_metal::{
     MTLAllocation, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
     MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
-    MTLGPUFamily, MTLLibrary, MTLResidencySet, MTLResidencySetDescriptor, MTLResourceOptions,
-    MTLSize,
+    MTLGPUFamily, MTLLibrary, MTLPurgeableState, MTLResidencySet, MTLResidencySetDescriptor,
+    MTLResourceOptions, MTLSize,
 };
 use pmetal_core::sync::{read_locked, write_locked};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::chip;
 use crate::error::{MetalError, Result};
@@ -122,11 +123,204 @@ impl Drop for LatencyGuard {
     }
 }
 
+/// Working-set residency pressure level reported by [`ResidencyStats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResidencyPressure {
+    /// Tracked resident bytes are well below the working-set budget (`< 80%`).
+    Normal,
+    /// Tracked resident bytes are approaching the budget (`80%..100%`).
+    Elevated,
+    /// Tracked resident bytes hit or exceeded the budget, or evictions/rejections occurred.
+    Critical,
+}
+
+/// Snapshot of [`MetalContext`] working-set-budgeted residency telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ResidencyStats {
+    /// Whether `MTLResidencySet` is active on this device/OS.
+    pub active: bool,
+    /// Configured working-set residency budget in bytes (`0` = unbounded).
+    pub budget_bytes: u64,
+    /// Exact tracked bytes currently pinned in the residency set.
+    pub tracked_bytes: u64,
+    /// Number of buffers currently tracked in the residency set.
+    pub tracked_count: usize,
+    /// High-water mark of `tracked_bytes` observed over this context's lifetime.
+    pub peak_tracked_bytes: u64,
+    /// Count of pressure events where registrations crossed `budget_bytes`.
+    pub pressure_events: u64,
+    /// Number of older buffers evicted from residency to stay within `budget_bytes`.
+    pub evicted_count: u64,
+    /// Cumulative bytes evicted from residency to stay within `budget_bytes`.
+    pub evicted_bytes: u64,
+    /// Number of single buffers larger than `budget_bytes` skipped from residency pinning.
+    pub rejected_count: u64,
+    /// Total batched `MTLResidencySet::commit()` calls executed.
+    pub commits: u64,
+}
+
+impl ResidencyStats {
+    /// Fraction of `budget_bytes` currently occupied (`0.0` when unbounded).
+    #[inline]
+    #[must_use]
+    pub fn utilization(&self) -> f64 {
+        if self.budget_bytes == 0 {
+            0.0
+        } else {
+            self.tracked_bytes as f64 / self.budget_bytes as f64
+        }
+    }
+
+    /// Current budget pressure level derived from utilization and pressure events.
+    #[inline]
+    #[must_use]
+    pub fn pressure(&self) -> ResidencyPressure {
+        if self.budget_bytes == 0 {
+            return ResidencyPressure::Normal;
+        }
+        let util = self.utilization();
+        if util >= 1.0 || self.evicted_count > 0 || self.rejected_count > 0 {
+            ResidencyPressure::Critical
+        } else if util >= 0.80 {
+            ResidencyPressure::Elevated
+        } else {
+            ResidencyPressure::Normal
+        }
+    }
+}
+
+/// Purgeability state of a Metal buffer's physical backing memory.
+///
+/// Mirrors Apple's `MTLPurgeableState`: marking idle weight buffers
+/// [`Volatile`](Self::Volatile) permits macOS to reclaim physical RAM pages
+/// under memory pressure without deallocating the `MTLBuffer` or changing its
+/// GPU/unified virtual address. Restoring them to
+/// [`NonVolatile`](Self::NonVolatile) pins their pages again and reports
+/// whether any pages were purged ([`Empty`](Self::Empty)) in the interim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PurgeableState {
+    /// Query the current purgeable state without modifying it.
+    KeepCurrent,
+    /// Backing pages are required and cannot be discarded by the OS.
+    NonVolatile,
+    /// Backing pages may be discarded by the OS under memory pressure.
+    Volatile,
+    /// Backing pages have already been discarded and must be reloaded before use.
+    Empty,
+}
+
+impl PurgeableState {
+    #[inline]
+    fn to_mtl(self) -> MTLPurgeableState {
+        match self {
+            Self::KeepCurrent => MTLPurgeableState::KeepCurrent,
+            Self::NonVolatile => MTLPurgeableState::NonVolatile,
+            Self::Volatile => MTLPurgeableState::Volatile,
+            Self::Empty => MTLPurgeableState::Empty,
+        }
+    }
+
+    #[inline]
+    fn from_mtl(state: MTLPurgeableState) -> Self {
+        if state == MTLPurgeableState::NonVolatile {
+            Self::NonVolatile
+        } else if state == MTLPurgeableState::Volatile {
+            Self::Volatile
+        } else if state == MTLPurgeableState::Empty {
+            Self::Empty
+        } else {
+            Self::KeepCurrent
+        }
+    }
+}
+
+/// Outcome of marking a batch of Metal buffers volatile or empty for idle shedding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SheddingReport {
+    /// Number of buffers visited.
+    pub buffers_processed: usize,
+    /// Number of buffers newly transitioned out of `NonVolatile`.
+    pub buffers_shed: usize,
+    /// Bytes newly transitioned out of `NonVolatile` (eligible for reclamation).
+    pub shed_bytes: u64,
+    /// Bytes whose backing pages were already discarded (`Empty`) prior to this call.
+    pub already_empty_bytes: u64,
+}
+
+/// Outcome of restoring a batch of Metal buffers back to `NonVolatile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RestoreReport {
+    /// Number of buffers visited.
+    pub buffers_processed: usize,
+    /// Buffers whose contents remained intact (`NonVolatile` or unpurged `Volatile`).
+    pub buffers_intact: usize,
+    /// Buffers whose physical backing was reclaimed (`Empty`) and must be reloaded.
+    pub buffers_purged: usize,
+    /// Bytes restored intact to `NonVolatile`.
+    pub restored_bytes: u64,
+    /// Bytes confirmed reclaimed by the OS (`Empty -> NonVolatile`).
+    pub reclaimed_bytes: u64,
+}
+
+/// Cumulative idle-shedding and page-reclamation accounting on [`MetalContext`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PurgeableStats {
+    /// Current estimate of bytes held in `Volatile` state awaiting reuse or reclamation.
+    pub current_volatile_bytes: u64,
+    /// Cumulative bytes confirmed reclaimed (`Empty`) across shedding/restore cycles.
+    pub reclaimed_bytes: u64,
+    /// Total buffer transitions into `Volatile` or `Empty`.
+    pub shed_transitions: u64,
+    /// Total buffer transitions restored to `NonVolatile`.
+    pub restore_transitions: u64,
+    /// Number of restores that observed OS page reclamation (`Empty -> NonVolatile`).
+    pub purged_restores: u64,
+}
+
+#[derive(Default)]
+struct PurgeableAccounting {
+    current_volatile_bytes: AtomicU64,
+    reclaimed_bytes: AtomicU64,
+    shed_transitions: AtomicU64,
+    restore_transitions: AtomicU64,
+    purged_restores: AtomicU64,
+}
+
+impl PurgeableAccounting {
+    fn snapshot(&self) -> PurgeableStats {
+        PurgeableStats {
+            current_volatile_bytes: self.current_volatile_bytes.load(Ordering::Relaxed),
+            reclaimed_bytes: self.reclaimed_bytes.load(Ordering::Relaxed),
+            shed_transitions: self.shed_transitions.load(Ordering::Relaxed),
+            restore_transitions: self.restore_transitions.load(Ordering::Relaxed),
+            purged_restores: self.purged_restores.load(Ordering::Relaxed),
+        }
+    }
+
+    fn sub_volatile_bytes(&self, bytes: u64) {
+        let _ = self.current_volatile_bytes.try_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |cur| Some(cur.saturating_sub(bytes)),
+        );
+    }
+}
+
 struct SendResidencySet(Retained<ProtocolObject<dyn MTLResidencySet>>);
 
 // SAFETY: `MTLResidencySet` operations are serialized through the outer `Mutex`
 // in `ResidencyGuard`.
 unsafe impl Send for SendResidencySet {}
+
+struct ResidentEntry {
+    ptr_id: usize,
+    buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    bytes: u64,
+}
+
+// SAFETY: `ResidentEntry` is stored strictly inside `ResidencyGuard`'s `Mutex`,
+// and `MTLBuffer` objects are thread-safe to retain/release on any thread.
+unsafe impl Send for ResidentEntry {}
 
 /// Number of pending `addAllocation`/`removeAllocation` mutations that trigger
 /// an automatic batched `MTLResidencySet::commit()` on the mutating thread.
@@ -143,16 +337,25 @@ struct WakeState {
 
 struct ResidencyState {
     set: SendResidencySet,
+    entries: VecDeque<ResidentEntry>,
+    /// Pointer IDs temporarily unpinned by idle volatility shedding so
+    /// [`MetalContext::restore_buffers_non_volatile`] can re-pin them.
+    shed_resident: HashSet<usize>,
     dirty: bool,
     resident_requested: bool,
+    budget_bytes: u64,
     tracked_bytes: u64,
-    tracked_count: usize,
+    peak_tracked_bytes: u64,
+    pressure_events: u64,
+    evicted_count: u64,
+    evicted_bytes: u64,
+    rejected_count: u64,
     pending_ops: usize,
     commits: u64,
 }
 
 /// Keeps registered large Metal buffers pinned in GPU memory via `MTLResidencySet`
-/// (macOS 15+, Metal 3+ devices).
+/// (macOS 15+, Metal 3+ devices) within an enforceable working-set byte budget.
 ///
 /// The background flush/renewal thread (`pmetal-metal-residency`) is spawned
 /// lazily on the first [`register`](Self::register) call so contexts that never
@@ -164,7 +367,6 @@ pub(crate) struct ResidencyGuard {
     wake: Arc<(Mutex<WakeState>, Condvar)>,
     thread: Mutex<Option<JoinHandle<()>>>,
     thread_started: AtomicBool,
-    max_resident_bytes: u64,
 }
 
 impl ResidencyGuard {
@@ -180,7 +382,6 @@ impl ResidencyGuard {
             )),
             thread: Mutex::new(None),
             thread_started: AtomicBool::new(false),
-            max_resident_bytes: 0,
         }
     }
 
@@ -196,7 +397,7 @@ impl ResidencyGuard {
         unsafe {
             desc.setInitialCapacity(64);
         }
-        let max_resident_bytes = device.recommendedMaxWorkingSetSize() / 2;
+        let budget_bytes = device.recommendedMaxWorkingSetSize() / 2;
         match device.newResidencySetWithDescriptor_error(&desc) {
             Ok(set) => {
                 objc2::rc::autoreleasepool(|_| {
@@ -206,10 +407,17 @@ impl ResidencyGuard {
                 Self {
                     state: Arc::new(Mutex::new(Some(ResidencyState {
                         set: SendResidencySet(set),
+                        entries: VecDeque::new(),
+                        shed_resident: HashSet::new(),
                         dirty: false,
                         resident_requested: false,
+                        budget_bytes,
                         tracked_bytes: 0,
-                        tracked_count: 0,
+                        peak_tracked_bytes: 0,
+                        pressure_events: 0,
+                        evicted_count: 0,
+                        evicted_bytes: 0,
+                        rejected_count: 0,
                         pending_ops: 0,
                         commits: 0,
                     }))),
@@ -222,7 +430,6 @@ impl ResidencyGuard {
                     )),
                     thread: Mutex::new(None),
                     thread_started: AtomicBool::new(false),
-                    max_resident_bytes,
                 }
             }
             Err(err) => {
@@ -236,21 +443,45 @@ impl ResidencyGuard {
         objc2::rc::autoreleasepool(|_| {
             st.set.0.commit();
             let allocated = st.set.0.allocatedSize();
-            st.tracked_bytes = allocated;
-            if allocated == 0 {
-                st.tracked_count = 0;
-            }
             st.dirty = false;
             st.pending_ops = 0;
             st.commits += 1;
             if allocated > 0 && !st.resident_requested {
                 st.set.0.requestResidency();
                 st.resident_requested = true;
-            } else if allocated == 0 && st.resident_requested {
+            } else if (allocated == 0 || st.entries.is_empty()) && st.resident_requested {
                 st.set.0.endResidency();
                 st.resident_requested = false;
             }
         });
+    }
+
+    /// Evict oldest resident entries (FIFO) until `st.tracked_bytes + needed_bytes <= st.budget_bytes`.
+    /// Returns `(evicted_buffers, evicted_bytes)`.
+    fn evict_to_fit_locked(st: &mut ResidencyState, needed_bytes: u64) -> (u64, u64) {
+        if st.budget_bytes == 0 {
+            return (0, 0);
+        }
+        let mut count = 0u64;
+        let mut freed = 0u64;
+        while st.tracked_bytes.saturating_add(needed_bytes) > st.budget_bytes {
+            let Some(evicted) = st.entries.pop_front() else {
+                break;
+            };
+            objc2::rc::autoreleasepool(|_| {
+                let alloc: &ProtocolObject<dyn MTLAllocation> =
+                    ProtocolObject::from_ref(&*evicted.buffer);
+                st.set.0.removeAllocation(alloc);
+            });
+            st.tracked_bytes = st.tracked_bytes.saturating_sub(evicted.bytes);
+            st.evicted_count = st.evicted_count.saturating_add(1);
+            st.evicted_bytes = st.evicted_bytes.saturating_add(evicted.bytes);
+            st.dirty = true;
+            st.pending_ops += 1;
+            count += 1;
+            freed = freed.saturating_add(evicted.bytes);
+        }
+        (count, freed)
     }
 
     fn ensure_thread_started(&self) {
@@ -317,7 +548,7 @@ impl ResidencyGuard {
                     if let Some(ref mut st) = *state_guard {
                         if st.dirty {
                             Self::commit_locked(st);
-                        } else if st.tracked_count > 0 {
+                        } else if !st.entries.is_empty() {
                             objc2::rc::autoreleasepool(|_| {
                                 if st.set.0.allocatedSize() > 0 {
                                     st.set.0.requestResidency();
@@ -395,24 +626,104 @@ impl ResidencyGuard {
             .map_or(0, |st| st.commits)
     }
 
+    fn budget_bytes(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |st| st.budget_bytes)
+    }
+
+    fn set_budget_bytes(&self, budget_bytes: u64) -> u64 {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref mut st) = *guard else {
+            return 0;
+        };
+        st.budget_bytes = budget_bytes;
+        if budget_bytes > 0 && st.tracked_bytes > budget_bytes {
+            st.pressure_events = st.pressure_events.saturating_add(1);
+            let (evicted_count, evicted_bytes) = Self::evict_to_fit_locked(st, 0);
+            if evicted_count > 0 {
+                warn!(
+                    evicted_count,
+                    evicted_bytes,
+                    budget_bytes,
+                    tracked_bytes = st.tracked_bytes,
+                    "Metal residency budget lowered; evicted oldest resident buffers"
+                );
+                Self::commit_locked(st);
+            }
+            return evicted_bytes;
+        }
+        0
+    }
+
+    fn stats(&self) -> ResidencyStats {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(st) => ResidencyStats {
+                active: true,
+                budget_bytes: st.budget_bytes,
+                tracked_bytes: st.tracked_bytes,
+                tracked_count: st.entries.len(),
+                peak_tracked_bytes: st.peak_tracked_bytes,
+                pressure_events: st.pressure_events,
+                evicted_count: st.evicted_count,
+                evicted_bytes: st.evicted_bytes,
+                rejected_count: st.rejected_count,
+                commits: st.commits,
+            },
+            None => ResidencyStats::default(),
+        }
+    }
+
     fn register(&self, buffer: &ProtocolObject<dyn MTLBuffer>) -> bool {
         let buf_len = buffer.length() as u64;
+        let ptr_id = std::ptr::from_ref(buffer) as usize;
         let needs_notify = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(ref mut st) = *guard else {
                 return false;
             };
-            if self.max_resident_bytes > 0
-                && st.tracked_bytes.saturating_add(buf_len) > self.max_resident_bytes
-            {
+            st.shed_resident.remove(&ptr_id);
+            if st.entries.iter().any(|e| e.ptr_id == ptr_id) {
+                return true;
+            }
+            if st.budget_bytes > 0 && buf_len > st.budget_bytes {
+                st.pressure_events = st.pressure_events.saturating_add(1);
+                st.rejected_count = st.rejected_count.saturating_add(1);
+                warn!(
+                    buffer_bytes = buf_len,
+                    budget_bytes = st.budget_bytes,
+                    "Metal buffer exceeds residency working-set budget; skipping pin"
+                );
                 return false;
+            }
+            if st.budget_bytes > 0 && st.tracked_bytes.saturating_add(buf_len) > st.budget_bytes {
+                st.pressure_events = st.pressure_events.saturating_add(1);
+                let (evicted_count, evicted_bytes) = Self::evict_to_fit_locked(st, buf_len);
+                warn!(
+                    evicted_count,
+                    evicted_bytes,
+                    requested_bytes = buf_len,
+                    budget_bytes = st.budget_bytes,
+                    tracked_bytes = st.tracked_bytes,
+                    "Metal residency budget pressure; evicted oldest resident buffers"
+                );
             }
             objc2::rc::autoreleasepool(|_| {
                 let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(buffer);
                 st.set.0.addAllocation(alloc);
             });
+            st.entries.push_back(ResidentEntry {
+                ptr_id,
+                buffer: Message::retain(buffer),
+                bytes: buf_len,
+            });
             st.tracked_bytes = st.tracked_bytes.saturating_add(buf_len);
-            st.tracked_count += 1;
+            if st.tracked_bytes > st.peak_tracked_bytes {
+                st.peak_tracked_bytes = st.tracked_bytes;
+            }
             st.dirty = true;
             st.pending_ops += 1;
             if st.pending_ops >= RESIDENCY_COMMIT_BATCH_SIZE {
@@ -428,27 +739,72 @@ impl ResidencyGuard {
     }
 
     fn unregister(&self, buffer: &ProtocolObject<dyn MTLBuffer>) {
-        let buf_len = buffer.length() as u64;
+        let ptr_id = std::ptr::from_ref(buffer) as usize;
         let needs_notify = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(ref mut st) = *guard else {
                 return;
             };
+            st.shed_resident.remove(&ptr_id);
+            let Some(pos) = st.entries.iter().position(|e| e.ptr_id == ptr_id) else {
+                return;
+            };
+            let removed = st.entries.remove(pos);
+            let removed_bytes = removed.map_or(buffer.length() as u64, |e| e.bytes);
             objc2::rc::autoreleasepool(|_| {
                 let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(buffer);
                 st.set.0.removeAllocation(alloc);
             });
-            st.tracked_bytes = st.tracked_bytes.saturating_sub(buf_len);
-            st.tracked_count = st.tracked_count.saturating_sub(1);
+            st.tracked_bytes = st.tracked_bytes.saturating_sub(removed_bytes);
             st.dirty = true;
             st.pending_ops += 1;
-            if st.pending_ops >= RESIDENCY_COMMIT_BATCH_SIZE || st.tracked_count == 0 {
+            if st.pending_ops >= RESIDENCY_COMMIT_BATCH_SIZE || st.entries.is_empty() {
                 Self::commit_locked(st);
             }
             st.dirty
         };
         if needs_notify {
             self.notify_dirty();
+        }
+    }
+
+    /// Temporarily unpin a buffer from `MTLResidencySet` before marking its
+    /// backing pages `Volatile` or `Empty`, remembering it so restoration can
+    /// re-pin it cleanly.
+    fn suspend_for_shedding(&self, buffer: &ProtocolObject<dyn MTLBuffer>) -> bool {
+        let ptr_id = std::ptr::from_ref(buffer) as usize;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref mut st) = *guard else {
+            return false;
+        };
+        let Some(pos) = st.entries.iter().position(|e| e.ptr_id == ptr_id) else {
+            return false;
+        };
+        let removed = st.entries.remove(pos);
+        let removed_bytes = removed.map_or(buffer.length() as u64, |e| e.bytes);
+        objc2::rc::autoreleasepool(|_| {
+            let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(buffer);
+            st.set.0.removeAllocation(alloc);
+        });
+        st.tracked_bytes = st.tracked_bytes.saturating_sub(removed_bytes);
+        st.shed_resident.insert(ptr_id);
+        st.dirty = true;
+        st.pending_ops += 1;
+        true
+    }
+
+    /// Re-pin a buffer that was unpinned during [`suspend_for_shedding`](Self::suspend_for_shedding).
+    fn resume_after_restore(&self, buffer: &ProtocolObject<dyn MTLBuffer>) {
+        let ptr_id = std::ptr::from_ref(buffer) as usize;
+        let was_shed = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ref mut st) = *guard else {
+                return;
+            };
+            st.shed_resident.remove(&ptr_id)
+        };
+        if was_shed {
+            let _ = self.register(buffer);
         }
     }
 }
@@ -465,7 +821,9 @@ impl Drop for ResidencyGuard {
             let _ = handle.join();
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref st) = *guard {
+        if let Some(ref mut st) = *guard {
+            st.entries.clear();
+            st.shed_resident.clear();
             objc2::rc::autoreleasepool(|_| {
                 st.set.0.endResidency();
                 st.set.0.removeAllAllocations();
@@ -512,6 +870,9 @@ pub struct MetalContext {
 
     /// Keep-resident guard for active GPU buffers.
     residency: Arc<ResidencyGuard>,
+
+    /// Idle weight-buffer purgeability / reclamation telemetry.
+    purgeable: PurgeableAccounting,
 }
 
 /// Apple GPU family classification.
@@ -1125,6 +1486,7 @@ impl MetalContext {
             pipeline_cache,
             properties,
             residency,
+            purgeable: PurgeableAccounting::default(),
         })
     }
 
@@ -1228,6 +1590,197 @@ impl MetalContext {
     #[inline]
     pub fn resident_allocated_bytes(&self) -> u64 {
         self.residency.allocated_size()
+    }
+
+    /// Configured residency working-set byte budget (`0` = unbounded or inactive).
+    #[inline]
+    pub fn residency_budget_bytes(&self) -> u64 {
+        self.residency.budget_bytes()
+    }
+
+    /// Update the residency working-set byte budget (`0` disables the cap).
+    ///
+    /// If the new budget is lower than currently tracked resident bytes, oldest
+    /// resident buffers are evicted from the `MTLResidencySet` immediately (the
+    /// `MTLBuffer` allocations themselves remain live at unchanged GPU
+    /// addresses) and the total evicted bytes are returned.
+    #[inline]
+    pub fn set_residency_budget_bytes(&self, budget_bytes: u64) -> u64 {
+        self.residency.set_budget_bytes(budget_bytes)
+    }
+
+    /// Snapshot working-set residency budget, utilization, pressure, and eviction stats.
+    #[inline]
+    pub fn residency_stats(&self) -> ResidencyStats {
+        self.residency.stats()
+    }
+
+    /// Query a Metal buffer's current `MTLPurgeableState` without modifying it.
+    pub fn buffer_purgeable_state(buffer: &ProtocolObject<dyn MTLBuffer>) -> PurgeableState {
+        Self::set_buffer_purgeable_state(buffer, PurgeableState::KeepCurrent)
+    }
+
+    /// Transition a Metal buffer's `MTLPurgeableState` and return its previous state.
+    ///
+    /// Callers must ensure no in-flight GPU command buffers are reading or
+    /// writing `buffer` when transitioning it to [`PurgeableState::Volatile`]
+    /// or [`PurgeableState::Empty`].
+    pub fn set_buffer_purgeable_state(
+        buffer: &ProtocolObject<dyn MTLBuffer>,
+        state: PurgeableState,
+    ) -> PurgeableState {
+        let target = state.to_mtl();
+        objc2::rc::autoreleasepool(|_| {
+            #[allow(unsafe_code)]
+            // SAFETY: `MTLBuffer` inherits `MTLResource`, which implements
+            // `-setPurgeableState:` taking and returning `MTLPurgeableState`
+            // (`NSUInteger`). The buffer reference is live for the call.
+            let prev: MTLPurgeableState = unsafe { msg_send![buffer, setPurgeableState: target] };
+            PurgeableState::from_mtl(prev)
+        })
+    }
+
+    /// Mark idle weight/cache buffers `MTLPurgeableState::Volatile` so macOS
+    /// can shed their physical RAM pages under pressure without deallocating
+    /// the buffers or mutating their GPU virtual addresses.
+    ///
+    /// Buffers currently pinned in this context's `MTLResidencySet` are
+    /// temporarily unpinned so the OS can reclaim their physical pages, and are
+    /// re-pinned automatically by [`restore_buffers_non_volatile`](Self::restore_buffers_non_volatile).
+    pub fn mark_buffers_volatile<'a, I>(&self, buffers: I) -> SheddingReport
+    where
+        I: IntoIterator<Item = &'a ProtocolObject<dyn MTLBuffer>>,
+    {
+        let bufs: Vec<&'a ProtocolObject<dyn MTLBuffer>> = buffers.into_iter().collect();
+        let mut unpinned_any = false;
+        for &buffer in &bufs {
+            if self.residency.suspend_for_shedding(buffer) {
+                unpinned_any = true;
+            }
+        }
+        // Commit residency-set removals strictly before marking pages volatile.
+        if unpinned_any {
+            self.residency.flush();
+        }
+        let mut report = SheddingReport::default();
+        for &buffer in &bufs {
+            report.buffers_processed += 1;
+            let len = buffer.length() as u64;
+            let prev = Self::set_buffer_purgeable_state(buffer, PurgeableState::Volatile);
+            match prev {
+                PurgeableState::NonVolatile => {
+                    report.buffers_shed += 1;
+                    report.shed_bytes = report.shed_bytes.saturating_add(len);
+                    self.purgeable
+                        .current_volatile_bytes
+                        .fetch_add(len, Ordering::Relaxed);
+                    self.purgeable
+                        .shed_transitions
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                PurgeableState::Empty => {
+                    report.already_empty_bytes = report.already_empty_bytes.saturating_add(len);
+                }
+                PurgeableState::Volatile | PurgeableState::KeepCurrent => {}
+            }
+        }
+        report
+    }
+
+    /// Immediately discard physical backing pages for idle buffers by setting
+    /// `MTLPurgeableState::Empty` while keeping buffer handles and addresses
+    /// allocated for deterministic reload.
+    pub fn mark_buffers_empty<'a, I>(&self, buffers: I) -> SheddingReport
+    where
+        I: IntoIterator<Item = &'a ProtocolObject<dyn MTLBuffer>>,
+    {
+        let bufs: Vec<&'a ProtocolObject<dyn MTLBuffer>> = buffers.into_iter().collect();
+        let mut unpinned_any = false;
+        for &buffer in &bufs {
+            if self.residency.suspend_for_shedding(buffer) {
+                unpinned_any = true;
+            }
+        }
+        // Commit residency-set removals strictly before discarding backing pages.
+        if unpinned_any {
+            self.residency.flush();
+        }
+        let mut report = SheddingReport::default();
+        for &buffer in &bufs {
+            report.buffers_processed += 1;
+            let len = buffer.length() as u64;
+            let prev = Self::set_buffer_purgeable_state(buffer, PurgeableState::Empty);
+            match prev {
+                PurgeableState::NonVolatile => {
+                    report.buffers_shed += 1;
+                    report.shed_bytes = report.shed_bytes.saturating_add(len);
+                    self.purgeable
+                        .shed_transitions
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                PurgeableState::Volatile => {
+                    report.buffers_shed += 1;
+                    report.shed_bytes = report.shed_bytes.saturating_add(len);
+                    self.purgeable.sub_volatile_bytes(len);
+                    self.purgeable
+                        .shed_transitions
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                PurgeableState::Empty => {
+                    report.already_empty_bytes = report.already_empty_bytes.saturating_add(len);
+                }
+                PurgeableState::KeepCurrent => {}
+            }
+        }
+        report
+    }
+
+    /// Restore shed buffers back to `MTLPurgeableState::NonVolatile` before
+    /// resuming GPU work, reporting any buffers whose pages were reclaimed by
+    /// the OS (`buffers_purged > 0` / `reclaimed_bytes > 0`) and require reload.
+    pub fn restore_buffers_non_volatile<'a, I>(&self, buffers: I) -> RestoreReport
+    where
+        I: IntoIterator<Item = &'a ProtocolObject<dyn MTLBuffer>>,
+    {
+        let mut report = RestoreReport::default();
+        for buffer in buffers {
+            report.buffers_processed += 1;
+            let len = buffer.length() as u64;
+            let prev = Self::set_buffer_purgeable_state(buffer, PurgeableState::NonVolatile);
+            self.purgeable
+                .restore_transitions
+                .fetch_add(1, Ordering::Relaxed);
+            match prev {
+                PurgeableState::Empty => {
+                    report.buffers_purged += 1;
+                    report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(len);
+                    self.purgeable.sub_volatile_bytes(len);
+                    self.purgeable
+                        .reclaimed_bytes
+                        .fetch_add(len, Ordering::Relaxed);
+                    self.purgeable
+                        .purged_restores
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                PurgeableState::Volatile => {
+                    report.buffers_intact += 1;
+                    report.restored_bytes = report.restored_bytes.saturating_add(len);
+                    self.purgeable.sub_volatile_bytes(len);
+                }
+                PurgeableState::NonVolatile | PurgeableState::KeepCurrent => {
+                    report.buffers_intact += 1;
+                    report.restored_bytes = report.restored_bytes.saturating_add(len);
+                }
+            }
+            self.residency.resume_after_restore(buffer);
+        }
+        report
+    }
+
+    /// Snapshot cumulative purgeable-state shedding and reclaimed-byte telemetry.
+    #[inline]
+    pub fn purgeable_stats(&self) -> PurgeableStats {
+        self.purgeable.snapshot()
     }
 
     /// Register a Metal buffer with the keep-resident set (no-op when unsupported).
@@ -1636,5 +2189,149 @@ mod tests {
         drop(inner);
         assert!(outer.is_active());
         drop(outer);
+    }
+
+    #[test]
+    fn residency_budget_accounting_evicts_oldest_and_tracks_pressure() {
+        use crate::buffer::{BufferUsage, MetalBuffer};
+
+        let ctx = MetalContext::new().unwrap();
+        if !ctx.residency_set_active() {
+            return;
+        }
+
+        // Configure a 5 MiB residency budget: two 2 MiB buffers fit (4 MiB),
+        // adding a third 2 MiB buffer must evict the oldest buffer so tracked
+        // bytes stay within 5 MiB while GPU allocations remain valid.
+        let two_mib = 2 * 1024 * 1024;
+        let budget = 5 * 1024 * 1024;
+        assert_eq!(ctx.set_residency_budget_bytes(budget), 0);
+        assert_eq!(ctx.residency_budget_bytes(), budget);
+
+        let b1 =
+            MetalBuffer::<f32>::from_slice(&ctx, &vec![1.0f32; 512 * 1024], BufferUsage::Shared)
+                .unwrap();
+        let b2 =
+            MetalBuffer::<f32>::from_slice(&ctx, &vec![2.0f32; 512 * 1024], BufferUsage::Shared)
+                .unwrap();
+        let stats_before = ctx.residency_stats();
+        assert!(stats_before.active);
+        assert_eq!(stats_before.tracked_count, 2);
+        assert_eq!(stats_before.tracked_bytes, 2 * two_mib);
+        assert_eq!(stats_before.evicted_count, 0);
+        assert_eq!(stats_before.pressure(), ResidencyPressure::Elevated);
+
+        let b3 =
+            MetalBuffer::<f32>::from_slice(&ctx, &vec![3.0f32; 512 * 1024], BufferUsage::Shared)
+                .unwrap();
+        let stats_after = ctx.residency_stats();
+        assert!(stats_after.tracked_bytes <= budget);
+        assert_eq!(stats_after.tracked_count, 2);
+        assert_eq!(stats_after.evicted_count, 1);
+        assert_eq!(stats_after.evicted_bytes, two_mib);
+        assert!(stats_after.pressure_events >= 1);
+        assert_eq!(stats_after.pressure(), ResidencyPressure::Critical);
+
+        // Evicted buffer remains completely live and readable at its original contents.
+        assert_eq!(b1.as_slice()[0], 1.0);
+        assert_eq!(b2.as_slice()[0], 2.0);
+        assert_eq!(b3.as_slice()[0], 3.0);
+
+        // A single buffer larger than budget is rejected from residency without failing allocation.
+        let huge = MetalBuffer::<f32>::new(&ctx, 2 * 1024 * 1024, BufferUsage::Shared).unwrap();
+        let stats_huge = ctx.residency_stats();
+        assert_eq!(stats_huge.rejected_count, 1);
+        assert_eq!(stats_huge.tracked_count, 2);
+
+        // Lowering budget below tracked bytes evicts immediately and reports freed bytes.
+        let evicted = ctx.set_residency_budget_bytes(two_mib);
+        assert_eq!(evicted, two_mib);
+        assert_eq!(ctx.residency_stats().tracked_count, 1);
+
+        drop(huge);
+        drop(b1);
+        drop(b2);
+        drop(b3);
+        ctx.flush_residency();
+        assert_eq!(ctx.residency_stats().tracked_count, 0);
+        assert_eq!(ctx.residency_stats().tracked_bytes, 0);
+    }
+
+    #[test]
+    fn purgeable_state_transitions_preserve_address_and_track_reclaimed_bytes() {
+        use crate::buffer::{BufferUsage, MetalBuffer};
+
+        let ctx = MetalContext::new().unwrap();
+        let payload: Vec<f32> = (0..16_384).map(|i| (i as f32) * 0.25 + 1.0).collect();
+        let buf_small = MetalBuffer::from_slice(&ctx, &payload, BufferUsage::Shared).unwrap();
+        // Large buffer (>= 1 MiB) exercises residency suspend + resume during shedding.
+        let buf_large =
+            MetalBuffer::<f32>::from_slice(&ctx, &vec![42.0f32; 512 * 1024], BufferUsage::Shared)
+                .unwrap();
+
+        let small_addr = buf_small.contents_ptr();
+        let large_addr = buf_large.contents_ptr();
+        let small_len = buf_small.metal_buffer().length() as u64;
+        let large_len = buf_large.metal_buffer().length() as u64;
+
+        assert_eq!(
+            MetalContext::buffer_purgeable_state(buf_small.metal_buffer()),
+            PurgeableState::NonVolatile
+        );
+        assert_eq!(
+            MetalContext::buffer_purgeable_state(buf_large.metal_buffer()),
+            PurgeableState::NonVolatile
+        );
+
+        // Mark both buffers volatile for idle shedding.
+        let shed = ctx.mark_buffers_volatile([buf_small.metal_buffer(), buf_large.metal_buffer()]);
+        assert_eq!(shed.buffers_processed, 2);
+        assert_eq!(shed.buffers_shed, 2);
+        assert_eq!(shed.shed_bytes, small_len + large_len);
+        assert!(matches!(
+            MetalContext::buffer_purgeable_state(buf_small.metal_buffer()),
+            PurgeableState::Volatile | PurgeableState::Empty
+        ));
+        if ctx.residency_set_active() {
+            assert_eq!(ctx.residency_stats().tracked_count, 0);
+        }
+
+        // Restoring back to NonVolatile keeps virtual addresses unchanged and re-pins large buffer.
+        let restored =
+            ctx.restore_buffers_non_volatile([buf_small.metal_buffer(), buf_large.metal_buffer()]);
+        assert_eq!(restored.buffers_processed, 2);
+        assert_eq!(restored.buffers_intact + restored.buffers_purged, 2);
+        assert_eq!(buf_small.contents_ptr(), small_addr);
+        assert_eq!(buf_large.contents_ptr(), large_addr);
+        assert_eq!(
+            MetalContext::buffer_purgeable_state(buf_small.metal_buffer()),
+            PurgeableState::NonVolatile
+        );
+        if restored.buffers_purged == 0 {
+            assert_eq!(buf_small.as_slice()[0], payload[0]);
+            assert_eq!(buf_large.as_slice()[0], 42.0);
+        }
+        if ctx.residency_set_active() {
+            assert_eq!(ctx.residency_stats().tracked_count, 1);
+        }
+
+        // Explicitly discarding physical pages (`Empty`) deterministically triggers reclaimed-byte accounting.
+        let emptied = ctx.mark_buffers_empty([buf_small.metal_buffer()]);
+        assert_eq!(emptied.buffers_shed, 1);
+        assert_eq!(emptied.shed_bytes, small_len);
+        assert_eq!(
+            MetalContext::buffer_purgeable_state(buf_small.metal_buffer()),
+            PurgeableState::Empty
+        );
+
+        let after_empty = ctx.restore_buffers_non_volatile([buf_small.metal_buffer()]);
+        assert_eq!(after_empty.buffers_purged, 1);
+        assert_eq!(after_empty.reclaimed_bytes, small_len);
+        assert_eq!(buf_small.contents_ptr(), small_addr);
+
+        let stats = ctx.purgeable_stats();
+        assert!(stats.reclaimed_bytes >= small_len);
+        assert!(stats.purged_restores >= 1);
+        assert_eq!(stats.current_volatile_bytes, 0);
     }
 }

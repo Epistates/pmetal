@@ -811,6 +811,18 @@ async fn tokio_main(
             commands::run_check::run_start(args)?;
         }
 
+        Commands::Top(args) => {
+            commands::top::run_top(args).await?;
+        }
+
+        Commands::Log(args) => {
+            commands::log::run_log(args).await?;
+        }
+
+        Commands::Update(args) => {
+            commands::update::run_update(args)?;
+        }
+
         #[cfg(feature = "merge")]
         Commands::Merge(args) => {
             use pmetal_core::jobs::MergeSpec;

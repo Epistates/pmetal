@@ -63,8 +63,7 @@ use serde::{Deserialize, Serialize};
 use super::qwen3_next::{
     GateActivation, Qwen3NextAttention, Qwen3NextConfig, Qwen3NextGatedDeltaNet,
     Qwen3NextRoutedExpertMode, Qwen3NextSanitizeOptions, Qwen3NextSparseMoeBlock, RopeParameters,
-    attach_expert_offload, attach_expert_offload_with_options, sanitize_weights,
-    take_packed_experts,
+    attach_expert_offload_with_options, sanitize_weights, take_packed_experts,
 };
 use super::utils::LoadReport;
 use crate::loader::LoadError;
@@ -2501,48 +2500,22 @@ impl Qwen4ExpForCausalLM {
     pub fn create_mamba_cache(&self) -> MambaCache {
         MambaCache::new(self.model.required_mamba_entries())
     }
+}
 
-    /// Whether some routed experts are placeholders waiting for an offload
-    /// directory.
-    pub fn requires_expert_offloading(&self) -> bool {
-        self.model
-            .layers
-            .iter()
-            .any(|l| !l.mlp.routed_experts_loaded && l.mlp.offloaded.is_none())
-    }
-
-    /// The reader of the offloaded experts, once they are offloaded.
-    pub fn offloaded_experts(
-        &self,
-    ) -> Option<&std::sync::Arc<crate::expert_offload::OffloadedExperts>> {
-        self.model
-            .layers
-            .iter()
-            .find_map(|layer| layer.mlp.offloaded.as_ref())
-    }
-
-    /// Serve routed experts from `experts_dir` (written by
-    /// `pmetal pack-experts`) instead of memory, as for Qwen 3.5.
-    pub fn enable_expert_offloading(&mut self, experts_dir: &Path) -> Result<(), Exception> {
-        self.enable_expert_offloading_inner(experts_dir, None)
-    }
-
-    /// Serve routed experts from `experts_dir` with an explicit slab budget in bytes.
-    pub fn enable_expert_offloading_with_slab_bytes(
-        &mut self,
-        experts_dir: &Path,
-        slab_bytes: usize,
-    ) -> Result<(), Exception> {
-        self.enable_expert_offloading_inner(experts_dir, Some(slab_bytes))
-    }
-
-    /// Serve routed experts from `experts_dir` with explicit slab and LRU cache options.
-    pub fn enable_expert_offloading_with_options(
-        &mut self,
-        experts_dir: &Path,
-        options: crate::expert_offload::ExpertOffloadOptions,
-    ) -> Result<(), Exception> {
-        let mut blocks: Vec<(usize, &mut Qwen3NextSparseMoeBlock)> = self
+crate::impl_moe_offloadable!(
+    Qwen4ExpForCausalLM,
+    requires: |this| this
+        .model
+        .layers
+        .iter()
+        .any(|l| !l.mlp.routed_experts_loaded && l.mlp.offloaded.is_none()),
+    offloaded: |this| this
+        .model
+        .layers
+        .iter()
+        .find_map(|layer| layer.mlp.offloaded.as_ref()),
+    attach: |this, experts_dir, options| {
+        let mut blocks: Vec<(usize, &mut Qwen3NextSparseMoeBlock)> = this
             .model
             .layers
             .iter_mut()
@@ -2550,23 +2523,8 @@ impl Qwen4ExpForCausalLM {
             .map(|(layer_idx, layer)| (layer_idx, &mut layer.mlp))
             .collect();
         attach_expert_offload_with_options(experts_dir, &mut blocks, options)
-    }
-
-    fn enable_expert_offloading_inner(
-        &mut self,
-        experts_dir: &Path,
-        slab_bytes: Option<usize>,
-    ) -> Result<(), Exception> {
-        let mut blocks: Vec<(usize, &mut Qwen3NextSparseMoeBlock)> = self
-            .model
-            .layers
-            .iter_mut()
-            .enumerate()
-            .map(|(layer_idx, layer)| (layer_idx, &mut layer.mlp))
-            .collect();
-        attach_expert_offload(experts_dir, &mut blocks, slab_bytes)
-    }
-}
+    },
+);
 
 // ============================================================================
 // Weight loading

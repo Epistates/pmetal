@@ -54,26 +54,23 @@ struct MetadataIn {
     optimizer: Option<OptimizerMeta>,
 }
 
-/// Save a full pretraining checkpoint to `dir/`.
+/// Save a full pretraining checkpoint to `dir/` transactionally.
+///
+/// Writes `model.safetensors`, `optimizer.safetensors`, and `metadata.json` to
+/// sibling temporary files, fsyncs and atomically renames them, fsyncs `dir`,
+/// and commits a `COMMIT` marker with the schema version.
 pub fn save_checkpoint<M: ModuleParameters>(
     dir: &Path,
     model: &M,
     optimizer: &AdamW,
     meta: &CheckpointMeta,
 ) -> Result<(), PretrainError> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| PretrainError::Checkpoint(format!("mkdir {}: {e}", dir.display())))?;
-
-    // Model weights
     let flat = model.flatten_params();
     let entries: Vec<(&str, &InlineArray)> = flat.iter().map(|(k, v)| (k.as_ref(), v)).collect();
     for (_, arr) in &entries {
         arr.eval();
     }
-    InlineArray::save_safetensors(&dir.join("model.safetensors").to_string_lossy(), &entries)
-        .map_err(|e| PretrainError::Checkpoint(format!("save model weights: {e}")))?;
 
-    // Optimizer state: moments, master copies and counters.
     let state = optimizer.export_state();
     let opt_entries: Vec<(&str, &InlineArray)> = state
         .tensors
@@ -83,24 +80,44 @@ pub fn save_checkpoint<M: ModuleParameters>(
             (name.as_str(), array)
         })
         .collect();
-    InlineArray::save_safetensors(
-        &dir.join("optimizer.safetensors").to_string_lossy(),
-        &opt_entries,
-    )
-    .map_err(|e| PretrainError::Checkpoint(format!("save optimizer state: {e}")))?;
 
-    // Metadata JSON (atomic temp + fsync + rename)
-    crate::checkpoint::write_json_atomic(
-        &dir.join("metadata.json"),
-        &MetadataOut {
-            meta,
-            optimizer: OptimizerMeta {
-                kind: state.kind.clone(),
-                scalars: state.scalars.clone(),
-            },
+    let meta_json = serde_json::to_vec_pretty(&MetadataOut {
+        meta,
+        optimizer: OptimizerMeta {
+            kind: state.kind.clone(),
+            scalars: state.scalars.clone(),
         },
-    )
-    .map_err(|e| PretrainError::Checkpoint(format!("write meta: {e}")))?;
+    })
+    .map_err(|e| PretrainError::Checkpoint(format!("serialize meta: {e}")))?;
+
+    crate::checkpoint::write_transactional_checkpoint(dir, None, |d| {
+        let model_tmp = crate::checkpoint::temp_sibling_path(&d.join("model.safetensors"));
+        let opt_tmp = crate::checkpoint::temp_sibling_path(&d.join("optimizer.safetensors"));
+        let meta_tmp = crate::checkpoint::temp_sibling_path(&d.join("metadata.json"));
+
+        if let Err(e) = InlineArray::save_safetensors(&model_tmp.to_string_lossy(), &entries) {
+            let _ = std::fs::remove_file(&model_tmp);
+            return Err(std::io::Error::other(format!("save model weights: {e}")));
+        }
+        if let Err(e) = InlineArray::save_safetensors(&opt_tmp.to_string_lossy(), &opt_entries) {
+            let _ = std::fs::remove_file(&model_tmp);
+            let _ = std::fs::remove_file(&opt_tmp);
+            return Err(std::io::Error::other(format!("save optimizer state: {e}")));
+        }
+        if let Err(e) = std::fs::write(&meta_tmp, &meta_json) {
+            let _ = std::fs::remove_file(&model_tmp);
+            let _ = std::fs::remove_file(&opt_tmp);
+            let _ = std::fs::remove_file(&meta_tmp);
+            return Err(e);
+        }
+
+        Ok(vec![
+            ("model.safetensors".to_string(), model_tmp),
+            ("optimizer.safetensors".to_string(), opt_tmp),
+            ("metadata.json".to_string(), meta_tmp),
+        ])
+    })
+    .map_err(|e| PretrainError::Checkpoint(format!("commit checkpoint {}: {e}", dir.display())))?;
 
     Ok(())
 }

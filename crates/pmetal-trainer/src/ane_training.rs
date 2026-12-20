@@ -291,37 +291,65 @@ impl AneTrainingLoop {
         Ok(self.state.clone())
     }
 
-    /// Save a checkpoint.
+    /// Save a checkpoint transactionally via [`crate::checkpoint::write_transactional_checkpoint`].
     fn save_checkpoint(&mut self, path: &Path) {
         tracing::info!(path = %path.display(), step = self.state.step, "Saving ANE checkpoint");
 
-        if let Err(e) = std::fs::create_dir_all(path) {
-            tracing::error!(error = %e, "Failed to create checkpoint directory");
-            return;
-        }
-
-        // The weights, which a checkpoint used to leave out.
-        let weights_path = path.join("model.safetensors");
-        if let Err(e) = self.save_model(&weights_path) {
-            tracing::error!(error = %e, "Failed to write checkpoint weights");
-        }
-
-        // The optimizer's moments and step count: without them a resume
-        // restarts Adam cold, at step 1 of its bias correction.
-        if let Err(e) = self.trainer.save_optimizer_state(path) {
-            tracing::error!(error = %e, "Failed to write the optimizer state");
-        }
-
-        let state_path = path.join("training_state.json");
-        match serde_json::to_string_pretty(&self.state) {
-            Ok(json) => {
-                if let Err(e) = std::fs::write(&state_path, json) {
-                    tracing::error!(error = %e, "Failed to write training state");
-                }
-            }
+        let state_json = match serde_json::to_vec_pretty(&self.state) {
+            Ok(json) => json,
             Err(e) => {
                 tracing::error!(error = %e, "Failed to serialize training state");
+                return;
             }
+        };
+
+        let result = crate::checkpoint::write_transactional_checkpoint(path, None, |dir| {
+            let weights_tmp = crate::checkpoint::temp_sibling_path(&dir.join("model.safetensors"));
+            if let Err(e) = self.save_model(&weights_tmp) {
+                let _ = std::fs::remove_file(&weights_tmp);
+                return Err(std::io::Error::other(format!(
+                    "Failed to write checkpoint weights: {e}"
+                )));
+            }
+
+            // The optimizer's moments and step count: without them a resume
+            // restarts Adam cold, at step 1 of its bias correction.
+            let stage_opt_dir = crate::checkpoint::temp_sibling_path(&dir.join("opt_stage"));
+            std::fs::create_dir_all(&stage_opt_dir)?;
+            let opt_res = self.trainer.save_optimizer_state(&stage_opt_dir);
+            let mut staged = vec![("model.safetensors".to_string(), weights_tmp)];
+            if let Err(e) = opt_res {
+                let _ = std::fs::remove_dir_all(&stage_opt_dir);
+                let _ = std::fs::remove_file(&staged[0].1);
+                return Err(std::io::Error::other(format!(
+                    "Failed to write the optimizer state: {e}"
+                )));
+            }
+            if let Ok(entries) = std::fs::read_dir(&stage_opt_dir) {
+                for entry in entries.flatten() {
+                    let file_name = entry.file_name().to_string_lossy().into_owned();
+                    let tmp = crate::checkpoint::temp_sibling_path(&dir.join(&file_name));
+                    std::fs::rename(entry.path(), &tmp)?;
+                    staged.push((file_name, tmp));
+                }
+            }
+            let _ = std::fs::remove_dir_all(&stage_opt_dir);
+
+            let state_tmp = crate::checkpoint::temp_sibling_path(&dir.join("training_state.json"));
+            if let Err(e) = std::fs::write(&state_tmp, &state_json) {
+                for (_, p) in &staged {
+                    let _ = std::fs::remove_file(p);
+                }
+                let _ = std::fs::remove_file(&state_tmp);
+                return Err(e);
+            }
+            staged.push(("training_state.json".to_string(), state_tmp));
+            Ok(staged)
+        });
+
+        if let Err(e) = result {
+            tracing::error!(error = %e, "Failed to commit ANE checkpoint");
+            return;
         }
 
         for cb in &mut self.callbacks {

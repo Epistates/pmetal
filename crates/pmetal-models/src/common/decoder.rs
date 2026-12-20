@@ -8,6 +8,7 @@
 
 use crate::architectures::utils::create_causal_mask;
 use crate::checkpointing::checkpointed_layer;
+use crate::common::norm::build_rms_norm_pair;
 use crate::decoder_layer::{
     AttentionModule, DecoderLayer, MlpModule, NormModule, std_pre_norm_forward,
 };
@@ -172,6 +173,43 @@ where
             top_k,
             f,
         );
+    }
+}
+
+impl<A, M, N> PreNormDecoderLayer<A, M, N> {
+    /// Construct a pre-norm decoder layer from explicit attention, MLP, and norm modules.
+    pub const fn with_norms(
+        self_attn: A,
+        mlp: M,
+        input_layernorm: N,
+        post_attention_layernorm: N,
+    ) -> Self {
+        Self {
+            self_attn,
+            mlp,
+            input_layernorm,
+            post_attention_layernorm,
+        }
+    }
+}
+
+impl<A, M> PreNormDecoderLayer<A, M, nn::RmsNorm> {
+    /// Construct a standard RMSNorm pre-norm decoder layer from `self_attn`,
+    /// `mlp`, `hidden_size`, and `rms_norm_eps`.
+    pub fn new_rms_norm(
+        self_attn: A,
+        mlp: M,
+        hidden_size: i32,
+        rms_norm_eps: f32,
+    ) -> Result<Self, Exception> {
+        let (input_layernorm, post_attention_layernorm) =
+            build_rms_norm_pair(hidden_size, rms_norm_eps)?;
+        Ok(Self::with_norms(
+            self_attn,
+            mlp,
+            input_layernorm,
+            post_attention_layernorm,
+        ))
     }
 }
 
@@ -342,4 +380,64 @@ where
         }
     }
     Ok(hidden_states)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::{
+        GqaAttention, GqaAttentionConfig, SwiGluMlp, build_swiglu_mlp, rotary_embedding,
+    };
+    use pmetal_runtime::compat::{Dtype, random};
+    use pmetal_runtime::rope::RopeConfig;
+
+    #[test]
+    #[serial_test::serial]
+    fn pre_norm_decoder_layer_builder_preserves_keys_and_forward_parity() {
+        random::seed(29);
+        let rotary = rotary_embedding("test", 8, RopeConfig::default(), 1.0, false).unwrap();
+        let attn = GqaAttentionConfig::new(32, 4, 2, 8).build(rotary).unwrap();
+        let mlp = build_swiglu_mlp(32, 64).unwrap();
+        let mut layer: PreNormDecoderLayer<GqaAttention, SwiGluMlp> =
+            PreNormDecoderLayer::new_rms_norm(attn, mlp, 32, 1e-5).unwrap();
+
+        let keys: Vec<String> = layer
+            .flatten_params()
+            .keys()
+            .map(|k| k.to_string())
+            .collect();
+        for expected in [
+            "input_layernorm.weight",
+            "post_attention_layernorm.weight",
+            "self_attn.q_proj.weight",
+            "self_attn.k_proj.weight",
+            "self_attn.v_proj.weight",
+            "self_attn.o_proj.weight",
+            "mlp.gate_proj.weight",
+            "mlp.up_proj.weight",
+            "mlp.down_proj.weight",
+        ] {
+            assert!(
+                keys.contains(&expected.to_string()),
+                "missing expected parameter key {expected}"
+            );
+        }
+
+        let x = random::uniform_range(-0.5, 0.5, &[1, 4, 32], Dtype::Float32);
+        let out = layer.forward(&x, None).unwrap();
+
+        // Manual pre-norm reference on the same layer weights.
+        let normed = layer.input_layernorm.forward(&x);
+        let attn_out = layer.self_attn.forward(&normed, None).unwrap();
+        let h = x.add(&attn_out);
+        let normed2 = layer.post_attention_layernorm.forward(&h);
+        let mlp_out = layer.mlp.forward(&normed2).unwrap();
+        let expected = h.add(&mlp_out);
+
+        out.eval();
+        expected.eval();
+        assert_eq!(out.shape(), &[1, 4, 32]);
+        let diff = out.subtract(&expected).abs().max(None).item_f32();
+        assert!(diff < 1e-5, "PreNormDecoderLayer forward mismatch: {diff}");
+    }
 }

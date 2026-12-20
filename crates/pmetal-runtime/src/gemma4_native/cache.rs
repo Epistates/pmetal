@@ -81,38 +81,17 @@ impl LayerCache {
     ) {
         let Some(window) = self.window else {
             let target = self.offset as i32 + tokens;
-            if head_dim_k == head_dim_v {
-                crate::native_common::kv_cache::alloc_or_grow_kv(
-                    crate::native_common::kv_cache::GrowthPolicy::AmortizedChunked,
-                    &mut self.keys,
-                    &mut self.values,
-                    batch,
-                    kv_heads,
-                    target,
-                    head_dim_k,
-                    dtype,
-                );
-            } else {
-                let grow_one = |slot: &mut Option<InlineArray>, hd: i32| {
-                    let chunk = crate::native_common::kv_cache::CHUNK_TOKENS;
-                    match slot {
-                        None => {
-                            let cap = ((target + chunk - 1) / chunk).max(1) * chunk;
-                            *slot = Some(InlineArray::zeros(&[batch, kv_heads, cap, hd], dtype));
-                        }
-                        Some(existing) if target > existing.dim(2) => {
-                            let cur = existing.dim(2);
-                            let cap = ((target + chunk - 1) / chunk).max(1) * chunk;
-                            let ext = InlineArray::zeros(&[batch, kv_heads, cap - cur, hd], dtype);
-                            let grown = existing.kv_cache_append(&ext, 2);
-                            *existing = grown;
-                        }
-                        Some(_) => {}
-                    }
-                };
-                grow_one(&mut self.keys, head_dim_k);
-                grow_one(&mut self.values, head_dim_v);
-            }
+            crate::native_common::kv_cache::alloc_or_grow_kv_asymmetric(
+                crate::native_common::kv_cache::GrowthPolicy::AmortizedChunked,
+                &mut self.keys,
+                &mut self.values,
+                batch,
+                kv_heads,
+                target,
+                head_dim_k,
+                head_dim_v,
+                dtype,
+            );
             return;
         };
         let filled = self.filled();
@@ -163,27 +142,14 @@ impl NativeCache {
         let mut to_eval: Vec<&mut InlineArray> = Vec::new();
         for layer in self.layers.iter_mut() {
             let filled = layer.filled();
-            if filled <= 0 {
-                continue;
-            }
-            let keep = layer.window.map_or(filled, |w| filled.min(w));
-            let dropped = filled - keep;
-            let trim = |a: InlineArray| {
-                if dropped > 0 || filled < a.dim(2) {
-                    a.slice(&[0, 0, dropped, 0], &[a.dim(0), a.dim(1), filled, a.dim(3)])
-                } else {
-                    a
-                }
-            };
-            layer.keys = layer.keys.take().map(trim);
-            layer.values = layer.values.take().map(trim);
-            layer.base += dropped as usize;
-            if let Some(ref mut k) = layer.keys {
-                to_eval.push(k);
-            }
-            if let Some(ref mut v) = layer.values {
-                to_eval.push(v);
-            }
+            let dropped = crate::native_common::kv_cache::trim_window_pair_and_collect(
+                &mut layer.keys,
+                &mut layer.values,
+                filled,
+                layer.window,
+                &mut to_eval,
+            );
+            layer.base += dropped;
         }
         crate::inline_array::eval_and_detach_many(&mut to_eval);
     }
@@ -199,11 +165,12 @@ impl NativeCache {
             return;
         }
         for layer in self.layers.iter_mut() {
-            let (Some(keys), Some(values)) = (layer.keys.as_ref(), layer.values.as_ref()) else {
-                continue;
-            };
-            let (b, nkv, hd_k, hd_v) = (keys.dim(0), keys.dim(1), keys.dim(3), values.dim(3));
             if layer.window.is_some() {
+                let (Some(keys), Some(values)) = (layer.keys.as_ref(), layer.values.as_ref())
+                else {
+                    continue;
+                };
+                let (b, nkv, hd_k, hd_v) = (keys.dim(0), keys.dim(1), keys.dim(3), values.dim(3));
                 layer.make_room_kv(
                     b,
                     nkv,
@@ -214,16 +181,13 @@ impl NativeCache {
                 );
                 continue;
             }
-            let current = keys.dim(2);
-            let target = layer.offset as i32 + additional_tokens;
-            if target <= current {
-                continue;
-            }
-            let extend = target - current;
-            let ext_k = InlineArray::zeros(&[b, nkv, extend, hd_k], dtype);
-            let ext_v = InlineArray::zeros(&[b, nkv, extend, hd_v], dtype);
-            layer.keys = layer.keys.take().map(|k| k.kv_cache_append(&ext_k, 2));
-            layer.values = layer.values.take().map(|v| v.kv_cache_append(&ext_v, 2));
+            crate::native_common::kv_cache::reserve_dense_kv_layer(
+                &mut layer.keys,
+                &mut layer.values,
+                layer.offset as i32,
+                additional_tokens,
+                dtype,
+            );
         }
     }
 }

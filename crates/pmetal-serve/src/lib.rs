@@ -67,6 +67,7 @@ pub(crate) mod sse;
 pub mod stop;
 pub mod structured;
 pub mod telemetry;
+pub mod tool_loop_guard;
 pub mod tools;
 #[cfg(feature = "speech")]
 pub mod transcription;

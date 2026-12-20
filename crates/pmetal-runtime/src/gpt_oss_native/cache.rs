@@ -64,30 +64,17 @@ impl NativeCache {
     pub fn eval_and_detach_states(&mut self) {
         let mut to_eval: Vec<&mut InlineArray> = Vec::new();
         for c in &mut self.kv_caches {
-            if !c.is_sliding {
-                crate::native_common::kv_cache::trim_pair_and_collect(
-                    &mut c.keys,
-                    &mut c.values,
-                    c.offset,
-                    &mut to_eval,
-                );
-            } else {
-                if let Some(ref mut k) = c.keys {
-                    to_eval.push(k);
-                }
-                if let Some(ref mut v) = c.values {
-                    to_eval.push(v);
-                }
-            }
-            if let Some(ref mut q) = c.quantized_keys {
-                q.collect_mut(&mut to_eval);
-            }
-            if let Some(ref mut q) = c.quantized_values {
-                q.collect_mut(&mut to_eval);
-            }
-            if let Some(ref mut tq) = c.turboquant {
-                tq.collect_gpu_state_mut(&mut to_eval);
-            }
+            crate::native_common::kv_cache::collect_kv_layer_state(
+                &mut c.keys,
+                &mut c.values,
+                c.offset,
+                !c.is_sliding,
+                [c.quantized_keys.as_mut(), c.quantized_values.as_mut()]
+                    .into_iter()
+                    .flatten(),
+                c.turboquant.as_mut(),
+                &mut to_eval,
+            );
         }
         bridge::eval_and_detach_many(&mut to_eval);
     }
@@ -147,7 +134,9 @@ impl NativeCache {
             .find(|lw| !lw.attn_is_sliding)
             .map(|lw| {
                 let head_dim = lw.attn_head_dim as usize;
-                crate::turboquant::build_state(head_dim, head_dim, config)
+                crate::native_common::kv_cache::build_shared_turboquant_state(
+                    head_dim, head_dim, config,
+                )
             });
 
         let kv_caches = weights
@@ -166,10 +155,7 @@ impl NativeCache {
                     None
                 } else {
                     tq_state.as_ref().map(|state| {
-                        crate::turboquant::new_cache_with_state(
-                            config,
-                            std::sync::Arc::clone(state),
-                        )
+                        crate::native_common::kv_cache::new_turboquant_layer_cache(config, state)
                     })
                 },
             })

@@ -541,8 +541,7 @@ fn unipc_config_json_parses_diffusers_fields() {
 
 #[test]
 fn wan_scheduler_rejects_invalid_zero_timesteps() {
-    let mut sched =
-        WanScheduler::from_config(WanSchedulerKind::Euler, None, None).expect("euler");
+    let mut sched = WanScheduler::from_config(WanSchedulerKind::Euler, None, None).expect("euler");
     assert!(sched.set_timesteps(0).is_err());
 }
 

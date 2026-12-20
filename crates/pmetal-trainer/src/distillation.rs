@@ -739,12 +739,14 @@ impl DistillationTrainer {
         };
 
         self.loop_state.accumulate_gradients(grads, &[&loss])?;
-        let loss_val = crate::step_check::check_step(self.loop_state.step + 1, loss.item_f32())?;
+        let (loss_val, _) = crate::step_check::eval_and_check_step(
+            self.loop_state.step + 1,
+            &loss,
+            None,
+            distill_loss_arr.as_ref(),
+        )?;
         let distill_loss_val = match distill_loss_arr {
-            Some(d) => {
-                d.eval();
-                f64::from(d.item_f32())
-            }
+            Some(d) => f64::from(d.item_f32()),
             None => f64::from(loss_val),
         };
         let applied = self.loop_state.should_apply_gradients();
@@ -755,11 +757,13 @@ impl DistillationTrainer {
                 .take_accumulated_gradients()
                 .expect("an accumulation is complete");
             if let Some(norm) = self.loop_state.clip_gradients_gpu(&mut grads)? {
-                norm.eval();
-                grad_norm = Some(crate::step_check::check_grad_norm(
+                let (_, checked_norm) = crate::step_check::eval_and_check_step(
                     self.loop_state.step + 1,
-                    norm.item_f32(),
-                )?);
+                    &loss,
+                    Some(&norm),
+                    std::iter::empty(),
+                )?;
+                grad_norm = checked_norm;
             }
             crate::step_check::apply_and_materialize(student, optimizer, grads)?;
             if let Some(taid) = &mut self.taid {

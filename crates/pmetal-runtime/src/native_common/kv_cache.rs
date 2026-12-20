@@ -26,7 +26,11 @@
 //! All helpers operate on `Option<InlineArray>` slots in place; callers never
 //! see the intermediate `take`/replace dance.
 
+use std::sync::Arc;
+
 use crate::InlineArray;
+use crate::inline_array as bridge;
+use crate::turboquant::{QuantizedKvCache, TurboQuantConfig, TurboQuantState};
 
 /// Capacity-rounding chunk in tokens. Matches the historical qwen3 alloc
 /// stride. Exported so call sites can audit the rounding decision and so the
@@ -82,6 +86,92 @@ pub fn next_capacity(policy: GrowthPolicy, allocated: Option<i32>, next: i32) ->
     }
 }
 
+/// Mixed-bit configuration for TurboQuant v2 presets (Q2.5, Q3.5).
+///
+/// Splits head dimensions into outlier channels (top 25% by magnitude) and
+/// regular channels, quantizing each at different bit widths. The channel
+/// permutation is absorbed into projection weights at load time for zero
+/// runtime overhead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MixedBitConfig {
+    /// Number of outlier channels per head (quantized at higher bits).
+    pub outlier_count: i32,
+    /// Bit width for outlier channels (e.g., 3 for Q2.5, 4 for Q3.5).
+    pub outlier_bits: u8,
+    /// Bit width for regular channels (e.g., 2 for Q2.5, 3 for Q3.5).
+    pub regular_bits: u8,
+}
+
+/// Configuration for zero-overhead affine KV cache quantization shared across
+/// native inference engines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuantCacheConfig {
+    pub bits: u8,
+    pub group_size: i32,
+    /// Mixed-bit mode (TurboQuant v2). When set, `bits` is ignored and the
+    /// outlier/regular split is used instead. Channel permutation must be
+    /// applied to projection weights at load time via `apply_outlier_permutation`.
+    pub mixed_bit: Option<MixedBitConfig>,
+    /// QJL residual correction for keys at Q2-Q3.
+    ///
+    /// When true, the uniform quantized path computes a 1-bit sign vector on
+    /// the quantization residual and stores it in `KvLayerCache::qjl_signs`.
+    /// At SDPA time, a correction term is added to attention scores to make
+    /// the inner product estimate unbiased. Only active for bits <= 3 and
+    /// uniform quantization (not mixed-bit).
+    pub qjl: bool,
+}
+
+/// Unified KV-cache storage configuration shared across native engines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SharedKvConfig {
+    /// Standard dense model-dtype pre-allocated KV buffers.
+    #[default]
+    Dense,
+    /// Zero-overhead affine group quantization (uniform or mixed-bit).
+    Affine(QuantCacheConfig),
+    /// Rotation-based TurboQuant KV compression.
+    TurboQuant(TurboQuantConfig),
+}
+
+impl SharedKvConfig {
+    /// Standard dense model-dtype cache configuration.
+    #[inline]
+    pub const fn dense() -> Self {
+        Self::Dense
+    }
+
+    /// Affine quantized cache configuration.
+    #[inline]
+    pub const fn affine(config: QuantCacheConfig) -> Self {
+        Self::Affine(config)
+    }
+
+    /// TurboQuant compressed cache configuration.
+    #[inline]
+    pub const fn turboquant(config: TurboQuantConfig) -> Self {
+        Self::TurboQuant(config)
+    }
+
+    /// Return the affine quantization configuration when in [`Self::Affine`] mode.
+    #[inline]
+    pub const fn quant_config(self) -> Option<QuantCacheConfig> {
+        match self {
+            Self::Affine(cfg) => Some(cfg),
+            Self::Dense | Self::TurboQuant(_) => None,
+        }
+    }
+
+    /// Return the TurboQuant configuration when in [`Self::TurboQuant`] mode.
+    #[inline]
+    pub const fn turboquant_config(self) -> Option<TurboQuantConfig> {
+        match self {
+            Self::TurboQuant(cfg) => Some(cfg),
+            Self::Dense | Self::Affine(_) => None,
+        }
+    }
+}
+
 /// Allocate or grow a paired `[B, H, T, head_dim]` KV buffer set in place.
 ///
 /// On first call (both `keys` and `values` are `None`) this allocates fresh
@@ -103,33 +193,70 @@ pub fn alloc_or_grow_kv(
     head_dim: i32,
     dtype: i32,
 ) {
-    let allocated = keys.as_ref().map(|k| k.dim(2));
-    let Some(target) = next_capacity(policy, allocated, next) else {
-        return;
-    };
-    match allocated {
-        None => {
-            *keys = Some(InlineArray::zeros(
-                &[batch, head_count, target, head_dim],
-                dtype,
-            ));
-            *values = Some(InlineArray::zeros(
-                &[batch, head_count, target, head_dim],
-                dtype,
-            ));
-        }
-        Some(alloc) => {
-            let extend = target - alloc;
-            let old_k = keys.take().expect("keys present when allocated is Some");
-            let old_v = values
-                .take()
-                .expect("values present when allocated is Some");
-            let ext_k = InlineArray::zeros(&[batch, head_count, extend, head_dim], dtype);
-            let ext_v = InlineArray::zeros(&[batch, head_count, extend, head_dim], dtype);
-            *keys = Some(old_k.kv_cache_append(&ext_k, 2));
-            *values = Some(old_v.kv_cache_append(&ext_v, 2));
-        }
+    alloc_or_grow_kv_asymmetric(
+        policy, keys, values, batch, head_count, next, head_dim, head_dim, dtype,
+    );
+}
+
+/// Allocate or grow a paired `[B, H, T, hd_k]` / `[B, H, T, hd_v]` KV buffer
+/// set in place, supporting distinct key and value head dimensions.
+#[allow(clippy::too_many_arguments)]
+pub fn alloc_or_grow_kv_asymmetric(
+    policy: GrowthPolicy,
+    keys: &mut Option<InlineArray>,
+    values: &mut Option<InlineArray>,
+    batch: i32,
+    head_count: i32,
+    next: i32,
+    head_dim_k: i32,
+    head_dim_v: i32,
+    dtype: i32,
+) {
+    alloc_or_grow_buffer(policy, keys, next, 2, dtype, |cap| {
+        [batch, head_count, cap, head_dim_k]
+    });
+    alloc_or_grow_buffer(policy, values, next, 2, dtype, |cap| {
+        [batch, head_count, cap, head_dim_v]
+    });
+}
+
+/// Reserve room for `additional_tokens` on an already-initialized dense
+/// `(keys, values)` layer pair using [`GrowthPolicy::Exact`], preserving
+/// distinct key (`hd_k`) and value (`hd_v`) head dimensions.
+///
+/// Returns `true` when either buffer actually grew (indicating the caller
+/// should re-evaluate/detach before entering compiled decode), or `false` when
+/// uninitialized or already large enough.
+pub fn reserve_dense_kv_layer(
+    keys: &mut Option<InlineArray>,
+    values: &mut Option<InlineArray>,
+    offset: i32,
+    additional_tokens: i32,
+    dtype: i32,
+) -> bool {
+    if additional_tokens <= 0 {
+        return false;
     }
+    let (batch, head_count, pre_k_cap, hd_k, pre_v_cap, hd_v) =
+        match (keys.as_ref(), values.as_ref()) {
+            (Some(k), Some(v)) => (k.dim(0), k.dim(1), k.dim(2), k.dim(3), v.dim(2), v.dim(3)),
+            _ => return false,
+        };
+    let target = offset.saturating_add(additional_tokens);
+    alloc_or_grow_kv_asymmetric(
+        GrowthPolicy::Exact,
+        keys,
+        values,
+        batch,
+        head_count,
+        target,
+        hd_k,
+        hd_v,
+        dtype,
+    );
+    let post_k_cap = keys.as_ref().map_or(0, |k| k.dim(2));
+    let post_v_cap = values.as_ref().map_or(0, |v| v.dim(2));
+    post_k_cap != pre_k_cap || post_v_cap != pre_v_cap
 }
 
 /// Allocate or grow a single 4-D buffer along its time axis. `shape_for_cap`
@@ -154,9 +281,10 @@ pub fn alloc_or_grow_buffer(
         }
         Some(alloc) => {
             let extend = target - alloc;
-            let old = buf.take().expect("buf present when allocated is Some");
-            let ext = InlineArray::zeros(&shape_for_cap(extend), dtype);
-            *buf = Some(old.kv_cache_append(&ext, time_axis));
+            if let Some(old) = buf.take() {
+                let ext = InlineArray::zeros(&shape_for_cap(extend), dtype);
+                *buf = Some(old.kv_cache_append(&ext, time_axis));
+            }
         }
     }
 }
@@ -243,11 +371,13 @@ impl QuantizedTuple {
             packed_dtype,
             scales_dtype,
         );
-        *slot = Some(Self {
-            packed: packed.expect("quantized tuple packed buffer allocated"),
-            scales: scales.expect("quantized tuple scales buffer allocated"),
-            biases: biases.expect("quantized tuple biases buffer allocated"),
-        });
+        if let (Some(packed), Some(scales), Some(biases)) = (packed, scales, biases) {
+            *slot = Some(Self {
+                packed,
+                scales,
+                biases,
+            });
+        }
     }
 }
 
@@ -284,6 +414,119 @@ pub fn trim_pair_and_collect<'a>(
 ) {
     trim_to_offset_and_collect(first, offset, out);
     trim_to_offset_and_collect(second, offset, out);
+}
+
+/// Trim a full or sliding-window `(keys, values)` pair down to the last
+/// `min(filled, window)` tokens (or `filled` for full attention), collect both
+/// mutable buffers into `out`, and return the number of leading tokens dropped
+/// so the caller can advance its sliding `base` offset.
+pub fn trim_window_pair_and_collect<'a>(
+    keys: &'a mut Option<InlineArray>,
+    values: &'a mut Option<InlineArray>,
+    filled: i32,
+    window: Option<i32>,
+    out: &mut Vec<&'a mut InlineArray>,
+) -> usize {
+    if filled <= 0 {
+        return 0;
+    }
+    let keep = window.map_or(filled, |w| filled.min(w));
+    let dropped = filled - keep;
+    let trim = |a: InlineArray| {
+        if dropped > 0 || filled < a.dim(2) {
+            a.slice(&[0, 0, dropped, 0], &[a.dim(0), a.dim(1), filled, a.dim(3)])
+        } else {
+            a
+        }
+    };
+    *keys = keys.take().map(trim);
+    *values = values.take().map(trim);
+    if let Some(ref mut k) = *keys {
+        out.push(k);
+    }
+    if let Some(ref mut v) = *values {
+        out.push(v);
+    }
+    dropped as usize
+}
+
+/// Construct one process-shared [`TurboQuantState`] (`Arc`) for a native
+/// engine's attention layers so rotation matrices and codebooks are never
+/// duplicated per layer.
+#[inline]
+pub fn build_shared_turboquant_state(
+    key_head_dim: usize,
+    value_head_dim: usize,
+    config: TurboQuantConfig,
+) -> Arc<TurboQuantState> {
+    crate::turboquant::build_state(key_head_dim, value_head_dim, config)
+}
+
+/// Construct a per-layer [`QuantizedKvCache`] sharing `shared_state`.
+#[inline]
+pub fn new_turboquant_layer_cache(
+    config: TurboQuantConfig,
+    shared_state: &Arc<TurboQuantState>,
+) -> QuantizedKvCache {
+    crate::turboquant::new_cache_with_state(config, Arc::clone(shared_state))
+}
+
+/// Collect all GPU state arrays owned by an iterator of TurboQuant layer caches
+/// into `out` for a single batched `eval_and_detach_many` submission.
+#[inline]
+pub fn collect_turboquant_states<'a, I>(caches: I, out: &mut Vec<&'a mut InlineArray>)
+where
+    I: IntoIterator<Item = &'a mut QuantizedKvCache>,
+{
+    for tq in caches {
+        tq.collect_gpu_state_mut(out);
+    }
+}
+
+/// Evaluate and detach all GPU state arrays across an iterator of TurboQuant
+/// layer caches in a single batched GPU submission.
+pub fn detach_all_turboquant<'a, I>(caches: I)
+where
+    I: IntoIterator<Item = &'a mut QuantizedKvCache>,
+{
+    let mut to_eval: Vec<&mut InlineArray> = Vec::new();
+    collect_turboquant_states(caches, &mut to_eval);
+    bridge::eval_and_detach_many(&mut to_eval);
+}
+
+/// Collect a native KV layer's dense, affine-quantized, and TurboQuant GPU
+/// arrays into `out` for batched evaluation and graph detachment.
+///
+/// When `trim_dense` is `true`, dense `(keys, values)` buffers are trimmed to
+/// `offset` valid tokens before collection; when `false` (e.g. a fixed-size
+/// sliding ring), all slots are preserved.
+pub fn collect_kv_layer_state<'a, Q>(
+    keys: &'a mut Option<InlineArray>,
+    values: &'a mut Option<InlineArray>,
+    offset: i32,
+    trim_dense: bool,
+    quantized: Q,
+    turboquant: Option<&'a mut QuantizedKvCache>,
+    out: &mut Vec<&'a mut InlineArray>,
+) where
+    Q: IntoIterator<Item = &'a mut QuantizedTuple>,
+{
+    if trim_dense {
+        trim_pair_and_collect(keys, values, offset, out);
+    } else {
+        if let Some(ref mut k) = *keys {
+            out.push(k);
+        }
+        if let Some(ref mut v) = *values {
+            out.push(v);
+        }
+    }
+    for qt in quantized {
+        qt.collect_mut(out);
+    }
+    if let Some(tq) = turboquant {
+        tq.collect_gpu_state_mut(out);
+    }
 }
 
 #[cfg(test)]
@@ -334,5 +577,90 @@ mod tests {
         assert_eq!(next_capacity(p, Some(16), 17), Some(17));
         assert_eq!(next_capacity(p, Some(17), 17), None);
         assert_eq!(next_capacity(p, Some(20), 17), None);
+    }
+
+    #[test]
+    fn asymmetric_alloc_and_reserve_preserve_distinct_head_dims() {
+        let f32_dt = crate::compat::Dtype::Float32.as_i32();
+        let mut keys = None;
+        let mut values = None;
+
+        alloc_or_grow_kv_asymmetric(
+            GrowthPolicy::Exact,
+            &mut keys,
+            &mut values,
+            1,
+            2,
+            12,
+            16,
+            8,
+            f32_dt,
+        );
+        assert_eq!(keys.as_ref().unwrap().shape(), &[1, 2, 12, 16]);
+        assert_eq!(values.as_ref().unwrap().shape(), &[1, 2, 12, 8]);
+
+        // Already fits 10 + 2 = 12 -> no growth.
+        assert!(!reserve_dense_kv_layer(
+            &mut keys,
+            &mut values,
+            10,
+            2,
+            f32_dt
+        ));
+        assert_eq!(keys.as_ref().unwrap().shape(), &[1, 2, 12, 16]);
+
+        // Needs 10 + 5 = 15 -> exact growth preserving hd_k=16 and hd_v=8.
+        assert!(reserve_dense_kv_layer(
+            &mut keys,
+            &mut values,
+            10,
+            5,
+            f32_dt
+        ));
+        assert_eq!(keys.as_ref().unwrap().shape(), &[1, 2, 15, 16]);
+        assert_eq!(values.as_ref().unwrap().shape(), &[1, 2, 15, 8]);
+        crate::check_unobserved_error().unwrap();
+    }
+
+    #[test]
+    fn shared_turboquant_helpers_share_state_arc_and_detach_in_batch() {
+        let f32_dt = crate::compat::Dtype::Float32.as_i32();
+        let cfg = TurboQuantConfig::uniform(4, 4)
+            .with_recent_window(Some(16))
+            .with_sink_tokens(2);
+        let shared_cfg = SharedKvConfig::turboquant(cfg);
+        assert_eq!(shared_cfg.turboquant_config(), Some(cfg));
+        assert!(shared_cfg.quant_config().is_none());
+
+        let state = build_shared_turboquant_state(64, 64, cfg);
+        let mut c0 = new_turboquant_layer_cache(cfg, &state);
+        let mut c1 = new_turboquant_layer_cache(cfg, &state);
+        assert!(Arc::ptr_eq(&state, c0.state.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(&state, c1.state.as_ref().unwrap()));
+
+        let k = InlineArray::zeros(&[1, 2, 6, 64], f32_dt);
+        let v = InlineArray::zeros(&[1, 2, 6, 64], f32_dt);
+        c0.append(&k, &v).unwrap();
+        c1.append(&k, &v).unwrap();
+        detach_all_turboquant([&mut c0, &mut c1]);
+        assert_eq!(c0.len(), 6);
+        assert_eq!(c1.len(), 6);
+        crate::check_unobserved_error().unwrap();
+    }
+
+    #[test]
+    fn trim_window_pair_drops_leading_slots_and_returns_base_advance() {
+        let f32_dt = crate::compat::Dtype::Float32.as_i32();
+        let mut keys = Some(InlineArray::zeros(&[1, 2, 16, 8], f32_dt));
+        let mut values = Some(InlineArray::zeros(&[1, 2, 16, 4], f32_dt));
+        let mut to_eval = Vec::new();
+        let dropped =
+            trim_window_pair_and_collect(&mut keys, &mut values, 10, Some(4), &mut to_eval);
+        assert_eq!(dropped, 6);
+        assert_eq!(to_eval.len(), 2);
+        bridge::eval_and_detach_many(&mut to_eval);
+        assert_eq!(keys.as_ref().unwrap().shape(), &[1, 2, 4, 8]);
+        assert_eq!(values.as_ref().unwrap().shape(), &[1, 2, 4, 4]);
+        crate::check_unobserved_error().unwrap();
     }
 }

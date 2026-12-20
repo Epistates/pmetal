@@ -55,21 +55,17 @@ impl NativeCache {
     pub fn eval_and_detach_states(&mut self) {
         let mut to_eval: Vec<&mut InlineArray> = Vec::new();
         for c in &mut self.kv_caches {
-            crate::native_common::kv_cache::trim_pair_and_collect(
+            crate::native_common::kv_cache::collect_kv_layer_state(
                 &mut c.keys,
                 &mut c.values,
                 c.offset,
+                true,
+                [c.quantized_keys.as_mut(), c.quantized_values.as_mut()]
+                    .into_iter()
+                    .flatten(),
+                c.turboquant.as_mut(),
                 &mut to_eval,
             );
-            if let Some(ref mut q) = c.quantized_keys {
-                q.collect_mut(&mut to_eval);
-            }
-            if let Some(ref mut q) = c.quantized_values {
-                q.collect_mut(&mut to_eval);
-            }
-            if let Some(ref mut tq) = c.turboquant {
-                tq.collect_gpu_state_mut(&mut to_eval);
-            }
         }
         bridge::eval_and_detach_many(&mut to_eval);
     }
@@ -107,7 +103,7 @@ impl NativeCache {
                 .first()
                 .map(|lw| lw.head_dim as usize)
                 .unwrap_or(128);
-            crate::turboquant::build_state(head_dim, head_dim, cfg)
+            crate::native_common::kv_cache::build_shared_turboquant_state(head_dim, head_dim, cfg)
         });
 
         let kv_caches = weights
@@ -117,11 +113,8 @@ impl NativeCache {
                 keys: None,
                 values: None,
                 offset: 0,
-                turboquant: tq_state.as_ref().map(|state| {
-                    crate::turboquant::new_cache_with_state(
-                        tq_config.expect("tq_config is Some when tq_state is Some"),
-                        state.clone(),
-                    )
+                turboquant: tq_config.zip(tq_state.as_ref()).map(|(cfg, state)| {
+                    crate::native_common::kv_cache::new_turboquant_layer_cache(cfg, state)
                 }),
                 quantized_keys: None,
                 quantized_values: None,

@@ -11,9 +11,12 @@
 //! The `architectures` class names are the fallback for a config that states
 //! no `model_type` pmetal knows, and they are compared whole, not searched.
 
+use std::sync::OnceLock;
+
 use crate::dispatcher::ModelArchitecture;
 use pmetal_core::model_type::{
-    canonical_model_type, config_architectures, effective_model_type, unsupported_family,
+    architecture_spec_for_class, architecture_spec_for_model_type, canonical_model_type,
+    config_architectures, effective_model_type, unsupported_family,
 };
 use pmetal_runtime::compat::Exception;
 
@@ -77,303 +80,30 @@ impl From<UnsupportedModel> for Exception {
     }
 }
 
-/// Every `model_type` that selects an architecture, canonical spelling. Some
-/// are not Hub types but the names other tools write for the same thing (a GGUF
-/// `general.architecture`, an older spelling); each maps to the one
-/// architecture and is an alias, not a guess.
-const MODEL_TYPES: &[(&str, ModelArchitecture)] = &[
-    ("llama4", ModelArchitecture::Llama4),
-    ("llama4_text", ModelArchitecture::Llama4),
-    // Mllama's text sub-config is `mllama_text_model`; plain Llama would drop
-    // every cross-attention layer.
-    ("mllama", ModelArchitecture::Mllama),
-    ("mllama_text_model", ModelArchitecture::Mllama),
-    ("llama", ModelArchitecture::Llama),
-    ("llama3", ModelArchitecture::Llama),
-    ("qwen3_moe", ModelArchitecture::Qwen3MoE),
-    ("qwen3moe", ModelArchitecture::Qwen3MoE),
-    ("qwen3_vl_moe", ModelArchitecture::Qwen3MoE),
-    ("qwen3_vl_moe_text", ModelArchitecture::Qwen3MoE),
-    ("gpt_oss", ModelArchitecture::GptOss),
-    ("gptoss", ModelArchitecture::GptOss),
-    ("gpt-oss", ModelArchitecture::GptOss),
-    ("qwen3_next", ModelArchitecture::Qwen3Next),
-    ("qwen3next", ModelArchitecture::Qwen3Next),
-    ("qwen3_5", ModelArchitecture::Qwen3Next),
-    ("qwen3.5", ModelArchitecture::Qwen3Next),
-    ("qwen35", ModelArchitecture::Qwen3Next),
-    ("qwen3_5_text", ModelArchitecture::Qwen3Next),
-    ("qwen3_5_moe", ModelArchitecture::Qwen3Next),
-    ("qwen35moe", ModelArchitecture::Qwen3Next),
-    ("qwen3_5_moe_text", ModelArchitecture::Qwen3Next),
-    ("qwen3_6", ModelArchitecture::Qwen3Next),
-    ("qwen3.6", ModelArchitecture::Qwen3Next),
-    ("qwen3_6_text", ModelArchitecture::Qwen3Next),
-    ("qwen3_6_moe", ModelArchitecture::Qwen3Next),
-    ("qwen3_6_moe_text", ModelArchitecture::Qwen3Next),
-    ("fish_omni", ModelArchitecture::Qwen3Next),
-    ("fish_omni_text", ModelArchitecture::Qwen3Next),
-    ("qwen4_exp", ModelArchitecture::Qwen4Exp),
-    ("qwen4_exp_text", ModelArchitecture::Qwen4Exp),
-    ("qwen4_moe", ModelArchitecture::Qwen4Exp),
-    ("qwen4_moe_text", ModelArchitecture::Qwen4Exp),
-    ("qwen4exp", ModelArchitecture::Qwen4Exp),
-    ("qwen4moe", ModelArchitecture::Qwen4Exp),
-    ("inkling2", ModelArchitecture::Inkling2),
-    ("inkling2_text", ModelArchitecture::Inkling2),
-    ("inkling2_loop", ModelArchitecture::Inkling2),
-    ("inkling2_loop_text", ModelArchitecture::Inkling2),
-    ("nanbeige", ModelArchitecture::Nanbeige),
-    ("lfm3", ModelArchitecture::Lfm3),
-    ("minicpm5_moe", ModelArchitecture::MiniCpm5MoE),
-    ("qwen3", ModelArchitecture::Qwen3),
-    ("qwen3_vl", ModelArchitecture::Qwen3),
-    ("qwen3_vl_text", ModelArchitecture::Qwen3),
-    ("qwen2", ModelArchitecture::Qwen2),
-    ("qwen2_5", ModelArchitecture::Qwen2),
-    ("qwen2_vl", ModelArchitecture::Qwen2),
-    ("qwen2_vl_text", ModelArchitecture::Qwen2),
-    ("qwen2_5_vl", ModelArchitecture::Qwen2),
-    ("qwen2_5_vl_text", ModelArchitecture::Qwen2),
-    ("gemma", ModelArchitecture::Gemma),
-    ("gemma2", ModelArchitecture::Gemma),
-    ("gemma3", ModelArchitecture::Gemma),
-    ("gemma3_text", ModelArchitecture::Gemma),
-    // Gemma 4 has its own module (per-layer-type attention, `k_eq_v` on full
-    // attention, layer scalar, final logit softcapping). Multimodal wrappers
-    // nest the text backbone under `text_config`; the loader unwraps it.
-    ("gemma4", ModelArchitecture::Gemma4),
-    ("gemma4_text", ModelArchitecture::Gemma4),
-    ("gemma4_unified", ModelArchitecture::Gemma4),
-    ("gemma4_unified_text", ModelArchitecture::Gemma4),
-    ("diffusion_gemma", ModelArchitecture::DiffusionGemma),
-    ("diffusion_gemma_text", ModelArchitecture::DiffusionGemma),
-    ("mistral", ModelArchitecture::Mistral),
-    ("mixtral", ModelArchitecture::Mixtral),
-    ("olmoe", ModelArchitecture::Olmoe),
-    ("glm4_moe", ModelArchitecture::Glm4Moe),
-    ("glm4moe", ModelArchitecture::Glm4Moe),
-    ("glm4_moe_lite", ModelArchitecture::Glm4Moe),
-    ("glm4moelite", ModelArchitecture::Glm4Moe),
-    ("phi4", ModelArchitecture::Phi4),
-    // `ModelArchitecture::Phi` is a Phi-3 implementation. `model_type: "phi"`
-    // is Phi-1 / Phi-1.5 / Phi-2, which share none of it (parallel block,
-    // LayerNorm with bias, a single GELU MLP) and are declined by name.
-    ("phi3", ModelArchitecture::Phi),
-    ("deepseek_v2", ModelArchitecture::DeepSeek),
-    ("deepseek_v3", ModelArchitecture::DeepSeek),
-    ("deepseek_v32", ModelArchitecture::DeepSeek),
-    // The GGUF spelling of V2 and V3.
-    ("deepseek2", ModelArchitecture::DeepSeek),
-    // GLM-5 DSA shares DeepSeek-V3 MLA + Lightning Indexer + group-routed MoE.
-    ("glm_moe_dsa", ModelArchitecture::DeepSeek),
-    ("cohere", ModelArchitecture::Cohere),
-    ("cohere2", ModelArchitecture::Cohere),
-    ("command_r", ModelArchitecture::Cohere),
-    ("command-r", ModelArchitecture::Cohere),
-    // The four families `GraniteForCausalLM` computes; every other `granite*`
-    // type is declined by name.
-    ("granite", ModelArchitecture::Granite),
-    ("granitemoe", ModelArchitecture::Granite),
-    ("granitemoeshared", ModelArchitecture::Granite),
-    ("granitemoehybrid", ModelArchitecture::Granite),
-    ("nemotron_h", ModelArchitecture::NemotronH),
-    ("nemotronh", ModelArchitecture::NemotronH),
-    ("nemotron-h", ModelArchitecture::NemotronH),
-    // The encoders `EncoderModel` computes: the BERT family and ModernBERT.
-    // ALBERT and DeBERTa are different architectures and are declined.
-    ("bert", ModelArchitecture::Bert),
-    ("roberta", ModelArchitecture::Bert),
-    ("xlm-roberta", ModelArchitecture::Bert),
-    ("xlm_roberta", ModelArchitecture::Bert),
-    ("camembert", ModelArchitecture::Bert),
-    ("distilbert", ModelArchitecture::Bert),
-    ("modernbert", ModelArchitecture::Bert),
-];
-
 /// Every canonical `model_type` string supported by [`ModelArchitecture`] and
-/// the architecture it resolves to.
+/// the architecture it resolves to, derived directly from
+/// [`pmetal_core::model_type::ARCHITECTURE_REGISTRY`].
 pub fn supported_model_types() -> &'static [(&'static str, ModelArchitecture)] {
-    MODEL_TYPES
-}
-
-/// Every class name that selects an architecture, lower case, whole.
-const CLASSES: &[(&str, ModelArchitecture)] = &[
-    ("llamaforcausallm", ModelArchitecture::Llama),
-    ("llama4forcausallm", ModelArchitecture::Llama4),
-    ("llama4forconditionalgeneration", ModelArchitecture::Llama4),
-    ("mllamaforconditionalgeneration", ModelArchitecture::Mllama),
-    ("mllamaforcausallm", ModelArchitecture::Mllama),
-    ("qwen2forcausallm", ModelArchitecture::Qwen2),
-    ("qwen2vlforconditionalgeneration", ModelArchitecture::Qwen2),
-    (
-        "qwen2_5_vlforconditionalgeneration",
-        ModelArchitecture::Qwen2,
-    ),
-    ("qwen3forcausallm", ModelArchitecture::Qwen3),
-    ("qwen3vlforconditionalgeneration", ModelArchitecture::Qwen3),
-    ("qwen3moeforcausallm", ModelArchitecture::Qwen3MoE),
-    (
-        "qwen3vlmoeforconditionalgeneration",
-        ModelArchitecture::Qwen3MoE,
-    ),
-    ("qwen3nextforcausallm", ModelArchitecture::Qwen3Next),
-    (
-        "qwen3_5forconditionalgeneration",
-        ModelArchitecture::Qwen3Next,
-    ),
-    ("qwen3_5forcausallm", ModelArchitecture::Qwen3Next),
-    ("qwen3_5model", ModelArchitecture::Qwen3Next),
-    (
-        "qwen3_5moeforconditionalgeneration",
-        ModelArchitecture::Qwen3Next,
-    ),
-    ("qwen3_5moeforcausallm", ModelArchitecture::Qwen3Next),
-    (
-        "qwen3_6forconditionalgeneration",
-        ModelArchitecture::Qwen3Next,
-    ),
-    ("qwen3_6forcausallm", ModelArchitecture::Qwen3Next),
-    (
-        "qwen3_6moeforconditionalgeneration",
-        ModelArchitecture::Qwen3Next,
-    ),
-    ("qwen3_6moeforcausallm", ModelArchitecture::Qwen3Next),
-    ("fishomnimodel", ModelArchitecture::Qwen3Next),
-    (
-        "qwen4expforconditionalgeneration",
-        ModelArchitecture::Qwen4Exp,
-    ),
-    ("qwen4expforcausallm", ModelArchitecture::Qwen4Exp),
-    (
-        "qwen4moeforconditionalgeneration",
-        ModelArchitecture::Qwen4Exp,
-    ),
-    ("qwen4moeforcausallm", ModelArchitecture::Qwen4Exp),
-    ("gemmaforcausallm", ModelArchitecture::Gemma),
-    ("gemma2forcausallm", ModelArchitecture::Gemma),
-    ("gemma3forcausallm", ModelArchitecture::Gemma),
-    ("gemma3forconditionalgeneration", ModelArchitecture::Gemma),
-    ("gemma4forcausallm", ModelArchitecture::Gemma4),
-    ("gemma4forconditionalgeneration", ModelArchitecture::Gemma4),
-    (
-        "gemma4unifiedforconditionalgeneration",
-        ModelArchitecture::Gemma4,
-    ),
-    (
-        "diffusiongemmaforblockdiffusion",
-        ModelArchitecture::DiffusionGemma,
-    ),
-    ("mistralforcausallm", ModelArchitecture::Mistral),
-    ("mixtralforcausallm", ModelArchitecture::Mixtral),
-    ("olmoeforcausallm", ModelArchitecture::Olmoe),
-    ("glm4moeforcausallm", ModelArchitecture::Glm4Moe),
-    ("glm4moeliteforcausallm", ModelArchitecture::Glm4Moe),
-    ("phi3forcausallm", ModelArchitecture::Phi),
-    ("deepseekv2forcausallm", ModelArchitecture::DeepSeek),
-    ("deepseekv3forcausallm", ModelArchitecture::DeepSeek),
-    ("deepseekv32forcausallm", ModelArchitecture::DeepSeek),
-    ("glmmoedsaforcausallm", ModelArchitecture::DeepSeek),
-    ("cohereforcausallm", ModelArchitecture::Cohere),
-    ("cohere2forcausallm", ModelArchitecture::Cohere),
-    ("graniteforcausallm", ModelArchitecture::Granite),
-    ("granitemoeforcausallm", ModelArchitecture::Granite),
-    ("granitemoesharedforcausallm", ModelArchitecture::Granite),
-    ("granitemoehybridforcausallm", ModelArchitecture::Granite),
-    ("gptossforcausallm", ModelArchitecture::GptOss),
-    ("nemotronhforcausallm", ModelArchitecture::NemotronH),
-    ("inkling2forcausallm", ModelArchitecture::Inkling2),
-    (
-        "inkling2forconditionalgeneration",
-        ModelArchitecture::Inkling2,
-    ),
-    ("inkling2loopforcausallm", ModelArchitecture::Inkling2),
-    (
-        "inkling2loopforconditionalgeneration",
-        ModelArchitecture::Inkling2,
-    ),
-    ("inkling2model", ModelArchitecture::Inkling2),
-    ("inkling2loopmodel", ModelArchitecture::Inkling2),
-    ("nanbeigeforcausallm", ModelArchitecture::Nanbeige),
-    ("lfm3forcausallm", ModelArchitecture::Lfm3),
-    ("minicpm5moeforcausallm", ModelArchitecture::MiniCpm5MoE),
-];
-
-/// The encoder class names: a family prefix and a task head, which the Hub
-/// spells as `BertForMaskedLM`, `RobertaModel`, `XLMRobertaForTokenClassification`
-/// and so on. Both halves are listed, so `AlbertModel` and `DebertaModel`, which
-/// end the same way, are not matched.
-const ENCODER_PREFIXES: &[&str] = &[
-    "bert",
-    "roberta",
-    "xlmroberta",
-    "camembert",
-    "distilbert",
-    "modernbert",
-];
-const ENCODER_HEADS: &[&str] = &[
-    "model",
-    "formaskedlm",
-    "forsequenceclassification",
-    "fortokenclassification",
-    "forquestionanswering",
-    "formultiplechoice",
-    "forpretraining",
-    "fornextsentenceprediction",
-    "lmheadmodel",
-];
-
-fn is_encoder_class(lower: &str) -> bool {
-    ENCODER_PREFIXES.iter().any(|prefix| {
-        lower
-            .strip_prefix(prefix)
-            .is_some_and(|head| ENCODER_HEADS.contains(&head))
+    static TYPES: OnceLock<Vec<(&'static str, ModelArchitecture)>> = OnceLock::new();
+    TYPES.get_or_init(|| {
+        let mut out = Vec::new();
+        for arch in ModelArchitecture::ALL {
+            for &model_type in arch.spec().model_types {
+                out.push((model_type, arch));
+            }
+        }
+        out
     })
 }
 
 impl ModelArchitecture {
-    /// Every architecture the dispatcher routes to.
-    pub const ALL: [Self; 27] = [
-        Self::Llama,
-        Self::Llama4,
-        Self::Qwen2,
-        Self::Qwen3,
-        Self::Qwen3MoE,
-        Self::Mixtral,
-        Self::Olmoe,
-        Self::Glm4Moe,
-        Self::Gemma,
-        Self::Mistral,
-        Self::Phi,
-        Self::Phi4,
-        Self::DeepSeek,
-        Self::Cohere,
-        Self::Granite,
-        Self::NemotronH,
-        Self::Qwen3Next,
-        Self::GptOss,
-        Self::Gemma4,
-        Self::Bert,
-        Self::DiffusionGemma,
-        Self::Mllama,
-        Self::Qwen4Exp,
-        Self::Inkling2,
-        Self::Nanbeige,
-        Self::Lfm3,
-        Self::MiniCpm5MoE,
-    ];
-
     /// The architecture a `model_type` names, or `None`. Exact: the type is
     /// lower-cased and a bundled `_mtp` suffix removed, and nothing else.
     ///
     /// Callers that have to tell the user why a checkpoint is refused want
     /// [`resolve`](Self::resolve), which says so by name.
     pub fn from_model_type(model_type: &str) -> Option<Self> {
-        let canonical = canonical_model_type(model_type);
-        MODEL_TYPES
-            .iter()
-            .find(|(name, _)| *name == canonical)
-            .map(|(_, arch)| *arch)
+        architecture_spec_for_model_type(model_type).and_then(|spec| Self::from_spec_id(spec.id))
     }
 
     /// The architecture the first recognised class name of an `architectures`
@@ -382,12 +112,7 @@ impl ModelArchitecture {
     /// match.
     pub fn from_architectures(archs: &[String]) -> Option<Self> {
         archs.iter().find_map(|class| {
-            let lower = class.to_lowercase();
-            CLASSES
-                .iter()
-                .find(|(name, _)| *name == lower)
-                .map(|(_, arch)| *arch)
-                .or_else(|| is_encoder_class(&lower).then_some(Self::Bert))
+            architecture_spec_for_class(class).and_then(|spec| Self::from_spec_id(spec.id))
         })
     }
 
@@ -438,12 +163,9 @@ impl ModelArchitecture {
         Self::resolve(&model_type, &architectures)
     }
 
-    /// The architecture's own `model_type`, for the list of what is supported.
-    fn primary_model_type(self) -> &'static str {
-        MODEL_TYPES
-            .iter()
-            .find(|(_, arch)| *arch == self)
-            .map_or("", |(name, _)| name)
+    /// The architecture's own primary `model_type`, for the list of what is supported.
+    pub const fn primary_model_type(self) -> &'static str {
+        self.spec().primary_model_type()
     }
 
     /// The supported families as one sentence fragment: `Llama [llama], Llama 4
@@ -468,11 +190,30 @@ mod tests {
 
     #[test]
     fn every_architecture_is_routable_and_listed() {
+        let supported = supported_model_types();
+        let mut seen_aliases = std::collections::HashMap::new();
+        for &(alias, arch) in supported {
+            if let Some(prev) = seen_aliases.insert(alias, arch) {
+                panic!("duplicate model_type alias {alias:?} for both {prev:?} and {arch:?}");
+            }
+            assert_eq!(ModelArchitecture::from_model_type(alias), Some(arch));
+        }
+
+        let mut seen_classes = std::collections::HashMap::new();
         for arch in ModelArchitecture::ALL {
             assert!(
-                MODEL_TYPES.iter().any(|(_, a)| *a == arch),
+                supported.iter().any(|(_, a)| *a == arch),
                 "{arch:?} has no model_type"
             );
+            for &class in arch.spec().classes {
+                if let Some(prev) = seen_classes.insert(class, arch) {
+                    panic!("duplicate class {class:?} for both {prev:?} and {arch:?}");
+                }
+                assert_eq!(
+                    ModelArchitecture::from_architectures(&archs(&[class])),
+                    Some(arch)
+                );
+            }
         }
         // `ALL` misses a variant if this match stops compiling.
         for arch in ModelArchitecture::ALL {
@@ -515,24 +256,28 @@ mod tests {
 
     #[test]
     fn no_type_or_class_is_both_supported_and_refused() {
+        let supported = supported_model_types();
         for (family, model_type) in pmetal_core::model_type::refused_model_types() {
             assert!(
-                MODEL_TYPES.iter().all(|(name, _)| *name != model_type),
+                supported.iter().all(|(name, _)| *name != model_type),
                 "{model_type} ({family}) is refused and routed"
             );
         }
         for (family, class) in pmetal_core::model_type::refused_classes() {
             assert!(
-                CLASSES.iter().all(|(name, _)| *name != class) && !is_encoder_class(class),
+                ModelArchitecture::from_architectures(&archs(&[class])).is_none()
+                    && !pmetal_core::model_type::is_encoder_class(class),
                 "{class} ({family}) is refused and routed"
             );
         }
         // Table entries are in the spelling the lookups compare.
-        for (name, _) in MODEL_TYPES {
-            assert_eq!(*name, canonical_model_type(name), "{name}");
+        for &(name, _) in supported {
+            assert_eq!(name, canonical_model_type(name), "{name}");
         }
-        for (name, _) in CLASSES {
-            assert_eq!(*name, name.to_lowercase(), "{name}");
+        for arch in ModelArchitecture::ALL {
+            for &class in arch.spec().classes {
+                assert_eq!(class, class.to_lowercase(), "{class}");
+            }
         }
     }
 
@@ -707,10 +452,10 @@ mod tests {
     #[test]
     fn the_native_qwen35_engine_and_the_dispatcher_name_the_same_types() {
         use pmetal_runtime::qwen3_native::family::is_qwen35_family;
-        for (name, arch) in MODEL_TYPES {
+        for &(name, arch) in supported_model_types() {
             assert_eq!(
                 is_qwen35_family(name),
-                *arch == ModelArchitecture::Qwen3Next,
+                arch == ModelArchitecture::Qwen3Next,
                 "{name}"
             );
         }

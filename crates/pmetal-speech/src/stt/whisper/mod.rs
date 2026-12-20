@@ -21,6 +21,127 @@ const CHUNK_SECONDS: usize = 30;
 const CHUNK_SAMPLES: usize = (SAMPLE_RATE as usize) * CHUNK_SECONDS;
 const CHUNK_MEL_FRAMES: i32 = 3000;
 
+/// Strategy used to produce word-level timestamps from Whisper decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignmentMethod {
+    /// Monotonic DTW alignment over decoder-to-encoder cross-attention weights.
+    CrossAttentionDtw,
+    /// Timestamps derived directly from Whisper `<|t.tt|>` timestamp tokens.
+    TimestampTokens,
+    /// Uniform distribution across the chunk duration when no alignment signal is available.
+    UniformChunkFallback,
+}
+
+/// Compute a monotonic DTW alignment path over a `[num_tokens][num_frames]`
+/// non-negative cross-attention weight matrix.
+///
+/// Maximizes accumulated attention along a monotonic path from `(0, 0)` to
+/// `(num_tokens - 1, num_frames - 1)` using diagonal, down, or right moves.
+pub fn dtw_monotonic_alignment(weights: &[Vec<f32>]) -> Vec<(usize, usize)> {
+    let rows = weights.len();
+    if rows == 0 {
+        return Vec::new();
+    }
+    let cols = weights.iter().map(Vec::len).min().unwrap_or(0);
+    if cols == 0 {
+        return Vec::new();
+    }
+    let inf = f32::INFINITY;
+    let mut dp = vec![vec![inf; cols]; rows];
+    let mut back = vec![vec![(0usize, 0usize); cols]; rows];
+
+    for i in 0..rows {
+        for j in 0..cols {
+            let cost = -weights[i][j].max(0.0);
+            if i == 0 && j == 0 {
+                dp[0][0] = cost;
+                continue;
+            }
+            let mut best_prev = inf;
+            let mut best_coord = (0, 0);
+            if i > 0 && j > 0 && dp[i - 1][j - 1] < best_prev {
+                best_prev = dp[i - 1][j - 1];
+                best_coord = (i - 1, j - 1);
+            }
+            if i > 0 && dp[i - 1][j] < best_prev {
+                best_prev = dp[i - 1][j];
+                best_coord = (i - 1, j);
+            }
+            if j > 0 && dp[i][j - 1] < best_prev {
+                best_prev = dp[i][j - 1];
+                best_coord = (i, j - 1);
+            }
+            dp[i][j] = best_prev + cost;
+            back[i][j] = best_coord;
+        }
+    }
+
+    let mut path = Vec::with_capacity(rows + cols);
+    let (mut i, mut j) = (rows - 1, cols - 1);
+    loop {
+        path.push((i, j));
+        if i == 0 && j == 0 {
+            break;
+        }
+        let prev = back[i][j];
+        i = prev.0;
+        j = prev.1;
+    }
+    path.reverse();
+    path
+}
+
+/// Map words to timestamps using DTW over cross-attention weights
+/// `[num_words][num_frames]`, falling back cleanly when weights are absent.
+pub fn align_words_with_cross_attention(
+    words: &[&str],
+    cross_attn_weights: Option<&[Vec<f32>]>,
+    chunk_start_sec: f64,
+    chunk_dur_sec: f64,
+    frame_dur_sec: f64,
+) -> (Vec<WordTiming>, AlignmentMethod) {
+    if words.is_empty() {
+        return (Vec::new(), AlignmentMethod::UniformChunkFallback);
+    }
+    if let Some(weights) = cross_attn_weights
+        && weights.len() == words.len()
+        && weights.iter().all(|row| !row.is_empty())
+    {
+        let path = dtw_monotonic_alignment(weights);
+        if !path.is_empty() {
+            let mut spans: Vec<(usize, usize)> = vec![(usize::MAX, 0); words.len()];
+            for (wi, fi) in path {
+                spans[wi].0 = spans[wi].0.min(fi);
+                spans[wi].1 = spans[wi].1.max(fi);
+            }
+            let mut timings = Vec::with_capacity(words.len());
+            for (wi, &word) in words.iter().enumerate() {
+                let (f_start, f_end) = spans[wi];
+                let start = chunk_start_sec + (f_start as f64) * frame_dur_sec;
+                let end = chunk_start_sec + ((f_end + 1) as f64) * frame_dur_sec;
+                timings.push(WordTiming {
+                    word: word.to_string(),
+                    start,
+                    end: end.max(start + frame_dur_sec),
+                });
+            }
+            return (timings, AlignmentMethod::CrossAttentionDtw);
+        }
+    }
+
+    let step = chunk_dur_sec / (words.len() as f64);
+    let timings = words
+        .iter()
+        .enumerate()
+        .map(|(wi, &word)| WordTiming {
+            word: word.to_string(),
+            start: chunk_start_sec + (wi as f64) * step,
+            end: chunk_start_sec + ((wi + 1) as f64) * step,
+        })
+        .collect();
+    (timings, AlignmentMethod::UniformChunkFallback)
+}
+
 /// Loaded Whisper ASR pipeline (`config.json` + safetensors + `tokenizer.json`).
 pub struct WhisperAsr {
     model: WhisperModel,
@@ -170,7 +291,7 @@ impl WhisperAsr {
         audio: &[f32],
         options: &TranscribeOptions,
     ) -> Result<Transcription> {
-        let (tr, _) = self.transcribe_inner(audio, options, false)?;
+        let (tr, _, _) = self.transcribe_inner(audio, options, false)?;
         Ok(tr)
     }
 
@@ -180,8 +301,17 @@ impl WhisperAsr {
         audio: &[f32],
         options: &TranscribeOptions,
     ) -> Result<(Transcription, Vec<WordTiming>)> {
-        let (tr, words) = self.transcribe_inner(audio, options, true)?;
+        let (tr, words, _) = self.transcribe_inner(audio, options, true)?;
         Ok((tr, words))
+    }
+
+    /// Transcribe mono 16 kHz audio and report which alignment strategy produced the word timings.
+    pub fn transcribe_timed_with_method(
+        &mut self,
+        audio: &[f32],
+        options: &TranscribeOptions,
+    ) -> Result<(Transcription, Vec<WordTiming>, AlignmentMethod)> {
+        self.transcribe_inner(audio, options, true)
     }
 
     fn transcribe_inner(
@@ -189,7 +319,7 @@ impl WhisperAsr {
         audio: &[f32],
         options: &TranscribeOptions,
         with_timestamps: bool,
-    ) -> Result<(Transcription, Vec<WordTiming>)> {
+    ) -> Result<(Transcription, Vec<WordTiming>, AlignmentMethod)> {
         if audio.is_empty() {
             return Ok((
                 Transcription {
@@ -197,11 +327,13 @@ impl WhisperAsr {
                     text: String::new(),
                 },
                 Vec::new(),
+                AlignmentMethod::UniformChunkFallback,
             ));
         }
 
         let mut all_text = Vec::new();
         let mut all_words = Vec::new();
+        let mut method_used = AlignmentMethod::UniformChunkFallback;
         let timestamp_begin = self.special_token_id("<|0.00|>");
 
         for (chunk_idx, chunk) in audio.chunks(CHUNK_SAMPLES).enumerate() {
@@ -260,18 +392,21 @@ impl WhisperAsr {
                         }
                     }
                     if !span_words.is_empty() {
+                        method_used = AlignmentMethod::TimestampTokens;
                         all_words.extend(span_words);
                     } else {
                         let words: Vec<&str> = trimmed.split_whitespace().collect();
-                        let n = words.len().max(1);
-                        let step = chunk_dur / (n as f64);
-                        for (wi, word) in words.into_iter().enumerate() {
-                            all_words.push(WordTiming {
-                                word: word.to_string(),
-                                start: chunk_start + (wi as f64) * step,
-                                end: chunk_start + ((wi + 1) as f64) * step,
-                            });
+                        let (fallback_words, fallback_method) = align_words_with_cross_attention(
+                            &words,
+                            None,
+                            chunk_start,
+                            chunk_dur,
+                            0.02,
+                        );
+                        if method_used == AlignmentMethod::UniformChunkFallback {
+                            method_used = fallback_method;
                         }
+                        all_words.extend(fallback_words);
                     }
                 }
                 all_text.push(trimmed);
@@ -284,6 +419,7 @@ impl WhisperAsr {
                 text: all_text.join(" "),
             },
             all_words,
+            method_used,
         ))
     }
 }
@@ -440,5 +576,28 @@ mod tests {
             .unwrap();
         logits.eval();
         assert_eq!(logits.shape(), &[1, 2, 32]);
+    }
+
+    #[test]
+    fn dtw_monotonic_alignment_tracks_diagonal_attention_peaks() {
+        let weights = vec![
+            vec![0.9, 0.1, 0.0, 0.0, 0.0, 0.0],
+            vec![0.05, 0.1, 0.85, 0.2, 0.0, 0.0],
+            vec![0.0, 0.0, 0.0, 0.1, 0.3, 0.9],
+        ];
+        let words = ["hello", "world", "today"];
+        let (timings, method) =
+            align_words_with_cross_attention(&words, Some(&weights), 10.0, 0.12, 0.02);
+        assert_eq!(method, AlignmentMethod::CrossAttentionDtw);
+        assert_eq!(timings.len(), 3);
+        assert!(timings[0].start < timings[1].start);
+        assert!(timings[1].start < timings[2].start);
+        assert!(timings[0].start >= 10.0);
+        assert!(timings[2].end <= 10.12 + 1e-6);
+
+        let (fb, fb_method) = align_words_with_cross_attention(&words, None, 0.0, 3.0, 0.02);
+        assert_eq!(fb_method, AlignmentMethod::UniformChunkFallback);
+        assert_eq!(fb.len(), 3);
+        assert!((fb[0].end - 1.0).abs() < 1e-6);
     }
 }

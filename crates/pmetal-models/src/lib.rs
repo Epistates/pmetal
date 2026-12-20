@@ -77,7 +77,9 @@ pub mod ollama;
 pub mod pack_experts;
 pub mod pld;
 pub mod pooling;
-pub mod qwen3_next_mtp;
+pub mod qwen3_next_mtp_engine;
+/// Backwards-compatible module alias for [`qwen3_next_mtp_engine`].
+pub use qwen3_next_mtp_engine as qwen3_next_mtp;
 pub mod resolve;
 pub mod rl_generation;
 pub mod speculative;
@@ -87,6 +89,7 @@ pub mod traits;
 pub mod weight_format;
 
 // Re-exports for convenience
+pub use common::MoeOffloadable;
 pub use dispatcher::{DynamicModel, ModelArchitecture};
 pub use gemma4_mtp::*;
 pub use generation::*;
@@ -98,7 +101,7 @@ pub use loader::*;
 pub use looped_depth::{LoopedDepthBridge, LoopedDepthConfig, LoopedDepthRuntime};
 pub use offload_plan::{AdaptiveOffloadPlan, HardwareProfile, plan_moe_offload};
 pub use pld::{PldConfig, PromptLookupDrafter, generate_pld_streaming_with};
-pub use qwen3_next_mtp::*;
+pub use qwen3_next_mtp_engine::*;
 pub use resolve::UnsupportedModel;
 pub use rl_generation::{
     BatchedGenerationOutput, BatchedRlConfig, BatchedRlGenerator, generate_rl_completions,

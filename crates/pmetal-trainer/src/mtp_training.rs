@@ -680,22 +680,21 @@ pub fn save_qwen3_next_mtp_checkpoint(
     optimizer: &AdamW,
     meta: &MtpCheckpointMeta,
 ) -> Result<(), Exception> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| Exception::custom(format!("create qwen MTP checkpoint dir: {e}")))?;
     // The export carries the predictor's embedding table as
     // `mtp.embed_tokens.weight`, so its config says so; the loader refuses a
     // checkpoint whose table and flag disagree.
     let mut config = config.clone();
     config.mtp_use_dedicated_embeddings = Some(true);
-    write_json(dir.join("config.json"), &config)?;
-    write_json(
-        dir.join("generation_config.json"),
-        &serde_json::json!({ "mtp_draft_tokens": 3 }),
-    )?;
-    save_model_safetensors_prefixed(dir.join("model.safetensors"), model, qwen_mtp_export_key)?;
-    save_optimizer_state(dir, optimizer)?;
-    write_json(dir.join("metadata.json"), meta)?;
-    Ok(())
+    let gen_cfg = serde_json::json!({ "mtp_draft_tokens": 3 });
+    save_mtp_checkpoint_transactional(
+        dir,
+        model,
+        qwen_mtp_export_key,
+        optimizer,
+        &config,
+        Some(&gen_cfg),
+        meta,
+    )
 }
 
 pub fn save_gemma4_assistant_checkpoint(
@@ -705,17 +704,16 @@ pub fn save_gemma4_assistant_checkpoint(
     optimizer: &AdamW,
     meta: &MtpCheckpointMeta,
 ) -> Result<(), Exception> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| Exception::custom(format!("create Gemma assistant checkpoint dir: {e}")))?;
-    write_json(dir.join("config.json"), &model.config)?;
-    write_json(
-        dir.join("generation_config.json"),
-        &serde_json::json!({ "num_assistant_tokens": generation_config.num_assistant_tokens.max(1) }),
-    )?;
-    save_model_safetensors_prefixed(dir.join("model.safetensors"), model, |key| key.to_string())?;
-    save_optimizer_state(dir, optimizer)?;
-    write_json(dir.join("metadata.json"), meta)?;
-    Ok(())
+    let gen_cfg = serde_json::json!({ "num_assistant_tokens": generation_config.num_assistant_tokens.max(1) });
+    save_mtp_checkpoint_transactional(
+        dir,
+        model,
+        |key| key.to_string(),
+        optimizer,
+        &model.config,
+        Some(&gen_cfg),
+        meta,
+    )
 }
 
 pub fn save_dflash_draft_checkpoint(
@@ -724,12 +722,93 @@ pub fn save_dflash_draft_checkpoint(
     optimizer: &AdamW,
     meta: &MtpCheckpointMeta,
 ) -> Result<(), Exception> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| Exception::custom(format!("create DFlash checkpoint dir: {e}")))?;
-    write_json(dir.join("config.json"), &model.config)?;
-    save_model_safetensors_prefixed(dir.join("model.safetensors"), model, dflash_export_key)?;
-    save_optimizer_state(dir, optimizer)?;
-    write_json(dir.join("metadata.json"), meta)?;
+    save_mtp_checkpoint_transactional(
+        dir,
+        model,
+        dflash_export_key,
+        optimizer,
+        &model.config,
+        None::<&serde_json::Value>,
+        meta,
+    )
+}
+
+fn save_mtp_checkpoint_transactional<M, F, C, G>(
+    dir: &Path,
+    model: &M,
+    map_key: F,
+    optimizer: &AdamW,
+    config: &C,
+    generation_config: Option<&G>,
+    meta: &MtpCheckpointMeta,
+) -> Result<(), Exception>
+where
+    M: ModuleParameters,
+    F: Fn(&str) -> String,
+    C: Serialize,
+    G: Serialize,
+{
+    let config_json = serde_json::to_vec_pretty(config)
+        .map_err(|e| Exception::custom(format!("serialize config.json: {e}")))?;
+    let gen_json = generation_config
+        .map(|g| {
+            serde_json::to_vec_pretty(g)
+                .map_err(|e| Exception::custom(format!("serialize generation_config.json: {e}")))
+        })
+        .transpose()?;
+    let meta_json = serde_json::to_vec_pretty(meta)
+        .map_err(|e| Exception::custom(format!("serialize metadata.json: {e}")))?;
+
+    crate::checkpoint::write_transactional_checkpoint(dir, None, |d| {
+        let mut staged = Vec::new();
+
+        let cfg_tmp = crate::checkpoint::temp_sibling_path(&d.join("config.json"));
+        std::fs::write(&cfg_tmp, &config_json)?;
+        staged.push(("config.json".to_string(), cfg_tmp));
+
+        if let Some(ref gen_bytes) = gen_json {
+            let gen_tmp = crate::checkpoint::temp_sibling_path(&d.join("generation_config.json"));
+            std::fs::write(&gen_tmp, gen_bytes)?;
+            staged.push(("generation_config.json".to_string(), gen_tmp));
+        }
+
+        let model_tmp = crate::checkpoint::temp_sibling_path(&d.join("model.safetensors"));
+        if let Err(e) = save_model_safetensors_prefixed(&model_tmp, model, &map_key) {
+            for (_, p) in &staged {
+                let _ = std::fs::remove_file(p);
+            }
+            let _ = std::fs::remove_file(&model_tmp);
+            return Err(std::io::Error::other(e.to_string()));
+        }
+        staged.push(("model.safetensors".to_string(), model_tmp));
+
+        // Stage optimizer state (`optimizer.safetensors` + `train_state.json`)
+        let opt_stage = crate::checkpoint::temp_sibling_path(&d.join("opt_stage"));
+        std::fs::create_dir_all(&opt_stage)?;
+        if let Err(e) = save_optimizer_state(&opt_stage, optimizer) {
+            let _ = std::fs::remove_dir_all(&opt_stage);
+            for (_, p) in &staged {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(std::io::Error::other(e.to_string()));
+        }
+        if let Ok(entries) = std::fs::read_dir(&opt_stage) {
+            for entry in entries.flatten() {
+                let file_name = entry.file_name().to_string_lossy().into_owned();
+                let tmp = crate::checkpoint::temp_sibling_path(&d.join(&file_name));
+                std::fs::rename(entry.path(), &tmp)?;
+                staged.push((file_name, tmp));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&opt_stage);
+
+        let meta_tmp = crate::checkpoint::temp_sibling_path(&d.join("metadata.json"));
+        std::fs::write(&meta_tmp, &meta_json)?;
+        staged.push(("metadata.json".to_string(), meta_tmp));
+
+        Ok(staged)
+    })
+    .map_err(|e| Exception::custom(format!("commit MTP checkpoint {}: {e}", dir.display())))?;
     Ok(())
 }
 
@@ -814,11 +893,6 @@ fn dflash_export_key(key: &str) -> String {
     key.strip_prefix("model.")
         .map(str::to_string)
         .unwrap_or_else(|| key.to_string())
-}
-
-fn write_json<T: Serialize>(path: impl AsRef<Path>, value: &T) -> Result<(), Exception> {
-    crate::checkpoint::write_json_atomic(path.as_ref(), value)
-        .map_err(|e| Exception::custom(format!("write {}: {e}", path.as_ref().display())))
 }
 
 fn path_string(path: &Path) -> Result<String, Exception> {

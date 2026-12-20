@@ -110,6 +110,8 @@ pub mod discovery;
 pub mod error;
 pub mod fabric;
 pub mod identity;
+pub mod link_recovery;
+pub mod mcdma;
 pub mod ring;
 pub mod secret;
 pub mod topology;
@@ -170,8 +172,9 @@ pub use disaggregated::{
     DisaggregatedPrefillServer, KvDtype, KvLayerChunk, KvLayout, KvStreamDone, KvStreamError,
     KvStreamHeader, KvStreamMessage, KvStreamWriter, KvWireCodec, MAX_KV_FRAME_BYTES,
     PrefillJobRequest, RecurrentStateChunk, SparseWarmupChunk, SparseWarmupConfig, StateTensorBlob,
-    TailWarmupSelector, UnpackedWarmupBlocks, dequantize_symmetric_i8, pack_sparse_warmup_blocks,
-    quantize_symmetric_i8, unpack_sparse_warmup_blocks,
+    TailWarmupSelector, UnpackedWarmupBlocks, dequantize_symmetric_i8,
+    dequantize_symmetric_i8_into, pack_sparse_warmup_blocks, quantize_symmetric_i8,
+    quantize_symmetric_i8_into, unpack_sparse_warmup_blocks,
 };
 pub use election::{
     DEFAULT_STALL_THRESHOLD, ElectionBallot, ElectionOutcome, HEARTBEAT_INTERVAL,
@@ -185,6 +188,22 @@ pub use fabric::{
 pub use identity::NodeIdentity;
 pub use layer_assignment::{
     LayerProblem, StageNode, assign_layers, assign_layers_proportional, best_ring_order,
+};
+pub use link_recovery::{
+    DEFAULT_FLAP_THRESHOLD, DEFAULT_FLAP_WINDOW, DEFAULT_HEALTH_POLL_INTERVAL,
+    DEFAULT_INITIAL_BACKOFF, DEFAULT_MAX_BACKOFF, DEFAULT_QUARANTINE_COOLDOWN, EnvelopeKind,
+    EpochEnvelope, FlapQuarantine, LinkEpoch, PeerHealthState, PeerHealthTracker,
+    PeerIdentityCheck, PeerRevalidator, PeerStatus, RecoveryDecision, RecoveryPolicy,
+    StandardPeerRevalidator, is_transient_link_error, is_unrecoverable_error,
+};
+pub use mcdma::{
+    DecodedStripe, FakeMcdmaFabric, FakeMcdmaPort, MCDMA_DEFAULT_MTU, MCDMA_DEFAULT_STRIPE_BYTES,
+    MCDMA_FABRIC_QOS_ENV, MCDMA_MAX_LINKS, MCDMA_MAX_MTU, MCDMA_MAX_STRIPE_BYTES, MCDMA_MIN_LINKS,
+    MCDMA_MIN_MTU, McdmaAvailability, McdmaBootstrapHello, McdmaBootstrapInitiator,
+    McdmaDeviceSpec, McdmaDynamicLibrary, McdmaEndpoint, McdmaFabricQos, McdmaLinkSlot,
+    McdmaLinkTransport, McdmaSession, McdmaTransferReport, StripeAssignment, StripePlan,
+    StripedChunkScheduler, accept_mcdma_bootstrap, parse_and_validate_gid, validate_bonded_devices,
+    validate_bonded_link_pair,
 };
 pub use metrics::{DistributedMetrics, MetricsSnapshot, SharedMetrics};
 pub use namespace::{

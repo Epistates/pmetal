@@ -37,6 +37,7 @@
 //!   shared by the kernel generators
 //! - [`fp16_preflight`]: Dynamic FP16 preflight scaling
 //! - [`heterogeneous`]: Heterogeneous ANE+GPU execution helpers
+//! - [`coexec`]: Concurrent ANE+GPU column-sliced prefill co-executor over zero-copy IOSurfaces
 //! - [`palettize`]: LUT4/LUT6 weight palettization
 //! - [`dynamic_kernel`]: Dynamic weight kernel generators (compile once)
 //! - [`dynamic_trainer`]: Compile-once training loop
@@ -49,6 +50,7 @@
 //!   kernels
 
 pub(crate) mod checkpoint;
+pub mod coexec;
 pub mod dynamic_kernel;
 pub mod dynamic_trainer;
 pub mod extend;

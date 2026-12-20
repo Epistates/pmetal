@@ -590,6 +590,15 @@ pub enum Commands {
     /// Preflight readiness check (`--check`) or interactive model launcher summary
     Start(crate::commands::run_check::StartArgs),
 
+    /// Lightweight HTTP HUD polling `/health`, `/v1/models`, and `/metrics` on a running server
+    Top(crate::commands::top::TopArgs),
+
+    /// Inspect `pmetal serve` request journals with secret/token redaction
+    Log(crate::commands::log::LogArgs),
+
+    /// Check GitHub releases metadata for a newer PMetal version (non-destructive)
+    Update(crate::commands::update::UpdateArgs),
+
     /// Merge two models with SLERP, TIES, DARE, linear, task arithmetic and other methods
     #[cfg(feature = "merge")]
     Merge(crate::cli::merge::MergeArgs),
@@ -810,6 +819,9 @@ impl Commands {
             | Commands::Doctor(_)
             | Commands::Fit(_)
             | Commands::Start(_)
+            | Commands::Top(_)
+            | Commands::Log(_)
+            | Commands::Update(_)
             | Commands::Dataset { .. }
             | Commands::Tokenize(_)
             | Commands::Ollama { .. }

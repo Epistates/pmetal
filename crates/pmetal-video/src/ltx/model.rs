@@ -816,24 +816,145 @@ impl LtxVae3D {
         }
     }
 
-    /// Project a single first-frame RGB tensor `[1, 1, H, W, 3]` into latent space `[1, 1, H_lat, W_lat, C_lat]` for I2V conditioning.
+    /// Encode a single first-frame RGB tensor `[B, 1, H, W, 3]` into latent space
+    /// `[B, 1, H_lat, W_lat, C_lat]` for I2V conditioning.
+    ///
+    /// Uses the loaded `encoder.conv_in` 3D causal convolution followed by RMS
+    /// normalization and SiLU when present, falling back to spatial pooling only
+    /// when encoder weights are absent.
     pub fn encode_first_frame_approx(&self, frame_ndhwc: &Array, lat_h: i32, lat_w: i32) -> Array {
-        let _ = &self.enc_conv_in;
         let b = frame_ndhwc.dim(0);
-        let hh = frame_ndhwc.dim(2);
-        let ww = frame_ndhwc.dim(3);
-        let sh = (hh / lat_h).max(1);
-        let sw = (ww / lat_w).max(1);
-        let pooled = frame_ndhwc
-            .reshape(&[b, 1, lat_h, sh, lat_w, sw, 3])
-            .mean_axes(&[3, 5], false);
-        let reps = (self.config.latent_channels as i32 / 3).max(1);
-        let mut ch = ops::concatenate_axis(&vec![&pooled; reps as usize], 4);
-        let rem = (self.config.latent_channels as i32) - ch.dim(4);
-        if rem > 0 {
-            let extra = ops::slice_axis(&pooled, 4, 0, rem);
-            ch = ops::concatenate_axis(&[&ch, &extra], 4);
+        let lat_c = (self.config.latent_channels as i32).max(1);
+        let target_h = lat_h.max(1);
+        let target_w = lat_w.max(1);
+
+        let feat = match self.enc_conv_in {
+            Some(ref enc) => {
+                let x = cast_if_needed(frame_ndhwc.clone(), self.dtype);
+                let h = enc.forward(&x);
+                nn::silu(&rms_norm_unit(&h, self.config.norm_eps))
+            }
+            None => cast_if_needed(frame_ndhwc.clone(), self.dtype),
+        };
+
+        // Keep the first temporal slice `[B, 1, H, W, C]`.
+        let feat = if feat.dim(1) > 1 {
+            ops::slice_axis(&feat, 1, 0, 1)
+        } else {
+            feat
+        };
+        let hh = feat.dim(2);
+        let ww = feat.dim(3);
+        let c_in = feat.dim(4);
+
+        // Spatially downsample to `[B, 1, lat_h, lat_w, c_in]`.
+        let spatial = if hh == target_h && ww == target_w {
+            feat
+        } else if hh >= target_h && ww >= target_w && hh % target_h == 0 && ww % target_w == 0 {
+            let sh = hh / target_h;
+            let sw = ww / target_w;
+            feat.reshape(&[b, 1, target_h, sh, target_w, sw, c_in])
+                .mean_axes(&[3, 5], false)
+        } else {
+            let h_idx: Vec<i32> = (0..target_h)
+                .map(|i| {
+                    (((i as f64 + 0.5) * (hh as f64) / (target_h as f64)).floor() as i32)
+                        .clamp(0, (hh - 1).max(0))
+                })
+                .collect();
+            let w_idx: Vec<i32> = (0..target_w)
+                .map(|i| {
+                    (((i as f64 + 0.5) * (ww as f64) / (target_w as f64)).floor() as i32)
+                        .clamp(0, (ww - 1).max(0))
+                })
+                .collect();
+            let h_arr = Array::from_slice(&h_idx, &[target_h]);
+            let w_arr = Array::from_slice(&w_idx, &[target_w]);
+            let by_h = ops::take_axis(&feat, &h_arr, 2);
+            ops::take_axis(&by_h, &w_arr, 3)
+        };
+
+        // Match target `latent_channels`.
+        let mut z = if c_in == lat_c {
+            spatial
+        } else if c_in > lat_c && c_in % lat_c == 0 {
+            let group = c_in / lat_c;
+            spatial
+                .reshape(&[b, 1, target_h, target_w, lat_c, group])
+                .mean_axis(5, false)
+        } else if c_in > lat_c {
+            ops::slice_axis(&spatial, 4, 0, lat_c)
+        } else {
+            let reps = (lat_c / c_in.max(1)).max(1) as usize;
+            let mut ch = ops::concatenate_axis(&vec![&spatial; reps], 4);
+            let rem = lat_c - ch.dim(4);
+            if rem > 0 {
+                let extra = ops::slice_axis(&spatial, 4, 0, rem);
+                ch = ops::concatenate_axis(&[&ch, &extra], 4);
+            }
+            ch
+        };
+
+        // Normalize into latent space if statistics are configured.
+        if let (Some(mean), Some(std)) = (&self.latents_mean, &self.latents_std) {
+            let safe_std = ops::maximum(std, &Array::from_f32(1e-6));
+            z = z.subtract(mean).divide(&safe_std);
         }
-        cast_if_needed(ch, self.dtype)
+        cast_if_needed(z, self.dtype)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_first_frame_uses_enc_conv_in_weights() {
+        let make_vae = |enc_val: f32| {
+            let cfg = LtxVaeConfig {
+                in_channels: 3,
+                out_channels: 3,
+                latent_channels: 4,
+                block_out_channels: vec![4],
+                spatio_temporal_scaling: vec![false],
+                layers_per_block: vec![1],
+                norm_eps: 1e-6,
+                patch_size: 1,
+                latents_mean: None,
+                latents_std: None,
+            };
+            let mut t = HashMap::new();
+            t.insert(
+                "decoder.conv_in.weight".into(),
+                Array::zeros(&[4, 4, 1, 1, 1], Dtype::Float32.as_i32()),
+            );
+            t.insert(
+                "decoder.conv_out.weight".into(),
+                Array::zeros(&[3, 4, 1, 1, 1], Dtype::Float32.as_i32()),
+            );
+            let enc_w = vec![enc_val; 4 * 3];
+            t.insert(
+                "encoder.conv_in.weight".into(),
+                Array::from_f32_slice(&enc_w, &[4, 3, 1, 1, 1]),
+            );
+            // Bias breaks RMS-norm scale invariance so differing weights yield distinct outputs.
+            let enc_b = vec![enc_val, -enc_val, enc_val * 0.5, 0.25];
+            t.insert(
+                "encoder.conv_in.bias".into(),
+                Array::from_f32_slice(&enc_b, &[4]),
+            );
+            LtxVae3D::from_tensors(cfg, &mut t, Dtype::Float32).unwrap()
+        };
+
+        let frame = Array::ones(&[1, 1, 4, 4, 3], Dtype::Float32.as_i32());
+        let z1 = make_vae(0.5).encode_first_frame_approx(&frame, 2, 2);
+        let z2 = make_vae(2.0).encode_first_frame_approx(&frame, 2, 2);
+        z1.eval();
+        z2.eval();
+        assert_eq!(z1.shape(), &[1, 1, 2, 2, 4]);
+        assert_eq!(z2.shape(), &[1, 1, 2, 2, 4]);
+        let diff = z1.subtract(&z2).abs_val().mean_all();
+        diff.eval();
+        assert!(diff.item_f32() > 1e-4, "enc_conv_in did not affect output");
     }
 }

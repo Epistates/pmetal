@@ -145,10 +145,9 @@ fn probe_local_rdma_interfaces() -> Vec<String> {
     found.into_iter().collect()
 }
 
-/// True if `name` follows Apple's macOS Thunderbolt RDMA naming (`rdma_en*`).
+/// True if `name` follows Apple's macOS Thunderbolt RDMA naming (`rdma_en*` / `rdma*`).
 pub fn is_rdma_interface_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with("rdma_en") || lower.starts_with("rdma")
+    name.to_ascii_lowercase().starts_with("rdma")
 }
 
 /// A directed physical RDMA link observed between two cluster nodes.
@@ -574,9 +573,20 @@ mod tests {
         assert!(
             caps.rdma_interfaces
                 .iter()
-                .all(|iface| iface.starts_with("rdma_")),
+                .all(|iface| is_rdma_interface_name(iface)),
             "unexpected non-rdma interface: {:?}",
             caps.rdma_interfaces
         );
+    }
+
+    #[test]
+    fn rdma_interface_name_prefix_matching() {
+        assert!(is_rdma_interface_name("rdma_en2"));
+        assert!(is_rdma_interface_name("RDMA_EN0"));
+        assert!(is_rdma_interface_name("rdma0"));
+        assert!(is_rdma_interface_name("rdma"));
+        assert!(!is_rdma_interface_name("en0"));
+        assert!(!is_rdma_interface_name("bridge0"));
+        assert!(!is_rdma_interface_name(""));
     }
 }

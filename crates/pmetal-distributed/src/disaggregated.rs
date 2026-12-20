@@ -14,13 +14,19 @@
 //!    monotonic nonces. Credentials never cross the wire in plaintext. Non-loopback
 //!    binds/connects without a secret are refused by default unless explicitly
 //!    opted in via `PMETAL_ALLOW_INSECURE_DISAGG=1`.
-//! 2. **Strict binary framing** over native async Tokio TCP (`TCP_NODELAY`,
-//!    4 MiB socket buffers, protocol magic [`DISAGG_WIRE_MAGIC`],
-//!    [`WireCompatibilityTag`] handshake verification, per-message byte/token
-//!    ceilings, and idle read/write timeouts).
-//! 3. **Optional symmetric per-group INT8 wire compression** ([`KvWireCodec::SymmetricInt8`])
-//!    cutting KV transfer traffic in half across Ethernet/Thunderbolt links with
-//!    sub-0.5% relative error.
+//! 2. **Zero-copy length-prefixed vectored binary framing** over native async
+//!    Tokio TCP (`TCP_NODELAY`, 4 MiB socket buffers, protocol magic
+//!    [`DISAGG_WIRE_MAGIC`], [`WireCompatibilityTag`] handshake verification,
+//!    per-message byte/token ceilings, and idle read/write timeouts). KV tensor
+//!    slices (`keys`, `values`, `k_scales`, `v_scales`, recurrent blobs) are
+//!    transmitted directly via length-prefixed vectored `write_vectored`
+//!    (`IoSlice`) batches without flattening them through `bitcode` `Vec` copies,
+//!    and streamed incrementally through bounded 64 KiB Noise AEAD frames when
+//!    encrypted.
+//! 3. **Optional NEON/batch-accelerated symmetric per-group INT8 wire compression**
+//!    ([`KvWireCodec::SymmetricInt8`], [`quantize_symmetric_i8_into`],
+//!    [`dequantize_symmetric_i8_into`]) cutting KV transfer traffic in half across
+//!    Ethernet/Thunderbolt links with sub-0.5% relative error.
 //! 4. **First-class MLA Latent & Hybrid Recurrent State transfer**:
 //!    - [`KvLayout::MlaLatent`] streams compressed `c_KV` latents (DeepSeek V3 /
 //!      Kimi K2) instead of expanded K/V heads — **8–16× less wire traffic**.
@@ -36,11 +42,16 @@ use sha3::{Digest, Sha3_256};
 use snow::{Builder, StatelessTransportState};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::io::IoSlice;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use zerocopy::IntoBytes;
+
+#[cfg(not(target_endian = "little"))]
+compile_error!("disaggregated KV vectored framing assumes a little-endian host");
 
 /// Hard ceiling on a single disaggregated wire frame (256 MiB) to guard
 /// against malformed length prefixes exhausting host memory.
@@ -551,48 +562,207 @@ pub fn unpack_sparse_warmup_blocks(
 }
 
 /// Quantize `src` into symmetric per-group INT8 (`[-127, 127]`) with one `f32`
+/// scale per `group_size` elements, writing into caller-provided output slices
+/// without allocating.
+///
+/// Uses an `aarch64` NEON 8-wide SIMD fast path for finite groups and falls
+/// back to scalar sanitization if a group contains `NaN` or `±Inf`.
+pub fn quantize_symmetric_i8_into(
+    src: &[f32],
+    group_size: usize,
+    quantized_out: &mut [u8],
+    scales_out: &mut [f32],
+) -> DistributedResult<()> {
+    let gs = group_size.max(1);
+    let expected_groups = src.len().div_ceil(gs);
+    if quantized_out.len() != src.len() {
+        return Err(DistributedError::Protocol(format!(
+            "quantize_symmetric_i8_into output length {} != src length {}",
+            quantized_out.len(),
+            src.len()
+        )));
+    }
+    if scales_out.len() != expected_groups {
+        return Err(DistributedError::Protocol(format!(
+            "quantize_symmetric_i8_into scales length {} != expected groups {expected_groups}",
+            scales_out.len()
+        )));
+    }
+    for (g, (chunk, dst)) in src.chunks(gs).zip(quantized_out.chunks_mut(gs)).enumerate() {
+        scales_out[g] = quantize_group_i8(chunk, dst);
+    }
+    Ok(())
+}
+
+/// Dequantize a symmetric per-group INT8 buffer into caller-provided `out`
+/// without allocating, using an `aarch64` NEON 8-wide SIMD fast path on Apple Silicon.
+pub fn dequantize_symmetric_i8_into(
+    quantized: &[u8],
+    scales: &[f32],
+    group_size: usize,
+    out: &mut [f32],
+) -> DistributedResult<()> {
+    let gs = group_size.max(1);
+    if out.len() != quantized.len() {
+        return Err(DistributedError::Protocol(format!(
+            "dequantize_symmetric_i8_into output length {} != quantized length {}",
+            out.len(),
+            quantized.len()
+        )));
+    }
+    for (g, (chunk, dst)) in quantized.chunks(gs).zip(out.chunks_mut(gs)).enumerate() {
+        let scale = scales.get(g).copied().unwrap_or(1.0);
+        dequantize_group_i8(chunk, scale, dst);
+    }
+    Ok(())
+}
+
+fn quantize_group_scalar_sanitizing(chunk: &[f32], dst: &mut [u8]) -> f32 {
+    let max_abs = chunk
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(f32::abs)
+        .fold(0.0_f32, f32::max);
+    let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
+    let inv_scale = 1.0 / scale;
+    for (&v, slot) in chunk.iter().zip(dst.iter_mut()) {
+        let q = if v.is_nan() {
+            0i8
+        } else if v.is_infinite() {
+            if v.is_sign_positive() { 127i8 } else { -127i8 }
+        } else {
+            (v * inv_scale).round().clamp(-127.0, 127.0) as i8
+        };
+        *slot = q as u8;
+    }
+    scale
+}
+
+#[cfg(target_arch = "aarch64")]
+fn quantize_group_i8(chunk: &[f32], dst: &mut [u8]) -> f32 {
+    if !chunk.iter().all(|v| v.is_finite()) {
+        return quantize_group_scalar_sanitizing(chunk, dst);
+    }
+    use std::arch::aarch64::{
+        vabsq_f32, vcombine_s16, vcvtq_s32_f32, vdupq_n_f32, vld1q_f32, vmaxq_f32, vmaxvq_f32,
+        vminq_f32, vmulq_f32, vqmovn_s16, vqmovn_s32, vrndaq_f32, vst1_s8,
+    };
+
+    let len = chunk.len();
+    let src_ptr = chunk.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+
+    // SAFETY: Every pointer load/store in both 8-wide loops is strictly gated by
+    // `i + 8 <= len` where `len == chunk.len() == dst.len()`. On aarch64, NEON
+    // is mandatory and `vld1q_f32`/`vst1_s8` require only element alignment.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        while i + 8 <= len {
+            let v0 = vld1q_f32(src_ptr.add(i));
+            let v1 = vld1q_f32(src_ptr.add(i + 4));
+            acc0 = vmaxq_f32(acc0, vabsq_f32(v0));
+            acc1 = vmaxq_f32(acc1, vabsq_f32(v1));
+            i += 8;
+        }
+        let mut max_abs = vmaxvq_f32(vmaxq_f32(acc0, acc1));
+        while i < len {
+            max_abs = max_abs.max(chunk[i].abs());
+            i += 1;
+        }
+
+        let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
+        let inv_scale = 1.0 / scale;
+        let v_inv = vdupq_n_f32(inv_scale);
+        let v_min = vdupq_n_f32(-127.0);
+        let v_max = vdupq_n_f32(127.0);
+
+        let mut j = 0usize;
+        while j + 8 <= len {
+            let v0 = vld1q_f32(src_ptr.add(j));
+            let v1 = vld1q_f32(src_ptr.add(j + 4));
+            let r0 = vminq_f32(vmaxq_f32(vrndaq_f32(vmulq_f32(v0, v_inv)), v_min), v_max);
+            let r1 = vminq_f32(vmaxq_f32(vrndaq_f32(vmulq_f32(v1, v_inv)), v_min), v_max);
+            let s16_0 = vqmovn_s32(vcvtq_s32_f32(r0));
+            let s16_1 = vqmovn_s32(vcvtq_s32_f32(r1));
+            let s8 = vqmovn_s16(vcombine_s16(s16_0, s16_1));
+            vst1_s8(dst_ptr.add(j).cast::<i8>(), s8);
+            j += 8;
+        }
+        while j < len {
+            dst[j] = ((chunk[j] * inv_scale).round().clamp(-127.0, 127.0) as i8) as u8;
+            j += 1;
+        }
+        scale
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn quantize_group_i8(chunk: &[f32], dst: &mut [u8]) -> f32 {
+    quantize_group_scalar_sanitizing(chunk, dst)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn dequantize_group_i8(chunk: &[u8], scale: f32, dst: &mut [f32]) {
+    use std::arch::aarch64::{
+        vcvtq_f32_s32, vdupq_n_f32, vget_high_s16, vget_low_s16, vld1_s8, vmovl_s8, vmovl_s16,
+        vmulq_f32, vst1q_f32,
+    };
+
+    let len = chunk.len();
+    let src_ptr = chunk.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+
+    // SAFETY: `i + 8 <= len` guarantees 8 valid `i8` loads from `chunk` and 8
+    // valid `f32` stores into `dst` (with `chunk.len() == dst.len()`).
+    #[allow(unsafe_code)]
+    unsafe {
+        let v_scale = vdupq_n_f32(scale);
+        let mut i = 0usize;
+        while i + 8 <= len {
+            let q8 = vld1_s8(src_ptr.add(i).cast::<i8>());
+            let q16 = vmovl_s8(q8);
+            let q32_lo = vmovl_s16(vget_low_s16(q16));
+            let q32_hi = vmovl_s16(vget_high_s16(q16));
+            let f0 = vmulq_f32(vcvtq_f32_s32(q32_lo), v_scale);
+            let f1 = vmulq_f32(vcvtq_f32_s32(q32_hi), v_scale);
+            vst1q_f32(dst_ptr.add(i), f0);
+            vst1q_f32(dst_ptr.add(i + 4), f1);
+            i += 8;
+        }
+        while i < len {
+            dst[i] = f32::from(chunk[i] as i8) * scale;
+            i += 1;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn dequantize_group_i8(chunk: &[u8], scale: f32, dst: &mut [f32]) {
+    for (&b, slot) in chunk.iter().zip(dst.iter_mut()) {
+        *slot = f32::from(b as i8) * scale;
+    }
+}
+
+/// Quantize `src` into symmetric per-group INT8 (`[-127, 127]`) with one `f32`
 /// scale per `group_size` elements. Non-finite inputs (`NaN` / `±Inf`) are
 /// sanitized so a single bad element cannot corrupt an entire group's scale.
 pub fn quantize_symmetric_i8(src: &[f32], group_size: usize) -> (Vec<u8>, Vec<f32>) {
     let gs = group_size.max(1);
-    let mut quantized = Vec::with_capacity(src.len());
-    let mut scales = Vec::with_capacity(src.len().div_ceil(gs));
-
-    for chunk in src.chunks(gs) {
-        let max_abs = chunk
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite())
-            .map(f32::abs)
-            .fold(0.0_f32, f32::max);
-        let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
-        let inv_scale = 1.0 / scale;
-        scales.push(scale);
-        for &v in chunk {
-            let q = if v.is_nan() {
-                0i8
-            } else if v.is_infinite() {
-                if v.is_sign_positive() { 127i8 } else { -127i8 }
-            } else {
-                (v * inv_scale).round().clamp(-127.0, 127.0) as i8
-            };
-            quantized.push(q as u8);
-        }
-    }
-
+    let mut quantized = vec![0u8; src.len()];
+    let mut scales = vec![0.0_f32; src.len().div_ceil(gs)];
+    let _ = quantize_symmetric_i8_into(src, gs, &mut quantized, &mut scales);
     (quantized, scales)
 }
 
 /// Dequantize a symmetric per-group INT8 buffer produced by [`quantize_symmetric_i8`].
 pub fn dequantize_symmetric_i8(quantized: &[u8], scales: &[f32], group_size: usize) -> Vec<f32> {
     let gs = group_size.max(1);
-    let mut out = Vec::with_capacity(quantized.len());
-    for (g, chunk) in quantized.chunks(gs).enumerate() {
-        let scale = scales.get(g).copied().unwrap_or(1.0);
-        for &b in chunk {
-            out.push((b as i8) as f32 * scale);
-        }
-    }
+    let mut out = vec![0.0_f32; quantized.len()];
+    let _ = dequantize_symmetric_i8_into(quantized, scales, gs, &mut out);
     out
 }
 
@@ -788,12 +958,487 @@ async fn read_handshake_msg(stream: &mut TcpStream) -> DistributedResult<Vec<u8>
     Ok(msg)
 }
 
-/// Encrypted (Noise `NNpsk0` AEAD) or loopback-plaintext framed TCP stream.
+/// Encrypted (Noise `NNpsk0` AEAD) or loopback-plaintext vectored TCP stream.
 struct DisaggStream {
     stream: TcpStream,
     noise: Option<StatelessTransportState>,
     send_nonce: u64,
     recv_nonce: u64,
+}
+
+/// Number of Noise AEAD frames batched into one `write_vectored` (`writev`) call.
+const DISAGG_NOISE_BATCH_FRAMES: usize = 8;
+
+const MSG_TAG_KV_LAYER: u8 = 1;
+const MSG_TAG_RECURRENT_STATE: u8 = 2;
+const MSG_TAG_SPARSE_WARMUP: u8 = 3;
+const MSG_TAG_DONE: u8 = 4;
+const MSG_TAG_ERROR: u8 = 5;
+
+fn dtype_to_u8(dtype: KvDtype) -> u8 {
+    match dtype {
+        KvDtype::F16 => 1,
+        KvDtype::Bf16 => 2,
+        KvDtype::F32 => 3,
+    }
+}
+
+fn dtype_from_u8(raw: u8) -> DistributedResult<KvDtype> {
+    match raw {
+        1 => Ok(KvDtype::F16),
+        2 => Ok(KvDtype::Bf16),
+        3 => Ok(KvDtype::F32),
+        other => Err(DistributedError::Protocol(format!(
+            "unknown disaggregated KvDtype tag {other}"
+        ))),
+    }
+}
+
+fn codec_to_raw(codec: KvWireCodec) -> (u8, u16) {
+    match codec {
+        KvWireCodec::Raw => (1, 0),
+        KvWireCodec::SymmetricInt8 { group_size } => (2, group_size),
+    }
+}
+
+fn codec_from_raw(tag: u8, group_size: u16) -> DistributedResult<KvWireCodec> {
+    match tag {
+        1 => Ok(KvWireCodec::Raw),
+        2 => Ok(KvWireCodec::SymmetricInt8 { group_size }),
+        other => Err(DistributedError::Protocol(format!(
+            "unknown disaggregated KvWireCodec tag {other}"
+        ))),
+    }
+}
+
+fn layout_to_raw(layout: KvLayout) -> (u8, u32) {
+    match layout {
+        KvLayout::StandardKv => (1, 0),
+        KvLayout::MlaLatent => (2, 0),
+        KvLayout::SparseBlockWarmup { block_size } => (3, block_size),
+    }
+}
+
+fn layout_from_raw(tag: u8, arg: u32) -> DistributedResult<KvLayout> {
+    match tag {
+        1 => Ok(KvLayout::StandardKv),
+        2 => Ok(KvLayout::MlaLatent),
+        3 => Ok(KvLayout::SparseBlockWarmup { block_size: arg }),
+        other => Err(DistributedError::Protocol(format!(
+            "unknown disaggregated KvLayout tag {other}"
+        ))),
+    }
+}
+
+fn encode_blob_header(blob: &StateTensorBlob) -> DistributedResult<[u8; 16]> {
+    let name_len = u32::try_from(blob.name.len()).map_err(|_| {
+        DistributedError::Protocol("disaggregated state blob name length overflow".into())
+    })?;
+    let shape_len = u32::try_from(blob.shape.len()).map_err(|_| {
+        DistributedError::Protocol("disaggregated state blob shape length overflow".into())
+    })?;
+    let data_len = u32::try_from(blob.data.len()).map_err(|_| {
+        DistributedError::Protocol("disaggregated state blob data length overflow".into())
+    })?;
+    let mut hdr = [0u8; 16];
+    hdr[0..4].copy_from_slice(&name_len.to_le_bytes());
+    hdr[4] = dtype_to_u8(blob.dtype);
+    hdr[8..12].copy_from_slice(&shape_len.to_le_bytes());
+    hdr[12..16].copy_from_slice(&data_len.to_le_bytes());
+    Ok(hdr)
+}
+
+struct WireCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WireCursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> DistributedResult<&'a [u8]> {
+        let end = self.pos.checked_add(n).ok_or_else(|| {
+            DistributedError::Protocol("disaggregated wire cursor overflow".into())
+        })?;
+        if end > self.bytes.len() {
+            return Err(DistributedError::Protocol(format!(
+                "disaggregated wire frame truncated: needed {n} bytes at {}, total {}",
+                self.pos,
+                self.bytes.len()
+            )));
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> DistributedResult<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn read_u16(&mut self) -> DistributedResult<u16> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn read_u32(&mut self) -> DistributedResult<u32> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_u64(&mut self) -> DistributedResult<u64> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_string(&mut self, len: usize) -> DistributedResult<String> {
+        let raw = self.take(len)?;
+        std::str::from_utf8(raw)
+            .map(str::to_owned)
+            .map_err(|e| DistributedError::Protocol(format!("invalid UTF-8 on wire: {e}")))
+    }
+
+    fn read_u32_vec(&mut self, count: usize) -> DistributedResult<Vec<u32>> {
+        let byte_len = count.checked_mul(4).ok_or_else(|| {
+            DistributedError::Protocol("disaggregated u32 vector size overflow".into())
+        })?;
+        let raw = self.take(byte_len)?;
+        let mut out = Vec::with_capacity(count);
+        for c in raw.as_chunks::<4>().0 {
+            out.push(u32::from_le_bytes(*c));
+        }
+        Ok(out)
+    }
+
+    fn read_f32_vec(&mut self, count: usize) -> DistributedResult<Vec<f32>> {
+        let byte_len = count.checked_mul(4).ok_or_else(|| {
+            DistributedError::Protocol("disaggregated f32 vector size overflow".into())
+        })?;
+        let raw = self.take(byte_len)?;
+        let mut out = Vec::with_capacity(count);
+        for c in raw.as_chunks::<4>().0 {
+            out.push(f32::from_le_bytes(*c));
+        }
+        Ok(out)
+    }
+
+    fn read_blob(&mut self) -> DistributedResult<StateTensorBlob> {
+        let name_len = self.read_u32()? as usize;
+        let dtype = dtype_from_u8(self.read_u8()?)?;
+        let _pad = self.take(3)?;
+        let shape_len = self.read_u32()? as usize;
+        let data_len = self.read_u32()? as usize;
+        let name = self.read_string(name_len)?;
+        let shape = self.read_u32_vec(shape_len)?;
+        let data = self.take(data_len)?.to_vec();
+        Ok(StateTensorBlob {
+            name,
+            dtype,
+            shape,
+            data,
+        })
+    }
+
+    fn finish(self) -> DistributedResult<()> {
+        if self.pos != self.bytes.len() {
+            return Err(DistributedError::Protocol(format!(
+                "disaggregated frame has {} trailing bytes",
+                self.bytes.len() - self.pos
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn decode_prefill_request(bytes: &[u8]) -> DistributedResult<PrefillJobRequest> {
+    let mut cur = WireCursor::new(bytes);
+    let req_id_len = cur.read_u32()? as usize;
+    let model_id_len = cur.read_u32()? as usize;
+    let token_count = cur.read_u32()? as usize;
+    let start_pos = cur.read_u32()?;
+    let codec_tag = cur.read_u8()?;
+    let has_sparse = cur.read_u8()?;
+    let codec_gs = cur.read_u16()?;
+    let preferred_codec = codec_from_raw(codec_tag, codec_gs)?;
+    let sparse_warmup = match has_sparse {
+        0 => None,
+        1 => {
+            let tail_tokens = cur.read_u32()?;
+            let max_blocks_per_layer = cur.read_u32()?;
+            let block_size = cur.read_u32()?;
+            let include_indexer_keys = cur.read_u8()? != 0;
+            let _pad = cur.take(3)?;
+            Some(SparseWarmupConfig {
+                tail_tokens,
+                max_blocks_per_layer,
+                block_size,
+                include_indexer_keys,
+            })
+        }
+        other => {
+            return Err(DistributedError::Protocol(format!(
+                "invalid sparse_warmup presence tag {other}"
+            )));
+        }
+    };
+    let request_id = cur.read_string(req_id_len)?;
+    let model_id = cur.read_string(model_id_len)?;
+    let token_ids = cur.read_u32_vec(token_count)?;
+    cur.finish()?;
+    Ok(PrefillJobRequest {
+        request_id,
+        model_id,
+        token_ids,
+        start_pos,
+        preferred_codec,
+        sparse_warmup,
+    })
+}
+
+fn decode_stream_header(bytes: &[u8]) -> DistributedResult<KvStreamHeader> {
+    let mut cur = WireCursor::new(bytes);
+    let req_id_len = cur.read_u32()? as usize;
+    let model_id_len = cur.read_u32()? as usize;
+    let num_layers = cur.read_u32()?;
+    let start_pos = cur.read_u32()?;
+    let dtype = dtype_from_u8(cur.read_u8()?)?;
+    let codec_tag = cur.read_u8()?;
+    let codec_gs = cur.read_u16()?;
+    let layout_tag = cur.read_u8()?;
+    let _pad = cur.take(3)?;
+    let layout_arg = cur.read_u32()?;
+    let codec = codec_from_raw(codec_tag, codec_gs)?;
+    let layout = layout_from_raw(layout_tag, layout_arg)?;
+    let request_id = cur.read_string(req_id_len)?;
+    let model_id = cur.read_string(model_id_len)?;
+    cur.finish()?;
+    Ok(KvStreamHeader {
+        request_id,
+        model_id,
+        num_layers,
+        dtype,
+        codec,
+        layout,
+        start_pos,
+    })
+}
+
+fn decode_kv_stream_message(bytes: &[u8]) -> DistributedResult<KvStreamMessage> {
+    let mut cur = WireCursor::new(bytes);
+    let tag = cur.read_u8()?;
+    let msg = match tag {
+        MSG_TAG_KV_LAYER => {
+            let _pad = cur.take(3)?;
+            let layer_idx = cur.read_u32()?;
+            let num_tokens = cur.read_u32()?;
+            let n_kv_heads = cur.read_u32()?;
+            let head_dim = cur.read_u32()?;
+            let keys_len = cur.read_u32()? as usize;
+            let values_len = cur.read_u32()? as usize;
+            let k_scales_len = cur.read_u32()? as usize;
+            let v_scales_len = cur.read_u32()? as usize;
+            let keys = cur.take(keys_len)?.to_vec();
+            let values = cur.take(values_len)?.to_vec();
+            let k_scales = cur.read_f32_vec(k_scales_len)?;
+            let v_scales = cur.read_f32_vec(v_scales_len)?;
+            KvStreamMessage::KvLayer(KvLayerChunk {
+                layer_idx,
+                num_tokens,
+                n_kv_heads,
+                head_dim,
+                keys,
+                values,
+                k_scales,
+                v_scales,
+            })
+        }
+        MSG_TAG_RECURRENT_STATE => {
+            let _pad = cur.take(3)?;
+            let layer_idx = cur.read_u32()?;
+            let num_tensors = cur.read_u32()? as usize;
+            // Each StateTensorBlob carries at least a 16-byte fixed header
+            // (name_len:4, dtype:1, pad:3, shape_len:4, data_len:4). Bound
+            // `num_tensors` against remaining bytes before allocating to
+            // prevent a 12-byte crafted frame from triggering OOM.
+            let remaining = cur.bytes.len().saturating_sub(cur.pos);
+            let max_possible = remaining / 16;
+            if num_tensors > max_possible {
+                return Err(DistributedError::Protocol(format!(
+                    "disaggregated RecurrentState declares {num_tensors} tensors, exceeding max {max_possible} for {remaining} remaining frame bytes"
+                )));
+            }
+            let mut tensors = Vec::with_capacity(num_tensors);
+            for _ in 0..num_tensors {
+                tensors.push(cur.read_blob()?);
+            }
+            KvStreamMessage::RecurrentState(RecurrentStateChunk { layer_idx, tensors })
+        }
+        MSG_TAG_SPARSE_WARMUP => {
+            let has_idx = cur.read_u8()?;
+            let _pad = cur.take(2)?;
+            let layer_idx = cur.read_u32()?;
+            let block_size = cur.read_u32()?;
+            let total_tokens = cur.read_u32()?;
+            let n_kv_heads = cur.read_u32()?;
+            let head_dim = cur.read_u32()?;
+            let block_ids_len = cur.read_u32()? as usize;
+            let keys_len = cur.read_u32()? as usize;
+            let values_len = cur.read_u32()? as usize;
+            let k_scales_len = cur.read_u32()? as usize;
+            let v_scales_len = cur.read_u32()? as usize;
+            let block_ids = cur.read_u32_vec(block_ids_len)?;
+            let keys = cur.take(keys_len)?.to_vec();
+            let values = cur.take(values_len)?.to_vec();
+            let k_scales = cur.read_f32_vec(k_scales_len)?;
+            let v_scales = cur.read_f32_vec(v_scales_len)?;
+            let compressed_index_keys = match has_idx {
+                0 => None,
+                1 => Some(cur.read_blob()?),
+                other => {
+                    return Err(DistributedError::Protocol(format!(
+                        "invalid sparse warmup index presence tag {other}"
+                    )));
+                }
+            };
+            KvStreamMessage::SparseWarmup(SparseWarmupChunk {
+                layer_idx,
+                block_size,
+                total_tokens,
+                n_kv_heads,
+                head_dim,
+                block_ids,
+                keys,
+                values,
+                k_scales,
+                v_scales,
+                compressed_index_keys,
+            })
+        }
+        MSG_TAG_DONE => {
+            let _pad = cur.take(3)?;
+            let total_tokens = cur.read_u32()?;
+            let prefill_duration_us = cur.read_u64()?;
+            KvStreamMessage::Done(KvStreamDone {
+                total_tokens,
+                prefill_duration_us,
+            })
+        }
+        MSG_TAG_ERROR => {
+            let _pad = cur.read_u8()?;
+            let code = cur.read_u16()?;
+            let msg_len = cur.read_u32()? as usize;
+            let message = cur.read_string(msg_len)?;
+            KvStreamMessage::Error(KvStreamError { code, message })
+        }
+        other => {
+            return Err(DistributedError::Protocol(format!(
+                "unknown disaggregated KvStreamMessage tag {other}"
+            )));
+        }
+    };
+    cur.finish()?;
+    Ok(msg)
+}
+
+/// Zero-copy cursor pulling chunks incrementally from a slice-of-slices list
+/// into a bounded staging buffer (never concatenating full KV tensors).
+struct SliceStreamCursor<'a> {
+    slices: &'a [&'a [u8]],
+    slice_idx: usize,
+    offset: usize,
+}
+
+impl<'a> SliceStreamCursor<'a> {
+    fn new(slices: &'a [&'a [u8]]) -> Self {
+        Self {
+            slices,
+            slice_idx: 0,
+            offset: 0,
+        }
+    }
+
+    fn pull_into(&mut self, dst: &mut [u8]) -> usize {
+        let mut written = 0usize;
+        while written < dst.len() && self.slice_idx < self.slices.len() {
+            let cur = self.slices[self.slice_idx];
+            if self.offset >= cur.len() {
+                self.slice_idx += 1;
+                self.offset = 0;
+                continue;
+            }
+            let take = (cur.len() - self.offset).min(dst.len() - written);
+            dst[written..written + take].copy_from_slice(&cur[self.offset..self.offset + take]);
+            self.offset += take;
+            written += take;
+        }
+        written
+    }
+
+    fn is_exhausted(&mut self) -> bool {
+        while self.slice_idx < self.slices.len() && self.offset >= self.slices[self.slice_idx].len()
+        {
+            self.slice_idx += 1;
+            self.offset = 0;
+        }
+        self.slice_idx >= self.slices.len()
+    }
+}
+
+/// Write `slices` to `stream` using OS vectored I/O (`write_vectored` / `writev`)
+/// without copying slice contents into an intermediate `Vec`.
+async fn write_all_vectored(stream: &mut TcpStream, slices: &[&[u8]]) -> DistributedResult<()> {
+    let mut slice_idx = 0usize;
+    let mut byte_off = 0usize;
+    while slice_idx < slices.len() {
+        if byte_off >= slices[slice_idx].len() {
+            slice_idx += 1;
+            byte_off = 0;
+            continue;
+        }
+        let mut iovecs: [IoSlice<'_>; 64] = [IoSlice::new(&[]); 64];
+        let mut iov_count = 1usize;
+        iovecs[0] = IoSlice::new(&slices[slice_idx][byte_off..]);
+        for s in slices.iter().skip(slice_idx + 1) {
+            if iov_count == iovecs.len() {
+                break;
+            }
+            if !s.is_empty() {
+                iovecs[iov_count] = IoSlice::new(s);
+                iov_count += 1;
+            }
+        }
+        let written = tokio::time::timeout(
+            KV_WRITE_TIMEOUT,
+            stream.write_vectored(&iovecs[..iov_count]),
+        )
+        .await
+        .map_err(|_| {
+            DistributedError::Protocol("disaggregated vectored write timed out".into())
+        })??;
+        if written == 0 {
+            return Err(DistributedError::Io(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "disaggregated vectored write returned 0 bytes",
+            )));
+        }
+        let mut rem = written;
+        while rem > 0 && slice_idx < slices.len() {
+            let avail = slices[slice_idx].len() - byte_off;
+            if rem < avail {
+                byte_off += rem;
+                rem = 0;
+            } else {
+                rem -= avail;
+                slice_idx += 1;
+                byte_off = 0;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl DisaggStream {
@@ -914,56 +1559,82 @@ impl DisaggStream {
         }
     }
 
-    async fn write_framed<T: Serialize>(&mut self, value: &T) -> DistributedResult<()> {
-        let payload = bitcode::serialize(value)
-            .map_err(|e| DistributedError::Protocol(format!("disaggregated encode failed: {e}")))?;
-        if payload.len() > MAX_KV_FRAME_BYTES {
+    /// Stream `slices` as a single length-prefixed frame using `write_vectored`
+    /// (zero full-payload copies), encrypting incrementally in bounded 64 KiB
+    /// Noise `NNpsk0` AEAD frames whenever Noise is active.
+    async fn write_vectored_slices(&mut self, slices: &[&[u8]]) -> DistributedResult<()> {
+        let total_usize = slices
+            .iter()
+            .try_fold(0usize, |acc, s| acc.checked_add(s.len()))
+            .ok_or_else(|| {
+                DistributedError::Protocol("disaggregated vectored frame size overflow".into())
+            })?;
+        if total_usize > MAX_KV_FRAME_BYTES {
             return Err(DistributedError::Protocol(format!(
-                "disaggregated frame {} bytes exceeds limit {}",
-                payload.len(),
-                MAX_KV_FRAME_BYTES
+                "disaggregated frame {total_usize} bytes exceeds limit {MAX_KV_FRAME_BYTES}"
             )));
         }
-        let total_len = u32::try_from(payload.len()).map_err(|_| {
+        let total_len = u32::try_from(total_usize).map_err(|_| {
             DistributedError::Protocol("disaggregated frame length overflow".into())
         })?;
 
+        let mut frame_hdr = [0u8; 8];
+        frame_hdr[0..4].copy_from_slice(&DISAGG_WIRE_MAGIC);
+        frame_hdr[4..8].copy_from_slice(&total_len.to_be_bytes());
+
         if self.noise.is_some() {
-            let head_take = payload.len().min(NOISE_MAX_CHUNK - 8);
-            let mut first_plain = Vec::with_capacity(8 + head_take);
-            first_plain.extend_from_slice(&DISAGG_WIRE_MAGIC);
-            first_plain.extend_from_slice(&total_len.to_be_bytes());
-            first_plain.extend_from_slice(&payload[..head_take]);
+            let mut cursor = SliceStreamCursor::new(slices);
+            let mut plain_buf = vec![0u8; NOISE_MAX_CHUNK];
+            let mut batch_hdrs = [[0u8; 2]; DISAGG_NOISE_BATCH_FRAMES];
+            let mut batch_cts: Vec<Vec<u8>> = (0..DISAGG_NOISE_BATCH_FRAMES)
+                .map(|_| vec![0u8; NOISE_MAX_FRAME_BODY])
+                .collect();
+            let mut batch_lens = [0usize; DISAGG_NOISE_BATCH_FRAMES];
+            let mut sent_first = false;
 
-            let mut ct_buf = vec![0u8; NOISE_MAX_FRAME_BODY];
-            let mut wire_chunk = Vec::with_capacity(2 + NOISE_MAX_FRAME_BODY);
+            while !sent_first || !cursor.is_exhausted() {
+                let mut count = 0usize;
+                while count < DISAGG_NOISE_BATCH_FRAMES && (!sent_first || !cursor.is_exhausted()) {
+                    let plain_len = if !sent_first {
+                        sent_first = true;
+                        plain_buf[0..8].copy_from_slice(&frame_hdr);
+                        8 + cursor.pull_into(&mut plain_buf[8..NOISE_MAX_CHUNK])
+                    } else {
+                        cursor.pull_into(&mut plain_buf[..NOISE_MAX_CHUNK])
+                    };
 
-            for chunk in std::iter::once(first_plain.as_slice())
-                .chain(payload[head_take..].chunks(NOISE_MAX_CHUNK))
-            {
-                let nonce = self.send_nonce;
-                self.send_nonce = self.send_nonce.checked_add(1).ok_or_else(|| {
-                    DistributedError::Protocol("disaggregated Noise send nonce exhausted".into())
-                })?;
-                let ct_len = self
-                    .noise
-                    .as_ref()
-                    .ok_or_else(|| {
-                        DistributedError::Protocol("missing Noise transport state".into())
-                    })?
-                    .write_message(nonce, chunk, &mut ct_buf)
-                    .map_err(|e| {
-                        DistributedError::Protocol(format!("disaggregated AEAD seal failed: {e}"))
+                    let nonce = self.send_nonce;
+                    self.send_nonce = self.send_nonce.checked_add(1).ok_or_else(|| {
+                        DistributedError::Protocol(
+                            "disaggregated Noise send nonce exhausted".into(),
+                        )
                     })?;
-                wire_chunk.clear();
-                wire_chunk.extend_from_slice(&(ct_len as u16).to_le_bytes());
-                wire_chunk.extend_from_slice(&ct_buf[..ct_len]);
-                tokio::time::timeout(KV_WRITE_TIMEOUT, self.stream.write_all(&wire_chunk))
-                    .await
-                    .map_err(|_| {
-                        DistributedError::Protocol("disaggregated frame write timed out".into())
-                    })??;
+                    let ct_len = self
+                        .noise
+                        .as_ref()
+                        .ok_or_else(|| {
+                            DistributedError::Protocol("missing Noise transport state".into())
+                        })?
+                        .write_message(nonce, &plain_buf[..plain_len], &mut batch_cts[count])
+                        .map_err(|e| {
+                            DistributedError::Protocol(format!(
+                                "disaggregated AEAD seal failed: {e}"
+                            ))
+                        })?;
+                    batch_hdrs[count] = (ct_len as u16).to_le_bytes();
+                    batch_lens[count] = ct_len;
+                    count += 1;
+                }
+
+                let mut wire_slices: [&[u8]; DISAGG_NOISE_BATCH_FRAMES * 2] =
+                    [&[]; DISAGG_NOISE_BATCH_FRAMES * 2];
+                for i in 0..count {
+                    wire_slices[i * 2] = &batch_hdrs[i];
+                    wire_slices[i * 2 + 1] = &batch_cts[i][..batch_lens[i]];
+                }
+                write_all_vectored(&mut self.stream, &wire_slices[..count * 2]).await?;
             }
+
             tokio::time::timeout(KV_WRITE_TIMEOUT, self.stream.flush())
                 .await
                 .map_err(|_| {
@@ -972,32 +1643,230 @@ impl DisaggStream {
             return Ok(());
         }
 
-        let mut header = [0u8; 8];
-        header[0..4].copy_from_slice(&DISAGG_WIRE_MAGIC);
-        header[4..8].copy_from_slice(&total_len.to_be_bytes());
-        tokio::time::timeout(KV_WRITE_TIMEOUT, self.stream.write_all(&header))
-            .await
-            .map_err(|_| {
-                DistributedError::Protocol("disaggregated header write timed out".into())
-            })??;
-        tokio::time::timeout(KV_WRITE_TIMEOUT, self.stream.write_all(&payload))
-            .await
-            .map_err(|_| {
-                DistributedError::Protocol("disaggregated payload write timed out".into())
-            })??;
+        let mut all_slices: Vec<&[u8]> = Vec::with_capacity(1 + slices.len());
+        all_slices.push(&frame_hdr);
+        all_slices.extend_from_slice(slices);
+        write_all_vectored(&mut self.stream, &all_slices).await?;
         tokio::time::timeout(KV_WRITE_TIMEOUT, self.stream.flush())
             .await
             .map_err(|_| DistributedError::Protocol("disaggregated flush timed out".into()))??;
         Ok(())
     }
 
-    async fn read_framed<T>(&mut self, max_bytes: usize) -> DistributedResult<Option<T>>
-    where
-        T: for<'de> Deserialize<'de>,
-    {
+    async fn write_prefill_request(&mut self, req: &PrefillJobRequest) -> DistributedResult<()> {
+        let req_id_len = u32::try_from(req.request_id.len()).map_err(|_| {
+            DistributedError::Protocol("disaggregated request_id length overflow".into())
+        })?;
+        let model_id_len = u32::try_from(req.model_id.len()).map_err(|_| {
+            DistributedError::Protocol("disaggregated model_id length overflow".into())
+        })?;
+        let tok_count = u32::try_from(req.token_ids.len()).map_err(|_| {
+            DistributedError::Protocol("disaggregated token_ids count overflow".into())
+        })?;
+        let (codec_tag, codec_gs) = codec_to_raw(req.preferred_codec);
+        let mut hdr = [0u8; 20];
+        hdr[0..4].copy_from_slice(&req_id_len.to_le_bytes());
+        hdr[4..8].copy_from_slice(&model_id_len.to_le_bytes());
+        hdr[8..12].copy_from_slice(&tok_count.to_le_bytes());
+        hdr[12..16].copy_from_slice(&req.start_pos.to_le_bytes());
+        hdr[16] = codec_tag;
+        hdr[17] = u8::from(req.sparse_warmup.is_some());
+        hdr[18..20].copy_from_slice(&codec_gs.to_le_bytes());
+
+        let mut sparse_hdr = [0u8; 16];
+        if let Some(cfg) = req.sparse_warmup {
+            sparse_hdr[0..4].copy_from_slice(&cfg.tail_tokens.to_le_bytes());
+            sparse_hdr[4..8].copy_from_slice(&cfg.max_blocks_per_layer.to_le_bytes());
+            sparse_hdr[8..12].copy_from_slice(&cfg.block_size.to_le_bytes());
+            sparse_hdr[12] = u8::from(cfg.include_indexer_keys);
+            self.write_vectored_slices(&[
+                &hdr,
+                &sparse_hdr,
+                req.request_id.as_bytes(),
+                req.model_id.as_bytes(),
+                req.token_ids.as_bytes(),
+            ])
+            .await
+        } else {
+            self.write_vectored_slices(&[
+                &hdr,
+                req.request_id.as_bytes(),
+                req.model_id.as_bytes(),
+                req.token_ids.as_bytes(),
+            ])
+            .await
+        }
+    }
+
+    async fn write_stream_header(&mut self, header: &KvStreamHeader) -> DistributedResult<()> {
+        let req_id_len = u32::try_from(header.request_id.len()).map_err(|_| {
+            DistributedError::Protocol("disaggregated header request_id length overflow".into())
+        })?;
+        let model_id_len = u32::try_from(header.model_id.len()).map_err(|_| {
+            DistributedError::Protocol("disaggregated header model_id length overflow".into())
+        })?;
+        let (codec_tag, codec_gs) = codec_to_raw(header.codec);
+        let (layout_tag, layout_arg) = layout_to_raw(header.layout);
+        let mut hdr = [0u8; 28];
+        hdr[0..4].copy_from_slice(&req_id_len.to_le_bytes());
+        hdr[4..8].copy_from_slice(&model_id_len.to_le_bytes());
+        hdr[8..12].copy_from_slice(&header.num_layers.to_le_bytes());
+        hdr[12..16].copy_from_slice(&header.start_pos.to_le_bytes());
+        hdr[16] = dtype_to_u8(header.dtype);
+        hdr[17] = codec_tag;
+        hdr[18..20].copy_from_slice(&codec_gs.to_le_bytes());
+        hdr[20] = layout_tag;
+        hdr[24..28].copy_from_slice(&layout_arg.to_le_bytes());
+        self.write_vectored_slices(&[
+            &hdr,
+            header.request_id.as_bytes(),
+            header.model_id.as_bytes(),
+        ])
+        .await
+    }
+
+    async fn write_kv_layer(&mut self, chunk: &KvLayerChunk) -> DistributedResult<()> {
+        let keys_len = u32::try_from(chunk.keys.len()).map_err(|_| {
+            DistributedError::Protocol("disaggregated KvLayer keys length overflow".into())
+        })?;
+        let values_len = u32::try_from(chunk.values.len()).map_err(|_| {
+            DistributedError::Protocol("disaggregated KvLayer values length overflow".into())
+        })?;
+        let k_scales_len = u32::try_from(chunk.k_scales.len()).map_err(|_| {
+            DistributedError::Protocol("disaggregated KvLayer k_scales length overflow".into())
+        })?;
+        let v_scales_len = u32::try_from(chunk.v_scales.len()).map_err(|_| {
+            DistributedError::Protocol("disaggregated KvLayer v_scales length overflow".into())
+        })?;
+        let mut hdr = [0u8; 36];
+        hdr[0] = MSG_TAG_KV_LAYER;
+        hdr[4..8].copy_from_slice(&chunk.layer_idx.to_le_bytes());
+        hdr[8..12].copy_from_slice(&chunk.num_tokens.to_le_bytes());
+        hdr[12..16].copy_from_slice(&chunk.n_kv_heads.to_le_bytes());
+        hdr[16..20].copy_from_slice(&chunk.head_dim.to_le_bytes());
+        hdr[20..24].copy_from_slice(&keys_len.to_le_bytes());
+        hdr[24..28].copy_from_slice(&values_len.to_le_bytes());
+        hdr[28..32].copy_from_slice(&k_scales_len.to_le_bytes());
+        hdr[32..36].copy_from_slice(&v_scales_len.to_le_bytes());
+        self.write_vectored_slices(&[
+            &hdr,
+            &chunk.keys,
+            &chunk.values,
+            chunk.k_scales.as_bytes(),
+            chunk.v_scales.as_bytes(),
+        ])
+        .await
+    }
+
+    async fn write_recurrent_state(
+        &mut self,
+        chunk: &RecurrentStateChunk,
+    ) -> DistributedResult<()> {
+        let num_tensors = u32::try_from(chunk.tensors.len()).map_err(|_| {
+            DistributedError::Protocol("disaggregated recurrent tensor count overflow".into())
+        })?;
+        let mut hdr = [0u8; 12];
+        hdr[0] = MSG_TAG_RECURRENT_STATE;
+        hdr[4..8].copy_from_slice(&chunk.layer_idx.to_le_bytes());
+        hdr[8..12].copy_from_slice(&num_tensors.to_le_bytes());
+
+        let mut blob_hdrs = Vec::with_capacity(chunk.tensors.len());
+        for blob in &chunk.tensors {
+            blob_hdrs.push(encode_blob_header(blob)?);
+        }
+        let mut slices: Vec<&[u8]> = Vec::with_capacity(1 + chunk.tensors.len() * 4);
+        slices.push(&hdr);
+        for (blob_hdr, blob) in blob_hdrs.iter().zip(&chunk.tensors) {
+            slices.push(blob_hdr);
+            slices.push(blob.name.as_bytes());
+            slices.push(blob.shape.as_bytes());
+            slices.push(&blob.data);
+        }
+        self.write_vectored_slices(&slices).await
+    }
+
+    async fn write_sparse_warmup(&mut self, chunk: &SparseWarmupChunk) -> DistributedResult<()> {
+        let block_ids_len = u32::try_from(chunk.block_ids.len()).map_err(|_| {
+            DistributedError::Protocol("disaggregated sparse block_ids length overflow".into())
+        })?;
+        let keys_len = u32::try_from(chunk.keys.len()).map_err(|_| {
+            DistributedError::Protocol("disaggregated sparse keys length overflow".into())
+        })?;
+        let values_len = u32::try_from(chunk.values.len()).map_err(|_| {
+            DistributedError::Protocol("disaggregated sparse values length overflow".into())
+        })?;
+        let k_scales_len = u32::try_from(chunk.k_scales.len()).map_err(|_| {
+            DistributedError::Protocol("disaggregated sparse k_scales length overflow".into())
+        })?;
+        let v_scales_len = u32::try_from(chunk.v_scales.len()).map_err(|_| {
+            DistributedError::Protocol("disaggregated sparse v_scales length overflow".into())
+        })?;
+        let mut hdr = [0u8; 44];
+        hdr[0] = MSG_TAG_SPARSE_WARMUP;
+        hdr[1] = u8::from(chunk.compressed_index_keys.is_some());
+        hdr[4..8].copy_from_slice(&chunk.layer_idx.to_le_bytes());
+        hdr[8..12].copy_from_slice(&chunk.block_size.to_le_bytes());
+        hdr[12..16].copy_from_slice(&chunk.total_tokens.to_le_bytes());
+        hdr[16..20].copy_from_slice(&chunk.n_kv_heads.to_le_bytes());
+        hdr[20..24].copy_from_slice(&chunk.head_dim.to_le_bytes());
+        hdr[24..28].copy_from_slice(&block_ids_len.to_le_bytes());
+        hdr[28..32].copy_from_slice(&keys_len.to_le_bytes());
+        hdr[32..36].copy_from_slice(&values_len.to_le_bytes());
+        hdr[36..40].copy_from_slice(&k_scales_len.to_le_bytes());
+        hdr[40..44].copy_from_slice(&v_scales_len.to_le_bytes());
+
+        if let Some(ref blob) = chunk.compressed_index_keys {
+            let idx_hdr = encode_blob_header(blob)?;
+            self.write_vectored_slices(&[
+                &hdr,
+                chunk.block_ids.as_bytes(),
+                &chunk.keys,
+                &chunk.values,
+                chunk.k_scales.as_bytes(),
+                chunk.v_scales.as_bytes(),
+                &idx_hdr,
+                blob.name.as_bytes(),
+                blob.shape.as_bytes(),
+                &blob.data,
+            ])
+            .await
+        } else {
+            self.write_vectored_slices(&[
+                &hdr,
+                chunk.block_ids.as_bytes(),
+                &chunk.keys,
+                &chunk.values,
+                chunk.k_scales.as_bytes(),
+                chunk.v_scales.as_bytes(),
+            ])
+            .await
+        }
+    }
+
+    async fn write_done(&mut self, done: &KvStreamDone) -> DistributedResult<()> {
+        let mut hdr = [0u8; 16];
+        hdr[0] = MSG_TAG_DONE;
+        hdr[4..8].copy_from_slice(&done.total_tokens.to_le_bytes());
+        hdr[8..16].copy_from_slice(&done.prefill_duration_us.to_le_bytes());
+        self.write_vectored_slices(&[&hdr]).await
+    }
+
+    async fn write_error(&mut self, err: &KvStreamError) -> DistributedResult<()> {
+        let msg_len = u32::try_from(err.message.len()).map_err(|_| {
+            DistributedError::Protocol("disaggregated error message length overflow".into())
+        })?;
+        let mut hdr = [0u8; 8];
+        hdr[0] = MSG_TAG_ERROR;
+        hdr[2..4].copy_from_slice(&err.code.to_le_bytes());
+        hdr[4..8].copy_from_slice(&msg_len.to_le_bytes());
+        self.write_vectored_slices(&[&hdr, err.message.as_bytes()])
+            .await
+    }
+
+    async fn read_raw_frame(&mut self, max_bytes: usize) -> DistributedResult<Option<Vec<u8>>> {
         let cap = max_bytes.min(MAX_KV_FRAME_BYTES);
         if self.noise.is_some() {
-            return self.read_framed_noise(cap).await;
+            return self.read_raw_frame_noise(cap).await;
         }
         let mut hdr = [0u8; 8];
         let first = tokio::time::timeout(KV_READ_TIMEOUT, self.stream.read(&mut hdr[..1]))
@@ -1044,15 +1913,10 @@ impl DisaggStream {
             payload.extend_from_slice(&chunk[..n]);
             remaining -= n;
         }
-        let decoded = bitcode::deserialize(&payload)
-            .map_err(|e| DistributedError::Protocol(format!("disaggregated decode failed: {e}")))?;
-        Ok(Some(decoded))
+        Ok(Some(payload))
     }
 
-    async fn read_framed_noise<T>(&mut self, cap: usize) -> DistributedResult<Option<T>>
-    where
-        T: for<'de> Deserialize<'de>,
-    {
+    async fn read_raw_frame_noise(&mut self, cap: usize) -> DistributedResult<Option<Vec<u8>>> {
         let mut len_buf = [0u8; 2];
         let first = tokio::time::timeout(KV_READ_TIMEOUT, self.stream.read(&mut len_buf[..1]))
             .await
@@ -1159,9 +2023,37 @@ impl DisaggStream {
             assembled.extend_from_slice(&plain[..n]);
         }
 
-        let decoded = bitcode::deserialize(&assembled)
-            .map_err(|e| DistributedError::Protocol(format!("disaggregated decode failed: {e}")))?;
-        Ok(Some(decoded))
+        Ok(Some(assembled))
+    }
+
+    async fn read_prefill_request(
+        &mut self,
+        max_bytes: usize,
+    ) -> DistributedResult<Option<PrefillJobRequest>> {
+        match self.read_raw_frame(max_bytes).await? {
+            Some(raw) => Ok(Some(decode_prefill_request(&raw)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn read_stream_header(
+        &mut self,
+        max_bytes: usize,
+    ) -> DistributedResult<Option<KvStreamHeader>> {
+        match self.read_raw_frame(max_bytes).await? {
+            Some(raw) => Ok(Some(decode_stream_header(&raw)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn read_kv_message(
+        &mut self,
+        max_bytes: usize,
+    ) -> DistributedResult<Option<KvStreamMessage>> {
+        match self.read_raw_frame(max_bytes).await? {
+            Some(raw) => Ok(Some(decode_kv_stream_message(&raw)?)),
+            None => Ok(None),
+        }
     }
 }
 
@@ -1232,14 +2124,17 @@ impl KvStreamWriter {
 
     /// Send the stream header (must be called exactly once before chunks).
     pub async fn send_header(&mut self, header: &KvStreamHeader) -> DistributedResult<()> {
-        self.stream.write_framed(header).await
+        self.stream.write_stream_header(header).await
     }
 
     /// Stream one KV layer chunk as soon as that layer's prefill completes.
     pub async fn send_kv_layer(&mut self, chunk: KvLayerChunk) -> DistributedResult<()> {
-        self.stream
-            .write_framed(&KvStreamMessage::KvLayer(chunk))
-            .await
+        self.stream.write_kv_layer(&chunk).await
+    }
+
+    /// Stream one borrowed KV layer chunk via vectored slices without moving or copying it.
+    pub async fn send_kv_layer_ref(&mut self, chunk: &KvLayerChunk) -> DistributedResult<()> {
+        self.stream.write_kv_layer(chunk).await
     }
 
     /// Stream one hybrid recurrent-state layer chunk (GDN / Mamba2).
@@ -1247,22 +2142,18 @@ impl KvStreamWriter {
         &mut self,
         chunk: RecurrentStateChunk,
     ) -> DistributedResult<()> {
-        self.stream
-            .write_framed(&KvStreamMessage::RecurrentState(chunk))
-            .await
+        self.stream.write_recurrent_state(&chunk).await
     }
 
     /// Stream one layer's sparse tail warm-up blocks and optional compressed
     /// indexer keys.
     pub async fn send_sparse_warmup(&mut self, chunk: SparseWarmupChunk) -> DistributedResult<()> {
-        self.stream
-            .write_framed(&KvStreamMessage::SparseWarmup(chunk))
-            .await
+        self.stream.write_sparse_warmup(&chunk).await
     }
 
     /// Mark the end of prefill streaming.
     pub async fn send_done(&mut self, done: KvStreamDone) -> DistributedResult<()> {
-        self.stream.write_framed(&KvStreamMessage::Done(done)).await
+        self.stream.write_done(&done).await
     }
 
     /// Report a structured error to the decode worker.
@@ -1272,10 +2163,10 @@ impl KvStreamWriter {
         message: impl Into<String>,
     ) -> DistributedResult<()> {
         self.stream
-            .write_framed(&KvStreamMessage::Error(KvStreamError {
+            .write_error(&KvStreamError {
                 code,
                 message: message.into(),
-            }))
+            })
             .await
     }
 }
@@ -1370,8 +2261,9 @@ impl DisaggregatedPrefillServer {
         let (stream, _peer) = self.listener.accept().await?;
         let _ = stream.set_nodelay(true);
         let mut disagg = DisaggStream::server_handshake(stream, self.psk, &self.wire_tag).await?;
-        let Some(req): Option<PrefillJobRequest> =
-            disagg.read_framed(MAX_PREFILL_REQUEST_BYTES).await?
+        let Some(req) = disagg
+            .read_prefill_request(MAX_PREFILL_REQUEST_BYTES)
+            .await?
         else {
             return Ok(());
         };
@@ -1410,10 +2302,7 @@ impl DisaggregatedPrefillServer {
                         return;
                     }
                 };
-                match disagg
-                    .read_framed::<PrefillJobRequest>(MAX_PREFILL_REQUEST_BYTES)
-                    .await
-                {
+                match disagg.read_prefill_request(MAX_PREFILL_REQUEST_BYTES).await {
                     Ok(Some(req)) => {
                         if let Err(e) = validate_prefill_request(&req) {
                             tracing::warn!(%peer, "disaggregated prefill rejected invalid request: {e}");
@@ -1448,7 +2337,7 @@ impl DisaggregatedKvStream {
 
     /// Receive the next layer chunk or terminal message (`Done` / `Error`).
     pub async fn next_message(&mut self) -> DistributedResult<Option<KvStreamMessage>> {
-        self.stream.read_framed(MAX_KV_FRAME_BYTES).await
+        self.stream.read_kv_message(MAX_KV_FRAME_BYTES).await
     }
 }
 
@@ -1515,9 +2404,9 @@ impl DisaggregatedDecodeClient {
         let _ = stream.set_nodelay(true);
         let psk = auth_token.map(derive_disagg_psk);
         let mut disagg = DisaggStream::client_handshake(stream, psk, &wire_tag).await?;
-        disagg.write_framed(request).await?;
+        disagg.write_prefill_request(request).await?;
         let header = disagg
-            .read_framed::<KvStreamHeader>(MAX_KV_HEADER_BYTES)
+            .read_stream_header(MAX_KV_HEADER_BYTES)
             .await?
             .ok_or_else(|| {
                 DistributedError::Protocol("prefill worker closed connection before header".into())
@@ -2176,5 +3065,170 @@ mod tests {
         let mut huge = req;
         huge.token_ids = vec![1; MAX_PREFILL_TOKENS + 1];
         assert!(validate_prefill_request(&huge).is_err());
+    }
+
+    #[test]
+    fn neon_and_batch_int8_quantize_dequantize_match_scalar_reference_across_edge_lengths() {
+        for len in [0usize, 1, 3, 7, 8, 9, 15, 16, 17, 63, 64, 65, 257] {
+            let src: Vec<f32> = (0..len)
+                .map(|i| ((i as f32) * 0.137 - 1.7).sin() * 4.25)
+                .collect();
+            let gs = 32usize;
+            let mut q_fast = vec![0u8; len];
+            let mut s_fast = vec![0.0_f32; len.div_ceil(gs)];
+            quantize_symmetric_i8_into(&src, gs, &mut q_fast, &mut s_fast).unwrap();
+
+            // Compare bit-for-bit against scalar reference.
+            let mut q_ref = vec![0u8; len];
+            let mut s_ref = vec![0.0_f32; len.div_ceil(gs)];
+            for (g, (chunk, dst)) in src.chunks(gs).zip(q_ref.chunks_mut(gs)).enumerate() {
+                s_ref[g] = quantize_group_scalar_sanitizing(chunk, dst);
+            }
+            assert_eq!(q_fast, q_ref, "quantized bytes mismatch at len={len}");
+            assert_eq!(s_fast, s_ref, "scales mismatch at len={len}");
+
+            let mut out_fast = vec![0.0_f32; len];
+            dequantize_symmetric_i8_into(&q_fast, &s_fast, gs, &mut out_fast).unwrap();
+            let out_ref: Vec<f32> = q_ref
+                .chunks(gs)
+                .enumerate()
+                .flat_map(|(g, chunk)| {
+                    let sc = s_ref[g];
+                    chunk.iter().map(move |&b| f32::from(b as i8) * sc)
+                })
+                .collect();
+            assert_eq!(
+                out_fast, out_ref,
+                "dequantized floats mismatch at len={len}"
+            );
+        }
+
+        // Non-finite inputs (NaN / ±Inf) are sanitized without corrupting finite lanes.
+        let mixed = vec![
+            0.0,
+            1.0,
+            -2.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            3.0,
+            -4.0,
+            2.0,
+        ];
+        let (q, scales) = quantize_symmetric_i8(&mixed, 9);
+        assert!(scales[0].is_finite() && scales[0] > 0.0);
+        assert_eq!(q[3] as i8, 0);
+        assert_eq!(q[4] as i8, 127);
+        assert_eq!(q[5] as i8, -127);
+
+        // Zero-length / mismatched output slices fail cleanly.
+        let mut wrong_q = vec![0u8; 2];
+        let mut ok_s = vec![0.0_f32; 1];
+        assert!(quantize_symmetric_i8_into(&[1.0, 2.0, 3.0], 8, &mut wrong_q, &mut ok_s).is_err());
+        let mut wrong_out = vec![0.0_f32; 1];
+        assert!(dequantize_symmetric_i8_into(&[1, 2], &[1.0], 8, &mut wrong_out).is_err());
+    }
+
+    #[tokio::test]
+    async fn disaggregated_vectored_kv_error_and_borrowed_layer_roundtrip() {
+        let server = DisaggregatedPrefillServer::bind_with_auth(
+            "127.0.0.1:0".parse().unwrap(),
+            Some("vectored-secret".to_owned()),
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+
+        let big_keys: Vec<u8> = (0..140_000).map(|i| (i % 251) as u8).collect();
+        let big_vals: Vec<u8> = (0..140_000).map(|i| ((i * 7) % 251) as u8).collect();
+        let expected_keys = big_keys.clone();
+        let expected_vals = big_vals.clone();
+
+        let handler = Arc::new(move |req: PrefillJobRequest, mut writer: KvStreamWriter| {
+            let k = big_keys.clone();
+            let v = big_vals.clone();
+            async move {
+                writer
+                    .send_header(&KvStreamHeader {
+                        request_id: req.request_id,
+                        model_id: req.model_id,
+                        num_layers: 1,
+                        dtype: KvDtype::Bf16,
+                        codec: KvWireCodec::SymmetricInt8 { group_size: 64 },
+                        layout: KvLayout::MlaLatent,
+                        start_pos: 4,
+                    })
+                    .await?;
+                let chunk = KvLayerChunk {
+                    layer_idx: 0,
+                    num_tokens: 16,
+                    n_kv_heads: 4,
+                    head_dim: 64,
+                    keys: k,
+                    values: v,
+                    k_scales: vec![0.25, 0.5],
+                    v_scales: vec![0.75, 1.0],
+                };
+                writer.send_kv_layer_ref(&chunk).await?;
+                writer.send_error(499, "client cancelled").await?;
+                Ok(())
+            }
+        });
+        let srv = tokio::spawn(async move { server.accept_one(handler).await });
+
+        let req = PrefillJobRequest {
+            request_id: "vec-req".into(),
+            model_id: "deepseek-v3".into(),
+            token_ids: vec![11, 22, 33],
+            start_pos: 4,
+            preferred_codec: KvWireCodec::SymmetricInt8 { group_size: 64 },
+            sparse_warmup: None,
+        };
+        let mut stream = DisaggregatedDecodeClient::request_prefill_with_auth(
+            addr,
+            &req,
+            Some("vectored-secret"),
+        )
+        .await
+        .unwrap();
+        assert!(stream.is_encrypted());
+        assert_eq!(stream.header.layout, KvLayout::MlaLatent);
+
+        match stream.next_message().await.unwrap().unwrap() {
+            KvStreamMessage::KvLayer(got) => {
+                assert_eq!(got.keys, expected_keys);
+                assert_eq!(got.values, expected_vals);
+                assert_eq!(got.k_scales, vec![0.25, 0.5]);
+                assert_eq!(got.v_scales, vec![0.75, 1.0]);
+            }
+            other => panic!("expected KvLayer, got {other:?}"),
+        }
+        assert_eq!(
+            stream.next_message().await.unwrap().unwrap(),
+            KvStreamMessage::Error(KvStreamError {
+                code: 499,
+                message: "client cancelled".into(),
+            })
+        );
+        srv.await.unwrap().unwrap();
+
+        // Corrupt message tag rejected cleanly by direct binary decoder.
+        assert!(decode_kv_stream_message(&[0xFF, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn decode_kv_stream_message_rejects_oversized_recurrent_tensor_count_without_oom() {
+        // 12-byte crafted MSG_TAG_RECURRENT_STATE frame claiming u32::MAX tensors.
+        let mut crafted = [0u8; 12];
+        crafted[0] = MSG_TAG_RECURRENT_STATE;
+        crafted[4..8].copy_from_slice(&0u32.to_le_bytes()); // layer_idx = 0
+        crafted[8..12].copy_from_slice(&u32::MAX.to_le_bytes()); // num_tensors = u32::MAX
+        let err = decode_kv_stream_message(&crafted)
+            .expect_err("crafted u32::MAX num_tensors must fail cleanly before allocating");
+        assert!(
+            matches!(err, DistributedError::Protocol(_)),
+            "expected Protocol error, got {err:?}"
+        );
+        assert!(err.to_string().contains("exceeding max"), "{err}");
     }
 }

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::{
     BatchedGqaAttnCfg, GqaAttnParams, PreNormDecoderLayer, RopeMode, SwiGluMlp,
-    batched_prenorm_layer, build_gqa_projections, build_lm_head, create_kv_cache,
+    batched_prenorm_layer, build_gqa_projections, build_lm_head, build_rms_norm, create_kv_cache,
     forward_batched_prenorm_lm, gqa_sdpa_forward, layers_have_scalar_rope, project_lm_head,
     resolve_causal_mask, run_decoder_layers, standard_rotary_embedding,
 };
@@ -264,16 +264,12 @@ pub type MistralDecoderLayer = PreNormDecoderLayer<MistralAttention, MistralMLP>
 impl MistralDecoderLayer {
     /// Create a new decoder layer.
     pub fn new(config: &MistralConfig) -> Result<Self, Exception> {
-        Ok(Self {
-            self_attn: MistralAttention::new(config)?,
-            mlp: MistralMLP::new(config)?,
-            input_layernorm: nn::RmsNormBuilder::new(config.hidden_size)
-                .eps(config.rms_norm_eps)
-                .build()?,
-            post_attention_layernorm: nn::RmsNormBuilder::new(config.hidden_size)
-                .eps(config.rms_norm_eps)
-                .build()?,
-        })
+        Self::new_rms_norm(
+            MistralAttention::new(config)?,
+            MistralMLP::new(config)?,
+            config.hidden_size,
+            config.rms_norm_eps,
+        )
     }
 }
 
@@ -303,9 +299,7 @@ impl MistralModel {
             .map(|_| MistralDecoderLayer::new(&config))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let norm = nn::RmsNormBuilder::new(config.hidden_size)
-            .eps(config.rms_norm_eps)
-            .build()?;
+        let norm = build_rms_norm(config.hidden_size, config.rms_norm_eps)?;
 
         Ok(Self {
             config,

@@ -24,6 +24,43 @@ const HEADER: &str = r#"
 #pragma METAL fp contract(off)
 "#;
 
+/// Parse the Apple GPU generation number from a Metal architecture string
+/// (`"applegpu_g13g"` → `13`, `"applegpu_g16s"` → `16`, `"applegpu_g17s"` → `17`).
+///
+/// Mirrors `pmetal_metal::chip::architecture_gen` (which `pmetal-runtime` cannot
+/// import directly because `pmetal-metal` dev-depends on `pmetal-runtime`) so
+/// both crates resolve the exact same generation number across the workspace
+/// (verified by `pmetal-metal/tests/device_agreement.rs`). Returns `0` when
+/// `architecture` is not an `applegpu_g<digits>` identifier.
+pub fn parse_architecture_gen(architecture: &str) -> u32 {
+    let Some(rest) = architecture.strip_prefix("applegpu_g") else {
+        return 0;
+    };
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().unwrap_or(0)
+}
+
+/// Match an Apple Silicon marketing name token (`"m1"`..`"m5"`) on a digit
+/// boundary so `"M10"` is never misclassified as M1.
+fn parse_marketing_gen(name: &str) -> AppleGpuGen {
+    let bytes = name.as_bytes();
+    for (idx, window) in bytes.windows(2).enumerate() {
+        let prev_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let next_ok = idx + 2 >= bytes.len() || !bytes[idx + 2].is_ascii_digit();
+        if prev_ok && next_ok && window[0].eq_ignore_ascii_case(&b'm') {
+            match window[1] {
+                b'5' => return AppleGpuGen::M5,
+                b'4' => return AppleGpuGen::M4,
+                b'3' => return AppleGpuGen::M3,
+                b'2' => return AppleGpuGen::M2,
+                b'1' => return AppleGpuGen::M1,
+                _ => {}
+            }
+        }
+    }
+    AppleGpuGen::Unknown
+}
+
 /// Apple Silicon GPU microarchitecture tuning for two-segment attention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppleGpuGen {
@@ -33,6 +70,32 @@ pub enum AppleGpuGen {
     M4,
     M5,
     Unknown,
+}
+
+impl AppleGpuGen {
+    /// Map a numeric Metal architecture generation (`13` = M1, `14` = M2,
+    /// `15` = M3, `16` = M4, `17+` = M5 or newer) to [`AppleGpuGen`].
+    #[inline]
+    pub const fn from_architecture_gen(arch_gen: u32) -> Self {
+        match arch_gen {
+            13 => Self::M1,
+            14 => Self::M2,
+            15 => Self::M3,
+            16 => Self::M4,
+            17.. => Self::M5,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Resolve [`AppleGpuGen`] from a Metal `architecture` string (canonical
+    /// `applegpu_g<N>` prefix) and marketing `name` fallback.
+    pub fn from_arch_and_name(arch: &str, name: &str) -> Self {
+        let parsed = Self::from_architecture_gen(parse_architecture_gen(arch));
+        if parsed != Self::Unknown {
+            return parsed;
+        }
+        parse_marketing_gen(name)
+    }
 }
 
 /// Hardware-tuned dispatch parameters for [`two_segment_sdpa`].
@@ -52,57 +115,43 @@ impl AppleGpuTuning {
         static TUNING: OnceLock<AppleGpuTuning> = OnceLock::new();
         *TUNING.get_or_init(|| match crate::inline_array::device_info() {
             Ok(info) => Self::from_arch_and_name(&info.architecture, &info.device_name),
-            Err(_) => Self {
-                generation: AppleGpuGen::Unknown,
-                max_batch_tile: 8,
-                max_splits: 32,
-            },
+            Err(_) => Self::for_generation(AppleGpuGen::Unknown),
         })
     }
 
-    pub fn from_arch_and_name(arch: &str, name: &str) -> Self {
-        let arch_l = arch.to_ascii_lowercase();
-        let name_l = name.to_ascii_lowercase();
-        let gpu_gen = if arch_l.contains("g17") || name_l.contains("m5") {
-            AppleGpuGen::M5
-        } else if arch_l.contains("g16") || name_l.contains("m4") {
-            AppleGpuGen::M4
-        } else if arch_l.contains("g15") || name_l.contains("m3") {
-            AppleGpuGen::M3
-        } else if arch_l.contains("g14") || name_l.contains("m2") {
-            AppleGpuGen::M2
-        } else if arch_l.contains("g13") || name_l.contains("m1") {
-            AppleGpuGen::M1
-        } else {
-            AppleGpuGen::Unknown
-        };
-        match gpu_gen {
+    /// Hardware dispatch tuning table for a resolved [`AppleGpuGen`].
+    pub const fn for_generation(generation: AppleGpuGen) -> Self {
+        match generation {
             AppleGpuGen::M5 => Self {
-                generation: gpu_gen,
+                generation,
                 max_batch_tile: 12,
                 max_splits: 64,
             },
             AppleGpuGen::M4 => Self {
-                generation: gpu_gen,
+                generation,
                 max_batch_tile: 12,
                 max_splits: 64,
             },
             AppleGpuGen::M3 => Self {
-                generation: gpu_gen,
+                generation,
                 max_batch_tile: 12,
                 max_splits: 48,
             },
             AppleGpuGen::M2 => Self {
-                generation: gpu_gen,
+                generation,
                 max_batch_tile: 8,
                 max_splits: 48,
             },
             AppleGpuGen::M1 | AppleGpuGen::Unknown => Self {
-                generation: gpu_gen,
+                generation,
                 max_batch_tile: 8,
                 max_splits: 32,
             },
         }
+    }
+
+    pub fn from_arch_and_name(arch: &str, name: &str) -> Self {
+        Self::for_generation(AppleGpuGen::from_arch_and_name(arch, name))
     }
 }
 
@@ -1308,6 +1357,29 @@ mod tests {
         let m5 = AppleGpuTuning::from_arch_and_name("applegpu_g17s", "Apple M5 Max");
         assert_eq!(m5.generation, AppleGpuGen::M5);
         assert_eq!(m5.max_batch_tile, 12);
+
+        // Canonical applegpu_g<N> parsing matches pmetal_metal::chip::architecture_gen,
+        // handles future generations (>= 18), and avoids substring false positives.
+        assert_eq!(parse_architecture_gen("applegpu_g13g"), 13);
+        assert_eq!(parse_architecture_gen("applegpu_g16s"), 16);
+        assert_eq!(parse_architecture_gen("applegpu_g18s"), 18);
+        assert_eq!(parse_architecture_gen("air64_v27"), 0);
+        assert_eq!(
+            AppleGpuTuning::from_arch_and_name("applegpu_g18s", "Apple M6 Max").generation,
+            AppleGpuGen::M5
+        );
+        assert_eq!(
+            AppleGpuTuning::from_arch_and_name("air64_v27", "Apple Paravirtual device").generation,
+            AppleGpuGen::Unknown
+        );
+        assert_eq!(
+            AppleGpuTuning::from_arch_and_name("", "Apple M4 Pro").generation,
+            AppleGpuGen::M4
+        );
+        assert_eq!(
+            AppleGpuTuning::from_arch_and_name("", "Apple M10").generation,
+            AppleGpuGen::Unknown
+        );
     }
 
     fn dense_sdpa_ref(

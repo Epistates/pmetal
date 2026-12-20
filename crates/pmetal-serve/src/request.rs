@@ -251,6 +251,229 @@ pub fn sampling_params(
     })
 }
 
+/// Static capability limits advertised on `/v1/models` and enforced by
+/// [`validate_request_offline`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RequestLimits {
+    pub max_context_tokens: usize,
+    pub max_output_tokens: usize,
+    pub max_images: usize,
+    pub supports_tools: bool,
+    pub supports_structured_output: bool,
+}
+
+impl Default for RequestLimits {
+    fn default() -> Self {
+        Self {
+            max_context_tokens: 4096,
+            max_output_tokens: 4096,
+            max_images: crate::media::MAX_MEDIA_ITEMS,
+            supports_tools: true,
+            supports_structured_output: true,
+        }
+    }
+}
+
+/// Result of offline request validation (no loaded model or GPU required).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct OfflineValidationReport {
+    pub valid: bool,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub resolved_seed: i64,
+    pub seed_generated: bool,
+}
+
+/// Resolve an explicit request seed, or generate an OS-entropy default seed
+/// (non-negative 63-bit integer) so sampled runs are reproducible and loggable.
+pub fn resolve_or_generate_seed(explicit: Option<i64>) -> (i64, bool) {
+    match explicit {
+        Some(seed) => (seed, false),
+        None => {
+            let random = (uuid::Uuid::new_v4().as_u128() as u64) & (i64::MAX as u64);
+            (random as i64, true)
+        }
+    }
+}
+
+/// Validate a JSON chat/completion request payload offline against `limits`
+/// without needing a loaded inference engine or GPU (`--check-request` helper).
+pub fn validate_request_offline(
+    payload: &Value,
+    limits: &RequestLimits,
+) -> OfflineValidationReport {
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+
+    let Some(obj) = payload.as_object() else {
+        return OfflineValidationReport {
+            valid: false,
+            errors: vec!["request body must be a JSON object".to_string()],
+            warnings,
+            resolved_seed: 0,
+            seed_generated: false,
+        };
+    };
+
+    let f32_field = |key: &str| -> Result<Option<f32>, String> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Number(n)) => n
+                .as_f64()
+                .map(|v| Some(v as f32))
+                .ok_or_else(|| format!("`{key}` must be a number")),
+            Some(_) => Err(format!("`{key}` must be a number")),
+        }
+    };
+    let usize_field = |key: &str| -> Result<Option<usize>, String> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Number(n)) => n
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .map(Some)
+                .ok_or_else(|| format!("`{key}` must be a non-negative integer")),
+            Some(_) => Err(format!("`{key}` must be a non-negative integer")),
+        }
+    };
+
+    let temperature = f32_field("temperature").unwrap_or_else(|e| {
+        errors.push(e);
+        None
+    });
+    let top_p = f32_field("top_p").unwrap_or_else(|e| {
+        errors.push(e);
+        None
+    });
+    let min_p = f32_field("min_p").unwrap_or_else(|e| {
+        errors.push(e);
+        None
+    });
+    let repetition_penalty = f32_field("repetition_penalty").unwrap_or_else(|e| {
+        errors.push(e);
+        None
+    });
+    let frequency_penalty = f32_field("frequency_penalty").unwrap_or_else(|e| {
+        errors.push(e);
+        None
+    });
+    let presence_penalty = f32_field("presence_penalty").unwrap_or_else(|e| {
+        errors.push(e);
+        None
+    });
+    let max_tokens = usize_field("max_completion_tokens")
+        .unwrap_or_else(|e| {
+            errors.push(e);
+            None
+        })
+        .or_else(|| {
+            usize_field("max_tokens").unwrap_or_else(|e| {
+                errors.push(e);
+                None
+            })
+        });
+    let logprobs_top_n = usize_field("top_logprobs").unwrap_or_else(|e| {
+        errors.push(e);
+        None
+    });
+    let explicit_seed = match obj.get("seed") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => n.as_i64().or_else(|| {
+            errors.push("`seed` must be a 64-bit integer".to_string());
+            None
+        }),
+        Some(_) => {
+            errors.push("`seed` must be a 64-bit integer".to_string());
+            None
+        }
+    };
+    let (resolved_seed, seed_generated) = resolve_or_generate_seed(explicit_seed);
+
+    let sampling = SamplingRequest {
+        temperature,
+        top_p,
+        min_p,
+        max_tokens,
+        repetition_penalty,
+        frequency_penalty,
+        presence_penalty,
+        seed: explicit_seed,
+        logprobs_top_n,
+        ..SamplingRequest::default()
+    };
+    if let Err(err) = validate_sampling(&sampling) {
+        errors.push(err.to_string());
+    }
+
+    if let Some(mt) = max_tokens
+        && mt > limits.max_output_tokens
+    {
+        errors.push(format!(
+            "`max_tokens` ({mt}) exceeds model limit ({})",
+            limits.max_output_tokens
+        ));
+    }
+
+    if let Some(n_val) = obj.get("n").and_then(Value::as_u64)
+        && n_val == 0
+    {
+        errors.push("`n` must be at least 1".to_string());
+    }
+
+    if let Some(Value::Array(stops)) = obj.get("stop")
+        && stops.len() > MAX_STOP_SEQUENCES
+    {
+        errors.push(format!(
+            "`stop` takes at most {MAX_STOP_SEQUENCES} sequences"
+        ));
+    }
+
+    if let Some(Value::Array(tools)) = obj.get("tools")
+        && !tools.is_empty()
+        && !limits.supports_tools
+    {
+        errors.push("model does not advertise tool-calling support".to_string());
+    }
+
+    if obj.get("response_format").is_some_and(|v| !v.is_null())
+        && !limits.supports_structured_output
+    {
+        errors.push("model does not advertise structured output support".to_string());
+    }
+
+    if let Some(Value::Array(messages)) = obj.get("messages") {
+        let mut image_count = 0usize;
+        for msg in messages {
+            if let Some(Value::Array(parts)) = msg.get("content") {
+                for part in parts {
+                    if matches!(
+                        part.get("type").and_then(Value::as_str),
+                        Some("image_url" | "input_image" | "image")
+                    ) {
+                        image_count += 1;
+                    }
+                }
+            }
+        }
+        if image_count > limits.max_images {
+            errors.push(format!(
+                "request contains {image_count} images, exceeding limit {}",
+                limits.max_images
+            ));
+        }
+    } else if !obj.contains_key("prompt") {
+        warnings.push("neither `messages` nor `prompt` present in payload".to_string());
+    }
+
+    OfflineValidationReport {
+        valid: errors.is_empty(),
+        errors,
+        warnings,
+        resolved_seed,
+        seed_generated,
+    }
+}
+
 /// Refuse the OpenAI fields in `other` that change what is generated and
 /// that this server does not implement. A field it does not know at all is
 /// left alone (clients add vendor extensions), and so are those that only
@@ -351,5 +574,46 @@ mod tests {
         ));
         // Null counts as absent; unknown and labelling fields pass.
         assert!(reject_unsupported(&other, &[("prediction", "x"), ("zzz", "x")]).is_ok());
+    }
+
+    #[test]
+    fn offline_validation_and_entropy_seed_work() {
+        let limits = RequestLimits {
+            max_context_tokens: 4096,
+            max_output_tokens: 512,
+            max_images: 1,
+            supports_tools: false,
+            supports_structured_output: true,
+        };
+        let bad = serde_json::json!({
+            "model": "test",
+            "temperature": 3.0,
+            "max_tokens": 1024,
+            "tools": [{"type": "function", "function": {"name": "x"}}],
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBBB"}}
+            ]}]
+        });
+        let report = validate_request_offline(&bad, &limits);
+        assert!(!report.valid);
+        assert!(report.seed_generated);
+        assert!(report.resolved_seed >= 0);
+        assert!(report.errors.iter().any(|e| e.contains("temperature")));
+        assert!(report.errors.iter().any(|e| e.contains("max_tokens")));
+        assert!(report.errors.iter().any(|e| e.contains("tool")));
+        assert!(report.errors.iter().any(|e| e.contains("images")));
+
+        let good = serde_json::json!({
+            "model": "test",
+            "temperature": 0.7,
+            "max_tokens": 128,
+            "seed": 42,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let ok = validate_request_offline(&good, &limits);
+        assert!(ok.valid);
+        assert!(!ok.seed_generated);
+        assert_eq!(ok.resolved_seed, 42);
     }
 }
