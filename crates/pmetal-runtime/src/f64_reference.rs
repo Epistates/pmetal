@@ -103,7 +103,8 @@ pub(crate) fn check_gradient(
     const LARGEST_COORDS: usize = 4;
     let mut rng = Rng(0xD1CE);
     let inputs: Vec<Array> = bases.iter().zip(shapes).map(|(b, s)| arr(b, s)).collect();
-    let (_, grads) = value_and_grad_explicit(loss32, &inputs, &[]).unwrap();
+    let (_, grads) = value_and_grad_explicit(loss32, &inputs, &[])
+        .expect("f64_reference::check_gradient: value_and_grad_explicit failed");
     drain();
 
     let mut problems = Vec::new();

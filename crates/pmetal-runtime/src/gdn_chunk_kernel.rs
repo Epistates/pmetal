@@ -347,8 +347,12 @@ pub fn gdn_chunk_prefill(
             "gdn_chunk_prefill expected 2 outputs".to_string(),
         ));
     }
-    let state_out = outputs.pop().unwrap();
-    let y = outputs.pop().unwrap();
+    let state_out = outputs.pop().ok_or_else(|| {
+        RuntimeError::CxxException("gdn_chunk_prefill missing state output".to_string())
+    })?;
+    let y = outputs.pop().ok_or_else(|| {
+        RuntimeError::CxxException("gdn_chunk_prefill missing y output".to_string())
+    })?;
     Ok((y, state_out))
 }
 

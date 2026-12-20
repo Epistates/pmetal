@@ -185,8 +185,14 @@ pub(super) fn attn_forward_with_tree_ctx(
         if let (Some(q_w), Some(k_w), Some(v_w), Some(o_w)) =
             (&lw.attn_q_w, &lw.attn_k_w, &lw.attn_v_w, &lw.attn_o_w)
         {
-            let cache_keys = cache.keys.take().unwrap();
-            let cache_vals = cache.values.take().unwrap();
+            let cache_keys = cache
+                .keys
+                .take()
+                .expect("invariant: cache.keys allocated before attention");
+            let cache_vals = cache
+                .values
+                .take()
+                .expect("invariant: cache.values allocated before attention");
             let (output, new_cache_keys, new_cache_vals) =
                 InlineArray::compiled_attn_layer_weight_fixed(
                     normed,
@@ -194,8 +200,12 @@ pub(super) fn attn_forward_with_tree_ctx(
                     k_w,
                     v_w,
                     o_w,
-                    lw.attn_q_norm_w.as_ref().unwrap(),
-                    lw.attn_k_norm_w.as_ref().unwrap(),
+                    lw.attn_q_norm_w
+                        .as_ref()
+                        .expect("invariant: attention layer loads attn_q_norm_w"),
+                    lw.attn_k_norm_w
+                        .as_ref()
+                        .expect("invariant: attention layer loads attn_k_norm_w"),
                     &cache_keys,
                     &cache_vals,
                     prev,
@@ -225,14 +235,23 @@ pub(super) fn attn_forward_with_tree_ctx(
     //
     // Qwen3 (standard): q_proj output width = n_heads * head_dim.
     //   Reshape to [B,S,H,D] directly, no gate split.
-    let q_proj_out = lw.attn_q_w.as_ref().unwrap().matmul_from(normed);
+    let q_proj_out = lw
+        .attn_q_w
+        .as_ref()
+        .expect("invariant: attention layer loads attn_q_w")
+        .matmul_from(normed);
 
     let (queries, gate_opt) = if lw.attn_gated {
         // Gated path (Qwen3.5)
         let q_gate = q_proj_out.reshape(&[b, s, n_heads, head_dim * 2]);
         let mut qg_parts = q_gate.split(&[head_dim], -1);
-        let gate = qg_parts.pop().unwrap().reshape(&[b, s, n_heads * head_dim]);
-        let queries = qg_parts.pop().unwrap(); // [B, S, n_heads, head_dim]
+        let gate = qg_parts
+            .pop()
+            .expect("invariant: gated q split must yield gate")
+            .reshape(&[b, s, n_heads * head_dim]);
+        let queries = qg_parts
+            .pop()
+            .expect("invariant: gated q split must yield queries"); // [B, S, n_heads, head_dim]
         (queries, Some(gate))
     } else {
         // Standard path (Qwen3)
@@ -241,8 +260,16 @@ pub(super) fn attn_forward_with_tree_ctx(
     };
 
     // K, V projections
-    let new_keys = lw.attn_k_w.as_ref().unwrap().matmul_from(normed);
-    let new_values = lw.attn_v_w.as_ref().unwrap().matmul_from(normed);
+    let new_keys = lw
+        .attn_k_w
+        .as_ref()
+        .expect("invariant: attention layer loads attn_k_w")
+        .matmul_from(normed);
+    let new_values = lw
+        .attn_v_w
+        .as_ref()
+        .expect("invariant: attention layer loads attn_v_w")
+        .matmul_from(normed);
 
     // Q/K norms
     let queries = queries.rms_norm(lw.attn_q_norm_w.as_ref(), lw.attn_q_norm_eps);
@@ -408,7 +435,10 @@ pub(super) fn attn_forward_with_tree_ctx(
             // slice_set new tokens into all four cache buffers
             let start_q = [0, 0, prev, 0];
 
-            let qkh_ref = cache.quantized_keys_hi.as_mut().unwrap();
+            let qkh_ref = cache
+                .quantized_keys_hi
+                .as_mut()
+                .expect("invariant: quantized_keys_hi allocated by ensure_capacity");
             qkh_ref.packed =
                 qkh_ref
                     .packed
@@ -422,7 +452,10 @@ pub(super) fn attn_forward_with_tree_ctx(
                     .biases
                     .slice_set(&kb_hi, &start_q, &[b, n_kv_heads, next, scales_dim_hi]);
 
-            let qkl_ref = cache.quantized_keys.as_mut().unwrap();
+            let qkl_ref = cache
+                .quantized_keys
+                .as_mut()
+                .expect("invariant: quantized_keys allocated by ensure_capacity");
             qkl_ref.packed =
                 qkl_ref
                     .packed
@@ -436,7 +469,10 @@ pub(super) fn attn_forward_with_tree_ctx(
                     .biases
                     .slice_set(&kb_lo, &start_q, &[b, n_kv_heads, next, scales_dim_lo]);
 
-            let qvh_ref = cache.quantized_values_hi.as_mut().unwrap();
+            let qvh_ref = cache
+                .quantized_values_hi
+                .as_mut()
+                .expect("invariant: quantized_values_hi allocated by ensure_capacity");
             qvh_ref.packed =
                 qvh_ref
                     .packed
@@ -450,7 +486,10 @@ pub(super) fn attn_forward_with_tree_ctx(
                     .biases
                     .slice_set(&vb_hi, &start_q, &[b, n_kv_heads, next, scales_dim_hi]);
 
-            let qvl_ref = cache.quantized_values.as_mut().unwrap();
+            let qvl_ref = cache
+                .quantized_values
+                .as_mut()
+                .expect("invariant: quantized_values allocated by ensure_capacity");
             qvl_ref.packed =
                 qvl_ref
                     .packed
@@ -467,7 +506,10 @@ pub(super) fn attn_forward_with_tree_ctx(
             cache.offset = next;
 
             // Slice valid portions from all four cache buffers
-            let qkh = cache.quantized_keys_hi.as_ref().unwrap();
+            let qkh = cache
+                .quantized_keys_hi
+                .as_ref()
+                .expect("invariant: quantized_keys_hi allocated by ensure_capacity");
             let cached_kp_hi = qkh
                 .packed
                 .slice(&[0, 0, 0, 0], &[b, n_kv_heads, next, packed_dim_hi]);
@@ -478,7 +520,10 @@ pub(super) fn attn_forward_with_tree_ctx(
                 .biases
                 .slice(&[0, 0, 0, 0], &[b, n_kv_heads, next, scales_dim_hi]);
 
-            let qkl = cache.quantized_keys.as_ref().unwrap();
+            let qkl = cache
+                .quantized_keys
+                .as_ref()
+                .expect("invariant: quantized_keys allocated by ensure_capacity");
             let cached_kp_lo = qkl
                 .packed
                 .slice(&[0, 0, 0, 0], &[b, n_kv_heads, next, packed_dim_lo]);
@@ -489,7 +534,10 @@ pub(super) fn attn_forward_with_tree_ctx(
                 .biases
                 .slice(&[0, 0, 0, 0], &[b, n_kv_heads, next, scales_dim_lo]);
 
-            let qvh = cache.quantized_values_hi.as_ref().unwrap();
+            let qvh = cache
+                .quantized_values_hi
+                .as_ref()
+                .expect("invariant: quantized_values_hi allocated by ensure_capacity");
             let cached_vp_hi = qvh
                 .packed
                 .slice(&[0, 0, 0, 0], &[b, n_kv_heads, next, packed_dim_hi]);
@@ -500,7 +548,10 @@ pub(super) fn attn_forward_with_tree_ctx(
                 .biases
                 .slice(&[0, 0, 0, 0], &[b, n_kv_heads, next, scales_dim_hi]);
 
-            let qvl = cache.quantized_values.as_ref().unwrap();
+            let qvl = cache
+                .quantized_values
+                .as_ref()
+                .expect("invariant: quantized_values allocated by ensure_capacity");
             let cached_vp_lo = qvl
                 .packed
                 .slice(&[0, 0, 0, 0], &[b, n_kv_heads, next, packed_dim_lo]);
@@ -558,7 +609,7 @@ pub(super) fn attn_forward_with_tree_ctx(
             // correction to attention scores: E[⟨q, k̃⟩] = ⟨q, k⟩.
             let qjl_active = qcfg.qjl && bits <= 3 && qjl_matrix.is_some();
             let (new_qjl_signs, new_qjl_norms) = if qjl_active {
-                let s_mat = qjl_matrix.unwrap();
+                let s_mat = qjl_matrix.expect("invariant: qjl_active implies qjl_matrix is Some");
                 // Dequantize to get the affine reconstruction.
                 // kp/ks/kb are [B,Hkv,s,*] — reshape back to 2D for dequantize.
                 let kp_flat = kp.reshape(&[b * n_kv_heads * s, packed_dim]);
@@ -637,14 +688,20 @@ pub(super) fn attn_forward_with_tree_ctx(
 
             // slice_set quantized data into cache
             let start_q = [0, 0, prev, 0];
-            let qk_ref = cache.quantized_keys.as_mut().unwrap();
+            let qk_ref = cache
+                .quantized_keys
+                .as_mut()
+                .expect("invariant: quantized_keys allocated by ensure_capacity");
             let stop_kp = [b, n_kv_heads, next, packed_dim];
             let stop_ks = [b, n_kv_heads, next, scales_dim];
             qk_ref.packed = qk_ref.packed.slice_set(&kp, &start_q, &stop_kp);
             qk_ref.scales = qk_ref.scales.slice_set(&ks, &start_q, &stop_ks);
             qk_ref.biases = qk_ref.biases.slice_set(&kb, &start_q, &stop_ks);
 
-            let qv_ref = cache.quantized_values.as_mut().unwrap();
+            let qv_ref = cache
+                .quantized_values
+                .as_mut()
+                .expect("invariant: quantized_values allocated by ensure_capacity");
             qv_ref.packed = qv_ref.packed.slice_set(&vp, &start_q, &stop_kp);
             qv_ref.scales = qv_ref.scales.slice_set(&vs, &start_q, &stop_ks);
             qv_ref.biases = qv_ref.biases.slice_set(&vb, &start_q, &stop_ks);
@@ -663,7 +720,10 @@ pub(super) fn attn_forward_with_tree_ctx(
             cache.offset = next;
 
             // Slice valid portion
-            let qk = cache.quantized_keys.as_ref().unwrap();
+            let qk = cache
+                .quantized_keys
+                .as_ref()
+                .expect("invariant: quantized_keys allocated by ensure_capacity");
             let cached_kp = qk
                 .packed
                 .slice(&[0, 0, 0, 0], &[b, n_kv_heads, next, packed_dim]);
@@ -673,7 +733,10 @@ pub(super) fn attn_forward_with_tree_ctx(
             let cached_kb = qk
                 .biases
                 .slice(&[0, 0, 0, 0], &[b, n_kv_heads, next, scales_dim]);
-            let qv = cache.quantized_values.as_ref().unwrap();
+            let qv = cache
+                .quantized_values
+                .as_ref()
+                .expect("invariant: quantized_values allocated by ensure_capacity");
             let cached_vp = qv
                 .packed
                 .slice(&[0, 0, 0, 0], &[b, n_kv_heads, next, packed_dim]);
@@ -690,15 +753,15 @@ pub(super) fn attn_forward_with_tree_ctx(
                 let cached_signs = cache
                     .qjl_signs
                     .as_ref()
-                    .unwrap()
+                    .expect("invariant: qjl_signs allocated when qjl_active")
                     .slice(&[0, 0, 0, 0], &[b, n_kv_heads, next, head_dim]);
                 let cached_norms = cache
                     .qjl_residual_norms
                     .as_ref()
-                    .unwrap()
+                    .expect("invariant: qjl_residual_norms allocated when qjl_active")
                     .slice(&[0, 0, 0, 0], &[b, n_kv_heads, next, 1]);
                 // Project queries through S^T: [B, Hq, L, D] @ [D, D] = [B, Hq, L, D]
-                let s_mat = qjl_matrix.unwrap();
+                let s_mat = qjl_matrix.expect("invariant: qjl_active implies qjl_matrix is Some");
                 crate::decode::quantized_sdpa_with_qjl(
                     &queries,
                     (&cached_kp, &cached_ks, &cached_kb),
@@ -733,22 +796,21 @@ pub(super) fn attn_forward_with_tree_ctx(
         // Standard bf16 path
         let start = [0, 0, prev, 0];
         let stop = [b, n_kv_heads, next, head_dim];
-        let k_buf = cache.keys.take().unwrap();
-        let v_buf = cache.values.take().unwrap();
-        cache.keys = Some(k_buf.slice_set(&keys, &start, &stop));
-        cache.values = Some(v_buf.slice_set(&values, &start, &stop));
-        cache.offset = next;
-
-        let valid_keys = cache
+        let k_buf = cache
             .keys
-            .as_ref()
-            .unwrap()
-            .slice(&[0, 0, 0, 0], &[b, n_kv_heads, next, head_dim]);
-        let valid_values = cache
+            .take()
+            .expect("invariant: cache.keys allocated before attention");
+        let v_buf = cache
             .values
-            .as_ref()
-            .unwrap()
-            .slice(&[0, 0, 0, 0], &[b, n_kv_heads, next, head_dim]);
+            .take()
+            .expect("invariant: cache.values allocated before attention");
+        let k_buf = k_buf.slice_set(&keys, &start, &stop);
+        let v_buf = v_buf.slice_set(&values, &start, &stop);
+        let valid_keys = k_buf.slice(&[0, 0, 0, 0], &[b, n_kv_heads, next, head_dim]);
+        let valid_values = v_buf.slice(&[0, 0, 0, 0], &[b, n_kv_heads, next, head_dim]);
+        cache.keys = Some(k_buf);
+        cache.values = Some(v_buf);
+        cache.offset = next;
         if let Some(ctx) = tree_ctx {
             // Tree verify: use the caller-supplied additive mask that
             // encodes tree visibility instead of "causal" semantics.
@@ -763,7 +825,10 @@ pub(super) fn attn_forward_with_tree_ctx(
         .transpose_axes(&[0, 2, 1, 3])
         .reshape(&[b, s, n_heads * head_dim]);
 
-    let o_proj = lw.attn_o_w.as_ref().unwrap();
+    let o_proj = lw
+        .attn_o_w
+        .as_ref()
+        .expect("invariant: attention layer loads attn_o_w");
     if let Some(gate) = gate_opt {
         // Qwen3.5 gated output: o_proj(attn_out * sigmoid(gate))
         let gated = output.multiply(&gate.sigmoid());

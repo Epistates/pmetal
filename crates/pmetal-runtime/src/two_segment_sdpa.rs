@@ -1181,9 +1181,21 @@ pub fn two_segment_sdpa(
                         ("Splits", TemplateArg::Int(splits)),
                     ],
                 )?;
-                let part_l = partials.pop().unwrap();
-                let part_m = partials.pop().unwrap();
-                let part_o = partials.pop().unwrap();
+                let part_l = partials.pop().ok_or_else(|| {
+                    RuntimeError::CxxException(
+                        "two_segment_sdpa splitk missing partial l output".to_string(),
+                    )
+                })?;
+                let part_m = partials.pop().ok_or_else(|| {
+                    RuntimeError::CxxException(
+                        "two_segment_sdpa splitk missing partial m output".to_string(),
+                    )
+                })?;
+                let part_o = partials.pop().ok_or_else(|| {
+                    RuntimeError::CxxException(
+                        "two_segment_sdpa splitk missing partial o output".to_string(),
+                    )
+                })?;
                 let mut out = splitk_reduce_kernel().call(
                     &[&part_o, &part_m, &part_l],
                     &[(&[b, hq, 1, dv], out_dtype)],
@@ -1259,9 +1271,21 @@ pub fn two_segment_sdpa(
                     ("Splits", TemplateArg::Int(splits)),
                 ],
             )?;
-            let part_l = partials.pop().unwrap();
-            let part_m = partials.pop().unwrap();
-            let part_o = partials.pop().unwrap();
+            let part_l = partials.pop().ok_or_else(|| {
+                RuntimeError::CxxException(
+                    "two_segment_sdpa splitk general missing partial l output".to_string(),
+                )
+            })?;
+            let part_m = partials.pop().ok_or_else(|| {
+                RuntimeError::CxxException(
+                    "two_segment_sdpa splitk general missing partial m output".to_string(),
+                )
+            })?;
+            let part_o = partials.pop().ok_or_else(|| {
+                RuntimeError::CxxException(
+                    "two_segment_sdpa splitk general missing partial o output".to_string(),
+                )
+            })?;
             let grid_x = q_len.checked_mul(32).ok_or_else(|| {
                 RuntimeError::CxxException("two_segment_sdpa reduce grid overflow".to_string())
             })?;

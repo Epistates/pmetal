@@ -1,5 +1,7 @@
 //! PMetal CLI - LLM fine-tuning for Apple Silicon.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod cli;
 mod commands;
 #[cfg(feature = "dashboard")]

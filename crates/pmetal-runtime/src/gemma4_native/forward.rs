@@ -227,8 +227,14 @@ pub(super) fn forward_hidden(
                     weights.model_dtype,
                 );
 
-                let cache_k = layer_cache.keys.take().unwrap();
-                let cache_v = layer_cache.values.take().unwrap();
+                let cache_k = layer_cache
+                    .keys
+                    .take()
+                    .expect("invariant: layer_cache.keys allocated by make_room");
+                let cache_v = layer_cache
+                    .values
+                    .take()
+                    .expect("invariant: layer_cache.values allocated by make_room");
 
                 // Wide compiled attention block: includes input_layernorm at
                 // the top and post_attention_layernorm at the bottom. Measured
@@ -267,9 +273,9 @@ pub(super) fn forward_hidden(
             }
         };
 
-        if profile {
+        if let Some(t_attn) = t_attn_start {
             let _ = attn_out.eval();
-            attn_elapsed_ns += t_attn_start.unwrap().elapsed().as_nanos();
+            attn_elapsed_ns += t_attn.elapsed().as_nanos();
         }
 
         // attn_out is already post-attention-layernormed.
@@ -325,23 +331,19 @@ pub(super) fn forward_hidden(
         }
         hidden = hidden.multiply(&layer.layer_scalar);
 
-        if profile {
+        if let Some(t_mlp) = t_mlp_start {
             let _ = hidden.eval();
-            mlp_elapsed_ns += t_mlp_start.unwrap().elapsed().as_nanos();
+            mlp_elapsed_ns += t_mlp.elapsed().as_nanos();
         }
     }
 
     cache.rope_offset += seq_len;
 
-    if profile {
+    if let (Some(t_s), Some(t_e)) = (t_start, t_embed) {
         let _ = hidden.eval();
         let t_layers_end = std::time::Instant::now();
-        let layers_elapsed = t_layers_end.duration_since(t_embed.unwrap()).as_secs_f64() * 1000.0;
-        let embed_elapsed = t_embed
-            .unwrap()
-            .duration_since(t_start.unwrap())
-            .as_secs_f64()
-            * 1000.0;
+        let layers_elapsed = t_layers_end.duration_since(t_e).as_secs_f64() * 1000.0;
+        let embed_elapsed = t_e.duration_since(t_s).as_secs_f64() * 1000.0;
         let attn_ms = (attn_elapsed_ns as f64) / 1_000_000.0;
         let mlp_ms = (mlp_elapsed_ns as f64) / 1_000_000.0;
         tracing::debug!(

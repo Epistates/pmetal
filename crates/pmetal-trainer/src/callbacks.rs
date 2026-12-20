@@ -33,7 +33,7 @@ impl ProgressCallback {
         progress.set_style(
             indicatif::ProgressStyle::default_bar()
                 .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({eta}) {msg}")
-                .unwrap()
+                .expect("invariant: hardcoded progress bar template is valid")
                 .progress_chars("#>-"),
         );
         Self { progress }

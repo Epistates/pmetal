@@ -222,7 +222,9 @@ pub fn build_tree(draft_logits: &Array, budget: usize) -> TreeBuildResult {
         // Sibling: advance rank within the same depth slice.
         if rank + 1 < k {
             let mut sibling_ranks = entry.ranks.clone();
-            *sibling_ranks.last_mut().unwrap() = (rank + 1) as i16;
+            *sibling_ranks
+                .last_mut()
+                .expect("invariant: tree node ranks is non-empty") = (rank + 1) as i16;
             let sibling_logw =
                 entry.logw - top_logp[depth - 1][rank] + top_logp[depth - 1][rank + 1];
             heap.push(HeapEntry {

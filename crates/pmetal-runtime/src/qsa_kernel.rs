@@ -627,7 +627,10 @@ pub fn qsa_radix_select(scores: &InlineArray, top_k: i32) -> RuntimeResult<Inlin
     };
     let shape = scores_f32.shape().to_vec();
     let mut out_shape = shape.clone();
-    *out_shape.last_mut().unwrap() = top_k;
+    let last_dim = out_shape.last_mut().ok_or_else(|| {
+        RuntimeError::CxxException("qsa_radix_select scores must have rank >= 1".to_string())
+    })?;
+    *last_dim = top_k;
     let n_rows_usize: usize = shape[..shape.len() - 1]
         .iter()
         .try_fold(1usize, |acc, &d| acc.checked_mul(usize::try_from(d).ok()?))

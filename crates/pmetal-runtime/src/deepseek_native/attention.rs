@@ -57,16 +57,24 @@ pub(super) fn mla_forward(
         .transpose_axes(&[0, 2, 1, 3]);
     // Split q into [q_nope, q_pe] along last axis at nope_dim.
     let mut q_parts = q.split(&[nope_dim], -1);
-    let q_pe = q_parts.pop().unwrap(); // [B, H, S, rope_dim]
-    let q_nope = q_parts.pop().unwrap(); // [B, H, S, nope_dim]
+    let q_pe = q_parts
+        .pop()
+        .expect("invariant: q split into [q_nope, q_pe] must yield q_pe"); // [B, H, S, rope_dim]
+    let q_nope = q_parts
+        .pop()
+        .expect("invariant: q split into [q_nope, q_pe] must yield q_nope"); // [B, H, S, nope_dim]
 
     // ── KV compression ───────────────────────────────────────────────────
     // x → kv_a_proj_with_mqa → [B, S, kv_lora_rank + qk_rope_head_dim]
     let compressed_kv = lw.kv_a.matmul_from(x);
     // Split: [compressed_kv (lora_rank), k_pe_raw (rope_dim)]
     let mut kv_parts = compressed_kv.split(&[lora_rank], -1);
-    let k_pe_raw = kv_parts.pop().unwrap(); // [B, S, rope_dim]
-    let compressed = kv_parts.pop().unwrap(); // [B, S, lora_rank]
+    let k_pe_raw = kv_parts
+        .pop()
+        .expect("invariant: kv split into [compressed, k_pe_raw] must yield k_pe_raw"); // [B, S, rope_dim]
+    let compressed = kv_parts
+        .pop()
+        .expect("invariant: kv split into [compressed, k_pe_raw] must yield compressed"); // [B, S, lora_rank]
 
     // RMS-norm the latent.
     let kv_latent_tok = compressed.rms_norm(Some(&lw.kv_a_norm_w), LATENT_NORM_EPS);
@@ -158,14 +166,20 @@ pub(super) fn mla_forward(
         let start_q = [0i32, 0, prev, 0];
         let stop_lp = [b, 1, next, packed_lat];
         let stop_ls = [b, 1, next, scales_lat];
-        let ql_ref = cache.quantized_latent.as_mut().unwrap();
+        let ql_ref = cache
+            .quantized_latent
+            .as_mut()
+            .expect("invariant: quantized_latent allocated by ensure_capacity");
         ql_ref.packed = ql_ref.packed.slice_set(&lp, &start_q, &stop_lp);
         ql_ref.scales = ql_ref.scales.slice_set(&ls, &start_q, &stop_ls);
         ql_ref.biases = ql_ref.biases.slice_set(&lb, &start_q, &stop_ls);
 
         let stop_pp = [b, 1, next, packed_pe];
         let stop_ps = [b, 1, next, scales_pe];
-        let qp_ref = cache.quantized_k_pe.as_mut().unwrap();
+        let qp_ref = cache
+            .quantized_k_pe
+            .as_mut()
+            .expect("invariant: quantized_k_pe allocated by ensure_capacity");
         qp_ref.packed = qp_ref.packed.slice_set(&pp, &start_q, &stop_pp);
         qp_ref.scales = qp_ref.scales.slice_set(&ps, &start_q, &stop_ps);
         qp_ref.biases = qp_ref.biases.slice_set(&pb, &start_q, &stop_ps);
@@ -173,8 +187,14 @@ pub(super) fn mla_forward(
         cache.offset = next;
 
         // Dequantize valid portions for use in SDPA
-        let ql = cache.quantized_latent.as_ref().unwrap();
-        let qp = cache.quantized_k_pe.as_ref().unwrap();
+        let ql = cache
+            .quantized_latent
+            .as_ref()
+            .expect("invariant: quantized_latent allocated by ensure_capacity");
+        let qp = cache
+            .quantized_k_pe
+            .as_ref()
+            .expect("invariant: quantized_k_pe allocated by ensure_capacity");
 
         let lat_packed = ql.packed.slice(&[0, 0, 0, 0], &[b, 1, next, packed_lat]);
         let lat_scales = ql.scales.slice(&[0, 0, 0, 0], &[b, 1, next, scales_lat]);
@@ -232,24 +252,24 @@ pub(super) fn mla_forward(
         let start_kp = [0i32, 0, prev, 0];
         let stop_kp = [b, 1, next, rope_dim];
 
-        let kv_buf = cache.kv_latent.take().unwrap();
-        let kp_buf = cache.k_pe.take().unwrap();
-
-        cache.kv_latent = Some(kv_buf.slice_set(&kv_latent_4d, &start_kv, &stop_kv));
-        cache.k_pe = Some(kp_buf.slice_set(&k_pe, &start_kp, &stop_kp));
-        cache.offset = next;
-
-        // Valid portions of the cache.
-        let all_kv_latent = cache
+        let kv_buf = cache
             .kv_latent
-            .as_ref()
-            .unwrap()
-            .slice(&[0, 0, 0, 0], &[b, 1, next, lora_rank]); // [B, 1, T_total, lora]
-        let all_k_pe = cache
+            .take()
+            .expect("invariant: kv_latent allocated by alloc_or_grow_buffer");
+        let kp_buf = cache
             .k_pe
-            .as_ref()
-            .unwrap()
-            .slice(&[0, 0, 0, 0], &[b, 1, next, rope_dim]); // [B, 1, T_total, rope_dim]
+            .take()
+            .expect("invariant: k_pe allocated by alloc_or_grow_buffer");
+
+        let kv_buf = kv_buf.slice_set(&kv_latent_4d, &start_kv, &stop_kv);
+        let kp_buf = kp_buf.slice_set(&k_pe, &start_kp, &stop_kp);
+        // Valid portions of the cache.
+        let all_kv_latent = kv_buf.slice(&[0, 0, 0, 0], &[b, 1, next, lora_rank]); // [B, 1, T_total, lora]
+        let all_k_pe = kp_buf.slice(&[0, 0, 0, 0], &[b, 1, next, rope_dim]); // [B, 1, T_total, rope_dim]
+
+        cache.kv_latent = Some(kv_buf);
+        cache.k_pe = Some(kp_buf);
+        cache.offset = next;
 
         (all_kv_latent, all_k_pe)
     };

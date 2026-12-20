@@ -115,7 +115,10 @@ pub fn validate_metallib(path: &std::path::Path) -> std::io::Result<()> {
     if &header[..4] != b"MTLB" {
         return Err(invalid("not a Metal library (no MTLB header)".into()));
     }
-    let declared = u64::from_le_bytes(header[16..24].try_into().unwrap());
+    let declared_bytes: [u8; 8] = header[16..24]
+        .try_into()
+        .map_err(|_| invalid("MTLB header length field is not 8 bytes".into()))?;
+    let declared = u64::from_le_bytes(declared_bytes);
     if declared != actual {
         return Err(invalid(format!(
             "header declares {declared} bytes but the file has {actual}; it is truncated or corrupt"

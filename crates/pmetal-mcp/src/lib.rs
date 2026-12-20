@@ -14,6 +14,8 @@
 //! Anything that writes or reads a path goes through [`policy::PathPolicy`]; jobs
 //! run under [`jobs::JobManager`], which bounds their memory and cleans them up.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod catalog;
 pub mod cli_tools;
 pub mod client;

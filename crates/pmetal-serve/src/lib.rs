@@ -32,6 +32,8 @@
 //! A decision model (a Clef release) is served by its own router instead, with
 //! `POST /v1/systemone`, `GET /v1/models` and `GET /health`; see [`decision`].
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod adapters;
 pub mod admission;
 pub mod anthropic;

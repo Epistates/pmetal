@@ -379,7 +379,8 @@ impl Linear {
 
     /// Infallible constructor variant for internal use.
     pub fn create(in_dims: i32, out_dims: i32, with_bias: bool) -> Self {
-        Self::new(in_dims, out_dims, with_bias).unwrap()
+        Self::new(in_dims, out_dims, with_bias)
+            .expect("invariant: Linear::new failed in infallible Linear::create")
     }
 
     pub fn forward(&self, x: &Array) -> Array {

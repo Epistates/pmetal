@@ -499,10 +499,20 @@ impl DeepSeekAttention {
         let seq_len = shape[1];
         let q = if let Some(ref q_a) = self.q_a_proj {
             let q_a_out = q_a.forward(x);
-            let q_a_norm = self.q_a_layernorm.as_ref().unwrap().forward(&q_a_out);
-            self.q_b_proj.as_ref().unwrap().forward(&q_a_norm)
+            let q_a_norm = self
+                .q_a_layernorm
+                .as_ref()
+                .ok_or_else(|| Exception::custom("DeepSeek MLA missing q_a_layernorm"))?
+                .forward(&q_a_out);
+            self.q_b_proj
+                .as_ref()
+                .ok_or_else(|| Exception::custom("DeepSeek MLA missing q_b_proj"))?
+                .forward(&q_a_norm)
         } else {
-            self.q_proj.as_ref().unwrap().forward(x)
+            self.q_proj
+                .as_ref()
+                .ok_or_else(|| Exception::custom("DeepSeek MLA missing q_proj"))?
+                .forward(x)
         };
         let q_head_dim = self.config.q_head_dim();
         let q = q
@@ -596,10 +606,26 @@ impl DeepSeekAttention {
 
         let (q, q_source) = if let Some(ref q_a) = self.q_a_proj {
             let q_a_out = q_a.forward(x);
-            let q_a_norm = self.q_a_layernorm.as_ref().unwrap().forward(&q_a_out);
-            (self.q_b_proj.as_ref().unwrap().forward(&q_a_norm), q_a_norm)
+            let q_a_norm = self
+                .q_a_layernorm
+                .as_ref()
+                .ok_or_else(|| Exception::custom("DeepSeek MLA missing q_a_layernorm"))?
+                .forward(&q_a_out);
+            (
+                self.q_b_proj
+                    .as_ref()
+                    .ok_or_else(|| Exception::custom("DeepSeek MLA missing q_b_proj"))?
+                    .forward(&q_a_norm),
+                q_a_norm,
+            )
         } else {
-            (self.q_proj.as_ref().unwrap().forward(x), x.clone())
+            (
+                self.q_proj
+                    .as_ref()
+                    .ok_or_else(|| Exception::custom("DeepSeek MLA missing q_proj"))?
+                    .forward(x),
+                x.clone(),
+            )
         };
         let q = q
             .reshape(&[batch, seq_len, n_heads, self.config.q_head_dim()])
@@ -719,7 +745,10 @@ impl DeepSeekAttention {
         }
         let q_source = if let Some(ref q_a) = self.q_a_proj {
             let q_a_out = q_a.forward(x);
-            self.q_a_layernorm.as_ref().unwrap().forward(&q_a_out)
+            self.q_a_layernorm
+                .as_ref()
+                .ok_or_else(|| Exception::custom("DeepSeek MLA missing q_a_layernorm"))?
+                .forward(&q_a_out)
         } else {
             x.clone()
         };

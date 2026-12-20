@@ -429,7 +429,7 @@ impl_module_params!(PhiModel; embed_tokens, layers, norm);
 impl PhiModel {
     /// Create a new Phi model.
     pub fn new(config: PhiConfig) -> Result<Self, Exception> {
-        let embed_tokens = Embedding::new(config.vocab_size, config.hidden_size).unwrap();
+        let embed_tokens = Embedding::new(config.vocab_size, config.hidden_size)?;
         let layers = (0..config.num_hidden_layers)
             .map(|_| PhiDecoderLayer::new(&config))
             .collect::<Result<Vec<_>, _>>()?;

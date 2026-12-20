@@ -79,6 +79,8 @@
 //! # }
 //! ```
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod version;
 
 /// Unified inference pipeline shared by CLI, GUI, and serve.

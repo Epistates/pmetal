@@ -16,6 +16,8 @@
 //! - `runtime`: the shared async runtime, and how a Python thread waits on
 //!   work with the GIL released and Ctrl-C honoured.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 

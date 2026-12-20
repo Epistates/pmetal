@@ -72,6 +72,8 @@
 //! everything through absolute paths (`::pmetal_core`, `::std`) and is marked
 //! `#[automatically_derived]`.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;

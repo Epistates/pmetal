@@ -375,7 +375,9 @@ impl Llama4MoE {
 
     pub fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
         let shape = x.shape().to_vec();
-        let hidden_size = *shape.last().unwrap();
+        let hidden_size = *shape
+            .last()
+            .ok_or_else(|| Exception::custom("Llama4MoE::forward expects non-scalar input"))?;
 
         // Flatten to [total_tokens, hidden]
         let total_tokens = shape.iter().take(shape.len() - 1).product::<i32>();

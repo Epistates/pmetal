@@ -1,0 +1,332 @@
+//! Async decode loop driver with prefix-cache lookup and look-ahead decoding.
+
+#[allow(unused_imports)]
+use super::super::*;
+
+impl InferenceEngine {
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::engine) fn run_async_decode<E>(
+        model: &mut DynamicModel,
+        cache: &mut KVCache,
+        mamba_cache: &mut Option<MambaCache>,
+        sampler: &mut DecodeSampler,
+        tokenizer: &pmetal_data::Tokenizer,
+        input_ids: &[u32],
+        max_tokens: usize,
+        stop_tokens: &[u32],
+        stop_sequences: &[String],
+        logprobs_top_n: Option<usize>,
+        prompt_logprobs_top_n: Option<usize>,
+        prefill_step_size: usize,
+        prefix_cache: Option<&Arc<Mutex<pmetal_cache::prefix_cache::PrefixCache>>>,
+        cache_salt: u64,
+        cache_why: Option<&Arc<std::sync::atomic::AtomicU8>>,
+        media: Option<&MediaForward>,
+        start: Instant,
+        on_prompt_logprobs: impl FnOnce(Vec<TokenLogprobEntry>),
+        mut on_token: E,
+    ) -> ServeResult<DecodeRun>
+    where
+        E: FnMut(u32, Option<TokenLogprobEntry>) -> StepOutcome,
+    {
+        use pmetal_cache::prefix_cache::CacheWhy;
+        use pmetal_models::generation::{
+            decode_pipelined, run_cached_prefill_chunks_at, token_logprobs,
+        };
+        use pmetal_runtime::inline_array::{GenerationStream, WiredLimit};
+
+        let _wired = WiredLimit::max();
+        let _stream = GenerationStream::enter();
+
+        let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
+        let mut first_token_time_ms: Option<f64> = None;
+        let mut finish_reason: &'static str = "length";
+        let mut cancelled = false;
+
+        // === Prefix-cache lookup ===
+        //
+        // If the incoming prompt is a strict extension of a cached
+        // prefix (under the matching model/adapter namespace and tenant
+        // `cache_salt`), restore the KV state and prefill only the suffix.
+        // A prompt with media skips it: the cache is keyed by token ids,
+        // and an image's tokens are the same placeholder id whatever it shows.
+        //
+        // Scoring the prompt needs the logits of every prompt position, so it
+        // is prefilled in full and takes no hit.
+        if prompt_logprobs_top_n.is_some() && media.is_some() {
+            return Err(ServeError::BadRequest(
+                "prompt log-probabilities are not available for a prompt with images or videos"
+                    .into(),
+            ));
+        }
+        let prefix_cache =
+            prefix_cache.filter(|_| media.is_none() && prompt_logprobs_top_n.is_none());
+        let prefix_cache_enabled = prefix_cache
+            .as_ref()
+            .is_some_and(|pc| pc.lock().is_ok_and(|g| g.is_enabled()));
+        let is_hybrid = mamba_cache.is_some();
+        let expected_mamba_layers = mamba_cache.as_ref().map(|mc| mc.num_layers());
+        let mut preserved_marks: Vec<(usize, pmetal_cache::kv_cache::MambaCache)> = Vec::new();
+        let prefix_hit_len: usize = if prefix_cache_enabled && let Some(pc) = prefix_cache.as_ref()
+        {
+            let mut guard = match pc.lock() {
+                Ok(g) => g,
+                Err(_) => return Err(ServeError::Busy),
+            };
+            match guard.lookup_with_diagnostics(
+                input_ids,
+                cache.config(),
+                expected_mamba_layers,
+                cache_salt,
+            ) {
+                Ok(outcome) => match outcome.hit {
+                    Some(hit) => {
+                        if is_hybrid && hit.restored_state.is_none() {
+                            Self::record_cache_why(cache_why, CacheWhy::NoPrefix);
+                            0
+                        } else {
+                            // Replace the freshly-allocated caches with the restored snapshot.
+                            *cache = hit.restored_cache;
+                            if let Some(state) = hit.restored_state {
+                                *mamba_cache = Some(state);
+                            }
+                            preserved_marks = hit.preserved_marks;
+                            Self::record_cache_why(cache_why, CacheWhy::Hit);
+                            tracing::debug!(
+                                target: "pmetal_serve::prefix_cache",
+                                "prefix cache hit: {}/{} tokens restored (hybrid={}, salt={:#x})",
+                                hit.prefix_len,
+                                input_ids.len(),
+                                is_hybrid,
+                                cache_salt,
+                            );
+                            hit.prefix_len
+                        }
+                    }
+                    None => {
+                        Self::record_cache_why(cache_why, outcome.why);
+                        0
+                    }
+                },
+                Err(e) => {
+                    // Dynamic KV cache policy can switch CacheMode (e.g.
+                    // Standard -> Quantized) as prompt length crosses a
+                    // memory threshold; treat a mode mismatch as a cache
+                    // miss rather than failing the request with 500.
+                    tracing::debug!(
+                        target: "pmetal_serve::prefix_cache",
+                        "prefix cache miss due to cache mode shift: {e}"
+                    );
+                    Self::record_cache_why(cache_why, CacheWhy::AdapterMismatch);
+                    0
+                }
+            }
+        } else {
+            Self::record_cache_why(cache_why, CacheWhy::Disabled);
+            0
+        };
+
+        let prefill_slice: &[u32] = &input_ids[prefix_hit_len..];
+
+        // === Prefill (chunked, on possibly shortened suffix) ===
+        //
+        // `run_cached_prefill_chunks_at` calls `forward` once per chunk, on
+        // the generation stream this decode holds. Chunks shrink as the
+        // cache deepens (counting a restored prefix), so none runs past the
+        // GPU watchdog near the end of a long context. For hybrid models with
+        // prefix caching active, we pause at periodic/tail/retry boundaries to
+        // snapshot `MambaCache` marks so later diverged or retried requests
+        // still reuse most of the prefill.
+        let mut hybrid_marks: Vec<(usize, pmetal_cache::kv_cache::MambaCache)> = preserved_marks;
+        let prefill_logits = match (media, prompt_logprobs_top_n) {
+            (None, None) if is_hybrid && prefix_cache_enabled && !prefill_slice.is_empty() => {
+                let boundaries = Self::hybrid_prefill_boundaries(
+                    prefix_hit_len,
+                    input_ids.len(),
+                    cache.config().max_seq_len,
+                );
+                let mut cursor = prefix_hit_len;
+                let mut final_logits = None;
+                for (b_idx, &boundary) in boundaries.iter().enumerate() {
+                    let seg = &input_ids[cursor..boundary];
+                    let logits =
+                        run_cached_prefill_chunks_at(seg, cursor, prefill_step_size, |chunk| {
+                            model.forward_with_hybrid_cache_last(
+                                chunk,
+                                None,
+                                Some(cache),
+                                mamba_cache.as_mut(),
+                            )
+                        });
+                    match logits {
+                        Ok(l) => {
+                            let is_last = b_idx + 1 == boundaries.len();
+                            if !is_last {
+                                l.eval();
+                                cache.eval();
+                                if let Some(mc) = mamba_cache.as_ref() {
+                                    mc.eval();
+                                    hybrid_marks.push((boundary, mc.clone()));
+                                }
+                                pmetal_runtime::inline_array::clear_cache();
+                            } else {
+                                final_logits = Some(l);
+                            }
+                        }
+                        Err(e) => {
+                            return Err(ServeError::Model(e));
+                        }
+                    }
+                    cursor = boundary;
+                }
+                Ok(final_logits.expect("at least one boundary for non-empty prefill"))
+            }
+            (None, None) => run_cached_prefill_chunks_at(
+                prefill_slice,
+                prefix_hit_len,
+                prefill_step_size,
+                |chunk| {
+                    // Only the last chunk's last position is sampled from.
+                    model.forward_with_hybrid_cache_last(
+                        chunk,
+                        None,
+                        Some(cache),
+                        mamba_cache.as_mut(),
+                    )
+                },
+            ),
+            (None, Some(top_n)) => {
+                let mut scored = Vec::with_capacity(input_ids.len().saturating_sub(1));
+                let logits = Self::prefill_scoring(
+                    model,
+                    cache,
+                    mamba_cache.as_mut(),
+                    input_ids,
+                    prefill_step_size,
+                    top_n,
+                    &mut scored,
+                );
+                if logits.is_ok() {
+                    on_prompt_logprobs(scored);
+                }
+                logits
+            }
+            (Some(media), _) => Self::prefill_media(model, media, cache, mamba_cache.as_mut()),
+        }
+        .map_err(ServeError::Model)?;
+
+        // === Cache the full-prompt KV state for future hits ===
+        if prefix_cache_enabled
+            && !prefill_slice.is_empty()
+            && let Some(pc) = prefix_cache.as_ref()
+            && let Ok(mut guard) = pc.lock()
+        {
+            prefill_logits.eval();
+            cache.eval();
+            if let Some(mc) = mamba_cache.as_ref() {
+                mc.eval();
+                hybrid_marks.push((input_ids.len(), mc.clone()));
+                guard.insert_with_marks_and_salt(input_ids, cache, hybrid_marks, cache_salt);
+            } else {
+                guard.insert_with_salt(input_ids, cache, cache_salt);
+            }
+        }
+
+        let first_logits = crate::continuous_driver::extract_last_logits(&prefill_logits)?;
+        let mut decode_error: Option<ServeError> = None;
+
+        // === Decode loop with 1-step look-ahead ===
+        //
+        // `decode_pipelined` queues token(i+1)'s forward before token(i) is
+        // read back, and the sampler's penalties take each sampled token in
+        // on the GPU, so no step's history lags the host.
+        let outcome = decode_pipelined(
+            &first_logits,
+            sampler,
+            max_tokens,
+            |next_input, i| {
+                let next_full =
+                    Self::decode_step(model, media, next_input, i, cache, mamba_cache.as_mut())
+                        .map_err(ServeError::Model)
+                        .map_err(|e| {
+                            let message = e.to_string();
+                            decode_error = Some(e);
+                            pmetal_runtime::compat::Exception::custom(message)
+                        })?;
+                crate::continuous_driver::extract_last_logits(&next_full).inspect_err(|e| {
+                    decode_error = Some(ServeError::Model(
+                        pmetal_runtime::compat::Exception::custom(e.to_string()),
+                    ));
+                })
+            },
+            |token, logits| {
+                if first_token_time_ms.is_none() {
+                    first_token_time_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+                }
+
+                // Stop-token check (before any side-effects).
+                if stop_tokens.contains(&token) {
+                    finish_reason = "stop";
+                    return std::ops::ControlFlow::Break(());
+                }
+
+                // Optional logprobs: compute from the RAW last-position
+                // logits (the sampler's filtered log-probs aren't suitable
+                // for OpenAI-style reporting). Cheap when top_n is small.
+                let logprob_entry = match logprobs_top_n {
+                    Some(top_n) => match token_logprobs(logits, token, top_n + 1) {
+                        Ok((lp, mut top)) => {
+                            top.retain(|(tok, _)| *tok != token);
+                            top.truncate(top_n);
+                            Some(TokenLogprobEntry {
+                                token,
+                                logprob: lp,
+                                top_logprobs: top,
+                            })
+                        }
+                        Err(_) => None,
+                    },
+                    None => None,
+                };
+
+                generated.push(token);
+
+                // Emit to the caller, logprob entry and all.
+                match on_token(token, logprob_entry) {
+                    StepOutcome::Continue => {}
+                    StepOutcome::Cancel => {
+                        cancelled = true;
+                        return std::ops::ControlFlow::Break(());
+                    }
+                }
+
+                // Stop-sequence detection on decoded text (multi-token
+                // suffix match via tokenizer). The tokens that complete the
+                // match are kept: where the text is cut is the reply's
+                // business (see `crate::stop`), and a token can hold text
+                // before the stop sequence.
+                if detect_stop_sequence_suffix(tokenizer, &generated, stop_sequences).is_some() {
+                    finish_reason = "stop";
+                    return std::ops::ControlFlow::Break(());
+                }
+                std::ops::ControlFlow::Continue(())
+            },
+        );
+        if let Err(e) = outcome {
+            return Err(decode_error.take().unwrap_or(ServeError::Model(e)));
+        }
+
+        if cancelled {
+            finish_reason = "cancelled";
+        }
+
+        let completion_tokens = generated.len();
+        Ok(DecodeRun {
+            speculative: None,
+            cached_prompt_tokens: prefix_hit_len,
+            finish_reason,
+            first_token_time_ms,
+            completion_tokens,
+        })
+    }
+}

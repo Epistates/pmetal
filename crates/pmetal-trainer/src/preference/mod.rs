@@ -230,7 +230,12 @@ impl PreferenceTrainer {
                     .collect();
                 let logps = batch_log_probs(model, &seqs, normalized)?;
                 let mut halves = pmetal_runtime::compat::ops::split(&logps, 2, 0).into_iter();
-                let (chosen, rejected) = (halves.next().unwrap(), halves.next().unwrap());
+                let chosen = halves.next().ok_or_else(|| {
+                    Exception::custom("expected chosen half from log_probs split")
+                })?;
+                let rejected = halves.next().ok_or_else(|| {
+                    Exception::custom("expected rejected half from log_probs split")
+                })?;
                 let reference = reference.as_ref().map(|r| {
                     let c: Vec<f32> = idx.iter().map(|&i| r[i].0).collect();
                     let l: Vec<f32> = idx.iter().map(|&i| r[i].1).collect();

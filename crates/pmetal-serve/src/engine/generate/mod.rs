@@ -1,0 +1,362 @@
+//! High-level generate, speculative decode, embedding, KV prefill, and streaming entry points.
+
+#[allow(unused_imports)]
+use super::*;
+
+impl InferenceEngine {
+    /// Run one request on the GPU, on the model thread. `on_token` sees each
+    /// token as it is generated. Returns the run and when it started.
+    pub(super) fn generate_on_model<E>(
+        state: &mut EngineState,
+        ctx: &GpuRequestContext,
+        request: GpuRequest,
+        on_prompt_logprobs: impl FnOnce(Vec<TokenLogprobEntry>),
+        on_token: E,
+    ) -> ServeResult<(DecodeRun, Instant)>
+    where
+        E: FnMut(u32, Option<TokenLogprobEntry>) -> StepOutcome,
+    {
+        if request.input_ids.is_empty() {
+            return Err(ServeError::BadRequest("the prompt is empty".into()));
+        }
+        state.activate_adapter(
+            request.adapter.as_deref(),
+            &ctx.prefix_cache,
+            &ctx.active_adapter,
+            true,
+        )?;
+        let start = Instant::now();
+        let media = match request.media.as_deref() {
+            Some(media) => Some(Self::media_forward(
+                state,
+                &ctx.model_path,
+                &request.input_ids,
+                media,
+            )?),
+            None => None,
+        };
+        // A request the drafter can serve runs on it: the target's own tokens,
+        // sooner. What it cannot (the target's per-token log-probabilities,
+        // the prompt's, an image) takes the plain path below: the reply is the
+        // same either way.
+        if state.speculator.is_some()
+            && request.media.is_none()
+            && request.logprobs_top_n.is_none()
+            && request.prompt_logprobs_top_n.is_none()
+        {
+            return Self::generate_speculatively(state, ctx, request, start, on_token);
+        }
+        let model = &mut state.model;
+        let (mut cache, mut mamba_cache) =
+            Self::create_request_caches(model, &ctx.model_path, ctx.max_seq_len, ctx.cache_request);
+        let max_tokens = request.gen_config.max_new_tokens;
+        let stop_tokens = request.gen_config.stop_tokens.clone();
+        let prefill_step_size = request.gen_config.prefill_step_size;
+        let mut sampler = request.gen_config.sampler(&request.input_ids);
+        if let Some(budget) = request.thinking_budget {
+            sampler = sampler.with_processor(
+                crate::structured::ThinkingBudget::new(
+                    ctx.tokenizer.as_ref(),
+                    &request.input_ids,
+                    budget,
+                )
+                .processor(),
+            );
+        }
+        if let Some(constraint) = &request.constraint {
+            sampler = sampler.with_processor(constraint.processor());
+        }
+        let run = Self::run_async_decode(
+            model,
+            &mut cache,
+            &mut mamba_cache,
+            &mut sampler,
+            ctx.tokenizer.as_ref(),
+            &request.input_ids,
+            max_tokens,
+            &stop_tokens,
+            &request.stop_sequences,
+            request.logprobs_top_n,
+            request.prompt_logprobs_top_n,
+            prefill_step_size,
+            Some(&ctx.prefix_cache),
+            request.cache_salt,
+            request.cache_why.as_ref(),
+            media.as_ref(),
+            start,
+            on_prompt_logprobs,
+            on_token,
+        )?;
+        Ok((run, start))
+    }
+
+    /// Decode `request` with the engine's drafter: the same sampler, stop
+    /// tokens, stop sequences and cancellation as [`run_async_decode`]
+    /// (the tokens come a round at a time, not one at a time), and the same
+    /// tokens.
+    ///
+    /// [`run_async_decode`]: Self::run_async_decode
+    pub(super) fn generate_speculatively<E>(
+        state: &mut EngineState,
+        ctx: &GpuRequestContext,
+        request: GpuRequest,
+        start: Instant,
+        mut on_token: E,
+    ) -> ServeResult<(DecodeRun, Instant)>
+    where
+        E: FnMut(u32, Option<TokenLogprobEntry>) -> StepOutcome,
+    {
+        use pmetal_runtime::inline_array::{GenerationStream, WiredLimit};
+
+        let EngineState {
+            model, speculator, ..
+        } = state;
+        let speculator = speculator
+            .as_mut()
+            .ok_or_else(|| ServeError::Internal("no drafter is loaded".into()))?;
+        let _wired = WiredLimit::max();
+        let _stream = GenerationStream::enter();
+
+        let mut sampler = request.gen_config.sampler(&request.input_ids);
+        if let Some(budget) = request.thinking_budget {
+            sampler = sampler.with_processor(
+                crate::structured::ThinkingBudget::new(
+                    ctx.tokenizer.as_ref(),
+                    &request.input_ids,
+                    budget,
+                )
+                .processor(),
+            );
+        }
+        if let Some(constraint) = &request.constraint {
+            sampler = sampler.with_processor(constraint.processor());
+        }
+        let mut generated: Vec<u32> = Vec::with_capacity(request.gen_config.max_new_tokens);
+        let mut first_token_time_ms: Option<f64> = None;
+        let mut finish_reason: &'static str = "length";
+        let mut cancelled = false;
+        let tokenizer = ctx.tokenizer.as_ref();
+
+        let base_cache = model.create_cache(ctx.max_seq_len);
+        let selection = select_cache_mode_for_model(
+            base_cache.config(),
+            &ctx.model_path,
+            model.num_parameters(),
+            ctx.cache_request,
+        );
+        // Speculator's internal prefix cache helper does not carry per-tenant
+        // salts; bypass prefix cache on salted requests so tenants stay isolated.
+        let spec_prefix_cache = (request.cache_salt == 0).then_some(&*ctx.prefix_cache);
+        let run = speculator
+            .generate_with_options(
+                model,
+                &request.input_ids,
+                &request.gen_config,
+                sampler,
+                selection.mode,
+                spec_prefix_cache,
+                |token| {
+                    if first_token_time_ms.is_none() {
+                        first_token_time_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    // A stop token never arrives here: the drafter ends the
+                    // generation at it, and says so in the run.
+                    generated.push(token);
+                    if let StepOutcome::Cancel = on_token(token, None) {
+                        cancelled = true;
+                        return false;
+                    }
+                    // As in the plain path, the tokens that complete a stop
+                    // sequence are kept: where the text is cut is the
+                    // reply's business (see `crate::stop`).
+                    if detect_stop_sequence_suffix(tokenizer, &generated, &request.stop_sequences)
+                        .is_some()
+                    {
+                        finish_reason = "stop";
+                        return false;
+                    }
+                    if generated.len() % 256 == 0 {
+                        pmetal_runtime::inline_array::clear_cache();
+                    }
+                    true
+                },
+            )
+            .map_err(ServeError::Model)?;
+        pmetal_runtime::check_unobserved_error()
+            .map_err(|e| ServeError::Internal(format!("speculative decoding: {e}")))?;
+
+        let spec_why = if spec_prefix_cache.is_none() {
+            pmetal_cache::prefix_cache::CacheWhy::Disabled
+        } else if run.cached_prompt_tokens > 0 {
+            pmetal_cache::prefix_cache::CacheWhy::Hit
+        } else {
+            pmetal_cache::prefix_cache::CacheWhy::NoPrefix
+        };
+        Self::record_cache_why(request.cache_why.as_ref(), spec_why);
+
+        if run.stopped_by_token {
+            finish_reason = "stop";
+        }
+        if cancelled {
+            finish_reason = "cancelled";
+        }
+        Ok((
+            DecodeRun {
+                speculative: Some(SpeculativeUsage {
+                    drafted_tokens: run.drafted_tokens,
+                    accepted_tokens: run.accepted_tokens,
+                }),
+                cached_prompt_tokens: run.cached_prompt_tokens,
+                finish_reason,
+                first_token_time_ms,
+                completion_tokens: generated.len(),
+            },
+            start,
+        ))
+    }
+
+    /// Run one request on the GPU, on the model thread, streaming its tokens
+    /// into `tx` and finishing with `Done` or `Error`. Stops early, without
+    /// `Done`, when the receiver has gone.
+    pub(super) fn stream_on_model(
+        state: &mut EngineState,
+        ctx: &GpuRequestContext,
+        request: GpuRequest,
+        tx: &tokio::sync::mpsc::Sender<TokenEvent>,
+    ) {
+        let prompt_tokens = request.input_ids.len();
+
+        let run = Self::generate_on_model(
+            state,
+            ctx,
+            request,
+            |scored| {
+                // A client that has gone shows at the first token.
+                let _ = send_bounded(tx, TokenEvent::PromptLogprobs(scored));
+            },
+            |token, logprob| {
+                if !send_bounded(tx, TokenEvent::Token { id: token, logprob }) {
+                    StepOutcome::Cancel
+                } else {
+                    StepOutcome::Continue
+                }
+            },
+        );
+        let (run, start) = match run {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = send_bounded(tx, TokenEvent::Error(e.to_string()));
+                return;
+            }
+        };
+        // If the client dropped mid-stream, nothing is listening for Done.
+        if run.finish_reason == "cancelled" {
+            return;
+        }
+        let metrics = RequestMetrics {
+            cached_prompt_tokens: run.cached_prompt_tokens,
+            speculative: run.speculative,
+            ..Self::build_metrics(
+                start,
+                prompt_tokens,
+                run.completion_tokens,
+                run.first_token_time_ms,
+            )
+        };
+        let _ = send_bounded(
+            tx,
+            TokenEvent::Done {
+                finish_reason: run.finish_reason.to_string(),
+                metrics,
+                stripped_tokens: 0,
+            },
+        );
+    }
+
+    /// Generate tokens from input IDs (non-streaming).
+    ///
+    /// Returns `(generated_tokens, logprobs, finish_reason, metrics)`.
+    ///
+    /// `logprobs` is `Some(vec_with_one_entry_per_token)` when the caller
+    /// set `params.logprobs_top_n` to `Some(n)` — the accelerated ANE/CPU
+    /// paths cannot collect logprobs, and they only understand token-ID stop
+    /// conditions, so they are bypassed whenever logprobs or raw text stop
+    /// sequences are requested.
+    pub async fn generate(
+        &self,
+        input_ids: &[u32],
+        params: SamplingParams,
+    ) -> ServeResult<(
+        Vec<u32>,
+        Option<Vec<TokenLogprobEntry>>,
+        String,
+        RequestMetrics,
+    )> {
+        self.generate_prompt(&PreparedPrompt::from_tokens(input_ids.to_vec()), params)
+            .await
+    }
+
+    /// [`generate`](Self::generate) for a prepared prompt, which may carry
+    /// images or videos (see [`prepare_chat`](Self::prepare_chat)).
+    ///
+    /// Runs through [`generate_streaming_prompt`](Self::generate_streaming_prompt)
+    /// and collects its tokens, so the two cannot disagree; the stop
+    /// sequences end the generation but the tokens that complete one are
+    /// kept (see [`crate::stop`] for cutting the text).
+    pub async fn generate_prompt(
+        &self,
+        prompt: &PreparedPrompt,
+        params: SamplingParams,
+    ) -> ServeResult<(
+        Vec<u32>,
+        Option<Vec<TokenLogprobEntry>>,
+        String,
+        RequestMetrics,
+    )> {
+        Self::validate_params(&params, self.max_seq_len)?;
+        let wants_logprobs = params.logprobs_top_n.is_some();
+        let mut rx = self.generate_streaming_prompt(prompt, params);
+        let mut tokens = Vec::new();
+        let mut logprobs = wants_logprobs.then(Vec::new);
+        while let Some(event) = rx.recv().await {
+            match event {
+                TokenEvent::Token { id, logprob } => {
+                    tokens.push(id);
+                    if let (Some(all), Some(entry)) = (logprobs.as_mut(), logprob) {
+                        all.push(entry);
+                    }
+                }
+                TokenEvent::Done {
+                    finish_reason,
+                    metrics,
+                    ..
+                } => return Ok((tokens, logprobs, finish_reason, metrics)),
+                TokenEvent::Error(message) => return Err(ServeError::Internal(message)),
+                // Not reported here; a caller that wants them reads the stream.
+                TokenEvent::PromptLogprobs(_) => {}
+            }
+        }
+        Err(ServeError::Internal(
+            "generation ended without a result".into(),
+        ))
+    }
+
+    /// How this model embeds, as its sentence-transformers files say (or the
+    /// defaults when it ships none): the pooling it was trained with, whether
+    /// its vectors are unit length, and the longest input it takes.
+    pub fn embedding_defaults(&self) -> EmbeddingDefaults {
+        self.embedding
+    }
+
+    /// Tokenize `text` for embedding as the model's tokenizer does: its own
+    /// post-processor adds the special tokens the model was trained with
+    /// (`[CLS]`/`[SEP]` for BERT, the end-of-text token Qwen3-Embedding pools
+    /// its last-token vector at, a BOS for models that take one).
+    pub fn tokenize_for_embedding(&self, text: &str) -> ServeResult<Vec<u32>> {
+        self.tokenizer
+            .encode_with_special_tokens(text)
+            .map_err(|e| ServeError::Tokenizer(e.to_string()))
+    }
+}
+
+mod embed_prefill;

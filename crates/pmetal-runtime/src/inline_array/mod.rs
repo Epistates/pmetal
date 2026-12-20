@@ -136,7 +136,7 @@ impl EvalToken {
 
     #[inline]
     pub fn unwrap(self) {
-        self.into_result().unwrap();
+        self.into_result().expect("runtime operation failed");
     }
 
     #[inline]

@@ -129,8 +129,14 @@ pub(super) fn attn_forward(
                 head_dim,
                 dtype_for_dummy,
             );
-            let cache_keys = cache.keys.take().unwrap();
-            let cache_vals = cache.values.take().unwrap();
+            let cache_keys = cache
+                .keys
+                .take()
+                .expect("invariant: cache.keys allocated by alloc_or_grow_kv");
+            let cache_vals = cache
+                .values
+                .take()
+                .expect("invariant: cache.values allocated by alloc_or_grow_kv");
             let temp_tuning_enabled = lw.attn_temperature_tuning > 0 && !lw.use_rope;
             let (output, new_cache_keys, new_cache_vals) =
                 InlineArray::compiled_llama4_attn_layer_fixed(
@@ -371,12 +377,18 @@ pub(super) fn attn_forward(
         let start_q = [0, 0, prev, 0];
         let stop_kp = [b, n_kv_heads, next, packed_dim];
         let stop_ks = [b, n_kv_heads, next, scales_dim];
-        let qk_ref = cache.quantized_keys.as_mut().unwrap();
+        let qk_ref = cache
+            .quantized_keys
+            .as_mut()
+            .expect("invariant: quantized_keys allocated by ensure_capacity");
         qk_ref.packed = qk_ref.packed.slice_set(&kp, &start_q, &stop_kp);
         qk_ref.scales = qk_ref.scales.slice_set(&ks, &start_q, &stop_ks);
         qk_ref.biases = qk_ref.biases.slice_set(&kb, &start_q, &stop_ks);
 
-        let qv_ref = cache.quantized_values.as_mut().unwrap();
+        let qv_ref = cache
+            .quantized_values
+            .as_mut()
+            .expect("invariant: quantized_values allocated by ensure_capacity");
         qv_ref.packed = qv_ref.packed.slice_set(&vp, &start_q, &stop_kp);
         qv_ref.scales = qv_ref.scales.slice_set(&vs, &start_q, &stop_ks);
         qv_ref.biases = qv_ref.biases.slice_set(&vb, &start_q, &stop_ks);
@@ -384,7 +396,10 @@ pub(super) fn attn_forward(
         cache.offset = next;
 
         // Slice valid portions
-        let qk = cache.quantized_keys.as_ref().unwrap();
+        let qk = cache
+            .quantized_keys
+            .as_ref()
+            .expect("invariant: quantized_keys allocated by ensure_capacity");
         let cached_kp = qk
             .packed
             .slice(&[0, 0, kv_start, 0], &[b, n_kv_heads, next, packed_dim]);
@@ -394,7 +409,10 @@ pub(super) fn attn_forward(
         let cached_kb = qk
             .biases
             .slice(&[0, 0, kv_start, 0], &[b, n_kv_heads, next, scales_dim]);
-        let qv = cache.quantized_values.as_ref().unwrap();
+        let qv = cache
+            .quantized_values
+            .as_ref()
+            .expect("invariant: quantized_values allocated by ensure_capacity");
         let cached_vp = qv
             .packed
             .slice(&[0, 0, kv_start, 0], &[b, n_kv_heads, next, packed_dim]);
@@ -482,23 +500,22 @@ pub(super) fn attn_forward(
 
         let start_coord = [0, 0, prev, 0];
         let stop_coord = [b, n_kv_heads, next, head_dim];
-        let k_buf = cache.keys.take().unwrap();
-        let v_buf = cache.values.take().unwrap();
-        cache.keys = Some(k_buf.slice_set(&keys, &start_coord, &stop_coord));
-        cache.values = Some(v_buf.slice_set(&values, &start_coord, &stop_coord));
-        cache.offset = next;
-
-        // Valid portion of KV cache
-        let valid_keys = cache
+        let k_buf = cache
             .keys
-            .as_ref()
-            .unwrap()
-            .slice(&[0, 0, kv_start, 0], &[b, n_kv_heads, next, head_dim]);
-        let valid_values = cache
+            .take()
+            .expect("invariant: cache.keys allocated by alloc_or_grow_kv");
+        let v_buf = cache
             .values
-            .as_ref()
-            .unwrap()
-            .slice(&[0, 0, kv_start, 0], &[b, n_kv_heads, next, head_dim]);
+            .take()
+            .expect("invariant: cache.values allocated by alloc_or_grow_kv");
+        let k_buf = k_buf.slice_set(&keys, &start_coord, &stop_coord);
+        let v_buf = v_buf.slice_set(&values, &start_coord, &stop_coord);
+        // Valid portion of KV cache
+        let valid_keys = k_buf.slice(&[0, 0, kv_start, 0], &[b, n_kv_heads, next, head_dim]);
+        let valid_values = v_buf.slice(&[0, 0, kv_start, 0], &[b, n_kv_heads, next, head_dim]);
+        cache.keys = Some(k_buf);
+        cache.values = Some(v_buf);
+        cache.offset = next;
 
         // SDPA
         if lw.use_rope {

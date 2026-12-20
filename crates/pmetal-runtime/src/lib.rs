@@ -24,6 +24,8 @@
 //! The crate builds MLX from source and links it statically; the crate
 //! README lists the environment variables that control that build.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 #[macro_use]
 mod bridge_extern;
 

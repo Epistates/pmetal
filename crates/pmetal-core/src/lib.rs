@@ -14,6 +14,7 @@
 //! - Secure handling of secrets (tokens, credentials)
 
 #![warn(missing_docs)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 // Lets `#[derive(JobSpec)]` macros in this crate's own modules resolve their
 // generated `::pmetal_core::*` paths correctly. Standard self-rename pattern

@@ -1,0 +1,454 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, Bool, ProtocolObject};
+use objc2::{msg_send, sel};
+use objc2_metal::{MTLCommandBuffer, MTLDevice};
+
+use crate::ane::iosurface::IoSurface;
+use crate::buffer::MetalBuffer;
+use crate::context::MetalContext;
+use crate::error::{MetalError, Result};
+
+use super::plan::{ColumnSlice, SyncMode, SyncPreference};
+
+/// Zero-copy unified-memory matrix shared between ANE ([`IoSurface`]) and Metal
+/// GPU ([`MetalBuffer<f32>`]).
+///
+/// The backing allocation is page-aligned (`APPLE_PAGE_SIZE`, 16 KiB) so even
+/// small or odd matrix dimensions (`total_cols = 1`, `127`, `129`, etc.) wrap
+/// cleanly via [`IoSurface::as_metal_buffer_no_copy`] with identical virtual
+/// addresses on both sides.
+pub struct CoExecSurface {
+    /// Zero-copy `MetalBuffer<f32>` wrapping `surface`.
+    /// Declared before `surface` so Metal releases its handle first on drop.
+    buffer: MetalBuffer<f32>,
+    /// Underlying page-aligned `IOSurface` passed to ANE kernels.
+    surface: IoSurface,
+    /// Number of columns (channel axis `C` of `[C, S]`).
+    cols: usize,
+    /// Number of elements per column (spatial axis `S` of `[C, S]`).
+    inner_dim: usize,
+}
+
+impl CoExecSurface {
+    /// Allocate a zero-copy page-aligned `[cols, inner_dim]` `f32` shared surface.
+    pub fn new_f32(
+        ctx: &MetalContext,
+        cols: usize,
+        inner_dim: usize,
+        read_only: bool,
+    ) -> Result<Self> {
+        let logical_elems = cols.checked_mul(inner_dim).ok_or_else(|| {
+            MetalError::InvalidConfig(format!(
+                "CoExecSurface shape overflow: {cols} x {inner_dim}"
+            ))
+        })?;
+        let logical_bytes = logical_elems
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| {
+                MetalError::InvalidConfig(format!(
+                    "CoExecSurface byte size overflow: {logical_elems} f32 elements"
+                ))
+            })?;
+        let surface = IoSurface::new_page_aligned(logical_bytes.max(std::mem::size_of::<f32>()))?;
+        let buffer = surface.as_metal_buffer_no_copy::<f32>(ctx, read_only)?;
+        Ok(Self {
+            buffer,
+            surface,
+            cols,
+            inner_dim,
+        })
+    }
+
+    /// Number of logical columns (`C`).
+    #[inline]
+    #[must_use]
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// Number of logical elements per column (`S`).
+    #[inline]
+    #[must_use]
+    pub fn inner_dim(&self) -> usize {
+        self.inner_dim
+    }
+
+    /// Total logical `f32` elements (`cols * inner_dim`).
+    #[inline]
+    #[must_use]
+    pub fn logical_len(&self) -> usize {
+        self.cols * self.inner_dim
+    }
+
+    /// Borrow the underlying `IoSurface` for ANE dispatch or slice I/O.
+    #[inline]
+    #[must_use]
+    pub fn surface(&self) -> &IoSurface {
+        &self.surface
+    }
+
+    /// Borrow the zero-copy `MetalBuffer<f32>` sharing the exact same memory.
+    #[inline]
+    #[must_use]
+    pub fn metal_buffer(&self) -> &MetalBuffer<f32> {
+        &self.buffer
+    }
+
+    /// Write full `[cols, inner_dim]` `f32` matrix into the shared surface.
+    pub fn write_all_f32(&self, data: &[f32]) -> Result<()> {
+        let expected = self.logical_len();
+        if data.len() != expected {
+            return Err(MetalError::BufferSizeMismatch {
+                expected,
+                actual: data.len(),
+            });
+        }
+        if expected > 0 {
+            self.surface
+                .write_f32_at(0, data, self.cols, self.inner_dim);
+        }
+        Ok(())
+    }
+
+    /// Read full `[cols, inner_dim]` `f32` matrix out of the shared surface.
+    pub fn read_all_f32(&self) -> Vec<f32> {
+        let expected = self.logical_len();
+        let mut out = vec![0.0f32; expected];
+        if expected > 0 {
+            self.surface
+                .read_f32(&mut out, 0, self.cols, self.inner_dim);
+        }
+        out
+    }
+
+    /// Read a single [`ColumnSlice`] of `[slice.len, inner_dim]` `f32` elements.
+    pub fn read_slice_f32(&self, slice: &ColumnSlice, dst: &mut [f32]) -> Result<()> {
+        if slice.end() > self.cols {
+            return Err(MetalError::InvalidConfig(format!(
+                "slice {:?} exceeds CoExecSurface cols {}",
+                slice.range(),
+                self.cols
+            )));
+        }
+        let expected = slice.element_len(self.inner_dim);
+        if dst.len() != expected {
+            return Err(MetalError::BufferSizeMismatch {
+                expected,
+                actual: dst.len(),
+            });
+        }
+        if expected > 0 {
+            self.surface
+                .read_f32(dst, slice.start, slice.len, self.inner_dim);
+        }
+        Ok(())
+    }
+
+    /// Write a single [`ColumnSlice`] of `[slice.len, inner_dim]` `f32` elements.
+    pub fn write_slice_f32(&self, slice: &ColumnSlice, data: &[f32]) -> Result<()> {
+        if slice.end() > self.cols {
+            return Err(MetalError::InvalidConfig(format!(
+                "slice {:?} exceeds CoExecSurface cols {}",
+                slice.range(),
+                self.cols
+            )));
+        }
+        let expected = slice.element_len(self.inner_dim);
+        if data.len() != expected {
+            return Err(MetalError::BufferSizeMismatch {
+                expected,
+                actual: data.len(),
+            });
+        }
+        if expected > 0 {
+            self.surface
+                .write_f32_at(slice.start, data, slice.len, self.inner_dim);
+        }
+        Ok(())
+    }
+}
+
+/// Owned Objective-C `MTLSharedEvent` handle bound dynamically via `objc2`
+/// (avoiding extra feature flags on `objc2-metal`).
+struct SharedEventHandle {
+    raw: Retained<AnyObject>,
+    supports_timed_wait: bool,
+}
+
+#[allow(unsafe_code)]
+// SAFETY: Apple documents `MTLSharedEvent` as thread-safe for signaling,
+// querying `signaledValue`, encoding on command buffers, and waiting across threads.
+unsafe impl Send for SharedEventHandle {}
+#[allow(unsafe_code)]
+// SAFETY: see above.
+unsafe impl Sync for SharedEventHandle {}
+
+impl SharedEventHandle {
+    fn try_new(device: &ProtocolObject<dyn MTLDevice>) -> Option<Self> {
+        #[allow(unsafe_code)]
+        // SAFETY: `MTLDevice` inherits `NSObjectProtocol`; querying selector support is read-only.
+        let supports_new: Bool =
+            unsafe { msg_send![device, respondsToSelector: sel!(newSharedEvent)] };
+        if !supports_new.as_bool() {
+            return None;
+        }
+        let raw: Option<Retained<AnyObject>> = objc2::rc::autoreleasepool(|_| {
+            #[allow(unsafe_code)]
+            // SAFETY: `device` confirmed `respondsToSelector:newSharedEvent`, which returns a
+            // +1 owned `id<MTLSharedEvent>` or `nil`; `msg_send!` adopts it into `Retained`.
+            unsafe {
+                msg_send![device, newSharedEvent]
+            }
+        });
+        let raw = raw?;
+        #[allow(unsafe_code)]
+        // SAFETY: `raw` is a live `MTLSharedEvent` implementing `NSObjectProtocol`.
+        let supports_timed_wait: Bool = unsafe {
+            msg_send![&*raw, respondsToSelector: sel!(waitUntilSignaledValue:timeoutMS:)]
+        };
+        Some(Self {
+            raw,
+            supports_timed_wait: supports_timed_wait.as_bool(),
+        })
+    }
+
+    fn signaled_value(&self) -> u64 {
+        #[allow(unsafe_code)]
+        // SAFETY: `self.raw` is a live `MTLSharedEvent` with `@property uint64_t signaledValue`.
+        unsafe {
+            msg_send![&*self.raw, signaledValue]
+        }
+    }
+
+    fn set_signaled_value(&self, value: u64) {
+        #[allow(unsafe_code)]
+        // SAFETY: `self.raw` is a live `MTLSharedEvent` with `setSignaledValue:(uint64_t)`.
+        unsafe {
+            let _: () = msg_send![&*self.raw, setSignaledValue: value];
+        }
+    }
+
+    fn encode_signal(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>, value: u64) -> bool {
+        #[allow(unsafe_code)]
+        // SAFETY: `cb` is a live `MTLCommandBuffer`; checking `respondsToSelector:` ensures
+        // `encodeSignalEvent:value:` is supported before passing live `MTLSharedEvent` `&*self.raw`.
+        unsafe {
+            let responds: Bool = msg_send![cb, respondsToSelector: sel!(encodeSignalEvent:value:)];
+            if !responds.as_bool() {
+                return false;
+            }
+            let _: () = msg_send![cb, encodeSignalEvent: &*self.raw, value: value];
+            true
+        }
+    }
+
+    fn encode_wait(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>, value: u64) -> bool {
+        #[allow(unsafe_code)]
+        // SAFETY: `cb` is a live `MTLCommandBuffer`; checking `respondsToSelector:` ensures
+        // `encodeWaitForEvent:value:` is supported before passing live `MTLSharedEvent` `&*self.raw`.
+        unsafe {
+            let responds: Bool = msg_send![cb, respondsToSelector: sel!(encodeWaitForEvent:value:)];
+            if !responds.as_bool() {
+                return false;
+            }
+            let _: () = msg_send![cb, encodeWaitForEvent: &*self.raw, value: value];
+            true
+        }
+    }
+
+    fn wait_until_signaled(&self, value: u64, timeout: Duration) -> bool {
+        if self.signaled_value() >= value {
+            return true;
+        }
+        if self.supports_timed_wait {
+            let timeout_ms = timeout.as_millis().min(u64::MAX as u128) as u64;
+            #[allow(unsafe_code)]
+            // SAFETY: `self.raw` confirmed `respondsToSelector:waitUntilSignaledValue:timeoutMS:`
+            // at creation; selector takes `(uint64_t, uint64_t)` and returns `BOOL`.
+            let ok: Bool = unsafe {
+                msg_send![&*self.raw, waitUntilSignaledValue: value, timeoutMS: timeout_ms]
+            };
+            return ok.as_bool();
+        }
+        // Fallback polling for macOS < 15 where `waitUntilSignaledValue:timeoutMS:` is absent.
+        let deadline = Instant::now() + timeout;
+        while self.signaled_value() < value {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
+    }
+}
+
+/// Synchronized handoff fence between ANE and Metal GPU.
+///
+/// Uses `MTLSharedEvent` when available and permitted by [`SyncPreference`],
+/// transparently falling back to command-buffer completion + host condvar
+/// synchronization otherwise.
+pub struct CoExecFence {
+    shared_event: Option<SharedEventHandle>,
+    next_ticket: AtomicU64,
+    cpu_state: (Mutex<u64>, Condvar),
+}
+
+impl std::fmt::Debug for CoExecFence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoExecFence")
+            .field("mode", &self.mode())
+            .field("signaled_value", &self.signaled_value())
+            .finish()
+    }
+}
+
+impl CoExecFence {
+    /// Construct a fence for `ctx`, respecting `preference`.
+    #[must_use]
+    pub fn new(ctx: &MetalContext, preference: SyncPreference) -> Self {
+        let shared_event = match preference {
+            SyncPreference::Auto => SharedEventHandle::try_new(ctx.device()),
+            SyncPreference::ForceCpuFence => None,
+        };
+        Self {
+            shared_event,
+            next_ticket: AtomicU64::new(1),
+            cpu_state: (Mutex::new(0), Condvar::new()),
+        }
+    }
+
+    /// Resolved synchronization mode for this fence.
+    #[inline]
+    #[must_use]
+    pub fn mode(&self) -> SyncMode {
+        if self.shared_event.is_some() {
+            SyncMode::SharedEvent
+        } else {
+            SyncMode::CpuFence
+        }
+    }
+
+    /// Allocate the next monotonically increasing handoff ticket (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub fn next_ticket(&self) -> u64 {
+        self.next_ticket.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Current signaled ticket value observed on this fence.
+    #[must_use]
+    pub fn signaled_value(&self) -> u64 {
+        let cpu_val = *self.cpu_state.0.lock().unwrap_or_else(|e| e.into_inner());
+        match &self.shared_event {
+            Some(ev) => ev.signaled_value().max(cpu_val),
+            None => cpu_val,
+        }
+    }
+
+    /// Encode a GPU-side signal for `ticket` on `cb` (must be called after all
+    /// command encoders on `cb` have ended and before `cb.commit()`).
+    ///
+    /// Returns `true` if a hardware `MTLSharedEvent` signal was encoded, or
+    /// `false` if the caller should rely on the CPU/command-buffer fallback.
+    pub fn encode_signal_on_command_buffer(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        ticket: u64,
+    ) -> bool {
+        match &self.shared_event {
+            Some(ev) => ev.encode_signal(cb, ticket),
+            None => false,
+        }
+    }
+
+    /// Encode a GPU-side wait for `ticket` on `cb` (e.g. waiting for an ANE
+    /// host-signaled stage before the GPU reads shared output).
+    pub fn encode_wait_on_command_buffer(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        ticket: u64,
+    ) -> bool {
+        match &self.shared_event {
+            Some(ev) => ev.encode_wait(cb, ticket),
+            None => false,
+        }
+    }
+
+    /// Signal `ticket` from the host / ANE thread.
+    pub fn signal_host(&self, ticket: u64) {
+        if let Some(ref ev) = self.shared_event {
+            if ev.signaled_value() < ticket {
+                ev.set_signaled_value(ticket);
+            }
+        }
+        let (lock, cvar) = &self.cpu_state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard < ticket {
+            *guard = ticket;
+            cvar.notify_all();
+        }
+    }
+
+    /// Wait until `ticket` is signaled, using `MTLSharedEvent` when encoded on
+    /// `cb`, or falling back safely to `cb.waitUntilCompleted()` / host condvar.
+    pub fn wait_for_handoff(
+        &self,
+        ticket: u64,
+        timeout: Duration,
+        cb: Option<&ProtocolObject<dyn MTLCommandBuffer>>,
+        gpu_event_encoded: bool,
+    ) -> Result<()> {
+        if gpu_event_encoded && let Some(ref ev) = self.shared_event {
+            if !ev.wait_until_signaled(ticket, timeout) {
+                return Err(MetalError::GpuTimeout {
+                    operation_id: ticket,
+                    timeout,
+                });
+            }
+            if let Some(cb) = cb {
+                cb.waitUntilCompleted();
+                if let Some(error) = cb.error() {
+                    return Err(MetalError::ExecutionFailed(error.to_string()));
+                }
+            }
+            self.signal_host(ticket);
+            return Ok(());
+        }
+
+        if let Some(cb) = cb {
+            cb.waitUntilCompleted();
+            if let Some(error) = cb.error() {
+                return Err(MetalError::ExecutionFailed(error.to_string()));
+            }
+            self.signal_host(ticket);
+            return Ok(());
+        }
+
+        let (lock, cvar) = &self.cpu_state;
+        let deadline = Instant::now() + timeout;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard < ticket {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(MetalError::GpuTimeout {
+                    operation_id: ticket,
+                    timeout,
+                });
+            };
+            let (next_guard, wait_res) = cvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if wait_res.timed_out() && *guard < ticket {
+                return Err(MetalError::GpuTimeout {
+                    operation_id: ticket,
+                    timeout,
+                });
+            }
+        }
+        Ok(())
+    }
+}

@@ -39,6 +39,8 @@
 //! [`CausalLMModel`]: traits::CausalLMModel
 //! [`DynamicModel`]: dispatcher::DynamicModel
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 #[cfg(feature = "ane")]
 mod ane_worker;
 pub mod architectures;

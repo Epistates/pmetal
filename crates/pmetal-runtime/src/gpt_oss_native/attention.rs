@@ -124,8 +124,14 @@ fn compiled_decode(
         );
         (prev, prev + 1)
     };
-    let cache_keys = cache.keys.take().unwrap();
-    let cache_vals = cache.values.take().unwrap();
+    let cache_keys = cache
+        .keys
+        .take()
+        .expect("invariant: cache.keys allocated before attention");
+    let cache_vals = cache
+        .values
+        .take()
+        .expect("invariant: cache.values allocated before attention");
     let (output, keys, values) = InlineArray::compiled_gptoss_attn_layer_fixed(
         normed,
         q_w,
@@ -217,8 +223,14 @@ fn sliding_attention(
     ensure_ring(cache, b, n_kv_heads, window, head_dim, dtype);
     let prev = cache.offset;
     let next = prev + s;
-    let ring_k = cache.keys.take().unwrap();
-    let ring_v = cache.values.take().unwrap();
+    let ring_k = cache
+        .keys
+        .take()
+        .expect("invariant: ring keys allocated by ensure_ring");
+    let ring_v = cache
+        .values
+        .take()
+        .expect("invariant: ring values allocated by ensure_ring");
 
     let output = if s == 1 {
         // Every filled slot after this write is inside the window.
@@ -312,14 +324,21 @@ fn full_attention(
         dtype,
     );
     let (start, stop) = ([0, 0, prev, 0], [b, n_kv_heads, next, head_dim]);
-    let k_buf = cache.keys.take().unwrap();
-    let v_buf = cache.values.take().unwrap();
-    cache.keys = Some(k_buf.slice_set(k, &start, &stop));
-    cache.values = Some(v_buf.slice_set(v, &start, &stop));
+    let k_buf = cache
+        .keys
+        .take()
+        .expect("invariant: cache.keys allocated by alloc_or_grow_kv");
+    let v_buf = cache
+        .values
+        .take()
+        .expect("invariant: cache.values allocated by alloc_or_grow_kv");
+    let k_buf = k_buf.slice_set(k, &start, &stop);
+    let v_buf = v_buf.slice_set(v, &start, &stop);
+    let keys = seq(&k_buf, 0, next);
+    let values = seq(&v_buf, 0, next);
+    cache.keys = Some(k_buf);
+    cache.values = Some(v_buf);
     cache.offset = next;
-
-    let keys = seq(cache.keys.as_ref().unwrap(), 0, next);
-    let values = seq(cache.values.as_ref().unwrap(), 0, next);
     let mode = if s == 1 { "" } else { "causal" };
     q.sdpa_with_sinks(&keys, &values, lw.attn_scale, mode, None, &lw.attn_sinks)
 }
@@ -424,18 +443,30 @@ fn quantized_attention(
     let start = [0, 0, prev, 0];
     let stop_p = [b, n_kv_heads, next, packed_dim];
     let stop_s = [b, n_kv_heads, next, scales_dim];
-    let qk = cache.quantized_keys.as_mut().unwrap();
+    let qk = cache
+        .quantized_keys
+        .as_mut()
+        .expect("invariant: quantized_keys allocated by ensure_capacity");
     qk.packed = qk.packed.slice_set(&kp, &start, &stop_p);
     qk.scales = qk.scales.slice_set(&ks, &start, &stop_s);
     qk.biases = qk.biases.slice_set(&kb, &start, &stop_s);
-    let qv = cache.quantized_values.as_mut().unwrap();
+    let qv = cache
+        .quantized_values
+        .as_mut()
+        .expect("invariant: quantized_values allocated by ensure_capacity");
     qv.packed = qv.packed.slice_set(&vp, &start, &stop_p);
     qv.scales = qv.scales.slice_set(&vs, &start, &stop_s);
     qv.biases = qv.biases.slice_set(&vb, &start, &stop_s);
     cache.offset = next;
 
-    let qk = cache.quantized_keys.as_ref().unwrap();
-    let qv = cache.quantized_values.as_ref().unwrap();
+    let qk = cache
+        .quantized_keys
+        .as_ref()
+        .expect("invariant: quantized_keys allocated by ensure_capacity");
+    let qv = cache
+        .quantized_values
+        .as_ref()
+        .expect("invariant: quantized_values allocated by ensure_capacity");
     crate::decode::quantized_sdpa(
         q,
         (

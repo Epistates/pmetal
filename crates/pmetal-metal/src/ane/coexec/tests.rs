@@ -1,0 +1,191 @@
+use super::*;
+use crate::context::MetalContext;
+use crate::error::MetalError;
+use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder};
+use std::sync::Arc;
+
+#[test]
+fn split_columns_zero_drop_across_edge_sizes_and_odd_widths() {
+    let widths = [
+        0usize, 1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 383,
+        513, 1025,
+    ];
+    let slice_widths = [1usize, 16, 64, 128, 256];
+    let fractions = [0.0f32, 0.25, 0.5, 0.75, 1.0];
+
+    for &total_cols in &widths {
+        for &slice_width in &slice_widths {
+            for &ane_fraction in &fractions {
+                let cfg = CoExecConfig {
+                    slice_width,
+                    ane_fraction,
+                    min_ane_width: DEFAULT_MIN_ANE_WIDTH,
+                    split_alignment: DEFAULT_SPLIT_ALIGNMENT,
+                    ..CoExecConfig::default()
+                };
+                let plan = split_columns(total_cols, &cfg);
+                plan.validate().unwrap_or_else(|e| {
+                    panic!(
+                        "invalid plan for total_cols={total_cols}, slice_width={slice_width}, ane_fraction={ane_fraction}: {e}"
+                    )
+                });
+                assert_eq!(plan.ane_cols + plan.gpu_cols, total_cols);
+
+                // Verify every single column index appears exactly once.
+                let mut seen = vec![0u8; total_cols];
+                for slice in &plan.slices {
+                    assert!(slice.len >= 1 && slice.len <= slice_width);
+                    for col in slice.range() {
+                        seen[col] += 1;
+                    }
+                }
+                assert!(
+                    seen.iter().all(|&c| c == 1),
+                    "column drop or duplicate for total_cols={total_cols}, slice_width={slice_width}, frac={ane_fraction}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn split_columns_default_128_and_tuned_shape_behavior() {
+    assert_eq!(CoExecConfig::default().slice_width, 128);
+
+    let tuned_wide = CoExecConfig::tuned_for_shape(4096, 512);
+    assert_eq!(tuned_wide.slice_width, 256);
+
+    let tuned_deep = CoExecConfig::tuned_for_shape(1024, 4096);
+    assert_eq!(tuned_deep.slice_width, 128);
+    assert!(tuned_deep.ane_fraction < 0.5);
+
+    // 129 columns with slice_width=128 splits across ANE & GPU cleanly with zero drop.
+    let plan_129 = split_columns(129, &CoExecConfig::default());
+    plan_129.validate().unwrap();
+    assert_eq!(plan_129.ane_cols + plan_129.gpu_cols, 129);
+    assert!(plan_129.ane_cols > 0);
+    assert!(plan_129.gpu_cols > 0);
+    assert!(plan_129.slices.iter().all(|s| s.len <= 128));
+
+    // 1 column routes entirely to GPU (< min_ane_width) without dropping.
+    let plan_1 = split_columns(1, &CoExecConfig::default());
+    plan_1.validate().unwrap();
+    assert_eq!(plan_1.ane_cols, 0);
+    assert_eq!(plan_1.gpu_cols, 1);
+    assert_eq!(plan_1.slices.len(), 1);
+    assert_eq!(plan_1.slices[0].target, CoExecBackend::Gpu);
+}
+
+#[test]
+fn zero_copy_coexec_surface_shares_unified_memory_pointer() {
+    let ctx = MetalContext::global().expect("MetalContext initialization");
+    let exec = AneGpuCoExecutor::with_default_config(ctx);
+
+    let surface = exec.alloc_shared_surface(129, 32, false).unwrap();
+    let iosurface_ptr = surface.surface().with_fp16(|s| s.as_ptr().cast::<f32>());
+    assert_eq!(surface.metal_buffer().as_slice().as_ptr(), iosurface_ptr);
+
+    let data: Vec<f32> = (0..129 * 32).map(|i| (i as f32) * 0.125 - 10.0).collect();
+    surface.write_all_f32(&data).unwrap();
+    assert_eq!(&surface.metal_buffer().as_slice()[..data.len()], &data[..]);
+    assert_eq!(surface.read_all_f32(), data);
+}
+
+#[test]
+fn concurrent_coexec_shared_event_and_cpu_fence_fallback_parity() {
+    let ctx = MetalContext::global().expect("MetalContext initialization");
+    // inner_dim = 32 f32s = 128 bytes per column so every column boundary
+    // aligns cleanly to Apple Silicon's 128-byte cache line even for odd widths.
+    let inner_dim = 32usize;
+
+    for &total_cols in &[1usize, 127, 128, 129, 257] {
+        let input_data: Vec<f32> = (0..total_cols * inner_dim)
+            .map(|i| ((i as f32) * 0.03125).sin() * 4.0 + 1.0)
+            .collect();
+
+        let mut outputs: Vec<(SyncMode, Vec<f32>)> = Vec::new();
+        for pref in [SyncPreference::Auto, SyncPreference::ForceCpuFence] {
+            let cfg = CoExecConfig {
+                slice_width: 128,
+                ane_fraction: 0.5,
+                min_ane_width: 32,
+                split_alignment: 16,
+                sync_preference: pref,
+                handoff_timeout: Duration::from_secs(10),
+            };
+            let exec = AneGpuCoExecutor::new(Arc::clone(&ctx), cfg);
+            if pref == SyncPreference::ForceCpuFence {
+                assert_eq!(exec.sync_mode(), SyncMode::CpuFence);
+            }
+
+            let input = exec
+                .alloc_shared_surface(total_cols, inner_dim, true)
+                .unwrap();
+            let output = exec
+                .alloc_shared_surface(total_cols, inner_dim, false)
+                .unwrap();
+            input.write_all_f32(&input_data).unwrap();
+            output
+                .write_all_f32(&vec![-999.0f32; total_cols * inner_dim])
+                .unwrap();
+
+            let report = exec
+                .execute_column_sliced(
+                    &input,
+                    &output,
+                    |inp, out, ane_slices| {
+                        let mut scratch = Vec::new();
+                        for slice in ane_slices {
+                            let n = slice.element_len(inner_dim);
+                            scratch.resize(n, 0.0);
+                            inp.read_slice_f32(slice, &mut scratch)?;
+                            out.write_slice_f32(slice, &scratch)?;
+                        }
+                        Ok(())
+                    },
+                    |_ctx, cb, in_buf, out_buf, gpu_slices| {
+                        let blit = cb.blitCommandEncoder().ok_or(MetalError::EncoderCreation)?;
+                        for slice in gpu_slices {
+                            let byte_off = slice.byte_offset_f32(inner_dim);
+                            let byte_len = slice.byte_len_f32(inner_dim);
+                            #[allow(unsafe_code)]
+                            // SAFETY: `slice` bounds were validated against `input`/`output`
+                            // `[total_cols, inner_dim]` shapes; both buffers are page-aligned
+                            // allocations >= `total_cols * inner_dim * 4` bytes.
+                            unsafe {
+                                blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                                    in_buf.metal_buffer(),
+                                    byte_off,
+                                    out_buf.metal_buffer(),
+                                    byte_off,
+                                    byte_len,
+                                );
+                            }
+                        }
+                        blit.endEncoding();
+                        Ok(())
+                    },
+                )
+                .unwrap();
+
+            assert_eq!(report.plan.total_cols, total_cols);
+            assert!(report.handoff_ticket >= 1);
+            assert!(exec.fence().signaled_value() >= report.handoff_ticket);
+
+            let got = output.read_all_f32();
+            assert_eq!(
+                got, input_data,
+                "coexec output mismatch for total_cols={total_cols}, mode={:?}",
+                report.sync_mode
+            );
+            outputs.push((report.sync_mode, got));
+        }
+
+        // SharedEvent (or Auto) and ForceCpuFence must match bit-for-bit.
+        assert_eq!(
+            outputs[0].1, outputs[1].1,
+            "Auto ({:?}) vs CpuFence parity failed for total_cols={total_cols}",
+            outputs[0].0
+        );
+    }
+}

@@ -216,7 +216,9 @@ impl ExpertIoPool {
                     while !shutdown.load(Ordering::Relaxed) {
                         // Lock to receive one task, then release immediately
                         let task = {
-                            let rx = task_rx.lock().unwrap();
+                            let Ok(rx) = task_rx.lock() else {
+                                break; // Mutex poisoned
+                            };
                             rx.recv()
                         };
                         let Ok(task) = task else {

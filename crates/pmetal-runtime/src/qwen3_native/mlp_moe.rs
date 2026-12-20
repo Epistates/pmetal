@@ -14,9 +14,18 @@ use super::weights::LayerWeights;
 
 #[inline(always)]
 pub(super) fn dense_mlp_forward(lw: &LayerWeights, mlp_in: &InlineArray) -> InlineArray {
-    let gate_w = lw.mlp_gate_w.as_ref().unwrap();
-    let up_w = lw.mlp_up_w.as_ref().unwrap();
-    let down_w = lw.mlp_down_w.as_ref().unwrap();
+    let gate_w = lw
+        .mlp_gate_w
+        .as_ref()
+        .expect("invariant: dense MLP layer loads mlp_gate_w");
+    let up_w = lw
+        .mlp_up_w
+        .as_ref()
+        .expect("invariant: dense MLP layer loads mlp_up_w");
+    let down_w = lw
+        .mlp_down_w
+        .as_ref()
+        .expect("invariant: dense MLP layer loads mlp_down_w");
     let s = mlp_in.dim(0) * mlp_in.dim(1);
     if (1..=8).contains(&s) && crate::decode::compiled_decode_enabled() {
         return InlineArray::compiled_dense_mlp_weight_fixed(mlp_in, gate_w, up_w, down_w);
@@ -66,9 +75,15 @@ fn moe_routed_forward(lw: &LayerWeights, x_flat: &InlineArray) -> InlineArray {
     // ── Expert dispatch: silu(gate) * up ───────────────────────────────────
     crate::native_moe::switch_glu(
         x_flat,
-        lw.moe_gate_w.as_ref().unwrap(),
-        lw.moe_up_w.as_ref().unwrap(),
-        lw.moe_down_w.as_ref().unwrap(),
+        lw.moe_gate_w
+            .as_ref()
+            .expect("invariant: MoE layer loads moe_gate_w"),
+        lw.moe_up_w
+            .as_ref()
+            .expect("invariant: MoE layer loads moe_up_w"),
+        lw.moe_down_w
+            .as_ref()
+            .expect("invariant: MoE layer loads moe_down_w"),
         &inds,
         &scores,
         InlineArray::fused_swiglu,
@@ -94,10 +109,18 @@ pub(super) fn moe_forward(lw: &LayerWeights, x: &InlineArray) -> InlineArray {
         };
         return InlineArray::compiled_moe_layer_weight_fixed(
             x,
-            lw.moe_router_w.as_ref().unwrap(),
-            lw.moe_gate_w.as_ref().unwrap(),
-            lw.moe_up_w.as_ref().unwrap(),
-            lw.moe_down_w.as_ref().unwrap(),
+            lw.moe_router_w
+                .as_ref()
+                .expect("invariant: MoE layer loads moe_router_w"),
+            lw.moe_gate_w
+                .as_ref()
+                .expect("invariant: MoE layer loads moe_gate_w"),
+            lw.moe_up_w
+                .as_ref()
+                .expect("invariant: MoE layer loads moe_up_w"),
+            lw.moe_down_w
+                .as_ref()
+                .expect("invariant: MoE layer loads moe_down_w"),
             shared,
             lw.moe_top_k,
             lw.moe_norm_topk_prob,
@@ -191,12 +214,24 @@ pub(super) fn gdn_forward_recording(
                 z_w,
                 b_w,
                 a_w,
-                lw.gdn_conv_w.as_ref().unwrap(),
-                lw.gdn_q_nw.as_ref().unwrap(),
-                lw.gdn_k_nw.as_ref().unwrap(),
-                lw.gdn_a_log.as_ref().unwrap(),
-                lw.gdn_dt_bias.as_ref().unwrap(),
-                lw.gdn_norm_w.as_ref().unwrap(),
+                lw.gdn_conv_w
+                    .as_ref()
+                    .expect("invariant: GDN layer loads gdn_conv_w"),
+                lw.gdn_q_nw
+                    .as_ref()
+                    .expect("invariant: GDN layer loads gdn_q_nw"),
+                lw.gdn_k_nw
+                    .as_ref()
+                    .expect("invariant: GDN layer loads gdn_k_nw"),
+                lw.gdn_a_log
+                    .as_ref()
+                    .expect("invariant: GDN layer loads gdn_a_log"),
+                lw.gdn_dt_bias
+                    .as_ref()
+                    .expect("invariant: GDN layer loads gdn_dt_bias"),
+                lw.gdn_norm_w
+                    .as_ref()
+                    .expect("invariant: GDN layer loads gdn_norm_w"),
                 out_w,
                 &conv_state,
                 &ssm_state,
@@ -227,15 +262,27 @@ pub(super) fn gdn_forward_recording(
     //   5. gdn_metal_step (CustomKernel, outside any compile boundary)
     //   6. fused_precise_swiglu (shapeless=True compiled — opaque Compiled node)
     //   7. out_proj matmul
-    let qkv = lw.gdn_qkv_w.as_ref().unwrap().matmul_from(normed);
+    let qkv = lw
+        .gdn_qkv_w
+        .as_ref()
+        .expect("invariant: GDN layer loads gdn_qkv_w")
+        .matmul_from(normed);
     let z = lw
         .gdn_z_w
         .as_ref()
-        .unwrap()
+        .expect("invariant: GDN layer loads gdn_z_w")
         .matmul_from(normed)
         .reshape(&[b, s, nv, dv]);
-    let b_val = lw.gdn_b_w.as_ref().unwrap().matmul_from(normed);
-    let a_val = lw.gdn_a_w.as_ref().unwrap().matmul_from(normed);
+    let b_val = lw
+        .gdn_b_w
+        .as_ref()
+        .expect("invariant: GDN layer loads gdn_b_w")
+        .matmul_from(normed);
+    let a_val = lw
+        .gdn_a_w
+        .as_ref()
+        .expect("invariant: GDN layer loads gdn_a_w")
+        .matmul_from(normed);
 
     // Conv state: concat previous state + new QKV, take new state, apply conv1d + silu
     let conv_state = cache
@@ -249,14 +296,31 @@ pub(super) fn gdn_forward_recording(
     // decode steps convolved over the wrong tokens.
     let new_conv = conv_in.slice(&[0, s, 0], &[b, s + ck - 1, cd]);
     let conv_out = conv_in
-        .conv1d(lw.gdn_conv_w.as_ref().unwrap(), 1, 0, 1, cd)
+        .conv1d(
+            lw.gdn_conv_w
+                .as_ref()
+                .expect("invariant: GDN layer loads gdn_conv_w"),
+            1,
+            0,
+            1,
+            cd,
+        )
         .fused_silu();
 
     // Split conv_out → q [B,S,nk,dk], k [B,S,nk,dk], v [B,S,nv,dv]
     let mut conv_parts = conv_out.split(&[kd, kd * 2], -1);
-    let v = conv_parts.pop().unwrap().reshape(&[b, s, nv, dv]);
-    let k = conv_parts.pop().unwrap().reshape(&[b, s, nk, dk]);
-    let q = conv_parts.pop().unwrap().reshape(&[b, s, nk, dk]);
+    let v = conv_parts
+        .pop()
+        .expect("invariant: conv split into [q, k, v] must yield v")
+        .reshape(&[b, s, nv, dv]);
+    let k = conv_parts
+        .pop()
+        .expect("invariant: conv split into [q, k, v] must yield k")
+        .reshape(&[b, s, nk, dk]);
+    let q = conv_parts
+        .pop()
+        .expect("invariant: conv split into [q, k, v] must yield q")
+        .reshape(&[b, s, nk, dk]);
 
     // Q/K normalization: transformers' L2 norm (and the 1/sqrt(Dk) query
     // scale) as one rms_norm; see `gdn_qk_rms_norm_eps` for the epsilon.
@@ -266,9 +330,13 @@ pub(super) fn gdn_forward_recording(
 
     // Decay gate: fused compute_g
     let g = InlineArray::fused_compute_g(
-        lw.gdn_a_log.as_ref().unwrap(),
+        lw.gdn_a_log
+            .as_ref()
+            .expect("invariant: GDN layer loads gdn_a_log"),
         &a_val,
-        lw.gdn_dt_bias.as_ref().unwrap(),
+        lw.gdn_dt_bias
+            .as_ref()
+            .expect("invariant: GDN layer loads gdn_dt_bias"),
     );
     let beta = b_val.sigmoid();
 
@@ -300,7 +368,10 @@ pub(super) fn gdn_forward_recording(
         GdnGateActivation::Sigmoid => InlineArray::precise_sigmoid_gate(&out_n, &z),
     };
     let flat = gated.reshape(&[b, s, -1]);
-    lw.gdn_out_w.as_ref().unwrap().matmul_from(&flat)
+    lw.gdn_out_w
+        .as_ref()
+        .expect("invariant: GDN layer loads gdn_out_w")
+        .matmul_from(&flat)
 }
 
 /// Tree-verify GDN forward pass: evaluates every node in a topological candidate
@@ -325,15 +396,27 @@ pub(super) fn gdn_forward_tree(
     let b = normed.dim(0);
     let s = normed.dim(1);
 
-    let qkv = lw.gdn_qkv_w.as_ref().unwrap().matmul_from(normed);
+    let qkv = lw
+        .gdn_qkv_w
+        .as_ref()
+        .expect("invariant: GDN layer loads gdn_qkv_w")
+        .matmul_from(normed);
     let z = lw
         .gdn_z_w
         .as_ref()
-        .unwrap()
+        .expect("invariant: GDN layer loads gdn_z_w")
         .matmul_from(normed)
         .reshape(&[b, s, nv, dv]);
-    let b_val = lw.gdn_b_w.as_ref().unwrap().matmul_from(normed);
-    let a_val = lw.gdn_a_w.as_ref().unwrap().matmul_from(normed);
+    let b_val = lw
+        .gdn_b_w
+        .as_ref()
+        .expect("invariant: GDN layer loads gdn_b_w")
+        .matmul_from(normed);
+    let a_val = lw
+        .gdn_a_w
+        .as_ref()
+        .expect("invariant: GDN layer loads gdn_a_w")
+        .matmul_from(normed);
 
     let conv_state = cache
         .conv_state
@@ -342,24 +425,39 @@ pub(super) fn gdn_forward_tree(
     let conv_out = crate::gdn_tree_kernel::conv1d_tree_silu(
         &conv_state,
         &qkv,
-        lw.gdn_conv_w.as_ref().unwrap(),
+        lw.gdn_conv_w
+            .as_ref()
+            .expect("invariant: GDN layer loads gdn_conv_w"),
         parents_arr,
     )
     .expect("conv1d_tree_silu");
 
     let mut conv_parts = conv_out.split(&[kd, kd * 2], -1);
-    let v = conv_parts.pop().unwrap().reshape(&[b, s, nv, dv]);
-    let k = conv_parts.pop().unwrap().reshape(&[b, s, nk, dk]);
-    let q = conv_parts.pop().unwrap().reshape(&[b, s, nk, dk]);
+    let v = conv_parts
+        .pop()
+        .expect("invariant: conv split into [q, k, v] must yield v")
+        .reshape(&[b, s, nv, dv]);
+    let k = conv_parts
+        .pop()
+        .expect("invariant: conv split into [q, k, v] must yield k")
+        .reshape(&[b, s, nk, dk]);
+    let q = conv_parts
+        .pop()
+        .expect("invariant: conv split into [q, k, v] must yield q")
+        .reshape(&[b, s, nk, dk]);
 
     let qk_eps = gdn_qk_rms_norm_eps(dk);
     let q = q.rms_norm(lw.gdn_q_nw.as_ref(), qk_eps);
     let k = k.rms_norm(lw.gdn_k_nw.as_ref(), qk_eps);
 
     let g = InlineArray::fused_compute_g(
-        lw.gdn_a_log.as_ref().unwrap(),
+        lw.gdn_a_log
+            .as_ref()
+            .expect("invariant: GDN layer loads gdn_a_log"),
         &a_val,
-        lw.gdn_dt_bias.as_ref().unwrap(),
+        lw.gdn_dt_bias
+            .as_ref()
+            .expect("invariant: GDN layer loads gdn_dt_bias"),
     );
     let beta = b_val.sigmoid();
 
@@ -395,5 +493,8 @@ pub(super) fn gdn_forward_tree(
         GdnGateActivation::Sigmoid => InlineArray::precise_sigmoid_gate(&out_n, &z),
     };
     let flat = gated.reshape(&[b, s, -1]);
-    lw.gdn_out_w.as_ref().unwrap().matmul_from(&flat)
+    lw.gdn_out_w
+        .as_ref()
+        .expect("invariant: GDN layer loads gdn_out_w")
+        .matmul_from(&flat)
 }

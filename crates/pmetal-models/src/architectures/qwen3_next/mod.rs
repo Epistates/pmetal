@@ -1703,7 +1703,7 @@ impl Qwen3NextSparseMoeBlock {
         Ok(self
             .shared_combined_in_proj_weight
             .as_ref()
-            .unwrap()
+            .ok_or_else(|| Exception::custom("shared_combined_in_proj_weight not initialized"))?
             .clone())
     }
 

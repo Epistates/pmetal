@@ -128,7 +128,8 @@ impl InlineArray {
     }
 
     pub fn sdpa(&self, k: &Self, v: &Self, scale: f32, mask_mode: &str) -> Self {
-        let c = std::ffi::CString::new(mask_mode).unwrap();
+        let c = std::ffi::CString::new(mask_mode)
+            .expect("invariant: sdpa mask_mode must not contain NUL bytes");
         let mut dst = MaybeUninit::<RawBuf>::uninit();
         unsafe {
             mlx_inline_sdpa(
@@ -174,7 +175,8 @@ impl InlineArray {
         mask: Option<&Self>,
         sinks: &Self,
     ) -> Self {
-        let mode = std::ffi::CString::new(mask_mode).unwrap();
+        let mode = std::ffi::CString::new(mask_mode)
+            .expect("invariant: sdpa_with_sinks mask_mode must not contain NUL bytes");
         let mut dst = MaybeUninit::<RawBuf>::uninit();
         unsafe {
             mlx_inline_sdpa_sinks(

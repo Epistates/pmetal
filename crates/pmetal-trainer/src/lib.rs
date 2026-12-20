@@ -39,6 +39,8 @@
 //! # let _ = optimizer;
 //! ```
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod orchestrator;
 
 pub mod adaptive_lr;
