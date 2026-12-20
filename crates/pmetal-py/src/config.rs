@@ -281,6 +281,10 @@ pub enum PyModelArchitecture {
     Mixtral,
     Olmoe,
     Glm4Moe,
+    Lfm2Moe,
+    Flint,
+    MiniMaxM3,
+    Step5,
 }
 
 impl From<pmetal_models::ModelArchitecture> for PyModelArchitecture {
@@ -314,6 +318,10 @@ impl From<pmetal_models::ModelArchitecture> for PyModelArchitecture {
             A::Mixtral => Self::Mixtral,
             A::Olmoe => Self::Olmoe,
             A::Glm4Moe => Self::Glm4Moe,
+            A::Lfm2Moe => Self::Lfm2Moe,
+            A::Flint => Self::Flint,
+            A::MiniMaxM3 => Self::MiniMaxM3,
+            A::Step5 => Self::Step5,
             other => unreachable!("unhandled ModelArchitecture variant: {other:?}"),
         }
     }

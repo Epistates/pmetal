@@ -462,14 +462,13 @@ impl PipelineGenerationLoop {
 /// `[batch, seq_len, vocab_size]` (the canonical output of `lm_head`).
 /// Returns the index of the maximum logit at position `[0, seq_len-1, :]`.
 fn greedy_argmax_last_position(data: &[u8], shape: &[u32]) -> DistributedResult<u32> {
-    // Shape must be at least rank-1; we need the vocab_size (last dim).
-    if shape.is_empty() {
+    let Some(&vocab_size_u32) = shape.last() else {
         return Err(DistributedError::Protocol(
             "logit tensor has empty shape".into(),
         ));
-    }
+    };
 
-    let vocab_size = *shape.last().unwrap() as usize;
+    let vocab_size = vocab_size_u32 as usize;
     if vocab_size == 0 {
         return Err(DistributedError::Protocol(
             "logit tensor has zero vocab_size".into(),

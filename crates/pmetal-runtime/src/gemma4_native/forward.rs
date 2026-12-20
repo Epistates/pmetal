@@ -344,7 +344,7 @@ pub(super) fn forward_hidden(
             * 1000.0;
         let attn_ms = (attn_elapsed_ns as f64) / 1_000_000.0;
         let mlp_ms = (mlp_elapsed_ns as f64) / 1_000_000.0;
-        eprintln!(
+        tracing::debug!(
             "[gemma4_native profile] total_layers={layers_elapsed:.2}ms embed={embed_elapsed:.2}ms attn={attn_ms:.2}ms mlp={mlp_ms:.2}ms (seq_len={seq_len} rope_offset={})",
             cache.rope_offset
         );

@@ -17,6 +17,11 @@
 //! `From<*Spec> for *OrchConfig`.
 
 pub mod bench;
+pub mod bench_corpus;
+pub mod bench_gdn;
+pub mod bench_gen;
+pub mod bench_workload;
+pub mod cluster_up;
 pub mod compose;
 pub mod decide;
 pub mod dflash;
@@ -29,6 +34,7 @@ pub mod image;
 pub mod imatrix;
 pub mod infer;
 pub mod merge;
+pub mod ollama_modelfile;
 pub mod pack_experts;
 pub mod preference;
 pub mod pretrain;
@@ -44,11 +50,18 @@ pub mod train_draft;
 pub mod train_mtp;
 pub mod train_tts;
 pub mod transcribe;
+pub mod upload;
 pub mod upscale;
+pub mod verify;
 pub mod video;
 pub mod vocode;
 
 pub use bench::BenchSpec;
+pub use bench_corpus::BenchCorpusSpec;
+pub use bench_gdn::BenchGdnSpec;
+pub use bench_gen::BenchGenSpec;
+pub use bench_workload::BenchWorkloadSpec;
+pub use cluster_up::ClusterUpSpec;
 pub use compose::ComposeSpec;
 pub use decide::DecideSpec;
 pub use dflash::DflashSpec;
@@ -61,6 +74,7 @@ pub use image::ImageSpec;
 pub use imatrix::ImatrixSpec;
 pub use infer::{ChatMessage, InferSpec, MAX_MESSAGES_BYTES, parse_messages};
 pub use merge::MergeSpec;
+pub use ollama_modelfile::OllamaModelfileSpec;
 pub use pack_experts::PackExpertsSpec;
 pub use preference::PreferenceSpec;
 pub use pretrain::PretrainSpec;
@@ -76,7 +90,9 @@ pub use train_draft::TrainDraftSpec;
 pub use train_mtp::TrainMtpSpec;
 pub use train_tts::TrainTtsSpec;
 pub use transcribe::TranscribeSpec;
+pub use upload::UploadSpec;
 pub use upscale::UpscaleSpec;
+pub use verify::VerifySpec;
 pub use video::VideoSpec;
 pub use vocode::VocodeSpec;
 
@@ -170,6 +186,11 @@ macro_rules! impl_spec {
 
 impl_spec!(
     BenchSpec,
+    BenchCorpusSpec,
+    BenchGdnSpec,
+    BenchGenSpec,
+    BenchWorkloadSpec,
+    ClusterUpSpec,
     ComposeSpec,
     DecideSpec,
     DflashSpec,
@@ -182,6 +203,7 @@ impl_spec!(
     ImatrixSpec,
     InferSpec,
     MergeSpec,
+    OllamaModelfileSpec,
     PackExpertsSpec,
     PreferenceSpec,
     PretrainSpec,
@@ -197,7 +219,9 @@ impl_spec!(
     TrainTtsSpec,
     TrainAsrSpec,
     TranscribeSpec,
+    UploadSpec,
     UpscaleSpec,
+    VerifySpec,
     VideoSpec,
     VocodeSpec,
 );

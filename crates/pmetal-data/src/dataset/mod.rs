@@ -541,8 +541,8 @@ impl TrainingDataset {
 
         DatasetStatistics {
             total_samples: total,
-            min_length: *sorted.first().unwrap(),
-            max_length: *sorted.last().unwrap(),
+            min_length: sorted.first().copied().unwrap_or(0),
+            max_length: sorted.last().copied().unwrap_or(0),
             mean_length: mean,
             median_length: median,
             p95_length: p95,

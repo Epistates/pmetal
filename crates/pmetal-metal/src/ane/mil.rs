@@ -56,7 +56,7 @@ impl MilProgram {
             "    func main<ios18>(tensor<fp16, [1, {}, 1, {}]> x) {{",
             input_channels, seq_len
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
         Self {
             text,
             var_counter: 0,
@@ -75,7 +75,7 @@ impl MilProgram {
             "    func main<ios18>(tensor<fp32, [1, {}, 1, {}]> x) {{",
             input_channels, spatial
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
         Self {
             text,
             var_counter: 0,
@@ -99,7 +99,8 @@ impl MilProgram {
             .iter()
             .map(|(name, shape)| format!("tensor<fp16, {}> {}", format_shape(shape), name))
             .collect();
-        writeln!(text, "    func main<ios18>({}) {{", params.join(", ")).unwrap();
+        writeln!(text, "    func main<ios18>({}) {{", params.join(", "))
+            .expect("fmt::Write for String is infallible");
         Self {
             text,
             var_counter: 0,
@@ -124,7 +125,7 @@ impl MilProgram {
             self.text,
             "        tensor<fp16, {shape_str}> {name} = constexpr_blockwise_shift_scale(data=tensor<int8, {shape_str}>(BLOBFILE(path=string(\"{data_path}\"), offset=uint64(64))), scale=tensor<fp16, {scale_shape}>(BLOBFILE(path=string(\"{scale_path}\"), offset=uint64(64))))[name=string(\"{name}\")];"
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit a unary op (`exp`, `abs`, `sqrt`, `silu`, ...).
@@ -134,7 +135,7 @@ impl MilProgram {
             self.text,
             "        tensor<fp16, {shape_str}> {result_name} = {op}(x={x})[name=string(\"{result_name}\")];"
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit a binary elementwise op (`real_div`, `maximum`, ...).
@@ -144,7 +145,7 @@ impl MilProgram {
             self.text,
             "        tensor<fp16, {shape_str}> {result_name} = {op}(x={x},y={y})[name=string(\"{result_name}\")];"
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit a reduction (`reduce_max`, `reduce_sum`, ...) over `axes_name`.
@@ -162,7 +163,7 @@ impl MilProgram {
             self.text,
             "        tensor<fp16, {shape_str}> {result_name} = {op}(x={input},axes={axes_name},keep_dims={keep_dims_name})[name=string(\"{result_name}\")];"
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit shared conv constants (pad, strides, dilations, groups).
@@ -181,7 +182,7 @@ impl MilProgram {
             "        tensor<fp16, {}> {} = const()[name=string(\"{}\"), val=tensor<fp16, {}>(BLOBFILE(path=string(\"{}\"), offset=uint64(64)))];",
             shape_str, name, name, shape_str, blob_path
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit a const scalar value.
@@ -191,7 +192,7 @@ impl MilProgram {
             "        {} {} = const()[name=string(\"{}\"), val={}({})];",
             dtype, name, name, dtype, value
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit a const tensor value (inline, not BLOBFILE).
@@ -202,7 +203,7 @@ impl MilProgram {
             "        {} {} = const()[name=string(\"{}\"), val={}({})];",
             shape_str, name, name, shape_str, value
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit a 1x1 convolution (linear layer on ANE).
@@ -219,7 +220,7 @@ impl MilProgram {
             "        tensor<fp16, {}> {} = conv(dilations=dl,groups=gr,pad=pd,pad_type=pt,strides=st,weight={},x={})[name=string(\"{}\")];",
             shape_str, result_name, weight_name, input_name, result_name
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit element-wise multiply.
@@ -230,7 +231,7 @@ impl MilProgram {
             "        tensor<fp16, {}> {} = mul(x={},y={})[name=string(\"{}\")];",
             shape_str, result_name, x, y, result_name
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit element-wise add.
@@ -241,7 +242,7 @@ impl MilProgram {
             "        tensor<fp16, {}> {} = add(x={},y={})[name=string(\"{}\")];",
             shape_str, result_name, x, y, result_name
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit element-wise subtract.
@@ -252,7 +253,7 @@ impl MilProgram {
             "        tensor<fp16, {}> {} = sub(x={},y={})[name=string(\"{}\")];",
             shape_str, result_name, x, y, result_name
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit reduce_sum along specified axes.
@@ -270,7 +271,7 @@ impl MilProgram {
             "        tensor<fp16, {}> {} = reduce_sum(x={},axes={},keep_dims={})[name=string(\"{}\")];",
             shape_str, result_name, input, axes_name, keep_dims_name, result_name
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit pow operation.
@@ -281,7 +282,7 @@ impl MilProgram {
             "        tensor<fp16, {}> {} = pow(x={},y={})[name=string(\"{}\")];",
             shape_str, result_name, x, y, result_name
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit reshape.
@@ -298,7 +299,7 @@ impl MilProgram {
             "        tensor<fp16, {}> {} = reshape(shape={},x={})[name=string(\"{}\")];",
             shape_str, result_name, shape_var, input, result_name
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit transpose.
@@ -315,7 +316,7 @@ impl MilProgram {
             "        tensor<fp16, {}> {} = transpose(perm={},x={})[name=string(\"{}\")];",
             shape_str, result_name, perm_var, input, result_name
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit matmul.
@@ -334,7 +335,7 @@ impl MilProgram {
             "        tensor<fp16, {}> {} = matmul(transpose_x={},transpose_y={},x={},y={})[name=string(\"{}\")];",
             shape_str, result_name, transpose_x, transpose_y, x, y, result_name
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit softmax.
@@ -351,7 +352,7 @@ impl MilProgram {
             "        tensor<fp16, {}> {} = softmax(axis={},x={})[name=string(\"{}\")];",
             shape_str, result_name, axis_var, input, result_name
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit sigmoid.
@@ -362,7 +363,7 @@ impl MilProgram {
             "        tensor<fp16, {}> {} = sigmoid(x={})[name=string(\"{}\")];",
             shape_str, result_name, input, result_name
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit concat along axis.
@@ -381,7 +382,7 @@ impl MilProgram {
             "        tensor<fp16, {}> {} = concat(axis={},interleave={},values=({}))[name=string(\"{}\")];",
             shape_str, result_name, axis_var, interleave_var, vals, result_name
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit slice_by_size.
@@ -399,7 +400,7 @@ impl MilProgram {
             "        tensor<fp16, {}> {} = slice_by_size(x={},begin={},size={})[name=string(\"{}\")];",
             shape_str, result_name, input, begin_var, size_var, result_name
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit a dtype cast operation.
@@ -412,7 +413,7 @@ impl MilProgram {
             "        tensor<{}, {}> {} = cast(dtype=string(\"{}\"),x={})[name=string(\"{}\")];",
             to_dtype, shape_str, result_name, to_dtype, input, result_name
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit a palettized LUT4 or LUT6 weight constant dequantized on-chip via
@@ -432,7 +433,7 @@ impl MilProgram {
             self.text,
             "        tensor<fp16, {shape_str}> {name} = constexpr_lut_to_dense(indices=tensor<{index_dtype}, {shape_str}>(BLOBFILE(path=string(\"{indices_path}\"), offset=uint64(64))), lut=tensor<fp16, {lut_shape_str}>(BLOBFILE(path=string(\"{lut_path}\"), offset=uint64(64))))[name=string(\"{name}\")];"
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit an `int32` scalar constant.
@@ -441,7 +442,7 @@ impl MilProgram {
             self.text,
             "        int32 {name} = const()[name=string(\"{name}\"), val=int32({value})];"
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit a `bool` scalar constant.
@@ -450,7 +451,7 @@ impl MilProgram {
             self.text,
             "        bool {name} = const()[name=string(\"{name}\"), val=bool({value})];"
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit a 1D `int32` constant tensor (used for `axes` in reductions).
@@ -463,7 +464,7 @@ impl MilProgram {
             values.len(),
             elems.join(",")
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit an in-graph `reduce_argmax` producing `int32` winner indices along
@@ -481,7 +482,7 @@ impl MilProgram {
             self.text,
             "        tensor<int32, {shape_str}> {result_name} = reduce_argmax(x={input},axis={axis_var},keep_dims={keep_dims_var})[name=string(\"{result_name}\")];"
         )
-        .unwrap();
+        .expect("fmt::Write for String is infallible");
     }
 
     /// Emit a raw line of MIL text.
@@ -494,14 +495,16 @@ impl MilProgram {
 
     /// Finalize the program with the output variable.
     pub fn finalize(mut self, output_name: &str) -> String {
-        write!(self.text, "    }} -> ({});\n}}\n", output_name).unwrap();
+        write!(self.text, "    }} -> ({});\n}}\n", output_name)
+            .expect("fmt::Write for String is infallible");
         self.text
     }
 
     /// Finalize the program with multiple output variables (tuple output).
     pub fn finalize_multi(mut self, output_names: &[&str]) -> String {
         let outs = output_names.join(", ");
-        write!(self.text, "    }} -> ({});\n}}\n", outs).unwrap();
+        write!(self.text, "    }} -> ({});\n}}\n", outs)
+            .expect("fmt::Write for String is infallible");
         self.text
     }
 

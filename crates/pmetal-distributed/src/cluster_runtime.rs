@@ -220,7 +220,7 @@ pub async fn run_allreduce_bench(
             iters,
             bytes,
             elapsed,
-            samples.last().unwrap().gbps()
+            samples.last().map_or(0.0, BenchSample::gbps)
         );
     }
 

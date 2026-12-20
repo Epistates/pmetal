@@ -9,7 +9,6 @@
 
 pub mod form;
 pub mod kinds;
-mod local;
 #[cfg(test)]
 mod typegen;
 

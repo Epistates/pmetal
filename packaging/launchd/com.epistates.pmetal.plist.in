@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  PMetal headless macOS LaunchAgent template (com.epistates.pmetal).
+
+  Render placeholders before loading with `launchctl bootstrap gui/$(id -u)`:
+    __BIN__     Absolute path to the `pmetal` binary (e.g. /Users/you/.local/bin/pmetal)
+    __MODEL__   HuggingFace model ID or local model directory path
+    __PORT__    Loopback TCP port (e.g. 8080)
+    __LOG_DIR__ Owner-only (0700) directory for logs & persistent recall store
+
+  Hardening defaults:
+    - Binds strictly to 127.0.0.1 (loopback only); never expose unauthenticated.
+    - Umask 0077 (decimal 63) ensures newly created logs and 0600 recall files stay owner-only.
+    - Core dumps disabled (HardResourceLimits.Core = 0) to protect weights & request memory.
+    - Set PMETAL_SERVE_ROUTER=1 to run in process-isolated multi-model router mode;
+      PMETAL_IDLE_UNLOAD_SECS, PMETAL_ROUTER_MEMORY_FLOOR_MB, and PMETAL_RECALL_PATH
+      configure idle unloading, unified-memory floor admission, and tokenizer-locked recall.
+    - For scoped API authentication, set PMETAL_API_KEYS_FILE to a chmod 600 keys file
+      (never pass raw secrets on ProgramArguments).
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.epistates.pmetal</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__BIN__</string>
+        <string>serve</string>
+        <string>--model</string>
+        <string>__MODEL__</string>
+        <string>--host</string>
+        <string>127.0.0.1</string>
+        <string>--port</string>
+        <string>__PORT__</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+        <key>Crashed</key>
+        <true/>
+    </dict>
+
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>ExitTimeOut</key>
+    <integer>30</integer>
+
+    <key>ProcessType</key>
+    <string>Interactive</string>
+
+    <key>AbandonProcessGroup</key>
+    <false/>
+
+    <key>Umask</key>
+    <integer>63</integer>
+
+    <key>WorkingDirectory</key>
+    <string>__LOG_DIR__</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <key>RUST_LOG</key>
+        <string>info,pmetal_serve=info</string>
+        <key>PMETAL_CACHE_LIMIT_MB</key>
+        <string>256</string>
+        <key>PMETAL_SERVE_ROUTER</key>
+        <string>0</string>
+        <key>PMETAL_IDLE_UNLOAD_SECS</key>
+        <string>300</string>
+        <key>PMETAL_ROUTER_MEMORY_FLOOR_MB</key>
+        <string>4096</string>
+        <key>PMETAL_RECALL_PATH</key>
+        <string>__LOG_DIR__/recall.pmrc</string>
+    </dict>
+
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>4096</integer>
+    </dict>
+
+    <key>HardResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>8192</integer>
+        <key>Core</key>
+        <integer>0</integer>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>__LOG_DIR__/pmetal-serve.stdout.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>__LOG_DIR__/pmetal-serve.stderr.log</string>
+</dict>
+</plist>

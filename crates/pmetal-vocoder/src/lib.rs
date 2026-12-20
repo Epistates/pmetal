@@ -38,6 +38,7 @@
 //! # }
 //! ```
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 pub mod audio;
 pub mod checkpoint;
 pub mod codec;

@@ -284,7 +284,9 @@ pub fn align_experts(loaders: &[&dyn TensorLoader]) -> Result<MoeAlignment> {
     for (m_idx, loader) in loaders.iter().enumerate().skip(1) {
         let names = loader.tensor_names();
         for (&layer, experts) in &by_layer {
-            let base_mat = base_fingerprints.get(&layer).unwrap();
+            let Some(base_mat) = base_fingerprints.get(&layer) else {
+                continue;
+            };
             let n = experts.len();
             if n == 0 {
                 continue;

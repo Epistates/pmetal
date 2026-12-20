@@ -15,11 +15,12 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use pmetal::core::jobs::{
-    BenchSpec, ComposeSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec,
-    FuseSpec, GrpoSpec, ImageSpec, ImatrixSpec, MergeSpec, PackExpertsSpec, PreferenceSpec,
+    BenchCorpusSpec, BenchGdnSpec, BenchGenSpec, BenchSpec, BenchWorkloadSpec, ClusterUpSpec,
+    ComposeSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec,
+    ImageSpec, ImatrixSpec, MergeSpec, OllamaModelfileSpec, PackExpertsSpec, PreferenceSpec,
     PretrainSpec, QuantizeSpec, RlkdSpec, ServeSpec, SpeakSpec, Spec, TokenizeSpec, TrainAsrSpec,
     TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec,
-    UpscaleSpec, VideoSpec, VocodeSpec,
+    UploadSpec, UpscaleSpec, VerifySpec, VideoSpec, VocodeSpec,
 };
 use pmetal::core::{FieldKind, JobFields, default_text, spec_from_text};
 use pmetal_supervisor::{LaunchOptions, LaunchPlan};
@@ -27,7 +28,6 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::form::{FormInfo, form_of};
-use super::local;
 use crate::paths;
 
 /// Something wrong with one field of a form.
@@ -519,7 +519,11 @@ pub fn all() -> &'static [Box<dyn Kind>] {
                 "port",
             ),
             spec_kind::<BenchSpec>("bench", "Benchmark", "Measure training throughput"),
-            Box::new(local::bench_workload()),
+            spec_kind::<BenchWorkloadSpec>(
+                "bench_workload",
+                "Workload benchmark",
+                "Inference and a short LoRA training run on a real model and dataset",
+            ),
             spec_kind::<EvalSpec>("eval", "Evaluate", "Perplexity of a model on a dataset"),
             spec_kind::<MergeSpec>("merge", "Merge models", "Combine the weights of two models"),
             spec_kind::<FuseSpec>(
@@ -585,13 +589,41 @@ pub fn all() -> &'static [Box<dyn Kind>] {
                 "Fine-tune a speech-to-text model on recordings and their transcripts",
             ),
             spec_kind::<DecideSpec>("decide", "Decide", "Typed decisions from a decision model"),
-            Box::new(local::ollama_modelfile()),
-            Box::new(local::bench_corpus()),
-            Box::new(local::bench_gen()),
-            Box::new(local::bench_gdn()),
-            Box::new(local::verify_model()),
-            Box::new(local::upload_model()),
-            Box::new(local::cluster_up()),
+            spec_kind::<OllamaModelfileSpec>(
+                "ollama_modelfile",
+                "Ollama Modelfile",
+                "Write a Modelfile to register a model with Ollama",
+            ),
+            spec_kind::<BenchCorpusSpec>(
+                "bench_corpus",
+                "Kernel Benchmark Corpus",
+                "Run structured Metal / MLX kernel benchmarks calibrated for this Apple Silicon GPU tier",
+            ),
+            spec_kind::<BenchGenSpec>(
+                "bench_gen",
+                "Generation Profiler",
+                "Profile token-by-token generation timing and bandwidth utilization",
+            ),
+            spec_kind::<BenchGdnSpec>(
+                "bench_gdn",
+                "GDN Layer Benchmark",
+                "Benchmark Qwen3.5 / Qwen3Next Gated DeltaNet backends on model layer shapes",
+            ),
+            spec_kind::<VerifySpec>(
+                "verify",
+                "Verify Checkpoint",
+                "Verify that a local or cached model directory has complete, readable weights and config",
+            ),
+            spec_kind::<UploadSpec>(
+                "upload",
+                "Upload to Hub",
+                "Publish a fused model, LoRA adapter, or quantized export directory to Hugging Face Hub",
+            ),
+            spec_kind::<ClusterUpSpec>(
+                "cluster_up",
+                "Cluster Node (Up)",
+                "Join the distributed cluster over Thunderbolt 5 RDMA / mDNS and wait for peers",
+            ),
         ]
     })
 }
@@ -648,6 +680,10 @@ mod tests {
             JobKind::Serve,
             JobKind::Decide,
             JobKind::Bench,
+            JobKind::BenchWorkload,
+            JobKind::BenchCorpus,
+            JobKind::BenchGen,
+            JobKind::BenchGdn,
             JobKind::Eval,
             JobKind::Quantize,
             JobKind::Imatrix,
@@ -656,6 +692,10 @@ mod tests {
             JobKind::Dflash,
             JobKind::PackExperts,
             JobKind::Tokenize,
+            JobKind::Verify,
+            JobKind::Upload,
+            JobKind::OllamaModelfile,
+            JobKind::ClusterUp,
             JobKind::Vocode,
             JobKind::Speak,
             JobKind::Transcribe,
@@ -712,15 +752,14 @@ mod tests {
             writes::<TrainTtsSpec>(),
             writes::<TrainAsrSpec>(),
             writes::<DecideSpec>(),
-            // Local (non-Spec) job kinds in `jobs/local.rs` never emit event logs.
-            ("bench-workload", false),
-            ("ollama", false),
-            ("bench-corpus", false),
-            ("bench-gen", false),
-            ("bench-gdn", false),
-            ("verify", false),
-            ("upload", false),
-            ("cluster", false),
+            writes::<BenchWorkloadSpec>(),
+            writes::<OllamaModelfileSpec>(),
+            writes::<BenchCorpusSpec>(),
+            writes::<BenchGenSpec>(),
+            writes::<BenchGdnSpec>(),
+            writes::<VerifySpec>(),
+            writes::<UploadSpec>(),
+            writes::<ClusterUpSpec>(),
         ];
         let root = tempfile::tempdir().unwrap();
         let mut checked = 0;
@@ -1043,6 +1082,179 @@ mod tests {
         assert!(
             issues.iter().any(|i| i.field == "prefix_cache_disk"),
             "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn migrated_verb_and_positional_specs_build_expected_commands() {
+        let root = tempfile::tempdir().unwrap();
+
+        let ollama = find("ollama_modelfile")
+            .unwrap()
+            .prepare(
+                &values(&[
+                    ("base", "/models/m.gguf"),
+                    ("temperature", "0.7"),
+                    ("template", "qwen3"),
+                ]),
+                &ctx(root.path()),
+            )
+            .unwrap();
+        assert_eq!(ollama.plan.subcommand, "ollama");
+        assert_eq!(
+            &ollama.plan.argv[..3],
+            ["modelfile", "--base", "/models/m.gguf"]
+        );
+        assert_eq!(arg_after(&ollama.plan.argv, "--temperature"), Some("0.7"));
+        assert_eq!(arg_after(&ollama.plan.argv, "--template"), Some("qwen3"));
+        assert!(ollama.plan.output.is_some());
+        assert_eq!(arg_after(&ollama.plan.argv, "--top-k"), None);
+
+        let verify = find("verify")
+            .unwrap()
+            .prepare(
+                &values(&[("model", "/models/qwen"), ("json", "true")]),
+                &ctx(root.path()),
+            )
+            .unwrap();
+        assert_eq!(verify.plan.subcommand, "verify");
+        assert_eq!(verify.plan.argv, ["/models/qwen", "--json"]);
+        assert_eq!(verify.title, "/models/qwen");
+
+        let upload = find("upload")
+            .unwrap()
+            .prepare(
+                &values(&[
+                    ("path", "/out/fused"),
+                    ("repo", "org/model"),
+                    ("private", "true"),
+                    ("exclude", "*.tmp, checkpoints/**"),
+                ]),
+                &ctx(root.path()),
+            )
+            .unwrap();
+        assert_eq!(upload.plan.subcommand, "upload");
+        assert_eq!(
+            upload.plan.argv,
+            [
+                "/out/fused",
+                "org/model",
+                "--private",
+                "--exclude",
+                "*.tmp",
+                "--exclude",
+                "checkpoints/**",
+            ]
+        );
+
+        let cluster = find("cluster_up")
+            .unwrap()
+            .prepare(
+                &values(&[("min_peers", "2"), ("status_interval", "30")]),
+                &ctx(root.path()),
+            )
+            .unwrap();
+        assert_eq!(cluster.plan.subcommand, "cluster");
+        assert_eq!(cluster.plan.argv[0], "up");
+        assert_eq!(arg_after(&cluster.plan.argv, "--min-peers"), Some("2"));
+        assert_eq!(
+            arg_after(&cluster.plan.argv, "--status-interval"),
+            Some("30")
+        );
+    }
+
+    #[test]
+    fn migrated_bench_specs_validate_against_real_cli_options() {
+        let root = tempfile::tempdir().unwrap();
+        let workload = find("bench_workload")
+            .unwrap()
+            .prepare(&values(&[]), &ctx(root.path()))
+            .unwrap();
+        assert_eq!(workload.plan.subcommand, "bench-workload");
+        assert!(workload.plan.argv.is_empty());
+        assert!(workload.plan.output.is_none());
+
+        let unknown_issues = find("bench_workload")
+            .unwrap()
+            .prepare(&values(&[("nope", "1")]), &ctx(root.path()))
+            .unwrap_err();
+        let unknown_fields: Vec<&str> = unknown_issues.iter().map(|i| i.field.as_str()).collect();
+        assert_eq!(unknown_fields, ["nope"]);
+
+        let parse_issues = find("bench_workload")
+            .unwrap()
+            .prepare(&values(&[("train_steps", "lots")]), &ctx(root.path()))
+            .unwrap_err();
+        assert!(
+            parse_issues.iter().any(|i| i.field == "train_steps"),
+            "{parse_issues:?}"
+        );
+
+        let enum_issues = find("bench_workload")
+            .unwrap()
+            .prepare(
+                &values(&[("inference_context", "sideways")]),
+                &ctx(root.path()),
+            )
+            .unwrap_err();
+        assert!(
+            enum_issues.iter().any(|i| i.field == "inference_context"),
+            "{enum_issues:?}"
+        );
+
+        let gdn = find("bench_gdn")
+            .unwrap()
+            .prepare(
+                &values(&[("stage", "out-proj"), ("json", "true")]),
+                &ctx(root.path()),
+            )
+            .unwrap();
+        assert_eq!(gdn.plan.subcommand, "bench-gdn");
+        assert_eq!(arg_after(&gdn.plan.argv, "--stage"), Some("out-proj"));
+        assert!(gdn.plan.argv.iter().any(|a| a == "--json"));
+
+        let bad_gdn = find("bench_gdn")
+            .unwrap()
+            .prepare(&values(&[("stage", "recurrence")]), &ctx(root.path()))
+            .unwrap_err();
+        assert!(bad_gdn.iter().any(|i| i.field == "stage"), "{bad_gdn:?}");
+    }
+
+    #[test]
+    fn leading_dash_positional_arguments_are_rejected() {
+        let root = tempfile::tempdir().unwrap();
+
+        let verify_issues = find("verify")
+            .unwrap()
+            .prepare(&values(&[("model", "--json")]), &ctx(root.path()))
+            .unwrap_err();
+        assert!(
+            verify_issues.iter().any(|i| i.field == "model"),
+            "{verify_issues:?}"
+        );
+
+        let upload_path_issues = find("upload")
+            .unwrap()
+            .prepare(
+                &values(&[("path", "--create-pr"), ("repo", "org/model")]),
+                &ctx(root.path()),
+            )
+            .unwrap_err();
+        assert!(
+            upload_path_issues.iter().any(|i| i.field == "path"),
+            "{upload_path_issues:?}"
+        );
+
+        let upload_repo_issues = find("upload")
+            .unwrap()
+            .prepare(
+                &values(&[("path", "/out/fused"), ("repo", "--private")]),
+                &ctx(root.path()),
+            )
+            .unwrap_err();
+        assert!(
+            upload_repo_issues.iter().any(|i| i.field == "repo"),
+            "{upload_repo_issues:?}"
         );
     }
 }

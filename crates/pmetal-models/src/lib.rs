@@ -54,6 +54,7 @@ pub mod dflash_drafter;
 pub mod dflash_drafts;
 pub mod dflash_native_target;
 pub mod dispatcher;
+pub mod exlr8;
 pub mod expert_io;
 pub mod expert_layout;
 pub mod expert_offload;

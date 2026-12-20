@@ -45,6 +45,7 @@ pub mod adaptive_lr;
 pub mod ane_reward;
 pub mod callbacks;
 pub mod checkpoint;
+pub mod continual_guard;
 pub mod contrastive_loss;
 pub mod dflash_training;
 pub mod diffusion_gemma_train;
@@ -92,6 +93,14 @@ pub use adaptive_lr::{AdaptiveLrConfig, AdaptiveLrController, LrControlCommand, 
 pub use ane_reward::{AsyncRewardModel, PendingRewards, PipelinedGrpoSession};
 pub use callbacks::*;
 pub use checkpoint::*;
+pub use continual_guard::{
+    AdapterDeltaSummary, AdapterSnapshot, AnchorMetrics, AnchorReport, AuditBundle, CommitReceipt,
+    ContinualGuard, ContinualGuardConfig, ContinualGuardError, DEFAULT_OFF_SUBJECT_PROBES,
+    DeltaJournal, InMemoryLoraAdapter, JournalDeltaPayload, JournalRecord, JournalRecoveryReport,
+    LoraAdapterTarget, OffSubjectReport, OffSubjectSuite, ProbeOutcome, SnapshotStorage,
+    TensorSnapshot, compute_adapter_delta, compute_snapshot_digest, evaluate_anchor_gate,
+    evaluate_off_subject_gate, kl_divergence_from_logits,
+};
 pub use diffusion_gemma_train::{
     DiffusionGemmaStepStats, DiffusionGemmaTrainConfig, DiffusionGemmaTrainer,
     diffusion_denoising_loss, encoder_ar_loss, quantize_diffusion_gemma_base,

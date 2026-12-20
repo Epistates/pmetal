@@ -1454,6 +1454,10 @@ impl DFlashTarget for DynamicModel {
             Self::Nanbeige(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
             Self::Lfm3(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
             Self::MiniCpm5MoE(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
+            Self::Lfm2Moe(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
+            Self::Flint(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
+            Self::MiniMaxM3(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
+            Self::Step5(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
             // Mllama's decoder interleaves cross-attention layers whose KV
             // comes from images, so a text-only draft model cannot mirror it.
             Self::Mllama(_) => Err(dflash_architecture_unsupported("Mllama")),
@@ -1564,6 +1568,20 @@ impl DFlashTarget for DynamicModel {
                 let _ = mamba_cache;
                 m.forward_with_capture(input_ids, mask, kv_cache, capture)
             }
+            Self::Lfm2Moe(m) => {
+                m.forward_with_capture(input_ids, mask, kv_cache, mamba_cache, capture)
+            }
+            Self::Flint(m) => {
+                let _ = mamba_cache;
+                m.forward_with_capture(input_ids, mask, kv_cache, capture)
+            }
+            Self::MiniMaxM3(m) => {
+                m.forward_with_capture(input_ids, mask, kv_cache, mamba_cache, capture)
+            }
+            Self::Step5(m) => {
+                let _ = mamba_cache;
+                m.forward_with_capture(input_ids, mask, kv_cache, capture)
+            }
             Self::Mixtral(m) => {
                 let _ = mamba_cache;
                 m.forward_with_capture(input_ids, mask, kv_cache, capture)
@@ -1637,6 +1655,10 @@ impl DFlashTarget for DynamicModel {
             Self::Nanbeige(m) => m.project_logits(hidden),
             Self::Lfm3(m) => m.project_logits(hidden),
             Self::MiniCpm5MoE(m) => m.project_logits(hidden),
+            Self::Lfm2Moe(m) => m.project_logits(hidden),
+            Self::Flint(m) => m.project_logits(hidden),
+            Self::MiniMaxM3(m) => m.project_logits(hidden),
+            Self::Step5(m) => m.project_logits(hidden),
             Self::Mixtral(m) => m.project_logits(hidden),
             Self::Olmoe(m) => m.project_logits(hidden),
             Self::Glm4Moe(m) => m.project_logits(hidden),
@@ -1688,12 +1710,14 @@ impl DFlashTarget for DynamicModel {
             Self::Qwen2(m) => !m.config().use_sliding_window,
             Self::Qwen3MoE(_) => true,
             Self::Mistral(m) => m.config().sliding_window.is_none(),
+            Self::Step5(m) => m.config().sliding_window.is_none(),
             Self::Llama(_)
             | Self::DeepSeek(_)
             | Self::Phi(_)
             | Self::Phi4(_)
             | Self::Nanbeige(_)
             | Self::MiniCpm5MoE(_)
+            | Self::Flint(_)
             | Self::Mixtral(_)
             | Self::Olmoe(_)
             | Self::Glm4Moe(_) => true,
@@ -1779,6 +1803,20 @@ impl DFlashTarget for DynamicModel {
                 Some(capture),
             )?,
             Self::MiniCpm5MoE(m) => m.model.forward_with_capture(
+                input_ids,
+                Some(attention_mask),
+                kv_cache,
+                Some(&pos_1d),
+                Some(capture),
+            )?,
+            Self::Flint(m) => m.model.forward_with_capture(
+                input_ids,
+                Some(attention_mask),
+                kv_cache,
+                Some(&pos_1d),
+                Some(capture),
+            )?,
+            Self::Step5(m) => m.model.forward_with_capture(
                 input_ids,
                 Some(attention_mask),
                 kv_cache,

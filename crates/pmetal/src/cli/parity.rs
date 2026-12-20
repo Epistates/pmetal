@@ -63,11 +63,23 @@ fn same_default(cli: &str, spec: &str) -> bool {
     }
 }
 
-/// Compare one subcommand with its spec; the failures, one line each.
-fn compare<S: JobFields>(cli: &Command) -> Vec<String> {
-    let name = S::subcommand();
-    let Some(command) = cli.find_subcommand(name) else {
-        return vec![format!("`pmetal {name}` does not exist")];
+/// Compare one subcommand (and optional nested verb) with its spec; the failures, one line each.
+fn compare<S: JobFields>(cli: &Command, verb: Option<&str>) -> Vec<String> {
+    let base = S::subcommand();
+    let display_name = match verb {
+        Some(v) => format!("{base} {v}"),
+        None => base.to_string(),
+    };
+    let name = display_name.as_str();
+    let Some(parent) = cli.find_subcommand(base) else {
+        return vec![format!("`pmetal {base}` does not exist")];
+    };
+    let command = match verb {
+        Some(v) => match parent.find_subcommand(v) {
+            Some(sub) => sub,
+            None => return vec![format!("`pmetal {base} {v}` does not exist")],
+        },
+        None => parent,
     };
     let mut problems = Vec::new();
 
@@ -157,11 +169,19 @@ fn compare<S: JobFields>(cli: &Command) -> Vec<String> {
 }
 
 macro_rules! parity {
+    ($test:ident, $spec:ty, verb = $verb:literal $(, $cfg:meta)?) => {
+        $(#[cfg($cfg)])?
+        #[test]
+        fn $test() {
+            let problems = compare::<$spec>(&Cli::command(), Some($verb));
+            assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+        }
+    };
     ($test:ident, $spec:ty $(, $cfg:meta)?) => {
         $(#[cfg($cfg)])?
         #[test]
         fn $test() {
-            let problems = compare::<$spec>(&Cli::command());
+            let problems = compare::<$spec>(&Cli::command(), None);
             assert!(problems.is_empty(), "\n{}", problems.join("\n"));
         }
     };
@@ -180,6 +200,10 @@ parity!(rlkd, RlkdSpec, feature = "trainer");
 parity!(preference, PreferenceSpec, feature = "trainer");
 parity!(embed_train, EmbedTrainSpec, feature = "trainer");
 parity!(bench, BenchSpec, feature = "trainer");
+parity!(bench_workload, BenchWorkloadSpec, feature = "trainer");
+parity!(bench_corpus, BenchCorpusSpec, feature = "trainer");
+parity!(bench_gen, BenchGenSpec, feature = "trainer");
+parity!(bench_gdn, BenchGdnSpec, feature = "trainer");
 parity!(infer, InferSpec);
 parity!(decide, DecideSpec);
 parity!(dflash, DflashSpec);
@@ -188,6 +212,15 @@ parity!(pack_experts, PackExpertsSpec);
 parity!(quantize, QuantizeSpec);
 parity!(imatrix, ImatrixSpec);
 parity!(tokenize, TokenizeSpec);
+parity!(verify, VerifySpec);
+parity!(upload, UploadSpec);
+parity!(ollama_modelfile, OllamaModelfileSpec, verb = "modelfile");
+parity!(
+    cluster_up,
+    ClusterUpSpec,
+    verb = "up",
+    feature = "distributed"
+);
 parity!(fuse, FuseSpec, feature = "lora");
 parity!(eval, EvalSpec, all(feature = "lora", feature = "trainer"));
 parity!(merge, MergeSpec, feature = "merge");

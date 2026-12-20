@@ -37,7 +37,7 @@ fn trace_decode_graph(tag: &str, step: usize, logits: &InlineArray, sampled: &In
         return;
     }
 
-    eprintln!(
+    tracing::debug!(
         "[{tag}] decode_graph step={step} logits_descs={} sampled_descs={} logits_shape={:?}",
         crate::inline_array::graph_desc_count(logits),
         crate::inline_array::graph_desc_count(sampled),

@@ -2,7 +2,7 @@
 //!
 //! Orchestrates column-sliced prefill workloads concurrently across the Apple
 //! Neural Engine (ANE) and Metal GPU over zero-copy unified-memory
-//! [`IoSurface`](crate::ane::iosurface::IoSurface) / [`MetalBuffer`] mappings
+//! [`IoSurface`] / [`MetalBuffer`] mappings
 //! (`IoSurface::as_metal_buffer_no_copy`), with synchronized handoff via
 //! `MTLSharedEvent` when available on the device or a safe command-buffer / CPU
 //! fence fallback.

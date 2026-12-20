@@ -12,7 +12,7 @@
 //! per session or test without touching environment variables.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -119,7 +119,7 @@ struct TimelineStore {
     origin: Instant,
     max_spans: usize,
     dropped_spans: u64,
-    spans: Vec<TimelineSpan>,
+    spans: VecDeque<TimelineSpan>,
 }
 
 impl TimelineStore {
@@ -128,16 +128,16 @@ impl TimelineStore {
             origin: Instant::now(),
             max_spans: max_spans.max(1),
             dropped_spans: 0,
-            spans: Vec::new(),
+            spans: VecDeque::new(),
         }
     }
 
     fn push(&mut self, span: TimelineSpan) {
         if self.spans.len() >= self.max_spans {
-            self.spans.remove(0);
+            self.spans.pop_front();
             self.dropped_spans = self.dropped_spans.saturating_add(1);
         }
-        self.spans.push(span);
+        self.spans.push_back(span);
     }
 
     fn reset(&mut self) {
@@ -386,7 +386,10 @@ impl TimelineProfiler {
         let enabled = self.is_enabled();
         let (spans, dropped_spans) = {
             let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-            (store.spans.clone(), store.dropped_spans)
+            (
+                store.spans.iter().cloned().collect::<Vec<_>>(),
+                store.dropped_spans,
+            )
         };
 
         let mut by_stage: HashMap<&str, Vec<&TimelineSpan>> = HashMap::new();

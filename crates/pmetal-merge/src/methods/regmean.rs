@@ -96,7 +96,10 @@ impl RegMeanMerge {
     }
 
     fn ensure_loaders(&self) -> Result<()> {
-        let mut guard = self.loaders.lock().unwrap();
+        let mut guard = self
+            .loaders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.is_some() {
             return Ok(());
         }
@@ -110,7 +113,10 @@ impl RegMeanMerge {
 
     fn try_load_grams(&self, name: &str) -> Result<Option<Vec<Array>>> {
         self.ensure_loaders()?;
-        let guard = self.loaders.lock().unwrap();
+        let guard = self
+            .loaders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let loaders = guard.as_ref().expect("ensure_loaders populated cache");
 
         let mut out = Vec::with_capacity(loaders.len());

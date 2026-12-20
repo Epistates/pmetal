@@ -18,25 +18,36 @@ fn json(path: &str) -> Value {
     serde_json::from_str(&read(path)).unwrap_or_else(|e| panic!("{path} is not JSON: {e}"))
 }
 
-/// The functions under `#[tauri::command]` in `src/commands.rs`.
+/// The functions under `#[tauri::command]` in `src/commands/`.
 fn commands() -> BTreeSet<String> {
-    let source = read("src/commands.rs");
+    let dir = format!("{}/src/commands", env!("CARGO_MANIFEST_DIR"));
+    let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("cannot read {dir}: {e}"))
+        .map(|entry| entry.expect("src/commands entry").path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("rs"))
+        .collect();
+    paths.sort();
+
     let mut names = BTreeSet::new();
-    let mut lines = source.lines();
-    while let Some(line) = lines.next() {
-        if line.trim() == "#[tauri::command]" {
-            for next in lines.by_ref() {
-                if let Some(rest) = next
-                    .trim()
-                    .strip_prefix("pub async fn ")
-                    .or_else(|| next.trim().strip_prefix("pub fn "))
-                {
-                    names.insert(
-                        rest.chars()
-                            .take_while(|c| c.is_alphanumeric() || *c == '_')
-                            .collect(),
-                    );
-                    break;
+    for path in paths {
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        let mut lines = source.lines();
+        while let Some(line) = lines.next() {
+            if line.trim() == "#[tauri::command]" {
+                for next in lines.by_ref() {
+                    if let Some(rest) = next
+                        .trim()
+                        .strip_prefix("pub async fn ")
+                        .or_else(|| next.trim().strip_prefix("pub fn "))
+                    {
+                        names.insert(
+                            rest.chars()
+                                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                                .collect(),
+                        );
+                        break;
+                    }
                 }
             }
         }

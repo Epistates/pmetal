@@ -560,48 +560,6 @@ pub const CLI_TOOLS: &[CliTool] = &[
         hints: Hints::OVERWRITE.open_world(),
     },
     CliTool {
-        name: "bench_gen",
-        description: "Benchmark the generation loop of a model: where the time goes in prefill and decode.",
-        command: &["bench-gen"],
-        params: &[p(
-            "model",
-            "Model ID or path (the CLI's default is Qwen/Qwen3-0.6B)",
-            Ty::Reference,
-            Flag::Option("--model"),
-            false,
-        )],
-        hints: Hints::READ.open_world().idempotent(false),
-    },
-    CliTool {
-        name: "bench_corpus",
-        description: "Run the kernel benchmark corpus for this device tier and report the results.",
-        command: &["bench-corpus"],
-        params: &[
-            p(
-                "quick",
-                "A shorter run with fewer iterations",
-                Ty::Bool,
-                Flag::Switch("--quick"),
-                false,
-            ),
-            p(
-                "json",
-                "Report as JSON",
-                Ty::Bool,
-                Flag::Switch("--json"),
-                false,
-            ),
-            p(
-                "output",
-                "Also write the JSON report here",
-                Ty::Path,
-                Flag::Option("--output"),
-                false,
-            ),
-        ],
-        hints: Hints::OVERWRITE.idempotent(false),
-    },
-    CliTool {
         name: "ollama_create",
         description: "Write the Modelfile that registers a pmetal model or adapter with Ollama.",
         command: &["ollama", "create"],
@@ -665,6 +623,9 @@ pub const CLI_TOOLS: &[CliTool] = &[
         ],
         hints: Hints::OVERWRITE,
     },
+    // Kept in CLI_TOOLS (not spec_tool_list) because Ollama model tags like
+    // `"llama3"` are valid `--base` values but not Hub `owner/name` IDs under
+    // PathPolicy::check_reference.
     CliTool {
         name: "ollama_modelfile",
         description: "Generate an Ollama Modelfile for a base model and optional adapter.",

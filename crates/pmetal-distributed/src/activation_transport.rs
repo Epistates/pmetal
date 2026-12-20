@@ -145,13 +145,31 @@ impl ActivationMessage {
 
         let mut offset = 0;
 
-        let nonce = u64::from_le_bytes(buf[offset..offset + 8].try_into().unwrap());
+        let nonce = u64::from_le_bytes(
+            buf.get(offset..offset + 8)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| {
+                    DistributedError::Protocol("activation message truncated at nonce".into())
+                })?,
+        );
         offset += 8;
 
-        let layer_id = u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap());
+        let layer_id = u32::from_le_bytes(
+            buf.get(offset..offset + 4)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| {
+                    DistributedError::Protocol("activation message truncated at layer_id".into())
+                })?,
+        );
         offset += 4;
 
-        let ndim = u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
+        let ndim = u32::from_le_bytes(
+            buf.get(offset..offset + 4)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| {
+                    DistributedError::Protocol("activation message truncated at ndim".into())
+                })?,
+        ) as usize;
         offset += 4;
 
         if buf.len() < offset + ndim * 4 + 1 {
@@ -163,7 +181,11 @@ impl ActivationMessage {
         let mut shape = Vec::with_capacity(ndim);
         for _ in 0..ndim {
             shape.push(u32::from_le_bytes(
-                buf[offset..offset + 4].try_into().unwrap(),
+                buf.get(offset..offset + 4)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or_else(|| {
+                        DistributedError::Protocol("activation message truncated at shape".into())
+                    })?,
             ));
             offset += 4;
         }

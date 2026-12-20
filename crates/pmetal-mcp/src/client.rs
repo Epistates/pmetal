@@ -95,38 +95,78 @@ fn build_stdio_command(
     cmd
 }
 
-/// Drain a child's piped stderr in the background so it neither pollutes the
-/// parent's stderr nor deadlocks when the OS pipe buffer fills.
-fn spawn_stderr_drain(server_name: String, stderr: ChildStderr) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr);
-        let mut buf = Vec::new();
-        loop {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf).await {
-                Ok(0) => break,
-                Ok(_) => {
-                    let slice = &buf[..buf.len().min(MAX_STDERR_LINE_BYTES)];
-                    let line = String::from_utf8_lossy(slice);
+/// Summary returned by [`drain_stderr_bounded`].
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StderrDrainStats {
+    bytes_drained: u64,
+    max_buf_len: usize,
+    lines_logged: usize,
+}
+
+/// Read a child's stderr in bounded chunks so a newline-less flood cannot
+/// grow `buf` beyond [`MAX_STDERR_LINE_BYTES`] while still draining the pipe
+/// to prevent OS-buffer deadlocks.
+async fn drain_stderr_bounded<R: AsyncBufRead + Unpin>(
+    server_name: &str,
+    mut reader: R,
+) -> StderrDrainStats {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut stats = StderrDrainStats::default();
+    let mut buf = Vec::new();
+    let mut discarding_tail = false;
+
+    loop {
+        buf.clear();
+        let read_res = (&mut reader)
+            .take(MAX_STDERR_LINE_BYTES as u64)
+            .read_until(b'\n', &mut buf)
+            .await;
+        match read_res {
+            Ok(0) => break,
+            Ok(n) => {
+                stats.bytes_drained = stats
+                    .bytes_drained
+                    .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                stats.max_buf_len = stats.max_buf_len.max(buf.len());
+                let saw_newline = buf.ends_with(b"\n");
+                if !discarding_tail {
+                    let line = String::from_utf8_lossy(&buf);
                     let trimmed = line.trim_end_matches(['\r', '\n']);
                     if !trimmed.is_empty() {
+                        stats.lines_logged = stats.lines_logged.saturating_add(1);
                         tracing::debug!(
                             server = %server_name,
                             stderr = %trimmed,
                             "external MCP server stderr"
                         );
                     }
-                }
-                Err(err) => {
-                    tracing::debug!(
-                        server = %server_name,
-                        error = %err,
-                        "stopped reading external MCP server stderr"
-                    );
-                    break;
+                    if !saw_newline && buf.len() >= MAX_STDERR_LINE_BYTES {
+                        discarding_tail = true;
+                    }
+                } else if saw_newline {
+                    discarding_tail = false;
                 }
             }
+            Err(err) => {
+                tracing::debug!(
+                    server = %server_name,
+                    error = %err,
+                    "stopped reading external MCP server stderr"
+                );
+                break;
+            }
         }
+    }
+
+    stats
+}
+
+/// Drain a child's piped stderr in the background so it neither pollutes the
+/// parent's stderr nor deadlocks when the OS pipe buffer fills.
+fn spawn_stderr_drain(server_name: String, stderr: ChildStderr) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let _ = drain_stderr_bounded(&server_name, BufReader::new(stderr)).await;
     })
 }
 
@@ -857,5 +897,37 @@ printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"probe","description"
         };
         assert!(McpClient::connect("ok-srv", &spec_ok).await.is_ok());
         server_ok.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn drain_stderr_bounded_caps_memory_on_newline_less_flood() {
+        let flood = vec![b'x'; 256 * 1024];
+        let stats = drain_stderr_bounded("flood-srv", BufReader::new(&flood[..])).await;
+        assert_eq!(stats.bytes_drained, (256 * 1024) as u64);
+        assert!(
+            stats.max_buf_len <= MAX_STDERR_LINE_BYTES,
+            "buffer grew past MAX_STDERR_LINE_BYTES: {}",
+            stats.max_buf_len
+        );
+        assert_eq!(stats.lines_logged, 1);
+
+        // Overlong line followed by newline and a subsequent normal line.
+        let mut mixed = vec![b'a'; MAX_STDERR_LINE_BYTES + 250];
+        mixed.push(b'\n');
+        mixed.extend_from_slice(b"after\n");
+        let expected_len = mixed.len() as u64;
+        let mixed_stats = drain_stderr_bounded("mixed-srv", BufReader::new(&mixed[..])).await;
+        assert_eq!(mixed_stats.bytes_drained, expected_len);
+        assert!(mixed_stats.max_buf_len <= MAX_STDERR_LINE_BYTES);
+        assert_eq!(mixed_stats.lines_logged, 2);
+
+        // Exact-boundary line ending with newline should not drop the following line.
+        let mut exact = vec![b'b'; MAX_STDERR_LINE_BYTES - 1];
+        exact.push(b'\n');
+        exact.extend_from_slice(b"next\n");
+        let exact_stats = drain_stderr_bounded("exact-srv", BufReader::new(&exact[..])).await;
+        assert_eq!(exact_stats.bytes_drained, exact.len() as u64);
+        assert!(exact_stats.max_buf_len <= MAX_STDERR_LINE_BYTES);
+        assert_eq!(exact_stats.lines_logged, 2);
     }
 }

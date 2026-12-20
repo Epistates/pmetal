@@ -57,8 +57,10 @@ pub mod models;
 #[cfg(feature = "music")]
 pub mod music;
 pub mod ollama;
+pub mod recall;
 pub mod request;
 pub mod responses;
+pub mod router;
 pub mod routes;
 pub mod server;
 #[cfg(feature = "speech")]
@@ -105,6 +107,15 @@ pub use models::{LlmLoader, LlmPool, ModelSlot, PooledEngineLease, ServedModels}
 #[cfg(feature = "music")]
 pub use music::{AceMusicGenerator, MusicEngine, MusicGenerator};
 pub use pmetal_hub::web_search;
+pub use recall::{
+    RecallConfig, RecallEntry, RecallError, RecallStore, tokenizer_hash_from_bytes,
+    tokenizer_hash_from_identity, tokenizer_hash_from_model_dir,
+};
+pub use router::{
+    MockRouterBackend, ModelRouter, RouterBackend, RouterConfig, RouterError, RouterLease,
+    SubprocessBackend, SubprocessConfig, WorkerEndpoint, WorkerHealth, WorkerStatus,
+    build_model_router_app, run_router_server,
+};
 pub use routes::ServingMetrics;
 pub use server::ServeConfig;
 #[cfg(feature = "speech")]

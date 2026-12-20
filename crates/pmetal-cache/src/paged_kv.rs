@@ -304,7 +304,11 @@ impl GlobalKvBlockPool {
             self.chunks.push(LruChunk::new());
         }
         let chunk_idx = (self.chunks.len() - 1) as u32;
-        let pos = self.chunks.last_mut().unwrap().push(slot);
+        let pos = self
+            .chunks
+            .last_mut()
+            .expect("chunk pushed when empty or full")
+            .push(slot);
         let meta = &mut self.slots[slot.0 as usize];
         meta.chunk_idx = chunk_idx;
         meta.pos_in_chunk = pos;
@@ -340,7 +344,10 @@ impl GlobalKvBlockPool {
                     compacted.push(LruChunk::new());
                 }
                 let new_chunk_idx = (compacted.len() - 1) as u32;
-                let new_pos = compacted.last_mut().unwrap().push(slot);
+                let new_pos = compacted
+                    .last_mut()
+                    .expect("chunk pushed when empty or full")
+                    .push(slot);
                 let meta = &mut self.slots[slot.0 as usize];
                 meta.chunk_idx = new_chunk_idx;
                 meta.pos_in_chunk = new_pos;

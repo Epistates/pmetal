@@ -436,7 +436,7 @@ pub fn encode_lan_beacon(
 /// Decode and verify an incoming LAN UDP beacon frame.
 ///
 /// When `secret` is `Some`, unsigned beacons, unknown versions, stale/future
-/// timestamps outside ±[`BEACON_REPLAY_WINDOW_SECS`], and invalid MACs are
+/// timestamps outside ±`BEACON_REPLAY_WINDOW_SECS`, and invalid MACs are
 /// dropped (constant-time MAC comparison).
 pub fn decode_lan_beacon(
     bytes: &[u8],

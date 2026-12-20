@@ -32,10 +32,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use pmetal_core::jobs::{
-    ComposeSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec, ImageSpec,
-    ImatrixSpec, InferSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec,
-    RlkdSpec, ServeSpec, SpeakSpec, TokenizeSpec, TrainAsrSpec, TrainDiffusionSpec, TrainDraftSpec,
-    TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec, UpscaleSpec, VideoSpec, VocodeSpec,
+    BenchCorpusSpec, BenchGenSpec, ComposeSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec,
+    FuseSpec, GrpoSpec, ImageSpec, ImatrixSpec, InferSpec, MergeSpec, PackExpertsSpec,
+    PreferenceSpec, PretrainSpec, QuantizeSpec, RlkdSpec, ServeSpec, SpeakSpec, TokenizeSpec,
+    TrainAsrSpec, TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec, TrainSpec, TrainTtsSpec,
+    TranscribeSpec, UpscaleSpec, VideoSpec, VocodeSpec,
 };
 use serde_json::Value;
 use turbomcp::prelude::*;
@@ -384,6 +385,16 @@ pub fn spec_tool_list() -> Vec<Box<dyn SpecTool>> {
             pmetal_core::jobs::BenchSpec, "bench_train",
             "Benchmark training throughput: tokens per second, memory, MFU (pmetal bench). Blocks until done.",
             NOW, Hints::READ.idempotent(false)
+        ),
+        spec_tool!(
+            BenchGenSpec, "bench_gen",
+            "Benchmark the generation loop of a model: where the time goes in prefill and decode (pmetal bench-gen). Blocks until done.",
+            NOW, Hints::READ.idempotent(false)
+        ),
+        spec_tool!(
+            BenchCorpusSpec, "bench_corpus",
+            "Run the kernel benchmark corpus for this device tier and report the results (pmetal bench-corpus). Blocks until done.",
+            NOW, Hints::OVERWRITE.idempotent(false)
         ),
     ]
 }

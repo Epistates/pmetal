@@ -82,7 +82,14 @@ fn same(a: &Value, b: &Value) -> bool {
         (Some(x), Some(y)) if a.is_number() && b.is_number() => {
             (x - y).abs() <= 1e-6 * x.abs().max(y.abs()).max(1e-12)
         }
-        _ => a == b,
+        _ => match (a, b) {
+            // Integer-backed enum fields (`Option<u8>` with string `enum_options`)
+            // serialize back as JSON numbers when sent as string enum choices.
+            (Value::Number(n), Value::String(s)) | (Value::String(s), Value::Number(n)) => {
+                n.to_string() == *s
+            }
+            _ => a == b,
+        },
     }
 }
 
@@ -188,7 +195,8 @@ fn leaving_a_parameter_out_gives_the_specs_default() {
         }
         // And the command line is the one the spec itself builds.
         assert!(
-            !prepared.plan.argv.is_empty() || tool.name() == "bench_train",
+            !prepared.plan.argv.is_empty()
+                || matches!(tool.name(), "bench_train" | "bench_gen" | "bench_corpus"),
             "{}",
             tool.name()
         );

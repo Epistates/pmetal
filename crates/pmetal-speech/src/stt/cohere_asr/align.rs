@@ -895,9 +895,11 @@ pub(crate) fn align_across_chunks(
 
     // Map encoder-frame spans to concatenated spectrogram-frame spans.
     let mut chunk_starts = Vec::with_capacity(lengths.len() + 1);
-    chunk_starts.push(0usize);
+    let mut running = 0usize;
+    chunk_starts.push(running);
     for &l in &lengths {
-        chunk_starts.push(chunk_starts.last().unwrap() + l);
+        running += l;
+        chunk_starts.push(running);
     }
     let mut frame_starts = Vec::new();
     let mut chunk_ends = Vec::new();

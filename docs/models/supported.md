@@ -36,6 +36,10 @@ Loaded from the Hugging Face Hub or a local directory; the architecture is detec
 | Nanbeige | `Nanbeige` | looped decoder (`Nanbeige4.3-3B`) | `nanbeige` |
 | LFM3 | `Lfm3` | hybrid short-conv + sliding/full attention (`LFM3-1.7B`) | `lfm3` |
 | MiniCPM5 MoE | `MiniCpm5MoE` | gated-attention sparse MoE (`MiniCPM5-15B-A2.5B`, MLX & HF) | `minicpm5_moe` |
+| LFM2 MoE | `Lfm2Moe` | hybrid short-conv + GQA attention + sparse MoE (`LFM2.5-24B-A2B`); optional SSD/NVMe expert offloading | `lfm2_moe`, `lfm2moe`, `lfm2_5_moe` |
+| Flint | `Flint` | sparse MoE + GQA (`Flint 40B-A2.5B`); optional SSD/NVMe expert offloading | `flint`, `flint_moe` |
+| MiniMax M3 | `MiniMaxM3` | hybrid lightning/GQA attention + QK-norm + sparse MoE (`MiniMax-M3.1-Flash`); optional SSD/NVMe expert offloading | `minimax_m3`, `minimax_m3_text`, `minimax_m3_flash` |
+| Step 5 | `Step5` | GQA + sparse MoE + optional sliding window (`Step-5-Preview`); optional SSD/NVMe expert offloading | `step5`, `step5_text`, `step5_preview` |
 
 The Clef decision models (`pmetal decide`, `POST /v1/systemone`) run natively on Qwen3 and Qwen3.5 backbones (and Qwen4-MoE via `DynamicModel::forward_hidden_media`), and fall back to `DynamicModel::forward_hidden` for other architectures.
 
@@ -53,12 +57,12 @@ A `model_type` maps to exactly one architecture above or to none, so a family th
 | DeepSeek V1 | `deepseek` | plain attention, not multi-head latent attention |
 | GLM | `glm4`, `glm5_next` | not implemented (`glm4_moe`, `glm4_moe_lite`, and `glm_moe_dsa` are supported) |
 | Kimi | `kimi_k2`, `kimi_k25`, `kimi_k3`, `kimi_k31`, `kimi_linear`, `kimi_vl` | not implemented |
-| MiniMax | `minimax`, `minimax_m2`, `minimax_m25`, `minimax_m3`, `minimax_m3_vl`, `minimax_text_01` | not implemented |
+| MiniMax | `minimax`, `minimax_m2`, `minimax_m25`, `minimax_m3_vl`, `minimax_text_01` | not implemented (plain `minimax_m3` text checkpoints are supported) |
 | Gemma 3n, Gemma 4 assistant, PaliGemma, embedding Gemma | `gemma3n`, `gemma4_assistant`, `gemma4_unified_assistant`, `paligemma`, `embedding_gemma2` | different architectures or speculative drafters (`--draft-model`) |
 | Phi-1, Phi-2, Phi-3.5-MoE, Phi multimodal | `phi`, `phimoe`, `phi3small`, `phi3_v`, `phi4mm`, `phi4_multimodal` | different architectures |
 | Granite variants | `granite_swa`, `granitemoe_swa`, `granite_switch`, `granite_speech`, `granite4_vision`, `granite_vision`, `granite_docling`, `granite_docling_text` | sliding-window, speech and vision variants |
 | Nemotron-H Omni and Puzzle, Nemotron | `nemotron_h_omni`, `nemotron_h_puzzle`, `nemotron` | different architectures |
-| LFM2 / LFM3 multimodal, Ling / Ring (Bailing), Molmo 3, Amazon Ergo | `lfm2*`, `lfm3_vl`, `lfm3_omni`, `lfm3_audio`, `bailing_moe*`, `bailing_hybrid`, `molmo3`, `ergo` | not implemented (LFM2, LFM3 vision/omni/audio, vision wrappers, or alternate MoE decoders) |
+| LFM2 dense / VL, LFM3 multimodal, Ling / Ring (Bailing), Molmo 3, Amazon Ergo | `lfm2`, `lfm2_vl`, `lfm3_vl`, `lfm3_omni`, `lfm3_audio`, `bailing_moe*`, `bailing_hybrid`, `molmo3`, `ergo` | not implemented (`lfm2_moe` and `lfm3` text checkpoints are supported) |
 
 The same is true of the rest of the Hub's trending families (MiMo, Hunyuan, Step, OLMo, SmolLM3, EXAONE, Apertus, Falcon, ERNIE 4.5, Mamba/Jamba and others): a `model_type` outside the tables above is refused, not guessed.
 

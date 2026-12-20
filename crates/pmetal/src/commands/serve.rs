@@ -298,6 +298,218 @@ async fn video_load(
     })
 }
 
+#[cfg(feature = "serve")]
+const SERVE_ROUTER_ENV: &str = "PMETAL_SERVE_ROUTER";
+#[cfg(feature = "serve")]
+const ROUTER_WORKER_ENV: &str = "PMETAL_ROUTER_WORKER";
+#[cfg(feature = "serve")]
+const IDLE_UNLOAD_SECS_ENV: &str = "PMETAL_IDLE_UNLOAD_SECS";
+#[cfg(feature = "serve")]
+const RECALL_PATH_ENV: &str = "PMETAL_RECALL_PATH";
+#[cfg(feature = "serve")]
+const ROUTER_MEMORY_FLOOR_MB_ENV: &str = "PMETAL_ROUTER_MEMORY_FLOOR_MB";
+
+/// Runtime serving extensions configured via environment variables without
+/// breaking `ServeSpec` / `parity.rs` CLI contracts:
+/// - `PMETAL_SERVE_ROUTER` (`1`/`true` enables process-isolated multi-model router mode)
+/// - `PMETAL_ROUTER_WORKER` (internal flag set by router on spawned workers for per-tokenizer recall scoping)
+/// - `PMETAL_IDLE_UNLOAD_SECS` (idle timeout before unloading inactive workers; `0` disables)
+/// - `PMETAL_RECALL_PATH` (persistent `0o600` tokenizer-locked n-gram recall store path)
+/// - `PMETAL_ROUTER_MEMORY_FLOOR_MB` (minimum unified memory headroom kept free in MiB)
+#[cfg(feature = "serve")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ServeRuntimeOptions {
+    router_mode: bool,
+    router_worker: bool,
+    idle_unload: Option<std::time::Duration>,
+    recall_path: Option<std::path::PathBuf>,
+    memory_floor_bytes: u64,
+}
+
+#[cfg(feature = "serve")]
+fn parse_env_bool(raw: &str, var: &str) -> anyhow::Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "no" | "off" => Ok(false),
+        "1" | "true" | "yes" | "on" => Ok(true),
+        other => anyhow::bail!("{var}='{other}' is invalid (expected 0/1/true/false)"),
+    }
+}
+
+#[cfg(feature = "serve")]
+fn parse_serve_runtime_options<F>(get_env: F) -> anyhow::Result<ServeRuntimeOptions>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let router_mode = match get_env(SERVE_ROUTER_ENV) {
+        Some(raw) => parse_env_bool(&raw, SERVE_ROUTER_ENV)?,
+        None => false,
+    };
+    let router_worker = match get_env(ROUTER_WORKER_ENV) {
+        Some(raw) => parse_env_bool(&raw, ROUTER_WORKER_ENV)?,
+        None => false,
+    };
+    let idle_unload = match get_env(IDLE_UNLOAD_SECS_ENV) {
+        Some(raw) if !raw.trim().is_empty() => {
+            let secs: u64 = raw.trim().parse().map_err(|e| {
+                anyhow::anyhow!(
+                    "{IDLE_UNLOAD_SECS_ENV}='{}' must be an unsigned integer: {e}",
+                    raw.trim()
+                )
+            })?;
+            (secs > 0).then(|| std::time::Duration::from_secs(secs))
+        }
+        _ => None,
+    };
+    let recall_path = get_env(RECALL_PATH_ENV)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
+    let memory_floor_bytes = match get_env(ROUTER_MEMORY_FLOOR_MB_ENV) {
+        Some(raw) if !raw.trim().is_empty() => {
+            let mb: u64 = raw.trim().parse().map_err(|e| {
+                anyhow::anyhow!(
+                    "{ROUTER_MEMORY_FLOOR_MB_ENV}='{}' must be an unsigned integer (MiB): {e}",
+                    raw.trim()
+                )
+            })?;
+            mb.saturating_mul(1024 * 1024)
+        }
+        _ => pmetal_serve::router::DEFAULT_MEMORY_FLOOR_BYTES,
+    };
+
+    Ok(ServeRuntimeOptions {
+        router_mode,
+        router_worker,
+        idle_unload,
+        recall_path,
+        memory_floor_bytes,
+    })
+}
+
+#[cfg(feature = "serve")]
+fn serve_runtime_options_from_env() -> anyhow::Result<ServeRuntimeOptions> {
+    parse_serve_runtime_options(|key| std::env::var(key).ok())
+}
+
+#[cfg(feature = "serve")]
+fn build_router_configs(
+    spec: &ServeSpec,
+    opts: &ServeRuntimeOptions,
+) -> (pmetal_serve::RouterConfig, pmetal_serve::SubprocessConfig) {
+    let router_cfg = pmetal_serve::RouterConfig {
+        memory_floor_bytes: opts.memory_floor_bytes,
+        max_workers: spec.max_models.max(1),
+        idle_unload: opts.idle_unload,
+        ..pmetal_serve::RouterConfig::default()
+    };
+
+    let mut extra_args = vec![
+        "--cache-limit".to_owned(),
+        spec.cache_limit.to_string(),
+        "--max-concurrent".to_owned(),
+        spec.max_concurrent.to_string(),
+    ];
+    if let Some(seq) = spec.max_seq_len {
+        extra_args.push("--max-seq-len".to_owned());
+        extra_args.push(seq.to_string());
+    }
+    if spec.fp8 {
+        extra_args.push("--fp8".to_owned());
+    }
+    if let Some(bits) = spec.kv_quant {
+        extra_args.push("--kv-quant".to_owned());
+        extra_args.push(bits.to_string());
+    }
+    if spec.no_kv_quant {
+        extra_args.push("--no-kv-quant".to_owned());
+    }
+    if spec.kv_turboquant {
+        extra_args.push("--kv-turboquant".to_owned());
+    }
+    if spec.pld {
+        extra_args.push("--pld".to_owned());
+    }
+    if spec.continuous_batch {
+        extra_args.push("--continuous-batch".to_owned());
+    }
+
+    // Explicitly disable recursive router mode inside spawned worker subprocesses
+    // and mark them as router workers so shared `PMETAL_RECALL_PATH` values are
+    // scoped per tokenizer hash rather than colliding across distinct models.
+    let mut env = vec![
+        (SERVE_ROUTER_ENV.to_owned(), "0".to_owned()),
+        (ROUTER_WORKER_ENV.to_owned(), "1".to_owned()),
+    ];
+    if let Some(ref recall) = opts.recall_path {
+        env.push((
+            RECALL_PATH_ENV.to_owned(),
+            recall.to_string_lossy().into_owned(),
+        ));
+    }
+
+    let subprocess_cfg = pmetal_serve::SubprocessConfig {
+        extra_args,
+        env,
+        ..pmetal_serve::SubprocessConfig::default()
+    };
+    (router_cfg, subprocess_cfg)
+}
+
+#[cfg(feature = "serve")]
+fn scoped_recall_path(base: &std::path::Path, tokenizer_hash: &[u8; 32]) -> std::path::PathBuf {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut tok_hex_16 = String::with_capacity(16);
+    for &b in &tokenizer_hash[..8] {
+        tok_hex_16.push(HEX[(b >> 4) as usize] as char);
+        tok_hex_16.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("recall");
+    let file_name = match base
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+    {
+        Some(ext) => format!("{stem}-{tok_hex_16}.{ext}"),
+        None => format!("{stem}-{tok_hex_16}"),
+    };
+    base.with_file_name(file_name)
+}
+
+#[cfg(feature = "serve")]
+fn init_recall_store_for_model(
+    recall_path: &std::path::Path,
+    model_path: &std::path::Path,
+    scope_by_tokenizer: bool,
+) -> anyhow::Result<(std::path::PathBuf, pmetal_serve::RecallStore)> {
+    let tokenizer_hash = pmetal_serve::tokenizer_hash_from_model_dir(model_path).map_err(|e| {
+        anyhow::anyhow!(
+            "cannot derive recall tokenizer lock for `{}`: {e}",
+            model_path.display()
+        )
+    })?;
+    let effective_path = if scope_by_tokenizer {
+        scoped_recall_path(recall_path, &tokenizer_hash)
+    } else {
+        recall_path.to_path_buf()
+    };
+    let store = pmetal_serve::RecallStore::load_or_new(
+        &effective_path,
+        tokenizer_hash,
+        pmetal_serve::RecallConfig::default(),
+    )
+    .map_err(|e| anyhow::anyhow!("recall store validation failed: {e}"))?;
+    if !effective_path.exists() {
+        store
+            .save(&effective_path)
+            .map_err(|e| anyhow::anyhow!("failed to initialize 0600 recall store: {e}"))?;
+    }
+    Ok((effective_path, store))
+}
+
 /// Start the OpenAI-compatible inference server.
 ///
 /// The server listens at once and loads its models behind it: `/health`
@@ -306,6 +518,15 @@ async fn video_load(
 #[cfg(feature = "serve")]
 pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow::Result<()> {
     use pmetal_serve::server::{ModelLoad, ModelLoads, run_server_loading};
+
+    let runtime_opts = serve_runtime_options_from_env()?;
+    if runtime_opts.router_mode {
+        let serve_cfg = access_config(&spec, api_keys)?;
+        let (router_cfg, subprocess_cfg) = build_router_configs(&spec, &runtime_opts);
+        let backend = std::sync::Arc::new(pmetal_serve::SubprocessBackend::new(subprocess_cfg));
+        let router = std::sync::Arc::new(pmetal_serve::ModelRouter::new(backend, router_cfg));
+        return pmetal_serve::run_router_server(router, serve_cfg).await;
+    }
 
     pmetal_runtime::memory::set_buffer_cache_limit(
         usize::try_from(spec.cache_limit.saturating_mul(1 << 20)).unwrap_or(usize::MAX),
@@ -499,6 +720,15 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
     tracing::info!("Resolving model: {}", model_id);
     let model_path = pmetal_hub::resolve_model_path(&model_id, None, None).await?;
     let _ = crate::commands::preflight_model_dir(&model_path, Some("eval"), &model_id)?;
+    if let Some(ref recall_path) = runtime_opts.recall_path {
+        let (effective_path, recall_store) =
+            init_recall_store_for_model(recall_path, &model_path, runtime_opts.router_worker)?;
+        tracing::info!(
+            path = %effective_path.display(),
+            entries = recall_store.len(),
+            "Initialized tokenizer-locked 0600 recall store"
+        );
+    }
     let ple_model_path = if let Some(ref donor) = ple_model {
         Some(pmetal_hub::resolve_model_path(donor, None, None).await?)
     } else {
@@ -887,5 +1117,148 @@ mod tests {
             Some(std::time::Duration::from_secs(30))
         );
         assert_eq!(cfg.startup_adapters.len(), 1);
+    }
+
+    #[test]
+    fn parse_serve_runtime_options_parses_env_and_rejects_invalid() {
+        let opts = parse_serve_runtime_options(|k| match k {
+            SERVE_ROUTER_ENV => Some("true".into()),
+            IDLE_UNLOAD_SECS_ENV => Some("300".into()),
+            RECALL_PATH_ENV => Some("/tmp/pmetal-recall.pmrc".into()),
+            ROUTER_MEMORY_FLOOR_MB_ENV => Some("2048".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(opts.router_mode);
+        assert_eq!(opts.idle_unload, Some(std::time::Duration::from_secs(300)));
+        assert_eq!(
+            opts.recall_path,
+            Some(std::path::PathBuf::from("/tmp/pmetal-recall.pmrc"))
+        );
+        assert_eq!(opts.memory_floor_bytes, 2048 * 1024 * 1024);
+
+        let zero_idle = parse_serve_runtime_options(|k| match k {
+            IDLE_UNLOAD_SECS_ENV => Some("0".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!zero_idle.router_mode);
+        assert!(zero_idle.idle_unload.is_none());
+
+        assert!(
+            parse_serve_runtime_options(|k| (k == SERVE_ROUTER_ENV).then(|| "maybe".into()))
+                .is_err()
+        );
+        assert!(
+            parse_serve_runtime_options(|k| (k == IDLE_UNLOAD_SECS_ENV).then(|| "abc".into()))
+                .is_err()
+        );
+        assert!(
+            parse_serve_runtime_options(|k| (k == ROUTER_MEMORY_FLOOR_MB_ENV).then(|| "-5".into()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn build_router_configs_disables_recursive_router_and_forwards_recall() {
+        let spec = ServeSpec {
+            max_models: 3,
+            cache_limit: 128,
+            max_seq_len: Some(8192),
+            pld: true,
+            ..Default::default()
+        };
+        let opts = ServeRuntimeOptions {
+            router_mode: true,
+            router_worker: false,
+            idle_unload: Some(std::time::Duration::from_secs(180)),
+            recall_path: Some(std::path::PathBuf::from("/var/tmp/recall.pmrc")),
+            memory_floor_bytes: 3 * 1024 * 1024 * 1024,
+        };
+        let (router_cfg, sub_cfg) = build_router_configs(&spec, &opts);
+        assert_eq!(router_cfg.max_workers, 3);
+        assert_eq!(router_cfg.memory_floor_bytes, 3 * 1024 * 1024 * 1024);
+        assert_eq!(
+            router_cfg.idle_unload,
+            Some(std::time::Duration::from_secs(180))
+        );
+        assert!(
+            sub_cfg
+                .env
+                .iter()
+                .any(|(k, v)| k == SERVE_ROUTER_ENV && v == "0")
+        );
+        assert!(
+            sub_cfg
+                .env
+                .iter()
+                .any(|(k, v)| k == ROUTER_WORKER_ENV && v == "1")
+        );
+        assert!(
+            sub_cfg
+                .env
+                .iter()
+                .any(|(k, v)| k == RECALL_PATH_ENV && v == "/var/tmp/recall.pmrc")
+        );
+        assert!(sub_cfg.extra_args.contains(&"--pld".to_owned()));
+        assert!(sub_cfg.extra_args.contains(&"8192".to_owned()));
+    }
+
+    #[test]
+    fn init_recall_store_for_model_locks_to_tokenizer_and_creates_0o600_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let model_dir = dir.path().join("model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(model_dir.join("tokenizer.json"), b"{\"vocab\":{\"a\":1}}").unwrap();
+        let recall_path = dir.path().join("recall.pmrc");
+
+        // Standalone serve uses exact path and enforces fail-closed TokenizerMismatch.
+        let (path_out, store) =
+            init_recall_store_for_model(&recall_path, &model_dir, false).unwrap();
+        assert_eq!(path_out, recall_path);
+        assert!(store.is_empty());
+        assert!(recall_path.is_file());
+
+        // Reload with same tokenizer succeeds.
+        assert!(init_recall_store_for_model(&recall_path, &model_dir, false).is_ok());
+
+        // Mutating tokenizer.json fails closed with tokenizer mismatch.
+        std::fs::write(model_dir.join("tokenizer.json"), b"{\"vocab\":{\"b\":2}}").unwrap();
+        let err = init_recall_store_for_model(&recall_path, &model_dir, false).unwrap_err();
+        assert!(
+            err.to_string().contains("tokenizer hash mismatch"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn router_worker_recall_store_scopes_distinct_tokenizers_without_collision() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let model_a = dir.path().join("model-a");
+        let model_b = dir.path().join("model-b");
+        std::fs::create_dir_all(&model_a).unwrap();
+        std::fs::create_dir_all(&model_b).unwrap();
+        std::fs::write(model_a.join("tokenizer.json"), b"{\"vocab\":{\"alpha\":1}}").unwrap();
+        std::fs::write(model_b.join("tokenizer.json"), b"{\"vocab\":{\"beta\":2}}").unwrap();
+
+        let shared_base = dir.path().join("recall.pmrc");
+        let (path_a, store_a) = init_recall_store_for_model(&shared_base, &model_a, true).unwrap();
+        let (path_b, store_b) = init_recall_store_for_model(&shared_base, &model_b, true).unwrap();
+
+        assert!(store_a.is_empty());
+        assert!(store_b.is_empty());
+        assert_ne!(path_a, path_b);
+        assert_ne!(path_a, shared_base);
+        assert_ne!(path_b, shared_base);
+        assert_eq!(path_a.extension().and_then(|e| e.to_str()), Some("pmrc"));
+        assert_eq!(path_b.extension().and_then(|e| e.to_str()), Some("pmrc"));
+        assert!(path_a.is_file());
+        assert!(path_b.is_file());
+
+        // Subsequent loads for both models reuse their respective tokenizer-scoped files.
+        let (path_a2, _) = init_recall_store_for_model(&shared_base, &model_a, true).unwrap();
+        let (path_b2, _) = init_recall_store_for_model(&shared_base, &model_b, true).unwrap();
+        assert_eq!(path_a2, path_a);
+        assert_eq!(path_b2, path_b);
     }
 }

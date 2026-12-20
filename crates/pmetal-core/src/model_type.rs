@@ -289,8 +289,9 @@ const REFUSALS: &[Refusal] = &[
     },
     Refusal {
         family: "MiniMax-M3 and MiniMax-01",
-        reason: "the MiniMax hybrid lightning-attention decoder is not implemented",
-        model_types: &["minimax", "minimax_m3", "minimax_m3_vl", "minimax_text_01"],
+        reason: "the MiniMax-01 and MiniMax-M3 vision-language decoders are not implemented; \
+                 plain MiniMax-M3 text checkpoints (`minimax_m3`) are supported",
+        model_types: &["minimax", "minimax_m3_vl", "minimax_text_01"],
         classes: &[
             "minimaxm3sparseforconditionalgeneration",
             "minimaxtext01forcausallm",
@@ -418,18 +419,11 @@ const REFUSALS: &[Refusal] = &[
     // The rest of what the Hub's trending list carries.
     Refusal {
         family: "LFM2 / LFM3 multimodal",
-        reason: "its gated short-convolution / multimodal hybrid decoder is not implemented",
-        model_types: &[
-            "lfm2",
-            "lfm2_moe",
-            "lfm2_vl",
-            "lfm3_vl",
-            "lfm3_omni",
-            "lfm3_audio",
-        ],
+        reason: "its dense LFM2 and multimodal LFM2/LFM3 wrappers are not implemented; \
+                 LFM2-MoE (`lfm2_moe`) and LFM3 (`lfm3`) text checkpoints are supported",
+        model_types: &["lfm2", "lfm2_vl", "lfm3_vl", "lfm3_omni", "lfm3_audio"],
         classes: &[
             "lfm2forcausallm",
-            "lfm2moeforcausallm",
             "lfm2vlforconditionalgeneration",
             "lfm3vlforconditionalgeneration",
             "lfm3omniforconditionalgeneration",
@@ -1346,6 +1340,60 @@ pub const ARCHITECTURE_REGISTRY: &[ArchitectureSpec] = &[
         supports_lora: true,
         capabilities: ArchitectureCapabilities::causal_llm().with_moe(true),
     },
+    ArchitectureSpec {
+        id: "Lfm2Moe",
+        display_name: "LFM2 MoE",
+        profile_family: "LFM2 MoE",
+        model_types: &["lfm2_moe", "lfm2moe", "lfm2_5_moe"],
+        classes: &["lfm2moeforcausallm"],
+        keeps_quantized_packed: true,
+        supports_moe_offload: true,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm()
+            .with_packed_seq(false)
+            .with_moe(true),
+    },
+    ArchitectureSpec {
+        id: "Flint",
+        display_name: "Flint",
+        profile_family: "Flint",
+        model_types: &["flint", "flint_moe"],
+        classes: &["flintforcausallm", "flintmoeforcausallm"],
+        keeps_quantized_packed: true,
+        supports_moe_offload: true,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm().with_moe(true),
+    },
+    ArchitectureSpec {
+        id: "MiniMaxM3",
+        display_name: "MiniMax M3",
+        profile_family: "MiniMax M3",
+        model_types: &["minimax_m3", "minimax_m3_text", "minimax_m3_flash"],
+        classes: &["minimaxm3forcausallm", "minimaxm3flashforcausallm"],
+        keeps_quantized_packed: true,
+        supports_moe_offload: true,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm()
+            .with_moe(true)
+            .with_reasoning_effort(true),
+    },
+    ArchitectureSpec {
+        id: "Step5",
+        display_name: "Step 5",
+        profile_family: "Step 5",
+        model_types: &["step5", "step5_text", "step5_preview"],
+        classes: &["step5forcausallm"],
+        keeps_quantized_packed: true,
+        supports_moe_offload: true,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm()
+            .with_moe(true)
+            .with_reasoning_effort(true),
+    },
 ];
 
 /// Look up an [`ArchitectureSpec`] by its bare variant identifier (e.g. `"Llama"`).
@@ -1555,9 +1603,9 @@ mod tests {
             }
         }
 
-        // Exactly 27 architectures and 13 MoE-offloadable architectures.
-        assert_eq!(ARCHITECTURE_REGISTRY.len(), 27);
-        assert_eq!(moe_offload_primary_types().count(), 13);
+        // Exactly 31 architectures and 17 MoE-offloadable architectures.
+        assert_eq!(ARCHITECTURE_REGISTRY.len(), 31);
+        assert_eq!(moe_offload_primary_types().count(), 17);
     }
 
     #[test]
@@ -1586,5 +1634,33 @@ mod tests {
             architecture_spec_for_class("ModernBertModel").map(|s| s.id),
             Some("Bert")
         );
+    }
+
+    #[test]
+    fn frontier_apple_silicon_families_are_registered_and_vl_variants_stay_refused() {
+        for (mt, class, expected_id) in [
+            ("lfm2_moe", "Lfm2MoeForCausalLM", "Lfm2Moe"),
+            ("flint", "FlintForCausalLM", "Flint"),
+            ("minimax_m3", "MiniMaxM3ForCausalLM", "MiniMaxM3"),
+            ("step5", "Step5ForCausalLM", "Step5"),
+        ] {
+            let spec = architecture_spec_for_model_type(mt)
+                .unwrap_or_else(|| panic!("{mt} must be registered"));
+            assert_eq!(spec.id, expected_id);
+            assert!(spec.supports_moe_offload);
+            assert!(spec.capabilities.moe);
+            assert_eq!(
+                architecture_spec_for_class(class).map(|s| s.id),
+                Some(expected_id)
+            );
+            assert!(unsupported_family(mt, &[]).is_none());
+        }
+        // VLM/dense variants remain explicitly refused.
+        for refused in ["lfm2", "lfm2_vl", "minimax_m3_vl", "step5_vl"] {
+            assert!(
+                unsupported_family(refused, &[]).is_some(),
+                "{refused} must remain refused"
+            );
+        }
     }
 }

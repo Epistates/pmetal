@@ -298,11 +298,11 @@ impl PurgeableAccounting {
     }
 
     fn sub_volatile_bytes(&self, bytes: u64) {
-        let _ = self.current_volatile_bytes.try_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-            |cur| Some(cur.saturating_sub(bytes)),
-        );
+        let _ =
+            self.current_volatile_bytes
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_sub(bytes))
+                });
     }
 }
 

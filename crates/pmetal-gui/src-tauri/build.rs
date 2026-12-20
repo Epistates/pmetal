@@ -3,18 +3,34 @@
 //!
 //! Without this every `#[tauri::command]` is callable from every window. With
 //! it each command has an `allow-<name>` permission, and a window can call
-//! only those its capability lists. The list is read from `src/commands.rs`
+//! only those its capability lists. The list is read from `src/commands/`
 //! (every function under `#[tauri::command]`), so a new command is declared by
 //! being written, and a test keeps the capability file and the handler list
 //! in step with it.
 
 fn main() {
-    println!("cargo:rerun-if-changed=src/commands.rs");
-    let source = std::fs::read_to_string("src/commands.rs").expect("src/commands.rs is readable");
+    let commands_dir = std::path::Path::new("src/commands");
+    println!("cargo:rerun-if-changed=src/commands");
+    let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(commands_dir)
+        .expect("src/commands directory is readable")
+        .map(|entry| entry.expect("src/commands entry is readable").path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("rs"))
+        .collect();
+    paths.sort();
+
+    let mut names = Vec::new();
+    for path in paths {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("{} is readable: {err}", path.display()));
+        names.extend(command_names(&source));
+    }
+    names.sort();
+    names.dedup();
     // Tauri wants the names for the life of the program; the build script's
     // is a few milliseconds.
     let commands: &'static [&'static str] = Box::leak(
-        command_names(&source)
+        names
             .into_iter()
             .map(|name| &*Box::leak(name.into_boxed_str()))
             .collect::<Vec<&'static str>>()

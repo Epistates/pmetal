@@ -9,7 +9,7 @@
 //!   and Qwen3-ASR fine-tuning (`Qwen3Asr::finetune`).
 
 #![warn(missing_docs)]
-
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 pub mod error;
 pub mod finetune;
 mod qwen3;

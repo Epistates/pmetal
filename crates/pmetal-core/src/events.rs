@@ -60,6 +60,14 @@ pub enum JobKind {
     Decide,
     /// Benchmarking sweep.
     Bench,
+    /// Real cached workload benchmark (inference + short LoRA train).
+    BenchWorkload,
+    /// Kernel benchmark corpus scaled to this device tier.
+    BenchCorpus,
+    /// Detailed generation-loop timing profiler.
+    BenchGen,
+    /// Gated DeltaNet layer benchmark.
+    BenchGdn,
     /// Evaluation / perplexity / accuracy.
     Eval,
     /// Weight quantization (GGUF / MLX).
@@ -76,6 +84,14 @@ pub enum JobKind {
     PackExperts,
     /// Tokenize text against a model's tokenizer.
     Tokenize,
+    /// Verify checkpoint config and safetensors integrity.
+    Verify,
+    /// Publish a model directory to Hugging Face Hub.
+    Upload,
+    /// Write an Ollama Modelfile.
+    OllamaModelfile,
+    /// Join the distributed cluster and hold the ring open.
+    ClusterUp,
     /// Synthesize a waveform from a mel spectrogram.
     Vocode,
     /// Speak a line (text to speech).

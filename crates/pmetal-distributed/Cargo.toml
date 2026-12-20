@@ -31,7 +31,6 @@ pmetal-core = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-bitcode = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
@@ -76,6 +75,7 @@ if-addrs = { workspace = true }
 pmetal-runtime = { workspace = true, optional = true }
 
 [dev-dependencies]
+bitcode = { workspace = true }
 # Fail every test at the runtime op that throws (pmetal-runtime `strict-errors`).
 pmetal-runtime = { workspace = true, features = ["strict-errors"] }
 serial_test = { workspace = true }

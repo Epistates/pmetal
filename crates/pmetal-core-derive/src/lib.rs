@@ -8,6 +8,8 @@
 //!
 //! - `kind = "Train"` — required; the `pmetal_core::JobKind` variant.
 //! - `subcommand = "train"` — required; the CLI subcommand string.
+//! - `verb = "modelfile"` — optional; sub-action word emitted at the start of
+//!   `to_argv()` before any flags or positional arguments.
 //! - `events` — optional; the command writes a `--log-events` file
 //!   (`JobEvent` lines a supervisor follows). It becomes
 //!   `JobFields::REPORTS_EVENTS`, the one place that fact is stated: the CLI
@@ -20,6 +22,9 @@
 //! - `group = "Training"` — form section (required unless `skip_descriptor`).
 //! - `help = "..."` — optional extended help.
 //! - `argv = "--learning-rate"` — CLI flag this field maps to (omit for form-only).
+//! - `positional` — `String` / `Option<String>` field emitted as a bare
+//!   positional argument (after `verb`, before flags) and omitted from
+//!   `argv_flags()`. Cannot be combined with `argv` or flag modifiers.
 //! - `default = "2e-4"` / `default_int = 1` / `default_float = 1.0` /
 //!   `default_bool = true` — typed default for descriptor display; at most one.
 //! - `kind = "text" | "toggle" | "number" | "integer" | "model_picker" |
@@ -325,6 +330,7 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     };
 
     let mut descriptor_items = Vec::new();
+    let mut positional_argv_items = Vec::new();
     let mut argv_items = Vec::new();
     let mut argv_flags = Vec::new();
     let mut validate_items = Vec::new();
@@ -345,6 +351,9 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 Err(e) => fail(e),
             }
             validate_items.push(emit_validate(&parsed));
+        }
+        if !parsed.attrs.skip_argv && parsed.attrs.positional.is_some() {
+            positional_argv_items.push(emit_positional_argv(&parsed));
         }
         if !parsed.attrs.skip_argv && parsed.attrs.argv.is_some() {
             argv_items.push(emit_argv(&parsed));
@@ -372,6 +381,11 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
 
     let kind_ident = &spec_meta.kind;
     let subcommand = &spec_meta.subcommand;
+    let verb_push = spec_meta.verb.as_ref().map(|v| {
+        quote! {
+            args.push(::std::string::ToString::to_string(#v));
+        }
+    });
     let events = spec_meta.events;
     let option_str = |name: &Option<String>| match name {
         Some(name) => quote! { ::std::option::Option::Some(#name) },
@@ -403,6 +417,8 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 // file that names another.
                 #[allow(unused_variables)]
                 let default = <Self as ::std::default::Default>::default();
+                #verb_push
+                #(#positional_argv_items)*
                 #(#argv_items)*
                 args
             }
@@ -436,12 +452,14 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
 struct SpecMeta {
     kind: Ident,
     subcommand: LitStr,
+    verb: Option<LitStr>,
     events: bool,
 }
 
 fn parse_spec_meta(attrs: &[Attribute], span: Span) -> syn::Result<SpecMeta> {
     let mut kind: Option<Ident> = None;
     let mut subcommand: Option<LitStr> = None;
+    let mut verb: Option<LitStr> = None;
     let mut events = false;
 
     for attr in attrs.iter().filter(|a| a.path().is_ident("spec")) {
@@ -462,13 +480,26 @@ fn parse_spec_meta(attrs: &[Attribute], span: Span) -> syn::Result<SpecMeta> {
                 reject_duplicate(&meta, subcommand.is_some())?;
                 subcommand = Some(meta.value()?.parse()?);
                 Ok(())
+            } else if meta.path.is_ident("verb") {
+                reject_duplicate(&meta, verb.is_some())?;
+                let lit: LitStr = meta.value()?.parse()?;
+                let val = lit.value();
+                if val.is_empty() || val.starts_with('-') || val.chars().any(char::is_whitespace) {
+                    return Err(syn::Error::new(
+                        lit.span(),
+                        "`verb` must be a non-empty single word with no whitespace and must not start with `-`",
+                    ));
+                }
+                verb = Some(lit);
+                Ok(())
             } else if meta.path.is_ident("events") {
                 reject_duplicate(&meta, events)?;
                 events = true;
                 Ok(())
             } else {
-                Err(meta
-                    .error("unknown #[spec(...)] key — expected `kind`, `subcommand` or `events`"))
+                Err(meta.error(
+                    "unknown #[spec(...)] key — expected `kind`, `subcommand`, `verb` or `events`",
+                ))
             }
         })?;
     }
@@ -484,6 +515,7 @@ fn parse_spec_meta(attrs: &[Attribute], span: Span) -> syn::Result<SpecMeta> {
     Ok(SpecMeta {
         kind,
         subcommand,
+        verb,
         events,
     })
 }
@@ -557,6 +589,7 @@ struct FieldAttrs {
     max: Option<(Bound, Span)>,
 
     // Argv style.
+    positional: Option<Span>,
     flag: Option<Span>,
     invert: Option<Span>,
     csv: Option<Span>,
@@ -813,6 +846,9 @@ fn parse_field_attrs(attrs: &[Attribute]) -> syn::Result<FieldAttrs> {
             } else if path.is_ident("max") {
                 reject_duplicate(&meta, out.max.is_some())?;
                 out.max = Some(parse_bound_value(&meta)?);
+            } else if path.is_ident("positional") {
+                reject_duplicate(&meta, out.positional.is_some())?;
+                out.positional = Some(path.span());
             } else if path.is_ident("flag") {
                 reject_duplicate(&meta, out.flag.is_some())?;
                 out.flag = Some(path.span());
@@ -950,6 +986,29 @@ fn check_attr_consistency(field: &ParsedField) -> syn::Result<()> {
     }
 
     // Argv style keys.
+    if let Some(span) = a.positional {
+        if !ty.is_string_like() {
+            return Err(syn::Error::new(
+                span,
+                "`positional` may only be applied to `String` or `Option<String>` fields",
+            ));
+        }
+        if a.argv.is_some()
+            || a.flag.is_some()
+            || a.invert.is_some()
+            || a.csv.is_some()
+            || a.repeat.is_some()
+            || a.valued.is_some()
+            || a.always.is_some()
+            || a.skip_argv
+        {
+            return Err(syn::Error::new(
+                span,
+                "`positional` cannot be combined with `argv`, `flag`, `invert`, `csv`, `repeat`, \
+                 `valued`, `always` or `skip_argv`",
+            ));
+        }
+    }
     if let Some(span) = a.flag {
         if ty != FieldType::Bool {
             return Err(syn::Error::new(
@@ -1326,6 +1385,26 @@ fn emit_default_value(field: &ParsedField) -> TokenStream2 {
 // to_argv emission
 // ---------------------------------------------------------------------------
 
+/// Emit the `to_argv` statements for a positional argument field.
+fn emit_positional_argv(field: &ParsedField) -> TokenStream2 {
+    let name = &field.name;
+    if matches!(field.ty, FieldType::OptionString) {
+        quote! {
+            if let ::std::option::Option::Some(v) = &self.#name {
+                if !v.is_empty() {
+                    args.push(::std::clone::Clone::clone(v));
+                }
+            }
+        }
+    } else {
+        quote! {
+            if !self.#name.is_empty() {
+                args.push(::std::clone::Clone::clone(&self.#name));
+            }
+        }
+    }
+}
+
 /// Emit the `to_argv` statements for a field that has an `argv` flag. The
 /// attribute/type combinations were validated by `check_attr_consistency`.
 fn emit_argv(field: &ParsedField) -> TokenStream2 {
@@ -1466,6 +1545,28 @@ fn emit_validate(field: &ParsedField) -> TokenStream2 {
                 #err
             }
         });
+    }
+
+    if attrs.positional.is_some() {
+        let err = field_error(
+            name_str,
+            quote! { "positional argument must not start with '-'" },
+        );
+        if matches!(field.ty, FieldType::OptionString) {
+            checks.push(quote! {
+                if let ::std::option::Option::Some(v) = &self.#name {
+                    if v.starts_with('-') {
+                        #err
+                    }
+                }
+            });
+        } else {
+            checks.push(quote! {
+                if self.#name.starts_with('-') {
+                    #err
+                }
+            });
+        }
     }
 
     // Numeric range validation
@@ -1791,6 +1892,60 @@ mod tests {
         expect_err(
             &with_field(&format!(r#"{l}, always, argv = "--a""#), "Option<String>"),
             "`always` cannot be combined",
+        );
+        expect_err(
+            &format!(
+                r#"#[spec(kind = "Train", subcommand = "t", verb = "bad verb")] struct S {{ #[job({LG})] f: String }}"#
+            ),
+            "no whitespace",
+        );
+        expect_err(
+            &format!(
+                r#"#[spec(kind = "Train", subcommand = "t", verb = "--flag")] struct S {{ #[job({LG})] f: String }}"#
+            ),
+            "must not start with `-`",
+        );
+        expect_err(
+            &with_field(&format!("{l}, positional"), "u32"),
+            "`positional` may only be applied to `String`",
+        );
+        expect_err(
+            &with_field(&format!(r#"{l}, positional, argv = "--p""#), "String"),
+            "`positional` cannot be combined",
+        );
+    }
+
+    #[test]
+    fn verb_and_positional_emit_before_flags_and_stay_out_of_argv_flags() {
+        let src = r#"#[spec(kind = "Train", subcommand = "ollama", verb = "modelfile")]
+            struct S {
+                #[job(label = "Base", group = "G", argv = "--base")] base: String,
+                #[job(label = "Target", group = "G", positional)] target: String,
+                #[job(label = "Extra", group = "G", positional)] extra: Option<String>,
+            }"#;
+        let out = expand_src(src).expect("expands");
+        assert!(out.contains(r#""modelfile""#), "{out}");
+        assert!(
+            out.contains("fn argv_flags () -> & 'static [& 'static str] { & [\"--base\"] }"),
+            "{out}"
+        );
+        let to_argv = &out[out.find("fn to_argv").expect("to_argv fn")..];
+        let verb_at = to_argv.find(r#""modelfile""#).expect("verb push");
+        let pos_at = to_argv.find("self . target").expect("positional push");
+        let flag_at = to_argv.find(r#""--base""#).expect("flag push");
+        assert!(verb_at < pos_at && pos_at < flag_at, "{to_argv}");
+        assert!(
+            !to_argv.contains("self . target != default . target"),
+            "non-empty String positionals must emit unconditionally: {to_argv}"
+        );
+        let validate = &out[out.find("fn validate_descriptors").expect("validate fn")..];
+        assert!(
+            validate.contains("self . target . starts_with ('-')"),
+            "positional validation must reject leading '-': {validate}"
+        );
+        assert!(
+            validate.contains("v . starts_with ('-')"),
+            "optional positional validation must reject leading '-': {validate}"
         );
     }
 

@@ -14,7 +14,7 @@
 //! - Private web search and SSRF-guarded page reader ([`web_search`])
 
 #![warn(missing_docs)]
-
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 mod api;
 mod auth;
 mod cache;

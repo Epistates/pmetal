@@ -701,6 +701,14 @@ define_dynamic_model! {
     Lfm3(Lfm3ForCausalLM) { moe_offload: false },
     /// OpenBMB MiniCPM5-MoE gated-attention sparse MoE decoder (`minicpm5_moe`).
     MiniCpm5MoE(MiniCpm5MoeForCausalLM) { moe_offload: true },
+    /// Liquid AI LFM2-MoE / LFM2.5-24B-A2B hybrid conv/attention + sparse MoE (`lfm2_moe`).
+    Lfm2Moe(Lfm2MoeForCausalLM) { moe_offload: true },
+    /// Flint 40B-A2.5B sparse MoE + GQA decoder (`flint`).
+    Flint(FlintForCausalLM) { moe_offload: true },
+    /// MiniMax-M3 / M3.1-Flash hybrid lightning/GQA attention + MoE + QK-norm (`minimax_m3`).
+    MiniMaxM3(MiniMaxM3ForCausalLM) { moe_offload: true },
+    /// StepFun Step-5-Preview GQA + sparse MoE + optional sliding window (`step5`).
+    Step5(Step5ForCausalLM) { moe_offload: true },
 }
 
 impl ModelArchitecture {
@@ -807,6 +815,10 @@ impl ModelArchitecture {
             Self::Nanbeige => round_trip!(NanbeigeConfig, config_content),
             Self::Lfm3 => round_trip!(Lfm3Config, config_content),
             Self::MiniCpm5MoE => round_trip!(MiniCpm5MoeConfig, config_content),
+            Self::Lfm2Moe => round_trip!(Lfm2MoeConfig, config_content),
+            Self::Flint => round_trip!(FlintConfig, config_content),
+            Self::MiniMaxM3 => round_trip!(MiniMaxM3Config, &nested),
+            Self::Step5 => round_trip!(Step5Config, &nested),
         }
     }
 
@@ -864,7 +876,7 @@ macro_rules! dispatch_grad_checkpoint_models {
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Qwen3Next,
                 Gemma, Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, Nanbeige,
-                Lfm3, MiniCpm5MoE
+                Lfm3, MiniCpm5MoE, Lfm2Moe, Flint, MiniMaxM3, Step5
             ] => |m| {
                 let $f = $($borrow)+ m.model.grad_checkpoint;
                 $res
@@ -1407,6 +1419,30 @@ impl DynamicModel {
                     config_content,
                     MiniCpm5MoE
                 )
+            }
+            ModelArchitecture::Lfm2Moe => {
+                simple_new!(
+                    Lfm2MoeConfig,
+                    Lfm2MoeForCausalLM::new,
+                    config_content,
+                    Lfm2Moe
+                )
+            }
+            ModelArchitecture::Flint => {
+                simple_new!(FlintConfig, FlintForCausalLM::new, config_content, Flint)
+            }
+            ModelArchitecture::MiniMaxM3 => {
+                let effective = unwrap_text_config(config_content)?;
+                simple_new!(
+                    MiniMaxM3Config,
+                    MiniMaxM3ForCausalLM::new,
+                    &effective,
+                    MiniMaxM3
+                )
+            }
+            ModelArchitecture::Step5 => {
+                let effective = unwrap_text_config(config_content)?;
+                simple_new!(Step5Config, Step5ForCausalLM::new, &effective, Step5)
             }
         }
     }
@@ -1958,6 +1994,109 @@ impl DynamicModel {
                 .map_err(|e| Exception::custom(e.to_string()))?;
                 eval_module_parameters_batched(&model)?;
                 Ok(Self::MiniCpm5MoE(model))
+            }
+            ModelArchitecture::Lfm2Moe => {
+                let config: Lfm2MoeConfig = json5::from_str(&config_content)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let skip_routed_experts = options.prefer_expert_offload && config.num_experts > 0;
+                let mut model = Lfm2MoeForCausalLM::new(config)?;
+                let mut policy = ModelArchitecture::Lfm2Moe
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.feed_forward.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                load_lfm2_moe_weights_with_options(
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    skip_routed_experts,
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Lfm2Moe(model))
+            }
+            ModelArchitecture::Flint => {
+                let config: FlintConfig = json5::from_str(&config_content)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let skip_routed_experts = options.prefer_expert_offload && config.num_experts > 0;
+                let mut model = FlintForCausalLM::new(config)?;
+                let mut policy = ModelArchitecture::Flint
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.mlp.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                load_flint_weights_with_options(
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    skip_routed_experts,
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Flint(model))
+            }
+            ModelArchitecture::MiniMaxM3 => {
+                let effective = unwrap_text_config(&config_content)?;
+                let config: MiniMaxM3Config =
+                    json5::from_str(&effective).map_err(|e| Exception::custom(e.to_string()))?;
+                let skip_routed_experts =
+                    options.prefer_expert_offload && config.num_local_experts > 0;
+                let mut model = MiniMaxM3ForCausalLM::new(config)?;
+                let mut policy = ModelArchitecture::MiniMaxM3
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.mlp.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                load_minimax_m3_weights_with_options(
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    skip_routed_experts,
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::MiniMaxM3(model))
+            }
+            ModelArchitecture::Step5 => {
+                let effective = unwrap_text_config(&config_content)?;
+                let config: Step5Config =
+                    json5::from_str(&effective).map_err(|e| Exception::custom(e.to_string()))?;
+                let skip_routed_experts = options.prefer_expert_offload && config.num_experts > 0;
+                let mut model = Step5ForCausalLM::new(config)?;
+                let mut policy = ModelArchitecture::Step5
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.mlp.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                load_step5_weights_with_options(
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    skip_routed_experts,
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Step5(model))
             }
             ModelArchitecture::GptOss => {
                 let config: GptOssConfig = json5::from_str(&config_content)
@@ -2585,7 +2724,7 @@ impl DynamicModel {
 
     pub fn forward(&mut self, input_ids: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
         dispatch_groups!(self;
-            [Llama, Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Qwen4Exp, Gemma4, Inkling2, Nanbeige, Lfm3, MiniCpm5MoE]
+            [Llama, Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Qwen4Exp, Gemma4, Inkling2, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2Moe, Flint, MiniMaxM3, Step5]
                 => |m| m.forward(input_ids, mask),
             [Llama4, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, DeepSeek, Cohere, Granite, GptOss]
                 => |m| m.forward(input_ids, mask, None);
@@ -2630,7 +2769,7 @@ impl DynamicModel {
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Qwen3Next, Gemma, Gemma4,
                 Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, NemotronH, GptOss, Mllama,
-                Nanbeige, Lfm3, MiniCpm5MoE
+                Nanbeige, Lfm3, MiniCpm5MoE, Lfm2Moe, Flint, MiniMaxM3, Step5
             ] => |m| m.forward_with_positions(input_ids, mask, positions);
             // BERT / DiffusionGemma / Qwen4Exp are not packed-position causal LMs.
             other => Err(Exception::custom(format!(
@@ -2727,6 +2866,9 @@ impl DynamicModel {
         if let Self::Granite(m) = self {
             return m.config.uses_rope() || m.config.has_mamba_layers();
         }
+        if let Self::MiniMaxM3(m) = self {
+            return !m.config().has_lightning_layers();
+        }
         matches!(
             self,
             Self::Llama(_)
@@ -2749,6 +2891,8 @@ impl DynamicModel {
                 | Self::Mllama(_)
                 | Self::Nanbeige(_)
                 | Self::MiniCpm5MoE(_)
+                | Self::Flint(_)
+                | Self::Step5(_)
                 // Its Mamba layers reset where the positions restart.
                 | Self::NemotronH(_)
         )
@@ -2795,7 +2939,7 @@ impl DynamicModel {
         mask: Option<&Array>,
     ) -> Result<Array, Exception> {
         dispatch_groups!(self;
-            [Llama, Qwen2, Qwen3Next, Qwen4Exp, Mistral, Gemma, Nanbeige, Lfm3, MiniCpm5MoE]
+            [Llama, Qwen2, Qwen3Next, Qwen4Exp, Mistral, Gemma, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2Moe, Flint, MiniMaxM3, Step5]
                 => |m| m.model.forward(input_ids, mask),
             [Llama4, Qwen3, Qwen3MoE, DeepSeek, Cohere, Granite, GptOss]
                 => |m| m.model.forward(input_ids, mask, None),
@@ -2839,7 +2983,7 @@ impl DynamicModel {
             [
                 Llama, Qwen2, Qwen3, Qwen3MoE, Qwen3Next, Gemma, Gemma4,
                 Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss,
-                Nanbeige, Lfm3, MiniCpm5MoE
+                Nanbeige, Lfm3, MiniCpm5MoE, Lfm2Moe, Flint, MiniMaxM3, Step5
             ] => |m| m.model.forward_with_positions(input_ids, mask, p);
             Self::Mixtral(m) => m.model.forward_with_capture(input_ids, mask, None, p, None),
             Self::Olmoe(m) => m.model.forward_with_capture(input_ids, mask, None, p, None),
@@ -2876,13 +3020,14 @@ impl DynamicModel {
         dispatch_groups!(self;
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Gemma, Mistral, Phi, Phi4,
-                DeepSeek, Cohere, Granite, GptOss, Gemma4, Mllama, Nanbeige, MiniCpm5MoE
+                DeepSeek, Cohere, Granite, GptOss, Gemma4, Mllama, Nanbeige, MiniCpm5MoE, Flint, MiniMaxM3, Step5
             ] => |m| m.forward_with_cache_last(input_ids, mask, cache);
             Self::NemotronH(_)
             | Self::Qwen3Next(_)
             | Self::Qwen4Exp(_)
             | Self::Inkling2(_)
             | Self::Lfm3(_)
+            | Self::Lfm2Moe(_)
             | Self::Bert(_)
             | Self::DiffusionGemma(_) => Ok(last_token_hidden(
                 &self.forward_with_cache(input_ids, mask, cache)?,
@@ -2899,7 +3044,7 @@ impl DynamicModel {
         dispatch_groups!(self;
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Gemma, Mistral, Phi, Phi4,
-                DeepSeek, Cohere, Granite, GptOss, Gemma4, Mllama, Nanbeige, MiniCpm5MoE
+                DeepSeek, Cohere, Granite, GptOss, Gemma4, Mllama, Nanbeige, MiniCpm5MoE, Flint, MiniMaxM3, Step5
             ] => |m| m.forward_with_cache(input_ids, mask, cache);
             // Hybrid recurrent+attention models require both a KV cache and a
             // Mamba/GDN state cache. Use `forward_with_hybrid_cache` instead.
@@ -2907,7 +3052,8 @@ impl DynamicModel {
             | Self::Qwen3Next(_)
             | Self::Qwen4Exp(_)
             | Self::Inkling2(_)
-            | Self::Lfm3(_) => {
+            | Self::Lfm3(_)
+            | Self::Lfm2Moe(_) => {
                 Err(Exception::custom(
                     "Hybrid architecture requires both KV and Mamba caches. \
                      Use DynamicModel::forward_with_hybrid_cache with both \
@@ -2983,7 +3129,7 @@ impl DynamicModel {
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Qwen3Next, Qwen4Exp, Gemma,
                 Gemma4, Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, Inkling2,
-                Nanbeige, Lfm3, MiniCpm5MoE
+                Nanbeige, Lfm3, MiniCpm5MoE, Lfm2Moe, Flint, MiniMaxM3, Step5
             ] => |m| Some(&mut m.model.embed_tokens);
             Self::NemotronH(m) => Some(&mut m.backbone.embeddings),
             Self::Mllama(m) => Some(&mut m.language_model.embed_tokens),
@@ -2997,7 +3143,7 @@ impl DynamicModel {
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Qwen3Next, Qwen4Exp,
                 Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, NemotronH,
-                Nanbeige, Lfm3, MiniCpm5MoE
+                Nanbeige, Lfm3, MiniCpm5MoE, Lfm2Moe, Flint, MiniMaxM3, Step5
             ] => |m| m.lm_head.as_ref();
             Self::Mllama(m) => Some(&m.lm_head),
             Self::Inkling2(m) => Some(&m.lm_head),
@@ -3133,7 +3279,7 @@ impl DynamicModel {
 
     fn create_cache_layout(&self, max_seq_len: usize) -> KVCache {
         dispatch_groups!(self;
-            [Llama, Gemma, Mistral, Phi, Phi4, DeepSeek, Granite, Qwen4Exp, Inkling2, Nanbeige, Lfm3, MiniCpm5MoE, Qwen3Next]
+            [Llama, Gemma, Mistral, Phi, Phi4, DeepSeek, Granite, Qwen4Exp, Inkling2, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2Moe, Flint, MiniMaxM3, Step5, Qwen3Next]
                 => |m| m.create_cache(max_seq_len),
             [Qwen2, Qwen3, NemotronH] => |m| KVCache::new(KVCacheConfig::new(
                 m.config().num_hidden_layers() as usize,
@@ -3232,6 +3378,8 @@ impl DynamicModel {
             // 4 short-conv slots per logical layer execution (kv + post_attn + post_mlp).
             Self::Inkling2(m) => Some(m.create_mamba_cache()),
             Self::Lfm3(m) => Some(m.create_mamba_cache()),
+            Self::Lfm2Moe(m) => Some(m.create_mamba_cache()),
+            Self::MiniMaxM3(m) => m.create_mamba_cache(),
             // Only a Granite with Mamba layers; plain and MoE Granite are
             // attention-only.
             Self::Granite(m) => m.create_mamba_cache(),
@@ -3252,6 +3400,10 @@ impl DynamicModel {
             Self::Qwen4Exp(m) => m.forward_with_cache(input_ids, mask, kv_cache, mamba_cache),
             Self::Inkling2(m) => m.forward_with_cache(input_ids, mask, kv_cache, mamba_cache),
             Self::Lfm3(m) => m.forward_with_cache(input_ids, mask, kv_cache, mamba_cache),
+            Self::Lfm2Moe(m) => m.forward_with_cache(input_ids, mask, kv_cache, mamba_cache),
+            Self::MiniMaxM3(m) => {
+                m.forward_with_hybrid_cache(input_ids, mask, kv_cache, mamba_cache)
+            }
             Self::Granite(m) => m.forward_with_hybrid_cache(input_ids, mask, kv_cache, mamba_cache),
             _ => self.forward_with_cache(input_ids, mask, kv_cache),
         }
@@ -3279,6 +3431,10 @@ impl DynamicModel {
             Self::Qwen4Exp(m) => m.forward_with_cache_last(input_ids, mask, kv_cache, mamba_cache),
             Self::Inkling2(m) => m.forward_with_cache_last(input_ids, mask, kv_cache, mamba_cache),
             Self::Lfm3(m) => m.forward_with_cache_last(input_ids, mask, kv_cache, mamba_cache),
+            Self::Lfm2Moe(m) => m.forward_with_cache_last(input_ids, mask, kv_cache, mamba_cache),
+            Self::MiniMaxM3(m) => {
+                m.forward_with_hybrid_cache_last(input_ids, mask, kv_cache, mamba_cache)
+            }
             _ => self.forward_with_cache_last(input_ids, mask, kv_cache),
         }
     }
@@ -3473,6 +3629,10 @@ impl DynamicModel {
             Self::Mixtral(m) => m.set_moe_routing_override(override_cfg),
             Self::Olmoe(m) => m.set_moe_routing_override(override_cfg),
             Self::Glm4Moe(m) => m.set_moe_routing_override(override_cfg),
+            Self::Lfm2Moe(m) => m.set_moe_routing_override(override_cfg),
+            Self::Flint(m) => m.set_moe_routing_override(override_cfg),
+            Self::MiniMaxM3(m) => m.set_moe_routing_override(override_cfg),
+            Self::Step5(m) => m.set_moe_routing_override(override_cfg),
             other => Err(Exception::custom(format!(
                 "MoE routing override (--moe-top-k / --moe-norm-rescale) is not supported for architecture {:?}",
                 other.architecture()
@@ -3534,7 +3694,7 @@ impl DynamicModel {
 
     pub fn vocab_size(&self) -> i32 {
         dispatch_groups!(self;
-            [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Inkling2, Nanbeige, Lfm3, MiniCpm5MoE]
+            [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Inkling2, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2Moe, Flint, MiniMaxM3, Step5]
                 => |m| m.config().vocab_size(),
             [Llama4, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, DeepSeek, Cohere, Granite, Gemma4, Qwen4Exp]
                 => |m| m.config.vocab_size;
@@ -3548,7 +3708,7 @@ impl DynamicModel {
 
     pub fn hidden_size(&self) -> i32 {
         dispatch_groups!(self;
-            [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Inkling2, Nanbeige, Lfm3, MiniCpm5MoE]
+            [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Inkling2, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2Moe, Flint, MiniMaxM3, Step5]
                 => |m| m.config().hidden_size(),
             [Llama4, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, DeepSeek, Cohere, Granite, Gemma4, Qwen4Exp]
                 => |m| m.config.hidden_size;
@@ -3973,6 +4133,76 @@ mod registry_dispatch_tests {
                 )
                 .unwrap(),
             ),
+            DynamicModel::Lfm2Moe(
+                Lfm2MoeForCausalLM::new(Lfm2MoeConfig {
+                    vocab_size: 32,
+                    hidden_size: 16,
+                    intermediate_size: 32,
+                    moe_intermediate_size: 16,
+                    num_hidden_layers: 2,
+                    num_attention_heads: 2,
+                    num_key_value_heads: Some(1),
+                    head_dim: Some(8),
+                    layer_types: Some(vec!["conv".into(), "full_attention".into()]),
+                    num_experts: 2,
+                    num_experts_per_tok: 1,
+                    num_dense_layers: 0,
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+            DynamicModel::Flint(
+                FlintForCausalLM::new(FlintConfig {
+                    vocab_size: 32,
+                    hidden_size: 16,
+                    intermediate_size: 32,
+                    moe_intermediate_size: Some(16),
+                    num_hidden_layers: 1,
+                    num_attention_heads: 2,
+                    num_key_value_heads: Some(1),
+                    head_dim: Some(8),
+                    num_experts: 2,
+                    num_experts_per_tok: 1,
+                    first_k_dense_replace: 0,
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+            DynamicModel::MiniMaxM3(
+                MiniMaxM3ForCausalLM::new(MiniMaxM3Config {
+                    vocab_size: 32,
+                    hidden_size: 16,
+                    intermediate_size: 32,
+                    moe_intermediate_size: Some(16),
+                    num_hidden_layers: 2,
+                    num_attention_heads: 2,
+                    num_key_value_heads: Some(1),
+                    head_dim: Some(8),
+                    layer_types: Some(vec!["lightning_attention".into(), "full_attention".into()]),
+                    num_local_experts: 2,
+                    num_experts_per_tok: 1,
+                    first_k_dense_replace: 0,
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+            DynamicModel::Step5(
+                Step5ForCausalLM::new(Step5Config {
+                    vocab_size: 32,
+                    hidden_size: 16,
+                    intermediate_size: 32,
+                    moe_intermediate_size: Some(16),
+                    num_hidden_layers: 1,
+                    num_attention_heads: 2,
+                    num_key_value_heads: Some(1),
+                    head_dim: Some(8),
+                    num_experts: 2,
+                    num_experts_per_tok: 1,
+                    first_k_dense_replace: 0,
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
         ];
 
         let mut seen_moe = std::collections::HashSet::new();
@@ -3994,7 +4224,7 @@ mod registry_dispatch_tests {
             assert!(model.num_parameters() > 0);
             seen_moe.insert(arch.identifier());
         }
-        assert_eq!(seen_moe.len(), 13, "must test all 13 MoE architectures");
+        assert_eq!(seen_moe.len(), 17, "must test all 17 MoE architectures");
 
         let registry_moe: std::collections::HashSet<&str> = ModelArchitecture::ALL
             .iter()
@@ -4050,6 +4280,47 @@ mod registry_dispatch_tests {
             assert!(model.is_gradient_checkpointing());
             assert!(model.set_gradient_checkpointing(false));
             assert!(!model.is_gradient_checkpointing());
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn frontier_four_families_resolve_build_and_forward_via_dynamic_model() {
+        let cases = [
+            (
+                ModelArchitecture::Lfm2Moe,
+                r#"{"architectures":["Lfm2MoeForCausalLM"],"model_type":"lfm2_moe","vocab_size":32,"hidden_size":16,"intermediate_size":32,"moe_intermediate_size":16,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":8,"layer_types":["conv","full_attention"],"num_experts":2,"num_experts_per_tok":1,"num_dense_layers":1}"#,
+            ),
+            (
+                ModelArchitecture::Flint,
+                r#"{"architectures":["FlintForCausalLM"],"model_type":"flint","vocab_size":32,"hidden_size":16,"intermediate_size":32,"moe_intermediate_size":16,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":8,"num_experts":2,"num_experts_per_tok":1,"first_k_dense_replace":1}"#,
+            ),
+            (
+                ModelArchitecture::MiniMaxM3,
+                r#"{"architectures":["MiniMaxM3ForCausalLM"],"model_type":"minimax_m3","vocab_size":32,"hidden_size":16,"intermediate_size":32,"moe_intermediate_size":16,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":8,"layer_types":["lightning_attention","full_attention"],"num_local_experts":2,"num_experts_per_tok":1,"first_k_dense_replace":0}"#,
+            ),
+            (
+                ModelArchitecture::Step5,
+                r#"{"architectures":["Step5ForCausalLM"],"model_type":"step5","vocab_size":32,"hidden_size":16,"intermediate_size":32,"moe_intermediate_size":16,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":8,"sliding_window":4,"num_experts":2,"num_experts_per_tok":1,"first_k_dense_replace":1}"#,
+            ),
+        ];
+
+        let ids = Array::from_slice(&[1_i32, 3, 5, 7], &[1, 4]);
+        for (expected_arch, cfg_json) in cases {
+            let parsed = expected_arch.parse_config_json(cfg_json).unwrap();
+            assert!(parsed.is_object());
+            let mut model = DynamicModel::from_config(cfg_json).unwrap();
+            assert_eq!(model.architecture(), expected_arch);
+            assert_eq!(model.vocab_size(), 32);
+            assert_eq!(model.hidden_size(), 16);
+            assert!(model.supports_gradient_checkpointing());
+            assert!(model.set_gradient_checkpointing(true));
+            assert!(model.is_gradient_checkpointing());
+            assert!(model.set_gradient_checkpointing(false));
+
+            let logits = model.forward(&ids, None).unwrap();
+            logits.eval();
+            assert_eq!(logits.shape(), &[1, 4, 32]);
         }
     }
 }

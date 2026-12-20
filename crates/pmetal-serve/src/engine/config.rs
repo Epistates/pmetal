@@ -1,0 +1,795 @@
+//! InferenceEngine construction, cache/speculation/adapter/batching config, and metadata.
+
+#[allow(unused_imports)]
+use super::*;
+
+impl InferenceEngine {
+    pub(super) fn create_request_caches(
+        model: &DynamicModel,
+        model_path: &Path,
+        max_seq_len: usize,
+        request: CacheModeRequest,
+    ) -> (KVCache, Option<MambaCache>) {
+        let base_cache = model.create_cache(max_seq_len);
+        let selection = select_cache_mode_for_model(
+            base_cache.config(),
+            model_path,
+            model.num_parameters(),
+            request,
+        );
+        log_cache_selection(&selection, max_seq_len);
+        let cache = model.create_cache_with_mode(max_seq_len, selection.mode);
+        let mamba_cache = model.create_mamba_cache();
+        (cache, mamba_cache)
+    }
+
+    /// Create a new inference engine, loading the model with `load`.
+    ///
+    /// `load` runs on the engine's model thread, where the model stays: it
+    /// has to be built there, since arrays it leaves unevaluated can't be
+    /// evaluated on any other thread. Returns once the model is loaded, or
+    /// with the error `load` returned.
+    pub fn new(
+        load: impl FnOnce() -> anyhow::Result<DynamicModel> + Send + 'static,
+        tokenizer: pmetal_data::Tokenizer,
+        model_id: String,
+        model_path: &std::path::Path,
+        max_seq_len: usize,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_backend(
+            load,
+            tokenizer,
+            model_id,
+            model_path,
+            max_seq_len,
+            true,
+            4096,
+        )
+    }
+
+    /// Create a new inference engine with explicit backend controls. See
+    /// [`new`](Self::new) for `load`.
+    pub fn new_with_backend(
+        load: impl FnOnce() -> anyhow::Result<DynamicModel> + Send + 'static,
+        tokenizer: pmetal_data::Tokenizer,
+        model_id: String,
+        model_path: &std::path::Path,
+        max_seq_len: usize,
+        ane_enabled: bool,
+        ane_max_seq_len: usize,
+    ) -> anyhow::Result<Self> {
+        let chat_template = detect_chat_template(model_path, &model_id);
+
+        // Collect stop tokens from all available sources using the canonical
+        // `collect_all_stop_tokens` implementation from pmetal-data.
+        // This merges generation_config.json EOS, chat-template EOS, tokenizer
+        // EOS, and 11 well-known special token probes — deduplicated.
+        let template_type: Option<ChatTemplateType> = Some(chat_template.template_type);
+        let stop_token_ids = collect_all_stop_tokens(model_path, &tokenizer, template_type);
+
+        let preferred_backend = match std::fs::read_to_string(model_path.join("config.json")) {
+            Ok(config_text) => match serde_json::from_str::<serde_json::Value>(&config_text) {
+                Ok(config_json) => select_accelerated_backend(&config_json, ane_enabled)
+                    .map_err(anyhow::Error::msg)?,
+                Err(err) if ane_enabled => {
+                    anyhow::bail!("--ane was asked for, but config.json does not parse: {err}")
+                }
+                Err(_) => PreferredGenerationBackend::Gpu,
+            },
+            Err(err) if ane_enabled => {
+                anyhow::bail!("--ane was asked for, but config.json cannot be read: {err}")
+            }
+            Err(_) => PreferredGenerationBackend::Gpu,
+        };
+
+        let load_started = Instant::now();
+        let continuous_depth = Arc::new(ContinuousDepthCounters::default());
+        let continuous_depth_thread = Arc::clone(&continuous_depth);
+        let num_params_holder = Arc::new(AtomicUsize::new(0));
+        let num_params_thread = Arc::clone(&num_params_holder);
+
+        let model = ModelThread::spawn_with_background(
+            "pmetal-model",
+            move || {
+                load().and_then(|mut model| {
+                    num_params_thread.store(model.num_parameters(), Ordering::Relaxed);
+                    if let Ok(group) = pmetal_runtime::distributed::Group::init(false)
+                        && group.size() > 1
+                    {
+                        let world_size = group.size();
+                        match model.shard_for_tensor_parallel(Arc::new(group)) {
+                            Ok(true) => tracing::info!(
+                                world_size,
+                                "Inference engine sharded model across JACCL tensor-parallel ranks"
+                            ),
+                            Ok(false) => tracing::warn!(
+                                world_size,
+                                "Distributed group active, but tensor parallelism is not supported for this architecture; running replicated"
+                            ),
+                            Err(e) => return Err(anyhow::anyhow!(
+                                "tensor-parallel model sharding failed: {e}"
+                            )),
+                        }
+                    }
+                    Ok(EngineState {
+                        model,
+                        continuous: None,
+                        continuous_depth: continuous_depth_thread,
+                        qwen_vision: None,
+                        inkling_vision: None,
+                        gemma4_vision: None,
+                        speculator: None,
+                        adapters: crate::adapters::AdapterRuntime::new(),
+                    })
+                })
+            },
+            continuous_step,
+        )
+        .map_err(|e| match e {
+            ModelThreadStartError::Init(e) => e,
+            other => anyhow::anyhow!("{other}"),
+        })?;
+
+        tracing::info!(
+            "Inference engine ready: model_id={}, stop_tokens={:?}",
+            model_id,
+            stop_token_ids
+        );
+        tracing::info!(
+            model = %model_path.display(),
+            backend = ?preferred_backend,
+            ane_enabled,
+            ane_max_seq_len,
+            "Selected serving generation backend"
+        );
+
+        let canonical_ns = model_path
+            .canonicalize()
+            .unwrap_or_else(|_| model_path.to_path_buf())
+            .display()
+            .to_string();
+        let vision = Vision::detect(model_path);
+        let has_vision = !matches!(vision, Vision::Unsupported(_));
+        let has_thinking = chat_template.has_thinking();
+        let load_duration_ns = load_started.elapsed().as_nanos() as u64;
+        let model_meta = ModelMetadata::from_model(
+            &model_id,
+            model_path,
+            num_params_holder.load(Ordering::Relaxed),
+            has_vision,
+            has_thinking,
+            load_duration_ns,
+        );
+        Ok(Self {
+            model,
+            tokenizer: Arc::new(tokenizer),
+            chat_template,
+            vocab: Arc::new(std::sync::OnceLock::new()),
+            grammar: Arc::new(std::sync::OnceLock::new()),
+            model_vocab: model_vocab_size(model_path),
+            embedding: EmbeddingDefaults::read(model_path),
+            vision,
+            model_id,
+            model_path: model_path.to_path_buf(),
+            max_seq_len,
+            context_tokens: pmetal_data::inference_config::context_window(model_path)
+                .map_or(max_seq_len, |window| window.min(max_seq_len)),
+            ane_max_seq_len,
+            ane_draft_path: None,
+            backend: preferred_backend,
+            stop_token_ids,
+            created_at: chrono::Utc::now().timestamp(),
+            cache_request: CacheModeRequest::default(),
+            prefix_cache: Arc::new(Mutex::new(
+                pmetal_cache::prefix_cache::PrefixCache::new(
+                    DEFAULT_PREFIX_CACHE_ENTRIES,
+                    DEFAULT_PREFIX_CACHE_BYTES,
+                )
+                .with_model_namespace(format!("{canonical_ns}|fp8=false")),
+            )),
+            continuous: Mutex::new(None),
+            continuous_depth,
+            speculation: Mutex::new(None),
+            active_adapter: Arc::new(Mutex::new(None)),
+            model_meta,
+            #[cfg(feature = "distributed")]
+            disaggregated_prefill: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    /// Draft with the DFlash draft model in `path` when generating on the ANE
+    /// (run on the GPU, reading the ANE model's hidden states).
+    pub fn with_ane_drafter(mut self, path: std::path::PathBuf) -> Self {
+        self.ane_draft_path = Some(path);
+        self
+    }
+
+    /// Choose every request's KV cache as `request` asks, by the one policy
+    /// `pmetal infer` uses (see [`pmetal_models::cache_policy`]): an explicit
+    /// mode is honoured, anything else is fp16 unless the weights and the
+    /// cache would crowd the device, then 8-bit.
+    pub fn with_cache_request(mut self, request: CacheModeRequest) -> Self {
+        self.cache_request = request;
+        if let Ok(mut pc) = self.prefix_cache.lock() {
+            let base = pc
+                .model_namespace()
+                .split_once("|fp8=")
+                .map_or_else(|| pc.model_namespace().to_owned(), |(b, _)| b.to_owned());
+            pc.set_model_namespace(format!("{base}|fp8={}", request.fp8));
+        }
+        self
+    }
+
+    /// Stamp a prefix-cache namespace suffix (e.g. startup LoRA adapter path) so
+    /// prefix entries are strictly isolated across adapters and model configurations.
+    pub fn set_prefix_cache_lora_namespace(&self, lora_path: Option<&Path>) {
+        if let Ok(mut pc) = self.prefix_cache.lock() {
+            let cur = pc.model_namespace().to_owned();
+            let base = cur
+                .split_once("|lora=")
+                .map_or(cur.as_str(), |(b, _)| b)
+                .to_owned();
+            let next = match lora_path {
+                Some(p) => {
+                    let canon = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+                    format!("{base}|lora={}", canon.display())
+                }
+                None => base,
+            };
+            pc.set_model_namespace(next);
+        }
+    }
+
+    /// Override the default prefix-cache budgets. `max_entries = 0`
+    /// disables RAM entries; `max_bytes = 0` leaves the byte axis unbounded.
+    pub fn set_prefix_cache_limits(&self, max_entries: usize, max_bytes: usize) {
+        if let Ok(mut pc) = self.prefix_cache.lock() {
+            pc.set_limits(max_entries, max_bytes);
+        }
+    }
+
+    /// Attach an SSD-backed spillover & persistence tier to the prefix cache.
+    pub fn enable_prefix_cache_disk(&self, dir: PathBuf, max_bytes: usize) -> ServeResult<()> {
+        let mut pc = self.prefix_cache.lock().map_err(|_| ServeError::Busy)?;
+        pc.enable_disk_tier(dir, max_bytes)
+            .map_err(|e| ServeError::Internal(format!("prefix cache disk tier: {e}")))
+    }
+
+    /// Attach an SSD-backed spillover & persistence tier using a bounded
+    /// background utility-QoS writer thread.
+    pub fn enable_prefix_cache_disk_async(
+        &self,
+        dir: PathBuf,
+        max_bytes: usize,
+        max_inflight: usize,
+    ) -> ServeResult<()> {
+        let mut pc = self.prefix_cache.lock().map_err(|_| ServeError::Busy)?;
+        pc.enable_disk_tier_async(dir, max_bytes, max_inflight)
+            .map_err(|e| ServeError::Internal(format!("prefix cache disk tier: {e}")))
+    }
+
+    /// Wait for any queued background SSD prefix spills to finish.
+    pub fn flush_prefix_cache_disk(&self) {
+        if let Ok(mut pc) = self.prefix_cache.lock() {
+            pc.flush_disk_tier();
+        }
+    }
+
+    /// Clear every entry from both RAM and SSD prefix caches, returning
+    /// `(ram_entries_cleared, disk_entries_cleared)`.
+    pub fn flush_prefix_cache(&self) -> (usize, usize) {
+        match self.prefix_cache.lock() {
+            Ok(mut pc) => pc.flush(),
+            Err(_) => (0, 0),
+        }
+    }
+
+    /// Requests waiting for the model: queued behind the one it is running,
+    /// and, under continuous batching, waiting for a slot.
+    pub fn queue_depth(&self) -> usize {
+        self.model.pending() + self.continuous_batching_depth().1
+    }
+
+    /// Snapshot of prefix-cache stats: `(entries, bytes, hits, misses, hit_rate)`.
+    pub fn prefix_cache_stats(&self) -> (usize, usize, u64, u64, f64) {
+        match self.prefix_cache.lock() {
+            Ok(pc) => (pc.len(), pc.bytes(), pc.hits(), pc.misses(), pc.hit_rate()),
+            Err(_) => (0, 0, 0, 0, 0.0),
+        }
+    }
+
+    /// Snapshot of SSD prefix-cache tier stats: `(disk_entries, disk_bytes)`.
+    pub fn prefix_cache_disk_stats(&self) -> (usize, usize) {
+        match self.prefix_cache.lock() {
+            Ok(pc) => (pc.disk_len(), pc.disk_bytes()),
+            Err(_) => (0, 0),
+        }
+    }
+
+    /// Speed single-request decoding up with a drafter: a Qwen 3.5-family
+    /// model's MTP head, a Gemma 4 assistant or a DFlash draft model (see
+    /// [`SpeculatorSpec`]). The model thread loads it and checks it fits the
+    /// model; from then on every request that can run on it does, and gets the
+    /// tokens plain decoding would give (greedy), or draws from the same
+    /// distribution (sampled), only sooner. A request that wants log-probabilities
+    /// or carries an image decodes plainly.
+    ///
+    /// Continuous batching serves many requests at once, which a drafter
+    /// does not: asking for both is an error, whichever came first. So is the
+    /// ANE backend, which has its own drafter.
+    ///
+    /// # Errors
+    ///
+    /// The drafter cannot be loaded, does not fit the model, or the engine is
+    /// already drafting, batching or on the ANE.
+    pub fn enable_speculation(&self, spec: SpeculatorSpec) -> ServeResult<SpeculationInfo> {
+        self.enable_speculation_with(move |model, max_seq_len| {
+            Speculator::load(model, &spec, max_seq_len)
+        })
+    }
+
+    /// [`enable_speculation`](Self::enable_speculation) with a drafter the
+    /// caller builds: `load` runs on the model thread, given the model and
+    /// the longest sequence a request holds.
+    pub fn enable_speculation_with(
+        &self,
+        load: impl FnOnce(&DynamicModel, usize) -> Result<Speculator, pmetal_runtime::compat::Exception>
+        + Send
+        + 'static,
+    ) -> ServeResult<SpeculationInfo> {
+        let refuse = |why: &str| ServeError::Internal(why.to_string());
+        if self.backend == PreferredGenerationBackend::Ane {
+            return Err(refuse(
+                "speculative decoding on the GPU is not for --ane, which drafts with its own DFlash draft model",
+            ));
+        }
+        let mut current = self.speculation.lock().map_err(|_| ServeError::Busy)?;
+        if current.is_some() {
+            return Err(refuse("speculative decoding is already enabled"));
+        }
+        let max_seq_len = self.max_seq_len;
+        let info = self
+            .model
+            .call(
+                move |state| -> Result<SpeculationInfo, pmetal_runtime::compat::Exception> {
+                    let speculator = load(&state.model, max_seq_len)?;
+                    let info = SpeculationInfo {
+                        kind: speculator.kind(),
+                        draft_tokens: speculator.draft_tokens(),
+                    };
+                    state.speculator = Some(speculator);
+                    Ok(info)
+                },
+            )
+            .map_err(|_| ServeError::ModelNotLoaded)?
+            .map_err(ServeError::Model)?;
+        *current = Some(info.clone());
+        Ok(info)
+    }
+
+    /// How the engine drafts, when speculative decoding is enabled.
+    pub fn speculation(&self) -> Option<SpeculationInfo> {
+        self.speculation.lock().ok().and_then(|info| info.clone())
+    }
+
+    /// Configure the maximum number of dynamically loaded LoRA adapters
+    /// held simultaneously in unified memory.
+    pub fn set_max_adapters(&self, max_loaded: usize) -> ServeResult<()> {
+        self.model
+            .call(move |state| state.adapters.set_max_loaded(max_loaded))
+            .map_err(|_| ServeError::ModelNotLoaded)
+    }
+
+    /// Load and validate a LoRA adapter's `.safetensors` weights on the model
+    /// thread so requests can activate it on the data plane.
+    pub fn load_adapter(
+        &self,
+        name: &str,
+        path: &Path,
+    ) -> ServeResult<crate::adapters::LoadedAdapterMeta> {
+        if self.backend == PreferredGenerationBackend::Ane {
+            return Err(ServeError::unsupported(
+                "adapter",
+                "dynamic LoRA adapters are not supported on the ANE backend",
+            ));
+        }
+        let name = name.to_owned();
+        let path = path.to_path_buf();
+        self.model
+            .call(move |state| state.adapters.load_adapter(&name, &path, &mut state.model))
+            .map_err(|_| ServeError::ModelNotLoaded)?
+    }
+
+    /// Unload a LoRA adapter from the model thread. If it was currently fused
+    /// into the model, bit-exact base weights are restored immediately.
+    pub fn unload_adapter(&self, name: &str) -> ServeResult<()> {
+        let name = name.to_owned();
+        let prefix_cache = Arc::clone(&self.prefix_cache);
+        let active_mirror = Arc::clone(&self.active_adapter);
+        self.model
+            .call(move |state| {
+                let has_active_slots = state.has_continuous_work(true);
+                state.adapters.unload_adapter(
+                    &name,
+                    &mut state.model,
+                    &prefix_cache,
+                    has_active_slots,
+                )?;
+                state.sync_active_adapter(&active_mirror);
+                Ok(())
+            })
+            .map_err(|_| ServeError::ModelNotLoaded)?
+    }
+
+    /// Currently active LoRA adapter fused into the model (`None` = unmodified
+    /// base weights).
+    pub fn active_adapter(&self) -> Option<String> {
+        self.active_adapter
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Whether both speculative decoding and continuous batching are enabled,
+    /// allowing lone requests to speculate while concurrent bursts batch.
+    pub fn adaptive_speculation_active(&self) -> bool {
+        self.speculation().is_some() && self.continuous_batching_enabled()
+    }
+
+    /// Enable continuous batching with the given capacity. The model thread
+    /// then runs one scheduler step (a prefill chunk or a decode step across
+    /// the decoding slots) whenever no other request is queued, and sleeps
+    /// when nothing is in flight.
+    ///
+    /// While enabled, callers dispatch requests through
+    /// [`generate_batched`](Self::generate_batched). The single-request
+    /// `generate` / `generate_streaming` paths continue to work; each runs
+    /// to completion between two scheduler steps.
+    ///
+    /// Calling this twice is a no-op that returns `Ok` — the first
+    /// configuration wins. Use
+    /// [`disable_continuous_batching`](Self::disable_continuous_batching)
+    /// first if you need to reconfigure.
+    ///
+    /// `cache_config` must match the model (num_layers, n_kv_heads,
+    /// head_dim, max_seq_len). A mismatch will surface as a shape
+    /// error on the first forward pass. Blocks until the model thread is
+    /// free to set the pump up.
+    pub fn enable_continuous_batching(
+        &self,
+        batcher_config: crate::continuous_batch::BatcherConfig,
+        cache_config: KVCacheConfig,
+    ) -> ServeResult<()> {
+        let mut guard = self.continuous.lock().map_err(|_| ServeError::Busy)?;
+        if guard.is_some() {
+            return Ok(());
+        }
+        let tokenizer = Arc::clone(&self.tokenizer);
+        let prefix_cache = Arc::clone(&self.prefix_cache);
+        let per_slot_decode = batcher_config.per_slot_decode;
+        let pump = self
+            .model
+            .call(move |state| {
+                let mut pump = ContinuousPump::new_with_prefix_cache(
+                    batcher_config,
+                    cache_config,
+                    Some(tokenizer),
+                    Some(prefix_cache),
+                );
+                // A hybrid model's slots each carry their own recurrent
+                // state, and share no prefix cache. Otherwise a model with a
+                // fused decode forward decodes its requests together, when
+                // its cache is a plain dense one.
+                if let Some(template) = state.model.create_mamba_cache() {
+                    pump = pump.with_recurrent_state(&template);
+                } else if !per_slot_decode && state.model.supports_fused_batched() {
+                    if let Err(e) = pump.enable_fused_decode() {
+                        tracing::info!("continuous batching decodes one request at a time: {e}");
+                    }
+                }
+                let max_slots = pump.max_slots();
+                let pump = Arc::new(Mutex::new(pump));
+                state.continuous = Some(Arc::clone(&pump));
+                state.continuous_depth.set_capacity(max_slots);
+                state.continuous_depth.update(0, 0);
+                pump
+            })
+            .map_err(|_| ServeError::ModelNotLoaded)?;
+        *guard = Some(pump);
+        Ok(())
+    }
+
+    /// Stop continuous batching and drop the pump. Requests still in it see
+    /// their receivers close.
+    pub fn disable_continuous_batching(&self) {
+        if let Ok(mut guard) = self.continuous.lock() {
+            if guard.take().is_some() {
+                self.continuous_depth.clear();
+                let _ = self.model.submit(|state| {
+                    state.continuous = None;
+                    state.continuous_depth.clear();
+                });
+            }
+        }
+    }
+
+    /// Dispatch a request through the continuous-batching pump.
+    ///
+    /// Returns an mpsc receiver that emits one `TokenEvent::Token` per
+    /// generated token and exactly one `TokenEvent::Done` /
+    /// `TokenEvent::Error` terminator — mirroring the streaming
+    /// contract of `generate_streaming`. A request the pump's queue has
+    /// no room for runs on the single-request path instead, into the
+    /// same receiver.
+    ///
+    /// Errors if continuous batching is not enabled (call
+    /// [`enable_continuous_batching`](Self::enable_continuous_batching)
+    /// first) or the model thread has exited.
+    pub fn generate_batched(
+        &self,
+        input_ids: &[u32],
+        params: SamplingParams,
+    ) -> ServeResult<tokio::sync::mpsc::Receiver<TokenEvent>> {
+        Self::validate_params(&params, self.max_seq_len)?;
+        if input_ids.is_empty() {
+            return Err(ServeError::BadRequest("the prompt is empty".into()));
+        }
+        if params.prompt_logprobs_top_n.is_some() {
+            return Err(ServeError::BadRequest(
+                "prompt log-probabilities are scored in a request of their own, not in a batch"
+                    .into(),
+            ));
+        }
+        if !self.continuous_batching_enabled() {
+            return Err(ServeError::Internal(
+                "continuous batching not enabled; call enable_continuous_batching first".into(),
+            ));
+        }
+
+        let gen_config = self.build_generation_config(&params);
+        let slot_params = crate::continuous_batch::SlotParams {
+            max_new_tokens: gen_config.max_new_tokens,
+            stop_tokens: gen_config.stop_tokens.clone(),
+            stop_sequences: params.stop_sequences.clone(),
+            prefill_step_size: gen_config.prefill_step_size,
+            logprobs_top_n: params.logprobs_top_n,
+        };
+        let request = GpuRequest {
+            input_ids: input_ids.to_vec(),
+            gen_config,
+            stop_sequences: params.stop_sequences,
+            logprobs_top_n: params.logprobs_top_n,
+            prompt_logprobs_top_n: None,
+            constraint: params.constraint,
+            thinking_budget: params.thinking_budget,
+            media: None,
+            adapter: params.adapter,
+            cache_salt: 0,
+            cache_why: None,
+        };
+        let slot_budget = params.thinking_budget.map(|budget| {
+            crate::structured::ThinkingBudget::new(&self.tokenizer, input_ids, budget)
+        });
+        let ctx = self.gpu_request_context();
+        // Room for every event the request can produce: the scheduler never
+        // waits on one slow reader, and a full channel would drop tokens.
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<TokenEvent>(ContinuousPump::events_capacity(&slot_params));
+
+        // Enqueueing touches the prefix cache's KV snapshots, so it runs on
+        // the model thread too; queueing the job also wakes the scheduler.
+        self.model
+            .submit(move |state| {
+                // Continuous batching serves the base model only. If a prior
+                // single-request LoRA job fused an adapter between route check
+                // and execution, either restore base weights cleanly (when no
+                // slots are active) or execute this request on the single path.
+                if request.adapter.is_some() {
+                    Self::stream_on_model(state, &ctx, request, &tx);
+                    return;
+                }
+                if state.adapters.active_name().is_some()
+                    && let Err(err) =
+                        state.activate_adapter(None, &ctx.prefix_cache, &ctx.active_adapter, true)
+                {
+                    let _ = send_bounded(&tx, TokenEvent::Error(err.to_string()));
+                    return;
+                }
+                let enqueued = match state.continuous.as_ref().map(|pump| pump.lock()) {
+                    Some(Ok(mut pump)) => {
+                        let res = pump.enqueue_with_sender(
+                            request.input_ids.clone(),
+                            slot_params,
+                            request.gen_config.clone(),
+                            request.constraint.clone(),
+                            tx.clone(),
+                        );
+                        if let (Ok(slot), Some(budget)) = (&res, slot_budget) {
+                            pump.set_thinking_budget(*slot, budget);
+                        }
+                        state
+                            .continuous_depth
+                            .update(pump.active_slots(), pump.pending_depth());
+                        res
+                    }
+                    Some(Err(_)) => {
+                        let _ = tx.try_send(TokenEvent::Error(
+                            "continuous-batching pump poisoned".into(),
+                        ));
+                        return;
+                    }
+                    None => {
+                        let _ = tx
+                            .try_send(TokenEvent::Error("continuous batching was disabled".into()));
+                        return;
+                    }
+                };
+                if let Err(e) = enqueued {
+                    tracing::warn!(
+                        "continuous-batching enqueue failed ({e}); running the request on the \
+                         single-request path"
+                    );
+                    Self::stream_on_model(state, &ctx, request, &tx);
+                }
+            })
+            .map_err(|_| ServeError::ModelNotLoaded)?;
+        Ok(rx)
+    }
+
+    /// Whether continuous batching has been enabled on this engine.
+    pub fn continuous_batching_enabled(&self) -> bool {
+        self.continuous.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    pub(super) fn create_continuous_cache_config(&self) -> ServeResult<KVCacheConfig> {
+        let model_path = self.model_path.clone();
+        let max_seq_len = self.max_seq_len;
+        let cache_request = self.cache_request;
+        self.model
+            .call(move |state| {
+                let (cache, _) = Self::create_request_caches(
+                    &state.model,
+                    &model_path,
+                    max_seq_len,
+                    cache_request,
+                );
+                cache.config().clone()
+            })
+            .map_err(|_| ServeError::ModelNotLoaded)
+    }
+
+    /// Convenience wrapper that derives the KV-cache config from the
+    /// loaded model and calls
+    /// [`enable_continuous_batching`](Self::enable_continuous_batching).
+    ///
+    /// The cache config comes from `DynamicModel::create_cache(max_seq_len)`
+    /// so it matches exactly what `create_request_caches` hands out for
+    /// single-request generation.
+    pub fn enable_continuous_batching_auto(
+        &self,
+        mut batcher_config: crate::continuous_batch::BatcherConfig,
+    ) -> ServeResult<()> {
+        let cache_config = self.create_continuous_cache_config()?;
+        if batcher_config.max_blocks == 0 {
+            // As many blocks as the device can hold beside the model, though
+            // never more than every slot could fill.
+            let block_size = batcher_config.effective_block_size();
+            let per_position = cache_config.memory_footprint() / cache_config.max_seq_len.max(1);
+            // The prefix cache may fill its byte budget beside the model.
+            let prefix_bytes = self
+                .prefix_cache
+                .lock()
+                .map_or(0, |cache| cache.max_bytes());
+            batcher_config.max_blocks = crate::continuous_batch::kv_block_budget(
+                pmetal_runtime::inline_array::get_max_recommended_size(),
+                pmetal_runtime::inline_array::get_active_memory() + prefix_bytes,
+                per_position * block_size,
+                batcher_config.max_slots.max(1) * self.max_seq_len.div_ceil(block_size),
+            );
+            tracing::info!(
+                blocks = batcher_config.max_blocks,
+                block_size,
+                "continuous batching KV budget"
+            );
+        }
+        self.enable_continuous_batching(batcher_config, cache_config)
+    }
+
+    /// Inspect pump depth: `(active_slots, pending_depth)`. Returns
+    /// `(0, 0)` when continuous batching is not enabled.
+    pub fn continuous_batching_depth(&self) -> (usize, usize) {
+        self.continuous_depth.depth()
+    }
+
+    /// Configured maximum number of concurrent continuous-batching slots, or
+    /// `0` when continuous batching is disabled.
+    pub fn continuous_batching_capacity(&self) -> usize {
+        self.continuous_depth.capacity()
+    }
+
+    /// Model ID for API responses.
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    /// Detected model metadata (architecture, family, parameter count,
+    /// quantization, vision/thinking capabilities, load duration).
+    pub fn model_metadata(&self) -> &ModelMetadata {
+        &self.model_meta
+    }
+
+    /// Configure a remote disaggregated prefill server (`--disaggregated-role decode`).
+    ///
+    /// Text-only requests that miss the local prefix cache fetch the first
+    /// `prompt.len() - 1` tokens' KV cache from `prefill_addr`, seed the local
+    /// prefix cache, and run only the final prompt token + decode loop locally.
+    #[cfg(feature = "distributed")]
+    pub fn set_disaggregated_prefill(
+        &self,
+        prefill_addr: std::net::SocketAddr,
+        kv_codec: pmetal_distributed::KvWireCodec,
+    ) {
+        if let Ok(mut guard) = self.disaggregated_prefill.lock() {
+            *guard = Some((prefill_addr, kv_codec));
+        }
+    }
+
+    /// Generate two tokens of a short prompt and wait for them, so the GPU
+    /// kernels the first request would compile are compiled now. Blocks: call
+    /// it from a thread that is not running async tasks.
+    pub fn warm_up(&self) -> anyhow::Result<()> {
+        let prompt = self
+            .tokenizer
+            .encode("Hello")
+            .map_err(|e| anyhow::anyhow!("warming up: {e}"))?;
+        let mut tokens = self.generate_streaming(
+            &prompt,
+            SamplingParams {
+                max_tokens: 2,
+                ..SamplingParams::default()
+            },
+        );
+        while let Some(event) = tokens.blocking_recv() {
+            match event {
+                TokenEvent::Done { .. } => break,
+                TokenEvent::Error(e) => anyhow::bail!("warming up: {e}"),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// `Ok` when `requested` names the model this server serves; the 404 of
+    /// the OpenAI and Anthropic APIs otherwise. A request for another model
+    /// answered by this one would hand back text the client believes came
+    /// from the model it asked for.
+    pub fn check_model(&self, requested: &str) -> ServeResult<()> {
+        if requested == self.model_id {
+            Ok(())
+        } else {
+            Err(ServeError::ModelNotFound(requested.to_string()))
+        }
+    }
+
+    /// Creation timestamp.
+    pub fn created_at(&self) -> i64 {
+        self.created_at
+    }
+
+    /// Shared reference to the tokenizer.
+    ///
+    /// Returns a cloned `Arc` so that route handlers can hold onto the
+    /// tokenizer independently of the engine reference, which is needed
+    /// for decoding tokens inside async streaming closures.
+    pub fn tokenizer_arc(&self) -> Arc<pmetal_data::Tokenizer> {
+        Arc::clone(&self.tokenizer)
+    }
+
+    /// The bytes each token stands for; `None` for a tokenizer that does not
+    /// spell bytes (a word-level vocabulary).
+    pub fn byte_vocab(&self) -> Option<Arc<crate::vocab::ByteVocab>> {
+        self.vocab
+            .get_or_init(|| crate::vocab::ByteVocab::from_tokenizer(&self.tokenizer).map(Arc::new))
+            .clone()
+    }
+}

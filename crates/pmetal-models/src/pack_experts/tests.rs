@@ -1,0 +1,785 @@
+// Unit tests for pack_experts.
+
+use super::*;
+
+#[test]
+fn test_bf16_round_trip() {
+    #[allow(clippy::approx_constant)]
+    for &v in &[0.0f32, 1.0, -1.0, 3.14, -0.001, 65504.0] {
+        let bf = f32_to_bf16(v);
+        let recovered = f32::from_bits((bf as u32) << 16);
+        let rel_err = ((v - recovered).abs() / (v.abs().max(1e-10))) as f64;
+        assert!(
+            rel_err < 0.01 || v.abs() < 1e-4,
+            "bf16 round-trip error too large for {v}: got {recovered} (rel_err={rel_err:.6})"
+        );
+    }
+}
+
+#[test]
+fn test_f32_to_bf16_special() {
+    assert_eq!(f32_to_bf16(0.0), 0x0000u16);
+    assert_eq!(f32_to_bf16(-0.0), 0x8000u16);
+    // f32(1.0) = 0x3F800000; bf16(1.0) = 0x3F80.
+    assert_eq!(f32_to_bf16(1.0), 0x3F80u16);
+}
+
+#[test]
+fn test_u32_slice_to_bytes_endian() {
+    let src = vec![0xDEAD_BEEFu32];
+    let bytes = u32_slice_to_bytes(&src);
+    // Little-endian: EF BE AD DE.
+    assert_eq!(bytes, [0xEF, 0xBE, 0xAD, 0xDE]);
+}
+
+#[test]
+fn test_u16_slice_to_bytes_endian() {
+    let src = vec![0x1234u16, 0xABCDu16];
+    let bytes = u16_slice_to_bytes(&src);
+    assert_eq!(bytes, [0x34, 0x12, 0xCD, 0xAB]);
+}
+
+#[test]
+fn test_f16_to_f32_one() {
+    // f16(1.0) = 0x3C00: sign=0, exp=15, mant=0.
+    assert_eq!(f16_to_f32(0x3C00), 1.0f32);
+}
+
+#[test]
+fn test_f16_to_f32_negative() {
+    // f16(-1.0) = 0xBC00.
+    assert_eq!(f16_to_f32(0xBC00), -1.0f32);
+}
+
+#[test]
+fn test_f16_to_f32_zero() {
+    assert_eq!(f16_to_f32(0x0000), 0.0f32);
+    assert!(f16_to_f32(0x8000).is_sign_negative());
+}
+
+#[test]
+fn test_quantize_4bit_packs_values() {
+    // Verify that pack_factor=8 and 4-bit encoding works correctly.
+    // Weights [0, 1, 2, 3, 4, 5, 6, 7] with scale=7/15, bias=0.
+    // q_i = round(i / (7/15)) = round(i * 15/7).
+    let pf = PackedBits::Four.pack_factor();
+    assert_eq!(pf, 8);
+    // Ensure scale computation gives non-zero word.
+    let scale = 7.0f32 / 15.0;
+    let max_q = 15.0f32;
+    let mut word: u32 = 0;
+    for (i, w) in (0..8u32).map(|i| (i, i as f32)) {
+        let q = (w / scale).round().clamp(0.0, max_q) as u32;
+        word |= q << (i * 4);
+    }
+    assert_ne!(word, 0, "packed word should not be all zeros");
+    // The last value (w=7) should quantize to 15 = 0xF in the top nibble.
+    assert_eq!((word >> 28) & 0xF, 15);
+}
+
+#[test]
+fn test_detect_fused_vlm_qwen35_layout() {
+    let layout = ExpertTensorLayout::detect_from_names([
+        "model.language_model.layers.0.mlp.experts.gate_up_proj",
+        "model.language_model.layers.0.mlp.experts.down_proj",
+    ])
+    .unwrap();
+    assert_eq!(
+        layout,
+        ExpertTensorLayout::FusedGateUp {
+            layer_prefix: "model.language_model.layers".to_string(),
+            gate_up_suffix: ".mlp.experts.gate_up_proj".to_string(),
+            down_suffix: ".mlp.experts.down_proj".to_string(),
+            transposed: false,
+            interleaved: false,
+        }
+    );
+}
+
+#[test]
+fn test_pack_experts_8bit_and_cross_bit_stacked_and_all_fused_layouts() {
+    use std::collections::HashMap;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let hidden = 16usize;
+    let inter = 8usize;
+    let gs = 8usize;
+    let num_experts = 2usize;
+
+    // Reference matrices for layer 0, experts 0..2.
+    let mut split_ref_tensors: HashMap<String, (Vec<usize>, safetensors::Dtype, Vec<u8>)> =
+        HashMap::new();
+    for e in 0..num_experts {
+        let g = make_weight_matrix(inter, hidden, 0.2 + e as f32);
+        let u = make_weight_matrix(inter, hidden, 1.2 + e as f32);
+        let d = make_weight_matrix(hidden, inter, 2.2 + e as f32);
+        split_ref_tensors.insert(
+            format!("model.layers.0.mlp.experts.{e}.gate_proj.weight"),
+            (
+                vec![inter, hidden],
+                safetensors::Dtype::BF16,
+                bf16_bytes(&g),
+            ),
+        );
+        split_ref_tensors.insert(
+            format!("model.layers.0.mlp.experts.{e}.up_proj.weight"),
+            (
+                vec![inter, hidden],
+                safetensors::Dtype::BF16,
+                bf16_bytes(&u),
+            ),
+        );
+        split_ref_tensors.insert(
+            format!("model.layers.0.mlp.experts.{e}.down_proj.weight"),
+            (
+                vec![hidden, inter],
+                safetensors::Dtype::BF16,
+                bf16_bytes(&d),
+            ),
+        );
+    }
+    let split_dir = tmp.path().join("split");
+    let split_out8 = tmp.path().join("split_out8");
+    fs::create_dir_all(&split_dir).unwrap();
+    fs::write(
+        split_dir.join("config.json"),
+        serde_json::json!({
+            "num_hidden_layers": 1,
+            "hidden_size": hidden,
+            "num_experts": num_experts,
+            "moe_intermediate_size": inter,
+            "quantization_config": { "group_size": gs },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        split_dir.join("model.safetensors"),
+        build_safetensors_bytes(&split_ref_tensors),
+    )
+    .unwrap();
+    pack_experts(&split_dir, &split_out8, Some(8)).unwrap();
+    let ref_layer = fs::read(split_out8.join("layer_00.bin")).unwrap();
+    let ref_layout = ExpertPackLayout::load(&split_out8).unwrap();
+    assert_eq!(ref_layout.bits, PackedBits::Eight);
+
+    // 1. Gemma 4 / Granite fused layout -> must produce byte-identical 8-bit layer file.
+    for (model_type, prefix, gu_key, d_key, extra) in [
+        (
+            "gemma4_text",
+            "model.layers",
+            "model.layers.0.experts.gate_up_proj",
+            "model.layers.0.experts.down_proj",
+            serde_json::json!({"enable_moe_block": true, "top_k_experts": 1}),
+        ),
+        (
+            "granitemoehybrid",
+            "model.layers",
+            "model.layers.0.block_sparse_moe.input_linear.weight",
+            "model.layers.0.block_sparse_moe.output_linear.weight",
+            serde_json::json!({}),
+        ),
+    ] {
+        let _ = prefix;
+        let dir = tmp.path().join(model_type);
+        let out = tmp.path().join(format!("{model_type}_out"));
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = serde_json::json!({
+            "model_type": model_type,
+            "num_hidden_layers": 1,
+            "hidden_size": hidden,
+            "num_experts": num_experts,
+            "moe_intermediate_size": inter,
+            "quantization_config": { "group_size": gs },
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            cfg[k] = v.clone();
+        }
+        fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+
+        let mut gu = vec![0f32; num_experts * 2 * inter * hidden];
+        let mut dn = vec![0f32; num_experts * hidden * inter];
+        for e in 0..num_experts {
+            let g = make_weight_matrix(inter, hidden, 0.2 + e as f32);
+            let u = make_weight_matrix(inter, hidden, 1.2 + e as f32);
+            let d = make_weight_matrix(hidden, inter, 2.2 + e as f32);
+            let base = e * 2 * inter * hidden;
+            gu[base..base + inter * hidden].copy_from_slice(&g);
+            gu[base + inter * hidden..base + 2 * inter * hidden].copy_from_slice(&u);
+            dn[e * hidden * inter..(e + 1) * hidden * inter].copy_from_slice(&d);
+        }
+        let mut m = HashMap::new();
+        m.insert(
+            gu_key.to_string(),
+            (
+                vec![num_experts, 2 * inter, hidden],
+                safetensors::Dtype::BF16,
+                bf16_bytes(&gu),
+            ),
+        );
+        m.insert(
+            d_key.to_string(),
+            (
+                vec![num_experts, hidden, inter],
+                safetensors::Dtype::BF16,
+                bf16_bytes(&dn),
+            ),
+        );
+        fs::write(dir.join("model.safetensors"), build_safetensors_bytes(&m)).unwrap();
+        pack_experts(&dir, &out, Some(8)).unwrap();
+        assert_eq!(
+            fs::read(out.join("layer_00.bin")).unwrap(),
+            ref_layer,
+            "{model_type}"
+        );
+    }
+
+    // 2. Llama 4 transposed fused layout (`[E, H, 2I]` / `[E, I, H]`) -> byte-identical!
+    {
+        let dir = tmp.path().join("llama4");
+        let out = tmp.path().join("llama4_out");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "llama4_text",
+                "num_hidden_layers": 1,
+                "hidden_size": hidden,
+                "num_local_experts": num_experts,
+                "intermediate_size": inter,
+                "quantization_config": { "group_size": gs },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut gu = vec![0f32; num_experts * hidden * (2 * inter)];
+        let mut dn = vec![0f32; num_experts * inter * hidden];
+        for e in 0..num_experts {
+            let g = make_weight_matrix(inter, hidden, 0.2 + e as f32);
+            let u = make_weight_matrix(inter, hidden, 1.2 + e as f32);
+            let d = make_weight_matrix(hidden, inter, 2.2 + e as f32);
+            for h in 0..hidden {
+                for i in 0..inter {
+                    gu[(e * hidden + h) * (2 * inter) + i] = g[i * hidden + h];
+                    gu[(e * hidden + h) * (2 * inter) + inter + i] = u[i * hidden + h];
+                }
+            }
+            for i in 0..inter {
+                for h in 0..hidden {
+                    dn[(e * inter + i) * hidden + h] = d[h * inter + i];
+                }
+            }
+        }
+        let mut m = HashMap::new();
+        m.insert(
+            "model.layers.0.feed_forward.experts.gate_up_proj".to_string(),
+            (
+                vec![num_experts, hidden, 2 * inter],
+                safetensors::Dtype::BF16,
+                bf16_bytes(&gu),
+            ),
+        );
+        m.insert(
+            "model.layers.0.feed_forward.experts.down_proj".to_string(),
+            (
+                vec![num_experts, inter, hidden],
+                safetensors::Dtype::BF16,
+                bf16_bytes(&dn),
+            ),
+        );
+        fs::write(dir.join("model.safetensors"), build_safetensors_bytes(&m)).unwrap();
+        pack_experts(&dir, &out, Some(8)).unwrap();
+        assert_eq!(
+            fs::read(out.join("layer_00.bin")).unwrap(),
+            ref_layer,
+            "llama4"
+        );
+    }
+
+    // 3. Inkling 2 interleaved fused layout (`w13_weight` even/odd) -> byte-identical!
+    {
+        let dir = tmp.path().join("inkling2");
+        let out = tmp.path().join("inkling2_out");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "inkling2",
+                "num_hidden_layers": 1,
+                "hidden_size": hidden,
+                "num_experts": num_experts,
+                "moe_intermediate_size": inter,
+                "quantization_config": { "group_size": gs },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut w13 = vec![0f32; num_experts * (2 * inter) * hidden];
+        let mut w2 = vec![0f32; num_experts * hidden * inter];
+        for e in 0..num_experts {
+            let g = make_weight_matrix(inter, hidden, 0.2 + e as f32);
+            let u = make_weight_matrix(inter, hidden, 1.2 + e as f32);
+            let d = make_weight_matrix(hidden, inter, 2.2 + e as f32);
+            for i in 0..inter {
+                let dst_even = (e * 2 * inter + 2 * i) * hidden;
+                let dst_odd = (e * 2 * inter + 2 * i + 1) * hidden;
+                w13[dst_even..dst_even + hidden].copy_from_slice(&g[i * hidden..(i + 1) * hidden]);
+                w13[dst_odd..dst_odd + hidden].copy_from_slice(&u[i * hidden..(i + 1) * hidden]);
+            }
+            w2[e * hidden * inter..(e + 1) * hidden * inter].copy_from_slice(&d);
+        }
+        let mut m = HashMap::new();
+        m.insert(
+            "model.llm.layers.0.mlp.experts.w13_weight".to_string(),
+            (
+                vec![num_experts, 2 * inter, hidden],
+                safetensors::Dtype::BF16,
+                bf16_bytes(&w13),
+            ),
+        );
+        m.insert(
+            "model.llm.layers.0.mlp.experts.w2_weight".to_string(),
+            (
+                vec![num_experts, hidden, inter],
+                safetensors::Dtype::BF16,
+                bf16_bytes(&w2),
+            ),
+        );
+        fs::write(dir.join("model.safetensors"), build_safetensors_bytes(&m)).unwrap();
+        pack_experts(&dir, &out, Some(8)).unwrap();
+        assert_eq!(
+            fs::read(out.join("layer_00.bin")).unwrap(),
+            ref_layer,
+            "inkling2"
+        );
+    }
+
+    // 4. Plain Nemotron-H layout (`StackedPlainSwitchMlp`) with latent hidden_dim + cross-bit repacking (4->8).
+    {
+        let dir = tmp.path().join("nemotron_h_mlx");
+        let out = tmp.path().join("nemotron_h_out");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "nemotron_h",
+                "num_hidden_layers": 2,
+                "hidden_size": 32,
+                "moe_latent_size": hidden,
+                "n_routed_experts": num_experts,
+                "moe_intermediate_size": inter,
+                "quantization": { "group_size": gs, "bits": 4 },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Create 4-bit stacked fc1 `[E, inter, hidden/8]` and fc2 `[E, hidden, inter/8]`.
+        let pf4 = 8usize;
+        let fc1_w: Vec<u8> = (0..num_experts * inter * (hidden / pf4) * 4)
+            .map(|i| ((i % 251) + 1) as u8)
+            .collect();
+        let fc2_w: Vec<u8> = (0..num_experts * hidden * (inter / pf4) * 4)
+            .map(|i| ((i % 241) + 1) as u8)
+            .collect();
+        let fc1_s: Vec<u16> = vec![f32_to_bf16(0.01); num_experts * inter * (hidden / gs)];
+        let fc1_b: Vec<u16> = vec![f32_to_bf16(-0.08); num_experts * inter * (hidden / gs)];
+        let fc2_s: Vec<u16> = vec![f32_to_bf16(0.01); num_experts * hidden * (inter / gs)];
+        let fc2_b: Vec<u16> = vec![f32_to_bf16(-0.08); num_experts * hidden * (inter / gs)];
+        let mut m = HashMap::new();
+        m.insert(
+            "model.layers.1.mixer.switch_mlp.fc1.weight".to_string(),
+            (
+                vec![num_experts, inter, hidden / pf4],
+                safetensors::Dtype::U32,
+                fc1_w,
+            ),
+        );
+        m.insert(
+            "model.layers.1.mixer.switch_mlp.fc1.scales".to_string(),
+            (
+                vec![num_experts, inter, hidden / gs],
+                safetensors::Dtype::BF16,
+                u16_slice_to_bytes(&fc1_s),
+            ),
+        );
+        m.insert(
+            "model.layers.1.mixer.switch_mlp.fc1.biases".to_string(),
+            (
+                vec![num_experts, inter, hidden / gs],
+                safetensors::Dtype::BF16,
+                u16_slice_to_bytes(&fc1_b),
+            ),
+        );
+        m.insert(
+            "model.layers.1.mixer.switch_mlp.fc2.weight".to_string(),
+            (
+                vec![num_experts, hidden, inter / pf4],
+                safetensors::Dtype::U32,
+                fc2_w,
+            ),
+        );
+        m.insert(
+            "model.layers.1.mixer.switch_mlp.fc2.scales".to_string(),
+            (
+                vec![num_experts, hidden, inter / gs],
+                safetensors::Dtype::BF16,
+                u16_slice_to_bytes(&fc2_s),
+            ),
+        );
+        m.insert(
+            "model.layers.1.mixer.switch_mlp.fc2.biases".to_string(),
+            (
+                vec![num_experts, hidden, inter / gs],
+                safetensors::Dtype::BF16,
+                u16_slice_to_bytes(&fc2_b),
+            ),
+        );
+        fs::write(dir.join("model.safetensors"), build_safetensors_bytes(&m)).unwrap();
+        pack_experts(&dir, &out, Some(8)).unwrap();
+        let layout = ExpertPackLayout::load(&out).unwrap();
+        assert_eq!(layout.kind, ExpertPackKind::Plain);
+        assert_eq!(layout.bits, PackedBits::Eight);
+        assert_eq!(layout.hidden_dim, hidden);
+        assert_eq!(layout.moe_layer_indices, vec![1]);
+        assert!(out.join("layer_01.bin").exists());
+    }
+}
+
+/// End-to-end smoke test: build a synthetic pre-quantized safetensors model
+/// and verify pack_experts produces correct layer files.
+#[test]
+fn test_pack_experts_smoke_prequantized() {
+    use std::collections::HashMap;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let model_dir = tmp.path().join("model");
+    let out_dir = tmp.path().join("packed");
+    fs::create_dir_all(&model_dir).unwrap();
+
+    // Dimensions must satisfy: hidden % pf == 0 AND intermediate % pf == 0
+    // where pf = pack_factor(4-bit) = 8.
+    // Use hidden=16, intermediate=8 (multiples of 8), group_size=8.
+    let hidden = 16usize;
+    let inter = 8usize;
+    let gs = 8usize;
+
+    let config = serde_json::json!({
+        "num_hidden_layers": 2,
+        "hidden_size": hidden,
+        "num_experts": 2,
+        "moe_intermediate_size": inter,
+        "decoder_sparse_step": 1,
+        "quantization_config": { "group_size": gs, "bits": 4 },
+    });
+    fs::write(
+        model_dir.join("config.json"),
+        serde_json::to_string(&config).unwrap(),
+    )
+    .unwrap();
+
+    // Build synthetic tensor buffers matching the ExpertRecord layout.
+    use crate::expert_layout::ExpertRecord;
+    let record = ExpertRecord::compute(hidden, inter, gs, PackedBits::Four);
+
+    let mut tensors: HashMap<String, (Vec<usize>, safetensors::Dtype, Vec<u8>)> = HashMap::new();
+
+    let projections: &[(&str, usize, usize)] = &[
+        ("gate_proj", inter, hidden),
+        ("up_proj", inter, hidden),
+        ("down_proj", hidden, inter),
+    ];
+
+    let pf = PackedBits::Four.pack_factor(); // 8
+    // Sanity: verify packing is possible with chosen dimensions.
+    assert!(hidden % pf == 0, "hidden must be divisible by pack_factor");
+    assert!(
+        inter % pf == 0,
+        "intermediate must be divisible by pack_factor"
+    );
+
+    for l in 0..2usize {
+        for e in 0..2usize {
+            for &(proj, out, inp) in projections {
+                let packed_cols = inp / pf;
+                let n_groups = inp.div_ceil(gs);
+
+                // Weight: [out, packed_cols] uint32 — each element is a packed
+                // group of 8 4-bit values.
+                let w_len = out * packed_cols * 4;
+                let mut w_bytes = vec![0u8; w_len];
+                // Non-zero pattern so the readback check passes.
+                for (i, byte) in w_bytes.iter_mut().enumerate() {
+                    *byte = ((l * 100 + e * 10 + i + 1) & 0xFF) as u8;
+                }
+
+                // Scales: [out, n_groups] bf16 — bf16(1.0) = 0x3F80.
+                let s_len = out * n_groups * 2;
+                let s_bytes: Vec<u8> = (0..s_len)
+                    .map(|i| if i % 2 == 0 { 0x80 } else { 0x3F })
+                    .collect();
+                // Biases: same layout, bf16(0.0).
+                let b_bytes = vec![0u8; s_len];
+
+                let base = format!("model.layers.{l}.mlp.experts.{e}.{proj}");
+                tensors.insert(
+                    format!("{base}.weight"),
+                    (vec![out, packed_cols], safetensors::Dtype::U32, w_bytes),
+                );
+                tensors.insert(
+                    format!("{base}.scales"),
+                    (vec![out, n_groups], safetensors::Dtype::BF16, s_bytes),
+                );
+                tensors.insert(
+                    format!("{base}.biases"),
+                    (vec![out, n_groups], safetensors::Dtype::BF16, b_bytes),
+                );
+
+                let _ = &record; // suppress unused warning
+            }
+        }
+    }
+
+    let st_bytes = build_safetensors_bytes(&tensors);
+    fs::write(model_dir.join("model.safetensors"), &st_bytes).unwrap();
+
+    // Run pack_experts.
+    pack_experts(&model_dir, &out_dir, Some(4)).expect("pack_experts failed");
+
+    // Verify layout.json.
+    assert!(out_dir.join("layout.json").exists(), "layout.json missing");
+    let layout = ExpertPackLayout::load(&out_dir).unwrap();
+
+    // Verify layer files.
+    for l in 0..2usize {
+        let path = out_dir.join(format!("layer_{l:02}.bin"));
+        assert!(path.exists(), "layer_{l:02}.bin missing");
+        let size = fs::metadata(&path).unwrap().len();
+        assert_eq!(
+            size,
+            (layout.expert_size * 2) as u64,
+            "layer {l} size mismatch"
+        );
+    }
+
+    // Verify roundtrip: gate_weight bytes of expert 0 layer 0 are non-zero.
+    let layer0 = fs::read(out_dir.join("layer_00.bin")).unwrap();
+    let sample = &layer0[layout.record.gate_weight.offset..layout.record.gate_weight.offset + 4];
+    assert_ne!(
+        sample, [0u8; 4],
+        "expert 0 gate_weight bytes should be non-zero"
+    );
+}
+
+#[test]
+fn test_pack_experts_fused_qwen35_matches_split_layout() {
+    use std::collections::HashMap;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let split_dir = tmp.path().join("split_model");
+    let fused_dir = tmp.path().join("fused_model");
+    let split_out = tmp.path().join("split_out");
+    let fused_out = tmp.path().join("fused_out");
+    fs::create_dir_all(&split_dir).unwrap();
+    fs::create_dir_all(&fused_dir).unwrap();
+
+    let hidden = 16usize;
+    let inter = 8usize;
+    let gs = 8usize;
+    let num_experts = 2usize;
+
+    let split_config = serde_json::json!({
+        "model_type": "qwen3_moe",
+        "num_hidden_layers": 1,
+        "hidden_size": hidden,
+        "num_experts": num_experts,
+        "moe_intermediate_size": inter,
+        "decoder_sparse_step": 1,
+        "quantization_config": { "group_size": gs },
+    });
+    fs::write(
+        split_dir.join("config.json"),
+        serde_json::to_string(&split_config).unwrap(),
+    )
+    .unwrap();
+
+    let fused_config = serde_json::json!({
+        "model_type": "qwen3_5_moe",
+        "text_config": {
+            "model_type": "qwen3_5_moe_text",
+            "num_hidden_layers": 1,
+            "hidden_size": hidden,
+            "num_experts": num_experts,
+            "moe_intermediate_size": inter,
+            "decoder_sparse_step": 1,
+            "quantization_config": { "group_size": gs },
+        }
+    });
+    fs::write(
+        fused_dir.join("config.json"),
+        serde_json::to_string(&fused_config).unwrap(),
+    )
+    .unwrap();
+
+    let mut split_tensors: HashMap<String, (Vec<usize>, safetensors::Dtype, Vec<u8>)> =
+        HashMap::new();
+    let mut fused_tensors: HashMap<String, (Vec<usize>, safetensors::Dtype, Vec<u8>)> =
+        HashMap::new();
+
+    let mut fused_gate_up = vec![0f32; num_experts * inter * 2 * hidden];
+    let mut fused_down = vec![0f32; num_experts * hidden * inter];
+
+    for expert_idx in 0..num_experts {
+        let gate = make_weight_matrix(inter, hidden, 0.1 + expert_idx as f32);
+        let up = make_weight_matrix(inter, hidden, 1.1 + expert_idx as f32);
+        let down = make_weight_matrix(hidden, inter, 2.1 + expert_idx as f32);
+
+        split_tensors.insert(
+            format!("model.layers.0.mlp.experts.{expert_idx}.gate_proj.weight"),
+            (
+                vec![inter, hidden],
+                safetensors::Dtype::BF16,
+                bf16_bytes(&gate),
+            ),
+        );
+        split_tensors.insert(
+            format!("model.layers.0.mlp.experts.{expert_idx}.up_proj.weight"),
+            (
+                vec![inter, hidden],
+                safetensors::Dtype::BF16,
+                bf16_bytes(&up),
+            ),
+        );
+        split_tensors.insert(
+            format!("model.layers.0.mlp.experts.{expert_idx}.down_proj.weight"),
+            (
+                vec![hidden, inter],
+                safetensors::Dtype::BF16,
+                bf16_bytes(&down),
+            ),
+        );
+
+        let gate_up_base = expert_idx * inter * 2 * hidden;
+        let gate_rows = inter * hidden;
+        fused_gate_up[gate_up_base..gate_up_base + gate_rows].copy_from_slice(&gate);
+        fused_gate_up[gate_up_base + gate_rows..gate_up_base + gate_rows * 2].copy_from_slice(&up);
+
+        let down_base = expert_idx * hidden * inter;
+        fused_down[down_base..down_base + hidden * inter].copy_from_slice(&down);
+    }
+
+    fused_tensors.insert(
+        "model.language_model.layers.0.mlp.experts.gate_up_proj".to_string(),
+        (
+            vec![num_experts, inter * 2, hidden],
+            safetensors::Dtype::BF16,
+            bf16_bytes(&fused_gate_up),
+        ),
+    );
+    fused_tensors.insert(
+        "model.language_model.layers.0.mlp.experts.down_proj".to_string(),
+        (
+            vec![num_experts, hidden, inter],
+            safetensors::Dtype::BF16,
+            bf16_bytes(&fused_down),
+        ),
+    );
+
+    fs::write(
+        split_dir.join("model.safetensors"),
+        build_safetensors_bytes(&split_tensors),
+    )
+    .unwrap();
+    fs::write(
+        fused_dir.join("model.safetensors"),
+        build_safetensors_bytes(&fused_tensors),
+    )
+    .unwrap();
+
+    pack_experts(&split_dir, &split_out, Some(4)).unwrap();
+    pack_experts(&fused_dir, &fused_out, Some(4)).unwrap();
+
+    let split_layout = ExpertPackLayout::load(&split_out).unwrap();
+    let fused_layout = ExpertPackLayout::load(&fused_out).unwrap();
+    assert_eq!(split_layout.expert_size, fused_layout.expert_size);
+    assert_eq!(
+        split_layout.record.gate_weight.shape,
+        fused_layout.record.gate_weight.shape
+    );
+
+    let split_layer = fs::read(split_out.join("layer_00.bin")).unwrap();
+    let fused_layer = fs::read(fused_out.join("layer_00.bin")).unwrap();
+    assert_eq!(split_layer, fused_layer);
+}
+
+fn make_weight_matrix(rows: usize, cols: usize, seed: f32) -> Vec<f32> {
+    let mut out = Vec::with_capacity(rows * cols);
+    for row in 0..rows {
+        for col in 0..cols {
+            out.push(seed + row as f32 * 0.01 + col as f32 * 0.001);
+        }
+    }
+    out
+}
+
+fn bf16_bytes(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|v| f32_to_bf16(*v).to_le_bytes())
+        .collect()
+}
+
+/// Build a minimal valid safetensors byte stream.
+fn build_safetensors_bytes(
+    tensors: &HashMap<String, (Vec<usize>, safetensors::Dtype, Vec<u8>)>,
+) -> Vec<u8> {
+    // safetensors wire format:
+    //   [u64 LE] header_len
+    //   [header_len bytes] JSON header
+    //   [...] concatenated tensor data
+    //
+    // JSON: { "name": { "dtype": "...", "shape": [...], "data_offsets": [start, end] }, ... }
+
+    let mut data_buf: Vec<u8> = Vec::new();
+    let mut header: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    header.insert("__metadata__".to_string(), serde_json::json!({}));
+
+    type TensorEntry = (Vec<usize>, safetensors::Dtype, Vec<u8>);
+    let mut sorted: Vec<(&String, &TensorEntry)> = tensors.iter().collect();
+    sorted.sort_by_key(|(k, _)| k.as_str());
+
+    for (name, (shape, dtype, data)) in &sorted {
+        let start = data_buf.len();
+        data_buf.extend_from_slice(data);
+        let end = data_buf.len();
+
+        let dtype_str = match dtype {
+            safetensors::Dtype::F32 => "F32",
+            safetensors::Dtype::BF16 => "BF16",
+            safetensors::Dtype::F16 => "F16",
+            safetensors::Dtype::U32 => "U32",
+            safetensors::Dtype::U8 => "U8",
+            _ => "F32",
+        };
+
+        header.insert(
+            name.to_string(),
+            serde_json::json!({
+                "dtype": dtype_str,
+                "shape": shape,
+                "data_offsets": [start, end],
+            }),
+        );
+    }
+
+    let header_json = serde_json::to_string(&serde_json::Value::Object(header)).unwrap();
+    let header_bytes = header_json.as_bytes();
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(header_bytes);
+    out.extend_from_slice(&data_buf);
+    out
+}

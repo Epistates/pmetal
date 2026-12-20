@@ -39,10 +39,10 @@ export interface JobFields {
   ollama_modelfile: 'base' | 'lora' | 'output' | 'template' | 'system' | 'temperature' | 'num_ctx' | 'top_k' | 'top_p' | 'license';
   bench_corpus: 'quick' | 'json' | 'output';
   bench_gen: 'model';
-  bench_gdn: 'model' | 'stage' | 'layer' | 'batch_size' | 'seq_len' | 'warmup_iterations' | 'benchmark_iterations';
+  bench_gdn: 'model' | 'stage' | 'layer' | 'batch_size' | 'seq_len' | 'warmup_iterations' | 'benchmark_iterations' | 'json' | 'output';
   verify: 'model' | 'json';
-  upload: 'path' | 'repo' | 'private' | 'revision' | 'message' | 'create_pr';
-  cluster_up: 'gradient_port' | 'discovery_port' | 'min_peers' | 'timeout';
+  upload: 'path' | 'repo' | 'private' | 'revision' | 'message' | 'create_pr' | 'exclude';
+  cluster_up: 'gradient_port' | 'discovery_port' | 'min_peers' | 'timeout' | 'status_interval';
 }
 
 export type JobKey = keyof JobFields;
@@ -83,10 +83,10 @@ export const JOB_FIELD_NAMES: Record<JobKey, readonly string[]> = {
   ollama_modelfile: ['base', 'lora', 'output', 'template', 'system', 'temperature', 'num_ctx', 'top_k', 'top_p', 'license'],
   bench_corpus: ['quick', 'json', 'output'],
   bench_gen: ['model'],
-  bench_gdn: ['model', 'stage', 'layer', 'batch_size', 'seq_len', 'warmup_iterations', 'benchmark_iterations'],
+  bench_gdn: ['model', 'stage', 'layer', 'batch_size', 'seq_len', 'warmup_iterations', 'benchmark_iterations', 'json', 'output'],
   verify: ['model', 'json'],
-  upload: ['path', 'repo', 'private', 'revision', 'message', 'create_pr'],
-  cluster_up: ['gradient_port', 'discovery_port', 'min_peers', 'timeout'],
+  upload: ['path', 'repo', 'private', 'revision', 'message', 'create_pr', 'exclude'],
+  cluster_up: ['gradient_port', 'discovery_port', 'min_peers', 'timeout', 'status_interval'],
 };
 
 /** `pmetal infer`'s spec, as the chat sends it. Every field may be left out. */

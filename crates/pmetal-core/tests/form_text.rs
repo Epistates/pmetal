@@ -78,6 +78,11 @@ where
 macro_rules! for_every_spec {
     ($callback:ident) => {{
         $callback!(BenchSpec);
+        $callback!(BenchCorpusSpec);
+        $callback!(BenchGdnSpec);
+        $callback!(BenchGenSpec);
+        $callback!(BenchWorkloadSpec);
+        $callback!(ClusterUpSpec);
         $callback!(ComposeSpec);
         $callback!(DecideSpec);
         $callback!(DflashSpec);
@@ -89,6 +94,7 @@ macro_rules! for_every_spec {
         $callback!(ImatrixSpec);
         $callback!(InferSpec);
         $callback!(MergeSpec);
+        $callback!(OllamaModelfileSpec);
         $callback!(PackExpertsSpec);
         $callback!(PreferenceSpec);
         $callback!(PretrainSpec);
@@ -105,7 +111,9 @@ macro_rules! for_every_spec {
         $callback!(TranscribeSpec);
         $callback!(TrainTtsSpec);
         $callback!(TrainAsrSpec);
+        $callback!(UploadSpec);
         $callback!(UpscaleSpec);
+        $callback!(VerifySpec);
         $callback!(VideoSpec);
     }};
 }

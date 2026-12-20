@@ -29,7 +29,7 @@
 //! # Failure & Recovery
 //!
 //! Every collective starts with a small header naming the operation, its
-//! monotonic [`LinkEpoch`](crate::link_recovery::LinkEpoch), its sequence
+//! monotonic [`LinkEpoch`], its sequence
 //! number and its size. Ranks that disagree (different lengths, stale epoch,
 //! one rank in a barrier while another reduces) fail loudly and permanently
 //! poison the ring (`DistributedError::ChannelPoisoned`). A future dropped
@@ -37,7 +37,7 @@
 //!
 //! Transient transport drops (peer EOF, TCP reset, idle timeout) transition the
 //! ring into a recoverable *degraded* state tracked by
-//! [`PeerHealthTracker`](crate::link_recovery::PeerHealthTracker) (exponential
+//! [`PeerHealthTracker`] (exponential
 //! backoff + flap-storm quarantine) instead of permanently poisoning it, so
 //! callers can re-validate peers and call [`RingCollective::recover_links`] on
 //! a higher monotonic epoch.

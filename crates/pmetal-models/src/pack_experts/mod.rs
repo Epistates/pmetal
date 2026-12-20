@@ -1,0 +1,40 @@
+//! Expert weight packing tool for SSD-offloaded MoE inference.
+//!
+//! Reads safetensors model files and writes per-layer packed expert binary files
+//! for use with the expert offloading system.  Each layer produces a single
+//! `layer_XX.bin` file where expert `E` starts at byte `E * expert_size`, and a
+//! `layout.json` describes the binary layout for the reader.
+//!
+//! Supports both pre-quantized models (safetensors already contains `.scales`
+//! and `.biases` alongside `.weight`) and full-precision models where
+//! affine per-group quantization is performed on the fly.
+//!
+//! # Usage
+//!
+//! ```text
+//! pmetal pack-experts --model <path> --output <dir> [--bits 4]
+//! ```
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
+use crate::expert_layout::{ExpertComponent, ExpertPackKind, ExpertPackLayout, PackedBits};
+use anyhow::{Context, Result, bail};
+
+mod layout;
+mod pack;
+mod quantize;
+mod util;
+
+#[allow(unused_imports)]
+use layout::*;
+pub use pack::pack_experts;
+#[allow(unused_imports)]
+use quantize::*;
+#[allow(unused_imports)]
+use util::*;
+
+#[cfg(test)]
+mod tests;

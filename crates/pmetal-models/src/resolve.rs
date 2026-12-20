@@ -244,7 +244,11 @@ mod tests {
                 | ModelArchitecture::Inkling2
                 | ModelArchitecture::Nanbeige
                 | ModelArchitecture::Lfm3
-                | ModelArchitecture::MiniCpm5MoE => {}
+                | ModelArchitecture::MiniCpm5MoE
+                | ModelArchitecture::Lfm2Moe
+                | ModelArchitecture::Flint
+                | ModelArchitecture::MiniMaxM3
+                | ModelArchitecture::Step5 => {}
             }
         }
         let distinct: std::collections::HashSet<_> = ModelArchitecture::ALL

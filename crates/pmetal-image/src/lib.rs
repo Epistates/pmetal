@@ -15,7 +15,7 @@
 //!   latent diffusion primitives.
 
 #![warn(missing_docs)]
-
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 pub mod error;
 pub mod flux_dit;
 pub mod flux_pipeline;

@@ -627,14 +627,13 @@ pub fn build_plan(
         .unwrap_or(4) as usize;
 
     if is_hybrid_gdn
-        && hybrid_layer_types
-            .as_ref()
-            .is_some_and(|lts| lts.len() != num_layers)
+        && let Some(lts) = hybrid_layer_types.as_ref()
+        && lts.len() != num_layers
     {
         tracing::warn!(
             "build_plan: Qwen3-Next `layer_types` length ({}) != num_hidden_layers ({}) — \
              falling back to full_attention_interval={attn_interval}",
-            hybrid_layer_types.as_ref().unwrap().len(),
+            lts.len(),
             num_layers
         );
     }

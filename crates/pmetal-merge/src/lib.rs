@@ -53,7 +53,7 @@
 //! README shows one end to end.
 
 #![warn(missing_docs)]
-
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 mod config;
 mod consensus;
 mod error;

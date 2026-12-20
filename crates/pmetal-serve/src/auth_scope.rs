@@ -1,7 +1,7 @@
 //! Scoped API key authentication, `chmod 600` keys-file loader, SIGHUP
 //! hot-reload, and HMAC-SHA256 multi-tenant prefix-cache salt derivation.
 //!
-//! Integrates cleanly with [`crate::server::SecurityPolicy`] while preserving
+//! Integrates cleanly with `crate::server::SecurityPolicy` while preserving
 //! full backwards compatibility with legacy `--api-key` / `PMETAL_ADMIN_API_KEY`
 //! deployments.
 

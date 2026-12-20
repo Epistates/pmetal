@@ -95,7 +95,7 @@ fn trace_enabled() -> bool {
 #[inline]
 fn trace(label: &'static str, message: &str) {
     if trace_enabled() {
-        eprintln!("[TURBOQUANT TRACE][{label}] {message}");
+        tracing::debug!("[TURBOQUANT TRACE][{label}] {message}");
     }
 }
 

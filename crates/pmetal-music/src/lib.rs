@@ -17,6 +17,7 @@
 //!    overlapping `768`-frame streaming windows with linear latent crossfading,
 //!    low-memory staged mode, and stereo 16-bit WAV export.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 pub mod config;
 pub mod contract;
 pub mod decoder;

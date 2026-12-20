@@ -186,9 +186,11 @@ fn decoder_trunk(
 
     for (layer_idx, lw) in weights.layers.iter().enumerate() {
         if trace_qwen35 {
-            eprintln!(
+            tracing::debug!(
                 "[QWEN35 TRACE] layer={layer_idx} start linear={} moe={} rope_offset={} seq={s}",
-                lw.is_linear, lw.is_moe_layer, cache.rope_offset
+                lw.is_linear,
+                lw.is_moe_layer,
+                cache.rope_offset
             );
         }
         // Input LayerNorm
@@ -221,7 +223,7 @@ fn decoder_trunk(
             result
         };
         if trace_qwen35 {
-            eprintln!("[QWEN35 TRACE] layer={layer_idx} after_attention");
+            tracing::debug!("[QWEN35 TRACE] layer={layer_idx} after_attention");
         }
 
         // Residual
@@ -235,7 +237,7 @@ fn decoder_trunk(
             dense_mlp_forward(lw, &mlp_in)
         };
         if trace_qwen35 {
-            eprintln!("[QWEN35 TRACE] layer={layer_idx} after_mlp");
+            tracing::debug!("[QWEN35 TRACE] layer={layer_idx} after_mlp");
         }
 
         // Residual

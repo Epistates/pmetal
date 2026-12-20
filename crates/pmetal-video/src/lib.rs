@@ -18,6 +18,7 @@
 //! 5. **Staged Pipeline & Container Export** ([`pipeline`]): sequential low-memory
 //!    execution and streaming `ffmpeg` MP4 / animated GIF export.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 pub mod config;
 pub mod error;
 pub mod ltx;

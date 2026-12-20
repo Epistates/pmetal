@@ -17,7 +17,7 @@
 //!   ([`image_processing`], [`qwen_vl_processing`], [`pillow_resample`])
 
 #![warn(missing_docs)]
-
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 mod bpe_files;
 pub mod calibration;
 pub mod chat_templates;

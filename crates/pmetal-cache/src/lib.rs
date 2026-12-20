@@ -15,7 +15,7 @@
 //!   decoding
 
 #![warn(missing_docs)]
-
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 pub mod kv_cache;
 pub mod paged_kv;
 pub mod prefix_cache;

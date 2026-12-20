@@ -87,6 +87,7 @@
 //! └─────────────────────────────────────────────────────────────────┘
 //! ```
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 use anyhow::Result;
 use async_trait::async_trait;
 use std::ops::Range;

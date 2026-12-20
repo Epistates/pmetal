@@ -58,6 +58,7 @@ pub mod logits_processor;
 
 mod adamw_kernel;
 mod codebook_kernel;
+pub mod exlr8_kernel;
 pub mod gdn_chunk_kernel;
 pub(crate) mod gdn_tree_kernel;
 pub mod hadamard;

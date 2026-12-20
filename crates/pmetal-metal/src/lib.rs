@@ -39,7 +39,7 @@
 
 #![warn(missing_docs)]
 #![cfg(target_os = "macos")]
-
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 pub mod accelerate;
 #[cfg(feature = "ane")]
 pub mod ane;

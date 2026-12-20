@@ -45,6 +45,7 @@
 //! # }
 //! ```
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 mod binary;
 mod group;
 mod launch;

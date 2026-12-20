@@ -53,25 +53,25 @@ fn prepare_generation_cache(
     let reserve_decode_inputs = reserve_decode_inputs.min(i32::MAX as usize) as i32;
     let trace_qwen35 = crate::env_flag::env_flag!("PMETAL_TRACE_QWEN35");
     if trace_qwen35 {
-        eprintln!("[QWEN35 TRACE] begin_generation_session before_eval_and_detach");
+        tracing::debug!("[QWEN35 TRACE] begin_generation_session before_eval_and_detach");
     }
     cache.eval_and_detach_states();
     if trace_qwen35 {
-        eprintln!("[QWEN35 TRACE] begin_generation_session after_eval_and_detach");
+        tracing::debug!("[QWEN35 TRACE] begin_generation_session after_eval_and_detach");
     }
     cache.reserve_decode_inputs(reserve_decode_inputs, model_dtype);
     if trace_qwen35 {
-        eprintln!(
+        tracing::debug!(
             "[QWEN35 TRACE] begin_generation_session after_reserve decode_inputs={reserve_decode_inputs}"
         );
     }
     if !crate::env_flag::env_flag!("PMETAL_SKIP_CLEAR_CACHE") {
         bridge::clear_cache();
         if trace_qwen35 {
-            eprintln!("[QWEN35 TRACE] begin_generation_session after_clear_cache");
+            tracing::debug!("[QWEN35 TRACE] begin_generation_session after_clear_cache");
         }
     } else if trace_qwen35 {
-        eprintln!("[QWEN35 TRACE] begin_generation_session skipped_clear_cache");
+        tracing::debug!("[QWEN35 TRACE] begin_generation_session skipped_clear_cache");
     }
 }
 

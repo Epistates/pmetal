@@ -1054,7 +1054,8 @@ impl WeightDict {
         // `new` returns an owned object, which `Retained` takes over. Retaining
         // it again, as this used to, leaked the dictionary and with it a copy
         // of every weight the kernel was compiled with.
-        let mutable_dict = objc2::runtime::AnyClass::get(c"NSMutableDictionary").unwrap();
+        let mutable_dict = objc2::runtime::AnyClass::get(c"NSMutableDictionary")
+            .expect("Foundation NSMutableDictionary class must exist");
         unsafe {
             let dict: objc2::rc::Retained<AnyObject> = msg_send![mutable_dict, new];
 
@@ -1410,7 +1411,9 @@ fn pack_weights(mil_text: &str, weights: &WeightDict) -> Option<(String, WeightD
         return None;
     }
     let align = |n: usize| n.div_ceil(64) * 64;
-    let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let u32_at = |b: &[u8], at: usize| -> Option<u32> {
+        b.get(at..at + 4)?.try_into().ok().map(u32::from_le_bytes)
+    };
 
     let mut entries: Vec<&(String, Vec<u8>)> = weights.entries.iter().collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1423,13 +1426,13 @@ fn pack_weights(mil_text: &str, weights: &WeightDict) -> Option<(String, WeightD
     for (path, blob) in entries {
         // One blob per file: count 1, its record at 64, data at 128.
         if blob.len() < HEADER + RECORD
-            || u32_at(blob, 0) != 1
-            || u32_at(blob, 64) != 0xDEAD_BEEF
-            || u32_at(blob, 80) != (HEADER + RECORD) as u32
+            || u32_at(blob, 0) != Some(1)
+            || u32_at(blob, 64) != Some(0xDEAD_BEEF)
+            || u32_at(blob, 80) != Some((HEADER + RECORD) as u32)
         {
             return None;
         }
-        let size = u32_at(blob, 72) as usize;
+        let size = u32_at(blob, 72)? as usize;
         if HEADER + RECORD + size > blob.len() {
             return None;
         }
@@ -1642,12 +1645,16 @@ fn empty_options_dict() -> objc2::rc::Retained<NSDictionary<NSString, AnyObject>
 /// # Safety
 /// All pointers in `items` must be valid ObjC objects.
 unsafe fn ns_array_from_raw(items: &[*mut AnyObject]) -> objc2::rc::Retained<NSArray<AnyObject>> {
-    let cls = objc2::runtime::AnyClass::get(c"NSMutableArray").unwrap();
+    let cls = objc2::runtime::AnyClass::get(c"NSMutableArray")
+        .expect("Foundation NSMutableArray class must exist");
     let arr: *mut AnyObject = msg_send![cls, arrayWithCapacity: items.len()];
     for &item in items {
         let _: () = msg_send![arr, addObject: item];
     }
-    unsafe { objc2::rc::Retained::retain(arr as *mut NSArray<AnyObject>).unwrap() }
+    unsafe {
+        objc2::rc::Retained::retain(arr as *mut NSArray<AnyObject>)
+            .expect("NSMutableArray::arrayWithCapacity returned nil")
+    }
 }
 
 /// Build an NSArray from NSNumber references.
@@ -1657,12 +1664,16 @@ unsafe fn ns_array_from_raw(items: &[*mut AnyObject]) -> objc2::rc::Retained<NSA
 unsafe fn ns_array_from_numbers(
     items: &[objc2::rc::Retained<NSNumber>],
 ) -> objc2::rc::Retained<NSArray<AnyObject>> {
-    let cls = objc2::runtime::AnyClass::get(c"NSMutableArray").unwrap();
+    let cls = objc2::runtime::AnyClass::get(c"NSMutableArray")
+        .expect("Foundation NSMutableArray class must exist");
     let arr: *mut AnyObject = msg_send![cls, arrayWithCapacity: items.len()];
     for item in items {
         let _: () = msg_send![arr, addObject: &**item];
     }
-    unsafe { objc2::rc::Retained::retain(arr as *mut NSArray<AnyObject>).unwrap() }
+    unsafe {
+        objc2::rc::Retained::retain(arr as *mut NSArray<AnyObject>)
+            .expect("NSMutableArray::arrayWithCapacity returned nil")
+    }
 }
 
 #[cfg(test)]
