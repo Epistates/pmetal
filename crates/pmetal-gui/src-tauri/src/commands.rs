@@ -1461,21 +1461,37 @@ pub struct LocalServeResponse {
     pub body: String,
 }
 
+const MAX_LOCAL_SERVE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
 #[tauri::command]
 pub async fn probe_local_serve(
     port: u16,
     path: String,
     method: Option<String>,
     body: Option<String>,
+    api_key: Option<String>,
 ) -> Result<LocalServeResponse> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    probe_local_serve_impl(port, path, method, body, api_key).await
+}
 
+async fn probe_local_serve_impl(
+    port: u16,
+    path: String,
+    method: Option<String>,
+    body: Option<String>,
+    api_key: Option<String>,
+) -> Result<LocalServeResponse> {
     let clean_path = if path.starts_with('/') {
         path
     } else {
         format!("/{path}")
     };
-    if clean_path.contains('\r') || clean_path.contains('\n') || clean_path.contains(' ') {
+    if clean_path.starts_with("//")
+        || clean_path.contains('\r')
+        || clean_path.contains('\n')
+        || clean_path.contains(' ')
+        || clean_path.contains('\\')
+    {
         return Err(AppError::new("Invalid request path."));
     }
     let verb = match method
@@ -1484,68 +1500,70 @@ pub async fn probe_local_serve(
         .to_ascii_uppercase()
         .as_str()
     {
-        "GET" => "GET",
-        "POST" => "POST",
+        "GET" => reqwest::Method::GET,
+        "POST" => reqwest::Method::POST,
         other => return Err(AppError::new(format!("Unsupported HTTP method `{other}`."))),
     };
-    let mut stream = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        tokio::net::TcpStream::connect(("127.0.0.1", port)),
-    )
-    .await
-    .map_err(|_| AppError::new("Timed out connecting to local serve port."))?
-    .map_err(|e| AppError::new(format!("Could not connect to 127.0.0.1:{port}: {e}")))?;
 
-    let payload = body.unwrap_or_default();
-    let req = if verb == "POST" {
-        format!(
-            "POST {clean_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
-            payload.len()
-        )
-    } else {
-        format!("GET {clean_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
-    };
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|e| AppError::new(format!("Write failed: {e}")))?;
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    const MAX_RESP: usize = 2 * 1024 * 1024;
-    loop {
-        let n = tokio::time::timeout(std::time::Duration::from_secs(15), stream.read(&mut chunk))
-            .await
-            .map_err(|_| AppError::new("Timed out reading response from local serve."))?
-            .map_err(|e| AppError::new(format!("Read failed: {e}")))?;
-        if n == 0 || buf.len() + n > MAX_RESP {
-            if n > 0 {
-                buf.extend_from_slice(&chunk[..MAX_RESP - buf.len()]);
-            }
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .map_err(|e| AppError::new(format!("Could not build HTTP client: {e}")))?;
+
+    let url = format!("http://127.0.0.1:{port}{clean_path}");
+    let mut req = client.request(verb.clone(), &url);
+    if let Some(key) = api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(key);
     }
-    let raw = String::from_utf8_lossy(&buf);
-    let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    let content_type = head
-        .lines()
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.trim()
-                .eq_ignore_ascii_case("content-type")
-                .then(|| v.trim().to_string())
-        })
-        .unwrap_or_else(|| "application/octet-stream".to_string());
+    if verb == reqwest::Method::POST {
+        req = req
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.unwrap_or_default());
+    }
+
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| AppError::new(format!("Could not reach 127.0.0.1:{port}: {e}")))?;
+
+    let status = resp.status().as_u16();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_LOCAL_SERVE_RESPONSE_BYTES as u64)
+    {
+        return Err(AppError::new(
+            "Response from local serve exceeded 2 MiB limit.",
+        ));
+    }
+
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| AppError::new(format!("Read failed from local serve: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_LOCAL_SERVE_RESPONSE_BYTES {
+            return Err(AppError::new(
+                "Response from local serve exceeded 2 MiB limit.",
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
     Ok(LocalServeResponse {
         status,
         content_type,
-        body: resp_body.to_string(),
+        body: String::from_utf8_lossy(&buf).into_owned(),
     })
 }
 
@@ -1671,5 +1689,144 @@ mod tests {
         assert_eq!(encode_base64(b"Man"), "TWFu");
         assert_eq!(encode_base64(b"Ma"), "TWE=");
         assert_eq!(encode_base64(b"M"), "TQ==");
+    }
+
+    async fn spawn_raw_http_server(
+        raw_response: Vec<u8>,
+    ) -> (u16, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 4096];
+            let n = socket.read(&mut req_buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+            let _ = socket.write_all(&raw_response).await;
+            let _ = socket.shutdown().await;
+            req_text
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn probe_local_serve_decodes_chunked_encoding() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6\r\n{\"ok\":\r\n5\r\ntrue}\r\n0\r\n\r\n".to_vec();
+        let (port, handle) = spawn_raw_http_server(raw).await;
+        let resp = probe_local_serve_impl(port, "/health".into(), None, None, None)
+            .await
+            .unwrap();
+        let _ = handle.await.unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.content_type, "application/json");
+        assert_eq!(resp.body, r#"{"ok":true}"#);
+    }
+
+    #[tokio::test]
+    async fn probe_local_serve_preserves_401_and_500_statuses() {
+        for (code, reason) in [(401u16, "Unauthorized"), (500u16, "Internal Server Error")] {
+            let body = format!("{{\"error\":{code}}}");
+            let raw = format!(
+                "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes();
+            let (port, handle) = spawn_raw_http_server(raw).await;
+            let resp = probe_local_serve_impl(port, "/v1/models".into(), None, None, None)
+                .await
+                .unwrap();
+            let _ = handle.await.unwrap();
+            assert_eq!(resp.status, code);
+            assert_eq!(resp.body, body);
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_local_serve_sends_bearer_token_when_provided() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec();
+        let (port, handle) = spawn_raw_http_server(raw).await;
+        let resp = probe_local_serve_impl(
+            port,
+            "/v1/models".into(),
+            Some("GET".into()),
+            None,
+            Some("secret-token-123".into()),
+        )
+        .await
+        .unwrap();
+        let req_text = handle.await.unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(
+            req_text
+                .to_ascii_lowercase()
+                .contains("authorization: bearer secret-token-123"),
+            "missing Bearer header in: {req_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_local_serve_rejects_oversized_response_body() {
+        let oversized = MAX_LOCAL_SERVE_RESPONSE_BYTES + 128;
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {oversized}\r\nConnection: close\r\n\r\n"
+        );
+        let mut raw = header.into_bytes();
+        raw.extend(std::iter::repeat_n(b'a', 1024));
+        let (port, _handle) = spawn_raw_http_server(raw).await;
+        let err = probe_local_serve_impl(port, "/huge".into(), None, None, None)
+            .await
+            .unwrap_err();
+        assert!(err.message().contains("2 MiB"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn probe_local_serve_rejects_oversized_chunked_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 4096];
+            let _ = socket.read(&mut req_buf).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let chunk_data = vec![b'x'; 65536];
+            let chunk_head = format!("{:x}\r\n", chunk_data.len());
+            for _ in 0..34 {
+                if socket.write_all(chunk_head.as_bytes()).await.is_err()
+                    || socket.write_all(&chunk_data).await.is_err()
+                    || socket.write_all(b"\r\n").await.is_err()
+                {
+                    break;
+                }
+            }
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+        });
+        let err = probe_local_serve_impl(port, "/huge-chunked".into(), None, None, None)
+            .await
+            .unwrap_err();
+        let _ = handle.await;
+        assert!(err.message().contains("2 MiB"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn probe_local_serve_rejects_bad_paths_and_methods() {
+        assert!(
+            probe_local_serve_impl(8080, "//evil.com/path".into(), None, None, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            probe_local_serve_impl(8080, "/ok".into(), Some("DELETE".into()), None, None)
+                .await
+                .is_err()
+        );
     }
 }

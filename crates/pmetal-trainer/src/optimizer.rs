@@ -68,32 +68,58 @@ pub enum TrainOptimizer {
 }
 
 impl TrainOptimizer {
-    /// An optimizer of `kind` at learning rate `lr` and weight decay
-    /// `weight_decay`, with the kind's paper defaults for everything else.
+    /// Fallible constructor: build an optimizer of `kind` at learning rate `lr`
+    /// and weight decay `weight_decay`, returning an error if `kind` is an
+    /// unrecognized [`OptimizerType`] variant or invalid hyperparameter.
     ///
     /// Muon runs Moonshot's recipe: its update is scaled to AdamW's RMS
     /// ([`LrAdjust::MatchRmsAdamw`]), so `lr` and `weight_decay` are the
     /// AdamW values for both halves.
-    pub fn new(kind: OptimizerType, lr: f32, weight_decay: f32) -> Self {
+    pub fn try_new(kind: OptimizerType, lr: f32, weight_decay: f32) -> Result<Self> {
         match kind {
-            OptimizerType::AdamW => Self::AdamW(
-                AdamWBuilder::new(lr)
-                    .weight_decay(weight_decay)
-                    .build()
-                    .expect("AdamWBuilder::build is infallible"),
-            ),
-            OptimizerType::Sgd => Self::Sgd(MomentumSgd::new(lr, weight_decay)),
-            OptimizerType::Lion => Self::Lion(Lion::new(lr, weight_decay)),
-            OptimizerType::Adafactor => Self::Adafactor(Adafactor::new(lr, weight_decay)),
-            OptimizerType::Muon => Self::Muon(Box::new(
+            OptimizerType::AdamW => Ok(Self::AdamW(
+                AdamWBuilder::new(lr).weight_decay(weight_decay).build()?,
+            )),
+            OptimizerType::Sgd => Ok(Self::Sgd(MomentumSgd::new(lr, weight_decay))),
+            OptimizerType::Lion => Ok(Self::Lion(Lion::new(lr, weight_decay))),
+            OptimizerType::Adafactor => Ok(Self::Adafactor(Adafactor::new(lr, weight_decay))),
+            OptimizerType::Muon => Ok(Self::Muon(Box::new(
                 MuonAdamW::new(lr, lr, weight_decay)
                     .with_muon(Muon::new(lr, weight_decay).with_lr_adjust(LrAdjust::MatchRmsAdamw)),
-            )),
+            ))),
             OptimizerType::AdamWScheduleFree => {
-                Self::ScheduleFree(ScheduleFreeAdamW::new(lr, weight_decay))
+                Ok(Self::ScheduleFree(ScheduleFreeAdamW::new(lr, weight_decay)))
             }
-            OptimizerType::AdamW8bit => Self::AdamW8bit(Box::new(AdamW8bit::new(lr, weight_decay))),
-            other => panic!("unsupported optimizer type: {other:?}"),
+            OptimizerType::AdamW8bit => {
+                Ok(Self::AdamW8bit(Box::new(AdamW8bit::new(lr, weight_decay))))
+            }
+            other => Err(Exception::custom(format!(
+                "unsupported optimizer type: {other:?}"
+            ))),
+        }
+    }
+
+    /// An optimizer of `kind` at learning rate `lr` and weight decay
+    /// `weight_decay`, with the kind's paper defaults for everything else.
+    ///
+    /// Prefer [`Self::try_new`] when handling externally supplied or future
+    /// `#[non_exhaustive]` [`OptimizerType`] values without panicking.
+    pub fn new(kind: OptimizerType, lr: f32, weight_decay: f32) -> Self {
+        Self::try_new(kind, lr, weight_decay).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Fallible variant of [`Self::for_class`].
+    pub fn try_for_class(
+        kind: OptimizerType,
+        class: ParamClass,
+        lr: f32,
+        weight_decay: f32,
+    ) -> Result<Self> {
+        match (kind, class) {
+            (OptimizerType::Muon, ParamClass::Embedding | ParamClass::NoDecay) => {
+                Self::try_new(OptimizerType::AdamW, lr, weight_decay)
+            }
+            _ => Self::try_new(kind, lr, weight_decay),
         }
     }
 
@@ -103,21 +129,21 @@ impl TrainOptimizer {
     /// groups (the token embedding, the output head, norms and biases) train
     /// with AdamW at their rates.
     pub fn for_class(kind: OptimizerType, class: ParamClass, lr: f32, weight_decay: f32) -> Self {
-        match (kind, class) {
-            (OptimizerType::Muon, ParamClass::Embedding | ParamClass::NoDecay) => {
-                Self::new(OptimizerType::AdamW, lr, weight_decay)
-            }
-            _ => Self::new(kind, lr, weight_decay),
-        }
+        Self::try_for_class(kind, class, lr, weight_decay).unwrap_or_else(|e| panic!("{e}"))
     }
 
-    /// The optimizer `config` names, at its learning rate and weight decay.
-    pub fn from_config(config: &TrainingConfig) -> Self {
-        Self::new(
+    /// Fallible variant of [`Self::from_config`].
+    pub fn try_from_config(config: &TrainingConfig) -> Result<Self> {
+        Self::try_new(
             config.optimizer,
             config.learning_rate as f32,
             config.weight_decay as f32,
         )
+    }
+
+    /// The optimizer `config` names, at its learning rate and weight decay.
+    pub fn from_config(config: &TrainingConfig) -> Self {
+        Self::try_from_config(config).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Which kind this is.
@@ -316,33 +342,53 @@ pub struct ParamGroupOptimizer {
 }
 
 impl ParamGroupOptimizer {
-    /// `kind` optimizers over `groups`, at base learning rate `base_lr`.
-    pub fn new(kind: OptimizerType, base_lr: f32, groups: ParameterGroupConfig) -> Self {
+    /// Fallible constructor: build `kind` optimizers over `groups` at base
+    /// learning rate `base_lr`, returning an error for unrecognized
+    /// [`OptimizerType`] variants.
+    pub fn try_new(
+        kind: OptimizerType,
+        base_lr: f32,
+        groups: ParameterGroupConfig,
+    ) -> Result<Self> {
         let make = |class| {
-            TrainOptimizer::for_class(
+            TrainOptimizer::try_for_class(
                 kind,
                 class,
                 groups.learning_rate(class, base_lr),
                 groups.weight_decay(class),
             )
         };
-        let lora_b = groups.rates.loraplus_ratio.map(|ratio| {
-            tracing::info!(
-                "LoRA+ enabled: A matrices lr={:.2e}, B matrices lr={:.2e} (ratio={ratio})",
-                base_lr,
-                groups.learning_rate(ParamClass::LoraB, base_lr),
-            );
-            make(ParamClass::LoraB)
-        });
-        Self {
+        let regular = make(ParamClass::Regular)?;
+        let embedding = make(ParamClass::Embedding)?;
+        let no_decay = make(ParamClass::NoDecay)?;
+        let lora_b = match groups.rates.loraplus_ratio {
+            Some(ratio) => {
+                tracing::info!(
+                    "LoRA+ enabled: A matrices lr={:.2e}, B matrices lr={:.2e} (ratio={ratio})",
+                    base_lr,
+                    groups.learning_rate(ParamClass::LoraB, base_lr),
+                );
+                Some(make(ParamClass::LoraB)?)
+            }
+            None => None,
+        };
+        Ok(Self {
             kind,
-            regular: make(ParamClass::Regular),
+            regular,
             lora_b,
-            embedding: make(ParamClass::Embedding),
-            no_decay: make(ParamClass::NoDecay),
+            embedding,
+            no_decay,
             groups,
             param_cache: HashMap::new(),
-        }
+        })
+    }
+
+    /// `kind` optimizers over `groups`, at base learning rate `base_lr`.
+    ///
+    /// Prefer [`Self::try_new`] when handling externally supplied
+    /// [`OptimizerType`] values.
+    pub fn new(kind: OptimizerType, base_lr: f32, groups: ParameterGroupConfig) -> Self {
+        Self::try_new(kind, base_lr, groups).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Which kind of optimizer the groups run (Muon's embedding and no-decay
@@ -599,11 +645,55 @@ impl ParamGroupOptimizerBuilder {
         self
     }
 
+    /// Fallibly build the parameter-group optimizer.
+    pub fn try_build(self) -> Result<ParamGroupOptimizer> {
+        ParamGroupOptimizer::try_new(self.kind, self.base_lr, self.groups)
+    }
+
     /// Build the groups.
+    ///
+    /// Prefer [`Self::try_build`] for fallible construction.
     pub fn build(self) -> ParamGroupOptimizer {
-        ParamGroupOptimizer::new(self.kind, self.base_lr, self.groups)
+        self.try_build().unwrap_or_else(|e| panic!("{e}"))
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod try_new_tests {
+    use super::*;
+
+    #[test]
+    fn try_new_and_try_build_succeed_for_all_supported_optimizer_types() {
+        for kind in [
+            OptimizerType::AdamW,
+            OptimizerType::Sgd,
+            OptimizerType::Lion,
+            OptimizerType::Adafactor,
+            OptimizerType::Muon,
+            OptimizerType::AdamWScheduleFree,
+            OptimizerType::AdamW8bit,
+        ] {
+            let opt = TrainOptimizer::try_new(kind, 1e-3, 0.01)
+                .expect("known optimizer type must construct via try_new");
+            assert_eq!(opt.kind(), kind);
+
+            let emb = TrainOptimizer::try_for_class(kind, ParamClass::Embedding, 5e-4, 0.0)
+                .expect("try_for_class must succeed");
+            if kind == OptimizerType::Muon {
+                assert_eq!(emb.kind(), OptimizerType::AdamW);
+            } else {
+                assert_eq!(emb.kind(), kind);
+            }
+
+            let grouped = ParamGroupOptimizerBuilder::new(kind, 1e-3)
+                .with_weight_decay(0.01)
+                .with_loraplus_lr_ratio(4.0)
+                .try_build()
+                .expect("try_build must succeed");
+            assert_eq!(grouped.kind(), kind);
+        }
+    }
+}

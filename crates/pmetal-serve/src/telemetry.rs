@@ -78,6 +78,11 @@ struct TokenLabels {
     kind: &'static str,
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct CacheWhyLabels {
+    reason: &'static str,
+}
+
 /// The wire format a scraper asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -206,6 +211,8 @@ pub struct Telemetry {
     prefix_disk_bytes: Gauge,
     prefix_hits: Counter,
     prefix_misses: Counter,
+    prefix_cache_why: Family<CacheWhyLabels, Counter>,
+    prefix_cache_flushes: Counter,
     memory_active: Gauge,
     memory_peak: Gauge,
     memory_cache: Gauge,
@@ -234,6 +241,8 @@ impl Telemetry {
         let (prefix_entries, prefix_bytes, prefix_disk_entries, prefix_disk_bytes) =
             (gauge(), gauge(), gauge(), gauge());
         let (prefix_hits, prefix_misses) = (Counter::default(), Counter::default());
+        let prefix_cache_why = Family::<CacheWhyLabels, Counter>::default();
+        let prefix_cache_flushes = Counter::default();
         let (memory_active, memory_peak, memory_cache) = (gauge(), gauge(), gauge());
 
         registry.register(
@@ -347,6 +356,16 @@ impl Telemetry {
             prefix_misses.clone(),
         );
         registry.register(
+            "pmetal_prefix_cache_why",
+            "Prefix-cache lookup outcomes broken down by diagnostic reason",
+            prefix_cache_why.clone(),
+        );
+        registry.register(
+            "pmetal_prefix_cache_flushes",
+            "Explicit admin prefix-cache flush operations completed",
+            prefix_cache_flushes.clone(),
+        );
+        registry.register(
             "pmetal_memory_active_bytes",
             "GPU memory in live arrays",
             memory_active.clone(),
@@ -409,6 +428,8 @@ impl Telemetry {
             prefix_disk_bytes,
             prefix_hits,
             prefix_misses,
+            prefix_cache_why,
+            prefix_cache_flushes,
             memory_active,
             memory_peak,
             memory_cache,
@@ -437,6 +458,21 @@ impl Telemetry {
             self.spec_drafted.inc_by(spec.drafted_tokens as u64);
             self.spec_accepted.inc_by(spec.accepted_tokens as u64);
         }
+    }
+
+    /// Count one prefix-cache lookup diagnostic outcome (`hit`, `salt_mismatch`,
+    /// `adapter_mismatch`, `evicted`, `length_too_short`, `disabled`, `no_prefix`).
+    pub fn record_cache_why(&self, why: pmetal_cache::prefix_cache::CacheWhy) {
+        self.prefix_cache_why
+            .get_or_create(&CacheWhyLabels {
+                reason: why.as_str(),
+            })
+            .inc();
+    }
+
+    /// Count one explicit prefix-cache flush via `POST /v1/prompt_cache/flush`.
+    pub fn record_cache_flush(&self) {
+        self.prefix_cache_flushes.inc();
     }
 
     /// Count an HTTP request that has been answered.
@@ -717,5 +753,35 @@ size_bytes 7
             assert!(!series.is_empty());
             value.parse::<f64>().unwrap_or_else(|_| panic!("{line}"));
         }
+    }
+
+    #[test]
+    fn cache_why_and_flush_counters_encode_cleanly() {
+        use pmetal_cache::prefix_cache::CacheWhy;
+
+        let telemetry = Telemetry::new("m");
+        telemetry.record_cache_why(CacheWhy::Hit);
+        telemetry.record_cache_why(CacheWhy::SaltMismatch);
+        telemetry.record_cache_why(CacheWhy::SaltMismatch);
+        telemetry.record_cache_why(CacheWhy::Evicted);
+        telemetry.record_cache_flush();
+
+        let (_ct, classic) = telemetry.render(None, 0, 1, Format::Classic);
+        assert!(
+            classic.contains("pmetal_prefix_cache_why_total{reason=\"hit\"} 1\n"),
+            "{classic}"
+        );
+        assert!(
+            classic.contains("pmetal_prefix_cache_why_total{reason=\"salt_mismatch\"} 2\n"),
+            "{classic}"
+        );
+        assert!(
+            classic.contains("pmetal_prefix_cache_why_total{reason=\"evicted\"} 1\n"),
+            "{classic}"
+        );
+        assert!(
+            classic.contains("pmetal_prefix_cache_flushes_total 1\n"),
+            "{classic}"
+        );
     }
 }

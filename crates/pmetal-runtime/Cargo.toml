@@ -96,6 +96,10 @@ path = "tests/checkpoint_memory.rs"
 name = "generation_stream_leak"
 path = "tests/generation_stream_leak.rs"
 
+[[test]]
+name = "kernel_contract"
+path = "tests/kernel_contract.rs"
+
 [package.metadata.docs.rs]
 # Apple Silicon only: document the platform the crate runs on.
 targets = ["aarch64-apple-darwin"]

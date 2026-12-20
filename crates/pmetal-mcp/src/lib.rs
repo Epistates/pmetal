@@ -64,6 +64,9 @@ Every tool's parameters are those of the matching `pmetal` command, with the sam
 leave a parameter out to get the CLI's default. Paths must lie under the server's working \
 directory, the temporary directory, the model cache, or a directory listed in PMETAL_MCP_ROOTS.";
 
+/// Environment variable carrying the server API key for `pmetal serve`.
+const SERVE_API_KEY_ENV: &str = "PMETAL_API_KEY";
+
 /// Everything the server shares across requests.
 struct Inner {
     core: Core,
@@ -73,6 +76,9 @@ struct Inner {
     all_tools: HashMap<String, Arc<neutral::Tool>>,
     /// Tool name → where it is defined, for dispatch.
     index: HashMap<String, Kind>,
+    /// Auto-minted API keys passed via `PMETAL_API_KEY` to `start_serve` jobs,
+    /// keyed by the configured listen port.
+    serve_api_keys: std::sync::Mutex<HashMap<u16, String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +110,44 @@ macro_rules! spec_tool {
             check: $check,
         })) as Box<dyn SpecTool>
     };
+}
+
+/// Mint a cryptographically random API key (244 bits of OS CSPRNG entropy via
+/// two UUID v4 values) for local `pmetal serve` instances launched without an
+/// explicit key.
+pub(crate) fn mint_serve_api_key() -> String {
+    format!(
+        "pmetal_{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+fn has_explicit_serve_api_key(argv: &[String], env_api_key: Option<&str>) -> bool {
+    let in_argv = argv
+        .iter()
+        .any(|arg| arg == "--api-key" || arg.starts_with("--api-key="));
+    let in_env = env_api_key.is_some_and(|raw| raw.split(',').any(|k| !k.trim().is_empty()));
+    in_argv || in_env
+}
+
+/// Convert a [`pmetal_supervisor::LaunchPlan`] into a [`pmetal_supervisor::JobRequest`].
+///
+/// For `pmetal serve` launches without an explicit `--api-key` flag or
+/// `PMETAL_API_KEY` environment variable, auto-mints a random key and injects
+/// it exclusively through the child process's `PMETAL_API_KEY` environment
+/// variable (never CLI `argv`) so credentials do not leak into `ps` or job args.
+fn prepare_serve_job_request_with(
+    plan: pmetal_supervisor::LaunchPlan,
+    env_api_key: Option<&str>,
+) -> (pmetal_supervisor::JobRequest, Option<String>) {
+    if plan.subcommand == "serve" && !has_explicit_serve_api_key(&plan.argv, env_api_key) {
+        let minted = mint_serve_api_key();
+        let req = plan.into_request_with_env(vec![(SERVE_API_KEY_ENV.to_owned(), minted.clone())]);
+        (req, Some(minted))
+    } else {
+        (plan.into(), None)
+    }
 }
 
 /// A server may bind only to this machine unless `PMETAL_MCP_ALLOW_REMOTE_BIND`
@@ -379,8 +423,20 @@ impl PmetalMcpServer {
                 native_tools,
                 all_tools,
                 index,
+                serve_api_keys: std::sync::Mutex::new(HashMap::new()),
             }),
         }
+    }
+
+    /// Retrieve the auto-minted API key (if any) assigned when `start_serve`
+    /// launched a local server on `port`.
+    pub fn serve_api_key_for_port(&self, port: u16) -> Option<String> {
+        self.inner
+            .serve_api_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&port)
+            .cloned()
     }
 
     /// Stop the jobs still running.
@@ -441,8 +497,37 @@ impl PmetalMcpServer {
                     Mode::Job => {
                         let output = plan.output.as_ref().map(|p| p.display().to_string());
                         let subcommand = plan.subcommand.clone();
-                        let id = inner.core.jobs.spawn(plan.into()).await?;
-                        structured(&JobStarted::new(&id, &subcommand, output))
+                        let port = prepared
+                            .spec
+                            .get("port")
+                            .and_then(Value::as_u64)
+                            .and_then(|p| u16::try_from(p).ok());
+                        let env_api_key = std::env::var(SERVE_API_KEY_ENV).ok();
+                        let (request, minted_api_key) =
+                            prepare_serve_job_request_with(plan, env_api_key.as_deref());
+                        let id = inner.core.jobs.spawn(request).await?;
+                        let mut started = JobStarted::new(&id, &subcommand, output);
+                        if let Some(ref key) = minted_api_key {
+                            if let Some(port) = port {
+                                inner
+                                    .serve_api_keys
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(port, key.clone());
+                            }
+                            started.message.push_str(
+                                " A random API key was auto-generated and passed via \
+                                 PMETAL_API_KEY; send it as `Authorization: Bearer <api_key>`.",
+                            );
+                        }
+                        let mut payload = serde_json::to_value(&started)
+                            .map_err(|e| McpError::internal(e.to_string()))?;
+                        if let Some(key) = minted_api_key
+                            && let Some(obj) = payload.as_object_mut()
+                        {
+                            obj.insert("api_key".into(), Value::String(key));
+                        }
+                        structured(&payload)
                     }
                     Mode::Blocking => {
                         let mut argv = vec![plan.subcommand];
@@ -681,5 +766,135 @@ mod security_tests {
             err.to_string().contains("adapter"),
             "unexpected error for disallowed adapter path: {err}"
         );
+    }
+
+    #[test]
+    fn mint_serve_api_key_produces_unique_high_entropy_tokens() {
+        let a = mint_serve_api_key();
+        let b = mint_serve_api_key();
+        assert_ne!(a, b);
+        for key in [&a, &b] {
+            let suffix = key
+                .strip_prefix("pmetal_")
+                .expect("auto-minted key must carry pmetal_ prefix");
+            assert_eq!(suffix.len(), 64);
+            assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+    }
+
+    #[test]
+    fn prepare_serve_job_request_auto_mints_key_in_env_only_when_unset() {
+        use pmetal_supervisor::LaunchPlan;
+
+        // Serve without explicit key -> mints key and passes via PMETAL_API_KEY env, not argv.
+        let plan = LaunchPlan::command("serve", vec!["--model".into(), "qwen3".into()]);
+        let (req, minted) = prepare_serve_job_request_with(plan, None);
+        let key = minted.expect("expected auto-minted serve API key");
+        assert!(key.starts_with("pmetal_"));
+        assert_eq!(req.env, vec![(SERVE_API_KEY_ENV.to_owned(), key.clone())]);
+        assert!(
+            !req.argv.iter().any(|a| a.contains(&key)),
+            "minted key must not appear in CLI argv"
+        );
+
+        // Explicit PMETAL_API_KEY in parent env -> do not overwrite or mint a new key.
+        let plan_env = LaunchPlan::command("serve", vec!["--model".into(), "qwen3".into()]);
+        let (req_env, minted_env) = prepare_serve_job_request_with(plan_env, Some("sk-existing"));
+        assert!(minted_env.is_none());
+        assert!(req_env.env.is_empty());
+
+        // Explicit --api-key in argv -> do not mint a new key.
+        let plan_flag = LaunchPlan::command(
+            "serve",
+            vec![
+                "--model".into(),
+                "qwen3".into(),
+                "--api-key".into(),
+                "sk-explicit".into(),
+            ],
+        );
+        let (req_flag, minted_flag) = prepare_serve_job_request_with(plan_flag, None);
+        assert!(minted_flag.is_none());
+        assert!(req_flag.env.is_empty());
+
+        // Non-serve commands never receive a minted serve key.
+        let train_plan = LaunchPlan::command("train", vec!["--model".into(), "qwen3".into()]);
+        let (train_req, train_minted) = prepare_serve_job_request_with(train_plan, None);
+        assert!(train_minted.is_none());
+        assert!(train_req.env.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_serve_passes_auto_minted_api_key_via_env_not_argv() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("fake-pmetal");
+        let captured_key = dir.path().join("captured_key");
+        let captured_argv = dir.path().join("captured_argv");
+        let done_flag = dir.path().join("done");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s' \"$PMETAL_API_KEY\" > \"{}\"\nprintf '%s' \"$*\" > \"{}\"\ntouch \"{}\"\n",
+            captured_key.display(),
+            captured_argv.display(),
+            done_flag.display(),
+        );
+        std::fs::write(&fake_bin, script).unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let jobs = JobManager::with_binary(fake_bin, crate::jobs::JobLimits::default());
+        let policy = PathPolicy::new(dir.path().to_path_buf(), vec![dir.path().to_path_buf()]);
+        let server = PmetalMcpServer::with(jobs, policy);
+        let ctx = turbomcp::CallToolContext::new(turbomcp::RequestContext::new(
+            turbomcp::ProtocolVersion::V2025_11_25,
+        ));
+        let mut args = serde_json::Map::new();
+        args.insert("model".into(), serde_json::json!("Qwen/Qwen3-0.6B"));
+        args.insert("port".into(), serde_json::json!(18432));
+
+        let result = WithTools::call_tool(
+            &server,
+            &ctx,
+            neutral::CallToolParams::new("start_serve", args),
+        )
+        .await
+        .unwrap();
+        assert!(!result.is_error, "{result:?}");
+
+        // Wait briefly for the fake binary to finish writing the captured files.
+        for _ in 0..80 {
+            if done_flag.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(done_flag.exists(), "fake pmetal did not run");
+
+        let env_already_set = std::env::var(SERVE_API_KEY_ENV)
+            .ok()
+            .is_some_and(|v| v.split(',').any(|k| !k.trim().is_empty()));
+        if !env_already_set {
+            let structured = result
+                .structured_content
+                .expect("start_serve structured content");
+            let returned_key = structured["api_key"]
+                .as_str()
+                .expect("start_serve must return auto-minted api_key");
+            assert!(returned_key.starts_with("pmetal_"));
+            assert_eq!(
+                server.serve_api_key_for_port(18432).as_deref(),
+                Some(returned_key)
+            );
+            let child_env_key = std::fs::read_to_string(&captured_key).unwrap();
+            assert_eq!(child_env_key, returned_key);
+            let child_argv = std::fs::read_to_string(&captured_argv).unwrap();
+            assert!(
+                !child_argv.contains(returned_key),
+                "auto-minted key must not leak into argv: {child_argv}"
+            );
+        }
+
+        server.shutdown().await;
     }
 }

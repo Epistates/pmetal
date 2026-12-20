@@ -12,9 +12,10 @@
 //!
 //! Scope: text and image input, function tools, `tool_choice`, `text.format`
 //! (`json_object`, `json_schema`), `reasoning.effort`, `max_output_tokens`,
-//! sampling. A response is not stored: `previous_response_id`, `conversation`,
-//! `background`, built-in tools and the other server-side features are refused
-//! by name rather than ignored.
+//! sampling, and tenant-scoped in-memory `previous_response_id` chaining
+//! (controlled by `store`, defaulting to `true`). `conversation`,
+//! `background`, `prompt`, `context_management`, `top_logprobs`, and
+//! built-in server-side tools are refused by name rather than ignored.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -23,11 +24,12 @@ use axum::extract::{Request, State};
 use axum::response::sse::Event;
 use axum::response::{IntoResponse, Json, Response};
 use chrono::Utc;
-use pmetal_data::chat_templates::{FunctionDefinition, ToolDefinition};
+use pmetal_data::chat_templates::{FunctionCall, FunctionDefinition, ToolCall, ToolDefinition};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 const MAX_CACHED_RESPONSES: usize = 256;
+const MAX_TRACKED_TENANTS: usize = 256;
 
 /// Maximum number of concurrent `/v1/responses` WebSocket connections.
 pub const MAX_CONCURRENT_WS_CONNECTIONS: usize = 64;
@@ -35,33 +37,98 @@ pub const MAX_CONCURRENT_WS_CONNECTIONS: usize = 64;
 /// Idle read timeout per WebSocket connection on `GET /v1/responses`.
 const WS_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-type ResponseCacheState = (VecDeque<String>, HashMap<String, Vec<ChatMessage>>);
+#[derive(Default)]
+struct TenantHistory {
+    order: VecDeque<String>,
+    entries: HashMap<String, Vec<ChatMessage>>,
+}
 
-/// Bounded in-memory conversation store enabling stateful `previous_response_id`
-/// chaining across both HTTP `POST /v1/responses` and WebSocket `GET /v1/responses`.
+impl TenantHistory {
+    fn insert(&mut self, id: String, conversation: Vec<ChatMessage>) {
+        if !self.entries.contains_key(&id) {
+            while self.order.len() >= MAX_CACHED_RESPONSES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                }
+            }
+            self.order.push_back(id.clone());
+        }
+        self.entries.insert(id, conversation);
+    }
+}
+
+#[derive(Default)]
+struct MultiTenantResponseCache {
+    tenant_order: VecDeque<[u8; 32]>,
+    tenants: HashMap<[u8; 32], TenantHistory>,
+}
+
+impl MultiTenantResponseCache {
+    fn touch_tenant(&mut self, tenant: [u8; 32]) {
+        if let Some(pos) = self.tenant_order.iter().position(|t| *t == tenant) {
+            self.tenant_order.remove(pos);
+        }
+        self.tenant_order.push_back(tenant);
+    }
+
+    fn get(&self, tenant: &[u8; 32], id: &str) -> Option<Vec<ChatMessage>> {
+        self.tenants.get(tenant)?.entries.get(id).cloned()
+    }
+
+    fn insert(&mut self, tenant: [u8; 32], id: String, conversation: Vec<ChatMessage>) {
+        if !self.tenants.contains_key(&tenant) {
+            while self.tenant_order.len() >= MAX_TRACKED_TENANTS {
+                if let Some(oldest_tenant) = self.tenant_order.pop_front() {
+                    self.tenants.remove(&oldest_tenant);
+                }
+            }
+        }
+        self.touch_tenant(tenant);
+        self.tenants
+            .entry(tenant)
+            .or_default()
+            .insert(id, conversation);
+    }
+}
+
+/// Bounded, tenant-isolated in-memory conversation store enabling stateful
+/// `previous_response_id` chaining across both HTTP `POST /v1/responses` and
+/// WebSocket `GET /v1/responses`.
+///
+/// Entries are partitioned by the caller's SHA-256 API-key hash (or
+/// [`crate::auth_scope::ANONYMOUS_KEY_HASH`] on unauthenticated listeners) so
+/// one tenant can neither read nor evict another tenant's response history.
 #[derive(Default)]
 pub struct ResponseHistory {
-    entries: Mutex<ResponseCacheState>,
+    cache: Mutex<MultiTenantResponseCache>,
 }
 
 impl ResponseHistory {
-    pub fn get(&self, id: &str) -> Option<Vec<ChatMessage>> {
-        let guard = self.entries.lock().ok()?;
-        guard.1.get(id).cloned()
+    /// Retrieve a stored conversation scoped to `tenant_key_hash`.
+    pub fn get_for_tenant(&self, tenant_key_hash: &[u8; 32], id: &str) -> Option<Vec<ChatMessage>> {
+        let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(tenant_key_hash, id)
     }
 
+    /// Persist a conversation scoped to `tenant_key_hash`.
+    pub fn insert_for_tenant(
+        &self,
+        tenant_key_hash: [u8; 32],
+        id: String,
+        conversation: Vec<ChatMessage>,
+    ) {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(tenant_key_hash, id, conversation);
+    }
+
+    /// Retrieve from the anonymous tenant bucket.
+    pub fn get(&self, id: &str) -> Option<Vec<ChatMessage>> {
+        self.get_for_tenant(&crate::auth_scope::ANONYMOUS_KEY_HASH, id)
+    }
+
+    /// Persist into the anonymous tenant bucket.
     pub fn insert(&self, id: String, conversation: Vec<ChatMessage>) {
-        if let Ok(mut guard) = self.entries.lock() {
-            if !guard.1.contains_key(&id) {
-                while guard.0.len() >= MAX_CACHED_RESPONSES {
-                    if let Some(oldest) = guard.0.pop_front() {
-                        guard.1.remove(&oldest);
-                    }
-                }
-                guard.0.push_back(id.clone());
-            }
-            guard.1.insert(id, conversation);
-        }
+        self.insert_for_tenant(crate::auth_scope::ANONYMOUS_KEY_HASH, id, conversation);
     }
 }
 
@@ -129,6 +196,8 @@ pub struct ResponsesRequest {
     pub include: Option<Vec<String>>,
     #[serde(default)]
     pub previous_response_id: Option<String>,
+    #[serde(default)]
+    pub store: Option<bool>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
@@ -444,7 +513,7 @@ fn item_id(prefix: &str) -> String {
 }
 
 impl ResponseBuilder {
-    fn new(echo: Echo) -> Self {
+    fn new(echo: Echo, store: bool) -> Self {
         let previous_response_id = echo.previous_response_id.clone();
         Self {
             id: item_id("resp"),
@@ -454,7 +523,7 @@ impl ResponseBuilder {
             open: None,
             sequence: 0,
             previous_response_id,
-            store: false,
+            store,
         }
     }
 
@@ -719,13 +788,18 @@ fn sse_event((name, body): (String, Value)) -> Event {
 /// `POST /v1/responses`.
 pub async fn responses(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    crate::auth_scope::MaybeAuth(auth): crate::auth_scope::MaybeAuth,
     ApiJson(req): ApiJson<ResponsesRequest>,
 ) -> Result<Response, ServeError> {
-    let run = prepare_responses_run(&state, req).await?;
+    let tenant_key_hash = crate::auth_scope::tenant_key_hash_from_headers(&headers, auth.as_ref());
+    let cache_salt = state.derive_cache_salt(&headers, auth.as_ref());
+    let run = prepare_responses_run(&state, req, tenant_key_hash, cache_salt).await?;
     let stream = run.stream;
     let prompt_tokens = run.prompt_tokens;
     let permit = run.permit;
     let mut builder = run.builder;
+    let cache_why_slot = run.cache_why_slot;
     let history = Arc::clone(&state);
     let base_messages = run.messages;
 
@@ -739,26 +813,32 @@ pub async fn responses(
 
     if stream {
         let opening: Vec<Event> = builder.start().into_iter().map(sse_event).collect();
-        let response_id = builder.id.clone();
         let convert = move |_: usize, event: ChoiceEvent, _: &mut StreamTotals| -> Vec<Event> {
             let events = match event {
                 ChoiceEvent::Piece(piece) => builder.piece(piece),
                 ChoiceEvent::PromptLogprobs(_) => Vec::new(),
                 ChoiceEvent::Done(done) => {
-                    let assistant_text = collect_assistant_text(&builder.output);
-                    if !assistant_text.is_empty() {
-                        let mut full = base_messages.clone();
-                        full.push(ChatMessage::text("assistant", assistant_text));
-                        history.response_history.insert(response_id.clone(), full);
-                    }
-                    builder.finish(&done, prompt_tokens)
+                    // Close open message/reasoning items into `builder.output` BEFORE persisting.
+                    let events = builder.finish(&done, prompt_tokens);
+                    persist_response_turn(
+                        &history.response_history,
+                        tenant_key_hash,
+                        &builder,
+                        &base_messages,
+                    );
+                    events
                 }
                 ChoiceEvent::Failed(failure) => builder.fail(&failure),
             };
             events.into_iter().map(sse_event).collect()
         };
+        let state_for_closing = Arc::clone(&state);
+        let closing = move |_: &StreamTotals| -> Vec<Event> {
+            crate::routes::record_cache_why_slot(&state_for_closing.telemetry, &cache_why_slot);
+            Vec::new()
+        };
         // The Responses stream has no `[DONE]`: `response.completed` ends it.
-        let body = merged_sse(permit, opening, vec![choice], convert, |_| Vec::new());
+        let body = merged_sse(permit, opening, vec![choice], convert, closing);
         return Ok(sse_response(body));
     }
 
@@ -768,16 +848,21 @@ pub async fn responses(
     })
     .await?;
     let events = builder.finish(&done, prompt_tokens);
+    let cache_why = crate::routes::record_cache_why_slot(&state.telemetry, &cache_why_slot);
     let response = events
         .into_iter()
         .last()
         .map(|(_, body)| body["response"].clone())
         .unwrap_or(Value::Null);
-    let assistant_text = collect_assistant_text(&builder.output);
-    let mut full = base_messages;
-    full.push(ChatMessage::text("assistant", assistant_text));
-    state.response_history.insert(builder.id.clone(), full);
-    Ok(Json(response).into_response())
+    persist_response_turn(
+        &state.response_history,
+        tenant_key_hash,
+        &builder,
+        &base_messages,
+    );
+    let mut http_response = Json(response).into_response();
+    crate::routes::attach_cache_why_header(&mut http_response, cache_why);
+    Ok(http_response)
 }
 
 /// `GET /v1/responses` — OpenAI Responses API over RFC 6455 WebSocket.
@@ -824,6 +909,13 @@ pub async fn responses_ws(
     let ws_permit = Arc::clone(&state.ws_permits)
         .try_acquire_owned()
         .map_err(|_| ServeError::Busy)?;
+    let auth = req
+        .extensions()
+        .get::<crate::auth_scope::AuthenticatedKey>()
+        .cloned();
+    let tenant_key_hash =
+        crate::auth_scope::tenant_key_hash_from_headers(req.headers(), auth.as_ref());
+    let cache_salt = state.derive_cache_salt(req.headers(), auth.as_ref());
     let on_upgrade = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
         let _ws_permit = ws_permit;
@@ -868,6 +960,8 @@ pub async fn responses_ws(
                                 &mut ws_write,
                                 &generating,
                                 &frame.payload,
+                                tenant_key_hash,
+                                cache_salt,
                             )
                             .await,
                             WsLoopAction::Break
@@ -1073,6 +1167,8 @@ async fn handle_ws_text_frame<W: tokio::io::AsyncWriteExt + Unpin>(
     writer: &mut W,
     generating: &Arc<std::sync::atomic::AtomicBool>,
     payload: &[u8],
+    tenant_key_hash: [u8; 32],
+    cache_salt: u64,
 ) -> WsLoopAction {
     let val: Value = match serde_json::from_slice(payload) {
         Ok(v) => v,
@@ -1101,7 +1197,7 @@ async fn handle_ws_text_frame<W: tokio::io::AsyncWriteExt + Unpin>(
         }
     };
     let _generating_guard = GeneratingGuard::enter(generating);
-    let mut run = match prepare_responses_run(state, parsed).await {
+    let mut run = match prepare_responses_run(state, parsed, tenant_key_hash, cache_salt).await {
         Ok(r) => r,
         Err(e) => {
             let info = e.describe();
@@ -1113,7 +1209,6 @@ async fn handle_ws_text_frame<W: tokio::io::AsyncWriteExt + Unpin>(
             };
         }
     };
-    run.builder.store = true;
     for (_, ev) in run.builder.start() {
         if crate::websocket::write_text(writer, &ev.to_string())
             .await
@@ -1132,19 +1227,26 @@ async fn handle_ws_text_frame<W: tokio::io::AsyncWriteExt + Unpin>(
     let _permit = run.permit;
     let prompt_tokens = run.prompt_tokens;
     let base_messages = run.messages;
-    drive_ws_generation_stream(frame_rx, writer, choice, |ev| match ev {
+    let cache_why_slot = run.cache_why_slot;
+    let action = drive_ws_generation_stream(frame_rx, writer, choice, |ev| match ev {
         ChoiceEvent::Piece(piece) => run.builder.piece(piece),
         ChoiceEvent::PromptLogprobs(_) => Vec::new(),
         ChoiceEvent::Done(done) => {
-            let text = collect_assistant_text(&run.builder.output);
-            let mut full = base_messages.clone();
-            full.push(ChatMessage::text("assistant", text));
-            state.response_history.insert(run.builder.id.clone(), full);
-            run.builder.finish(&done, prompt_tokens)
+            // Close open message/reasoning items into `run.builder.output` BEFORE persisting.
+            let events = run.builder.finish(&done, prompt_tokens);
+            persist_response_turn(
+                &state.response_history,
+                tenant_key_hash,
+                &run.builder,
+                &base_messages,
+            );
+            events
         }
         ChoiceEvent::Failed(fail) => run.builder.fail(&fail),
     })
-    .await
+    .await;
+    crate::routes::record_cache_why_slot(&state.telemetry, &cache_why_slot);
+    action
 }
 
 struct PreparedResponsesRun {
@@ -1155,12 +1257,15 @@ struct PreparedResponsesRun {
     prompt_tokens: usize,
     permit: tokio::sync::OwnedSemaphorePermit,
     builder: ResponseBuilder,
+    cache_why_slot: Arc<std::sync::atomic::AtomicU8>,
     stream: bool,
 }
 
 async fn prepare_responses_run(
     state: &Arc<AppState>,
     req: ResponsesRequest,
+    tenant_key_hash: [u8; 32],
+    cache_salt: u64,
 ) -> Result<PreparedResponsesRun, ServeError> {
     let (engine, resolved) = state.resolve_llm_or_load(&req.model).await?;
     reject_unsupported(&req.other, UNSUPPORTED)?;
@@ -1172,14 +1277,17 @@ async fn prepare_responses_run(
     }
     let mut messages = Vec::new();
     if let Some(ref prev_id) = req.previous_response_id {
-        let history = state.response_history.get(prev_id).ok_or_else(|| {
-            ServeError::invalid(
-                "previous_response_id",
-                format!(
-                    "unknown `previous_response_id` `{prev_id}`; no response with that id is cached"
-                ),
-            )
-        })?;
+        let history = state
+            .response_history
+            .get_for_tenant(&tenant_key_hash, prev_id)
+            .ok_or_else(|| {
+                ServeError::invalid(
+                    "previous_response_id",
+                    format!(
+                        "unknown `previous_response_id` `{prev_id}`; no response with that id is cached"
+                    ),
+                )
+            })?;
         messages.extend(history);
     }
     messages.extend(input_messages(req.instructions.as_deref(), &req.input)?);
@@ -1187,6 +1295,7 @@ async fn prepare_responses_run(
     let plan = tool_plan(&req, tools, engine.tool_format())?;
     let format = response_format(req.text.as_ref())?;
     let stream = req.stream.unwrap_or(false);
+    let store = req.store.unwrap_or(true);
     let permit = state.try_acquire_request_permit()?;
 
     let mut kwargs = pmetal_data::chat_templates::ChatTemplateKwargs::new();
@@ -1196,7 +1305,7 @@ async fn prepare_responses_run(
             effort,
         );
     }
-    let prepared = generate::prepare(
+    let mut prepared = generate::prepare(
         &engine,
         &messages,
         &plan,
@@ -1214,6 +1323,8 @@ async fn prepare_responses_run(
         resolved.adapter,
     )
     .await?;
+    prepared.prompt.set_cache_salt(cache_salt);
+    let cache_why_slot = prepared.prompt.attach_cache_why();
     let prompt_tokens = prepared.prompt.input_ids.len();
 
     let echo = Echo {
@@ -1236,24 +1347,113 @@ async fn prepare_responses_run(
         prepared,
         prompt_tokens,
         permit,
-        builder: ResponseBuilder::new(echo),
+        builder: ResponseBuilder::new(echo, store),
+        cache_why_slot,
         stream,
     })
 }
 
-fn collect_assistant_text(output: &[Value]) -> String {
-    output
-        .iter()
-        .filter(|item| item.get("type").and_then(|t| t.as_str()) == Some("message"))
-        .flat_map(|item| {
-            item.get("content")
-                .and_then(|c| c.as_array())
-                .into_iter()
-                .flatten()
-        })
-        .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
-        .collect::<Vec<_>>()
-        .join("")
+/// Convert a completed Responses `output` item array into a replayable
+/// assistant [`ChatMessage`], preserving `message` text, `reasoning` items,
+/// and `function_call` items.
+///
+/// Returns `None` only when the assistant produced neither text, nor
+/// reasoning, nor any tool calls (preventing empty assistant turns from being
+/// persisted).
+fn output_items_to_assistant_message(output: &[Value]) -> Option<ChatMessage> {
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut tool_calls: Vec<ToolCall> = Vec::new();
+
+    for item in output {
+        match item.get("type").and_then(Value::as_str) {
+            Some("message") => {
+                if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                    for part in parts {
+                        if let Some(text) = part.get("text").and_then(Value::as_str) {
+                            content.push_str(text);
+                        }
+                    }
+                }
+            }
+            Some("reasoning") => {
+                let parts = item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .chain(
+                        item.get("summary")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten(),
+                    );
+                for part in parts {
+                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        reasoning.push_str(text);
+                    }
+                }
+            }
+            Some("function_call") => {
+                if let Some(name) = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let arguments = item
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| Value::String(String::new()));
+                    let call_id = item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    tool_calls.push(ToolCall {
+                        id: call_id,
+                        tool_type: "function".to_owned(),
+                        function: FunctionCall {
+                            name: name.to_owned(),
+                            arguments,
+                        },
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if content.is_empty() && tool_calls.is_empty() && reasoning.is_empty() {
+        return None;
+    }
+
+    let mut message = ChatMessage::text("assistant", content);
+    if !tool_calls.is_empty() {
+        message.tool_calls = Some(tool_calls);
+    }
+    if !reasoning.is_empty() {
+        message.reasoning_content = Some(reasoning);
+    }
+    Some(message)
+}
+
+/// Persist the completed assistant turn to `history` when `builder.store` is
+/// enabled and the assistant emitted at least one non-empty text, reasoning,
+/// or `function_call` item.
+fn persist_response_turn(
+    history: &ResponseHistory,
+    tenant_key_hash: [u8; 32],
+    builder: &ResponseBuilder,
+    base_messages: &[ChatMessage],
+) {
+    if !builder.store {
+        return;
+    }
+    if let Some(assistant_msg) = output_items_to_assistant_message(&builder.output) {
+        let mut full = base_messages.to_vec();
+        full.push(assistant_msg);
+        history.insert_for_tenant(tenant_key_hash, builder.id.clone(), full);
+    }
 }
 
 #[cfg(test)]
@@ -1431,5 +1631,163 @@ mod tests {
             Err(crate::websocket::WsError::IdleTimeout)
         ));
         reader_task.abort();
+    }
+
+    fn dummy_echo() -> Echo {
+        Echo {
+            model: "test-model".into(),
+            instructions: None,
+            max_output_tokens: Some(64),
+            temperature: Some(0.0),
+            top_p: None,
+            parallel_tool_calls: true,
+            tool_choice: json!("auto"),
+            tools: json!([]),
+            text: json!({"format": {"type": "text"}}),
+            reasoning_effort: None,
+            previous_response_id: None,
+        }
+    }
+
+    fn dummy_done() -> ChoiceDone {
+        ChoiceDone {
+            finish: crate::assemble::Finish {
+                reason: "stop",
+                stop_sequence: None,
+                completion_tokens: 4,
+                reasoning_tokens: 2,
+            },
+            metrics: None,
+        }
+    }
+
+    #[test]
+    fn output_items_preserve_function_calls_reasoning_and_skip_empty_turns() {
+        // 1. Tool-call-only reply must preserve function_call rather than dropping it.
+        let mut builder = ResponseBuilder::new(dummy_echo(), true);
+        let _ = builder.start();
+        let _ = builder.piece(Piece::Reasoning("Need to check weather.".into()));
+        let _ = builder.piece(Piece::ToolCall(crate::tools::ParsedCall {
+            name: "get_weather".into(),
+            arguments: r#"{"city":"SF"}"#.into(),
+        }));
+        let events = builder.finish(&dummy_done(), 12);
+        let completed = events.last().unwrap().1["response"].clone();
+        assert_eq!(completed["store"], true);
+
+        let msg = output_items_to_assistant_message(&builder.output)
+            .expect("tool-only + reasoning turn must produce an assistant message");
+        assert_eq!(msg.role, "assistant");
+        assert_eq!(msg.content, "");
+        assert_eq!(
+            msg.reasoning_content.as_deref(),
+            Some("Need to check weather.")
+        );
+        let calls = msg.tool_calls.expect("function_call preserved");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "get_weather");
+        assert_eq!(calls[0].function.arguments, json!(r#"{"city":"SF"}"#));
+        assert!(calls[0].id.as_deref().unwrap().starts_with("call_"));
+
+        // 2. Plain text reply after finish() closes Open::Message into output.
+        let mut text_builder = ResponseBuilder::new(dummy_echo(), true);
+        let _ = text_builder.start();
+        let _ = text_builder.piece(Piece::Content {
+            text: "Sunny in SF.".into(),
+            logprobs: Vec::new(),
+        });
+        let _ = text_builder.finish(&dummy_done(), 10);
+        let text_msg =
+            output_items_to_assistant_message(&text_builder.output).expect("text reply preserved");
+        assert_eq!(text_msg.content, "Sunny in SF.");
+        assert!(text_msg.tool_calls.is_none());
+
+        // 3. Completely empty reply produces None (never stores empty assistant turns).
+        let mut empty_builder = ResponseBuilder::new(dummy_echo(), true);
+        let _ = empty_builder.start();
+        let _ = empty_builder.finish(&dummy_done(), 10);
+        assert!(output_items_to_assistant_message(&empty_builder.output).is_none());
+    }
+
+    #[test]
+    fn response_history_isolates_tenants_and_prevents_cross_tenant_eviction() {
+        let history = ResponseHistory::default();
+        let tenant_a = crate::auth_scope::sha256_key("sk-tenant-a");
+        let tenant_b = crate::auth_scope::sha256_key("sk-tenant-b");
+
+        history.insert_for_tenant(
+            tenant_a,
+            "resp_alpha".into(),
+            vec![
+                ChatMessage::text("user", "secret A"),
+                ChatMessage::text("assistant", "reply A"),
+            ],
+        );
+
+        // Tenant B cannot read Tenant A's response ID.
+        assert!(history.get_for_tenant(&tenant_b, "resp_alpha").is_none());
+        assert!(history.get("resp_alpha").is_none());
+        assert_eq!(
+            history
+                .get_for_tenant(&tenant_a, "resp_alpha")
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Tenant B flooding beyond MAX_CACHED_RESPONSES must NOT evict Tenant A's entries.
+        for i in 0..(MAX_CACHED_RESPONSES + 64) {
+            history.insert_for_tenant(
+                tenant_b,
+                format!("resp_b_{i}"),
+                vec![ChatMessage::text("user", format!("msg {i}"))],
+            );
+        }
+        assert!(
+            history.get_for_tenant(&tenant_a, "resp_alpha").is_some(),
+            "tenant B inserts must not evict tenant A history"
+        );
+        // Tenant B's own oldest entry was evicted to stay bounded.
+        assert!(history.get_for_tenant(&tenant_b, "resp_b_0").is_none());
+        assert!(
+            history
+                .get_for_tenant(&tenant_b, &format!("resp_b_{}", MAX_CACHED_RESPONSES + 63))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn store_flag_controls_persistence_and_wire_field() {
+        let history = ResponseHistory::default();
+        let tenant = crate::auth_scope::sha256_key("sk-store-test");
+        let base = vec![ChatMessage::text("user", "hello")];
+
+        // store = false -> wire says false and nothing persisted.
+        let mut no_store = ResponseBuilder::new(dummy_echo(), false);
+        let _ = no_store.start();
+        let _ = no_store.piece(Piece::Content {
+            text: "ephemeral".into(),
+            logprobs: Vec::new(),
+        });
+        let events = no_store.finish(&dummy_done(), 5);
+        assert_eq!(events.last().unwrap().1["response"]["store"], false);
+        persist_response_turn(&history, tenant, &no_store, &base);
+        assert!(history.get_for_tenant(&tenant, &no_store.id).is_none());
+
+        // store = true -> wire says true and full conversation persisted.
+        let mut with_store = ResponseBuilder::new(dummy_echo(), true);
+        let _ = with_store.start();
+        let _ = with_store.piece(Piece::Content {
+            text: "persisted".into(),
+            logprobs: Vec::new(),
+        });
+        let events = with_store.finish(&dummy_done(), 5);
+        assert_eq!(events.last().unwrap().1["response"]["store"], true);
+        persist_response_turn(&history, tenant, &with_store, &base);
+        let stored = history
+            .get_for_tenant(&tenant, &with_store.id)
+            .expect("response persisted when store=true");
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[1].content, "persisted");
     }
 }

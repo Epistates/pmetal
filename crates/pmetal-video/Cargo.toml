@@ -34,6 +34,10 @@ tempfile = { workspace = true }
 [lints]
 workspace = true
 
+[[test]]
+name = "integration_golden"
+path = "tests/integration_golden.rs"
+
 [package.metadata.docs.rs]
 # Apple Silicon only: document the platform the crate runs on.
 targets = ["aarch64-apple-darwin"]

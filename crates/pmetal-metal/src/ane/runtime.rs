@@ -31,6 +31,7 @@ const RTLD_NOW: c_int = 0x2;
 
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn IOSurfaceGetID(buffer: *mut c_void) -> u32;
 }
 
 /// QoS constant used for all ANE operations. Value 21 = userInteractive.
@@ -428,10 +429,238 @@ pub struct AneModel {
     from_cache: bool,
 }
 
+/// Maximum cached `_ANERequest` bindings per [`AneModel`].
+const MAX_CACHED_REQUESTS: usize = 8;
+/// Maximum cached `_ANEIOSurfaceObject` wrappers per [`AneModel`].
+const MAX_CACHED_WRAPPERS: usize = 32;
+
+/// Identity key for a single `IOSurfaceRef` binding.
+///
+/// Pairing the pointer address with the kernel `IOSurfaceID` and declared
+/// byte size prevents stale cache hits if a caller frees an `IoSurface` and
+/// allocates a new one at the same address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SurfaceHandleKey {
+    ptr: usize,
+    surface_id: u32,
+    declared_bytes: usize,
+}
+
+impl SurfaceHandleKey {
+    unsafe fn from_raw(surface: *mut c_void) -> Self {
+        if surface.is_null() {
+            return Self {
+                ptr: 0,
+                surface_id: 0,
+                declared_bytes: 0,
+            };
+        }
+        // SAFETY: `surface` is a live non-null IOSurfaceRef supplied by the caller.
+        let surface_id = unsafe { IOSurfaceGetID(surface) };
+        let declared_bytes = unsafe { crate::ane::iosurface::IoSurface::declared_bytes(surface) };
+        Self {
+            ptr: surface as usize,
+            surface_id,
+            declared_bytes,
+        }
+    }
+
+    /// True if `other` shares the same pointer address but belongs to a
+    /// different underlying IOSurface allocation.
+    fn supersedes(self, other: Self) -> bool {
+        self.ptr != 0 && self.ptr == other.ptr && self != other
+    }
+}
+
+/// Full input+output surface-binding key for a cached `_ANERequest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SurfaceBindingKey {
+    inputs: Vec<SurfaceHandleKey>,
+    outputs: Vec<SurfaceHandleKey>,
+}
+
+impl SurfaceBindingKey {
+    unsafe fn from_raw(inputs: &[*mut c_void], outputs: &[*mut c_void]) -> Self {
+        Self {
+            inputs: inputs
+                .iter()
+                .map(|&s| unsafe { SurfaceHandleKey::from_raw(s) })
+                .collect(),
+            outputs: outputs
+                .iter()
+                .map(|&s| unsafe { SurfaceHandleKey::from_raw(s) })
+                .collect(),
+        }
+    }
+
+    fn contains_stale_for(&self, fresh: &[SurfaceHandleKey]) -> bool {
+        self.inputs
+            .iter()
+            .chain(self.outputs.iter())
+            .any(|cached| fresh.iter().any(|live| live.supersedes(*cached)))
+    }
+}
+
+/// Owning handle to a retained Objective-C object (`_ANEIOSurfaceObject` or
+/// `_ANERequest`). Releases the object inside an autoreleasepool on `Drop`.
+struct RetainedObjC {
+    ptr: *mut AnyObject,
+}
+
+// SAFETY: `RetainedObjC` instances live inside `AneModel::staging` (`Mutex<Staging>`),
+// and Objective-C `retain`/`release` reference counting is atomic.
+unsafe impl Send for RetainedObjC {}
+
+impl RetainedObjC {
+    /// Retain a non-null Objective-C object pointer.
+    ///
+    /// # Safety
+    /// `ptr` must point to a valid live Objective-C object.
+    unsafe fn retain(ptr: *mut AnyObject) -> Option<Self> {
+        if ptr.is_null() {
+            return None;
+        }
+        let retained: *mut AnyObject = unsafe { msg_send![ptr, retain] };
+        if retained.is_null() {
+            None
+        } else {
+            Some(Self { ptr: retained })
+        }
+    }
+
+    fn as_ptr(&self) -> *mut AnyObject {
+        self.ptr
+    }
+}
+
+impl Clone for RetainedObjC {
+    fn clone(&self) -> Self {
+        // SAFETY: `self.ptr` is guaranteed non-null and retained for the
+        // lifetime of `self`; ObjC `retain` atomically increments its refcount.
+        let retained: *mut AnyObject = unsafe { msg_send![self.ptr, retain] };
+        Self { ptr: retained }
+    }
+}
+
+impl Drop for RetainedObjC {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            let ptr = self.ptr;
+            self.ptr = std::ptr::null_mut();
+            // SAFETY: `ptr` was retained in `RetainedObjC::retain` and is
+            // released exactly once here.
+            objc2::rc::autoreleasepool(|_| unsafe {
+                let _: () = msg_send![ptr, release];
+            });
+        }
+    }
+}
+
+/// Bounded LRU cache of retained `_ANEIOSurfaceObject` wrappers and
+/// `_ANERequest` bindings, parameterized on handle type so cache semantics
+/// can be unit-tested without ANE hardware.
+struct RequestCache<W, R> {
+    wrappers: Vec<(SurfaceHandleKey, W)>,
+    requests: Vec<(SurfaceBindingKey, R)>,
+    max_wrappers: usize,
+    max_requests: usize,
+}
+
+impl<W, R> Default for RequestCache<W, R> {
+    fn default() -> Self {
+        Self::with_limits(MAX_CACHED_WRAPPERS, MAX_CACHED_REQUESTS)
+    }
+}
+
+impl<W, R> RequestCache<W, R> {
+    fn with_limits(max_wrappers: usize, max_requests: usize) -> Self {
+        Self {
+            wrappers: Vec::new(),
+            requests: Vec::new(),
+            max_wrappers: max_wrappers.max(1),
+            max_requests: max_requests.max(1),
+        }
+    }
+
+    /// Ensure `max_wrappers` is at least `min_wrappers` so a single binding
+    /// with more than [`MAX_CACHED_WRAPPERS`] surfaces never evicts its own
+    /// wrappers mid-call.
+    fn ensure_wrapper_capacity(&mut self, min_wrappers: usize) {
+        self.max_wrappers = self.max_wrappers.max(min_wrappers);
+    }
+
+    /// Evict any cached wrapper or request whose pointer matches a live
+    /// surface whose `(surface_id, declared_bytes)` changed.
+    fn invalidate_stale(&mut self, live: &[SurfaceHandleKey]) {
+        self.wrappers
+            .retain(|(cached, _)| !live.iter().any(|cur| cur.supersedes(*cached)));
+        self.requests
+            .retain(|(binding, _)| !binding.contains_stale_for(live));
+    }
+
+    fn try_get_or_insert_wrapper<E>(
+        &mut self,
+        key: SurfaceHandleKey,
+        make: impl FnOnce() -> std::result::Result<W, E>,
+    ) -> std::result::Result<&W, E> {
+        if let Some(pos) = self.wrappers.iter().position(|(k, _)| *k == key) {
+            if pos + 1 < self.wrappers.len() {
+                let entry = self.wrappers.remove(pos);
+                self.wrappers.push(entry);
+            }
+            return Ok(&self.wrappers[self.wrappers.len() - 1].1);
+        }
+        // Construct the wrapper BEFORE evicting an LRU entry so a failed
+        // allocation never drops a live cached wrapper or inserts a broken entry.
+        let value = make()?;
+        if self.wrappers.len() >= self.max_wrappers {
+            self.wrappers.remove(0);
+        }
+        self.wrappers.push((key, value));
+        Ok(&self.wrappers[self.wrappers.len() - 1].1)
+    }
+
+    fn get_request(&mut self, key: &SurfaceBindingKey) -> Option<&R> {
+        let pos = self.requests.iter().position(|(k, _)| k == key)?;
+        if pos + 1 < self.requests.len() {
+            let entry = self.requests.remove(pos);
+            self.requests.push(entry);
+        }
+        Some(&self.requests[self.requests.len() - 1].1)
+    }
+
+    fn insert_request(&mut self, key: SurfaceBindingKey, request: R) -> &R {
+        if let Some(pos) = self.requests.iter().position(|(k, _)| *k == key) {
+            self.requests.remove(pos);
+        } else if self.requests.len() >= self.max_requests {
+            self.requests.remove(0);
+        }
+        self.requests.push((key, request));
+        &self.requests[self.requests.len() - 1].1
+    }
+
+    fn clear(&mut self) {
+        self.requests.clear();
+        self.wrappers.clear();
+    }
+
+    fn request_len(&self) -> usize {
+        self.requests.len()
+    }
+
+    #[cfg(test)]
+    fn wrapper_len(&self) -> usize {
+        self.wrappers.len()
+    }
+}
+
+type ObjCRequestCache = RequestCache<RetainedObjC, RetainedObjC>;
+
 #[derive(Default)]
 struct Staging {
     inputs: Vec<Option<crate::ane::iosurface::IoSurface>>,
     outputs: Vec<Option<crate::ane::iosurface::IoSurface>>,
+    request_cache: ObjCRequestCache,
 }
 
 // SAFETY: ANE model objects are thread-safe for evaluation dispatch.
@@ -454,6 +683,18 @@ impl AneModel {
     /// outlives the process, rather than being compiled for this call.
     pub fn from_cache(&self) -> bool {
         self.from_cache
+    }
+
+    /// Release all cached `_ANERequest` and `_ANEIOSurfaceObject` wrappers
+    /// held by this model (dropping retained references to caller surfaces).
+    pub fn clear_request_cache(&self) {
+        locked(&self.staging).request_cache.clear();
+    }
+
+    /// Number of surface-binding `_ANERequest` objects currently cached on
+    /// this model.
+    pub fn cached_request_count(&self) -> usize {
+        locked(&self.staging).request_cache.request_len()
     }
 
     /// Build a request and evaluate the model.
@@ -495,23 +736,29 @@ impl AneModel {
         }
         check_surface_sizes("input", &ins.surfaces, &self.input_layouts)?;
         check_surface_sizes("output", &outs.surfaces, &self.output_layouts)?;
-        let stats = self.evaluate_raw(&ins.surfaces, &outs.surfaces, collect_stats)?;
+        let stats = self.evaluate_raw_cached(
+            &ins.surfaces,
+            &outs.surfaces,
+            collect_stats,
+            &mut staging.request_cache,
+        )?;
         for (i, layout, surface) in &outs.restrided {
             unsafe { restride(*surface, outputs[*i], layout, Direction::FromModel) };
         }
         Ok(stats)
     }
 
-    fn evaluate_raw(
+    fn evaluate_raw_cached(
         &self,
         inputs: &[*mut c_void],
         outputs: &[*mut c_void],
         collect_stats: bool,
+        cache: &mut ObjCRequestCache,
     ) -> Result<AnePerformanceStats> {
         self.requests
-            .run(inputs, outputs, collect_stats, |request| {
-                // SAFETY: `request` is a live `_ANERequest` for this model's
-                // surfaces, kept alive by the pool `run` holds.
+            .run_cached(inputs, outputs, collect_stats, cache, |request| {
+                // SAFETY: `request` is a live retained `_ANERequest` (or pool-
+                // owned perf-stats request) for this model's surfaces.
                 unsafe { self.evaluate_request(request) }
             })
     }
@@ -561,6 +808,7 @@ impl RequestBuilder {
     /// has no pool to drain them, so without this one every pass kept all of
     /// its surfaces (the whole KV cache among them) for the life of the
     /// process.
+    #[cfg(test)]
     fn run(
         &self,
         inputs: &[*mut c_void],
@@ -571,6 +819,7 @@ impl RequestBuilder {
         objc2::rc::autoreleasepool(|_| self.run_in_pool(inputs, outputs, collect_stats, run))
     }
 
+    #[cfg(test)]
     fn run_in_pool(
         &self,
         inputs: &[*mut c_void],
@@ -602,6 +851,148 @@ impl RequestBuilder {
         }
     }
 
+    /// Evaluate with cached retained `_ANERequest` and `_ANEIOSurfaceObject`
+    /// wrappers keyed by `(ptr, IOSurfaceID, declared_bytes)`.
+    ///
+    /// - Non-stats evaluations (`collect_stats == false`) reuse the exact
+    ///   retained `_ANERequest` object on repeated bindings, avoiding per-eval
+    ///   ObjC wrapper / NSArray / NSNumber / request allocations.
+    /// - Stats evaluations (`collect_stats == true`) reuse cached
+    ///   `_ANEIOSurfaceObject` wrappers while creating a fresh per-eval
+    ///   `_ANEPerformanceStats` + `_ANERequest` inside the autoreleasepool.
+    /// - Any cached wrapper or request whose surface pointer now maps to a
+    ///   different `(surface_id, declared_bytes)` is invalidated before lookup.
+    fn run_cached(
+        &self,
+        inputs: &[*mut c_void],
+        outputs: &[*mut c_void],
+        collect_stats: bool,
+        cache: &mut ObjCRequestCache,
+        run: impl FnOnce(*mut AnyObject) -> Result<()>,
+    ) -> Result<AnePerformanceStats> {
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: `inputs` and `outputs` are live IOSurfaceRefs for this eval.
+            let binding_key = unsafe { SurfaceBindingKey::from_raw(inputs, outputs) };
+            let mut live_keys =
+                Vec::with_capacity(binding_key.inputs.len() + binding_key.outputs.len());
+            live_keys.extend_from_slice(&binding_key.inputs);
+            live_keys.extend_from_slice(&binding_key.outputs);
+            cache.invalidate_stale(&live_keys);
+            cache.ensure_wrapper_capacity(inputs.len() + outputs.len());
+
+            let want_perf_stats =
+                collect_stats && self.perf_stats_class.is_some() && perf_stats_request_supported();
+
+            if !want_perf_stats {
+                let request_ptr = if let Some(cached) = cache.get_request(&binding_key) {
+                    cached.as_ptr()
+                } else {
+                    let wrapped_in = self.cached_wrappers(inputs, &binding_key.inputs, cache)?;
+                    let wrapped_out = self.cached_wrappers(outputs, &binding_key.outputs, cache)?;
+                    let raw_in: Vec<*mut AnyObject> =
+                        wrapped_in.iter().map(RetainedObjC::as_ptr).collect();
+                    let raw_out: Vec<*mut AnyObject> =
+                        wrapped_out.iter().map(RetainedObjC::as_ptr).collect();
+                    // SAFETY: `wrapped_in` and `wrapped_out` own retained handles
+                    // to every `_ANEIOSurfaceObject` across `build_from_wrapped`,
+                    // independent of cache eviction.
+                    let raw_req =
+                        unsafe { self.build_from_wrapped(&raw_in, &raw_out, std::ptr::null_mut()) };
+                    let retained = unsafe { RetainedObjC::retain(raw_req) }.ok_or_else(|| {
+                        MetalError::AneEvalFailed(
+                            "ANE failed to construct _ANERequest for surface binding".into(),
+                        )
+                    })?;
+                    cache.insert_request(binding_key, retained).as_ptr()
+                };
+                run(request_ptr)?;
+                return Ok(AnePerformanceStats {
+                    hw_execution_time_ns: 0,
+                });
+            }
+
+            let wrapped_in = self.cached_wrappers(inputs, &binding_key.inputs, cache)?;
+            let wrapped_out = self.cached_wrappers(outputs, &binding_key.outputs, cache)?;
+            let raw_in: Vec<*mut AnyObject> = wrapped_in.iter().map(RetainedObjC::as_ptr).collect();
+            let raw_out: Vec<*mut AnyObject> =
+                wrapped_out.iter().map(RetainedObjC::as_ptr).collect();
+            unsafe {
+                let perf_stats: *mut AnyObject = match self.perf_stats_class {
+                    Some(class) => {
+                        let zero = NSNumber::new_u64(0);
+                        msg_send![class, statsWithHardwareExecutionNS: &*zero]
+                    }
+                    None => std::ptr::null_mut(),
+                };
+                // SAFETY: `wrapped_in` and `wrapped_out` own retained handles
+                // across `build_from_wrapped` and `run(request)`.
+                let request = self.build_from_wrapped(&raw_in, &raw_out, perf_stats);
+                run(request)?;
+                let hw_time = if perf_stats.is_null() {
+                    0
+                } else {
+                    msg_send![perf_stats, hwExecutionTime]
+                };
+                Ok(AnePerformanceStats {
+                    hw_execution_time_ns: hw_time,
+                })
+            }
+        })
+    }
+
+    fn cached_wrappers(
+        &self,
+        surfaces: &[*mut c_void],
+        keys: &[SurfaceHandleKey],
+        cache: &mut ObjCRequestCache,
+    ) -> Result<Vec<RetainedObjC>> {
+        let mut owned = Vec::with_capacity(surfaces.len());
+        for (&surface, &key) in surfaces.iter().zip(keys.iter()) {
+            let wrapper = cache
+                .try_get_or_insert_wrapper(key, || unsafe {
+                    let s = surface.cast::<__IOSurface>();
+                    let raw: *mut AnyObject =
+                        msg_send![self.io_surface_class, objectWithIOSurface: s];
+                    RetainedObjC::retain(raw).ok_or_else(|| {
+                        MetalError::AneEvalFailed(
+                            "ANE failed to wrap IOSurface in _ANEIOSurfaceObject".into(),
+                        )
+                    })
+                })?
+                .clone();
+            owned.push(wrapper);
+        }
+        Ok(owned)
+    }
+
+    unsafe fn build_from_wrapped(
+        &self,
+        wrapped_inputs: &[*mut AnyObject],
+        wrapped_outputs: &[*mut AnyObject],
+        perf_stats: *mut AnyObject,
+    ) -> *mut AnyObject {
+        let indices = |n: usize| -> Vec<objc2::rc::Retained<NSNumber>> {
+            (0..n).map(NSNumber::new_usize).collect()
+        };
+        let ns_inputs = unsafe { ns_array_from_raw(wrapped_inputs) };
+        let ns_input_idx = unsafe { ns_array_from_numbers(&indices(wrapped_inputs.len())) };
+        let ns_outputs = unsafe { ns_array_from_raw(wrapped_outputs) };
+        let ns_output_idx = unsafe { ns_array_from_numbers(&indices(wrapped_outputs.len())) };
+        let zero = NSNumber::new_usize(0);
+
+        msg_send![
+            self.request_class,
+            requestWithInputs: &*ns_inputs,
+            inputIndices: &*ns_input_idx,
+            outputs: &*ns_outputs,
+            outputIndices: &*ns_output_idx,
+            weightsBuffer: std::ptr::null::<AnyObject>(),
+            perfStats: perf_stats,
+            procedureIndex: &*zero
+        ]
+    }
+
+    #[cfg(test)]
     unsafe fn build(
         &self,
         inputs: &[*mut c_void],
@@ -617,32 +1008,16 @@ impl RequestBuilder {
                 })
                 .collect()
         };
-        let indices = |n: usize| -> Vec<objc2::rc::Retained<NSNumber>> {
-            (0..n).map(NSNumber::new_usize).collect()
-        };
         let (wrapped_inputs, wrapped_outputs) = (wrap(inputs), wrap(outputs));
-        let ns_inputs = unsafe { ns_array_from_raw(&wrapped_inputs) };
-        let ns_input_idx = unsafe { ns_array_from_numbers(&indices(inputs.len())) };
-        let ns_outputs = unsafe { ns_array_from_raw(&wrapped_outputs) };
-        let ns_output_idx = unsafe { ns_array_from_numbers(&indices(outputs.len())) };
-        let zero = NSNumber::new_usize(0);
-
-        msg_send![
-            self.request_class,
-            requestWithInputs: &*ns_inputs,
-            inputIndices: &*ns_input_idx,
-            outputs: &*ns_outputs,
-            outputIndices: &*ns_output_idx,
-            weightsBuffer: std::ptr::null::<AnyObject>(),
-            perfStats: perf_stats,
-            procedureIndex: &*zero
-        ]
+        unsafe { self.build_from_wrapped(&wrapped_inputs, &wrapped_outputs, perf_stats) }
     }
 }
 
 impl Drop for AneModel {
-    /// Unload the model from ANE hardware and release it.
+    /// Release cached requests/surface wrappers first, then unload the model
+    /// from ANE hardware and release it.
     fn drop(&mut self) {
+        locked(&self.staging).request_cache.clear();
         unsafe {
             let mut error: *mut NSError = std::ptr::null_mut();
             let _: Bool = msg_send![self.model, unloadWithQoS: ANE_QOS, error: &mut error];
@@ -1598,6 +1973,226 @@ mod tests {
         .unwrap();
         if let Some((before, after)) = outcome {
             assert_eq!(after, before, "retain counts of the input and output");
+        }
+    }
+
+    #[test]
+    fn request_cache_hits_evicts_lru_and_invalidates_stale_surface_ids() {
+        let mut cache: RequestCache<u32, u32> = RequestCache::with_limits(4, 2);
+        let k_in_a = SurfaceHandleKey {
+            ptr: 0x1000,
+            surface_id: 1,
+            declared_bytes: 1024,
+        };
+        let k_out_a = SurfaceHandleKey {
+            ptr: 0x2000,
+            surface_id: 2,
+            declared_bytes: 1024,
+        };
+        let k_in_b = SurfaceHandleKey {
+            ptr: 0x3000,
+            surface_id: 3,
+            declared_bytes: 1024,
+        };
+        let k_in_c = SurfaceHandleKey {
+            ptr: 0x4000,
+            surface_id: 4,
+            declared_bytes: 1024,
+        };
+
+        let mut next_w = 0u32;
+        let w1 = *cache
+            .try_get_or_insert_wrapper::<()>(k_in_a, || {
+                next_w += 1;
+                Ok(next_w)
+            })
+            .unwrap();
+        let w1_again = *cache
+            .try_get_or_insert_wrapper::<()>(k_in_a, || {
+                next_w += 1;
+                Ok(next_w)
+            })
+            .unwrap();
+        assert_eq!(w1, w1_again, "same surface key must hit wrapper cache");
+        assert_eq!(next_w, 1);
+
+        let bind_a = SurfaceBindingKey {
+            inputs: vec![k_in_a],
+            outputs: vec![k_out_a],
+        };
+        let bind_b = SurfaceBindingKey {
+            inputs: vec![k_in_b],
+            outputs: vec![k_out_a],
+        };
+        let bind_c = SurfaceBindingKey {
+            inputs: vec![k_in_c],
+            outputs: vec![k_out_a],
+        };
+
+        cache.insert_request(bind_a.clone(), 10);
+        cache.insert_request(bind_b.clone(), 20);
+        // Touch `bind_a` so `bind_b` becomes the LRU entry.
+        assert_eq!(cache.get_request(&bind_a), Some(&10));
+        // Inserting `bind_c` evicts `bind_b` (max_requests = 2).
+        cache.insert_request(bind_c.clone(), 30);
+        assert_eq!(cache.request_len(), 2);
+        assert!(cache.get_request(&bind_b).is_none());
+        assert_eq!(cache.get_request(&bind_a), Some(&10));
+        assert_eq!(cache.get_request(&bind_c), Some(&30));
+
+        // Reusing address 0x1000 with a new surface_id must invalidate `k_in_a`
+        // wrapper and `bind_a` request while preserving `bind_c`.
+        let k_in_a_reallocated = SurfaceHandleKey {
+            ptr: 0x1000,
+            surface_id: 99,
+            declared_bytes: 1024,
+        };
+        cache.invalidate_stale(&[k_in_a_reallocated, k_out_a]);
+        assert!(cache.get_request(&bind_a).is_none());
+        assert_eq!(cache.get_request(&bind_c), Some(&30));
+        assert_eq!(cache.wrapper_len(), 0);
+    }
+
+    #[test]
+    fn request_cache_owning_handles_survive_eviction_and_failed_insert_preserves_cache() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TrackedWrapper {
+            live_drops: Arc<AtomicUsize>,
+        }
+
+        impl Drop for TrackedWrapper {
+            fn drop(&mut self) {
+                self.live_drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut cache: RequestCache<Arc<TrackedWrapper>, u32> = RequestCache::with_limits(2, 2);
+        let keys: Vec<SurfaceHandleKey> = (0..5)
+            .map(|i| SurfaceHandleKey {
+                ptr: 0x1000 + i * 0x100,
+                surface_id: (i + 1) as u32,
+                declared_bytes: 1024,
+            })
+            .collect();
+
+        // Resolving 5 surfaces (> max_wrappers = 2) into owning cloned handles
+        // must keep every earlier wrapper alive until the batch finishes, even
+        // though the cache evicts earlier entries.
+        let mut batch_handles = Vec::with_capacity(keys.len());
+        for &key in &keys {
+            let handle = cache
+                .try_get_or_insert_wrapper::<()>(key, || {
+                    Ok(Arc::new(TrackedWrapper {
+                        live_drops: Arc::clone(&drops),
+                    }))
+                })
+                .unwrap()
+                .clone();
+            batch_handles.push(handle);
+        }
+        assert_eq!(cache.wrapper_len(), 2);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "evicted wrappers must remain alive while batch holds owning clones"
+        );
+
+        // A failing wrapper insertion must NOT evict existing cached entries or
+        // leave a partial/placeholder entry behind.
+        let failing_key = SurfaceHandleKey {
+            ptr: 0x9000,
+            surface_id: 99,
+            declared_bytes: 1024,
+        };
+        let err = cache.try_get_or_insert_wrapper(failing_key, || Err("wrap failed"));
+        assert!(err.is_err());
+        assert_eq!(cache.wrapper_len(), 2);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // Dropping the batch releases the 3 handles already evicted from cache;
+        // the 2 still cached stay alive until clear.
+        drop(batch_handles);
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+
+        // ensure_wrapper_capacity grows capacity so large bindings (e.g. >32
+        // surfaces) stay resident without self-eviction.
+        cache.clear();
+        assert_eq!(drops.load(Ordering::SeqCst), 5);
+        cache.ensure_wrapper_capacity(keys.len());
+        for &key in &keys {
+            let _ = cache
+                .try_get_or_insert_wrapper::<()>(key, || {
+                    Ok(Arc::new(TrackedWrapper {
+                        live_drops: Arc::clone(&drops),
+                    }))
+                })
+                .unwrap();
+        }
+        assert_eq!(cache.wrapper_len(), 5);
+        assert_eq!(drops.load(Ordering::SeqCst), 5);
+        cache.clear();
+        assert_eq!(drops.load(Ordering::SeqCst), 10);
+    }
+
+    #[test]
+    fn cached_request_reuses_objc_request_and_releases_surfaces_on_clear() {
+        let outcome = std::thread::spawn(|| {
+            let rt = match AneRuntime::global() {
+                Ok(rt) => rt,
+                Err(MetalError::AneNotAvailable) => return None,
+                Err(e) => panic!("Unexpected error: {e}"),
+            };
+            let requests = RequestBuilder::new(rt);
+            // Start below the 4-surface binding size (2 in + 2 out) to verify
+            // both owning handles and capacity growth avoid ObjC UAF.
+            let mut cache = ObjCRequestCache::with_limits(1, 2);
+            let in0 = IoSurface::for_tensor(8, 32).unwrap();
+            let in1 = IoSurface::for_tensor(8, 32).unwrap();
+            let out0 = IoSurface::for_tensor(8, 32).unwrap();
+            let out1 = IoSurface::for_tensor(8, 32).unwrap();
+            let held = |s: &IoSurface| unsafe { CFGetRetainCount(s.as_ptr()) };
+            let before = (held(&in0), held(&in1), held(&out0), held(&out1));
+
+            let inputs = [in0.as_ptr(), in1.as_ptr()];
+            let outputs = [out0.as_ptr(), out1.as_ptr()];
+            let mut first_req: usize = 0;
+            requests
+                .run_cached(&inputs, &outputs, false, &mut cache, |req| {
+                    assert!(!req.is_null());
+                    first_req = req as usize;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(cache.request_len(), 1);
+            assert_eq!(cache.wrapper_len(), 4);
+
+            let mut second_req: usize = 0;
+            requests
+                .run_cached(&inputs, &outputs, false, &mut cache, |req| {
+                    second_req = req as usize;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                first_req, second_req,
+                "repeated binding must reuse cached _ANERequest pointer"
+            );
+
+            cache.clear();
+            assert_eq!(cache.request_len(), 0);
+            assert_eq!(cache.wrapper_len(), 0);
+            Some((before, (held(&in0), held(&in1), held(&out0), held(&out1))))
+        })
+        .join()
+        .unwrap();
+        if let Some((before, after)) = outcome {
+            assert_eq!(
+                after, before,
+                "clearing request cache must release all retained surface references"
+            );
         }
     }
 

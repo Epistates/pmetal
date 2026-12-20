@@ -37,6 +37,9 @@ serde_json = "1.0"
 # Async
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "fs", "net", "signal", "sync", "time"] }
 
+# HTTP client (local serve probing; version kept equal to root workspace)
+reqwest = { version = "0.13", features = ["json", "rustls"] }
+
 # Time
 chrono = { version = "0.4.46", features = ["serde"] }
 

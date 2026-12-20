@@ -79,6 +79,7 @@ pub struct LoaderState {
 }
 
 pub use crate::shuffle::shuffled_indices;
+pub use crate::streaming::{DEFAULT_PREFETCH_DEPTH, PrefetchIter};
 
 /// Reorder `indices` so that consecutive `batch_size` runs hold items of
 /// similar `length`, in megabatches of `megabatch_batches` batches: see
@@ -255,6 +256,55 @@ struct BatchComponents {
     seq_len: usize,
 }
 
+#[derive(Debug)]
+struct PreparedBatch {
+    components: BatchComponents,
+    labels_i32: Vec<i32>,
+    sample_indices: Vec<usize>,
+}
+
+impl PreparedBatch {
+    fn from_components(components: BatchComponents, sample_indices: Vec<usize>) -> Self {
+        let labels_i32: Vec<i32> = components.labels_flat.iter().map(|&x| x as i32).collect();
+        Self {
+            components,
+            labels_i32,
+            sample_indices,
+        }
+    }
+
+    /// Materialize MLX tensors on the consumer thread so lazy ops (`reshape`,
+    /// `concatenate_axis`) bind to the caller's thread-local MLX stream instead
+    /// of a background prefetch thread's stream.
+    fn into_training_batch(self) -> TrainingBatch {
+        let shape = &[
+            self.components.batch_size as i32,
+            self.components.seq_len as i32,
+        ];
+        let input_ids = Array::from_i32_slice_shaped(&self.components.input_ids_flat, shape);
+        let labels = Array::from_i32_slice_shaped(&self.labels_i32, shape);
+        let attention_mask =
+            Array::from_i32_slice_shaped(&self.components.attention_mask_flat, shape);
+
+        let pixel_values = if !self.components.pixel_tensors.is_empty() {
+            let refs: Vec<&Array> = self.components.pixel_tensors.iter().collect();
+            Some(mlx_ops::concatenate_axis(&refs, 0))
+        } else {
+            None
+        };
+
+        TrainingBatch {
+            input_ids,
+            labels,
+            attention_mask,
+            pixel_values,
+            batch_size: self.components.batch_size,
+            seq_len: self.components.seq_len,
+            sample_indices: self.sample_indices,
+        }
+    }
+}
+
 impl DataLoader {
     /// Create a new DataLoader, its first epoch ordered by `config.seed`.
     ///
@@ -398,6 +448,12 @@ impl DataLoader {
 
     /// Get the next batch with explicit error reporting.
     pub fn try_next_batch(&mut self) -> Result<Option<TrainingBatch>, DataLoaderError> {
+        Ok(self
+            .try_next_prepared_batch()?
+            .map(PreparedBatch::into_training_batch))
+    }
+
+    fn try_next_prepared_batch(&mut self) -> Result<Option<PreparedBatch>, DataLoaderError> {
         if self.position >= self.indices.len() {
             return Ok(None);
         }
@@ -410,10 +466,14 @@ impl DataLoader {
             return Ok(None);
         }
 
-        let batch = self.create_batch(batch_indices)?;
+        let components = self.build_batch_components(batch_indices)?;
+        let sample_indices = batch_indices.to_vec();
         self.position = batch_end;
 
-        Ok(Some(batch))
+        Ok(Some(PreparedBatch::from_components(
+            components,
+            sample_indices,
+        )))
     }
 
     /// Create a batch from sample indices.
@@ -525,31 +585,118 @@ impl DataLoader {
         })
     }
 
+    #[cfg(test)]
     fn create_batch(&self, indices: &[usize]) -> Result<TrainingBatch, DataLoaderError> {
         let components = self.build_batch_components(indices)?;
+        Ok(PreparedBatch::from_components(components, indices.to_vec()).into_training_batch())
+    }
 
-        let shape = &[components.batch_size as i32, components.seq_len as i32];
-        let input_ids = Array::from_i32_slice(&components.input_ids_flat).reshape(shape);
-        let labels_i32: Vec<i32> = components.labels_flat.iter().map(|&x| x as i32).collect();
-        let labels = Array::from_i32_slice(&labels_i32).reshape(shape);
-        let attention_mask = Array::from_i32_slice(&components.attention_mask_flat).reshape(shape);
+    /// Wrap this [`DataLoader`] in a bounded background prefetch iterator
+    /// (typically with [`DEFAULT_PREFETCH_DEPTH`] = 4) to overlap CPU batch
+    /// assembly and image preprocessing with GPU training steps.
+    ///
+    /// CPU-side padding, label masking, and image decoding run on the
+    /// background thread behind [`PrefetchIter`], while MLX tensor
+    /// materialization runs on the consumer thread so lazy ops bind to the
+    /// caller's thread-local MLX stream.
+    pub fn prefetch(self, capacity: usize) -> PrefetchedBatches {
+        PrefetchedBatches {
+            inner: PrefetchIter::with_capacity(PreparedDataLoaderIter { loader: self }, capacity),
+        }
+    }
 
-        let pixel_values = if !components.pixel_tensors.is_empty() {
-            let refs: Vec<&Array> = components.pixel_tensors.iter().collect();
-            Some(mlx_ops::concatenate_axis(&refs, 0))
-        } else {
-            None
-        };
+    /// Like [`prefetch`](Self::prefetch), preserving explicit [`DataLoaderError`]
+    /// values instead of logging and stopping on invalid batches.
+    pub fn prefetch_checked(self, capacity: usize) -> PrefetchedCheckedBatches {
+        PrefetchedCheckedBatches {
+            inner: PrefetchIter::with_capacity(
+                CheckedPreparedDataLoaderIter {
+                    loader: self,
+                    done: false,
+                },
+                capacity,
+            ),
+        }
+    }
+}
 
-        Ok(TrainingBatch {
-            input_ids,
-            labels,
-            attention_mask,
-            pixel_values,
-            batch_size: components.batch_size,
-            seq_len: components.seq_len,
-            sample_indices: indices.to_vec(),
-        })
+/// Bounded background prefetch iterator for [`DataLoader`] batches.
+///
+/// CPU batch assembly runs on a background thread behind [`PrefetchIter`]
+/// while MLX array construction runs on the consumer thread so lazy ops bind
+/// to the consumer's thread-local MLX stream.
+pub struct PrefetchedBatches {
+    inner: PrefetchIter<PreparedBatch>,
+}
+
+impl Iterator for PrefetchedBatches {
+    type Item = TrainingBatch;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next().map(PreparedBatch::into_training_batch)
+    }
+}
+
+/// Bounded background prefetch iterator for [`DataLoader`] preserving explicit
+/// [`DataLoaderError`] values.
+///
+/// Like [`PrefetchedBatches`], CPU batch assembly runs on a background thread
+/// and MLX tensor materialization runs on the consumer thread.
+pub struct PrefetchedCheckedBatches {
+    inner: PrefetchIter<Result<PreparedBatch, DataLoaderError>>,
+}
+
+impl Iterator for PrefetchedCheckedBatches {
+    type Item = Result<TrainingBatch, DataLoaderError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner
+            .next()
+            .map(|res| res.map(PreparedBatch::into_training_batch))
+    }
+}
+
+struct PreparedDataLoaderIter {
+    loader: DataLoader,
+}
+
+impl Iterator for PreparedDataLoaderIter {
+    type Item = PreparedBatch;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.loader.try_next_prepared_batch() {
+            Ok(batch) => batch,
+            Err(err) => {
+                tracing::error!("Dropping invalid batch: {err}");
+                None
+            }
+        }
+    }
+}
+
+struct CheckedPreparedDataLoaderIter {
+    loader: DataLoader,
+    done: bool,
+}
+
+impl Iterator for CheckedPreparedDataLoaderIter {
+    type Item = Result<PreparedBatch, DataLoaderError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        match self.loader.try_next_prepared_batch() {
+            Ok(Some(batch)) => Some(Ok(batch)),
+            Ok(None) => {
+                self.done = true;
+                None
+            }
+            Err(err) => {
+                self.done = true;
+                Some(Err(err))
+            }
+        }
     }
 }
 
@@ -1058,5 +1205,58 @@ mod tests {
             assert_eq!(batch.input_ids.as_slice::<i32>(), &[a, b]);
             assert_eq!(batch.attention_mask.as_slice::<i32>(), &[1, 1]);
         }
+    }
+
+    #[test]
+    fn dataloader_prefetch_matches_synchronous_batches_and_handles_early_drop() {
+        let samples: Vec<Sample> = (0..18)
+            .map(|i| Sample::new(vec![i as u32 + 1, i as u32 + 100]))
+            .collect();
+        let dataset = Arc::new(TrainingDataset::from_samples(samples));
+        let cfg = DataLoaderConfig {
+            batch_size: 3,
+            max_seq_len: 16,
+            shuffle: true,
+            seed: 77,
+            ..Default::default()
+        };
+
+        let expected: Vec<(Vec<usize>, Vec<i32>)> =
+            DataLoader::new(Arc::clone(&dataset), cfg.clone(), None)
+                .map(|b| {
+                    b.input_ids.eval();
+                    (b.sample_indices, b.input_ids.as_slice::<i32>().to_vec())
+                })
+                .collect();
+
+        let prefetched: Vec<TrainingBatch> =
+            DataLoader::new(Arc::clone(&dataset), cfg.clone(), None)
+                .prefetch(DEFAULT_PREFETCH_DEPTH)
+                .collect();
+        let got: Vec<(Vec<usize>, Vec<i32>)> = prefetched
+            .iter()
+            .map(|b| {
+                assert_eq!(b.input_ids.shape(), &[3, 2]);
+                b.input_ids.eval();
+                b.labels.eval();
+                b.attention_mask.eval();
+                (b.sample_indices.clone(), b.input_ids.as_slice::<i32>().to_vec())
+            })
+            .collect();
+        assert_eq!(got, expected);
+        pmetal_runtime::check_unobserved_error().expect("no bridge op failed");
+
+        // Early drop after 2 batches must join cleanly without hanging.
+        let partial: Vec<Vec<usize>> = DataLoader::new(dataset, cfg, None)
+            .prefetch_checked(2)
+            .take(2)
+            .map(|r| {
+                let batch = r.expect("valid batch");
+                batch.input_ids.eval();
+                batch.sample_indices
+            })
+            .collect();
+        let expected_indices: Vec<Vec<usize>> = expected.into_iter().map(|(idx, _)| idx).collect();
+        assert_eq!(partial, expected_indices[..2]);
     }
 }

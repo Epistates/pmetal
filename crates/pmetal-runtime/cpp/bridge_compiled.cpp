@@ -60,15 +60,15 @@ extern "C" {
 void mlx_inline_fused_swiglu(mlx_inline_array* dst,
     const mlx_inline_array* gate, const mlx_inline_array* up) {
     BRIDGE_TRY_DST("fused_swiglu", dst, {
-        CompileCacheLock cache_lock;
         static auto* compiled = make_compiled(
             [](const std::vector<array>& inputs) -> std::vector<array> {
                 auto& g = inputs[0];
                 auto& u = inputs[1];
                 return {multiply(multiply(g, sigmoid(g)), u)};
             });
-        auto result = (*compiled)({as_arr(gate), as_arr(up)});
-        new (dst->buf) array(result[0]);
+        std::vector<array> ins{as_arr(gate), as_arr(up)};
+        auto result = invoke_compiled(*compiled, ins);
+        new (dst->buf) array(std::move(result[0]));
     });
 }
 
@@ -80,48 +80,47 @@ void mlx_inline_fused_swiglu(mlx_inline_array* dst,
 void mlx_inline_fused_geglu_tanh(mlx_inline_array* dst,
     const mlx_inline_array* gate, const mlx_inline_array* up) {
     BRIDGE_TRY_DST("fused_geglu_tanh", dst, {
-        CompileCacheLock cache_lock;
         static auto* compiled = make_compiled(
             [](const std::vector<array>& inputs) -> std::vector<array> {
                 return {multiply(gelu_tanh_same_dtype(inputs[0]), inputs[1])};
             });
-        auto result = (*compiled)({as_arr(gate), as_arr(up)});
-        new (dst->buf) array(result[0]);
+        std::vector<array> ins{as_arr(gate), as_arr(up)};
+        auto result = invoke_compiled(*compiled, ins);
+        new (dst->buf) array(std::move(result[0]));
     });
 }
 
 void mlx_inline_fused_silu(mlx_inline_array* dst, const mlx_inline_array* x) {
     BRIDGE_TRY_DST("fused_silu", dst, {
-        CompileCacheLock cache_lock;
         static auto* compiled = make_compiled(
             [](const std::vector<array>& inputs) -> std::vector<array> {
                 auto& x = inputs[0];
                 return {multiply(x, sigmoid(x))};
             });
-        auto result = (*compiled)({as_arr(x)});
-        new (dst->buf) array(result[0]);
+        std::vector<array> ins{as_arr(x)};
+        auto result = invoke_compiled(*compiled, ins);
+        new (dst->buf) array(std::move(result[0]));
     });
 }
 
 void mlx_inline_fused_compute_g(mlx_inline_array* dst,
     const mlx_inline_array* a_log, const mlx_inline_array* a, const mlx_inline_array* dt_bias) {
     BRIDGE_TRY_DST("fused_compute_g", dst, {
-        CompileCacheLock cache_lock;
         static auto* compiled = make_compiled(
             [](const std::vector<array>& inputs) -> std::vector<array> {
                 auto decay = exp(astype(inputs[0], float32));
                 auto sp = logaddexp(array(0.0f), astype(add(inputs[1], inputs[2]), float32));
                 return {exp(negative(multiply(decay, sp)))};
             });
-        auto result = (*compiled)({as_arr(a_log), as_arr(a), as_arr(dt_bias)});
-        new (dst->buf) array(result[0]);
+        std::vector<array> ins{as_arr(a_log), as_arr(a), as_arr(dt_bias)};
+        auto result = invoke_compiled(*compiled, ins);
+        new (dst->buf) array(std::move(result[0]));
     });
 }
 
 void mlx_inline_fused_precise_swiglu(mlx_inline_array* dst,
     const mlx_inline_array* x, const mlx_inline_array* gate) {
     BRIDGE_TRY_DST("fused_precise_swiglu", dst, {
-        CompileCacheLock cache_lock;
         static auto* compiled = make_compiled(
             [](const std::vector<array>& inputs) -> std::vector<array> {
                 auto& x = inputs[0];
@@ -130,15 +129,15 @@ void mlx_inline_fused_precise_swiglu(mlx_inline_array* dst,
                 auto x32 = astype(x, float32);
                 return {astype(multiply(g32, x32), x.dtype())};
             });
-        auto result = (*compiled)({as_arr(x), as_arr(gate)});
-        new (dst->buf) array(result[0]);
+        std::vector<array> ins{as_arr(x), as_arr(gate)};
+        auto result = invoke_compiled(*compiled, ins);
+        new (dst->buf) array(std::move(result[0]));
     });
 }
 
 void mlx_inline_fused_precise_sigmoid_gate(mlx_inline_array* dst,
     const mlx_inline_array* x, const mlx_inline_array* gate) {
     BRIDGE_TRY_DST("fused_precise_sigmoid_gate", dst, {
-        CompileCacheLock cache_lock;
         static auto* compiled = make_compiled(
             [](const std::vector<array>& inputs) -> std::vector<array> {
                 auto& x = inputs[0];
@@ -147,14 +146,14 @@ void mlx_inline_fused_precise_sigmoid_gate(mlx_inline_array* dst,
                 auto x32 = astype(x, float32);
                 return {astype(multiply(g32, x32), x.dtype())};
             });
-        auto result = (*compiled)({as_arr(x), as_arr(gate)});
-        new (dst->buf) array(result[0]);
+        std::vector<array> ins{as_arr(x), as_arr(gate)};
+        auto result = invoke_compiled(*compiled, ins);
+        new (dst->buf) array(std::move(result[0]));
     });
 }
 
 void mlx_inline_fused_gelu_erf(mlx_inline_array* dst, const mlx_inline_array* x) {
     BRIDGE_TRY_DST("fused_gelu_erf", dst, {
-        CompileCacheLock cache_lock;
         static auto* compiled = make_compiled(
             [](const std::vector<array>& inputs) -> std::vector<array> {
                 auto& x = inputs[0];
@@ -168,8 +167,9 @@ void mlx_inline_fused_gelu_erf(mlx_inline_array* dst, const mlx_inline_array* x)
                     add(one, erf(multiply(x32, inv_sqrt2))));
                 return {astype(out32, dt)};
             });
-        auto result = (*compiled)({as_arr(x)});
-        new (dst->buf) array(result[0]);
+        std::vector<array> ins{as_arr(x)};
+        auto result = invoke_compiled(*compiled, ins);
+        new (dst->buf) array(std::move(result[0]));
     });
 }
 
@@ -185,44 +185,24 @@ void mlx_inline_fused_adaln_modulate(
         int out_dtype;
         bool operator==(const Key&) const = default;
     };
-    struct Entry {
-        Key key;
-        CompiledFn compiled;
-    };
+    static CompiledTraceCache<Key> cache(/*shapeless=*/true);
     BRIDGE_TRY_DST("fused_adaln_modulate", dst, {
-        CompileCacheLock cache_lock;
-        static auto* entries = new std::vector<Entry>();
         uint32_t eps_bits = 0;
         std::memcpy(&eps_bits, &eps, sizeof(eps));
         const Key key{eps_bits, out_dtype};
-        CompiledFn* found = nullptr;
-        for (auto& e : *entries) {
-            if (e.key == key) {
-                found = &e.compiled;
-                break;
-            }
-        }
-        if (found == nullptr) {
-            if (entries->size() >= kMaxCompiledEntries) {
-                entries->erase(entries->begin());
-            }
-            const auto target_dt = dtype_from_int(out_dtype);
-            entries->push_back(Entry{
-                key,
-                mlx::core::compile(
-                    CompiledFn([eps, target_dt](const std::vector<array>& inputs) -> std::vector<array> {
-                        auto x32 = astype(inputs[0], float32);
-                        auto shift = astype(inputs[1], float32);
-                        auto scale = astype(inputs[2], float32);
-                        auto normed = fast::layer_norm(x32, std::nullopt, std::nullopt, eps);
-                        auto modulated = add(multiply(normed, add(array(1.0f), scale)), shift);
-                        return {astype(modulated, target_dt)};
-                    }),
-                    /*shapeless=*/true),
+        const auto target_dt = dtype_from_int(out_dtype);
+        auto compiled = cache.get_or_compile(
+            key,
+            [eps, target_dt](const std::vector<array>& inputs) -> std::vector<array> {
+                auto x32 = astype(inputs[0], float32);
+                auto shift = astype(inputs[1], float32);
+                auto scale = astype(inputs[2], float32);
+                auto normed = fast::layer_norm(x32, std::nullopt, std::nullopt, eps);
+                auto modulated = add(multiply(normed, add(array(1.0f), scale)), shift);
+                return {astype(modulated, target_dt)};
             });
-            found = &entries->back().compiled;
-        }
-        auto result = (*found)({as_arr(x_f32), as_arr(shift_f32), as_arr(scale_f32)});
+        std::vector<array> ins{as_arr(x_f32), as_arr(shift_f32), as_arr(scale_f32)};
+        auto result = invoke_compiled(*compiled, ins);
         new (dst->buf) array(std::move(result[0]));
     });
 }
@@ -234,7 +214,6 @@ void mlx_inline_fused_gated_residual(
     const mlx_inline_array* branch,
     const mlx_inline_array* bias_opt) {
     BRIDGE_TRY_DST("fused_gated_residual", dst, {
-        CompileCacheLock cache_lock;
         if (bias_opt != nullptr) {
             static auto* compiled_with_bias = make_compiled(
                 [](const std::vector<array>& inputs) -> std::vector<array> {
@@ -244,8 +223,9 @@ void mlx_inline_fused_gated_residual(
                     auto bias = astype(inputs[3], float32);
                     return {add(add(r, multiply(g, b)), bias)};
                 });
-            auto result = (*compiled_with_bias)(
-                {as_arr(residual_f32), as_arr(gate_f32), as_arr(branch), as_arr(bias_opt)});
+            std::vector<array> ins{
+                as_arr(residual_f32), as_arr(gate_f32), as_arr(branch), as_arr(bias_opt)};
+            auto result = invoke_compiled(*compiled_with_bias, ins);
             new (dst->buf) array(std::move(result[0]));
         } else {
             static auto* compiled_no_bias = make_compiled(
@@ -255,8 +235,9 @@ void mlx_inline_fused_gated_residual(
                     auto b = astype(inputs[2], float32);
                     return {add(r, multiply(g, b))};
                 });
-            auto result = (*compiled_no_bias)(
-                {as_arr(residual_f32), as_arr(gate_f32), as_arr(branch)});
+            std::vector<array> ins{
+                as_arr(residual_f32), as_arr(gate_f32), as_arr(branch)};
+            auto result = invoke_compiled(*compiled_no_bias, ins);
             new (dst->buf) array(std::move(result[0]));
         }
     });
@@ -295,9 +276,8 @@ void mlx_inline_compiled_gdn_layer_fixed(
             throw std::invalid_argument(
                 "invalid compiled GDN geometry: require nk,nv,dk,dv > 0, nv % nk == 0, dk % 32 == 0, and dk <= 256");
         }
-        CompileCacheLock cache_lock;
         const Key key{nv, nk, dk, dv, cd, ck, kd, norm_eps, qk_eps, sigmoid_gate};
-        auto& compiled = cache.get_or_compile(key, [key](const std::vector<array>& ins) -> std::vector<array> {
+        auto compiled = cache.get_or_compile(key, [key](const std::vector<array>& ins) -> std::vector<array> {
             const int NV = key.nv, NK = key.nk, DK = key.dk, DV = key.dv;
             const int CD = key.cd, CK = key.ck, KD = key.kd;
             const float EPS = key.norm_eps, QK_EPS = key.qk_eps;
@@ -351,12 +331,13 @@ void mlx_inline_compiled_gdn_layer_fixed(
             return {output, new_conv, kout[1]};
         });
 
-        auto result = compiled({
+        std::vector<array> ins{
             as_arr(normed),
             as_arr(qkv_w), as_arr(z_w), as_arr(b_w), as_arr(a_w), as_arr(conv_w),
             as_arr(q_nw), as_arr(k_nw), as_arr(a_log), as_arr(dt_bias),
             as_arr(norm_w), as_arr(out_w), as_arr(conv_state_in), as_arr(ssm_state_in)
-        });
+        };
+        auto result = invoke_compiled(*compiled, ins);
         new (dst_out->buf) array(std::move(result[0]));
         new (dst_conv_state->buf) array(std::move(result[1]));
         new (dst_ssm_state->buf) array(std::move(result[2]));
@@ -409,7 +390,6 @@ void mlx_inline_compiled_attn_layer_fixed(
     static CompiledTraceCache<Key> cache;
 
     try {
-        CompileCacheLock cache_lock;
         int batch = as_arr(normed).shape(0);
         int cache_len = as_arr(cache_keys_in).shape(2);
         int has_freqs = rope_freqs != nullptr ? 1 : 0;
@@ -418,7 +398,7 @@ void mlx_inline_compiled_attn_layer_fixed(
         const Key key{batch, cache_len, n_heads, n_kv, head_dim, rope_dims,
                       static_cast<int>(gated), has_freqs, has_gain,
                       scale, rope_base, rope_scale, q_norm_eps, k_norm_eps};
-        auto& compiled = cache.get_or_compile(
+        auto compiled = cache.get_or_compile(
             key,
             [NH = n_heads, NKV = n_kv, HD = head_dim, RD = rope_dims, L = cache_len,
              GATED = gated, SCALE = scale, RBASE = rope_base, RSCALE = rope_scale,
@@ -495,7 +475,7 @@ void mlx_inline_compiled_attn_layer_fixed(
                 return {result, updated_keys, updated_vals};
             });
 
-        auto result = compiled({
+        std::vector<array> ins{
             as_arr(normed),
             as_arr(q_w),
             as_arr(k_w),
@@ -509,7 +489,8 @@ void mlx_inline_compiled_attn_layer_fixed(
             array(rope_offset),
             optional_input(rope_freqs),
             optional_input(rope_gain),
-        });
+        };
+        auto result = invoke_compiled(*compiled, ins);
         new (dst_out->buf) array(std::move(result[0]));
         new (dst_cache_keys->buf) array(std::move(result[1]));
         new (dst_cache_vals->buf) array(std::move(result[2]));
@@ -551,7 +532,6 @@ void mlx_inline_compiled_gdn_layer_qweight_fixed(
             throw std::invalid_argument(
                 "invalid compiled GDN geometry: require nk,nv,dk,dv > 0, nv % nk == 0, dk % 32 == 0, and dk <= 256");
         }
-        CompileCacheLock cache_lock;
         const QProjSig qkv_sig = qproj_sig(qkv_w);
         const QProjSig z_sig = qproj_sig(z_w);
         const QProjSig b_sig = qproj_sig(b_w);
@@ -559,7 +539,7 @@ void mlx_inline_compiled_gdn_layer_qweight_fixed(
         const QProjSig out_sig = qproj_sig(out_w);
         const Key key{nv, nk, dk, dv, cd, ck, kd, norm_eps, qk_eps, sigmoid_gate,
                       qkv_sig, z_sig, b_sig, a_sig, out_sig};
-        auto& compiled = cache.get_or_compile(key, [key](const std::vector<array>& ins) -> std::vector<array> {
+        auto compiled = cache.get_or_compile(key, [key](const std::vector<array>& ins) -> std::vector<array> {
             const int NV = key.nv, NK = key.nk, DK = key.dk, DV = key.dv;
             const int CD = key.cd, CK = key.ck, KD = key.kd;
             const float EPS = key.norm_eps, QK_EPS = key.qk_eps;
@@ -638,7 +618,7 @@ void mlx_inline_compiled_gdn_layer_qweight_fixed(
         ins.push_back(as_arr(conv_state_in));
         ins.push_back(as_arr(ssm_state_in));
 
-        auto result = compiled(ins);
+        auto result = invoke_compiled(*compiled, ins);
         new (dst_out->buf) array(std::move(result[0]));
         new (dst_conv_state->buf) array(std::move(result[1]));
         new (dst_ssm_state->buf) array(std::move(result[2]));
@@ -690,7 +670,6 @@ void mlx_inline_compiled_attn_layer_qweight_fixed(
     static CompiledTraceCache<Key> cache;
 
     try {
-        CompileCacheLock cache_lock;
         int batch = as_arr(normed).shape(0);
         int cache_len = as_arr(cache_keys_in).shape(2);
         int has_freqs = rope_freqs != nullptr ? 1 : 0;
@@ -704,7 +683,7 @@ void mlx_inline_compiled_attn_layer_qweight_fixed(
                       static_cast<int>(gated), has_freqs, has_gain,
                       scale, rope_base, rope_scale, q_norm_eps, k_norm_eps,
                       q_sig, k_sig, v_sig, o_sig};
-        auto& compiled = cache.get_or_compile(
+        auto compiled = cache.get_or_compile(
             key,
             [NH = n_heads, NKV = n_kv, HD = head_dim, RD = rope_dims, L = cache_len,
              GATED = gated, SCALE = scale, RBASE = rope_base, RSCALE = rope_scale,
@@ -799,7 +778,7 @@ void mlx_inline_compiled_attn_layer_qweight_fixed(
         ins.push_back(optional_input(rope_freqs));
         ins.push_back(optional_input(rope_gain));
 
-        auto result = compiled(ins);
+        auto result = invoke_compiled(*compiled, ins);
         new (dst_out->buf) array(std::move(result[0]));
         new (dst_cache_keys->buf) array(std::move(result[1]));
         new (dst_cache_vals->buf) array(std::move(result[2]));
@@ -864,7 +843,6 @@ void mlx_inline_compiled_gptoss_attn_layer_fixed(
     static CompiledTraceCache<Key> cache;
 
     try {
-        CompileCacheLock cache_lock;
         int batch = as_arr(normed).shape(0);
         int cache_len = as_arr(cache_keys_in).shape(2);
         int dtype = static_cast<int>(as_arr(normed).dtype().val());
@@ -873,7 +851,7 @@ void mlx_inline_compiled_gptoss_attn_layer_fixed(
 
         const Key key{batch, cache_len, n_heads, n_kv, head_dim, dtype, has_freqs, has_gain,
                       scale, rope_base, rope_scale};
-        auto& compiled = cache.get_or_compile(
+        auto compiled = cache.get_or_compile(
             key,
             [NH = n_heads, NKV = n_kv, HD = head_dim, L = cache_len,
              SCALE = scale, RBASE = rope_base, RSCALE = rope_scale,
@@ -942,7 +920,7 @@ void mlx_inline_compiled_gptoss_attn_layer_fixed(
                 return {result, updated_keys, updated_vals};
             });
 
-        auto result = compiled({
+        std::vector<array> ins{
             as_arr(normed),
             as_arr(q_w),
             as_arr(k_w),
@@ -960,7 +938,8 @@ void mlx_inline_compiled_gptoss_attn_layer_fixed(
             optional_input(rope_gain),
             as_arr(sinks),
             array(kv_valid),
-        });
+        };
+        auto result = invoke_compiled(*compiled, ins);
         new (dst_out->buf) array(std::move(result[0]));
         new (dst_cache_keys->buf) array(std::move(result[1]));
         new (dst_cache_vals->buf) array(std::move(result[2]));
@@ -1032,7 +1011,6 @@ void mlx_inline_compiled_llama4_attn_layer_fixed(
     static CompiledTraceCache<Key> cache;
 
     try {
-        CompileCacheLock cache_lock;
         int batch = as_arr(normed).shape(0);
         int cache_len = as_arr(cache_keys_in).shape(2);
         int dtype = static_cast<int>(as_arr(normed).dtype().val());
@@ -1044,7 +1022,7 @@ void mlx_inline_compiled_llama4_attn_layer_fixed(
                       static_cast<int>(has_biases), static_cast<int>(temp_tuning),
                       dtype, has_freqs, has_gain,
                       scale, rope_base, rope_scale, temp_attn_scale, qk_norm_eps, floor_scale};
-        auto& compiled = cache.get_or_compile(
+        auto compiled = cache.get_or_compile(
             key,
             [NH = n_heads, NKV = n_kv, HD = head_dim, L = cache_len,
              SCALE = scale, RBASE = rope_base, RSCALE = rope_scale,
@@ -1143,7 +1121,7 @@ void mlx_inline_compiled_llama4_attn_layer_fixed(
                 return {result, updated_keys, updated_vals};
             });
 
-        auto result = compiled({
+        std::vector<array> ins{
             as_arr(normed),
             as_arr(q_w),
             as_arr(k_w),
@@ -1160,7 +1138,8 @@ void mlx_inline_compiled_llama4_attn_layer_fixed(
             optional_input(rope_freqs),
             optional_input(rope_gain),
             array(kv_start),
-        });
+        };
+        auto result = invoke_compiled(*compiled, ins);
         new (dst_out->buf) array(std::move(result[0]));
         new (dst_cache_keys->buf) array(std::move(result[1]));
         new (dst_cache_vals->buf) array(std::move(result[2]));
@@ -1195,7 +1174,6 @@ void mlx_inline_compiled_moe_layer_fixed(
     static CompiledTraceCache<Key> cache;
 
     try {
-        CompileCacheLock cache_lock;
         int batch = as_arr(x).shape(0);
         int hidden = as_arr(x).shape(2);
         int num_experts = as_arr(router_w).shape(1);
@@ -1210,7 +1188,7 @@ void mlx_inline_compiled_moe_layer_fixed(
 
         const Key key{batch, hidden, num_experts, routed_hidden, shared_hidden, top_k, dtype,
                       static_cast<int>(norm_topk_prob)};
-        auto& compiled = cache.get_or_compile(
+        auto compiled = cache.get_or_compile(
             key,
             [TOPK = top_k, NORM_TOPK = norm_topk_prob](const std::vector<array>& ins) -> std::vector<array> {
                 using namespace mlx::core;
@@ -1266,7 +1244,7 @@ void mlx_inline_compiled_moe_layer_fixed(
                 return {reshape(add(y_routed, y_shared), {B, S, H})};
             });
 
-        auto result = compiled({
+        std::vector<array> ins{
             as_arr(x),
             as_arr(router_w),
             as_arr(moe_gate_w),
@@ -1276,7 +1254,8 @@ void mlx_inline_compiled_moe_layer_fixed(
             as_arr(shared_up_w),
             as_arr(shared_down_w),
             as_arr(shared_expert_gate_w),
-        });
+        };
+        auto result = invoke_compiled(*compiled, ins);
         new (dst_out->buf) array(std::move(result[0]));
         pmetal_runtime_clear_error_internal();
     } catch (const std::exception& e) {
@@ -1312,7 +1291,6 @@ void mlx_inline_compiled_moe_layer_qweight_fixed(
     static CompiledTraceCache<Key> cache;
 
     try {
-        CompileCacheLock cache_lock;
         int batch = as_arr(x).shape(0);
         int seq_len = as_arr(x).shape(1);
         int hidden = as_arr(x).shape(2);
@@ -1346,7 +1324,7 @@ void mlx_inline_compiled_moe_layer_qweight_fixed(
             s_router, s_mgate, s_mup, s_mdown, s_sgate, s_sup, s_sdown, s_sexp,
         };
 
-        auto& compiled = cache.get_or_compile(
+        auto compiled = cache.get_or_compile(
             key,
             [TOPK = top_k, NORM_TOPK = norm_topk_prob, HAS_SHARED = has_shared,
              NE = num_experts, s_router, s_mgate, s_mup, s_mdown,
@@ -1419,7 +1397,7 @@ void mlx_inline_compiled_moe_layer_qweight_fixed(
             }
         }
 
-        auto result = compiled(ins);
+        auto result = invoke_compiled(*compiled, ins);
         new (dst_out->buf) array(std::move(result[0]));
         pmetal_runtime_clear_error_internal();
     } catch (const std::exception& e) {
@@ -1446,7 +1424,6 @@ void mlx_inline_compiled_dense_mlp_qweight_fixed(
     static CompiledTraceCache<Key> cache;
 
     try {
-        CompileCacheLock cache_lock;
         int batch = as_arr(mlp_in).shape(0);
         int seq_len = as_arr(mlp_in).shape(1);
         int hidden = as_arr(mlp_in).shape(2);
@@ -1458,7 +1435,7 @@ void mlx_inline_compiled_dense_mlp_qweight_fixed(
         const QProjSig s_down = qproj_sig(down_w);
 
         const Key key{batch, seq_len, hidden, inter, dtype, s_gate, s_up, s_down};
-        auto& compiled = cache.get_or_compile(
+        auto compiled = cache.get_or_compile(
             key,
             [s_gate, s_up, s_down](const std::vector<array>& ins) -> std::vector<array> {
                 using namespace mlx::core;
@@ -1479,7 +1456,7 @@ void mlx_inline_compiled_dense_mlp_qweight_fixed(
         push_qproj(ins, up_w);
         push_qproj(ins, down_w);
 
-        auto result = compiled(ins);
+        auto result = invoke_compiled(*compiled, ins);
         new (dst_out->buf) array(std::move(result[0]));
         pmetal_runtime_clear_error_internal();
     } catch (const std::exception& e) {
@@ -1574,7 +1551,6 @@ void mlx_inline_compiled_gemma4_attn_block(
     static CompiledTraceCache<Key> cache;
 
     try {
-        CompileCacheLock cache_lock;
         int batch = as_arr(x).shape(0);
         int seq_len = as_arr(x).shape(1);
         int cache_len = as_arr(cache_keys_in).shape(2);
@@ -1592,7 +1568,7 @@ void mlx_inline_compiled_gemma4_attn_block(
                       static_cast<int>(use_k_eq_v), has_freqs, sliding_window, dtype,
                       in_norm_eps, qk_norm_eps, post_norm_eps, rope_base,
                       q_sig, k_sig, v_sig, o_sig};
-        auto& compiled = cache.get_or_compile(
+        auto compiled = cache.get_or_compile(
             key,
             [NH = n_heads, NKV = n_kv, HD = head_dim, RD = rope_dims, L = cache_len,
              SW = sliding_window, KEV = use_k_eq_v, HAS_FREQS = (has_freqs == 1),
@@ -1734,7 +1710,7 @@ void mlx_inline_compiled_gemma4_attn_block(
         ins.push_back(array(kv_offset));
         ins.push_back(array(cache_base));
 
-        auto result = compiled(ins);
+        auto result = invoke_compiled(*compiled, ins);
         new (dst_out->buf) array(std::move(result[0]));
         new (dst_cache_keys->buf) array(std::move(result[1]));
         new (dst_cache_vals->buf) array(std::move(result[2]));
@@ -1783,7 +1759,6 @@ void mlx_inline_compiled_gemma4_shared_attn_decode(
     static CompiledTraceCache<Key> cache;
 
     try {
-        CompileCacheLock cache_lock;
         int batch = as_arr(x).shape(0);
         int seq_len = as_arr(x).shape(1);
         int cache_len = as_arr(cache_keys_in).shape(2);
@@ -1796,7 +1771,7 @@ void mlx_inline_compiled_gemma4_shared_attn_decode(
                       has_freqs, sliding_window, dtype,
                       in_norm_eps, q_norm_eps, post_norm_eps, rope_base,
                       q_sig, o_sig};
-        auto& compiled = cache.get_or_compile(
+        auto compiled = cache.get_or_compile(
             key,
             [NH = n_heads, NKV = n_kv, HD = head_dim, RD = rope_dims, L = cache_len,
              SW = sliding_window, HAS_FREQS = (has_freqs == 1),
@@ -1887,7 +1862,7 @@ void mlx_inline_compiled_gemma4_shared_attn_decode(
         ins.push_back(array(rope_offset));
         ins.push_back(array(cache_base));
 
-        auto result = compiled(ins);
+        auto result = invoke_compiled(*compiled, ins);
         new (dst_out->buf) array(std::move(result[0]));
         pmetal_runtime_clear_error_internal();
     } catch (const std::exception& e) {
@@ -1920,7 +1895,6 @@ void mlx_inline_compiled_gemma4_mlp_block(
     static CompiledTraceCache<Key> cache;
 
     try {
-        CompileCacheLock cache_lock;
         int batch = as_arr(x).shape(0);
         int seq_len = as_arr(x).shape(1);
         int hidden = as_arr(x).shape(2);
@@ -1932,7 +1906,7 @@ void mlx_inline_compiled_gemma4_mlp_block(
 
         const Key key{batch, seq_len, hidden, intermediate, dtype,
                       pre_norm_eps, post_norm_eps, gate_sig, up_sig, down_sig};
-        auto& compiled = cache.get_or_compile(
+        auto compiled = cache.get_or_compile(
             key,
             [PRE = pre_norm_eps, POST = post_norm_eps, GS = gate_sig, US = up_sig, DS = down_sig]
             (const std::vector<array>& ins) -> std::vector<array> {
@@ -1972,7 +1946,7 @@ void mlx_inline_compiled_gemma4_mlp_block(
         push_qproj(ins, down_w);
         ins.push_back(as_arr(post_norm_w));
 
-        auto result = compiled(ins);
+        auto result = invoke_compiled(*compiled, ins);
         new (dst_out->buf) array(std::move(result[0]));
         pmetal_runtime_clear_error_internal();
     } catch (const std::exception& e) {
@@ -2003,7 +1977,6 @@ void mlx_inline_compiled_gemma4_per_layer_input_block(
     static CompiledTraceCache<Key> cache;
 
     try {
-        CompileCacheLock cache_lock;
         int batch = as_arr(x).shape(0);
         int seq_len = as_arr(x).shape(1);
         int hidden = as_arr(x).shape(2);
@@ -2014,7 +1987,7 @@ void mlx_inline_compiled_gemma4_per_layer_input_block(
 
         const Key key{batch, seq_len, hidden, per_layer_hidden, dtype,
                       post_norm_eps, gate_sig, projection_sig};
-        auto& compiled = cache.get_or_compile(
+        auto compiled = cache.get_or_compile(
             key,
             [POST = post_norm_eps, GS = gate_sig, PS = projection_sig]
             (const std::vector<array>& ins) -> std::vector<array> {
@@ -2048,7 +2021,7 @@ void mlx_inline_compiled_gemma4_per_layer_input_block(
         push_qproj(ins, projection_w);
         ins.push_back(as_arr(post_norm_w));
 
-        auto result = compiled(ins);
+        auto result = invoke_compiled(*compiled, ins);
         new (dst_out->buf) array(std::move(result[0]));
         pmetal_runtime_clear_error_internal();
     } catch (const std::exception& e) {
@@ -2174,7 +2147,6 @@ int mlx_inline_compile_call(
         return -1;
     }
     try {
-        CompileCacheLock cache_lock;
         auto* h = static_cast<RuntimeCompiledHandle*>(compiled_handle);
 
         std::vector<array> input_arrs;
@@ -2183,7 +2155,7 @@ int mlx_inline_compile_call(
             input_arrs.push_back(as_arr(inputs[i]));
         }
 
-        auto results = h->fn(input_arrs);
+        auto results = invoke_compiled(h->fn, input_arrs);
 
         if (static_cast<int>(results.size()) > n_outputs_max) {
             throw std::invalid_argument(
@@ -2225,7 +2197,6 @@ void mlx_inline_fused_expert_lora(
     float scale,
     bool sorted) {
     BRIDGE_TRY_DST("fused_expert_lora", dst, {
-        CompileCacheLock cache_lock;
         struct Key {
             std::vector<int> x_shape;
             std::vector<int> a_shape;
@@ -2254,7 +2225,7 @@ void mlx_inline_fused_expert_lora(
             a.dtype(),
             sorted,
         };
-        auto& compiled = cache->get_or_compile(
+        auto compiled = cache->get_or_compile(
             key,
             [SORTED = sorted](const std::vector<array>& ins) -> std::vector<array> {
                 auto down = swapaxes(ins[1], -1, -2);
@@ -2263,8 +2234,8 @@ void mlx_inline_fused_expert_lora(
                 auto y = gather_mm(h, up, std::nullopt, std::optional<array>(ins[3]), SORTED);
                 return {multiply(y, astype(ins[4], y.dtype()))};
             });
-        auto s = array(scale, float32);
-        auto res = compiled({x, a, b, ids, s});
+        std::vector<array> ins{x, a, b, ids, array(scale, float32)};
+        auto res = invoke_compiled(*compiled, ins);
         new (dst->buf) array(std::move(res[0]));
     });
 }

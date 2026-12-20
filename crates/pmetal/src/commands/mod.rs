@@ -10,6 +10,7 @@ pub(crate) mod decide;
 pub(crate) mod dflash;
 #[cfg(feature = "trainer")]
 pub(crate) mod distill;
+pub(crate) mod doctor;
 pub(crate) mod download;
 #[cfg(feature = "trainer")]
 pub(crate) mod embed_train;
@@ -17,6 +18,7 @@ pub(crate) mod embed_train;
 pub(crate) mod eval;
 #[cfg(feature = "trainer")]
 pub(crate) mod events;
+pub(crate) mod fit;
 #[cfg(feature = "lora")]
 pub(crate) mod fuse;
 pub(crate) mod gguf_export;
@@ -44,9 +46,11 @@ pub(crate) mod quantize_source;
 pub(crate) mod resume;
 #[cfg(feature = "trainer")]
 pub(crate) mod rlkd;
+pub(crate) mod run_check;
 pub(crate) mod search;
 #[cfg(feature = "serve")]
 pub(crate) mod serve;
+pub(crate) mod setup;
 // `pmetal infer` stops on a request too; the trainers use the rest of it.
 #[cfg(feature = "speech")]
 pub(crate) mod speak;

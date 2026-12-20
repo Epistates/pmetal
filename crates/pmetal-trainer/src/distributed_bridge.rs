@@ -132,7 +132,11 @@ pub(crate) fn block_on<F: std::future::Future>(future: F) -> F::Output {
 ///   `handle.block_on`,
 /// - `CurrentThread` Tokio runtime: runs `future` on a scoped helper thread
 ///   backed by [`fallback_runtime`].
-pub(crate) fn block_on_send<F: std::future::Future + Send>(future: F) -> F::Output {
+pub(crate) fn block_on_send<F>(future: F) -> F::Output
+where
+    F: std::future::Future + Send,
+    F::Output: Send,
+{
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => match handle.runtime_flavor() {
             tokio::runtime::RuntimeFlavor::MultiThread => {

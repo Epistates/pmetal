@@ -12,6 +12,7 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -90,51 +91,173 @@ static inline void bridge_placeholders(Dsts*... dsts) noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// Bounded LRU cache for compiled MLX traces (`shapeless=false`)
+// Bridge Lock Hierarchy (STRICT — DO NOT VIOLATE)
+// ---------------------------------------------------------------------------
+//
+// Three locks protect MLX's unlocked process-global and per-array state.
+// Deadlocks are prevented by enforcing a strict acyclic partial order:
+//
+//   Level 1: `CompileCacheLock` (recursive, process-wide)
+//            Protects MLX's unlocked global `CompileCache` during:
+//              - `(*compiled)(inputs)` trace lookup, first-call tracing, and
+//                tape replay (graph construction ONLY — never GPU evaluation),
+//              - `~CompiledFn()` (`compile_erase()` into `CompileCache`),
+//              - `enable_compile()`, `disable_compile()`, `clear_streams()`.
+//            NEVER held across host input marshalling, `CompiledTraceCache`
+//            LRU lookup/insertion, output placement-new, or standalone GPU eval.
+//            Recursive because a traced Rust callback may invoke another
+//            compiled op on the same thread.
+//
+//   Level 2 (LEAF): `CompiledTraceCache<Key>::map_mutex_` (non-recursive,
+//            per-cache)
+//            Protects ONLY the bridge's bounded LRU vector (`entries_`).
+//            MUST NEVER acquire Level 1 (`CompileCacheLock`) or Level 3
+//            (`EvalLock`) while held. Evicted `std::shared_ptr<CompiledFn>`
+//            entries are moved out of the lock before destruction so their
+//            custom deleter acquires Level 1 only after Level 2 is released.
+//
+//   Level 3 (LEAF): `EvalLock` (recursive, process-wide)
+//            Protects MLX's unlocked `ArrayDesc` graph evaluation and shared-
+//            buffer swap (`eval`, `async_eval`, `eval_many`, `eval_2`,
+//            `detach`, and the full `eval -> contiguous -> eval ->
+//            copy_shared_buffer` sequence in `make_row_contiguous_for_read`).
+//            NEVER held across host prep/marshalling, `astype` graph
+//            construction, or error-channel updates, and MUST NEVER
+//            acquire Level 1 or Level 2 while held.
+//
+// Allowed nesting edges: L1 -> L2 (re-entrant compiled callback looks up a
+// bridge cache), L1 -> L3 (re-entrant compiled callback evaluates an array).
+// Both L2 and L3 have out-degree 0, so no lock-order cycle can ever form.
+// All mutexes are heap-leaked so static destruction at exit never races
+// `libmlx.dylib` teardown.
+inline std::recursive_mutex& compile_cache_mutex() {
+    static auto* mutex = new std::recursive_mutex;
+    return *mutex;
+}
+
+class CompileCacheLock {
+public:
+    CompileCacheLock() : guard_(compile_cache_mutex()) {}
+
+private:
+    std::lock_guard<std::recursive_mutex> guard_;
+};
+
+inline std::recursive_mutex& eval_mutex() {
+    static auto* mutex = new std::recursive_mutex;
+    return *mutex;
+}
+
+class EvalLock {
+public:
+    EvalLock() : guard_(eval_mutex()) {}
+
+private:
+    std::lock_guard<std::recursive_mutex> guard_;
+};
+
+// ---------------------------------------------------------------------------
+// Bounded LRU cache for compiled MLX traces
 // ---------------------------------------------------------------------------
 //
 // Each call site with a shape/hyperparameter/quantization key keeps at most
 // `kMaxCompiledEntries` traces. Hits promote the entry to most-recently-used
-// (back of vector); evictions drop the least-recently-used entry (front) and
-// destroy its `CompiledFn` so MLX erases the evicted trace from its global
-// compile table. The backing vector is intentionally heap-leaked so cross-DSO
-// static destruction order at process exit can never race libmlx teardown.
+// (back of vector); evictions drop the least-recently-used entry (front).
 //
-// Callers MUST hold `CompileCacheLock` while calling `get_or_compile`.
+// Cache map lookup and LRU promotion are serialized by a per-cache leaf
+// `std::mutex` (`map_mutex_`) rather than the global `CompileCacheLock`.
+// Entries are ref-counted via `std::shared_ptr<CompiledFn>` with a custom
+// deleter that acquires `CompileCacheLock` on final destruction so MLX's
+// `compile_erase()` stays serialized even if an entry is evicted while a
+// caller is still invoking it. Both `map_mutex_` and `entries_` are
+// intentionally heap-leaked so cross-DSO static destruction at process exit
+// can never race libmlx teardown.
 using CompiledFn = std::function<std::vector<array>(const std::vector<array>&)>;
 static constexpr std::size_t kMaxCompiledEntries = 64;
+
+static inline std::shared_ptr<CompiledFn> make_shared_compiled(
+    CompiledFn fn,
+    bool shapeless) {
+    auto* raw = new CompiledFn(mlx::core::compile(std::move(fn), shapeless));
+    return std::shared_ptr<CompiledFn>(raw, [](CompiledFn* p) {
+        CompileCacheLock cache_lock;
+        delete p;
+    });
+}
+
+// Invoke a compiled trace with `CompileCacheLock` narrowed strictly to MLX's
+// `CompilerCache` lookup / trace-build / tape-replay call (never across host
+// input marshalling, cache-map lookup, or output construction).
+static inline std::vector<array> invoke_compiled(
+    const CompiledFn& compiled,
+    const std::vector<array>& inputs) {
+    CompileCacheLock cache_lock;
+    return compiled(inputs);
+}
 
 template <typename Key>
 class CompiledTraceCache {
 public:
     struct Entry {
         Key key;
-        CompiledFn compiled;
+        std::shared_ptr<CompiledFn> compiled;
     };
 
+    explicit CompiledTraceCache(bool shapeless = false) : shapeless_(shapeless) {}
+
     template <typename Builder>
-    CompiledFn& get_or_compile(const Key& key, Builder&& builder) {
-        for (std::size_t i = 0; i < entries_->size(); ++i) {
-            if ((*entries_)[i].key == key) {
-                if (i + 1 < entries_->size()) {
-                    Entry hit = std::move((*entries_)[i]);
-                    entries_->erase(entries_->begin() + static_cast<std::ptrdiff_t>(i));
-                    entries_->push_back(std::move(hit));
+    std::shared_ptr<CompiledFn> get_or_compile(const Key& key, Builder&& builder) {
+        {
+            std::lock_guard<std::mutex> map_lock(*map_mutex_);
+            for (std::size_t i = 0; i < entries_->size(); ++i) {
+                if ((*entries_)[i].key == key) {
+                    if (i + 1 < entries_->size()) {
+                        Entry hit = std::move((*entries_)[i]);
+                        entries_->erase(entries_->begin() + static_cast<std::ptrdiff_t>(i));
+                        entries_->push_back(std::move(hit));
+                    }
+                    return entries_->back().compiled;
                 }
-                return entries_->back().compiled;
             }
         }
-        if (entries_->size() >= kMaxCompiledEntries) {
-            entries_->erase(entries_->begin());
+
+        // `mlx::core::compile` only wraps the closure and assigns an atomic id;
+        // it does not touch MLX's global `CompileCache` until invoked or erased.
+        auto created = make_shared_compiled(CompiledFn(std::forward<Builder>(builder)), shapeless_);
+
+        std::shared_ptr<CompiledFn> winner;
+        std::shared_ptr<CompiledFn> evicted;
+        {
+            std::lock_guard<std::mutex> map_lock(*map_mutex_);
+            for (std::size_t i = 0; i < entries_->size(); ++i) {
+                if ((*entries_)[i].key == key) {
+                    if (i + 1 < entries_->size()) {
+                        Entry hit = std::move((*entries_)[i]);
+                        entries_->erase(entries_->begin() + static_cast<std::ptrdiff_t>(i));
+                        entries_->push_back(std::move(hit));
+                    }
+                    winner = entries_->back().compiled;
+                    break;
+                }
+            }
+            if (!winner) {
+                if (entries_->size() >= kMaxCompiledEntries) {
+                    evicted = std::move(entries_->front().compiled);
+                    entries_->erase(entries_->begin());
+                }
+                entries_->push_back(Entry{key, created});
+                winner = entries_->back().compiled;
+            }
         }
-        entries_->push_back(Entry{
-            key,
-            mlx::core::compile(CompiledFn(std::forward<Builder>(builder)), /*shapeless=*/false),
-        });
-        return entries_->back().compiled;
+        // `evicted` (and `created` on a lost race) drop here — AFTER `map_mutex_`
+        // is released — so the custom deleter acquires Level 1 (`CompileCacheLock`)
+        // strictly without holding Level 2 (`map_mutex_`).
+        return winner;
     }
 
 private:
+    bool shapeless_ = false;
+    std::mutex* map_mutex_ = new std::mutex();
     std::vector<Entry>* entries_ = new std::vector<Entry>();
 };
 
@@ -201,52 +324,6 @@ static inline array bridge_sdpa(const array& q, const array& k, const array& v, 
     return mx::fast::scaled_dot_product_attention(
         q, k, v, scale, /*window_size=*/-1, mask_mode, mask, sinks);
 }
-
-// ---------------------------------------------------------------------------
-// MLX's compile cache
-// ---------------------------------------------------------------------------
-//
-// `mlx::core::compile` keeps its traces in one process-wide table (a map of
-// vectors of entries) that MLX does not lock: finding or adding an entry from
-// two threads at once corrupts it, and an entry is marked filled before its
-// tape is built, so a second thread that finds it in between replays an empty
-// tape. The bridge's own per-block caches are vectors of the same kind. Every
-// entry point that calls a compiled function (building the graph, never
-// evaluating it) holds this for the call. Recursive, since a Rust closure
-// MLX traces may call another compiled op on the same thread. Leaked, so it
-// has no destructor to order against libmlx's at exit.
-inline std::recursive_mutex& compile_cache_mutex() {
-    static auto* mutex = new std::recursive_mutex;
-    return *mutex;
-}
-
-class CompileCacheLock {
-public:
-    CompileCacheLock() : guard_(compile_cache_mutex()) {}
-
-private:
-    std::lock_guard<std::recursive_mutex> guard_;
-};
-
-// Serializes graph evaluation and strided-to-contiguous buffer swaps on shared
-// `InlineArray` handles (`eval`, `async_eval`, `eval_many`, `eval_2`, `detach`,
-// `make_row_contiguous_for_read`). MLX does not lock an unevaluated `ArrayDesc`
-// while evaluating it, so concurrent `eval(&self)` or `as_slice(&self)` across
-// threads sharing an `&InlineArray` (or cloned handles) would otherwise race.
-// Recursive so any re-entrant bridge callback cannot self-deadlock, and leaked
-// so its destructor never races libmlx teardown at process exit.
-inline std::recursive_mutex& eval_mutex() {
-    static auto* mutex = new std::recursive_mutex;
-    return *mutex;
-}
-
-class EvalLock {
-public:
-    EvalLock() : guard_(eval_mutex()) {}
-
-private:
-    std::lock_guard<std::recursive_mutex> guard_;
-};
 
 // ---------------------------------------------------------------------------
 // Callbacks into Rust
@@ -404,6 +481,10 @@ inline void bridge_settle_cache_limit() {
 // buffer. A row-contiguous array is left alone, so the common case stays
 // zero-copy.
 static inline void make_row_contiguous_for_read(array& x) {
+    // Keep EvalLock held across eval -> contiguous -> eval -> copy_shared_buffer
+    // so another thread sharing `x` cannot read `x`'s non-atomic ArrayDesc
+    // fields (`data_`, `strides_`, `flags_`) inside `mlx::core::contiguous(x)`
+    // concurrently with `x.copy_shared_buffer(packed)`.
     EvalLock lock;
     x.eval();
     if (x.size() == 0 || x.flags().row_contiguous) {

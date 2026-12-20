@@ -1,6 +1,11 @@
 //! Server setup and configuration.
 
+use crate::admission::{AdmissionConfig, AdmissionController, enforce_admission};
 use crate::anthropic;
+use crate::auth_scope::{
+    API_KEYS_FILE_ENV, ApiKeyScope, ApiKeyStore, CACHE_WHY_HEADER, ct_key_matches,
+    presented_api_keys, random_hmac_secret, required_scope, spawn_sighup_reloader,
+};
 use crate::continuous_batch::BatcherConfig;
 use crate::engine::InferenceEngine;
 use crate::error::{ErrorInfo, ServeError};
@@ -73,9 +78,21 @@ pub struct ServeConfig {
     pub cluster_secret: Option<String>,
     /// Optional admin-scoped API keys allowed to invoke privileged/destructive
     /// endpoints (`POST /v1/adapters`, `POST /v1/cluster/peers`, `POST /api/pull`,
-    /// `DELETE /api/delete`). When empty, falls back to `PMETAL_ADMIN_API_KEY`
-    /// or `api_keys` (on authenticated servers) / same-origin loopback.
+    /// `DELETE /api/delete`, `POST /v1/prompt_cache/flush`). When empty, falls
+    /// back to `PMETAL_ADMIN_API_KEY` or `api_keys` (on authenticated servers) /
+    /// same-origin loopback.
     pub admin_api_keys: Vec<String>,
+    /// Optional path to a scoped API keys file (JSON or line-based
+    /// `key:scope1,scope2` format). On Unix, group/world-readable files are
+    /// rejected (`chmod 600` required). Supports `SIGHUP` hot-reload. Falls
+    /// back to `PMETAL_API_KEYS_FILE` when `None`.
+    pub api_keys_file: Option<std::path::PathBuf>,
+    /// Per-key admission control limits (concurrency semaphore, token-bucket
+    /// RPS/burst rate limiting, and bounded wait queue).
+    pub admission: AdmissionConfig,
+    /// When `true`, derive a per-API-key HMAC-SHA256 prefix-cache salt so
+    /// distinct tenants never share or probe each other's cached KV prefixes.
+    pub cache_salt_per_key: bool,
     /// Optional disaggregated prefill/decode role for multi-Mac serving.
     #[cfg(feature = "distributed")]
     pub disaggregated: crate::cluster::DisaggregatedServeRole,
@@ -105,6 +122,9 @@ impl Default for ServeConfig {
             allowed_peer_cidrs: Vec::new(),
             cluster_secret: None,
             admin_api_keys: Vec::new(),
+            api_keys_file: None,
+            admission: AdmissionConfig::default(),
+            cache_salt_per_key: false,
             #[cfg(feature = "distributed")]
             disaggregated: crate::cluster::DisaggregatedServeRole::Standalone,
         }
@@ -237,6 +257,8 @@ pub(crate) fn build_router_for_with_state(
         pull_permits: Arc::new(tokio::sync::Semaphore::new(
             crate::ollama::MAX_CONCURRENT_PULLS,
         )),
+        cache_salt_secret: random_hmac_secret(),
+        cache_salt_per_key: config.cache_salt_per_key,
         security,
     });
 
@@ -266,6 +288,10 @@ pub(crate) fn build_router_for_with_state(
         .route(
             "/v1/adapters/{*name}",
             axum::routing::delete(routes::unregister_adapter),
+        )
+        .route(
+            "/v1/prompt_cache/flush",
+            axum::routing::post(routes::flush_prompt_cache),
         )
         .route("/v1/metrics", axum::routing::get(routes::serving_metrics))
         .route("/metrics", axum::routing::get(crate::telemetry::metrics))
@@ -398,7 +424,7 @@ pub(crate) fn build_router_for_with_state(
         crate::lan::proxy_middleware,
     ));
     // Outermost, so a request the API key refuses is counted too.
-    let router = harden(router, config)
+    let router = harden_with_security(router, config, state.security.clone())
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             crate::telemetry::track_http,
@@ -493,7 +519,8 @@ pub(crate) struct SecurityPolicy {
     pub allowed_origins: Arc<[String]>,
     pub allow_any_origin: bool,
     pub api_keys: Arc<[String]>,
-    pub admin_keys: Arc<[String]>,
+    pub key_store: ApiKeyStore,
+    pub key_store_load_error: Option<String>,
 }
 
 impl SecurityPolicy {
@@ -517,13 +544,23 @@ impl SecurityPolicy {
                     .map(str::to_owned),
             );
         }
+        let keys_file = config.api_keys_file.clone().or_else(|| {
+            std::env::var(API_KEYS_FILE_ENV)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+        });
+        let (key_store, key_store_load_error) =
+            ApiKeyStore::from_parts(&config.api_keys, &admin_keys, keys_file);
         Self {
             is_loopback: is_loopback_host(&config.host),
             port: config.port,
             allowed_origins: allowed_origins.into(),
             allow_any_origin,
             api_keys: config.api_keys.clone().into(),
-            admin_keys: admin_keys.into(),
+            key_store,
+            key_store_load_error,
         }
     }
 
@@ -637,8 +674,12 @@ impl SecurityPolicy {
         if let Err(msg) = self.check_host(headers) {
             return Err(ServeError::Unauthorized(msg.into()));
         }
-        if !self.admin_keys.is_empty() {
-            if presented_api_keys(headers).any(|k| key_matches(&self.admin_keys, k)) {
+        if self.key_store.has_explicit_admin_policy() {
+            if self
+                .key_store
+                .authenticate_headers(headers)
+                .is_some_and(|auth| auth.scopes.contains(ApiKeyScope::ADMIN))
+            {
                 return Ok(());
             }
             return Err(ServeError::Unauthorized(
@@ -746,27 +787,36 @@ async fn loopback_host_and_origin_guard(
 
 /// The layers every router of this server carries, outermost last: request
 /// logging, CORS, spec-shaped errors, loopback Host/Origin guard, the body
-/// limit, the API key.
+/// limit, scoped API key auth, and per-key admission control.
 pub(crate) fn harden<S>(router: Router<S>, config: &ServeConfig) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
     let security = SecurityPolicy::from_config(config);
-    let router = router.fallback(|| async { StatusCode::NOT_FOUND });
-    let router = if config.api_keys.is_empty() {
-        router
+    harden_with_security(router, config, security)
+}
+
+/// Same as [`harden`], sharing an already-constructed [`SecurityPolicy`] so
+/// middleware and handlers observe the exact same hot-reloadable [`ApiKeyStore`].
+pub(crate) fn harden_with_security<S>(
+    router: Router<S>,
+    config: &ServeConfig,
+    security: SecurityPolicy,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let admission = AdmissionController::new(config.admission.clone());
+    let router = router
+        .fallback(|| async { StatusCode::NOT_FOUND })
+        .layer(middleware::from_fn_with_state(admission, enforce_admission));
+    let router = if security.key_store.is_auth_enabled() {
+        router.layer(middleware::from_fn_with_state(
+            security.key_store.clone(),
+            require_api_key,
+        ))
     } else {
-        // Admit both standard API keys and distinct admin API keys through the
-        // outer authentication middleware; privileged routes still enforce
-        // `security.admin_keys` exclusively inside `SecurityPolicy::check_admin`.
-        let mut accepted = config.api_keys.clone();
-        for admin_key in security.admin_keys.iter() {
-            if !accepted.contains(admin_key) {
-                accepted.push(admin_key.clone());
-            }
-        }
-        let keys: Arc<[String]> = accepted.into();
-        router.layer(middleware::from_fn_with_state(keys, require_api_key))
+        router
     };
     let router = limit_request_bodies(router, config.max_body_bytes)
         .layer(middleware::from_fn_with_state(
@@ -826,6 +876,10 @@ fn cors_layer(origins: &[String]) -> Option<CorsLayer> {
                 header::HeaderName::from_static("anthropic-beta"),
                 header::HeaderName::from_static("anthropic-dangerous-direct-browser-access"),
             ])
+            .expose_headers([
+                header::HeaderName::from_static(CACHE_WHY_HEADER),
+                header::RETRY_AFTER,
+            ])
             .max_age(Duration::from_secs(600)),
     )
 }
@@ -849,62 +903,45 @@ where
 /// Whether `candidate` is one of `keys`, without the time it takes depending
 /// on key length or how many leading bytes match.
 fn key_matches(keys: &[String], candidate: &str) -> bool {
-    use sha2::{Digest, Sha256};
-    let cand_hash = Sha256::digest(candidate.as_bytes());
-    let mut found = false;
-    for key in keys {
-        let key_hash = Sha256::digest(key.as_bytes());
-        let mut diff = 0u8;
-        for (a, b) in key_hash.iter().zip(cand_hash.iter()) {
-            diff |= a ^ b;
-        }
-        found |= diff == 0;
-    }
-    found
+    ct_key_matches(keys, candidate)
 }
 
-/// Extract candidate API keys presented in `Authorization: Bearer <key>` and
-/// `x-api-key: <key>`.
-fn presented_api_keys(headers: &HeaderMap) -> impl Iterator<Item = &str> {
-    let bearer = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| {
-            let (scheme, token) = v.split_once(' ')?;
-            scheme
-                .eq_ignore_ascii_case("bearer")
-                .then_some(token.trim())
-        });
-    let api_key = headers
-        .get("x-api-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
-    bearer.into_iter().chain(api_key)
-}
-
-/// Refuse a request without one of the configured API keys. `/health` and
-/// CORS preflights are open: a load balancer and a browser ask before they
-/// can know the key.
+/// Refuse a request without a valid API key carrying the required scope for the
+/// target route. `/health` and CORS preflights are open: a load balancer and a
+/// browser ask before they can know the key.
 async fn require_api_key(
-    State(keys): State<Arc<[String]>>,
-    request: Request,
+    State(store): State<ApiKeyStore>,
+    mut request: Request,
     next: Next,
 ) -> Response {
     if request.uri().path() == "/health" || request.method() == Method::OPTIONS {
         return next.run(request).await;
     }
-    if presented_api_keys(request.headers()).any(|key| key_matches(&keys, key)) {
-        return next.run(request).await;
+    let Some(auth) = store.authenticate_headers(request.headers()) else {
+        let mut response = ServeError::Unauthorized(
+            "Incorrect API key provided. Send one as `Authorization: Bearer <key>` or `x-api-key`."
+                .into(),
+        )
+        .into_response();
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        return response;
+    };
+    let needed = required_scope(request.method(), request.uri().path());
+    if !auth.scopes.satisfies(needed) {
+        if needed == ApiKeyScope::ADMIN {
+            return ServeError::Unauthorized(
+                "Admin API key required for this privileged endpoint.".into(),
+            )
+            .into_response();
+        }
+        return forbidden_response(format!(
+            "API key lacks required `{needed}` scope for this endpoint."
+        ));
     }
-    let mut response = ServeError::Unauthorized(
-        "Incorrect API key provided. Send one as `Authorization: Bearer <key>` or `x-api-key`."
-            .into(),
-    )
-    .into_response();
-    response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    response
+    request.extensions_mut().insert(auth);
+    next.run(request).await
 }
 
 /// Give every error response the body its API's spec asks for: OpenAI's
@@ -994,11 +1031,17 @@ pub async fn run_server(engine: InferenceEngine, config: ServeConfig) -> anyhow:
 
     let llm = ModelSlot::ready(engine.model_id().to_owned(), engine);
     let (router, state) = build_router_for_with_state(ServedModels::with_llm(llm.clone()), &config);
+    if let Some(ref err) = state.security.key_store_load_error {
+        anyhow::bail!("{err}");
+    }
     if let Ok(eng) = llm.get() {
         configure_engine_adapters(eng, &state, config.max_adapters, &config.startup_adapters)?;
     }
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     warn_if_exposed(&addr, &config);
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let sighup_handle = spawn_sighup_reloader(state.security.key_store.clone(), shutdown_rx);
 
     tracing::info!("Starting PMetal inference server on {}", addr);
     tracing::info!("OpenAI-compatible API available at http://{}/v1", addr);
@@ -1007,6 +1050,16 @@ pub async fn run_server(engine: InferenceEngine, config: ServeConfig) -> anyhow:
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    let _ = shutdown_tx.send(true);
+    if let Some(handle) = sighup_handle {
+        let abort = handle.abort_handle();
+        if tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .is_err()
+        {
+            abort.abort();
+        }
+    }
 
     Ok(())
 }
@@ -1125,6 +1178,9 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
         },
         &config,
     );
+    if let Some(ref err) = state.security.key_store_load_error {
+        anyhow::bail!("{err}");
+    }
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     warn_if_exposed(&addr, &config);
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -1140,6 +1196,8 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
         });
     }
     let (lan_shutdown_tx, lan_shutdown_rx) = tokio::sync::watch::channel(false);
+    let sighup_handle =
+        spawn_sighup_reloader(state.security.key_store.clone(), lan_shutdown_rx.clone());
     let lan_beacon_handle = if config.lan_discovery {
         let advert_host = if addr.ip().is_unspecified() {
             "127.0.0.1".to_owned()
@@ -1262,6 +1320,16 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
             tracing::debug!("LAN beacon did not exit within shutdown grace window; aborted");
         }
     }
+    if let Some(handle) = sighup_handle {
+        let abort = handle.abort_handle();
+        if tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .is_err()
+        {
+            abort.abort();
+            tracing::debug!("SIGHUP reloader did not exit within shutdown grace window; aborted");
+        }
+    }
     #[cfg(feature = "distributed")]
     if let Some(handle) = disaggregated_prefill_handle {
         handle.abort();
@@ -1305,7 +1373,12 @@ fn load_into<T: Send + Sync + 'static>(
 /// A server reachable beyond this machine with no API key lets anyone on the
 /// network spend the GPU.
 pub(crate) fn warn_if_exposed(addr: &SocketAddr, config: &ServeConfig) {
-    if !addr.ip().is_loopback() && config.api_keys.is_empty() {
+    let has_keys_file = config.api_keys_file.is_some()
+        || std::env::var(API_KEYS_FILE_ENV)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_some();
+    if !addr.ip().is_loopback() && config.api_keys.is_empty() && !has_keys_file {
         tracing::warn!(
             "binding the server to a non-loopback address without an API key; \
              anyone who can reach {addr} can use it. Set an API key or expose it only on \
@@ -1599,5 +1672,191 @@ mod tests {
             router.oneshot(admin_req).await.unwrap().status(),
             StatusCode::CREATED
         );
+    }
+
+    #[tokio::test]
+    async fn scoped_keys_file_enforces_read_inference_switch_and_admin_scopes() {
+        let path = std::env::temp_dir().join(format!(
+            "pmetal-server-scoped-keys-{}.txt",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &path,
+            "sk-read:read\nsk-infer:inference\nsk-switch:switch\nsk-admin:admin\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let cfg = ServeConfig::builder()
+            .host("0.0.0.0")
+            .port(8080)
+            .api_keys_file(path.clone())
+            .build();
+        let router = super::build_router_for(crate::models::ServedModels::default(), &cfg);
+
+        // Read-only key can list models, but is refused on inference/switch/admin.
+        let ok_read = Request::get("/v1/models")
+            .header(header::AUTHORIZATION, "Bearer sk-read")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(ok_read).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        let denied_infer = Request::post("/v1/chat/completions")
+            .header(header::AUTHORIZATION, "Bearer sk-read")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"model":"m","messages":[]}"#))
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(denied_infer).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let denied_switch = Request::delete("/v1/models/some-model")
+            .header(header::AUTHORIZATION, "Bearer sk-read")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(denied_switch)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let denied_admin = Request::post("/v1/prompt_cache/flush")
+            .header(header::AUTHORIZATION, "Bearer sk-read")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(denied_admin).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Inference-only key cannot list models, but passes auth on inference routes.
+        let infer_read = Request::get("/v1/models")
+            .header(header::AUTHORIZATION, "Bearer sk-infer")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(infer_read).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let infer_post = Request::post("/v1/chat/completions")
+            .header(header::AUTHORIZATION, "Bearer sk-infer")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"model":"m","messages":[]}"#))
+            .unwrap();
+        let infer_status = router.clone().oneshot(infer_post).await.unwrap().status();
+        assert_ne!(infer_status, StatusCode::UNAUTHORIZED);
+        assert_ne!(infer_status, StatusCode::FORBIDDEN);
+
+        // Switch-only key passes auth on DELETE /v1/models/* (reaches handler -> 404).
+        let switch_del = Request::delete("/v1/models/nonexistent")
+            .header(header::AUTHORIZATION, "Bearer sk-switch")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(switch_del).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // Admin key can call both read and admin routes, including prompt cache flush.
+        let admin_flush = Request::post("/v1/prompt_cache/flush")
+            .header(header::AUTHORIZATION, "Bearer sk-admin")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.oneshot(admin_flush).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(json["status"], "flushed");
+        assert_eq!(json["models_flushed"], 0);
+        assert_eq!(json["entries_cleared"], 0);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn prompt_cache_flush_is_admin_gated_on_remote_and_allowed_on_loopback_cli() {
+        let remote_cfg = ServeConfig::builder().host("0.0.0.0").port(8080).build();
+        let remote_router =
+            super::build_router_for(crate::models::ServedModels::default(), &remote_cfg);
+        let req = Request::post("/v1/prompt_cache/flush")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            remote_router.oneshot(req).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let loopback_cfg = ServeConfig::builder().host("127.0.0.1").port(8080).build();
+        let loopback_router =
+            super::build_router_for(crate::models::ServedModels::default(), &loopback_cfg);
+        let req = Request::post("/v1/prompt_cache/flush")
+            .body(Body::empty())
+            .unwrap();
+        let resp = loopback_router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn admission_middleware_returns_429_with_retry_after_and_shaped_error() {
+        let cfg = ServeConfig::builder()
+            .host("127.0.0.1")
+            .port(8080)
+            .api_keys(vec!["sk-a".into(), "sk-b".into()])
+            .admission(crate::admission::AdmissionConfig {
+                max_concurrent_per_key: 4,
+                rps_per_key: 0.1,
+                burst_per_key: 1,
+                max_wait_queue_per_key: 0,
+                queue_timeout: std::time::Duration::from_millis(10),
+                max_tracked_keys: 16,
+            })
+            .build();
+        let router = super::build_router_for(crate::models::ServedModels::default(), &cfg);
+
+        // First request for key A succeeds.
+        let r1 = Request::get("/v1/models")
+            .header(header::AUTHORIZATION, "Bearer sk-a")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(r1).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // Second immediate request for key A gets 429 with Retry-After and OpenAI JSON error.
+        let r2 = Request::get("/v1/models")
+            .header(header::AUTHORIZATION, "Bearer sk-a")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(r2).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp.headers().contains_key(header::RETRY_AFTER));
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["type"], "rate_limit_error");
+        assert_eq!(body["error"]["code"], "rate_limit_exceeded");
+
+        // Key B is isolated and still succeeds.
+        let rb = Request::get("/v1/models")
+            .header(header::AUTHORIZATION, "Bearer sk-b")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(router.oneshot(rb).await.unwrap().status(), StatusCode::OK);
     }
 }

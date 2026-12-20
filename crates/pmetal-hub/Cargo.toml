@@ -58,6 +58,10 @@ path = "tests/download_fake_hub.rs"
 name = "real_hub"
 path = "tests/real_hub.rs"
 
+[[test]]
+name = "checkpoint_security"
+path = "tests/checkpoint_security.rs"
+
 [package.metadata.docs.rs]
 # Apple Silicon only: document the platform the crate runs on.
 targets = ["aarch64-apple-darwin"]

@@ -202,8 +202,16 @@ void mlx_inline_sdpa_sinks(mlx_inline_array* dst,
 
 void mlx_inline_eval_2(mlx_inline_array* a, mlx_inline_array* b) {
     BRIDGE_TRY_VOID("eval_2", {
-        EvalLock lock;
-        mlx::core::eval({as_arr(a), as_arr(b)});
+        // Marshal inputs into the batch vector outside EvalLock so the lock
+        // covers only MLX's actual graph evaluation / GPU submission.
+        std::vector<array> arrs;
+        arrs.reserve(2);
+        arrs.push_back(as_arr(a));
+        arrs.push_back(as_arr(b));
+        {
+            EvalLock lock;
+            mlx::core::eval(std::move(arrs));
+        }
     });
 }
 
@@ -215,13 +223,15 @@ void mlx_inline_eval_many(mlx_inline_array** arrays, int count) {
         if (count == 0) {
             return;
         }
-        EvalLock lock;
         std::vector<array> arrs;
         arrs.reserve(static_cast<size_t>(count));
         for (int i = 0; i < count; ++i) {
             arrs.push_back(as_arr(arrays[i]));
         }
-        mlx::core::eval(std::move(arrs));
+        {
+            EvalLock lock;
+            mlx::core::eval(std::move(arrs));
+        }
     });
 }
 

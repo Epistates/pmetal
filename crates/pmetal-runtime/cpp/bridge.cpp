@@ -583,15 +583,22 @@ extern "C++" {
 template <typename T>
 static T item_as(mlx_inline_array* a, mlx::core::Dtype dtype, const char* op, T fallback) {
     try {
-        EvalLock lock;
         array& src = as_arr(a);
-        src.eval();
+        {
+            EvalLock lock;
+            src.eval();
+        }
         T v;
         if (src.dtype() == dtype) {
+            // `src` is already realized; reading the scalar requires no graph lock.
             v = src.item<T>();
         } else {
+            // Construct the cast node outside EvalLock; lock only for eval.
             array converted = mlx::core::astype(src, dtype);
-            converted.eval();
+            {
+                EvalLock lock;
+                converted.eval();
+            }
             v = converted.item<T>();
         }
         pmetal_runtime_clear_error_internal();

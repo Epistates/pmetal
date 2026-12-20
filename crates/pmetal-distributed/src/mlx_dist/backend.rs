@@ -40,19 +40,112 @@ use tracing::debug;
 /// # Ok(())
 /// # }
 /// ```
+/// Active MLX distributed transport backend driving [`MlxDistributedBackend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MlxDistBackendKind {
+    /// Apple JACCL (RDMA over Thunderbolt 5). Supports native `sum_scatter`.
+    Jaccl,
+    /// OpenMPI / MPICH. Supports native `sum_scatter`.
+    Mpi,
+    /// NVIDIA NCCL. Supports native `sum_scatter`.
+    Nccl,
+    /// MLX TCP ring backend. Lacks native `sum_scatter`; falls back to `all_reduce`.
+    Ring,
+    /// Single-rank group (`world_size <= 1`).
+    SingleRank,
+}
+
+impl MlxDistBackendKind {
+    /// Whether this MLX backend supports native `ops::sum_scatter`.
+    pub const fn supports_sum_scatter(self) -> bool {
+        matches!(self, Self::Jaccl | Self::Mpi | Self::Nccl)
+    }
+
+    /// Parse a backend name string (`"jaccl"`, `"mpi"`, `"nccl"`, `"ring"`).
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "jaccl" | "rdma" => Some(Self::Jaccl),
+            "mpi" | "openmpi" | "mpich" => Some(Self::Mpi),
+            "nccl" => Some(Self::Nccl),
+            "ring" | "tcp" => Some(Self::Ring),
+            _ => None,
+        }
+    }
+}
+
+/// Detect the active MLX distributed backend from process environment variables
+/// and `world_size`.
+pub fn detect_backend_kind_from_env(
+    world_size: usize,
+    env: impl Fn(&str) -> Option<String>,
+) -> MlxDistBackendKind {
+    if world_size <= 1 {
+        return MlxDistBackendKind::SingleRank;
+    }
+    let non_empty = |key: &str| env(key).filter(|v| !v.trim().is_empty());
+
+    if let Some(explicit) = non_empty("MLX_DIST_BACKEND")
+        .or_else(|| non_empty("PMETAL_DIST_BACKEND"))
+        .and_then(|v| MlxDistBackendKind::parse(&v))
+    {
+        return explicit;
+    }
+
+    if non_empty("MLX_IBV_DEVICES").is_some() || non_empty("MLX_JACCL_COORDINATOR").is_some() {
+        return MlxDistBackendKind::Jaccl;
+    }
+
+    // MLX's `distributed::init("any")` initializes TCP ring when `MLX_HOSTFILE`
+    // is configured, before probing MPI.
+    if non_empty("MLX_HOSTFILE").is_some() {
+        return MlxDistBackendKind::Ring;
+    }
+
+    if non_empty("NCCL_COMM_ID").is_some()
+        || non_empty("NCCL_HOST_IP").is_some()
+        || non_empty("NCCL_SOCKET_IFNAME").is_some()
+    {
+        return MlxDistBackendKind::Nccl;
+    }
+
+    if non_empty("OMPI_COMM_WORLD_SIZE").is_some()
+        || non_empty("PMI_SIZE").is_some()
+        || non_empty("PMIX_RANK").is_some()
+        || non_empty("MV2_COMM_WORLD_SIZE").is_some()
+    {
+        return MlxDistBackendKind::Mpi;
+    }
+
+    // Conservative default: Ring fallback via `all_reduce_f32` works on every backend.
+    MlxDistBackendKind::Ring
+}
+
 pub struct MlxDistributedBackend {
     group: DistributedGroup,
+    backend_kind: MlxDistBackendKind,
 }
 
 impl MlxDistributedBackend {
-    /// Create a new MLX distributed backend from an initialized group.
+    /// Create a new MLX distributed backend from an initialized group,
+    /// detecting the underlying transport from MLX environment variables.
     pub fn new(group: DistributedGroup) -> Self {
+        let backend_kind =
+            detect_backend_kind_from_env(group.size() as usize, |k| std::env::var(k).ok());
+        Self::with_backend_kind(group, backend_kind)
+    }
+
+    /// Create a new MLX distributed backend with an explicit [`MlxDistBackendKind`].
+    pub fn with_backend_kind(group: DistributedGroup, backend_kind: MlxDistBackendKind) -> Self {
         debug!(
-            "MlxDistributedBackend created: rank={}, size={}",
+            "MlxDistributedBackend created: rank={}, size={}, backend={:?}",
             group.rank(),
-            group.size()
+            group.size(),
+            backend_kind
         );
-        Self { group }
+        Self {
+            group,
+            backend_kind,
+        }
     }
 
     /// Try to create a backend, returning None if distributed is unavailable.
@@ -63,6 +156,11 @@ impl MlxDistributedBackend {
     /// Get a reference to the underlying group.
     pub fn group(&self) -> &DistributedGroup {
         &self.group
+    }
+
+    /// Detected or configured MLX transport backend.
+    pub fn backend_kind(&self) -> MlxDistBackendKind {
+        self.backend_kind
     }
 }
 
@@ -103,11 +201,88 @@ impl DistributedBackend for MlxDistributedBackend {
     }
 
     async fn reduce_scatter_f32(&self, data: &mut [f32], op: ReduceOp) -> Result<Range<usize>> {
-        // MLX's ring backend has no `sum_scatter`, so reduce everything and
-        // keep this rank's chunk: twice the traffic of a true reduce-scatter,
-        // but the same result as the TCP ring's.
-        self.all_reduce_f32(data, op).await?;
-        Ok(chunk_range(data.len(), self.world_size(), self.rank()))
+        let (n, rank) = (self.world_size(), self.rank());
+        let owned = chunk_range(data.len(), n, rank);
+        if n <= 1 || data.is_empty() {
+            return Ok(owned);
+        }
+
+        // Only MLX's TCP `ring` backend lacks native `sum_scatter`.
+        if !self.backend_kind.supports_sum_scatter() {
+            self.all_reduce_f32(data, op).await?;
+            return Ok(owned);
+        }
+
+        // Native reduce-scatter via `ops::sum_scatter` on JACCL / MPI / NCCL.
+        // `sum_scatter` splits axis 0 into `n` equal chunks of length `L / n`,
+        // halving wire traffic relative to `all_reduce_f32`.
+        const MAX_ELEMS: usize = 1 << 30;
+        let longest = chunk_range(data.len(), n, 0).len();
+        if longest == 0 {
+            return Ok(owned);
+        }
+        let size = n as f32;
+        let owned_clone = owned.clone();
+        blocking(|| {
+            if data.len().is_multiple_of(n) && data.len() <= MAX_ELEMS {
+                let arr = Array::from_f32_slice(data, &[data.len() as i32]);
+                let scattered = ops::sum_scatter(&arr, Some(&self.group))
+                    .map_err(|e| anyhow::anyhow!("mlx sum_scatter failed: {e}"))?;
+                let mut result = match op {
+                    ReduceOp::Sum => scattered,
+                    ReduceOp::Mean => scattered.divide(&Array::from_f32_slice(&[size], &[1])),
+                };
+                result
+                    .try_eval()
+                    .map_err(|e| anyhow::anyhow!("mlx reduce_scatter failed: {e}"))?;
+                let values = result
+                    .to_f32_vec(longest)
+                    .ok_or_else(|| anyhow::anyhow!("mlx reduce_scatter: could not read result"))?;
+                data[owned_clone.clone()].copy_from_slice(&values[..owned_clone.len()]);
+                return Ok(());
+            }
+
+            // General path: uneven lengths (`data.len() % n != 0`) or buffers
+            // exceeding `MAX_ELEMS`. Pack equal-width per-rank blocks padded
+            // with trailing zeros, scatter-sum each piece, and copy back only
+            // this rank's owned slice.
+            let max_per_rank = (MAX_ELEMS / n).max(1);
+            let mut off = 0usize;
+            while off < longest {
+                let piece = (longest - off).min(max_per_rank);
+                let mut packed = vec![0.0f32; n * piece];
+                for r in 0..n {
+                    let r_range = chunk_range(data.len(), n, r);
+                    if off < r_range.len() {
+                        let avail = (r_range.len() - off).min(piece);
+                        packed[r * piece..r * piece + avail].copy_from_slice(
+                            &data[r_range.start + off..r_range.start + off + avail],
+                        );
+                    }
+                }
+                let arr = Array::from_f32_slice(&packed, &[(n * piece) as i32]);
+                let scattered = ops::sum_scatter(&arr, Some(&self.group))
+                    .map_err(|e| anyhow::anyhow!("mlx sum_scatter failed: {e}"))?;
+                let mut result = match op {
+                    ReduceOp::Sum => scattered,
+                    ReduceOp::Mean => scattered.divide(&Array::from_f32_slice(&[size], &[1])),
+                };
+                result
+                    .try_eval()
+                    .map_err(|e| anyhow::anyhow!("mlx reduce_scatter failed: {e}"))?;
+                let values = result
+                    .to_f32_vec(piece)
+                    .ok_or_else(|| anyhow::anyhow!("mlx reduce_scatter: could not read result"))?;
+                if off < owned_clone.len() {
+                    let take = (owned_clone.len() - off).min(piece);
+                    data[owned_clone.start + off..owned_clone.start + off + take]
+                        .copy_from_slice(&values[..take]);
+                }
+                off += piece;
+            }
+            Ok(())
+        })?;
+        Ok(owned)
     }
 
     async fn all_gather_f32_in_place(&self, data: &mut [f32]) -> Result<()> {
@@ -269,6 +444,76 @@ mod tests {
         if let Some(b) = backend {
             assert_eq!(b.rank(), 0);
             assert_eq!(b.world_size(), 1);
+            assert_eq!(b.backend_kind(), MlxDistBackendKind::SingleRank);
         }
+    }
+
+    #[test]
+    fn detect_backend_kind_dispatches_jaccl_mpi_nccl_and_ring() {
+        let env_from = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_string())
+            }
+        };
+
+        assert_eq!(
+            detect_backend_kind_from_env(1, env_from(&[("MLX_IBV_DEVICES", "rdma_en2")])),
+            MlxDistBackendKind::SingleRank
+        );
+
+        let jaccl =
+            detect_backend_kind_from_env(4, env_from(&[("MLX_IBV_DEVICES", "devices.json")]));
+        assert_eq!(jaccl, MlxDistBackendKind::Jaccl);
+        assert!(jaccl.supports_sum_scatter());
+
+        let jaccl_coord = detect_backend_kind_from_env(
+            2,
+            env_from(&[("MLX_JACCL_COORDINATOR", "10.0.0.1:29500")]),
+        );
+        assert_eq!(jaccl_coord, MlxDistBackendKind::Jaccl);
+        assert!(jaccl_coord.supports_sum_scatter());
+
+        let mpi = detect_backend_kind_from_env(4, env_from(&[("OMPI_COMM_WORLD_SIZE", "4")]));
+        assert_eq!(mpi, MlxDistBackendKind::Mpi);
+        assert!(mpi.supports_sum_scatter());
+
+        let nccl = detect_backend_kind_from_env(8, env_from(&[("NCCL_COMM_ID", "10.0.0.1:9999")]));
+        assert_eq!(nccl, MlxDistBackendKind::Nccl);
+        assert!(nccl.supports_sum_scatter());
+
+        let ring = detect_backend_kind_from_env(4, env_from(&[("MLX_HOSTFILE", "hosts.json")]));
+        assert_eq!(ring, MlxDistBackendKind::Ring);
+        assert!(!ring.supports_sum_scatter());
+
+        let explicit = detect_backend_kind_from_env(
+            4,
+            env_from(&[
+                ("MLX_HOSTFILE", "hosts.json"),
+                ("MLX_DIST_BACKEND", "jaccl"),
+            ]),
+        );
+        assert_eq!(explicit, MlxDistBackendKind::Jaccl);
+        assert!(explicit.supports_sum_scatter());
+
+        let fallback = detect_backend_kind_from_env(4, env_from(&[]));
+        assert_eq!(fallback, MlxDistBackendKind::Ring);
+        assert!(!fallback.supports_sum_scatter());
+    }
+
+    #[tokio::test]
+    async fn reduce_scatter_single_rank_returns_full_range_unchanged() {
+        let Some(backend) = MlxDistributedBackend::try_new(false) else {
+            return;
+        };
+        let mut buf = vec![1.5f32, -2.25, 3.0, 4.5, 5.0];
+        let range = backend
+            .reduce_scatter_f32(&mut buf, ReduceOp::Mean)
+            .await
+            .expect("single-rank reduce_scatter");
+        assert_eq!(range, 0..5);
+        assert_eq!(buf, vec![1.5, -2.25, 3.0, 4.5, 5.0]);
     }
 }

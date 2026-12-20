@@ -119,10 +119,36 @@ impl std::fmt::Display for Interrupted {
 
 impl std::error::Error for Interrupted {}
 
-/// The exit status of a failed run: 130 for an interrupt, 1 otherwise (2 is
-/// the argument parser's, for a command line it cannot read).
+/// A command that chooses its own non-zero exit status (e.g. `pmetal doctor`
+/// returns `1` for failures and `2` for warnings).
+#[derive(Debug)]
+pub(crate) struct ExitWithCode {
+    pub(crate) code: u8,
+    pub(crate) message: Option<String>,
+}
+
+impl std::fmt::Display for ExitWithCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.message {
+            Some(msg) => f.write_str(msg),
+            None => write!(f, "exited with status {}", self.code),
+        }
+    }
+}
+
+impl std::error::Error for ExitWithCode {}
+
+/// The exit status of a failed run: 130 for an interrupt, a command's explicit
+/// code for [`ExitWithCode`], or 1 otherwise (2 is also the argument parser's,
+/// for a command line it cannot read).
 fn exit_status(error: &anyhow::Error) -> u8 {
-    if error.is::<Interrupted>() { 130 } else { 1 }
+    if error.is::<Interrupted>() {
+        130
+    } else if let Some(explicit) = error.downcast_ref::<ExitWithCode>() {
+        explicit.code
+    } else {
+        1
+    }
 }
 
 fn main() -> std::process::ExitCode {
@@ -130,7 +156,10 @@ fn main() -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             let status = exit_status(&error);
-            if status != 130 {
+            let silent = error
+                .downcast_ref::<ExitWithCode>()
+                .is_some_and(|e| e.message.is_none());
+            if status != 130 && !silent {
                 eprintln!("Error: {error:#}");
             }
             std::process::ExitCode::from(status)
@@ -766,6 +795,22 @@ async fn tokio_main(
             commands::info::run_info(json).await?;
         }
 
+        Commands::Setup(args) => {
+            commands::setup::run_setup(args)?;
+        }
+
+        Commands::Doctor(args) => {
+            commands::doctor::run_doctor(args)?;
+        }
+
+        Commands::Fit(args) => {
+            commands::fit::run_fit(args)?;
+        }
+
+        Commands::Start(args) => {
+            commands::run_check::run_start(args)?;
+        }
+
         #[cfg(feature = "merge")]
         Commands::Merge(args) => {
             use pmetal_core::jobs::MergeSpec;
@@ -942,5 +987,16 @@ mod tests {
         // Wrapped in context, an interrupt is still one.
         let wrapped = anyhow::Error::from(Interrupted).context("generating");
         assert_eq!(exit_status(&wrapped), 130);
+        // Explicit command exit status (e.g. `pmetal doctor` warn = 2).
+        assert_eq!(
+            exit_status(
+                &ExitWithCode {
+                    code: 2,
+                    message: None,
+                }
+                .into()
+            ),
+            2
+        );
     }
 }

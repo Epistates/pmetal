@@ -2073,4 +2073,380 @@ mod tests {
         mix_logits.eval();
         assert_eq!(mix_logits.shape(), &[1, 3, 32]);
     }
+
+    // --- WeightFormat detection & metadata paths ---
+
+    #[test]
+    fn weight_format_detect_handles_files_case_and_empty_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = dir.path().join("model.GGUF");
+        let st = dir.path().join("model.SAFETENSORS");
+        let other = dir.path().join("readme.txt");
+        std::fs::write(&gguf, b"").unwrap();
+        std::fs::write(&st, b"").unwrap();
+        std::fs::write(&other, b"").unwrap();
+
+        assert_eq!(WeightFormat::detect(&gguf), Some(WeightFormat::Gguf));
+        assert_eq!(WeightFormat::detect(&st), Some(WeightFormat::Safetensors));
+        assert_eq!(WeightFormat::detect(&other), None);
+
+        let empty_dir = tempfile::tempdir().unwrap();
+        assert_eq!(WeightFormat::detect(empty_dir.path()), None);
+    }
+
+    #[test]
+    fn weight_format_detect_recognizes_sharded_safetensors_index() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("model.safetensors.index.json"), b"{}").unwrap();
+        std::fs::write(dir.path().join("fallback.gguf"), b"").unwrap();
+        assert_eq!(
+            WeightFormat::detect(dir.path()),
+            Some(WeightFormat::Safetensors)
+        );
+    }
+
+    #[test]
+    fn weight_format_detect_falls_back_to_single_gguf_in_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("weights.gguf"), b"x").unwrap();
+        assert_eq!(WeightFormat::detect(dir.path()), Some(WeightFormat::Gguf));
+    }
+
+    #[test]
+    fn gemma_gguf_classification_and_norm_offset_policy() {
+        assert_eq!(GemmaGguf::of(Some("gemma")), Some(GemmaGguf::Gemma));
+        assert_eq!(GemmaGguf::of(Some("gemma2")), Some(GemmaGguf::PrePostNorm));
+        assert_eq!(GemmaGguf::of(Some("gemma3")), Some(GemmaGguf::PrePostNorm));
+        assert_eq!(GemmaGguf::of(Some("gemma4")), Some(GemmaGguf::Gemma4));
+        assert_eq!(GemmaGguf::of(Some("llama")), None);
+        assert_eq!(GemmaGguf::of(None), None);
+
+        assert!(GemmaGguf::Gemma.norms_include_the_offset());
+        assert!(GemmaGguf::PrePostNorm.norms_include_the_offset());
+        assert!(!GemmaGguf::Gemma4.norms_include_the_offset());
+    }
+
+    #[test]
+    fn gguf_shape_to_i32_converts_valid_and_rejects_overflow() {
+        assert_eq!(
+            gguf_shape_to_i32(&[4, 16, 32], "t").unwrap(),
+            vec![4, 16, 32]
+        );
+        assert!(gguf_shape_to_i32(&[u64::from(i32::MAX as u32) + 1], "big").is_err());
+        assert!(gguf_shape_to_i32(&[u64::MAX], "huge").is_err());
+    }
+
+    #[test]
+    fn gguf_to_hf_name_maps_mla_shared_experts_and_passthrough() {
+        assert_eq!(
+            WeightLoader::gguf_to_hf_name("blk.2.attn_q_a.weight"),
+            "model.layers.2.self_attn.q_a_proj.weight"
+        );
+        assert_eq!(
+            WeightLoader::gguf_to_hf_name("blk.2.attn_q_b.weight"),
+            "model.layers.2.self_attn.q_b_proj.weight"
+        );
+        assert_eq!(
+            WeightLoader::gguf_to_hf_name("blk.2.attn_q_a_norm.weight"),
+            "model.layers.2.self_attn.q_a_layernorm.weight"
+        );
+        assert_eq!(
+            WeightLoader::gguf_to_hf_name("blk.2.attn_kv_a_mqa.weight"),
+            "model.layers.2.self_attn.kv_a_proj_with_mqa.weight"
+        );
+        assert_eq!(
+            WeightLoader::gguf_to_hf_name("blk.2.attn_kv_b.weight"),
+            "model.layers.2.self_attn.kv_b_proj.weight"
+        );
+        assert_eq!(
+            WeightLoader::gguf_to_hf_name("blk.2.attn_kv_a_norm.weight"),
+            "model.layers.2.self_attn.kv_a_layernorm.weight"
+        );
+        assert_eq!(
+            WeightLoader::gguf_to_hf_name("blk.0.ffn_gate_inp_shexp.weight"),
+            "model.layers.0.mlp.shared_expert_gate.weight"
+        );
+        assert_eq!(
+            WeightLoader::gguf_to_hf_name("custom.unknown.weight"),
+            "custom.unknown.weight"
+        );
+    }
+
+    #[test]
+    fn hf_to_gguf_name_handles_aliases_and_non_numeric_layers() {
+        assert_eq!(
+            WeightLoader::hf_to_gguf_name("model.layers.0.mlp.router.weight"),
+            "blk.0.ffn_gate_inp.weight"
+        );
+        assert_eq!(
+            WeightLoader::hf_to_gguf_name("model.layers.0.block_sparse_moe.gate.weight"),
+            "blk.0.ffn_gate_inp.weight"
+        );
+        assert_eq!(
+            WeightLoader::hf_to_gguf_name("model.layers.0.mlp.switch_mlp.down_proj.weight"),
+            "blk.0.ffn_down_exps.weight"
+        );
+        assert_eq!(
+            WeightLoader::hf_to_gguf_name("model.layers.0.mlp.shared_experts.gate_proj.weight"),
+            "blk.0.ffn_gate_shexp.weight"
+        );
+        assert_eq!(
+            WeightLoader::hf_to_gguf_name("model.layers.notanumber.self_attn.q_proj.weight"),
+            "model.layers.notanumber.self_attn.q_proj.weight"
+        );
+        assert_eq!(
+            WeightLoader::hf_to_gguf_name("vision.patch_embed.weight"),
+            "vision.patch_embed.weight"
+        );
+    }
+
+    #[test]
+    fn gemma4_layer_scalar_name_round_trips() {
+        let hf = "model.layers.5.layer_scalar";
+        let gguf = "blk.5.layer_output_scale.weight";
+        assert_eq!(WeightLoader::hf_to_gguf_name_gemma(hf), gguf);
+        assert_eq!(WeightLoader::gguf_to_hf_name_gemma(gguf), hf);
+    }
+
+    #[test]
+    fn gguf_model_config_missing_required_keys_fail() {
+        use pmetal_gguf::GgufBuilder;
+
+        let dir = tempfile::tempdir().unwrap();
+        let write_and_read = |name: &str, build: &dyn Fn(&mut GgufBuilder)| {
+            let p = dir.path().join(name);
+            let mut b = GgufBuilder::with_model("llama", "incomplete");
+            build(&mut b);
+            b.write_file(&p).unwrap();
+            let model = pmetal_gguf::GgufModel::open(&p).unwrap();
+            GgufModelConfig::from_gguf(model.metadata_content())
+        };
+
+        // Missing vocab_size
+        assert!(
+            write_and_read("no_vocab.gguf", &|b| {
+                b.add_u32("llama.block_count", 1)
+                    .add_u32("llama.embedding_length", 16)
+                    .add_u32("llama.attention.head_count", 2)
+                    .add_u32("llama.feed_forward_length", 32);
+            })
+            .is_err()
+        );
+        // Missing feed_forward_length (and no expert_feed_forward_length)
+        assert!(
+            write_and_read("no_ffn.gguf", &|b| {
+                b.add_u32("llama.block_count", 1)
+                    .add_u32("llama.embedding_length", 16)
+                    .add_u32("llama.attention.head_count", 2)
+                    .add_u32("llama.vocab_size", 64);
+            })
+            .is_err()
+        );
+        // Complete minimal config with defaults
+        let ok = write_and_read("ok.gguf", &|b| {
+            b.add_u32("llama.block_count", 2)
+                .add_u32("llama.embedding_length", 32)
+                .add_u32("llama.attention.head_count", 4)
+                .add_u32("llama.feed_forward_length", 64)
+                .add_u32("llama.vocab_size", 128);
+        })
+        .unwrap();
+        assert_eq!(ok.rms_norm_eps, 1e-5);
+        assert_eq!(ok.rope_theta, 10_000.0);
+        assert_eq!(ok.max_position_embeddings, 4096);
+    }
+
+    #[test]
+    fn gguf_model_config_converters_produce_consistent_dims() {
+        let cfg = GgufModelConfig {
+            architecture: "llama".into(),
+            hidden_size: 64,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            num_kv_heads: Some(2),
+            intermediate_size: 128,
+            vocab_size: 256,
+            rms_norm_eps: 1e-6,
+            rope_theta: 500_000.0,
+            max_position_embeddings: 8192,
+            head_dim: Some(16),
+            rope_dimension_count: Some(8),
+            num_experts: Some(8),
+            num_experts_per_tok: Some(2),
+            moe_intermediate_size: Some(64),
+            q_lora_rank: Some(32),
+            kv_lora_rank: Some(16),
+            key_length_mla: Some(24),
+            value_length_mla: Some(16),
+            ..Default::default()
+        };
+        assert_eq!(cfg.to_llama_config().hidden_size, 64);
+        assert_eq!(cfg.to_qwen2_config().num_hidden_layers, 2);
+        assert_eq!(cfg.to_qwen3_config().head_dim, 16);
+        assert!((cfg.to_phi_config().partial_rotary_factor - 0.5).abs() < 1e-6);
+        assert_eq!(cfg.to_mistral_config().vocab_size, 256);
+        assert_eq!(cfg.to_mixtral_config().num_local_experts, 8);
+        assert_eq!(cfg.to_olmoe_config().num_experts, 8);
+        assert_eq!(cfg.to_qwen3_moe_config().num_experts, 8);
+        assert_eq!(cfg.to_glm4_moe_config().n_routed_experts, Some(8));
+        assert_eq!(cfg.to_deepseek_config().model_type, "deepseek_v3");
+        assert_eq!(cfg.to_qwen3_next_config().num_experts, 8);
+
+        let mut ds_v2 = cfg;
+        ds_v2.q_lora_rank = None;
+        assert_eq!(ds_v2.to_deepseek_config().model_type, "deepseek_v2");
+    }
+
+    #[test]
+    fn remap_gguf_moe_weights_routes_mixtral_qwen_and_deepseek_keys() {
+        use crate::dispatcher::ModelArchitecture;
+
+        let make = || {
+            let mut m = HashMap::new();
+            m.insert(
+                "model.layers.0.mlp.experts.gate_proj.weight".into(),
+                Array::from_f32_slice(&[1.0], &[1]),
+            );
+            m.insert(
+                "model.layers.0.mlp.experts.up_proj.weight".into(),
+                Array::from_f32_slice(&[1.0], &[1]),
+            );
+            m.insert(
+                "model.layers.0.mlp.experts.down_proj.weight".into(),
+                Array::from_f32_slice(&[1.0], &[1]),
+            );
+            m.insert(
+                "model.layers.0.mlp.gate.weight".into(),
+                Array::from_f32_slice(&[1.0], &[1]),
+            );
+            m.insert(
+                "model.layers.0.mlp.shared_expert.up_proj.weight".into(),
+                Array::from_f32_slice(&[1.0], &[1]),
+            );
+            m
+        };
+
+        let mut mix = make();
+        remap_gguf_moe_weights(ModelArchitecture::Mixtral, &mut mix);
+        assert!(mix.contains_key("model.layers.0.block_sparse_moe.switch_mlp.gate_proj.weight"));
+        assert!(mix.contains_key("model.layers.0.block_sparse_moe.gate.weight"));
+
+        let mut qwen = make();
+        remap_gguf_moe_weights(ModelArchitecture::Qwen3MoE, &mut qwen);
+        assert!(qwen.contains_key("model.layers.0.mlp.switch_mlp.up_proj.weight"));
+        assert!(qwen.contains_key("model.layers.0.mlp.gate.weight"));
+
+        let mut ds = make();
+        remap_gguf_moe_weights(ModelArchitecture::DeepSeek, &mut ds);
+        assert!(ds.contains_key("model.layers.0.mlp.shared_experts.up_proj.weight"));
+    }
+
+    #[test]
+    fn name_phi3_fused_tensors_renames_only_when_separate_gate_absent() {
+        let mut weights = HashMap::new();
+        weights.insert(
+            "model.layers.0.attn_qkv.weight".into(),
+            Array::from_f32_slice(&[1.0], &[1]),
+        );
+        weights.insert(
+            "model.layers.0.mlp.up_proj.weight".into(),
+            Array::from_f32_slice(&[1.0], &[1]),
+        );
+        // Layer 1 has an explicit gate_proj -> up_proj stays untouched.
+        weights.insert(
+            "model.layers.1.mlp.gate_proj.weight".into(),
+            Array::from_f32_slice(&[1.0], &[1]),
+        );
+        weights.insert(
+            "model.layers.1.mlp.up_proj.weight".into(),
+            Array::from_f32_slice(&[1.0], &[1]),
+        );
+
+        name_phi3_fused_tensors(&mut weights);
+        assert!(weights.contains_key("model.layers.0.self_attn.qkv_proj.weight"));
+        assert!(weights.contains_key("model.layers.0.mlp.gate_up_proj.weight"));
+        assert!(weights.contains_key("model.layers.1.mlp.up_proj.weight"));
+        assert!(!weights.contains_key("model.layers.1.mlp.gate_up_proj.weight"));
+    }
+
+    #[test]
+    fn gemma3_subtracts_norm_offset_while_gemma4_preserves_raw_norms() {
+        use pmetal_gguf::GgufBuilder;
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_norm_gguf = |arch: &str, name: &str| {
+            let p = dir.path().join(name);
+            let mut b = GgufBuilder::with_model(arch, name);
+            b.add_f32_tensor("output_norm.weight", vec![4], vec![2.5; 4]);
+            b.add_f32_tensor("blk.0.attn_norm.weight", vec![4], vec![3.0; 4]);
+            b.write_file(&p).unwrap();
+            p
+        };
+
+        let g3 = WeightLoader::load_gguf(make_norm_gguf("gemma3", "g3.gguf")).unwrap();
+        let mut g3_norm = g3["model.norm.weight"].clone();
+        assert_eq!(g3_norm.to_f32_vec(4).unwrap(), vec![1.5; 4]);
+
+        let g4 = WeightLoader::load_gguf(make_norm_gguf("gemma4", "g4.gguf")).unwrap();
+        let mut g4_norm = g4["model.norm.weight"].clone();
+        assert_eq!(g4_norm.to_f32_vec(4).unwrap(), vec![2.5; 4]);
+    }
+
+    #[test]
+    fn load_gguf_preserves_f16_bf16_f32_native_dtypes() {
+        use pmetal_gguf::{GgmlType, GgufBuilder};
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("dtypes.gguf");
+        let mut b = GgufBuilder::with_model("llama", "dtypes");
+        b.add_f32_tensor("output_norm.weight", vec![4], vec![1.0; 4]);
+        b.add_raw_tensor(
+            "token_embd.weight",
+            vec![2, 4],
+            GgmlType::F16,
+            vec![0u8; 16],
+        );
+        b.add_raw_tensor("output.weight", vec![2, 4], GgmlType::Bf16, vec![0u8; 16]);
+        b.write_file(&p).unwrap();
+
+        let (weights, quantized) = WeightLoader::load_gguf_with_quantized_set(&p).unwrap();
+        assert_eq!(weights["model.norm.weight"].dtype(), Dtype::Float32);
+        assert_eq!(weights["model.embed_tokens.weight"].dtype(), Dtype::Float16);
+        assert_eq!(weights["lm_head.weight"].dtype(), Dtype::Bfloat16);
+        assert!(quantized.is_empty());
+        assert_eq!(get_gguf_architecture(&p).unwrap().as_deref(), Some("llama"));
+    }
+
+    #[test]
+    fn gemma4_config_from_path_refuses_per_layer_input_and_moe() {
+        use pmetal_gguf::GgufBuilder;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ple = dir.path().join("gemma4_ple.gguf");
+        let mut b = GgufBuilder::with_model("gemma4", "ple");
+        b.add_u32("gemma4.embedding_length_per_layer_input", 16);
+        b.write_file(&ple).unwrap();
+        assert!(gemma4_config_from_path(&ple).is_err());
+
+        let moe = dir.path().join("gemma4_moe.gguf");
+        let mut b2 = GgufBuilder::with_model("gemma4", "moe");
+        b2.add_f32_tensor("blk.0.ffn_gate_inp.weight", vec![4, 8], vec![0.0; 32]);
+        b2.write_file(&moe).unwrap();
+        assert!(gemma4_config_from_path(&moe).is_err());
+    }
+
+    #[test]
+    fn set_longrope_factors_errors_on_one_sided_tensor() {
+        let mut cfg = GgufModelConfig::default();
+        assert!(cfg.set_longrope_factors(Some(&[1.0, 2.0]), None).is_err());
+        assert!(cfg.set_longrope_factors(None, Some(&[1.0, 2.0])).is_err());
+        assert!(cfg.set_longrope_factors(None, None).is_ok());
+        assert!(cfg.rope_scaling.is_none());
+    }
+
+    #[test]
+    fn find_gguf_file_in_empty_dir_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(find_gguf_file_in_dir(dir.path()).is_err());
+    }
 }

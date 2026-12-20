@@ -252,7 +252,6 @@ pub async fn tags(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let mut models = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let now = Utc::now().to_rfc3339();
-    let active_bytes = pmetal_runtime::inline_array::get_active_memory();
     let push_engine = |models: &mut Vec<Value>,
                        seen: &mut std::collections::HashSet<String>,
                        id: &str,
@@ -263,7 +262,7 @@ pub async fn tags(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 "name": id,
                 "model": id,
                 "modified_at": now,
-                "size": active_bytes,
+                "size": meta.model_size_bytes,
                 "digest": format!("pmetal:{id}"),
                 "details": {
                     "format": "mlx",
@@ -277,13 +276,27 @@ pub async fn tags(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     if let Ok(engine) = state.llm() {
         push_engine(&mut models, &mut seen, engine.model_id(), engine);
         let meta = engine.model_metadata();
-        for adapter in state.adapters.list() {
+        let adapters = state.adapters.list();
+        let adapter_sizes: Vec<u64> = if adapters.is_empty() {
+            Vec::new()
+        } else {
+            let paths: Vec<std::path::PathBuf> = adapters.iter().map(|a| a.path.clone()).collect();
+            tokio::task::spawn_blocking(move || {
+                paths
+                    .iter()
+                    .map(|path| model_footprint_bytes(path))
+                    .collect()
+            })
+            .await
+            .unwrap_or_else(|_| vec![0u64; adapters.len()])
+        };
+        for (adapter, size_bytes) in adapters.into_iter().zip(adapter_sizes) {
             if seen.insert(adapter.name.clone()) {
                 models.push(json!({
                     "name": adapter.name,
                     "model": adapter.name,
                     "modified_at": now,
-                    "size": active_bytes,
+                    "size": size_bytes,
                     "digest": format!("pmetal-adapter:{}", adapter.name),
                     "details": {
                         "parent_model": adapter.base_model,
@@ -300,14 +313,25 @@ pub async fn tags(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         push_engine(&mut models, &mut seen, &id, &engine);
     }
     if state.llm_pool.has_loader() {
-        for cached in pmetal_hub::list_cached_models() {
-            if seen.insert(cached.repo_id.clone()) {
+        let cached_models = tokio::task::spawn_blocking(|| {
+            pmetal_hub::list_cached_models()
+                .into_iter()
+                .map(|cached| {
+                    let size = model_footprint_bytes(&cached.snapshot);
+                    (cached.repo_id, size)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        for (repo_id, size_bytes) in cached_models {
+            if seen.insert(repo_id.clone()) {
                 models.push(json!({
-                    "name": cached.repo_id,
-                    "model": cached.repo_id,
+                    "name": repo_id,
+                    "model": repo_id,
                     "modified_at": now,
-                    "size": 0u64,
-                    "digest": format!("pmetal-cached:{}", cached.repo_id),
+                    "size": size_bytes,
+                    "digest": format!("pmetal-cached:{repo_id}"),
                     "details": {
                         "format": "mlx",
                         "family": "llm",
@@ -338,19 +362,24 @@ pub async fn tags(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(json!({ "models": models }))
 }
 
+/// Measure a cached model or adapter's on-disk footprint in bytes.
+fn model_footprint_bytes(path: &std::path::Path) -> u64 {
+    pmetal_hub::local::dir_size(path)
+}
+
 /// `GET /api/ps` & `GET /ollama/api/ps`
 pub async fn ps(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let mut models = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let active_bytes = pmetal_runtime::inline_array::get_active_memory();
     let mut push = |id: &str, engine: &crate::engine::InferenceEngine| {
         if seen.insert(id.to_owned()) {
             let meta = engine.model_metadata();
+            let size_bytes = meta.model_size_bytes;
             models.push(json!({
                 "name": id,
                 "model": id,
-                "size": active_bytes,
-                "size_vram": active_bytes,
+                "size": size_bytes,
+                "size_vram": size_bytes,
                 "digest": format!("pmetal:{id}"),
                 "details": {
                     "format": "mlx",
@@ -411,6 +440,8 @@ pub async fn show(
 /// `POST /api/chat` & `POST /ollama/api/chat`
 pub async fn chat(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    crate::auth_scope::MaybeAuth(auth): crate::auth_scope::MaybeAuth,
     ApiJson(req): ApiJson<OllamaChatRequest>,
 ) -> Result<Response, ServeError> {
     let (engine, resolved) = state.resolve_llm_or_load(&req.model).await?;
@@ -452,7 +483,7 @@ pub async fn chat(
     let stops = resolve_stop_sequences(opts.stop.as_deref(), None, &engine)?;
     let sampling = opts.to_sampling_request(engine.room_after(0).unwrap_or(0));
 
-    let prepared = generate::prepare(
+    let mut prepared = generate::prepare(
         &engine,
         &messages,
         &tool_plan,
@@ -463,6 +494,10 @@ pub async fn chat(
         resolved.adapter,
     )
     .await?;
+    prepared
+        .prompt
+        .set_cache_salt(state.derive_cache_salt(&headers, auth.as_ref()));
+    let cache_why_slot = prepared.prompt.attach_cache_why();
     let prompt_tokens = prepared.prompt.input_ids.len();
     let event_stream = generate::start_choice(
         &state,
@@ -476,6 +511,7 @@ pub async fn chat(
     if !req.stream {
         let collected = generate::collect(event_stream).await?;
         drop(permit);
+        let cache_why = crate::routes::record_cache_why_slot(&state.telemetry, &cache_why_slot);
         let mut message = json!({
             "role": "assistant",
             "content": collected.content,
@@ -499,15 +535,21 @@ pub async fn chat(
             message,
             None,
         );
-        return Ok(Json(body).into_response());
+        let mut response = Json(body).into_response();
+        crate::routes::attach_cache_why_header(&mut response, cache_why);
+        return Ok(response);
     }
 
     Ok(ndjson_response(async_stream_ndjson(
-        OllamaStreamMode::Chat,
-        served_model,
-        prompt_tokens,
-        started,
-        permit,
+        NdjsonStreamMeta {
+            mode: OllamaStreamMode::Chat,
+            model: served_model,
+            prompt_tokens,
+            started,
+            permit,
+            app_state: Arc::clone(&state),
+            cache_why_slot,
+        },
         event_stream,
     )))
 }
@@ -515,6 +557,8 @@ pub async fn chat(
 /// `POST /api/generate` & `POST /ollama/api/generate`
 pub async fn generate_text(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    crate::auth_scope::MaybeAuth(auth): crate::auth_scope::MaybeAuth,
     ApiJson(req): ApiJson<OllamaGenerateRequest>,
 ) -> Result<Response, ServeError> {
     let (engine, resolved) = state.resolve_llm_or_load(&req.model).await?;
@@ -529,7 +573,7 @@ pub async fn generate_text(
     let stops = resolve_stop_sequences(opts.stop.as_deref(), None, &engine)?;
     let sampling = opts.to_sampling_request(engine.room_after(0).unwrap_or(0));
 
-    let prepared = if req.raw {
+    let mut prepared = if req.raw {
         let ids = engine.tokenize(&req.prompt)?;
         generate::prepare_raw(&engine, ids, &sampling, &stops, resolved.adapter)?
     } else {
@@ -554,6 +598,10 @@ pub async fn generate_text(
         .await?
     };
 
+    prepared
+        .prompt
+        .set_cache_salt(state.derive_cache_salt(&headers, auth.as_ref()));
+    let cache_why_slot = prepared.prompt.attach_cache_why();
     let prompt_tokens = prepared.prompt.input_ids.len();
     let event_stream =
         generate::start_choice(&state, &engine, &prepared.prompt, &prepared.params, None);
@@ -562,6 +610,7 @@ pub async fn generate_text(
     if !req.stream {
         let collected = generate::collect(event_stream).await?;
         drop(permit);
+        let cache_why = crate::routes::record_cache_why_slot(&state.telemetry, &cache_why_slot);
         let body = ollama_done_body(
             OllamaDone {
                 model: &served_model,
@@ -575,15 +624,21 @@ pub async fn generate_text(
             json!(collected.content),
             Some(&collected.reasoning),
         );
-        return Ok(Json(body).into_response());
+        let mut response = Json(body).into_response();
+        crate::routes::attach_cache_why_header(&mut response, cache_why);
+        return Ok(response);
     }
 
     Ok(ndjson_response(async_stream_ndjson(
-        OllamaStreamMode::Generate,
-        served_model,
-        prompt_tokens,
-        started,
-        permit,
+        NdjsonStreamMeta {
+            mode: OllamaStreamMode::Generate,
+            model: served_model,
+            prompt_tokens,
+            started,
+            permit,
+            app_state: Arc::clone(&state),
+            cache_why_slot,
+        },
         event_stream,
     )))
 }
@@ -601,25 +656,43 @@ fn ndjson_line(value: &Value) -> Result<String, std::io::Error> {
     Ok(line)
 }
 
-fn async_stream_ndjson(
+struct NdjsonStreamMeta {
     mode: OllamaStreamMode,
     model: String,
     prompt_tokens: usize,
     started: Instant,
     permit: tokio::sync::OwnedSemaphorePermit,
+    app_state: Arc<AppState>,
+    cache_why_slot: Arc<std::sync::atomic::AtomicU8>,
+}
+
+fn async_stream_ndjson(
+    meta: NdjsonStreamMeta,
     events: impl futures::Stream<Item = ChoiceEvent> + Send + 'static,
 ) -> impl futures::Stream<Item = Result<String, std::io::Error>> + Send + 'static {
+    let mode = meta.mode;
     let state = (
         Box::pin(events),
-        model,
-        prompt_tokens,
-        started,
-        Some(permit),
+        meta.model,
+        meta.prompt_tokens,
+        meta.started,
+        Some(meta.permit),
+        meta.app_state,
+        meta.cache_why_slot,
         false,
     );
     futures::stream::unfold(
         state,
-        move |(mut events, model, prompt_tokens, started, permit, done)| async move {
+        move |(
+            mut events,
+            model,
+            prompt_tokens,
+            started,
+            permit,
+            app_state,
+            cache_why_slot,
+            done,
+        )| async move {
             if done {
                 return None;
             }
@@ -676,6 +749,7 @@ fn async_stream_ndjson(
                     | (_, ChoiceEvent::PromptLogprobs(_)) => continue,
                     (mode, ChoiceEvent::Done(fin)) => {
                         drop(permit);
+                        crate::routes::record_cache_why_slot(&app_state.telemetry, &cache_why_slot);
                         let (payload_key, payload_val) = match mode {
                             OllamaStreamMode::Chat => {
                                 ("message", json!({ "role": "assistant", "content": "" }))
@@ -695,10 +769,23 @@ fn async_stream_ndjson(
                             payload_val,
                             None,
                         ));
-                        return Some((line, (events, model, prompt_tokens, started, None, true)));
+                        return Some((
+                            line,
+                            (
+                                events,
+                                model,
+                                prompt_tokens,
+                                started,
+                                None,
+                                app_state,
+                                cache_why_slot,
+                                true,
+                            ),
+                        ));
                     }
                     (_, ChoiceEvent::Failed(fail)) => {
                         drop(permit);
+                        crate::routes::record_cache_why_slot(&app_state.telemetry, &cache_why_slot);
                         let msg = match &fail {
                             crate::assemble::Failure::Timeout(secs) => {
                                 format!("request timed out after {secs} seconds")
@@ -715,10 +802,34 @@ fn async_stream_ndjson(
                             "done": true,
                             "done_reason": "error",
                         }));
-                        return Some((line, (events, model, prompt_tokens, started, None, true)));
+                        return Some((
+                            line,
+                            (
+                                events,
+                                model,
+                                prompt_tokens,
+                                started,
+                                None,
+                                app_state,
+                                cache_why_slot,
+                                true,
+                            ),
+                        ));
                     }
                 };
-                return Some((line, (events, model, prompt_tokens, started, permit, false)));
+                return Some((
+                    line,
+                    (
+                        events,
+                        model,
+                        prompt_tokens,
+                        started,
+                        permit,
+                        app_state,
+                        cache_why_slot,
+                        false,
+                    ),
+                ));
             }
             drop(permit);
             None
@@ -820,13 +931,18 @@ pub async fn embed(
     })))
 }
 
+/// Select the first embedding vector for legacy `/api/embeddings` responses.
+fn first_embedding(embeddings: Vec<Vec<f32>>) -> Vec<f32> {
+    embeddings.into_iter().next().unwrap_or_default()
+}
+
 /// `POST /api/embeddings` & `POST /ollama/api/embeddings` (legacy single-vector shape)
 pub async fn embeddings(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<OllamaEmbedRequest>,
 ) -> Result<impl IntoResponse, ServeError> {
-    let (_, mut embeddings, _, _) = run_ollama_embed(&state, req).await?;
-    let embedding = embeddings.pop().unwrap_or_default();
+    let (_, embeddings, _, _) = run_ollama_embed(&state, req).await?;
+    let embedding = first_embedding(embeddings);
     Ok(Json(json!({ "embedding": embedding })))
 }
 
@@ -963,10 +1079,17 @@ pub async fn delete_model(
         return Err(ServeError::invalid("model", "`model` must not be empty"));
     }
     let unloaded = state.unload_model(model).await;
-    let evicted = match pmetal_hub::evict_model(model) {
-        Ok(()) => true,
-        Err(err) => {
+    let model_owned = model.to_owned();
+    let evicted = match tokio::task::spawn_blocking(move || pmetal_hub::evict_model(&model_owned))
+        .await
+    {
+        Ok(Ok(())) => true,
+        Ok(Err(err)) => {
             tracing::warn!(model = %model, error = %err, "Ollama delete cache eviction skipped/failed");
+            false
+        }
+        Err(err) => {
+            tracing::warn!(model = %model, error = %err, "Ollama delete cache eviction task failed");
             false
         }
     };
@@ -1063,5 +1186,28 @@ mod tests {
                 "{method} {path} must reject key-less cross-origin"
             );
         }
+    }
+
+    #[test]
+    fn legacy_embeddings_selects_first_vector_not_last() {
+        let first = vec![1.0_f32, 2.0, 3.0];
+        let second = vec![9.0_f32, 8.0, 7.0];
+        assert_eq!(first_embedding(vec![first.clone(), second]), first);
+        assert!(first_embedding(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn model_footprint_bytes_reports_actual_disk_size() {
+        let dir = std::env::temp_dir().join(format!("pmetal-ollama-size-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_a = dir.join("model.safetensors");
+        let file_b = dir.join("config.json");
+        std::fs::write(&file_a, vec![0u8; 384]).unwrap();
+        std::fs::write(&file_b, vec![0u8; 128]).unwrap();
+
+        assert_eq!(model_footprint_bytes(&file_a), 384);
+        assert_eq!(model_footprint_bytes(&dir), 512);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

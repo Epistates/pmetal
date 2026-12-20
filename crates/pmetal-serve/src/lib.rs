@@ -33,8 +33,10 @@
 //! `POST /v1/systemone`, `GET /v1/models` and `GET /health`; see [`decision`].
 
 pub mod adapters;
+pub mod admission;
 pub mod anthropic;
 pub mod assemble;
+pub mod auth_scope;
 #[cfg(feature = "distributed")]
 pub mod cluster;
 pub mod continuous_batch;
@@ -78,6 +80,8 @@ pub use adapters::{
     AdapterInfo, AdapterRegistry, LoadedAdapterMeta, ModelResolution, RegisterAdapterRequest,
     ResolvedModel,
 };
+pub use admission::AdmissionConfig;
+pub use auth_scope::{ApiKeyScope, ApiKeyStore, AuthenticatedKey};
 pub use continuous_batch::{
     BatcherConfig, ContinuousBatcher, EnqueueError, FinishReason, PrefillChunk, SlotId, SlotParams,
     SlotState, Step,
@@ -96,7 +100,7 @@ pub use engine::{
 pub use image_gen::{FluxImageGenerator, ImageGenEngine, ImageGenModel};
 #[cfg(feature = "image")]
 pub use image_upscale::{ImageUpscaleEngine, ImageUpscaler, KandinskyUpscaler};
-pub use models::{LlmLoader, LlmPool, ModelSlot, ServedModels};
+pub use models::{LlmLoader, LlmPool, ModelSlot, PooledEngineLease, ServedModels};
 #[cfg(feature = "music")]
 pub use music::{AceMusicGenerator, MusicEngine, MusicGenerator};
 pub use pmetal_hub::web_search;

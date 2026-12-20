@@ -52,18 +52,108 @@
 //! is configured, evicted RAM entries spill to SSD as `.safetensors` + `.json`
 //! sidecars and promote back on subsequent cache hits (even across restarts).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 
 use pmetal_runtime::compat::Exception;
 
 use crate::kv_cache::{KVCache, KVCacheConfig, MambaCache};
-use crate::prefix_disk::{PrefixDiskTier, RadixEntryMeta, RadixNode, is_prefix_eligible};
+use crate::prefix_disk::{
+    PrefixDiskTier, RadixEntryMeta, RadixNode, common_prefix, is_prefix_eligible,
+};
+
+/// Maximum number of recently evicted or namespace-switched prefix summaries
+/// retained for [`CacheWhy`] miss diagnostics.
+const MAX_DIAGNOSTIC_HISTORY: usize = 64;
+
+/// Leading tokens retained per diagnostic summary entry.
+const DIAGNOSTIC_PREFIX_TOKENS: usize = 32;
+
+/// Diagnostic reason explaining why a prefix-cache lookup hit or missed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CacheWhy {
+    /// A matching prefix was restored from RAM or the SSD tier.
+    Hit,
+    /// Prefix caching is disabled (`max_entries == 0` with no disk tier) or
+    /// bypassed for this request (e.g. multimodal input, prompt logprobs, or ANE).
+    Disabled,
+    /// Prompt had fewer than 2 tokens (at least one suffix token must remain).
+    LengthTooShort,
+    /// A matching prefix exists in the cache, but under a different tenant `cache_salt`.
+    SaltMismatch,
+    /// A matching prefix belonged to a different model or LoRA adapter namespace.
+    AdapterMismatch,
+    /// A matching prefix for this salt was previously cached but evicted or flushed.
+    Evicted,
+    /// No matching prefix exists in the cache (or could not be rolled back).
+    NoPrefix,
+}
+
+impl CacheWhy {
+    /// Wire/metric string representation for `x-pmetal-cache-why` and Prometheus labels.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hit => "hit",
+            Self::Disabled => "disabled",
+            Self::LengthTooShort => "length_too_short",
+            Self::SaltMismatch => "salt_mismatch",
+            Self::AdapterMismatch => "adapter_mismatch",
+            Self::Evicted => "evicted",
+            Self::NoPrefix => "no_prefix",
+        }
+    }
+
+    /// Compact non-zero discriminant suitable for lock-free `AtomicU8` transport.
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Hit => 1,
+            Self::Disabled => 2,
+            Self::LengthTooShort => 3,
+            Self::SaltMismatch => 4,
+            Self::AdapterMismatch => 5,
+            Self::Evicted => 6,
+            Self::NoPrefix => 7,
+        }
+    }
+
+    /// Decode a discriminant previously produced by [`Self::to_u8`].
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Hit),
+            2 => Some(Self::Disabled),
+            3 => Some(Self::LengthTooShort),
+            4 => Some(Self::SaltMismatch),
+            5 => Some(Self::AdapterMismatch),
+            6 => Some(Self::Evicted),
+            7 => Some(Self::NoPrefix),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for CacheWhy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Result of a diagnostic prefix-cache lookup, pairing any restored [`PrefixHit`]
+/// with its [`CacheWhy`] reason.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct PrefixLookupOutcome {
+    /// Restored prefix hit, if one matched.
+    pub hit: Option<PrefixHit>,
+    /// Diagnostic explanation for the lookup outcome.
+    pub why: CacheWhy,
+}
 
 /// One cached prefix.
 struct Entry {
     tokens: Vec<u32>,
     model_namespace: String,
+    cache_salt: u64,
     mamba_num_layers: Option<usize>,
     cache: KVCache,
     /// Recurrent state snapshots keyed by token position (`1..=tokens.len()`),
@@ -114,6 +204,10 @@ pub struct PrefixCache {
     lru: BTreeSet<(u64, u64)>,
     disk: Option<PrefixDiskTier>,
     model_namespace: String,
+    /// Leading token summaries `(tokens, cache_salt)` of recently evicted/flushed RAM entries.
+    evicted_prefixes: VecDeque<(Vec<u32>, u64)>,
+    /// Leading token summaries `(tokens, cache_salt)` cleared during namespace/adapter switches.
+    prior_namespace_prefixes: VecDeque<(Vec<u32>, u64)>,
     next_id: u64,
     max_entries: usize,
     max_bytes: usize,
@@ -143,6 +237,8 @@ impl PrefixCache {
             lru: BTreeSet::new(),
             disk: None,
             model_namespace: String::new(),
+            evicted_prefixes: VecDeque::new(),
+            prior_namespace_prefixes: VecDeque::new(),
             next_id: 1,
             max_entries,
             max_bytes,
@@ -168,6 +264,13 @@ impl PrefixCache {
         if next != self.model_namespace {
             let ids: Vec<u64> = self.entries.keys().copied().collect();
             for id in ids {
+                if let Some(entry) = self.entries.get(&id) {
+                    Self::record_diagnostic_prefix(
+                        &mut self.prior_namespace_prefixes,
+                        &entry.tokens,
+                        entry.cache_salt,
+                    );
+                }
                 self.remove_entry(id, true);
             }
             self.radix = RadixNode::default();
@@ -175,6 +278,47 @@ impl PrefixCache {
             self.current_bytes = 0;
             self.model_namespace = next;
         }
+    }
+
+    fn disk_namespace_for(model_namespace: &str, cache_salt: u64) -> String {
+        if cache_salt == 0 {
+            model_namespace.to_owned()
+        } else {
+            format!("{model_namespace}|salt={cache_salt:016x}")
+        }
+    }
+
+    fn record_diagnostic_prefix(
+        queue: &mut VecDeque<(Vec<u32>, u64)>,
+        tokens: &[u32],
+        cache_salt: u64,
+    ) {
+        if tokens.is_empty() {
+            return;
+        }
+        let sample = tokens[..tokens.len().min(DIAGNOSTIC_PREFIX_TOKENS)].to_vec();
+        if queue.len() >= MAX_DIAGNOSTIC_HISTORY {
+            queue.pop_front();
+        }
+        queue.push_back((sample, cache_salt));
+    }
+
+    fn matches_diagnostic_prefix(
+        queue: &VecDeque<(Vec<u32>, u64)>,
+        incoming: &[u32],
+        cache_salt: u64,
+    ) -> bool {
+        let max_usable = incoming.len().saturating_sub(1);
+        if max_usable == 0 {
+            return false;
+        }
+        queue.iter().any(|(stored, salt)| {
+            if *salt != cache_salt || stored.is_empty() {
+                return false;
+            }
+            let threshold = stored.len().min(max_usable).clamp(1, 4);
+            common_prefix(stored, incoming) >= threshold
+        })
     }
 
     /// Current active model/adapter namespace.
@@ -260,12 +404,8 @@ impl PrefixCache {
             let eligible = is_prefix_eligible(&old.tokens, &old.mark_positions);
             self.radix.remove(&old.tokens, id, eligible);
             if spill_to_disk && let Some(disk) = &mut self.disk {
-                disk.store(
-                    &old.tokens,
-                    &old.cache,
-                    &old.recurrent_marks,
-                    &old.model_namespace,
-                );
+                let disk_ns = Self::disk_namespace_for(&old.model_namespace, old.cache_salt);
+                disk.store(&old.tokens, &old.cache, &old.recurrent_marks, &disk_ns);
             }
         }
     }
@@ -333,7 +473,8 @@ impl PrefixCache {
         incoming: &[u32],
         kv_config: &KVCacheConfig,
     ) -> Result<Option<PrefixHit>, Exception> {
-        self.lookup_impl(incoming, kv_config, None)
+        self.lookup_impl(incoming, kv_config, None, 0)
+            .map(|outcome| outcome.hit)
     }
 
     /// Like [`Self::find_longest_prefix`], but strictly isolates hybrid vs
@@ -347,7 +488,34 @@ impl PrefixCache {
         kv_config: &KVCacheConfig,
         expected_mamba_layers: Option<usize>,
     ) -> Result<Option<PrefixHit>, Exception> {
-        self.lookup_impl(incoming, kv_config, Some(expected_mamba_layers))
+        self.lookup_impl(incoming, kv_config, Some(expected_mamba_layers), 0)
+            .map(|outcome| outcome.hit)
+    }
+
+    /// Like [`Self::find_longest_prefix_for`], scoped to a tenant `cache_salt`
+    /// so distinct tenants never share or collide on KV prefix entries.
+    pub fn find_longest_prefix_with_salt(
+        &mut self,
+        incoming: &[u32],
+        kv_config: &KVCacheConfig,
+        expected_mamba_layers: Option<usize>,
+        cache_salt: u64,
+    ) -> Result<Option<PrefixHit>, Exception> {
+        self.lookup_impl(incoming, kv_config, Some(expected_mamba_layers), cache_salt)
+            .map(|outcome| outcome.hit)
+    }
+
+    /// Look up the longest matching prefix for `incoming` under `cache_salt`,
+    /// returning both any restored [`PrefixHit`] and a [`CacheWhy`] diagnostic
+    /// explaining why the lookup hit or missed.
+    pub fn lookup_with_diagnostics(
+        &mut self,
+        incoming: &[u32],
+        kv_config: &KVCacheConfig,
+        expected_mamba_layers: Option<usize>,
+        cache_salt: u64,
+    ) -> Result<PrefixLookupOutcome, Exception> {
+        self.lookup_impl(incoming, kv_config, Some(expected_mamba_layers), cache_salt)
     }
 
     fn lookup_impl(
@@ -355,13 +523,40 @@ impl PrefixCache {
         incoming: &[u32],
         kv_config: &KVCacheConfig,
         expected_mamba_layers: Option<Option<usize>>,
-    ) -> Result<Option<PrefixHit>, Exception> {
+        cache_salt: u64,
+    ) -> Result<PrefixLookupOutcome, Exception> {
+        if !self.is_enabled() {
+            self.misses = self.misses.saturating_add(1);
+            return Ok(PrefixLookupOutcome {
+                hit: None,
+                why: CacheWhy::Disabled,
+            });
+        }
         if let Some(disk) = &mut self.disk {
             disk.reap_completed();
         }
-        if incoming.len() < 2 || (self.entries.is_empty() && self.disk_len() == 0) {
+        if incoming.len() < 2 {
             self.misses = self.misses.saturating_add(1);
-            return Ok(None);
+            return Ok(PrefixLookupOutcome {
+                hit: None,
+                why: CacheWhy::LengthTooShort,
+            });
+        }
+        if self.entries.is_empty() && self.disk_len() == 0 {
+            self.misses = self.misses.saturating_add(1);
+            let why = if Self::matches_diagnostic_prefix(
+                &self.prior_namespace_prefixes,
+                incoming,
+                cache_salt,
+            ) {
+                CacheWhy::AdapterMismatch
+            } else if Self::matches_diagnostic_prefix(&self.evicted_prefixes, incoming, cache_salt)
+            {
+                CacheWhy::Evicted
+            } else {
+                CacheWhy::NoPrefix
+            };
+            return Ok(PrefixLookupOutcome { hit: None, why });
         }
 
         #[derive(Clone, Copy)]
@@ -372,10 +567,17 @@ impl PrefixCache {
             id: u64,
         }
 
+        let mut saw_namespace_mismatch = false;
+        let mut saw_salt_mismatch = false;
         let mut merged: Vec<Cand> = Vec::new();
         for (usable, id) in self.radix.find_candidates(incoming, &self.entries) {
             let entry = &self.entries[&id];
             if entry.model_namespace != self.model_namespace {
+                saw_namespace_mismatch = true;
+                continue;
+            }
+            if entry.cache_salt != cache_salt {
+                saw_salt_mismatch = true;
                 continue;
             }
             if let Some(want_mamba) = expected_mamba_layers
@@ -390,13 +592,11 @@ impl PrefixCache {
                 id,
             });
         }
+        let disk_ns = Self::disk_namespace_for(&self.model_namespace, cache_salt);
         if let Some(disk) = self.disk.as_ref() {
-            for (usable, id) in disk.find_candidates(
-                incoming,
-                kv_config,
-                &self.model_namespace,
-                expected_mamba_layers,
-            ) {
+            for (usable, id) in
+                disk.find_candidates(incoming, kv_config, &disk_ns, expected_mamba_layers)
+            {
                 merged.push(Cand {
                     usable,
                     is_ram: false,
@@ -411,7 +611,12 @@ impl PrefixCache {
         for cand in merged {
             if cand.is_ram {
                 match self.try_restore_entry(cand.id, cand.usable, kv_config) {
-                    Ok(Some(hit)) => return Ok(Some(hit)),
+                    Ok(Some(hit)) => {
+                        return Ok(PrefixLookupOutcome {
+                            hit: Some(hit),
+                            why: CacheWhy::Hit,
+                        });
+                    }
                     Ok(None) => continue,
                     Err(e) => {
                         if config_err.is_none() {
@@ -424,7 +629,7 @@ impl PrefixCache {
                     cand.id,
                     cand.usable,
                     kv_config,
-                    &self.model_namespace,
+                    &disk_ns,
                     expected_mamba_layers,
                 )
             {
@@ -456,18 +661,22 @@ impl PrefixCache {
                         &loaded.tokens,
                         &loaded.cache,
                         loaded.recurrent_marks,
+                        cache_salt,
                         false,
                     );
                     // Guarantee promoted cache also uses a frozen shared prefix.
                     let id = self.next_id.saturating_sub(1);
                     restored.freeze_shared_prefix(id);
                     self.hits = self.hits.saturating_add(1);
-                    return Ok(Some(PrefixHit {
-                        prefix_len: loaded.usable_len,
-                        restored_cache: restored,
-                        restored_state,
-                        preserved_marks,
-                    }));
+                    return Ok(PrefixLookupOutcome {
+                        hit: Some(PrefixHit {
+                            prefix_len: loaded.usable_len,
+                            restored_cache: restored,
+                            restored_state,
+                            preserved_marks,
+                        }),
+                        why: CacheWhy::Hit,
+                    });
                 }
             }
         }
@@ -476,7 +685,18 @@ impl PrefixCache {
             return Err(err);
         }
         self.misses = self.misses.saturating_add(1);
-        Ok(None)
+        let why = if saw_namespace_mismatch
+            || Self::matches_diagnostic_prefix(&self.prior_namespace_prefixes, incoming, cache_salt)
+        {
+            CacheWhy::AdapterMismatch
+        } else if saw_salt_mismatch {
+            CacheWhy::SaltMismatch
+        } else if Self::matches_diagnostic_prefix(&self.evicted_prefixes, incoming, cache_salt) {
+            CacheWhy::Evicted
+        } else {
+            CacheWhy::NoPrefix
+        };
+        Ok(PrefixLookupOutcome { hit: None, why })
     }
 
     /// Store the KV state of a prefilled prefix.
@@ -487,7 +707,12 @@ impl PrefixCache {
     /// wrong RoPE offset and corrupt the next prefill, so it is skipped. An
     /// entry with the same tokens is replaced, which refreshes it.
     pub fn insert(&mut self, tokens: &[u32], cache: &KVCache) {
-        self.insert_with_marks(tokens, cache, Vec::new());
+        self.insert_with_marks_and_salt(tokens, cache, Vec::new(), 0);
+    }
+
+    /// Store the KV state of a prefilled prefix scoped to `cache_salt`.
+    pub fn insert_with_salt(&mut self, tokens: &[u32], cache: &KVCache, cache_salt: u64) {
+        self.insert_with_marks_and_salt(tokens, cache, Vec::new(), cache_salt);
     }
 
     /// [`insert`](Self::insert) for a hybrid model, with the recurrent state
@@ -499,10 +724,21 @@ impl PrefixCache {
         cache: &KVCache,
         state: Option<&MambaCache>,
     ) {
+        self.insert_with_state_and_salt(tokens, cache, state, 0);
+    }
+
+    /// [`insert_with_state`](Self::insert_with_state) scoped to `cache_salt`.
+    pub fn insert_with_state_and_salt(
+        &mut self,
+        tokens: &[u32],
+        cache: &KVCache,
+        state: Option<&MambaCache>,
+        cache_salt: u64,
+    ) {
         let marks = state
             .map(|s| vec![(tokens.len(), s.clone())])
             .unwrap_or_default();
-        self.insert_with_marks(tokens, cache, marks);
+        self.insert_with_marks_and_salt(tokens, cache, marks, cache_salt);
     }
 
     /// [`insert`](Self::insert) for a hybrid model with periodic and/or tail
@@ -513,7 +749,18 @@ impl PrefixCache {
         cache: &KVCache,
         marks: Vec<(usize, MambaCache)>,
     ) {
-        self.insert_with_marks_internal(tokens, cache, marks, true);
+        self.insert_with_marks_and_salt(tokens, cache, marks, 0);
+    }
+
+    /// [`insert_with_marks`](Self::insert_with_marks) scoped to `cache_salt`.
+    pub fn insert_with_marks_and_salt(
+        &mut self,
+        tokens: &[u32],
+        cache: &KVCache,
+        marks: Vec<(usize, MambaCache)>,
+        cache_salt: u64,
+    ) {
+        self.insert_with_marks_internal(tokens, cache, marks, cache_salt, true);
     }
 
     fn insert_with_marks_internal(
@@ -521,6 +768,7 @@ impl PrefixCache {
         tokens: &[u32],
         cache: &KVCache,
         mut marks: Vec<(usize, MambaCache)>,
+        cache_salt: u64,
         allow_disk_only_if_disabled: bool,
     ) {
         if tokens.is_empty() || (self.max_entries == 0 && self.disk.is_none()) {
@@ -542,11 +790,13 @@ impl PrefixCache {
         marks.retain(|(pos, _)| *pos > 0 && *pos <= tokens.len());
         let mamba_num_layers = marks.first().map(|(_, s)| s.num_layers());
 
-        // Preserve any prior marks for this exact `(tokens, namespace, mamba_layers)`
+        // Preserve any prior marks for this exact `(tokens, namespace, salt, mamba_layers)`
         // entry at positions not supplied in this insert so retries never drop marks.
         let matching_old_id = self.radix.entries_at(tokens).iter().copied().find(|&id| {
             self.entries.get(&id).is_some_and(|e| {
-                e.model_namespace == self.model_namespace && e.mamba_num_layers == mamba_num_layers
+                e.model_namespace == self.model_namespace
+                    && e.cache_salt == cache_salt
+                    && e.mamba_num_layers == mamba_num_layers
             })
         });
         if let Some(old_id) = matching_old_id
@@ -574,10 +824,11 @@ impl PrefixCache {
             }
         }
         let mark_positions: Vec<usize> = deduped.iter().map(|(pos, _)| *pos).collect();
+        let disk_ns = Self::disk_namespace_for(&self.model_namespace, cache_salt);
 
         if self.max_entries == 0 {
             if allow_disk_only_if_disabled && let Some(disk) = &mut self.disk {
-                disk.store(tokens, cache, &deduped, &self.model_namespace);
+                disk.store(tokens, cache, &deduped, &disk_ns);
             }
             return;
         }
@@ -597,7 +848,7 @@ impl PrefixCache {
                 "skipping RAM prefix save: entry exceeds cache byte budget"
             );
             if allow_disk_only_if_disabled && let Some(disk) = &mut self.disk {
-                disk.store(tokens, &cached, &deduped, &self.model_namespace);
+                disk.store(tokens, &cached, &deduped, &disk_ns);
             }
             return;
         }
@@ -614,6 +865,7 @@ impl PrefixCache {
             Entry {
                 tokens: tokens.to_vec(),
                 model_namespace: self.model_namespace.clone(),
+                cache_salt,
                 mamba_num_layers,
                 cache: cached,
                 recurrent_marks: deduped,
@@ -634,19 +886,47 @@ impl PrefixCache {
             let Some(&(_, oldest_id)) = self.lru.first() else {
                 break;
             };
+            if self.disk.is_none()
+                && let Some(old) = self.entries.get(&oldest_id)
+            {
+                Self::record_diagnostic_prefix(
+                    &mut self.evicted_prefixes,
+                    &old.tokens,
+                    old.cache_salt,
+                );
+            }
             self.remove_entry(oldest_id, true);
         }
     }
 
-    /// Drop every entry (a model swap or adapter reload, say).
-    pub fn clear(&mut self) {
+    /// Drop every entry from RAM and the SSD tier, returning `(ram_cleared, disk_cleared)`.
+    pub fn flush(&mut self) -> (usize, usize) {
+        let ram_cleared = self.entries.len();
+        for entry in self.entries.values() {
+            Self::record_diagnostic_prefix(
+                &mut self.evicted_prefixes,
+                &entry.tokens,
+                entry.cache_salt,
+            );
+        }
         self.entries.clear();
         self.radix = RadixNode::default();
         self.lru.clear();
         self.current_bytes = 0;
-        if let Some(disk) = &mut self.disk {
+        let disk_cleared = if let Some(disk) = &mut self.disk {
+            disk.flush();
+            let count = disk.len();
             disk.clear();
-        }
+            count
+        } else {
+            0
+        };
+        (ram_cleared, disk_cleared)
+    }
+
+    /// Drop every entry (a model swap or adapter reload, say).
+    pub fn clear(&mut self) {
+        let _ = self.flush();
     }
 
     /// Change the limits, evicting down to them.
@@ -1624,5 +1904,139 @@ mod tests {
             .unwrap()
             .expect("richer p1 must survive replacement and cold LRU eviction");
         assert_eq!(hit1.prefix_len, 12);
+    }
+
+    #[test]
+    fn cache_salt_isolates_identical_prefixes_in_ram_and_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config();
+        let mut pc = PrefixCache::new(4, 0).with_model_namespace("shared-model");
+        pc.enable_disk_tier(dir.path().to_path_buf(), 0).unwrap();
+
+        let prompt: Vec<u32> = vec![10, 20, 30, 40, 50, 60];
+        let query: Vec<u32> = vec![10, 20, 30, 40, 50, 60, 70];
+        let salt_a: u64 = 0x1111_2222_3333_4444;
+        let salt_b: u64 = 0xaaaa_bbbb_cccc_dddd;
+
+        pc.insert_with_salt(&prompt, &cache_with_len(6), salt_a);
+
+        // Tenant A hits its own prefix.
+        let hit_a = pc
+            .lookup_with_diagnostics(&query, &cfg, None, salt_a)
+            .unwrap();
+        assert_eq!(hit_a.why, CacheWhy::Hit);
+        assert_eq!(hit_a.hit.expect("tenant A hit").prefix_len, 6);
+
+        // Tenant B querying the exact same tokens MUST miss with SaltMismatch.
+        let miss_b = pc
+            .lookup_with_diagnostics(&query, &cfg, None, salt_b)
+            .unwrap();
+        assert!(miss_b.hit.is_none());
+        assert_eq!(miss_b.why, CacheWhy::SaltMismatch);
+
+        // Unsalted caller (salt 0) MUST also miss with SaltMismatch.
+        let miss_zero = pc.lookup_with_diagnostics(&query, &cfg, None, 0).unwrap();
+        assert!(miss_zero.hit.is_none());
+        assert_eq!(miss_zero.why, CacheWhy::SaltMismatch);
+
+        // Tenant B inserts the same tokens under its own salt; both coexist in RAM.
+        pc.insert_with_salt(&prompt, &cache_with_len(6), salt_b);
+        assert_eq!(pc.len(), 2);
+        assert_eq!(
+            pc.lookup_with_diagnostics(&query, &cfg, None, salt_b)
+                .unwrap()
+                .why,
+            CacheWhy::Hit
+        );
+
+        // Spill both entries to SSD and verify disk tier keeps salt_a and salt_b isolated.
+        pc.set_limits(0, 0);
+        assert_eq!(pc.len(), 0);
+        assert_eq!(pc.disk_len(), 2);
+        let salt_c: u64 = 0x9999_8888_7777_6666;
+        assert!(
+            pc.find_longest_prefix_with_salt(&query, &cfg, None, salt_c)
+                .unwrap()
+                .is_none()
+        );
+        pc.set_limits(4, 0);
+        let promoted_a = pc
+            .lookup_with_diagnostics(&query, &cfg, None, salt_a)
+            .unwrap();
+        assert_eq!(promoted_a.why, CacheWhy::Hit);
+        assert_eq!(promoted_a.hit.unwrap().prefix_len, 6);
+    }
+
+    #[test]
+    fn cache_why_reports_disabled_short_evicted_adapter_mismatch_and_flush() {
+        let cfg = config();
+
+        // 1. Disabled cache -> CacheWhy::Disabled.
+        let mut disabled = PrefixCache::new(0, 0);
+        let out = disabled
+            .lookup_with_diagnostics(&[1, 2, 3], &cfg, None, 0)
+            .unwrap();
+        assert!(out.hit.is_none());
+        assert_eq!(out.why, CacheWhy::Disabled);
+
+        // 2. LengthTooShort (< 2 tokens).
+        let mut pc = PrefixCache::new(1, 0).with_model_namespace("model|adapter=none");
+        let short = pc.lookup_with_diagnostics(&[42], &cfg, None, 0).unwrap();
+        assert!(short.hit.is_none());
+        assert_eq!(short.why, CacheWhy::LengthTooShort);
+
+        // 3. NoPrefix on cold empty cache.
+        let cold = pc
+            .lookup_with_diagnostics(&[1, 2, 3, 4], &cfg, None, 0)
+            .unwrap();
+        assert!(cold.hit.is_none());
+        assert_eq!(cold.why, CacheWhy::NoPrefix);
+
+        // 4. Evicted after LRU eviction (only visible to the same salt).
+        pc.insert_with_salt(&[1, 2, 3, 4], &cache_with_len(4), 7);
+        pc.insert_with_salt(&[10, 20, 30, 40], &cache_with_len(4), 7);
+        let ev = pc
+            .lookup_with_diagnostics(&[1, 2, 3, 4, 5], &cfg, None, 7)
+            .unwrap();
+        assert!(ev.hit.is_none());
+        assert_eq!(ev.why, CacheWhy::Evicted);
+        // Different salt must not observe another tenant's eviction.
+        let other = pc
+            .lookup_with_diagnostics(&[1, 2, 3, 4, 5], &cfg, None, 8)
+            .unwrap();
+        assert_eq!(other.why, CacheWhy::NoPrefix);
+
+        // 5. AdapterMismatch after switching model/adapter namespace.
+        pc.set_model_namespace("model|adapter=sql-lora");
+        let adapter_miss = pc
+            .lookup_with_diagnostics(&[10, 20, 30, 40, 50], &cfg, None, 7)
+            .unwrap();
+        assert!(adapter_miss.hit.is_none());
+        assert_eq!(adapter_miss.why, CacheWhy::AdapterMismatch);
+
+        // 6. flush() clears RAM + disk and reports counts.
+        let dir = tempfile::tempdir().unwrap();
+        pc.enable_disk_tier(dir.path().to_path_buf(), 0).unwrap();
+        pc.insert_with_salt(&[5, 6, 7, 8], &cache_with_len(4), 1);
+        pc.insert_with_salt(&[50, 60, 70, 80], &cache_with_len(4), 1); // spills first to disk
+        assert_eq!(pc.len(), 1);
+        assert_eq!(pc.disk_len(), 1);
+        let (ram_cleared, disk_cleared) = pc.flush();
+        assert_eq!((ram_cleared, disk_cleared), (1, 1));
+        assert!(pc.is_empty());
+        assert_eq!(pc.disk_len(), 0);
+        // Round-trip u8 encoding for every CacheWhy variant.
+        for variant in [
+            CacheWhy::Hit,
+            CacheWhy::Disabled,
+            CacheWhy::LengthTooShort,
+            CacheWhy::SaltMismatch,
+            CacheWhy::AdapterMismatch,
+            CacheWhy::Evicted,
+            CacheWhy::NoPrefix,
+        ] {
+            assert_eq!(CacheWhy::from_u8(variant.to_u8()), Some(variant));
+            assert!(!variant.as_str().is_empty());
+        }
     }
 }

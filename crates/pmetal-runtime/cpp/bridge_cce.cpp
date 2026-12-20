@@ -615,44 +615,50 @@ const char* kGradWSource = R"METAL(
   }
 )METAL";
 
+// Heap-allocate and intentionally leak MLX CustomKernelFunction caches to
+// avoid cross-DSO __cxa_atexit teardown races with libmlx.dylib.
 mx::fast::CustomKernelFunction& forward_kernel() {
-  static auto kernel = mx::fast::metal_kernel(
-      "pmetal_cce_forward",
-      {"x", "w", "targets", "bias", "dims", "fparams"},
-      {"part_m", "part_s", "target", "gmax"},
-      kForwardSource,
-      kHeader);
-  return kernel;
+  static auto* kernel = new mx::fast::CustomKernelFunction(
+      mx::fast::metal_kernel(
+          "pmetal_cce_forward",
+          {"x", "w", "targets", "bias", "dims", "fparams"},
+          {"part_m", "part_s", "target", "gmax"},
+          kForwardSource,
+          kHeader));
+  return *kernel;
 }
 
 mx::fast::CustomKernelFunction& grad_kernel() {
-  static auto kernel = mx::fast::metal_kernel(
-      "pmetal_cce_grad",
-      {"x", "w", "targets", "bias", "lse", "glse", "gt", "bound", "dims", "fparams"},
-      {"dz", "live"},
-      kGradSource,
-      kHeader);
-  return kernel;
+  static auto* kernel = new mx::fast::CustomKernelFunction(
+      mx::fast::metal_kernel(
+          "pmetal_cce_grad",
+          {"x", "w", "targets", "bias", "lse", "glse", "gt", "bound", "dims", "fparams"},
+          {"dz", "live"},
+          kGradSource,
+          kHeader));
+  return *kernel;
 }
 
 mx::fast::CustomKernelFunction& grad_x_kernel() {
-  static auto kernel = mx::fast::metal_kernel(
-      "pmetal_cce_grad_x",
-      {"dz", "w", "live", "prev", "dims"},
-      {"dx"},
-      kGradXSource,
-      kHeader);
-  return kernel;
+  static auto* kernel = new mx::fast::CustomKernelFunction(
+      mx::fast::metal_kernel(
+          "pmetal_cce_grad_x",
+          {"dz", "w", "live", "prev", "dims"},
+          {"dx"},
+          kGradXSource,
+          kHeader));
+  return *kernel;
 }
 
 mx::fast::CustomKernelFunction& grad_w_kernel() {
-  static auto kernel = mx::fast::metal_kernel(
-      "pmetal_cce_grad_w",
-      {"dz", "x", "live", "dims"},
-      {"dw"},
-      kGradWSource,
-      kHeader);
-  return kernel;
+  static auto* kernel = new mx::fast::CustomKernelFunction(
+      mx::fast::metal_kernel(
+          "pmetal_cce_grad_w",
+          {"dz", "x", "live", "dims"},
+          {"dw"},
+          kGradWSource,
+          kHeader));
+  return *kernel;
 }
 
 int ceil_div(int a, int b) { return (a + b - 1) / b; }
@@ -1001,23 +1007,25 @@ const char* kRowGradSource = R"METAL(
 )METAL";
 
 mx::fast::CustomKernelFunction& row_stats_kernel() {
-  static auto kernel = mx::fast::metal_kernel(
-      "pmetal_ce_row_stats",
-      {"z", "targets", "dims"},
-      {"lse", "target", "zsum"},
-      kRowStatsSource,
-      "");
-  return kernel;
+  static auto* kernel = new mx::fast::CustomKernelFunction(
+      mx::fast::metal_kernel(
+          "pmetal_ce_row_stats",
+          {"z", "targets", "dims"},
+          {"lse", "target", "zsum"},
+          kRowStatsSource,
+          ""));
+  return *kernel;
 }
 
 mx::fast::CustomKernelFunction& row_grad_kernel() {
-  static auto kernel = mx::fast::metal_kernel(
-      "pmetal_ce_row_grad",
-      {"z", "targets", "lse", "glse", "gt", "gzsum", "dims"},
-      {"dz"},
-      kRowGradSource,
-      "");
-  return kernel;
+  static auto* kernel = new mx::fast::CustomKernelFunction(
+      mx::fast::metal_kernel(
+          "pmetal_ce_row_grad",
+          {"z", "targets", "lse", "glse", "gt", "gzsum", "dims"},
+          {"dz"},
+          kRowGradSource,
+          ""));
+  return *kernel;
 }
 
 std::vector<std::pair<std::string, mx::fast::TemplateArg>> row_targs(const array& z) {

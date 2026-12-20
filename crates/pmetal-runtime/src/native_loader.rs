@@ -21,7 +21,228 @@ use crate::inline_array as bridge;
 use crate::native_weight::MlxQuantization;
 use crate::{RuntimeError, RuntimeResult};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// Chunk size (16 MiB) for host-fenced `madvise(MADV_WILLNEED)` pre-faulting.
+pub const PREFAULT_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+
+/// Host virtual-memory page stride used when pre-faulting mapped shard ranges.
+///
+/// Apple Silicon uses 16 KiB VM pages; other targets default to 4 KiB.
+pub const PREFAULT_PAGE_STRIDE: usize = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    16 * 1024
+} else {
+    4 * 1024
+};
+
+/// Default per-chunk duration threshold above which pre-faulting logs a slow-disk warning.
+pub const DEFAULT_SLOW_CHUNK_THRESHOLD: Duration = Duration::from_millis(500);
+
+/// Default minimum sustained chunk throughput (MiB/s) below which pre-faulting logs a slow-disk warning.
+pub const DEFAULT_MIN_THROUGHPUT_MB_S: f64 = 64.0;
+
+/// Configuration for chunked `madvise(MADV_WILLNEED)` page-stride pre-faulting.
+#[derive(Debug, Clone, Copy)]
+pub struct PrefaultConfig {
+    /// Bytes processed per `madvise(MADV_WILLNEED)` + host-fenced page-touch chunk.
+    pub chunk_bytes: usize,
+    /// Byte stride between touched pages within each chunk.
+    pub page_stride: usize,
+    /// Emit a slow-disk warning if any single chunk takes at least this long.
+    pub slow_chunk_threshold: Duration,
+    /// Emit a slow-disk warning if chunk throughput falls below this MiB/s rate.
+    pub min_throughput_mb_s: f64,
+    /// Minimum chunk size (bytes) required before evaluating `min_throughput_mb_s`,
+    /// avoiding false positives on tiny metadata shards.
+    pub min_bytes_for_throughput_check: usize,
+}
+
+impl Default for PrefaultConfig {
+    fn default() -> Self {
+        Self {
+            chunk_bytes: PREFAULT_CHUNK_BYTES,
+            page_stride: PREFAULT_PAGE_STRIDE,
+            slow_chunk_threshold: DEFAULT_SLOW_CHUNK_THRESHOLD,
+            min_throughput_mb_s: DEFAULT_MIN_THROUGHPUT_MB_S,
+            min_bytes_for_throughput_check: 1024 * 1024,
+        }
+    }
+}
+
+/// Summary statistics from a pre-fault pass over a memory-mapped shard range.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrefaultStats {
+    /// Total bytes covered by completed chunks.
+    pub bytes_prefaulted: usize,
+    /// Total page-stride touches issued across completed chunks.
+    pub pages_touched: usize,
+    /// Number of 16 MiB (or configured) chunks completed.
+    pub chunks_completed: usize,
+    /// Number of chunks that triggered a slow-disk warning.
+    pub slow_disk_warnings: usize,
+    /// Whether pre-faulting terminated early due to cancellation.
+    pub cancelled: bool,
+    /// Wall-clock duration of the pre-fault pass.
+    pub elapsed: Duration,
+}
+
+#[allow(unsafe_code)]
+fn map_readonly(file: &std::fs::File) -> std::io::Result<memmap2::Mmap> {
+    // SAFETY: Checkpoint shards are opened read-only and treated as immutable
+    // files during model load; no in-process writer mutates or truncates the
+    // shard while this temporary mapping is live.
+    unsafe { memmap2::Mmap::map(file) }
+}
+
+/// Pre-fault `range` of `mmap` in 16 MiB host-fenced chunks using
+/// `madvise(MADV_WILLNEED)` and page-stride reads.
+///
+/// Checks `cancel` at every chunk boundary so callers can abort large model
+/// loads promptly without waiting for the entire shard to fault in.
+pub fn prefault_mmap_range(
+    mmap: &memmap2::Mmap,
+    range: Range<usize>,
+    cancel: Option<&AtomicBool>,
+) -> PrefaultStats {
+    prefault_mmap_range_with_config(mmap, range, cancel, &PrefaultConfig::default(), None)
+}
+
+/// Configurable variant of [`prefault_mmap_range`].
+pub fn prefault_mmap_range_with_config(
+    mmap: &memmap2::Mmap,
+    range: Range<usize>,
+    cancel: Option<&AtomicBool>,
+    config: &PrefaultConfig,
+    label: Option<&str>,
+) -> PrefaultStats {
+    let total_len = mmap.len();
+    let start = range.start.min(total_len);
+    let end = range.end.min(total_len);
+    if start >= end {
+        return PrefaultStats::default();
+    }
+
+    let chunk_bytes = config.chunk_bytes.max(1);
+    let page_stride = config.page_stride.max(1);
+    let bytes: &[u8] = mmap.as_ref();
+    let mut stats = PrefaultStats::default();
+    let total_start = Instant::now();
+    let mut offset = start;
+
+    while offset < end {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            stats.cancelled = true;
+            break;
+        }
+
+        let chunk_end = offset.saturating_add(chunk_bytes).min(end);
+        let chunk_len = chunk_end - offset;
+        let chunk_start_time = Instant::now();
+
+        #[cfg(unix)]
+        {
+            let aligned_start = offset - (offset % page_stride);
+            let aligned_len = chunk_end - aligned_start;
+            if let Err(err) =
+                mmap.advise_range(memmap2::Advice::WillNeed, aligned_start, aligned_len)
+            {
+                tracing::debug!(
+                    path = label.unwrap_or("<mmap>"),
+                    offset = aligned_start,
+                    len = aligned_len,
+                    error = %err,
+                    "madvise(MADV_WILLNEED) failed during shard prefault"
+                );
+            }
+        }
+
+        // Touch one byte per VM page so the OS populates page tables and reads
+        // backing pages in sequential 16 MiB windows before GPU mapping.
+        let mut checksum: u8 = 0;
+        let mut pos = offset;
+        while pos < chunk_end {
+            checksum ^= std::hint::black_box(bytes[pos]);
+            stats.pages_touched += 1;
+            match pos.checked_add(page_stride) {
+                Some(next) => pos = next,
+                None => break,
+            }
+        }
+        let last_idx = chunk_end - 1;
+        if !(last_idx - offset).is_multiple_of(page_stride) {
+            checksum ^= std::hint::black_box(bytes[last_idx]);
+        }
+        std::hint::black_box(checksum);
+
+        // Host fence: ensure page-fault loads for this chunk complete before
+        // advancing to the next chunk or handing off to MLX/Metal.
+        std::sync::atomic::fence(Ordering::SeqCst);
+
+        let chunk_elapsed = chunk_start_time.elapsed();
+        stats.bytes_prefaulted += chunk_len;
+        stats.chunks_completed += 1;
+
+        let secs = chunk_elapsed.as_secs_f64();
+        let throughput_mb_s = if secs > 0.0 {
+            (chunk_len as f64 / (1024.0 * 1024.0)) / secs
+        } else {
+            f64::INFINITY
+        };
+        let slow_duration = chunk_elapsed >= config.slow_chunk_threshold;
+        let slow_throughput = config.min_throughput_mb_s > 0.0
+            && chunk_len >= config.min_bytes_for_throughput_check
+            && throughput_mb_s < config.min_throughput_mb_s;
+
+        if slow_duration || slow_throughput {
+            stats.slow_disk_warnings += 1;
+            tracing::warn!(
+                path = label.unwrap_or("<mmap>"),
+                chunk_index = stats.chunks_completed - 1,
+                chunk_bytes = chunk_len,
+                elapsed_ms = chunk_elapsed.as_millis() as u64,
+                throughput_mb_s = format_args!("{throughput_mb_s:.1}"),
+                "slow disk detected during shard prefault"
+            );
+        }
+
+        offset = chunk_end;
+    }
+
+    stats.elapsed = total_start.elapsed();
+    stats
+}
+
+/// Memory-map `path` read-only and pre-fault its full range in host-fenced
+/// chunks. Empty files return zeroed [`PrefaultStats`] without mapping.
+pub fn prefault_shard(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+    config: &PrefaultConfig,
+) -> std::io::Result<PrefaultStats> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Ok(PrefaultStats {
+            cancelled: true,
+            ..PrefaultStats::default()
+        });
+    }
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len() as usize;
+    if len == 0 {
+        return Ok(PrefaultStats::default());
+    }
+    let mmap = map_readonly(&file)?;
+    let label = path.to_string_lossy();
+    Ok(prefault_mmap_range_with_config(
+        &mmap,
+        0..mmap.len(),
+        cancel,
+        config,
+        Some(label.as_ref()),
+    ))
+}
 
 /// Read `model_dir/config.json` as text.
 ///
@@ -145,16 +366,50 @@ fn is_safe_relative_path(path: &str) -> bool {
 /// matches the behavior of the previous inline loaders, which all used
 /// `HashMap::insert` in shard-iteration order.
 ///
+/// Each shard is pre-faulted in host-fenced 16 MiB `madvise(MADV_WILLNEED)`
+/// chunks before safetensors deserialization.
+///
 /// `model_dir` is only used in the "no weights loaded" error message.
 pub fn load_shards_into_map(
     shard_paths: &[PathBuf],
     model_dir: &Path,
 ) -> RuntimeResult<HashMap<String, InlineArray>> {
+    load_shards_into_map_cancellable(shard_paths, model_dir, None)
+}
+
+/// Like [`load_shards_into_map`], with cooperative cancellation checked before
+/// each shard and at every 16 MiB pre-fault chunk boundary.
+pub fn load_shards_into_map_cancellable(
+    shard_paths: &[PathBuf],
+    model_dir: &Path,
+    cancel: Option<&AtomicBool>,
+) -> RuntimeResult<HashMap<String, InlineArray>> {
+    let prefault_config = PrefaultConfig::default();
     let mut raw: HashMap<String, InlineArray> = HashMap::new();
     for shard_path in shard_paths {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(RuntimeError::Weights("shard loading cancelled".to_string()));
+        }
         let path_str = shard_path.to_str().ok_or_else(|| {
             RuntimeError::Weights(format!("non-UTF-8 shard path: {:?}", shard_path))
         })?;
+        match prefault_shard(shard_path, cancel, &prefault_config) {
+            Ok(stats) if stats.cancelled => {
+                return Err(RuntimeError::Weights(format!(
+                    "shard loading cancelled during prefault: {path_str}"
+                )));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                // Fall through so bridge::load_safetensors_shard produces the
+                // canonical error message if the shard is missing or unreadable.
+                tracing::debug!(
+                    path = path_str,
+                    error = %err,
+                    "skipping shard prefault before safetensors load"
+                );
+            }
+        }
         let entries = bridge::load_safetensors_shard(path_str)
             .ok_or_else(|| RuntimeError::Weights(format!("failed to load shard: {path_str}")))?;
         for (key, arr) in entries {
@@ -737,6 +992,118 @@ mod tests {
                 "model-00001-of-00002.safetensors".to_string(),
                 "model-00002-of-00002.safetensors".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn prefault_mmap_range_covers_chunks_subranges_and_empty_inputs() {
+        use super::{
+            PrefaultConfig, prefault_mmap_range, prefault_mmap_range_with_config, prefault_shard,
+        };
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Empty file returns default zero stats without attempting to mmap.
+        let empty_path = tmp.path().join("empty.safetensors");
+        fs::write(&empty_path, []).unwrap();
+        let empty_stats = prefault_shard(&empty_path, None, &PrefaultConfig::default()).unwrap();
+        assert_eq!(empty_stats.bytes_prefaulted, 0);
+        assert_eq!(empty_stats.chunks_completed, 0);
+        assert!(!empty_stats.cancelled);
+
+        // Non-empty file split across multiple chunks with a custom page stride.
+        let payload_len = 128 * 1024 + 317;
+        let payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+        let shard_path = tmp.path().join("weights.safetensors");
+        fs::write(&shard_path, &payload).unwrap();
+
+        let cfg = PrefaultConfig {
+            chunk_bytes: 32 * 1024,
+            page_stride: 4096,
+            slow_chunk_threshold: Duration::from_secs(60),
+            min_throughput_mb_s: 0.0,
+            min_bytes_for_throughput_check: usize::MAX,
+        };
+        let stats = prefault_shard(&shard_path, None, &cfg).unwrap();
+        assert_eq!(stats.bytes_prefaulted, payload_len);
+        assert_eq!(stats.chunks_completed, 5);
+        assert!(stats.pages_touched >= payload_len / cfg.page_stride);
+        assert_eq!(stats.slow_disk_warnings, 0);
+        assert!(!stats.cancelled);
+
+        // Sub-range and out-of-bounds clamping via prefault_mmap_range directly.
+        let file = fs::File::open(&shard_path).unwrap();
+        let mmap = super::map_readonly(&file).unwrap();
+        let sub = prefault_mmap_range(&mmap, 5000..70_000, None);
+        assert_eq!(sub.bytes_prefaulted, 65_000);
+        assert_eq!(sub.chunks_completed, 1);
+        assert!(!sub.cancelled);
+
+        let clamped = prefault_mmap_range_with_config(
+            &mmap,
+            10_000..payload_len + 9999,
+            None,
+            &cfg,
+            Some("test"),
+        );
+        assert_eq!(clamped.bytes_prefaulted, payload_len - 10_000);
+
+        let empty_range = prefault_mmap_range(&mmap, 500..500, None);
+        assert_eq!(empty_range.bytes_prefaulted, 0);
+        assert_eq!(empty_range.chunks_completed, 0);
+
+        // Pre-cancelled flag stops immediately before touching any chunk.
+        let cancel = AtomicBool::new(true);
+        let cancelled_stats = prefault_mmap_range(&mmap, 0..mmap.len(), Some(&cancel));
+        assert!(cancelled_stats.cancelled);
+        assert_eq!(cancelled_stats.bytes_prefaulted, 0);
+        assert_eq!(cancelled_stats.chunks_completed, 0);
+
+        let cancelled_shard = prefault_shard(&shard_path, Some(&cancel), &cfg).unwrap();
+        assert!(cancelled_shard.cancelled);
+        assert_eq!(cancelled_shard.bytes_prefaulted, 0);
+    }
+
+    #[test]
+    fn prefault_logs_slow_disk_warning_when_threshold_exceeded() {
+        use super::{PrefaultConfig, prefault_shard};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let shard_path = tmp.path().join("slow.safetensors");
+        fs::write(&shard_path, vec![0xA5u8; 64 * 1024]).unwrap();
+
+        let cfg = PrefaultConfig {
+            chunk_bytes: 32 * 1024,
+            page_stride: 4096,
+            // Zero threshold guarantees every completed chunk triggers a warning.
+            slow_chunk_threshold: Duration::ZERO,
+            min_throughput_mb_s: 0.0,
+            min_bytes_for_throughput_check: usize::MAX,
+        };
+        let stats = prefault_shard(&shard_path, None, &cfg).unwrap();
+        assert_eq!(stats.chunks_completed, 2);
+        assert_eq!(stats.slow_disk_warnings, 2);
+        assert!(!stats.cancelled);
+    }
+
+    #[test]
+    fn load_shards_into_map_cancellable_aborts_when_cancelled() {
+        use super::load_shards_into_map_cancellable;
+        use std::sync::atomic::AtomicBool;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let shard = tmp.path().join("model.safetensors");
+        fs::write(&shard, b"placeholder").unwrap();
+
+        let cancel = AtomicBool::new(true);
+        let err = load_shards_into_map_cancellable(&[shard], tmp.path(), Some(&cancel))
+            .expect_err("cancelled load must return Err");
+        assert!(
+            err.to_string().contains("cancelled"),
+            "unexpected error: {err}"
         );
     }
 }

@@ -56,17 +56,20 @@ static const char* GDN_METAL_SOURCE = R"(
     }
 )";
 
+// Heap-allocate and intentionally leak MLX CustomKernelFunction caches to
+// avoid cross-DSO __cxa_atexit teardown races with libmlx.dylib.
 mlx::core::fast::CustomKernelFunction& get_gdn_kernel() {
-    static auto kernel = mlx::core::fast::metal_kernel(
-        "gated_delta_step",
-        {"q", "k", "v", "g", "beta", "state_in", "T"},
-        {"y", "state_out"},
-        GDN_METAL_SOURCE,
-        "",    // no header
-        true,  // ensure_row_contiguous
-        false  // atomic_outputs
-    );
-    return kernel;
+    static auto* kernel = new mlx::core::fast::CustomKernelFunction(
+        mlx::core::fast::metal_kernel(
+            "gated_delta_step",
+            {"q", "k", "v", "g", "beta", "state_in", "T"},
+            {"y", "state_out"},
+            GDN_METAL_SOURCE,
+            "",    // no header
+            true,  // ensure_row_contiguous
+            false  // atomic_outputs
+        ));
+    return *kernel;
 }
 
 // State-only variant: advances [B, Hv, Dv, Dk] GDN state through T steps
@@ -122,16 +125,17 @@ static const char* GDN_STATE_UPDATE_METAL_SOURCE = R"(
 )";
 
 mlx::core::fast::CustomKernelFunction& get_gdn_state_update_kernel() {
-    static auto kernel = mlx::core::fast::metal_kernel(
-        "gated_delta_state_update",
-        {"k", "v", "g", "beta", "state_in", "T"},
-        {"state_out"},
-        GDN_STATE_UPDATE_METAL_SOURCE,
-        "",    // no header
-        true,  // ensure_row_contiguous
-        false  // atomic_outputs
-    );
-    return kernel;
+    static auto* kernel = new mlx::core::fast::CustomKernelFunction(
+        mlx::core::fast::metal_kernel(
+            "gated_delta_state_update",
+            {"k", "v", "g", "beta", "state_in", "T"},
+            {"state_out"},
+            GDN_STATE_UPDATE_METAL_SOURCE,
+            "",    // no header
+            true,  // ensure_row_contiguous
+            false  // atomic_outputs
+        ));
+    return *kernel;
 }
 
 extern "C" {

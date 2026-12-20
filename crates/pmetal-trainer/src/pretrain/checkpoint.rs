@@ -9,6 +9,7 @@
 //! - `metadata.json` — step count, loss, learning rate, the stream position
 //!   and the optimizer's counters
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use pmetal_data::streaming::StreamPosition;
@@ -106,13 +107,26 @@ pub fn save_checkpoint<M: ModuleParameters>(
 
 /// Load a full pretraining checkpoint from `dir/`.
 ///
-/// Populates `model` with loaded weights and `optimizer` with restored
-/// moments, master copies and step counter. Returns the metadata so the
-/// caller can resume from the saved step.
+/// Fails closed if any expected model parameter key is missing from
+/// `model.safetensors`, if any unexpected extra key is present, or if any
+/// tensor shape disagrees with `model`. Model weights are only written after
+/// full validation and optimizer restoration succeed, so a rejected checkpoint
+/// leaves `model` unchanged.
 pub fn load_checkpoint<M: ModuleParameters>(
     dir: &Path,
     model: &mut M,
     optimizer: &mut AdamW,
+) -> Result<CheckpointMeta, PretrainError> {
+    load_checkpoint_with_optional_keys(dir, model, optimizer, &[])
+}
+
+/// Like [`load_checkpoint`], allowing keys listed in `optional_keys` to be
+/// absent from `model.safetensors` or present as ignored extras.
+pub fn load_checkpoint_with_optional_keys<M: ModuleParameters>(
+    dir: &Path,
+    model: &mut M,
+    optimizer: &mut AdamW,
+    optional_keys: &[&str],
 ) -> Result<CheckpointMeta, PretrainError> {
     // Metadata
     let meta_bytes = std::fs::read(dir.join("metadata.json"))
@@ -125,18 +139,84 @@ pub fn load_checkpoint<M: ModuleParameters>(
 
     // Model weights
     let model_path = dir.join("model.safetensors");
-    let loaded =
+    let raw_loaded =
         pmetal_runtime::inline_array::load_safetensors_shard(&model_path.to_string_lossy())
             .ok_or_else(|| {
                 PretrainError::Checkpoint(format!("load model: {}", model_path.display()))
             })?;
+    let mut loaded: HashMap<String, InlineArray> = HashMap::with_capacity(raw_loaded.len());
+    let mut duplicates: Vec<String> = Vec::new();
+    for (k, v) in raw_loaded {
+        if loaded.insert(k.clone(), v).is_some() {
+            duplicates.push(k);
+        }
+    }
+    if !duplicates.is_empty() {
+        duplicates.sort();
+        duplicates.dedup();
+        return Err(PretrainError::Checkpoint(format!(
+            "checkpoint weight validation failed for {}: duplicate keys: [{}]",
+            model_path.display(),
+            duplicates.join(", ")
+        )));
+    }
 
+    // Validate model keys and shapes BEFORE mutating `model` or `optimizer`.
     {
-        let mut flat = model.flatten_params_mut();
-        for (key, arr) in &loaded {
-            if let Some(dst) = flat.get_mut(key.as_str()) {
-                **dst = arr.clone();
+        let optional: HashSet<&str> = optional_keys.iter().copied().collect();
+        let flat = model.flatten_params();
+
+        let mut missing: Vec<String> = flat
+            .keys()
+            .filter(|k| {
+                let key: &str = k;
+                !loaded.contains_key(key) && !optional.contains(key)
+            })
+            .map(|k| k.to_string())
+            .collect();
+        missing.sort();
+
+        let mut unexpected: Vec<String> = loaded
+            .keys()
+            .filter(|k| !flat.contains_key(k.as_str()) && !optional.contains(k.as_str()))
+            .cloned()
+            .collect();
+        unexpected.sort();
+
+        let mut shape_mismatches: Vec<String> = Vec::new();
+        for (key, expected) in &flat {
+            let key_str: &str = key;
+            if let Some(actual) = loaded.get(key_str)
+                && actual.shape() != expected.shape()
+            {
+                shape_mismatches.push(format!(
+                    "{key} (expected {:?}, got {:?})",
+                    expected.shape(),
+                    actual.shape()
+                ));
             }
+        }
+        shape_mismatches.sort();
+
+        if !missing.is_empty() || !unexpected.is_empty() || !shape_mismatches.is_empty() {
+            let mut reasons = Vec::new();
+            if !missing.is_empty() {
+                reasons.push(format!("missing keys: [{}]", missing.join(", ")));
+            }
+            if !unexpected.is_empty() {
+                reasons.push(format!("unexpected keys: [{}]", unexpected.join(", ")));
+            }
+            if !shape_mismatches.is_empty() {
+                reasons.push(format!(
+                    "shape mismatches: [{}]",
+                    shape_mismatches.join(", ")
+                ));
+            }
+            return Err(PretrainError::Checkpoint(format!(
+                "checkpoint weight validation failed for {}: {}",
+                model_path.display(),
+                reasons.join("; ")
+            )));
         }
     }
 
@@ -179,5 +259,131 @@ pub fn load_checkpoint<M: ModuleParameters>(
         .import_state(&state)
         .map_err(|e| PretrainError::Checkpoint(format!("restore optimizer: {e}")))?;
 
+    // Validation and optimizer import succeeded; commit weights to `model`.
+    {
+        let flat = model.flatten_params_mut();
+        for (key, dst) in flat {
+            if let Some(arr) = loaded.get(key.as_str()) {
+                *dst = arr.clone();
+            }
+        }
+    }
+
     Ok(meta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pmetal_runtime::compat::{Array, Param};
+
+    struct TwoWeights {
+        w1: Param<Array>,
+        w2: Param<Array>,
+    }
+    pmetal_runtime::impl_module_params!(TwoWeights; w1, w2);
+
+    fn make_model(a: &[f32], b: &[f32]) -> TwoWeights {
+        TwoWeights {
+            w1: Param::new(Array::from_f32_slice(a, &[a.len() as i32])),
+            w2: Param::new(Array::from_f32_slice(b, &[b.len() as i32])),
+        }
+    }
+
+    fn read_f32(a: &Array) -> Vec<f32> {
+        a.eval();
+        a.as_slice::<f32>().to_vec()
+    }
+
+    #[test]
+    fn load_checkpoint_rejects_missing_unexpected_and_mismatched_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved_model = make_model(&[1.0, 2.0, 3.0], &[4.0, 5.0]);
+        let opt = AdamW::new(1e-3, 0.01);
+        let meta = CheckpointMeta {
+            step: 7,
+            loss: 0.42,
+            learning_rate: 1e-3,
+            stream_position: None,
+        };
+        save_checkpoint(dir.path(), &saved_model, &opt, &meta).unwrap();
+
+        // 1. Valid round-trip loads cleanly.
+        let mut target = make_model(&[0.0, 0.0, 0.0], &[0.0, 0.0]);
+        let mut target_opt = AdamW::new(1e-3, 0.01);
+        let loaded_meta = load_checkpoint(dir.path(), &mut target, &mut target_opt).unwrap();
+        assert_eq!(loaded_meta.step, 7);
+        assert_eq!(read_f32(&target.w1), vec![1.0, 2.0, 3.0]);
+        assert_eq!(read_f32(&target.w2), vec![4.0, 5.0]);
+
+        // 2. Missing key fails closed and leaves target weights untouched.
+        let missing_dir = tempfile::tempdir().unwrap();
+        save_checkpoint(missing_dir.path(), &saved_model, &opt, &meta).unwrap();
+        let only_w1 = Array::from_f32_slice(&[9.0, 9.0, 9.0], &[3]);
+        only_w1.eval();
+        InlineArray::save_safetensors(
+            &missing_dir
+                .path()
+                .join("model.safetensors")
+                .to_string_lossy(),
+            &[("w1", &only_w1)],
+        )
+        .unwrap();
+
+        let mut untouched = make_model(&[10.0, 20.0, 30.0], &[40.0, 50.0]);
+        let mut untouched_opt = AdamW::new(1e-3, 0.01);
+        let err = load_checkpoint(missing_dir.path(), &mut untouched, &mut untouched_opt)
+            .expect_err("missing key w2 must fail closed");
+        assert!(err.to_string().contains("missing keys"), "got: {err}");
+        assert!(err.to_string().contains("w2"), "got: {err}");
+        assert_eq!(
+            read_f32(&untouched.w1),
+            vec![10.0, 20.0, 30.0],
+            "rejected checkpoint must not partially mutate w1"
+        );
+
+        // Explicit optional allowlist allows missing `w2` when requested.
+        load_checkpoint_with_optional_keys(
+            missing_dir.path(),
+            &mut untouched,
+            &mut untouched_opt,
+            &["w2"],
+        )
+        .unwrap();
+        assert_eq!(read_f32(&untouched.w1), vec![9.0, 9.0, 9.0]);
+        assert_eq!(read_f32(&untouched.w2), vec![40.0, 50.0]);
+
+        // 3. Unexpected extra key fails closed.
+        let extra_dir = tempfile::tempdir().unwrap();
+        save_checkpoint(extra_dir.path(), &saved_model, &opt, &meta).unwrap();
+        let extra = Array::from_f32_slice(&[1.0], &[1]);
+        saved_model.w1.eval();
+        saved_model.w2.eval();
+        extra.eval();
+        InlineArray::save_safetensors(
+            &extra_dir.path().join("model.safetensors").to_string_lossy(),
+            &[
+                ("w1", &*saved_model.w1),
+                ("w2", &*saved_model.w2),
+                ("rogue", &extra),
+            ],
+        )
+        .unwrap();
+        let mut untouched2 = make_model(&[7.0, 7.0, 7.0], &[8.0, 8.0]);
+        let mut opt2 = AdamW::new(1e-3, 0.01);
+        let err = load_checkpoint(extra_dir.path(), &mut untouched2, &mut opt2)
+            .expect_err("unexpected key must fail closed");
+        assert!(err.to_string().contains("unexpected keys"), "got: {err}");
+        assert!(err.to_string().contains("rogue"), "got: {err}");
+        assert_eq!(read_f32(&untouched2.w1), vec![7.0, 7.0, 7.0]);
+
+        // 4. Shape mismatch fails closed.
+        let mut wrong_shape = make_model(&[0.0, 0.0], &[0.0, 0.0]);
+        let mut opt3 = AdamW::new(1e-3, 0.01);
+        let err = load_checkpoint(dir.path(), &mut wrong_shape, &mut opt3)
+            .expect_err("shape mismatch on w1 must fail closed");
+        assert!(err.to_string().contains("shape mismatches"), "got: {err}");
+        assert!(err.to_string().contains("w1"), "got: {err}");
+        assert_eq!(read_f32(&wrong_shape.w1), vec![0.0, 0.0]);
+    }
 }

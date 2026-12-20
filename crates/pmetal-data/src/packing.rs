@@ -78,6 +78,181 @@ pub struct PackedBatch {
     pub padding: usize,
 }
 
+/// Default token-count threshold above which dense `O(N²)` host mask
+/// allocation emits a warning or is rejected by capped opt-in builders.
+///
+/// Prefer compact [`PackedSegmentRanges`] (`cu_seqlens` / `segment_ids`) or
+/// device-side mask construction ([`PackedBatch::build_attention_mask_array`],
+/// [`PackedTrainingBatch::attention_mask`]) for long packed rows.
+pub const DEFAULT_MAX_DENSE_MASK_TOKENS: usize = 4096;
+
+/// Compact `O(num_blocks)` attention-block metadata for a packed row.
+///
+/// Represents packed causal/windowed attention without allocating a dense
+/// `O(N²)` host matrix. Feeds FlashAttention varlen kernels (`cu_seqlens`,
+/// `max_seqlen`) or on-device `O(N)` segment-ID masking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedSegmentRanges {
+    /// Cumulative token offsets (`cu_seqlens[0] = 0`,
+    /// `cu_seqlens[i + 1] = cu_seqlens[i] + seq_lengths[i]`).
+    pub cu_seqlens: Vec<u32>,
+    /// Length of each attention block (real documents, followed by an optional
+    /// isolated padding block).
+    pub seq_lengths: Vec<u32>,
+    /// Longest single attention block in tokens.
+    pub max_seqlen: usize,
+    /// Number of real document blocks (excludes any trailing padding block).
+    pub num_sequences: usize,
+    /// Total tokens across all blocks (documents + padding).
+    pub total_tokens: usize,
+    /// Number of trailing padding tokens (0 when unpadded).
+    pub padding: usize,
+    /// Optional sliding-window limit within each block (`None` for full causal).
+    pub window_size: Option<usize>,
+}
+
+impl PackedSegmentRanges {
+    /// Construct segment metadata from cumulative offsets (`cu_seqlens`).
+    pub fn from_cu_seqlens(
+        cu_seqlens: Vec<u32>,
+        num_sequences: usize,
+        padding: usize,
+        window_size: Option<usize>,
+    ) -> Self {
+        let seq_lengths: Vec<u32> = cu_seqlens
+            .windows(2)
+            .map(|w| w[1].saturating_sub(w[0]))
+            .collect();
+        let max_seqlen = seq_lengths.iter().map(|&l| l as usize).max().unwrap_or(0);
+        let total_tokens = cu_seqlens.last().copied().unwrap_or(0) as usize;
+        Self {
+            cu_seqlens,
+            seq_lengths,
+            max_seqlen,
+            num_sequences,
+            total_tokens,
+            padding,
+            window_size,
+        }
+    }
+
+    /// Attach a sliding-window size (a token attends to at most `window_size`
+    /// tokens within its own block, itself included).
+    pub fn with_window(mut self, window_size: usize) -> Self {
+        self.window_size = Some(window_size);
+        self
+    }
+
+    /// Number of attention blocks (documents plus padding block if any).
+    pub fn num_blocks(&self) -> usize {
+        self.seq_lengths.len()
+    }
+
+    /// Half-open `[start..end)` token ranges for every attention block
+    /// (documents followed by any trailing padding block).
+    pub fn ranges(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        self.cu_seqlens
+            .windows(2)
+            .map(|w| (w[0] as usize)..(w[1] as usize))
+    }
+
+    /// Half-open `[start..end)` token ranges for real document blocks only.
+    pub fn document_ranges(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        self.ranges().take(self.num_sequences)
+    }
+
+    /// Convert `cu_seqlens` to `i32` values for device kernels.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Exception`] if any offset exceeds `i32::MAX`.
+    pub fn cu_seqlens_i32(&self) -> std::result::Result<Vec<i32>, Exception> {
+        self.cu_seqlens
+            .iter()
+            .map(|&x| {
+                i32::try_from(x).map_err(|_| {
+                    Exception::custom(format!("cu_seqlens value {x} exceeds i32::MAX"))
+                })
+            })
+            .collect()
+    }
+
+    /// Compact `O(N)` per-token block IDs (`0..num_blocks()`).
+    pub fn segment_ids(&self) -> Vec<i32> {
+        let mut ids = Vec::with_capacity(self.total_tokens);
+        for (block_id, &len) in self.seq_lengths.iter().enumerate() {
+            ids.extend(std::iter::repeat_n(block_id as i32, len as usize));
+        }
+        ids
+    }
+
+    /// Whether `query_pos` may attend to `key_pos` under this block-causal
+    /// (and optional sliding-window) layout, computed in `O(log num_blocks)`
+    /// with zero heap allocation.
+    pub fn can_attend(&self, query_pos: usize, key_pos: usize) -> bool {
+        if query_pos >= self.total_tokens || key_pos > query_pos {
+            return false;
+        }
+        let idx = self
+            .cu_seqlens
+            .partition_point(|&boundary| (boundary as usize) <= query_pos);
+        if idx == 0 || idx >= self.cu_seqlens.len() {
+            return false;
+        }
+        let block_start = self.cu_seqlens[idx - 1] as usize;
+        if key_pos < block_start {
+            return false;
+        }
+        if let Some(window) = self.window_size
+            && query_pos - key_pos >= window.max(1)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Upload `cu_seqlens` as a 1D `i32` MLX [`Array`] of shape `[num_blocks + 1]`.
+    pub fn to_cu_seqlens_array(&self) -> std::result::Result<Array, Exception> {
+        let raw = self.cu_seqlens_i32()?;
+        Ok(Array::from_i32_slice(&raw))
+    }
+
+    /// Upload compact per-token segment IDs as a 1D `i32` MLX [`Array`] of shape `[total_tokens]`.
+    pub fn to_segment_ids_array(&self) -> Array {
+        Array::from_i32_slice(&self.segment_ids())
+    }
+
+    /// Build the `[total_tokens, total_tokens]` additive attention mask on the
+    /// device from `O(N)` segment IDs — never allocating an `O(N²)` host vector.
+    pub fn build_device_attention_mask(&self) -> std::result::Result<Array, Exception> {
+        let n = i32::try_from(self.total_tokens).map_err(|_| {
+            Exception::custom(format!(
+                "total_tokens {} exceeds i32::MAX",
+                self.total_tokens
+            ))
+        })?;
+        let block = self.to_segment_ids_array();
+        let position = mlx_ops::arange_n(n);
+        let q_pos = position.reshape(&[n, 1]);
+        let k_pos = position.reshape(&[1, n]);
+        let same_block = mlx_ops::equal(&block.reshape(&[n, 1]), &block.reshape(&[1, n]));
+        let causal = mlx_ops::greater_equal(&q_pos, &k_pos);
+        let mut allowed = mlx_ops::logical_and(&same_block, &causal);
+        if let Some(window) = self.window_size {
+            let w = i32::try_from(window.max(1))
+                .map_err(|_| Exception::custom(format!("window_size {window} exceeds i32::MAX")))?;
+            let dist = mlx_ops::subtract(&q_pos, &k_pos);
+            let in_window = mlx_ops::less(&dist, &Array::from_i32(w));
+            allowed = mlx_ops::logical_and(&allowed, &in_window);
+        }
+        Ok(mlx_ops::where_fn(
+            &allowed,
+            &Array::from_f32(0.0),
+            &Array::from_f32(f32::NEG_INFINITY),
+        ))
+    }
+}
+
 /// Fill the causal block of one document in an `n x n` additive mask.
 fn fill_causal_block(mask: &mut [f32], n: usize, start: usize, len: usize, window: Option<usize>) {
     for i in 0..len {
@@ -98,11 +273,57 @@ impl PackedBatch {
         self.input_ids.len() - self.padding
     }
 
-    /// Additive attention mask: `mask[i * n + j]` is `0.0` where token `i` may
-    /// attend to token `j` and `-inf` elsewhere, with `n = total_tokens()`.
+    /// Compact `O(num_blocks)` segment metadata (`cu_seqlens` / block ranges),
+    /// preferred over materializing a dense `O(N²)` host attention mask.
+    pub fn segment_ranges(&self) -> PackedSegmentRanges {
+        PackedSegmentRanges {
+            cu_seqlens: self.cu_seqlens.clone(),
+            seq_lengths: self.seq_lengths.clone(),
+            max_seqlen: self.max_seqlen,
+            num_sequences: self.num_sequences,
+            total_tokens: self.total_tokens(),
+            padding: self.padding,
+            window_size: None,
+        }
+    }
+
+    /// [`segment_ranges`](Self::segment_ranges) annotated with a sliding-window
+    /// limit.
+    pub fn segment_ranges_with_window(&self, window_size: usize) -> PackedSegmentRanges {
+        self.segment_ranges().with_window(window_size)
+    }
+
+    /// Compact `O(N)` per-token block IDs (`0..seq_lengths.len()`).
+    pub fn segment_ids(&self) -> Vec<i32> {
+        self.segment_ranges().segment_ids()
+    }
+
+    /// Explicit opt-in dense host additive mask, refusing sequences longer than
+    /// `max_tokens` so callers cannot accidentally trigger an `O(N²)` host OOM.
     ///
-    /// Each attention block (a document, or the padding) is causal and sees
-    /// nothing outside itself.
+    /// For long sequences, prefer [`segment_ranges`](Self::segment_ranges),
+    /// [`segment_ids`](Self::segment_ids), or [`build_attention_mask_array`](Self::build_attention_mask_array).
+    pub fn try_build_attention_mask(&self, max_tokens: usize) -> Result<Vec<f32>> {
+        self.try_block_causal_mask(None, max_tokens)
+    }
+
+    /// Capped opt-in dense host additive mask with a sliding window.
+    pub fn try_build_attention_mask_with_window(
+        &self,
+        window_size: usize,
+        max_tokens: usize,
+    ) -> Result<Vec<f32>> {
+        self.try_block_causal_mask(Some(window_size), max_tokens)
+    }
+
+    /// Legacy opt-in dense host additive attention mask: `mask[i * n + j]` is
+    /// `0.0` where token `i` may attend to token `j` and `-inf` elsewhere, with
+    /// `n = total_tokens()`.
+    ///
+    /// Emits a warning when `total_tokens() > DEFAULT_MAX_DENSE_MASK_TOKENS`;
+    /// prefer [`segment_ranges`](Self::segment_ranges) or
+    /// [`build_attention_mask_array`](Self::build_attention_mask_array) to avoid
+    /// `O(N²)` CPU allocation.
     pub fn build_attention_mask(&self) -> Vec<f32> {
         self.block_causal_mask(None)
     }
@@ -114,8 +335,39 @@ impl PackedBatch {
         self.block_causal_mask(Some(window_size))
     }
 
+    fn try_block_causal_mask(&self, window: Option<usize>, max_tokens: usize) -> Result<Vec<f32>> {
+        let n = self.total_tokens();
+        if n > max_tokens {
+            return Err(PMetalError::InvalidArgument(format!(
+                "refusing O(N²) dense CPU attention mask for {n} tokens (cap: {max_tokens}); \
+                 use PackedBatch::segment_ranges() / cu_seqlens or build_attention_mask_array() instead"
+            )));
+        }
+        let cells = n.checked_mul(n).ok_or_else(|| {
+            PMetalError::InvalidArgument(format!(
+                "dense attention mask size overflow for {n} tokens"
+            ))
+        })?;
+        let mut mask = vec![f32::NEG_INFINITY; cells];
+        let mut start = 0usize;
+        for &len in &self.seq_lengths {
+            fill_causal_block(&mut mask, n, start, len as usize, window);
+            start += len as usize;
+        }
+        Ok(mask)
+    }
+
     fn block_causal_mask(&self, window: Option<usize>) -> Vec<f32> {
         let n = self.total_tokens();
+        if n > DEFAULT_MAX_DENSE_MASK_TOKENS {
+            tracing::warn!(
+                tokens = n,
+                estimated_mib =
+                    (n as u64).saturating_mul(n as u64).saturating_mul(4) / (1024 * 1024),
+                threshold = DEFAULT_MAX_DENSE_MASK_TOKENS,
+                "allocating dense O(N²) CPU block_causal_mask; prefer PackedBatch::segment_ranges() or device-side masks"
+            );
+        }
         let mut mask = vec![f32::NEG_INFINITY; n * n];
         let mut start = 0usize;
         for &len in &self.seq_lengths {
@@ -125,10 +377,20 @@ impl PackedBatch {
         mask
     }
 
-    /// The mask as an MLX array of shape `[total_tokens, total_tokens]`.
+    /// The mask as an MLX array of shape `[total_tokens, total_tokens]`, built
+    /// on the device from `O(N)` segment IDs without allocating `O(N²)` on CPU.
     pub fn build_attention_mask_array(&self) -> std::result::Result<Array, Exception> {
-        let n = self.total_tokens() as i32;
-        Ok(Array::from_f32_slice(&self.build_attention_mask(), &[n, n]))
+        self.segment_ranges().build_device_attention_mask()
+    }
+
+    /// Windowed variant of [`build_attention_mask_array`](Self::build_attention_mask_array),
+    /// built on the device from `O(N)` segment IDs.
+    pub fn build_attention_mask_array_with_window(
+        &self,
+        window_size: usize,
+    ) -> std::result::Result<Array, Exception> {
+        self.segment_ranges_with_window(window_size)
+            .build_device_attention_mask()
     }
 
     /// Index of the last token of each document.
@@ -720,6 +982,31 @@ impl PackedTrainingBatch {
         })
     }
 
+    /// Compact `O(num_blocks)` segment metadata for this packed training batch.
+    pub fn segment_ranges(&self) -> PackedSegmentRanges {
+        let cu_seqlens: Vec<u32> = self
+            .cu_seqlens_raw
+            .iter()
+            .map(|&v| v.max(0) as u32)
+            .collect();
+        let real_tokens: usize = cu_seqlens
+            .get(self.num_sequences)
+            .copied()
+            .map_or(self.total_tokens, |v| (v as usize).min(self.total_tokens));
+        let padding = self.total_tokens.saturating_sub(real_tokens);
+        PackedSegmentRanges::from_cu_seqlens(cu_seqlens, self.num_sequences, padding, None)
+    }
+
+    /// Compact `O(N)` per-token block IDs on the host.
+    pub fn segment_ids(&self) -> Vec<i32> {
+        self.segment_ranges().segment_ids()
+    }
+
+    /// Compact `O(N)` per-token block IDs uploaded as a 1D `i32` MLX [`Array`].
+    pub fn segment_ids_array(&self) -> Array {
+        self.segment_ranges().to_segment_ids_array()
+    }
+
     /// The block-diagonal causal mask for this batch, `[total_tokens,
     /// total_tokens]`, `0.0` where a token may attend and `-inf` elsewhere.
     ///
@@ -727,24 +1014,7 @@ impl PackedTrainingBatch {
     /// device from per-token block ids: the dense `n x n` matrix never exists
     /// on the host.
     pub fn attention_mask(&self) -> std::result::Result<Array, Exception> {
-        let n = self.total_tokens as i32;
-        let mut block = Vec::with_capacity(self.total_tokens);
-        for (id, w) in self.cu_seqlens_raw.windows(2).enumerate() {
-            block.extend(std::iter::repeat_n(
-                id as i32,
-                (w[1] - w[0]).max(0) as usize,
-            ));
-        }
-        let block = Array::from_i32_slice(&block);
-        let position = mlx_ops::arange_n(n);
-        let same_block = mlx_ops::equal(&block.reshape(&[n, 1]), &block.reshape(&[1, n]));
-        let causal = mlx_ops::greater_equal(&position.reshape(&[n, 1]), &position.reshape(&[1, n]));
-        let allowed = mlx_ops::logical_and(&same_block, &causal);
-        Ok(mlx_ops::where_fn(
-            &allowed,
-            &Array::from_f32(0.0),
-            &Array::from_f32(f32::NEG_INFINITY),
-        ))
+        self.segment_ranges().build_device_attention_mask()
     }
 
     /// Get token count (for throughput calculations).
@@ -1679,5 +1949,86 @@ mod tests {
         let lengths: Vec<usize> = vec![512; 100];
         let result = compute_pack_seq_len(&lengths, 8192);
         assert_eq!(result, 512);
+    }
+
+    #[test]
+    fn packed_segment_ranges_cu_seqlens_and_capped_dense_mask() {
+        // Build a large 16,384-token packed row (a dense O(N²) f32 host mask
+        // would require 1 GiB!). Compact `PackedSegmentRanges` + `cu_seqlens`
+        // + `segment_ids` work in O(N) / O(S) without allocating O(N²).
+        let samples = vec![
+            make_sample((0..6000u32).collect(), None),
+            make_sample((0..5000u32).collect(), None),
+            make_sample((0..5384u32).collect(), None),
+        ];
+        let batch = SequencePacker::new(
+            PackerConfig::with_max_length(16_384)
+                .with_greedy()
+                .with_padding(1, 0),
+        )
+        .pack(&samples)
+        .unwrap()
+        .remove(0);
+
+        assert_eq!(batch.total_tokens(), 16_384);
+        let ranges = batch.segment_ranges();
+        assert_eq!(ranges.cu_seqlens, vec![0, 6000, 11_000, 16_384]);
+        assert_eq!(ranges.seq_lengths, vec![6000, 5000, 5384]);
+        assert_eq!(ranges.num_sequences, 3);
+        assert_eq!(ranges.max_seqlen, 6000);
+        assert_eq!(
+            ranges.ranges().collect::<Vec<_>>(),
+            vec![0..6000, 6000..11_000, 11_000..16_384]
+        );
+        assert_eq!(ranges.segment_ids().len(), 16_384);
+        assert!(ranges.can_attend(5999, 0));
+        assert!(!ranges.can_attend(6000, 5999));
+        assert!(ranges.can_attend(11_005, 11_000));
+        assert!(!ranges.can_attend(11_000, 11_005));
+
+        // Capped opt-in dense host mask refuses oversized O(N²) allocation.
+        let err = batch
+            .try_build_attention_mask(DEFAULT_MAX_DENSE_MASK_TOKENS)
+            .expect_err("16384 tokens must be rejected under 4096 cap");
+        assert!(err.to_string().contains("O(N²)"), "unexpected error: {err}");
+
+        // Small sequence: verify `PackedSegmentRanges::can_attend` and device
+        // mask (including sliding window) match the dense host reference bit-for-bit.
+        let small_samples = vec![
+            make_sample(vec![1, 2, 3, 4, 5], None),
+            make_sample(vec![6, 7, 8], None),
+        ];
+        let small = SequencePacker::new(
+            PackerConfig::with_max_length(16)
+                .with_greedy()
+                .with_padding(4, 0),
+        )
+        .pack(&small_samples)
+        .unwrap()
+        .remove(0);
+        let n = small.total_tokens();
+        let dense = small
+            .try_build_attention_mask(DEFAULT_MAX_DENSE_MASK_TOKENS)
+            .unwrap();
+        let dense_win = small
+            .try_build_attention_mask_with_window(3, DEFAULT_MAX_DENSE_MASK_TOKENS)
+            .unwrap();
+        let sr = small.segment_ranges();
+        let sr_win = small.segment_ranges_with_window(3);
+        for q in 0..n {
+            for k in 0..n {
+                assert_eq!(sr.can_attend(q, k), dense[q * n + k] == 0.0, "q={q} k={k}");
+                assert_eq!(
+                    sr_win.can_attend(q, k),
+                    dense_win[q * n + k] == 0.0,
+                    "win q={q} k={k}"
+                );
+            }
+        }
+        let dev = small.build_attention_mask_array().unwrap();
+        let dev_win = small.build_attention_mask_array_with_window(3).unwrap();
+        pmetal_runtime::check_unobserved_error().expect("no bridge op failed");
+        assert_eq!(dev.as_slice::<f32>(), dense.as_slice());
+        assert_eq!(dev_win.as_slice::<f32>(), dense_win.as_slice());
     }
 }

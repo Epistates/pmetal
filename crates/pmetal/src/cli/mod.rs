@@ -578,6 +578,18 @@ pub enum Commands {
         json: bool,
     },
 
+    /// Configure external coding agents (Claude Code, Codex, Cursor, OpenCode, Continue, Aider, Cline)
+    Setup(crate::commands::setup::SetupArgs),
+
+    /// Run structured environment, hardware, metallib, proxy, port, and MCP diagnostics
+    Doctor(crate::commands::doctor::DoctorArgs),
+
+    /// Estimate whether a model fits on this device and recommend quantization recipes
+    Fit(crate::commands::fit::FitArgs),
+
+    /// Preflight readiness check (`--check`) or interactive model launcher summary
+    Start(crate::commands::run_check::StartArgs),
+
     /// Merge two models with SLERP, TIES, DARE, linear, task arithmetic and other methods
     #[cfg(feature = "merge")]
     Merge(crate::cli::merge::MergeArgs),
@@ -794,6 +806,10 @@ impl Commands {
             | Commands::Verify(_)
             | Commands::Completions(_)
             | Commands::Search(_)
+            | Commands::Setup(_)
+            | Commands::Doctor(_)
+            | Commands::Fit(_)
+            | Commands::Start(_)
             | Commands::Dataset { .. }
             | Commands::Tokenize(_)
             | Commands::Ollama { .. }

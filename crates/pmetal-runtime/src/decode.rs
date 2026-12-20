@@ -448,6 +448,11 @@ pub fn repetition_penalized(logits: &InlineArray, penalty: f32) -> InlineArray {
         .where_cond(&logits.multiply(&penalty), &logits.divide(&penalty))
 }
 
+/// How many `PenaltyHistory::record` scatter updates accumulate before we
+/// evaluate and detach `counts`, keeping the lazy graph O(1)-bounded across
+/// long generations without full-vocab scans.
+const PENALTY_DETACH_INTERVAL: usize = 64;
+
 /// The repetition, frequency and presence penalties of one generation, with
 /// the token history they read kept on the GPU.
 ///
@@ -458,9 +463,10 @@ pub fn repetition_penalized(logits: &InlineArray, penalty: f32) -> InlineArray {
 /// generated tokens only. Repetition is applied first, as the samplers of
 /// `pmetal-models` do.
 ///
-/// [`record`](Self::record) folds a sampled token in without reading it
-/// back, so a pipelined decode loop keeps its next step queued behind the
-/// sample and every step still sees every token before it.
+/// [`record`](Self::record) folds a sampled token in via a 1-element
+/// scatter-add without reading it back or scanning the full vocabulary, so a
+/// pipelined decode loop keeps its next step queued behind the sample and
+/// every step still sees every token before it.
 ///
 /// A clone shares the history's arrays and records on its own, so a
 /// speculative decoder can follow its drafts on a clone and keep only the
@@ -472,20 +478,33 @@ pub struct DecodePenalties {
     presence: f32,
     /// The prompt, until the first logits give the vocabulary size.
     prompt: Vec<u32>,
-    /// Tokens recorded before the first logits.
+    /// Host-known generated tokens recorded before the first logits.
+    pending_ids: Vec<u32>,
+    /// Device-side tokens recorded before the first logits.
     pending: Vec<InlineArray>,
     history: Option<PenaltyHistory>,
 }
 
-/// The token history the penalties read, as `[1, vocab]` masks.
+/// Compact token history backing [`DecodePenalties`].
+///
+/// Instead of broadcasting `[1, vocab]` comparisons/ORs/adds on every token,
+/// generated token counts live in a 1D `[vocab + 1]` float32 table updated by
+/// a single-element `scatter_add` (index `vocab` is a sentinel sink for
+/// out-of-range token IDs), while `prompt_seen` is built once and never
+/// mutated.
 #[derive(Clone)]
 struct PenaltyHistory {
-    /// `0..vocab`, int32.
-    ids: InlineArray,
-    /// Tokens in the prompt or generated: the repetition penalty's set.
-    seen: InlineArray,
-    /// How often each token was generated, f32.
+    vocab: i32,
+    /// Immutable `[1, vocab]` bool mask of in-range prompt tokens, or `None`
+    /// when no prompt token falls inside `0..vocab`.
+    prompt_seen: Option<InlineArray>,
+    /// 1D `[vocab + 1]` float32 counts of generated tokens (`counts[vocab]`
+    /// absorbs out-of-range IDs).
     counts: InlineArray,
+    zero_i32: InlineArray,
+    vocab_i32: InlineArray,
+    one_update: InlineArray,
+    updates_since_detach: usize,
 }
 
 impl DecodePenalties {
@@ -508,33 +527,57 @@ impl DecodePenalties {
             frequency,
             presence,
             prompt: prompt.to_vec(),
+            pending_ids: Vec::new(),
             pending: Vec::new(),
             history: None,
         })
     }
 
     fn history(&mut self, vocab: i32) -> &mut PenaltyHistory {
-        if self.history.is_none() {
+        let prompt = &mut self.prompt;
+        let pending_ids = &mut self.pending_ids;
+        let pending = &mut self.pending;
+        self.history.get_or_insert_with(|| {
+            let vocab = vocab.max(0);
+            let vocab_usize = vocab as usize;
             // Tokens past the logits' vocabulary have no logit to penalize.
-            let mut prompt_mask = vec![0.0f32; vocab.max(0) as usize];
-            for &token in &self.prompt {
+            let mut prompt_mask = vec![0.0f32; vocab_usize];
+            let mut any_prompt_in_range = false;
+            for &token in prompt.iter() {
                 if let Some(slot) = prompt_mask.get_mut(token as usize) {
                     *slot = 1.0;
+                    any_prompt_in_range = true;
                 }
             }
-            self.prompt = Vec::new();
-            let zero = InlineArray::from_f32(0.0);
-            self.history = Some(PenaltyHistory {
-                ids: InlineArray::arange(vocab, crate::compat::Dtype::Int32.as_i32())
-                    .reshape(&[1, vocab]),
-                seen: InlineArray::from_f32_slice(&prompt_mask, &[1, vocab]).greater(&zero),
-                counts: InlineArray::zeros(&[1, vocab], crate::compat::Dtype::Float32.as_i32()),
-            });
-            for token in std::mem::take(&mut self.pending) {
-                self.history.as_mut().unwrap().record(&token);
+            prompt.clear();
+
+            // Extra sentinel element at index `vocab` absorbs out-of-range
+            // device-side token IDs without requiring a host readback.
+            let mut init_counts = vec![0.0f32; vocab_usize + 1];
+            for token in pending_ids.drain(..) {
+                if let Some(slot) = init_counts.get_mut(token as usize) {
+                    *slot += 1.0;
+                }
             }
-        }
-        self.history.as_mut().unwrap()
+
+            let zero_f32 = InlineArray::from_f32(0.0);
+            let prompt_seen = any_prompt_in_range
+                .then(|| InlineArray::from_f32_slice(&prompt_mask, &[1, vocab]).greater(&zero_f32));
+
+            let mut hist = PenaltyHistory {
+                vocab,
+                prompt_seen,
+                counts: InlineArray::from_f32_slice(&init_counts, &[vocab + 1]),
+                zero_i32: InlineArray::from_i32(0),
+                vocab_i32: InlineArray::from_i32(vocab),
+                one_update: InlineArray::from_f32_slice(&[1.0], &[1, 1]),
+                updates_since_detach: 0,
+            };
+            for token in std::mem::take(pending) {
+                hist.record(&token);
+            }
+            hist
+        })
     }
 
     /// `[1, vocab]` logits with the penalties applied, in f32.
@@ -542,23 +585,43 @@ impl DecodePenalties {
         let (repetition, frequency, presence) = (self.repetition, self.frequency, self.presence);
         let logits = logits_2d.as_dtype(crate::compat::Dtype::Float32.as_i32());
         let history = self.history(logits.dim(-1));
+        let counts = history.counts_row();
+        let zero = InlineArray::from_f32(0.0);
+        let generated = if repetition != 1.0 || presence != 0.0 {
+            Some(counts.greater(&zero))
+        } else {
+            None
+        };
+
         let mut out = logits;
-        if repetition != 1.0 {
-            out = history
-                .seen
-                .where_cond(&repetition_penalized(&out, repetition), &out);
+        if repetition != 1.0
+            && let Some(generated_mask) = generated.as_ref()
+        {
+            let seen = match history.prompt_seen.as_ref() {
+                Some(prompt_seen) => prompt_seen.logical_or(generated_mask),
+                None => generated_mask.clone(),
+            };
+            out = seen.where_cond(&repetition_penalized(&out, repetition), &out);
         }
         if frequency != 0.0 || presence != 0.0 {
-            let generated = history.counts.greater(&InlineArray::from_f32(0.0));
-            let penalty = history
-                .counts
-                .multiply(&InlineArray::from_f32(frequency))
-                .add(
-                    &generated
-                        .as_dtype(crate::compat::Dtype::Float32.as_i32())
-                        .multiply(&InlineArray::from_f32(presence)),
-                );
-            out = out.subtract(&penalty);
+            let mut penalty: Option<InlineArray> = None;
+            if frequency != 0.0 {
+                penalty = Some(counts.multiply(&InlineArray::from_f32(frequency)));
+            }
+            if presence != 0.0
+                && let Some(generated_mask) = generated.as_ref()
+            {
+                let pres_term = generated_mask
+                    .as_dtype(crate::compat::Dtype::Float32.as_i32())
+                    .multiply(&InlineArray::from_f32(presence));
+                penalty = Some(match penalty {
+                    Some(freq_term) => freq_term.add(&pres_term),
+                    None => pres_term,
+                });
+            }
+            if let Some(penalty) = penalty {
+                out = out.subtract(&penalty);
+            }
         }
         out
     }
@@ -574,20 +637,47 @@ impl DecodePenalties {
 
     /// [`record`](Self::record) a token the host already holds.
     pub fn record_id(&mut self, token: u32) {
-        self.record(&InlineArray::from_slice(&[token], &[1]));
+        match self.history.as_mut() {
+            Some(history) => history.record_id(token),
+            None => self.pending_ids.push(token),
+        }
     }
 }
 
 impl PenaltyHistory {
+    fn counts_row(&self) -> InlineArray {
+        self.counts
+            .slice(&[0], &[self.vocab])
+            .reshape(&[1, self.vocab])
+    }
+
     fn record(&mut self, token: &InlineArray) {
-        let token = token
-            .reshape(&[1, 1])
+        let token_i32 = token
+            .reshape(&[1])
             .as_dtype(crate::compat::Dtype::Int32.as_i32());
-        let hit = self.ids.equal(&token);
-        self.seen = self.seen.logical_or(&hit);
-        self.counts = self
-            .counts
-            .add(&hit.as_dtype(crate::compat::Dtype::Float32.as_i32()));
+        let in_range = token_i32
+            .greater_equal(&self.zero_i32)
+            .logical_and(&token_i32.less(&self.vocab_i32));
+        let safe_idx = in_range.where_cond(&token_i32, &self.vocab_i32);
+        self.record_checked_index(&safe_idx);
+    }
+
+    fn record_id(&mut self, token: u32) {
+        if token >= self.vocab as u32 {
+            return;
+        }
+        let idx = InlineArray::from_i32_slice_shaped(&[token as i32], &[1]);
+        self.record_checked_index(&idx);
+    }
+
+    fn record_checked_index(&mut self, safe_idx: &InlineArray) {
+        self.counts = self.counts.scatter_add_axis(safe_idx, &self.one_update, 0);
+        self.updates_since_detach += 1;
+        if self.updates_since_detach >= PENALTY_DETACH_INTERVAL {
+            self.counts.eval();
+            self.counts.detach();
+            self.updates_since_detach = 0;
+        }
     }
 }
 
@@ -2613,6 +2703,108 @@ mod tests {
         );
         assert_eq!(tokens, vec![2, 2, 2]);
         assert_eq!(metrics.expect("metrics").measured_steps, 2);
+        crate::check_unobserved_error().expect("no bridge op failed");
+    }
+
+    #[test]
+    fn penalty_history_scatter_matches_cpu_oracle_and_handles_oob_and_detach() {
+        let vocab = 16usize;
+        let prompt = [1u32, 3, 999];
+        let rep = 1.5f32;
+        let freq = 0.35f32;
+        let pres = 0.7f32;
+
+        let mut penalties = DecodePenalties::new(rep, freq, pres, &prompt).expect("active");
+        // Mix pre-init host record_id and device record, including out-of-range IDs.
+        penalties.record_id(2);
+        penalties.record_id(vocab as u32);
+        penalties.record(&InlineArray::from_i32_slice_shaped(&[-5], &[1]));
+        penalties.record(&InlineArray::from_slice(&[u32::MAX], &[1]));
+        penalties.record(&InlineArray::from_slice(&[3u32], &[1]));
+
+        let raw_logits: Vec<f32> = (0..vocab).map(|i| (i as f32 - 7.5) * 0.6).collect();
+        let logits_arr = InlineArray::from_f32_slice(&raw_logits, &[1, vocab as i32]);
+
+        let expected = |counts: &[usize]| -> Vec<f32> {
+            let mut out = raw_logits.clone();
+            for (tok, val) in out.iter_mut().enumerate() {
+                let in_prompt = prompt.contains(&(tok as u32));
+                let c = counts[tok];
+                if in_prompt || c > 0 {
+                    *val = if *val < 0.0 { *val * rep } else { *val / rep };
+                }
+                if c > 0 {
+                    *val -= freq * (c as f32) + pres;
+                }
+            }
+            out
+        };
+
+        let mut counts = vec![0usize; vocab];
+        counts[2] += 1;
+        counts[3] += 1;
+
+        let first = penalties.apply(&logits_arr);
+        first.eval();
+        let got_first = first.as_slice::<f32>();
+        let want_first = expected(&counts);
+        for (i, (&g, &w)) in got_first.iter().zip(want_first.iter()).enumerate() {
+            assert!((g - w).abs() < 1e-5, "first token {i}: got {g}, want {w}");
+        }
+
+        // Fork isolation: updates on clone must not affect original.
+        let mut forked = penalties.clone();
+        forked.record_id(0);
+        forked.record(&InlineArray::from_slice(&[0u32], &[1]));
+
+        // Drive past multiple PENALTY_DETACH_INTERVAL cycles with mix of valid and OOB tokens.
+        for step in 0..140usize {
+            let tok = (step % vocab) as u32;
+            if step.is_multiple_of(3) {
+                penalties.record_id(tok);
+            } else {
+                penalties.record(&InlineArray::from_slice(&[tok], &[1]));
+            }
+            counts[tok as usize] += 1;
+            if step.is_multiple_of(17) {
+                penalties.record(&InlineArray::from_slice(&[vocab as u32 + 7], &[1]));
+                penalties.record(&InlineArray::from_i32_slice_shaped(&[-1], &[1]));
+                penalties.record_id(u32::MAX);
+            }
+        }
+
+        // Lazy graph on `counts` must remain bounded by periodic eval+detach.
+        let counts_descs = crate::inline_array::graph_desc_count(
+            &penalties.history.as_ref().expect("initialized").counts,
+        );
+        assert!(
+            counts_descs < PENALTY_DETACH_INTERVAL * 8,
+            "penalty counts graph grew unbounded: {counts_descs} descs"
+        );
+
+        let after = penalties.apply(&logits_arr);
+        after.eval();
+        let got_after = after.as_slice::<f32>();
+        let want_after = expected(&counts);
+        for (i, (&g, &w)) in got_after.iter().zip(want_after.iter()).enumerate() {
+            assert!(
+                (g - w).abs() < 1e-4,
+                "after 140 steps token {i}: got {g}, want {w}"
+            );
+        }
+
+        // Verify fork still matches its independent history (only +2 on token 0).
+        let mut fork_counts = vec![0usize; vocab];
+        fork_counts[2] = 1;
+        fork_counts[3] = 1;
+        fork_counts[0] = 2;
+        let fork_out = forked.apply(&logits_arr);
+        fork_out.eval();
+        let got_fork = fork_out.as_slice::<f32>();
+        let want_fork = expected(&fork_counts);
+        for (i, (&g, &w)) in got_fork.iter().zip(want_fork.iter()).enumerate() {
+            assert!((g - w).abs() < 1e-5, "fork token {i}: got {g}, want {w}");
+        }
         crate::check_unobserved_error().expect("no bridge op failed");
     }
 }

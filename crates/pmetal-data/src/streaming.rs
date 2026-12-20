@@ -48,8 +48,100 @@
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::thread::{self, JoinHandle};
 
 use memmap2::Mmap;
+
+/// Default bounded prefetch queue depth for [`PrefetchIter`].
+pub const DEFAULT_PREFETCH_DEPTH: usize = 4;
+
+/// Bounded background prefetch iterator backed by `std::sync::mpsc::sync_channel`.
+///
+/// Overlaps CPU batch preparation, tokenization, and shard decoding with GPU
+/// training steps while capping in-flight memory to `capacity` batches (4 by
+/// default via [`PrefetchIter::new`]). Dropping the iterator closes the
+/// receiver first so a producer blocked on a full channel exits promptly and
+/// is joined cleanly without deadlocking.
+pub struct PrefetchIter<T> {
+    rx: Option<Receiver<T>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl<T: Send + 'static> PrefetchIter<T> {
+    /// Spawn a background worker prefetching items from `iter` with the
+    /// default bounded channel depth ([`DEFAULT_PREFETCH_DEPTH`] = 4).
+    pub fn new<I>(iter: I) -> Self
+    where
+        I: Iterator<Item = T> + Send + 'static,
+    {
+        Self::with_capacity(iter, DEFAULT_PREFETCH_DEPTH)
+    }
+
+    /// Spawn a background worker prefetching items from `iter` with a bounded
+    /// `sync_channel` of `capacity` (clamped to at least 1).
+    pub fn with_capacity<I>(iter: I, capacity: usize) -> Self
+    where
+        I: Iterator<Item = T> + Send + 'static,
+    {
+        let (tx, rx) = mpsc::sync_channel(capacity.max(1));
+        let worker = thread::Builder::new()
+            .name("pmetal-prefetch".to_string())
+            .spawn(move || {
+                for item in iter {
+                    if tx.send(item).is_err() {
+                        break;
+                    }
+                }
+            });
+        match worker {
+            Ok(handle) => Self {
+                rx: Some(rx),
+                worker: Some(handle),
+            },
+            Err(err) => {
+                // If thread spawning fails (e.g. OS thread limit), fall back
+                // cleanly by draining inline? Wait: we cannot hold `I` without
+                // boxing; log the error and return an empty iterator rather
+                // than panicking in production.
+                tracing::error!("PrefetchIter failed to spawn worker thread: {err}");
+                Self {
+                    rx: None,
+                    worker: None,
+                }
+            }
+        }
+    }
+}
+
+impl<T> Iterator for PrefetchIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let rx = self.rx.as_ref()?;
+        match rx.recv() {
+            Ok(item) => Some(item),
+            Err(_) => {
+                self.rx = None;
+                if let Some(handle) = self.worker.take() {
+                    let _ = handle.join();
+                }
+                None
+            }
+        }
+    }
+}
+
+impl<T> Drop for PrefetchIter<T> {
+    fn drop(&mut self) {
+        // Drop the receiver BEFORE joining the worker so a producer blocked on
+        // a full `sync_channel` wakes immediately with `SendError` and exits.
+        self.rx.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
 
 // ─── Public types ─────────────────────────────────────────────────────────────
 
@@ -480,6 +572,51 @@ impl StreamingShardReader {
             .try_next_rows()?
             .map(|(rows, position)| (rows.into_iter().map(|row| row.tokens).collect(), position)))
     }
+
+    /// Wrap this streaming reader in a bounded background [`PrefetchIter`]
+    /// yielding `(tokens, position)` batches.
+    pub fn prefetch(self, capacity: usize) -> PrefetchIter<TokenBatch> {
+        PrefetchIter::with_capacity(self, capacity)
+    }
+
+    /// Wrap this streaming reader in a bounded background [`PrefetchIter`]
+    /// yielding `Result<RowsBatch, StreamError>` so callers receive both
+    /// document boundaries and explicit shard I/O errors.
+    pub fn prefetch_rows(self, capacity: usize) -> PrefetchIter<Result<RowsBatch, StreamError>> {
+        PrefetchIter::with_capacity(
+            StreamingRowsIter {
+                reader: self,
+                done: false,
+            },
+            capacity,
+        )
+    }
+}
+
+struct StreamingRowsIter {
+    reader: StreamingShardReader,
+    done: bool,
+}
+
+impl Iterator for StreamingRowsIter {
+    type Item = Result<RowsBatch, StreamError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        match self.reader.try_next_rows() {
+            Ok(Some(batch)) => Some(Ok(batch)),
+            Ok(None) => {
+                self.done = true;
+                None
+            }
+            Err(err) => {
+                self.done = true;
+                Some(Err(err))
+            }
+        }
+    }
 }
 
 /// A batch of `[batch_size][seq_len]` tokens and the position to resume after
@@ -668,5 +805,83 @@ pub fn write_shard(path: &std::path::Path, docs: &[&[u32]]) -> io::Result<()> {
             let _ = std::fs::remove_file(&partial);
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod prefetch_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[test]
+    fn prefetch_iter_preserves_order_and_respects_bounded_backpressure() {
+        let produced = Arc::new(AtomicUsize::new(0));
+        let produced_bg = Arc::clone(&produced);
+        let source = (0..20usize).map(move |i| {
+            produced_bg.fetch_add(1, Ordering::SeqCst);
+            i * 3
+        });
+        let mut prefetched = PrefetchIter::with_capacity(source, 4);
+        // Give the background worker a moment to fill the 4-slot sync_channel
+        // (plus at most 1 item currently blocked in `tx.send`).
+        std::thread::sleep(Duration::from_millis(20));
+        let in_flight = produced.load(Ordering::SeqCst);
+        assert!(
+            in_flight <= 5,
+            "bounded sync_channel(4) should cap lookahead to <= 5 items, got {in_flight}"
+        );
+
+        let collected: Vec<usize> = prefetched.by_ref().collect();
+        let expected: Vec<usize> = (0..20).map(|i| i * 3).collect();
+        assert_eq!(collected, expected);
+    }
+
+    #[test]
+    fn prefetch_iter_early_drop_terminates_infinite_producer_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard = dir.path().join("shard_00000.bin");
+        write_shard(&shard, &[&[10, 11, 12, 13, 14, 15]]).unwrap();
+
+        let cfg = StreamConfig {
+            shard_paths: vec![shard],
+            seq_len: 4,
+            batch_size: 2,
+            eos_token_id: 2,
+            resume_from: None,
+        };
+        let mut direct = StreamingShardReader::new(cfg.clone()).unwrap();
+        let expected: Vec<TokenBatch> = (&mut direct).take(3).collect();
+
+        let reader = StreamingShardReader::new(cfg).unwrap();
+        // StreamingShardReader is infinite (wraps epochs); taking 3 items and
+        // dropping PrefetchIter must wake and join the blocked worker without hanging.
+        let prefetched: Vec<TokenBatch> = reader.prefetch(DEFAULT_PREFETCH_DEPTH).take(3).collect();
+        assert_eq!(prefetched, expected);
+    }
+
+    #[test]
+    fn prefetch_rows_propagates_truncated_shard_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard = dir.path().join("bad.bin");
+        // Header claims 100 tokens, file only has 4 payload bytes.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&100u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        std::fs::write(&shard, bytes).unwrap();
+
+        let cfg = StreamConfig {
+            shard_paths: vec![shard],
+            seq_len: 4,
+            batch_size: 1,
+            eos_token_id: 2,
+            resume_from: None,
+        };
+        let reader = StreamingShardReader::new(cfg).unwrap();
+        let mut iter = reader.prefetch_rows(2);
+        let first = iter.next().expect("error item yielded");
+        assert!(matches!(first, Err(StreamError::TruncatedRecord { .. })));
+        assert!(iter.next().is_none(), "stream stops after error");
     }
 }

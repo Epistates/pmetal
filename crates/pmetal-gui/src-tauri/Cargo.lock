@@ -4212,6 +4212,7 @@ dependencies = [
  "pmetal",
  "pmetal-runtime",
  "pmetal-supervisor",
+ "reqwest",
  "serde",
  "serde_json",
  "tauri",

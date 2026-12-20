@@ -1,0 +1,24 @@
+# Homebrew formula template for `epistates/tap/pmetal`.
+# Render by substituting __VERSION__ and __SHA256__ during release publishing.
+class Pmetal < Formula
+  desc "High-performance LLM fine-tuning, inference, and serving for Apple Silicon"
+  homepage "https://github.com/epistates/pmetal"
+  url "https://github.com/epistates/pmetal/releases/download/v__VERSION__/pmetal-cli-aarch64-apple-darwin.tar.gz"
+  sha256 "__SHA256__"
+  license any_of: ["MIT", "Apache-2.0"]
+
+  depends_on :macos
+  depends_on arch: :arm64
+
+  def install
+    libexec.install "pmetal", "mlx.metallib"
+    (bin/"pmetal").write_env_script(
+      libexec/"pmetal",
+      PMETAL_METALLIB_PATH: libexec/"mlx.metallib",
+    )
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/pmetal --version")
+  end
+end

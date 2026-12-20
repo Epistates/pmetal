@@ -2,16 +2,143 @@
 //! (both stdio JSON-RPC 2.0 subprocesses and Streamable HTTP / SSE servers).
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// Connect timeout for external Streamable HTTP MCP servers.
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Per-request timeout for external Streamable HTTP MCP servers.
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Maximum bytes logged per stderr line drained from a stdio MCP child.
+const MAX_STDERR_LINE_BYTES: usize = 4096;
+
+/// Explicit environment allowlist inherited by external stdio MCP subprocesses.
+///
+/// Every other parent variable (such as `HF_TOKEN`, `PMETAL_API_KEY`,
+/// `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or cloud credentials) is stripped
+/// via `Command::env_clear()` before overlaying the server's explicit `env`
+/// map from `mcp.json`.
+const SAFE_SUBPROCESS_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TERM",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+];
+
+fn is_safe_inherited_env_key(key: &OsStr) -> bool {
+    key.to_str()
+        .is_some_and(|k| SAFE_SUBPROCESS_ENV_ALLOWLIST.contains(&k))
+}
+
+/// Filter `parent_env` down to [`SAFE_SUBPROCESS_ENV_ALLOWLIST`] and overlay
+/// explicit per-server variables configured in `mcp.json`.
+fn filter_safe_env<I>(
+    parent_env: I,
+    explicit_env: &BTreeMap<String, String>,
+) -> Vec<(OsString, OsString)>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    let mut merged: BTreeMap<OsString, OsString> = parent_env
+        .into_iter()
+        .filter(|(k, _)| is_safe_inherited_env_key(k))
+        .collect();
+    for (k, v) in explicit_env {
+        merged.insert(OsString::from(k), OsString::from(v));
+    }
+    merged.into_iter().collect()
+}
+
+/// Build a hardened stdio MCP subprocess [`Command`] with a cleared
+/// environment (safe allowlist + explicit `mcp.json` overrides), piped
+/// stdin/stdout/stderr, and `kill_on_drop(true)`.
+fn build_stdio_command(
+    command: &str,
+    args: &[String],
+    explicit_env: &BTreeMap<String, String>,
+) -> Command {
+    let mut cmd = Command::new(command);
+    cmd.args(args)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (k, v) in filter_safe_env(std::env::vars_os(), explicit_env) {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+/// Drain a child's piped stderr in the background so it neither pollutes the
+/// parent's stderr nor deadlocks when the OS pipe buffer fills.
+fn spawn_stderr_drain(server_name: String, stderr: ChildStderr) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf).await {
+                Ok(0) => break,
+                Ok(_) => {
+                    let slice = &buf[..buf.len().min(MAX_STDERR_LINE_BYTES)];
+                    let line = String::from_utf8_lossy(slice);
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if !trimmed.is_empty() {
+                        tracing::debug!(
+                            server = %server_name,
+                            stderr = %trimmed,
+                            "external MCP server stderr"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        server = %server_name,
+                        error = %err,
+                        "stopped reading external MCP server stderr"
+                    );
+                    break;
+                }
+            }
+        }
+    })
+}
+
+/// Build the HTTP client used for external Streamable HTTP MCP servers with
+/// explicit connect and request timeouts.
+fn build_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(HTTP_REQUEST_TIMEOUT)
+        .build()
+        .map_err(|e| format!("failed building MCP HTTP client: {e}"))
+}
 
 /// Configuration file (`~/.pmetal/mcp.json`) matching Claude Desktop / Cursor `mcpServers` format.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -104,6 +231,7 @@ enum Transport {
         _child: Box<Child>,
         stdin: ChildStdin,
         stdout: BufReader<ChildStdout>,
+        stderr_task: Option<tokio::task::JoinHandle<()>>,
     },
     Http {
         url: String,
@@ -111,6 +239,16 @@ enum Transport {
         session_id: Option<String>,
         client: reqwest::Client,
     },
+}
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        if let Transport::Stdio { stderr_task, .. } = self
+            && let Some(handle) = stderr_task.take()
+        {
+            handle.abort();
+        }
+    }
 }
 
 /// Active MCP JSON-RPC 2.0 client connected to one external server.
@@ -137,14 +275,7 @@ impl McpClient {
                 if *disabled {
                     return Err(format!("MCP server '{server_name}' is disabled"));
                 }
-                let mut cmd = Command::new(command);
-                cmd.args(args)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::inherit());
-                for (k, v) in env {
-                    cmd.env(k, v);
-                }
+                let mut cmd = build_stdio_command(command, args, env);
                 let mut child = cmd
                     .spawn()
                     .map_err(|e| format!("failed spawning MCP server '{server_name}': {e}"))?;
@@ -156,10 +287,15 @@ impl McpClient {
                     .stdout
                     .take()
                     .ok_or_else(|| format!("MCP server '{server_name}' missing stdout"))?;
+                let stderr_task = child
+                    .stderr
+                    .take()
+                    .map(|stderr| spawn_stderr_drain(server_name.clone(), stderr));
                 Transport::Stdio {
                     _child: Box::new(child),
                     stdin,
                     stdout: BufReader::new(stdout),
+                    stderr_task,
                 }
             }
             McpServerSpec::Http {
@@ -174,7 +310,7 @@ impl McpClient {
                     url: url.clone(),
                     headers: headers.clone(),
                     session_id: None,
-                    client: reqwest::Client::new(),
+                    client: build_http_client()?,
                 }
             }
         };
@@ -207,8 +343,10 @@ impl McpClient {
             "jsonrpc": "2.0",
             "method": method,
         });
-        if let Some(p) = params {
-            msg.as_object_mut().unwrap().insert("params".into(), p);
+        if let Some(p) = params
+            && let Some(obj) = msg.as_object_mut()
+        {
+            obj.insert("params".into(), p);
         }
         match &mut self.transport {
             Transport::Stdio { stdin, .. } => {
@@ -240,11 +378,21 @@ impl McpClient {
                 if let Some(sid) = session_id {
                     req = req.header("mcp-session-id", sid.as_str());
                 }
-                let _ = req
+                let resp = req
                     .json(&msg)
                     .send()
                     .await
                     .map_err(|e| format!("MCP HTTP notify failed: {e}"))?;
+                if let Some(sid) = resp
+                    .headers()
+                    .get("mcp-session-id")
+                    .and_then(|v| v.to_str().ok())
+                {
+                    *session_id = Some(sid.to_owned());
+                }
+                if !resp.status().is_success() {
+                    return Err(format!("MCP HTTP notify status {}", resp.status()));
+                }
                 Ok(())
             }
         }
@@ -504,5 +652,210 @@ mod tests {
             "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n\n";
         let val = parse_http_jsonrpc_body(sse).unwrap();
         assert_eq!(val["result"]["ok"], true);
+    }
+
+    #[test]
+    fn filter_safe_env_strips_secrets_and_preserves_allowlist_and_explicit_vars() {
+        let parent = vec![
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+            (OsString::from("HOME"), OsString::from("/Users/alice")),
+            (OsString::from("TMPDIR"), OsString::from("/tmp")),
+            (OsString::from("LANG"), OsString::from("en_US.UTF-8")),
+            (OsString::from("LC_ALL"), OsString::from("C.UTF-8")),
+            (OsString::from("HF_TOKEN"), OsString::from("hf_secret_123")),
+            (
+                OsString::from("PMETAL_API_KEY"),
+                OsString::from("sk-secret"),
+            ),
+            (
+                OsString::from("PMETAL_ADMIN_API_KEY"),
+                OsString::from("sk-admin"),
+            ),
+            (
+                OsString::from("OPENAI_API_KEY"),
+                OsString::from("sk-openai"),
+            ),
+            (
+                OsString::from("AWS_SECRET_ACCESS_KEY"),
+                OsString::from("aws-secret"),
+            ),
+        ];
+        let mut explicit = BTreeMap::new();
+        explicit.insert("CUSTOM_TOOL_KEY".to_owned(), "allowed".to_owned());
+        explicit.insert("TMPDIR".to_owned(), "/custom/tmp".to_owned());
+
+        let filtered: BTreeMap<String, String> = filter_safe_env(parent, &explicit)
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            filtered.get("PATH").map(String::as_str),
+            Some("/usr/bin:/bin")
+        );
+        assert_eq!(
+            filtered.get("HOME").map(String::as_str),
+            Some("/Users/alice")
+        );
+        assert_eq!(
+            filtered.get("LANG").map(String::as_str),
+            Some("en_US.UTF-8")
+        );
+        assert_eq!(filtered.get("LC_ALL").map(String::as_str), Some("C.UTF-8"));
+        assert_eq!(
+            filtered.get("TMPDIR").map(String::as_str),
+            Some("/custom/tmp")
+        );
+        assert_eq!(
+            filtered.get("CUSTOM_TOOL_KEY").map(String::as_str),
+            Some("allowed")
+        );
+        for secret in [
+            "HF_TOKEN",
+            "PMETAL_API_KEY",
+            "PMETAL_ADMIN_API_KEY",
+            "OPENAI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+        ] {
+            assert!(
+                !filtered.contains_key(secret),
+                "secret env var {secret} must not leak into external MCP subprocess"
+            );
+        }
+    }
+
+    #[test]
+    fn build_http_client_succeeds_with_explicit_timeouts() {
+        assert!(build_http_client().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_connect_drains_piped_stderr_and_exposes_only_safe_and_explicit_env() {
+        let mut explicit = BTreeMap::new();
+        explicit.insert("MCP_EXPLICIT_OK".to_owned(), "yes42".to_owned());
+        // Minimal POSIX shell JSON-RPC responder that emits stderr noise and echoes
+        // whether explicit env was passed while non-allowlisted vars are absent.
+        let script = r#"
+echo "diagnostic stderr line 1" >&2
+echo "diagnostic stderr line 2" >&2
+read -r _init
+printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}\n'
+read -r _notif
+read -r _list
+printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"probe","description":"explicit=%s;hf=%s"}]}}\n' "${MCP_EXPLICIT_OK:-none}" "${HF_TOKEN:-stripped}"
+"#;
+        let spec = McpServerSpec::Stdio {
+            command: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            env: explicit,
+            disabled: false,
+        };
+        let mut client = McpClient::connect("probe-srv", &spec).await.unwrap();
+        let tools = client.list_tools().await.unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "probe");
+        assert_eq!(
+            tools[0].description.as_deref(),
+            Some("explicit=yes42;hf=stripped")
+        );
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt as _;
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 2048];
+        let (head_len, content_len) = loop {
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading mock MCP HTTP request");
+            raw.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&raw);
+            if let Some(end) = text.find("\r\n\r\n") {
+                let len = text[..end]
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                break (end + 4, len);
+            }
+        };
+        while raw.len() < head_len + content_len {
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading mock MCP HTTP body");
+            raw.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    #[tokio::test]
+    async fn http_notify_checks_status_and_fails_on_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Request 1: initialize -> 200 OK
+            let (mut s1, _) = listener.accept().await.unwrap();
+            read_http_request(&mut s1).await;
+            let body = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05"}}"#;
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nmcp-session-id: sess-1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s1.write_all(resp1.as_bytes()).await.unwrap();
+            drop(s1);
+
+            // Request 2: notifications/initialized -> 500 Internal Server Error
+            let (mut s2, _) = listener.accept().await.unwrap();
+            read_http_request(&mut s2).await;
+            let resp2 = "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            s2.write_all(resp2.as_bytes()).await.unwrap();
+        });
+
+        let spec = McpServerSpec::Http {
+            url: format!("http://{addr}/mcp"),
+            headers: BTreeMap::new(),
+            disabled: false,
+        };
+        let err = McpClient::connect("err-srv", &spec)
+            .await
+            .err()
+            .expect("notify 500 must return Err");
+        assert!(err.contains("500"), "unexpected notify error: {err}");
+        server.await.unwrap();
+
+        // Now verify 202 Accepted on notify succeeds cleanly.
+        let listener_ok = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ok = listener_ok.local_addr().unwrap();
+        let server_ok = tokio::spawn(async move {
+            let (mut s1, _) = listener_ok.accept().await.unwrap();
+            read_http_request(&mut s1).await;
+            let body = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05"}}"#;
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s1.write_all(resp1.as_bytes()).await.unwrap();
+            drop(s1);
+
+            let (mut s2, _) = listener_ok.accept().await.unwrap();
+            read_http_request(&mut s2).await;
+            let resp2 = "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            s2.write_all(resp2.as_bytes()).await.unwrap();
+        });
+
+        let spec_ok = McpServerSpec::Http {
+            url: format!("http://{addr_ok}/mcp"),
+            headers: BTreeMap::new(),
+            disabled: false,
+        };
+        assert!(McpClient::connect("ok-srv", &spec_ok).await.is_ok());
+        server_ok.await.unwrap();
     }
 }

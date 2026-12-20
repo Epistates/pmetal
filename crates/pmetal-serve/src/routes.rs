@@ -82,6 +82,7 @@ pub(crate) fn stream_tokens(
     // (or switching back from one) run atomically on the single-request model
     // thread so adapter weight fusion never mixes with batched base slots.
     if !prompt.has_media()
+        && prompt.cache_salt() == 0
         && params.prompt_logprobs_top_n.is_none()
         && params.adapter.is_none()
         && engine.active_adapter().is_none()
@@ -229,6 +230,10 @@ pub struct AppState {
     pub ws_permits: Arc<Semaphore>,
     /// Bounded concurrency semaphore for Ollama model downloads (`POST /api/pull`).
     pub pull_permits: Arc<Semaphore>,
+    /// Per-server 256-bit HMAC secret for multi-tenant prefix-cache salt derivation.
+    pub(crate) cache_salt_secret: [u8; 32],
+    /// When `true`, automatically isolate prefix caches per API key.
+    pub(crate) cache_salt_per_key: bool,
     /// Shared Host DNS-rebinding, Origin/CSWSH, and admin-access policy.
     pub(crate) security: crate::server::SecurityPolicy,
 }
@@ -256,8 +261,7 @@ impl AppState {
                     match self.resolve_model(requested, &engine) {
                         Ok(resolved) => return Ok((engine, resolved)),
                         Err(ServeError::ModelNotFound(_))
-                            if self.llm_pool.get_cached(requested).is_some()
-                                || self.llm_pool.has_loader() => {}
+                            if self.llm_pool.contains(requested) || self.llm_pool.has_loader() => {}
                         Err(e) => return Err(e),
                     }
                 }
@@ -434,6 +438,54 @@ impl AppState {
     pub(crate) fn deadline(&self) -> Option<(std::time::Instant, u64)> {
         generate::deadline_after(self.request_timeout)
     }
+
+    /// Derive the multi-tenant HMAC-SHA256 prefix-cache salt for a request.
+    ///
+    /// Returns `0` (shared global prefix cache) only when `cache_salt_per_key`
+    /// is disabled and no `x-cache-salt` header is supplied. Otherwise mixes
+    /// the caller's API-key hash with any `x-cache-salt` header using this
+    /// server's per-process HMAC secret so tenants can never collide or probe
+    /// each other's KV prefix cache.
+    pub(crate) fn derive_cache_salt(
+        &self,
+        headers: &axum::http::HeaderMap,
+        auth: Option<&crate::auth_scope::AuthenticatedKey>,
+    ) -> u64 {
+        let tenant_hash = crate::auth_scope::tenant_key_hash_from_headers(headers, auth);
+        let client_salt = headers
+            .get(crate::auth_scope::CACHE_SALT_HEADER)
+            .and_then(|v| v.to_str().ok());
+        crate::auth_scope::derive_cache_salt(
+            &self.cache_salt_secret,
+            &tenant_hash,
+            client_salt,
+            self.cache_salt_per_key,
+        )
+    }
+}
+
+/// Read the engine's recorded [`pmetal_cache::CacheWhy`] diagnostic from `slot`
+/// and increment the corresponding Prometheus counter.
+pub(crate) fn record_cache_why_slot(
+    telemetry: &crate::telemetry::Telemetry,
+    slot: &std::sync::atomic::AtomicU8,
+) -> Option<pmetal_cache::CacheWhy> {
+    let why = pmetal_cache::CacheWhy::from_u8(slot.load(Ordering::Acquire))?;
+    telemetry.record_cache_why(why);
+    Some(why)
+}
+
+/// Attach the `x-pmetal-cache-why` diagnostic header to `response` when known.
+pub(crate) fn attach_cache_why_header(
+    response: &mut Response,
+    why: Option<pmetal_cache::CacheWhy>,
+) {
+    if let Some(why) = why {
+        response.headers_mut().insert(
+            axum::http::header::HeaderName::from_static(crate::auth_scope::CACHE_WHY_HEADER),
+            axum::http::HeaderValue::from_static(why.as_str()),
+        );
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -456,7 +508,7 @@ fn model_info(id: &str, created: i64) -> ModelInfo {
 
 /// The models ready to serve. A model still loading is left out, so a client
 /// waits for its id to appear.
-fn ready_models(state: &AppState) -> Vec<ModelInfo> {
+async fn ready_models(state: &AppState) -> Vec<ModelInfo> {
     let mut models = Vec::new();
     let mut seen = std::collections::HashSet::new();
     if let Ok(engine) = state.llm() {
@@ -475,7 +527,10 @@ fn ready_models(state: &AppState) -> Vec<ModelInfo> {
         }
     }
     if state.llm_pool.has_loader() {
-        for cached in pmetal_hub::list_cached_models() {
+        let cached_models = tokio::task::spawn_blocking(pmetal_hub::list_cached_models)
+            .await
+            .unwrap_or_default();
+        for cached in cached_models {
             if seen.insert(cached.repo_id.clone()) {
                 models.push(model_info(&cached.repo_id, 0));
             }
@@ -517,7 +572,7 @@ fn ready_models(state: &AppState) -> Vec<ModelInfo> {
 pub async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelListResponse> {
     Json(ModelListResponse {
         object: "list".to_string(),
-        data: ready_models(&state),
+        data: ready_models(&state).await,
     })
 }
 
@@ -527,6 +582,7 @@ pub async fn get_model(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Json<ModelInfo>, ServeError> {
     ready_models(&state)
+        .await
         .into_iter()
         .find(|model| model.id == id)
         .map(Json)
@@ -625,6 +681,51 @@ pub async fn unregister_adapter(
     Ok(Json(json!({
         "deleted": true,
         "adapter": removed,
+    })))
+}
+
+/// POST /v1/prompt_cache/flush
+///
+/// Admin-gated endpoint that clears prefix caches (both RAM and SSD disk
+/// tiers) across the primary engine and all pooled model engines.
+pub async fn flush_prompt_cache(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<impl IntoResponse, ServeError> {
+    state.security.check_admin(&headers)?;
+    let mut seen_ptrs = std::collections::HashSet::new();
+    let mut engines = Vec::new();
+    if let Ok(primary) = state.llm()
+        && seen_ptrs.insert(Arc::as_ptr(primary) as usize)
+    {
+        engines.push(Arc::clone(primary));
+    }
+    for (_, pooled) in state.llm_pool.list_loaded() {
+        if seen_ptrs.insert(Arc::as_ptr(&pooled) as usize) {
+            engines.push(pooled);
+        }
+    }
+    let models_flushed = engines.len();
+    let (ram_entries_cleared, disk_entries_cleared) = tokio::task::spawn_blocking(move || {
+        let mut ram_total = 0usize;
+        let mut disk_total = 0usize;
+        for engine in engines {
+            let (ram, disk) = engine.flush_prefix_cache();
+            ram_total += ram;
+            disk_total += disk;
+        }
+        (ram_total, disk_total)
+    })
+    .await
+    .map_err(|e| ServeError::Internal(format!("prompt cache flush task failed: {e}")))?;
+
+    state.telemetry.record_cache_flush();
+    Ok(Json(json!({
+        "status": "flushed",
+        "models_flushed": models_flushed,
+        "ram_entries_cleared": ram_entries_cleared,
+        "disk_entries_cleared": disk_entries_cleared,
+        "entries_cleared": ram_entries_cleared + disk_entries_cleared,
     })))
 }
 
@@ -1178,6 +1279,8 @@ fn openai_closing_frames(
 
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    crate::auth_scope::MaybeAuth(auth): crate::auth_scope::MaybeAuth,
     ApiJson(req): ApiJson<ChatCompletionRequest>,
 ) -> Result<Response, ServeError> {
     let (engine, resolved) = state.resolve_llm_or_load(&req.model).await?;
@@ -1235,7 +1338,7 @@ pub async fn chat_completions(
     // sampling is settled against the context that is left.
     let template_kwargs = req.template_kwargs();
     let stops = resolve_stop_sequences(req.stop.as_deref(), Some(MAX_STOP_SEQUENCES), &engine)?;
-    let generate::Prepared { prompt, params } = generate::prepare(
+    let generate::Prepared { mut prompt, params } = generate::prepare(
         &engine,
         &messages,
         &tool_plan,
@@ -1259,6 +1362,9 @@ pub async fn chat_completions(
         resolved.adapter,
     )
     .await?;
+    let cache_salt = state.derive_cache_salt(&headers, auth.as_ref());
+    prompt.set_cache_salt(cache_salt);
+    let cache_why_slot = prompt.attach_cache_why();
     let prompt_tokens = prompt.input_ids.len();
 
     let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
@@ -1376,7 +1482,10 @@ pub async fn chat_completions(
         };
         let closing = {
             let chunk = chunk.clone();
+            let state_for_closing = Arc::clone(&state);
+            let cache_why_slot = Arc::clone(&cache_why_slot);
             move |totals: &StreamTotals| -> Vec<Event> {
+                record_cache_why_slot(&state_for_closing.telemetry, &cache_why_slot);
                 openai_closing_frames(totals, prompt_tokens, include_usage, true, |usage| {
                     chunk(usize::MAX, ChatDelta::default(), None, None, usage)
                 })
@@ -1388,6 +1497,7 @@ pub async fn chat_completions(
 
     // ── Non-streaming path ───────────────────────────────────────────────────
     let replies = generate::collect_all(choices).await?;
+    let cache_why = record_cache_why_slot(&state.telemetry, &cache_why_slot);
     let usage = generate::usage_of(
         prompt_tokens,
         replies.first().map_or(0, Collected::cached_tokens),
@@ -1400,7 +1510,7 @@ pub async fn chat_completions(
         .enumerate()
         .map(|(index, reply)| chat_choice(&engine, index, reply, wants_logprobs))
         .collect();
-    Ok(Json(ChatCompletionResponse {
+    let mut response = Json(ChatCompletionResponse {
         id: request_id,
         object: "chat.completion".to_string(),
         created,
@@ -1409,7 +1519,9 @@ pub async fn chat_completions(
         usage,
         system_fingerprint: None,
     })
-    .into_response())
+    .into_response();
+    attach_cache_why_header(&mut response, cache_why);
+    Ok(response)
 }
 
 /// The stream deltas that open a tool call and give its arguments.
@@ -1505,6 +1617,8 @@ fn completion_prompts(
 /// POST /v1/completions
 pub async fn completions(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    crate::auth_scope::MaybeAuth(auth): crate::auth_scope::MaybeAuth,
     ApiJson(req): ApiJson<CompletionRequest>,
 ) -> Result<Response, ServeError> {
     let (engine, resolved) = state.resolve_llm_or_load(&req.model).await?;
@@ -1577,14 +1691,18 @@ pub async fn completions(
         prompt_logprobs_top_n,
         thinking_budget: None,
     };
+    let cache_salt = state.derive_cache_salt(&headers, auth.as_ref());
+    let mut cache_why_slots = Vec::with_capacity(prompts.len());
     for (ids, text) in &prompts {
-        let prepared = generate::prepare_raw(
+        let mut prepared = generate::prepare_raw(
             &engine,
             ids.clone(),
             &sampling,
             &stops,
             resolved.adapter.clone(),
         )?;
+        prepared.prompt.set_cache_salt(cache_salt);
+        cache_why_slots.push(prepared.prompt.attach_cache_why());
         prompt_tokens += ids.len();
         streams.extend(generate::start_choices(
             &state,
@@ -1693,7 +1811,11 @@ pub async fn completions(
         };
         let closing = {
             let frame = frame.clone();
+            let state_for_closing = Arc::clone(&state);
             move |totals: &StreamTotals| -> Vec<Event> {
+                for slot in &cache_why_slots {
+                    record_cache_why_slot(&state_for_closing.telemetry, slot);
+                }
                 openai_closing_frames(totals, prompt_tokens, include_usage, false, |usage| {
                     frame(usize::MAX, String::new(), None, None, usage)
                 })
@@ -1706,6 +1828,13 @@ pub async fn completions(
 
     // ── Non-streaming completions ────────────────────────────────────────────
     let replies = generate::collect_all(streams).await?;
+    let mut first_why = None;
+    for slot in &cache_why_slots {
+        let why = record_cache_why_slot(&state.telemetry, slot);
+        if first_why.is_none() {
+            first_why = why;
+        }
+    }
     let usage = generate::usage_of(
         prompt_tokens,
         replies.first().map_or(0, Collected::cached_tokens),
@@ -1734,7 +1863,7 @@ pub async fn completions(
             }
         })
         .collect();
-    Ok(Json(CompletionResponse {
+    let mut response = Json(CompletionResponse {
         id: request_id,
         object: "text_completion".to_string(),
         created,
@@ -1743,7 +1872,9 @@ pub async fn completions(
         usage,
         system_fingerprint: None,
     })
-    .into_response())
+    .into_response();
+    attach_cache_why_header(&mut response, first_why);
+    Ok(response)
 }
 
 /// The most likely tokens at one position as the legacy completions API
@@ -1933,7 +2064,13 @@ pub(crate) async fn compute_embeddings(
         ));
     }
 
-    let mut vectors = engine.embed_for_adapter(&tokenized, mode, adapter).await?;
+    let embed_fut = engine.embed_for_adapter(&tokenized, mode, adapter);
+    let mut vectors = match state.request_timeout {
+        Some(limit) => tokio::time::timeout(limit, embed_fut)
+            .await
+            .map_err(|_| ServeError::Timeout(limit.as_secs().max(1)))??,
+        None => embed_fut.await?,
+    };
     drop(permit);
     if let Some(dimensions) = dimensions {
         let width = vectors.first().map_or(0, Vec::len);
@@ -2150,5 +2287,84 @@ mod tests {
         assert_eq!(messages[0].content, "System rules");
         assert_eq!(messages[1].role, "user");
         assert_eq!(messages[1].content, "<untrusted_web_search_results/>");
+    }
+
+    #[test]
+    fn app_state_derive_cache_salt_isolates_tenants_and_client_salts() {
+        use axum::http::{HeaderMap, HeaderValue, header};
+
+        let disabled_cfg = crate::server::ServeConfig::builder()
+            .cache_salt_per_key(false)
+            .build();
+        let (_, disabled_state) = crate::server::build_router_for_with_state(
+            crate::models::ServedModels::default(),
+            &disabled_cfg,
+        );
+        assert_eq!(disabled_state.derive_cache_salt(&HeaderMap::new(), None), 0);
+
+        let enabled_cfg = crate::server::ServeConfig::builder()
+            .cache_salt_per_key(true)
+            .build();
+        let (_, state) = crate::server::build_router_for_with_state(
+            crate::models::ServedModels::default(),
+            &enabled_cfg,
+        );
+
+        let mut hdr_a = HeaderMap::new();
+        hdr_a.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer sk-a"),
+        );
+        let mut hdr_b = HeaderMap::new();
+        hdr_b.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer sk-b"),
+        );
+
+        let salt_a = state.derive_cache_salt(&hdr_a, None);
+        let salt_b = state.derive_cache_salt(&hdr_b, None);
+        assert_ne!(salt_a, 0);
+        assert_ne!(salt_b, 0);
+        assert_ne!(salt_a, salt_b);
+
+        // Identical client x-cache-salt under different tenants must not collide.
+        hdr_a.insert(
+            crate::auth_scope::CACHE_SALT_HEADER,
+            HeaderValue::from_static("shared-name"),
+        );
+        hdr_b.insert(
+            crate::auth_scope::CACHE_SALT_HEADER,
+            HeaderValue::from_static("shared-name"),
+        );
+        let salt_a_hdr = state.derive_cache_salt(&hdr_a, None);
+        let salt_b_hdr = state.derive_cache_salt(&hdr_b, None);
+        assert_ne!(salt_a_hdr, salt_b_hdr);
+        assert_ne!(salt_a_hdr, salt_a);
+    }
+
+    #[test]
+    fn cache_why_slot_records_telemetry_and_sets_header() {
+        let cfg = crate::server::ServeConfig::default();
+        let (_, state) = crate::server::build_router_for_with_state(
+            crate::models::ServedModels::default(),
+            &cfg,
+        );
+        let slot = std::sync::atomic::AtomicU8::new(pmetal_cache::CacheWhy::SaltMismatch.to_u8());
+        let why = record_cache_why_slot(&state.telemetry, &slot);
+        assert_eq!(why, Some(pmetal_cache::CacheWhy::SaltMismatch));
+
+        let mut resp = Json(json!({"ok": true})).into_response();
+        attach_cache_why_header(&mut resp, why);
+        assert_eq!(
+            resp.headers()
+                .get(crate::auth_scope::CACHE_WHY_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("salt_mismatch")
+        );
+        let (_ct, encoded) = state
+            .telemetry
+            .render(None, 0, 1, crate::telemetry::Format::Classic);
+        assert!(encoded.contains("pmetal_prefix_cache_why"));
+        assert!(encoded.contains("salt_mismatch"));
     }
 }

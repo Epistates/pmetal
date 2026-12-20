@@ -110,28 +110,35 @@ static const char* TURBOQUANT_DEQUANTIZE_SOURCE = R"(
     out[(ulong)row * kDim + i] = scales[row] * codebook[x & kMask];
 )";
 
+// Heap-allocate and intentionally leak MLX CustomKernelFunction caches.
+// Function-local static kernel objects run destructors at process exit via
+// __cxa_atexit, which races with libmlx.dylib teardown (cross-DSO atexit
+// ordering is unspecified and can SIGSEGV). Process-lifetime pointers avoid
+// teardown races entirely; the OS reclaims all memory on exit.
 static mlx::core::fast::CustomKernelFunction& get_turboquant_quantize_pack_kernel() {
-    static auto kernel = mlx::core::fast::metal_kernel(
-        "turboquant_quantize_pack",
-        {"rotated", "thresholds", "codebook"},
-        {"packed", "scales"},
-        TURBOQUANT_QUANTIZE_PACK_SOURCE,
-        "",
-        true,
-        false);
-    return kernel;
+    static auto* kernel = new mlx::core::fast::CustomKernelFunction(
+        mlx::core::fast::metal_kernel(
+            "turboquant_quantize_pack",
+            {"rotated", "thresholds", "codebook"},
+            {"packed", "scales"},
+            TURBOQUANT_QUANTIZE_PACK_SOURCE,
+            "",
+            true,
+            false));
+    return *kernel;
 }
 
 static mlx::core::fast::CustomKernelFunction& get_turboquant_dequantize_kernel() {
-    static auto kernel = mlx::core::fast::metal_kernel(
-        "turboquant_dequantize",
-        {"packed", "scales", "codebook"},
-        {"out"},
-        TURBOQUANT_DEQUANTIZE_SOURCE,
-        "",
-        true,
-        false);
-    return kernel;
+    static auto* kernel = new mlx::core::fast::CustomKernelFunction(
+        mlx::core::fast::metal_kernel(
+            "turboquant_dequantize",
+            {"packed", "scales", "codebook"},
+            {"out"},
+            TURBOQUANT_DEQUANTIZE_SOURCE,
+            "",
+            true,
+            false));
+    return *kernel;
 }
 
 extern "C" {

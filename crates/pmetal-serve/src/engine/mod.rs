@@ -432,6 +432,38 @@ pub struct ModelMetadata {
     pub has_vision: bool,
     pub has_thinking: bool,
     pub load_duration_ns: u64,
+    /// Per-model weight/directory footprint on disk (bytes), falling back to an
+    /// estimate from parameter count & quantization when loaded without weight files.
+    pub model_size_bytes: u64,
+}
+
+fn estimate_model_size_bytes(
+    model_path: &Path,
+    num_parameters: usize,
+    quantization_level: &str,
+) -> u64 {
+    let disk_bytes = pmetal_hub::local::dir_size(model_path);
+    let has_weight_files = model_path.is_file()
+        || std::fs::read_dir(model_path).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.ends_with(".safetensors") || name.ends_with(".gguf") || name.ends_with(".bin")
+            })
+        });
+    if disk_bytes > 0 && has_weight_files {
+        return disk_bytes;
+    }
+    let lower = quantization_level.to_ascii_lowercase();
+    let params = num_parameters as u64;
+    let estimated = if lower.contains("4bit") || lower.contains("q4") || lower.contains("fp4") {
+        params / 2
+    } else if lower.contains("8bit") || lower.contains("q8") || lower.contains("fp8") {
+        params
+    } else {
+        params.saturating_mul(2)
+    };
+    estimated.max(disk_bytes)
 }
 
 impl ModelMetadata {
@@ -496,6 +528,8 @@ impl ModelMetadata {
                     "bf16".to_owned()
                 }
             });
+        let model_size_bytes =
+            estimate_model_size_bytes(model_path, num_parameters, &quantization_level);
         Self {
             family,
             architecture,
@@ -504,6 +538,7 @@ impl ModelMetadata {
             has_vision,
             has_thinking,
             load_duration_ns,
+            model_size_bytes,
         }
     }
 }
@@ -721,6 +756,10 @@ pub struct PreparedPrompt {
     /// The prompt's ids, each image and video expanded to its token run.
     pub input_ids: Vec<u32>,
     media: Option<Arc<PromptMedia>>,
+    /// Tenant isolation salt mixed into prefix-cache lookup/insert keys (`0` = shared).
+    cache_salt: u64,
+    /// Optional lock-free observer capturing [`pmetal_cache::prefix_cache::CacheWhy::to_u8`].
+    cache_why: Option<Arc<std::sync::atomic::AtomicU8>>,
 }
 
 impl PreparedPrompt {
@@ -729,7 +768,32 @@ impl PreparedPrompt {
         Self {
             input_ids,
             media: None,
+            cache_salt: 0,
+            cache_why: None,
         }
+    }
+
+    /// Attach a tenant isolation salt for prefix-cache lookup and insertion.
+    pub fn with_cache_salt(mut self, salt: u64) -> Self {
+        self.cache_salt = salt;
+        self
+    }
+
+    /// Update the tenant isolation salt for prefix-cache lookup and insertion.
+    pub fn set_cache_salt(&mut self, salt: u64) {
+        self.cache_salt = salt;
+    }
+
+    /// Active prefix-cache isolation salt (`0` for shared/unsalted).
+    pub fn cache_salt(&self) -> u64 {
+        self.cache_salt
+    }
+
+    /// Attach a lock-free observer slot that receives the lookup's [`pmetal_cache::prefix_cache::CacheWhy`].
+    pub(crate) fn attach_cache_why(&mut self) -> Arc<std::sync::atomic::AtomicU8> {
+        let slot = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        self.cache_why = Some(Arc::clone(&slot));
+        slot
     }
 
     /// Whether the prompt carries images or videos. Such a prompt runs on the
@@ -1048,6 +1112,10 @@ struct GpuRequest {
     media: Option<Arc<PromptMedia>>,
     /// Registered LoRA adapter to activate before running the forward pass.
     adapter: Option<String>,
+    /// Tenant prefix-cache isolation salt (`0` = shared).
+    cache_salt: u64,
+    /// Optional lock-free observer slot for `CacheWhy`.
+    cache_why: Option<Arc<std::sync::atomic::AtomicU8>>,
 }
 
 impl InferenceEngine {
@@ -1319,6 +1387,15 @@ impl InferenceEngine {
     pub fn flush_prefix_cache_disk(&self) {
         if let Ok(mut pc) = self.prefix_cache.lock() {
             pc.flush_disk_tier();
+        }
+    }
+
+    /// Clear every entry from both RAM and SSD prefix caches, returning
+    /// `(ram_entries_cleared, disk_entries_cleared)`.
+    pub fn flush_prefix_cache(&self) -> (usize, usize) {
+        match self.prefix_cache.lock() {
+            Ok(mut pc) => pc.flush(),
+            Err(_) => (0, 0),
         }
     }
 
@@ -1602,6 +1679,8 @@ impl InferenceEngine {
             thinking_budget: params.thinking_budget,
             media: None,
             adapter: params.adapter,
+            cache_salt: 0,
+            cache_why: None,
         };
         let slot_budget = params.thinking_budget.map(|budget| {
             crate::structured::ThinkingBudget::new(&self.tokenizer, input_ids, budget)
@@ -2246,6 +2325,8 @@ impl InferenceEngine {
         Ok(PreparedPrompt {
             input_ids,
             media: Some(Arc::new(media)),
+            cache_salt: 0,
+            cache_why: None,
         })
     }
 
@@ -2856,6 +2937,15 @@ impl InferenceEngine {
         boundaries
     }
 
+    fn record_cache_why(
+        slot: Option<&Arc<std::sync::atomic::AtomicU8>>,
+        why: pmetal_cache::prefix_cache::CacheWhy,
+    ) {
+        if let Some(slot) = slot {
+            slot.store(why.to_u8(), Ordering::Release);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_async_decode<E>(
         model: &mut DynamicModel,
@@ -2871,6 +2961,8 @@ impl InferenceEngine {
         prompt_logprobs_top_n: Option<usize>,
         prefill_step_size: usize,
         prefix_cache: Option<&Arc<Mutex<pmetal_cache::prefix_cache::PrefixCache>>>,
+        cache_salt: u64,
+        cache_why: Option<&Arc<std::sync::atomic::AtomicU8>>,
         media: Option<&MediaForward>,
         start: Instant,
         on_prompt_logprobs: impl FnOnce(Vec<TokenLogprobEntry>),
@@ -2879,6 +2971,7 @@ impl InferenceEngine {
     where
         E: FnMut(u32, Option<TokenLogprobEntry>) -> StepOutcome,
     {
+        use pmetal_cache::prefix_cache::CacheWhy;
         use pmetal_models::generation::{
             decode_pipelined, run_cached_prefill_chunks_at, token_logprobs,
         };
@@ -2892,13 +2985,12 @@ impl InferenceEngine {
         let mut finish_reason: &'static str = "length";
         let mut cancelled = false;
 
-        // === Prefix-cache lookup (non-hybrid only) ===
+        // === Prefix-cache lookup ===
         //
         // If the incoming prompt is a strict extension of a cached
-        // prefix, restore the KV state and prefill only the suffix.
-        // Mamba/GDN/hybrid models can't be snapshot-truncated cleanly,
-        // so we skip the cache entirely when `mamba_cache` is populated.
-        // A prompt with media skips it too: the cache is keyed by token ids,
+        // prefix (under the matching model/adapter namespace and tenant
+        // `cache_salt`), restore the KV state and prefill only the suffix.
+        // A prompt with media skips it: the cache is keyed by token ids,
         // and an image's tokens are the same placeholder id whatever it shows.
         //
         // Scoring the prompt needs the logits of every prompt position, so it
@@ -2923,28 +3015,41 @@ impl InferenceEngine {
                 Ok(g) => g,
                 Err(_) => return Err(ServeError::Busy),
             };
-            match guard.find_longest_prefix_for(input_ids, cache.config(), expected_mamba_layers) {
-                Ok(Some(hit)) => {
-                    if is_hybrid && hit.restored_state.is_none() {
-                        0
-                    } else {
-                        // Replace the freshly-allocated caches with the restored snapshot.
-                        *cache = hit.restored_cache;
-                        if let Some(state) = hit.restored_state {
-                            *mamba_cache = Some(state);
+            match guard.lookup_with_diagnostics(
+                input_ids,
+                cache.config(),
+                expected_mamba_layers,
+                cache_salt,
+            ) {
+                Ok(outcome) => match outcome.hit {
+                    Some(hit) => {
+                        if is_hybrid && hit.restored_state.is_none() {
+                            Self::record_cache_why(cache_why, CacheWhy::NoPrefix);
+                            0
+                        } else {
+                            // Replace the freshly-allocated caches with the restored snapshot.
+                            *cache = hit.restored_cache;
+                            if let Some(state) = hit.restored_state {
+                                *mamba_cache = Some(state);
+                            }
+                            preserved_marks = hit.preserved_marks;
+                            Self::record_cache_why(cache_why, CacheWhy::Hit);
+                            tracing::debug!(
+                                target: "pmetal_serve::prefix_cache",
+                                "prefix cache hit: {}/{} tokens restored (hybrid={}, salt={:#x})",
+                                hit.prefix_len,
+                                input_ids.len(),
+                                is_hybrid,
+                                cache_salt,
+                            );
+                            hit.prefix_len
                         }
-                        preserved_marks = hit.preserved_marks;
-                        tracing::debug!(
-                            target: "pmetal_serve::prefix_cache",
-                            "prefix cache hit: {}/{} tokens restored (hybrid={})",
-                            hit.prefix_len,
-                            input_ids.len(),
-                            is_hybrid
-                        );
-                        hit.prefix_len
                     }
-                }
-                Ok(None) => 0,
+                    None => {
+                        Self::record_cache_why(cache_why, outcome.why);
+                        0
+                    }
+                },
                 Err(e) => {
                     // Dynamic KV cache policy can switch CacheMode (e.g.
                     // Standard -> Quantized) as prompt length crosses a
@@ -2954,10 +3059,12 @@ impl InferenceEngine {
                         target: "pmetal_serve::prefix_cache",
                         "prefix cache miss due to cache mode shift: {e}"
                     );
+                    Self::record_cache_why(cache_why, CacheWhy::AdapterMismatch);
                     0
                 }
             }
         } else {
+            Self::record_cache_why(cache_why, CacheWhy::Disabled);
             0
         };
 
@@ -3061,9 +3168,9 @@ impl InferenceEngine {
             if let Some(mc) = mamba_cache.as_ref() {
                 mc.eval();
                 hybrid_marks.push((input_ids.len(), mc.clone()));
-                guard.insert_with_marks(input_ids, cache, hybrid_marks);
+                guard.insert_with_marks_and_salt(input_ids, cache, hybrid_marks, cache_salt);
             } else {
-                guard.insert(input_ids, cache);
+                guard.insert_with_salt(input_ids, cache, cache_salt);
             }
         }
 
@@ -3252,6 +3359,8 @@ impl InferenceEngine {
             request.prompt_logprobs_top_n,
             prefill_step_size,
             Some(&ctx.prefix_cache),
+            request.cache_salt,
+            request.cache_why.as_ref(),
             media.as_ref(),
             start,
             on_prompt_logprobs,
@@ -3314,6 +3423,9 @@ impl InferenceEngine {
             model.num_parameters(),
             ctx.cache_request,
         );
+        // Speculator's internal prefix cache helper does not carry per-tenant
+        // salts; bypass prefix cache on salted requests so tenants stay isolated.
+        let spec_prefix_cache = (request.cache_salt == 0).then_some(&*ctx.prefix_cache);
         let run = speculator
             .generate_with_options(
                 model,
@@ -3321,7 +3433,7 @@ impl InferenceEngine {
                 &request.gen_config,
                 sampler,
                 selection.mode,
-                Some(&*ctx.prefix_cache),
+                spec_prefix_cache,
                 |token| {
                     if first_token_time_ms.is_none() {
                         first_token_time_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
@@ -3351,6 +3463,15 @@ impl InferenceEngine {
             .map_err(ServeError::Model)?;
         pmetal_runtime::check_unobserved_error()
             .map_err(|e| ServeError::Internal(format!("speculative decoding: {e}")))?;
+
+        let spec_why = if spec_prefix_cache.is_none() {
+            pmetal_cache::prefix_cache::CacheWhy::Disabled
+        } else if run.cached_prompt_tokens > 0 {
+            pmetal_cache::prefix_cache::CacheWhy::Hit
+        } else {
+            pmetal_cache::prefix_cache::CacheWhy::NoPrefix
+        };
+        Self::record_cache_why(request.cache_why.as_ref(), spec_why);
 
         if run.stopped_by_token {
             finish_reason = "stop";
@@ -3839,11 +3960,17 @@ impl InferenceEngine {
             thinking_budget: params.thinking_budget,
             media: prompt.media.clone(),
             adapter: params.adapter,
+            cache_salt: prompt.cache_salt,
+            cache_why: prompt.cache_why.clone(),
         };
         let ctx = self.gpu_request_context();
         let model = self.model.clone();
 
         if self.backend == PreferredGenerationBackend::Ane {
+            Self::record_cache_why(
+                request.cache_why.as_ref(),
+                pmetal_cache::prefix_cache::CacheWhy::Disabled,
+            );
             if request.adapter.is_some() {
                 let _ = tx.try_send(TokenEvent::Error(
                     "dynamic LoRA adapters are not supported on the ANE backend".to_string(),
@@ -3987,7 +4114,7 @@ impl InferenceEngine {
                     if seed_ok {
                         cache.eval();
                         if let Ok(mut pc) = ctx.prefix_cache.lock() {
-                            pc.insert(&prefix_tokens, &cache);
+                            pc.insert_with_salt(&prefix_tokens, &cache, request.cache_salt);
                         }
                     }
                     Self::stream_on_model(state, &ctx, request, &tx);

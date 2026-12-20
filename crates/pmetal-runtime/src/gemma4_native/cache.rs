@@ -48,12 +48,9 @@ impl LayerCache {
     }
 
     /// Make room for `tokens` more tokens in the buffer without changing what
-    /// the layer attends to.
+    /// the layer attends to, assuming symmetric key/value head dimensions.
     ///
-    /// A full layer grows its buffer. A sliding layer whose buffer is full
-    /// drops what the window no longer reaches and moves `base` forward,
-    /// keeping the last `window` keys (the next token needs `window - 1` of
-    /// them) in a buffer with `max(tokens, slack)` free slots after them.
+    /// Delegates to [`Self::make_room_kv`].
     pub(super) fn make_room(
         &mut self,
         batch: i32,
@@ -62,40 +59,88 @@ impl LayerCache {
         tokens: i32,
         dtype: i32,
     ) {
+        self.make_room_kv(batch, kv_heads, head_dim, head_dim, tokens, dtype);
+    }
+
+    /// Make room for `tokens` more tokens in the buffer without changing what
+    /// the layer attends to, supporting distinct key (`head_dim_k`) and value
+    /// (`head_dim_v`) head dimensions.
+    ///
+    /// A full layer grows its buffer. A sliding layer whose buffer is full
+    /// drops what the window no longer reaches and moves `base` forward,
+    /// keeping the last `window` keys (the next token needs `window - 1` of
+    /// them) in a buffer with `max(tokens, slack)` free slots after them.
+    pub(super) fn make_room_kv(
+        &mut self,
+        batch: i32,
+        kv_heads: i32,
+        head_dim_k: i32,
+        head_dim_v: i32,
+        tokens: i32,
+        dtype: i32,
+    ) {
         let Some(window) = self.window else {
-            crate::native_common::kv_cache::alloc_or_grow_kv(
-                crate::native_common::kv_cache::GrowthPolicy::AmortizedChunked,
-                &mut self.keys,
-                &mut self.values,
-                batch,
-                kv_heads,
-                self.offset as i32 + tokens,
-                head_dim,
-                dtype,
-            );
+            let target = self.offset as i32 + tokens;
+            if head_dim_k == head_dim_v {
+                crate::native_common::kv_cache::alloc_or_grow_kv(
+                    crate::native_common::kv_cache::GrowthPolicy::AmortizedChunked,
+                    &mut self.keys,
+                    &mut self.values,
+                    batch,
+                    kv_heads,
+                    target,
+                    head_dim_k,
+                    dtype,
+                );
+            } else {
+                let grow_one = |slot: &mut Option<InlineArray>, hd: i32| {
+                    let chunk = crate::native_common::kv_cache::CHUNK_TOKENS;
+                    match slot {
+                        None => {
+                            let cap = ((target + chunk - 1) / chunk).max(1) * chunk;
+                            *slot = Some(InlineArray::zeros(&[batch, kv_heads, cap, hd], dtype));
+                        }
+                        Some(existing) if target > existing.dim(2) => {
+                            let cur = existing.dim(2);
+                            let cap = ((target + chunk - 1) / chunk).max(1) * chunk;
+                            let ext = InlineArray::zeros(&[batch, kv_heads, cap - cur, hd], dtype);
+                            let grown = existing.kv_cache_append(&ext, 2);
+                            *existing = grown;
+                        }
+                        Some(_) => {}
+                    }
+                };
+                grow_one(&mut self.keys, head_dim_k);
+                grow_one(&mut self.values, head_dim_v);
+            }
             return;
         };
         let filled = self.filled();
-        let capacity = self.keys.as_ref().map_or(0, |k| k.dim(2));
-        if self.keys.is_some() && filled + tokens <= capacity {
+        let k_capacity = self.keys.as_ref().map_or(0, |k| k.dim(2));
+        let v_capacity = self.values.as_ref().map_or(0, |v| v.dim(2));
+        if self.keys.is_some()
+            && self.values.is_some()
+            && filled + tokens <= k_capacity.min(v_capacity)
+        {
             return;
         }
         let keep = filled.min(window);
         let capacity = keep + tokens.max(self.slack);
-        let rebase = |old: Option<InlineArray>| -> InlineArray {
-            let fresh = InlineArray::zeros(&[batch, kv_heads, capacity - keep, head_dim], dtype);
+        // Allocate only the needed buffer once: when `old` is absent or `keep == 0`,
+        // allocate `[..., capacity, hd]` directly instead of allocating a discarded
+        // `fresh` buffer first.
+        let rebase = |old: Option<InlineArray>, hd: i32| -> InlineArray {
             match old {
-                Some(old) if keep > 0 => old
-                    .slice(
-                        &[0, 0, filled - keep, 0],
-                        &[batch, kv_heads, filled, head_dim],
-                    )
-                    .kv_cache_append(&fresh, 2),
-                _ => InlineArray::zeros(&[batch, kv_heads, capacity, head_dim], dtype),
+                Some(old) if keep > 0 => {
+                    let fresh = InlineArray::zeros(&[batch, kv_heads, capacity - keep, hd], dtype);
+                    old.slice(&[0, 0, filled - keep, 0], &[batch, kv_heads, filled, hd])
+                        .kv_cache_append(&fresh, 2)
+                }
+                _ => InlineArray::zeros(&[batch, kv_heads, capacity, hd], dtype),
             }
         };
-        self.keys = Some(rebase(self.keys.take()));
-        self.values = Some(rebase(self.values.take()));
+        self.keys = Some(rebase(self.keys.take(), head_dim_k));
+        self.values = Some(rebase(self.values.take(), head_dim_v));
         self.base += (filled - keep) as usize;
     }
 }
@@ -159,7 +204,14 @@ impl NativeCache {
             };
             let (b, nkv, hd_k, hd_v) = (keys.dim(0), keys.dim(1), keys.dim(3), values.dim(3));
             if layer.window.is_some() {
-                layer.make_room(b, nkv, hd_k, additional_tokens.min(layer.slack), dtype);
+                layer.make_room_kv(
+                    b,
+                    nkv,
+                    hd_k,
+                    hd_v,
+                    additional_tokens.min(layer.slack),
+                    dtype,
+                );
                 continue;
             }
             let current = keys.dim(2);
@@ -184,5 +236,87 @@ pub fn build_cache(_weights: &NativeWeights, config: &Gemma4Config) -> NativeCac
             })
             .collect(),
         rope_offset: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compat::Dtype;
+
+    #[test]
+    fn sliding_empty_rebase_allocates_exact_asymmetric_shapes() {
+        let f32_dt = Dtype::Float32.as_i32();
+        let mut layer = LayerCache::new(Some(8));
+        layer.slack = 4;
+        layer.make_room_kv(1, 2, 16, 12, 3, f32_dt);
+
+        let k = layer.keys.as_ref().expect("keys allocated");
+        let v = layer.values.as_ref().expect("values allocated");
+        assert_eq!(k.shape(), &[1, 2, 4, 16]);
+        assert_eq!(v.shape(), &[1, 2, 4, 12]);
+        assert_eq!(layer.base, 0);
+        crate::check_unobserved_error().unwrap();
+    }
+
+    #[test]
+    fn sliding_reserve_and_rebase_preserve_asymmetric_hd_v() {
+        let f32_dt = Dtype::Float32.as_i32();
+        let (b, nkv, hd_k, hd_v, seq, window) = (1i32, 2i32, 16i32, 12i32, 10i32, 4i32);
+
+        let k_vals: Vec<f32> = (0..(b * nkv * seq * hd_k) as usize)
+            .map(|i| i as f32 * 0.25)
+            .collect();
+        let v_vals: Vec<f32> = (0..(b * nkv * seq * hd_v) as usize)
+            .map(|i| -(i as f32) * 0.5)
+            .collect();
+
+        let mut layer = LayerCache::new(Some(window));
+        layer.slack = 4;
+        layer.keys = Some(InlineArray::from_f32_slice(&k_vals, &[b, nkv, seq, hd_k]));
+        layer.values = Some(InlineArray::from_f32_slice(&v_vals, &[b, nkv, seq, hd_v]));
+        layer.offset = seq as usize;
+
+        let mut cache = NativeCache {
+            layers: vec![layer],
+            rope_offset: seq,
+        };
+        // Reserve 3 more decode tokens; filled=10, cap=10 -> triggers sliding rebase
+        // keeping the last `window=4` tokens and adding `slack=4` slots => cap=8.
+        cache.reserve_decode_inputs(3, f32_dt);
+
+        let l = &cache.layers[0];
+        assert_eq!(l.base, (seq - window) as usize);
+        let k = l.keys.as_ref().expect("keys");
+        let v = l.values.as_ref().expect("values");
+        assert_eq!(k.shape(), &[b, nkv, window + 4, hd_k]);
+        assert_eq!(v.shape(), &[b, nkv, window + 4, hd_v]);
+
+        let k_kept = k.slice(&[0, 0, 0, 0], &[b, nkv, window, hd_k]);
+        let v_kept = v.slice(&[0, 0, 0, 0], &[b, nkv, window, hd_v]);
+        k_kept.eval();
+        v_kept.eval();
+
+        // Check kept slice matches tokens [seq - window .. seq) for every KV head.
+        let got_k = k_kept.as_slice::<f32>();
+        let got_v = v_kept.as_slice::<f32>();
+        for h in 0..nkv as usize {
+            for t in 0..window as usize {
+                let src_t = (seq - window) as usize + t;
+                let k_dst = (h * window as usize + t) * hd_k as usize;
+                let k_src = (h * seq as usize + src_t) * hd_k as usize;
+                assert_eq!(
+                    &got_k[k_dst..k_dst + hd_k as usize],
+                    &k_vals[k_src..k_src + hd_k as usize]
+                );
+                let v_dst = (h * window as usize + t) * hd_v as usize;
+                let v_src = (h * seq as usize + src_t) * hd_v as usize;
+                assert_eq!(
+                    &got_v[v_dst..v_dst + hd_v as usize],
+                    &v_vals[v_src..v_src + hd_v as usize]
+                );
+            }
+        }
+        crate::check_unobserved_error().unwrap();
     }
 }
