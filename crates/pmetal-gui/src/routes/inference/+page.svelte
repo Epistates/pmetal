@@ -157,7 +157,9 @@
       if (modelChanged && d.max_new_tokens != null) {
         maxTokens = normalizeMaxTokensValue(d.max_new_tokens);
       }
-    }).catch(() => {});
+    }).catch((err) => {
+      console.warn('Failed to load model sampling defaults:', err);
+    });
   });
 
   // Chat state
@@ -240,7 +242,10 @@
       paths.map((p) =>
         allowAssetFile(p)
           .then(() => assetUrl(p))
-          .catch(() => null),
+          .catch((err) => {
+            console.warn(`Failed to allow image asset ${p}:`, err);
+            return null;
+          }),
       ),
     ).then((urls) => {
       if (!cancelled) {
@@ -329,13 +334,23 @@
           loraCustomPath = false;
         }
       })
-      .catch(() => {});
+      .catch((err) => {
+        console.warn('Failed to load trained adapters:', err);
+      });
   });
 
   onDestroy(() => {
     // Leaving the page ends a reply nobody is reading.
-    if (session) void stopChat(session).catch(() => {});
-    if (compareSessionBase) void stopChat(compareSessionBase).catch(() => {});
+    if (session) {
+      void stopChat(session).catch((err) => {
+        console.warn('Failed to stop chat session on destroy:', err);
+      });
+    }
+    if (compareSessionBase) {
+      void stopChat(compareSessionBase).catch((err) => {
+        console.warn('Failed to stop compare chat session on destroy:', err);
+      });
+    }
   });
 
   async function scrollToBottom() {

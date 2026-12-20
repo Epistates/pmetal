@@ -8,10 +8,10 @@ use crate::models::{ModelSlot, ServedModels};
 use crate::routes::{self, AppState, ServingMetrics};
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
@@ -60,6 +60,22 @@ pub struct ServeConfig {
     pub lan_discovery: bool,
     /// Allow OpenAI `web_search_options` queries through `pmetal_hub::web_search`.
     pub allow_web_search: bool,
+    /// Optional explicit root directories from which dynamic LoRA adapters
+    /// (`POST /v1/adapters`) may be loaded. When empty, falls back to
+    /// `PMETAL_ADAPTER_ROOTS` or safe default cache/working directories.
+    pub adapter_roots: Vec<std::path::PathBuf>,
+    /// Optional explicit CIDR ranges (e.g. `"100.64.0.0/10"`) allowed for LAN
+    /// peer federation in addition to loopback, RFC 1918 private, and ULA IPv6.
+    pub allowed_peer_cidrs: Vec<String>,
+    /// Optional shared cluster secret used to sign/verify UDP LAN beacons and
+    /// authenticate outbound peer proxy requests (`x-pmetal-cluster-secret`).
+    /// Falls back to `PMETAL_CLUSTER_SECRET` when `None`.
+    pub cluster_secret: Option<String>,
+    /// Optional admin-scoped API keys allowed to invoke privileged/destructive
+    /// endpoints (`POST /v1/adapters`, `POST /v1/cluster/peers`, `POST /api/pull`,
+    /// `DELETE /api/delete`). When empty, falls back to `PMETAL_ADMIN_API_KEY`
+    /// or `api_keys` (on authenticated servers) / same-origin loopback.
+    pub admin_api_keys: Vec<String>,
     /// Optional disaggregated prefill/decode role for multi-Mac serving.
     #[cfg(feature = "distributed")]
     pub disaggregated: crate::cluster::DisaggregatedServeRole,
@@ -85,6 +101,10 @@ impl Default for ServeConfig {
             lan_peers: Vec::new(),
             lan_discovery: false,
             allow_web_search: false,
+            adapter_roots: Vec::new(),
+            allowed_peer_cidrs: Vec::new(),
+            cluster_secret: None,
+            admin_api_keys: Vec::new(),
             #[cfg(feature = "distributed")]
             disaggregated: crate::cluster::DisaggregatedServeRole::Standalone,
         }
@@ -119,7 +139,7 @@ pub fn build_router_for(models: ServedModels, config: &ServeConfig) -> Router {
     build_router_for_with_state(models, config).0
 }
 
-fn build_router_for_with_state(
+pub(crate) fn build_router_for_with_state(
     models: ServedModels,
     config: &ServeConfig,
 ) -> (Router, Arc<AppState>) {
@@ -138,11 +158,55 @@ fn build_router_for_with_state(
     #[cfg(feature = "video")]
     let label = label.or_else(|| models.video.as_ref().map(ModelSlot::id));
     let label = label.unwrap_or("none").to_owned();
+    let security = SecurityPolicy::from_config(config);
+    let cluster_secret = config.cluster_secret.clone().or_else(|| {
+        std::env::var("PMETAL_CLUSTER_SECRET")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    });
+    let mut peer_cidrs = crate::lan::parse_peer_cidrs(&config.allowed_peer_cidrs);
+    if let Ok(env_cidrs) = std::env::var(crate::lan::ALLOWED_PEER_CIDRS_ENV) {
+        let extra: Vec<String> = env_cidrs
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        peer_cidrs.extend(crate::lan::parse_peer_cidrs(&extra));
+    }
+    let adapters = if !config.adapter_roots.is_empty() {
+        crate::adapters::AdapterRegistry::with_allowed_roots(
+            config.max_adapters,
+            config.adapter_roots.clone(),
+        )
+    } else if !config.startup_adapters.is_empty()
+        && std::env::var(crate::adapters::ADAPTER_ROOTS_ENV)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_none()
+    {
+        let mut roots = crate::adapters::default_adapter_roots();
+        for (_, path) in &config.startup_adapters {
+            if let Some(parent) = path.parent() {
+                roots.push(parent.to_path_buf());
+            } else {
+                roots.push(path.clone());
+            }
+        }
+        crate::adapters::AdapterRegistry::with_allowed_roots(config.max_adapters, roots)
+    } else {
+        crate::adapters::AdapterRegistry::with_max_loaded(config.max_adapters)
+    };
     let state = Arc::new(AppState {
         telemetry: crate::telemetry::Telemetry::new(&label),
         llm: models.llm,
         llm_pool: crate::models::LlmPool::new(config.max_models),
-        peers: crate::lan::PeerRegistry::default(),
+        peers: crate::lan::PeerRegistry::with_config(
+            crate::lan::default_peer_name(),
+            cluster_secret,
+            peer_cidrs,
+        ),
         response_history: crate::responses::ResponseHistory::default(),
         allow_web_search: config.allow_web_search,
         #[cfg(feature = "speech")]
@@ -157,7 +221,7 @@ fn build_router_for_with_state(
         music: models.music,
         #[cfg(feature = "video")]
         video: models.video,
-        adapters: crate::adapters::AdapterRegistry::with_max_loaded(config.max_adapters),
+        adapters,
         adapter_ops: tokio::sync::Mutex::new(()),
         #[cfg(feature = "distributed")]
         cluster: crate::cluster::ClusterState::new(config.disaggregated.clone()),
@@ -166,6 +230,14 @@ fn build_router_for_with_state(
         configured_permits: permits,
         request_timeout: config.request_timeout,
         max_choices: config.max_choices.max(1),
+        max_body_bytes: config.max_body_bytes,
+        ws_permits: Arc::new(tokio::sync::Semaphore::new(
+            crate::responses::MAX_CONCURRENT_WS_CONNECTIONS,
+        )),
+        pull_permits: Arc::new(tokio::sync::Semaphore::new(
+            crate::ollama::MAX_CONCURRENT_PULLS,
+        )),
+        security,
     });
 
     for (peer_name, base_url) in &config.lan_peers {
@@ -335,20 +407,372 @@ fn build_router_for_with_state(
     (router, state)
 }
 
+/// Environment variable specifying comma-separated admin-scoped API keys.
+pub const ADMIN_API_KEY_ENV: &str = "PMETAL_ADMIN_API_KEY";
+
+/// Whether `host` binds exclusively to a loopback interface.
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") || trimmed == "[::1]" {
+        return true;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether `host` (without port, IPv6 brackets optional) is one of the allowed
+/// loopback hostnames (`localhost`, `127.0.0.1`, `[::1]` / `::1`).
+fn is_loopback_hostname(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "[::1]"
+        || host == "::1"
+}
+
+/// Parse an HTTP `Host` header value into `(host, optional_port)`.
+///
+/// Rejects whitespace, control characters, empty hosts, userinfo (`@`), and
+/// malformed or zero ports.
+fn parse_host_header(raw: &str) -> Option<(&str, Option<u16>)> {
+    if raw.is_empty()
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        || raw.contains('@')
+        || raw.contains('/')
+    {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let host = &raw[..=close + 1];
+        let tail = &rest[close + 1..];
+        if tail.is_empty() {
+            return Some((host, None));
+        }
+        let port_str = tail.strip_prefix(':')?;
+        let port = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
+        return Some((host, Some(port)));
+    }
+    match raw.split_once(':') {
+        Some((host, port_str)) if !host.is_empty() && !port_str.contains(':') => {
+            let port = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
+            Some((host, Some(port)))
+        }
+        Some(_) => None,
+        None => Some((raw, None)),
+    }
+}
+
+/// Parse an HTTP `Origin` header value (`http(s)://host[:port]`) into
+/// `(scheme, host, effective_port)`.
+fn parse_origin_header(raw: &str) -> Option<(&str, &str, u16)> {
+    let trimmed = raw.trim_end_matches('/');
+    let (scheme, authority) = trimmed.split_once("://")?;
+    let default_port = if scheme.eq_ignore_ascii_case("http") {
+        80
+    } else if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        return None;
+    };
+    let (host, port_opt) = parse_host_header(authority)?;
+    Some((scheme, host, port_opt.unwrap_or(default_port)))
+}
+
+/// Shared Host DNS-rebinding, same-origin / CORS, and admin-access policy.
+#[derive(Debug, Clone)]
+pub(crate) struct SecurityPolicy {
+    pub is_loopback: bool,
+    pub port: u16,
+    pub allowed_origins: Arc<[String]>,
+    pub allow_any_origin: bool,
+    pub api_keys: Arc<[String]>,
+    pub admin_keys: Arc<[String]>,
+}
+
+impl SecurityPolicy {
+    pub(crate) fn from_config(config: &ServeConfig) -> Self {
+        let allow_any_origin = config.cors_allowed_origins.iter().any(|o| o.trim() == "*");
+        let allowed_origins: Vec<String> = config
+            .cors_allowed_origins
+            .iter()
+            .map(|o| o.trim().trim_end_matches('/'))
+            .filter(|o| !o.is_empty() && *o != "*")
+            .filter(|o| HeaderValue::from_str(o).is_ok())
+            .map(str::to_owned)
+            .collect();
+        let mut admin_keys = config.admin_api_keys.clone();
+        if let Ok(env_admin) = std::env::var(ADMIN_API_KEY_ENV) {
+            admin_keys.extend(
+                env_admin
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+        Self {
+            is_loopback: is_loopback_host(&config.host),
+            port: config.port,
+            allowed_origins: allowed_origins.into(),
+            allow_any_origin,
+            api_keys: config.api_keys.clone().into(),
+            admin_keys: admin_keys.into(),
+        }
+    }
+
+    /// Enforce loopback `Host` header DNS-rebinding protection.
+    ///
+    /// On loopback listeners, a present `Host` header must name `localhost`,
+    /// `127.0.0.1`, or `[::1]` with an optional port matching the listener.
+    pub(crate) fn check_host(&self, headers: &HeaderMap) -> Result<(), &'static str> {
+        if !self.is_loopback {
+            return Ok(());
+        }
+        let Some(raw_val) = headers.get(header::HOST) else {
+            return Ok(());
+        };
+        let Ok(raw) = raw_val.to_str() else {
+            return Err("invalid Host header on loopback listener");
+        };
+        let Some((host, port_opt)) = parse_host_header(raw) else {
+            return Err("malformed Host header on loopback listener");
+        };
+        if !is_loopback_hostname(host) {
+            return Err("Host header rejected by loopback DNS-rebinding protection");
+        }
+        if let Some(port) = port_opt
+            && self.port != 0
+            && port != self.port
+        {
+            return Err("Host header port does not match loopback listener");
+        }
+        Ok(())
+    }
+
+    /// Whether `origin_raw` is strictly same-origin with this listener (ignoring
+    /// wildcard `--cors-origin`).
+    fn is_strict_same_origin(&self, origin_raw: &str, headers: &HeaderMap) -> bool {
+        let Some((_scheme, origin_host, origin_port)) = parse_origin_header(origin_raw) else {
+            return false;
+        };
+        let host_parsed = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_host_header);
+
+        if self.is_loopback {
+            if !is_loopback_hostname(origin_host) {
+                return false;
+            }
+            let expected_port = host_parsed
+                .and_then(|(_, p)| p)
+                .or((self.port != 0).then_some(self.port));
+            return expected_port.is_none_or(|p| p == origin_port);
+        }
+
+        if let Some((req_host, req_port_opt)) = host_parsed
+            && origin_host.eq_ignore_ascii_case(req_host)
+        {
+            return match req_port_opt {
+                Some(p) => p == origin_port,
+                None => origin_port == 80 || origin_port == 443 || origin_port == self.port,
+            };
+        }
+        false
+    }
+
+    /// Enforce same-origin / explicit CORS allowlist on requests carrying an
+    /// `Origin` header (protecting both HTTP endpoints and WebSocket upgrades).
+    pub(crate) fn check_origin(&self, headers: &HeaderMap) -> Result<(), &'static str> {
+        let Some(raw_val) = headers.get(header::ORIGIN) else {
+            return Ok(());
+        };
+        let Ok(raw) = raw_val.to_str() else {
+            return Err("invalid Origin header");
+        };
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Err("empty Origin header rejected");
+        }
+        if self.allow_any_origin {
+            return Ok(());
+        }
+        if trimmed.eq_ignore_ascii_case("null") {
+            return Err("null Origin header rejected");
+        }
+        if self
+            .allowed_origins
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(trimmed))
+        {
+            return Ok(());
+        }
+        if self.is_strict_same_origin(trimmed, headers) {
+            return Ok(());
+        }
+        Err("cross-origin request blocked; configure --cors-origin to allow this origin")
+    }
+
+    /// Require explicit admin authorization for privileged or destructive
+    /// endpoints (`POST /v1/adapters`, `DELETE /v1/adapters/*`,
+    /// `POST /v1/cluster/peers`, `POST /api/pull`, `DELETE /api/delete`).
+    ///
+    /// Policy:
+    /// - If `admin_api_keys` / `PMETAL_ADMIN_API_KEY` is configured: require a
+    ///   matching admin key.
+    /// - On non-loopback listeners: refuse unauthenticated requests outright
+    ///   (require configured `api_keys` + valid presented key).
+    /// - On loopback listeners: validate `Host`, require a valid key if
+    ///   `api_keys` is configured, and on key-less loopback refuse any
+    ///   cross-origin or `Sec-Fetch-Site: cross-site`/`same-site` browser
+    ///   request (even when `--cors-origin *` is enabled).
+    pub(crate) fn check_admin(&self, headers: &HeaderMap) -> Result<(), ServeError> {
+        if let Err(msg) = self.check_host(headers) {
+            return Err(ServeError::Unauthorized(msg.into()));
+        }
+        if !self.admin_keys.is_empty() {
+            if presented_api_keys(headers).any(|k| key_matches(&self.admin_keys, k)) {
+                return Ok(());
+            }
+            return Err(ServeError::Unauthorized(
+                "Admin API key required for this privileged endpoint.".into(),
+            ));
+        }
+        if !self.is_loopback {
+            if self.api_keys.is_empty() {
+                return Err(ServeError::Unauthorized(
+                    "Privileged/destructive endpoints are disabled on non-loopback listeners \
+                     without an API key. Configure `--api-key` or `PMETAL_ADMIN_API_KEY`."
+                        .into(),
+                ));
+            }
+            if !presented_api_keys(headers).any(|k| key_matches(&self.api_keys, k)) {
+                return Err(ServeError::Unauthorized(
+                    "Valid API key required for this privileged endpoint.".into(),
+                ));
+            }
+            if let Err(msg) = self.check_origin(headers) {
+                return Err(ServeError::Unauthorized(msg.into()));
+            }
+            return Ok(());
+        }
+        // Loopback listener:
+        if !self.api_keys.is_empty() {
+            if !presented_api_keys(headers).any(|k| key_matches(&self.api_keys, k)) {
+                return Err(ServeError::Unauthorized(
+                    "Valid API key required for this privileged endpoint.".into(),
+                ));
+            }
+            if let Err(msg) = self.check_origin(headers) {
+                return Err(ServeError::Unauthorized(msg.into()));
+            }
+            return Ok(());
+        }
+        // Key-less loopback: refuse browser cross-origin requests unconditionally.
+        if let Some(fetch_site) = headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            && !fetch_site.eq_ignore_ascii_case("same-origin")
+            && !fetch_site.eq_ignore_ascii_case("none")
+        {
+            return Err(ServeError::Unauthorized(
+                "Cross-site browser requests to privileged loopback endpoints require an API key."
+                    .into(),
+            ));
+        }
+        if let Some(raw_origin) = headers.get(header::ORIGIN) {
+            let Ok(origin_str) = raw_origin.to_str() else {
+                return Err(ServeError::Unauthorized("Invalid Origin header.".into()));
+            };
+            if !self.is_strict_same_origin(origin_str.trim(), headers) {
+                return Err(ServeError::Unauthorized(
+                    "Cross-origin requests to privileged loopback endpoints require an API key."
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Build a `403 Forbidden` response carrying [`ErrorInfo`] so [`shape_errors`]
+/// renders it in the active route's OpenAI / Anthropic / Ollama format.
+pub(crate) fn forbidden_response(message: impl Into<String>) -> Response {
+    let mut info = ErrorInfo::from_status(StatusCode::FORBIDDEN);
+    info.message = message.into();
+    info.code = Some("forbidden".into());
+    let mut response = (info.status, axum::Json(info.openai_body())).into_response();
+    response.extensions_mut().insert(info);
+    response
+}
+
+/// Middleware enforcing loopback `Host` DNS-rebinding protection and
+/// same-origin / CORS `Origin` validation.
+async fn loopback_host_and_origin_guard(
+    State(policy): State<SecurityPolicy>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Err(reason) = policy.check_host(request.headers()) {
+        tracing::warn!(
+            path = %request.uri().path(),
+            host = ?request.headers().get(header::HOST),
+            reason,
+            "blocked request with disallowed Host header"
+        );
+        return forbidden_response(reason);
+    }
+    if request.method() != Method::OPTIONS
+        && let Err(reason) = policy.check_origin(request.headers())
+    {
+        tracing::warn!(
+            path = %request.uri().path(),
+            origin = ?request.headers().get(header::ORIGIN),
+            reason,
+            "blocked cross-origin request"
+        );
+        return forbidden_response(reason);
+    }
+    next.run(request).await
+}
+
 /// The layers every router of this server carries, outermost last: request
-/// logging, CORS, spec-shaped errors, the body limit, the API key.
+/// logging, CORS, spec-shaped errors, loopback Host/Origin guard, the body
+/// limit, the API key.
 pub(crate) fn harden<S>(router: Router<S>, config: &ServeConfig) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
+    let security = SecurityPolicy::from_config(config);
     let router = router.fallback(|| async { StatusCode::NOT_FOUND });
     let router = if config.api_keys.is_empty() {
         router
     } else {
-        let keys: Arc<[String]> = config.api_keys.clone().into();
+        // Admit both standard API keys and distinct admin API keys through the
+        // outer authentication middleware; privileged routes still enforce
+        // `security.admin_keys` exclusively inside `SecurityPolicy::check_admin`.
+        let mut accepted = config.api_keys.clone();
+        for admin_key in security.admin_keys.iter() {
+            if !accepted.contains(admin_key) {
+                accepted.push(admin_key.clone());
+            }
+        }
+        let keys: Arc<[String]> = accepted.into();
         router.layer(middleware::from_fn_with_state(keys, require_api_key))
     };
     let router = limit_request_bodies(router, config.max_body_bytes)
+        .layer(middleware::from_fn_with_state(
+            security,
+            loopback_host_and_origin_guard,
+        ))
         .layer(middleware::from_fn(shape_errors));
     let router = match cors_layer(&config.cors_allowed_origins) {
         Some(cors) => router.layer(cors),
@@ -362,13 +786,30 @@ fn cors_layer(origins: &[String]) -> Option<CorsLayer> {
     if origins.is_empty() {
         return None;
     }
-    let allow_origin = if origins.iter().any(|origin| origin == "*") {
+    let allow_origin = if origins.iter().any(|origin| origin.trim() == "*") {
         AllowOrigin::from(Any)
     } else {
-        let list: Vec<HeaderValue> = origins
-            .iter()
-            .filter_map(|origin| HeaderValue::from_str(origin.trim_end_matches('/')).ok())
-            .collect();
+        let mut list = Vec::with_capacity(origins.len());
+        for origin in origins {
+            let trimmed = origin.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                tracing::warn!("ignoring empty origin in cors_allowed_origins");
+                continue;
+            }
+            match HeaderValue::from_str(trimmed) {
+                Ok(val) => list.push(val),
+                Err(err) => {
+                    tracing::warn!(
+                        origin = %origin,
+                        error = %err,
+                        "ignoring invalid origin in cors_allowed_origins"
+                    );
+                }
+            }
+        }
+        if list.is_empty() {
+            return None;
+        }
         AllowOrigin::list(list)
     };
     Some(
@@ -379,8 +820,11 @@ fn cors_layer(origins: &[String]) -> Option<CorsLayer> {
                 header::AUTHORIZATION,
                 header::CONTENT_TYPE,
                 header::HeaderName::from_static("x-api-key"),
+                header::HeaderName::from_static("x-request-id"),
+                header::HeaderName::from_static("x-cache-salt"),
                 header::HeaderName::from_static("anthropic-version"),
                 header::HeaderName::from_static("anthropic-beta"),
+                header::HeaderName::from_static("anthropic-dangerous-direct-browser-access"),
             ])
             .max_age(Duration::from_secs(600)),
     )
@@ -419,6 +863,25 @@ fn key_matches(keys: &[String], candidate: &str) -> bool {
     found
 }
 
+/// Extract candidate API keys presented in `Authorization: Bearer <key>` and
+/// `x-api-key: <key>`.
+fn presented_api_keys(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            let (scheme, token) = v.split_once(' ')?;
+            scheme
+                .eq_ignore_ascii_case("bearer")
+                .then_some(token.trim())
+        });
+    let api_key = headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    bearer.into_iter().chain(api_key)
+}
+
 /// Refuse a request without one of the configured API keys. `/health` and
 /// CORS preflights are open: a load balancer and a browser ask before they
 /// can know the key.
@@ -430,22 +893,7 @@ async fn require_api_key(
     if request.uri().path() == "/health" || request.method() == Method::OPTIONS {
         return next.run(request).await;
     }
-    let headers = request.headers();
-    let bearer = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| {
-            let (scheme, token) = v.split_once(' ')?;
-            scheme
-                .eq_ignore_ascii_case("bearer")
-                .then_some(token.trim())
-        });
-    let api_key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
-    if bearer
-        .into_iter()
-        .chain(api_key)
-        .any(|key| key_matches(&keys, key))
-    {
+    if presented_api_keys(request.headers()).any(|key| key_matches(&keys, key)) {
         return next.run(request).await;
     }
     let mut response = ServeError::Unauthorized(
@@ -691,17 +1139,21 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
             crate::lan::poll_peer_models(&reg.peers, &peer_name, &base_url).await;
         });
     }
-    if config.lan_discovery {
+    let (lan_shutdown_tx, lan_shutdown_rx) = tokio::sync::watch::channel(false);
+    let lan_beacon_handle = if config.lan_discovery {
         let advert_host = if addr.ip().is_unspecified() {
             "127.0.0.1".to_owned()
         } else {
             addr.ip().to_string()
         };
-        crate::lan::spawn_lan_beacon(
+        Some(crate::lan::spawn_lan_beacon_with_shutdown(
             Arc::clone(&state),
             format!("http://{advert_host}:{}", addr.port()),
-        );
-    }
+            lan_shutdown_rx,
+        ))
+    } else {
+        None
+    };
     tracing::info!("PMetal server listening on http://{addr}; loading models");
 
     let (failed, mut failures) = tokio::sync::mpsc::channel::<anyhow::Error>(4);
@@ -799,6 +1251,17 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
     axum::serve(listener, router)
         .with_graceful_shutdown(stop)
         .await?;
+    let _ = lan_shutdown_tx.send(true);
+    if let Some(handle) = lan_beacon_handle {
+        let abort = handle.abort_handle();
+        if tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .is_err()
+        {
+            abort.abort();
+            tracing::debug!("LAN beacon did not exit within shutdown grace window; aborted");
+        }
+    }
     #[cfg(feature = "distributed")]
     if let Some(handle) = disaggregated_prefill_handle {
         handle.abort();
@@ -853,7 +1316,12 @@ pub(crate) fn warn_if_exposed(addr: &SocketAddr, config: &ServeConfig) {
 
 #[cfg(test)]
 mod tests {
-    use super::key_matches;
+    use super::{SecurityPolicy, ServeConfig, cors_layer, harden, is_loopback_host, key_matches};
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
+    use axum::routing::get;
+    use tower::ServiceExt as _;
 
     #[test]
     fn keys_compare_whole() {
@@ -864,5 +1332,272 @@ mod tests {
         assert!(!key_matches(&keys, "sk-onee"));
         assert!(!key_matches(&keys, ""));
         assert!(!key_matches(&[], "sk-one"));
+    }
+
+    #[test]
+    fn loopback_host_detection_covers_v4_v6_and_localhost() {
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.0.1.5"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("LOCALHOST"));
+        assert!(!is_loopback_host("0.0.0.0"));
+        assert!(!is_loopback_host("::"));
+        assert!(!is_loopback_host("192.168.1.10"));
+    }
+
+    #[tokio::test]
+    async fn loopback_host_header_blocks_dns_rebinding_and_allows_loopback() {
+        let cfg = ServeConfig::builder().host("127.0.0.1").port(8080).build();
+        let router = harden(
+            Router::new().route("/v1/models", get(|| async { "ok" })),
+            &cfg,
+        );
+
+        for valid_host in [
+            "localhost",
+            "localhost:8080",
+            "127.0.0.1",
+            "127.0.0.1:8080",
+            "[::1]",
+            "[::1]:8080",
+        ] {
+            let req = Request::get("/v1/models")
+                .header(header::HOST, valid_host)
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "expected {valid_host} allowed"
+            );
+        }
+
+        for bad_host in [
+            "evil.example",
+            "evil.example:8080",
+            "localhost.evil.example:8080",
+            "127.0.0.1:9999",
+            "192.168.1.10:8080",
+            "user@localhost:8080",
+        ] {
+            let req = Request::get("/v1/models")
+                .header(header::HOST, bad_host)
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "expected {bad_host} blocked"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn origin_guard_blocks_cross_origin_and_respects_cors_allowlist() {
+        let cfg = ServeConfig::builder().host("127.0.0.1").port(8080).build();
+        let router = harden(
+            Router::new().route("/v1/models", get(|| async { "ok" })),
+            &cfg,
+        );
+
+        // Same-origin loopback allowed.
+        for ok_origin in [
+            "http://localhost:8080",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+        ] {
+            let req = Request::get("/v1/models")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::ORIGIN, ok_origin)
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "origin {ok_origin}");
+        }
+
+        // Cross-origin, wrong port, or `null` origin blocked on loopback without CORS.
+        for bad_origin in [
+            "https://evil.example",
+            "http://localhost:3000",
+            "null",
+            "file://",
+        ] {
+            let req = Request::get("/v1/models")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::ORIGIN, bad_origin)
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "origin {bad_origin}");
+        }
+
+        // Explicit --cors-origin allows that origin and exposes CORS headers including
+        // x-request-id and x-cache-salt.
+        let cors_cfg = ServeConfig::builder()
+            .host("127.0.0.1")
+            .port(8080)
+            .cors_allowed_origins(vec![
+                "https://app.example".into(),
+                "bad\norigin".into(), // invalid origin logged & ignored without panicking
+            ])
+            .build();
+        let cors_router = harden(
+            Router::new().route("/v1/models", get(|| async { "ok" })),
+            &cors_cfg,
+        );
+        let req = Request::get("/v1/models")
+            .header(header::ORIGIN, "https://app.example")
+            .body(Body::empty())
+            .unwrap();
+        let resp = cors_router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "https://app.example"
+        );
+
+        // Preflight confirms x-request-id and x-cache-salt are allowed headers.
+        let preflight = Request::options("/v1/models")
+            .header(header::ORIGIN, "https://app.example")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(
+                header::ACCESS_CONTROL_REQUEST_HEADERS,
+                "x-request-id, x-cache-salt",
+            )
+            .body(Body::empty())
+            .unwrap();
+        let preflight_resp = cors_router.oneshot(preflight).await.unwrap();
+        let allowed_hdrs = preflight_resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(allowed_hdrs.contains("x-request-id"), "{allowed_hdrs}");
+        assert!(allowed_hdrs.contains("x-cache-salt"), "{allowed_hdrs}");
+
+        // All-invalid CORS list returns None rather than an empty AllowOrigin list.
+        assert!(cors_layer(&["bad\r\norigin".into()]).is_none());
+    }
+
+    #[test]
+    fn admin_policy_blocks_unauth_remote_and_keyless_loopback_cross_origin() {
+        // 1. Unauthenticated non-loopback listener refuses admin access outright.
+        let remote_unauth =
+            SecurityPolicy::from_config(&ServeConfig::builder().host("0.0.0.0").port(8080).build());
+        assert!(remote_unauth.check_admin(&HeaderMap::new()).is_err());
+
+        // 2. Key-less loopback refuses cross-origin even if --cors-origin * is set.
+        let keyless_loopback_wildcard = SecurityPolicy::from_config(
+            &ServeConfig::builder()
+                .host("127.0.0.1")
+                .port(8080)
+                .cors_allowed_origins(vec!["*".into()])
+                .build(),
+        );
+        let mut cross_origin = HeaderMap::new();
+        cross_origin.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        assert!(
+            keyless_loopback_wildcard
+                .check_admin(&cross_origin)
+                .is_err()
+        );
+
+        let mut cross_site = HeaderMap::new();
+        cross_site.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(keyless_loopback_wildcard.check_admin(&cross_site).is_err());
+
+        // Local key-less CLI request (no Origin) succeeds on loopback.
+        assert!(
+            keyless_loopback_wildcard
+                .check_admin(&HeaderMap::new())
+                .is_ok()
+        );
+
+        // 3. Authenticated remote requires a matching key.
+        let remote_auth = SecurityPolicy::from_config(
+            &ServeConfig::builder()
+                .host("0.0.0.0")
+                .port(8080)
+                .api_keys(vec!["sk-admin".into()])
+                .build(),
+        );
+        assert!(remote_auth.check_admin(&HeaderMap::new()).is_err());
+        let mut authed = HeaderMap::new();
+        authed.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer sk-admin"),
+        );
+        assert!(remote_auth.check_admin(&authed).is_ok());
+    }
+
+    #[tokio::test]
+    async fn distinct_admin_api_key_passes_outer_auth_while_regular_key_blocked_on_admin() {
+        let cfg = ServeConfig::builder()
+            .host("0.0.0.0")
+            .port(8080)
+            .api_keys(vec!["sk-regular".into()])
+            .admin_api_keys(vec!["sk-super-admin".into()])
+            .build();
+        let router = super::build_router_for(crate::models::ServedModels::default(), &cfg);
+
+        // 1. Both regular key and distinct admin key can reach `/v1/models`.
+        for key in ["sk-regular", "sk-super-admin"] {
+            let req = Request::get("/v1/models")
+                .header(header::AUTHORIZATION, format!("Bearer {key}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "key {key} on /v1/models");
+        }
+
+        // Unknown key is rejected on `/v1/models`.
+        let unknown = Request::get("/v1/models")
+            .header(header::AUTHORIZATION, "Bearer sk-unknown")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(unknown).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 2. Regular key is rejected on admin route `POST /v1/cluster/peers`.
+        let reg_admin_req = Request::post("/v1/cluster/peers")
+            .header(header::AUTHORIZATION, "Bearer sk-regular")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"peer":"studio","base_url":"http://127.0.0.1:9090","models":["m"]}"#,
+            ))
+            .unwrap();
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(reg_admin_req)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 3. Distinct admin key passes BOTH outer `require_api_key` and inner `check_admin`.
+        let admin_req = Request::post("/v1/cluster/peers")
+            .header(header::AUTHORIZATION, "Bearer sk-super-admin")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"peer":"studio","base_url":"http://127.0.0.1:9090","models":["m"]}"#,
+            ))
+            .unwrap();
+        assert_eq!(
+            router.oneshot(admin_req).await.unwrap().status(),
+            StatusCode::CREATED
+        );
     }
 }

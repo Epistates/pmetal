@@ -28,7 +28,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Upper bound on execution time for a single disaggregated prefill job so a
+/// stalled model thread cannot pin a server connection slot indefinitely.
+const DISAGG_PREFILL_JOB_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Disaggregated serving role for a `pmetal-serve` node.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,19 +408,39 @@ async fn send_prefill_error(
 
 /// Bind and spawn a live [`DisaggregatedPrefillServer`] backed by `llm` that
 /// runs real model prefill passes and streams each layer's KV cache back over
-/// TCP (`TCP_NODELAY`) using the requested or configured [`KvWireCodec`].
+/// TCP (`TCP_NODELAY`) using Noise `NNpsk0` AEAD encryption (when a cluster
+/// secret is configured; non-loopback unauthenticated binds are refused by
+/// default), [`WireCompatibilityTag`] validation, request token/frame caps, and
+/// bounded prefill timeouts.
 pub async fn spawn_disaggregated_prefill_server(
     bind: SocketAddr,
     default_codec: KvWireCodec,
     llm: Option<ModelSlot<InferenceEngine>>,
 ) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let cluster_name =
+        std::env::var("PMETAL_CLUSTER_NAME").unwrap_or_else(|_| "pmetal-default".to_owned());
+    let build_fp = format!("pmetal-{}", env!("CARGO_PKG_VERSION"));
+    let wire_tag = WireCompatibilityTag::new(&cluster_name, CURRENT_WIRE_VERSION, &build_fp);
+    spawn_disaggregated_prefill_server_with_tag(bind, default_codec, llm, wire_tag).await
+}
+
+/// Like [`spawn_disaggregated_prefill_server`], enforcing an explicit
+/// [`WireCompatibilityTag`] during the disaggregated handshake.
+pub async fn spawn_disaggregated_prefill_server_with_tag(
+    bind: SocketAddr,
+    default_codec: KvWireCodec,
+    llm: Option<ModelSlot<InferenceEngine>>,
+    wire_tag: WireCompatibilityTag,
+) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let server = DisaggregatedPrefillServer::bind(bind)
         .await
-        .map_err(|e| anyhow::anyhow!("bind disaggregated prefill server on {bind}: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("bind disaggregated prefill server on {bind}: {e}"))?
+        .with_wire_tag(wire_tag);
     let local_addr = server.local_addr();
     tracing::info!(
         addr = %local_addr,
         codec = ?default_codec,
+        encrypted = server.is_encrypted(),
         "Disaggregated prefill KV server listening"
     );
     let handler = Arc::new(
@@ -428,6 +452,11 @@ pub async fn spawn_disaggregated_prefill_server(
                     KvWireCodec::Raw => default_codec,
                     other => other,
                 };
+                if let Err(err) = pmetal_distributed::disaggregated::validate_prefill_request(&req)
+                {
+                    send_prefill_error(&mut writer, &req, codec, 400, err.to_string()).await?;
+                    return Ok(());
+                }
                 let Some(slot) = llm else {
                     send_prefill_error(
                         &mut writer,
@@ -461,11 +490,13 @@ pub async fn spawn_disaggregated_prefill_server(
                     .await?;
                     return Ok(());
                 }
-                match engine
-                    .prefill_kv_chunks(&req.request_id, &req.token_ids, req.start_pos, codec)
-                    .await
+                match tokio::time::timeout(
+                    DISAGG_PREFILL_JOB_TIMEOUT,
+                    engine.prefill_kv_chunks(&req.request_id, &req.token_ids, req.start_pos, codec),
+                )
+                .await
                 {
-                    Ok((header, chunks, duration_us)) => {
+                    Ok(Ok((header, chunks, duration_us))) => {
                         writer.send_header(&header).await?;
                         for chunk in chunks {
                             writer.send_kv_layer(chunk).await?;
@@ -477,9 +508,18 @@ pub async fn spawn_disaggregated_prefill_server(
                             })
                             .await?;
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         let status = err.describe().status.as_u16();
                         send_prefill_error(&mut writer, &req, codec, status, err.to_string())
+                            .await?;
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            request_id = %req.request_id,
+                            timeout_secs = DISAGG_PREFILL_JOB_TIMEOUT.as_secs(),
+                            "disaggregated prefill job timed out"
+                        );
+                        send_prefill_error(&mut writer, &req, codec, 504, "prefill job timed out")
                             .await?;
                     }
                 }
@@ -564,5 +604,70 @@ mod tests {
             .as_array()
             .expect("previews array in placement preview response");
         assert!(!previews.is_empty());
+    }
+
+    #[tokio::test]
+    async fn disaggregated_prefill_server_refuses_unauth_non_loopback_and_mismatched_tag() {
+        // Without a cluster secret, non-loopback bind is refused unless explicitly opted in.
+        if std::env::var(pmetal_distributed::disaggregated::ALLOW_INSECURE_DISAGG_ENV).is_err()
+            && std::env::var(pmetal_distributed::secret::ENV_VAR).is_err()
+            && pmetal_distributed::ClusterSecret::resolve().is_err()
+        {
+            let err = spawn_disaggregated_prefill_server(
+                "0.0.0.0:0".parse().unwrap(),
+                KvWireCodec::Raw,
+                None,
+            )
+            .await
+            .expect_err("unauthenticated non-loopback disaggregated server must fail");
+            assert!(err.to_string().contains("non-loopback"), "{err}");
+        }
+
+        // Loopback server with custom wire_tag rejects mismatched peer tag.
+        let srv_tag = WireCompatibilityTag::new("serve-cluster-a", CURRENT_WIRE_VERSION, "v1");
+        let (addr, handle) = spawn_disaggregated_prefill_server_with_tag(
+            "127.0.0.1:0".parse().unwrap(),
+            KvWireCodec::Raw,
+            None,
+            srv_tag,
+        )
+        .await
+        .unwrap();
+
+        let bad_tag = WireCompatibilityTag::new("serve-cluster-b", CURRENT_WIRE_VERSION, "v1");
+        let req = pmetal_distributed::PrefillJobRequest {
+            request_id: "r-tag".into(),
+            model_id: "m".into(),
+            token_ids: vec![1, 2, 3],
+            start_pos: 0,
+            preferred_codec: KvWireCodec::Raw,
+            sparse_warmup: None,
+        };
+        let auth = std::env::var(pmetal_distributed::secret::ENV_VAR)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                pmetal_distributed::ClusterSecret::resolve()
+                    .ok()
+                    .map(|s| s.to_hex())
+            });
+        let err = pmetal_distributed::DisaggregatedDecodeClient::request_prefill_with_options(
+            addr,
+            &req,
+            auth.as_deref(),
+            bad_tag,
+        )
+        .await
+        .err()
+        .expect("mismatched wire_tag must be rejected");
+        assert!(
+            matches!(
+                err,
+                pmetal_distributed::DistributedError::NamespaceMismatch { .. }
+                    | pmetal_distributed::DistributedError::ClusterMismatch(_)
+            ),
+            "unexpected error: {err:?}"
+        );
+        handle.abort();
     }
 }

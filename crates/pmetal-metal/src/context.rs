@@ -13,7 +13,9 @@
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
+use objc2_foundation::{
+    NSActivityOptions, NSObjectProtocol, NSOperatingSystemVersion, NSProcessInfo, NSString,
+};
 use objc2_metal::{
     MTLAllocation, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
     MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
@@ -26,9 +28,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, info};
 
 use crate::chip;
@@ -49,28 +52,134 @@ const METAL_LIBRARY_BYTES: &[u8] =
 pub(crate) const METAL4_LIBRARY_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/pmetal_kernels_metal4.metallib"));
 
+/// RAII guard holding a macOS `NSProcessInfo` latency-critical activity
+/// (`NSActivityLatencyCritical | NSActivityUserInitiated`).
+///
+/// Prevents macOS App Nap and CLPC power management from throttling GPU/CPU
+/// clocks during Metal inference or serving bursts. Dropping the guard ends
+/// the activity cleanly via `endActivity:`.
+#[must_use = "the latency-critical activity remains active only while this guard lives"]
+pub struct LatencyGuard {
+    activity: Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+}
+
+// SAFETY: `NSProcessInfo` activity tokens are documented thread-safe to retain,
+// pass to `endActivity:`, and release from any thread; `&LatencyGuard`
+// performs no interior mutation.
+unsafe impl Send for LatencyGuard {}
+// SAFETY: see above.
+unsafe impl Sync for LatencyGuard {}
+
+impl std::fmt::Debug for LatencyGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LatencyGuard")
+            .field("active", &self.is_active())
+            .finish()
+    }
+}
+
+impl LatencyGuard {
+    /// Acquire a latency-critical macOS activity assertion with `reason`.
+    /// Empty reasons fall back to a default PMetal description.
+    pub fn acquire(reason: &str) -> Self {
+        let reason = if reason.is_empty() {
+            "pmetal latency-critical Metal workload"
+        } else {
+            reason
+        };
+        let activity = objc2::rc::autoreleasepool(|_| {
+            let info = NSProcessInfo::processInfo();
+            let ns_reason = NSString::from_str(reason);
+            let options = NSActivityOptions::UserInitiated | NSActivityOptions::LatencyCritical;
+            info.beginActivityWithOptions_reason(options, &ns_reason)
+        });
+        Self {
+            activity: Some(activity),
+        }
+    }
+
+    /// Whether this guard currently holds an active `NSProcessInfo` activity token.
+    #[inline]
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.activity.is_some()
+    }
+}
+
+impl Drop for LatencyGuard {
+    fn drop(&mut self) {
+        if let Some(activity) = self.activity.take() {
+            objc2::rc::autoreleasepool(|_| {
+                let info = NSProcessInfo::processInfo();
+                // SAFETY: `activity` was returned by
+                // `NSProcessInfo::beginActivityWithOptions_reason` on the shared
+                // process info singleton and is ended at most once.
+                unsafe {
+                    info.endActivity(&activity);
+                }
+            });
+        }
+    }
+}
+
 struct SendResidencySet(Retained<ProtocolObject<dyn MTLResidencySet>>);
 
 // SAFETY: `MTLResidencySet` operations are serialized through the outer `Mutex`
 // in `ResidencyGuard`.
 unsafe impl Send for SendResidencySet {}
 
+/// Number of pending `addAllocation`/`removeAllocation` mutations that trigger
+/// an automatic batched `MTLResidencySet::commit()` on the mutating thread.
+const RESIDENCY_COMMIT_BATCH_SIZE: usize = 16;
+
+/// Short coalesce window used by the lazy-started background thread so burst
+/// registrations collapse into a single `MTLResidencySet::commit()`.
+const RESIDENCY_COALESCE_WINDOW: Duration = Duration::from_millis(5);
+
+struct WakeState {
+    stop: bool,
+    dirty: bool,
+}
+
+struct ResidencyState {
+    set: SendResidencySet,
+    dirty: bool,
+    resident_requested: bool,
+    tracked_bytes: u64,
+    tracked_count: usize,
+    pending_ops: usize,
+    commits: u64,
+}
+
 /// Keeps registered large Metal buffers pinned in GPU memory via `MTLResidencySet`
-/// (macOS 15+, Metal 3+ devices) and periodically renews residency once per second
-/// while allocations are active so macOS does not swap weights or KV buffers out.
+/// (macOS 15+, Metal 3+ devices).
+///
+/// The background flush/renewal thread (`pmetal-metal-residency`) is spawned
+/// lazily on the first [`register`](Self::register) call so contexts that never
+/// register `pmetal-metal` buffers (such as pure MLX runs) pay zero background
+/// thread or 1 Hz wakeup overhead. Additions and removals are batched rather
+/// than calling `commit()` synchronously on every single buffer.
 pub(crate) struct ResidencyGuard {
-    set: Arc<Mutex<Option<SendResidencySet>>>,
-    stop: Arc<(Mutex<bool>, Condvar)>,
+    state: Arc<Mutex<Option<ResidencyState>>>,
+    wake: Arc<(Mutex<WakeState>, Condvar)>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    thread_started: AtomicBool,
     max_resident_bytes: u64,
 }
 
 impl ResidencyGuard {
     fn disabled() -> Self {
         Self {
-            set: Arc::new(Mutex::new(None)),
-            stop: Arc::new((Mutex::new(true), Condvar::new())),
+            state: Arc::new(Mutex::new(None)),
+            wake: Arc::new((
+                Mutex::new(WakeState {
+                    stop: true,
+                    dirty: false,
+                }),
+                Condvar::new(),
+            )),
             thread: Mutex::new(None),
+            thread_started: AtomicBool::new(false),
             max_resident_bytes: 0,
         }
     }
@@ -94,42 +203,25 @@ impl ResidencyGuard {
                     set.commit();
                     command_queue.addResidencySet(&set);
                 });
-                let shared_set = Arc::new(Mutex::new(Some(SendResidencySet(set))));
-                let stop = Arc::new((Mutex::new(false), Condvar::new()));
-                let thread_set = Arc::clone(&shared_set);
-                let thread_stop = Arc::clone(&stop);
-                let handle = std::thread::Builder::new()
-                    .name("pmetal-metal-residency".to_string())
-                    .spawn(move || {
-                        let (lock, cvar) = &*thread_stop;
-                        loop {
-                            {
-                                let stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-                                if *stopped {
-                                    break;
-                                }
-                                let (guard, _) = cvar
-                                    .wait_timeout(stopped, Duration::from_secs(1))
-                                    .unwrap_or_else(|e| e.into_inner());
-                                if *guard {
-                                    break;
-                                }
-                            }
-                            let set_guard = thread_set.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(ref s) = *set_guard {
-                                objc2::rc::autoreleasepool(|_| {
-                                    if s.0.allocatedSize() > 0 {
-                                        s.0.requestResidency();
-                                    }
-                                });
-                            }
-                        }
-                    })
-                    .ok();
                 Self {
-                    set: shared_set,
-                    stop,
-                    thread: Mutex::new(handle),
+                    state: Arc::new(Mutex::new(Some(ResidencyState {
+                        set: SendResidencySet(set),
+                        dirty: false,
+                        resident_requested: false,
+                        tracked_bytes: 0,
+                        tracked_count: 0,
+                        pending_ops: 0,
+                        commits: 0,
+                    }))),
+                    wake: Arc::new((
+                        Mutex::new(WakeState {
+                            stop: false,
+                            dirty: false,
+                        }),
+                        Condvar::new(),
+                    )),
+                    thread: Mutex::new(None),
+                    thread_started: AtomicBool::new(false),
                     max_resident_bytes,
                 }
             }
@@ -140,59 +232,223 @@ impl ResidencyGuard {
         }
     }
 
+    fn commit_locked(st: &mut ResidencyState) {
+        objc2::rc::autoreleasepool(|_| {
+            st.set.0.commit();
+            let allocated = st.set.0.allocatedSize();
+            st.tracked_bytes = allocated;
+            if allocated == 0 {
+                st.tracked_count = 0;
+            }
+            st.dirty = false;
+            st.pending_ops = 0;
+            st.commits += 1;
+            if allocated > 0 && !st.resident_requested {
+                st.set.0.requestResidency();
+                st.resident_requested = true;
+            } else if allocated == 0 && st.resident_requested {
+                st.set.0.endResidency();
+                st.resident_requested = false;
+            }
+        });
+    }
+
+    fn ensure_thread_started(&self) {
+        if self.thread_started.load(Ordering::Acquire) {
+            return;
+        }
+        let mut handle_slot = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        if handle_slot.is_some() {
+            return;
+        }
+        {
+            let (lock, _) = &*self.wake;
+            let wake = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if wake.stop {
+                return;
+            }
+        }
+        let thread_state = Arc::clone(&self.state);
+        let thread_wake = Arc::clone(&self.wake);
+        let handle = std::thread::Builder::new()
+            .name("pmetal-metal-residency".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*thread_wake;
+                loop {
+                    let was_dirty = {
+                        let mut wake = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if wake.stop {
+                            break;
+                        }
+                        if !wake.dirty {
+                            let (guard, _) = cvar
+                                .wait_timeout(wake, Duration::from_secs(1))
+                                .unwrap_or_else(|e| e.into_inner());
+                            wake = guard;
+                            if wake.stop {
+                                break;
+                            }
+                        }
+                        let dirty = wake.dirty;
+                        wake.dirty = false;
+                        dirty
+                    };
+                    if was_dirty {
+                        let deadline = Instant::now() + RESIDENCY_COALESCE_WINDOW;
+                        let mut wake = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if wake.stop {
+                                return;
+                            }
+                            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                                break;
+                            };
+                            let (guard, result) = cvar
+                                .wait_timeout(wake, rem)
+                                .unwrap_or_else(|e| e.into_inner());
+                            wake = guard;
+                            if result.timed_out() {
+                                break;
+                            }
+                        }
+                        wake.dirty = false;
+                    }
+                    let mut state_guard = thread_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(ref mut st) = *state_guard {
+                        if st.dirty {
+                            Self::commit_locked(st);
+                        } else if st.tracked_count > 0 {
+                            objc2::rc::autoreleasepool(|_| {
+                                if st.set.0.allocatedSize() > 0 {
+                                    st.set.0.requestResidency();
+                                }
+                            });
+                        }
+                    }
+                }
+            })
+            .ok();
+        if handle.is_some() {
+            *handle_slot = handle;
+            self.thread_started.store(true, Ordering::Release);
+        }
+    }
+
+    fn notify_dirty(&self) {
+        let (lock, cvar) = &*self.wake;
+        let mut wake = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if wake.stop {
+            return;
+        }
+        let already_dirty = wake.dirty;
+        wake.dirty = true;
+        if !already_dirty {
+            cvar.notify_one();
+        }
+    }
+
     fn detach_from_queue(&self, command_queue: &ProtocolObject<dyn MTLCommandQueue>) {
-        let guard = self.set.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref s) = *guard {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref st) = *guard {
             objc2::rc::autoreleasepool(|_| {
-                command_queue.removeResidencySet(&s.0);
+                command_queue.removeResidencySet(&st.set.0);
             });
         }
     }
 
     fn is_active(&self) -> bool {
-        self.set.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    fn is_thread_running(&self) -> bool {
+        self.thread_started.load(Ordering::Acquire)
+    }
+
+    fn flush(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut st) = *guard
+            && st.dirty
+        {
+            Self::commit_locked(st);
+        }
     }
 
     fn allocated_size(&self) -> u64 {
-        let guard = self.set.lock().unwrap_or_else(|e| e.into_inner());
-        guard
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref mut st) = *guard else {
+            return 0;
+        };
+        if st.dirty {
+            Self::commit_locked(st);
+        }
+        objc2::rc::autoreleasepool(|_| st.set.0.allocatedSize())
+    }
+
+    fn commit_count(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map(|s| objc2::rc::autoreleasepool(|_| s.0.allocatedSize()))
-            .unwrap_or(0)
+            .map_or(0, |st| st.commits)
     }
 
     fn register(&self, buffer: &ProtocolObject<dyn MTLBuffer>) -> bool {
-        let guard = self.set.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(ref s) = *guard else {
-            return false;
-        };
         let buf_len = buffer.length() as u64;
-        objc2::rc::autoreleasepool(|_| {
-            let current = s.0.allocatedSize();
+        let needs_notify = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ref mut st) = *guard else {
+                return false;
+            };
             if self.max_resident_bytes > 0
-                && current.saturating_add(buf_len) > self.max_resident_bytes
+                && st.tracked_bytes.saturating_add(buf_len) > self.max_resident_bytes
             {
                 return false;
             }
-            let was_empty = current == 0;
-            let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(buffer);
-            s.0.addAllocation(alloc);
-            s.0.commit();
-            if was_empty {
-                s.0.requestResidency();
+            objc2::rc::autoreleasepool(|_| {
+                let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(buffer);
+                st.set.0.addAllocation(alloc);
+            });
+            st.tracked_bytes = st.tracked_bytes.saturating_add(buf_len);
+            st.tracked_count += 1;
+            st.dirty = true;
+            st.pending_ops += 1;
+            if st.pending_ops >= RESIDENCY_COMMIT_BATCH_SIZE {
+                Self::commit_locked(st);
             }
-            true
-        })
+            st.dirty
+        };
+        self.ensure_thread_started();
+        if needs_notify {
+            self.notify_dirty();
+        }
+        true
     }
 
     fn unregister(&self, buffer: &ProtocolObject<dyn MTLBuffer>) {
-        let guard = self.set.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref s) = *guard {
+        let buf_len = buffer.length() as u64;
+        let needs_notify = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ref mut st) = *guard else {
+                return;
+            };
             objc2::rc::autoreleasepool(|_| {
                 let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(buffer);
-                s.0.removeAllocation(alloc);
-                s.0.commit();
+                st.set.0.removeAllocation(alloc);
             });
+            st.tracked_bytes = st.tracked_bytes.saturating_sub(buf_len);
+            st.tracked_count = st.tracked_count.saturating_sub(1);
+            st.dirty = true;
+            st.pending_ops += 1;
+            if st.pending_ops >= RESIDENCY_COMMIT_BATCH_SIZE || st.tracked_count == 0 {
+                Self::commit_locked(st);
+            }
+            st.dirty
+        };
+        if needs_notify {
+            self.notify_dirty();
         }
     }
 }
@@ -200,20 +456,20 @@ impl ResidencyGuard {
 impl Drop for ResidencyGuard {
     fn drop(&mut self) {
         {
-            let (lock, cvar) = &*self.stop;
-            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *stopped = true;
+            let (lock, cvar) = &*self.wake;
+            let mut wake = lock.lock().unwrap_or_else(|e| e.into_inner());
+            wake.stop = true;
             cvar.notify_all();
         }
         if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
         }
-        let mut guard = self.set.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref s) = *guard {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref st) = *guard {
             objc2::rc::autoreleasepool(|_| {
-                s.0.endResidency();
-                s.0.removeAllAllocations();
-                s.0.commit();
+                st.set.0.endResidency();
+                st.set.0.removeAllAllocations();
+                st.set.0.commit();
             });
             *guard = None;
         }
@@ -948,6 +1204,26 @@ impl MetalContext {
         self.residency.is_active()
     }
 
+    /// Whether the lazy `pmetal-metal-residency` background flush/renewal thread
+    /// has been started (remains `false` until the first buffer is registered).
+    #[inline]
+    pub fn residency_thread_running(&self) -> bool {
+        self.residency.is_thread_running()
+    }
+
+    /// Flush any pending batched residency set additions or removals via a
+    /// single `MTLResidencySet::commit()`.
+    #[inline]
+    pub fn flush_residency(&self) {
+        self.residency.flush();
+    }
+
+    /// Total number of batched `MTLResidencySet::commit()` calls executed so far.
+    #[inline]
+    pub fn residency_commit_count(&self) -> u64 {
+        self.residency.commit_count()
+    }
+
     /// Bytes currently committed to the context's `MTLResidencySet`.
     #[inline]
     pub fn resident_allocated_bytes(&self) -> u64 {
@@ -1309,5 +1585,56 @@ mod tests {
 
         drop(cloned);
         assert_eq!(ctx.resident_allocated_bytes(), 0);
+    }
+
+    #[test]
+    fn residency_thread_is_not_spawned_before_first_register_and_batches_commits() {
+        use crate::buffer::{BufferUsage, MetalBuffer};
+
+        let ctx = MetalContext::new().unwrap();
+        assert!(
+            !ctx.residency_thread_running(),
+            "MetalContext::new() must not spawn pmetal-metal-residency before first register()"
+        );
+        if !ctx.residency_set_active() {
+            return;
+        }
+        assert_eq!(ctx.residency_commit_count(), 0);
+
+        // Register 4 large buffers (>= 1 MiB threshold): thread lazy-starts on
+        // the first registration and commits are batched rather than synchronous
+        // on every single register().
+        let bufs: Vec<MetalBuffer<f32>> = (0..4)
+            .map(|_| MetalBuffer::<f32>::new(&ctx, 512 * 1024, BufferUsage::Shared).unwrap())
+            .collect();
+        assert!(
+            ctx.residency_thread_running(),
+            "residency thread must lazy-start on first register()"
+        );
+        assert!(
+            ctx.residency_commit_count() < 4,
+            "register() must batch commits rather than committing synchronously per buffer (got {} commits)",
+            ctx.residency_commit_count()
+        );
+
+        ctx.flush_residency();
+        assert!(ctx.resident_allocated_bytes() >= 8 * 1024 * 1024);
+
+        drop(bufs);
+        assert_eq!(ctx.resident_allocated_bytes(), 0);
+    }
+
+    #[test]
+    fn latency_guard_acquire_and_drop_lifecycle() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<LatencyGuard>();
+
+        let outer = LatencyGuard::acquire("pmetal-metal unit test");
+        assert!(outer.is_active());
+        let inner = LatencyGuard::acquire("");
+        assert!(inner.is_active());
+        drop(inner);
+        assert!(outer.is_active());
+        drop(outer);
     }
 }

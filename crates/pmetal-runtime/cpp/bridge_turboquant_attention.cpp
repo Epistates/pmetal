@@ -148,11 +148,14 @@ static const char* TURBOQUANT_ATTENTION_PARTIALS_SOURCE = R"(
     // cold logit is `q . (k - mu)`. Dense keys are stored whole, and give their
     // logit back shifted by the same `q . mu`; the softmax over a head's
     // tokens does not care which constant is taken off all of them.
+    // Cold Split-K blocks with `blk > 0` never read `shift[g]` (only dense
+    // blocks subtract it and only `blk == 0` publishes `row_shift` for merge),
+    // so skip the device reads of `q` and `center` for those blocks.
     float shift[kG];
     for (uint g = 0u; g < kG; ++g) {
         shift[g] = 0.0f;
     }
-    if (params[14] != 0) {
+    if (params[14] != 0 && (!cold || blk == 0u)) {
         // MLX may bind a small `center` in the constant address space, so it
         // is indexed, not aliased through a `device` pointer.
         for (uint g = 0u; g < kG; ++g) {
@@ -498,8 +501,15 @@ int mlx_inline_turboquant_attention_partials(
         if (dim % 4 != 0) {
             throw std::invalid_argument("[turboquant_attention_partials] the key dimension must be a multiple of 4");
         }
+        // `threadgroup half4 lds_q[kG * kD4]` uses 2 bytes/elem (`half`),
+        // while `lds_cbk` and `lds_cbv` use 4 bytes/elem (`float`).
+        const size_t cb_bytes =
+            4 * (((size_t)1 << key_bits) + ((size_t)1 << value_bits));
+        const bool q_overflow =
+            (size_t)dim > (32 * 1024) / 2
+            || (size_t)groups > ((32 * 1024) / 2) / (size_t)dim;
         const size_t lds_bytes =
-            4 * ((size_t)groups * dim + ((size_t)1 << key_bits) + ((size_t)1 << value_bits));
+            q_overflow ? (size_t)-1 : (2 * (size_t)groups * (size_t)dim + cb_bytes);
         if (lds_bytes > 32 * 1024) {
             throw std::invalid_argument(
                 "[turboquant_attention_partials] the queries of one KV head do not fit in threadgroup memory");

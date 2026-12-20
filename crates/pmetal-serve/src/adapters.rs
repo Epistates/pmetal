@@ -113,10 +113,115 @@ impl StoredAdapter {
 /// Maximum number of LoRA adapters that may be loaded simultaneously in VRAM.
 pub const MAX_LOADED_ADAPTERS: usize = 32;
 
+/// Environment variable holding a `:`-separated list of allowed adapter root
+/// directories. When set and non-empty, only adapters whose canonical paths lie
+/// under one of these directories may be registered.
+pub const ADAPTER_ROOTS_ENV: &str = "PMETAL_ADAPTER_ROOTS";
+
+/// Uniform error message returned for any invalid, missing, inaccessible, or
+/// out-of-root adapter path so callers cannot probe arbitrary host filesystem
+/// existence via `POST /v1/adapters`.
+const UNIFORM_ADAPTER_PATH_ERR: &str =
+    "adapter path is invalid, inaccessible, or outside allowed adapter roots";
+
+/// Normalize and canonicalize a list of candidate root directories, silently
+/// skipping filesystem roots (`/`) so containment cannot be disabled.
+fn normalize_roots(raw_roots: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for raw in raw_roots {
+        if raw.as_os_str().is_empty() {
+            continue;
+        }
+        let resolved = std::fs::canonicalize(&raw).unwrap_or_else(|_| lexical_normalize(&raw));
+        // Never allow `/` itself as a containment root.
+        if resolved.parent().is_none() {
+            tracing::warn!(
+                root = %resolved.display(),
+                "ignoring filesystem root in adapter root allowlist"
+            );
+            continue;
+        }
+        if !out.contains(&resolved) {
+            out.push(resolved);
+        }
+    }
+    out
+}
+
+/// Lexical path normalization for roots that do not yet exist on disk.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolve the default allowed adapter roots.
+///
+/// If [`ADAPTER_ROOTS_ENV`] (`PMETAL_ADAPTER_ROOTS`) is set and non-empty, only
+/// those directories are allowed. Otherwise defaults safely to the HuggingFace
+/// model cache, PMetal cache, `~/.pmetal`, the current working directory (when
+/// not `/`), and the system temporary directory.
+pub fn default_adapter_roots() -> Vec<PathBuf> {
+    if let Ok(env_roots) = std::env::var(ADAPTER_ROOTS_ENV) {
+        let parsed: Vec<PathBuf> = env_roots
+            .split(':')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if !parsed.is_empty() {
+            return normalize_roots(parsed);
+        }
+    }
+    let mut roots = Vec::new();
+    roots.push(pmetal_hub::cache_dir());
+    roots.push(pmetal_hub::pmetal_cache_dir());
+    let home_dir = std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    if let Some(ref home) = home_dir {
+        roots.push(home.join(".pmetal"));
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && cwd.parent().is_some()
+    {
+        // Avoid exposing all of `$HOME` when `pmetal serve` is launched from `$HOME`.
+        let cwd_canon = std::fs::canonicalize(&cwd).unwrap_or_else(|_| lexical_normalize(&cwd));
+        let is_home = home_dir.as_ref().is_some_and(|home| {
+            let home_canon =
+                std::fs::canonicalize(home).unwrap_or_else(|_| lexical_normalize(home));
+            cwd_canon == home_canon
+        });
+        if !is_home {
+            roots.push(cwd);
+        }
+    }
+    roots.push(std::env::temp_dir());
+    normalize_roots(roots)
+}
+
 /// Thread-safe registry of LoRA adapters available on a serving instance.
 pub struct AdapterRegistry {
     adapters: RwLock<BTreeMap<String, StoredAdapter>>,
     max_loaded: usize,
+    allowed_roots: Vec<PathBuf>,
 }
 
 impl Default for AdapterRegistry {
@@ -131,17 +236,94 @@ impl AdapterRegistry {
         Self::with_max_loaded(MAX_LOADED_ADAPTERS)
     }
 
-    /// Create an empty adapter registry capped at `max_loaded` simultaneous adapters.
+    /// Create an empty adapter registry capped at `max_loaded` simultaneous
+    /// adapters and confined to [`default_adapter_roots`].
     pub fn with_max_loaded(max_loaded: usize) -> Self {
         Self {
             adapters: RwLock::new(BTreeMap::new()),
             max_loaded: max_loaded.max(1),
+            allowed_roots: default_adapter_roots(),
         }
+    }
+
+    /// Create an empty adapter registry capped at `max_loaded` simultaneous
+    /// adapters and strictly confined to `allowed_roots`.
+    pub fn with_allowed_roots(max_loaded: usize, allowed_roots: Vec<PathBuf>) -> Self {
+        Self {
+            adapters: RwLock::new(BTreeMap::new()),
+            max_loaded: max_loaded.max(1),
+            allowed_roots: normalize_roots(allowed_roots),
+        }
+    }
+
+    /// Canonicalized root directories this registry allows adapters to load from.
+    pub fn allowed_roots(&self) -> &[PathBuf] {
+        &self.allowed_roots
     }
 
     /// Configured maximum number of simultaneously loaded adapters.
     pub fn max_loaded(&self) -> usize {
         self.max_loaded
+    }
+
+    /// Validate that `path` contains no traversal (`..`) or NUL bytes,
+    /// canonicalizes cleanly, and stays strictly within [`Self::allowed_roots`]
+    /// (including any adapter weight/config files reached via symlinks inside
+    /// an adapter directory).
+    ///
+    /// Returns a uniform, non-leaking error message on any failure so clients
+    /// cannot probe host filesystem existence.
+    pub fn resolve_adapter_path(&self, path: &Path) -> ServeResult<PathBuf> {
+        use std::path::Component;
+
+        let reject = |reason: &str| {
+            tracing::warn!(
+                path = %path.display(),
+                reason,
+                "rejected adapter path outside allowed roots or invalid"
+            );
+            ServeError::invalid("path", UNIFORM_ADAPTER_PATH_ERR)
+        };
+
+        let raw_bytes = path.as_os_str().as_encoded_bytes();
+        if raw_bytes.is_empty() || raw_bytes.contains(&0) {
+            return Err(reject("empty path or contains NUL byte"));
+        }
+        if path.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(reject("contains '..' traversal component"));
+        }
+        let canonical = match std::fs::canonicalize(path) {
+            Ok(p) => p,
+            Err(_) => return Err(reject("path does not exist or cannot be canonicalized")),
+        };
+        if !self.is_within_allowed_roots(&canonical) {
+            return Err(reject("canonical path escapes allowed adapter roots"));
+        }
+        if canonical.is_dir() {
+            for candidate in [
+                "adapter_model.safetensors",
+                "lora_weights.safetensors",
+                "adapter_config.json",
+            ] {
+                let child = canonical.join(candidate);
+                if child.symlink_metadata().is_ok() {
+                    let child_canon = match std::fs::canonicalize(&child) {
+                        Ok(p) => p,
+                        Err(_) => return Err(reject("adapter child entry broken or unreadable")),
+                    };
+                    if !self.is_within_allowed_roots(&child_canon) {
+                        return Err(reject("symlink inside adapter dir escapes allowed roots"));
+                    }
+                }
+            }
+        }
+        Ok(canonical)
+    }
+
+    fn is_within_allowed_roots(&self, canonical_path: &Path) -> bool {
+        self.allowed_roots
+            .iter()
+            .any(|root| canonical_path.starts_with(root))
     }
 
     /// Validate an adapter name: non-empty, ASCII alphanumeric plus `._:-/`,
@@ -173,7 +355,7 @@ impl AdapterRegistry {
 
     /// Pre-validate registration inputs before loading weights on the model
     /// thread (checks name syntax, base-model collision, duplicate name, and
-    /// path existence).
+    /// canonical root containment).
     pub fn precheck_register(&self, name: &str, path: &Path, base_model: &str) -> ServeResult<()> {
         Self::validate_name(name)?;
         if name == base_model {
@@ -182,12 +364,7 @@ impl AdapterRegistry {
                 format!("adapter name '{name}' conflicts with the base model id"),
             ));
         }
-        if !path.exists() {
-            return Err(ServeError::invalid(
-                "path",
-                format!("adapter path '{}' does not exist", path.display()),
-            ));
-        }
+        let _ = self.resolve_adapter_path(path)?;
         let guard = self.adapters.read().map_err(|_| ServeError::Busy)?;
         if guard.contains_key(name) {
             return Err(ServeError::invalid(
@@ -215,11 +392,12 @@ impl AdapterRegistry {
         path: impl Into<PathBuf>,
         base_model: impl Into<String>,
     ) -> ServeResult<AdapterInfo> {
-        let path = path.into();
-        let rank = read_adapter_config(&path).rank;
+        let raw_path = path.into();
+        let canonical = self.resolve_adapter_path(&raw_path)?;
+        let rank = read_adapter_config(&canonical).rank;
         self.register_loaded(
             name,
-            path,
+            canonical,
             base_model,
             LoadedAdapterMeta {
                 rank,
@@ -238,7 +416,7 @@ impl AdapterRegistry {
         meta: LoadedAdapterMeta,
     ) -> ServeResult<AdapterInfo> {
         let name = name.into();
-        let path = path.into();
+        let raw_path = path.into();
         let base_model = base_model.into();
 
         Self::validate_name(&name)?;
@@ -248,12 +426,7 @@ impl AdapterRegistry {
                 format!("adapter name '{name}' conflicts with the base model id"),
             ));
         }
-        if !path.exists() {
-            return Err(ServeError::invalid(
-                "path",
-                format!("adapter path '{}' does not exist", path.display()),
-            ));
-        }
+        let path = self.resolve_adapter_path(&raw_path)?;
 
         let mut guard = self.adapters.write().map_err(|_| ServeError::Busy)?;
         if guard.contains_key(&name) {
@@ -413,10 +586,7 @@ fn find_adapter_weights_file(path: &Path) -> ServeResult<PathBuf> {
         }
         return Err(ServeError::invalid(
             "path",
-            format!(
-                "adapter file '{}' must be a .safetensors file",
-                path.display()
-            ),
+            "adapter file must be a .safetensors file",
         ));
     }
     for candidate in ["adapter_model.safetensors", "lora_weights.safetensors"] {
@@ -427,10 +597,7 @@ fn find_adapter_weights_file(path: &Path) -> ServeResult<PathBuf> {
     }
     Err(ServeError::invalid(
         "path",
-        format!(
-            "no adapter_model.safetensors or lora_weights.safetensors found in '{}'",
-            path.display()
-        ),
+        "no adapter_model.safetensors or lora_weights.safetensors found in adapter directory",
     ))
 }
 
@@ -987,6 +1154,97 @@ mod tests {
         assert!(
             registry
                 .register("valid-name", dir.path().join("missing"), "base")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn canonical_root_containment_blocks_traversal_symlink_escape_and_existence_oracle() {
+        let allowed_root = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let inside_adapter = allowed_root.path().join("good-lora");
+        std::fs::create_dir_all(&inside_adapter).unwrap();
+        std::fs::write(
+            inside_adapter.join("adapter_config.json"),
+            r#"{"r": 8, "lora_alpha": 16}"#,
+        )
+        .unwrap();
+
+        let outside_adapter = outside_dir.path().join("secret-lora");
+        std::fs::create_dir_all(&outside_adapter).unwrap();
+        std::fs::write(outside_adapter.join("adapter_model.safetensors"), b"fake").unwrap();
+
+        let registry =
+            AdapterRegistry::with_allowed_roots(4, vec![allowed_root.path().to_path_buf()]);
+
+        // 1. Legitimate adapter inside allowed root succeeds.
+        assert!(
+            registry
+                .precheck_register("ok-lora", &inside_adapter, "base")
+                .is_ok()
+        );
+
+        // 2. Existing path outside allowed root is rejected with the EXACT same
+        //    uniform message as a non-existent path (no existence oracle!).
+        let outside_err = registry
+            .precheck_register("escape-1", &outside_adapter, "base")
+            .unwrap_err()
+            .describe()
+            .message;
+        let missing_err = registry
+            .precheck_register(
+                "escape-2",
+                &allowed_root.path().join("does-not-exist"),
+                "base",
+            )
+            .unwrap_err()
+            .describe()
+            .message;
+        assert_eq!(outside_err, UNIFORM_ADAPTER_PATH_ERR);
+        assert_eq!(missing_err, UNIFORM_ADAPTER_PATH_ERR);
+
+        // 3. `..` traversal component is rejected even if it lands inside root.
+        let traversal = inside_adapter.join("..").join("good-lora");
+        let trav_err = registry
+            .precheck_register("trav", &traversal, "base")
+            .unwrap_err()
+            .describe()
+            .message;
+        assert_eq!(trav_err, UNIFORM_ADAPTER_PATH_ERR);
+
+        // 4. Symlink escaping allowed root (both dir-level and inner weights-file symlink).
+        #[cfg(unix)]
+        {
+            let dir_link = allowed_root.path().join("dir-escape");
+            std::os::unix::fs::symlink(&outside_adapter, &dir_link).unwrap();
+            let err = registry
+                .precheck_register("sym-dir", &dir_link, "base")
+                .unwrap_err()
+                .describe()
+                .message;
+            assert_eq!(err, UNIFORM_ADAPTER_PATH_ERR);
+
+            let inner_dir = allowed_root.path().join("inner-escape");
+            std::fs::create_dir_all(&inner_dir).unwrap();
+            std::os::unix::fs::symlink(
+                outside_adapter.join("adapter_model.safetensors"),
+                inner_dir.join("adapter_model.safetensors"),
+            )
+            .unwrap();
+            let err = registry
+                .precheck_register("sym-file", &inner_dir, "base")
+                .unwrap_err()
+                .describe()
+                .message;
+            assert_eq!(err, UNIFORM_ADAPTER_PATH_ERR);
+        }
+
+        // 5. Filesystem root `/` is ignored and cannot disable containment.
+        let root_ignored = AdapterRegistry::with_allowed_roots(4, vec![PathBuf::from("/")]);
+        assert!(root_ignored.allowed_roots().is_empty());
+        assert!(
+            root_ignored
+                .precheck_register("any", &inside_adapter, "base")
                 .is_err()
         );
     }

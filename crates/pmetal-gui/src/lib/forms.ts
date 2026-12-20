@@ -266,7 +266,15 @@ export function isColumnField(name: string): boolean {
 
 /** The field that holds the longest sequence, if the form has one. */
 export function seqLenField(form: FormInfo): string | null {
-  for (const name of ['max_seq_len', 'seq_len', 'max_length']) {
+  for (const name of [
+    'max_seq_len',
+    'seq_len',
+    'max_length',
+    'max_context_len',
+    'max_sequence_length',
+    'ctx_size',
+    'calibration_ctx_size',
+  ]) {
     if (form.fields.some((f) => f.name === name)) return name;
   }
   return null;

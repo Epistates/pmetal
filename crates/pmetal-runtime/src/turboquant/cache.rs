@@ -172,15 +172,23 @@ impl QuantizedKvCache {
         self.clone()
     }
 
+    /// Append mutable references to every live GPU array backing this cache
+    /// into `out` so a multi-layer model can evaluate and detach all layers
+    /// in a single batched GPU submission via
+    /// [`crate::inline_array::eval_and_detach_many`].
+    pub fn collect_gpu_state_mut<'a>(&'a mut self, out: &mut Vec<&'a mut InlineArray>) {
+        if let Some(cold) = self.cold.as_mut() {
+            out.extend(cold.arrays_mut());
+        }
+        if let Some(dense) = self.dense.as_mut() {
+            out.extend(dense.arrays_mut());
+        }
+    }
+
     /// Cut the lazy graph behind the cached arrays by evaluating them.
     pub fn eval_and_detach_gpu_state(&mut self) {
         let mut pending: Vec<&mut InlineArray> = Vec::new();
-        if let Some(cold) = self.cold.as_mut() {
-            pending.extend(cold.arrays_mut());
-        }
-        if let Some(dense) = self.dense.as_mut() {
-            pending.extend(dense.arrays_mut());
-        }
+        self.collect_gpu_state_mut(&mut pending);
         if !pending.is_empty() {
             crate::inline_array::eval_and_detach_many(&mut pending);
         }
@@ -678,4 +686,186 @@ fn slice_tokens(a: &InlineArray, layout: Layout, lo: usize, hi: usize, keys: boo
         &[0, lo as i32, 0],
         &[layout.kv_rows() as i32, hi as i32, width as i32],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::kernels::{self, PartialsArgs, param};
+    use super::super::reference_tests::{Workload, relative_error, to_host};
+    use super::*;
+
+    #[test]
+    fn lds_guard_accepts_g32_d256_half4_and_rejects_overflow() {
+        // `lds_q` holds `G * D` half values (2 bytes/elem):
+        //   G=32, D=256, kbits=4, vbits=4 -> 32*256*2 + 4*(16+16) = 16512 <= 32768.
+        let dim = 256usize;
+        let value_dim = 32usize;
+        let key_bits = 4u8;
+        let value_bits = 4u8;
+        let words_k = (dim * usize::from(key_bits)).div_ceil(32) as i32;
+        let words_v = (value_dim * usize::from(value_bits)).div_ceil(32) as i32;
+        let f32_dt = Dtype::Float32.as_i32();
+        let u32_dt = Dtype::Uint32.as_i32();
+
+        let make_args = |groups: usize| {
+            let q = InlineArray::zeros(&[groups as i32, dim as i32], f32_dt);
+            let q_rot = InlineArray::zeros(&[groups as i32, dim as i32], f32_dt);
+            let k_packed = InlineArray::zeros(&[1, 4, words_k], u32_dt);
+            let k_scale = InlineArray::ones(&[1, 4], f32_dt);
+            let v_packed = InlineArray::zeros(&[1, 4, words_v], u32_dt);
+            let v_scale = InlineArray::ones(&[1, 4], f32_dt);
+            let cb_k = InlineArray::zeros(&[1 << key_bits], f32_dt);
+            let cb_v = InlineArray::zeros(&[1 << value_bits], f32_dt);
+            let dense_k = InlineArray::zeros(&[1, 4, dim as i32], f32_dt);
+            let dense_v = InlineArray::zeros(&[1, 4, value_dim as i32], f32_dt);
+            let center = InlineArray::zeros(&[1, dim as i32], f32_dt);
+            let mut p = [0i32; param::COUNT];
+            p[param::COLD_TOKENS] = 4;
+            p[param::RING_CAPACITY] = 4;
+            p[param::TOKENS_PER_BLOCK] = 128;
+            p[param::COLD_BLOCKS] = 1;
+            p[param::SCALE_BITS] =
+                ((1.0_f32 / (dim as f32).sqrt()) * std::f32::consts::LOG2_E).to_bits() as i32;
+            p[param::COLD_CAPACITY] = 4;
+            p[param::DENSE_CAPACITY] = 4;
+            p[param::TOTAL_BLOCKS] = 1;
+            let params = InlineArray::from_i32_slice(&p);
+            (
+                q, q_rot, k_packed, k_scale, v_packed, v_scale, cb_k, cb_v, dense_k, dense_v,
+                params, center,
+            )
+        };
+
+        let (q, q_rot, kp, ks, vp, vs, cbk, cbv, dk, dv, params, center) = make_args(32);
+        let partials = kernels::attention_partials(&PartialsArgs {
+            q: &q,
+            q_rot: &q_rot,
+            k_packed: &kp,
+            k_scale: &ks,
+            v_packed: &vp,
+            v_scale: &vs,
+            cb_k: &cbk,
+            cb_v: &cbv,
+            dense_k: &dk,
+            dense_v: &dv,
+            params: &params,
+            center: &center,
+            dim,
+            value_dim,
+            key_bits,
+            value_bits,
+            kv_heads: 1,
+            groups: 32,
+            n_rows: 32,
+            n_kv_rows: 1,
+            n_blocks: 1,
+        })
+        .expect("G=32, D=256 (16512 B LDS) must pass host LDS guard");
+        partials.m.eval();
+        partials.acc.eval();
+        crate::check_unobserved_error().expect("G=32, D=256 kernel should execute cleanly");
+
+        // G=64, D=256 -> 64*256*2 + 128 = 32896 > 32768 must still be rejected.
+        let (q, q_rot, kp, ks, vp, vs, cbk, cbv, dk, dv, params, center) = make_args(64);
+        let err = crate::expect_runtime_errors(|| {
+            kernels::attention_partials(&PartialsArgs {
+                q: &q,
+                q_rot: &q_rot,
+                k_packed: &kp,
+                k_scale: &ks,
+                v_packed: &vp,
+                v_scale: &vs,
+                cb_k: &cbk,
+                cb_v: &cbv,
+                dense_k: &dk,
+                dense_v: &dv,
+                params: &params,
+                center: &center,
+                dim,
+                value_dim,
+                key_bits,
+                value_bits,
+                kv_heads: 1,
+                groups: 64,
+                n_rows: 64,
+                n_kv_rows: 1,
+                n_blocks: 1,
+            })
+        })
+        .err()
+        .expect("G=64, D=256 exceeds 32 KiB threadgroup memory");
+        assert!(
+            err.to_string().contains("threadgroup memory"),
+            "unexpected error: {err}"
+        );
+        crate::check_unobserved_error().expect("no unobserved error left behind");
+    }
+
+    #[test]
+    fn centred_multi_block_cold_attention_skips_redundant_shift_accurately() {
+        // 500 tokens with recent_window=32, sink_tokens=4 leaves ~464 cold tokens
+        // across >= 4 cold Split-K blocks (blk == 0 and blk > 0) plus a dense block.
+        let w = Workload::new(1, 4, 2, 500, 64, 31).with_key_bias(18.0, 32);
+        let cfg = TurboQuantConfig::uniform(8, 8)
+            .with_recent_window(Some(32))
+            .with_sink_tokens(4)
+            .with_center_keys(true);
+        let mut cache = QuantizedKvCache::new(cfg);
+        cache
+            .append(&w.kv_slice(false, 0, 500), &w.kv_slice(true, 0, 500))
+            .expect("append");
+        assert!(cache.cold_len() > 256, "need multiple cold Split-K blocks");
+        let out = cache
+            .compute_attention(&w.queries_array(), w.scale(), 0, None)
+            .expect("compute_attention");
+        let k = to_host(&cache.dequantize_keys().expect("dequantize_keys"));
+        let v = to_host(&cache.dequantize_values().expect("dequantize_values"));
+        let want = w.reference_over(&k, &v, 500, 500);
+        let err = relative_error(&to_host(&out), &want);
+        assert!(
+            err < 3e-3,
+            "multi-block centred cold attention relative error too high: {err:.3e}"
+        );
+        crate::check_unobserved_error().expect("no bridge op failed");
+    }
+
+    #[test]
+    fn collect_gpu_state_mut_batches_multi_layer_detach_into_single_eval() {
+        let cfg = TurboQuantConfig::uniform(4, 4)
+            .with_recent_window(Some(32))
+            .with_sink_tokens(4)
+            .with_center_keys(true);
+        let state = Arc::new(TurboQuantState::new(64, 64, cfg).expect("state"));
+        let w = Workload::new(1, 2, 2, 120, 64, 17);
+
+        let mut layers: Vec<QuantizedKvCache> = (0..4)
+            .map(|_| QuantizedKvCache::with_state(cfg, Arc::clone(&state)))
+            .collect();
+        for layer in &mut layers {
+            layer
+                .append(&w.kv_slice(false, 0, 120), &w.kv_slice(true, 0, 120))
+                .expect("append");
+        }
+
+        let mut pending: Vec<&mut InlineArray> = Vec::new();
+        for layer in &mut layers {
+            layer.collect_gpu_state_mut(&mut pending);
+        }
+        // Each layer has 4 cold arrays + 2 dense arrays (+ 1 center frame array).
+        assert!(
+            pending.len() >= 4 * 6,
+            "expected all layers' cold+dense arrays collected, got {}",
+            pending.len()
+        );
+        crate::inline_array::eval_and_detach_many(&mut pending);
+
+        for layer in &layers {
+            assert_eq!(layer.len(), 120);
+            let out = layer
+                .compute_attention(&w.queries_array(), w.scale(), 0, None)
+                .expect("attention after batched detach");
+            out.eval();
+        }
+        crate::check_unobserved_error().expect("no bridge op failed");
+    }
 }

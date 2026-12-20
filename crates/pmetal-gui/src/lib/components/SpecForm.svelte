@@ -218,7 +218,7 @@
 {/each}
 <datalist id={datasetListId}>
   {#each datasetsStore.cached as dataset}
-    <option value={dataset.name}>{dataset.size_formatted}</option>
+    <option value={dataset.path}>{dataset.name} ({dataset.size_formatted})</option>
   {/each}
 </datalist>
 

@@ -146,7 +146,7 @@ impl NativeCache {
                 to_eval.push(n);
             }
             if let Some(ref mut tq) = c.turboquant {
-                tq.eval_and_detach_gpu_state();
+                tq.collect_gpu_state_mut(&mut to_eval);
             }
         }
         // Batch eval then detach each.
@@ -185,8 +185,8 @@ impl NativeCache {
                     ssm_state: None,
                 });
             } else {
-                let tq_cache = tq_state.as_ref().map(|state| {
-                    crate::turboquant::new_cache_with_state(tq_config.unwrap(), state.clone())
+                let tq_cache = tq_config.zip(tq_state.as_ref()).map(|(cfg, state)| {
+                    crate::turboquant::new_cache_with_state(cfg, state.clone())
                 });
                 kv_caches.push(KvLayerCache {
                     keys: None,

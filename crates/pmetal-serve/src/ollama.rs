@@ -25,15 +25,20 @@ use crate::tools::{ParsedCall, ToolChoice, ToolPlan};
 use crate::types::ChatMessage;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use chrono::Utc;
 use futures::StreamExt;
 use pmetal_data::chat_templates::{ChatTemplateKwargs, ToolDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Instant;
+
+/// Maximum simultaneous Ollama model downloads (`POST /api/pull`).
+pub const MAX_CONCURRENT_PULLS: usize = 2;
 
 // ────────────────────────────────────────────────────────────────────────────
 // Request & response wire types (Ollama API schema)
@@ -825,64 +830,238 @@ pub async fn embeddings(
     Ok(Json(json!({ "embedding": embedding })))
 }
 
-/// `POST /api/pull` & `POST /ollama/api/pull`
-pub async fn pull(ApiJson(req): ApiJson<OllamaPullRequest>) -> Result<Response, ServeError> {
-    if req.model.trim().is_empty() {
-        return Err(ServeError::invalid("model", "`model` must not be empty"));
+fn validate_pull_repo_id(model: &str) -> Result<String, ServeError> {
+    let trimmed = model.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+        || trimmed.starts_with('/')
+    {
+        return Err(ServeError::invalid(
+            "model",
+            "`model` must be a valid repository identifier",
+        ));
     }
-    let repo_id = req.model.clone();
+    Ok(trimmed.to_owned())
+}
+
+/// NDJSON stream for `POST /api/pull` that cancels and aborts the underlying
+/// download task (and releases its concurrency permit) immediately when the
+/// client disconnects or drops the response body.
+struct CancellablePullStream {
+    rx: tokio::sync::mpsc::Receiver<Result<String, std::io::Error>>,
+    cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl futures::Stream for CancellablePullStream {
+    type Item = Result<String, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.rx).poll_recv(cx)
+    }
+}
+
+impl Drop for CancellablePullStream {
+    fn drop(&mut self) {
+        if let Some(tx) = self.cancel_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// `POST /api/pull` & `POST /ollama/api/pull`
+pub async fn pull(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<OllamaPullRequest>,
+) -> Result<Response, ServeError> {
+    state.security.check_admin(&headers)?;
+    let repo_id = validate_pull_repo_id(&req.model)?;
+    let permit = Arc::clone(&state.pull_permits)
+        .try_acquire_owned()
+        .map_err(|_| ServeError::Busy)?;
     if !req.stream {
+        let _permit = permit;
         pmetal_hub::download_model(&repo_id, None, None)
             .await
-            .map_err(|e| ServeError::Internal(format!("pull `{repo_id}` failed: {e}")))?;
+            .map_err(|e| {
+                tracing::warn!(model = %repo_id, error = %e, "Ollama pull failed");
+                ServeError::Internal("model pull failed".into())
+            })?;
         return Ok(Json(json!({ "status": "success" })).into_response());
     }
-    let stream = async_stream_pull(repo_id);
+    let stream = async_stream_pull(repo_id, permit, |id| async move {
+        pmetal_hub::download_model(&id, None, None)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    });
     Ok(ndjson_response(stream))
 }
 
-fn async_stream_pull(
+fn async_stream_pull<F, Fut>(
     repo_id: String,
-) -> impl futures::Stream<Item = Result<String, std::io::Error>> + Send + 'static {
+    permit: tokio::sync::OwnedSemaphorePermit,
+    downloader: F,
+) -> CancellablePullStream
+where
+    F: FnOnce(String) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
+{
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(8);
-    tokio::spawn(async move {
-        let _ = tx
+    let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let _permit = permit;
+        if tx
             .send(ndjson_line(&json!({ "status": "pulling manifest" })))
-            .await;
-        match pmetal_hub::download_model(&repo_id, None, None).await {
-            Ok(_) => {
-                let _ = tx.send(ndjson_line(&json!({ "status": "success" }))).await;
+            .await
+            .is_err()
+        {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut cancel_rx => {
+                tracing::info!(model = %repo_id, "Ollama pull cancelled by client disconnect");
             }
-            Err(e) => {
-                let _ = tx
-                    .send(ndjson_line(
-                        &json!({ "error": format!("pull `{repo_id}` failed: {e}") }),
-                    ))
-                    .await;
+            result = downloader(repo_id.clone()) => {
+                match result {
+                    Ok(()) => {
+                        let _ = tx.send(ndjson_line(&json!({ "status": "success" }))).await;
+                    }
+                    Err(err) => {
+                        tracing::warn!(model = %repo_id, error = %err, "Ollama pull failed");
+                        let _ = tx
+                            .send(ndjson_line(&json!({ "error": "model pull failed" })))
+                            .await;
+                    }
+                }
             }
         }
     });
-    tokio_stream_from_mpsc(rx)
-}
-
-fn tokio_stream_from_mpsc(
-    rx: tokio::sync::mpsc::Receiver<Result<String, std::io::Error>>,
-) -> impl futures::Stream<Item = Result<String, std::io::Error>> + Send + 'static {
-    futures::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|item| (item, rx))
-    })
+    CancellablePullStream {
+        rx,
+        cancel_tx: Some(cancel_tx),
+        task: Some(task),
+    }
 }
 
 /// `DELETE /api/delete` & `DELETE /ollama/api/delete`
 pub async fn delete_model(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     ApiJson(req): ApiJson<OllamaDeleteRequest>,
 ) -> Result<impl IntoResponse, ServeError> {
-    let unloaded = state.unload_model(&req.model).await;
-    let evicted = pmetal_hub::evict_model(&req.model).is_ok();
+    state.security.check_admin(&headers)?;
+    let model = req.model.trim();
+    if model.is_empty() {
+        return Err(ServeError::invalid("model", "`model` must not be empty"));
+    }
+    let unloaded = state.unload_model(model).await;
+    let evicted = match pmetal_hub::evict_model(model) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(model = %model, error = %err, "Ollama delete cache eviction skipped/failed");
+            false
+        }
+    };
     if unloaded || evicted {
         Ok(StatusCode::OK)
     } else {
-        Err(ServeError::ModelNotFound(req.model))
+        Err(ServeError::ModelNotFound(model.to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::ServeConfig;
+
+    #[tokio::test]
+    async fn cancellable_pull_stream_redacts_internal_errors_and_releases_permit_on_drop() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+
+        // 1. Error redaction: internal token/path details never appear in NDJSON output.
+        let permit = Arc::clone(&sem).try_acquire_owned().unwrap();
+        let mut err_stream = async_stream_pull("org/model".into(), permit, |_| async {
+            Err("secret internal fs error at /Users/private/token=hf_12345".to_owned())
+        });
+        let first = err_stream.next().await.unwrap().unwrap();
+        assert!(first.contains("pulling manifest"));
+        let second = err_stream.next().await.unwrap().unwrap();
+        assert!(second.contains("model pull failed"), "{second}");
+        assert!(
+            !second.contains("hf_12345"),
+            "internal error leaked: {second}"
+        );
+        assert!(!second.contains("/Users/private"), "path leaked: {second}");
+        drop(err_stream);
+        assert_eq!(sem.available_permits(), 1);
+
+        // 2. Dropping the stream mid-flight cancels the task and releases the permit.
+        let permit2 = Arc::clone(&sem).try_acquire_owned().unwrap();
+        assert_eq!(sem.available_permits(), 0);
+        let mut pending_stream = async_stream_pull("org/slow".into(), permit2, |_| async {
+            std::future::pending::<Result<(), String>>().await
+        });
+        let _ = pending_stream.next().await.unwrap().unwrap();
+        drop(pending_stream);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(sem.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn ollama_pull_and_delete_refuse_unauth_remote_and_keyless_cross_origin() {
+        let remote_cfg = ServeConfig::builder().host("0.0.0.0").port(8080).build();
+        let remote_router =
+            crate::server::build_router_for(crate::models::ServedModels::default(), &remote_cfg);
+        for (method, path) in [("POST", "/api/pull"), ("DELETE", "/api/delete")] {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"org/test"}"#))
+                .unwrap();
+            let resp = tower::ServiceExt::oneshot(remote_router.clone(), req)
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {path} must reject unauthenticated remote"
+            );
+        }
+
+        // Key-less loopback with cross-origin header refused even with --cors-origin *.
+        let loopback_cfg = ServeConfig::builder()
+            .host("127.0.0.1")
+            .port(8080)
+            .cors_allowed_origins(vec!["*".into()])
+            .build();
+        let loopback_router =
+            crate::server::build_router_for(crate::models::ServedModels::default(), &loopback_cfg);
+        for (method, path) in [("POST", "/api/pull"), ("DELETE", "/api/delete")] {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::ORIGIN, "https://evil.example")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"org/test"}"#))
+                .unwrap();
+            let resp = tower::ServiceExt::oneshot(loopback_router.clone(), req)
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {path} must reject key-less cross-origin"
+            );
+        }
     }
 }

@@ -38,18 +38,117 @@ fn map_compression(
     }
 }
 
-/// Wait for `future` from synchronous training code, whether that code runs on
-/// a plain thread inside a runtime's context or on one of the runtime's own
-/// workers (the orchestrator is an `async fn` that trains without yielding).
-/// `Handle::block_on` alone panics on a worker ("cannot start a runtime from
-/// within a runtime"), which is where `pmetal train` calls it from.
-pub(crate) fn block_on<F: std::future::Future>(future: F) -> F::Output {
-    let handle = tokio::runtime::Handle::current();
-    match handle.runtime_flavor() {
-        tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| handle.block_on(future))
+/// Lazily initialized shared Tokio runtime used when synchronous training code
+/// runs outside any runtime or needs to drive a `Send` future off a
+/// `current_thread` Tokio worker.
+fn fallback_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("pmetal-dist-bridge")
+            .enable_all()
+            .build()
+            .or_else(|_| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+            })
+            .expect("failed to build fallback tokio runtime for distributed bridge")
+    })
+}
+
+struct ThreadWaker {
+    thread: std::thread::Thread,
+    notified: std::sync::atomic::AtomicBool,
+}
+
+impl std::task::Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.notified
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.thread.unpark();
+    }
+}
+
+/// Poll `future` to completion without re-entering the active Tokio runtime.
+/// Used only as the non-`Send` fallback when called from a `current_thread`
+/// Tokio runtime; callers with `Send` futures should use [`block_on_send`],
+/// which drives Tokio I/O and timers on [`fallback_runtime`].
+fn poll_without_reentering<F: std::future::Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let state = Arc::new(ThreadWaker {
+        thread: std::thread::current(),
+        notified: std::sync::atomic::AtomicBool::new(false),
+    });
+    let waker = std::task::Waker::from(Arc::clone(&state));
+    let mut cx = std::task::Context::from_waker(&waker);
+    loop {
+        state
+            .notified
+            .store(false, std::sync::atomic::Ordering::Release);
+        match future.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(output) => return output,
+            std::task::Poll::Pending => {
+                while !state.notified.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::park();
+                }
+            }
         }
-        _ => handle.block_on(future),
+    }
+}
+
+/// Wait for `future` from synchronous training code without panicking:
+/// - plain sync thread (no Tokio runtime): drives `future` on the shared
+///   [`fallback_runtime`],
+/// - `MultiThread` Tokio runtime: `tokio::task::block_in_place` +
+///   `handle.block_on`,
+/// - `CurrentThread` Tokio runtime: polls in place via a `std::task::Wake`
+///   thread waker (non-`Send` futures cannot move across threads).
+///
+/// For `Send` futures that may await Tokio timers or sockets when called on a
+/// `CurrentThread` runtime, prefer [`block_on_send`].
+pub(crate) fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => match handle.runtime_flavor() {
+            tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| handle.block_on(future))
+            }
+            _ => poll_without_reentering(future),
+        },
+        Err(_) => fallback_runtime().block_on(future),
+    }
+}
+
+/// Wait for a `Send` future from synchronous training code without panicking
+/// or starving a `CurrentThread` Tokio runtime:
+/// - plain sync thread (no Tokio runtime): drives `future` on the shared
+///   [`fallback_runtime`],
+/// - `MultiThread` Tokio runtime: `tokio::task::block_in_place` +
+///   `handle.block_on`,
+/// - `CurrentThread` Tokio runtime: runs `future` on a scoped helper thread
+///   backed by [`fallback_runtime`].
+pub(crate) fn block_on_send<F: std::future::Future + Send>(future: F) -> F::Output {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => match handle.runtime_flavor() {
+            tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| handle.block_on(future))
+            }
+            _ => std::thread::scope(|scope| {
+                let joined = scope
+                    .spawn(move || fallback_runtime().block_on(future))
+                    .join();
+                match joined {
+                    Ok(value) => value,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                }
+            }),
+        },
+        Err(_) => fallback_runtime().block_on(future),
     }
 }
 
@@ -548,7 +647,27 @@ impl DiLoCoSync {
         &mut self,
         params: &mut FlattenedModuleParam,
     ) -> Result<Option<SyncStats>> {
-        block_on(self.step_and_maybe_sync(params))
+        self.ensure_initialized(params)?;
+        let due = self
+            .diloco
+            .as_mut()
+            .ok_or_else(|| SftError::Mlx(Exception::custom("DiLoCo not initialized")))?
+            .step_done();
+        if !due {
+            return Ok(None);
+        }
+        self.flatten_into_buffer(params)?;
+        let ctx = &self.ctx;
+        let buffer = &mut self.buffer;
+        let compressor = self.compressor.as_mut();
+        let diloco = self
+            .diloco
+            .as_mut()
+            .ok_or_else(|| SftError::Mlx(Exception::custom("DiLoCo not initialized")))?;
+        let stats = block_on_send(diloco.sync(ctx.backend(), buffer, compressor))
+            .map_err(|e| SftError::Mlx(Exception::custom(format!("DiLoCo sync failed: {e}"))))?;
+        self.scatter_from_buffer(params)?;
+        Ok(Some(stats))
     }
 }
 
@@ -762,7 +881,27 @@ impl ZeroShardedSync {
         params: &mut FlattenedModuleParam,
         grads: &FlattenedModuleParam,
     ) -> Result<ZeroStepStats> {
-        block_on(self.step(params, grads))
+        self.ensure_initialized(params)?;
+        let total = self.params_buf.len();
+        // Stage 2 clears `grads_buf` inside `ZeroOptimizer::step`, so restore capacity/len.
+        self.grads_buf.resize(total, 0.0);
+        Self::flatten_map(&self.layout, params, &mut self.params_buf, false)?;
+        Self::flatten_map(&self.layout, grads, &mut self.grads_buf, true)?;
+
+        let ctx = &self.ctx;
+        let params_buf = &mut self.params_buf;
+        let grads_buf = &mut self.grads_buf;
+        let lr = self.lr;
+        let opt = self
+            .optimizer
+            .as_mut()
+            .ok_or_else(|| SftError::Mlx(Exception::custom("ZeRO optimizer not initialized")))?;
+        opt.optimizer_mut().lr = lr;
+        let stats = block_on_send(opt.step(ctx.backend(), params_buf, grads_buf))
+            .map_err(|e| SftError::Mlx(Exception::custom(format!("ZeRO step failed: {e}"))))?;
+
+        self.scatter_params(params);
+        Ok(stats)
     }
 }
 
@@ -998,6 +1137,95 @@ mod tests {
         // And so can a plain thread inside the runtime's context.
         let _inside = runtime.enter();
         assert_eq!(block_on(async { 1 + 1 }), 2);
+    }
+
+    #[test]
+    fn block_on_works_from_plain_sync_thread_without_runtime() {
+        let answer = std::thread::spawn(|| {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "spawned sync thread should have no Tokio runtime"
+            );
+            let a = block_on(async { 6 * 7 });
+            let b = block_on_send(async {
+                tokio::task::yield_now().await;
+                100
+            });
+            a + b
+        })
+        .join()
+        .unwrap();
+        assert_eq!(answer, 142);
+    }
+
+    #[test]
+    fn block_on_works_inside_current_thread_runtime() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (non_send_val, cross_thread_val, send_val) = runtime.block_on(async {
+            // Non-Send future completed immediately without re-entering the runtime.
+            let local = std::rc::Rc::new(21);
+            let non_send_val = block_on(async move { *local * 2 });
+
+            // Non-Send future woken by another thread.
+            let (poll_tx, poll_rx) = std::sync::mpsc::channel::<std::task::Waker>();
+            let notifier = std::thread::spawn(move || {
+                let waker = poll_rx.recv().unwrap();
+                waker.wake();
+            });
+            let done = std::cell::Cell::new(false);
+            let sent = std::cell::Cell::new(false);
+            let cross_thread_val = block_on(std::future::poll_fn(|cx| {
+                if !sent.replace(true) {
+                    poll_tx.send(cx.waker().clone()).unwrap();
+                    std::task::Poll::Pending
+                } else {
+                    done.set(true);
+                    std::task::Poll::Ready(7)
+                }
+            }));
+            assert!(done.get());
+            notifier.join().unwrap();
+
+            // Send future runs on a scoped helper thread backed by fallback_runtime.
+            let send_val = block_on_send(async {
+                tokio::task::yield_now().await;
+                99
+            });
+            (non_send_val, cross_thread_val, send_val)
+        });
+        assert_eq!(non_send_val, 42);
+        assert_eq!(cross_thread_val, 7);
+        assert_eq!(send_val, 99);
+    }
+
+    #[test]
+    fn block_on_works_inside_multi_thread_runtime() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (inline_val, spawned_val, send_val) = runtime.block_on(async {
+            let inline_val = block_on(async { 6 * 7 });
+            let spawned_val = tokio::spawn(async { block_on(async { 13 + 29 }) })
+                .await
+                .unwrap();
+            let send_val = tokio::spawn(async {
+                block_on_send(async {
+                    tokio::task::yield_now().await;
+                    55
+                })
+            })
+            .await
+            .unwrap();
+            (inline_val, spawned_val, send_val)
+        });
+        assert_eq!(inline_val, 42);
+        assert_eq!(spawned_val, 42);
+        assert_eq!(send_val, 55);
     }
 
     #[test]

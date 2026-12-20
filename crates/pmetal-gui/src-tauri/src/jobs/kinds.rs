@@ -706,9 +706,21 @@ mod tests {
             writes::<SpeakSpec>(),
             writes::<TranscribeSpec>(),
             writes::<UpscaleSpec>(),
+            writes::<ImageSpec>(),
+            writes::<ComposeSpec>(),
+            writes::<VideoSpec>(),
             writes::<TrainTtsSpec>(),
             writes::<TrainAsrSpec>(),
             writes::<DecideSpec>(),
+            // Local (non-Spec) job kinds in `jobs/local.rs` never emit event logs.
+            ("bench-workload", false),
+            ("ollama", false),
+            ("bench-corpus", false),
+            ("bench-gen", false),
+            ("bench-gdn", false),
+            ("verify", false),
+            ("upload", false),
+            ("cluster", false),
         ];
         let root = tempfile::tempdir().unwrap();
         let mut checked = 0;
@@ -727,7 +739,11 @@ mod tests {
                 .iter()
                 .find(|(subcommand, _)| *subcommand == launch.plan.subcommand)
             else {
-                continue;
+                panic!(
+                    "subcommand '{}' (job '{}') is missing from the REPORTS_EVENTS table",
+                    launch.plan.subcommand,
+                    kind.key()
+                );
             };
             assert_eq!(
                 launch.plan.events_file.is_some(),

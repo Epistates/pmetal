@@ -4,15 +4,24 @@
 //! bound) eliminates prefill-induced inter-token latency spikes on multi-Mac
 //! clusters.
 //!
-//! # Leapfrog Improvements over Uncompressed Msgpack Transfer
+//! # Transport Security & Wire Framing
 //!
-//! 1. **Zero-copy binary wire framing** over native async Tokio TCP (`TCP_NODELAY`,
-//!    4 MiB socket buffers, strict frame-size ceiling) — zero Python GIL or
-//!    msgpack double-copy overhead.
-//! 2. **Optional symmetric per-group INT8 wire compression** ([`KvWireCodec::SymmetricInt8`])
+//! 1. **Authenticated, encrypted Noise transport (`NNpsk0_25519_AESGCM_SHA256`)**
+//!    matching [`crate::transport`]: whenever a cluster secret is configured
+//!    (`PMETAL_CLUSTER_SECRET`, `~/.pmetal/cluster_secret`, or explicit
+//!    `bind_with_auth`), both sides execute a Noise `NNpsk0` handshake keyed by
+//!    a domain-separated PSK and encrypt every frame under AES-256-GCM with
+//!    monotonic nonces. Credentials never cross the wire in plaintext. Non-loopback
+//!    binds/connects without a secret are refused by default unless explicitly
+//!    opted in via `PMETAL_ALLOW_INSECURE_DISAGG=1`.
+//! 2. **Strict binary framing** over native async Tokio TCP (`TCP_NODELAY`,
+//!    4 MiB socket buffers, protocol magic [`DISAGG_WIRE_MAGIC`],
+//!    [`WireCompatibilityTag`] handshake verification, per-message byte/token
+//!    ceilings, and idle read/write timeouts).
+//! 3. **Optional symmetric per-group INT8 wire compression** ([`KvWireCodec::SymmetricInt8`])
 //!    cutting KV transfer traffic in half across Ethernet/Thunderbolt links with
 //!    sub-0.5% relative error.
-//! 3. **First-class MLA Latent & Hybrid Recurrent State transfer**:
+//! 4. **First-class MLA Latent & Hybrid Recurrent State transfer**:
 //!    - [`KvLayout::MlaLatent`] streams compressed `c_KV` latents (DeepSeek V3 /
 //!      Kimi K2) instead of expanded K/V heads — **8–16× less wire traffic**.
 //!    - [`RecurrentStateChunk`] streams arbitrary layer state blobs (Qwen3.5 GDN
@@ -20,17 +29,57 @@
 //!      stream as attention KV chunks.
 
 use crate::error::{DistributedError, DistributedResult};
+use crate::namespace::{CURRENT_WIRE_VERSION, PeerCompatibility, WireCompatibilityTag};
+use crate::secret::{ClusterSecret, ENV_VAR as CLUSTER_SECRET_ENV};
 use serde::{Deserialize, Serialize};
+use sha3::{Digest, Sha3_256};
+use snow::{Builder, StatelessTransportState};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 /// Hard ceiling on a single disaggregated wire frame (256 MiB) to guard
 /// against malformed length prefixes exhausting host memory.
 pub const MAX_KV_FRAME_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum serialized size of a [`PrefillJobRequest`] frame (8 MiB).
+pub const MAX_PREFILL_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum serialized size of a [`KvStreamHeader`] frame (64 KiB).
+pub const MAX_KV_HEADER_BYTES: usize = 64 * 1024;
+
+/// Maximum prompt token IDs accepted in a single [`PrefillJobRequest`].
+pub const MAX_PREFILL_TOKENS: usize = 1_048_576;
+
+/// Maximum UTF-8 byte length of `request_id` or `model_id` identifiers.
+pub const MAX_PREFILL_ID_BYTES: usize = 512;
+
+/// Maximum layer count declared in a [`KvStreamHeader`].
+pub const MAX_KV_LAYERS: u32 = 1024;
+
+/// Protocol magic bytes identifying PMetal disaggregated KV frames.
+pub const DISAGG_WIRE_MAGIC: [u8; 4] = *b"PMKV";
+
+/// Disaggregated transport wire protocol version.
+pub const DISAGG_WIRE_VERSION: u16 = 2;
+
+/// Environment variable that explicitly opts into unauthenticated plaintext
+/// disaggregated TCP links on non-loopback addresses. Disabled by default.
+pub const ALLOW_INSECURE_DISAGG_ENV: &str = "PMETAL_ALLOW_INSECURE_DISAGG";
+
+const DISAGG_NOISE_PATTERN: &str = "Noise_NNpsk0_25519_AESGCM_SHA256";
+const DISAGG_NOISE_PROLOGUE: &[u8] = b"pmetal-distributed/disaggregated/v2";
+const DISAGG_PSK_DOMAIN: &[u8] = b"pmetal-distributed/disaggregated-psk/v2";
+const DISAGG_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const KV_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const NOISE_TAG_LEN: usize = 16;
+const NOISE_MAX_FRAME_BODY: usize = 65_535;
+const NOISE_MAX_CHUNK: usize = NOISE_MAX_FRAME_BODY - NOISE_TAG_LEN;
+const HELLO_FLAG_NOISE: u32 = 1 << 0;
 
 /// Default trailing prompt-token window used for sparse KV decode cache warm-up
 /// (MFlashKV §6.3: last `min(L_ext, 512)` prompt tokens).
@@ -547,96 +596,650 @@ pub fn dequantize_symmetric_i8(quantized: &[u8], scales: &[f32], group_size: usi
     out
 }
 
-async fn write_framed<W, T>(writer: &mut W, value: &T) -> DistributedResult<()>
-where
-    W: AsyncWriteExt + Unpin,
-    T: Serialize,
-{
-    let payload = bitcode::serialize(value)
-        .map_err(|e| DistributedError::Protocol(format!("disaggregated encode failed: {e}")))?;
-    if payload.len() > MAX_KV_FRAME_BYTES {
-        return Err(DistributedError::Protocol(format!(
-            "disaggregated frame {} bytes exceeds limit {}",
-            payload.len(),
-            MAX_KV_FRAME_BYTES
-        )));
-    }
-    let len = payload.len() as u32;
-    writer.write_all(&len.to_be_bytes()).await?;
-    writer.write_all(&payload).await?;
-    writer.flush().await?;
-    Ok(())
-}
-
 /// Idle read timeout per disaggregated KV frame.
-const KV_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const KV_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum concurrent incoming decode connections on [`DisaggregatedPrefillServer::serve`].
 const MAX_CONCURRENT_PREFILL_CONNECTIONS: usize = 64;
 /// Incremental read chunk size so untrusted length prefixes cannot trigger an
 /// immediate 256 MiB allocation before any payload bytes arrive.
 const FRAME_READ_CHUNK_BYTES: usize = 64 * 1024;
 
-async fn read_framed<R, T>(reader: &mut R) -> DistributedResult<Option<T>>
-where
-    R: AsyncReadExt + Unpin,
-    T: for<'de> Deserialize<'de>,
-{
-    let mut len_buf = [0u8; 4];
-    let first = tokio::time::timeout(KV_READ_TIMEOUT, reader.read(&mut len_buf[..1]))
-        .await
-        .map_err(|_| DistributedError::Protocol("disaggregated frame header timed out".into()))??;
-    if first == 0 {
-        return Ok(None);
-    }
-    tokio::time::timeout(KV_READ_TIMEOUT, reader.read_exact(&mut len_buf[1..]))
-        .await
-        .map_err(|_| DistributedError::Protocol("disaggregated frame header timed out".into()))??;
+/// Default local [`WireCompatibilityTag`] for disaggregated prefill/decode
+/// handshakes, matching `pmetal-serve`'s cluster tag derivation.
+pub fn default_disagg_wire_tag() -> WireCompatibilityTag {
+    let cluster_name =
+        std::env::var("PMETAL_CLUSTER_NAME").unwrap_or_else(|_| "pmetal-default".to_owned());
+    let build_fp = format!("pmetal-{}", env!("CARGO_PKG_VERSION"));
+    WireCompatibilityTag::new(&cluster_name, CURRENT_WIRE_VERSION, &build_fp)
+}
 
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_KV_FRAME_BYTES {
-        return Err(DistributedError::Protocol(format!(
-            "disaggregated frame {len} bytes exceeds limit {MAX_KV_FRAME_BYTES}"
-        )));
+fn allow_insecure_disagg() -> bool {
+    std::env::var(ALLOW_INSECURE_DISAGG_ENV)
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+fn resolve_default_secret() -> Option<String> {
+    if let Ok(val) = std::env::var(CLUSTER_SECRET_ENV) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
     }
-    let mut payload = Vec::with_capacity(len.min(FRAME_READ_CHUNK_BYTES));
-    let mut remaining = len;
-    let mut chunk = [0u8; FRAME_READ_CHUNK_BYTES];
-    while remaining > 0 {
-        let to_read = remaining.min(chunk.len());
-        let n = tokio::time::timeout(KV_READ_TIMEOUT, reader.read(&mut chunk[..to_read]))
-            .await
-            .map_err(|_| {
-                DistributedError::Protocol("disaggregated frame payload timed out".into())
-            })??;
-        if n == 0 {
+    ClusterSecret::resolve().ok().map(|s| s.to_hex())
+}
+
+/// Derive a 32-byte Noise `NNpsk0` pre-shared key from a cluster secret or
+/// explicit shared token using domain-separated SHA3-256.
+fn derive_disagg_psk(secret: &str) -> [u8; 32] {
+    let mut hasher = Sha3_256::new();
+    hasher.update((DISAGG_PSK_DOMAIN.len() as u64).to_le_bytes());
+    hasher.update(DISAGG_PSK_DOMAIN);
+    if let Ok(cs) = ClusterSecret::from_hex(secret) {
+        hasher.update(b"cluster-secret-v1");
+        hasher.update(cs.ring_psk());
+    } else {
+        hasher.update(b"token-v1");
+        hasher.update((secret.len() as u64).to_le_bytes());
+        hasher.update(secret.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+fn noise_builder(psk: &[u8; 32]) -> DistributedResult<Builder<'_>> {
+    let params = DISAGG_NOISE_PATTERN
+        .parse()
+        .map_err(|e| DistributedError::Protocol(format!("bad disaggregated noise pattern: {e}")))?;
+    Builder::new(params)
+        .psk(0, psk)
+        .and_then(|b| b.prologue(DISAGG_NOISE_PROLOGUE))
+        .map_err(|e| DistributedError::Protocol(format!("disaggregated noise setup failed: {e}")))
+}
+
+/// Fixed 22-byte hello exchanged inside the Noise handshake (or loopback
+/// plaintext handshake) verifying protocol magic, wire version, encryption
+/// mode, and [`WireCompatibilityTag`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DisaggHello {
+    magic: [u8; 4],
+    version: u16,
+    wire_tag: [u8; 12],
+    flags: u32,
+}
+
+impl DisaggHello {
+    const LEN: usize = 4 + 2 + 12 + 4;
+
+    fn new(wire_tag: &WireCompatibilityTag, encrypted: bool) -> Self {
+        Self {
+            magic: DISAGG_WIRE_MAGIC,
+            version: DISAGG_WIRE_VERSION,
+            wire_tag: *wire_tag.as_bytes(),
+            flags: if encrypted { HELLO_FLAG_NOISE } else { 0 },
+        }
+    }
+
+    fn encode(&self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        out[0..4].copy_from_slice(&self.magic);
+        out[4..6].copy_from_slice(&self.version.to_le_bytes());
+        out[6..18].copy_from_slice(&self.wire_tag);
+        out[18..22].copy_from_slice(&self.flags.to_le_bytes());
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> DistributedResult<Self> {
+        if bytes.len() != Self::LEN {
             return Err(DistributedError::Protocol(format!(
-                "disaggregated frame truncated: expected {len} bytes, got {}",
-                payload.len()
+                "disaggregated hello is {} bytes, expected {}",
+                bytes.len(),
+                Self::LEN
             )));
         }
-        payload.extend_from_slice(&chunk[..n]);
-        remaining -= n;
+        let mut magic = [0u8; 4];
+        magic.copy_from_slice(&bytes[0..4]);
+        let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+        let mut wire_tag = [0u8; 12];
+        wire_tag.copy_from_slice(&bytes[6..18]);
+        let flags = u32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+        Ok(Self {
+            magic,
+            version,
+            wire_tag,
+            flags,
+        })
     }
-    let decoded = bitcode::deserialize(&payload)
-        .map_err(|e| DistributedError::Protocol(format!("disaggregated decode failed: {e}")))?;
-    Ok(Some(decoded))
+
+    fn check_peer(&self, peer: &Self, local_tag: &WireCompatibilityTag) -> DistributedResult<()> {
+        if peer.magic != DISAGG_WIRE_MAGIC {
+            return Err(DistributedError::Protocol(
+                "invalid disaggregated wire protocol magic".into(),
+            ));
+        }
+        if peer.version != self.version {
+            return Err(DistributedError::VersionMismatch {
+                local: self.version.to_string(),
+                remote: peer.version.to_string(),
+            });
+        }
+        if peer.flags != self.flags {
+            return Err(DistributedError::Auth(
+                "disaggregated peer security mode mismatch (encrypted vs plaintext)".into(),
+            ));
+        }
+        match local_tag.classify(&peer.wire_tag) {
+            PeerCompatibility::Compatible => Ok(()),
+            PeerCompatibility::IncompatibleWire { remote_version } => {
+                Err(DistributedError::VersionMismatch {
+                    local: local_tag.wire_version().to_string(),
+                    remote: remote_version.to_string(),
+                })
+            }
+            PeerCompatibility::IncompatibleBuild => Err(DistributedError::ClusterMismatch(
+                "disaggregated peer build ABI fingerprint differs from this node".into(),
+            )),
+            PeerCompatibility::OtherCluster => Err(DistributedError::NamespaceMismatch {
+                expected: "local cluster wire_tag".into(),
+                actual: "different cluster wire_tag".into(),
+            }),
+        }
+    }
+}
+
+async fn write_handshake_msg(stream: &mut TcpStream, msg: &[u8]) -> DistributedResult<()> {
+    let len = u16::try_from(msg.len()).map_err(|_| {
+        DistributedError::Protocol("disaggregated handshake message too large".into())
+    })?;
+    let mut buf = Vec::with_capacity(2 + msg.len());
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(msg);
+    tokio::time::timeout(DISAGG_HANDSHAKE_TIMEOUT, stream.write_all(&buf))
+        .await
+        .map_err(|_| {
+            DistributedError::Protocol("disaggregated handshake write timed out".into())
+        })??;
+    tokio::time::timeout(DISAGG_HANDSHAKE_TIMEOUT, stream.flush())
+        .await
+        .map_err(|_| {
+            DistributedError::Protocol("disaggregated handshake flush timed out".into())
+        })??;
+    Ok(())
+}
+
+async fn read_handshake_msg(stream: &mut TcpStream) -> DistributedResult<Vec<u8>> {
+    let mut len_buf = [0u8; 2];
+    tokio::time::timeout(DISAGG_HANDSHAKE_TIMEOUT, stream.read_exact(&mut len_buf))
+        .await
+        .map_err(|_| {
+            DistributedError::Protocol("disaggregated handshake read timed out".into())
+        })??;
+    let len = u16::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > NOISE_MAX_FRAME_BODY {
+        return Err(DistributedError::Protocol(format!(
+            "invalid disaggregated handshake message length {len}"
+        )));
+    }
+    let mut msg = vec![0u8; len];
+    tokio::time::timeout(DISAGG_HANDSHAKE_TIMEOUT, stream.read_exact(&mut msg))
+        .await
+        .map_err(|_| {
+            DistributedError::Protocol("disaggregated handshake read timed out".into())
+        })??;
+    Ok(msg)
+}
+
+/// Encrypted (Noise `NNpsk0` AEAD) or loopback-plaintext framed TCP stream.
+struct DisaggStream {
+    stream: TcpStream,
+    noise: Option<StatelessTransportState>,
+    send_nonce: u64,
+    recv_nonce: u64,
+}
+
+impl DisaggStream {
+    fn is_encrypted(&self) -> bool {
+        self.noise.is_some()
+    }
+
+    async fn client_handshake(
+        mut stream: TcpStream,
+        psk: Option<[u8; 32]>,
+        wire_tag: &WireCompatibilityTag,
+    ) -> DistributedResult<Self> {
+        let hello = DisaggHello::new(wire_tag, psk.is_some());
+        match psk {
+            Some(psk_bytes) => {
+                let mut state = noise_builder(&psk_bytes)?.build_initiator().map_err(|e| {
+                    DistributedError::Protocol(format!("disaggregated noise init failed: {e}"))
+                })?;
+                let mut out = vec![0u8; NOISE_MAX_FRAME_BODY];
+                let n = state
+                    .write_message(&hello.encode(), &mut out)
+                    .map_err(|e| {
+                        DistributedError::Protocol(format!("disaggregated handshake failed: {e}"))
+                    })?;
+                write_handshake_msg(&mut stream, &out[..n]).await?;
+
+                let reply = read_handshake_msg(&mut stream).await.map_err(|_| {
+                    DistributedError::Auth(
+                        "disaggregated prefill server closed connection during Noise handshake \
+                         (wrong cluster secret or incompatible peer)"
+                            .into(),
+                    )
+                })?;
+                let mut payload = vec![0u8; NOISE_MAX_FRAME_BODY];
+                let n = state.read_message(&reply, &mut payload).map_err(|_| {
+                    DistributedError::Auth(
+                        "disaggregated prefill server failed Noise authentication".into(),
+                    )
+                })?;
+                let theirs = DisaggHello::decode(&payload[..n])?;
+                let transport = state.into_stateless_transport_mode().map_err(|e| {
+                    DistributedError::Protocol(format!("disaggregated transport mode failed: {e}"))
+                })?;
+                hello.check_peer(&theirs, wire_tag)?;
+                Ok(Self {
+                    stream,
+                    noise: Some(transport),
+                    send_nonce: 0,
+                    recv_nonce: 0,
+                })
+            }
+            None => {
+                write_handshake_msg(&mut stream, &hello.encode()).await?;
+                let reply = read_handshake_msg(&mut stream).await?;
+                let theirs = DisaggHello::decode(&reply)?;
+                hello.check_peer(&theirs, wire_tag)?;
+                Ok(Self {
+                    stream,
+                    noise: None,
+                    send_nonce: 0,
+                    recv_nonce: 0,
+                })
+            }
+        }
+    }
+
+    async fn server_handshake(
+        mut stream: TcpStream,
+        psk: Option<[u8; 32]>,
+        wire_tag: &WireCompatibilityTag,
+    ) -> DistributedResult<Self> {
+        let hello = DisaggHello::new(wire_tag, psk.is_some());
+        match psk {
+            Some(psk_bytes) => {
+                let mut state = noise_builder(&psk_bytes)?.build_responder().map_err(|e| {
+                    DistributedError::Protocol(format!("disaggregated noise init failed: {e}"))
+                })?;
+                let first = read_handshake_msg(&mut stream).await?;
+                let mut payload = vec![0u8; NOISE_MAX_FRAME_BODY];
+                let n = state.read_message(&first, &mut payload).map_err(|_| {
+                    DistributedError::Auth(
+                        "disaggregated peer failed Noise NNpsk0 authentication (wrong cluster \
+                         secret or unencrypted client)"
+                            .into(),
+                    )
+                })?;
+                let theirs = DisaggHello::decode(&payload[..n])?;
+                let mut out = vec![0u8; NOISE_MAX_FRAME_BODY];
+                let n = state
+                    .write_message(&hello.encode(), &mut out)
+                    .map_err(|e| {
+                        DistributedError::Protocol(format!("disaggregated handshake failed: {e}"))
+                    })?;
+                write_handshake_msg(&mut stream, &out[..n]).await?;
+                let transport = state.into_stateless_transport_mode().map_err(|e| {
+                    DistributedError::Protocol(format!("disaggregated transport mode failed: {e}"))
+                })?;
+                hello.check_peer(&theirs, wire_tag)?;
+                Ok(Self {
+                    stream,
+                    noise: Some(transport),
+                    send_nonce: 0,
+                    recv_nonce: 0,
+                })
+            }
+            None => {
+                let first = read_handshake_msg(&mut stream).await?;
+                let theirs = DisaggHello::decode(&first)?;
+                write_handshake_msg(&mut stream, &hello.encode()).await?;
+                hello.check_peer(&theirs, wire_tag)?;
+                Ok(Self {
+                    stream,
+                    noise: None,
+                    send_nonce: 0,
+                    recv_nonce: 0,
+                })
+            }
+        }
+    }
+
+    async fn write_framed<T: Serialize>(&mut self, value: &T) -> DistributedResult<()> {
+        let payload = bitcode::serialize(value)
+            .map_err(|e| DistributedError::Protocol(format!("disaggregated encode failed: {e}")))?;
+        if payload.len() > MAX_KV_FRAME_BYTES {
+            return Err(DistributedError::Protocol(format!(
+                "disaggregated frame {} bytes exceeds limit {}",
+                payload.len(),
+                MAX_KV_FRAME_BYTES
+            )));
+        }
+        let total_len = u32::try_from(payload.len()).map_err(|_| {
+            DistributedError::Protocol("disaggregated frame length overflow".into())
+        })?;
+
+        if self.noise.is_some() {
+            let head_take = payload.len().min(NOISE_MAX_CHUNK - 8);
+            let mut first_plain = Vec::with_capacity(8 + head_take);
+            first_plain.extend_from_slice(&DISAGG_WIRE_MAGIC);
+            first_plain.extend_from_slice(&total_len.to_be_bytes());
+            first_plain.extend_from_slice(&payload[..head_take]);
+
+            let mut ct_buf = vec![0u8; NOISE_MAX_FRAME_BODY];
+            let mut wire_chunk = Vec::with_capacity(2 + NOISE_MAX_FRAME_BODY);
+
+            for chunk in std::iter::once(first_plain.as_slice())
+                .chain(payload[head_take..].chunks(NOISE_MAX_CHUNK))
+            {
+                let nonce = self.send_nonce;
+                self.send_nonce = self.send_nonce.checked_add(1).ok_or_else(|| {
+                    DistributedError::Protocol("disaggregated Noise send nonce exhausted".into())
+                })?;
+                let ct_len = self
+                    .noise
+                    .as_ref()
+                    .ok_or_else(|| {
+                        DistributedError::Protocol("missing Noise transport state".into())
+                    })?
+                    .write_message(nonce, chunk, &mut ct_buf)
+                    .map_err(|e| {
+                        DistributedError::Protocol(format!("disaggregated AEAD seal failed: {e}"))
+                    })?;
+                wire_chunk.clear();
+                wire_chunk.extend_from_slice(&(ct_len as u16).to_le_bytes());
+                wire_chunk.extend_from_slice(&ct_buf[..ct_len]);
+                tokio::time::timeout(KV_WRITE_TIMEOUT, self.stream.write_all(&wire_chunk))
+                    .await
+                    .map_err(|_| {
+                        DistributedError::Protocol("disaggregated frame write timed out".into())
+                    })??;
+            }
+            tokio::time::timeout(KV_WRITE_TIMEOUT, self.stream.flush())
+                .await
+                .map_err(|_| {
+                    DistributedError::Protocol("disaggregated frame flush timed out".into())
+                })??;
+            return Ok(());
+        }
+
+        let mut header = [0u8; 8];
+        header[0..4].copy_from_slice(&DISAGG_WIRE_MAGIC);
+        header[4..8].copy_from_slice(&total_len.to_be_bytes());
+        tokio::time::timeout(KV_WRITE_TIMEOUT, self.stream.write_all(&header))
+            .await
+            .map_err(|_| {
+                DistributedError::Protocol("disaggregated header write timed out".into())
+            })??;
+        tokio::time::timeout(KV_WRITE_TIMEOUT, self.stream.write_all(&payload))
+            .await
+            .map_err(|_| {
+                DistributedError::Protocol("disaggregated payload write timed out".into())
+            })??;
+        tokio::time::timeout(KV_WRITE_TIMEOUT, self.stream.flush())
+            .await
+            .map_err(|_| DistributedError::Protocol("disaggregated flush timed out".into()))??;
+        Ok(())
+    }
+
+    async fn read_framed<T>(&mut self, max_bytes: usize) -> DistributedResult<Option<T>>
+    where
+        T: for<'de> Deserialize<'de>,
+    {
+        let cap = max_bytes.min(MAX_KV_FRAME_BYTES);
+        if self.noise.is_some() {
+            return self.read_framed_noise(cap).await;
+        }
+        let mut hdr = [0u8; 8];
+        let first = tokio::time::timeout(KV_READ_TIMEOUT, self.stream.read(&mut hdr[..1]))
+            .await
+            .map_err(|_| {
+                DistributedError::Protocol("disaggregated frame header timed out".into())
+            })??;
+        if first == 0 {
+            return Ok(None);
+        }
+        tokio::time::timeout(KV_READ_TIMEOUT, self.stream.read_exact(&mut hdr[1..]))
+            .await
+            .map_err(|_| {
+                DistributedError::Protocol("disaggregated frame header timed out".into())
+            })??;
+
+        if hdr[0..4] != DISAGG_WIRE_MAGIC {
+            return Err(DistributedError::Protocol(
+                "disaggregated frame magic mismatch".into(),
+            ));
+        }
+        let len = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        if len > cap {
+            return Err(DistributedError::Protocol(format!(
+                "disaggregated frame {len} bytes exceeds limit {cap}"
+            )));
+        }
+        let mut payload = Vec::with_capacity(len.min(FRAME_READ_CHUNK_BYTES));
+        let mut remaining = len;
+        let mut chunk = [0u8; FRAME_READ_CHUNK_BYTES];
+        while remaining > 0 {
+            let to_read = remaining.min(chunk.len());
+            let n = tokio::time::timeout(KV_READ_TIMEOUT, self.stream.read(&mut chunk[..to_read]))
+                .await
+                .map_err(|_| {
+                    DistributedError::Protocol("disaggregated frame payload timed out".into())
+                })??;
+            if n == 0 {
+                return Err(DistributedError::Protocol(format!(
+                    "disaggregated frame truncated: expected {len} bytes, got {}",
+                    payload.len()
+                )));
+            }
+            payload.extend_from_slice(&chunk[..n]);
+            remaining -= n;
+        }
+        let decoded = bitcode::deserialize(&payload)
+            .map_err(|e| DistributedError::Protocol(format!("disaggregated decode failed: {e}")))?;
+        Ok(Some(decoded))
+    }
+
+    async fn read_framed_noise<T>(&mut self, cap: usize) -> DistributedResult<Option<T>>
+    where
+        T: for<'de> Deserialize<'de>,
+    {
+        let mut len_buf = [0u8; 2];
+        let first = tokio::time::timeout(KV_READ_TIMEOUT, self.stream.read(&mut len_buf[..1]))
+            .await
+            .map_err(|_| {
+                DistributedError::Protocol("disaggregated AEAD frame header timed out".into())
+            })??;
+        if first == 0 {
+            return Ok(None);
+        }
+        tokio::time::timeout(KV_READ_TIMEOUT, self.stream.read_exact(&mut len_buf[1..]))
+            .await
+            .map_err(|_| {
+                DistributedError::Protocol("disaggregated AEAD frame header timed out".into())
+            })??;
+
+        let first_ct_len = u16::from_le_bytes(len_buf) as usize;
+        if first_ct_len < NOISE_TAG_LEN + 8 {
+            return Err(DistributedError::Protocol(format!(
+                "disaggregated AEAD header frame {first_ct_len} bytes is too short"
+            )));
+        }
+        let mut ct = vec![0u8; first_ct_len];
+        tokio::time::timeout(KV_READ_TIMEOUT, self.stream.read_exact(&mut ct))
+            .await
+            .map_err(|_| {
+                DistributedError::Protocol("disaggregated AEAD frame body timed out".into())
+            })??;
+
+        let mut plain = vec![0u8; NOISE_MAX_FRAME_BODY];
+        let nonce = self.recv_nonce;
+        self.recv_nonce = self.recv_nonce.checked_add(1).ok_or_else(|| {
+            DistributedError::Protocol("disaggregated Noise recv nonce exhausted".into())
+        })?;
+        let plain_len = self
+            .noise
+            .as_ref()
+            .ok_or_else(|| DistributedError::Protocol("missing Noise transport state".into()))?
+            .read_message(nonce, &ct, &mut plain)
+            .map_err(|_| {
+                DistributedError::Auth(
+                    "disaggregated AEAD frame failed authentication (tampered, replayed, or wrong key)"
+                        .into(),
+                )
+            })?;
+        if plain_len < 8 || plain[0..4] != DISAGG_WIRE_MAGIC {
+            return Err(DistributedError::Protocol(
+                "disaggregated decrypted frame magic mismatch".into(),
+            ));
+        }
+        let total_len = u32::from_be_bytes([plain[4], plain[5], plain[6], plain[7]]) as usize;
+        if total_len > cap {
+            return Err(DistributedError::Protocol(format!(
+                "disaggregated frame {total_len} bytes exceeds limit {cap}"
+            )));
+        }
+        let head_payload = plain_len - 8;
+        if head_payload > total_len {
+            return Err(DistributedError::Protocol(
+                "disaggregated first AEAD frame overruns declared length".into(),
+            ));
+        }
+        let mut assembled = Vec::with_capacity(total_len.min(FRAME_READ_CHUNK_BYTES));
+        assembled.extend_from_slice(&plain[8..plain_len]);
+
+        while assembled.len() < total_len {
+            tokio::time::timeout(KV_READ_TIMEOUT, self.stream.read_exact(&mut len_buf))
+                .await
+                .map_err(|_| {
+                    DistributedError::Protocol("disaggregated AEAD continuation timed out".into())
+                })??;
+            let ct_len = u16::from_le_bytes(len_buf) as usize;
+            if ct_len <= NOISE_TAG_LEN {
+                return Err(DistributedError::Protocol(
+                    "empty disaggregated AEAD continuation frame".into(),
+                ));
+            }
+            if ct_len - NOISE_TAG_LEN > total_len - assembled.len() {
+                return Err(DistributedError::Protocol(
+                    "disaggregated AEAD continuation frame overruns message".into(),
+                ));
+            }
+            ct.resize(ct_len, 0);
+            tokio::time::timeout(KV_READ_TIMEOUT, self.stream.read_exact(&mut ct))
+                .await
+                .map_err(|_| {
+                    DistributedError::Protocol(
+                        "disaggregated AEAD continuation body timed out".into(),
+                    )
+                })??;
+            let nonce = self.recv_nonce;
+            self.recv_nonce = self.recv_nonce.checked_add(1).ok_or_else(|| {
+                DistributedError::Protocol("disaggregated Noise recv nonce exhausted".into())
+            })?;
+            let n = self
+                .noise
+                .as_ref()
+                .ok_or_else(|| DistributedError::Protocol("missing Noise transport state".into()))?
+                .read_message(nonce, &ct, &mut plain)
+                .map_err(|_| {
+                    DistributedError::Auth(
+                        "disaggregated AEAD continuation frame failed authentication".into(),
+                    )
+                })?;
+            assembled.extend_from_slice(&plain[..n]);
+        }
+
+        let decoded = bitcode::deserialize(&assembled)
+            .map_err(|e| DistributedError::Protocol(format!("disaggregated decode failed: {e}")))?;
+        Ok(Some(decoded))
+    }
+}
+
+/// Validate bounds on an incoming or outgoing [`PrefillJobRequest`].
+pub fn validate_prefill_request(req: &PrefillJobRequest) -> DistributedResult<()> {
+    if req.request_id.is_empty() || req.request_id.len() > MAX_PREFILL_ID_BYTES {
+        return Err(DistributedError::Protocol(format!(
+            "disaggregated request_id length {} out of bounds (1..={MAX_PREFILL_ID_BYTES})",
+            req.request_id.len()
+        )));
+    }
+    if req.model_id.is_empty() || req.model_id.len() > MAX_PREFILL_ID_BYTES {
+        return Err(DistributedError::Protocol(format!(
+            "disaggregated model_id length {} out of bounds (1..={MAX_PREFILL_ID_BYTES})",
+            req.model_id.len()
+        )));
+    }
+    if req.token_ids.is_empty() || req.token_ids.len() > MAX_PREFILL_TOKENS {
+        return Err(DistributedError::Protocol(format!(
+            "disaggregated token_ids length {} out of bounds (1..={MAX_PREFILL_TOKENS})",
+            req.token_ids.len()
+        )));
+    }
+    if let KvWireCodec::SymmetricInt8 { group_size: 0 } = req.preferred_codec {
+        return Err(DistributedError::Protocol(
+            "disaggregated SymmetricInt8 group_size must be non-zero".into(),
+        ));
+    }
+    if let Some(cfg) = req.sparse_warmup
+        && cfg.block_size == 0
+    {
+        return Err(DistributedError::Protocol(
+            "disaggregated sparse_warmup block_size must be non-zero".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate bounds on a [`KvStreamHeader`] received from a prefill worker.
+pub fn validate_stream_header(header: &KvStreamHeader) -> DistributedResult<()> {
+    if header.request_id.len() > MAX_PREFILL_ID_BYTES
+        || header.model_id.len() > MAX_PREFILL_ID_BYTES
+    {
+        return Err(DistributedError::Protocol(
+            "disaggregated header identifier exceeds maximum length".into(),
+        ));
+    }
+    if header.num_layers > MAX_KV_LAYERS {
+        return Err(DistributedError::Protocol(format!(
+            "disaggregated header num_layers {} exceeds limit {MAX_KV_LAYERS}",
+            header.num_layers
+        )));
+    }
+    Ok(())
 }
 
 /// Sink passed to a prefill handler to stream layer KV/recurrent state
 /// incrementally to the connected decode worker.
 pub struct KvStreamWriter {
-    stream: TcpStream,
+    stream: DisaggStream,
 }
 
 impl KvStreamWriter {
+    /// Whether this connection is protected by Noise `NNpsk0` AEAD encryption.
+    pub fn is_encrypted(&self) -> bool {
+        self.stream.is_encrypted()
+    }
+
     /// Send the stream header (must be called exactly once before chunks).
     pub async fn send_header(&mut self, header: &KvStreamHeader) -> DistributedResult<()> {
-        write_framed(&mut self.stream, header).await
+        self.stream.write_framed(header).await
     }
 
     /// Stream one KV layer chunk as soon as that layer's prefill completes.
     pub async fn send_kv_layer(&mut self, chunk: KvLayerChunk) -> DistributedResult<()> {
-        write_framed(&mut self.stream, &KvStreamMessage::KvLayer(chunk)).await
+        self.stream
+            .write_framed(&KvStreamMessage::KvLayer(chunk))
+            .await
     }
 
     /// Stream one hybrid recurrent-state layer chunk (GDN / Mamba2).
@@ -644,18 +1247,22 @@ impl KvStreamWriter {
         &mut self,
         chunk: RecurrentStateChunk,
     ) -> DistributedResult<()> {
-        write_framed(&mut self.stream, &KvStreamMessage::RecurrentState(chunk)).await
+        self.stream
+            .write_framed(&KvStreamMessage::RecurrentState(chunk))
+            .await
     }
 
     /// Stream one layer's sparse tail warm-up blocks and optional compressed
     /// indexer keys.
     pub async fn send_sparse_warmup(&mut self, chunk: SparseWarmupChunk) -> DistributedResult<()> {
-        write_framed(&mut self.stream, &KvStreamMessage::SparseWarmup(chunk)).await
+        self.stream
+            .write_framed(&KvStreamMessage::SparseWarmup(chunk))
+            .await
     }
 
     /// Mark the end of prefill streaming.
     pub async fn send_done(&mut self, done: KvStreamDone) -> DistributedResult<()> {
-        write_framed(&mut self.stream, &KvStreamMessage::Done(done)).await
+        self.stream.write_framed(&KvStreamMessage::Done(done)).await
     }
 
     /// Report a structured error to the decode worker.
@@ -664,67 +1271,57 @@ impl KvStreamWriter {
         code: u16,
         message: impl Into<String>,
     ) -> DistributedResult<()> {
-        write_framed(
-            &mut self.stream,
-            &KvStreamMessage::Error(KvStreamError {
+        self.stream
+            .write_framed(&KvStreamMessage::Error(KvStreamError {
                 code,
                 message: message.into(),
-            }),
-        )
-        .await
+            }))
+            .await
     }
-}
-
-/// Constant-time equality check for shared authentication tokens.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-/// Optional authentication token frame sent before `PrefillJobRequest` when
-/// `auth_token` is configured on both server and client.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct AuthHandshake {
-    token: String,
 }
 
 /// Async prefill-side TCP server accepting [`PrefillJobRequest`]s from decode
-/// workers and streaming layer KV caches back with `TCP_NODELAY`.
+/// workers and streaming layer KV caches back with `TCP_NODELAY` and Noise
+/// `NNpsk0_25519_AESGCM_SHA256` authenticated encryption.
 pub struct DisaggregatedPrefillServer {
     listener: TcpListener,
     local_addr: SocketAddr,
-    auth_token: Option<Arc<String>>,
+    psk: Option<[u8; 32]>,
+    wire_tag: WireCompatibilityTag,
 }
 
 impl DisaggregatedPrefillServer {
     /// Bind on `addr` (pass port `0` for an OS-assigned ephemeral port).
     ///
-    /// If `PMETAL_CLUSTER_SECRET` is set in the environment, incoming requests
-    /// are authenticated against it automatically. Binding to a non-loopback
-    /// address without a shared secret logs a security warning.
+    /// Automatically keys Noise `NNpsk0` AEAD encryption from
+    /// `PMETAL_CLUSTER_SECRET` or `~/.pmetal/cluster_secret` when present.
+    /// Refuses non-loopback binds without a secret unless
+    /// `PMETAL_ALLOW_INSECURE_DISAGG=1` is explicitly set.
     pub async fn bind(addr: SocketAddr) -> DistributedResult<Self> {
-        let env_secret = std::env::var("PMETAL_CLUSTER_SECRET")
-            .ok()
-            .filter(|s| !s.is_empty());
-        Self::bind_with_auth(addr, env_secret).await
+        let secret = resolve_default_secret();
+        Self::bind_with_auth(addr, secret).await
     }
 
-    /// Bind on `addr` with an explicit optional shared-secret authentication token.
+    /// Bind on `addr` with an explicit optional shared secret used to derive
+    /// the Noise `NNpsk0` pre-shared key (never transmitted in plaintext).
     pub async fn bind_with_auth(
         addr: SocketAddr,
         auth_token: Option<String>,
     ) -> DistributedResult<Self> {
+        let auth_token = auth_token.filter(|s| !s.trim().is_empty());
         if !addr.ip().is_loopback() && auth_token.is_none() {
+            if !allow_insecure_disagg() {
+                return Err(DistributedError::Config(format!(
+                    "refusing to bind DisaggregatedPrefillServer on non-loopback address {addr} \
+                     without a cluster secret; set {CLUSTER_SECRET_ENV} (or ~/.pmetal/cluster_secret) \
+                     for Noise NNpsk0 AEAD encryption, or set {ALLOW_INSECURE_DISAGG_ENV}=1 to \
+                     explicitly allow plaintext TCP"
+                )));
+            }
             tracing::warn!(
                 %addr,
-                "DisaggregatedPrefillServer binding non-loopback address without auth token; \
-                 set PMETAL_CLUSTER_SECRET or use bind_with_auth() to authenticate KV streams"
+                "DisaggregatedPrefillServer binding non-loopback address in PLAINTEXT mode \
+                 ({ALLOW_INSECURE_DISAGG_ENV}=1): anyone on the network can read or forge KV streams"
             );
         }
         let socket = if addr.is_ipv4() {
@@ -741,30 +1338,26 @@ impl DisaggregatedPrefillServer {
         Ok(Self {
             listener,
             local_addr,
-            auth_token: auth_token.map(Arc::new),
+            psk: auth_token.as_deref().map(derive_disagg_psk),
+            wire_tag: default_disagg_wire_tag(),
         })
+    }
+
+    /// Override the [`WireCompatibilityTag`] enforced during the connection
+    /// handshake.
+    pub fn with_wire_tag(mut self, wire_tag: WireCompatibilityTag) -> Self {
+        self.wire_tag = wire_tag;
+        self
+    }
+
+    /// Whether incoming connections require Noise `NNpsk0` AEAD authentication.
+    pub fn is_encrypted(&self) -> bool {
+        self.psk.is_some()
     }
 
     /// Socket address this prefill server is listening on.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
-    }
-
-    async fn verify_auth(stream: &mut TcpStream, expected: Option<&str>) -> DistributedResult<()> {
-        let Some(expected) = expected else {
-            return Ok(());
-        };
-        let Some(handshake): Option<AuthHandshake> = read_framed(stream).await? else {
-            return Err(DistributedError::Protocol(
-                "disaggregated prefill connection closed before auth handshake".into(),
-            ));
-        };
-        if !ct_eq(handshake.token.as_bytes(), expected.as_bytes()) {
-            return Err(DistributedError::Protocol(
-                "disaggregated prefill authentication failed".into(),
-            ));
-        }
-        Ok(())
     }
 
     /// Accept and handle a single prefill request (useful in tests or
@@ -774,13 +1367,16 @@ impl DisaggregatedPrefillServer {
         F: Fn(PrefillJobRequest, KvStreamWriter) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = DistributedResult<()>> + Send + 'static,
     {
-        let (mut stream, _peer) = self.listener.accept().await?;
+        let (stream, _peer) = self.listener.accept().await?;
         let _ = stream.set_nodelay(true);
-        Self::verify_auth(&mut stream, self.auth_token.as_deref().map(String::as_str)).await?;
-        let Some(req): Option<PrefillJobRequest> = read_framed(&mut stream).await? else {
+        let mut disagg = DisaggStream::server_handshake(stream, self.psk, &self.wire_tag).await?;
+        let Some(req): Option<PrefillJobRequest> =
+            disagg.read_framed(MAX_PREFILL_REQUEST_BYTES).await?
+        else {
             return Ok(());
         };
-        let writer = KvStreamWriter { stream };
+        validate_prefill_request(&req)?;
+        let writer = KvStreamWriter { stream: disagg };
         handler(req, writer).await
     }
 
@@ -794,34 +1390,43 @@ impl DisaggregatedPrefillServer {
         let limiter = Arc::new(tokio::sync::Semaphore::new(
             MAX_CONCURRENT_PREFILL_CONNECTIONS,
         ));
-        let auth_token = self.auth_token;
+        let psk = self.psk;
+        let wire_tag = self.wire_tag;
         loop {
             let permit =
                 limiter.clone().acquire_owned().await.map_err(|_| {
                     DistributedError::Protocol("prefill server limiter closed".into())
                 })?;
-            let (mut stream, _peer) = self.listener.accept().await?;
+            let (stream, peer) = self.listener.accept().await?;
             let _ = stream.set_nodelay(true);
             let h = Arc::clone(&handler);
-            let expected = auth_token.clone();
+            let tag = wire_tag.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                if let Err(e) =
-                    Self::verify_auth(&mut stream, expected.as_deref().map(String::as_str)).await
+                let mut disagg = match DisaggStream::server_handshake(stream, psk, &tag).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::warn!(%peer, "disaggregated prefill rejected peer handshake: {e}");
+                        return;
+                    }
+                };
+                match disagg
+                    .read_framed::<PrefillJobRequest>(MAX_PREFILL_REQUEST_BYTES)
+                    .await
                 {
-                    tracing::warn!("disaggregated prefill rejected unauthorized peer: {e}");
-                    return;
-                }
-                match read_framed::<_, PrefillJobRequest>(&mut stream).await {
                     Ok(Some(req)) => {
-                        let writer = KvStreamWriter { stream };
+                        if let Err(e) = validate_prefill_request(&req) {
+                            tracing::warn!(%peer, "disaggregated prefill rejected invalid request: {e}");
+                            return;
+                        }
+                        let writer = KvStreamWriter { stream: disagg };
                         if let Err(e) = h(req, writer).await {
-                            tracing::warn!("disaggregated prefill handler error: {e}");
+                            tracing::warn!(%peer, "disaggregated prefill handler error: {e}");
                         }
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        tracing::warn!("disaggregated prefill bad request: {e}");
+                        tracing::warn!(%peer, "disaggregated prefill bad request: {e}");
                     }
                 }
             });
@@ -832,13 +1437,18 @@ impl DisaggregatedPrefillServer {
 /// Active decode-side KV stream connected to a remote prefill worker.
 pub struct DisaggregatedKvStream {
     pub header: KvStreamHeader,
-    stream: TcpStream,
+    stream: DisaggStream,
 }
 
 impl DisaggregatedKvStream {
+    /// Whether this stream is protected by Noise `NNpsk0` AEAD encryption.
+    pub fn is_encrypted(&self) -> bool {
+        self.stream.is_encrypted()
+    }
+
     /// Receive the next layer chunk or terminal message (`Done` / `Error`).
     pub async fn next_message(&mut self) -> DistributedResult<Option<KvStreamMessage>> {
-        read_framed(&mut self.stream).await
+        self.stream.read_framed(MAX_KV_FRAME_BYTES).await
     }
 }
 
@@ -849,23 +1459,47 @@ pub struct DisaggregatedDecodeClient;
 impl DisaggregatedDecodeClient {
     /// Connect to `prefill_addr`, send `request`, and read the [`KvStreamHeader`].
     ///
-    /// Uses `PMETAL_CLUSTER_SECRET` if set in the environment.
+    /// Uses `PMETAL_CLUSTER_SECRET` or `~/.pmetal/cluster_secret` when present.
     pub async fn request_prefill(
         prefill_addr: SocketAddr,
         request: &PrefillJobRequest,
     ) -> DistributedResult<DisaggregatedKvStream> {
-        let env_secret = std::env::var("PMETAL_CLUSTER_SECRET")
-            .ok()
-            .filter(|s| !s.is_empty());
-        Self::request_prefill_with_auth(prefill_addr, request, env_secret.as_deref()).await
+        let secret = resolve_default_secret();
+        Self::request_prefill_with_auth(prefill_addr, request, secret.as_deref()).await
     }
 
-    /// Connect to `prefill_addr` with an explicit optional shared-secret token.
+    /// Connect to `prefill_addr` with an explicit optional shared secret (used
+    /// as the Noise `NNpsk0` PSK, never sent in plaintext).
     pub async fn request_prefill_with_auth(
         prefill_addr: SocketAddr,
         request: &PrefillJobRequest,
         auth_token: Option<&str>,
     ) -> DistributedResult<DisaggregatedKvStream> {
+        Self::request_prefill_with_options(
+            prefill_addr,
+            request,
+            auth_token,
+            default_disagg_wire_tag(),
+        )
+        .await
+    }
+
+    /// Connect to `prefill_addr` with an explicit shared secret and
+    /// [`WireCompatibilityTag`].
+    pub async fn request_prefill_with_options(
+        prefill_addr: SocketAddr,
+        request: &PrefillJobRequest,
+        auth_token: Option<&str>,
+        wire_tag: WireCompatibilityTag,
+    ) -> DistributedResult<DisaggregatedKvStream> {
+        validate_prefill_request(request)?;
+        let auth_token = auth_token.filter(|s| !s.trim().is_empty());
+        if !prefill_addr.ip().is_loopback() && auth_token.is_none() && !allow_insecure_disagg() {
+            return Err(DistributedError::Config(format!(
+                "refusing unauthenticated disaggregated prefill connection to non-loopback \
+                 {prefill_addr}; set {CLUSTER_SECRET_ENV} or {ALLOW_INSECURE_DISAGG_ENV}=1"
+            )));
+        }
         let socket = if prefill_addr.is_ipv4() {
             tokio::net::TcpSocket::new_v4()?
         } else {
@@ -873,24 +1507,26 @@ impl DisaggregatedDecodeClient {
         };
         let _ = socket.set_send_buffer_size(4 * 1024 * 1024);
         let _ = socket.set_recv_buffer_size(4 * 1024 * 1024);
-        let mut stream = socket.connect(prefill_addr).await?;
+        let stream = tokio::time::timeout(DISAGG_HANDSHAKE_TIMEOUT, socket.connect(prefill_addr))
+            .await
+            .map_err(|_| {
+                DistributedError::ConnectionTimeout(prefill_addr, DISAGG_HANDSHAKE_TIMEOUT)
+            })??;
         let _ = stream.set_nodelay(true);
-        if let Some(token) = auth_token {
-            write_framed(
-                &mut stream,
-                &AuthHandshake {
-                    token: token.to_string(),
-                },
-            )
-            .await?;
-        }
-        write_framed(&mut stream, request).await?;
-        let header = read_framed::<_, KvStreamHeader>(&mut stream)
+        let psk = auth_token.map(derive_disagg_psk);
+        let mut disagg = DisaggStream::client_handshake(stream, psk, &wire_tag).await?;
+        disagg.write_framed(request).await?;
+        let header = disagg
+            .read_framed::<KvStreamHeader>(MAX_KV_HEADER_BYTES)
             .await?
             .ok_or_else(|| {
                 DistributedError::Protocol("prefill worker closed connection before header".into())
             })?;
-        Ok(DisaggregatedKvStream { header, stream })
+        validate_stream_header(&header)?;
+        Ok(DisaggregatedKvStream {
+            header,
+            stream: disagg,
+        })
     }
 }
 
@@ -1302,11 +1938,12 @@ mod tests {
         let missing = DisaggregatedDecodeClient::request_prefill_with_auth(addr, &req, None).await;
         assert!(missing.is_err(), "missing auth token should be rejected");
 
-        // Matching token succeeds through the same `serve` accept loop.
+        // Matching token succeeds through the same `serve` accept loop over Noise AEAD.
         let mut ok_stream =
             DisaggregatedDecodeClient::request_prefill_with_auth(addr, &req, Some("secret-token"))
                 .await
                 .unwrap();
+        assert!(ok_stream.is_encrypted());
         assert_eq!(ok_stream.header.request_id, "req-auth");
         assert!(matches!(
             ok_stream.next_message().await.unwrap().unwrap(),
@@ -1316,5 +1953,228 @@ mod tests {
             })
         ));
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn disaggregated_refuses_unauthenticated_non_loopback_bind_and_connect() {
+        let bind_err =
+            DisaggregatedPrefillServer::bind_with_auth("0.0.0.0:0".parse().unwrap(), None)
+                .await
+                .err()
+                .expect("unauthenticated non-loopback bind must be refused by default");
+        assert!(
+            matches!(bind_err, DistributedError::Config(_)),
+            "expected Config error, got {bind_err:?}"
+        );
+
+        let req = PrefillJobRequest {
+            request_id: "req-remote".to_owned(),
+            model_id: "test-model".to_owned(),
+            token_ids: vec![1, 2],
+            start_pos: 0,
+            preferred_codec: KvWireCodec::Raw,
+            sparse_warmup: None,
+        };
+        let connect_err = DisaggregatedDecodeClient::request_prefill_with_auth(
+            "192.0.2.1:9999".parse().unwrap(),
+            &req,
+            None,
+        )
+        .await
+        .err()
+        .expect("unauthenticated non-loopback connect must be refused by default");
+        assert!(matches!(connect_err, DistributedError::Config(_)));
+    }
+
+    #[tokio::test]
+    async fn disaggregated_noise_wire_never_exposes_secret_or_kv_plaintext() {
+        let secret = "super-sensitive-cluster-secret-987654";
+        let sentinel_model = "SENTINEL_MODEL_PLAINTEXT_MARKER";
+        let sentinel_marker = b"SENTINEL_KV_TENSOR_BYTES_CONFIDENTIAL";
+        // Repeat marker past 65 KiB to exercise multi-frame Noise AEAD chunking too.
+        let sentinel_kv: Vec<u8> = sentinel_marker
+            .iter()
+            .copied()
+            .cycle()
+            .take(100_000)
+            .collect();
+
+        let server = DisaggregatedPrefillServer::bind_with_auth(
+            "127.0.0.1:0".parse().unwrap(),
+            Some(secret.to_owned()),
+        )
+        .await
+        .unwrap();
+        assert!(server.is_encrypted());
+        let server_addr = server.local_addr();
+
+        let kv_clone = sentinel_kv.clone();
+        let handler = Arc::new(move |req: PrefillJobRequest, mut writer: KvStreamWriter| {
+            let kv = kv_clone.clone();
+            async move {
+                assert!(writer.is_encrypted());
+                writer
+                    .send_header(&KvStreamHeader {
+                        request_id: req.request_id,
+                        model_id: req.model_id,
+                        num_layers: 1,
+                        dtype: KvDtype::F32,
+                        codec: KvWireCodec::Raw,
+                        layout: KvLayout::StandardKv,
+                        start_pos: 0,
+                    })
+                    .await?;
+                writer
+                    .send_kv_layer(KvLayerChunk {
+                        layer_idx: 0,
+                        num_tokens: 2,
+                        n_kv_heads: 1,
+                        head_dim: 4,
+                        keys: kv.clone(),
+                        values: kv,
+                        k_scales: Vec::new(),
+                        v_scales: Vec::new(),
+                    })
+                    .await?;
+                writer
+                    .send_done(KvStreamDone {
+                        total_tokens: 2,
+                        prefill_duration_us: 1,
+                    })
+                    .await?;
+                Ok(())
+            }
+        });
+        let server_task = tokio::spawn(async move { server.accept_one(handler).await });
+
+        // Transparent TCP tap recording every byte flowing in both directions.
+        let tap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tap_addr = tap_listener.local_addr().unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let captured_tap = Arc::clone(&captured);
+        let tap_task = tokio::spawn(async move {
+            let (mut client_side, _) = tap_listener.accept().await.unwrap();
+            let mut server_side = TcpStream::connect(server_addr).await.unwrap();
+            let (mut cr, mut cw) = client_side.split();
+            let (mut sr, mut sw) = server_side.split();
+            let c1 = Arc::clone(&captured_tap);
+            let c2 = Arc::clone(&captured_tap);
+            let a = async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = cr.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    c1.lock().unwrap().extend_from_slice(&buf[..n]);
+                    if sw.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let b = async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = sr.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    c2.lock().unwrap().extend_from_slice(&buf[..n]);
+                    if cw.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let _ = tokio::join!(a, b);
+        });
+
+        let req = PrefillJobRequest {
+            request_id: "req-noise-tap".to_owned(),
+            model_id: sentinel_model.to_owned(),
+            token_ids: vec![10, 20],
+            start_pos: 0,
+            preferred_codec: KvWireCodec::Raw,
+            sparse_warmup: None,
+        };
+        let mut stream =
+            DisaggregatedDecodeClient::request_prefill_with_auth(tap_addr, &req, Some(secret))
+                .await
+                .unwrap();
+        let layer = stream.next_message().await.unwrap().unwrap();
+        match layer {
+            KvStreamMessage::KvLayer(chunk) => assert_eq!(chunk.keys, sentinel_kv),
+            other => panic!("expected KvLayer, got {other:?}"),
+        }
+        assert!(matches!(
+            stream.next_message().await.unwrap().unwrap(),
+            KvStreamMessage::Done(_)
+        ));
+        drop(stream);
+        server_task.await.unwrap().unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), tap_task).await;
+
+        let wire = captured.lock().unwrap().clone();
+        assert!(!wire.is_empty());
+        assert!(
+            !wire.windows(secret.len()).any(|w| w == secret.as_bytes()),
+            "cluster secret appeared in plaintext on TCP wire!"
+        );
+        assert!(
+            !wire
+                .windows(sentinel_model.len())
+                .any(|w| w == sentinel_model.as_bytes()),
+            "model_id appeared in plaintext on Noise-encrypted TCP wire!"
+        );
+        assert!(
+            !wire
+                .windows(sentinel_marker.len())
+                .any(|w| w == sentinel_marker.as_slice()),
+            "KV tensor bytes appeared in plaintext on Noise-encrypted TCP wire!"
+        );
+    }
+
+    #[tokio::test]
+    async fn disaggregated_rejects_mismatched_wire_tag_and_oversized_token_count() {
+        let server_tag = WireCompatibilityTag::new("cluster-a", CURRENT_WIRE_VERSION, "build-1");
+        let client_tag = WireCompatibilityTag::new("cluster-b", CURRENT_WIRE_VERSION, "build-1");
+        let server = DisaggregatedPrefillServer::bind_with_auth(
+            "127.0.0.1:0".parse().unwrap(),
+            Some("shared-key".to_owned()),
+        )
+        .await
+        .unwrap()
+        .with_wire_tag(server_tag);
+        let addr = server.local_addr();
+        let handler = Arc::new(|_req: PrefillJobRequest, _w: KvStreamWriter| async { Ok(()) });
+        let srv = tokio::spawn(async move { server.accept_one(handler).await });
+
+        let req = PrefillJobRequest {
+            request_id: "r1".into(),
+            model_id: "m1".into(),
+            token_ids: vec![1, 2],
+            start_pos: 0,
+            preferred_codec: KvWireCodec::Raw,
+            sparse_warmup: None,
+        };
+        let err = DisaggregatedDecodeClient::request_prefill_with_options(
+            addr,
+            &req,
+            Some("shared-key"),
+            client_tag,
+        )
+        .await
+        .err()
+        .expect("mismatched wire_tag must fail handshake");
+        assert!(
+            matches!(
+                err,
+                DistributedError::NamespaceMismatch { .. } | DistributedError::ClusterMismatch(_)
+            ),
+            "unexpected error for wire_tag mismatch: {err:?}"
+        );
+        let _ = srv.await;
+
+        // Oversized token count rejected before connecting.
+        let mut huge = req;
+        huge.token_ids = vec![1; MAX_PREFILL_TOKENS + 1];
+        assert!(validate_prefill_request(&huge).is_err());
     }
 }

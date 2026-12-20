@@ -1,6 +1,7 @@
-//! Per-architecture checkpoint loaders that predate the generic loader: the
-//! name-by-name assignments for the dense decoders, the Qwen3-Next loader and
-//! the DeepSeek key rename.
+//! Per-architecture checkpoint loader helpers that predate the generic loader:
+//! the Qwen3-Next loader (`load_qwen3_next_weights*`), the Gemma loader and
+//! unread-weight audit (`load_gemma_weights`, `unread_gemma_weights`), and the
+//! Phi fused-QKV splitter (`split_phi_fused_qkv`).
 
 use pmetal_runtime::compat::{Array, ModuleParametersExt};
 use std::collections::{HashMap, HashSet};

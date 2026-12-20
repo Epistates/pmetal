@@ -29,6 +29,12 @@ use serde_json::{Map, Value, json};
 
 const MAX_CACHED_RESPONSES: usize = 256;
 
+/// Maximum number of concurrent `/v1/responses` WebSocket connections.
+pub const MAX_CONCURRENT_WS_CONNECTIONS: usize = 64;
+
+/// Idle read timeout per WebSocket connection on `GET /v1/responses`.
+const WS_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 type ResponseCacheState = (VecDeque<String>, HashMap<String, Vec<ChatMessage>>);
 
 /// Bounded in-memory conversation store enabling stateful `previous_response_id`
@@ -779,10 +785,31 @@ pub async fn responses(
 /// Clients send either `{"type": "response.create", "response": {...}}` or a
 /// top-level `ResponsesRequest` JSON text frame and receive exact Responses
 /// lifecycle frames (`response.created`, deltas, `response.completed`).
+///
+/// Enforces Host DNS-rebinding & Origin CSWSH checks matching the server's
+/// loopback/CORS policy, caps concurrent WebSocket connections via
+/// `AppState::ws_permits`, requires RFC 6455 client masking and cumulative
+/// frame-size bounds, and immediately cancels in-flight generation on incoming
+/// `Close` frames.
 pub async fn responses_ws(
     State(state): State<Arc<AppState>>,
     mut req: Request,
 ) -> Result<Response, ServeError> {
+    if let Err(reason) = state.security.check_host(req.headers()) {
+        tracing::warn!(
+            reason,
+            "blocked WebSocket upgrade with disallowed Host header"
+        );
+        return Ok(crate::server::forbidden_response(reason));
+    }
+    if let Err(reason) = state.security.check_origin(req.headers()) {
+        tracing::warn!(
+            origin = ?req.headers().get(axum::http::header::ORIGIN),
+            reason,
+            "blocked cross-origin WebSocket upgrade (CSWSH protection)"
+        );
+        return Ok(crate::server::forbidden_response(reason));
+    }
     if !crate::websocket::is_upgrade_request(req.headers()) {
         return Err(ServeError::BadRequest(
             "GET /v1/responses requires WebSocket upgrade headers (`Upgrade: websocket`)".into(),
@@ -794,55 +821,267 @@ pub async fn responses_ws(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
         .ok_or_else(|| ServeError::BadRequest("missing Sec-WebSocket-Key".into()))?;
+    let ws_permit = Arc::clone(&state.ws_permits)
+        .try_acquire_owned()
+        .map_err(|_| ServeError::Busy)?;
     let on_upgrade = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
+        let _ws_permit = ws_permit;
         let Ok(upgraded) = on_upgrade.await else {
             return;
         };
-        let mut io = hyper_util::rt::TokioIo::new(upgraded);
-        while let Ok(Some(frame)) = crate::websocket::read_frame(&mut io).await {
-            match frame.opcode {
-                crate::websocket::Opcode::Close => {
-                    let _ = crate::websocket::write_frame(
-                        &mut io,
-                        crate::websocket::Opcode::Close,
-                        &[],
-                    )
-                    .await;
-                    break;
-                }
-                crate::websocket::Opcode::Ping => {
-                    let _ = crate::websocket::write_frame(
-                        &mut io,
-                        crate::websocket::Opcode::Pong,
-                        &frame.payload,
-                    )
-                    .await;
-                }
-                crate::websocket::Opcode::Text
-                    if handle_ws_text_frame(&state, &mut io, &frame.payload)
+        let io = hyper_util::rt::TokioIo::new(upgraded);
+        let (ws_read, mut ws_write) = tokio::io::split(io);
+        let generating = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (mut frame_rx, reader_task) =
+            spawn_ws_reader_task(ws_read, WS_IDLE_TIMEOUT, Arc::clone(&generating));
+
+        while let Some(incoming) = frame_rx.recv().await {
+            match incoming {
+                Ok(frame) => match frame.opcode {
+                    crate::websocket::Opcode::Close => {
+                        let _ = crate::websocket::write_close(
+                            &mut ws_write,
+                            crate::websocket::CLOSE_NORMAL,
+                            "",
+                        )
+                        .await;
+                        break;
+                    }
+                    crate::websocket::Opcode::Ping => {
+                        if crate::websocket::write_frame(
+                            &mut ws_write,
+                            crate::websocket::Opcode::Pong,
+                            &frame.payload,
+                        )
                         .await
-                        .is_err() =>
-                {
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    crate::websocket::Opcode::Text => {
+                        if matches!(
+                            handle_ws_text_frame(
+                                &state,
+                                &mut frame_rx,
+                                &mut ws_write,
+                                &generating,
+                                &frame.payload,
+                            )
+                            .await,
+                            WsLoopAction::Break
+                        ) {
+                            break;
+                        }
+                    }
+                    _ => {}
+                },
+                Err(crate::websocket::WsError::Protocol { code, reason }) => {
+                    let _ = crate::websocket::write_close(&mut ws_write, code, reason).await;
                     break;
                 }
-                _ => {}
+                Err(crate::websocket::WsError::IdleTimeout) => {
+                    let _ = crate::websocket::write_close(
+                        &mut ws_write,
+                        crate::websocket::CLOSE_NORMAL,
+                        "idle timeout",
+                    )
+                    .await;
+                    break;
+                }
+                Err(crate::websocket::WsError::Timeout) => {
+                    let _ = crate::websocket::write_close(
+                        &mut ws_write,
+                        crate::websocket::CLOSE_PROTOCOL_ERROR,
+                        "frame read timeout",
+                    )
+                    .await;
+                    break;
+                }
+                Err(crate::websocket::WsError::Io(_)) => break,
             }
         }
+        reader_task.abort();
     });
     Ok(crate::websocket::switching_protocols_response(&key))
 }
 
+/// Dedicated cancel-safe WebSocket frame reader task.
+///
+/// Preserves [`crate::websocket::FragmentState`] across interleaved Ping/Pong
+/// control frames and ignores between-frame [`crate::websocket::WsError::IdleTimeout`]
+/// while `generating` is `true` so long-running streaming generations are never
+/// killed by a passive client, while still aborting immediately on `Close`,
+/// mid-frame stalls (`Timeout`), protocol violations, or EOF.
+fn spawn_ws_reader_task<R>(
+    mut ws_read: R,
+    idle_timeout: std::time::Duration,
+    generating: Arc<std::sync::atomic::AtomicBool>,
+) -> (
+    tokio::sync::mpsc::Receiver<Result<crate::websocket::Frame, crate::websocket::WsError>>,
+    tokio::task::JoinHandle<()>,
+)
+where
+    R: tokio::io::AsyncReadExt + Unpin + Send + 'static,
+{
+    let (frame_tx, frame_rx) = tokio::sync::mpsc::channel(8);
+    let handle = tokio::spawn(async move {
+        let mut frag_state = crate::websocket::FragmentState::default();
+        loop {
+            match crate::websocket::read_client_frame(&mut ws_read, &mut frag_state, idle_timeout)
+                .await
+            {
+                Ok(Some(frame)) => {
+                    if frame_tx.send(Ok(frame)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(crate::websocket::WsError::IdleTimeout) => {
+                    if generating.load(std::sync::atomic::Ordering::Acquire) {
+                        continue;
+                    }
+                    let _ = frame_tx
+                        .send(Err(crate::websocket::WsError::IdleTimeout))
+                        .await;
+                    break;
+                }
+                Err(err) => {
+                    let _ = frame_tx.send(Err(err)).await;
+                    break;
+                }
+            }
+        }
+    });
+    (frame_rx, handle)
+}
+
+struct GeneratingGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl GeneratingGuard {
+    fn enter(flag: &Arc<std::sync::atomic::AtomicBool>) -> Self {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+        Self(Arc::clone(flag))
+    }
+}
+
+impl Drop for GeneratingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsLoopAction {
+    Continue,
+    Break,
+}
+
+async fn drive_ws_generation_stream<S, W, F>(
+    frame_rx: &mut tokio::sync::mpsc::Receiver<
+        Result<crate::websocket::Frame, crate::websocket::WsError>,
+    >,
+    writer: &mut W,
+    mut stream: std::pin::Pin<Box<S>>,
+    mut on_event: F,
+) -> WsLoopAction
+where
+    S: futures::Stream<Item = ChoiceEvent> + Send,
+    W: tokio::io::AsyncWriteExt + Unpin,
+    F: FnMut(ChoiceEvent) -> Vec<(String, Value)>,
+{
+    loop {
+        tokio::select! {
+            biased;
+            incoming = frame_rx.recv() => {
+                match incoming {
+                    Some(Ok(frame)) => match frame.opcode {
+                        crate::websocket::Opcode::Close => {
+                            let _ = crate::websocket::write_close(
+                                writer,
+                                crate::websocket::CLOSE_NORMAL,
+                                "",
+                            )
+                            .await;
+                            return WsLoopAction::Break;
+                        }
+                        crate::websocket::Opcode::Ping => {
+                            if crate::websocket::write_frame(
+                                writer,
+                                crate::websocket::Opcode::Pong,
+                                &frame.payload,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                return WsLoopAction::Break;
+                            }
+                        }
+                        crate::websocket::Opcode::Pong => {}
+                        _ => {}
+                    },
+                    Some(Err(crate::websocket::WsError::Protocol { code, reason })) => {
+                        let _ = crate::websocket::write_close(writer, code, reason).await;
+                        return WsLoopAction::Break;
+                    }
+                    Some(Err(crate::websocket::WsError::IdleTimeout)) => {
+                        let _ = crate::websocket::write_close(
+                            writer,
+                            crate::websocket::CLOSE_NORMAL,
+                            "idle timeout",
+                        )
+                        .await;
+                        return WsLoopAction::Break;
+                    }
+                    Some(Err(crate::websocket::WsError::Timeout)) => {
+                        let _ = crate::websocket::write_close(
+                            writer,
+                            crate::websocket::CLOSE_PROTOCOL_ERROR,
+                            "frame read timeout",
+                        )
+                        .await;
+                        return WsLoopAction::Break;
+                    }
+                    Some(Err(crate::websocket::WsError::Io(_))) | None => {
+                        return WsLoopAction::Break;
+                    }
+                }
+            }
+            maybe_ev = futures::StreamExt::next(&mut stream) => {
+                let Some(ev) = maybe_ev else {
+                    return WsLoopAction::Continue;
+                };
+                for (_, body) in on_event(ev) {
+                    if crate::websocket::write_text(writer, &body.to_string())
+                        .await
+                        .is_err()
+                    {
+                        return WsLoopAction::Break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn handle_ws_text_frame<W: tokio::io::AsyncWriteExt + Unpin>(
     state: &Arc<AppState>,
+    frame_rx: &mut tokio::sync::mpsc::Receiver<
+        Result<crate::websocket::Frame, crate::websocket::WsError>,
+    >,
     writer: &mut W,
+    generating: &Arc<std::sync::atomic::AtomicBool>,
     payload: &[u8],
-) -> std::io::Result<()> {
+) -> WsLoopAction {
     let val: Value = match serde_json::from_slice(payload) {
         Ok(v) => v,
         Err(e) => {
             let err = json!({"type": "error", "error": {"message": format!("invalid JSON: {e}")}});
-            return crate::websocket::write_text(writer, &err.to_string()).await;
+            return match crate::websocket::write_text(writer, &err.to_string()).await {
+                Ok(()) => WsLoopAction::Continue,
+                Err(_) => WsLoopAction::Break,
+            };
         }
     };
     let req_val = if val.get("type").and_then(|v| v.as_str()) == Some("response.create") {
@@ -855,23 +1094,35 @@ async fn handle_ws_text_frame<W: tokio::io::AsyncWriteExt + Unpin>(
         Err(e) => {
             let err =
                 json!({"type": "error", "error": {"message": format!("invalid request: {e}")}});
-            return crate::websocket::write_text(writer, &err.to_string()).await;
+            return match crate::websocket::write_text(writer, &err.to_string()).await {
+                Ok(()) => WsLoopAction::Continue,
+                Err(_) => WsLoopAction::Break,
+            };
         }
     };
+    let _generating_guard = GeneratingGuard::enter(generating);
     let mut run = match prepare_responses_run(state, parsed).await {
         Ok(r) => r,
         Err(e) => {
             let info = e.describe();
             let err =
                 json!({"type": "error", "error": {"code": info.kind, "message": info.message}});
-            return crate::websocket::write_text(writer, &err.to_string()).await;
+            return match crate::websocket::write_text(writer, &err.to_string()).await {
+                Ok(()) => WsLoopAction::Continue,
+                Err(_) => WsLoopAction::Break,
+            };
         }
     };
     run.builder.store = true;
     for (_, ev) in run.builder.start() {
-        crate::websocket::write_text(writer, &ev.to_string()).await?;
+        if crate::websocket::write_text(writer, &ev.to_string())
+            .await
+            .is_err()
+        {
+            return WsLoopAction::Break;
+        }
     }
-    let mut choice = Box::pin(generate::start_choice(
+    let choice = Box::pin(generate::start_choice(
         state,
         &run.engine,
         &run.prepared.prompt,
@@ -879,24 +1130,21 @@ async fn handle_ws_text_frame<W: tokio::io::AsyncWriteExt + Unpin>(
         Some(&run.plan),
     ));
     let _permit = run.permit;
-    while let Some(ev) = futures::StreamExt::next(&mut choice).await {
-        let out_events = match ev {
-            ChoiceEvent::Piece(piece) => run.builder.piece(piece),
-            ChoiceEvent::PromptLogprobs(_) => Vec::new(),
-            ChoiceEvent::Done(done) => {
-                let text = collect_assistant_text(&run.builder.output);
-                let mut full = run.messages.clone();
-                full.push(ChatMessage::text("assistant", text));
-                state.response_history.insert(run.builder.id.clone(), full);
-                run.builder.finish(&done, run.prompt_tokens)
-            }
-            ChoiceEvent::Failed(fail) => run.builder.fail(&fail),
-        };
-        for (_, body) in out_events {
-            crate::websocket::write_text(writer, &body.to_string()).await?;
+    let prompt_tokens = run.prompt_tokens;
+    let base_messages = run.messages;
+    drive_ws_generation_stream(frame_rx, writer, choice, |ev| match ev {
+        ChoiceEvent::Piece(piece) => run.builder.piece(piece),
+        ChoiceEvent::PromptLogprobs(_) => Vec::new(),
+        ChoiceEvent::Done(done) => {
+            let text = collect_assistant_text(&run.builder.output);
+            let mut full = base_messages.clone();
+            full.push(ChatMessage::text("assistant", text));
+            state.response_history.insert(run.builder.id.clone(), full);
+            run.builder.finish(&done, prompt_tokens)
         }
-    }
-    Ok(())
+        ChoiceEvent::Failed(fail) => run.builder.fail(&fail),
+    })
+    .await
 }
 
 struct PreparedResponsesRun {
@@ -1006,4 +1254,182 @@ fn collect_assistant_text(output: &[Value]) -> String {
         .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
         .collect::<Vec<_>>()
         .join("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::ServedModels;
+    use crate::server::{ServeConfig, build_router_for};
+    use axum::body::Body;
+    use axum::http::{StatusCode, header};
+    use tower::ServiceExt as _;
+
+    #[tokio::test]
+    async fn responses_ws_blocks_cswsh_origin_and_allows_same_origin() {
+        let cfg = ServeConfig::builder().host("127.0.0.1").port(8080).build();
+        let router = build_router_for(ServedModels::default(), &cfg);
+
+        // Cross-origin WebSocket upgrade attempt (CSWSH) must be rejected with 403.
+        let evil_ws = axum::http::Request::get("/v1/responses")
+            .header(header::HOST, "127.0.0.1:8080")
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::UPGRADE, "websocket")
+            .header(header::CONNECTION, "Upgrade")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==") // gitleaks:allow (RFC 6455 sample nonce)
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(evil_ws).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Same-origin WebSocket upgrade succeeds with 101 Switching Protocols.
+        let ok_ws = axum::http::Request::get("/v1/responses")
+            .header(header::HOST, "127.0.0.1:8080")
+            .header(header::ORIGIN, "http://localhost:8080")
+            .header(header::UPGRADE, "websocket")
+            .header(header::CONNECTION, "Upgrade")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==") // gitleaks:allow (RFC 6455 sample nonce)
+            .body(Body::empty())
+            .unwrap();
+        let ok_resp = router.oneshot(ok_ws).await.unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    }
+
+    #[tokio::test]
+    async fn ws_generation_cancels_immediately_on_incoming_close_frame() {
+        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel(4);
+        let (mut client_read, mut server_write) = tokio::io::duplex(4096);
+
+        // Generation stream that never yields a token (simulates slow prefill/decode).
+        let stalled_stream = Box::pin(futures::stream::pending::<ChoiceEvent>());
+
+        frame_tx
+            .send(Ok(crate::websocket::Frame {
+                opcode: crate::websocket::Opcode::Close,
+                payload: Vec::new(),
+            }))
+            .await
+            .unwrap();
+
+        let action = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            drive_ws_generation_stream(&mut frame_rx, &mut server_write, stalled_stream, |_| {
+                Vec::new()
+            }),
+        )
+        .await
+        .expect("Close frame must cancel stalled generation immediately");
+        assert_eq!(action, WsLoopAction::Break);
+
+        // Server replied with Close 1000.
+        let mut state = crate::websocket::FragmentState::default();
+        let reply = crate::websocket::read_server_frame(
+            &mut client_read,
+            &mut state,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+        .expect("server close reply");
+        assert_eq!(reply.opcode, crate::websocket::Opcode::Close);
+        assert_eq!(
+            u16::from_be_bytes([reply.payload[0], reply.payload[1]]),
+            crate::websocket::CLOSE_NORMAL
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_ws_enforces_max_concurrent_connection_semaphore() {
+        let cfg = ServeConfig::builder().host("127.0.0.1").port(8080).build();
+        let (router, state) =
+            crate::server::build_router_for_with_state(ServedModels::default(), &cfg);
+
+        // Exhaust all WebSocket connection permits.
+        let _held = Arc::clone(&state.ws_permits)
+            .try_acquire_many_owned(MAX_CONCURRENT_WS_CONNECTIONS as u32)
+            .unwrap();
+
+        let ws_req = axum::http::Request::get("/v1/responses")
+            .header(header::HOST, "127.0.0.1:8080")
+            .header(header::ORIGIN, "http://localhost:8080")
+            .header(header::UPGRADE, "websocket")
+            .header(header::CONNECTION, "Upgrade")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==") // gitleaks:allow (RFC 6455 sample nonce)
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.oneshot(ws_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "1");
+    }
+
+    #[tokio::test]
+    async fn ws_reader_survives_idle_timeout_while_generating_and_closes_when_idle() {
+        let (_client_write, server_read) = tokio::io::duplex(4096);
+        let (mut client_read, mut server_write) = tokio::io::duplex(4096);
+        let generating = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = GeneratingGuard::enter(&generating);
+        let (mut frame_rx, reader_task) = spawn_ws_reader_task(
+            server_read,
+            std::time::Duration::from_millis(25),
+            Arc::clone(&generating),
+        );
+
+        // 1. Active generation exceeding 3x the idle timeout must NOT be aborted.
+        let slow_stream = Box::pin(futures::stream::unfold(0u8, |step| async move {
+            if step == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+                Some((
+                    ChoiceEvent::Piece(Piece::Content {
+                        text: "hello".into(),
+                        logprobs: Vec::new(),
+                    }),
+                    1,
+                ))
+            } else {
+                None
+            }
+        }));
+        let action = drive_ws_generation_stream(
+            &mut frame_rx,
+            &mut server_write,
+            slow_stream,
+            |ev| match ev {
+                ChoiceEvent::Piece(Piece::Content { text, .. }) => {
+                    vec![("delta".into(), json!({ "delta": text }))]
+                }
+                _ => Vec::new(),
+            },
+        )
+        .await;
+        assert_eq!(
+            action,
+            WsLoopAction::Continue,
+            "active streaming generation must survive past idle timeout"
+        );
+        drop(guard);
+
+        // Verify the streamed token frame arrived cleanly.
+        let mut frag = crate::websocket::FragmentState::default();
+        let out = crate::websocket::read_server_frame(
+            &mut client_read,
+            &mut frag,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+        .expect("token frame");
+        assert_eq!(out.opcode, crate::websocket::Opcode::Text);
+        assert!(String::from_utf8(out.payload).unwrap().contains("hello"));
+
+        // 2. Once generation finishes (`generating == false`), idle socket reports IdleTimeout.
+        let idle_res = tokio::time::timeout(std::time::Duration::from_millis(200), frame_rx.recv())
+            .await
+            .expect("idle non-generating connection must time out")
+            .expect("idle timeout event");
+        assert!(matches!(
+            idle_res,
+            Err(crate::websocket::WsError::IdleTimeout)
+        ));
+        reader_task.abort();
+    }
 }

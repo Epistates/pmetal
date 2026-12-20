@@ -717,6 +717,53 @@ mod tests {
     }
 
     #[test]
+    fn glm_moe_dsa_alias_accepts_deepseek_mla_and_dsa_config_keys() {
+        let cfg = json!({
+            "model_type": "glm_moe_dsa",
+            "architectures": ["GlmMoeDsaForCausalLM"],
+            "vocab_size": 154880,
+            "hidden_size": 4096,
+            "intermediate_size": 12288,
+            "moe_intermediate_size": 2048,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 32,
+            "n_shared_experts": 1,
+            "n_routed_experts": 16,
+            "routed_scaling_factor": 2.5,
+            "kv_lora_rank": 512,
+            "q_lora_rank": 1536,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 128,
+            "qk_nope_head_dim": 128,
+            "norm_topk_prob": true,
+            "n_group": 8,
+            "topk_group": 4,
+            "num_experts_per_tok": 4,
+            "moe_layer_freq": 1,
+            "first_k_dense_replace": 1,
+            "max_position_embeddings": 131072,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 1000000.0,
+            "attention_bias": false,
+            "tie_word_embeddings": false,
+            "index_topk": 2048,
+            "index_n_heads": 64,
+            "index_head_dim": 128,
+        });
+        assert_eq!(
+            ModelArchitecture::resolve_config(&cfg).unwrap(),
+            ModelArchitecture::DeepSeek
+        );
+        let parsed: crate::architectures::deepseek::DeepSeekConfig =
+            serde_json::from_value(cfg).expect("glm_moe_dsa config must parse as DeepSeekConfig");
+        assert_eq!(parsed.kv_lora_rank, 512);
+        assert_eq!(parsed.index_topk, Some(2048));
+        assert_eq!(parsed.index_n_heads, Some(64));
+        assert_eq!(parsed.index_head_dim, Some(128));
+    }
+
+    #[test]
     fn a_bundled_mtp_head_runs_as_its_target() {
         assert_eq!(
             ModelArchitecture::resolve("qwen3_5_mtp", &[]).unwrap(),

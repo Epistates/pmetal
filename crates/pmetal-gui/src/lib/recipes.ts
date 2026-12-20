@@ -73,7 +73,6 @@ const TRAIN_RECIPES: readonly TrainingRecipe<'train'>[] = [
       full_finetune: 'true',
       cut_cross_entropy: 'true',
       no_gradient_checkpointing: 'false',
-      quantization: 'none',
       optimizer: 'adamw',
       learning_rate: '0.00002',
       batch_size: '1',

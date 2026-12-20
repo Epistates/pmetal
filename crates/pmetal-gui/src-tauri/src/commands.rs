@@ -1400,11 +1400,11 @@ pub async fn run_dataset_tool(
 
 #[tauri::command]
 pub async fn list_native_plugins(state: State<'_, AppState>) -> Result<serde_json::Value> {
-    let out = run_pmetal_subcommand(&state, vec!["plugin".into(), "list".into()], 10).await;
+    let out = run_pmetal_subcommand(&state, vec!["plugin".into(), "list".into()], 10).await?;
     let dir = dirs::home_dir().map(|h| h.join(".pmetal/plugins"));
     Ok(serde_json::json!({
         "directory": dir.map(|d| d.display().to_string()),
-        "output": out.unwrap_or_else(|e| e.message().to_string()),
+        "output": out,
     }))
 }
 
@@ -1423,7 +1423,8 @@ pub async fn list_mcp_configs() -> Result<serde_json::Value> {
     let raw = tokio::fs::read_to_string(&path)
         .await
         .map_err(|e| AppError::new(format!("Could not read {}: {e}", path.display())))?;
-    let val: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::json!({}));
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| AppError::new(format!("Could not parse {}: {e}", path.display())))?;
     let servers: Vec<serde_json::Value> = val
         .get("mcpServers")
         .and_then(|s| s.as_object())

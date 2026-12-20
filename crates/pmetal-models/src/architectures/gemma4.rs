@@ -547,7 +547,7 @@ impl Gemma4PerLayerInputs {
         self.embed_tokens.weight = Param::new(Array::zeros_f32(&[1, 1]));
     }
 
-    pub fn compute(&self, input_ids: &Array, inputs_embeds: &Array) -> Array {
+    pub fn compute(&self, input_ids: &Array, inputs_embeds: &Array) -> Result<Array, Exception> {
         let ge_zero = ops::greater_equal(input_ids, &Array::from_i32(0));
         let lt_vocab = ops::less(input_ids, &Array::from_i32(self.vocab_size));
         let mask = ops::logical_and(&ge_zero, &lt_vocab);
@@ -556,7 +556,7 @@ impl Gemma4PerLayerInputs {
         let per_layer_embeds = match &self.disk_embed_tokens {
             Some(disk) => disk
                 .gather_array(&safe_input_ids)
-                .unwrap_or_else(|e| panic!("Gemma 4 disk PLE lookup failed: {e}")),
+                .map_err(|e| Exception::custom(format!("Gemma 4 disk PLE lookup failed: {e}")))?,
             None => self.embed_tokens.forward(&safe_input_ids),
         }
         .multiply(&Array::from_f32(self.embed_scale))
@@ -577,9 +577,9 @@ impl Gemma4PerLayerInputs {
                 self.per_layer_dim,
             ]);
         let projection = self.projection_norm.forward(&projection);
-        projection
+        Ok(projection
             .add(&per_layer_embeds)
-            .multiply(&Array::from_f32(self.input_scale))
+            .multiply(&Array::from_f32(self.input_scale)))
     }
 }
 
@@ -1684,7 +1684,8 @@ impl Gemma4Model {
         let per_layer_inputs = self
             .per_layer_inputs
             .as_ref()
-            .map(|inputs| inputs.compute(input_ids, &h));
+            .map(|inputs| inputs.compute(input_ids, &h))
+            .transpose()?;
         if let Some(buf) = capture.as_deref_mut()
             && buf.wants_embedding()
         {
@@ -1733,10 +1734,14 @@ impl Gemma4Model {
     ) -> Result<Array, Exception> {
         let seq_len = inputs_embeds.dim(1);
         let image_mask = ops::equal(input_ids, &Array::from_i32(image_token_id as i32));
-        let per_layer_inputs = self.per_layer_inputs.as_ref().map(|inputs| {
-            let safe_ids = ops::where_fn(&image_mask, &ops::zeros_like(input_ids), input_ids);
-            inputs.compute(&safe_ids, inputs_embeds)
-        });
+        let per_layer_inputs = self
+            .per_layer_inputs
+            .as_ref()
+            .map(|inputs| {
+                let safe_ids = ops::where_fn(&image_mask, &ops::zeros_like(input_ids), input_ids);
+                inputs.compute(&safe_ids, inputs_embeds)
+            })
+            .transpose()?;
 
         let (auto_full, auto_sliding) = if mask.is_none()
             && matches!(
@@ -3251,5 +3256,72 @@ mod moe_tests {
         let len = (4 * VOCAB) as usize;
         let diff = max_abs_diff(&ref_logits, &got_logits, len);
         assert!(diff < 1e-3, "gemma4 PLE offload + donor diff = {diff}");
+    }
+
+    #[test]
+    #[serial]
+    fn disk_ple_lookup_failure_returns_err_instead_of_panicking() {
+        use pmetal_runtime::disk_embedding::{DiskEmbeddingTable, DiskRowRange, RowEncoding};
+
+        let mut config = tiny_config(false);
+        config.hidden_size_per_layer_input = Some(8);
+        config.vocab_size_per_layer_input = Some(VOCAB);
+
+        let dir = tempfile::tempdir().unwrap();
+        let truncated_path = dir.path().join("truncated_ple.bin");
+        // Empty file: any row read hits UnexpectedEof.
+        std::fs::write(&truncated_path, []).unwrap();
+        let file = Arc::new(std::fs::File::open(&truncated_path).unwrap());
+
+        let total_ple_dim = (config.num_hidden_layers * config.per_layer_input_dim()) as usize;
+        let table = Arc::new(DiskEmbeddingTable::new(
+            vec![DiskRowRange {
+                file,
+                start: 0,
+                rows: config.per_layer_input_vocab_size() as u64,
+                scales: None,
+                biases: None,
+            }],
+            total_ple_dim,
+            RowEncoding::Bf16,
+            Dtype::Bfloat16,
+        ));
+
+        let mut model = Gemma4ForCausalLM::new(config).unwrap();
+        model
+            .model
+            .per_layer_inputs
+            .as_mut()
+            .unwrap()
+            .set_disk_embed_tokens(table);
+
+        let ids = Array::from_slice(&[1i32, 2], &[1, 2]);
+        let embeds = Array::zeros_f32(&[1, 2, HIDDEN]);
+
+        // Direct compute() returns Err instead of panicking.
+        let compute_err = model
+            .model
+            .per_layer_inputs
+            .as_ref()
+            .unwrap()
+            .compute(&ids, &embeds)
+            .expect_err("truncated disk PLE file must return Err");
+        assert!(
+            compute_err
+                .to_string()
+                .contains("Gemma 4 disk PLE lookup failed"),
+            "unexpected error: {compute_err}"
+        );
+
+        // Full model forward() propagates the Err cleanly.
+        let fwd_err = model
+            .forward(&ids, None)
+            .expect_err("model forward must propagate disk PLE Err");
+        assert!(
+            fwd_err
+                .to_string()
+                .contains("Gemma 4 disk PLE lookup failed"),
+            "unexpected error: {fwd_err}"
+        );
     }
 }

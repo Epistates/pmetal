@@ -68,7 +68,7 @@ impl NativeCache {
                 q.collect_mut(&mut to_eval);
             }
             if let Some(ref mut tq) = c.turboquant {
-                tq.eval_and_detach_gpu_state();
+                tq.collect_gpu_state_mut(&mut to_eval);
             }
         }
         bridge::eval_and_detach_many(&mut to_eval);

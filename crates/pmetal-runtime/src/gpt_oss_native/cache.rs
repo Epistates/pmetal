@@ -40,6 +40,9 @@ pub struct KvLayerCache {
 pub struct NativeCache {
     pub kv_caches: Vec<KvLayerCache>,
     pub rope_offset: i32,
+    /// Shared TurboQuant runtime state (rotation matrices, codebooks) built once
+    /// and shared across all full-attention layers.
+    pub turboquant_state: Option<std::sync::Arc<crate::turboquant::TurboQuantState>>,
 }
 
 impl NativeCache {
@@ -83,7 +86,7 @@ impl NativeCache {
                 q.collect_mut(&mut to_eval);
             }
             if let Some(ref mut tq) = c.turboquant {
-                tq.eval_and_detach_gpu_state();
+                tq.collect_gpu_state_mut(&mut to_eval);
             }
         }
         bridge::eval_and_detach_many(&mut to_eval);
@@ -125,17 +128,28 @@ impl NativeCache {
         NativeCache {
             kv_caches,
             rope_offset: 0,
+            turboquant_state: None,
         }
     }
 
     /// Create a cache with TurboQuant compression on full-attention layers.
     ///
     /// Sliding-window layers keep their fixed-size ring in the model dtype;
-    /// full-attention layers use TurboQuant with per-head attention sinks.
+    /// full-attention layers share one [`crate::turboquant::TurboQuantState`]
+    /// (rotation matrices and codebooks) instead of duplicating them per layer.
     pub fn new_with_turboquant(
         weights: &NativeWeights,
         config: crate::turboquant::TurboQuantConfig,
     ) -> Self {
+        let tq_state = weights
+            .layers
+            .iter()
+            .find(|lw| !lw.attn_is_sliding)
+            .map(|lw| {
+                let head_dim = lw.attn_head_dim as usize;
+                crate::turboquant::build_state(head_dim, head_dim, config)
+            });
+
         let kv_caches = weights
             .layers
             .iter()
@@ -151,7 +165,12 @@ impl NativeCache {
                 turboquant: if lw.attn_is_sliding {
                     None
                 } else {
-                    Some(crate::turboquant::new_cache(config))
+                    tq_state.as_ref().map(|state| {
+                        crate::turboquant::new_cache_with_state(
+                            config,
+                            std::sync::Arc::clone(state),
+                        )
+                    })
                 },
             })
             .collect();
@@ -159,6 +178,7 @@ impl NativeCache {
         NativeCache {
             kv_caches,
             rope_offset: 0,
+            turboquant_state: tq_state,
         }
     }
 }
@@ -169,5 +189,125 @@ impl std::fmt::Debug for NativeCache {
             .field("layers", &self.kv_caches.len())
             .field("rope_offset", &self.rope_offset)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::super::weights::LayerWeights;
+    use super::super::{GptOssConfig, GptOssExperts};
+    use super::*;
+    use crate::compat::Dtype;
+    use crate::native_weight::{EmbeddingWeight, LayerWeight};
+    use crate::turboquant::TurboQuantConfig;
+
+    fn synthetic_weights(layer_sliding: &[bool], head_dim: i32) -> NativeWeights {
+        let dtype = Dtype::Float32.as_i32();
+        let cfg: GptOssConfig = serde_json::from_value(serde_json::json!({ "head_dim": head_dim }))
+            .expect("synthetic gpt_oss config");
+        let rotary = cfg.rotary().expect("rotary");
+        let z1 = || InlineArray::zeros(&[1], dtype);
+        let z2 = || InlineArray::zeros(&[1, 1], dtype);
+        let z3 = || InlineArray::zeros(&[1, 1, 1], dtype);
+
+        let layers = layer_sliding
+            .iter()
+            .map(|&is_sliding| LayerWeights {
+                input_ln_w: z1(),
+                input_ln_eps: 1e-5,
+                post_ln_w: z1(),
+                post_ln_eps: 1e-5,
+                attn_q: LayerWeight::Dense(z2()),
+                attn_q_b: None,
+                attn_k: LayerWeight::Dense(z2()),
+                attn_k_b: None,
+                attn_v: LayerWeight::Dense(z2()),
+                attn_v_b: None,
+                attn_o: LayerWeight::Dense(z2()),
+                attn_o_b: None,
+                attn_sinks: z1(),
+                attn_n_heads: 2,
+                attn_n_kv_heads: 2,
+                attn_head_dim: head_dim,
+                attn_scale: 1.0 / (head_dim as f32).sqrt(),
+                attn_rotary: rotary.clone(),
+                attn_is_sliding: is_sliding,
+                attn_sliding_window: 128,
+                moe_router: LayerWeight::Dense(z2()),
+                moe_router_b: z1(),
+                moe_experts: GptOssExperts {
+                    gate: LayerWeight::Dense(z3()),
+                    up: LayerWeight::Dense(z3()),
+                    down: LayerWeight::Dense(z3()),
+                    gate_bias: z2(),
+                    up_bias: z2(),
+                    down_bias: z2(),
+                },
+                moe_top_k: 1,
+                swiglu_alpha: 1.702,
+                swiglu_limit: 7.0,
+            })
+            .collect();
+
+        NativeWeights {
+            embed_w: EmbeddingWeight::Dense(z2()),
+            final_norm_w: z1(),
+            final_norm_eps: 1e-5,
+            lm_head_w: None,
+            tie_word_embeddings: true,
+            layers,
+            model_dtype: dtype,
+        }
+    }
+
+    #[test]
+    fn turboquant_shares_one_state_arc_across_all_full_attention_layers() {
+        let weights = synthetic_weights(&[true, false, true, false, false], 64);
+        let cfg = TurboQuantConfig::uniform(4, 4)
+            .with_recent_window(Some(32))
+            .with_sink_tokens(4);
+        let mut cache = NativeCache::new_with_turboquant(&weights, cfg);
+
+        let shared = cache
+            .turboquant_state
+            .as_ref()
+            .expect("shared TurboQuantState must be constructed once");
+        assert!(cache.kv_caches[0].turboquant.is_none());
+        assert!(cache.kv_caches[2].turboquant.is_none());
+
+        let full_layers = [1usize, 3, 4];
+        for &idx in &full_layers {
+            let tq = cache.kv_caches[idx]
+                .turboquant
+                .as_ref()
+                .expect("full-attention layer must hold TurboQuant cache");
+            let layer_state = tq.state.as_ref().expect("pre-attached shared state");
+            assert!(
+                Arc::ptr_eq(shared, layer_state),
+                "layer {idx} must share the exact same Arc<TurboQuantState>"
+            );
+        }
+
+        // Exercise batched `eval_and_detach_states` across all layers at once.
+        let k = InlineArray::zeros(&[1, 2, 8, 64], Dtype::Float32.as_i32());
+        let v = InlineArray::zeros(&[1, 2, 8, 64], Dtype::Float32.as_i32());
+        for &idx in &full_layers {
+            cache.kv_caches[idx]
+                .turboquant
+                .as_mut()
+                .expect("tq")
+                .append(&k, &v)
+                .expect("append");
+        }
+        cache.eval_and_detach_states();
+        for &idx in &full_layers {
+            assert_eq!(
+                cache.kv_caches[idx].turboquant.as_ref().expect("tq").len(),
+                8
+            );
+        }
+        crate::check_unobserved_error().expect("no bridge op failed");
     }
 }

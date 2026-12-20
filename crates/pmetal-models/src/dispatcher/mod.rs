@@ -37,8 +37,8 @@ pub struct DynamicModelLoadOptions {
     /// memory and of the bytes a decode step reads. For inference; training
     /// wants the dense base (or QLoRA, asked for).
     ///
-    /// Honoured by every decoder architecture except Qwen4-Exp, Mllama and the
-    /// encoder and diffusion models
+    /// Honoured by every decoder architecture except Mllama, plus the
+    /// encoder and diffusion models (`Bert`, `DiffusionGemma`)
     /// ([`ModelArchitecture::keeps_quantized_packed`]); those unpack, and log
     /// that they did.
     pub keep_quantized: bool,
@@ -3461,9 +3461,9 @@ impl DynamicModel {
     /// Enable SSD-offloaded MoE inference: each sparse layer reads the experts
     /// its tokens route to from `experts_dir`.
     ///
-    /// Supported across all 10 MoE architectures: Qwen3Next, Qwen4Exp,
-    /// Qwen3MoE, DeepSeek, MiniCPM5-MoE, Gemma 4 MoE, Llama 4, Granite MoE,
-    /// Nemotron-H MoE, and Inkling 2 MoE.
+    /// Supported across all 13 MoE architectures: Qwen3Next, Qwen4Exp,
+    /// Qwen3MoE, Mixtral, Olmoe, Glm4Moe, DeepSeek, MiniCPM5-MoE, Gemma 4 MoE,
+    /// Llama 4, Granite MoE, Nemotron-H MoE, and Inkling 2 MoE.
     /// The `experts_dir` should contain packed expert files from `pmetal pack-experts`.
     pub fn enable_expert_offloading(&mut self, experts_dir: &Path) -> Result<(), Exception> {
         match self {
@@ -3481,7 +3481,7 @@ impl DynamicModel {
             Self::NemotronH(m) => m.enable_expert_offloading(experts_dir),
             Self::Inkling2(m) => m.enable_expert_offloading(experts_dir),
             _ => Err(Exception::custom(
-                "expert offloading is only supported for MoE architectures (qwen3_next, qwen4_exp, qwen3_moe, deepseek, minicpm5_moe, gemma4, llama4, granite, nemotron_h, inkling2)",
+                "expert offloading is only supported for MoE architectures (qwen3_next, qwen4_exp, qwen3_moe, mixtral, olmoe, glm4_moe, deepseek, minicpm5_moe, gemma4, llama4, granite, nemotron_h, inkling2)",
             )),
         }
     }
@@ -3521,7 +3521,7 @@ impl DynamicModel {
                 m.enable_expert_offloading_with_slab_bytes(experts_dir, slab_bytes)
             }
             _ => Err(Exception::custom(
-                "expert offloading is only supported for MoE architectures (qwen3_next, qwen4_exp, qwen3_moe, deepseek, minicpm5_moe, gemma4, llama4, granite, nemotron_h, inkling2)",
+                "expert offloading is only supported for MoE architectures (qwen3_next, qwen4_exp, qwen3_moe, mixtral, olmoe, glm4_moe, deepseek, minicpm5_moe, gemma4, llama4, granite, nemotron_h, inkling2)",
             )),
         }
     }
@@ -3547,7 +3547,7 @@ impl DynamicModel {
             Self::NemotronH(m) => m.enable_expert_offloading_with_options(experts_dir, options),
             Self::Inkling2(m) => m.enable_expert_offloading_with_options(experts_dir, options),
             _ => Err(Exception::custom(
-                "expert offloading is only supported for MoE architectures (qwen3_next, qwen4_exp, qwen3_moe, deepseek, minicpm5_moe, gemma4, llama4, granite, nemotron_h, inkling2)",
+                "expert offloading is only supported for MoE architectures (qwen3_next, qwen4_exp, qwen3_moe, mixtral, olmoe, glm4_moe, deepseek, minicpm5_moe, gemma4, llama4, granite, nemotron_h, inkling2)",
             )),
         }
     }

@@ -28,11 +28,13 @@ pub fn project_lm_head(
 }
 
 /// Default post-prefill cache preparation: evaluate/detach cache tensors and
-/// release temporary prefill buffers from the MLX allocator cache.
+/// release temporary prefill buffers from the MLX allocator cache once cleanly.
 #[inline]
 pub fn clear_after_eval_and_detach(eval_and_detach: impl FnOnce()) {
     eval_and_detach();
-    crate::inline_array::clear_cache();
+    if !crate::env_flag::env_flag!("PMETAL_SKIP_CLEAR_CACHE") {
+        crate::inline_array::clear_cache();
+    }
 }
 
 /// Run the full pipelined generation loop (`prime_generation` followed by
@@ -53,7 +55,7 @@ pub fn generate_pipelined<W, C>(
     if max_tokens == 0 {
         return (Vec::new(), None);
     }
-    let current_y = crate::decode::prime_generation(
+    let primed = crate::decode::prime_generation(
         tag,
         model_dtype,
         weights,
@@ -69,7 +71,7 @@ pub fn generate_pipelined<W, C>(
         tag,
         weights,
         cache,
-        current_y,
+        primed,
         max_tokens,
         sampler,
         true,
@@ -104,7 +106,7 @@ pub fn run_benchmark_trial<W, C>(
         prefill_chunk,
         forward_step_last,
     );
-    let current_y = crate::decode::prime_generation(
+    let primed = crate::decode::prime_generation(
         tag,
         model_dtype,
         weights,
@@ -124,7 +126,7 @@ pub fn run_benchmark_trial<W, C>(
             tag,
             weights,
             cache,
-            current_y,
+            primed,
             generation_tokens - 1,
             sampler,
             false,
@@ -134,7 +136,9 @@ pub fn run_benchmark_trial<W, C>(
         debug_assert_eq!(generated_tail.len(), generation_tokens - 1);
         generation_tic.elapsed().as_secs_f64()
     } else {
-        crate::inline_array::synchronize();
+        // Dropping `primed` synchronizes the generation stream and restores
+        // defaults before peak memory is sampled.
+        drop(primed);
         f64::MIN_POSITIVE
     };
 

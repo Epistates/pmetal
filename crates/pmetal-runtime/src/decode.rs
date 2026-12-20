@@ -1485,28 +1485,81 @@ pub fn quantized_sdpa_with_qjl(
     }
 }
 
-/// A generation's stream and memory limits, held for as long as it decodes:
-/// this thread's generation stream as the default stream
-/// ([`GenerationStream`](crate::inline_array::GenerationStream)) and the
-/// wired memory limit at the device's recommended maximum
-/// ([`WiredLimit`](crate::inline_array::WiredLimit)). Dropping it waits for the stream's
-/// pending work and puts both back, on every path out of the generation, a
-/// panic included (a default stream left pointing at the generation stream
-/// makes array destructors race Metal's teardown).
-#[must_use = "the stream and the limit are in force only while this lives"]
+/// A generation's stream, memory limits, and OS latency assertion, held for as
+/// long as it decodes: this thread's generation stream as the default stream
+/// ([`GenerationStream`](crate::inline_array::GenerationStream)), the wired
+/// memory limit at the device's recommended maximum
+/// ([`WiredLimit`](crate::inline_array::WiredLimit)), and the macOS
+/// `NSActivityLatencyCritical | NSActivityUserInitiated` assertion
+/// ([`LatencyGuard`](crate::memory::LatencyGuard)). Dropping it waits for the
+/// stream's pending work and puts everything back, on every path out of the
+/// generation, a panic included (a default stream left pointing at the
+/// generation stream makes array destructors race Metal's teardown).
+#[must_use = "the stream, wired limit, and latency activity are in force only while this lives"]
 pub struct GenerationSession {
-    // The stream is released first, then the limit.
+    // Drop order: synchronize & restore the stream first, then restore the
+    // wired memory limit, then release the latency-critical OS activity.
     _stream: crate::inline_array::GenerationStream,
     _wired: crate::inline_array::WiredLimit,
+    _latency: crate::memory::LatencyGuard,
 }
 
 impl GenerationSession {
-    /// Enter the generation stream and raise the wired limit.
+    /// Enter the generation stream, raise the wired limit, and acquire the
+    /// latency-critical activity guard.
     pub fn enter() -> Self {
         Self {
             _stream: crate::inline_array::GenerationStream::enter(),
             _wired: crate::inline_array::WiredLimit::max(),
+            _latency: crate::memory::LatencyGuard::for_generation(),
         }
+    }
+
+    /// Whether this session currently holds an active OS latency-critical
+    /// activity guard.
+    #[inline]
+    pub fn is_latency_guard_active(&self) -> bool {
+        self._latency.is_active()
+    }
+}
+
+/// The asynchronously-primed first decode token paired with the live
+/// [`GenerationSession`] that queued it.
+///
+/// Passing this directly from [`prime_generation`] into
+/// [`generate_from_primed_sample`] keeps the generation stream, wired memory
+/// limit, and latency assertion continuously active across the handoff so
+/// step 0's `async_eval_ref()` overlaps with step 1's graph enqueue instead of
+/// stalling on a premature session drop.
+#[must_use = "holds the active GenerationSession and primed async token"]
+pub struct PrimedSample {
+    // Declared before `current_y` so dropping `PrimedSample` directly
+    // synchronizes and restores the default stream before dropping `current_y`.
+    session: GenerationSession,
+    /// The asynchronously evaluated first decode token (`[1]`).
+    pub current_y: InlineArray,
+}
+
+impl PrimedSample {
+    /// Inspect the primed token without dropping the active session.
+    #[inline]
+    pub fn token(&self) -> &InlineArray {
+        &self.current_y
+    }
+
+    /// Whether the underlying [`GenerationSession`] holds an active OS latency guard.
+    #[inline]
+    pub fn is_latency_guard_active(&self) -> bool {
+        self.session.is_latency_guard_active()
+    }
+
+    /// End the session (synchronizing and restoring defaults) and return the
+    /// primed token array.
+    #[inline]
+    pub fn into_token(self) -> InlineArray {
+        let Self { session, current_y } = self;
+        drop(session);
+        current_y
     }
 }
 
@@ -1548,8 +1601,13 @@ pub fn begin_generation_session_preserve_peak_silent(
     begin_generation_session_impl(tag, model_dtype, false, false)
 }
 
-/// Prime a decode loop by preparing the cache, running one forward step, and
-/// asynchronously sampling the first decode token.
+/// Prime a decode loop by entering a [`GenerationSession`], preparing the
+/// cache, running one forward step, and asynchronously sampling the first
+/// decode token.
+///
+/// Returns a [`PrimedSample`] carrying both the primed async token and the
+/// live [`GenerationSession`] so [`generate_from_primed_sample`] continues on
+/// the same generation stream without a mid-handoff stall or wired-limit reset.
 #[allow(clippy::too_many_arguments)]
 pub fn prime_generation<Weights, Cache>(
     tag: &str,
@@ -1562,23 +1620,31 @@ pub fn prime_generation<Weights, Cache>(
     log_session: bool,
     mut prepare_cache: impl FnMut(&mut Cache),
     mut forward_step: impl FnMut(&Weights, &InlineArray, &mut Cache) -> InlineArray,
-) -> InlineArray {
-    // Held until the first token is queued: the stream is restored (after
-    // waiting for that token's forward, which the loop would wait for first
-    // anyway) when this returns, and the decode loop enters its own.
-    let _session = begin_generation_session_impl(tag, model_dtype, reset_peak_memory, log_session);
+) -> PrimedSample {
+    let _ = (tag, model_dtype, log_session);
+    if reset_peak_memory {
+        crate::inline_array::reset_peak_memory();
+    }
+    let session = GenerationSession::enter();
     prepare_cache(cache);
+    // Clear prefill temporaries once after `prepare_cache` (skipping if the
+    // engine's `prepare_cache` already cleared the cache or clearing is disabled).
+    if !crate::env_flag::env_flag!("PMETAL_SKIP_CLEAR_CACHE")
+        && crate::inline_array::get_cache_memory() > 0
+    {
+        crate::inline_array::clear_cache();
+    }
 
     let input_token = InlineArray::from_i32(first_token as i32).reshape(&[1, 1]);
     let logits = forward_step(weights, &input_token, cache);
     let logits_2d = logits.squeeze(1);
     let current_y = sampler.sample(&logits_2d);
     current_y.async_eval_ref();
-    current_y
+    PrimedSample { session, current_y }
 }
 
 /// Continue generation from an already-primed async sample, drawing every
-/// token with `sampler` (the one that drew `current_y`).
+/// token with `sampler` (the one that drew `primed.current_y`).
 ///
 /// `on_token` sees each token as it is drawn and returns `false` to stop
 /// after it. The tokens returned are all those `on_token` saw, the one it
@@ -1589,7 +1655,7 @@ pub fn generate_from_primed_sample<Weights, Cache>(
     tag: &str,
     weights: &Weights,
     cache: &mut Cache,
-    current_y: InlineArray,
+    primed: PrimedSample,
     max_tokens: usize,
     sampler: DecodeSampler,
     log_stats: bool,
@@ -1600,7 +1666,7 @@ pub fn generate_from_primed_sample<Weights, Cache>(
         tag,
         weights,
         cache,
-        current_y,
+        primed,
         max_tokens,
         sampler,
         log_stats,
@@ -1619,7 +1685,7 @@ fn decode_from_primed_sample<Weights, Cache>(
     tag: &str,
     weights: &Weights,
     cache: &mut Cache,
-    mut current_y: InlineArray,
+    primed: PrimedSample,
     max_tokens: usize,
     mut sampler: DecodeSampler,
     log_stats: bool,
@@ -1628,9 +1694,13 @@ fn decode_from_primed_sample<Weights, Cache>(
     mut now: impl FnMut() -> std::time::Instant,
     mut read: impl FnMut(&InlineArray) -> u32,
 ) -> (Vec<u32>, Option<DecodeMetrics>) {
-    // On the generation stream and under the raised wired limit until the
-    // loop is done, whichever way it ends.
-    let _session = GenerationSession::enter();
+    // Keep the handed-off session alive on the generation stream until the loop
+    // finishes, whichever way it exits. `_session` is declared after `current_y`
+    // so Rust drops `_session` first (synchronizing the stream and restoring
+    // the default stream) before `current_y`, `sampler`, and the caller's
+    // weights/cache are dropped.
+    let mut current_y = primed.current_y;
+    let _session = primed.session;
     let mut tokens = Vec::with_capacity(max_tokens);
     let mut step_times = Vec::new();
 
@@ -1745,7 +1815,10 @@ mod tests {
             "TEST",
             &(),
             &mut (),
-            InlineArray::from_i32(2).reshape(&[1]),
+            PrimedSample {
+                session: GenerationSession::enter(),
+                current_y: InlineArray::from_i32(2).reshape(&[1]),
+            },
             4,
             DecodeSampler::new(SamplingParams::new(0.0), &[]),
             true,
@@ -2500,6 +2573,46 @@ mod tests {
         assert_eq!(tokens, (2, 1));
         assert_eq!(captured, Some(vec![(0, 10.0), (2, 5.0), (1, 2.0)]));
         assert!(active_first_step_logits_top_k().is_none());
+        crate::check_unobserved_error().expect("no bridge op failed");
+    }
+
+    #[test]
+    fn prime_generation_keeps_session_alive_across_handoff() {
+        let mut sampler = DecodeSampler::new(SamplingParams::new(0.0), &[]);
+        let mut prepared = false;
+        let primed = prime_generation(
+            "TEST",
+            crate::compat::Dtype::Float32.as_i32(),
+            &(),
+            &mut (),
+            0,
+            &mut sampler,
+            false,
+            false,
+            |_| {
+                prepared = true;
+            },
+            |_, _, _| InlineArray::from_f32_slice(&[0.0, 1.0, 5.0, 2.0], &[1, 1, 4]),
+        );
+        assert!(prepared);
+        #[cfg(target_os = "macos")]
+        assert!(
+            primed.is_latency_guard_active(),
+            "GenerationSession and its LatencyGuard must remain alive across prime_generation -> decode"
+        );
+        let (tokens, metrics) = generate_from_primed_sample(
+            "TEST",
+            &(),
+            &mut (),
+            primed,
+            3,
+            sampler,
+            true,
+            |_| true,
+            |_, _, _| InlineArray::from_f32_slice(&[0.0, 1.0, 5.0, 2.0], &[1, 1, 4]),
+        );
+        assert_eq!(tokens, vec![2, 2, 2]);
+        assert_eq!(metrics.expect("metrics").measured_steps, 2);
         crate::check_unobserved_error().expect("no bridge op failed");
     }
 }

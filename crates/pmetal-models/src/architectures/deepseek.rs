@@ -5,13 +5,8 @@
 //! - Mixture of Experts (MoE) with shared experts and aux-free load balancing
 //! - Multi-Token Prediction (MTP) for densified training signals
 //! - Multi-token prediction lookahead modules
-//!
-//! DeepSeek-V3.2's sparse-attention indexer (`index_topk`) is not implemented:
-//! its checkpoints carry an `indexer` per layer (`wq_b`, `wk`, a LayerNorm
-//! `k_norm` and `weights_proj`, with FP8 block-scaled weights) that this
-//! attention has no place for, and `ModelArchitecture::resolve_config` declines
-//! them by name rather than load a dense model that ignores the selection the
-//! checkpoint was trained with.
+//! - DeepSeek-V3.2 / V4 / GLM-5 sparse-attention indexer (`index_topk`) via
+//!   [`DeepseekSparseIndexer`] (`wq_b`, `wk`, `k_norm`, and `weights_proj`)
 
 // ModuleParameters derive via impl_module_params!
 use crate::checkpointing::checkpointed_layer;

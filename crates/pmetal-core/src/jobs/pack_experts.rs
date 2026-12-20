@@ -32,6 +32,7 @@ pub struct PackExpertsSpec {
     #[job(
         label = "Bits",
         group = "Quantization",
+        help = "Quantization bit width for packed experts: 2, 4, or 8",
         argv = "--bits",
         min = 2,
         max = 8
