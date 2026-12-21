@@ -17,7 +17,7 @@ use pmetal_runtime::InlineArray;
 use pmetal_runtime::compat::{
     ModuleParametersExt,
     module::ModuleParameters,
-    optimizers::{AdamW, OptimizerState, StatefulOptimizer},
+    optimizers::{OptimizerState, StatefulOptimizer},
 };
 
 use super::PretrainError;
@@ -59,10 +59,10 @@ struct MetadataIn {
 /// Writes `model.safetensors`, `optimizer.safetensors`, and `metadata.json` to
 /// sibling temporary files, fsyncs and atomically renames them, fsyncs `dir`,
 /// and commits a `COMMIT` marker with the schema version.
-pub fn save_checkpoint<M: ModuleParameters>(
+pub fn save_checkpoint<M: ModuleParameters, O: StatefulOptimizer>(
     dir: &Path,
     model: &M,
-    optimizer: &AdamW,
+    optimizer: &O,
     meta: &CheckpointMeta,
 ) -> Result<(), PretrainError> {
     let flat = model.flatten_params();
@@ -129,20 +129,20 @@ pub fn save_checkpoint<M: ModuleParameters>(
 /// tensor shape disagrees with `model`. Model weights are only written after
 /// full validation and optimizer restoration succeed, so a rejected checkpoint
 /// leaves `model` unchanged.
-pub fn load_checkpoint<M: ModuleParameters>(
+pub fn load_checkpoint<M: ModuleParameters, O: StatefulOptimizer>(
     dir: &Path,
     model: &mut M,
-    optimizer: &mut AdamW,
+    optimizer: &mut O,
 ) -> Result<CheckpointMeta, PretrainError> {
     load_checkpoint_with_optional_keys(dir, model, optimizer, &[])
 }
 
 /// Like [`load_checkpoint`], allowing keys listed in `optional_keys` to be
 /// absent from `model.safetensors` or present as ignored extras.
-pub fn load_checkpoint_with_optional_keys<M: ModuleParameters>(
+pub fn load_checkpoint_with_optional_keys<M: ModuleParameters, O: StatefulOptimizer>(
     dir: &Path,
     model: &mut M,
-    optimizer: &mut AdamW,
+    optimizer: &mut O,
     optional_keys: &[&str],
 ) -> Result<CheckpointMeta, PretrainError> {
     // Metadata
@@ -292,7 +292,7 @@ pub fn load_checkpoint_with_optional_keys<M: ModuleParameters>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pmetal_runtime::compat::{Array, Param};
+    use pmetal_runtime::compat::{Array, Param, optimizers::AdamW};
 
     struct TwoWeights {
         w1: Param<Array>,

@@ -135,11 +135,29 @@ fn inputs(batch: BatchView<'_>) -> std::result::Result<Inputs<'_>, Exception> {
 }
 
 fn packed_inputs(p: &PackedTrainingBatch) -> std::result::Result<Inputs<'_>, Exception> {
-    let total = p.total_tokens as i32;
+    let total = i32::try_from(p.total_tokens).map_err(|_| {
+        Exception::custom(format!(
+            "packed batch total_tokens {} exceeds i32::MAX",
+            p.total_tokens
+        ))
+    })?;
+    // Validate compact `cu_seqlens` segment boundaries fail-closed before
+    // building the device-side mask (never materializing an O(T²) host mask).
+    // Note: full model-layer dispatch directly into
+    // `pmetal_runtime::varlen_sdpa_kernel::varlen_sdpa_trainable` requires
+    // threading `cu_seqlens` through `TrainableModel::forward_with_positions`;
+    // until architectures accept `cu_seqlens` directly, multi-sequence batches
+    // construct their block-diagonal mask on-device via `PackedSegmentRanges`.
+    pmetal_runtime::varlen_sdpa_kernel::validate_cu_seqlens(&p.cu_seqlens_raw, total)?;
+    let segments = p.segment_ranges();
     // Only a batch that combines sequences needs the block-diagonal mask; a
     // single sequence takes the model's causal path.
-    let mask = if p.num_sequences > 1 {
-        Some(p.attention_mask()?.reshape(&[1, 1, total, total]))
+    let mask = if segments.num_sequences > 1 {
+        Some(
+            segments
+                .build_device_attention_mask()?
+                .reshape(&[1, 1, total, total]),
+        )
     } else {
         None
     };

@@ -358,6 +358,12 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
         apply_messages_file(&mut runner_config, path)?;
     }
     let backend: InferenceBackend = spec.backend.parse().map_err(anyhow::Error::msg)?;
+    let isq_mode: pmetal_models::isq::IsqMode = match spec.isq.as_deref() {
+        Some(raw) => raw
+            .parse()
+            .map_err(|e: String| anyhow::anyhow!("--isq: {e}"))?,
+        None => pmetal_models::isq::IsqMode::Off,
+    };
 
     let InferSpec {
         model: ref model_id,
@@ -374,6 +380,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
         ref mtp_model,
         mtp_draft_tokens,
         fp8,
+        isq: _,
         ref experts_dir,
         ref ple_model,
         ref ple_offload,
@@ -447,6 +454,9 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
         }
     };
 
+    if fp8 && isq_mode.is_active() {
+        anyhow::bail!("--isq cannot be combined with --fp8");
+    }
     if !images.is_empty() || !videos.is_empty() {
         // Images and videos go through the native engine's multimodal
         // prefill; every other generation path would ignore them.
@@ -575,6 +585,34 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     runner_config.ple_model_path = ple_model_path;
 
     let mut runner = InferenceRunner::prepare(runner_config)?;
+    let isq_report = if isq_mode.is_active() {
+        match runner.state.dynamic_model_mut() {
+            Some(model) => {
+                let report = pmetal_models::isq::apply_isq(model, isq_mode, None)
+                    .map_err(|e| anyhow::anyhow!("--isq failed: {e}"))?;
+                tracing::info!(
+                    requested = %report.requested_mode,
+                    resolved = %report.resolved_mode,
+                    quantized_layers = report.quantized_layers,
+                    protected_layers = report.protected_layers,
+                    skipped_layers = report.skipped_layers,
+                    bytes_before = report.bytes_before,
+                    bytes_after = report.bytes_after,
+                    "Applied in-situ quantization"
+                );
+                Some(report)
+            }
+            None => {
+                tracing::warn!(
+                    isq = %isq_mode,
+                    "--isq requires the dynamic model inference path; ignoring on native-only/LoRA runner"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     let use_chat = runner.is_chat();
     // Whether the output opens with thinking: asked for, or the chat
     // template's own default (Gemma 4 and Qwen3.5-0.8B don't).
@@ -689,6 +727,18 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     }
     if let Some(spec) = loop_layers {
         say!("Looped:      {}", spec);
+    }
+    if let Some(report) = isq_report {
+        say!(
+            "ISQ:         {} -> {} ({} quantized, {} protected, {} skipped; {:.1} MB -> {:.1} MB)",
+            report.requested_mode,
+            report.resolved_mode,
+            report.quantized_layers,
+            report.protected_layers,
+            report.skipped_layers,
+            report.bytes_before as f64 / 1e6,
+            report.bytes_after as f64 / 1e6,
+        );
     }
     if let Some(budget) = thinking_budget {
         say!("Think cap:   {} tokens", budget);

@@ -229,24 +229,35 @@ Loaded from the Hugging Face Hub or a local directory; the architecture is detec
 | Llama | 2, 3, 3.1, 3.2, 3.3 | `llama`, `llama3` |
 | Llama 4 | Scout, Maverick | `llama4`, `llama4_text` |
 | Llama 3.2 Vision | 11B, 90B (image input) | `mllama`, `mllama_text_model` |
-| Qwen 2 / 2.5 | dense | `qwen2`, `qwen2_5` |
-| Qwen 3 | dense | `qwen3` |
-| Qwen 3 MoE | e.g. Qwen3-30B-A3B | `qwen3_moe` |
-| Qwen 3.5 / 3.6 / 3.8 | hybrid Gated DeltaNet, dense and MoE (image and video input) | `qwen3_next`, `qwen3_5`, `qwen3_5_moe`, `qwen3_6`, `qwen3_6_moe` |
-| Qwen 4 / Qwen 3.8 Flash Next | sparse attention + hybrid Gated DeltaNet + PLE n-gram tables (image and video input; packed MLX / NVFP4) | `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text` |
-| DeepSeek | V2, V3, R1 (V3.2 and V4 are refused by name: the sparse-attention indexer is not implemented) | `deepseek_v2`, `deepseek_v3` |
-| Mistral | 7B and the other dense Mistral decoders (Mixtral and the Mistral3 vision wrapper are refused by name) | `mistral` |
-| Gemma | 1, 2, 3 | `gemma`, `gemma2`, `gemma3` |
+| Qwen 2 / 2.5 / VL | dense, Qwen2-VL, Qwen2.5-VL (3D M-RoPE; image and video input) | `qwen2`, `qwen2_5`, `qwen2_vl`, `qwen2_vl_text`, `qwen2_5_vl`, `qwen2_5_vl_text` |
+| Qwen 3 / VL | dense, Qwen3-VL (3D M-RoPE + DeepStack; image and video input) | `qwen3`, `qwen3_vl`, `qwen3_vl_text` |
+| Qwen 3 MoE / VL-MoE | e.g. Qwen3-30B-A3B, Qwen3-VL-MoE (3D M-RoPE + DeepStack) | `qwen3_moe`, `qwen3moe`, `qwen3_vl_moe`, `qwen3_vl_moe_text` |
+| Qwen 3.5 / 3.6 / 3.8 | hybrid Gated DeltaNet, dense and MoE; image, video, and causal audio (`fish_omni`) input | `qwen3_next`, `qwen3next`, `qwen3_5`, `qwen3.5`, `qwen35`, `qwen3_5_text`, `qwen3_5_moe`, `qwen35moe`, `qwen3_5_moe_text`, `qwen3_6`, `qwen3.6`, `qwen3_6_text`, `qwen3_6_moe`, `qwen3_6_moe_text`, `fish_omni`, `fish_omni_text` |
+| Qwen 4 / Qwen 3.8 Flash Next | sparse attention + hybrid Gated DeltaNet + PLE n-gram tables (image and video input; packed MLX / NVFP4 / GGUF) | `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text`, `qwen4exp`, `qwen4moe` |
+| DeepSeek / GLM-5 DSA | V2, V3, R1, V3.2, GLM-5 DSA (MLA, `DeepseekSparseIndexer` / `index_topk`, group-routed MoE; `deepseek_v4` / `deepseek_v41` are still refused by name) | `deepseek_v2`, `deepseek_v3`, `deepseek_v32`, `deepseek2`, `glm_moe_dsa` |
+| Mistral | 7B and other dense Mistral decoders (Mistral3 vision wrapper is refused by name) | `mistral` |
+| Mixtral | 8x7B, 8x22B sparse MoE; optional SSD/NVMe expert offloading | `mixtral` |
+| OLMoE | AllenAI sparse MoE (`OLMoE-1B-7B`); optional SSD/NVMe expert offloading | `olmoe` |
+| GLM-4.5 / 4.6 / 4.7 MoE | sparse MoE with shared experts; optional SSD/NVMe expert offloading | `glm4_moe`, `glm4moe`, `glm4_moe_lite`, `glm4moelite` |
+| Gemma | 1, 2, 3 | `gemma`, `gemma2`, `gemma3`, `gemma3_text` |
 | Gemma 4 | dense and MoE (image input on vision checkpoints) | `gemma4`, `gemma4_text`, `gemma4_unified`, `gemma4_unified_text` |
 | DiffusionGemma | dense, MoE | `diffusion_gemma`, `diffusion_gemma_text` |
 | Phi | Phi-3, Phi-3.5, Phi-4 | `phi3`, `phi4` |
-| Cohere | Command R | `cohere`, `cohere2`, `command_r` |
+| Cohere | Command R, R+, R7B, Command A | `cohere`, `cohere2`, `command_r`, `command-r` |
 | Granite | 3.x (including MoE), 4.0, 4.0-H | `granite`, `granitemoe`, `granitemoeshared`, `granitemoehybrid` |
-| Nemotron-H, Nemotron 3 | hybrid Mamba-2 and attention (Nemotron 3 Nano and Super, Nemotron-H 4B to 12B) | `nemotron_h` |
-| GPT-OSS | 20B, 120B (MXFP4 checkpoints run packed) | `gpt_oss` |
-| Clef | decision models (`pmetal decide`, `/v1/systemone`) | Qwen3.5 and Qwen4-MoE backbones |
+| Nemotron-H, Nemotron 3 | hybrid Mamba-2 and attention (Nemotron 3 Nano and Super, Nemotron-H 4B to 12B) | `nemotron_h`, `nemotronh`, `nemotron-h` |
+| GPT-OSS | 20B, 120B (MXFP4 checkpoints run packed) | `gpt_oss`, `gptoss`, `gpt-oss` |
+| Inkling 2 | 2-Mini, 2-Mini-Base; image input | `inkling2`, `inkling2_text`, `inkling2_loop`, `inkling2_loop_text` |
+| Nanbeige | looped decoder (`Nanbeige4.3-3B`) | `nanbeige` |
+| LFM3 | hybrid short-conv + sliding/full attention (`LFM3-1.7B`) | `lfm3` |
+| MiniCPM5 MoE | gated-attention sparse MoE (`MiniCPM5-15B-A2.5B`, MLX & HF) | `minicpm5_moe` |
+| LFM2.5-MoE | hybrid short-conv + GQA + sparse MoE (`LFM2.5-24B-A2B`); optional SSD/NVMe expert offloading | `lfm2_moe`, `lfm2moe`, `lfm2_5_moe` |
+| Flint | sparse MoE + GQA (`Flint 40B-A2.5B`); optional SSD/NVMe expert offloading | `flint`, `flint_moe` |
+| MiniMax-M3.1-Flash | hybrid lightning/GQA attention + QK-norm + sparse MoE; optional SSD/NVMe expert offloading | `minimax_m3`, `minimax_m3_text`, `minimax_m3_flash` |
+| Step-5-Preview | GQA + sparse MoE + optional sliding window; optional SSD/NVMe expert offloading | `step5`, `step5_text`, `step5_preview` |
+| Clef | decision models (`pmetal decide`, `/v1/systemone`) | Qwen3, Qwen3.5, and Qwen4-MoE backbones |
 
-Quantized checkpoints load packed: MLX-quantized (affine, mxfp4, nvfp4, mxfp8), NVIDIA ModelOpt NVFP4 and FP8, and gpt-oss MXFP4.
+Quantized checkpoints load packed: MLX-quantized (affine, mxfp4, nvfp4, mxfp8), NVIDIA ModelOpt NVFP4 and FP8, and gpt-oss MXFP4. Direct `.gguf` files (and GGUF-only directories) also load through the dispatcher for `pmetal infer`, `pmetal eval`, and `pmetal serve` (see [GGUF checkpoints](docs/models/supported.md#gguf-checkpoints)).
 
 **Encoders**: BERT, RoBERTa, XLM-RoBERTa, CamemBERT, DistilBERT and ModernBERT (`bert`, `roberta`, `xlm-roberta`, `xlm_roberta`, `camembert`, `distilbert`, `modernbert`) run for embeddings (`/v1/embeddings`) and train with `pmetal embed-train`.
 
@@ -319,6 +330,40 @@ pmetal train --model Qwen/Qwen3-0.6B --dataset train.jsonl --distributed-auto
 ```
 
 Wired today: gradient all-reduce for multi-machine training, fabric-aware ring formation with fallback when a cable is unplugged, gradient compression (`--compression-strategy none|topk|fp16|random`), live Thunderbolt 5 RDMA / JACCL readiness probing (`cluster rdma`), ranked placement planning across `LocalMetal`, `MlxJacclRdma`, `HybridJacclPp`, `MlxRing`, `DisaggregatedPd`, and zero-copy `SsdStreamed` safetensors streaming (`cluster preview`), live TCP disaggregated KV prefill streaming in `pmetal-serve`, and a transport-tested pipeline harness.
+
+## Community Benchmarks & Hardware Sponsorship
+
+We want every published performance number to be reproducible, thermally fair, and tamper-evident. PMetal includes two stdlib-only receipt generators that seal measurements with a SHA-256 digest:
+
+```bash
+# 1. Verify the receipt scripts locally
+python3 scripts/perf_receipt.py --self-test
+python3 scripts/quality_receipt.py --self-test
+
+# 2. Run an interleaved ABBA (A, B, B, A) benchmark comparing two commands
+python3 scripts/perf_receipt.py \
+  --name decode_compare \
+  --pairs 2 \
+  --cmd-a "pmetal infer --model Qwen/Qwen3-0.6B --prompt 'Explain gravity.' --max-tokens 128 --temperature 0" \
+  --cmd-b "pmetal infer --model Qwen/Qwen3-0.6B --prompt 'Explain gravity.' --max-tokens 128 --temperature 0" \
+  --out perf_receipt.json
+
+# 3. Record a quality receipt (KL divergence, top-1 agreement, tool margin, needle recall)
+python3 scripts/quality_receipt.py \
+  --name q4_eval \
+  --model-id Qwen/Qwen3-0.6B \
+  --quant-mode q4 \
+  --kl 0.008 --top1 0.992 --tool-margin 2.4 --needle-recall 1.0 \
+  --out quality_receipt.json
+
+# 4. Re-verify any receipt digest before submitting
+python3 scripts/perf_receipt.py --verify perf_receipt.json
+python3 scripts/quality_receipt.py --verify quality_receipt.json
+```
+
+Have an **M1, M2, M3, M4, or M5+** Mac? Open a **Benchmark Receipt** issue using [`.github/ISSUE_TEMPLATE/benchmark-receipt.yml`](.github/ISSUE_TEMPLATE/benchmark-receipt.yml) with your receipt JSON and (optionally) apples-to-apples baselines against `mlx-lm`, `oMLX`, `llama.cpp`, `Strata`, or `TensorFold`. Verified community results are published in [`docs/benchmarks.md`](docs/benchmarks.md).
+
+**Hardware testing & sponsorship.** Core development currently tests on **M1 (8 GB)** and **M4 (128 GB)**. We do not yet have M5+ Apple Silicon hardware in-house to validate NAX kernels and Apple10 performance directly. If you would like to sponsor or loan M5+ verification hardware (or help fund test hardware), please open an issue on [GitHub Issues](https://github.com/Epistates/pmetal/issues) to coordinate.
 
 ## Hardware support
 
@@ -416,7 +461,7 @@ Cargo features of the umbrella crate (defaults: `cli`, `dashboard`, `trainer`, `
 - [CLI reference](docs/cli/train.md): one page per command
 - [Rust SDK guides](docs/sdk/overview.md) ([inference & serving](docs/sdk/inference-and-serving.md), [training & adaptation](docs/sdk/training-and-adaptation.md), [speech & distributed](docs/sdk/speech-and-distributed.md), [advanced](docs/sdk/advanced.md)) and [Python SDK](docs/python/quick-start.md)
 - [Training](docs/training/overview.md), [models](docs/models/supported.md), [configuration file](docs/configuration/config-file.md), and [feature flags](docs/configuration/feature-flags.md)
-- [Hardware](docs/hardware-support.md), [contributing](CONTRIBUTING.md), [security policy](SECURITY.md) and the [changelog](CHANGELOG.md)
+- [Hardware](docs/hardware-support.md), [benchmarks](docs/benchmarks.md), [contributing](CONTRIBUTING.md), [security policy](SECURITY.md) and the [changelog](CHANGELOG.md)
 
 ## Development
 

@@ -173,6 +173,11 @@ pub struct InferArgs {
     #[arg(long = "fp8")]
     pub fp8: bool,
 
+    /// In-situ quantization mode applied at load time (off, q4, q6, q8, mxfp4,
+    /// nvfp4, dynamic-q4, dynamic-q8, auto).
+    #[arg(long = "isq")]
+    pub isq: Option<String>,
+
     /// Path to packed expert weights directory for SSD-offloaded MoE inference.
     #[arg(long = "experts-dir")]
     pub experts_dir: Option<String>,
@@ -375,6 +380,7 @@ impl From<InferArgs> for InferSpec {
             mtp_draft_tokens: a.mtp_draft_tokens,
             tools: a.tools,
             fp8: a.fp8,
+            isq: a.isq,
             experts_dir: a.experts_dir,
             ple_model: a.ple_model,
             ple_offload: a.ple_offload,

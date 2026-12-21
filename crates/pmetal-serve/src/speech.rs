@@ -499,6 +499,10 @@ pub struct SpeechBody {
     /// (an extension; default the model's, 1.05).
     #[serde(default)]
     pub repetition_penalty: Option<f32>,
+    /// Optional explicit TTS delivery control tags (an extension; validated
+    /// against `--allowed-controls` when configured).
+    #[serde(default)]
+    pub controls: Vec<String>,
 }
 
 /// The output encodings.
@@ -510,7 +514,200 @@ enum Format {
     Pcm,
 }
 
-fn validate(engine: &SpeechEngine, body: &SpeechBody) -> ServeResult<(Format, SpeechJob)> {
+/// Extract the leading control tag name before whitespace, `:`, or `=`.
+fn control_tag_head(inner: &str) -> String {
+    inner
+        .split(|c: char| c.is_whitespace() || c == ':' || c == '=')
+        .next()
+        .unwrap_or(inner)
+        .trim()
+        .to_owned()
+}
+
+/// Extract inline TTS control tags from text as `(full_inner, tag_head)` pairs.
+///
+/// Recognizes:
+/// - Special control tokens: `<|tag|>` (e.g. `<|laugh|>`, `<|im_start|>`)
+/// - Bracketed control directives: `[tag]`, `[/tag]`, `[tag:arg]`, `[tag=arg]`
+///   (starting with an ASCII letter after optional `/` so numeric citations
+///   such as `[1]` are left untouched)
+/// - Angle-bracket control / SSML tags: `<tag>`, `</tag>`, `<tag attr="v"/>`
+///   (starting immediately with an ASCII letter or `/` + ASCII letter so
+///   comparisons such as `1 < 2` are left untouched)
+fn extract_inline_control_tags(text: &str) -> Vec<(String, String)> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut tags = Vec::new();
+    let mut i = 0;
+
+    while i < len {
+        match bytes[i] {
+            b'<' if i + 1 < len && bytes[i + 1] == b'|' => {
+                if let Some(rel_end) = text[i + 2..].find("|>") {
+                    let inner = text[i + 2..i + 2 + rel_end].trim();
+                    if !inner.is_empty() {
+                        tags.push((inner.to_owned(), control_tag_head(inner)));
+                    }
+                    i += 2 + rel_end + 2;
+                    continue;
+                }
+            }
+            b'<' => {
+                let mut start = i + 1;
+                if start < len && bytes[start] == b'/' {
+                    start += 1;
+                }
+                if start < len
+                    && bytes[start].is_ascii_alphabetic()
+                    && let Some(rel_end) = text[start..].find('>')
+                {
+                    let span = &text[start..start + rel_end];
+                    if !span.contains('<') {
+                        let inner = span.trim().trim_end_matches('/').trim();
+                        if !inner.is_empty() {
+                            tags.push((inner.to_owned(), control_tag_head(inner)));
+                        }
+                        i = start + rel_end + 1;
+                        continue;
+                    }
+                }
+            }
+            b'[' => {
+                let mut start = i + 1;
+                if start < len && bytes[start] == b'/' {
+                    start += 1;
+                }
+                if start < len
+                    && bytes[start].is_ascii_alphabetic()
+                    && let Some(rel_end) = text[start..].find(']')
+                {
+                    let span = &text[start..start + rel_end];
+                    if !span.contains('[') {
+                        let inner = span.trim();
+                        if !inner.is_empty() {
+                            tags.push((inner.to_owned(), control_tag_head(inner)));
+                        }
+                        i = start + rel_end + 1;
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    tags
+}
+
+fn check_inline_controls(param: &str, text: &str, allowed: &[String]) -> ServeResult<()> {
+    let extracted = extract_inline_control_tags(text);
+    if extracted.is_empty() {
+        return Ok(());
+    }
+    let mut rejected = Vec::new();
+    for (full, head) in extracted {
+        let (_, full_rej) = crate::media::filter_tts_controls(std::slice::from_ref(&full), allowed);
+        if full_rej.is_empty() {
+            continue;
+        }
+        if head != full {
+            let (_, head_rej) =
+                crate::media::filter_tts_controls(std::slice::from_ref(&head), allowed);
+            if head_rej.is_empty() {
+                continue;
+            }
+        }
+        rejected.push(full.to_ascii_lowercase());
+    }
+    if !rejected.is_empty() {
+        return Err(ServeError::invalid_with_code(
+            param,
+            "disallowed_control",
+            format!(
+                "disallowed TTS control tag(s) in `{param}`: {}; allowed controls: {}",
+                rejected.join(", "),
+                allowed.join(", ")
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Enforce the server's `--allowed-controls` allowlist on a speech request.
+///
+/// Trims whitespace and drops empty allowlist entries safely; when the
+/// resulting allowlist is empty, no restriction is enforced. Otherwise, rejects
+/// any disallowed control tag or directive in `controls`, `input`, or
+/// `instructions` with `400 Bad Request`.
+pub fn validate_allowed_controls(
+    body: &SpeechBody,
+    allowed_controls: &[String],
+) -> ServeResult<()> {
+    let allowed: Vec<String> = allowed_controls
+        .iter()
+        .map(|c| c.trim().to_owned())
+        .filter(|c| !c.is_empty())
+        .collect();
+    if allowed.is_empty() {
+        return Ok(());
+    }
+
+    if !body.controls.is_empty() {
+        let (_, rejected) = crate::media::filter_tts_controls(&body.controls, &allowed);
+        if !rejected.is_empty() {
+            return Err(ServeError::invalid_with_code(
+                "controls",
+                "disallowed_control",
+                format!(
+                    "disallowed TTS control tag(s): {}; allowed controls: {}",
+                    rejected.join(", "),
+                    allowed.join(", ")
+                ),
+            ));
+        }
+    }
+
+    check_inline_controls("input", &body.input, &allowed)?;
+
+    if let Some(instr) = body
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let inline = extract_inline_control_tags(instr);
+        if !inline.is_empty() {
+            check_inline_controls("instructions", instr, &allowed)?;
+        } else {
+            let directives: Vec<String> = instr
+                .split([',', ';'])
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let (_, rejected) = crate::media::filter_tts_controls(&directives, &allowed);
+            if !rejected.is_empty() {
+                return Err(ServeError::invalid_with_code(
+                    "instructions",
+                    "disallowed_control",
+                    format!(
+                        "disallowed TTS control directive(s) in `instructions`: {}; allowed controls: {}",
+                        rejected.join(", "),
+                        allowed.join(", ")
+                    ),
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate(
+    engine: &SpeechEngine,
+    body: &SpeechBody,
+    allowed_controls: &[String],
+) -> ServeResult<(Format, SpeechJob)> {
     let format = match body.response_format.as_deref().unwrap_or("wav") {
         "wav" => Format::Wav,
         "pcm" => Format::Pcm,
@@ -580,6 +777,7 @@ fn validate(engine: &SpeechEngine, body: &SpeechBody) -> ServeResult<(Format, Sp
             "this model takes no `instructions` (the 0.6B and Base models do not read them)",
         ));
     }
+    validate_allowed_controls(body, allowed_controls)?;
     if body.temperature.is_some_and(|t| !(0.0..=2.0).contains(&t)) {
         return Err(ServeError::invalid(
             "temperature",
@@ -662,7 +860,7 @@ pub async fn speech(
     ApiJson(body): ApiJson<SpeechBody>,
 ) -> Result<Response, ServeError> {
     let engine = Arc::clone(state.speech_model(&body.model)?);
-    let (format, job) = validate(&engine, &body)?;
+    let (format, job) = validate(&engine, &body, &state.security.allowed_speech_controls)?;
     let permit = state.try_acquire_request_permit()?;
     let mut rx = engine.start(job)?;
     let rate = engine.sample_rate();
@@ -741,5 +939,120 @@ mod tests {
         assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 24_000);
         assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 20);
         assert_eq!(wav.len(), 44 + 20);
+    }
+
+    fn body_with(input: &str, instructions: Option<&str>, controls: &[&str]) -> SpeechBody {
+        SpeechBody {
+            model: "qwen3-tts".into(),
+            input: input.into(),
+            voice: "vivian".into(),
+            response_format: None,
+            instructions: instructions.map(str::to_owned),
+            speed: None,
+            stream_format: None,
+            seed: None,
+            language: None,
+            temperature: None,
+            top_k: None,
+            top_p: None,
+            repetition_penalty: None,
+            controls: controls.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn allowed_controls_empty_or_whitespace_is_unrestricted() {
+        let req = body_with(
+            "Hello [shell] <|im_start|>",
+            Some("anything goes"),
+            &["exec"],
+        );
+        assert!(validate_allowed_controls(&req, &[]).is_ok());
+        assert!(validate_allowed_controls(&req, &["  ".into(), "".into()]).is_ok());
+    }
+
+    #[test]
+    fn allowed_controls_permits_matching_tags_and_plain_text() {
+        let allowed = vec![
+            " laugh ".into(),
+            "".into(),
+            "whisper".into(),
+            "pause".into(),
+        ];
+
+        // Plain prose with math and numeric citation passes without false positives.
+        let plain = body_with("Check [1]: 1 < 2 and 3 > 2, café!", None, &[]);
+        assert!(validate_allowed_controls(&plain, &allowed).is_ok());
+
+        // Allowed bracketed, parameterized, SSML, special-token, and explicit controls pass.
+        let ok = body_with(
+            "Hello [LAUGH] [pause:500ms] <whisper>soft</whisper> <|laugh|>",
+            Some("whisper, laugh"),
+            &["Laugh", "whisper"],
+        );
+        assert!(validate_allowed_controls(&ok, &allowed).is_ok());
+
+        // Inline tag inside instructions also passes when allowed.
+        let ok_instr_tag = body_with("Hi there", Some("[whisper]"), &[]);
+        assert!(validate_allowed_controls(&ok_instr_tag, &allowed).is_ok());
+    }
+
+    #[test]
+    fn allowed_controls_rejects_disallowed_tags_with_400_bad_request() {
+        let allowed = vec!["laugh".into(), "whisper".into()];
+
+        for (case, req, expected_param) in [
+            (
+                "disallowed explicit control",
+                body_with("Hello", None, &["laugh", "shell"]),
+                "controls",
+            ),
+            (
+                "disallowed inline bracket tag",
+                body_with("Hello [shell] world", None, &[]),
+                "input",
+            ),
+            (
+                "disallowed special token tag",
+                body_with("Hello <|im_start|>system", None, &[]),
+                "input",
+            ),
+            (
+                "disallowed ssml tag",
+                body_with("Hello <break time=\"500ms\"/> world", None, &[]),
+                "input",
+            ),
+            (
+                "disallowed plain instructions directive",
+                body_with("Hello", Some("whisper, shout"), &[]),
+                "instructions",
+            ),
+            (
+                "disallowed inline instructions tag",
+                body_with("Hello", Some("[whisper] [shout]"), &[]),
+                "instructions",
+            ),
+        ] {
+            let Err(err) = validate_allowed_controls(&req, &allowed) else {
+                panic!("{case} must be rejected");
+            };
+            let info = err.describe();
+            assert_eq!(
+                info.status,
+                axum::http::StatusCode::BAD_REQUEST,
+                "{case}: expected 400 Bad Request, got {:?}",
+                info.status
+            );
+            assert_eq!(
+                info.param.as_deref(),
+                Some(expected_param),
+                "{case}: wrong param"
+            );
+            assert_eq!(
+                info.code.as_deref(),
+                Some("disallowed_control"),
+                "{case}: wrong code"
+            );
+        }
     }
 }

@@ -776,6 +776,7 @@ fn infer_spec_round_trips_every_field() {
         mtp_draft_tokens: 4,
         tools: Some("tools.json".into()),
         fp8: true,
+        isq: Some("dynamic-q4".into()),
         experts_dir: Some("experts".into()),
         ple_model: Some("donor".into()),
         ple_offload: "on".into(),
@@ -1490,6 +1491,7 @@ fn serve_spec_round_trips_every_field_but_the_keys() {
         model: "m".into(),
         tts_model: Some("speech".into()),
         tts_voice: vec!["nick=nick.wav".into(), "ana=ana.wav".into()],
+        allowed_controls: vec!["laugh".into(), "whisper".into()],
         stt_model: Some("asr".into()),
         stt_aligner: Some("aligner".into()),
         image_model: Some("image".into()),
@@ -1562,6 +1564,7 @@ fn serve_spec_round_trips_every_field_but_the_keys() {
         peer: vec!["mac2=http://10.0.0.2:8080".into()],
         lan: true,
         web_search: true,
+        check_request: Some("req.json".into()),
     };
     let plain = ServeSpec {
         model: "m".into(),

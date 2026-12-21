@@ -16,9 +16,9 @@ Loaded from the Hugging Face Hub or a local directory; the architecture is detec
 | Qwen 2 / 2.5 / VL | `Qwen2` | 2, 2.5, Qwen2-VL, Qwen2.5-VL (3D M-RoPE; image and video input) | `qwen2`, `qwen2_5`, `qwen2_vl`, `qwen2_5_vl` (and their `_text` forms) |
 | Qwen 3 / VL | `Qwen3` | dense, Qwen3-VL (3D M-RoPE + DeepStack; image and video input) | `qwen3`, `qwen3_vl` (and its `_text` form) |
 | Qwen 3 MoE / VL-MoE | `Qwen3MoE` | e.g. Qwen3-30B-A3B, Qwen3-VL-MoE (3D M-RoPE + DeepStack) | `qwen3_moe`, `qwen3moe`, `qwen3_vl_moe` (and its `_text` form) |
-| Qwen 3.5 / 3.6 / 3.8 | `Qwen3Next` | hybrid Gated DeltaNet, dense and MoE; image, video, and causal audio (`fish_omni`) input | `qwen3_next`, `qwen3next`, `qwen3_5`, `qwen3.5`, `qwen35`, `qwen3_5_moe`, `qwen35moe`, `qwen3_6`, `qwen3.6`, `qwen3_6_moe`, `fish_omni` (and their `_text` forms) |
+| Qwen 3.5 / 3.6 / 3.8 | `Qwen3Next` | hybrid Gated DeltaNet, dense and MoE; image, video, and causal audio (`fish_omni`) input | `qwen3_next`, `qwen3next`, `qwen3_5`, `qwen3.5`, `qwen35`, `qwen3_5_text`, `qwen3_5_moe`, `qwen35moe`, `qwen3_5_moe_text`, `qwen3_6`, `qwen3.6`, `qwen3_6_text`, `qwen3_6_moe`, `qwen3_6_moe_text`, `fish_omni`, `fish_omni_text` |
 | Qwen 4 / Qwen 3.8 Flash Next | `Qwen4Exp` | sparse attention + hybrid Gated DeltaNet + PLE n-gram tables; image and video input; packed MLX / NVFP4 / GGUF | `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text`, `qwen4exp`, `qwen4moe` |
-| DeepSeek / GLM-5 DSA | `DeepSeek` | V2, V3, R1, V3.2, GLM-5 DSA (MLA, DeepSeek Sparse Indexer, group-routed MoE) | `deepseek_v2`, `deepseek_v3`, `deepseek_v32`, `deepseek2`, `glm_moe_dsa` |
+| DeepSeek / GLM-5 DSA | `DeepSeek` | V2, V3, R1, V3.2, GLM-5 DSA (MLA, `DeepseekSparseIndexer` / `index_topk`, group-routed MoE) | `deepseek_v2`, `deepseek_v3`, `deepseek_v32`, `deepseek2`, `glm_moe_dsa` |
 | Mistral | `Mistral` | 7B and the other dense Mistral decoders | `mistral` |
 | Mixtral | `Mixtral` | 8x7B, 8x22B sparse MoE; optional SSD/NVMe expert offloading | `mixtral` |
 | OLMoE | `Olmoe` | AllenAI sparse MoE (`OLMoE-1B-7B`); optional SSD/NVMe expert offloading | `olmoe` |
@@ -53,7 +53,7 @@ A `model_type` maps to exactly one architecture above or to none, so a family th
 | Qwen2-MoE | `qwen2_moe` | the shared-expert layout differs from Qwen3-MoE |
 | Mistral3, Ministral, Mistral 4, Pixtral, LLaVA | `mistral3`, `ministral3`, `mistral4`, `mistral_large4`, `pixtral`, `llava` | a vision wrapper around the decoder |
 | Mistral Multimodal Embed | `mistral_contrastive` | multimodal contrastive embedding models are not implemented |
-| DeepSeek V4, V4.1 | `deepseek_v4`, `deepseek_v41` | not implemented |
+| DeepSeek V4, V4.1 | `deepseek_v4`, `deepseek_v41`, `memt_deepseek_v4` | attention and expert routing differ from DeepSeek V3 (`deepseek_v32` and `glm_moe_dsa` sparse-attention indexer is supported) |
 | DeepSeek V1 | `deepseek` | plain attention, not multi-head latent attention |
 | GLM | `glm4`, `glm5_next` | not implemented (`glm4_moe`, `glm4_moe_lite`, and `glm_moe_dsa` are supported) |
 | Kimi | `kimi_k2`, `kimi_k25`, `kimi_k3`, `kimi_k31`, `kimi_linear`, `kimi_vl` | not implemented |
@@ -64,7 +64,7 @@ A `model_type` maps to exactly one architecture above or to none, so a family th
 | Nemotron-H Omni and Puzzle, Nemotron | `nemotron_h_omni`, `nemotron_h_puzzle`, `nemotron` | different architectures |
 | LFM2 dense / VL, LFM3 multimodal, Ling / Ring (Bailing), Molmo 3, Amazon Ergo | `lfm2`, `lfm2_vl`, `lfm3_vl`, `lfm3_omni`, `lfm3_audio`, `bailing_moe*`, `bailing_hybrid`, `molmo3`, `ergo` | not implemented (`lfm2_moe` and `lfm3` text checkpoints are supported) |
 
-The same is true of the rest of the Hub's trending families (MiMo, Hunyuan, Step, OLMo, SmolLM3, EXAONE, Apertus, Falcon, ERNIE 4.5, Mamba/Jamba and others): a `model_type` outside the tables above is refused, not guessed.
+The same is true of the rest of the Hub's trending families (MiMo, Hunyuan, OLMo, SmolLM3, EXAONE, Apertus, Falcon, ERNIE 4.5, Mamba/Jamba and others): a `model_type` outside the tables above is refused, not guessed. (`Step 5` checkpoints with `step5`, `step5_text`, or `step5_preview` are supported.)
 
 Quantized checkpoints load packed: MLX-quantized checkpoints (affine, mxfp4, nvfp4, mxfp8), NVIDIA ModelOpt NVFP4 and FP8, and gpt-oss MXFP4.
 

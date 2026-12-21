@@ -28,14 +28,15 @@
 use pmetal_runtime::compat::FlattenedModuleParam;
 use std::rc::Rc;
 
+use crate::TrainOptimizer;
 use pmetal_lora::{AdaptedModel, PackedBase, QLoraConfig, QLoraScheme, quantize_base};
 #[cfg(doc)]
 use pmetal_models::architectures::diffusion_gemma::DiffusionGemmaForBlockDiffusion;
 use pmetal_models::dispatcher::DynamicModel;
 use pmetal_runtime::compat::nn::value_and_grad_explicit;
+use pmetal_runtime::compat::optimizers::{Optimizer, Updatable};
 use pmetal_runtime::compat::{Array, Dtype, Exception, eval, ops, random};
 use pmetal_runtime::decode::{draw_bits, draw_key};
-use pmetal_runtime::optimizer::{AdamW, ParamClass};
 use pmetal_runtime::training::per_token_cross_entropy_loss;
 use rand::{RngExt as _, SeedableRng, rngs::StdRng};
 
@@ -282,8 +283,8 @@ pub fn quantize_diffusion_gemma_base(
 pub struct DiffusionGemmaTrainer {
     config: DiffusionGemmaTrainConfig,
     vocab: i32,
-    /// AdamW over the adapters, every one decayed alike.
-    optimizer: AdamW,
+    /// Unified optimizer over the LoRA adapters.
+    optimizer: TrainOptimizer,
     /// Completed optimiser steps.
     step: u64,
 }
@@ -293,10 +294,12 @@ impl DiffusionGemmaTrainer {
     /// configuration is validated.
     pub fn new(config: DiffusionGemmaTrainConfig, vocab: i32) -> Result<Self, Exception> {
         config.validate(vocab)?;
-        let optimizer = AdamW::new(config.learning_rate, config.weight_decay)
-            .with_betas(config.beta1, config.beta2)
-            .with_eps(config.eps)
-            .with_classifier(|_| ParamClass::Regular);
+        let optimizer = TrainOptimizer::try_adamw(
+            config.learning_rate,
+            config.weight_decay,
+            (config.beta1, config.beta2),
+            config.eps,
+        )?;
         Ok(Self {
             config,
             vocab,
@@ -442,20 +445,23 @@ impl DiffusionGemmaTrainer {
             (grads, None)
         };
 
-        // AdamW update on the adapter arrays, then write the new values back.
-        self.step += 1;
+        // Optimizer update on the adapter arrays, then write the new values back.
         self.optimizer.advance_step();
         let mut new_params = param_arrays;
         for ((key, param), grad) in keys.iter().zip(&mut new_params).zip(&grads) {
-            self.optimizer.step_single(key, grad, param);
+            if let Err(e) = self.optimizer.update_single(key, grad, param) {
+                model.set_lora_parameters(&live);
+                return Err(e);
+            }
         }
         // Evaluate the whole update in one pass so the graph does not grow
         // across steps.
-        let moments = keys
-            .iter()
-            .filter_map(|k| self.optimizer.states.get(k.as_ref()))
-            .flat_map(|s| [&s.m, &s.v]);
-        eval(new_params.iter().chain(moments))?;
+        let opt_states = self.optimizer.updatable_states();
+        if let Err(e) = eval(new_params.iter().chain(opt_states)) {
+            model.set_lora_parameters(&live);
+            return Err(e);
+        }
+        self.step += 1;
         model.set_lora_parameters(&keys.iter().cloned().zip(new_params).collect());
 
         Ok(DiffusionGemmaStepStats {

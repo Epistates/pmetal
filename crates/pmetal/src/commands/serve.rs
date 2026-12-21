@@ -96,6 +96,12 @@ fn access_config(
             spec.pd_role
         );
     }
+    let allowed_controls: Vec<String> = spec
+        .allowed_controls
+        .iter()
+        .map(|c| c.trim().to_owned())
+        .filter(|c| !c.is_empty())
+        .collect();
     let mut cfg = pmetal_serve::ServeConfig::builder()
         .port(spec.port)
         .host(spec.host.clone())
@@ -114,6 +120,7 @@ fn access_config(
         .lan_peers(lan_peers)
         .lan_discovery(spec.lan)
         .allow_web_search(spec.web_search)
+        .allowed_controls(allowed_controls)
         .build();
     #[cfg(feature = "distributed")]
     {
@@ -510,6 +517,48 @@ fn init_recall_store_for_model(
     Ok((effective_path, store))
 }
 
+/// Build static [`pmetal_serve::request::RequestLimits`] for offline
+/// `--check-request` validation without loading model weights.
+#[cfg(feature = "serve")]
+fn offline_request_limits(spec: &ServeSpec) -> pmetal_serve::request::RequestLimits {
+    let mut limits = pmetal_serve::request::RequestLimits::default();
+    if let Some(max_seq) = spec.max_seq_len {
+        limits.max_context_tokens = max_seq;
+        limits.max_output_tokens = max_seq;
+    }
+    limits
+}
+
+/// Validate a raw JSON request payload string offline against `limits`.
+#[cfg(feature = "serve")]
+fn check_request_json(
+    raw: &str,
+    limits: &pmetal_serve::request::RequestLimits,
+) -> pmetal_serve::request::OfflineValidationReport {
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(payload) => pmetal_serve::request::validate_request_offline(&payload, limits),
+        Err(err) => pmetal_serve::request::OfflineValidationReport {
+            valid: false,
+            errors: vec![format!("invalid JSON payload: {err}")],
+            warnings: Vec::new(),
+            resolved_seed: 0,
+            seed_generated: false,
+        },
+    }
+}
+
+/// Read and validate a request JSON file offline before loading any weights.
+#[cfg(feature = "serve")]
+fn check_request_file(
+    path: &std::path::Path,
+    spec: &ServeSpec,
+) -> anyhow::Result<pmetal_serve::request::OfflineValidationReport> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("failed to read --check-request '{}': {e}", path.display()))?;
+    let limits = offline_request_limits(spec);
+    Ok(check_request_json(&raw, &limits))
+}
+
 /// Start the OpenAI-compatible inference server.
 ///
 /// The server listens at once and loads its models behind it: `/health`
@@ -518,6 +567,16 @@ fn init_recall_store_for_model(
 #[cfg(feature = "serve")]
 pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow::Result<()> {
     use pmetal_serve::server::{ModelLoad, ModelLoads, run_server_loading};
+
+    if let Some(ref req_path) = spec.check_request {
+        let report = check_request_file(std::path::Path::new(req_path), &spec)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        if report.valid {
+            return Ok(());
+        }
+        std::process::exit(2);
+    }
 
     let runtime_opts = serve_runtime_options_from_env()?;
     if runtime_opts.router_mode {
@@ -879,6 +938,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
                 ple_offload: ple_offload_mode,
                 moe_routing,
                 looped_depth: looped_depth.clone(),
+                isq: pmetal_models::isq::IsqMode::Off,
             },
         )?;
 
@@ -1260,5 +1320,55 @@ mod tests {
         let (path_b2, _) = init_recall_store_for_model(&shared_base, &model_b, true).unwrap();
         assert_eq!(path_a2, path_a);
         assert_eq!(path_b2, path_b);
+    }
+
+    #[test]
+    fn check_request_file_validates_offline_and_respects_max_seq_len() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let valid_path = dir.path().join("valid.json");
+        std::fs::write(
+            &valid_path,
+            r#"{"model":"qwen","temperature":0.7,"max_tokens":512,"seed":7,"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+
+        let spec = ServeSpec {
+            max_seq_len: Some(1024),
+            ..Default::default()
+        };
+        let report = check_request_file(&valid_path, &spec).unwrap();
+        assert!(report.valid, "expected valid report: {report:?}");
+        assert_eq!(report.resolved_seed, 7);
+        assert!(!report.seed_generated);
+
+        // Exceeding max_seq_len limit produces invalid report.
+        let tight_spec = ServeSpec {
+            max_seq_len: Some(256),
+            ..Default::default()
+        };
+        let too_long = check_request_file(&valid_path, &tight_spec).unwrap();
+        assert!(!too_long.valid);
+        assert!(too_long.errors.iter().any(|e| e.contains("max_tokens")));
+
+        // Malformed JSON returns structured invalid report instead of panicking.
+        let bad_json_path = dir.path().join("bad.json");
+        std::fs::write(&bad_json_path, "{not valid json").unwrap();
+        let bad_report = check_request_file(&bad_json_path, &spec).unwrap();
+        assert!(!bad_report.valid);
+        assert!(bad_report.errors.iter().any(|e| e.contains("invalid JSON")));
+
+        // Missing path surfaces I/O error.
+        assert!(check_request_file(&dir.path().join("missing.json"), &spec).is_err());
+    }
+
+    #[test]
+    fn access_config_threads_and_cleans_allowed_controls() {
+        let spec = ServeSpec {
+            tts_model: Some("qwen3-tts".into()),
+            allowed_controls: vec![" laugh ".into(), "".into(), "  ".into(), "whisper".into()],
+            ..Default::default()
+        };
+        let cfg = access_config(&spec, Vec::new()).unwrap();
+        assert_eq!(cfg.allowed_controls, vec!["laugh", "whisper"]);
     }
 }

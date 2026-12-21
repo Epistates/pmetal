@@ -99,6 +99,25 @@ impl TrainOptimizer {
         }
     }
 
+    /// Fallible constructor for an AdamW optimizer with explicit `betas` and `eps`.
+    ///
+    /// Delegates to [`Self::try_new`] when `betas` and `eps` match AdamW's
+    /// defaults (`(0.9, 0.999)` and `1e-8`), and preserves custom AdamW
+    /// hyperparameters for pretraining, MTP/draft, and diffusion loops while
+    /// keeping every loop on [`TrainOptimizer`].
+    pub fn try_adamw(lr: f32, weight_decay: f32, betas: (f32, f32), eps: f32) -> Result<Self> {
+        if betas == (0.9, 0.999) && eps == 1e-8 {
+            return Self::try_new(OptimizerType::AdamW, lr, weight_decay);
+        }
+        Ok(Self::AdamW(
+            AdamWBuilder::new(lr)
+                .weight_decay(weight_decay)
+                .betas(betas)
+                .eps(eps)
+                .build()?,
+        ))
+    }
+
     /// An optimizer of `kind` at learning rate `lr` and weight decay
     /// `weight_decay`, with the kind's paper defaults for everything else.
     ///
@@ -198,6 +217,18 @@ impl TrainOptimizer {
         }
     }
 
+    /// Number of optimizer steps taken so far (0 for stateless/counterless rules).
+    pub fn step_count(&self) -> u64 {
+        match self {
+            Self::AdamW(o) => o.step_count(),
+            Self::Muon(o) => o.adamw().step_count(),
+            Self::ScheduleFree(o) => o.step_count(),
+            Self::AdamW8bit(o) => o.step_count(),
+            Self::Adafactor(o) => o.export_state().scalar("step").unwrap_or(0.0) as u64,
+            Self::Sgd(_) | Self::Lion(_) => 0,
+        }
+    }
+
     /// Number of parameters this optimizer holds state for.
     pub fn num_params(&self) -> usize {
         match self {
@@ -239,6 +270,12 @@ impl TrainOptimizer {
             Self::ScheduleFree(o) => o.export_state(),
             Self::AdamW8bit(o) => o.export_state(),
         }
+    }
+}
+
+impl From<AdamW> for TrainOptimizer {
+    fn from(optimizer: AdamW) -> Self {
+        Self::AdamW(optimizer)
     }
 }
 
@@ -695,5 +732,16 @@ mod try_new_tests {
                 .expect("try_build must succeed");
             assert_eq!(grouped.kind(), kind);
         }
+
+        let mut custom = TrainOptimizer::try_adamw(2e-4, 0.1, (0.9, 0.95), 1e-6)
+            .expect("try_adamw with custom betas/eps must succeed");
+        assert_eq!(custom.kind(), OptimizerType::AdamW);
+        assert_eq!(custom.step_count(), 0);
+        custom.advance_step();
+        assert_eq!(custom.step_count(), 1);
+
+        let wrapped = TrainOptimizer::from(AdamW::new(1e-3, 0.01));
+        assert_eq!(wrapped.kind(), OptimizerType::AdamW);
+        assert_eq!(wrapped.step_count(), 0);
     }
 }

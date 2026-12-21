@@ -63,6 +63,7 @@ pub mod expert_offload;
 pub mod fp8_utils;
 pub mod gemma4_mtp;
 pub mod generation;
+pub mod isq;
 pub mod layer_stream;
 pub mod loader;
 pub mod looped_depth;
@@ -96,6 +97,10 @@ pub use common::MoeOffloadable;
 pub use dispatcher::{DynamicModel, ModelArchitecture};
 pub use gemma4_mtp::*;
 pub use generation::*;
+pub use isq::{
+    DynamicQuantPolicy, IsqMode, IsqReport, LayerSensitivity, apply_isq,
+    estimate_model_weight_bytes, resolve_auto_isq,
+};
 pub use layer_stream::{
     LayerManifest, LayerResidencyPlan, LayerStreamStats, PrefetchedLayer, SafetensorsLayerStreamer,
     StreamedLayerWeights, TensorSliceSpec,

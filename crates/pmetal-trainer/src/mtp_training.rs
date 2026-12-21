@@ -24,10 +24,11 @@ use pmetal_models::architectures::{
 use pmetal_models::{Gemma4MtpKvSources, validate_gemma4_mtp_pair, validate_qwen3_next_mtp_pair};
 use pmetal_runtime::compat::{
     Array, Exception, ModuleParameters, ModuleParametersExt, Param, nn, ops,
-    optimizers::{AdamW, AdamWBuilder, StatefulOptimizer},
+    optimizers::StatefulOptimizer,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::TrainOptimizer;
 use crate::checkpoint::TrainState;
 use crate::dflash_training::{DFlashTrainStepConfig, dflash_train_step};
 
@@ -530,16 +531,17 @@ where
     M: ModuleParameters,
     I: Iterator<Item = B>,
     F: FnMut(&mut M, usize, &B) -> Result<Array, Exception>,
-    S: FnMut(&Path, &M, &AdamW, &MtpCheckpointMeta) -> Result<(), Exception>,
+    S: FnMut(&Path, &M, &TrainOptimizer, &MtpCheckpointMeta) -> Result<(), Exception>,
 {
     config.validate()?;
     std::fs::create_dir_all(&config.checkpoint_dir)
         .map_err(|e| Exception::custom(format!("create output dir: {e}")))?;
-    let mut optimizer = AdamWBuilder::new(config.learning_rate)
-        .weight_decay(config.weight_decay)
-        .betas(config.betas)
-        .eps(config.eps)
-        .build()?;
+    let mut optimizer = TrainOptimizer::try_adamw(
+        config.learning_rate,
+        config.weight_decay,
+        config.betas,
+        config.eps,
+    )?;
     let mut first_step = 0;
     if let Some(dir) = &config.resume_from {
         load_optimizer_state(dir, &mut optimizer)?;
@@ -673,11 +675,11 @@ where
     })
 }
 
-pub fn save_qwen3_next_mtp_checkpoint(
+pub fn save_qwen3_next_mtp_checkpoint<O: StatefulOptimizer>(
     dir: &Path,
     model: &Qwen3NextMtpForCausalLM,
     config: &Qwen3NextConfig,
-    optimizer: &AdamW,
+    optimizer: &O,
     meta: &MtpCheckpointMeta,
 ) -> Result<(), Exception> {
     // The export carries the predictor's embedding table as
@@ -697,11 +699,11 @@ pub fn save_qwen3_next_mtp_checkpoint(
     )
 }
 
-pub fn save_gemma4_assistant_checkpoint(
+pub fn save_gemma4_assistant_checkpoint<O: StatefulOptimizer>(
     dir: &Path,
     model: &Gemma4AssistantForCausalLM,
     generation_config: &Gemma4AssistantGenerationConfig,
-    optimizer: &AdamW,
+    optimizer: &O,
     meta: &MtpCheckpointMeta,
 ) -> Result<(), Exception> {
     let gen_cfg = serde_json::json!({ "num_assistant_tokens": generation_config.num_assistant_tokens.max(1) });
@@ -716,10 +718,10 @@ pub fn save_gemma4_assistant_checkpoint(
     )
 }
 
-pub fn save_dflash_draft_checkpoint(
+pub fn save_dflash_draft_checkpoint<O: StatefulOptimizer>(
     dir: &Path,
     model: &DFlashDraftModel,
-    optimizer: &AdamW,
+    optimizer: &O,
     meta: &MtpCheckpointMeta,
 ) -> Result<(), Exception> {
     save_mtp_checkpoint_transactional(
@@ -733,11 +735,11 @@ pub fn save_dflash_draft_checkpoint(
     )
 }
 
-fn save_mtp_checkpoint_transactional<M, F, C, G>(
+fn save_mtp_checkpoint_transactional<M, F, C, G, O>(
     dir: &Path,
     model: &M,
     map_key: F,
-    optimizer: &AdamW,
+    optimizer: &O,
     config: &C,
     generation_config: Option<&G>,
     meta: &MtpCheckpointMeta,
@@ -747,6 +749,7 @@ where
     F: Fn(&str) -> String,
     C: Serialize,
     G: Serialize,
+    O: StatefulOptimizer,
 {
     let config_json = serde_json::to_vec_pretty(config)
         .map_err(|e| Exception::custom(format!("serialize config.json: {e}")))?;
@@ -850,7 +853,7 @@ where
 /// in the layout every trainer shares ([`TrainState`]). The model file holds
 /// the weights rounded to bf16, so a run that resumed from only those would
 /// drop everything the rounding discarded.
-fn save_optimizer_state(dir: &Path, optimizer: &AdamW) -> Result<(), Exception> {
+fn save_optimizer_state<O: StatefulOptimizer>(dir: &Path, optimizer: &O) -> Result<(), Exception> {
     let state = optimizer.export_state();
     for array in state.tensors.values() {
         array.eval();
@@ -866,7 +869,10 @@ fn save_optimizer_state(dir: &Path, optimizer: &AdamW) -> Result<(), Exception> 
 /// Restore `optimizer` from the checkpoint at `dir`. The model must already
 /// hold that checkpoint's weights, as the f32 master copies are kept against
 /// them.
-fn load_optimizer_state(dir: &Path, optimizer: &mut AdamW) -> Result<(), Exception> {
+fn load_optimizer_state<O: StatefulOptimizer>(
+    dir: &Path,
+    optimizer: &mut O,
+) -> Result<(), Exception> {
     let state = TrainState::load(dir)
         .map_err(|e| Exception::custom(e.to_string()))?
         .and_then(|state| state.optimizer)
@@ -998,7 +1004,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = tiny_qwen_config();
         let model = Qwen3NextMtpForCausalLM::new(config.clone()).unwrap();
-        let optimizer = AdamWBuilder::new(1e-4).build().unwrap();
+        let optimizer =
+            TrainOptimizer::try_new(pmetal_core::OptimizerType::AdamW, 1e-4, 0.01).unwrap();
         let meta = MtpCheckpointMeta {
             step: 0,
             loss: 0.0,
@@ -1019,7 +1026,8 @@ mod tests {
     fn dflash_export_round_trips_through_loader() {
         let dir = tempfile::tempdir().unwrap();
         let model = DFlashDraftModel::new(tiny_dflash_config()).unwrap();
-        let optimizer = AdamWBuilder::new(1e-4).build().unwrap();
+        let optimizer =
+            TrainOptimizer::try_new(pmetal_core::OptimizerType::AdamW, 1e-4, 0.01).unwrap();
         let meta = MtpCheckpointMeta {
             step: 0,
             loss: 0.0,
@@ -1064,7 +1072,8 @@ mod tests {
     /// checkpoint; an f32 parameter has none.
     #[test]
     fn the_optimizer_checkpoint_carries_the_f32_master_copies() {
-        let mut optimizer = AdamWBuilder::new(1e-2).build().unwrap();
+        let mut optimizer =
+            TrainOptimizer::try_new(pmetal_core::OptimizerType::AdamW, 1e-2, 0.01).unwrap();
         optimizer.advance_step();
         let key: std::rc::Rc<str> = "w".into();
         let mut half = Array::from_slice(&[1.0f32, 2.0, 3.0, 4.0], &[4])
@@ -1093,10 +1102,14 @@ mod tests {
 
         // ... and a fresh optimizer restored from it holds the same copy and
         // the same step.
-        let mut restored = AdamWBuilder::new(1e-2).build().unwrap();
+        let mut restored =
+            TrainOptimizer::try_new(pmetal_core::OptimizerType::AdamW, 1e-2, 0.01).unwrap();
         load_optimizer_state(dir.path(), &mut restored).unwrap();
         assert_eq!(restored.step_count(), optimizer.step_count());
-        let kept = restored.master_weights().count();
+        let TrainOptimizer::AdamW(ref adamw) = restored else {
+            panic!("expected AdamW variant");
+        };
+        let kept = adamw.master_weights().count();
         assert_eq!(kept, 1);
     }
 

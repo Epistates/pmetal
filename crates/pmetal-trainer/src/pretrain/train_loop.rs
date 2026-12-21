@@ -16,9 +16,10 @@ use pmetal_data::streaming::StreamPosition;
 use pmetal_runtime::compat::{
     Array, Exception,
     nn::value_and_grad,
-    optimizers::{AdamW, AdamWBuilder},
+    optimizers::{Optimizer, Updatable},
 };
 
+use crate::TrainOptimizer;
 use crate::training_loop::step::{GradAccumulator, MicroOutput};
 
 /// Compute forward + loss + grad for one micro-batch, as the sum of its
@@ -61,9 +62,9 @@ fn forward_backward<M: CausalLm>(
 /// One optimizer step with gradient accumulation over `micro_batches`.
 ///
 /// Returns the mean loss across the accumulated micro-batches' tokens.
-pub fn pretrain_step<M: CausalLm>(
+pub fn pretrain_step<M: CausalLm, O: Optimizer + Updatable>(
     model: &mut M,
-    optimizer: &mut AdamW,
+    optimizer: &mut O,
     micro_batches: &[Array],
     ignore_index: Option<i32>,
     z_loss_coef: Option<f32>,
@@ -85,9 +86,9 @@ pub fn pretrain_step<M: CausalLm>(
 
 /// [`pretrain_step`] over batches that may carry the documents each row is
 /// made of, in which case attention is masked to each document.
-pub fn pretrain_step_batches<M: CausalLm>(
+pub fn pretrain_step_batches<M: CausalLm, O: Optimizer + Updatable>(
     model: &mut M,
-    optimizer: &mut AdamW,
+    optimizer: &mut O,
     batches: &[PretrainBatch],
     ignore_index: Option<i32>,
     z_loss_coef: Option<f32>,
@@ -193,13 +194,14 @@ where
     )
 }
 
-fn build_optimizer(config: &PretrainConfig) -> Result<AdamW, PretrainError> {
-    AdamWBuilder::new(config.learning_rate)
-        .weight_decay(config.weight_decay)
-        .betas(config.betas)
-        .eps(config.eps)
-        .build()
-        .map_err(|e| PretrainError::Optimizer(e.to_string()))
+fn build_optimizer(config: &PretrainConfig) -> Result<TrainOptimizer, PretrainError> {
+    TrainOptimizer::try_adamw(
+        config.learning_rate,
+        config.weight_decay,
+        config.betas,
+        config.eps,
+    )
+    .map_err(|e| PretrainError::Optimizer(e.to_string()))
 }
 
 /// Run pretraining from an explicit optimizer and global step.
@@ -213,11 +215,11 @@ fn build_optimizer(config: &PretrainConfig) -> Result<AdamW, PretrainError> {
 /// `callbacks` follows the run (start, each step's metrics, each checkpoint
 /// written, the end) and can stop it after the step in flight, like
 /// `config.stop`.
-pub fn run_pretrain_with_state<M, I, E>(
+pub fn run_pretrain_with_state<M, I, E, O>(
     model: &mut M,
     config: &PretrainConfig,
     mut batches: I,
-    mut optimizer: AdamW,
+    optimizer: O,
     start_step: usize,
     mut eval_batches: Option<E>,
     callbacks: &mut dyn TrainingCallback,
@@ -226,7 +228,9 @@ where
     M: CausalLm,
     I: Iterator<Item = Result<PretrainBatch, PretrainError>>,
     E: Iterator<Item = Array>,
+    O: Into<TrainOptimizer>,
 {
+    let mut optimizer: TrainOptimizer = optimizer.into();
     config.validate()?;
     if start_step == 0 && config.apply_init && config.n_layers > 0 {
         apply_depth_scaled_init(model, config.n_layers)

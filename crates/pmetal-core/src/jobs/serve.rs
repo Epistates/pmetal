@@ -49,6 +49,19 @@ pub struct ServeSpec {
     #[serde(default)]
     pub tts_voice: Vec<String>,
 
+    /// Allowlist of TTS control tags / delivery directives permitted on
+    /// `/v1/audio/speech` (empty allows all).
+    #[job(
+        label = "Allowed TTS Controls (csv)",
+        group = "Model",
+        argv = "--allowed-controls",
+        csv,
+        visible_when = "tts_model != \"\"",
+        help = "Comma-separated allowlist of TTS control tags/directives permitted on /v1/audio/speech (empty allows all)"
+    )]
+    #[serde(default)]
+    pub allowed_controls: Vec<String>,
+
     /// A speech-to-text model served on `/v1/audio/transcriptions`, beside
     /// the other models or alone.
     #[job(
@@ -851,6 +864,18 @@ pub struct ServeSpec {
     )]
     #[serde(default)]
     pub web_search: bool,
+
+    /// Validate a request JSON file offline without loading model weights,
+    /// print the structured JSON report, and exit (`0` valid, `2` invalid).
+    #[job(
+        label = "Check Request",
+        group = "Server",
+        argv = "--check-request",
+        kind = "path",
+        help = "Validate a JSON request payload offline without loading model weights and exit (0 = valid, 2 = invalid)"
+    )]
+    #[serde(default)]
+    pub check_request: Option<String>,
 }
 
 impl Default for ServeSpec {
@@ -859,6 +884,7 @@ impl Default for ServeSpec {
             model: String::new(),
             tts_model: None,
             tts_voice: Vec::new(),
+            allowed_controls: Vec::new(),
             stt_model: None,
             stt_aligner: None,
             image_model: None,
@@ -931,6 +957,7 @@ impl Default for ServeSpec {
             peer: Vec::new(),
             lan: false,
             web_search: false,
+            check_request: None,
         }
     }
 }
@@ -952,11 +979,18 @@ impl ServeSpec {
             &mut self.prefix_cache_disk,
             &mut self.prefill_bind,
             &mut self.prefill_peer,
+            &mut self.check_request,
         ] {
             if model.as_deref().is_some_and(|m| m.trim().is_empty()) {
                 *model = None;
             }
         }
+        self.allowed_controls = self
+            .allowed_controls
+            .iter()
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty())
+            .collect();
         if !self.tts_voice.is_empty() && self.tts_model.is_none() {
             errs.push(FieldError::new(
                 "tts_voice",
@@ -988,6 +1022,7 @@ impl ServeSpec {
                 && !self.dynamic
                 && !self.lan
                 && self.peer.is_empty()
+                && self.check_request.is_none()
             {
                 errs.push(FieldError::new(
                     "model",
@@ -1447,5 +1482,38 @@ mod tests {
         let errs: Vec<&str> = err.iter().map(|e| e.field.as_str()).collect();
         assert!(errs.contains(&"adapter"));
         assert!(errs.contains(&"prefix_cache_disk"));
+    }
+
+    #[test]
+    fn check_request_validates_without_model_and_allowed_controls_trims() {
+        let mut check_only = ServeSpec {
+            check_request: Some("payload.json".into()),
+            ..Default::default()
+        };
+        assert!(check_only.normalize().is_ok());
+
+        let mut blank_check = ServeSpec {
+            check_request: Some("   ".into()),
+            ..Default::default()
+        };
+        let err = blank_check
+            .normalize()
+            .expect_err("blank check_request must collapse to None and require a model");
+        assert!(blank_check.check_request.is_none());
+        assert!(err.iter().any(|e| e.field == "model"));
+
+        let mut with_controls = ServeSpec {
+            tts_model: Some("qwen3-tts".into()),
+            allowed_controls: vec![" laugh ".into(), "".into(), "  ".into(), "whisper".into()],
+            ..Default::default()
+        };
+        assert!(with_controls.normalize().is_ok());
+        assert_eq!(with_controls.allowed_controls, vec!["laugh", "whisper"]);
+        let argv = with_controls.to_argv();
+        let idx = argv
+            .iter()
+            .position(|a| a == "--allowed-controls")
+            .expect("--allowed-controls emitted");
+        assert_eq!(argv[idx + 1], "laugh,whisper");
     }
 }

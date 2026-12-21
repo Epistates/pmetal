@@ -93,6 +93,10 @@ pub struct ServeConfig {
     /// When `true`, derive a per-API-key HMAC-SHA256 prefix-cache salt so
     /// distinct tenants never share or probe each other's cached KV prefixes.
     pub cache_salt_per_key: bool,
+    /// Optional allowlist of TTS control tags / delivery directives permitted on
+    /// `/v1/audio/speech`. Empty (the default) allows all controls; whitespace
+    /// is trimmed and empty entries are dropped.
+    pub allowed_controls: Vec<String>,
     /// Optional disaggregated prefill/decode role for multi-Mac serving.
     #[cfg(feature = "distributed")]
     pub disaggregated: crate::cluster::DisaggregatedServeRole,
@@ -125,6 +129,7 @@ impl Default for ServeConfig {
             api_keys_file: None,
             admission: AdmissionConfig::default(),
             cache_salt_per_key: false,
+            allowed_controls: Vec::new(),
             #[cfg(feature = "distributed")]
             disaggregated: crate::cluster::DisaggregatedServeRole::Standalone,
         }
@@ -521,6 +526,9 @@ pub(crate) struct SecurityPolicy {
     pub api_keys: Arc<[String]>,
     pub key_store: ApiKeyStore,
     pub key_store_load_error: Option<String>,
+    /// Normalized non-empty allowlist of TTS control tags/directives (empty = unrestricted).
+    #[cfg(feature = "speech")]
+    pub allowed_speech_controls: Arc<[String]>,
 }
 
 impl SecurityPolicy {
@@ -553,6 +561,13 @@ impl SecurityPolicy {
         });
         let (key_store, key_store_load_error) =
             ApiKeyStore::from_parts(&config.api_keys, &admin_keys, keys_file);
+        #[cfg(feature = "speech")]
+        let allowed_speech_controls: Vec<String> = config
+            .allowed_controls
+            .iter()
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty())
+            .collect();
         Self {
             is_loopback: is_loopback_host(&config.host),
             port: config.port,
@@ -561,6 +576,8 @@ impl SecurityPolicy {
             api_keys: config.api_keys.clone().into(),
             key_store,
             key_store_load_error,
+            #[cfg(feature = "speech")]
+            allowed_speech_controls: allowed_speech_controls.into(),
         }
     }
 

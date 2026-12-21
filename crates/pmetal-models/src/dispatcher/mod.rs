@@ -52,6 +52,9 @@ pub struct DynamicModelLoadOptions {
     pub moe_routing: crate::moe_routing::MoeRoutingOverride,
     /// Optional recurrent / looped-depth configuration (for Qwen4-Exp).
     pub looped_depth: Option<crate::looped_depth::LoopedDepthConfig>,
+    /// Optional in-situ quantization mode applied after loading weights
+    /// (`off`, `q4`, `q6`, `q8`, `mxfp4`, `nvfp4`, `dynamic-q4`, `dynamic-q8`, `auto`).
+    pub isq: crate::isq::IsqMode,
 }
 
 fn is_quantized_gguf_linear(proj_path: &str, quantized_tensors: &HashSet<String>) -> bool {
@@ -1486,6 +1489,7 @@ impl DynamicModel {
 
         let moe_routing = options.moe_routing;
         let looped_depth = options.looped_depth.clone();
+        let isq = options.isq;
         let mut model: Self = match arch {
             ModelArchitecture::Llama => simple_load!(
                 LlamaConfig,
@@ -2336,6 +2340,19 @@ impl DynamicModel {
         if let Some(loop_cfg) = looped_depth {
             model.set_looped_depth(loop_cfg)?;
         }
+        if isq.is_active() {
+            let report = crate::isq::apply_isq(&mut model, isq, None)?;
+            tracing::info!(
+                requested = %report.requested_mode,
+                resolved = %report.resolved_mode,
+                quantized_layers = report.quantized_layers,
+                protected_layers = report.protected_layers,
+                skipped_layers = report.skipped_layers,
+                bytes_before = report.bytes_before,
+                bytes_after = report.bytes_after,
+                "Applied in-situ quantization"
+            );
+        }
         Ok(model)
     }
 
@@ -2442,6 +2459,19 @@ impl DynamicModel {
             }
             if let Some(loop_cfg) = options.looped_depth {
                 model.set_looped_depth(loop_cfg)?;
+            }
+            if options.isq.is_active() {
+                let report = crate::isq::apply_isq(&mut model, options.isq, None)?;
+                tracing::info!(
+                    requested = %report.requested_mode,
+                    resolved = %report.resolved_mode,
+                    quantized_layers = report.quantized_layers,
+                    protected_layers = report.protected_layers,
+                    skipped_layers = report.skipped_layers,
+                    bytes_before = report.bytes_before,
+                    bytes_after = report.bytes_after,
+                    "Applied in-situ quantization"
+                );
             }
             return Ok(model);
         }
@@ -2673,7 +2703,7 @@ impl DynamicModel {
             }
         };
 
-        if options.keep_quantized && !quantized_tensors.is_empty() {
+        if options.keep_quantized && !options.isq.is_active() && !quantized_tensors.is_empty() {
             let output_path = model.output_projection_path();
             let mut pack_err: Option<Exception> = None;
             model.visit_linears_mut("", &mut |proj_path, linear| {
@@ -2717,6 +2747,19 @@ impl DynamicModel {
         }
         if let Some(loop_cfg) = options.looped_depth {
             model.set_looped_depth(loop_cfg)?;
+        }
+        if options.isq.is_active() {
+            let report = crate::isq::apply_isq(&mut model, options.isq, None)?;
+            tracing::info!(
+                requested = %report.requested_mode,
+                resolved = %report.resolved_mode,
+                quantized_layers = report.quantized_layers,
+                protected_layers = report.protected_layers,
+                skipped_layers = report.skipped_layers,
+                bytes_before = report.bytes_before,
+                bytes_after = report.bytes_after,
+                "Applied in-situ quantization"
+            );
         }
 
         Ok(model)

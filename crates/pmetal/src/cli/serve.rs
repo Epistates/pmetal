@@ -24,6 +24,11 @@ pub struct ServeArgs {
     #[arg(long = "tts-voice")]
     pub tts_voice: Vec<String>,
 
+    /// Comma-separated allowlist of TTS control tags/directives permitted on
+    /// /v1/audio/speech (empty allows all).
+    #[arg(long = "allowed-controls", value_delimiter = ',')]
+    pub allowed_controls: Vec<String>,
+
     /// A Qwen3-ASR model (Hugging Face id or local path) to serve on
     /// /v1/audio/transcriptions, beside the other models or alone.
     #[arg(long = "stt-model")]
@@ -349,6 +354,11 @@ pub struct ServeArgs {
     /// Enable live web retrieval when requests supply `web_search_options`.
     #[arg(long = "web-search")]
     pub web_search: bool,
+
+    /// Validate a JSON request payload offline without loading model weights,
+    /// print the structured JSON validation report, and exit (0 = valid, 2 = invalid).
+    #[arg(long = "check-request")]
+    pub check_request: Option<String>,
 }
 
 impl ServeArgs {
@@ -360,6 +370,7 @@ impl ServeArgs {
             model: self.model.unwrap_or_default(),
             tts_model: self.tts_model,
             tts_voice: self.tts_voice,
+            allowed_controls: self.allowed_controls,
             stt_model: self.stt_model,
             stt_aligner: self.stt_aligner,
             image_model: self.image_model,
@@ -432,6 +443,7 @@ impl ServeArgs {
             peer: self.peer,
             lan: self.lan,
             web_search: self.web_search,
+            check_request: self.check_request,
         };
         (spec, self.api_key)
     }

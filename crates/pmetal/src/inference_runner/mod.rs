@@ -2186,6 +2186,7 @@ fn load_standard_model_for_inference(
             ple_offload: config.ple_offload,
             moe_routing: config.moe_routing,
             looped_depth,
+            isq: pmetal_models::isq::IsqMode::Off,
         },
     )?;
     tracing::info!(arch = %model.architecture(), "Model loaded");

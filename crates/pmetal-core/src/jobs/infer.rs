@@ -325,6 +325,15 @@ pub struct InferSpec {
     pub fp8: bool,
 
     #[job(
+        label = "In-Situ Quantization",
+        group = "Quantization",
+        argv = "--isq",
+        help = "Apply in-situ quantization after loading: off | q4 | q6 | q8 | mxfp4 | nvfp4 | dynamic-q4 | dynamic-q8 | auto (aliases: dq4, dq8, 4bit, 6bit, 8bit, none)"
+    )]
+    #[serde(default)]
+    pub isq: Option<String>,
+
+    #[job(
         label = "Experts Dir",
         group = "Model",
         argv = "--experts-dir",
@@ -702,6 +711,7 @@ impl Default for InferSpec {
             mtp_draft_tokens: default_mtp_draft_tokens(),
             tools: None,
             fp8: false,
+            isq: None,
             experts_dir: None,
             ple_model: None,
             ple_offload: default_ple_offload(),
