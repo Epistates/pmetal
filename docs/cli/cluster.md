@@ -14,6 +14,7 @@ pmetal cluster init [OPTIONS]
 pmetal cluster join [OPTIONS]
 pmetal cluster rdma [--json]
 pmetal cluster preview [OPTIONS]
+pmetal cluster plan --model <MODEL> --peers <SPEC,...> [OPTIONS]
 pmetal cluster up [OPTIONS]
 pmetal cluster status [OPTIONS]
 pmetal cluster bench [OPTIONS]
@@ -41,6 +42,21 @@ Compute ranked placement plans (`LocalMetal`, `MlxJacclRdma`, `HybridJacclPp`, `
 | `--weight-gb` | inferred or required | Total model weight footprint in GiB |
 | `--kv-gb` | `2.0` | Target KV cache memory budget in GiB |
 | `--json` | `false` | Print ranked plans and streaming residency estimates as JSON |
+
+## pmetal cluster plan
+
+Compute a heterogeneous pipeline-parallel shard plan across unequal-RAM Apple Silicon machines. Reserves `max(2.5 GiB, 18% of RAM)` safety headroom per node, excludes peers that cannot safely hold even one layer (or satisfy embedding/head placement) with explicit reasons, and minimizes bottleneck stage latency.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `-m`, `--model` | required | Local checkpoint directory (reads `config.json` & `.safetensors` sizes) or named model ID (supports pre-download planning for common sizes like `70B`, `32B`, `14B`, `8B`, `3B`, `1B`) |
+| `--peers` | required | Comma-separated or repeated peer specs: `id[:chip]:ram_gb[:bw_gbps[:link_gbps]]` |
+| `--kv-mb-per-layer` | `64` | KV-cache memory budget reserved per decoder layer in MiB |
+| `--layers` | inferred | Override number of decoder layers |
+| `--layer-bytes-mb` | inferred | Override per-layer weight size in MiB |
+| `--embedding-mb` | inferred | Override embedding table size in MiB |
+| `--head-mb` | inferred | Override final norm + output head size in MiB |
+| `--json` | `false` | Print the heterogeneous plan as JSON |
 
 ## pmetal cluster keygen
 
@@ -143,6 +159,9 @@ pmetal cluster join --token-file ~/.pmetal/cluster_join_token --json
 
 # Or generate only the raw secret:
 pmetal cluster keygen
+
+# Plan a heterogeneous pipeline across unequal-RAM Macs (before or after downloading):
+pmetal cluster plan --model meta-llama/Llama-3.1-70B-Instruct --peers studio:M4-Max:128:546:120,mini:M1:8:68:40 --json
 
 # On every machine: look at the interfaces and who is reachable
 pmetal cluster status

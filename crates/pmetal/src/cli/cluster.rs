@@ -54,6 +54,48 @@ pub enum ClusterSubcommand {
     /// `HybridJacclPp`, `MlxRing`, `DisaggregatedPd`, `SsdStreamed`) for a
     /// model footprint across the local host or discovered cluster.
     Preview(PreviewArgs),
+
+    /// Compute a heterogeneous pipeline-parallel shard plan across unequal-RAM
+    /// peers with safety headroom, graceful peer exclusion, and bottleneck
+    /// throughput estimates.
+    Plan(PlanArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct PlanArgs {
+    /// Model identifier or local checkpoint directory (reads `config.json`
+    /// and `.safetensors` sizes automatically when the path exists).
+    #[arg(short, long = "model")]
+    pub model: String,
+
+    /// Peer memory/bandwidth specs (`id[:chip]:ram_gb[:bw_gbps[:link_gbps]]`),
+    /// comma-separated or repeated (e.g. `studio:M4-Max:128:546:120,mini:M1:8:68:40`).
+    #[arg(long = "peers", value_delimiter = ',', required = true)]
+    pub peers: Vec<String>,
+
+    /// KV-cache memory budget reserved per decoder layer in MiB.
+    #[arg(long = "kv-mb-per-layer", default_value_t = 64)]
+    pub kv_mb_per_layer: u64,
+
+    /// Override decoder layer count (useful when planning before downloading).
+    #[arg(long = "layers")]
+    pub layers: Option<usize>,
+
+    /// Override per-layer weight size in MiB (useful when planning before downloading).
+    #[arg(long = "layer-bytes-mb")]
+    pub layer_bytes_mb: Option<u64>,
+
+    /// Override embedding table size in MiB.
+    #[arg(long = "embedding-mb")]
+    pub embedding_mb: Option<u64>,
+
+    /// Override output head / final norm size in MiB.
+    #[arg(long = "head-mb")]
+    pub head_mb: Option<u64>,
+
+    /// Output plan as JSON instead of a human-readable table.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]

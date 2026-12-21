@@ -5,8 +5,12 @@
 //!
 //! Supports dual compilation:
 //! - Metal 3 (macOS 14.0+): All shaders in src/kernels/metal/
-//! - Metal 4 (macOS 26.0+): MPP/NAX shaders in src/kernels/metal4/
-//!   Only compiled when Metal compiler version >= 400 and SDK >= 26.0
+//! - Metal 4 (macOS 26.2+): MPP/NAX shaders in src/kernels/metal4/
+//!   (`dw_gemm_metal4.metal`, `matmul_f16_metal4.metal`,
+//!   `quant_gemv_metal4.metal`, and any additional `.metal` shaders in that
+//!   directory). Only compiled when `-std=metal4.0` is supported
+//!   (`metal_version >= 400`) and SDK >= 26.2; skipped cleanly with zero
+//!   warnings or errors on macOS 14–15 / Metal 3 toolchains.
 //!
 //! Each shader is compiled on its own thread, and a shader whose source, shared
 //! headers and compiler flags have not changed since the last build in this
@@ -82,6 +86,7 @@ fn main() {
 
     // Compile Metal 3 shaders (always)
     if shaders_dir.exists() {
+        println!("cargo:rerun-if-changed=src/kernels/metal");
         compile_metal_shaders(
             &toolchain,
             &shaders_dir,
@@ -97,21 +102,36 @@ fn main() {
         );
     }
 
-    // Compile Metal 4 / MPP shaders (conditional on toolchain support)
+    // Compile Metal 4 / MPP shaders (conditional on `-std=metal4.0` + SDK >= 26.2)
+    // Compiles all `src/kernels/metal4/*.metal` shaders (`dw_gemm_metal4.metal`,
+    // `matmul_f16_metal4.metal`, `quant_gemv_metal4.metal`, etc.) into
+    // `pmetal_kernels_metal4.metallib`; skipped cleanly with zero warnings or
+    // errors on macOS 14–15 / non-Metal-4 toolchains (M1–M4).
     let has_metal4 = metal_version >= 400 && sdk_version >= 26.2;
-    if has_metal4 && metal4_dir.exists() && metal_sources(&metal4_dir).next().is_some() {
-        compile_metal_shaders(
-            &toolchain,
-            &metal4_dir,
-            &out_dir,
-            "air64-apple-macos26.2",
-            "pmetal_kernels_metal4",
-            &compiler_id,
-        );
-        println!("cargo:rustc-cfg=has_metal4");
-        println!(
-            "cargo:warning=Metal 4 / MPP shaders compiled (Metal version {metal_version}, SDK {sdk_version})"
-        );
+    if has_metal4 && metal4_dir.exists() {
+        let mut metal4_files: Vec<PathBuf> = metal_sources(&metal4_dir).collect();
+        metal4_files.sort();
+        if !metal4_files.is_empty() {
+            println!("cargo:rerun-if-changed=src/kernels/metal4");
+            compile_metal_shaders(
+                &toolchain,
+                &metal4_dir,
+                &out_dir,
+                "air64-apple-macos26.2",
+                "pmetal_kernels_metal4",
+                &compiler_id,
+            );
+            println!("cargo:rustc-cfg=has_metal4");
+            let compiled_names: Vec<String> = metal4_files
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect();
+            println!(
+                "cargo:warning=Metal 4 / MPP shaders compiled ({} files: {}; Metal version {metal_version}, SDK {sdk_version})",
+                compiled_names.len(),
+                compiled_names.join(", "),
+            );
+        }
     }
 
     link_macos_frameworks();
@@ -460,6 +480,10 @@ fn compile_metal_shaders(
 
     let mut metal_files: Vec<PathBuf> = metal_sources(shaders_dir).collect();
     metal_files.sort();
+
+    for metal_file in &metal_files {
+        println!("cargo:rerun-if-changed={}", metal_file.display());
+    }
 
     if metal_files.is_empty() {
         println!("cargo:warning=No .metal files found in {:?}", shaders_dir);

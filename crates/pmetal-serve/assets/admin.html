@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PMetal Admin Control Plane</title>
+<style>
+  :root {
+    --bg: #0b0e14; --panel: #121722; --panel-alt: #161c2a; --border: #242d40;
+    --text: #e6ebf5; --muted: #8b96ad; --accent: #4f9cff; --accent-soft: rgba(79,156,255,.14);
+    --ok: #3ad29f; --ok-soft: rgba(58,210,159,.14); --warn: #f5b74a; --warn-soft: rgba(245,183,74,.14);
+    --danger: #f06565; --danger-soft: rgba(240,101,101,.16);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 var(--sans); }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 20px 20px 44px; }
+  header {
+    display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+    justify-content: space-between; padding-bottom: 16px; border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); box-shadow: 0 0 0 3px rgba(139,150,173,.18); }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+  .dot.err { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-soft); }
+  h1 { margin: 0; font-size: 18px; font-weight: 650; letter-spacing: -0.01em; }
+  .subtitle { color: var(--muted); font-size: 12px; }
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .key-input {
+    background: var(--panel); border: 1px solid var(--border); color: var(--text);
+    border-radius: 8px; padding: 6px 10px; font: 12px var(--mono); width: 215px;
+  }
+  .key-input:focus { outline: none; border-color: var(--accent); }
+  button {
+    appearance: none; border: 1px solid var(--border); background: var(--panel-alt);
+    color: var(--text); border-radius: 8px; padding: 6px 12px; font-size: 12px;
+    font-weight: 600; cursor: pointer; transition: border-color .15s, background .15s;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  button.primary { background: var(--accent-soft); border-color: var(--accent); color: #b7d6ff; }
+  button.danger { background: var(--danger-soft); border-color: rgba(240,101,101,.55); color: #ffadad; }
+  .banner {
+    display: none; margin-top: 14px; padding: 10px 14px; border-radius: 8px;
+    font-size: 13px; border: 1px solid var(--border); background: var(--panel);
+  }
+  .banner.show { display: block; }
+  .banner.ok { border-color: rgba(58,210,159,.45); background: var(--ok-soft); color: #a7f3d0; }
+  .banner.err { border-color: rgba(240,101,101,.55); background: var(--danger-soft); color: #fecaca; }
+  .grid-kpi { display: grid; gap: 12px; margin-top: 16px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+  .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; }
+  .kpi-value { margin-top: 6px; font-size: 21px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+  .kpi-sub { margin-top: 6px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .bar { height: 6px; border-radius: 999px; background: #1e2636; overflow: hidden; margin-top: 10px; }
+  .bar-fill { height: 100%; background: var(--accent); border-radius: 999px; transition: width .25s; }
+  .bar-fill.warn { background: var(--warn); }
+  .bar-fill.danger { background: var(--danger); }
+  .grid-main { display: grid; gap: 12px; margin-top: 12px; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); }
+  .section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+  .section-title { font-size: 14px; font-weight: 650; margin: 0; }
+  .pill {
+    display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px;
+    font-weight: 600; border: 1px solid var(--border); color: var(--muted); background: var(--panel-alt);
+  }
+  .pill.ok { color: var(--ok); border-color: rgba(58,210,159,.35); background: var(--ok-soft); }
+  .pill.warn { color: var(--warn); border-color: rgba(245,183,74,.35); background: var(--warn-soft); }
+  .pill.accent { color: #a8ceff; border-color: rgba(79,156,255,.35); background: var(--accent-soft); }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); font-variant-numeric: tabular-nums; }
+  th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+  tr:last-child td { border-bottom: none; }
+  .mono { font-family: var(--mono); }
+  .empty { color: var(--muted); font-size: 12.5px; padding: 8px 0; }
+  .meta-grid { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); margin-bottom: 10px; }
+  .meta-item { background: var(--panel-alt); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+  .meta-k { font-size: 11px; color: var(--muted); }
+  .meta-v { font-size: 13px; font-weight: 600; margin-top: 2px; font-family: var(--mono); }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .tab { background: var(--panel-alt); border: 1px solid var(--border); color: var(--muted); padding: 5px 11px; border-radius: 999px; font-size: 12px; }
+  .tab.active { background: var(--accent-soft); border-color: var(--accent); color: #cbe2ff; }
+  .code-wrap { position: relative; }
+  .code-box {
+    background: #080b10; border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 76px 12px 14px; overflow-x: auto; margin: 0;
+    font: 12px/1.5 var(--mono); white-space: pre;
+  }
+  .copy-btn { position: absolute; top: 8px; right: 8px; }
+  .full { margin-top: 12px; }
+  .hint { color: var(--muted); font-size: 12px; margin-bottom: 8px; }
+  footer { margin-top: 18px; color: var(--muted); font-size: 11.5px; text-align: right; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <div class="brand">
+        <span id="statusDot" class="dot"></span>
+        <h1>PMetal Control Plane</h1>
+        <span id="authBadge" class="pill">--</span>
+      </div>
+      <div id="statusText" class="subtitle">Connecting to /admin/api/overview...</div>
+    </div>
+    <div class="toolbar">
+      <input id="adminKey" class="key-input" type="password" autocomplete="off" spellcheck="false"
+             placeholder="Optional admin key (session only)" aria-label="Optional admin bearer key">
+      <button id="clearKeyBtn" type="button">Clear</button>
+      <button id="refreshBtn" type="button">Refresh</button>
+      <button id="flushBtn" class="danger" type="button">Flush Prompt Cache</button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner" role="status" aria-live="polite"></div>
+
+  <section class="grid-kpi" aria-label="Key metrics">
+    <div class="card">
+      <div class="kpi-label">Unified Memory</div>
+      <div id="kpiMemValue" class="kpi-value">--</div>
+      <div class="bar"><div id="kpiMemBar" class="bar-fill" style="width:0%"></div></div>
+      <div id="kpiMemSub" class="kpi-sub">Footprint vs working set</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Throughput &amp; Slots</div>
+      <div id="kpiTpsValue" class="kpi-value">--</div>
+      <div id="kpiTpsSub" class="kpi-sub">Active slots and rolling speed</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Prefix Cache</div>
+      <div id="kpiCacheValue" class="kpi-value">--</div>
+      <div id="kpiCacheSub" class="kpi-sub">RAM blocks and SSD promoted blocks</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Server &amp; Hardware</div>
+      <div id="kpiHwValue" class="kpi-value">--</div>
+      <div id="kpiHwSub" class="kpi-sub">Version and accelerator</div>
+    </div>
+  </section>
+
+  <section class="grid-main">
+    <div class="card">
+      <div class="section-head"><h2 class="section-title">Models &amp; Workers</h2><span id="workerCount" class="pill">0</span></div>
+      <div id="workersBody" class="table-wrap"></div>
+    </div>
+    <div class="card">
+      <div class="section-head"><h2 class="section-title">Hot-Swappable LoRA Adapters</h2><span id="adapterCount" class="pill">0</span></div>
+      <div id="adaptersBody" class="table-wrap"></div>
+    </div>
+  </section>
+
+  <section class="card full">
+    <div class="section-head"><h2 class="section-title">Cluster &amp; Peers</h2><span id="peerCount" class="pill">0 peers</span></div>
+    <div id="clusterMeta" class="meta-grid"></div>
+    <div id="peersBody" class="table-wrap"></div>
+  </section>
+
+  <section class="card full">
+    <div class="section-head"><h2 class="section-title">Client Setup</h2><span id="snippetAuthNote" class="pill">Same-origin</span></div>
+    <div id="snippetTabs" class="tabs" role="tablist"></div>
+    <div id="snippetHint" class="hint"></div>
+    <div class="code-wrap">
+      <pre class="code-box"><code id="snippetCode"></code></pre>
+      <button id="copyBtn" class="copy-btn primary" type="button">Copy</button>
+    </div>
+  </section>
+
+  <footer id="lastUpdated">Polling every 3s · Admin key stays in memory only</footer>
+</div>
+
+<script>
+(() => {
+  "use strict";
+  const POLL_MS = 3000;
+  let activeTabId = "claude-code";
+  let timerId = null;
+  const byId = (id) => document.getElementById(id);
+
+  function fmtBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n <= 0) return "0 B";
+    const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let i = 0, v = n;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i += 1; }
+    return (v >= 100 ? v.toFixed(0) : v.toFixed(1)) + " " + units[i];
+  }
+
+  function fmtDurationMs(ms) {
+    const n = Number(ms) || 0;
+    if (n < 1000) return n + " ms";
+    return n < 60000 ? (n / 1000).toFixed(1) + " s" : (n / 60000).toFixed(1) + " m";
+  }
+
+  function clearChildren(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function el(tag, attrs, text) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === "className") node.className = v;
+        else node.setAttribute(k, v);
+      }
+    }
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function showBanner(msg, kind) {
+    const b = byId("banner");
+    b.className = "banner show " + (kind || "");
+    b.textContent = msg;
+  }
+
+  function authHeaders() {
+    const key = byId("adminKey").value.trim();
+    return key ? { Authorization: "Bearer " + key } : {};
+  }
+
+  function buildTable(headers, rows, emptyMsg) {
+    if (!rows || rows.length === 0) return el("div", { className: "empty" }, emptyMsg);
+    const table = el("table"), thead = el("thead"), htr = el("tr"), tbody = el("tbody");
+    for (const h of headers) htr.appendChild(el("th", null, h));
+    thead.appendChild(htr);
+    table.appendChild(thead);
+    for (const row of rows) {
+      const tr = el("tr");
+      for (const cell of row) {
+        const td = el("td");
+        if (cell && typeof cell === "object" && cell.nodeType === 1) td.appendChild(cell);
+        else td.textContent = String(cell);
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    return table;
+  }
+
+  function renderMemory(mem) {
+    const phys = Number(mem.phys_footprint_bytes) || 0;
+    const peak = Number(mem.peak_footprint_bytes) || 0;
+    const ws = Number(mem.working_set_bytes) || 0;
+    byId("kpiMemValue").textContent = ws > 0 ? fmtBytes(phys) + " / " + fmtBytes(ws) : fmtBytes(phys);
+    const pct = ws > 0 ? Math.min(100, Math.round((phys / ws) * 100)) : 0;
+    const bar = byId("kpiMemBar");
+    bar.style.width = pct + "%";
+    bar.className = "bar-fill" + (pct >= 90 ? " danger" : pct >= 75 ? " warn" : "");
+    byId("kpiMemSub").textContent =
+      "Peak " + fmtBytes(peak) + " · MLX active " + fmtBytes(mem.active_bytes) +
+      " · cache " + fmtBytes(mem.cache_bytes);
+  }
+
+  function renderTelemetry(t) {
+    const slots = t.continuous_batching_enabled
+      ? (t.active_slots + "/" + t.max_slots + " batch slots")
+      : (t.permits_in_use + "/" + t.configured_permits + " permits");
+    byId("kpiTpsValue").textContent = (Number(t.rolling_tokens_per_second) || 0).toFixed(1) + " tok/s · " + slots;
+    byId("kpiTpsSub").textContent =
+      "Requests " + t.total_requests + " · queued " + (t.queued_requests + t.engine_queue_depth) +
+      " · TTFT " + (Number(t.avg_first_token_latency_ms) || 0).toFixed(0) + " ms";
+    const pc = t.prefix_cache || {};
+    byId("kpiCacheValue").textContent = (Number(pc.ram_blocks) || 0) + " RAM · " + (Number(pc.ssd_promoted_blocks) || 0) + " SSD blk";
+    byId("kpiCacheSub").textContent =
+      "Hit rate " + ((Number(pc.hit_rate) || 0) * 100).toFixed(1) + "% · " +
+      (pc.entries || 0) + " entries (" + fmtBytes(pc.bytes) + ")";
+  }
+
+  function renderHardware(data) {
+    const hw = data.hardware || {};
+    byId("kpiHwValue").textContent = "v" + (data.version || "?");
+    byId("kpiHwSub").textContent = (hw.chip_name || "Unknown device") +
+      (hw.architecture ? " (" + hw.architecture + ")" : "") +
+      (data.active_model ? " · " + data.active_model : " · no model");
+    const badge = byId("authBadge");
+    badge.textContent = data.auth_enabled ? "Auth Enabled" : "Loopback Open";
+    badge.className = "pill " + (data.auth_enabled ? "warn" : "ok");
+  }
+
+  function renderWorkers(workers) {
+    const list = Array.isArray(workers) ? workers : [];
+    byId("workerCount").textContent = String(list.length);
+    const body = byId("workersBody");
+    clearChildren(body);
+    const rows = list.map((w) => [
+      el("span", { className: "mono" }, w.model_id),
+      w.role || "worker",
+      el("span", { className: "pill " + (w.status === "ready" ? "ok" : "warn") }, w.status || "unknown"),
+      String(w.active_leases || 0),
+      fmtDurationMs(w.idle_ms),
+      w.estimated_bytes ? fmtBytes(w.estimated_bytes) : "--",
+    ]);
+    body.appendChild(buildTable(["Model", "Role", "Status", "Active", "Idle", "Est. Mem"], rows, "No active model workers loaded."));
+  }
+
+  function renderAdapters(adapters) {
+    const list = Array.isArray(adapters) ? adapters : [];
+    byId("adapterCount").textContent = String(list.length);
+    const body = byId("adaptersBody");
+    clearChildren(body);
+    const rows = list.map((a) => [
+      el("span", { className: "mono" }, a.name),
+      el("span", { className: "mono" }, a.base_model),
+      a.rank !== null && a.rank !== undefined ? String(a.rank) : "--",
+      String(a.matched_tensors || 0),
+      String(a.requests_served || 0),
+    ]);
+    body.appendChild(buildTable(["Adapter", "Base Model", "Rank", "Tensors", "Requests"], rows, "No LoRA adapters registered."));
+  }
+
+  function renderCluster(cluster) {
+    const c = cluster || {}, peers = Array.isArray(c.peers) ? c.peers : [];
+    byId("peerCount").textContent = peers.length + (peers.length === 1 ? " peer" : " peers");
+    const meta = byId("clusterMeta");
+    clearChildren(meta);
+    const items = [
+      ["Local Peer", c.local_peer || "local"],
+      ["Role", c.disaggregated_role || "standalone"],
+      ["RDMA", c.rdma_ready === true ? "ready" : c.rdma_ready === false ? "unavailable" : "disabled"],
+      ["Leader", c.leader_id || "--"],
+      ["Wire Version", c.wire_version !== null && c.wire_version !== undefined ? String(c.wire_version) : "--"],
+    ];
+    for (const [k, v] of items) {
+      const box = el("div", { className: "meta-item" });
+      box.appendChild(el("div", { className: "meta-k" }, k));
+      box.appendChild(el("div", { className: "meta-v" }, v));
+      meta.appendChild(box);
+    }
+    const body = byId("peersBody");
+    clearChildren(body);
+    const rows = peers.map((p) => [
+      el("span", { className: "mono" }, p.peer),
+      el("span", { className: "mono" }, p.base_url),
+      Array.isArray(p.models) && p.models.length ? p.models.join(", ") : "--",
+      el("span", { className: "pill " + (p.pinned ? "accent" : "") }, p.pinned ? "pinned" : "discovered"),
+    ]);
+    body.appendChild(buildTable(["Peer", "URL", "Models", "Source"], rows, "No remote LAN peers registered."));
+  }
+
+  function renderSnippets(data) {
+    const list = Array.isArray(data.client_snippets) ? data.client_snippets : [];
+    const note = byId("snippetAuthNote");
+    note.textContent = data.auth_enabled ? "Uses <YOUR_API_KEY> placeholder" : "No API key required";
+    note.className = "pill " + (data.auth_enabled ? "warn" : "ok");
+    if (list.length > 0 && !list.some((s) => s.id === activeTabId)) activeTabId = list[0].id;
+    const tabs = byId("snippetTabs");
+    clearChildren(tabs);
+    for (const s of list) {
+      const btn = el("button", {
+        type: "button", role: "tab",
+        "aria-selected": s.id === activeTabId ? "true" : "false",
+        className: "tab" + (s.id === activeTabId ? " active" : ""),
+      }, s.label);
+      btn.addEventListener("click", () => { activeTabId = s.id; renderSnippets(data); });
+      tabs.appendChild(btn);
+    }
+    const active = list.find((s) => s.id === activeTabId);
+    byId("snippetHint").textContent = active ? active.hint : "";
+    const raw = active && active.snippet ? active.snippet : "";
+    byId("snippetCode").textContent = data.origin_placeholder ? raw.split(data.origin_placeholder).join(window.location.origin) : raw;
+  }
+
+  async function refresh() {
+    try {
+      const res = await fetch("/admin/api/overview", { headers: authHeaders(), cache: "no-store" });
+      if (res.status === 401 || res.status === 403) {
+        byId("statusDot").className = "dot err";
+        byId("statusText").textContent = "Authentication required (HTTP " + res.status + ")";
+        showBanner("Enter a valid admin API key above to view the control plane.", "err");
+        return;
+      }
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const data = await res.json();
+      renderMemory(data.memory || {});
+      renderTelemetry(data.telemetry || {});
+      renderHardware(data);
+      renderWorkers(data.workers);
+      renderAdapters(data.adapters);
+      renderCluster(data.cluster);
+      renderSnippets(data);
+      const ts = new Date().toLocaleTimeString();
+      byId("statusDot").className = "dot ok";
+      byId("statusText").textContent = "Live · " + ts;
+      byId("lastUpdated").textContent = "Updated " + ts + " · Polling every 3s · Key stays in memory only";
+    } catch (err) {
+      byId("statusDot").className = "dot err";
+      byId("statusText").textContent = "Offline or unreachable: " + (err && err.message ? err.message : err);
+    }
+  }
+
+  async function flushPromptCache() {
+    const btn = byId("flushBtn");
+    btn.disabled = true;
+    try {
+      const res = await fetch("/v1/prompt_cache/flush", { method: "POST", headers: authHeaders(), cache: "no-store" });
+      const text = await res.text();
+      if (!res.ok) {
+        showBanner("Flush failed (HTTP " + res.status + "): " + text.slice(0, 180), "err");
+      } else {
+        let detail = "Prompt cache flushed.";
+        try {
+          const j = JSON.parse(text);
+          detail = "Flushed " + (j.entries_cleared || 0) + " entries across " + (j.models_flushed || 0) + " model(s).";
+        } catch (_) {}
+        showBanner(detail, "ok");
+        await refresh();
+      }
+    } catch (err) {
+      showBanner("Flush failed: " + (err && err.message ? err.message : err), "err");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function copySnippet() {
+    const text = byId("snippetCode").textContent || "";
+    if (!text) return;
+    const btn = byId("copyBtn");
+    let copied = false;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try { await navigator.clipboard.writeText(text); copied = true; } catch (_) {}
+    }
+    if (!copied) {
+      const ta = el("textarea", { style: "position:fixed;opacity:0" });
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      try { copied = document.execCommand("copy"); } catch (_) {}
+      document.body.removeChild(ta);
+    }
+    btn.textContent = copied ? "Copied" : "Failed";
+    setTimeout(() => { btn.textContent = "Copy"; }, 1400);
+  }
+
+  byId("refreshBtn").addEventListener("click", refresh);
+  byId("flushBtn").addEventListener("click", flushPromptCache);
+  byId("copyBtn").addEventListener("click", copySnippet);
+  byId("clearKeyBtn").addEventListener("click", () => { byId("adminKey").value = ""; refresh(); });
+  byId("adminKey").addEventListener("keydown", (e) => { if (e.key === "Enter") refresh(); });
+  refresh();
+  timerId = setInterval(() => { if (!document.hidden) refresh(); }, POLL_MS);
+  window.addEventListener("beforeunload", () => { if (timerId) clearInterval(timerId); });
+})();
+</script>
+</body>
+</html>

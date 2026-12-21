@@ -16,11 +16,11 @@ What sets it apart:
 - **Fine-tuning with the full LoRA family.** LoRA, QLoRA, DoRA, rsLoRA, LoRA+ and PiSSA/OLoRA/LoftQ initialisation, with one adapter per routed expert on MoE models and QLoRA on NVFP4 checkpoints (the base stays packed). Adapters are written in the PEFT layout and agree with PEFT to 4e-6 in logits both ways.
 - **Training adapts the model the server runs.** LoRA attaches to the same module graph inference uses, and the architectures are checked against reference outputs from `transformers`, so what you tune is what you serve.
 - **Drafters trained on a Mac.** `train-mtp` and `train-draft` produce MTP predictors and DFlash block-diffusion drafts; `infer --mtp`, `infer --draft-model` and `dflash` use them for exact speculative decoding (every drafted token is verified).
-- **Packed weights stay packed.** NVFP4, FP8 and MXFP4 checkpoints run in their stored form, MoE experts can be offloaded to SSD, and the KV cache can be TurboQuant-compressed to 2 to 4 bits.
-- **One server, three API families.** OpenAI (`chat/completions`, `completions`, `responses`, `embeddings`, `audio/speech`, `audio/transcriptions`, `images/upscale`), Anthropic Messages, and native Ollama (`/api/*` and `/ollama/api/*`), with hot-swappable multi-LoRA adapters (`/v1/adapters`), tool calls, grammar-constrained JSON-schema output, vision input, adaptive speculation, and continuous batching.
+- **Packed weights stay packed.** NVFP4, FP8 and MXFP4 checkpoints run in their stored form, `--isq` adds dynamic layer-sensitivity in-situ quantization, MoE experts stream from SSD (direct GGUF or packed) with hardware-gated `--expert-prefetch`, and the KV cache can be TurboQuant-compressed to 2 to 4 bits.
+- **One server, three API families + built-in `/admin`.** OpenAI (`chat/completions`, `completions`, `responses`, `embeddings`, `rerank`, `audio/speech`, `audio/transcriptions`, `images/upscale`), Anthropic Messages, and native Ollama (`/api/*` and `/ollama/api/*`), with an embedded zero-CDN `/admin` control plane, block-paged RAM/SSD & VLM prefix caching, hot-swappable multi-LoRA adapters (`/v1/adapters`), tool calls, grammar-constrained JSON-schema output, vision input, adaptive speculation, and continuous batching.
 - **The Neural Engine, for training and inference.** Whole-model inference on the ANE (int8 and LUT4/LUT6 palettized weights, dynamic FP16 preflight scaling, multi-layer chunking, DFlash drafting), and a dynamic ANE training path.
 - **Quantization you can budget.** GGUF output with importance matrices and KL-calibrated per-tensor types under a bits-per-weight target.
-- **Multi-Mac cluster & SSD layer streaming.** Thunderbolt 5 RDMA / JACCL capability probing (`cluster rdma`), ranked placement planning across `MlxJacclRdma`, `HybridJacclPp`, `MlxRing`, `DisaggregatedPd`, and zero-copy `SsdStreamed` (`cluster preview`), plus authenticated, encrypted Thunderbolt-preferred ring all-reduce for training (`ZeRO-1/2` and `DiLoCo` in `pmetal-distributed`).
+- **Multi-Mac cluster & SSD layer streaming.** Thunderbolt 5 RDMA / JACCL capability probing (`cluster rdma`), unequal-RAM heterogeneous pipeline auto-sharding (`cluster plan`), ranked placement planning across `MlxJacclRdma`, `HybridJacclPp`, `MlxRing`, `DisaggregatedPd`, and zero-copy `SsdStreamed` (`cluster preview`), plus authenticated, encrypted Thunderbolt-preferred ring all-reduce for training (`ZeRO-1/2` and `DiLoCo` in `pmetal-distributed`).
 
 Around that: GRPO, DAPO and GSPO; DPO, IPO, SimPO, ORPO and KTO; distillation; embedding-model training; pretraining; Hugging Face Hub search, download, upload and verification; model merging; and LoRA fusing.
 
@@ -92,7 +92,7 @@ pmetal infer --model Qwen/Qwen3.6-35B-A3B --mtp --mtp-model ./qwen-mtp --prompt 
 | `embed-train` | Sentence-embedding fine-tuning (InfoNCE, triplet, CoSENT) |
 | `infer` | Generation with chat, tools, thinking mode, images and video, speculative decoding |
 | `decide` | Typed decisions from a Clef decision model in one forward pass |
-| `serve` | OpenAI-, Anthropic-, and Ollama-compatible server with live multi-LoRA adapters and cluster endpoints |
+| `serve` | OpenAI-, Anthropic-, and Ollama-compatible server with `/v1/rerank`, `/admin`, live multi-LoRA adapters, and cluster endpoints |
 | `dflash` | Block-diffusion speculative decoding |
 | `search`, `download`, `upload`, `verify` | Hugging Face Hub search with device fit, download, publish, integrity check |
 | `merge`, `fuse`, `quantize` | Model merging, LoRA fusing, GGUF and MLX quantization |
@@ -108,7 +108,7 @@ pmetal infer --model Qwen/Qwen3.6-35B-A3B --mtp --mtp-model ./qwen-mtp --prompt 
 | `ollama` | Modelfile generation for Ollama |
 | `tui`, `dashboard` | The terminal UI; `dashboard` opens it on the Monitor tab |
 | `mcp` | MCP server over stdio (62 tools) |
-| `cluster` | Multi-Mac cluster: keys, RDMA/JACCL probe, placement preview, discovery, status, benchmarks |
+| `cluster` | Multi-Mac cluster: keys, RDMA/JACCL probe, heterogeneous `plan`, placement preview, discovery, status, benchmarks |
 | `info`, `memory`, `init`, `completions` | Device report, memory report, sample training config, shell completions |
 | `bench`, `bench-gen`, `bench-workload`, `bench-corpus`, `bench-gdn` | Training, generation, workload and kernel benchmarks |
 | `pack-experts` | Pack MoE expert weights for SSD-offloaded inference |

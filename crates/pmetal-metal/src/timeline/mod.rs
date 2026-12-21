@@ -616,5 +616,12 @@ fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     }
 }
 
+pub mod counter_heap;
+
+pub use counter_heap::{
+    CounterSampleWindow, GpuCounterBackend, METAL4_COUNTER_HEAP_MIN_GEN, detect_counter_backend,
+    detect_counter_backend_for_context, resolve_counter_backend, ticks_to_duration_us,
+};
+
 #[cfg(test)]
 mod tests;

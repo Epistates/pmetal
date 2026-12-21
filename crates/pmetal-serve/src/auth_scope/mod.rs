@@ -56,7 +56,8 @@ impl ApiKeyScope {
     pub const SWITCH: Self = Self(1 << 2);
     /// Privileged & destructive administrative operations (`POST /v1/adapters`,
     /// `DELETE /v1/adapters/*`, `POST /v1/cluster/peers`, `POST /api/pull`,
-    /// `DELETE /api/delete`, `POST /v1/prompt_cache/flush`).
+    /// `DELETE /api/delete`, `POST /v1/prompt_cache/flush`, and the embedded
+    /// `/admin` control plane (`GET /admin`, `GET /admin/api/overview`).
     ///
     /// Implies all lower scopes when evaluated with [`Self::satisfies`].
     pub const ADMIN: Self = Self(1 << 3);

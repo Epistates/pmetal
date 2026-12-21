@@ -224,3 +224,62 @@ def test_fast_config_overrides_match_canonical_job_specs():
     unknown_grpo = grpo_keys - grpo_fields
     assert not unknown_grpo, f"GRPOConfig emits keys missing from GrpoSpec: {sorted(unknown_grpo)}"
     assert {f.name for f in dataclasses.fields(GRPOConfig)} - {"extra"}
+
+
+def test_fast_isq_chat_template_and_dynamic_gguf_export(monkeypatch: pytest.MonkeyPatch):
+    """Verify ``get_chat_template``, ``isq`` forwarding, and ``dynamic_quant`` GGUF export."""
+    from types import SimpleNamespace
+
+    from pmetal.fast import FastLanguageModel, get_chat_template
+
+    assert hasattr(pmetal, "get_chat_template")
+
+    # Known preset attaches Jinja2 template without mutating unrelated fields.
+    tok = SimpleNamespace(name_or_path="Qwen/Qwen3-8B", eos_token="<|im_end|>")
+    out = get_chat_template(tok, chat_template="qwen3", mapping={"role": "role"}, map_eos_token=True)
+    assert out is tok
+    assert "<|im_start|>" in tok.chat_template
+    assert tok.pmetal_chat_template_mapping == {"role": "role"}
+    assert tok.pmetal_eos_token == "<|im_end|>"
+
+    # "auto" preserves an already-configured template.
+    tok_existing = SimpleNamespace(chat_template="custom-template")
+    get_chat_template(tok_existing, chat_template="auto")
+    assert tok_existing.chat_template == "custom-template"
+
+    # Read-only / slots-only mock tokenizer must not crash.
+    class _ReadOnlyTok:
+        __slots__ = ()
+
+    ro = _ReadOnlyTok()
+    assert get_chat_template(ro, chat_template="chatml") is ro
+
+    # `isq` validation and forwarding to InferSpec / ServeSpec.
+    model, _ = FastLanguageModel.from_pretrained("Qwen/Qwen3-8B", isq="q4", load_tokenizer=False)
+    assert model.isq == "q4"
+    infer_spec = model.to_infer_spec("hello")
+    serve_spec = model.to_serve_spec()
+    assert infer_spec.isq == "q4"
+    assert serve_spec.isq == "q4"
+
+    with pytest.raises(ValueError, match="Unsupported isq mode"):
+        FastLanguageModel.from_pretrained("Qwen/Qwen3-8B", isq="not-a-mode", load_tokenizer=False)
+
+    # `dynamic_quant=True` maps to real QuantizeSpec fields (method + kl_calibrate).
+    jobs_dir = CRATE.parent / "pmetal-core" / "src" / "jobs"
+    quantize_fields = _rust_struct_fields(jobs_dir / "quantize.rs", "QuantizeSpec")
+    captured: list[object] = []
+    monkeypatch.setattr("pmetal.fast.run", lambda spec: captured.append(spec) or spec)
+
+    model.save_pretrained_gguf("out.gguf", dynamic_quant=True)
+    assert len(captured) == 1
+    spec_dict = captured[0].to_dict()  # type: ignore[attr-defined]
+    assert spec_dict["method"] == "dynamic"
+    assert spec_dict["kl_calibrate"] is True
+    assert set(spec_dict.keys()) <= quantize_fields
+
+    captured.clear()
+    model.save_pretrained_gguf("out_q4.gguf", quantization_method="q4_k_m", dynamic_quant=True)
+    spec_dict_q4 = captured[0].to_dict()  # type: ignore[attr-defined]
+    assert spec_dict_q4["method"] == "q4_k_m"
+    assert spec_dict_q4["kl_calibrate"] is True

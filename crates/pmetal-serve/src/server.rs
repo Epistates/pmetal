@@ -300,6 +300,12 @@ pub(crate) fn build_router_for_with_state(
         )
         .route("/v1/metrics", axum::routing::get(routes::serving_metrics))
         .route("/metrics", axum::routing::get(crate::telemetry::metrics))
+        .route("/admin", axum::routing::get(crate::admin_ui::admin_page))
+        .route("/admin/", axum::routing::get(crate::admin_ui::admin_page))
+        .route(
+            "/admin/api/overview",
+            axum::routing::get(crate::admin_ui::admin_overview),
+        )
         .route(
             "/v1/chat/completions",
             axum::routing::post(routes::chat_completions),
@@ -950,6 +956,9 @@ async fn require_api_key(
     let needed = required_scope(request.method(), request.uri().path());
     if !auth.scopes.satisfies(needed) {
         if needed == ApiKeyScope::ADMIN {
+            if crate::admin_ui::is_admin_ui_path(request.uri().path()) {
+                return forbidden_response("Admin API key required for the /admin control plane.");
+            }
             return ServeError::Unauthorized(
                 "Admin API key required for this privileged endpoint.".into(),
             )

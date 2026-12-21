@@ -28,6 +28,7 @@
 //!   `GET /v1/cluster/election` — cluster RDMA & placement introspection (`distributed` feature)
 //! - `GET /v1/metrics` — rolling serving metrics (tok/s, latencies, memory, prefix cache, batcher, adapters)
 //! - `GET /metrics` — Prometheus / OpenMetrics text exposition (see [`telemetry`])
+//! - `GET /admin`, `GET /admin/api/overview` — embedded zero-dependency admin control plane (see [`admin_ui`])
 //! - `GET /health` — liveness check
 //!
 //! A decision model (a Clef release) is served by its own router instead, with
@@ -36,6 +37,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod adapters;
+pub mod admin_ui;
 pub mod admission;
 pub mod anthropic;
 pub mod assemble;

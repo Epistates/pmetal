@@ -41,6 +41,7 @@ from .fast import (
     GRPOTrainer as GRPOTrainer,
     SFTConfig as SFTConfig,
     SFTTrainer as SFTTrainer,
+    get_chat_template as get_chat_template,
 )
 from .pmetal import (
     INFER_COMMAND_LINE_ONLY as INFER_COMMAND_LINE_ONLY,

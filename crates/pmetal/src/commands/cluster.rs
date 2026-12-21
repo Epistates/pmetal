@@ -12,6 +12,9 @@ use pmetal_distributed::cluster_runtime::{
     BenchSample, ClusterStatus, join_cluster, median_gbps, run_allreduce_bench, snapshot_status,
 };
 use pmetal_distributed::fabric::{InterfaceKind, probe_local_fabric};
+use pmetal_distributed::heterogeneous::{
+    ModelMemorySpec, parse_peer_spec, plan_heterogeneous_pipeline,
+};
 use pmetal_distributed::namespace::{CURRENT_WIRE_VERSION, WireCompatibilityTag};
 use pmetal_distributed::pipeline::PipelineGenerationLoop;
 use pmetal_distributed::pipeline_harness::{PipelineHarness, PipelineHarnessConfig};
@@ -29,7 +32,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::cli::cluster::{
     BenchArgs, ClusterDiscoveryArgs, ClusterSubcommand, InitArgs, JoinArgs, KeygenArgs,
-    PipelineBenchArgs, PreviewArgs, RdmaArgs, StatusArgs, UpArgs,
+    PipelineBenchArgs, PlanArgs, PreviewArgs, RdmaArgs, StatusArgs, UpArgs,
 };
 
 fn discovery_config(discovery: &ClusterDiscoveryArgs, gradient_port: u16) -> AutoDiscoveryConfig {
@@ -53,6 +56,7 @@ pub async fn run(cmd: ClusterSubcommand) -> Result<()> {
         ClusterSubcommand::Join(args) => run_join(args),
         ClusterSubcommand::Rdma(args) => run_rdma(args),
         ClusterSubcommand::Preview(args) => run_preview(args),
+        ClusterSubcommand::Plan(args) => run_plan(args),
     }
 }
 
@@ -1284,6 +1288,154 @@ fn run_preview(args: PreviewArgs) -> Result<()> {
                 est.resident_baseline_bytes as f64 / (1u64 << 30) as f64,
                 est.memory_reduction_factor,
             );
+        }
+    }
+    Ok(())
+}
+
+/// Infer a rough Q4-equivalent `(layers, per_layer_mb, embed_mb, head_mb)` preset
+/// from a model identifier so users can run `pmetal cluster plan` before downloading.
+fn infer_model_preset_mb(model_id: &str) -> Option<(usize, u64, u64, u64)> {
+    let lower = model_id.to_ascii_lowercase();
+    let has_tag = |tag: &str| {
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+            .any(|tok| tok == tag)
+    };
+    if has_tag("70b") || has_tag("72b") {
+        Some((80, 512, 1024, 1024))
+    } else if has_tag("32b") || has_tag("30b") || has_tag("34b") {
+        Some((64, 300, 768, 768))
+    } else if has_tag("14b") || has_tag("13b") {
+        Some((48, 192, 512, 512))
+    } else if has_tag("8b") || has_tag("7b") || has_tag("9b") {
+        Some((32, 160, 512, 512))
+    } else if has_tag("4b") || has_tag("3b") {
+        Some((36, 72, 256, 256))
+    } else if has_tag("2b")
+        || has_tag("1.5b")
+        || has_tag("1b")
+        || has_tag("0.6b")
+        || has_tag("0.5b")
+    {
+        Some((28, 32, 128, 128))
+    } else {
+        None
+    }
+}
+
+fn resolve_model_memory_spec(args: &PlanArgs) -> Result<ModelMemorySpec> {
+    const MIB: u64 = 1u64 << 20;
+    let model_path = Path::new(&args.model);
+    let mut num_layers = args.layers;
+    let mut per_layer_weight_bytes = args.layer_bytes_mb.map(|mb| mb.saturating_mul(MIB));
+    let mut embedding_bytes = args.embedding_mb.map(|mb| mb.saturating_mul(MIB));
+    let mut head_bytes = args.head_mb.map(|mb| mb.saturating_mul(MIB));
+
+    if model_path.is_dir()
+        && let Some((layers, _heads, _kv_heads, weight_bytes)) = inspect_local_model_dir(model_path)
+    {
+        num_layers.get_or_insert(layers);
+        let non_layer = pmetal_models::SafetensorsLayerStreamer::open(model_path)
+            .ok()
+            .map(|s| s.non_layer_bytes())
+            .unwrap_or(weight_bytes / 20);
+        let half_non_layer = non_layer / 2;
+        embedding_bytes.get_or_insert(half_non_layer);
+        head_bytes.get_or_insert(non_layer.saturating_sub(half_non_layer));
+        if weight_bytes > 0 && layers > 0 {
+            let body = weight_bytes.saturating_sub(non_layer);
+            per_layer_weight_bytes.get_or_insert(body / layers as u64);
+        }
+    }
+
+    if (num_layers.is_none() || per_layer_weight_bytes.is_none())
+        && let Some((layers, layer_mb, embed_mb, head_mb)) = infer_model_preset_mb(&args.model)
+    {
+        num_layers.get_or_insert(layers);
+        per_layer_weight_bytes.get_or_insert(layer_mb.saturating_mul(MIB));
+        embedding_bytes.get_or_insert(embed_mb.saturating_mul(MIB));
+        head_bytes.get_or_insert(head_mb.saturating_mul(MIB));
+    }
+
+    let num_layers = num_layers.ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot infer layer count for '{}'; point --model to a local checkpoint directory or pass --layers and --layer-bytes-mb",
+            args.model
+        )
+    })?;
+    let per_layer_weight_bytes = per_layer_weight_bytes.ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot infer per-layer weight size for '{}'; point --model to a local checkpoint directory or pass --layer-bytes-mb",
+            args.model
+        )
+    })?;
+    let default_end = per_layer_weight_bytes.saturating_mul(2);
+    Ok(ModelMemorySpec {
+        num_layers,
+        per_layer_weight_bytes,
+        embedding_bytes: embedding_bytes.unwrap_or(default_end),
+        head_bytes: head_bytes.unwrap_or(default_end),
+        kv_budget_per_layer_bytes: args.kv_mb_per_layer.saturating_mul(MIB),
+    })
+}
+
+fn run_plan(args: PlanArgs) -> Result<()> {
+    let mut peers = Vec::with_capacity(args.peers.len());
+    for raw in &args.peers {
+        let spec = parse_peer_spec(raw).map_err(|e| anyhow::anyhow!("{e}"))?;
+        peers.push(spec);
+    }
+    let model = resolve_model_memory_spec(&args)?;
+    let plan = plan_heterogeneous_pipeline(&peers, &model).map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "model": args.model,
+                "model_spec": model,
+                "plan": plan,
+            }))?
+        );
+        return Ok(());
+    }
+
+    const GIB_F: f64 = (1u64 << 30) as f64;
+    println!(
+        "Heterogeneous Cluster Plan for {} ({} layers, {:.2} MiB/layer + {:.2} MiB KV/layer)",
+        args.model,
+        model.num_layers,
+        model.per_layer_weight_bytes as f64 / (1u64 << 20) as f64,
+        model.kv_budget_per_layer_bytes as f64 / (1u64 << 20) as f64,
+    );
+    println!("  ring order:         {}", plan.ring_order.join(" -> "));
+    println!(
+        "  est bottleneck:     {:.2} tok/s\n",
+        plan.estimated_bottleneck_tok_s
+    );
+    println!(
+        "  {:<4} {:<14} {:<10} {:<11} {:>9} {:>9} {:>9} {:>10}",
+        "RANK", "NODE", "CHIP", "LAYERS", "WEIGHTS", "KV", "HEADROOM", "EST TOK/S"
+    );
+    for s in &plan.stages {
+        println!(
+            "  {:<4} {:<14} {:<10} {:>3}..{:<6} {:>7.2}Gi {:>7.2}Gi {:>7.2}Gi {:>10.2}",
+            s.rank,
+            s.node_id,
+            s.chip_name,
+            s.layer_start,
+            s.layer_end,
+            s.weight_bytes as f64 / GIB_F,
+            s.kv_bytes as f64 / GIB_F,
+            s.headroom_bytes as f64 / GIB_F,
+            s.estimated_stage_tok_s,
+        );
+    }
+    if !plan.excluded_peers.is_empty() {
+        println!("\nExcluded peers:");
+        for ex in &plan.excluded_peers {
+            println!("  - {} ({}): {}", ex.node_id, ex.chip_name, ex.reason);
         }
     }
     Ok(())

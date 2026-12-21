@@ -39,8 +39,10 @@ from .pmetal import (
     GrpoResult,
     GrpoSpec,
     GrpoTrainer,
+    InferSpec,
     Model,
     QuantizeSpec,
+    ServeSpec,
     Tokenizer,
     Trainer,
     TrainResult,
@@ -50,6 +52,8 @@ from .pmetal import (
 
 # Map common Unsloth/GGUF quantization method aliases to PMetal QuantizeSpec methods.
 _GGUF_QUANT_ALIASES: dict[str, str] = {
+    "dynamic": "dynamic",
+    "auto": "dynamic",
     "q4_k_m": "q4_k_m",
     "q4_k_s": "q4_k_s",
     "q5_k_m": "q5_k_m",
@@ -64,6 +68,172 @@ _GGUF_QUANT_ALIASES: dict[str, str] = {
     "fast_quantized": "q4_k_m",
     "not_quantized": "f16",
 }
+
+# Valid in-situ quantization (ISQ) modes accepted by PMetal's InferSpec / ServeSpec.
+_VALID_ISQ_MODES: frozenset[str] = frozenset(
+    {
+        "off",
+        "none",
+        "q4",
+        "q6",
+        "q8",
+        "mxfp4",
+        "nvfp4",
+        "dynamic-q4",
+        "dynamic-q8",
+        "auto",
+        "dq4",
+        "dq8",
+        "4bit",
+        "6bit",
+        "8bit",
+    }
+)
+
+# Built-in chat template presets matching Unsloth's get_chat_template ergonomics.
+_CHAT_TEMPLATES: dict[str, str] = {
+    "chatml": (
+        "{% for message in messages %}"
+        "{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>\n'}}"
+        "{% endfor %}"
+        "{% if add_generation_prompt %}{{'<|im_start|>assistant\n'}}{% endif %}"
+    ),
+    "qwen-2.5": (
+        "{% for message in messages %}"
+        "{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>\n'}}"
+        "{% endfor %}"
+        "{% if add_generation_prompt %}{{'<|im_start|>assistant\n'}}{% endif %}"
+    ),
+    "qwen3": (
+        "{% for message in messages %}"
+        "{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>\n'}}"
+        "{% endfor %}"
+        "{% if add_generation_prompt %}{{'<|im_start|>assistant\n'}}{% endif %}"
+    ),
+    "llama-3": (
+        "{{ bos_token }}{% for message in messages %}"
+        "{{ '<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n' + message['content'] + '<|eot_id|>' }}"
+        "{% endfor %}{% if add_generation_prompt %}{{ '<|start_header_id|>assistant<|end_header_id|>\n\n' }}{% endif %}"
+    ),
+    "llama3": (
+        "{{ bos_token }}{% for message in messages %}"
+        "{{ '<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n' + message['content'] + '<|eot_id|>' }}"
+        "{% endfor %}{% if add_generation_prompt %}{{ '<|start_header_id|>assistant<|end_header_id|>\n\n' }}{% endif %}"
+    ),
+    "llama-3.1": (
+        "{{ bos_token }}{% for message in messages %}"
+        "{{ '<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n' + message['content'] + '<|eot_id|>' }}"
+        "{% endfor %}{% if add_generation_prompt %}{{ '<|start_header_id|>assistant<|end_header_id|>\n\n' }}{% endif %}"
+    ),
+    "mistral": (
+        "{{ bos_token }}{% for message in messages %}"
+        "{% if message['role'] == 'user' %}{{ '[INST] ' + message['content'] + ' [/INST]' }}"
+        "{% elif message['role'] == 'assistant' %}{{ message['content'] + eos_token }}{% endif %}{% endfor %}"
+    ),
+    "gemma": (
+        "{{ bos_token }}{% for message in messages %}"
+        "{{ '<start_of_turn>' + ('model' if message['role'] == 'assistant' else message['role']) + '\n' + message['content'] + '<end_of_turn>\n' }}"
+        "{% endfor %}{% if add_generation_prompt %}{{ '<start_of_turn>model\n' }}{% endif %}"
+    ),
+    "gemma-2": (
+        "{{ bos_token }}{% for message in messages %}"
+        "{{ '<start_of_turn>' + ('model' if message['role'] == 'assistant' else message['role']) + '\n' + message['content'] + '<end_of_turn>\n' }}"
+        "{% endfor %}{% if add_generation_prompt %}{{ '<start_of_turn>model\n' }}{% endif %}"
+    ),
+    "gemma-3": (
+        "{{ bos_token }}{% for message in messages %}"
+        "{{ '<start_of_turn>' + ('model' if message['role'] == 'assistant' else message['role']) + '\n' + message['content'] + '<end_of_turn>\n' }}"
+        "{% endfor %}{% if add_generation_prompt %}{{ '<start_of_turn>model\n' }}{% endif %}"
+    ),
+    "phi-3": (
+        "{% for message in messages %}"
+        "{{ '<|' + message['role'] + '|>\n' + message['content'] + '<|end|>\n' }}"
+        "{% endfor %}{% if add_generation_prompt %}{{ '<|assistant|>\n' }}{% endif %}"
+    ),
+    "zephyr": (
+        "{% for message in messages %}"
+        "{{ '<|' + message['role'] + '|>\n' + message['content'] + '</s>\n' }}"
+        "{% endfor %}{% if add_generation_prompt %}{{ '<|assistant|>\n' }}{% endif %}"
+    ),
+    "alpaca": (
+        "{% for message in messages %}"
+        "{% if message['role'] == 'system' %}{{ message['content'] + '\n\n' }}"
+        "{% elif message['role'] == 'user' %}{{ '### Instruction:\n' + message['content'] + '\n\n### Response:\n' }}"
+        "{% elif message['role'] == 'assistant' %}{{ message['content'] + '\n\n' }}{% endif %}{% endfor %}"
+    ),
+}
+
+
+def _validate_isq(isq: str | None) -> str | None:
+    if isq is None:
+        return None
+    normalized = isq.strip().lower()
+    if not normalized or normalized not in _VALID_ISQ_MODES:
+        allowed = ", ".join(sorted(_VALID_ISQ_MODES))
+        raise ValueError(f"Unsupported isq mode {isq!r}; expected one of: {allowed}")
+    return normalized
+
+
+def _infer_chat_template_key(tokenizer: Any) -> str:
+    name = str(getattr(tokenizer, "name_or_path", "") or "").lower()
+    for token, key in (
+        ("llama-3", "llama-3"),
+        ("llama3", "llama-3"),
+        ("qwen3", "qwen3"),
+        ("qwen2.5", "qwen-2.5"),
+        ("qwen-2.5", "qwen-2.5"),
+        ("gemma-3", "gemma-3"),
+        ("gemma-2", "gemma-2"),
+        ("gemma", "gemma"),
+        ("mistral", "mistral"),
+        ("phi-3", "phi-3"),
+        ("zephyr", "zephyr"),
+        ("alpaca", "alpaca"),
+    ):
+        if token in name:
+            return key
+    return "chatml"
+
+
+def get_chat_template(
+    tokenizer: Any,
+    chat_template: str = "auto",
+    mapping: Mapping[str, str] | None = None,
+    map_eos_token: bool = True,
+) -> Any:
+    """Attach a chat template and optional role mapping to ``tokenizer``.
+
+    Mirrors ``unsloth.chat_templates.get_chat_template`` while tolerating
+    lightweight, read-only, or mock tokenizer objects without raising.
+    """
+    requested = (chat_template or "auto").strip()
+    key = requested.lower()
+    if key == "auto":
+        existing = getattr(tokenizer, "chat_template", None)
+        resolved = (
+            existing
+            if isinstance(existing, str) and existing.strip()
+            else _CHAT_TEMPLATES[_infer_chat_template_key(tokenizer)]
+        )
+    else:
+        resolved = _CHAT_TEMPLATES.get(key, requested)
+
+    with contextlib.suppress(AttributeError, TypeError):
+        setattr(tokenizer, "chat_template", resolved)
+
+    if mapping is not None:
+        with contextlib.suppress(AttributeError, TypeError):
+            setattr(tokenizer, "pmetal_chat_template_mapping", dict(mapping))
+
+    if map_eos_token:
+        eos = getattr(tokenizer, "eos_token", None)
+        if eos is None and isinstance(mapping, Mapping):
+            eos = mapping.get("eos_token")
+        if eos is not None:
+            with contextlib.suppress(AttributeError, TypeError):
+                setattr(tokenizer, "pmetal_eos_token", eos)
+
+    return tokenizer
 
 
 def _resolve_quantization(
@@ -139,6 +309,7 @@ class FastLanguageModel:
         *,
         max_seq_length: int = 2048,
         quantization: str | None = None,
+        isq: str | None = None,
         qat: str | None = None,
         qat_delay: float = 0.0,
         auto_fit: bool = False,
@@ -156,6 +327,7 @@ class FastLanguageModel:
         self.model_name = model_name
         self.max_seq_length = max_seq_length
         self.quantization = quantization
+        self.isq = _validate_isq(isq)
         self.qat = qat
         self.qat_delay = float(qat_delay)
         self.auto_fit = auto_fit
@@ -183,6 +355,7 @@ class FastLanguageModel:
         load_in_4bit: bool = False,
         load_in_8bit: bool = False,
         quantization: str | None = None,
+        isq: str | None = None,
         qat: str | None = None,
         qat_delay: float = 0.0,
         auto_fit: bool = False,
@@ -200,6 +373,7 @@ class FastLanguageModel:
             model_name=model_name,
             max_seq_length=max_seq_length,
             quantization=resolved_quant,
+            isq=isq,
             qat=qat,
             qat_delay=qat_delay,
             auto_fit=auto_fit,
@@ -336,6 +510,31 @@ class FastLanguageModel:
         kwargs.update(overrides)
         return GrpoSpec(**kwargs)
 
+    def to_infer_spec(self, prompt: str = "", **overrides: Any) -> InferSpec:
+        """Build a validated :class:`pmetal.InferSpec` forwarding ``lora`` and ``isq``."""
+        kwargs: dict[str, Any] = {
+            "model": self.model_name,
+            "prompt": prompt,
+        }
+        if self.adapter_path is not None:
+            kwargs["lora"] = self.adapter_path
+        if self.isq is not None:
+            kwargs["isq"] = self.isq
+        kwargs.update(overrides)
+        return InferSpec(**kwargs)
+
+    def to_serve_spec(self, **overrides: Any) -> ServeSpec:
+        """Build a validated :class:`pmetal.ServeSpec` forwarding ``lora`` and ``isq``."""
+        kwargs: dict[str, Any] = {
+            "model": self.model_name,
+        }
+        if self.adapter_path is not None:
+            kwargs["lora"] = self.adapter_path
+        if self.isq is not None:
+            kwargs["isq"] = self.isq
+        kwargs.update(overrides)
+        return ServeSpec(**kwargs)
+
     def train(
         self,
         dataset: str | Path | Iterable[Mapping[str, Any]] | Any,
@@ -441,19 +640,29 @@ class FastLanguageModel:
         self,
         output_path: str | Path,
         *,
-        quantization_method: str = "q4_k_m",
+        quantization_method: str | None = None,
+        dynamic_quant: bool = False,
     ) -> JobResult:
-        """Export the model (with LoRA fused if trained) directly to GGUF."""
-        key = quantization_method.strip().lower()
-        method = _GGUF_QUANT_ALIASES.get(key, key)
-        spec = QuantizeSpec.from_dict(
-            {
-                "model": self.model_name,
-                "output": str(output_path),
-                "method": method,
-                "lora": self.adapter_path,
-            }
-        )
+        """Export the model (with LoRA fused if trained) directly to GGUF.
+
+        When ``dynamic_quant=True``, enables PMetal's KL-calibrated dynamic
+        quantization (``kl_calibrate=True``, defaulting ``method`` to
+        ``"dynamic"`` when ``quantization_method`` is omitted).
+        """
+        if quantization_method is None:
+            method = "dynamic" if dynamic_quant else "q4_k_m"
+        else:
+            key = quantization_method.strip().lower()
+            method = _GGUF_QUANT_ALIASES.get(key, key)
+        payload: dict[str, Any] = {
+            "model": self.model_name,
+            "output": str(output_path),
+            "method": method,
+            "lora": self.adapter_path,
+        }
+        if dynamic_quant:
+            payload["kl_calibrate"] = True
+        spec = QuantizeSpec.from_dict(payload)
         return run(spec)
 
 

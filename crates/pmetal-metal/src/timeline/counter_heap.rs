@@ -1,0 +1,392 @@
+//! Runtime-gated Metal 4 `MTL4CounterHeap` capability detection and tick conversion.
+//!
+//! Probes Metal 4 counter-heap availability using safe Objective-C runtime
+//! selector reflection (`NSObjectProtocol::respondsToSelector`) without
+//! hard-linking any macOS 26 symbols. Falls back cleanly to Metal 3
+//! `MTLCommandBuffer` GPU timestamps on M1–M4 hardware and to monotonic host
+//! timing when Metal is unavailable.
+
+use std::borrow::Cow;
+use std::time::{Duration, Instant};
+
+use objc2::runtime::ProtocolObject;
+use objc2::sel;
+use objc2_foundation::NSObjectProtocol;
+use objc2_metal::{MTLCommandQueue, MTLDevice};
+use serde::{Deserialize, Serialize};
+
+use crate::context::{CommandQueueExt, MetalContext};
+use crate::timeline::TimelineProfiler;
+
+/// Minimum Apple Silicon GPU architecture generation (`applegpu_g17*`, M5 / Apple10)
+/// required to activate Metal 4 `MTL4CounterHeap` sampling.
+pub const METAL4_COUNTER_HEAP_MIN_GEN: u32 = 17;
+
+/// GPU timestamp/counter backend selected at runtime for timeline profiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuCounterBackend {
+    /// Metal 4 `MTL4CounterHeap` hardware timestamp counters (Apple M5+ / macOS 26+).
+    Metal4CounterHeap,
+    /// Metal 3 `MTLCommandBuffer::GPUStartTime` / `GPUEndTime` timestamps (M1–M4).
+    MetalCommandBufferTimestamps,
+    /// Host monotonic [`Instant`] fallback when GPU timestamps are unavailable.
+    HostMonotonicFallback,
+}
+
+impl GpuCounterBackend {
+    /// Whether this backend can supply hardware GPU timestamp deltas.
+    #[inline]
+    #[must_use]
+    pub fn supports_gpu_timestamps(self) -> bool {
+        !matches!(self, Self::HostMonotonicFallback)
+    }
+
+    /// Whether this backend uses Metal 4 `MTL4CounterHeap` sampling.
+    #[inline]
+    #[must_use]
+    pub fn is_metal4(self) -> bool {
+        matches!(self, Self::Metal4CounterHeap)
+    }
+}
+
+/// Pure decision function resolving the active [`GpuCounterBackend`] from
+/// architecture generation (`13`=M1 .. `16`=M4, `17`+=M5+) and runtime selector
+/// capability flags.
+#[must_use]
+pub fn resolve_counter_backend(
+    gpu_gen: u32,
+    supports_metal4_counter_heap: bool,
+    supports_cmd_buf_timestamps: bool,
+) -> GpuCounterBackend {
+    if gpu_gen >= METAL4_COUNTER_HEAP_MIN_GEN && supports_metal4_counter_heap {
+        GpuCounterBackend::Metal4CounterHeap
+    } else if supports_cmd_buf_timestamps {
+        GpuCounterBackend::MetalCommandBufferTimestamps
+    } else {
+        GpuCounterBackend::HostMonotonicFallback
+    }
+}
+
+/// Detect the GPU counter backend supported by an initialized [`MetalContext`].
+///
+/// Uses safe Objective-C runtime selector reflection (`respondsToSelector:`)
+/// without linking macOS 26 symbols.
+#[must_use]
+pub fn detect_counter_backend_for_context(ctx: &MetalContext) -> GpuCounterBackend {
+    let supports_metal4_counter_heap = device_supports_metal4_counter_heap(ctx.device());
+    let supports_cmd_buf_timestamps = command_queue_supports_timestamps(ctx.command_queue());
+    resolve_counter_backend(
+        ctx.properties().architecture_gen,
+        supports_metal4_counter_heap,
+        supports_cmd_buf_timestamps,
+    )
+}
+
+/// Detect the best GPU counter backend available on the current host.
+///
+/// Returns [`GpuCounterBackend::Metal4CounterHeap`] on Apple M5+ GPUs running
+/// a Metal 4 runtime that responds to `newCounterHeapWithDescriptor:error:`,
+/// [`GpuCounterBackend::MetalCommandBufferTimestamps`] on Metal 3 (M1–M4)
+/// devices, or [`GpuCounterBackend::HostMonotonicFallback`] if no Metal
+/// context is available.
+#[must_use]
+pub fn detect_counter_backend() -> GpuCounterBackend {
+    if !MetalContext::device_available() {
+        return GpuCounterBackend::HostMonotonicFallback;
+    }
+    match MetalContext::global() {
+        Ok(ctx) => detect_counter_backend_for_context(&ctx),
+        Err(_) => GpuCounterBackend::HostMonotonicFallback,
+    }
+}
+
+fn device_supports_metal4_counter_heap(device: &ProtocolObject<dyn MTLDevice>) -> bool {
+    device.respondsToSelector(sel!(newCounterHeapWithDescriptor:error:))
+}
+
+fn command_queue_supports_timestamps(queue: &ProtocolObject<dyn MTLCommandQueue>) -> bool {
+    queue.new_command_buffer().is_ok_and(|cb| {
+        cb.respondsToSelector(sel!(GPUStartTime)) && cb.respondsToSelector(sel!(GPUEndTime))
+    })
+}
+
+/// Convert raw counter ticks into microseconds (`f64`).
+///
+/// Uses `u128` intermediate arithmetic to avoid overflow across arbitrary `u64`
+/// spans while preserving sub-microsecond fractional precision. Returns `None`
+/// when `frequency_hz == 0`, when `end_ticks < start_ticks` (counter wraparound
+/// or inversion), or if the converted value is not finite.
+#[must_use]
+pub fn ticks_to_duration_us(start_ticks: u64, end_ticks: u64, frequency_hz: u64) -> Option<f64> {
+    if frequency_hz == 0 || end_ticks < start_ticks {
+        return None;
+    }
+    let delta_ticks = u128::from(end_ticks - start_ticks);
+    let freq = u128::from(frequency_hz);
+    let scaled = delta_ticks.checked_mul(1_000_000u128)?;
+    let whole_us = scaled / freq;
+    let rem = scaled % freq;
+    let us = (whole_us as f64) + (rem as f64) / (freq as f64);
+    us.is_finite().then_some(us)
+}
+
+/// Active counter sampling window for a named Metal pipeline stage.
+///
+/// Captures a starting counter tick alongside a host monotonic [`Instant`] so
+/// [`record_to_profiler`](Self::record_to_profiler) emits a GPU-timed
+/// [`TimelineSpan`](crate::timeline::TimelineSpan) when counter ticks are valid
+/// and falls back seamlessly to host wall-clock timing otherwise.
+#[derive(Debug, Clone)]
+pub struct CounterSampleWindow {
+    stage: Cow<'static, str>,
+    backend: GpuCounterBackend,
+    start_ticks: u64,
+    start_instant: Instant,
+    dispatches: u64,
+}
+
+impl CounterSampleWindow {
+    /// Start a new counter sample window for `stage`.
+    #[must_use]
+    pub fn start(
+        stage: impl Into<Cow<'static, str>>,
+        backend: GpuCounterBackend,
+        start_ticks: u64,
+    ) -> Self {
+        Self {
+            stage: stage.into(),
+            backend,
+            start_ticks,
+            start_instant: Instant::now(),
+            dispatches: 0,
+        }
+    }
+
+    /// Set the initial dispatch count attributed to this window.
+    #[inline]
+    #[must_use]
+    pub fn with_dispatches(mut self, dispatches: u64) -> Self {
+        self.dispatches = dispatches;
+        self
+    }
+
+    /// Increment the dispatch count attributed to this window by 1.
+    #[inline]
+    pub fn add_dispatch(&mut self) {
+        self.dispatches = self.dispatches.saturating_add(1);
+    }
+
+    /// Increment the dispatch count attributed to this window by `count`.
+    #[inline]
+    pub fn add_dispatches(&mut self, count: u64) {
+        self.dispatches = self.dispatches.saturating_add(count);
+    }
+
+    /// Stage name associated with this sampling window.
+    #[inline]
+    #[must_use]
+    pub fn stage(&self) -> &str {
+        self.stage.as_ref()
+    }
+
+    /// Active counter backend captured when this window started.
+    #[inline]
+    #[must_use]
+    pub fn backend(&self) -> GpuCounterBackend {
+        self.backend
+    }
+
+    /// Raw starting counter tick.
+    #[inline]
+    #[must_use]
+    pub fn start_ticks(&self) -> u64 {
+        self.start_ticks
+    }
+
+    /// Number of dispatches attributed to this window so far.
+    #[inline]
+    #[must_use]
+    pub fn dispatches(&self) -> u64 {
+        self.dispatches
+    }
+
+    /// Convert `(start_ticks, end_ticks, frequency_hz)` into a timeline span and
+    /// record it in `profiler`.
+    ///
+    /// When the backend is [`GpuCounterBackend::HostMonotonicFallback`], or when
+    /// `ticks_to_duration_us` cannot produce a valid duration (zero frequency,
+    /// inverted ticks, or out-of-range duration), the span falls back cleanly to
+    /// [`TimingSource::HostMonotonic`](crate::timeline::TimingSource::HostMonotonic).
+    pub fn record_to_profiler(
+        &self,
+        end_ticks: u64,
+        frequency_hz: u64,
+        profiler: &TimelineProfiler,
+    ) {
+        if !profiler.is_enabled() {
+            return;
+        }
+        let host_duration = self.start_instant.elapsed();
+        let gpu_duration = if self.backend.supports_gpu_timestamps() {
+            ticks_to_duration_us(self.start_ticks, end_ticks, frequency_hz)
+                .and_then(|us| Duration::try_from_secs_f64(us / 1_000_000.0).ok())
+        } else {
+            None
+        };
+        profiler.record_span(
+            self.stage.as_ref(),
+            host_duration,
+            gpu_duration,
+            self.dispatches,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timeline::TimingSource;
+
+    #[test]
+    fn resolve_counter_backend_fallback_matrix() {
+        use GpuCounterBackend::{
+            HostMonotonicFallback, Metal4CounterHeap, MetalCommandBufferTimestamps,
+        };
+        let cases: &[(u32, bool, bool, GpuCounterBackend)] = &[
+            // M1..M4 always use Metal 3 timestamps (or host fallback if absent).
+            (13, false, true, MetalCommandBufferTimestamps),
+            (14, false, true, MetalCommandBufferTimestamps),
+            (15, true, true, MetalCommandBufferTimestamps),
+            (16, true, true, MetalCommandBufferTimestamps),
+            (16, false, false, HostMonotonicFallback),
+            // M5+ activates Metal 4 counter heap when selector is present.
+            (17, true, true, Metal4CounterHeap),
+            (17, true, false, Metal4CounterHeap),
+            (18, true, true, Metal4CounterHeap),
+            (17, false, true, MetalCommandBufferTimestamps),
+            (17, false, false, HostMonotonicFallback),
+            // No Metal / unknown device fallback.
+            (0, false, false, HostMonotonicFallback),
+            (0, false, true, MetalCommandBufferTimestamps),
+        ];
+        for &(arch_gen, m4_sel, cb_ts, expected) in cases {
+            assert_eq!(
+                resolve_counter_backend(arch_gen, m4_sel, cb_ts),
+                expected,
+                "case (gen={arch_gen}, m4={m4_sel}, cb={cb_ts})"
+            );
+        }
+    }
+
+    #[test]
+    fn detect_counter_backend_matches_host_capabilities() {
+        let backend = detect_counter_backend();
+        match MetalContext::global() {
+            Ok(ctx) => {
+                assert_eq!(backend, detect_counter_backend_for_context(&ctx));
+                if ctx.properties().architecture_gen < METAL4_COUNTER_HEAP_MIN_GEN {
+                    assert!(!backend.is_metal4());
+                }
+                assert!(backend.supports_gpu_timestamps());
+            }
+            Err(_) => {
+                assert_eq!(backend, GpuCounterBackend::HostMonotonicFallback);
+            }
+        }
+    }
+
+    #[test]
+    fn ticks_to_duration_us_handles_normal_edge_and_large_values() {
+        // Exact 1 ms on Apple's 24 MHz counter clock.
+        let one_ms = ticks_to_duration_us(1_000, 25_000, 24_000_000).expect("valid ticks");
+        assert!((one_ms - 1_000.0).abs() < 1e-9);
+
+        // Sub-microsecond fractional precision at 1 GHz (500 ns = 0.5 us).
+        let half_us = ticks_to_duration_us(100, 600, 1_000_000_000).expect("valid sub-us");
+        assert!((half_us - 0.5).abs() < 1e-9);
+
+        // Zero delta is valid and produces 0.0 us.
+        assert_eq!(ticks_to_duration_us(77, 77, 24_000_000), Some(0.0));
+
+        // Zero frequency and counter inversion/wraparound return None.
+        assert_eq!(ticks_to_duration_us(0, 1_000, 0), None);
+        assert_eq!(ticks_to_duration_us(1_000, 999, 24_000_000), None);
+        assert_eq!(ticks_to_duration_us(u64::MAX, 0, 24_000_000), None);
+
+        // Large u64 values do not overflow.
+        let high_range =
+            ticks_to_duration_us(u64::MAX - 24_000, u64::MAX, 24_000_000).expect("high u64 range");
+        assert!((high_range - 1_000.0).abs() < 1e-9);
+
+        let full_u64 = ticks_to_duration_us(0, u64::MAX, u64::MAX).expect("full u64 / u64");
+        assert!((full_u64 - 1_000_000.0).abs() < 1e-6);
+
+        let huge_span = ticks_to_duration_us(0, u64::MAX, 1_000_000_000).expect("huge span");
+        assert!(huge_span.is_finite());
+        assert!((huge_span - (u64::MAX as f64 / 1_000.0)).abs() / huge_span < 1e-12);
+    }
+
+    #[test]
+    fn counter_sample_window_integrates_with_timeline_profiler() {
+        let profiler = TimelineProfiler::new(true);
+
+        // Valid GPU counter window records MetalGpu span with converted duration.
+        let mut gpu_win = CounterSampleWindow::start(
+            "matmul_f16_metal4",
+            GpuCounterBackend::Metal4CounterHeap,
+            10_000,
+        );
+        gpu_win.add_dispatch();
+        gpu_win.add_dispatches(3);
+        assert_eq!(gpu_win.stage(), "matmul_f16_metal4");
+        assert_eq!(gpu_win.backend(), GpuCounterBackend::Metal4CounterHeap);
+        assert_eq!(gpu_win.start_ticks(), 10_000);
+        assert_eq!(gpu_win.dispatches(), 4);
+        gpu_win.record_to_profiler(34_000, 24_000_000, &profiler);
+
+        // Host fallback backend records HostMonotonic even when ticks are non-zero.
+        let host_win = CounterSampleWindow::start(
+            "quant_gemv_fallback",
+            GpuCounterBackend::HostMonotonicFallback,
+            10_000,
+        )
+        .with_dispatches(2);
+        host_win.record_to_profiler(34_000, 24_000_000, &profiler);
+
+        // Invalid ticks (zero frequency or inverted) seamlessly fall back to HostMonotonic.
+        let zero_freq_win = CounterSampleWindow::start(
+            "zero_freq",
+            GpuCounterBackend::MetalCommandBufferTimestamps,
+            100,
+        );
+        zero_freq_win.record_to_profiler(500, 0, &profiler);
+
+        let inverted_win =
+            CounterSampleWindow::start("inverted_ticks", GpuCounterBackend::Metal4CounterHeap, 500);
+        inverted_win.record_to_profiler(100, 24_000_000, &profiler);
+
+        let summary = profiler.summary();
+        assert_eq!(summary.total_spans, 4);
+        assert_eq!(summary.total_dispatches, 6);
+
+        let gpu_span = &summary.spans[0];
+        assert_eq!(gpu_span.stage, "matmul_f16_metal4");
+        assert_eq!(gpu_span.timing_source, TimingSource::MetalGpu);
+        assert_eq!(gpu_span.dispatches, 4);
+        let gpu_us = gpu_span.gpu_duration_us.expect("GPU duration present");
+        assert!((gpu_us - 1_000.0).abs() < 1e-3);
+        assert!((gpu_span.effective_duration_us - 1_000.0).abs() < 1e-3);
+
+        for span in &summary.spans[1..4] {
+            assert_eq!(span.timing_source, TimingSource::HostMonotonic);
+            assert_eq!(span.gpu_duration_us, None);
+            assert!(span.effective_duration_us >= 0.0);
+        }
+
+        // Disabled profiler ignores counter sample windows cleanly.
+        let disabled = TimelineProfiler::new(false);
+        gpu_win.record_to_profiler(34_000, 24_000_000, &disabled);
+        assert_eq!(disabled.span_count(), 0);
+    }
+}

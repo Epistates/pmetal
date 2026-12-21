@@ -101,6 +101,10 @@ path = "tests/conformance_ledger.rs"
 name = "rerank_endpoint"
 path = "tests/rerank_endpoint.rs"
 
+[[test]]
+name = "admin_ui"
+path = "tests/admin_ui.rs"
+
 [package.metadata.docs.rs]
 # Apple Silicon only: document the platform the crate runs on.
 targets = ["aarch64-apple-darwin"]

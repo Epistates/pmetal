@@ -134,6 +134,7 @@ pub mod activation_codec;
 pub mod activation_transport;
 pub mod disaggregated;
 pub mod election;
+pub mod heterogeneous;
 pub mod layer_assignment;
 pub mod pipeline;
 pub mod pipeline_harness;
@@ -185,6 +186,10 @@ pub use error::{DistributedError, DistributedResult};
 pub use fabric::{
     InterfaceInfo, InterfaceKind, LinkScore, LocalFabric, is_link_local_ipv4, nominal_score,
     probe_local_fabric, score_link,
+};
+pub use heterogeneous::{
+    ExcludedPeer, HeterogeneousPlan, ModelMemorySpec, NodeStagePlan, PeerMemorySpec,
+    parse_peer_spec, plan_heterogeneous_pipeline, safety_headroom_bytes, usable_memory_bytes,
 };
 pub use identity::NodeIdentity;
 pub use layer_assignment::{

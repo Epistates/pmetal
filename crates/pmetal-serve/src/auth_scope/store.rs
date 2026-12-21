@@ -402,8 +402,10 @@ pub fn required_scope(method: &Method, path: &str) -> ApiKeyScope {
         return ApiKeyScope::NONE;
     }
 
-    // Privileged / destructive administrative endpoints.
-    if (*method == Method::POST && path == "/v1/adapters")
+    // Privileged / destructive administrative endpoints and `/admin` control plane.
+    if (*method == Method::GET
+        && (path == "/admin" || path == "/admin/" || path == "/admin/api/overview"))
+        || (*method == Method::POST && path == "/v1/adapters")
         || (*method == Method::DELETE && path.starts_with("/v1/adapters/"))
         || (*method == Method::POST && path == "/v1/cluster/peers")
         || (*method == Method::POST && path == "/v1/prompt_cache/flush")
