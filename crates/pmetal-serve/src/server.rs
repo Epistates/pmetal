@@ -306,6 +306,8 @@ pub(crate) fn build_router_for_with_state(
         )
         .route("/v1/completions", axum::routing::post(routes::completions))
         .route("/v1/embeddings", axum::routing::post(routes::embeddings))
+        .route("/v1/rerank", axum::routing::post(crate::rerank::rerank))
+        .route("/rerank", axum::routing::post(crate::rerank::rerank))
         .route("/v1/messages", axum::routing::post(anthropic::messages))
         .route(
             "/v1/messages/count_tokens",

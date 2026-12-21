@@ -19,7 +19,10 @@ impl InferenceEngine {
         prompt_logprobs_top_n: Option<usize>,
         prefill_step_size: usize,
         prefix_cache: Option<&Arc<Mutex<pmetal_cache::prefix_cache::PrefixCache>>>,
+        paged_prefix: Option<&Arc<Mutex<Option<pmetal_cache::paged_prefix::PagedPrefixStore>>>>,
+        paged_prefix_counters: Option<&Arc<PagedPrefixCounters>>,
         cache_salt: u64,
+        media_digest: Option<[u8; 32]>,
         cache_why: Option<&Arc<std::sync::atomic::AtomicU8>>,
         media: Option<&MediaForward>,
         start: Instant,
@@ -59,25 +62,83 @@ impl InferenceEngine {
                     .into(),
             ));
         }
-        let prefix_cache =
-            prefix_cache.filter(|_| media.is_none() && prompt_logprobs_top_n.is_none());
+        let can_reuse_prefix = media.is_none() && prompt_logprobs_top_n.is_none();
+        let prefix_cache = prefix_cache.filter(|_| can_reuse_prefix);
+        let paged_prefix = paged_prefix.filter(|_| can_reuse_prefix);
         let prefix_cache_enabled = prefix_cache
             .as_ref()
             .is_some_and(|pc| pc.lock().is_ok_and(|g| g.is_enabled()));
         let is_hybrid = mamba_cache.is_some();
         let expected_mamba_layers = mamba_cache.as_ref().map(|mc| mc.num_layers());
+        let paged_namespace = prefix_cache
+            .as_ref()
+            .and_then(|pc| pc.lock().ok())
+            .map(|g| g.model_namespace().to_owned())
+            .unwrap_or_default();
+        let salt_bytes = (cache_salt != 0).then(|| cache_salt.to_le_bytes());
         let mut preserved_marks: Vec<(usize, pmetal_cache::kv_cache::MambaCache)> = Vec::new();
-        let prefix_hit_len: usize = if prefix_cache_enabled && let Some(pc) = prefix_cache.as_ref()
+
+        // Check block-paged RAM/SSD prefix store first when configured for dense standard caches.
+        let mut paged_hit_len = 0usize;
+        let mut paged_attempted = false;
+        if !is_hybrid
+            && cache.config().mode == pmetal_cache::kv_cache::CacheMode::Standard
+            && let Some(paged_arc) = paged_prefix
+            && let Ok(mut guard) = paged_arc.lock()
+            && let Some(store) = guard.as_mut()
         {
+            let sc = &store.config().kv_config;
+            let cc = cache.config();
+            let compatible = sc.mode == cc.mode
+                && sc.num_layers == cc.num_layers
+                && sc.num_kv_heads == cc.num_kv_heads
+                && sc.head_dim == cc.head_dim
+                && sc.value_head_dim == cc.value_head_dim
+                && sc.dtype == cc.dtype
+                && sc.max_seq_len >= cc.max_seq_len;
+            if compatible {
+                paged_attempted = true;
+                let paged_key = pmetal_cache::paged_prefix::PagedPrefixKey {
+                    namespace: &paged_namespace,
+                    cache_salt: salt_bytes.as_ref().map(<[u8; 8]>::as_slice),
+                    media_digest,
+                    tokens: input_ids,
+                };
+                match store.lookup_prefix_blocks(&paged_key) {
+                    Ok(res) if res.matched_tokens > 0 => {
+                        if let Some(restored) = res.kv_cache {
+                            *cache = restored;
+                            if let Some(counters) = paged_prefix_counters {
+                                counters.record(res.ram_blocks, res.ssd_promoted_blocks);
+                            }
+                            Self::record_cache_why(cache_why, CacheWhy::Hit);
+                            paged_hit_len = res.matched_tokens;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::debug!(
+                            target: "pmetal_serve::prefix_cache",
+                            "paged prefix cache lookup skipped: {e}"
+                        );
+                    }
+                }
+            }
+        }
+
+        let prefix_hit_len: usize = if paged_hit_len > 0 {
+            paged_hit_len
+        } else if prefix_cache_enabled && let Some(pc) = prefix_cache.as_ref() {
             let mut guard = match pc.lock() {
                 Ok(g) => g,
                 Err(_) => return Err(ServeError::Busy),
             };
-            match guard.lookup_with_diagnostics(
+            match guard.lookup_with_media(
                 input_ids,
                 cache.config(),
                 expected_mamba_layers,
                 cache_salt,
+                media_digest,
             ) {
                 Ok(outcome) => match outcome.hit {
                     Some(hit) => {
@@ -122,7 +183,12 @@ impl InferenceEngine {
                 }
             }
         } else {
-            Self::record_cache_why(cache_why, CacheWhy::Disabled);
+            let why = if paged_attempted {
+                CacheWhy::NoPrefix
+            } else {
+                CacheWhy::Disabled
+            };
+            Self::record_cache_why(cache_why, why);
             0
         };
 
@@ -216,19 +282,51 @@ impl InferenceEngine {
         .map_err(ServeError::Model)?;
 
         // === Cache the full-prompt KV state for future hits ===
-        if prefix_cache_enabled
-            && !prefill_slice.is_empty()
-            && let Some(pc) = prefix_cache.as_ref()
-            && let Ok(mut guard) = pc.lock()
-        {
-            prefill_logits.eval();
-            cache.eval();
-            if let Some(mc) = mamba_cache.as_ref() {
-                mc.eval();
-                hybrid_marks.push((input_ids.len(), mc.clone()));
-                guard.insert_with_marks_and_salt(input_ids, cache, hybrid_marks, cache_salt);
-            } else {
-                guard.insert_with_salt(input_ids, cache, cache_salt);
+        if can_reuse_prefix && !prefill_slice.is_empty() {
+            let mut evaluated = false;
+            if !is_hybrid
+                && cache.config().mode == pmetal_cache::kv_cache::CacheMode::Standard
+                && let Some(paged_arc) = paged_prefix
+                && let Ok(mut guard) = paged_arc.lock()
+                && let Some(store) = guard.as_mut()
+            {
+                prefill_logits.eval();
+                cache.eval();
+                evaluated = true;
+                let paged_key = pmetal_cache::paged_prefix::PagedPrefixKey {
+                    namespace: &paged_namespace,
+                    cache_salt: salt_bytes.as_ref().map(<[u8; 8]>::as_slice),
+                    media_digest,
+                    tokens: input_ids,
+                };
+                if let Err(e) = store.insert_prefix_blocks(&paged_key, cache) {
+                    tracing::debug!(
+                        target: "pmetal_serve::prefix_cache",
+                        "paged prefix cache insert skipped: {e}"
+                    );
+                }
+            }
+            if prefix_cache_enabled
+                && let Some(pc) = prefix_cache.as_ref()
+                && let Ok(mut guard) = pc.lock()
+            {
+                if !evaluated {
+                    prefill_logits.eval();
+                    cache.eval();
+                }
+                if let Some(mc) = mamba_cache.as_ref() {
+                    mc.eval();
+                    hybrid_marks.push((input_ids.len(), mc.clone()));
+                    guard.insert_with_marks_salt_and_media(
+                        input_ids,
+                        cache,
+                        hybrid_marks,
+                        cache_salt,
+                        media_digest,
+                    );
+                } else {
+                    guard.insert_with_media(input_ids, cache, cache_salt, media_digest);
+                }
             }
         }
 

@@ -306,6 +306,10 @@ pub struct InferArgs {
     #[arg(long = "expert-cache-policy", value_parser = ["lfu", "lru"])]
     pub expert_cache_policy: Option<String>,
 
+    /// Async background MoE expert SSD prefetch policy (auto, on, or off).
+    #[arg(long = "expert-prefetch", default_value = "auto", value_parser = ["auto", "on", "off"])]
+    pub expert_prefetch: String,
+
     /// Additive router logit bonus for RAM-cached experts during selection.
     #[arg(long = "residency-bias")]
     pub residency_bias: Option<f32>,
@@ -411,6 +415,7 @@ impl From<InferArgs> for InferSpec {
             target_ram_gb: a.target_ram_gb,
             pin_expert_cache: a.pin_expert_cache,
             expert_cache_policy: a.expert_cache_policy,
+            expert_prefetch: a.expert_prefetch,
             residency_bias: a.residency_bias,
             pld: a.pld,
             pld_draft_tokens: a.pld_draft_tokens,

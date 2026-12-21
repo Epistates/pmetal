@@ -448,6 +448,8 @@ pub fn required_scope(method: &Method, path: &str) -> ApiKeyScope {
     if path == "/v1/chat/completions"
         || path == "/v1/completions"
         || path == "/v1/embeddings"
+        || path == "/v1/rerank"
+        || path == "/rerank"
         || path == "/v1/messages"
         || path == "/v1/responses"
         || path == "/v1/systemone"

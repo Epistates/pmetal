@@ -13,6 +13,7 @@
 //! - `POST /v1/completions` — raw text completions
 //! - `POST /v1/responses` — the OpenAI Responses API
 //! - `POST /v1/embeddings` — embeddings
+//! - `POST /v1/rerank`, `POST /rerank` — cross-encoder and generative reranking
 //! - `POST /v1/messages` — Anthropic-compatible message generation
 //! - `POST /v1/messages/count_tokens` — the input tokens a messages request would use
 //! - `POST /v1/audio/speech` — text-to-speech synthesis (`speech` feature)
@@ -61,6 +62,7 @@ pub mod music;
 pub mod ollama;
 pub mod recall;
 pub mod request;
+pub mod rerank;
 pub mod responses;
 pub mod router;
 pub mod routes;

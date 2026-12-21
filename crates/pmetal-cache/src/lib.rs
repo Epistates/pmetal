@@ -8,6 +8,8 @@
 //!   recurrent state) and the batched view of several sequences' caches
 //! - [`paged_kv`]: Global exact-LRU KV block pool (`GlobalKvBlockPool`) and
 //!   layer cache planner
+//! - [`paged_prefix`]: Unified block-paged RAM + SSD prefix cache with rolling
+//!   SHA-256 block chains
 //! - [`prefix_cache`]: reuse of a shared prompt prefix across requests
 //! - [`prefix_disk`]: SSD-backed spill and reload tier for `PrefixCache`
 //! - [`sparse_kv_store`]: 16 KiB page-aligned SSD sparse KV offload store
@@ -18,6 +20,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 pub mod kv_cache;
 pub mod paged_kv;
+pub mod paged_prefix;
 pub mod prefix_cache;
 pub mod prefix_disk;
 pub mod sparse_kv_store;
@@ -28,6 +31,7 @@ pub mod test_utils;
 
 pub use kv_cache::*;
 pub use paged_kv::*;
+pub use paged_prefix::*;
 pub use prefix_cache::*;
 pub use prefix_disk::*;
 pub use sparse_kv_store::*;

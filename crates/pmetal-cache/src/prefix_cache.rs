@@ -69,6 +69,9 @@ const MAX_DIAGNOSTIC_HISTORY: usize = 64;
 /// Leading tokens retained per diagnostic summary entry.
 const DIAGNOSTIC_PREFIX_TOKENS: usize = 32;
 
+/// Ring buffer of recently evicted or namespace-switched prefix summaries.
+type DiagQueue = VecDeque<(Vec<u32>, u64, Option<[u8; 32]>)>;
+
 /// Diagnostic reason explaining why a prefix-cache lookup hit or missed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -154,6 +157,7 @@ struct Entry {
     tokens: Vec<u32>,
     model_namespace: String,
     cache_salt: u64,
+    media_digest: Option<[u8; 32]>,
     mamba_num_layers: Option<usize>,
     cache: KVCache,
     /// Recurrent state snapshots keyed by token position (`1..=tokens.len()`),
@@ -204,10 +208,10 @@ pub struct PrefixCache {
     lru: BTreeSet<(u64, u64)>,
     disk: Option<PrefixDiskTier>,
     model_namespace: String,
-    /// Leading token summaries `(tokens, cache_salt)` of recently evicted/flushed RAM entries.
-    evicted_prefixes: VecDeque<(Vec<u32>, u64)>,
-    /// Leading token summaries `(tokens, cache_salt)` cleared during namespace/adapter switches.
-    prior_namespace_prefixes: VecDeque<(Vec<u32>, u64)>,
+    /// Leading token summaries `(tokens, cache_salt, media_digest)` of recently evicted/flushed RAM entries.
+    evicted_prefixes: VecDeque<(Vec<u32>, u64, Option<[u8; 32]>)>,
+    /// Leading token summaries `(tokens, cache_salt, media_digest)` cleared during namespace/adapter switches.
+    prior_namespace_prefixes: VecDeque<(Vec<u32>, u64, Option<[u8; 32]>)>,
     next_id: u64,
     max_entries: usize,
     max_bytes: usize,
@@ -269,6 +273,7 @@ impl PrefixCache {
                         &mut self.prior_namespace_prefixes,
                         &entry.tokens,
                         entry.cache_salt,
+                        entry.media_digest,
                     );
                 }
                 self.remove_entry(id, true);
@@ -280,18 +285,31 @@ impl PrefixCache {
         }
     }
 
-    fn disk_namespace_for(model_namespace: &str, cache_salt: u64) -> String {
-        if cache_salt == 0 {
+    fn disk_namespace_for(
+        model_namespace: &str,
+        cache_salt: u64,
+        media_digest: Option<[u8; 32]>,
+    ) -> String {
+        let mut ns = if cache_salt == 0 {
             model_namespace.to_owned()
         } else {
             format!("{model_namespace}|salt={cache_salt:016x}")
+        };
+        if let Some(digest) = media_digest {
+            use std::fmt::Write as _;
+            ns.push_str("|media=");
+            for b in digest {
+                let _ = write!(&mut ns, "{b:02x}");
+            }
         }
+        ns
     }
 
     fn record_diagnostic_prefix(
-        queue: &mut VecDeque<(Vec<u32>, u64)>,
+        queue: &mut DiagQueue,
         tokens: &[u32],
         cache_salt: u64,
+        media_digest: Option<[u8; 32]>,
     ) {
         if tokens.is_empty() {
             return;
@@ -300,20 +318,21 @@ impl PrefixCache {
         if queue.len() >= MAX_DIAGNOSTIC_HISTORY {
             queue.pop_front();
         }
-        queue.push_back((sample, cache_salt));
+        queue.push_back((sample, cache_salt, media_digest));
     }
 
     fn matches_diagnostic_prefix(
-        queue: &VecDeque<(Vec<u32>, u64)>,
+        queue: &DiagQueue,
         incoming: &[u32],
         cache_salt: u64,
+        media_digest: Option<[u8; 32]>,
     ) -> bool {
         let max_usable = incoming.len().saturating_sub(1);
         if max_usable == 0 {
             return false;
         }
-        queue.iter().any(|(stored, salt)| {
-            if *salt != cache_salt || stored.is_empty() {
+        queue.iter().any(|(stored, salt, media)| {
+            if *salt != cache_salt || *media != media_digest || stored.is_empty() {
                 return false;
             }
             let threshold = stored.len().min(max_usable).clamp(1, 4);
@@ -404,7 +423,11 @@ impl PrefixCache {
             let eligible = is_prefix_eligible(&old.tokens, &old.mark_positions);
             self.radix.remove(&old.tokens, id, eligible);
             if spill_to_disk && let Some(disk) = &mut self.disk {
-                let disk_ns = Self::disk_namespace_for(&old.model_namespace, old.cache_salt);
+                let disk_ns = Self::disk_namespace_for(
+                    &old.model_namespace,
+                    old.cache_salt,
+                    old.media_digest,
+                );
                 disk.store(&old.tokens, &old.cache, &old.recurrent_marks, &disk_ns);
             }
         }
@@ -473,7 +496,7 @@ impl PrefixCache {
         incoming: &[u32],
         kv_config: &KVCacheConfig,
     ) -> Result<Option<PrefixHit>, Exception> {
-        self.lookup_impl(incoming, kv_config, None, 0)
+        self.lookup_impl(incoming, kv_config, None, 0, None)
             .map(|outcome| outcome.hit)
     }
 
@@ -488,7 +511,7 @@ impl PrefixCache {
         kv_config: &KVCacheConfig,
         expected_mamba_layers: Option<usize>,
     ) -> Result<Option<PrefixHit>, Exception> {
-        self.lookup_impl(incoming, kv_config, Some(expected_mamba_layers), 0)
+        self.lookup_impl(incoming, kv_config, Some(expected_mamba_layers), 0, None)
             .map(|outcome| outcome.hit)
     }
 
@@ -501,8 +524,14 @@ impl PrefixCache {
         expected_mamba_layers: Option<usize>,
         cache_salt: u64,
     ) -> Result<Option<PrefixHit>, Exception> {
-        self.lookup_impl(incoming, kv_config, Some(expected_mamba_layers), cache_salt)
-            .map(|outcome| outcome.hit)
+        self.lookup_impl(
+            incoming,
+            kv_config,
+            Some(expected_mamba_layers),
+            cache_salt,
+            None,
+        )
+        .map(|outcome| outcome.hit)
     }
 
     /// Look up the longest matching prefix for `incoming` under `cache_salt`,
@@ -515,7 +544,55 @@ impl PrefixCache {
         expected_mamba_layers: Option<usize>,
         cache_salt: u64,
     ) -> Result<PrefixLookupOutcome, Exception> {
-        self.lookup_impl(incoming, kv_config, Some(expected_mamba_layers), cache_salt)
+        self.lookup_impl(
+            incoming,
+            kv_config,
+            Some(expected_mamba_layers),
+            cache_salt,
+            None,
+        )
+    }
+
+    /// Like [`Self::lookup_with_diagnostics`], additionally isolating entries by
+    /// an optional multimodal `media_digest` (SHA-256 over image/video payloads).
+    ///
+    /// Entries with different `media_digest` values — including `Some(_)` vs
+    /// `None` — never collide even when their placeholder token IDs are identical.
+    pub fn lookup_with_media(
+        &mut self,
+        incoming: &[u32],
+        kv_config: &KVCacheConfig,
+        expected_mamba_layers: Option<usize>,
+        cache_salt: u64,
+        media_digest: Option<[u8; 32]>,
+    ) -> Result<PrefixLookupOutcome, Exception> {
+        self.lookup_impl(
+            incoming,
+            kv_config,
+            Some(expected_mamba_layers),
+            cache_salt,
+            media_digest,
+        )
+    }
+
+    /// Like [`Self::find_longest_prefix_with_salt`], isolated by an optional
+    /// multimodal `media_digest`.
+    pub fn find_longest_prefix_with_media(
+        &mut self,
+        incoming: &[u32],
+        kv_config: &KVCacheConfig,
+        expected_mamba_layers: Option<usize>,
+        cache_salt: u64,
+        media_digest: Option<[u8; 32]>,
+    ) -> Result<Option<PrefixHit>, Exception> {
+        self.lookup_impl(
+            incoming,
+            kv_config,
+            Some(expected_mamba_layers),
+            cache_salt,
+            media_digest,
+        )
+        .map(|outcome| outcome.hit)
     }
 
     fn lookup_impl(
@@ -524,6 +601,7 @@ impl PrefixCache {
         kv_config: &KVCacheConfig,
         expected_mamba_layers: Option<Option<usize>>,
         cache_salt: u64,
+        media_digest: Option<[u8; 32]>,
     ) -> Result<PrefixLookupOutcome, Exception> {
         if !self.is_enabled() {
             self.misses = self.misses.saturating_add(1);
@@ -548,10 +626,15 @@ impl PrefixCache {
                 &self.prior_namespace_prefixes,
                 incoming,
                 cache_salt,
+                media_digest,
             ) {
                 CacheWhy::AdapterMismatch
-            } else if Self::matches_diagnostic_prefix(&self.evicted_prefixes, incoming, cache_salt)
-            {
+            } else if Self::matches_diagnostic_prefix(
+                &self.evicted_prefixes,
+                incoming,
+                cache_salt,
+                media_digest,
+            ) {
                 CacheWhy::Evicted
             } else {
                 CacheWhy::NoPrefix
@@ -580,6 +663,9 @@ impl PrefixCache {
                 saw_salt_mismatch = true;
                 continue;
             }
+            if entry.media_digest != media_digest {
+                continue;
+            }
             if let Some(want_mamba) = expected_mamba_layers
                 && entry.mamba_num_layers != want_mamba
             {
@@ -592,7 +678,7 @@ impl PrefixCache {
                 id,
             });
         }
-        let disk_ns = Self::disk_namespace_for(&self.model_namespace, cache_salt);
+        let disk_ns = Self::disk_namespace_for(&self.model_namespace, cache_salt, media_digest);
         if let Some(disk) = self.disk.as_ref() {
             for (usable, id) in
                 disk.find_candidates(incoming, kv_config, &disk_ns, expected_mamba_layers)
@@ -662,6 +748,7 @@ impl PrefixCache {
                         &loaded.cache,
                         loaded.recurrent_marks,
                         cache_salt,
+                        media_digest,
                         false,
                     );
                     // Guarantee promoted cache also uses a frozen shared prefix.
@@ -686,12 +773,21 @@ impl PrefixCache {
         }
         self.misses = self.misses.saturating_add(1);
         let why = if saw_namespace_mismatch
-            || Self::matches_diagnostic_prefix(&self.prior_namespace_prefixes, incoming, cache_salt)
-        {
+            || Self::matches_diagnostic_prefix(
+                &self.prior_namespace_prefixes,
+                incoming,
+                cache_salt,
+                media_digest,
+            ) {
             CacheWhy::AdapterMismatch
         } else if saw_salt_mismatch {
             CacheWhy::SaltMismatch
-        } else if Self::matches_diagnostic_prefix(&self.evicted_prefixes, incoming, cache_salt) {
+        } else if Self::matches_diagnostic_prefix(
+            &self.evicted_prefixes,
+            incoming,
+            cache_salt,
+            media_digest,
+        ) {
             CacheWhy::Evicted
         } else {
             CacheWhy::NoPrefix
@@ -760,7 +856,32 @@ impl PrefixCache {
         marks: Vec<(usize, MambaCache)>,
         cache_salt: u64,
     ) {
-        self.insert_with_marks_internal(tokens, cache, marks, cache_salt, true);
+        self.insert_with_marks_internal(tokens, cache, marks, cache_salt, None, true);
+    }
+
+    /// Store the KV state of a prefilled prefix scoped to `cache_salt` and an
+    /// optional multimodal `media_digest` (SHA-256 over image/video payloads).
+    pub fn insert_with_media(
+        &mut self,
+        tokens: &[u32],
+        cache: &KVCache,
+        cache_salt: u64,
+        media_digest: Option<[u8; 32]>,
+    ) {
+        self.insert_with_marks_internal(tokens, cache, Vec::new(), cache_salt, media_digest, true);
+    }
+
+    /// [`insert_with_marks_and_salt`](Self::insert_with_marks_and_salt) scoped to
+    /// an optional multimodal `media_digest`.
+    pub fn insert_with_marks_salt_and_media(
+        &mut self,
+        tokens: &[u32],
+        cache: &KVCache,
+        marks: Vec<(usize, MambaCache)>,
+        cache_salt: u64,
+        media_digest: Option<[u8; 32]>,
+    ) {
+        self.insert_with_marks_internal(tokens, cache, marks, cache_salt, media_digest, true);
     }
 
     fn insert_with_marks_internal(
@@ -769,6 +890,7 @@ impl PrefixCache {
         cache: &KVCache,
         mut marks: Vec<(usize, MambaCache)>,
         cache_salt: u64,
+        media_digest: Option<[u8; 32]>,
         allow_disk_only_if_disabled: bool,
     ) {
         if tokens.is_empty() || (self.max_entries == 0 && self.disk.is_none()) {
@@ -790,12 +912,13 @@ impl PrefixCache {
         marks.retain(|(pos, _)| *pos > 0 && *pos <= tokens.len());
         let mamba_num_layers = marks.first().map(|(_, s)| s.num_layers());
 
-        // Preserve any prior marks for this exact `(tokens, namespace, salt, mamba_layers)`
+        // Preserve any prior marks for this exact `(tokens, namespace, salt, media, mamba_layers)`
         // entry at positions not supplied in this insert so retries never drop marks.
         let matching_old_id = self.radix.entries_at(tokens).iter().copied().find(|&id| {
             self.entries.get(&id).is_some_and(|e| {
                 e.model_namespace == self.model_namespace
                     && e.cache_salt == cache_salt
+                    && e.media_digest == media_digest
                     && e.mamba_num_layers == mamba_num_layers
             })
         });
@@ -824,7 +947,7 @@ impl PrefixCache {
             }
         }
         let mark_positions: Vec<usize> = deduped.iter().map(|(pos, _)| *pos).collect();
-        let disk_ns = Self::disk_namespace_for(&self.model_namespace, cache_salt);
+        let disk_ns = Self::disk_namespace_for(&self.model_namespace, cache_salt, media_digest);
 
         if self.max_entries == 0 {
             if allow_disk_only_if_disabled && let Some(disk) = &mut self.disk {
@@ -866,6 +989,7 @@ impl PrefixCache {
                 tokens: tokens.to_vec(),
                 model_namespace: self.model_namespace.clone(),
                 cache_salt,
+                media_digest,
                 mamba_num_layers,
                 cache: cached,
                 recurrent_marks: deduped,
@@ -893,6 +1017,7 @@ impl PrefixCache {
                     &mut self.evicted_prefixes,
                     &old.tokens,
                     old.cache_salt,
+                    old.media_digest,
                 );
             }
             self.remove_entry(oldest_id, true);
@@ -907,6 +1032,7 @@ impl PrefixCache {
                 &mut self.evicted_prefixes,
                 &entry.tokens,
                 entry.cache_salt,
+                entry.media_digest,
             );
         }
         self.entries.clear();
@@ -2038,5 +2164,65 @@ mod tests {
             assert_eq!(CacheWhy::from_u8(variant.to_u8()), Some(variant));
             assert!(!variant.as_str().is_empty());
         }
+    }
+
+    #[test]
+    fn vlm_media_digest_isolates_identical_tokens_in_ram_and_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config();
+        let make = |fill: f32, seq_len: usize| {
+            let mut c = KVCache::new(cfg.clone());
+            let k = Array::from_slice(&vec![fill; 4 * seq_len * 64], &[1, 4, seq_len as i32, 64]);
+            let v = Array::from_slice(&vec![fill; 4 * seq_len * 64], &[1, 4, seq_len as i32, 64]);
+            c.update_and_fetch(0, &k, &v).unwrap();
+            c.update_and_fetch(1, &k, &v).unwrap();
+            c
+        };
+
+        let mut pc = PrefixCache::new(8, 0).with_model_namespace("vlm-model");
+        pc.enable_disk_tier(dir.path().to_path_buf(), 0).unwrap();
+
+        let tokens: Vec<u32> = vec![151_655, 151_655, 151_655, 10, 20, 30];
+        let query: Vec<u32> = vec![151_655, 151_655, 151_655, 10, 20, 30, 40];
+        let img_a = Some([0x11u8; 32]);
+        let img_b = Some([0x22u8; 32]);
+        let img_c = Some([0x33u8; 32]);
+
+        pc.insert_with_media(&tokens, &make(1.0, 6), 7, img_a);
+        pc.insert_with_media(&tokens, &make(2.0, 6), 7, img_b);
+        pc.insert_with_media(&tokens, &make(3.0, 6), 7, None);
+        assert_eq!(pc.len(), 3);
+
+        // Each media digest (and text-only `None`) restores strictly its own KV state.
+        for (digest, expected_val) in [(img_a, 1.0f32), (img_b, 2.0), (None, 3.0)] {
+            let out = pc.lookup_with_media(&query, &cfg, None, 7, digest).unwrap();
+            assert_eq!(out.why, CacheWhy::Hit);
+            let hit = out.hit.expect("matching media hit");
+            assert_eq!(hit.prefix_len, 6);
+            let (k0, _) = hit.restored_cache.get(0).unwrap();
+            assert_eq!(crate::test_utils::to_f32_vec_eval(&k0)[0], expected_val);
+        }
+        // Unseen image digest with identical placeholder tokens MUST miss.
+        let miss = pc.lookup_with_media(&query, &cfg, None, 7, img_c).unwrap();
+        assert!(miss.hit.is_none());
+        assert_eq!(miss.why, CacheWhy::NoPrefix);
+
+        // Spill all three to SSD and verify disk-tier media isolation + promotion.
+        pc.set_limits(0, 0);
+        assert_eq!(pc.len(), 0);
+        assert_eq!(pc.disk_len(), 3);
+        pc.set_limits(4, 0);
+        assert!(
+            pc.find_longest_prefix_with_media(&query, &cfg, None, 7, img_c)
+                .unwrap()
+                .is_none()
+        );
+        let promoted_b = pc
+            .find_longest_prefix_with_media(&query, &cfg, None, 7, img_b)
+            .unwrap()
+            .expect("disk-tier hit for img_b");
+        assert_eq!(promoted_b.prefix_len, 6);
+        let (k0, _) = promoted_b.restored_cache.get(0).unwrap();
+        assert_eq!(crate::test_utils::to_f32_vec_eval(&k0)[0], 2.0);
     }
 }

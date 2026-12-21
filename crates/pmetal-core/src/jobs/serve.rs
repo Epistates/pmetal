@@ -365,6 +365,15 @@ pub struct ServeSpec {
     pub fp8: bool,
 
     #[job(
+        label = "In-Situ Quantization",
+        group = "Quantization",
+        argv = "--isq",
+        help = "off, q4, q6, q8, mxfp4, nvfp4, dynamic-q4, dynamic-q8, or auto"
+    )]
+    #[serde(default)]
+    pub isq: Option<String>,
+
+    #[job(
         label = "KV Cache Bits",
         group = "Quantization",
         argv = "--kv-quant",
@@ -772,6 +781,18 @@ pub struct ServeSpec {
     pub expert_cache_policy: Option<String>,
 
     #[job(
+        label = "Expert Prefetch",
+        group = "Model",
+        argv = "--expert-prefetch",
+        kind = "enum",
+        enum_options = ["auto", "on", "off"],
+        default = "auto",
+        help = "Async background MoE expert SSD prefetch policy (auto = enable on >=200 GB/s UMA and >=2.5 GB/s SSD)"
+    )]
+    #[serde(default = "default_expert_prefetch")]
+    pub expert_prefetch: String,
+
+    #[job(
         label = "MoE Residency Bias",
         group = "Model",
         argv = "--residency-bias",
@@ -910,6 +931,7 @@ impl Default for ServeSpec {
             adapter: Vec::new(),
             max_adapters: default_max_adapters(),
             fp8: false,
+            isq: None,
             kv_quant: None,
             kv_k_bits: None,
             kv_v_bits: None,
@@ -949,6 +971,7 @@ impl Default for ServeSpec {
             target_ram_gb: None,
             pin_expert_cache: false,
             expert_cache_policy: None,
+            expert_prefetch: default_expert_prefetch(),
             residency_bias: None,
             adaptive_verify: false,
             max_models: default_max_models(),
@@ -1056,6 +1079,7 @@ impl ServeSpec {
                 ("target_ram_gb", self.target_ram_gb.is_some()),
                 ("pin_expert_cache", self.pin_expert_cache),
                 ("expert_cache_policy", self.expert_cache_policy.is_some()),
+                ("expert_prefetch", self.expert_prefetch != "auto"),
                 ("residency_bias", self.residency_bias.is_some()),
                 ("ane_max_seq_len", self.ane_max_seq_len != 4096),
                 ("cb_max_slots", self.cb_max_slots != default_cb_slots()),
@@ -1222,6 +1246,9 @@ fn default_cb_block_size() -> usize {
     32
 }
 fn default_ple_offload() -> String {
+    "auto".to_string()
+}
+fn default_expert_prefetch() -> String {
     "auto".to_string()
 }
 fn default_max_models() -> usize {

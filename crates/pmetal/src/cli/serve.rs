@@ -141,6 +141,11 @@ pub struct ServeArgs {
     #[arg(long = "fp8")]
     pub fp8: bool,
 
+    /// In-situ quantization mode applied at load time (off, q4, q6, q8, mxfp4,
+    /// nvfp4, dynamic-q4, dynamic-q8, auto).
+    #[arg(long = "isq")]
+    pub isq: Option<String>,
+
     /// KV cache quantization bits: 8 = q8_0, 4 = q4_0, 0 = fp16.
     #[arg(long = "kv-quant")]
     pub kv_quant: Option<u8>,
@@ -323,6 +328,10 @@ pub struct ServeArgs {
     #[arg(long = "expert-cache-policy", value_parser = ["lfu", "lru"])]
     pub expert_cache_policy: Option<String>,
 
+    /// Async background MoE expert SSD prefetch policy (auto, on, or off).
+    #[arg(long = "expert-prefetch", default_value = "auto", value_parser = ["auto", "on", "off"])]
+    pub expert_prefetch: String,
+
     /// Additive router logit bonus for RAM-cached experts during selection.
     #[arg(long = "residency-bias")]
     pub residency_bias: Option<f32>,
@@ -394,6 +403,7 @@ impl ServeArgs {
             ple_offload: self.ple_offload,
             lora: self.lora,
             fp8: self.fp8,
+            isq: self.isq,
             kv_quant: self.kv_quant,
             no_kv_quant: self.no_kv_quant,
             kv_group_size: self.kv_group_size,
@@ -435,6 +445,7 @@ impl ServeArgs {
             target_ram_gb: self.target_ram_gb,
             pin_expert_cache: self.pin_expert_cache,
             expert_cache_policy: self.expert_cache_policy,
+            expert_prefetch: self.expert_prefetch,
             residency_bias: self.residency_bias,
             adaptive_verify: self.adaptive_verify,
             max_models: self.max_models,

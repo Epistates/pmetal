@@ -44,8 +44,9 @@ impl ApiKeyScope {
     /// No permissions (open routes such as `/health` and `OPTIONS`).
     pub const NONE: Self = Self(0);
     /// Inference routes (`/v1/chat/completions`, `/v1/completions`,
-    /// `/v1/responses`, `/v1/messages`, `/v1/embeddings`, multimodal routes,
-    /// `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`, `/v1/systemone`).
+    /// `/v1/responses`, `/v1/messages`, `/v1/embeddings`, `/v1/rerank`,
+    /// `/rerank`, multimodal routes, `/api/chat`, `/api/generate`,
+    /// `/api/embed`, `/api/embeddings`, `/v1/systemone`).
     pub const INFERENCE: Self = Self(1 << 0);
     /// Read-only inspection routes (`/v1/models`, `/v1/adapters` GET,
     /// `/v1/metrics`, `/metrics`, `/v1/messages/count_tokens`,

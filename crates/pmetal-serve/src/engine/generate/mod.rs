@@ -80,7 +80,10 @@ impl InferenceEngine {
             request.prompt_logprobs_top_n,
             prefill_step_size,
             Some(&ctx.prefix_cache),
+            Some(&ctx.paged_prefix),
+            Some(&ctx.paged_prefix_counters),
             request.cache_salt,
+            request.media_digest,
             request.cache_why.as_ref(),
             media.as_ref(),
             start,
@@ -145,8 +148,10 @@ impl InferenceEngine {
             ctx.cache_request,
         );
         // Speculator's internal prefix cache helper does not carry per-tenant
-        // salts; bypass prefix cache on salted requests so tenants stay isolated.
-        let spec_prefix_cache = (request.cache_salt == 0).then_some(&*ctx.prefix_cache);
+        // salts or multimodal media digests; bypass prefix cache when either is
+        // set so entries stay isolated.
+        let spec_prefix_cache = (request.cache_salt == 0 && request.media_digest.is_none())
+            .then_some(&*ctx.prefix_cache);
         let run = speculator
             .generate_with_options(
                 model,
@@ -356,6 +361,53 @@ impl InferenceEngine {
         self.tokenizer
             .encode_with_special_tokens(text)
             .map_err(|e| ServeError::Tokenizer(e.to_string()))
+    }
+
+    /// Enable the unified block-paged RAM/SSD prefix cache with `config`.
+    pub fn enable_paged_prefix_cache(
+        &self,
+        config: pmetal_cache::paged_prefix::PagedPrefixConfig,
+    ) -> ServeResult<()> {
+        let store = pmetal_cache::paged_prefix::PagedPrefixStore::open(config)
+            .map_err(|e| ServeError::Internal(format!("paged prefix cache open: {e}")))?;
+        let mut guard = self.paged_prefix.lock().map_err(|_| ServeError::Busy)?;
+        *guard = Some(store);
+        Ok(())
+    }
+
+    /// Disable and drop the block-paged prefix cache (flushing any pending SSD spills).
+    pub fn disable_paged_prefix_cache(&self) {
+        if let Ok(mut guard) = self.paged_prefix.lock() {
+            guard.take();
+        }
+    }
+
+    /// Drain pending background SSD spills and persist the paged prefix `manifest.json`.
+    pub fn flush_paged_prefix_cache(&self) {
+        if let Ok(mut guard) = self.paged_prefix.lock()
+            && let Some(store) = guard.as_mut()
+        {
+            store.flush();
+        }
+    }
+
+    /// Snapshot runtime statistics of the block-paged prefix cache, if enabled.
+    pub fn paged_prefix_stats(&self) -> Option<pmetal_cache::paged_prefix::PagedPrefixStats> {
+        self.paged_prefix.lock().ok().and_then(|g| {
+            g.as_ref()
+                .map(pmetal_cache::paged_prefix::PagedPrefixStore::stats)
+        })
+    }
+
+    /// Cumulative lock-free `(ram_blocks, ssd_promoted_blocks)` counters scraped by Prometheus.
+    pub fn paged_prefix_block_counters(&self) -> (u64, u64) {
+        self.paged_prefix_counters.snapshot()
+    }
+
+    /// Record block-paged prefix hits served from RAM and promoted from SSD.
+    pub fn record_paged_prefix_blocks(&self, ram_blocks: usize, ssd_promoted_blocks: usize) {
+        self.paged_prefix_counters
+            .record(ram_blocks, ssd_promoted_blocks);
     }
 }
 

@@ -15,6 +15,7 @@ use std::time::Instant;
 use pmetal_runtime::disk_embedding::PleOffloadMode;
 
 use crate::expert_layout::ExpertPackLayout;
+use crate::expert_prefetch::{ExpertPrefetchMode, resolve_expert_prefetch};
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
@@ -63,6 +64,22 @@ impl HardwareProfile {
             self.working_set_bytes = self.working_set_bytes.min(cap);
         }
         self
+    }
+
+    /// Resolve whether async background MoE expert prefetching should be enabled
+    /// for `mode` on this hardware profile.
+    pub fn should_prefetch_experts(&self, mode: ExpertPrefetchMode) -> bool {
+        resolve_expert_prefetch(mode, self)
+    }
+
+    /// Recommend an explicit [`ExpertPrefetchMode`] (`On` or `Off`) for this
+    /// hardware profile based on UMA bandwidth and measured SSD throughput.
+    pub fn recommended_expert_prefetch(&self) -> ExpertPrefetchMode {
+        if resolve_expert_prefetch(ExpertPrefetchMode::Auto, self) {
+            ExpertPrefetchMode::On
+        } else {
+            ExpertPrefetchMode::Off
+        }
     }
 }
 
@@ -221,17 +238,20 @@ pub struct AdaptiveOffloadPlan {
     pub total_expert_bytes: u64,
     /// Estimated fraction of routed experts that fit in the RAM LRU cache (`0.0..=1.0`).
     pub estimated_cache_coverage: f32,
+    /// Whether async background MoE expert prefetching is recommended on this hardware.
+    pub expert_prefetch: bool,
 }
 
 impl AdaptiveOffloadPlan {
     /// Human-readable one-line summary for startup logging.
     pub fn summary(&self) -> String {
         format!(
-            "offload_experts={} cache={} MiB ({:.1}% coverage) slab={} MiB ple={:?} prefill_step={} base={:.2} GiB experts={:.2} GiB",
+            "offload_experts={} cache={} MiB ({:.1}% coverage) slab={} MiB prefetch={} ple={:?} prefill_step={} base={:.2} GiB experts={:.2} GiB",
             self.offload_experts,
             self.expert_cache_bytes / (1024 * 1024),
             self.estimated_cache_coverage * 100.0,
             self.slab_bytes / (1024 * 1024),
+            self.expert_prefetch,
             self.ple_offload,
             self.recommended_prefill_step_size,
             self.resident_base_bytes as f64 / GIB as f64,
@@ -352,6 +372,9 @@ pub fn plan_moe_offload_from_sizes(
         (expert_cache_bytes as f64 / total_expert_bytes as f64).clamp(0.0, 1.0) as f32
     };
 
+    let expert_prefetch =
+        offload_experts && hardware.should_prefetch_experts(ExpertPrefetchMode::Auto);
+
     AdaptiveOffloadPlan {
         ple_offload,
         offload_experts,
@@ -361,6 +384,7 @@ pub fn plan_moe_offload_from_sizes(
         resident_base_bytes,
         total_expert_bytes,
         estimated_cache_coverage,
+        expert_prefetch,
     }
 }
 
@@ -567,6 +591,8 @@ mod tests {
         assert!(plan.expert_cache_bytes < 18 * GIB as usize);
         assert!(plan.slab_bytes >= 64 * MIB as usize);
         assert!(plan.estimated_cache_coverage > 0.0 && plan.estimated_cache_coverage < 1.0);
+        assert!(!plan.expert_prefetch);
+        assert_eq!(hw.recommended_expert_prefetch(), ExpertPrefetchMode::Off);
     }
 
     #[test]
@@ -582,6 +608,8 @@ mod tests {
         assert_eq!(plan.recommended_prefill_step_size, 2048);
         assert_eq!(plan.expert_cache_bytes, 18 * GIB as usize);
         assert!((plan.estimated_cache_coverage - 1.0).abs() < 1e-5);
+        assert!(plan.expert_prefetch);
+        assert_eq!(hw.recommended_expert_prefetch(), ExpertPrefetchMode::On);
     }
 
     #[test]

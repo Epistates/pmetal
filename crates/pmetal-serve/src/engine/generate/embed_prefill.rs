@@ -326,6 +326,7 @@ impl InferenceEngine {
             constraint: params.constraint.clone(),
             thinking_budget: params.thinking_budget,
             media: prompt.media.clone(),
+            media_digest: prompt.media_digest,
             adapter: params.adapter,
             cache_salt: prompt.cache_salt,
             cache_why: prompt.cache_why.clone(),
@@ -481,7 +482,12 @@ impl InferenceEngine {
                     if seed_ok {
                         cache.eval();
                         if let Ok(mut pc) = ctx.prefix_cache.lock() {
-                            pc.insert_with_salt(&prefix_tokens, &cache, request.cache_salt);
+                            pc.insert_with_media(
+                                &prefix_tokens,
+                                &cache,
+                                request.cache_salt,
+                                request.media_digest,
+                            );
                         }
                     }
                     Self::stream_on_model(state, &ctx, request, &tx);

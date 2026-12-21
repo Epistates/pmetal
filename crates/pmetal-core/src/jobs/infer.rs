@@ -619,6 +619,18 @@ pub struct InferSpec {
     pub expert_cache_policy: Option<String>,
 
     #[job(
+        label = "Expert Prefetch",
+        group = "Model",
+        argv = "--expert-prefetch",
+        kind = "enum",
+        enum_options = ["auto", "on", "off"],
+        default = "auto",
+        help = "Async background MoE expert SSD prefetch policy (auto = enable on >=200 GB/s UMA and >=2.5 GB/s SSD)"
+    )]
+    #[serde(default = "default_expert_prefetch")]
+    pub expert_prefetch: String,
+
+    #[job(
         label = "MoE Residency Bias",
         group = "Model",
         argv = "--residency-bias",
@@ -742,6 +754,7 @@ impl Default for InferSpec {
             target_ram_gb: None,
             pin_expert_cache: false,
             expert_cache_policy: None,
+            expert_prefetch: default_expert_prefetch(),
             residency_bias: None,
             pld: false,
             pld_draft_tokens: default_pld_draft_tokens(),
@@ -956,6 +969,9 @@ fn default_prefill_step_size() -> usize {
     2048
 }
 fn default_ple_offload() -> String {
+    "auto".to_string()
+}
+fn default_expert_prefetch() -> String {
     "auto".to_string()
 }
 fn default_pld_draft_tokens() -> usize {

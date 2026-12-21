@@ -39,10 +39,12 @@
 
 use crate::continuous_batch::SlotId;
 use pmetal_cache::kv_cache::{BatchKVCache, FusedBatchKVCache, KVCache, KVCacheConfig, MambaCache};
+use pmetal_cache::paged_prefix::{PagedLookupResult, PagedPrefixKey, PagedPrefixStore};
 use pmetal_models::generation::GenerationConfig;
 use pmetal_runtime::compat::{Array, Dtype, Exception, ops};
 use pmetal_runtime::decode::DecodeSampler;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 /// Trait that the driver uses to invoke the model's forward pass.
 ///
@@ -181,6 +183,12 @@ pub struct ContinuousEngineState {
     /// token sampled for it on the GPU, so a slot's history lives with its
     /// row from admission to retirement and no other slot reads it.
     samplers: Vec<Option<DecodeSampler>>,
+    /// Optional per-slot multimodal SHA-256 media digest for prefix-cache keying.
+    media_digests: Vec<Option<[u8; 32]>>,
+    /// Optional unified block-paged RAM/SSD prefix store shared across slots.
+    paged_prefix: Option<Arc<Mutex<PagedPrefixStore>>>,
+    /// Namespace isolating paged prefix blocks across models/adapters/precisions.
+    paged_namespace: String,
     map: SlotIdxMap,
 }
 
@@ -190,14 +198,147 @@ impl ContinuousEngineState {
     pub fn new(max_slots: usize, cache_config: KVCacheConfig) -> Self {
         let caches = BatchKVCache::new(max_slots, cache_config);
         let samplers = (0..max_slots).map(|_| None).collect();
+        let media_digests = vec![None; max_slots];
         let map = SlotIdxMap::with_capacity(max_slots);
         Self {
             caches,
             recurrent: None,
             fused_cache: None,
             samplers,
+            media_digests,
+            paged_prefix: None,
+            paged_namespace: String::new(),
             map,
         }
+    }
+
+    /// Attach a shared block-paged RAM/SSD prefix store under `namespace`.
+    pub fn with_paged_prefix(
+        mut self,
+        store: Arc<Mutex<PagedPrefixStore>>,
+        namespace: impl Into<String>,
+    ) -> Self {
+        self.paged_prefix = Some(store);
+        self.paged_namespace = namespace.into();
+        self
+    }
+
+    /// Update or clear the shared block-paged prefix store and its namespace.
+    pub fn set_paged_prefix(
+        &mut self,
+        store: Option<Arc<Mutex<PagedPrefixStore>>>,
+        namespace: impl Into<String>,
+    ) {
+        self.paged_prefix = store;
+        self.paged_namespace = namespace.into();
+    }
+
+    /// Borrow the attached block-paged prefix store, if configured.
+    pub fn paged_prefix(&self) -> Option<&Arc<Mutex<PagedPrefixStore>>> {
+        self.paged_prefix.as_ref()
+    }
+
+    /// Record or clear an optional multimodal SHA-256 `media_digest` for `slot`.
+    pub fn set_slot_media_digest(&mut self, slot: SlotId, digest: Option<[u8; 32]>) -> bool {
+        let Some(idx) = self.map.get(slot) else {
+            return false;
+        };
+        self.media_digests[idx] = digest;
+        true
+    }
+
+    /// Read the multimodal SHA-256 `media_digest` associated with `slot`, if any.
+    pub fn slot_media_digest(&self, slot: SlotId) -> Option<[u8; 32]> {
+        let idx = self.map.get(slot)?;
+        self.media_digests.get(idx).copied().flatten()
+    }
+
+    /// Look up and install the longest matching block-paged prefix for `slot`,
+    /// propagating `cache_salt` and optional `media_digest`.
+    ///
+    /// On hit, installs the reassembled [`KVCache`] directly into `slot` and
+    /// returns `Ok(Some(result))` with `matched_tokens`, `ram_blocks`, and
+    /// `ssd_promoted_blocks` populated (`kv_cache` is moved into the slot).
+    /// Returns `Ok(None)` on miss, when no paged store is attached, or for
+    /// hybrid recurrent models.
+    pub fn restore_paged_prefix(
+        &mut self,
+        slot: SlotId,
+        tokens: &[u32],
+        cache_salt: Option<&[u8]>,
+        media_digest: Option<[u8; 32]>,
+    ) -> Result<Option<PagedLookupResult>, Exception> {
+        let _ = self.set_slot_media_digest(slot, media_digest);
+        if self.has_recurrent_state() {
+            return Ok(None);
+        }
+        let Some(store_arc) = self.paged_prefix.as_ref().cloned() else {
+            return Ok(None);
+        };
+        let key = PagedPrefixKey {
+            namespace: &self.paged_namespace,
+            cache_salt,
+            media_digest,
+            tokens,
+        };
+        let mut res = {
+            let mut store = store_arc
+                .lock()
+                .map_err(|_| Exception::custom("paged prefix store lock poisoned"))?;
+            store.lookup_prefix_blocks(&key)?
+        };
+        if res.matched_tokens == 0 {
+            return Ok(None);
+        }
+        if let Some(restored) = res.kv_cache.take() {
+            self.replace_cache(slot, restored)?;
+            return Ok(Some(res));
+        }
+        Ok(None)
+    }
+
+    /// Save `slot`'s populated KV cache blocks into the attached block-paged
+    /// store using the slot's recorded `media_digest`.
+    pub fn save_paged_prefix(
+        &mut self,
+        slot: SlotId,
+        tokens: &[u32],
+        cache_salt: Option<&[u8]>,
+    ) -> Result<usize, Exception> {
+        let media_digest = self.slot_media_digest(slot);
+        self.save_paged_prefix_with_media(slot, tokens, cache_salt, media_digest)
+    }
+
+    /// Save `slot`'s populated KV cache blocks into the attached block-paged
+    /// store with an explicit `media_digest`.
+    pub fn save_paged_prefix_with_media(
+        &mut self,
+        slot: SlotId,
+        tokens: &[u32],
+        cache_salt: Option<&[u8]>,
+        media_digest: Option<[u8; 32]>,
+    ) -> Result<usize, Exception> {
+        if self.has_recurrent_state() {
+            return Ok(0);
+        }
+        let Some(store_arc) = self.paged_prefix.as_ref().cloned() else {
+            return Ok(0);
+        };
+        let namespace = self.paged_namespace.clone();
+        let Some(cache) = self.cache_for(slot) else {
+            return Ok(0);
+        };
+        cache.eval();
+        let key = PagedPrefixKey {
+            namespace: &namespace,
+            cache_salt,
+            media_digest,
+            tokens,
+        };
+        let mut store = store_arc
+            .lock()
+            .map_err(|_| Exception::custom("paged prefix store lock poisoned"))?;
+        store.insert_prefix_blocks(&key, cache)
     }
 
     /// Give every row its own recurrent state for a hybrid model, each a
@@ -320,6 +461,7 @@ impl ContinuousEngineState {
     pub fn retire(&mut self, slot: SlotId) {
         if let Some(idx) = self.map.release(slot) {
             self.samplers[idx] = None;
+            self.media_digests[idx] = None;
             self.caches.reset_indices(&[idx]);
             if let Some(recurrent) = self.recurrent.as_mut() {
                 recurrent[idx].reset();
@@ -1208,5 +1350,63 @@ mod tests {
             }
         }
         pmetal_runtime::check_unobserved_error().expect("no bridge op failed");
+    }
+
+    #[test]
+    fn paged_prefix_restore_and_save_propagate_media_digest_per_slot() {
+        use pmetal_cache::paged_prefix::PagedPrefixConfig;
+
+        let cfg = make_config();
+        let store = Arc::new(Mutex::new(
+            PagedPrefixStore::open(PagedPrefixConfig::new(cfg.clone(), 8).with_block_size(4))
+                .unwrap(),
+        ));
+        let mut state =
+            ContinuousEngineState::new(3, cfg).with_paged_prefix(Arc::clone(&store), "test-model");
+
+        let prompt: Vec<u32> = (1..=8).collect();
+        let img_a = Some([0xaa; 32]);
+        let img_b = Some([0xbb; 32]);
+        let s1 = SlotId(1);
+        state
+            .admit(s1, &GenerationConfig::default(), &prompt)
+            .unwrap();
+        assert!(state.set_slot_media_digest(s1, img_a));
+        assert_eq!(state.slot_media_digest(s1), img_a);
+
+        let mut stub = StubForward {
+            vocab: 16,
+            next_token_per_input: HashMap::new(),
+            calls: 0,
+        };
+        drive_prefill_step(&mut stub, &mut state, s1, &prompt, true).unwrap();
+        let inserted = state.save_paged_prefix(s1, &prompt, Some(b"t1")).unwrap();
+        assert_eq!(inserted, 2);
+        state.retire(s1);
+        assert_eq!(state.slot_media_digest(s1), None);
+
+        let mut query = prompt.clone();
+        query.push(99);
+        let s2 = SlotId(2);
+        state
+            .admit(s2, &GenerationConfig::default(), &query)
+            .unwrap();
+        let hit = state
+            .restore_paged_prefix(s2, &query, Some(b"t1"), img_a)
+            .unwrap()
+            .expect("matching media digest hit");
+        assert_eq!(hit.matched_tokens, 8);
+        assert_eq!(hit.ram_blocks, 2);
+        assert_eq!(hit.ssd_promoted_blocks, 0);
+        assert_eq!(state.cache_for(s2).unwrap().total_tokens(), 8);
+
+        let s3 = SlotId(3);
+        state
+            .admit(s3, &GenerationConfig::default(), &query)
+            .unwrap();
+        let miss = state
+            .restore_paged_prefix(s3, &query, Some(b"t1"), img_b)
+            .unwrap();
+        assert!(miss.is_none());
     }
 }

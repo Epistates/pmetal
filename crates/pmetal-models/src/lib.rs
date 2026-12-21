@@ -60,9 +60,11 @@ pub mod exlr8;
 pub mod expert_io;
 pub mod expert_layout;
 pub mod expert_offload;
+pub mod expert_prefetch;
 pub mod fp8_utils;
 pub mod gemma4_mtp;
 pub mod generation;
+pub mod gguf_expert_stream;
 pub mod isq;
 pub mod layer_stream;
 pub mod loader;
@@ -95,8 +97,16 @@ pub mod weight_format;
 // Re-exports for convenience
 pub use common::MoeOffloadable;
 pub use dispatcher::{DynamicModel, ModelArchitecture};
+pub use expert_prefetch::{
+    AdaptiveCacheStats, AdaptiveExpertCacheController, AsyncExpertPrefetcher, ExpertCacheSetting,
+    ExpertPrefetchMode, MarkovExpertPredictor, PrefetchedExpertSlab, resolve_expert_prefetch,
+};
 pub use gemma4_mtp::*;
 pub use generation::*;
+pub use gguf_expert_stream::{
+    ExpertStorageLayout, GgufExpertLayerIndex, GgufExpertStreamSource, GgufExpertTensorSpan,
+    gguf_file_has_streamable_experts,
+};
 pub use isq::{
     DynamicQuantPolicy, IsqMode, IsqReport, LayerSensitivity, apply_isq,
     estimate_model_weight_bytes, resolve_auto_isq,

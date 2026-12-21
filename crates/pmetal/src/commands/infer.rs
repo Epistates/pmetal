@@ -364,6 +364,10 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             .map_err(|e: String| anyhow::anyhow!("--isq: {e}"))?,
         None => pmetal_models::isq::IsqMode::Off,
     };
+    let expert_prefetch_mode: pmetal_models::expert_prefetch::ExpertPrefetchMode = spec
+        .expert_prefetch
+        .parse()
+        .map_err(|e: String| anyhow::anyhow!("--expert-prefetch: {e}"))?;
 
     let InferSpec {
         model: ref model_id,
@@ -408,7 +412,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     let experts_dir = experts_dir.as_deref();
     let ple_model = ple_model.as_deref();
     let loop_layers = loop_layers.as_deref();
-    let _ = (ple_offload, expert_cache_mb);
+    let _ = ple_offload;
     let profile_output = validated_profile_output.as_deref();
     // With --json, stdout is the one JSON object; everything a person reads
     // (the banner, the statistics) goes to stderr.
@@ -584,7 +588,11 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     runner_config.qwen_mtp_path = qwen_mtp_path.clone();
     runner_config.ple_model_path = ple_model_path;
 
-    let mut runner = InferenceRunner::prepare(runner_config)?;
+    let mut runner = {
+        let _prefetch_guard =
+            pmetal_models::expert_offload::scoped_expert_prefetch_override(expert_prefetch_mode);
+        InferenceRunner::prepare(runner_config)?
+    };
     let isq_report = if isq_mode.is_active() {
         match runner.state.dynamic_model_mut() {
             Some(model) => {
@@ -727,6 +735,17 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     }
     if let Some(spec) = loop_layers {
         say!("Looped:      {}", spec);
+    }
+    if experts_dir.is_some() {
+        let cache_desc = match expert_cache_mb {
+            Some(mb) => format!("{mb} MiB"),
+            None => "auto".to_string(),
+        };
+        say!(
+            "Experts:     cache={}, prefetch={}",
+            cache_desc,
+            expert_prefetch_mode
+        );
     }
     if let Some(report) = isq_report {
         say!(
@@ -1023,8 +1042,17 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             } else {
                 String::new()
             };
+            let prefetch_info = if stats.prefetch_hits + stats.prefetch_misses > 0 {
+                format!(
+                    ", prefetch {}/{} hits",
+                    stats.prefetch_hits,
+                    stats.prefetch_hits + stats.prefetch_misses
+                )
+            } else {
+                String::new()
+            };
             eprintln!(
-                "Expert reads: {} experts, {:.1} MB in {:.1} ms{}{}",
+                "Expert reads: {} experts, {:.1} MB in {:.1} ms{}{}{}",
                 stats.experts,
                 stats.bytes as f64 / 1e6,
                 stats.read_us as f64 / 1000.0,
@@ -1032,6 +1060,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
                     .bytes_per_second()
                     .map_or(String::new(), |rate| format!(" ({:.2} GB/s)", rate / 1e9)),
                 cache_info,
+                prefetch_info,
             );
         }
     }

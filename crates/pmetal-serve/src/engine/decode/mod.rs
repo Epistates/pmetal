@@ -470,6 +470,8 @@ impl InferenceEngine {
             cache_request: self.cache_request,
             tokenizer: Arc::clone(&self.tokenizer),
             prefix_cache: Arc::clone(&self.prefix_cache),
+            paged_prefix: Arc::clone(&self.paged_prefix),
+            paged_prefix_counters: Arc::clone(&self.paged_prefix_counters),
             active_adapter: Arc::clone(&self.active_adapter),
         }
     }

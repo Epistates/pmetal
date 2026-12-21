@@ -807,6 +807,7 @@ fn infer_spec_round_trips_every_field() {
         target_ram_gb: Some(16.0),
         pin_expert_cache: true,
         expert_cache_policy: Some("lru".into()),
+        expert_prefetch: "on".into(),
         residency_bias: Some(0.25),
         pld: true,
         pld_draft_tokens: 8,
@@ -1515,6 +1516,7 @@ fn serve_spec_round_trips_every_field_but_the_keys() {
         ple_offload: "on".into(),
         lora: Some("adapter".into()),
         fp8: true,
+        isq: Some("dynamic-q4".into()),
         kv_quant: Some(4),
         no_kv_quant: true,
         kv_group_size: 32,
@@ -1556,6 +1558,7 @@ fn serve_spec_round_trips_every_field_but_the_keys() {
         target_ram_gb: Some(16.0),
         pin_expert_cache: true,
         expert_cache_policy: Some("lru".into()),
+        expert_prefetch: "on".into(),
         residency_bias: Some(0.25),
         adaptive_verify: true,
         max_models: 4,
@@ -1736,4 +1739,33 @@ fn resume_and_a_starting_point_are_one_or_the_other() {
         ..Default::default()
     };
     assert!(draft_spec.normalize().is_err());
+}
+
+#[test]
+fn expert_prefetch_flag_accepts_auto_on_off_and_rejects_invalid() {
+    for mode in ["auto", "on", "off"] {
+        let spec = InferSpec {
+            model: "m".into(),
+            prompt: "hi".into(),
+            expert_prefetch: mode.into(),
+            ..Default::default()
+        };
+        let Commands::Infer(args) =
+            try_parse("infer", spec.to_argv()).expect("valid --expert-prefetch")
+        else {
+            panic!("not infer");
+        };
+        assert_eq!(args.expert_prefetch, mode);
+    }
+    let bad = [
+        "--model",
+        "m",
+        "--prompt",
+        "hi",
+        "--expert-prefetch",
+        "always",
+    ]
+    .map(String::from)
+    .to_vec();
+    assert!(try_parse("infer", bad).is_err());
 }

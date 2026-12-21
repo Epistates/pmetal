@@ -150,6 +150,8 @@ struct Snapshot {
     prefix_disk_bytes: usize,
     prefix_hits: u64,
     prefix_misses: u64,
+    prefix_ram_blocks: Option<u64>,
+    prefix_ssd_promoted_blocks: Option<u64>,
     memory_active: usize,
     memory_peak: usize,
     memory_cache: usize,
@@ -166,6 +168,13 @@ impl Snapshot {
             engine.map_or((0, 0, 0, 0, 0.0), InferenceEngine::prefix_cache_stats);
         let (prefix_disk_entries, prefix_disk_bytes) =
             engine.map_or((0, 0), InferenceEngine::prefix_cache_disk_stats);
+        let (prefix_ram_blocks, prefix_ssd_promoted_blocks) = match engine {
+            Some(eng) => {
+                let (ram, ssd) = eng.paged_prefix_block_counters();
+                (Some(ram), Some(ssd))
+            }
+            None => (None, None),
+        };
         Self {
             running: permits_in_use,
             queued: engine.map_or(0, InferenceEngine::queue_depth),
@@ -179,6 +188,8 @@ impl Snapshot {
             prefix_disk_bytes,
             prefix_hits,
             prefix_misses,
+            prefix_ram_blocks,
+            prefix_ssd_promoted_blocks,
             memory_active: pmetal_runtime::inline_array::get_active_memory(),
             memory_peak: pmetal_runtime::inline_array::get_peak_memory(),
             memory_cache: pmetal_runtime::inline_array::get_cache_memory(),
@@ -211,6 +222,8 @@ pub struct Telemetry {
     prefix_disk_bytes: Gauge,
     prefix_hits: Counter,
     prefix_misses: Counter,
+    prefix_ram_blocks: Counter,
+    prefix_ssd_promoted_blocks: Counter,
     prefix_cache_why: Family<CacheWhyLabels, Counter>,
     prefix_cache_flushes: Counter,
     memory_active: Gauge,
@@ -241,6 +254,8 @@ impl Telemetry {
         let (prefix_entries, prefix_bytes, prefix_disk_entries, prefix_disk_bytes) =
             (gauge(), gauge(), gauge(), gauge());
         let (prefix_hits, prefix_misses) = (Counter::default(), Counter::default());
+        let (prefix_ram_blocks, prefix_ssd_promoted_blocks) =
+            (Counter::default(), Counter::default());
         let prefix_cache_why = Family::<CacheWhyLabels, Counter>::default();
         let prefix_cache_flushes = Counter::default();
         let (memory_active, memory_peak, memory_cache) = (gauge(), gauge(), gauge());
@@ -356,6 +371,16 @@ impl Telemetry {
             prefix_misses.clone(),
         );
         registry.register(
+            "pmetal_prefix_cache_ram_blocks",
+            "Block-paged prefix cache blocks served directly from hot RAM",
+            prefix_ram_blocks.clone(),
+        );
+        registry.register(
+            "pmetal_prefix_cache_ssd_promoted_blocks",
+            "Block-paged prefix cache blocks promoted from the SSD cold tier into RAM",
+            prefix_ssd_promoted_blocks.clone(),
+        );
+        registry.register(
             "pmetal_prefix_cache_why",
             "Prefix-cache lookup outcomes broken down by diagnostic reason",
             prefix_cache_why.clone(),
@@ -428,6 +453,8 @@ impl Telemetry {
             prefix_disk_bytes,
             prefix_hits,
             prefix_misses,
+            prefix_ram_blocks,
+            prefix_ssd_promoted_blocks,
             prefix_cache_why,
             prefix_cache_flushes,
             memory_active,
@@ -473,6 +500,16 @@ impl Telemetry {
     /// Count one explicit prefix-cache flush via `POST /v1/prompt_cache/flush`.
     pub fn record_cache_flush(&self) {
         self.prefix_cache_flushes.inc();
+    }
+
+    /// Count block-paged prefix-cache hits served from RAM and promoted from SSD.
+    pub fn record_paged_prefix_blocks(&self, ram_blocks: u64, ssd_promoted_blocks: u64) {
+        if ram_blocks > 0 {
+            self.prefix_ram_blocks.inc_by(ram_blocks);
+        }
+        if ssd_promoted_blocks > 0 {
+            self.prefix_ssd_promoted_blocks.inc_by(ssd_promoted_blocks);
+        }
     }
 
     /// Count an HTTP request that has been answered.
@@ -538,6 +575,14 @@ impl Telemetry {
         self.prefix_misses
             .inner()
             .store(s.prefix_misses, Ordering::Relaxed);
+        if let Some(ram) = s.prefix_ram_blocks {
+            self.prefix_ram_blocks.inner().store(ram, Ordering::Relaxed);
+        }
+        if let Some(ssd) = s.prefix_ssd_promoted_blocks {
+            self.prefix_ssd_promoted_blocks
+                .inner()
+                .store(ssd, Ordering::Relaxed);
+        }
     }
 }
 
@@ -782,6 +827,26 @@ size_bytes 7
         assert!(
             classic.contains("pmetal_prefix_cache_flushes_total 1\n"),
             "{classic}"
+        );
+
+        telemetry.record_paged_prefix_blocks(5, 3);
+        let (_ct, classic_blocks) = telemetry.render(None, 0, 1, Format::Classic);
+        assert!(
+            classic_blocks.contains("pmetal_prefix_cache_ram_blocks_total 5\n"),
+            "{classic_blocks}"
+        );
+        assert!(
+            classic_blocks.contains("pmetal_prefix_cache_ssd_promoted_blocks_total 3\n"),
+            "{classic_blocks}"
+        );
+        let (_ct, om_blocks) = telemetry.render(None, 0, 1, Format::OpenMetrics);
+        assert!(
+            om_blocks.contains("pmetal_prefix_cache_ram_blocks_total 5\n"),
+            "{om_blocks}"
+        );
+        assert!(
+            om_blocks.contains("pmetal_prefix_cache_ssd_promoted_blocks_total 3\n"),
+            "{om_blocks}"
         );
     }
 }

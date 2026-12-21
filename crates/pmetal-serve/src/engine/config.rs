@@ -187,6 +187,8 @@ impl InferenceEngine {
                 )
                 .with_model_namespace(format!("{canonical_ns}|fp8=false")),
             )),
+            paged_prefix: Arc::new(Mutex::new(None)),
+            paged_prefix_counters: Arc::new(PagedPrefixCounters::default()),
             continuous: Mutex::new(None),
             continuous_depth,
             speculation: Mutex::new(None),
@@ -563,6 +565,7 @@ impl InferenceEngine {
             constraint: params.constraint,
             thinking_budget: params.thinking_budget,
             media: None,
+            media_digest: None,
             adapter: params.adapter,
             cache_salt: 0,
             cache_why: None,

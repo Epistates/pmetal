@@ -240,6 +240,7 @@ impl InferenceEngine {
                 ))
             })?;
         let sources = chat.media;
+        let media_digest = compute_media_sources_digest(&sources);
         let (input_ids, media) = match &self.vision {
             Vision::Qwen3_5 { processor, config } => {
                 let processor = processor.clone();
@@ -423,6 +424,7 @@ impl InferenceEngine {
         Ok(PreparedPrompt {
             input_ids,
             media: Some(Arc::new(media)),
+            media_digest,
             cache_salt: 0,
             cache_why: None,
         })
@@ -585,4 +587,32 @@ impl InferenceEngine {
             speculative: None,
         }
     }
+}
+
+/// Deterministic SHA-256 digest over preprocessed request media sources in prompt order.
+fn compute_media_sources_digest(sources: &[crate::media::MediaSource]) -> Option<[u8; 32]> {
+    if sources.is_empty() {
+        return None;
+    }
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update((sources.len() as u64).to_le_bytes());
+    for source in sources {
+        match source {
+            crate::media::MediaSource::Image(payload) => {
+                hasher.update([1u8]);
+                hasher.update(crate::media::VisionImageCache::key_for(payload.as_bytes()));
+            }
+            crate::media::MediaSource::Video { frames, fps } => {
+                hasher.update([2u8]);
+                hasher.update((frames.len() as u64).to_le_bytes());
+                hasher.update([u8::from(fps.is_some())]);
+                hasher.update(fps.map_or(0u64, f64::to_bits).to_le_bytes());
+                for frame in frames {
+                    hasher.update(crate::media::VisionImageCache::key_for(frame.as_bytes()));
+                }
+            }
+        }
+    }
+    Some(hasher.finalize().into())
 }

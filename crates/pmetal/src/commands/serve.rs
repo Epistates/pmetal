@@ -423,6 +423,10 @@ fn build_router_configs(
     if spec.fp8 {
         extra_args.push("--fp8".to_owned());
     }
+    if let Some(ref isq_mode) = spec.isq {
+        extra_args.push("--isq".to_owned());
+        extra_args.push(isq_mode.clone());
+    }
     if let Some(bits) = spec.kv_quant {
         extra_args.push("--kv-quant".to_owned());
         extra_args.push(bits.to_string());
@@ -438,6 +442,14 @@ fn build_router_configs(
     }
     if spec.continuous_batch {
         extra_args.push("--continuous-batch".to_owned());
+    }
+    if let Some(mb) = spec.expert_cache_mb {
+        extra_args.push("--expert-cache-mb".to_owned());
+        extra_args.push(mb.to_string());
+    }
+    if spec.expert_prefetch != "auto" {
+        extra_args.push("--expert-prefetch".to_owned());
+        extra_args.push(spec.expert_prefetch.clone());
     }
 
     // Explicitly disable recursive router mode inside spawned worker subprocesses
@@ -720,6 +732,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         ref ple_offload,
         ref lora,
         fp8,
+        ref isq,
         kv_quant,
         kv_k_bits,
         kv_v_bits,
@@ -752,6 +765,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         target_ram_gb,
         pin_expert_cache,
         ref expert_cache_policy,
+        ref expert_prefetch,
         residency_bias,
         adaptive_verify,
         ..
@@ -905,11 +919,25 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         anyhow::bail!("--lora needs the 'lora' feature: cargo build --features serve,lora");
     }
 
+    let parsed_isq = isq
+        .as_deref()
+        .map(|s| {
+            s.parse::<pmetal_models::isq::IsqMode>()
+                .map_err(|e| anyhow::anyhow!("--isq: {e}"))
+        })
+        .transpose()?
+        .unwrap_or(pmetal_models::isq::IsqMode::Off);
+    if fp8 && parsed_isq.is_active() {
+        anyhow::bail!("--isq and --fp8 cannot be used together");
+    }
     let parsed_cache_policy = expert_cache_policy
         .as_deref()
         .map(|s| s.parse::<pmetal_models::expert_offload::ExpertCachePolicy>())
         .transpose()
         .map_err(anyhow::Error::msg)?;
+    let parsed_prefetch_mode: pmetal_models::expert_prefetch::ExpertPrefetchMode = expert_prefetch
+        .parse()
+        .map_err(|e: String| anyhow::anyhow!("--expert-prefetch: {e}"))?;
     let moe_routing = pmetal_models::moe_routing::MoeRoutingOverride {
         top_k: moe_top_k.map(|k| k as i32),
         norm_rescale: moe_norm_rescale,
@@ -938,7 +966,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
                 ple_offload: ple_offload_mode,
                 moe_routing,
                 looped_depth: looped_depth.clone(),
-                isq: pmetal_models::isq::IsqMode::Off,
+                isq: parsed_isq,
             },
         )?;
 
@@ -982,6 +1010,14 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
             if pin_expert_cache {
                 offload_opts.pin_memory = true;
             }
+            offload_opts.prefetch = parsed_prefetch_mode;
+            offload_opts.adaptive_cache = expert_cache_mb.is_none();
+            tracing::info!(
+                prefetch = %parsed_prefetch_mode,
+                adaptive_cache = offload_opts.adaptive_cache,
+                cache_mb = offload_opts.cache_bytes / (1024 * 1024),
+                "Enabling MoE expert offloading"
+            );
             model.enable_expert_offloading_with_options(experts_path, offload_opts)?;
         } else if model.requires_expert_offloading() {
             anyhow::bail!(

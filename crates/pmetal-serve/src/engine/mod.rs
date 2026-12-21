@@ -33,7 +33,7 @@ use pmetal_models::{GenerationOutput, generate_cached_ane_streaming, is_ane_infe
 use pmetal_runtime::compat::{Array, Dtype, ModuleParameters as _};
 use pmetal_runtime::decode::DecodeSampler;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -402,6 +402,10 @@ pub struct InferenceEngine {
     /// engine is also running the ANE backend.
     /// Its entries are only touched on the model thread.
     prefix_cache: Arc<Mutex<pmetal_cache::prefix_cache::PrefixCache>>,
+    /// Optional unified block-paged RAM/SSD prefix store (dense `CacheMode::Standard`).
+    paged_prefix: Arc<Mutex<Option<pmetal_cache::paged_prefix::PagedPrefixStore>>>,
+    /// Lock-free cumulative block-paged RAM hit and SSD promotion counters for Prometheus.
+    paged_prefix_counters: Arc<PagedPrefixCounters>,
     /// The continuous-batching pump while it is enabled (`None` by
     /// default). The model thread drives it.
     continuous: Mutex<Option<Arc<Mutex<ContinuousPump>>>>,
@@ -576,6 +580,33 @@ impl ContinuousDepthCounters {
 
     fn capacity(&self) -> usize {
         self.capacity.load(Ordering::Relaxed)
+    }
+}
+
+/// Lock-free cumulative counters for block-paged RAM/SSD prefix cache hits.
+#[derive(Default)]
+pub(super) struct PagedPrefixCounters {
+    ram_blocks: AtomicU64,
+    ssd_promoted_blocks: AtomicU64,
+}
+
+impl PagedPrefixCounters {
+    pub(super) fn record(&self, ram_blocks: usize, ssd_promoted_blocks: usize) {
+        if ram_blocks > 0 {
+            self.ram_blocks
+                .fetch_add(ram_blocks as u64, Ordering::Relaxed);
+        }
+        if ssd_promoted_blocks > 0 {
+            self.ssd_promoted_blocks
+                .fetch_add(ssd_promoted_blocks as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> (u64, u64) {
+        (
+            self.ram_blocks.load(Ordering::Relaxed),
+            self.ssd_promoted_blocks.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -756,6 +787,8 @@ pub struct PreparedPrompt {
     /// The prompt's ids, each image and video expanded to its token run.
     pub input_ids: Vec<u32>,
     media: Option<Arc<PromptMedia>>,
+    /// Optional SHA-256 content digest covering multimodal inputs in prompt order.
+    media_digest: Option<[u8; 32]>,
     /// Tenant isolation salt mixed into prefix-cache lookup/insert keys (`0` = shared).
     cache_salt: u64,
     /// Optional lock-free observer capturing [`pmetal_cache::prefix_cache::CacheWhy::to_u8`].
@@ -768,9 +801,26 @@ impl PreparedPrompt {
         Self {
             input_ids,
             media: None,
+            media_digest: None,
             cache_salt: 0,
             cache_why: None,
         }
+    }
+
+    /// Attach a multimodal SHA-256 content digest for prefix-cache isolation.
+    pub fn with_media_digest(mut self, digest: [u8; 32]) -> Self {
+        self.media_digest = Some(digest);
+        self
+    }
+
+    /// Update or clear the multimodal SHA-256 content digest.
+    pub fn set_media_digest(&mut self, digest: Option<[u8; 32]>) {
+        self.media_digest = digest;
+    }
+
+    /// Optional multimodal SHA-256 content digest covering this prompt's media.
+    pub fn media_digest(&self) -> Option<[u8; 32]> {
+        self.media_digest
     }
 
     /// Attach a tenant isolation salt for prefix-cache lookup and insertion.
@@ -1093,6 +1143,8 @@ struct GpuRequestContext {
     cache_request: CacheModeRequest,
     tokenizer: Arc<pmetal_data::Tokenizer>,
     prefix_cache: Arc<Mutex<pmetal_cache::prefix_cache::PrefixCache>>,
+    paged_prefix: Arc<Mutex<Option<pmetal_cache::paged_prefix::PagedPrefixStore>>>,
+    paged_prefix_counters: Arc<PagedPrefixCounters>,
     active_adapter: Arc<Mutex<Option<String>>>,
 }
 
@@ -1110,6 +1162,8 @@ struct GpuRequest {
     thinking_budget: Option<usize>,
     /// The images and videos the prompt's media tokens stand for.
     media: Option<Arc<PromptMedia>>,
+    /// Optional SHA-256 content digest covering multimodal inputs.
+    media_digest: Option<[u8; 32]>,
     /// Registered LoRA adapter to activate before running the forward pass.
     adapter: Option<String>,
     /// Tenant prefix-cache isolation salt (`0` = shared).
